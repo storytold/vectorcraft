@@ -2298,6 +2298,7 @@ impl<'a> Reader<'a> {
                 checks: self.envelope_checks,
                 spent: self.envelope_spent,
                 pages: pages.to_vec(),
+                non_printing: false,
                 alone: None,
                 type_clips: self.type_clips,
             },

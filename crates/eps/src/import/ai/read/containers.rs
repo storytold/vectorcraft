@@ -3,7 +3,7 @@ use super::document::{BindingRef, slot_of};
 use super::legacy_object::{LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
 use super::legacy_text::MASK_NOT_CLIPPED;
 use super::masks::{copy_weight, fill_weight, weight_with_looks};
-use super::ops::{keep_contents, paints_apart, path_rule, show_look_members, take_attributes};
+use super::ops::{keep_contents, paints_apart, path_rule, show_look_members, take_attributes, takes_room};
 use super::types::{
     BlendArt, Frame, GState, Kind, MAX_DEPTH, MAX_NODES, MAX_TAGS, PendingEnvelope, SetFor, UNSET_BLACK, default_black, settle_black,
 };
@@ -12,6 +12,7 @@ use super::{
     Rc, Reader, V, obj,
 };
 use crate::import::ai::envelope::{DashedLook, WarpedLook};
+use crate::import::ai::masked_type::put_looks_in;
 use kurbo::Point;
 use vectorcraft_doc::{TextKind, TextObject, TextWrap, VariableKind};
 
@@ -947,7 +948,7 @@ impl<'a> Reader<'a> {
         for c in fill.children_mut().into_iter().flatten() {
             let mut copy = self.doc.reid(c);
             self.reid_masks(&mut copy, 0);
-            self.copy_slots(c, &copy);
+            self.copy_slots(c, &mut copy, false);
             if let NodeKind::Path { clipping, .. } = &mut copy.kind {
                 *clipping = false;
             }
@@ -965,7 +966,7 @@ impl<'a> Reader<'a> {
         if let Some(mut mask) = n.extras().mask.clone() {
             let mut art = self.doc.reid(&mask.art);
             self.reid_masks(&mut art, 0);
-            self.copy_slots(&mask.art, &art);
+            self.copy_slots(&mask.art, &mut art, true);
             mask.art = Arc::new(art);
             fill.extras_mut().mask = Some(mask);
         }
@@ -1005,12 +1006,19 @@ impl<'a> Reader<'a> {
     /// Gives the text slots of `copy`, a copy of `read` with ids of its own, the names, frames, paint,
     /// clipped groups, groups with a look, unread styles, styles with dashes aligned to corners and looks
     /// of warped type that those of `read` have, and the objects of opacity masks in `copy` the looks kept for
-    /// those of `read` ([`Reader::masked_looks`]). A look's copy has ids of its own too.
-    pub(super) fn copy_slots(&mut self, read: &Node, copy: &Node) {
-        self.copy_masked_looks(read, copy);
-        if !holds_text_slot(read, 0) && !masks_with_text_slot(read, 0) {
-            return;
+    /// those of `read` ([`Reader::masked_looks`]). A look's copy has ids of its own too. An object whose look has
+    /// no room for a copy comes in as that look in `copy`, and the note on drawn looks counts it. So does `copy`
+    /// itself only where it is all of a mask's art (`whole`).
+    pub(super) fn copy_slots(&mut self, read: &Node, copy: &mut Node, whole: bool) {
+        let mut drawn = self.copy_masked_looks(read, copy);
+        if holds_text_slot(read, 0) || masks_with_text_slot(read, 0) {
+            self.copy_type(read, copy);
         }
+        self.drawn_looks += put_looks_in(copy, whole, &mut drawn, 0);
+    }
+
+    /// [`Self::copy_slots`] for the text slots of `copy`.
+    fn copy_type(&mut self, read: &Node, copy: &Node) {
         fn copied<T: Clone>(of: &mut HashMap<NodeId, T>, from: NodeId, to: NodeId) {
             if let Some(v) = of.get(&from).cloned() {
                 of.insert(to, v);
@@ -1054,7 +1062,8 @@ impl<'a> Reader<'a> {
             let Some(read) = self.warped_type.get(at).map(|w| w.look.clone()).filter(|_| self.warped_type.len() < MAX_NODES) else { continue };
             let mut look = self.doc.reid(&read);
             self.reid_masks(&mut look, 0);
-            self.copy_masked_looks(&read, &look);
+            let mut drawn = self.copy_masked_looks(&read, &look);
+            self.drawn_looks += put_looks_in(&mut look, false, &mut drawn, 0);
             self.warped_slots.insert(slot, self.warped_type.len());
             self.warped_type.push(WarpedLook { slot, look, left_out: None });
         }
@@ -1077,10 +1086,12 @@ impl<'a> Reader<'a> {
     }
 
     /// Keeps a copy of the look of each object in `read` that has one kept ([`Reader::masked_looks`]) for the object in
-    /// each of its places in `copy` ([`pair_ids`]).
-    fn copy_masked_looks(&mut self, read: &Node, copy: &Node) {
+    /// each of its places in `copy` ([`pair_ids`]), while there is room for it ([`Reader::looks_room`]). Returns the
+    /// copies that there is no room for, by the ids of the objects in `copy`, to put in those objects' places.
+    fn copy_masked_looks(&mut self, read: &Node, copy: &Node) -> HashMap<NodeId, Node> {
+        let mut drawn = HashMap::new();
         if self.masked_looks.is_empty() {
-            return;
+            return drawn;
         }
         let mut ids = HashMap::new();
         pair_ids(read, copy, &mut ids, 0);
@@ -1088,11 +1099,20 @@ impl<'a> Reader<'a> {
         let looks = ids.into_iter().filter(|(from, _)| self.masked_looks.contains_key(from));
         let mut kept: Vec<(NodeId, NodeId)> = looks.flat_map(|(from, copies)| copies.into_iter().map(move |to| (from, to))).collect();
         kept.sort_unstable();
+        // A kept look holds no object that has one.
+        let none = std::collections::BTreeMap::new();
         for (from, to) in kept {
-            let Some(mut look) = self.masked_looks.get(&from).map(|look| self.doc.reid(look)) else { continue };
+            let Some(look) = self.masked_looks.get(&from) else { continue };
+            let fits = takes_room(look, &none, &mut self.looks_room);
+            let mut look = self.doc.reid(look);
             self.reid_masks(&mut look, 0);
-            self.masked_looks.insert(to, look);
+            if fits {
+                self.masked_looks.insert(to, look);
+            } else {
+                drawn.insert(to, look);
+            }
         }
+        drawn
     }
 
     /// An `Xy` right after the layer's last mesh (or the group of its patches), blend or plug-in group,
@@ -3356,7 +3376,7 @@ mod tests {
         reader.dashed_type = dashed;
         let mut copy = reader.doc.reid(&read);
         reader.reid_masks(&mut copy, 0);
-        reader.copy_slots(&read, &copy);
+        reader.copy_slots(&read, &mut copy, false);
         let mut seen = HashSet::new();
         for (i, c) in copy.children().unwrap().iter().enumerate() {
             let in_mask = c.extras().mask.as_ref().unwrap().art.children().unwrap().clone();
@@ -3407,7 +3427,7 @@ mod tests {
         let read = Node::group(reader.doc.alloc_id(), masked);
         let mut copy = reader.doc.reid(&read);
         reader.reid_masks(&mut copy, 0);
-        reader.copy_slots(&read, &copy);
+        reader.copy_slots(&read, &mut copy, false);
         for (i, c) in copy.children().unwrap().iter().enumerate() {
             let in_mask = c.extras().mask.as_ref().unwrap().art.children().unwrap().clone();
             let [leaf, typed] = in_mask.as_slice() else { panic!("{in_mask:#?}") };
@@ -3420,6 +3440,65 @@ mod tests {
         assert_eq!((reader.masked_looks.len(), reader.dashed_type.len(), reader.text_looks.len()), (3, 3, 3));
         let ids: HashSet<NodeId> = reader.masked_looks.values().map(|n| n.id).collect();
         assert_eq!(ids.len(), 3);
+    }
+
+    /// The looks kept for copied objects take of the room for kept looks. Here there is room for one more, so the
+    /// object in the second copy of the mask art comes in as its look, with its own id, name and opacity, and the
+    /// note on drawn looks counts it. Where the object clips the art, no other can take its place, and it stays.
+    #[test]
+    fn a_copied_object_without_room_for_its_look_comes_in_as_the_look() {
+        // GUARDS: the copies of kept looks took nothing off the room.
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        for clips in [false, true] {
+            let mut reader = Reader::new(&[]);
+            let mut path = || Node::path(reader.doc.alloc_id(), square.clone(), Default::default());
+            let (mut leaf, beside, drawn) = (path(), path(), path());
+            (leaf.name, leaf.opacity) = (Some("Leaf".into()), 0.5);
+            let mut masked = [path(), path()];
+            let look = Node::group(reader.doc.alloc_id(), vec![Arc::new(drawn)]);
+            reader.looks_room = copy_weight(&look, 1, &|_| 0);
+            reader.masked_looks.insert(leaf.id, look);
+            let kind = NodeKind::Group { children: vec![Arc::new(leaf), Arc::new(beside)], clip: clips };
+            let art = Arc::new(Node::new(reader.doc.alloc_id(), kind));
+            for n in &mut masked {
+                let mask = vectorcraft_doc::OpacityMask { art: art.clone(), clip: true, invert: false, disabled: false, linked: true };
+                n.extras_mut().mask = Some(Box::new(mask));
+            }
+            let read = Node::group(reader.doc.alloc_id(), masked.map(Arc::new).to_vec());
+            let mut copy = reader.doc.reid(&read);
+            reader.reid_masks(&mut copy, 0);
+            let leaf_of = |n: &Node| n.extras().mask.as_ref().unwrap().art.children().unwrap()[0].clone();
+            let before: Vec<NodeId> = copy.children().unwrap().iter().map(|n| leaf_of(n).id).collect();
+            reader.copy_slots(&read, &mut copy, false);
+            let after: Vec<Arc<Node>> = copy.children().unwrap().iter().map(|n| leaf_of(n)).collect();
+            assert_eq!(after.iter().map(|n| n.id).collect::<Vec<_>>(), before, "clips: {clips}");
+            assert!(after.iter().all(|n| (n.name.as_deref(), n.opacity) == (Some("Leaf"), 0.5)), "clips: {clips}: {after:#?}");
+            let live: Vec<bool> = after.iter().map(|n| matches!(n.kind, NodeKind::Path { .. })).collect();
+            assert_eq!(live, [true, clips], "clips: {clips}: {after:#?}");
+            assert_eq!([0, 1].map(|i| reader.masked_looks.contains_key(&before[i])), [true, false], "clips: {clips}");
+            assert_eq!((reader.looks_room, reader.drawn_looks), (0, usize::from(!clips)), "clips: {clips}");
+        }
+    }
+
+    /// The fill of a clipping path takes a copy of its opacity mask. Where the look of the object that is all of the
+    /// mask's art has no room for a copy, that look is the art of the copy, and the path's own mask stays as it was.
+    #[test]
+    fn a_copy_of_a_mask_without_room_for_the_look_of_its_art_has_the_look_as_its_art() {
+        let mut reader = Reader::new(&[]);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut path = || Node::path(reader.doc.alloc_id(), square.clone(), Default::default());
+        let (mut clip, leaf, drawn) = (path(), path(), path());
+        let leaf_id = leaf.id;
+        clip.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0).into();
+        clip.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(leaf, true)));
+        let look = Node::group(reader.doc.alloc_id(), vec![Arc::new(drawn)]);
+        reader.masked_looks.insert(leaf_id, look);
+        reader.looks_room = 0;
+        let fill = reader.fill_apart(&mut clip).unwrap().unwrap();
+        let art = |n: &Node| n.extras().mask.as_ref().unwrap().art.clone();
+        assert!(matches!(art(&fill).kind, NodeKind::Group { .. }), "{fill:#?}");
+        assert_eq!((art(&clip).id, matches!(art(&clip).kind, NodeKind::Path { .. })), (leaf_id, true));
+        assert_eq!((reader.masked_looks.len(), reader.drawn_looks), (1, 1));
     }
 
     /// What was found out about a container is looked up again once a style takes objects out of it, at

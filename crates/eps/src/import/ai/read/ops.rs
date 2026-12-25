@@ -1140,7 +1140,7 @@ impl<'a> Reader<'a> {
                 (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
             if waits {
                 let copies = (!hidden).then_some((&self.hidden_ids, &self.kept_type));
-                let look = waiting_look(&look, copies, (&self.own_states, &self.joined_hidden), &self.masked_looks);
+                let look = waiting_look(&look, &object, copies, (&self.own_states, &self.joined_hidden), &self.masked_looks);
                 self.masked_looks.insert(object.id, look);
             }
             // Now the object itself, not a copy an enclosing look's `strip` would remove, and so is
@@ -1841,13 +1841,14 @@ fn draws_apart(object: &Node, appearance: &Appearance) -> bool {
     aligns_dashes(appearance) || is_warped_image(object, appearance) || makes_copies(object, appearance)
 }
 
-/// `look`, the drawn look of an object that came in with its appearance in a mask, as it can take the
+/// `look`, the drawn look of `object`, which came in with its appearance in a mask, as it can take the
 /// object's place ([`Reader::masked_looks`]): without the `copies` in it that are on `%_` lines, when it
 /// isn't itself, but with the text slots kept ([`strip`]), shown as `own` and `joined` say
-/// ([`show_look_members`]), and with the drawn looks in `waiting` of the objects in it back in their
-/// places. What it holds is taken off the room for such looks first ([`takes_room`]).
+/// ([`show_look_members`], after [`hide_copies`]), and with the drawn looks in `waiting` of the objects in
+/// it back in their places. What it holds is taken off the room for such looks first ([`takes_room`]).
 fn waiting_look(
     look: &Node,
+    object: &Node,
     copies: Option<(&HashSet<NodeId>, &HashSet<NodeId>)>,
     (own, joined): (&HashMap<NodeId, bool>, &HashSet<NodeId>),
     waiting: &std::collections::BTreeMap<NodeId, Node>,
@@ -1856,6 +1857,7 @@ fn waiting_look(
     if let Some((hidden, kept_type)) = copies {
         strip(&mut look, hidden, kept_type);
     }
+    hide_copies(&mut look, object, &object.appearance.effects, own, joined);
     show_look_members(&mut look, own, joined);
     with_looks_back(look, waiting)
 }
@@ -1866,7 +1868,7 @@ fn waiting_look(
 /// off `room` ([`Reader::looks_room`]). A look can hold an object in several places, in mask art that
 /// others share, and each has a copy of the object's look, which can hold such art too. A look that is too
 /// large for the room takes what is left, so that no more are gone through.
-fn takes_room(look: &Node, waiting: &std::collections::BTreeMap<NodeId, Node>, room: &mut usize) -> bool {
+pub(super) fn takes_room(look: &Node, waiting: &std::collections::BTreeMap<NodeId, Node>, room: &mut usize) -> bool {
     if *room == 0 || !waiting.is_empty() && !takes_looks(look, waiting, 0) {
         return false;
     }
@@ -3200,7 +3202,7 @@ mod tests {
         let mut faded = masked_by(1, 6);
         faded.opacity = 0.5;
         let look = Node::group(NodeId(4), vec![Arc::new(faded), Arc::new(masked_by(3, 2))]);
-        let kept = waiting_look(&look, None, (&HashMap::new(), &HashSet::new()), &waiting);
+        let kept = waiting_look(&look, &square(9, red()), None, (&HashMap::new(), &HashSet::new()), &waiting);
         assert_eq!(kept.id, NodeId(4));
         assert!(!holds_waiting(&kept, &waiting, 0));
         let [first, second] = kept.children().unwrap().as_slice() else { panic!("{kept:#?}") };
@@ -3220,8 +3222,28 @@ mod tests {
         let look = Node::group(NodeId(1), vec![square(2, black()), square(3, black())]);
         let (hidden, none) = (HashSet::from([NodeId(3)]), HashSet::new());
         for (copies, want) in [(Some((&hidden, &none)), vec![2]), (None, vec![2, 3])] {
-            let kept = waiting_look(&look, copies, (&HashMap::new(), &none), &Default::default());
+            let kept = waiting_look(&look, &square(4, black()), copies, (&HashMap::new(), &none), &Default::default());
             assert_eq!(kept.children().unwrap().iter().map(|n| n.id.0).collect::<Vec<_>>(), want);
+        }
+    }
+
+    /// The look kept for a hidden group whose Transform makes a copy shows what it draws once the group is
+    /// shown: the group and the copy in it, each in a group written as shown, have their hidden members
+    /// shown. Without a copy, those members keep a state of their own.
+    #[test]
+    fn a_kept_look_of_a_hidden_group_shows_what_its_copies_hold() {
+        // GUARDS: the kept look was not taken for one that a Transform's copies are grouped in.
+        let hidden = |n: Node| Arc::new(Node { visible: false, ..n });
+        let member = |id: u64| hidden(Node::clone(&square(id, Paint::solid(vectorcraft_color::Color::BLACK))));
+        let copy = |id: u64| Arc::new(Node::group(NodeId(id), vec![member(id + 1)]));
+        let look = hidden(Node::group(NodeId(1), vec![copy(10), copy(20)]));
+        for copies in [1, 0] {
+            let mut object = Node::clone(&hidden(Node::group(NodeId(2), vec![member(30)])));
+            let params = serde_json::json!({ "moveH": 10.0, "copies": copies });
+            object.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            let kept = waiting_look(&look, &object, None, (&HashMap::new(), &HashSet::new()), &Default::default());
+            let shown: Vec<(bool, bool)> = kept.children().unwrap().iter().map(|g| (g.visible, g.children().unwrap()[0].visible)).collect();
+            assert_eq!(shown, [(true, copies > 0); 2], "{copies}: {kept:#?}");
         }
     }
 
@@ -3247,7 +3269,7 @@ mod tests {
             if !takes_room(&look, &waiting, &mut room) {
                 break;
             }
-            let look = waiting_look(&look, None, (&HashMap::new(), &HashSet::new()), &waiting);
+            let look = waiting_look(&look, &inner, None, (&HashMap::new(), &HashSet::new()), &waiting);
             let mut objects = 0;
             vectorcraft_doc::swatches::walk_with_masks(&look, &mut |_| objects += 1);
             assert!(objects <= before - room, "{id}: {objects} objects took {}", before - room);

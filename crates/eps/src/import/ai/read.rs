@@ -1046,8 +1046,9 @@ struct Reader<'a> {
     /// objects' ids ([`super::envelope::WarpedType::settle_masked`]). None holds an object of these or a
     /// text slot.
     masked_looks: BTreeMap<NodeId, Node>,
-    /// How much more the looks in `masked_looks`, and the looks of warped type with some of those put back
-    /// in them, may hold in all, as a copy of each would count toward the objects read ([`MAX_NODES`]).
+    /// How much more the looks in `masked_looks`, those of copied objects included, and the looks of warped
+    /// type with some of those put back in them, may hold in all, as a copy of each would count toward the
+    /// objects read ([`MAX_NODES`]).
     looks_room: usize,
     /// The envelopes of type read with their drawn art, settled once the type is laid out
     /// ([`super::envelope::TypedEnvelope`]).

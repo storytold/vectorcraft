@@ -41,9 +41,11 @@ use vectorcraft_doc::{
     PatternDef, StrokeAlign, StrokeLayer,
 };
 
-use super::masked_type::{InMask, compared_in_masks, fits, objects_in_masks, replace_in_masks, with_looks_in};
+use super::masked_type::{InMask, compared_in_masks, fits, objects_in_masks, page_draws, replace_in_masks, with_looks_in};
 use super::obj::Obj;
-use crate::import::native::compare::{MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE, compare_scale, differ, differ_in_colour, differ_on_black};
+use crate::import::native::compare::{
+    MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE, compare_scale, differ, differ_in_colour, differ_on_black, non_printing_in,
+};
 
 /// The plugin that writes envelopes.
 pub(crate) const PLUGIN: &str = "Adobe Deform Plugin"; // brand-ok: the plugin name the files use
@@ -1073,6 +1075,9 @@ pub struct WarpedType {
     pub(super) spent: Spent,
     /// The pages the art may be compared with, each with its own share of the budget ([`Spent`]).
     pub(super) pages: Vec<Rect>,
+    /// Whether those pages draw the layers that show and don't print ([`Self::compared`]). They draw no
+    /// template layer ([`super::masked_type::page_draws`]).
+    pub(super) non_printing: bool,
     /// [`super::Structure::type_clips`]: type in an envelope's contents clips its clipping group too.
     pub(super) type_clips: HashMap<NodeId, NodeId>,
     /// The envelopes of type that may open live in layers built without a page, by their place
@@ -1089,8 +1094,11 @@ impl WarpedType {
     /// These, for layers `compared` with a page. Layers that aren't leave the envelopes of type
     /// their drawn art and their hidden type, with the note ([`TYPE_DRAWN`]) added to `notes`: a
     /// live envelope opens only where the page chooses it. Unless [`Self::open_alone`] names some:
-    /// then they all wait, as with a page, and only those named may stay live.
-    pub(crate) fn compared(mut self, compared: bool, notes: &mut Vec<String>) -> Self {
+    /// then they all wait, as with a page, and only those named may stay live. The page draws the layers
+    /// that show and don't print where `non_printing`; what is on a layer that it doesn't draw takes none
+    /// of its share.
+    pub(crate) fn compared(mut self, compared: bool, non_printing: bool, notes: &mut Vec<String>) -> Self {
+        self.non_printing = non_printing;
         if !compared && self.alone.is_none() && !std::mem::take(&mut self.envelopes).is_empty() && !notes.iter().any(|n| n == TYPE_DRAWN) {
             notes.push(TYPE_DRAWN.into());
         }
@@ -1135,7 +1143,7 @@ impl WarpedType {
             return settled;
         }
         let mut shown = BTreeSet::new();
-        doc.layers.iter().for_each(|l| collect_shown(l, &mut shown));
+        doc.layers.iter().for_each(|l| collect_shown(l, self.non_printing, &mut shown));
         let envelopes = std::mem::take(&mut self.envelopes);
         let mut waiting = envelopes.len();
         for (place, envelope) in envelopes.into_iter().enumerate() {
@@ -1301,7 +1309,7 @@ impl WarpedType {
             return settled;
         }
         let mut shown = BTreeSet::new();
-        doc.layers.iter().for_each(|l| collect_shown(l, &mut shown));
+        doc.layers.iter().for_each(|l| collect_shown(l, self.non_printing, &mut shown));
         // What isn't among the layers' objects is in masks, and so are its look and the group of both.
         let on_layers = doc.index_paths(dashed.iter().map(|(id, _)| *id));
         let elsewhere: HashSet<NodeId> = dashed
@@ -1310,7 +1318,7 @@ impl WarpedType {
             .flat_map(|(id, one)| [Some(*id), Some(one.look), grouped.get(&one.slot).copied()])
             .flatten()
             .collect();
-        let mut masked = if elsewhere.is_empty() { HashMap::new() } else { objects_in_masks(&doc.layers, aside, &elsewhere) };
+        let mut masked = if elsewhere.is_empty() { HashMap::new() } else { objects_in_masks(&doc.layers, aside, &elsewhere, self.non_printing) };
         let (mut live_in_masks, mut gone) = (HashMap::new(), HashSet::new());
         for (id, one) in dashed {
             if self.dash_checks == 0 {
@@ -1432,10 +1440,11 @@ impl WarpedType {
         threaded: &BTreeSet<NodeId>,
         restyled: &mut Vec<Rect>,
     ) -> (usize, usize) {
+        let non_printing = self.non_printing;
         let Self { looks, checks, spent, pages, masked: waiting, .. } = self;
         let looks = std::mem::take(looks);
         let mut shown_ids = BTreeSet::new();
-        doc.layers.iter().for_each(|l| collect_shown(l, &mut shown_ids));
+        doc.layers.iter().for_each(|l| collect_shown(l, non_printing, &mut shown_ids));
         let looks: Vec<([NodeId; 2], WarpedLook)> = looks
             .into_iter()
             .filter_map(|w| made(w.slot).filter(|(text, _)| !threaded.contains(text)).map(|(text, whole)| ([text, whole], w)))
@@ -1447,7 +1456,7 @@ impl WarpedType {
         // What isn't among the layers' objects is in masks.
         let on_layers = doc.index_paths(looks.iter().map(|([_, id], _)| *id));
         let elsewhere: HashSet<NodeId> = looks.iter().map(|([_, id], _)| *id).filter(|id| !on_layers.contains_key(id)).collect();
-        let mut masked = if elsewhere.is_empty() { HashMap::new() } else { objects_in_masks(&doc.layers, aside, &elsewhere) };
+        let mut masked = if elsewhere.is_empty() { HashMap::new() } else { objects_in_masks(&doc.layers, aside, &elsewhere, non_printing) };
         let mut looks_in_masks = HashMap::new();
         let (mut replaced, mut kept) = (0, 0);
         for ([text, id], WarpedLook { mut look, left_out, .. }) in looks {
@@ -1516,17 +1525,18 @@ impl WarpedType {
     /// [`MAX_PAGE_COMPARISONS`]), with that look, the deepest first and those as deep in the order they
     /// were read. They are in the opacity masks of `doc`'s layers and of the art kept `aside` (each with
     /// how deep it would be), whose shown art the comparisons with the page see. An object in a mask that
-    /// doesn't show takes no share, and one that shows only in others of them is compared as part of those
-    /// ([`compared_in_masks`]). One whose place takes no other object ([`can_go`]), as where it clips the
-    /// group around it, stays with what it holds, and so does one whose look would nest past the depth
-    /// limit; what they differ by counts all the same. Returns how many were replaced.
+    /// doesn't show, or that is on a layer the page doesn't draw, takes no share, and one that shows only
+    /// in others of them is compared as part of those ([`compared_in_masks`]). One whose place takes no
+    /// other object ([`can_go`]), as where it clips the group around it, stays with what it holds, and so
+    /// does one whose look would nest past the depth limit; what they differ by counts all the same.
+    /// Returns how many were replaced.
     pub(crate) fn settle_masked(&mut self, doc: &mut Document, aside: &mut [(usize, &mut Node)]) -> usize {
         let masked = std::mem::take(&mut self.masked);
         if masked.is_empty() || self.pages.is_empty() {
             return 0;
         }
-        let mut found = objects_in_masks(&doc.layers, aside, &masked.keys().copied().collect());
-        let compared = compared_in_masks(&doc.layers, &masked);
+        let mut found = objects_in_masks(&doc.layers, aside, &masked.keys().copied().collect(), self.non_printing);
+        let compared = compared_in_masks(&doc.layers, &masked, self.non_printing);
         let layer = doc.alloc_id();
         let shared = Shared { patterns: &doc.patterns, images: &doc.images };
         let mut looks = HashMap::new();
@@ -1635,11 +1645,13 @@ fn put_type(n: &mut Node, texts: &HashMap<NodeId, Node>) {
     }
 }
 
-/// Add to `out` the ids of `n` and what is in it, unless hidden.
-fn collect_shown(n: &Node, out: &mut BTreeSet<NodeId>) {
-    if n.visible {
+/// Add to `out` the ids of `n` and what is in it, unless hidden or on a layer that the page doesn't draw
+/// ([`page_draws`], `non_printing` as there).
+fn collect_shown(n: &Node, non_printing: bool, out: &mut BTreeSet<NodeId>) {
+    if page_draws(n, non_printing) {
         out.insert(n.id);
-        n.children().into_iter().flatten().for_each(|c| collect_shown(c, out));
+        let non_printing = non_printing_in(n, non_printing);
+        n.children().into_iter().flatten().for_each(|c| collect_shown(c, non_printing, out));
     }
 }
 
@@ -2626,6 +2638,52 @@ mod tests {
         assert_eq!(warped.spent.compared, MAX_PAGE_COMPARISONS);
     }
 
+    /// The page draws no template layer, and the layers that don't print only where `non_printing`, so what is
+    /// in the masks there takes no comparison and none of the page's share, on a sublayer too. Where an object
+    /// on a layer the page draws shares the mask art, the object in it is compared.
+    #[test]
+    fn objects_in_masks_on_layers_the_page_leaves_out_take_no_share() {
+        // GUARDS: a visible template layer counted as shown on the page.
+        for (template, printable, non_printing, drawn) in [
+            (true, false, false, false),
+            (true, true, true, false),
+            (false, false, false, false),
+            (false, false, true, true),
+            (false, true, false, true),
+        ] {
+            for (nested, shared) in [(false, false), (true, false), (true, true)] {
+                let mut doc = Document::new(100.0, 100.0);
+                let (live, look) = square_and_look(&mut doc, 2.0);
+                let art = Arc::new(live);
+                let object = masked_square(&mut doc, &art);
+                let (object_id, outer) = (object.id, doc.layers[0].id);
+                let mut layer = Node::clone(&doc.layers[0]);
+                layer.id = doc.alloc_id();
+                let NodeKind::Layer { template: is_template, printable: prints, children, .. } = &mut layer.kind else { panic!("{layer:?}") };
+                (*is_template, *prints, *children) = (template, printable, vec![Arc::new(object)]);
+                if nested {
+                    doc.node_mut(outer).unwrap().children_mut().unwrap().push(Arc::new(layer));
+                } else {
+                    doc.layers = vec![Arc::new(layer)];
+                }
+                if shared {
+                    let other = masked_square(&mut doc, &art);
+                    doc.node_mut(outer).unwrap().children_mut().unwrap().push(Arc::new(other));
+                }
+                let what = format!("template {template}, printable {printable}, {non_printing}, nested {nested}, shared {shared}");
+                let mut shown = BTreeSet::new();
+                doc.layers.iter().for_each(|l| collect_shown(l, non_printing, &mut shown));
+                assert_eq!(shown.contains(&object_id), drawn, "{what}");
+                let found = objects_in_masks(&doc.layers, &[], &HashSet::from([art.id]), non_printing);
+                assert_eq!(found[&art.id].shown, drawn || shared, "{what}");
+                let pages = vec![Rect::new(0.0, 0.0, 100.0, 100.0)];
+                let mut warped = WarpedType { pages, non_printing, masked: BTreeMap::from([(art.id, look)]), ..Default::default() };
+                assert_eq!(warped.settle_masked(&mut doc, &mut []), 0, "{what}");
+                assert_eq!(warped.spent.compared, usize::from(drawn || shared), "{what}");
+            }
+        }
+    }
+
     /// Warped type that clips its group stays type where its look holds an object that waits to be compared
     /// with a look of its own, as the clipping path has the fill and the stroke of that object apart.
     /// Without such an object the look takes the type's place.
@@ -2741,7 +2799,7 @@ mod tests {
         warped.masked.extend([(art.id, inner_look), (outer.id, outer_look)]);
         let own = HashSet::from([art.id, outer.id]);
         let object = masked_square(&mut doc, &Arc::new(outer));
-        assert_eq!(compared_in_masks(&[Arc::new(object)], &warped.masked), own);
+        assert_eq!(compared_in_masks(&[Arc::new(object)], &warped.masked, false), own);
     }
 
     /// Mask art that objects share can show both in an object that waits to be compared and outside it. An
@@ -2770,7 +2828,7 @@ mod tests {
             for (at, object) in [holder, other].into_iter().enumerate() {
                 doc.insert(Some(doc.layers[0].id), at, object).unwrap();
             }
-            assert_eq!(compared_in_masks(&doc.layers, &warped.masked), own, "{shows}");
+            assert_eq!(compared_in_masks(&doc.layers, &warped.masked, false), own, "{shows}");
             warped.settle_masked(&mut doc, &mut []);
             assert_eq!(warped.spent.compared, own.len(), "{shows}");
         }

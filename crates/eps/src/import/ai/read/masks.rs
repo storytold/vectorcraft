@@ -303,8 +303,8 @@ impl Reader<'_> {
             let Some(read) = self.multi_mask.as_ref().and_then(|m| m.mask.clone()) else {
                 return Err("a multi-layer mask's operators are out of order".into());
             };
-            let mask = self.mask_copy(read.clone());
-            self.copy_slots(&read, &mask);
+            let mut mask = self.mask_copy(read.clone());
+            self.copy_slots(&read, &mut mask, false);
             if linked && let Some(frames) = mask.children() {
                 let thread: Vec<NodeId> = frames.iter().rev().map(|n| n.id).collect();
                 if let [first, ..] = thread.as_slice() {
