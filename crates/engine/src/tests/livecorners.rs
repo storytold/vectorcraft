@@ -471,11 +471,18 @@ fn a_half_circle_from_minus_front_rounds_at_both_corners() {
     assert_eq!(half.anchor_count(), 3, "{half:?}");
 
     let check = |what: &str, rounded: &craft_geom::PathData| {
-        let nearest = |p: Point| rounded.subpaths[0].anchors.iter().map(|a| a.p.distance(p)).fold(f64::INFINITY, f64::min);
+        let outline = &rounded.subpaths[0];
         // Each cut starts 15 pt from the corner along the straight side, and the corner is gone.
         for (corner, cut) in [(50.0, 65.0), (150.0, 135.0)] {
-            assert!(nearest(Point::new(100.0, corner)) > 10.0, "{what}: the corner at y {corner} is still sharp: {rounded:?}");
-            assert!(nearest(Point::new(100.0, cut)) < 0.01, "{what}: no cut at y {cut}: {rounded:?}");
+            let (corner, cut) = (Point::new(100.0, corner), Point::new(100.0, cut));
+            assert!(outline.anchors.iter().all(|a| a.p.distance(corner) > 10.0), "{what}: {corner:?} is still sharp: {rounded:?}");
+            // The segment from the cut to the arc bulges toward the corner: a straight chamfer does not.
+            let rounding = (0..outline.segment_count())
+                .map(|i| outline.segment(i))
+                .find(|c| [(c.p0, c.p3), (c.p3, c.p0)].iter().any(|(a, b)| a.distance(cut) < 0.01 && b.x < 99.0))
+                .unwrap_or_else(|| panic!("{what}: no rounding from {cut:?}: {rounded:?}"));
+            let bulge = rounding.p0.midpoint(rounding.p3).distance(corner) - rounding.eval(0.5).distance(corner);
+            assert!(bulge > 3.0, "{what}: the cut at {corner:?} bulges {bulge} pt: {rounded:?}");
         }
     };
     s.execute("effect.apply", &json!({"effect": "stylize.roundCorners", "item": null, "params": {"radius": 15}})).unwrap();
@@ -490,12 +497,17 @@ fn a_half_circle_from_minus_front_rounds_at_both_corners() {
 /// the circle, in each piece.
 #[test]
 fn cuts_through_a_circle_leave_one_anchor_at_each_crossing() {
-    // Both shapes are selected, or the circle alone for a cut along a line.
-    for (command, params, selected, pieces) in [
-        ("object.pathfinder.divide", json!({}), 2, 3),
-        ("shapeBuilder.merge", json!({"points": [[125, 100]], "erase": true}), 2, 2),
-        ("path.lineCut", json!({"from": [100, 20], "to": [100, 180]}), 1, 3),
-        ("path.knife", json!({"points": [[100, 20], [100, 180]]}), 1, 3),
+    // The areas of the half circle, the whole rectangle and the rectangle without its half circle.
+    let half = std::f64::consts::PI * 50.0 * 50.0 / 2.0;
+    let whole = 80.0 * 140.0;
+    let rest = whole - half;
+    // Both shapes are selected, or the circle alone for a cut along a line. The areas of the pieces
+    // are in ascending order, and the rectangle left alone counts as a piece.
+    for (command, params, selected, areas) in [
+        ("object.pathfinder.divide", json!({}), 2, vec![half, half, rest]),
+        ("shapeBuilder.merge", json!({"points": [[125, 100]], "erase": true}), 2, vec![half, rest]),
+        ("path.lineCut", json!({"from": [100, 20], "to": [100, 180]}), 1, vec![half, half, whole]),
+        ("path.knife", json!({"points": [[100, 20], [100, 180]]}), 1, vec![half, half, whole]),
     ] {
         let (mut s, ids) = circle_and_rectangle();
         s.execute("select.set", &json!({"ids": ids[..selected].iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
@@ -506,8 +518,10 @@ fn cuts_through_a_circle_leave_one_anchor_at_each_crossing() {
                 outlines.extend(path.subpaths.iter().cloned());
             }
         });
-        // The rectangle left alone counts as a piece.
-        assert_eq!(outlines.len(), pieces, "{command}: {outlines:?}");
+        let mut got: Vec<f64> = outlines.iter().map(|o| o.signed_area().abs()).collect();
+        got.sort_by(f64::total_cmp);
+        let cut = got.len() == areas.len() && got.iter().zip(&areas).all(|(a, b)| (a - b).abs() < 5.0);
+        assert!(cut, "{command}: pieces of {got:?} pt², want {areas:?}: {outlines:?}");
         for outline in &outlines {
             for (i, a) in outline.anchors.iter().enumerate() {
                 let near = outline.anchors.iter().skip(i + 1).find(|b| a.p.distance(b.p) < 1.0);
