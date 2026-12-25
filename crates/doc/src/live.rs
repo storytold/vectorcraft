@@ -45,7 +45,7 @@ pub use crate::blend::{
 
 mod blend_spec;
 mod envelope;
-pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry, envelope_drawn_bounds};
+pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry, envelope_drawn_bounds, geometric_with_drawn_envelopes};
 mod expand;
 mod mesh;
 mod outline;
@@ -74,8 +74,8 @@ pub use expand::{
 };
 pub use expand::{RepeaterCharges, RepeatersInMask, shows_hidden_members, with_distorted_repeater_work};
 pub(crate) use expand::{
-    expanded_clip_group, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped, max_outset_turned,
-    placement_counts_anchors, placement_size, warp_image_pieces,
+    blend_as_group, expanded_clip_group, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped,
+    max_outset_turned, placement_counts_anchors, placement_left, placement_size, warp_image_pieces,
 };
 pub use expand::{fits_generation, fits_placement_work};
 #[cfg(test)]
