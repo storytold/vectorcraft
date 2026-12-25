@@ -291,6 +291,7 @@ fn editing_the_path_moves_the_objects_and_undo_takes_it_back() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(center(&s, middle), Point::new(130.0, 10.0));
     let d = &s.doc().unwrap().doc;
+    assert_eq!((d.layers.len(), d.layers[0].children().unwrap().len()), (1, 4), "the three squares and the line");
     assert!(d.layers.iter().all(|l| l.children().unwrap().iter().all(|c| !vectorcraft_doc::objects_on_path::is_objects_on_path(c))));
 }
 
