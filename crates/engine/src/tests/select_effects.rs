@@ -840,14 +840,17 @@ fn live_object(s: &mut Session, kind: &str) -> NodeId {
     }
 }
 
-/// A placed document, read from memory, that shows a red square from (20, 20) to (40, 40).
+/// A placed document, read from memory, that shows a red square from (20, 20) to (40, 40). Each has a key of its
+/// own in the cache of placed files, which the tests of a process share.
 fn placed_red_square(s: &mut Session) -> NodeId {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, Document, Node, NodeKind};
 
+    static MADE: AtomicUsize = AtomicUsize::new(0);
     let placed = vectorcraft_doc::PlacedDocument {
         link: vectorcraft_doc::LinkInfo::new("/art/moved-red-square.vectorcraft"),
-        key: "moved-red-square".into(),
+        key: format!("moved-red-square-{}", MADE.fetch_add(1, Ordering::Relaxed)),
         bounding: false,
         page_box: Default::default(),
         width: 20.0,
