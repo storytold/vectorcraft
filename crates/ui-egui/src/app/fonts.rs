@@ -102,16 +102,8 @@ impl VectorcraftApp {
             return;
         }
         if self.fonts_changed.swap(false, Ordering::AcqRel) {
-            let journaled = self.session.journal.len();
             // A failure shows in the status bar, as the menu item's does.
-            let scanned = self.run("text.rescanFonts", json!({})).is_ok();
-            self.session.take_back_journaled(journaled, "text.rescanFonts");
-            #[cfg(not(target_arch = "wasm32"))]
-            if scanned {
-                self.fonts_panel.command_scanned();
-            }
-            #[cfg(target_arch = "wasm32")]
-            let _ = scanned;
+            let _ = self.run_for_download("text.rescanFonts", json!({}));
         }
     }
 

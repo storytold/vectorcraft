@@ -73,8 +73,8 @@ impl Runtime {
         worked && before != 0 && scans != before
     }
 
-    /// Counts the one scan that `text.rescanFonts` made as taken up. A scan the panel made meanwhile stays for the next
-    /// [`Runtime::fonts_scanned`].
+    /// Counts the one scan that `text.rescanFonts` made as taken up: the command lays the documents out itself. A scan the
+    /// panel made meanwhile stays for the next [`Runtime::fonts_scanned`].
     pub(crate) fn command_scanned(&mut self) {
         self.scans += 1;
     }

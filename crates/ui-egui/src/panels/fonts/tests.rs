@@ -306,6 +306,40 @@ fn open_documents_take_up_a_font_the_panel_installed() {
     assert_eq!(bounds(&panel.app()), Some(stale), "the documents are laid out once for one install");
 }
 
+/// A panel closed during an install stays busy until it is shown again, and Refresh Font List then scans once. The scans are
+/// the whole process's, so this runs in one of its own.
+#[test]
+fn a_font_refresh_is_not_repeated_for_a_panel_closed_during_an_install() {
+    if !crate::testing::in_own_process("panels::fonts::tests::a_font_refresh_is_not_repeated_for_a_panel_closed_during_an_install") {
+        return;
+    }
+    let folder = Folder::new("fonts-panel-closed-busy");
+    vectorcraft_text::set_user_font_dirs(vec![folder.to_path_buf()]);
+    catalog().rescan();
+    let store = store(&folder);
+    store.allow_downloads(true).unwrap();
+    let jobs = Arc::new(ManualJobs::new());
+    let mut app = app(store.clone(), jobs.clone());
+    open_over(&mut app, store);
+    let mut panel = Panel::new(app, show);
+    panel.type_into("Search", FETCHED);
+    panel.app().follow_fonts();
+    panel.click("Install");
+    panel.frame();
+    tick(&mut panel.app());
+    jobs.run_all();
+
+    let mut app = panel.app();
+    let scans = || catalog().completed_scans();
+    let installed = scans();
+    app.follow_fonts();
+    assert_eq!(scans(), installed + 1, "the install is taken up");
+    assert!(app.fonts_panel.is_busy(), "the panel has not shown how the install ended");
+    app.run("text.rescanFonts", json!({})).unwrap();
+    app.follow_fonts();
+    assert_eq!(scans(), installed + 2, "the fonts are scanned once for the command");
+}
+
 /// A second install that ends while the documents are laid out for the first is taken up after it. The scans are the
 /// whole process's, so this runs in one of its own.
 #[test]
