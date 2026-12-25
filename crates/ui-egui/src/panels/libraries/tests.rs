@@ -1270,6 +1270,190 @@ fn gradient_chips_show_the_stored_geometry() {
     }
 }
 
+/// The panel on a library whose one graphic, Logo, is on the first document too.
+fn with_logo() -> Harness {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    art(&mut app, 0.0, Some("Logo"));
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    panel
+}
+
+/// The title of the front document and how many objects its first layer holds.
+fn front(panel: &Harness) -> (String, usize) {
+    let app = panel.app();
+    let st = app.session.active().unwrap();
+    (st.title(), st.doc.layers[0].children().map_or(0, |c| c.len()))
+}
+
+/// The stored art of the library's graphic.
+fn logo_data(panel: &Harness) -> String {
+    panel.app().session.libraries.get("Brand").unwrap().graphics[0].data.clone()
+}
+
+#[test]
+fn a_double_click_edits_a_graphic_and_save_puts_it_back() {
+    let mut panel = with_logo();
+    let before = logo_data(&panel);
+    panel.double_click("Logo");
+    assert_eq!(panel.app().session.documents().len(), 2);
+    assert_eq!(front(&panel), ("Logo".to_string(), 1), "the graphic's own document is in front");
+    let first = panel.app().session.documents()[0].doc.clone();
+    assert_eq!(first.layers[0].children().unwrap().len(), 1, "nothing is placed in the other document");
+    panel.app().run("shape.rectangle", json!({"x": 50, "y": 0, "width": 9, "height": 9})).unwrap();
+    // File › Save writes the library: no file is asked for.
+    let picker = scripted(&mut panel.app());
+    let r = panel.app().run("file.save", json!({})).unwrap();
+    assert_eq!(r["kind"], "graphic", "{r}");
+    assert!(picker.requests().is_empty(), "no save panel");
+    assert_ne!(logo_data(&panel), before);
+    assert_eq!(panel.app().ui.status, "Saved Logo to its library");
+    assert!(!panel.app().session.active().unwrap().is_dirty());
+}
+
+#[test]
+fn save_waits_for_the_open_save_panel_of_a_graphics_document() {
+    let mut panel = with_logo();
+    let before = logo_data(&panel);
+    panel.double_click("Logo");
+    panel.app().run("shape.rectangle", json!({"x": 50, "y": 0, "width": 9, "height": 9})).unwrap();
+    let picker = scripted(&mut panel.app());
+    let _ = panel.app().run("file.saveAs", json!({}));
+    assert_eq!(picker.requests().len(), 1);
+    // One save of a document runs at a time: Save neither writes the library nor opens a second panel.
+    let busy = panel.app().run("file.save", json!({})).unwrap_err();
+    assert_eq!(busy, craft::dialogs::save::SAVE_IN_PROGRESS.english);
+    assert_eq!(logo_data(&panel), before);
+    assert!(panel.app().session.active().unwrap().is_dirty());
+    picker.cancel();
+    let ctx = panel.app().ui_ctx.clone().expect("a window context");
+    poll(&mut panel.app(), &ctx);
+    panel.app().run("file.save", json!({})).unwrap();
+    assert_ne!(logo_data(&panel), before);
+    assert_eq!(picker.requests().len(), 1);
+}
+
+/// A graphic's document in front, changed, in an app whose background writes wait for the gate, and
+/// the files written.
+fn gated_logo() -> (VectorcraftApp, crate::tests::background::Gate, crate::tests::background::Files) {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    art(&mut app, 0.0, Some("Logo"));
+    let gate = crate::tests::background::Gate::default();
+    let (files, written) = (crate::tests::background::Files::default(), gate.clone());
+    let sink = files.clone();
+    app.services.write_shared = Some(std::sync::Arc::new(move |path: &str, bytes: &[u8]| {
+        written.wait();
+        sink.lock().unwrap().push((path.to_string(), bytes.to_vec()));
+        Ok(())
+    }));
+    crate::tests::background::threaded(&mut app);
+    app.session.prefs.background_save = true;
+    app.run(EDIT_GRAPHIC, json!({"item": "Logo"})).unwrap();
+    app.run("shape.rectangle", json!({"x": 50, "y": 0, "width": 9, "height": 9})).unwrap();
+    (app, gate, files)
+}
+
+/// The stored art of the first graphic of the library Brand.
+fn brand_data(app: &VectorcraftApp) -> String {
+    app.session.libraries.get("Brand").unwrap().graphics[0].data.clone()
+}
+
+/// A Save As to a given path writes in the background without a save flow. Save follows it and
+/// then writes the document's new file, not the library.
+#[test]
+fn save_follows_a_background_save_as_of_a_graphics_document() {
+    let (mut app, gate, files) = gated_logo();
+    let before = brand_data(&app);
+    assert_eq!(app.run("file.saveAs", json!({"path": "/docs/logo.vectorcraft"})).unwrap()["background"], true);
+    assert!(app.session.active().unwrap().path.is_none(), "the file is not written yet");
+    app.run("shape.rectangle", json!({"x": 80, "y": 0, "width": 9, "height": 9})).unwrap();
+    assert_eq!(app.run("file.save", json!({})).unwrap(), json!({"background": true, "queued": true}));
+    gate.open();
+    crate::background::wait_all(&mut app);
+    assert_eq!(crate::tests::background::written(&files), ["/docs/logo.vectorcraft"; 2]);
+    assert!(!app.session.active().unwrap().is_dirty());
+    assert_eq!(brand_data(&app), before, "the library keeps the graphic as it was");
+}
+
+/// Save waits for other work on the graphic's document, such as an export. The queued save of
+/// another document, which starts meanwhile and comes to the front to ask for its file, does not get
+/// that Save. Its document is in front afterwards, for the answer.
+#[test]
+fn save_goes_to_the_graphics_document_when_a_queued_save_asks_something() {
+    use crate::background::{Kind, Waits};
+    let (mut app, gate, files) = gated_logo();
+    let before = brand_data(&app);
+    let logo = app.session.active().unwrap().uid;
+    let held = gate.clone();
+    crate::background::run(
+        &mut app,
+        true,
+        "Exporting".into(),
+        Some(logo),
+        move |_| {
+            held.wait();
+            Ok(json!({}))
+        },
+        |_, r| r,
+    )
+    .unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let other = app.session.active().unwrap().uid;
+    let started = std::rc::Rc::new(std::cell::Cell::new(None));
+    let front = started.clone();
+    crate::background::queue(&mut app, Waits::Document, Kind::Save, "Saving".into(), move |app| {
+        front.set(app.session.active().map(|st| st.uid));
+        Ok(json!({"pending": "fileDialog"}))
+    })
+    .unwrap();
+    let index = app.session.documents().iter().position(|st| st.uid == logo).unwrap();
+    app.session.set_active(index);
+    let waited = gate.open_on_wait();
+    let r = app.run("file.save", json!({})).unwrap();
+    assert!(waited.get(), "Save waits for the export: {r}");
+    assert_eq!(started.get(), Some(other), "the queued save ran with its document in front");
+    assert_eq!(r["kind"], "graphic", "{r}");
+    assert_ne!(brand_data(&app), before);
+    assert_eq!(app.session.active().map(|st| st.uid), Some(other), "the document that asks is in front");
+    let saved = app.session.documents().iter().find(|st| st.uid == logo).unwrap();
+    assert!(!saved.is_dirty() && crate::tests::background::written(&files).is_empty());
+}
+
+#[test]
+fn a_graphics_menu_edits_or_places_it() {
+    let mut panel = with_logo();
+    panel.secondary_click("Logo");
+    panel.click("Place");
+    assert_eq!(panel.app().session.documents().len(), 1, "Place opens no document");
+    assert_eq!(front(&panel).1, 2, "Place adds a copy to the document");
+    panel.frame();
+    panel.secondary_click("Logo");
+    panel.click("Edit");
+    assert_eq!(panel.app().session.documents().len(), 2);
+    assert_eq!(front(&panel), ("Logo".to_string(), 1));
+}
+
+/// The fonts a graphic opens without are asked about, once: not when its document is only brought
+/// to the front.
+#[test]
+fn a_graphic_opened_without_its_fonts_asks_about_them() {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    let id = app.run("text.create", json!({"x": 10, "y": 40, "text": "Gone", "font": "Zz Missing Family"})).unwrap()["id"].clone();
+    app.run("library.add", json!({"kind": "graphic", "ids": [id], "name": "Logo"})).unwrap();
+    let edit = |app: &mut VectorcraftApp| apply(app, "brand", Act::Run(EDIT_GRAPHIC, json!({"item": "Logo"})));
+    edit(&mut app);
+    let uid = app.session.active().unwrap().uid;
+    assert_eq!(app.session.documents().len(), 2, "{}", app.ui.status);
+    assert_eq!(app.ui.pending_fonts, [uid]);
+    app.ui.pending_fonts.clear();
+    edit(&mut app);
+    assert_eq!(app.session.documents().len(), 2);
+    assert!(app.ui.pending_fonts.is_empty());
+}
+
 #[test]
 fn group_membership_keeps_identical_keys_of_different_kinds_distinct() {
     use vectorcraft_engine::cmd::library::ItemRef;
