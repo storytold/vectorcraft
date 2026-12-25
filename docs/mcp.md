@@ -14120,8 +14120,10 @@ windows; Edit › Keyboard Shortcuts can assign one. The Selection tool as the f
 VectorCraft's own rules. The headless backend and `vectorcraft-cli run` run it too.
 
 The Shared Points Tool (`sharedPoints`, VectorCraft's own, in the Direct Selection group) works as Direct Selection does
-and also picks what other shapes share. A press on an anchor or a segment picks the anchors at the same place, or the
-segments with the same ends and handles, on other visible, unlocked paths too (in isolation mode, those in the isolated
+and also picks what other shapes share. Its default shortcut is Shift+A, VectorCraft's own choice. A shortcut set that
+gives Shift+A to another command keeps it there, and the tool then has no shortcut unless the set gives it one.
+Choosing Keep Both in Keyboard Shortcuts leaves Shift+A with the tool too.
+A press on an anchor or a segment picks the anchors at the same place, or the segments with the same ends and handles, on other visible, unlocked paths too (in isolation mode, those in the isolated
 object), and a drag moves or bends them together in one undo step. Points count as shared within 0.002 pt, VectorCraft's
 own value. `mods.shift` at a click adds or removes the shared points together, and during a drag constrains it.
 A press on a point or an edge that a shape selected whole shares with one that isn't picks the point or the edge. A

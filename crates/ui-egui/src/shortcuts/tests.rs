@@ -460,6 +460,7 @@ fn tool_keys_choose_their_tools() {
         (Key::P, Modifiers::NONE, "p", "pen"),
         (Key::V, Modifiers::NONE, "v", "selection"),
         (Key::A, Modifiers::NONE, "a", "directSelection"),
+        (Key::A, Modifiers::SHIFT, "A", vectorcraft_tools::shared::ID),
         (Key::Equals, Modifiers::SHIFT, "+", "addAnchor"),
         (Key::Minus, Modifiers::NONE, "-", "deleteAnchor"),
     ] {
@@ -467,6 +468,30 @@ fn tool_keys_choose_their_tools() {
         app.select_tool(if tool == "selection" { "rectangle" } else { "selection" });
         frame(&mut app, typed(key, mods, text));
         assert_eq!(app.session.tool_id(), tool, "{key:?} with {mods:?}");
+    }
+}
+
+/// The Shared Points tool's tip names Shift+A. A set saved while another command had that key keeps it there, for a
+/// command, a panel and a tool before or after Shared Points in the catalog, and the tool's tip then names no key.
+#[test]
+fn a_saved_shift_a_runs_its_own_command_not_the_shared_points_tool() {
+    use crate::keymap::{command_of, stored};
+    use craft::ui::runtime::commands::chord;
+    let shared = vectorcraft_tools::catalog::tool_info(vectorcraft_tools::shared::ID).expect("the Shared Points tool");
+    let own_key = craft::keymap::Chord::parse("Shift+A").unwrap();
+    let mut app = new_app();
+    let ctx = ready(&mut app);
+    assert_eq!(crate::toolbar::tip(&ctx, shared), format!("Shared Points Tool ({})", own_key.display(crate::keymap::platform())));
+    for key in ["tool:pen", "tool:groupSelection", "panel:layers", "view.grid"] {
+        let mut app = new_app();
+        app.select_tool("rectangle");
+        app.ui.shortcut_sets.save_as("Mine", stored::from_value(json!({ key: "Shift+A" })), &crate::shortcut_editor::BUILTINS).unwrap();
+        crate::shortcut_editor::use_active_set(&mut app);
+        let ctx = ready(&mut app);
+        assert_eq!(chord(&ctx, &command_of(key)), Some(own_key), "{key} shows the key");
+        assert_eq!(crate::toolbar::tip(&ctx, shared), "Shared Points Tool", "{key}");
+        key_frame(&mut app, &ctx, typed(Key::A, Modifiers::SHIFT, "A"));
+        assert_eq!(app.session.tool_id(), key.strip_prefix("tool:").unwrap_or("rectangle"), "{key} runs");
     }
 }
 

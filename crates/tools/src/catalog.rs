@@ -22,7 +22,7 @@ pub const TOOL_GROUPS: &[&[ToolInfo]] = &[
     &[
         t("directSelection", "Direct Selection Tool", Some("A"), "tool-direct"),
         t("groupSelection", "Group Selection Tool", None, "tool-group-select"),
-        t(crate::shared::ID, "Shared Points Tool", None, "tool-shared-points"),
+        t(crate::shared::ID, "Shared Points Tool", Some("Shift+A"), "tool-shared-points"),
         t("selectByPath", "Select by Path Tool", None, "tool-select-by-path"),
     ],
     &[t("magicWand", "Magic Wand Tool", Some("Y"), "tool-magic-wand")],
@@ -279,6 +279,7 @@ mod tests {
     fn lookups() {
         assert_eq!(tool_for_shortcut("V").unwrap().id, "selection");
         assert_eq!(tool_for_shortcut("Shift+M").unwrap().id, "shapeBuilder");
+        assert_eq!(tool_for_shortcut("Shift+A").unwrap().id, crate::shared::ID);
         assert_eq!(group_of("star"), group_of("rectangle"));
         assert!(is_selection_tool("groupSelection") && !is_selection_tool("pen"));
         assert!(edits_anchors("pen") && !edits_anchors("rectangle"));
