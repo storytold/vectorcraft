@@ -150,6 +150,14 @@ pub(crate) fn finish_pending(app: &mut VectorcraftApp) {
     finish_tool_edit(app);
 }
 
+/// [`finish_pending`] before document `uid` closes, which waits only when a file of that document is being
+/// written or queued ([`background::wait_for_files_of`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn finish_pending_of(app: &mut VectorcraftApp, uid: u64) {
+    background::wait_for_files_of(app, uid);
+    finish_tool_edit(app);
+}
+
 /// Whether the files a close follows are still being written: those of its document, of every open
 /// document for Close All, and every one for Quit, which also follows a font being installed or removed. Quit
 /// Without Waiting follows none.
@@ -449,12 +457,19 @@ pub fn close(app: &mut VectorcraftApp, i: usize) -> Result<Value, String> {
     if has_unsaved_changes(app, doc) { ask(app, i, Then::Close) } else { close_now(app, i, None) }
 }
 
-/// Closes document `i` without its unsaved edits, as Don't Save does, for a caller that already has
-/// that answer ([`crate::apple_events`]). The front document stays in front.
+/// Closes document `i` without asking and without any unsaved edits it has, as Don't Save does, for a
+/// caller that already has that answer ([`crate::apple_events`]). The front document stays in front, and
+/// a close the person started for other documents goes on. A document with a file that is queued and
+/// cannot be written yet stays open.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn close_discarding(app: &mut VectorcraftApp, i: usize) -> Result<Value, String> {
     refuse_while_picking(app)?;
-    finish_pending(app);
+    let uid = app.session.documents().get(i).ok_or("no such document")?.uid;
+    finish_pending_of(app, uid);
+    if app.background.writes_for(uid) {
+        return Err("Not closed: a file of the document waits to be written.".into());
+    }
+    let i = position(app, uid).ok_or("no such document")?;
     let front = app.session.active().map(|d| d.uid);
     close_now(app, i, front)
 }

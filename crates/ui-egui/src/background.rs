@@ -957,6 +957,19 @@ pub fn wait_all(app: &mut VectorcraftApp) {
     }
 }
 
+/// [`wait_all`] that ends once no file of document `uid` is being written or queued: jobs started later
+/// may still run. A queued file waits for the running jobs and the queued work that can start, those of
+/// other documents too. Without a file of `uid` it does nothing.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn wait_for_files_of(app: &mut VectorcraftApp, uid: u64) {
+    while app.background.writes_for(uid) {
+        wait_until(app, |app| !app.background.writes_for(uid));
+        if app.background.writes_for(uid) && !start_queued(app) {
+            return;
+        }
+    }
+}
+
 /// [`wait_all`] for work of the document in front, which is in front again afterwards, also when the
 /// queued work of another document asks something.
 fn wait_all_behind(app: &mut VectorcraftApp) {

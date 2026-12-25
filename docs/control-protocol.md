@@ -79,10 +79,11 @@ tell application "VectorCraft"
 end tell
 ```
 
-`document 1` is the document in front, and the others follow in the order of their tabs. A document can also be named
-by its name or its `id`, and `every document` names them all. Filters (`whose`) and ranges are not supported. `make`
-and `set` are not supported either. A command that brings another document to the front puts the previous one back when
-it ends, except `open artwork`.
+`document 1` is the document that is in front when the command starts, and the others follow in the order of their tabs.
+A document can also be named by its name or its `id`, which stays the same while the document is open, and
+`every document` names them all. Filters (`whose`) and ranges are not supported. `make` and `set` are not supported
+either. A command that brings another document to the front puts the previous one back when it ends, except
+`open artwork`.
 
 AppleScript's own `open` is not one of these commands. It opens a file as the Finder does, without the rules below, and
 gives no document.
@@ -100,15 +101,24 @@ that waits also waits. A started `do script` does not hold back the commands beh
 
 Except for the dialogs of a script, a command does not wait for an answer in a dialog:
 
-- `open artwork` uses the default import options and the choice Color Settings makes about a color profile. It does not ask
-  about missing fonts or linked files.
+- `open artwork` uses the import choices saved in Preferences, such as how a PDF's text comes in, the default for every
+  other import option, and the choice Color Settings makes about a color profile. It does not ask about missing fonts or
+  linked files.
 - `save`, `close` and `export` fail with an error where the menu command would ask. That is the case when another program
   changed the file, when opening the file left something out that a save would lose, and when files written beside the
   named one would replace others.
 - While a dialog is open, a drag goes on or a script runs, a command that opens, writes, closes or changes to a document fails.
 - `do script` waits while its script shows an `alert`, a `confirm` or another dialog, until a person answers it in the window.
 
+`save` applies an edit waiting in the SVG Source panel first, as the window's Save does. When that edit cannot be applied, `save`
+writes the drawing without it and gives no error, and the document's `modified` stays true.
+
+`save`, `export` and a `close` that saves first wait for every file VectorCraft is writing. Any other `close` waits only
+while a file of its own document is being written or is queued behind other files, and fails when that file cannot be
+written yet.
+
 A command on several documents or files stops at the first one that fails. The ones before it stay opened, written or closed.
+`open artwork` checks its whole list first. When an item is not a file or a full path, it opens nothing.
 
 The Script Console keeps the last 2,048 lines of up to 4,096 bytes each, and at most 1 MiB. `do script` fails when the
 script wrote more than that. The script has run to its end by then.

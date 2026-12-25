@@ -186,8 +186,10 @@ pub type EventReply = Result<Option<Desc>, EventError>;
 
 /// An event for the app to answer once on `reply`.
 pub struct EventRequest {
-    event: Event,
-    reply: Sender<EventReply>,
+    /// What the other program asks for.
+    pub event: Event,
+    /// Where the answer goes.
+    pub reply: Sender<EventReply>,
     /// When the system delivered the event; the app may take it much later.
     received: Instant,
 }
@@ -823,7 +825,7 @@ impl Saving {
 fn close(app: &mut VectorcraftApp, ctx: &egui::Context, uid: u64, saving: Saving, file: Option<&str>) -> Result<(), EventError> {
     // The window's question about this or another document, and a drag, keep what they act on.
     refuse_busy(app)?;
-    unsaved::finish_pending(app);
+    unsaved::finish_pending_of(app, uid);
     // A save that was queued may have opened a question.
     refuse_busy(app)?;
     let modified = |app: &VectorcraftApp| document(app, uid).map(|(_, d)| unsaved::has_unsaved_changes(app, d));
@@ -833,11 +835,7 @@ fn close(app: &mut VectorcraftApp, ctx: &egui::Context, uid: u64, saving: Saving
             return Err(EventError::failed("The document still has unsaved changes after the save, so it was not closed."));
         }
     }
-    if !modified(app)? {
-        let (index, _) = document(app, uid)?;
-        return send(app, ctx, "engine.execute", json!({"command": "file.close", "params": {"index": index}})).map(|_| ());
-    }
-    if saving != Saving::No {
+    if saving != Saving::No && modified(app)? {
         return Err(EventError::failed("The document has unsaved changes. Close it with saving yes or saving no."));
     }
     let (index, _) = document(app, uid)?;

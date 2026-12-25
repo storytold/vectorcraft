@@ -416,8 +416,131 @@ fn close_counts_a_save_in_the_background_as_done() {
     assert!(w.uids().is_empty());
 }
 
-/// A queued save of the front document opens its question while a script saves, exports or closes
-/// another document: the command fails, and the question keeps its own document in front.
+/// While the save of the front document is held up, the other documents close: one without changes, one
+/// with changes, and one whose own save started before the held one. The front document closes once its
+/// file is written.
+#[test]
+fn close_waits_only_for_the_files_of_its_own_document() {
+    use crate::tests_background::{Gate, threaded};
+    let mut w = Window::new();
+    let clean = w.open("in/a.svg");
+    let changed = w.drawn();
+    threaded(&mut w.app);
+    w.ctx = w.app.ui_ctx.clone().unwrap();
+    let gate = Gate::default();
+    let held = gate.clone();
+    w.app.session.prefs.background_save = true;
+    w.app.services.write_shared = Some(std::sync::Arc::new(move |p: &str, b: &[u8]| {
+        if p.ends_with("held.vectorcraft") {
+            held.wait();
+        }
+        vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string())
+    }));
+    let mut save = |name: &str| {
+        let uid = w.drawn();
+        let path = w.folder.path().join(name);
+        let started = w.app.run("file.save", json!({"path": path})).unwrap();
+        assert_eq!(started["background"], true, "{started}");
+        (uid, path)
+    };
+    let (first, first_file) = save("out/first.vectorcraft");
+    let (front, front_file) = save("out/held.vectorcraft");
+    // A close that waits for the held save applies its result, so the document then has no file to write.
+    gate.open_on_wait();
+
+    let no = (codes::SAVING_PARAM, Desc::Code(codes::NO));
+    for (uid, saving) in [(clean, None), (changed, Some(no)), (first, None)] {
+        let params = std::iter::once((codes::DIRECT, by_id(uid))).chain(saving).collect();
+        assert_eq!(w.ask(CLOSE, params), Ok(None));
+        assert!(w.app.background.writes_for(front), "closing document {uid} waited for the save of another one");
+    }
+    assert!(first_file.exists());
+    assert_eq!((w.uids(), w.front()), (vec![front], Some(front)));
+
+    assert_eq!(w.ask(CLOSE, vec![(codes::DIRECT, by_id(front))]), Ok(None));
+    assert!(front_file.exists());
+    assert!(w.uids().is_empty());
+}
+
+/// The person chose Close All and Save for a document whose file is still being written, and another one
+/// has changes: a script's close of a third document leaves that Close All alone.
+#[test]
+fn close_leaves_a_close_all_in_progress_alone() {
+    use crate::tests_background::{Gate, threaded};
+    use craft::quit::CloseAnswer;
+    use craft::ui::dialog::HostedUnsavedChangesDialog;
+    let mut w = Window::new();
+    let clean = w.open("in/a.svg");
+    let saved = w.drawn();
+    let file = w.file("out/mine.vectorcraft");
+    assert_eq!(w.ask(SAVE, vec![(codes::DIRECT, by_id(saved)), (codes::FILE_PARAM, file)]), Ok(None));
+    w.draw();
+    let changed = w.drawn();
+    threaded(&mut w.app);
+    w.ctx = w.app.ui_ctx.clone().unwrap();
+    let gate = Gate::default();
+    let held = gate.clone();
+    w.app.session.prefs.background_save = true;
+    w.app.services.write_shared = Some(std::sync::Arc::new(move |p: &str, b: &[u8]| {
+        held.wait();
+        vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string())
+    }));
+    w.app.run("file.closeAll", json!({})).unwrap();
+    w.app.dialogs().unwrap().with(|h| {
+        h.get_mut::<HostedUnsavedChangesDialog>().expect("the question about the first one").set_answer(CloseAnswer::Save);
+        assert!(h.confirm::<HostedUnsavedChangesDialog>(&w.ctx));
+    });
+    // The save compares its file on another thread first.
+    vectorcraft_testkit::wait_until("the write of the file", || {
+        crate::testing::app_frame(&mut w.app, &w.ctx, egui::RawInput::default());
+        w.app.background.running_for(saved)
+    });
+    w.app.menus.set_behind(false);
+    gate.open_on_wait();
+
+    assert_eq!(w.ask(CLOSE, vec![(codes::DIRECT, by_id(clean))]), Ok(None));
+    assert!(w.app.background.writes_for(saved), "the close waited for the save of another document");
+    assert_eq!(w.uids(), [saved, changed]);
+
+    // The Close All goes on with the last document once the file is written.
+    gate.open();
+    crate::background::wait_all(&mut w.app);
+    unsaved::pump(&mut w.app, &w.ctx);
+    assert_eq!(w.uids(), [changed]);
+    assert!(w.app.dialogs().unwrap().with(|h| h.is_open::<HostedUnsavedChangesDialog>()), "it asks about the last one");
+}
+
+/// An unfinished drag in a document holds its queued export back: the document stays open until the export can
+/// run, also with `saving no`.
+#[test]
+fn a_document_with_a_file_that_cannot_be_written_yet_stays_open() {
+    use crate::background::{Kind, Waits, queue_for};
+    let mut w = Window::new();
+    let uid = w.open("in/a.svg");
+    let front = w.open("in/b.svg");
+    w.app.session.begin_interaction("Move").unwrap();
+    let drag = w.app.session.active().unwrap().interaction.clone();
+    w.app.session.cancel_interaction().unwrap();
+    w.app.session.document_mut(uid).unwrap().interaction = drag;
+    let exported = std::rc::Rc::new(std::cell::Cell::new(false));
+    let ran = exported.clone();
+    queue_for(&mut w.app, uid, Waits::Document, Kind::Export, String::new(), move |_| {
+        ran.set(true);
+        Ok(Value::Null)
+    });
+    let close = || vec![(codes::DIRECT, by_id(uid)), (codes::SAVING_PARAM, Desc::Code(codes::NO))];
+    let error = w.ask(CLOSE, close()).unwrap_err();
+    assert!(error.message.contains("waits to be written"), "{error:?}");
+    assert_eq!((w.uids(), exported.get()), (vec![uid, front], false));
+
+    w.app.session.document_mut(uid).unwrap().interaction = None;
+    assert_eq!(w.ask(CLOSE, close()), Ok(None));
+    assert_eq!((w.uids(), exported.get()), (vec![front], true));
+}
+
+/// A queued save of the front document opens its question while a script saves or exports another
+/// document, or closes the document itself: the command fails, and the question keeps its own document
+/// in front. Closing another document does not start the queued save.
 #[test]
 fn a_question_of_a_queued_save_keeps_its_document_in_front() {
     use crate::background::{Kind, Waits, queue_for};
@@ -431,13 +554,16 @@ fn a_question_of_a_queued_save_keeps_its_document_in_front() {
             crate::dialogs::confirm::ask(app, "Really?", "", "file.close", json!({}));
             Ok(Value::Null)
         });
-        let mut params = vec![(codes::DIRECT, by_id(other))];
-        if event != CLOSE {
-            params.push((codes::FILE_PARAM, w.file("out/b.svg")));
-        }
-        let error = w.ask(event, params).unwrap_err();
+        let (error, left) = if event == CLOSE {
+            assert_eq!(w.ask(CLOSE, vec![(codes::DIRECT, by_id(other))]), Ok(None));
+            assert!(crate::tests_picks::open_dialogs(&w.app).is_empty(), "the save still waits its turn");
+            (w.ask(CLOSE, vec![(codes::DIRECT, by_id(asked))]), vec![asked])
+        } else {
+            (w.ask(event, vec![(codes::DIRECT, by_id(other)), (codes::FILE_PARAM, w.file("out/b.svg"))]), vec![asked, other])
+        };
+        let error = error.unwrap_err();
         assert!(error.message.contains("a dialog is open"), "{error:?}");
-        assert_eq!((w.front(), w.uids()), (Some(asked), vec![asked, other]));
+        assert_eq!((w.front(), w.uids()), (Some(asked), left));
         assert_eq!(crate::tests_picks::open_dialogs(&w.app).len(), 1, "the question stays");
     }
 }
