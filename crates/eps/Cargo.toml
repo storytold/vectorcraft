@@ -51,6 +51,8 @@ memchr = { workspace = true }
 encoding_rs = { workspace = true }
 
 [dev-dependencies]
+# Images read with little memory.
+vectorcraft-doc = { workspace = true, features = ["image-room"] }
 vectorcraft-testkit = { workspace = true }
 vectorcraft-text = { workspace = true, features = ["test-fonts", "bundled-fonts"] }
 # Tests: a Group 4 encoder and the T.4 run codes, to write CCITT test images.

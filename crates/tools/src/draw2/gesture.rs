@@ -2038,6 +2038,11 @@ impl Tool for GestureTool {
     fn reads_wheel(&self, _cx: &ToolContext) -> bool {
         self.tip_modes().contains(&Variation::StylusWheel)
     }
+    /// The Paintbrush records the pen for its brush, and the Blob Brush's and the Eraser's tip varies
+    /// with the pen when a value is on one of its readings with a Variation above 0.
+    fn reads_pen(&self) -> bool {
+        self.id == "paintbrush" || self.tip_modes().iter().any(|mode| !matches!(mode, Variation::Fixed | Variation::Random))
+    }
     /// The outline of a long Blob Brush or Eraser drag, and a smoothing drag's band outlined again
     /// after a zoom change, reach the whole drag over several frames.
     fn overlays_pending(&self) -> bool {
