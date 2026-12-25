@@ -8,7 +8,7 @@ use vectorcraft_color::{Color, GradientKind, Paint};
 use vectorcraft_doc::{AppearanceItem, ColorMode, Document, LineCap, LineJoin, Node, NodeKind};
 
 use crate::import::data::{max_data, measured, with_data_limit};
-use crate::import::graphics::{GState, Out, dashed_lines_measured, tilings_compared};
+use crate::import::graphics::{GState, Out, tilings_compared};
 use crate::import::interp::{Interp, max_ops, with_ops_limit};
 use crate::import::obj::Obj;
 use crate::import::{Dsc, import};
@@ -511,6 +511,11 @@ fn strokepath_and_the_budget_follow_a_stretch() {
     // One line of 4,950 dashes, far outside the page: a few operations and an outline of more
     // than 40,000 elements.
     with_ops_limit(30_000, || runs_out_of_budget("4 1 scale 1 setlinecap [1] 0 setdash 1e7 0 moveto 9900 0 rlineto stroke"));
+    // A path of 1,000 curves too far away to outline, stroked 100 times: about 9,000 operations
+    // besides the path elements read each time.
+    with_ops_limit(30_000, || {
+        runs_out_of_budget("4 1 scale 2 setlinewidth 1e7 0 moveto 1000 { 0 10 10 10 10 0 rcurveto } repeat 100 { gsave stroke grestore } repeat");
+    });
 }
 
 /// A line all of which falls in a gap of its dashes paints nothing, and a line that goes on after
@@ -578,24 +583,21 @@ fn lines_past_the_limit_on_outlines_keep_a_mean_weight() {
     assert!(r.warnings.iter().any(|w| w.contains("have one weight")), "{:?}", r.warnings);
 }
 
-/// The length of a line, which counts its dashes, is measured only when its curves are on the page
-/// and few enough to outline: the work of measuring a curve grows with its size. `strokepath`
-/// outlines a line without its dashes only when a curve is further than any page.
+/// A dashed line is outlined by `stroke` only when its curves are on the page and few enough, and by
+/// `strokepath` wherever they are.
 #[test]
-fn curves_out_of_the_limits_are_not_measured_for_their_dashes() {
-    let measured = |body: &str| {
-        let before = dashed_lines_measured();
+fn dashed_curves_out_of_the_limits_keep_a_mean_weight() {
+    let mean_weight = |body: &str| {
         let r = read(&format!("4 1 scale 2 setlinewidth [5 5] 0 setdash {body} 0 0 1 1 rectfill"));
-        (dashed_lines_measured() - before, r.warnings.iter().any(|w| w.contains("have one weight")))
+        r.warnings.iter().any(|w| w.contains("have one weight"))
     };
-    assert_eq!(measured("5 50 moveto 5 80 20 80 20 50 curveto stroke"), (1, false));
-    assert_eq!(measured("0 0 moveto 1e6 0 1e6 3e6 0 2e6 curveto stroke"), (0, true));
-    assert_eq!(measured("5 50 moveto 10000 { 5 80 20 80 20 50 curveto 20 20 5 20 5 50 curveto } repeat stroke"), (0, true));
-    assert_eq!(measured("5 50 moveto 5 80 20 80 20 50 curveto strokepath fill"), (1, false));
-    assert_eq!(measured("0 0 moveto 1e6 0 1e6 3e6 0 2e6 curveto strokepath fill"), (1, false));
-    assert_eq!(measured("0 0 moveto 1e15 0 1e15 3e15 0 2e15 curveto strokepath fill"), (0, false));
-    // A straight line is measured at once however long it is, beside a curve on the page too.
-    assert_eq!(measured("5 50 moveto 5 80 20 80 20 50 curveto 2e6 50 lineto strokepath fill"), (1, false));
+    assert!(!mean_weight("5 50 moveto 5 80 20 80 20 50 curveto stroke"));
+    assert!(mean_weight("0 0 moveto 1e6 0 1e6 3e6 0 2e6 curveto stroke"));
+    assert!(mean_weight("5 50 moveto 10000 { 5 80 20 80 20 50 curveto 20 20 5 20 5 50 curveto } repeat stroke"));
+    assert!(!mean_weight("5 50 moveto 5 80 20 80 20 50 curveto strokepath fill"));
+    assert!(!mean_weight("0 0 moveto 1e6 0 1e6 3e6 0 2e6 curveto strokepath fill"));
+    assert!(!mean_weight("0 0 moveto 1e15 0 1e15 3e15 0 2e15 curveto strokepath fill"));
+    assert!(!mean_weight("5 50 moveto 5 80 20 80 20 50 curveto 2e6 50 lineto strokepath fill"));
 }
 
 /// The outline of a stretched line comes with the line as a stroke of its mean weight, along the

@@ -1,46 +1,12 @@
 use super::paint::{EXTENT_ARRAYS, polygon, shading_extent};
 use super::state::{GState, ccw_turn, turn};
 use super::{
-    Affine, Appearance, AppearanceItem, BezPath, Dash, FillLayer, FillRule, HAIRLINE, Interp, Key, LIMIT, LineCap, MAX_DASHES, MAX_GSAVE, MAX_NEST,
-    MAX_OUTLINED, MAX_OUTLINED_CURVES, MAX_PATH, MEAN_WEIGHTS, Node, NodeId, Obj, Op, OpacityMask, Paint, PathData, PathEl, Point, PsError, Rect,
-    Res, Shape, StrokeLayer, Vec2, deep_clips, ps_err,
+    Affine, Appearance, AppearanceItem, BezPath, Dash, FillLayer, FillRule, HAIRLINE, Interp, Key, MAX_GSAVE, MAX_NEST, MAX_OUTLINED, MAX_PATH,
+    MEAN_WEIGHTS, Node, NodeId, Obj, Op, OpacityMask, Paint, PathData, PathEl, Point, PsError, Rect, Res, Shape, StrokeLayer, Vec2, deep_clips,
+    ps_err,
 };
-use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::miter_limit_in_range;
-use vectorcraft_effects::stroke::{MAX_IMPORT_OUTLINE_WIDTH, OUTLINE_TOL, dash, line_outline_untrimmed};
-
-#[cfg(test)]
-thread_local! {
-    /// How many lines the outlines made on this thread measured to count their dashes.
-    static DASHED_LINES_MEASURED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// [`DASHED_LINES_MEASURED`] of this thread.
-#[cfg(test)]
-pub(crate) fn dashed_lines_measured() -> u64 {
-    DASHED_LINES_MEASURED.get()
-}
-
-/// `bp` with a moveto wherever it goes on after a `closepath` without one: from the start of the
-/// subpath just closed (PLRM 3rd ed., `closepath` in chapter 8).
-fn reopened(bp: BezPath) -> BezPath {
-    let draws = |el: &PathEl| !matches!(el, PathEl::MoveTo(_) | PathEl::ClosePath);
-    if !bp.elements().windows(2).any(|w| matches!(w, [PathEl::ClosePath, next] if draws(next))) {
-        return bp;
-    }
-    let (mut out, mut start, mut closed) = (BezPath::new(), Point::ZERO, false);
-    for el in bp.elements() {
-        if let PathEl::MoveTo(p) = el {
-            start = *p;
-        }
-        if closed && draws(el) {
-            out.move_to(start);
-        }
-        closed = matches!(el, PathEl::ClosePath);
-        out.push(*el);
-    }
-    out
-}
+use vectorcraft_doc::stroke_geometry::stretched::FileLine;
 
 impl Interp<'_> {
     /// User space → document space.
@@ -346,7 +312,9 @@ impl Interp<'_> {
         if bp.elements().is_empty() || self.g.paint.is_none() || self.g.null {
             return Ok(());
         }
-        let (weight, dashes) = match self.one_weight(&bp) {
+        let line = self.line();
+        self.out.sized |= line.stretch().is_some();
+        let (weight, dashes) = match line.one_weight(&bp) {
             Some(scales) => scales,
             None => {
                 if self.out.outlined < MAX_OUTLINED
@@ -385,81 +353,9 @@ impl Interp<'_> {
         Ok(())
     }
 
-    /// The space a line is worked out in and what maps it into the document: user space, enlarged
-    /// as much as the transform stretches it the most. `None` when the transform stretches alike in
-    /// every direction, flattens what it draws or isn't finite.
-    fn stretched(&self) -> Option<(f64, Affine)> {
-        let (xf, mean) = (self.xf(), self.scale());
-        let most = max_stretch(xf);
-        let least = mean * mean / most;
-        let uneven = most.is_finite() && least > 1e-9 * most && most - least > 1e-6 * most;
-        uneven.then(|| (most, xf * Affine::scale(most.recip())))
-    }
-
-    /// How many times larger the weight and the dashes of a stroke are than the graphics state's
-    /// line, for the stroke along `bp` (document space) that draws what the line does. `None` when
-    /// no stroke of one weight does.
-    fn one_weight(&mut self, bp: &BezPath) -> Option<(f64, f64)> {
-        let mean = self.scale();
-        let Some((most, _)) = self.stretched() else { return Some((mean, mean)) };
-        self.out.sized = true;
-        let shown = self.g.width * self.out.enlarged;
-        // Only a butt cap ends with the line, whatever its weight; a hairline's cap doesn't show.
-        if (shown * most <= HAIRLINE || self.g.cap == LineCap::Butt)
-            && let Some(scales) = self.straight_scales(bp, most)
-        {
-            return Some(scales);
-        }
-        // A line thinner than a hairline in some direction stays a stroke, which the canvas shows
-        // however far it is zoomed out: the thin parts of an outline would fade away. (A line of
-        // zero width is a hairline whatever the transform.)
-        let least = mean * mean / most;
-        let thin = shown * least < HAIRLINE;
-        // Close enough: neither edge of the line is further off than an outline may be, and dashes
-        // are as good as their length.
-        let spread = most - least;
-        let close = shown * spread / 2.0 <= OUTLINE_TOL && (self.g.dash.is_empty() || spread <= 1e-3 * most);
-        (thin || close).then_some((mean, mean))
-    }
-
-    /// [`Self::one_weight`] for straight lines along a direction that the transform, which
-    /// stretches `most` at most, keeps square to the one across it: each is as wide as the
-    /// transform stretches what is across it, and its dashes as long as it stretches what is along
-    /// it. A line may be made of several segments that go on in one direction. `None` for any other
-    /// path, or lines whose weights differ.
-    fn straight_scales(&self, bp: &BezPath, most: f64) -> Option<(f64, f64)> {
-        let [a, b, c, d, ..] = self.xf().as_coeffs();
-        let xf = Affine::new([a, b, c, d, 0.0, 0.0]);
-        let inv = xf.inverse();
-        let (mut scales, mut from): (Option<(f64, f64)>, Option<Point>) = (None, None);
-        // The direction of the segment before, in the same subpath.
-        let mut before: Option<Vec2> = None;
-        for el in bp.elements() {
-            match *el {
-                PathEl::MoveTo(p) => (from, before) = (Some(p), None),
-                PathEl::LineTo(p) => {
-                    let along = p - from.replace(p)?;
-                    if along == Vec2::ZERO {
-                        continue;
-                    }
-                    // A line that turns back has a join at its tip, which can reach past it.
-                    if before.replace(along).is_some_and(|b| b.dot(along) <= 0.0) {
-                        return None;
-                    }
-                    let user = (inv * along.to_point()).to_vec2();
-                    let across = (xf * Point::new(-user.y, user.x)).to_vec2();
-                    let (weight, dashes) = (across.hypot() / user.hypot(), along.hypot() / user.hypot());
-                    let same = scales.is_none_or(|(w, _)| (w - weight).abs() <= 1e-6 * most);
-                    // Written so that a NaN is not accepted.
-                    if !(along.dot(across).abs() <= 1e-6 * along.hypot() * across.hypot() && same) {
-                        return None;
-                    }
-                    scales.get_or_insert((weight, dashes));
-                }
-                _ => return None,
-            }
-        }
-        scales
+    /// The graphics state's line.
+    fn line(&self) -> FileLine {
+        FileLine { xf: self.xf(), width: self.g.width, cap: self.g.cap, dashed: !self.g.dash.is_empty(), enlarged: self.out.enlarged }
     }
 
     /// The outline of the graphics state's line along `bp` (document space), to be filled by the
@@ -478,59 +374,14 @@ impl Interp<'_> {
 
     fn outline_of_line(&mut self, bp: &BezPath, within_limits: bool) -> Res<Option<BezPath>> {
         self.out.sized = true;
-        // A line of zero width is as thin as the device draws whatever the transform.
-        let (k, placed) = self.stretched().filter(|_| self.g.width > 0.0).unwrap_or((self.scale(), Affine::IDENTITY));
-        // As fine as the size it is shown at asks for.
-        let (k, placed) = (k * self.out.enlarged, placed * Affine::scale(self.out.enlarged.recip()));
-        let line = reopened(if placed == Affine::IDENTITY { bp.clone() } else { placed.inverse() * bp });
-        let mut st = self.stroke_layer(k, k)?;
-        let near = |p: Point| p.x.abs() <= LIMIT && p.y.abs() <= LIMIT;
-        // The work of measuring a curve grows with its size: one too far away, or with a point
-        // that is no number, is not measured. The lines of `strokepath` keep their dashes further
-        // out, as they are only a clip or a path to paint.
-        let far = if within_limits { LIMIT } else { LIMIT * LIMIT };
-        let (mut curves, mut measurable) = (0usize, true);
-        for seg in bp.segments().filter(|seg| !matches!(seg, kurbo::PathSeg::Line(_))) {
-            let c = seg.to_cubic();
-            curves += 1;
-            measurable &= [c.p0, c.p1, c.p2, c.p3].into_iter().all(|p| p.x.abs() <= far && p.y.abs() <= far);
-        }
-        if within_limits && curves > 0 {
-            let b = bp.control_box();
-            if !(measurable && curves <= MAX_OUTLINED_CURVES && near(b.origin()) && near(Point::new(b.x1, b.y1))) {
-                return Ok(None);
-            }
-        }
+        let line = self.line();
+        let k = line.outline_scale();
+        let st = self.stroke_layer(k, k)?;
         // The path, the dashes and the outline count as elements, the path before it is measured.
-        self.spend_elements(line.elements().len())?;
-        // A dash pattern far finer than the path would make countless pieces.
-        let period: f64 = st.dash.as_ref().map_or(0.0, |d| d.pattern.iter().sum());
-        let periods = if st.dash.is_none() || period <= 0.0 {
-            0.0
-        } else if measurable {
-            #[cfg(test)]
-            DASHED_LINES_MEASURED.set(DASHED_LINES_MEASURED.get().saturating_add(1));
-            line.perimeter(1e-3) / period
-        } else {
-            f64::INFINITY
-        };
-        // Each entry of the dash pattern in each period.
-        let dashes = st.dash.as_ref().map_or(0.0, |d| periods * d.pattern.len() as f64) as usize;
-        if within_limits
-            && ((curves > 0 && curves.saturating_add(dashes) > MAX_OUTLINED_CURVES) || st.dash.as_ref().is_some_and(|d| dash(&line, d).is_none()))
-        {
-            return Ok(None);
-        }
-        if st.dash.is_some() && !(period > 0.0 && periods < MAX_DASHES) {
-            st.dash = None;
-        }
-        // The file's own stroke geometry: Trim Inner Stroke Lobes on Tight Curves does not apply.
-        let mut outline = line_outline_untrimmed(&line, &st, st.width.min(MAX_IMPORT_OUTLINE_WIDTH), OUTLINE_TOL);
-        let dashes = if st.dash.is_some() { dashes } else { 0 };
-        self.spend_elements(dashes.saturating_add(outline.elements().len()))?;
-        if placed != Affine::IDENTITY {
-            outline.apply_affine(placed);
-        }
+        let points = bp.elements().len();
+        self.spend_elements(points)?;
+        let Some((outline, elements)) = line.outline(bp, st, within_limits) else { return Ok(None) };
+        self.spend_elements(elements.saturating_sub(points))?;
         Ok(Some(outline))
     }
 

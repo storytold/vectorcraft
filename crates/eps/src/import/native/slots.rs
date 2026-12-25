@@ -201,11 +201,13 @@ pub(super) fn box_with_line(nodes: &[Arc<Node>], at: usize, bounds: impl Fn(&Arc
 }
 
 /// Does `nodes[at]` look like part of a text object's outline: a path with a stroke, the outline of
-/// one ([`LINE_OUTLINE`]) or the fill it goes with ([`fill_or_line`]), inside `around`?
+/// one ([`LINE_OUTLINE`], or that of glyphs the page kept as outlines) or the fill it goes with
+/// ([`fill_or_line`]), inside `around`? The line of a large shape can be small: a short dash.
 fn outlines(nodes: &[Arc<Node>], at: usize, around: Rect) -> bool {
     nodes.get(at).is_some_and(|n| {
         matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
             && (n.name.as_deref() == Some(LINE_OUTLINE)
+                || vectorcraft_pdf::is_glyph_line_outlines(n)
                 || fill_or_line(nodes, at).is_some()
                 || n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.width > 0.0)))
     }) && box_with_line(nodes, at, |n| n.visual_bounds()).is_some_and(|b| {
@@ -1067,6 +1069,55 @@ mod tests {
         // On a hidden layer, none of them shows.
         assert_eq!(found(false, [true, true, false, false]), [vec![], vec![vec![1, 2, 3, 4]]]);
         assert_eq!(found(false, [false, true, true, false]), [vec![], vec![vec![1, 2, 3, 4]]]);
+    }
+
+    /// The outline of a line round glyphs the page kept as outlines is part of the text object, as a
+    /// stroke is. Those glyphs' own fill is not.
+    #[test]
+    fn the_outlined_stroke_of_glyphs_kept_as_outlines_is_part_of_the_text_object() {
+        use vectorcraft_doc::{Appearance, TextObject};
+        let text = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 50.0), "Sale", Default::default()))));
+        let found = |name: &str| {
+            let shape = craft_geom::shapes::rectangle(Rect::new(14.0, 42.0, 20.0, 48.0));
+            let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+            let mut glyphs = Node::path(NodeId(2), shape, look);
+            glyphs.name = Some(name.into());
+            let (mut shown, mut hidden) = (vec![], vec![]);
+            text_objects(&[text.clone(), glyphs].map(Arc::new), true, &LineStrokes::new(), &mut shown, &mut hidden);
+            shown.iter().map(Vec::len).collect::<Vec<_>>()
+        };
+        assert_eq!(found("<Text Stroke Outlines>"), [2]);
+        assert_eq!(found("<Text Outlines>"), [1]);
+    }
+
+    /// The fill of a shape whose line is outlined is part of a text object it is inside of. That of
+    /// a larger shape is not, nor is the one dash its line shows by the text, whichever of the shape
+    /// and the text is drawn first.
+    #[test]
+    fn a_large_fill_with_a_short_outlined_dash_is_no_part_of_a_text_object() {
+        use vectorcraft_doc::{Appearance, TextObject};
+        let text = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 50.0), "Sale", Default::default()))));
+        let filled = |id: u64, name: &str, shape: Rect| {
+            let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+            let mut n = Node::path(NodeId(id), craft_geom::shapes::rectangle(shape), look);
+            n.name = Some(name.into());
+            n
+        };
+        let dash = Rect::new(14.0, 47.0, 15.0, 49.0);
+        // The ids of the nodes of the text object, with the shape drawn after the text and before it.
+        let found = |shape: Rect, line: Rect| {
+            let (fill, line) = (filled(2, STROKED_FILL, shape), filled(3, LINE_OUTLINE, line));
+            [[text.clone(), fill.clone(), line.clone()], [fill, line, text.clone()]].map(|nodes| {
+                let (mut shown, mut hidden) = (vec![], vec![]);
+                text_objects(&nodes.map(Arc::new), true, &LineStrokes::new(), &mut shown, &mut hidden);
+                shown.iter().map(|o| o.iter().map(|n| n.id.0).collect::<Vec<_>>()).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(found(Rect::new(14.0, 42.0, 20.0, 48.0), dash), [vec![vec![1, 2, 3]], vec![vec![2, 3, 1]]]);
+        assert_eq!(found(Rect::new(14.0, -200.0, 300.0, 48.0), dash), [vec![vec![1]], vec![vec![1]]]);
+        // A fill about 9 pt out of the text, within reach of the dash that is within reach of the text.
+        let by_dash = found(Rect::new(1.0, 42.0, 20.0, 48.0), Rect::new(6.0, 47.0, 15.0, 49.0));
+        assert_eq!(by_dash, [vec![vec![1]], vec![vec![1]]]);
     }
 
     /// The outline of a stretched line, and the fill under it, are part of a text object where a

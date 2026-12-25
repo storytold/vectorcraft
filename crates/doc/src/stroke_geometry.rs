@@ -14,13 +14,15 @@
 //!   fallback report for commands that bake the outline;
 //! - [`enlarged_for_writer`]: a stroke shown larger than its own space, outlined at about the size
 //!   it is shown at;
-//! - [`gradient_slices`] and [`gradient_meshes`]: gradients laid along or across a stroke.
+//! - [`gradient_slices`] and [`gradient_meshes`]: gradients laid along or across a stroke;
+//! - [`stretched`]: lines a file draws under a transform, as strokes or as their outlines.
 
 mod dash;
 mod enlarged;
 mod expand;
 mod gradient;
 mod outline;
+pub mod stretched;
 mod width;
 
 use std::borrow::Cow;
@@ -715,5 +717,7 @@ mod tests_fit;
 mod tests_gradient;
 #[cfg(test)]
 mod tests_reach;
+#[cfg(test)]
+mod tests_stretched;
 #[cfg(test)]
 mod tests_union;
