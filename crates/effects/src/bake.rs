@@ -1379,6 +1379,7 @@ fn piece(d: &mut Document, n: &Node, path: PathData, rule: FillRule, item: Appea
 /// its effects, and `n` without those effects, its gradients moved along with them.
 pub(crate) fn leaf_base(n: &Node) -> Option<(PathData, FillRule, GeomContext<'_>, Node)> {
     let (base, rule) = geometry(n)?;
+    let rule = crate::offset::applied_rule(&n.appearance, rule);
     let ctx = GeomContext::of(n);
     let mut m = n.clone();
     let (g, carry) = apply(&n.appearance.effects, &base, &ctx);
@@ -1389,7 +1390,7 @@ pub(crate) fn leaf_base(n: &Node) -> Option<(PathData, FillRule, GeomContext<'_>
     // The raster effects of its fills and strokes follow its Transform effects, as on the canvas.
     crate::raster::follow_items(&mut m);
     m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
-    Some((g, crate::offset::applied_rule(&n.appearance, rule), ctx.after(&carry), m))
+    Some((g, rule, ctx.after(&carry), m))
 }
 
 fn bake_leaf(d: &mut Document, n: &Node) -> Option<Node> {
