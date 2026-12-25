@@ -24,7 +24,7 @@ use crate::panels::stroke as stroke_panel;
 pub(crate) mod rank {
     /// The Select Similar button and its menu: the first to leave.
     pub const SELECT_SIMILAR: u8 = 1;
-    /// The Snapping menu.
+    /// The Snapping menu and the Selection tool's Selection Options menu: Selection Options leaves first.
     pub const SNAPPING: u8 = 2;
     /// The object's inline reference point, X/Y fields and Width/Height fields, in that order, while the type groups
     /// show: they leave after Select Similar and Snapping and before the type groups, the reference point first.
@@ -810,7 +810,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
             inputs::editing(app, ctx),
             inputs::alignment(app),
             inputs::transform(app),
-            SnapChecks::of(app),
+            (SnapChecks::of(app), crate::menus::selection_options::states(&session.prefs), crate::icons::ToolIcons::of(&session.prefs)),
             inputs::selection(app, ctx),
             (inputs::stroke_profiles(app, ctx), session.fill_active),
             (crate::panels::color_key(), vectorcraft_text::layout_inputs(), vectorcraft_plugins::registry::revision()),

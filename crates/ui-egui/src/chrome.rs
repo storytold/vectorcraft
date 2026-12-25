@@ -376,6 +376,32 @@ mod slot_tests {
         }
     }
 
+    /// Each preference of the Selection Options menu, and the Tool Icons style of its button, changes the Control slot's
+    /// version, so the bar is drawn again.
+    #[test]
+    fn the_control_slot_reads_the_selection_options() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.select_tool("selection");
+        let mut panel = Panel::new(app, draw);
+        panel.frame();
+        let version = |panel: &Panel| control_version(&panel.app(), panel.ctx()).expect("the Selection tool's bar has a version");
+        for (key, value) in [
+            ("marqueeSelection", json!("enclosed")),
+            ("objectSelectionByPathOnly", json!(true)),
+            ("typeSelectionByPathOnly", json!(true)),
+            ("selectInsideUnfilledShapes", json!(true)),
+            ("selectBlendsAndEnvelopesByArt", json!(true)),
+            ("doubleClickToIsolate", json!(false)),
+            ("uiToolIcons", json!("current")),
+        ] {
+            let before = version(&panel);
+            assert_eq!(version(&panel), before, "nothing changed before {key}");
+            panel.app().run("prefs.set", json!({"key": key, "value": value})).unwrap();
+            assert_ne!(version(&panel), before, "{key}");
+        }
+    }
+
     /// Unchanged shell slots replay, and their actual pixels match fresh callbacks in the same scope.
     #[test]
     fn versioned_shell_slots_preserve_pixels_and_refresh_visible_settings() {

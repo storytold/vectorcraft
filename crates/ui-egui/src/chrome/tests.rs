@@ -3503,6 +3503,123 @@ fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
     check(&bar, "Snap to Slices", true);
 }
 
+/// The Control bar over a new document with the Selection tool, in English, and the guard that puts the language back.
+fn selection_tool_bar() -> (Shown, impl Drop) {
+    struct RestoreLanguage(crate::i18n::Lang);
+    impl Drop for RestoreLanguage {
+        fn drop(&mut self) {
+            crate::i18n::set_current(self.0);
+        }
+    }
+    let language = RestoreLanguage(crate::i18n::current());
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("selection");
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(1600.0, 700.0)).settle();
+    (bar, language)
+}
+
+/// Each row of the Selection Options menu writes its preference, which `prefs.get` and the saved preferences then hold,
+/// and the menu shows the choice when it opens again. The three rules of the selection box replace each other.
+#[test]
+fn the_selection_options_menu_sets_each_selection_preference() {
+    let (mut bar, _language) = selection_tool_bar();
+    let rows = [
+        ("Fully Enclosed", "marqueeSelection", json!("enclosed")),
+        ("Drag Direction", "marqueeSelection", json!("directional")),
+        ("Touching", "marqueeSelection", json!("touching")),
+        ("Object Selection by Path Only", "objectSelectionByPathOnly", json!(true)),
+        ("Type Object Selection by Path Only", "typeSelectionByPathOnly", json!(true)),
+        ("Select Inside Unfilled Shapes", "selectInsideUnfilledShapes", json!(true)),
+        ("Select Blends and Envelopes by Artwork", "selectBlendsAndEnvelopesByArt", json!(true)),
+        ("Double-Click to Isolate", "doubleClickToIsolate", json!(false)),
+    ];
+    for (label, key, value) in rows {
+        bar.click("Selection Options").settle();
+        let row = bar.find(label).unwrap_or_else(|| panic!("no {label}: {:?}", bar.names()));
+        let on = value != json!(false);
+        assert_eq!(bar.checked(&row), !on, "{label} before the click");
+        bar.click_on(&row).settle();
+        assert_eq!(bar.app().run("prefs.get", json!({ "key": key })).unwrap(), value, "{label}");
+        assert_eq!(bar.app().ui.engine_prefs[key], value, "{label} is saved");
+        assert!(bar.find(label).is_none(), "{label} closes the menu");
+        bar.click("Selection Options").settle();
+        let row = bar.named(label);
+        assert_eq!(bar.checked(&row), on, "{label} after the click");
+        if key == "marqueeSelection" {
+            let chosen: Vec<&str> = ["Touching", "Fully Enclosed", "Drag Direction"]
+                .into_iter()
+                .filter(|rule| bar.find(rule).is_some_and(|row| bar.checked(&row)))
+                .collect();
+            assert_eq!(chosen, [label], "one rule at a time");
+        }
+        bar.key(egui::Key::Escape).settle();
+    }
+}
+
+/// The Selection Options menu follows a change made in Preferences or by `prefs.set`.
+#[test]
+fn the_selection_options_menu_follows_the_preferences() {
+    let (mut bar, _language) = selection_tool_bar();
+    bar.app()
+        .run("prefs.set", json!({"values": {"marqueeSelection": "directional", "typeSelectionByPathOnly": true, "doubleClickToIsolate": false}}))
+        .unwrap();
+    bar.click("Selection Options").settle();
+    for (label, on) in [
+        ("Touching", false),
+        ("Drag Direction", true),
+        ("Type Object Selection by Path Only", true),
+        ("Object Selection by Path Only", false),
+        ("Double-Click to Isolate", false),
+    ] {
+        let row = bar.named(label);
+        assert_eq!(bar.checked(&row), on, "{label}");
+    }
+}
+
+/// The Selection Options menu shows only with the Selection tool, a document open and the bar's Tool Options on.
+#[test]
+fn the_selection_options_menu_shows_only_with_the_selection_tool() {
+    let (mut bar, _language) = selection_tool_bar();
+    let shows = |bar: &mut Shown| bar.settle().find("Selection Options").is_some();
+    assert!(shows(&mut bar));
+    for tool in ["directSelection", "groupSelection", "pen"] {
+        bar.app().select_tool(tool);
+        assert!(!shows(&mut bar), "{tool}");
+    }
+    bar.app().select_tool("selection");
+    assert!(shows(&mut bar), "the menu comes back with the tool");
+    bar.app().run("window.control.options", json!({"group": "toolOptions", "visible": false})).unwrap();
+    assert!(!shows(&mut bar), "Tool Options is off");
+    bar.app().run("window.control.options", json!({"group": "toolOptions", "visible": true})).unwrap();
+    assert!(shows(&mut bar));
+    bar.app().run("file.close", json!({})).unwrap();
+    assert!(!shows(&mut bar), "no document is open");
+}
+
+/// A narrow bar leaves the Selection Options menu out before Snapping, and every width that shows it shows Stroke.
+#[test]
+fn the_selection_options_menu_leaves_a_narrow_bar_before_snapping() {
+    let (mut bar, _language) = selection_tool_bar();
+    let seen = control_bar_widths(&mut bar, &["Selection Options", "Snapping", "Stroke:"]);
+    assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "a wide bar shows them all");
+    assert!(seen.iter().any(|s| !s[0] && s[1]), "some width shows Snapping without it");
+    assert!(seen.iter().all(|s| !s[0] || s[1] && s[2]), "it shows only with Snapping and Stroke");
+}
+
+/// The Selection tool's hint, with and without a Repeater's handles, names the key that switches the selection box's
+/// rule during a drag.
+#[test]
+fn the_selection_hints_name_the_key_that_switches_the_selection_box() {
+    for tool in ["selection", "selection.repeater"] {
+        let hint = super::tool_hint(tool, false).unwrap();
+        let after = hint.iter().position(|(text, bold)| *bold && text == "E").and_then(|key| hint.get(key + 1));
+        assert!(after.is_some_and(|(text, _)| text.contains("selection box")), "{tool}: {hint:?}");
+    }
+}
+
 /// `window.control.dock {edge}` docks the Control bar to the top or the bottom of the window, or floats it, and the
 /// panel menu checks the edge in use; another edge, or none, is an error and changes nothing. A floating bar keeps
 /// the edge it docked to last, and floats again where it last floated after docking in between.

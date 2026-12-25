@@ -2523,6 +2523,52 @@ fn precise_cursors_command_is_not_an_edit() {
     assert_eq!(steps(&app), before);
 }
 
+/// The Selection Options commands choose the selection box's rule or turn a switch the other way, return the new value
+/// and are checked by it. They make no undo step, refuse parameters, and leave the rule in use as it is.
+#[test]
+fn selection_options_commands_set_the_preferences() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let none = json!({});
+    for (id, value) in [("boxEnclosed", "enclosed"), ("boxDirectional", "directional"), ("boxTouching", "touching")] {
+        let id = format!("selectionOptions.{id}");
+        assert_eq!(checked(&app, &id, &none), Some(false), "{id}");
+        assert_eq!(app.run(&id, json!({})).unwrap(), json!(value), "{id}");
+        assert_eq!(checked(&app, &id, &none), Some(true), "{id}");
+        assert_eq!(app.run(&id, json!({})).unwrap(), json!(value), "{id} again keeps the rule");
+        assert_eq!(app.session.prefs.marquee_selection, value);
+    }
+    let click = "selectionOptions.objectByPathOnly";
+    assert_eq!(app.run(click, json!({})).unwrap(), json!(true));
+    assert_eq!(checked(&app, click, &none), Some(true));
+    assert_eq!(app.run(click, json!({})).unwrap(), json!(false), "a second run turns it off");
+    assert_eq!(checked(&app, click, &none), Some(false));
+    for id in ["selectionOptions.boxEnclosed", click] {
+        assert!(app.run(id, json!({"on": true})).is_err(), "{id} takes no parameters");
+    }
+    assert_eq!(app.session.prefs.marquee_selection, "touching", "a refused command changes nothing");
+    assert!(!app.session.prefs.object_selection_by_path_only);
+    let st = app.session.active().unwrap();
+    assert!(st.history.undo.is_empty() && !st.is_dirty(), "a preference is no edit of the document");
+}
+
+/// Edit › Keyboard Shortcuts lists the Selection Options commands under Window › Control, with no key of their own.
+#[test]
+fn selection_options_commands_take_a_shortcut() {
+    use crate::shortcut_editor as ed;
+    const ID: &str = "selectionOptions.boxEnclosed";
+    let entry = ed::entry(ID).expect("listed in the editor");
+    assert_eq!((entry.label.as_str(), entry.group.as_str()), ("Selection Box: Fully Enclosed", "Window › Control"));
+    assert_eq!(ed::default_of(ID), None, "no default key");
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    crate::tests::synthetic::key_frame(&mut app, &crate::testing::ui_context(), vec![]);
+    app.run("shortcuts.set", json!({"id": ID, "shortcut": "Cmd+Alt+Shift+Q"})).unwrap();
+    let rows = app.run("shortcuts.list", json!({ "query": ID })).unwrap();
+    let row = rows.as_array().and_then(|rows| rows.iter().find(|row| row["id"] == ID)).expect("listed");
+    let typed = craft::keymap::Binding::parse("Cmd+Alt+Shift+Q").unwrap().trigger.to_string();
+    assert_eq!(row["shortcut"], json!(typed));
+}
+
 /// Selection & Anchor Display › Zoom to Selection (#394): Zoom In and Zoom Out bring the
 /// selection to the middle; off, they keep the view's centre.
 #[test]

@@ -14,13 +14,16 @@ use craft::behavior::overlay::Side;
 use craft::behavior::{EditEvent, IconId, Mixed};
 use craft::color_ui::ui::{PaintChip, PaintChipSize};
 use craft::draw::ui::transform::{SizeUnit, TransformField, TransformFields, TransformGroups, TransformRow, TransformSource};
-use craft::ui::buttons::{Button, ControlPlace, IconButton, RibbonLook};
+use craft::ui::buttons::{Button, ControlPlace, IconButton, PopupMark, RibbonLook};
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, BodyCx, Entry, Gap, MemoKey, MemoProps, MemoView, Outbox, Props as _, Show as _, ShowContainer as _, Tracked};
+use craft::ui::contract::{
+    Bind, BodyCx, Entry, Gap, MemoKey, MemoProps, MemoView, Outbox, PopupKind, Props as _, Show as _, ShowContainer as _, Tracked, Trigger,
+};
 use craft::ui::display::Divider;
 use craft::ui::docking::{DockGrid, DockSizes, GroupAt};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
+use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::pickers::{Anchor9, ReferencePointLook, Select};
 use craft::ui::rails::{LastUsed, RailDensity, RailFooter, RailTool, SlotId, ToolRail, ToolSlot};
 use craft::ui::runtime::commands::{self, CommandRef};
@@ -1042,15 +1045,18 @@ pub fn has_options_dialog(tool: &str) -> bool {
         .contains(&tool)
 }
 
-/// The active tool's options in the Control bar: Mirror & Cut's axis and the side it keeps, Puppet
-/// Warp's mesh and pins, the Circle tool's From Center, the Trim at Crossings Tool's Join, and
-/// Select by Path's Ignore Fill Areas (set through `tool.setOption`). The Artboard tool's options
-/// are drawn by [`crate::panels::artboards::control_bar`]. The bar's rows drop the controls that
-/// do not fit.
+/// The active tool's options in the Control bar: the Selection tool's Selection Options menu
+/// ([`selection_options`]), and the options set through `tool.setOption`: Mirror & Cut's axis and the
+/// side it keeps, Puppet Warp's mesh and pins, the Circle tool's From Center, the Trim at Crossings
+/// Tool's Join, and Select by Path's Ignore Fill Areas. The Artboard tool's options are drawn by
+/// [`crate::panels::artboards::control_bar`]. The bar's rows drop the controls that do not fit.
 pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     // PLAN: assumed `addons::shapes::control_bar(app, ui)` and `dimension::controls(app, ui)` lose their `reserve` (chrome-w16 ranks).
     if crate::addons::shapes::control_bar(app, ui) {
         return;
+    }
+    if app.session.tool_id() == "selection" {
+        return selection_options(app, ui);
     }
     if app.session.tool_id() == "dimension" {
         crate::dialogs::dimension::controls(app, ui);
@@ -1096,6 +1102,47 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         if let Some(value) = picked {
             app.run("tool.setOption", json!({ "key": key, "value": value })).ok();
         }
+    }
+}
+
+/// The Selection tool's Control bar: the Selection Options menu, whose rows run the commands of
+/// [`crate::menus::selection_options`]. The box's rules carry a radio mark, and the switches a check mark. A narrow bar
+/// leaves the menu out with Snapping.
+fn selection_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+    use crate::menus::selection_options::{OPTIONS, SECTIONS, Section, states};
+    let name = tl!("Selection Options");
+    let on = states(&app.session.prefs);
+    let icon = crate::icons::ToolIcons::of(&app.session.prefs).tool_icon("tool-selection");
+    let mut ran = None;
+    Row::new().fit_rank(crate::chrome::rank::SNAPPING).show(ui, |ui, _| {
+        Divider::vertical().show(ui);
+        let button = IconButton::new(IconId::new(icon)).label(name).tooltip(name).popup(PopupKind::Menu).popup_mark(PopupMark::Beside).show(ui);
+        Menu::new(name).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
+            for (section, heading) in SECTIONS {
+                match heading {
+                    Some(heading) => {
+                        MenuItem::heading(tl!(heading)).show(ui);
+                    }
+                    None => {
+                        Divider::horizontal().show(ui);
+                    }
+                }
+                for (option, on) in OPTIONS.iter().zip(on).filter(|(option, _)| option.section == section) {
+                    let row = MenuItem::new(tl!(option.label));
+                    let row = if section == Section::SelectionBox { row.radio_mark(on) } else { row.check(on) };
+                    let row = match option.tip() {
+                        Some(tip) => row.tooltip(tl!(tip)),
+                        None => row,
+                    };
+                    if row.show(ui).ran {
+                        ran = Some(option.id);
+                    }
+                }
+            }
+        });
+    });
+    if let Some(id) = ran {
+        crate::menus::invoke(app, id, json!({}));
     }
 }
 
