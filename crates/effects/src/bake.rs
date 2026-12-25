@@ -1512,59 +1512,65 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         return Some(m);
     }
     if n.children().is_some() {
-        if matches!(n.kind, NodeKind::Compound { .. })
-            && (has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| has_geometry(item_effects(i))))
-        {
-            return bake_leaf(d, n);
-        }
-        // Members that give their shaded faces are baked first: what the clipping path paints does not.
-        let mut m = n.clone();
-        if faces && crate::group::reshapes_three_d_members(n) {
-            for c in m.children_mut().into_iter().flatten().skip(usize::from(n.clips())) {
-                FACES.set(true);
-                if let Some(baked) = one_deeper(|| bake_node(d, c)) {
-                    *c = Arc::new(baked);
-                }
-            }
-        }
-        if let Some(m) = clip_group_with_type_clip(d, &m) {
-            return Some(m);
-        }
-        if let Some(m) = region_and_paint(d, &m) {
-            return Some(bake_pieces(d, m));
-        }
-        let ch = m.children().cloned().unwrap_or_default();
-        // A clipping path takes the geometry effects in it as the canvas clips by it, those of a
-        // compound path's paths before the compound path's own ([`crate::clip::with_clip_effects_applied`]);
-        // the pieces it is made of then get ids of their own. The symbol instances in it stay as
-        // they are.
-        let clip = usize::from(n.clips());
-        let baked: Vec<Arc<Node>> = ch
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let baked = if i < clip {
-                    with_clipping_path(true, || {
-                        let applied = baked_with_lobes(|| {
-                            let a = crate::clip::with_clip_effects_applied(c)?;
-                            let mut a = one_deeper(|| bake_node(d, &a)).unwrap_or(a);
-                            fresh_ids(d, &mut a, &mut std::collections::HashSet::new());
-                            Some(a)
-                        });
-                        applied.or_else(|| one_deeper(|| bake_node(d, c)))
-                    })
-                } else {
-                    one_deeper(|| bake_node(d, c))
-                };
-                baked.map_or_else(|| c.clone(), Arc::new)
-            })
-            .collect();
-        if let Some(ch) = m.children_mut() {
-            *ch = baked;
-        }
-        return Some(m);
+        return bake_members(d, n, faces);
     }
     bake_leaf(d, n)
+}
+
+/// [`bake_object`] for `n`, an object with members and without art of its own in their place: `n` with its
+/// members baked. `faces` is the [`FACES`] of `n`.
+fn bake_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
+    if matches!(n.kind, NodeKind::Compound { .. })
+        && (has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| has_geometry(item_effects(i))))
+    {
+        return bake_leaf(d, n);
+    }
+    // Members that give their shaded faces are baked first: what the clipping path paints does not.
+    let mut m = n.clone();
+    if faces && crate::group::reshapes_three_d_members(n) {
+        for c in m.children_mut().into_iter().flatten().skip(usize::from(n.clips())) {
+            FACES.set(true);
+            if let Some(baked) = one_deeper(|| bake_node(d, c)) {
+                *c = Arc::new(baked);
+            }
+        }
+    }
+    if let Some(m) = clip_group_with_type_clip(d, &m) {
+        return Some(m);
+    }
+    if let Some(m) = region_and_paint(d, &m) {
+        return Some(bake_pieces(d, m));
+    }
+    let ch = m.children().cloned().unwrap_or_default();
+    // A clipping path takes the geometry effects in it as the canvas clips by it, those of a
+    // compound path's paths before the compound path's own ([`crate::clip::with_clip_effects_applied`]);
+    // the pieces it is made of then get ids of their own. The symbol instances in it stay as
+    // they are.
+    let clip = usize::from(n.clips());
+    let baked: Vec<Arc<Node>> = ch
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let baked = if i < clip {
+                with_clipping_path(true, || {
+                    let applied = baked_with_lobes(|| {
+                        let a = crate::clip::with_clip_effects_applied(c)?;
+                        let mut a = one_deeper(|| bake_node(d, &a)).unwrap_or(a);
+                        fresh_ids(d, &mut a, &mut std::collections::HashSet::new());
+                        Some(a)
+                    });
+                    applied.or_else(|| one_deeper(|| bake_node(d, c)))
+                })
+            } else {
+                one_deeper(|| bake_node(d, c))
+            };
+            baked.map_or_else(|| c.clone(), Arc::new)
+        })
+        .collect();
+    if let Some(ch) = m.children_mut() {
+        *ch = baked;
+    }
+    Some(m)
 }
 
 /// Group or layer `n` as plain art, with the type that its Transform effects only move kept as type
