@@ -82,9 +82,10 @@ It fails on a shortcut that is advertised or names an MSI icon, on an update tha
 old version first and inside its transaction, and on an update that deletes the old version's
 shortcuts. It also fails on a file command without quotes, on a file type that is not in the
 `fileTypes` list of `install-policy.json`, on an advertised file type, on a `SupportedTypes` key, on a
-package that deletes the key of an extension or one of its subkeys, and on an uninstall that removes the
-default value of an extension. The script adds a row that breaks one of the file type rules to a copy of
-each package, once for each case, and fails if the check accepts a copy.
+package that deletes the key of an extension or one of its subkeys, or a key that other programs share,
+such as `Classes\SystemFileAssociations` or `App Paths`, and on an uninstall that removes the default value
+of an extension. The script adds a row that breaks one of these rules to a copy of each package, once for
+each case, and fails if the check accepts a copy.
 The release packaging script runs the compiled checker before signing. Packaging CI runs the
 small fixture builds without compiling the Rust application.
 

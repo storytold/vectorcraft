@@ -51,11 +51,14 @@ function Get-FileType([string] $ClassKey) {
   if ($ClassKey -match '^(?:SystemFileAssociations\\)?(\*|\.[^\\]+)(?:\\|$)') { return $Matches[1] }
   return $null
 }
-# Whether other programs also write values in the key: Classes itself, a key of an extension or RegisteredApplications.
+# Whether other programs also have values or subkeys in the key: a key of an extension, RegisteredApplications, or a key
+# above those that the package writes, such as Classes, Classes\SystemFileAssociations or App Paths.
 function Test-SharedKey([string] $Root, [string] $Key) {
   $classKey = Get-ClassKey $Root $Key
-  if ($null -eq $classKey) { return $Key -eq 'Software\RegisteredApplications' }
-  return $classKey -eq '' -or $null -ne (Get-FileType $classKey)
+  if ($null -eq $classKey) {
+    return $Key -match '^Software(?:\\RegisteredApplications|\\Microsoft(?:\\Windows(?:\\CurrentVersion(?:\\App Paths)?)?)?)?$'
+  }
+  return $classKey -in '', 'Applications', 'CLSID', 'SystemFileAssociations' -or $null -ne (Get-FileType $classKey)
 }
 $installer = $null; $database = $null; $session = $null
 try {

@@ -31,12 +31,18 @@ $refusals = @(
      insert = 'INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Value`, `Component_`) VALUES (''PolicyCase'', 0, ''.vectorcraft'', ''VectorCraft.Document'', ''PolicyCase'')' }
   @{ name = 'uninstall-deletes-subkey'; table = 'Registry'; message = 'An uninstall must not delete the shared key'
      insert = 'INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Name`, `Component_`) VALUES (''PolicyCase'', 0, ''.vectorcraft\OpenWithProgids'', ''*'', ''PolicyCase'')' }
+  @{ name = 'uninstall-deletes-parent'; table = 'Registry'; message = 'An uninstall must not delete the shared key'
+     insert = 'INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Name`, `Component_`) VALUES (''PolicyCase'', 0, ''SystemFileAssociations'', ''*'', ''PolicyCase'')' }
   @{ name = 'advertised-type'; table = 'Extension'; message = 'The package must register file types in the Registry table'
      insert = 'INSERT INTO `Extension` (`Extension`, `Component_`, `Feature_`) VALUES (''ai'', ''PolicyCase'', ''PolicyCase'')' }
   @{ name = 'install-deletes-key'; table = 'RemoveRegistry'; message = 'The package must not delete the shared key'
      insert = 'INSERT INTO `RemoveRegistry` (`RemoveRegistry`, `Root`, `Key`, `Name`, `Component_`) VALUES (''PolicyCase'', 0, ''.vectorcraft'', ''-'', ''PolicyCase'')' }
   @{ name = 'install-deletes-subkey'; table = 'RemoveRegistry'; message = 'The package must not delete the shared key'
      insert = 'INSERT INTO `RemoveRegistry` (`RemoveRegistry`, `Root`, `Key`, `Name`, `Component_`) VALUES (''PolicyCase'', 2, ''Software\Classes\.vectorcraft\OpenWithProgids'', ''-'', ''PolicyCase'')' }
+  @{ name = 'install-deletes-parent'; table = 'RemoveRegistry'; message = 'The package must not delete the shared key'
+     insert = 'INSERT INTO `RemoveRegistry` (`RemoveRegistry`, `Root`, `Key`, `Name`, `Component_`) VALUES (''PolicyCase'', 2, ''Software\Classes\SystemFileAssociations'', ''-'', ''PolicyCase'')' }
+  @{ name = 'install-deletes-app-paths'; table = 'RemoveRegistry'; message = 'The package must not delete the shared key'
+     insert = 'INSERT INTO `RemoveRegistry` (`RemoveRegistry`, `Root`, `Key`, `Name`, `Component_`) VALUES (''PolicyCase'', 2, ''Software\Microsoft\Windows\CurrentVersion\App Paths'', ''-'', ''PolicyCase'')' }
   @{ name = 'install-removes-other-value'; table = 'RemoveRegistry'; message = "The package removes a value of the file type '.ai'"
      insert = 'INSERT INTO `RemoveRegistry` (`RemoveRegistry`, `Root`, `Key`, `Component_`) VALUES (''PolicyCase'', 0, ''.ai'', ''PolicyCase'')' }
 )
