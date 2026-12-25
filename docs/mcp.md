@@ -11726,7 +11726,8 @@ paragraph attributes, no styles and Dynamic Text off; line breaks, inline symbol
 text with its formatting into the type the Type tool edits, over the selected characters or at the caret, or into type
 object `id` over the bytes `start`..`end` (one of them alone is a caret; without them, the end of its text). When `id` is the
 type the Type tool edits and both are left out, the text replaces the selected characters or goes in at the caret: give the
-length of its text in bytes as `start` to append. It returns `{id, caret}`, the type object and the byte in it where the
+length of its text in bytes as `start` to append. Characters that the edit moves into another paragraph take the character
+attributes (`charAttrs`) of that paragraph's style. It returns `{id, caret}`, the type object and the byte in it where the
 caret goes, after the text put in. In threaded text that can be another frame than the one the text was put into; at the
 boundary of two frames it is the one the text was put into. `clear` names other frames whose text goes, as in `text.editRange`. The journal records the
 Type tool's place as `selectedText` (`{id, start, end, clear?}`), which a replay reads and a recorded action leaves out.

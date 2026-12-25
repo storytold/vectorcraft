@@ -9251,6 +9251,20 @@ fn paragraph_style_attributes_the_data_cant_hold_are_reported() {
     }
 }
 
+/// The character attributes of a paragraph style, which the text document doesn't hold, are
+/// reported, for a named style and for the document's Normal, and its paragraph attributes come back.
+#[test]
+fn character_attributes_of_a_paragraph_style_are_reported() {
+    use serde_json::json;
+    for name in ["Body", NORMAL_PARAGRAPH] {
+        let mut doc = in_paragraph_styles((200.0, 100.0), &[(name, json!({"left_indent": 7.0}))], &[Default::default()]);
+        assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, Vec::<String>::new(), "{name}");
+        doc.para_styles[0].char_attrs = json!({"size": 18.0}).as_object().unwrap().clone();
+        assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::PARAGRAPH_STYLES], "{name}");
+        assert_eq!(paragraph_style_attr(&read_back(&doc), name, "left_indent"), json!(7.0), "{name}");
+    }
+}
+
 /// The document's own Normal paragraph style comes back, and the named styles take from it what
 /// they don't set. A left-to-right paragraph stays so in a right-to-left style and under a
 /// right-to-left Normal, with its alignment.

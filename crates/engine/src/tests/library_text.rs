@@ -282,6 +282,21 @@ fn a_text_item_goes_into_the_type_object_named() {
     }
 }
 
+/// Text put inline over the end of a paragraph joins the next one to it: the characters that move
+/// take the size of the paragraph style they are then in, and the item's keep their own.
+#[test]
+fn text_placed_inline_leaves_the_rest_in_the_paragraph_style_it_joins() {
+    let (mut s, _) = sale();
+    let id = NodeId(run(&mut s, "text.create", json!({"x": 100, "y": 200, "text": "One\nTwo", "size": 12}))["id"].as_u64().unwrap());
+    run(&mut s, "paraStyle.new", json!({"name": "Body", "attrs": {}, "charAttrs": {"size": 36.0}}));
+    run(&mut s, "paraStyle.apply", json!({"name": "Body", "id": id.0, "start": 0, "end": 3}));
+    let set = |text: &str, size: f64| (text.to_string(), size, None);
+    assert_eq!(look(&obj(&s, id)), [set("One\n", 36.0), set("Two", 12.0)]);
+    run(&mut s, "library.use", json!({"kind": "text", "item": "Sale now", "place": "inline", "id": id.0, "start": 1, "end": 5}));
+    let now = ("now".to_string(), 30.0, Some("Loud"));
+    assert_eq!(look(&obj(&s, id)), [set("O", 36.0), set("Sale ", 20.0), now, set("wo", 36.0)]);
+}
+
 /// Text put inline while typing goes in after what was typed, which stays a step of its own.
 #[test]
 fn text_placed_inline_while_typing_keeps_the_typing() {

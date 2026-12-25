@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::text::INLINE_CHAR;
+use vectorcraft_doc::text::{INLINE_CHAR, TypeStyles};
 use vectorcraft_doc::{CharStyle, Document, Node, NodeId, NodeKind, ParaStyle, TextObject, TextRun};
 use vectorcraft_text::{FontDb, edit};
 
@@ -210,10 +210,13 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
         // The last paragraph goes on in the next frame of the story, unless its text goes.
         let next = if clear.is_empty() { d.story_of(id).into_iter().skip_while(|f| *f != id).nth(1) } else { None };
         let continues = next.is_some_and(|f| matches!(d.node(f).map(|n| &n.kind), Some(NodeKind::Text(t)) if t.first_para_continues));
+        let styles = TypeStyles::of(d);
         let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
         let near = if a == b { a.saturating_sub(1) } else { a };
         let copied = t.fragment_from_document_at(copied, near);
+        let around = edit::ParagraphEdit::of(t, a, b);
         let at = edit::paste_range(t, a, b, &copied, continues);
+        around.follow(t, at, false, &styles);
         refresh_bounds(t);
         Ok(at)
     })?;
