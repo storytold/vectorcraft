@@ -315,6 +315,7 @@ fn a_keyword_for_the_font_shorthand_sets_its_longhands() {
         let value = match *k {
             "font-size" => "12px",
             "font-family" => "inherit",
+            "font-optical-sizing" => "auto",
             _ => "normal",
         };
         assert_eq!(v, value, "{k}");

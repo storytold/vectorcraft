@@ -52,7 +52,7 @@ const MAX_AT_USES: usize = 4 << 20;
 const NAME_LEN: usize = 60;
 
 /// The properties import reads, each with its value when it counts as not set.
-const PROPERTIES: [(&str, &str); 60] = [
+const PROPERTIES: [(&str, &str); 61] = [
     ("alignment-baseline", "baseline"),
     ("baseline-shift", "baseline"),
     ("clip-path", "none"),
@@ -72,6 +72,7 @@ const PROPERTIES: [(&str, &str); 60] = [
     ("font-family", "inherit"),
     ("font-feature-settings", "inherit"),
     ("font-kerning", "inherit"),
+    ("font-optical-sizing", "inherit"),
     ("font-size", "inherit"),
     ("font-stretch", "inherit"),
     ("font-style", "inherit"),
@@ -586,6 +587,7 @@ impl<'a, 'i> Walk<'a, 'i> {
                 "initial" if unset != "inherit" => unset.to_string(),
                 // Text import takes one for the inherited size and weight.
                 "initial" if name == "font-size" => css::initial_font_size(),
+                "initial" if name == "font-optical-sizing" => "auto".into(),
                 "initial" if name.starts_with("font-") && name != "font-family" => "normal".into(),
                 "inherit" => "inherit".into(),
                 _ if font.is_some() => {

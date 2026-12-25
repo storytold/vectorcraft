@@ -669,13 +669,14 @@ fn the_optical_size_type_is_drawn_at_is_written() {
         (svg.contains("font-optical-sizing:none"), svg.matches("opsz").count(), svg)
     };
     let regular = tracked(OPTICAL_SIZE_FAMILY, 0.0);
-    let (off, sizes, svg) = written(regular.clone());
+    // The style's own size is no setting of the type once the file is open, and neither is the font size.
+    let settings = |svg: &str| the_text(&vectorcraft_svg::import(svg).unwrap()).runs[0].style.font_axes.clone();
+    let (off, sizes, svg) = written(CharStyle { size: 40.0, ..regular.clone() });
     assert_eq!((off, sizes), (true, 0), "{svg}");
+    assert!(settings(&svg).is_empty(), "{:?}", settings(&svg));
     let (off, sizes, svg) = written(CharStyle { font_style: "10pt Bold".into(), ..regular.clone() });
     assert_eq!((off, sizes), (false, 1), "{svg}");
     assert!(svg.contains("&quot;opsz&quot; 10"), "{svg}");
-    // The style's own size is no setting of the type once the file is open.
-    let settings = |svg: &str| the_text(&vectorcraft_svg::import(svg).unwrap()).runs[0].style.font_axes.clone();
     assert!(settings(&svg).is_empty(), "{:?}", settings(&svg));
     let (off, sizes, svg) = written(CharStyle { font_axes: [("opsz".to_string(), 20.0)].into(), ..regular });
     assert_eq!((off, sizes), (false, 1), "{svg}");

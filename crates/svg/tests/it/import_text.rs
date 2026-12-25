@@ -1593,6 +1593,89 @@ fn a_font_keyword_sets_the_size_and_the_font_settings() {
     }
 }
 
+/// The optical size setting of the characters of `t` that hold `c`.
+fn optical_size(t: &TextObject, c: char) -> Option<f64> {
+    t.runs.iter().find(|r| r.text.contains(c)).unwrap().style.font_axes.get("opsz").copied()
+}
+
+/// Type in a font with an optical size axis takes the font size as its optical size, within the axis,
+/// unless `font-optical-sizing` is `none` or the variation settings hold one
+/// (https://www.w3.org/TR/css-fonts-4/#font-optical-sizing-def). The font's axis runs from 6 to 144
+/// and is 12 by default.
+#[test]
+fn type_takes_its_optical_size_from_the_font_size() {
+    use vectorcraft_text::test_fonts::{OPTICAL_SIZE_FAMILY, optical_size_font};
+    FontDb::global().add_font(optical_size_font().unwrap());
+    let font = format!("'{OPTICAL_SIZE_FAMILY}'");
+    let d = open(&format!(
+        r#"<text y="20" font-family="{font}" font-size="30" style="--size: 40px; --auto: auto">a
+        <tspan font-size="2">b</tspan><tspan font-size="500">c</tspan><tspan font-size="12">d</tspan>
+        <tspan font-optical-sizing="none">e</tspan>
+        <tspan style="font-variation-settings: 'wght' 650">f</tspan><tspan style="font-variation-settings: 'opsz' 20">g</tspan>
+        <tspan font-family="No Such Font">h</tspan><tspan font-family="Source Sans 3">i</tspan>
+        <tspan style="font-optical-sizing: none">j
+        <tspan style="font-optical-sizing: inherit">k</tspan><tspan style="font-optical-sizing: small">l</tspan>
+        <tspan style="font-variation-settings: 'opsz' 20">m</tspan><tspan style="font-optical-sizing: AUTO">n</tspan>
+        <tspan style="font-optical-sizing: initial">o</tspan><tspan style="font-optical-sizing: var(--auto)">p</tspan>
+        <tspan style="font-optical-sizing: var(--missing, initial)">q</tspan><tspan style="font: 40px {font}">r</tspan>
+        <tspan style="font: var(--size) {font}">s</tspan><tspan style="font: initial; font-size: 50px">t</tspan>
+        </tspan><tspan style="font-optical-sizing: none; font-optical-sizing: small">u</tspan></text>"#
+    ));
+    let t = only_text(&d);
+    for (c, size) in [
+        ('a', Some(30.0)),
+        ('b', Some(6.0)),
+        ('c', Some(144.0)),
+        // The size the font has by default is no setting.
+        ('d', None),
+        // No presentation attribute.
+        ('e', Some(30.0)),
+        ('f', Some(30.0)),
+        ('g', Some(20.0)),
+        ('h', None),
+        ('i', None),
+        ('j', None),
+        ('k', None),
+        ('l', None),
+        ('m', Some(20.0)),
+        ('n', Some(30.0)),
+        ('o', Some(30.0)),
+        ('p', Some(30.0)),
+        ('q', Some(30.0)),
+        ('r', Some(40.0)),
+        ('s', Some(40.0)),
+        ('t', Some(50.0)),
+        ('u', None),
+    ] {
+        assert_eq!(optical_size(t, c), size, "{c}");
+    }
+    let weight = t.runs.iter().find(|r| r.text.contains('f')).unwrap().style.font_axes.get("wght");
+    assert_eq!(weight, Some(&650.0));
+}
+
+/// The font size that gives the optical size is the one in the text's user units: a transform and the
+/// size of the drawing don't change it, and a `<use>` with another font size does. Saved as SVG, the
+/// type opens with the same one.
+#[test]
+fn the_optical_size_follows_the_font_size_in_user_units() {
+    use vectorcraft_text::test_fonts::{OPTICAL_SIZE_FAMILY, optical_size_font};
+    FontDb::global().add_font(optical_size_font().unwrap());
+    let sizes = |d: &Document| texts(d).into_iter().map(|t| optical_size(t, 'a')).collect::<Vec<_>>();
+    let family = format!(r#"font-family="{OPTICAL_SIZE_FAMILY}""#);
+    let scaled = open(&format!(r#"<g transform="scale(3)"><text y="20" {family} font-size="30">a</text></g>"#));
+    assert_eq!(sizes(&scaled), [Some(30.0)]);
+    let uses = r##"<use href="#t" font-size="20"/><use href="#t" font-size="60"/>"##;
+    let used = open(&format!(r#"<defs><text id="t" y="50" {family}>a</text></defs>{uses}"#));
+    assert_eq!(sizes(&used), [Some(20.0), Some(60.0)]);
+    // 12 points are 16 pixels in a drawing with a physical size.
+    let text = format!(r#"<text y="50" {family} font-size="12pt">a</text>"#);
+    let physical = import(&format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="4in" height="3in">{text}</svg>"#)).unwrap();
+    assert_eq!(sizes(&physical), [Some(16.0)]);
+    let saved = vectorcraft_svg::export(&physical, &vectorcraft_svg::ExportOptions::default());
+    assert!(saved.contains("&quot;opsz&quot; 16") && !saved.contains("font-optical-sizing"), "{saved}");
+    assert_eq!(sizes(&import(&saved).unwrap()), [Some(16.0)]);
+}
+
 /// Flowed text takes one style, that of its first paragraph, so its capitals there aren't All Caps.
 #[test]
 fn flowed_text_with_capital_forms_keeps_its_letters() {

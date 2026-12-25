@@ -283,25 +283,43 @@ fn inherits(v: &str) -> bool {
     ["inherit", "unset", "revert", "revert-layer"].iter().any(|k| v.trim().eq_ignore_ascii_case(k))
 }
 
-/// Whether CSS reads `v` as a value of `property`. Only `font-feature-settings` and
-/// `font-variation-settings` are checked: any value of another property is taken to be one.
+/// Whether CSS reads `v` as a value of `property`. Only `font-feature-settings`,
+/// `font-variation-settings` and `font-optical-sizing` are checked: any value of another property is
+/// taken to be one.
 pub(super) fn is_value(property: &str, v: &str) -> bool {
     let is_settings = match property {
         "font-feature-settings" => feature_settings(v).is_some(),
         "font-variation-settings" => variation_settings(v).is_some(),
+        "font-optical-sizing" => optical_sizing(v).is_some(),
         _ => return true,
     };
     is_settings || (v.len() <= MAX_SETTINGS_LEN && inherits(v))
 }
 
-/// Leave out the optical size setting of `st` that its face, an installed one, has without it: export
-/// writes the size of a named instance (`10pt Bold`), which readers would otherwise take from the font size.
-fn drop_own_optical_size(st: &mut CharStyle) {
-    let Some(size) = st.font_axes.get("opsz").copied() else { return };
-    let face = FontDb::global().resolve(&st.font_family, &st.font_style).filter(|(_, found)| *found != FontMatch::Missing);
-    // Export writes three decimals.
-    if face.and_then(|(face, _)| face.axis_value(*b"opsz")).is_some_and(|own| (f64::from(own) - size).abs() < 1e-3) {
-        st.font_axes.remove("opsz");
+/// Whether a `font-optical-sizing` value asks for the optical size that suits the font size: `auto` and
+/// `initial` do, and `none` doesn't. `None` for a value that is none of them.
+fn optical_sizing(v: &str) -> Option<bool> {
+    let is = |keyword: &str| v.trim().eq_ignore_ascii_case(keyword);
+    if is("none") { Some(false) } else { (is("auto") || is("initial")).then_some(true) }
+}
+
+/// The optical size axis (`opsz`) of an installed font.
+#[derive(Clone, Copy)]
+struct OpticalAxis {
+    min: f64,
+    max: f64,
+    /// The size the face draws at without a setting: that of its named instance (`10pt Bold`), else
+    /// the font's default one.
+    own: f64,
+}
+
+impl OpticalAxis {
+    /// The axis of the font of `st`. `None` for a font without one and for one that isn't installed.
+    fn of(st: &CharStyle) -> Option<Self> {
+        let (face, _) = FontDb::global().resolve(&st.font_family, &st.font_style).filter(|(_, found)| *found != FontMatch::Missing)?;
+        let axis = face.axes().into_iter().find(|a| a.tag == *b"opsz")?;
+        let own = face.axis_value(*b"opsz")?;
+        Some(Self { min: axis.min.min(axis.max).into(), max: axis.max.max(axis.min).into(), own: own.into() })
     }
 }
 
@@ -1149,11 +1167,17 @@ struct Ctx {
     /// The family and style of the face each name asked for so far is one of
     /// ([`Self::named_face`]). The styles of a `<use>` instance share it.
     named_faces: Rc<RefCell<NamedFaces>>,
+    /// The optical size axis of each font asked for so far, by family and style
+    /// ([`Self::set_optical_size`]). The styles of a `<use>` instance share it.
+    optical_axes: Rc<RefCell<OpticalAxes>>,
 }
 
 /// Font names with the weight, slant and Variable Font settings asked of each, their values as bits,
 /// and the family and style of the face each is one of.
 type NamedFaces = HashMap<(String, u16, bool, Vec<(String, u64)>), Option<(String, String)>>;
+
+/// The optical size axis of fonts, by family and style; `None` for one without it.
+type OpticalAxes = HashMap<(String, String), Option<OpticalAxis>>;
 
 /// The path a `<textPath>` follows ([`Ctx::text_path`]).
 struct FollowedPath {
@@ -1195,6 +1219,7 @@ impl Ctx {
             paths: Rc::default(),
             ids: Rc::default(),
             named_faces: Rc::default(),
+            optical_axes: Rc::default(),
         };
         let root = xml.root_element();
         let dim = |a: &str| root.attribute(a).and_then(|v| cx.length(v, DEFAULT_FONT_SIZE, 0.0)).filter(|v| *v > 0.0);
@@ -1220,6 +1245,7 @@ impl Ctx {
             paths: self.paths.clone(),
             ids: self.ids.clone(),
             named_faces: self.named_faces.clone(),
+            optical_axes: self.optical_axes.clone(),
         }
     }
 
@@ -1234,6 +1260,34 @@ impl Ctx {
             FontDb::global().css_named_face(&st.font_family, weight, italic, &st.font_axes)
         });
         face.clone()
+    }
+
+    /// Give `st`, the font, size and Variable Font settings of element `n`'s characters, the optical size
+    /// a browser draws them at, where the font has that axis: the one the settings hold, else, unless
+    /// `font-optical-sizing` is `none`, the font size within the axis
+    /// (<https://www.w3.org/TR/css-fonts-4/#font-optical-sizing-def>). The font size is the one in the
+    /// text's user units, whatever its transform. A size the face has by itself is no setting.
+    fn set_optical_size(&self, n: XNode, st: &mut CharStyle) {
+        let known = self.optical_axes.borrow().get(&(st.font_family.clone(), st.font_style.clone())).copied();
+        let axis = known.unwrap_or_else(|| {
+            let axis = OpticalAxis::of(st);
+            self.optical_axes.borrow_mut().insert((st.font_family.clone(), st.font_style.clone()), axis);
+            axis
+        });
+        let Some(axis) = axis else { return };
+        // It is no presentation attribute.
+        let sizing = |a: XNode| self.css.declared(a).get("font-optical-sizing").and_then(|v| optical_sizing(v));
+        let size = match st.font_axes.get("opsz") {
+            Some(set) => *set,
+            None if self.lineage(n).find_map(sizing).unwrap_or(true) => st.size.clamp(axis.min, axis.max),
+            None => return,
+        };
+        // Export writes three decimals.
+        if (size - axis.own).abs() < 1e-3 {
+            st.font_axes.remove("opsz");
+        } else {
+            st.font_axes.insert("opsz".into(), size);
+        }
     }
 
     /// The element `n` inherits from: its parent, or the `<use>` for the element it shows.
@@ -1374,7 +1428,7 @@ impl Ctx {
         if !style_known && let Some((family, style)) = self.named_face(&st, weight, italic) {
             (st.font_family, st.font_style) = (family, style);
         }
-        drop_own_optical_size(&mut st);
+        self.set_optical_size(n, &mut st);
         let (fill, mut fill_url) = self.paint(n, "fill");
         st.fill = fill;
         let (stroke, mut stroke_url) = self.paint(n, "stroke");

@@ -2838,6 +2838,9 @@ valid CSS or is longer than 4,096 bytes, and an earlier valid one applies. A dec
 not to be valid once the variable is known still overrides the earlier ones, and the type has the settings it inherits.
 `font: inherit`, `unset` or `revert` gives the type the family, size, weight, slant and settings it inherits, and
 `font: initial` gives it size 12, normal weight and slant, no settings and the inherited family.
+Type in an installed font with an optical size axis (`opsz`) opens with the font size in the text's user units, kept
+within the axis, as its `opsz` setting, unless `font-optical-sizing` is `none` or the file sets `opsz` itself. The setting
+is a fixed number: a later change of the font size leaves it as it is.
 `variableData: true` (SVG Options ›
 Include Variable Data) writes the document's text variables and data sets as a `variableSets` element in the layout
 `variable.loadLibrary` reads, so the SVG works as a data merge
