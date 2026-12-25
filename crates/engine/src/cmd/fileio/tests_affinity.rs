@@ -467,9 +467,10 @@ mod native {
     #[test]
     fn a_strokes_weight_and_miter_limit_are_kept_in_range() {
         for (weight, miter, want) in [(8.0, 7.0, (8.0, 7.0)), (9e6, 1e300, (vectorcraft_doc::MAX_COORD, 500.0))] {
-            // Then butt caps, miter joins and a solid line.
+            // Then butt caps, miter joins and a solid line, as one block of bytes: the reader takes
+            // no array of numbers here.
             let data = [f64::to_le_bytes(miter).to_vec(), vec![0, 0, 1]].concat();
-            let bytes = stroke_documents(vec![(tag(b"Wght"), F::F64(weight)), (tag(b"Data"), F::U8s(data))], vec![], 1);
+            let bytes = stroke_documents(vec![(tag(b"Wght"), F::F64(weight)), (tag(b"Data"), F::Struct(data))], vec![], 1);
             let k = stroke_of(&load("limits.af", &bytes).unwrap().doc);
             assert_eq!((k.width, k.miter_limit), want, "{weight} {miter}");
         }

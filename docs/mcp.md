@@ -3461,7 +3461,18 @@ reader (see EPS and PostScript import). An `.ai` saved without PDF compatibility
 page) opens from its editing data alone: its type is made from the file's text document where it can be (point type,
 area type and type on a path), and what can't be is left out with a warning. Non-native art (the content of a placed
 PDF, which Illustrator shows but doesn't edit and keeps as a PDF inside the editing data) is drawn by the PDF importer,
-as a group named "Non-native art" fitted to the object's box; one whose PDF can't be read is left out with a warning.
+as a group named "Non-native art" fitted to the object's box, turned, slanted or mirrored as the object is placed; one
+whose PDF can't be read, or whose objects take the file past the 4,000,000 that one read of the editing data allows, is
+left out with a warning, and a pattern that holds it isn't kept in a file with page art. A symbol that holds such
+content isn't kept when the PDF can't be read whole or placed, has more than one page, draws nothing or past its page
+(its strokes included), holds type, a pattern or a spot ink, or takes more than the limit for symbols. Its instances
+then come in as the page draws them; a file saved without PDF compatibility has no page art to take their place, and
+one with such an instance doesn't open. A PDF that passes these checks doesn't keep every instance live: one with
+appearance changes of its own, for example, still comes in as the page draws it, as for any other symbol. The limit is
+about a million objects (an eighth of that in the web build) and 256 MB of images for all the symbols in one read of the
+editing data. Each PDF, also one that draws nothing or can't be read, counts as at least a 64th of the objects, so one
+read opens 64 of them at most. An import can read the editing data more than once, such as when its layers can't be
+used, each time with this limit.
 Without editing data it says it can't be opened. `pages` that name every page of a file saved without PDF compatibility
 also open it from its editing data. `file.place` reads it from its editing data too and places the art of the layers
 that show on artboard `page`, clipped to that artboard unless `crop` is `bounding`. This also works for VectorCraft's
@@ -5823,7 +5834,7 @@ through `$`:
   `printAsBitmap`, `bitmapResolution` (`advanced.bitmapResolution`: 0 for the document's raster effects resolution,
   or 1 to 9600 ppi; `print` throws for a value between 0 and 1) and `file` of the job; `colorProfileMode`
   (`SOURCEPROFILE` and `CUSTOMPROFILE`), `intent` and `name` (an RGB or CMYK profile) of color management;
-  `colorSeparationMode` (`COMPOSITE` and `HOSTBASEDSEPARATION`), `convertSpotColors` and `overPrintBlack`; `emulsion`, `fitToPage`, `horizontalScale` and
+  `colorSeparationMode` (`COMPOSITE`, `HOSTBASEDSEPARATION` and `INRIPSEPARATION`), `convertSpotColors` and `overPrintBlack`; `emulsion`, `fitToPage`, `horizontalScale` and
   `verticalScale` (1 to 1000), `orientation`, `position` and `tiling`; `overprint` of the flattener; `colorBars`,
   `pageInfoMarks`, `registrationMarks`, `trimMarks`, `pageMarksType` and `trimMarksWeight`; `name`, `width`,
   `height` and `transverse` of the paper; and `negativePrinting` and `postScriptLevel` (`PSLEVEL2` and `PSLEVEL3`).
@@ -5881,7 +5892,7 @@ through `$`:
   the base settings; otherwise `print` throws before writing. An assigned name that is empty or only spaces, or holds `/`, `\` or
   a control character (also at either end), throws too, and each checked name is sent without the spaces around it.
   `PPDName` takes only `""`. A listed option that is not mapped, or a value that is not mapped such as
-  `PrintingBounds.ARTWORKBOUNDS`, `INRIPSEPARATION`, `PSLEVEL1` or a scale above 1000 with `fitToPage` not true,
+  `PrintingBounds.ARTWORKBOUNDS`, `PSLEVEL1` or a scale above 1000 with `fitToPage` not true,
   throws an error that says it is not available yet. Paper `width` and `height` take 0 (not assigned) or 3 to
   14,400 pt. Each value is checked when it is assigned: a wrong type, a number that is not finite or is
   out of range, a string longer than 4,096 bytes, an option object of the wrong class or from an earlier run, and a
@@ -5918,13 +5929,14 @@ through `$`:
   `Cannot add an object to a Live Paint group` from their `add()` and the shape methods, and nothing is made; a Live
   Paint group that is hidden or locked, or that is in a hidden or locked layer or group, throws the hidden-or-locked
   error above instead. A `PathItem` (https://ai-scripting.docsforadobe.dev/jsobjref/PathItem/) adds to the page item
-  members `pathPoints`, `closed`, `evenodd`, `area` (negative for a path that runs counterclockwise), `length`,
+  members `pathPoints`, `closed`, `evenodd`, `area` (negative for a path that runs counterclockwise),
+  `polarity` (a `PolarityValues` value; https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/), `length`,
   `guides`, `clipping`, `selectedPathPoints`, `setEntirePath(points)`, `filled`, `fillColor`, `fillOverprint`,
   `stroked`, `strokeColor`, `strokeOverprint`, `strokeWidth`, `strokeCap`, `strokeJoin`, `strokeMiterLimit` (1 to
   500), `strokeDashes` and `strokeDashOffset`, and takes the page item transforms above. The
   geometry changes through `path.setAnchors`, the fill and stroke through `paint.setFill` and `paint.setStroke`, the
   stroke options through `stroke.set`, the fill rule through `path.setFillRule`, overprint through
-  `object.setOverprint`.
+  `object.setOverprint`, and the direction through `path.reverse`.
   Script path paint and stroke edits pass `objectOnly: true` with explicit `ids` to keep new-art paint, the active proxy
   and remembered colors during execution and replay. `paint.setFill`, `paint.setStroke` and `stroke.set` accept
   this option with `ids` or `id`; it cannot be combined with `defaultsOnly: true`. Changes to the
@@ -5963,7 +5975,13 @@ through `$`:
   and `Transformation` hold strings such as `"StrokeCap.ROUNDENDCAP"`.
   VectorCraft's own rules: a point's index counts across the path's subpaths; `closed` is true when every subpath is
   closed, and assigning it opens or closes them all. An empty path keeps an assigned closure state for its first
-  subpath. `setEntirePath` takes at most 100,000 points and gives corner
+  subpath. `polarity` is `PolarityValues.NEGATIVE` while `area` is negative and `PolarityValues.POSITIVE` otherwise.
+  Assigning the other value reverses every subpath of the path, so holes in it stay holes; its selected anchors and
+  segments stay selected, and points read before throw `Stale path point`. A path with no area always reads `POSITIVE`
+  and is reversed each time `NEGATIVE` is assigned. Assigning the value the path has, or any value on a path that is
+  the same reversed (such as one with no points or one corner point), runs no command. Assigning a guide the value it does not have
+  throws an error that says it is not available yet or, while guides are locked, a `Cannot edit` error that ends in
+  `guides are locked`. `setEntirePath` takes at most 100,000 points and gives corner
   points with no handles, keeping the path closed when it was; moving `anchor` leaves its handles where they are, and
   `pointType` changes only the type; `PathPoints.add()` adds a corner point at the last point, or at `[0, 0]`; a point
   whose index is past the end of its path throws `Stale path point`, and so does a point read before the script removed
@@ -6025,7 +6043,7 @@ through `$`:
   the origin, 1,000,000,000 pt on an infinite canvas) throws a range
   error when it is given, and the path keeps its points. A path in a compound path or compound shape reads the fill, stroke and overprint of that compound path or
   shape, which the paint commands paint in its place. A change to a path's paint or stroke leaves the paint for new
-  art, the active Fill or Stroke proxy and Recent Colors as they were. `transform` and `polarity` are not available
+  art, the active Fill or Stroke proxy and Recent Colors as they were. `transform` and `resolution` are not available
   yet.
 - A `Document`'s default paint members (https://ai-scripting.docsforadobe.dev/jsobjref/Document/) read and set what
   the next object drawn gets, as `appearance.newArt` reports it, the same for every open document: `defaultFillColor`,
@@ -9244,16 +9262,17 @@ already walks Image Trace. Short agent entry points:
   `variable.bind`, `variable.unbind` and the `dataset.*` commands still run (except a `dataset.import` whose header
   would define a variable, below), and `variable.list` reports `locked`. A variable that an opened `.ai` declares
   without a kind VectorCraft reads is listed with `kind: "unknown"`: it takes no values, and `variable.bind`
-  refuses it. When an opened `.ai`'s layers are read, the objects it binds to its text, visibility and image
-  variables come in bound when they are of the variable's kind, locked and hidden objects included, and
-  `variable.list` counts them in `bindings`. `variable.sort {by: name|object|type|none, descending?}` sorts the
-  Variables panel's list, as a click on its Variables, Objects or type column header does (a second click on the
-  same header sends `descending: true`): by variable name, by the name of the bound object, or by type in
-  VectorCraft's order (text, image, graph, visibility, then unknown); `none` is the order the variables were
-  defined in. Names compare without regard to case; by object, unbound variables come first and variables bound
-  to several objects last, and ties go by name. Another `by` value, or a `descending` that is not true or false,
-  is an error. The sort is panel state, not saved and not an undo step; `variable.list` lists the variables in
-  that order and reports it as `sort: {by, descending}`. `variable.setBinding {id, slot: visibility|content,
+  refuses it. When an opened `.ai`'s layers are read, the objects it binds to its text, visibility, image
+  and graph variables come in bound when they are of the variable's kind (any object or layer for a visibility
+  variable), locked and hidden objects included, and `variable.list` counts them in `bindings`.
+  `variable.sort {by: name|object|type|none, descending?}` sorts the Variables panel's list, as a click on its
+  Variables, Objects or type column header does (a second click on the same header sends `descending: true`): by
+  variable name, by the name of the bound object, or by type in VectorCraft's order (text, image, graph,
+  visibility, then unknown); `none` is the order the variables were defined in. Names compare without
+  regard to case; by object, unbound variables come first and variables bound to several objects last, and ties go by
+  name. Another `by` value, or a `descending` that is not true or false, is an error. The sort is panel state, not
+  saved and not an undo step; `variable.list` lists the variables in that order and reports it as
+  `sort: {by, descending}`. `variable.setBinding {id, slot: visibility|content,
   variable?}` binds one object to `variable` for one slot and unbinds the object's other variables of that slot's
   kind: `visibility` takes a visibility variable, and `content` the kind that drives the object (text for type, image
   for a linked image, graph for a graph). Without `variable`, or with null, it unbinds them all. A variable of
@@ -13524,8 +13543,14 @@ its y axis `[c, d]`, before `scale`; absent or `[1, 0, 0, 1]`, the document's ax
 back with `[1, 0, 0, 1]`, since the commands refuse `null`; each number -1000 to 1000 and `a·d - b·c` at least
 0.001 from 0, or the command refuses it), its object bounding box the drawn object's, and at the Document Raster Effects resolution when the view is finer. The
 filter runs on coarser pixels when a morphology radius or kernel unit would span more than 32 of them, or a standard
-deviation more than 512. On pixels coarser than the view's, the result is cut to the filter region at the view's
-pixels, except for a filter that is cut at its own pixels: one with an `feImage`, with
+deviation more than 512. The `dx` and `dy` of an `feOffset` or `feDropShadow` move by the nearest whole pixels the
+filter runs on. On pixels coarser than the view's, the result is cut to the filter region, and to the last primitive's
+own `x` and `width` and `y` and `height` (not an `feOffset`'s, and not when a primitive's is a percentage or in em or
+ex), at the view's pixels; the sides of another primitive's go to the nearest of the filter's own pixels, except in a
+turned view. A side on the edge that the result is cut to, or past it, goes outward to the end of the pixel it lies in,
+and a subregion that rounding would leave without a size covers one pixel. The input of an `feTile` has its width and
+height rounded to the nearest whole pixels instead of each side, at least one, and the tiles repeat at that size; an
+input at least as large as the filter region covers every pixel it touches. A filter is cut at its own pixels alone when it is one with an `feImage`, with
 `primitiveUnits="objectBoundingBox"`, with an `feTurbulence` whose `stitchTiles` is `stitch`, with a primitive that
 has only one of `x` and `width` or of `y` and `height`, or whose region has a value with a space in it or, in the
 object's bounding box, a unit. With `axes`, the filter runs on pixels lined up with its own axes, so offsets, blurs and the
@@ -19577,10 +19602,35 @@ documents every field:
   error. A keyword with a space, `/`, `:`, `=` or `"` is refused. The app's `file.print` also takes
   `printerOptions` beside `settings`, over the settings' own, for one job. The Print dialog lists the chosen printer's
   options in its Printer Options section and lists them again when the printer changes.
-- `output: {mode: composite|separations, emulsion: up|down, image: positive|negative, spotsToProcess, overprintBlack,
-  inks: [{name, print, frequency, angle, convertToProcess}]}`: separations print one page per ink in the gray of its
-  coverage (images too; overprinting fills, strokes and characters don't knock out), Registration on every plate;
-  emulsion down mirrors the page and a negative inverts it.
+- `output: {mode: composite|separations|inRipSeparations, emulsion: up|down, image: positive|negative, spotsToProcess,
+  overprintBlack, inks: [{name, print, frequency, angle, convertToProcess}]}`: separations print one page per ink in
+  the gray of its coverage (images too; overprinting fills, strokes and characters don't knock out), Registration on
+  every plate; emulsion down mirrors the page and a negative inverts it. A CMYK image without transparency prints its
+  own ink amounts in `separations` and `inRipSeparations`. One that carries another CMYK profile is converted from it,
+  and without `color.preserveNumbers` the others, but not a placed DCS file, are separated again as CMYK colors are. An
+  image whose profile can't be used keeps its amounts, with a warning.
+- `output.mode: "inRipSeparations"` leaves the plates to the output device, as Mode's In-RIP Separations does in
+  [Print color separations](https://helpx.adobe.com/illustrator/desktop/save-and-export/export-files-to-different-formats/print-color-separations.html),
+  and needs a PostScript device or file. Each sheet is one composite page in CMYK and the spot inks that print as spot
+  inks, with the CMYK amounts that `separations` puts on its plates. The page asks the device for separations, names
+  the spot inks and lists the inks to make plates of (`Separations`, `ProcessColorModel`, `SeparationColorNames` and
+  `SeparationOrder` in the
+  [PostScript Language Reference](https://web.archive.org/web/20161222092741/http://www.adobe.com/products/postscript/pdfs/PLRM.pdf),
+  section 6.2.5), and sets each ink's `frequency` and `angle` in one halftone dictionary (section 7.4.6): the process inks
+  under `/Cyan`, `/Magenta`, `/Yellow` and `/Black`, and each spot ink under its name in `SeparationColorNames`, which
+  lists spot inks only. A spot ink named `Default`, `HalftoneType` or `HalftoneName`, which are keys of that dictionary,
+  is written as `Default Spot`, `HalftoneType Spot` or `HalftoneName Spot`, as one named `All` or `None` is
+  written as `All Spot` or `None Spot`, with a number after it when a spot swatch has that name. Overprints are always
+  kept, so an overprinting process color is painted only in the inks it uses; paper white set to overprint puts no
+  ink down, or knocks out with Document Setup's Discard White Overprint, while a tint above 0% of a spot swatch whose
+  color is white prints in its spot ink and still overprints. When `spotsToProcess` or that ink's
+  `convertToProcess` converts it, it is a process color, so the rule for paper white applies to it. The rest is
+  VectorCraft's own rule. The
+  request's entries other than `Separations` are from LanguageLevel 3 and a Level 2 device can lack them, so at Level 2 a
+  note says that the device might separate the inks set not to print too. PDF output has no such request: it prints the
+  composite page, with a note, and converts brush art as it does the other art. The images of an opacity mask keep their
+  colors. A freeform or contour gradient set to overprint knocks out the process inks
+  below it, and the spot plates of a placed DCS file print in process colors, each with a warning. `print.preview` and `file.print` count one page a sheet.
 - `output.inks[].convertToProcess` (default false) prints one spot ink as process inks: it gets no plate of its own,
   and its color prints on the Cyan, Magenta, Yellow and Black plates, while other spot inks keep their plates. The
   Print dialog's Document Ink Options list shows an icon before each spot ink's name, and a click on it switches that
@@ -19601,7 +19651,8 @@ documents every field:
   instance prints it in, its own fill and stroke changes and its fill's stain included. An instance that print leaves
   unplaced, because placing its art would take the printed art past 16,000,000 objects or draw it deeper than 128
   levels, is judged by its symbol's own art instead. Only the printed copy is marked: the document and its own overprint settings do not change. Composite
-  output ignores the option, and the Print dialog's Overprint Black checkbox is disabled unless Mode is Separations.
+  output ignores the option, and the Print dialog's Overprint Black checkbox is disabled unless Mode is Separations or
+  In-RIP Separations.
 - `graphics: {autoFlatness, flatness, fonts, postscript: "3"|"2", dataFormat: ascii|binary}` (the last two are the
   language level and image data of a PostScript file) and `color: {intent, preserveNumbers}` (the intent colors
   separate with; without preserveNumbers CMYK colors are separated again).
@@ -19650,7 +19701,7 @@ Binary output uses a `SubFileDecode` filter of the exact length inside `%%BeginD
 `%%EndData` and reports when reused Level 2 images stay in ASCII85. The header says `%%DocumentData: Binary`
 when the file contains binary blocks. The file follows the DSC: `%%Pages` is the page count (copies included),
 each `%%Page` sets its paper size, separations name their ink (`%%PlateColor`) and set its halftone screen
-(`frequency`, `angle`, a round dot), a fixed flatness is written
+(`frequency`, `angle`, a round dot), In-RIP Separations ask the output device for theirs, a fixed flatness is written
 (`setflat`), negatives invert the transfer, and the marks print in Registration. PostScript has no transparency: it
 is flattened first with `flattenerPreset` (`medium` by default; `high`, `low` or a saved one), with a warning.
 
@@ -21156,7 +21207,7 @@ past the 32-bit range, and a file larger than the CMX import reads, are refused 
 
 `print.setup {settings?}` keeps print settings with the document (one undo step; without `settings` it answers the
 current ones): the copies, artboards, paper, orientation, placement, scaling and tiling, copies per sheet, marks and
-bleed, composite or separations output, graphics and colour management options of File › Print. The paper it keeps
+bleed, composite, separations or In-RIP Separations output, graphics and colour management options of File › Print. The paper it keeps
 (`media`, `width`, `height`) is also kept in the preferences: File › Print opens on it for a document with no print
 settings of its own, such as a new document or an opened PDF or SVG. `print.preview
 {settings?, format?}` lays the job out without printing. It reports `pages` and one copy's `sheets`, each with its page size,

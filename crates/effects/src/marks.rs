@@ -299,6 +299,11 @@ pub(crate) fn marks_apart(d: &Document, n: &Node, t: usize, art: impl FnOnce() -
 pub fn crop_marks_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
     let (at, _) = outer_marks(n)?;
     let mut object = without_outer_crop_marks(n);
+    // The group takes over the object's identity, hidden state, lock, transparency, mask and link:
+    // shown or unlocked again, so are the object and its marks. A layer in it keeps its lock, which
+    // the exporters read on layers alone.
+    object.visible = true;
+    object.locked &= object.is_layer();
     let before = n.appearance.effects.get(..at).unwrap_or_default();
     let copies = crate::geometry_makes_copies(before) && !crate::has_solid(n) && !crate::has_revolve(n);
     let drawn = doc.filter(|_| copies).and_then(|d| {
@@ -306,7 +311,6 @@ pub fn crop_marks_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
         crate::preview::drawn_art(&symbols, &object)?.visual_bounds_with(&symbols)
     });
     let marks = marks_around(n, at, drawn.or_else(|| n.visual_bounds())?);
-    // The group takes over the object's identity, transparency, mask and link.
     let mut g = Node::group(n.id, vec![]);
     (g.visible, g.locked) = (n.visible, n.locked);
     g.name = object.name.take();
@@ -352,6 +356,26 @@ mod tests {
         n.transform(craft_geom::Affine::translate((40.0, 0.0)), false);
         let b2 = crop_marks_art(None, &n).unwrap().visual_bounds().unwrap();
         assert!((b2.x0 - b.x0 - 40.0).abs() < 1e-6);
+        // Hidden and locked, the group alone is.
+        (n.visible, n.locked) = (false, true);
+        let art = crop_marks_art(None, &n).unwrap();
+        let [object, marks] = art.children().unwrap().as_slice() else { panic!() };
+        assert_eq!([art.visible, object.visible, marks.visible], [false, true, true]);
+        assert_eq!([art.locked, object.locked, marks.locked], [true, false, false]);
+    }
+
+    /// A locked layer stays locked in the group with its marks.
+    #[test]
+    fn a_locked_layer_keeps_its_lock_among_its_marks() {
+        let square = Node::path(NodeId(8), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::default_art());
+        let mut layer = Node::layer(NodeId(7), "Locked", vectorcraft_doc::LayerColor::Preset(0));
+        *layer.children_mut().unwrap() = vec![Arc::new(square)];
+        layer.appearance.effects.push(Effect { id: CROP_MARKS.into(), params: json!({}), visible: true });
+        layer.locked = true;
+        let art = crop_marks_art(None, &layer).unwrap();
+        let [object, marks] = art.children().unwrap().as_slice() else { panic!() };
+        assert!(object.is_layer());
+        assert_eq!([art.locked, object.locked, marks.locked], [true, true, false]);
     }
 
     /// An effect that changes shapes counts when it is drawn or when a clipping path has it, shown or
