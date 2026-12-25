@@ -899,6 +899,28 @@ fn a_story_ranges_copies_and_case_changes_refuse_a_protected_frame() {
     }
 }
 
+/// Text put before a paragraph that starts a frame goes into that frame and not the one that ends
+/// at the paragraph break before it, so a lock on the second refuses it and a lock on the first
+/// does not.
+#[test]
+fn a_copy_before_a_paragraph_that_starts_a_frame_goes_into_that_frame() {
+    for (locked, refused) in [(1, true), (0, false)] {
+        let (mut s, a, b) = threaded("one\ntwo");
+        assert_eq!((plain(&s, a), plain(&s, b)), ("one\n".into(), "two".into()));
+        let out = log(
+            &mut s,
+            &format!(
+                "{HELPERS} var st = f.story; st.textFrames[{locked}].locked = true;\
+                 vc.log(thrown(function () {{ st.words[0].duplicate(st.paragraphs[1], ElementPlacement.PLACEBEFORE); }}));"
+            ),
+        );
+        let want = format!("Cannot edit TextFrame {}", b.0);
+        assert_eq!(out[0].as_str().is_some_and(|m| m.contains(&want)), refused, "{locked}: {out:?}");
+        let text = if refused { "two" } else { "onetwo" };
+        assert_eq!((plain(&s, a), plain(&s, b)), ("one\n".into(), text.into()), "{locked}");
+    }
+}
+
 /// Puts `ids` in one story as an opened file does, with the text each frame has.
 fn thread_as_they_are(s: &mut Session, ids: &[NodeId]) {
     std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).text_threads = vec![ids.to_vec()];

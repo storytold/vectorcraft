@@ -112,17 +112,20 @@ fn check(h: &Host, w: &Whole, a: usize, b: usize) -> std::result::Result<(), Hos
         }
         let spans = frame_spans(st, &w.frames);
         if a == b {
-            return taking(&spans, a).map(|(f, ..)| *f).into_iter().collect();
+            return taking(&spans, &w.index.text, a).map(|(f, ..)| *f).into_iter().collect();
         }
         spans.into_iter().filter(|&(_, x, y)| x < y && x < b && a < y).map(|(f, ..)| f).collect()
     });
     reached.into_iter().try_for_each(|id| refuse_protected(h, Item { doc: w.item.doc, id }, "TextFrame"))
 }
 
-/// The frame of a story that text put at byte `at` of its text goes into: the one that holds the
-/// character before it.
-fn taking(spans: &[(NodeId, usize, usize)], at: usize) -> Option<&(NodeId, usize, usize)> {
-    spans.iter().find(|(_, x, y)| *x < at && at <= *y).or(spans.first())
+/// The frame of a story that text put at byte `at` of its `text` goes into: the one that holds the
+/// character before it, or the one that holds the character after it when a paragraph break ends
+/// the text of the first, as for a range's `contents` ([`threads::replace`]).
+fn taking<'a>(spans: &'a [(NodeId, usize, usize)], text: &str, at: usize) -> Option<&'a (NodeId, usize, usize)> {
+    let before = spans.iter().find(|(_, x, y)| *x < at && at <= *y);
+    let next = before.filter(|(.., y)| *y == at && text.as_bytes().get(at - 1) == Some(&b'\n'));
+    next.and_then(|_| spans.iter().find(|(_, x, y)| *x == at && at < *y)).or(before).or(spans.first())
 }
 
 /// Runs `f`, whose commands edit `item`'s document, as one change and one undo step.
@@ -268,11 +271,11 @@ pub(super) fn pasted(
 }
 
 /// Puts `f` at byte `at` of the story's text, in the frame `w` is the text of or, for a story, in
-/// the frame that holds the character before it, with `text.editRange` ([`pasted`]).
+/// the frame that takes it ([`taking`]), with `text.editRange` ([`pasted`]).
 fn insert(h: &Host, w: &Whole, at: usize, f: TypeFragment) -> std::result::Result<(), HostError> {
     let params = with_doc(h, w.item.doc, |_, st| {
         let spans = frame_spans(st, &w.frames);
-        let target = if w.story { taking(&spans, at) } else { spans.iter().find(|(id, ..)| *id == w.item.id) };
+        let target = if w.story { taking(&spans, &w.index.text, at) } else { spans.iter().find(|(id, ..)| *id == w.item.id) };
         let &(id, x, _) = target?;
         let at = at.checked_sub(x)?;
         pasted(st, &w.frames, id, (at, at), f, &[]).map(|(params, _)| params)
