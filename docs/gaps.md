@@ -614,7 +614,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   the composer choice and diacritic positions in `.ai`, EPS and PDF files.
 - **Missing, advanced type:** the Mojikumi Settings dialog (custom mojikumi sets are done through commands and the
   Paragraph panel's menu), import and export of `.mjk` files, and the TsumeGumi and BetaGumi presets; the Retype
-  panel's scan mode and its script menu; and Retype recognition depth. Retype (#4934) lists the exactly matching
+  panel's scan mode; and Retype recognition depth. Retype (#4934) lists the exactly matching
   fonts, installed fonts not yet loaded included, near matches from loaded fonts, and fonts for readable lettering in
   a placed image; `type.retype` takes near matches within a tolerance and words outlined as one compound path, in
   installed fonts not yet loaded too, and the text in a selected placed image when its letters stand apart, dark on a
