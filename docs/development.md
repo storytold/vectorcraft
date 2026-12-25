@@ -553,6 +553,28 @@ A test can hold a part of the background work with a gate, such as `let gate = s
 
 The rule knows the gates listed in `GATES` of `xtask/src/test_lint/held_wait.rs`, each with the call that waits for its work: `gated()` with `join()`, `HeldLoad::new` with `finish_plugin_loads()`, `Gate::close` with `wait_link_scan()` and `shut_gate()` with `settle()`. Add a new gate there. It does not report a wait in a function that the test calls, a wait in a closure, a wait after the test passes the gate or a clone of it to other code, or a wait after the block that has the gate. It cannot tell when the held work starts, or which session does it: move a wait that comes before the held work above the `let`, and write `// test-lint: allow held-wait <reason>` above a wait of another session.
 
+### Comparisons that a test does not hold
+
+A save in place compares the document's file on a thread. In a UI test, `app.saves.hold_answers = true` keeps the thread's answer to the next save or pick until the test calls `wait_for_checks`. With `app.saves.hold_answers = false`, the thread can answer before the test reads `io::save::checking(&app, uid)`, so a test that asserts that the comparison is still pending fails on some runs. The lint also fails on a hit of `unheld-answer`, which reports such an assertion. Set `hold_answers = true` before each save or pick whose comparison has to stay pending, and call `wait_for_checks` after the assertion.
+
+The rule reads the block that turns `hold_answers` off, up to the next assignment of it or the next `wait_for_checks` or `wait_for_answers`, and only the reads that come after another call there. It does not report a read that has to be false, as in `assert!(!pending)`, a test that never sets `hold_answers`, or a block that sets it to another value earlier. When the comparison cannot answer early for another reason, write `// test-lint: allow unheld-answer <reason>` on the line above the read.
+
+### Refusals in a loop over commands
+
+A test can run several commands from a list, each with parameters that work, and check in the same loop that all of them refuse a bad value. `assert!(s.execute(cmd, &json!({"patterns": "no"})).is_err())` does not check that when one of the commands also needs a `width`: the command is refused because the width is missing, and the check passes even when the command ignores `patterns`. The lint also fails on a hit of `bare-refusal`, which reports a refusal whose `json!` has a parameter that no row of the list has and lacks one that a row has. Clone the parameters of the row and change only the one that has to be refused:
+
+```rust
+let mut bad = p.clone();
+bad["patterns"] = json!("no");
+assert!(s.execute(cmd, &bad).is_err(), "{cmd}");
+```
+
+The rule reads lists written in the test whose rows give the command's id and its parameters, and refusals that the test or a function of the file checks only with `assert!(….is_err())`. It does not report a test that reads the error with `unwrap_err()`, a call that also takes the parameters of the row, a function that adds the bad parameter to others, or a `json!` that has only parameters of the rows, which can be there to check a missing one. When every command of the list works without parameters, write `// test-lint: allow bare-refusal <reason>` on the line above the refusal.
+
+### Controls a test finds by name
+
+egui keeps the nodes of an accessibility tree in a hash map and lists them in the order of the map. When a dialog and the panel under it both have a control named `Continue`, `nodes.iter().rfind(|(_, n)| n.label() == Some("Continue"))` finds either of them, and not always the one drawn last. The lint also fails on a hit of `last-by-name`, which reports a `rfind`, `rposition`, `last()`, `next_back()`, `pop()`, or a `rev()` before a `find`, that takes a control by its label from the nodes, from a local with a list of them, or from a function of the file that lists them. Look for the control among the nodes inside the dialog, or keep the controls of the name in a local and assert that there is one: `assert_eq!(found.len(), 1)`. The rule does not report a pick by place or size, such as a `max_by`, a list that the test or the function sorts, a function that goes from one control to its `children()`, or a `find` from the front. Write `// test-lint: allow last-by-name <reason>` on the line above the call when it does not matter which control the test takes.
+
 ### Values, messages and frames a test loses
 
 The lint also fails on a hit of these three rules:
