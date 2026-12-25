@@ -597,6 +597,33 @@ fn move_anchors_refuses_a_bad_with() {
     }
 }
 
+/// A command that runs while something else is previewed is refused a locked path in `with`.
+#[test]
+fn a_locked_path_in_with_is_refused_while_a_preview_is_open() {
+    let (mut s, ids) = map();
+    run(&mut s, "layer.setProps", json!({"id": ids[2], "locked": true}));
+    run(&mut s, "select.anchors", json!({"id": ids[0], "anchors": [[0, 2]], "mode": "set"}));
+    let before = document(&s);
+    s.begin_interaction("Opacity").unwrap();
+    let p = json!({"dx": 20, "dy": 30, "with": [{"id": ids[2], "anchors": [[0, 1]]}]});
+    let error = s.execute("path.moveAnchors", &p).unwrap_err().to_string();
+    assert!(error.contains("is locked, hidden"), "{error}");
+    assert_eq!(document(&s), before);
+}
+
+/// An edge picked in one shape with Direct Selection is picked in both by a click with Shared Points.
+#[test]
+fn a_click_on_an_edge_picked_in_one_shape_picks_it_in_both() {
+    let (mut s, ids) = map();
+    s.select_tool("directSelection", view()).unwrap();
+    click(&mut s, (200.0, 150.0), Mods::default());
+    assert_eq!(s.doc().unwrap().selection.segments.len(), 1);
+    s.select_tool("sharedPoints", view()).unwrap();
+    click(&mut s, (200.0, 150.0), Mods::default());
+    let segments = &s.doc().unwrap().selection.segments;
+    assert_eq!((segments.get(&ids[0]), segments.get(&ids[1])), (Some(&[(0, 1)].into()), Some(&[(0, 3)].into())));
+}
+
 /// `path.reshapeSegment` bends the segments `with` lists with its own, each once, in one undo step.
 #[test]
 fn reshape_segment_bends_the_segments_listed_once() {

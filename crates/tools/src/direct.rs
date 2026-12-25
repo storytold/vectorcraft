@@ -2675,7 +2675,8 @@ impl DirectSelectionTool {
                     let toggle = Action::Exec("select.segments".into(), json!({"id": h.leaf.0, "segments": [[s.si, s.seg]], "mode": "toggle"}));
                     std::iter::once(toggle).chain(shared::toggle_segments(cx, h.leaf, &with, selected)).collect()
                 } else if selected {
-                    vec![]
+                    // Picked in this path alone, as by Direct Selection, the segment is picked in the others too.
+                    shared::toggle_segments(cx, h.leaf, &with, false)
                 } else {
                     Self::select_segment(h.leaf, (s.si, s.seg), &with)
                 };

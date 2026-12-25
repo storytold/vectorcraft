@@ -449,7 +449,7 @@ pub(super) fn listed_with<T>(
             if in_scope(id) && !super::select::locked_guide_path(&st.doc, id, s.menu.guides_locked) {
                 out.push((id, item));
                 kept.push(w.clone());
-            } else if st.interaction.is_none() {
+            } else if !s.previewing {
                 return Err(bad(cmd, format!("with[{i}]: object {id} is locked, hidden or outside the isolated object")));
             }
         }
