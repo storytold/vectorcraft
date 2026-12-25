@@ -11438,7 +11438,8 @@ fn a_mask_stays_when_its_instances_art_style_does_not_fit() {
     let rounded = fx("stylize.roundCorners", serde_json::json!({"radius": 1.0}));
     // An instance takes one object without its style and three with it. Its symbol's art, which the
     // rounded corners leave in its place, takes one object more with the style: the instance itself.
-    for (effect, spare) in [(drop_shadow(), 2), (rounded, 1)] {
+    // With less room than that, the art goes before the definition, which nothing uses then.
+    for (effect, spare) in [(drop_shadow(), 2), (rounded, 3)] {
         let what = effect.id.clone();
         let mut doc = one_swatch_document(200.0, 100.0);
         two_leaves(&mut doc);
@@ -11456,6 +11457,44 @@ fn a_mask_stays_when_its_instances_art_style_does_not_fit() {
             let back = crate::ai_alone(&out.program).unwrap().0;
             assert!(back.layers[0].children().unwrap()[0].extras().mask.is_some(), "{what}, {less} less");
         }
+    }
+}
+
+/// A symbol instance that no art style would hold, with a Gaussian Blur, or isolated or a scaled
+/// rounded rectangle and written as its art, gives the effects' warning alone when its file has room
+/// for just its objects: the limit leaves nothing out.
+#[test]
+fn an_instance_without_an_art_style_gives_no_limit_warning() {
+    let blur = fx("blur.gaussian", serde_json::json!({"radius": 2.0}));
+    for (what, effect) in [("blurred", blur), ("isolated", drop_shadow()), ("scaled", drop_shadow())] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let mut art = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+        if what == "scaled" {
+            let live = vectorcraft_doc::LiveShape::Rectangle {
+                w: 10.0,
+                h: 10.0,
+                radii: [2.0; 4],
+                kinds: Default::default(),
+                radii_relative: false,
+                xf: Affine::IDENTITY,
+            };
+            art.kind = NodeKind::Path { path: live.to_path(), rule: FillRule::NonZero, live: Some(Box::new(live)), clipping: false, guide: false };
+        }
+        doc.symbols.push(Symbol { dynamic: false, name: "Leaf".into(), art: Arc::new(art) });
+        let scale = if what == "scaled" { 2.0 } else { 1.0 };
+        let mut n = instance(&mut doc, "Leaf", Affine::new([scale, 0.0, 0.0, scale, 50.0, 50.0]));
+        n.appearance = Appearance { effects: vec![effect], ..Appearance::default() }.into();
+        n.isolate = what == "isolated";
+        put(&mut doc, n);
+        let all = export_ai_editing(&doc, &opts()).unwrap();
+        let read = crate::import::objects_read(&all.program).unwrap();
+        let out = export_within(&doc, &opts(), read).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{what}: {:?}", out.warnings);
+        let program = shown(&out.program);
+        assert_eq!(own_styles(&program), 0, "{what}");
+        assert!(!program.contains("(Anon "), "{what}: a style nothing uses");
+        assert_eq!(crate::import::objects_read(&out.program).unwrap(), read, "{what}");
     }
 }
 
@@ -17229,6 +17268,38 @@ fn warped_images_past_the_readers_checks_are_written_as_their_drawn_look() {
     assert!(warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{warnings:?}");
     assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
     assert!(!notes.iter().any(|n| n.contains("drawn look") || n == crate::import::ENVELOPE_DRAWN), "{notes:?}");
+}
+
+/// Art that is taken out again gives back the check that an image with a Warp in it took: with one
+/// check left, an image after an opacity mask that doesn't fit in the object limit keeps its Warp.
+#[test]
+fn a_warped_image_in_art_taken_out_gives_its_check_back() {
+    // GUARDS: the image in the mask kept its check, and the image after it lost its Warp.
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let mut doc = one_swatch_document(200.0, 100.0);
+    for _ in 0..crate::import::ENVELOPE_CHECKS - 1 {
+        let points = [(30.0, 10.0), (170.0, 0.0), (30.0, 90.0), (170.0, 90.0)].map(kurbo::Point::from).to_vec();
+        let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+        let envelope = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
+        put(&mut doc, envelope);
+    }
+    let arc = || vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+    // The mask takes more objects than the image after it, which then has room without the mask.
+    let mut art = vec![warped_photo(&mut doc, arc())];
+    art.extend((0..3).map(|i| square(&mut doc, Rect::new(f64::from(i) * 10.0, 10.0, f64::from(i) * 10.0 + 8.0, 40.0), LEAF)));
+    let art = group(&mut doc, art, false);
+    let mut masked = square(&mut doc, Rect::new(10.0, 10.0, 110.0, 90.0), LEAF);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    put(&mut doc, masked);
+    let read = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    let photo = warped_photo(&mut doc, arc());
+    put(&mut doc, photo);
+    let out = export_within(&doc, &opts(), read - 1).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{:?}", out.warnings);
+    // With the mask written, the image after it is past the checks.
+    let all = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(all.warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{:?}", all.warnings);
 }
 
 /// An image with a Warp whose pixels can't be read is written as its gray outline, which the reader

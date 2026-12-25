@@ -867,6 +867,7 @@ impl<'a> Reader<'a> {
         let space = self.space();
         self.note_brushes_kept();
         let pages = self.pages_in_doc();
+        let layers_show = self.shown();
         let Some(f) = self.frames.last_mut() else { return };
         let n = f.children.len();
         let (Some(object), Some(look)) = (n.checked_sub(1).and_then(|i| f.children.get(i)), n.checked_sub(2).and_then(|i| f.children.get(i))) else {
@@ -987,11 +988,13 @@ impl<'a> Reader<'a> {
         if let Some(appearance) = appearance {
             let Some(mut object) = f.children.pop() else { return };
             let Some(look) = f.children.pop() else { return };
-            let left_out = look.visual_bounds().filter(|_| !hidden && object.visible && look.visible);
+            // A look in a hidden layer draws nothing on the page.
+            let look_shows = layers_show && !hidden && look.visible;
+            let left_out = look.visual_bounds().filter(|_| look_shows && object.visible);
             if let Some(b) = left_out {
                 self.restyled.push(b);
             }
-            note_instance(&mut self.restyled_instances, &object, !hidden && look.visible);
+            note_instance(&mut self.restyled_instances, &object, look_shows);
             // Warped type is checked against its look once it is laid out. The look stands in for
             // the type only when it holds all that the object draws: not when it draws nothing or
             // draws type of its own.

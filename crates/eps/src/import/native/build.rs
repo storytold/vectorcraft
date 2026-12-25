@@ -326,10 +326,11 @@ fn left_out_of_comparisons(page: Page, mut restyled: Vec<Rect>, placeholders: Ve
     restyled
 }
 
-/// The boxes of `doc`'s symbol instances `ids`, measured by their symbols' art.
+/// The boxes of `doc`'s symbol instances `ids` that show, measured by their symbols' art. An instance
+/// in a hidden layer or group draws nothing on the page, and has none.
 fn instance_boxes(doc: &Document, ids: &[NodeId]) -> Vec<Rect> {
     let symbols = doc.symbol_boxes();
-    ids.iter().filter_map(|id| doc.node(*id)?.visual_bounds_with(&symbols)).collect()
+    ids.iter().filter(|id| doc.is_visible(**id)).filter_map(|id| doc.node(*id)?.visual_bounds_with(&symbols)).collect()
 }
 
 /// A single PDF page capped at the format's 14,400-unit limit, without user-space scaling.
@@ -3668,7 +3669,8 @@ mod candidate_tests {
     }
 
     /// The boxes left out of the comparison for symbol instances read with their art style are those
-    /// of the art their symbols draw where they place it; an id the document lost has none.
+    /// of the art their symbols draw where they place it; an id the document lost has none, and
+    /// neither has an instance in a hidden group or layer.
     #[test]
     fn an_instances_box_is_its_symbols_art_placed() {
         let mut doc = Document::new(100.0, 100.0);
@@ -3683,6 +3685,15 @@ mod candidate_tests {
         for (side, want) in [(b.x0, 37.0), (b.y0, 24.0), (b.x1, 43.0), (b.y1, 36.0)] {
             assert!((side - want).abs() < 1e-6, "{b:?}");
         }
+
+        let (layer, inner, group) = (doc.layers[0].id, doc.alloc_id(), doc.alloc_id());
+        let instance = Node::new(inner, NodeKind::SymbolInstance { symbol: "Box".into(), xf });
+        doc.insert(Some(layer), 0, Node::group(group, vec![Arc::new(instance)])).unwrap();
+        assert_eq!(super::instance_boxes(&doc, &[id, inner]).len(), 2);
+        doc.node_mut(group).unwrap().visible = false;
+        assert_eq!(super::instance_boxes(&doc, &[id, inner]).len(), 1);
+        doc.node_mut(layer).unwrap().visible = false;
+        assert!(super::instance_boxes(&doc, &[id, inner]).is_empty());
     }
 
     /// Symbols drawn ten times as large keep every instance where and as large as it was (on a layer,
