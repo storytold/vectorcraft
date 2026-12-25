@@ -6507,7 +6507,8 @@ through `$`:
   left. An inline graphic shows the symbol of its name in the document it is pasted into, as in the Type Tool, and is an
   empty slot when that document has no such symbol. A text range that starts or ends at the insertion point does
   not take the pasted text in. An insertion point that would be in a text frame that cannot be selected is at the start
-  or the end of the text of the frame that was edited, and the next `paste` goes there. The clipboard holds what was copied
+  or the end of the text of the frame that was edited, and the next `paste` goes there. The current layer stays as it is
+  when the insertion point comes to be in a text frame on another layer. The clipboard holds what was copied
   last, objects or characters, and `paste` of other art, artboards or ruler guides runs `edit.paste`, which
   ends the text selection. `cut` and `paste` over a whole story throw `Cannot edit TextFrame` and change nothing when
   one of the text frames that hold its text is hidden, locked or on a locked artboard. Copied and

@@ -21,6 +21,8 @@
 //!   locked or on a locked artboard.
 //! - An insertion point that would be in a text frame that cannot be selected is at the start or
 //!   the end of the text of the frame that was edited.
+//! - The current layer and the highlighted Layers panel rows stay as they are when the insertion
+//!   point comes to be in another text frame, which is then selected in place of the one before.
 
 use std::collections::HashSet;
 
@@ -30,7 +32,7 @@ use vectorcraft_doc::text::INLINE_CHAR;
 use vectorcraft_js::HostError;
 use vectorcraft_text::edit;
 
-use super::super::{Host, Item, edit_item, ends_run, with_doc};
+use super::super::{Host, Item, edit_item, ends_run, restore_layer, with_doc};
 use super::edits::{Whole, copied, note, pasted, whole};
 use super::selection::{Others, Picked, Reach, current, hold};
 use super::threads::spans_of;
@@ -75,8 +77,10 @@ fn fill(h: &Host, clip: Clipboard) {
 /// Selects the insertion point at byte `at` of the text of `w`'s story: in the text frame `w` is
 /// the text of while it holds that place, else in the frame of the character before it. When that
 /// frame cannot be selected, the insertion point is at the end of the text of `edited` that is
-/// nearer to the place.
+/// nearer to the place. The current layer and the highlighted Layers panel rows stay as they are when
+/// the insertion point comes to be in another frame.
 fn caret(h: &Host, w: &Whole, at: usize, edited: Item) -> Done<()> {
+    let (layer, rows) = with_doc(h, w.item.doc, |_, st| (st.active_layer, st.highlighted_rows()));
     let mut now = whole(h, w.item, w.story)?;
     if !now.story && !(now.before..=now.before + now.index.text.len()).contains(&at) {
         now = whole(h, w.item, true)?;
@@ -88,7 +92,8 @@ fn caret(h: &Host, w: &Whole, at: usize, edited: Item) -> Done<()> {
             hold(h, &last, at, at, Others::Follow)
         }
         held => held,
-    }
+    }?;
+    restore_layer(h, w.item.doc.uid, layer, &rows)
 }
 
 /// Puts `with` in place of the selected characters with one `text.editRange`, and leaves an
