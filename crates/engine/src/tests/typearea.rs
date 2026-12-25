@@ -794,3 +794,66 @@ fn letters_outside_the_frame_are_picked_where_they_paint_in_symbol_art() {
         }
     }
 }
+
+/// A symbol of area type or type on a path alone is picked in the stem of a letter outside the frame
+/// or away from the path, at the edge of its art, and not between the stems: moved, turned or
+/// enlarged, in the art of another symbol and in a Repeat. Letters that only the upright box of a
+/// turned frame holds are picked too when the instance turns the frame back.
+#[test]
+fn letters_at_the_edge_of_a_symbols_art_are_picked() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{RepeatKind, RepeatSpec, Symbol};
+    let mut s = session();
+    let at = json!({"x": 100, "y": 300, "size": 200, "area": {"width": 900, "height": 200}, "text": "HHHH"});
+    let id = id_of(&s.execute("text.create", &at).unwrap());
+    s.execute("text.areaOptions", &json!({"ids": [id.0], "firstBaseline": "fixed", "firstBaselineMin": 0})).unwrap();
+    let area = text(&s, id);
+    let line = id_of(&s.execute("path.create", &json!({"d": "M100 300 L1000 300"})).unwrap());
+    let along = json!({"path": line.0, "mode": "onPath", "text": "HHHH", "size": 200, "at": [100, 300]});
+    let on_path = id_of(&s.execute("text.createInPath", &along).unwrap());
+    let on_path = text(&s, on_path);
+
+    let turn = Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let mut turned = area.clone();
+    turned.transform(turn);
+    let instance = |symbol: &str, xf| NodeKind::SymbolInstance { symbol: symbol.into(), xf };
+    let mirror = |kind| {
+        let source = vec![Arc::new(Node::new(NodeId(9000), kind))];
+        NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Mirror { angle: 90.0, center: Point::new(3000.0, 0.0) }, source })
+    };
+    let (moved, large) = (Affine::translate((30.0, 40.0)), Affine::scale(2.0));
+    let upended = Affine::rotate(std::f64::consts::FRAC_PI_2);
+    // The type, what shows it, and the transform from the type as it is to where it is drawn.
+    let cases = [
+        (&area, instance("Type", moved), moved, "moved"),
+        (&area, instance("Type", large), large, "enlarged"),
+        (&area, instance("Type", upended), upended, "turned"),
+        (&area, instance("Outer", moved), moved * large, "in another symbol"),
+        (&area, mirror(instance("Type", moved)), moved, "in a repeat"),
+        (&on_path, instance("Type", moved), moved, "on a path"),
+        (&turned, instance("Type", turn.inverse()), turn.inverse(), "turned back"),
+    ];
+    for (t, kind, to_doc, what) in cases {
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let glyph = layout.glyphs.iter().find(|g| g.byte == 3).unwrap();
+        let letter = craft_geom::Shape::bounding_box(&glyph.outline);
+        let to_doc = to_doc * t.xf;
+        let (stem, gap) = (to_doc * Point::new(letter.x0 + 8.0, letter.y0 + 20.0), to_doc * Point::new(letter.center().x, letter.y0 + 20.0));
+
+        let mut d = Document::new(1200.0, 1200.0);
+        let type_ = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t.clone())));
+        d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(type_) });
+        let outer = Node::new(d.alloc_id(), instance("Type", large));
+        d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(outer) });
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(id, kind)).unwrap();
+        let shown = d.node(id).unwrap().geometric_bounds_with(&d.symbol_boxes()).unwrap();
+        assert!(!shown.contains(stem), "setup, {what}: outside the box");
+
+        assert_eq!(picked(&d, stem), Some(id), "{what}: in a stem");
+        assert_eq!(picked(&d, gap), None, "{what}: between the stems");
+        let drag = |p: Point| vectorcraft_doc::hit::touched_by_path(&d, &[p, p + craft_geom::Vec2::new(1.0, 1.0)], Default::default());
+        assert_eq!(drag(stem), [id], "{what}: a drag in a stem");
+        assert!(drag(gap).is_empty(), "{what}: a drag between the stems");
+    }
+}

@@ -4543,8 +4543,9 @@ impl FindPart<'_> {
 }
 
 /// What a click at `p` hits of symbol instance `n`'s art where the canvas draws it: its
-/// outlines in Outline view, and in Preview its strokes and the art that the live geometry effects of a
-/// clipping path in it show past the art's box. `None` for an instance of a missing symbol, of a
+/// outlines in Outline view, and in Preview its strokes, the letters that stand out of the frames or
+/// away from the paths of its type, and the art that the live geometry effects of a clipping path in
+/// it show past the art's box. `None` for an instance of a missing symbol, of a
 /// symbol that holds an instance of itself or nests too deep ([`SymbolBoxes::art`]), and of art past
 /// the 9-slice object limit ([`InstanceArt::of`]), when `p` is outside the instance's reach
 /// ([`Node::reach_bounds_with`], with the layers of its art whose Preview is off: [`with_outlined`])
@@ -6122,7 +6123,8 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
                 }
             }
             // A symbol instance is touched by its box, and outside it where the live geometry
-            // effects of a clipping path in its art show the art, or where the geometry effects of
+            // effects of a clipping path in its art show the art, where letters in its art paint
+            // outside their frames or away from their paths, or where the geometry effects of
             // its active fill or stroke reshape the art ([`painted_touches`]). In the art of another
             // instance walked outside that instance's box, it is touched only by its own art
             // ([`ArtOnly`]) and those shapes.
@@ -6240,17 +6242,18 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
     }
     /// Does `probe` touch the art of symbol instance `n` placed as the canvas draws it, as
     /// it touches a group of that art? Only for art whose clipping paths have live geometry effects
-    /// ([`SymbolBoxes::art`]), or for any art while [`ArtOnly`] is on, and only when `probe` meets the
-    /// instance's reach ([`Node::reach_bounds_with`], [`with_outlined`]): elsewhere the art lies
-    /// within the instance's box, except in layers whose Preview is off, which are then touched
-    /// alone ([`outlined_touches`]). Not once the marquee has placed as many objects of symbol art
-    /// as [`ArtWalk`] allows.
+    /// ([`SymbolBoxes::art`]), for art with letters that can paint outside the frames or away from
+    /// the paths of their type ([`SymbolBoxes::letters_leave`]), or for any art while [`ArtOnly`] is
+    /// on, and only when `probe` meets the instance's reach ([`Node::reach_bounds_with`],
+    /// [`with_outlined`]): elsewhere the art lies within the instance's box, except in layers whose
+    /// Preview is off, which are then touched alone ([`outlined_touches`]). Not once the marquee has
+    /// placed as many objects of symbol art as [`ArtWalk`] allows.
     fn instance_art_touches(n: &Node, s: &SymbolBoxes, probe: &Probe, rules: Rules, outline: bool) -> bool {
         let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return false };
         if !s.places_art(symbol) {
             return false;
         }
-        let whole = outline || s.art(symbol).is_some_and(|a| a.reshaped.is_some() || ArtOnly::on());
+        let whole = outline || s.art(symbol).is_some_and(|a| a.reshaped.is_some() || ArtOnly::on()) || s.letters_leave(n);
         if !whole && !s.outlines_a_layer(symbol) {
             return false;
         }

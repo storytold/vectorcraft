@@ -362,11 +362,14 @@ pub(crate) fn presized_bezpath<'a>(paths: impl Iterator<Item = &'a PathData> + C
 impl Node {
     /// How far the letters of the area type and type on a path in this object, at any depth, can
     /// stand from their frames and paths ([`crate::TextObject::letters_past_bounds`]), stretched as
-    /// the cells of the Repeaters in it place them. Type in perspective is left out, as
-    /// [`Self::reach_bounds`] measures it by its frame or path.
+    /// the cells of the Repeaters in it place them. With `symbols` the letters in the art of the
+    /// symbols its instances show count too, stretched as the instances place it. Type and symbols in
+    /// perspective are left out, as [`Self::reach_bounds`] measures them by their frame, path or art
+    /// box.
     pub(crate) fn letters_past_bounds(&self, symbols: Option<&SymbolBoxes>) -> f64 {
         match &self.kind {
             NodeKind::Text(t) if self.projection().is_none() => t.letters_past_bounds(),
+            NodeKind::SymbolInstance { .. } => symbols.map_or(0.0, |s| s.instance_letters_past(self)),
             NodeKind::Repeat(r) => {
                 let past: Vec<f64> = r.repeated().iter().map(|n| n.letters_past_bounds(symbols)).collect();
                 let most = past.iter().copied().fold(0.0, f64::max);
@@ -409,7 +412,10 @@ impl Node {
     /// instance whose art holds a clipping path with live geometry effects also takes in the region
     /// they give it ([`crate::hit::set_clip_region`]): moved with the instance when it only moves its
     /// art, otherwise placed by it and grown by as far as the region reaches past the art, times √2
-    /// and the larger of 1 and the Frobenius norm of the transform's linear part.
+    /// and the larger of 1 and the Frobenius norm of the transform's linear part. An instance whose
+    /// art holds area type or type on a path with letters that stand out of the frame or away from the
+    /// path ([`crate::TextObject::letters_box`]) grows by as far as they can stand from it, times the
+    /// most the instance stretches its art ([`SymbolBoxes::placed_stretch`]).
     pub fn reach_bounds_with(&self, symbols: &SymbolBoxes) -> Option<Rect> {
         symbols.quickly(|| self.reach(Some(symbols)))
     }
@@ -452,13 +458,16 @@ impl Node {
             }
             // The live geometry effects of the clipping paths in the art can draw it past its box,
             // and the box takes in each shape the art paints with the geometry effects of the
-            // instance's own fill or stroke.
+            // instance's own fill or stroke. The visual box holds the frames and paths of the type in
+            // the art, and the letters can stand out of them.
             NodeKind::SymbolInstance { symbol, xf } => {
+                let letters = self.letters_past_bounds(symbols);
+                let drawn = self.visual(symbols).map(|b| b.inflate(letters, letters));
                 let Some((s, art, region)) = symbols.and_then(|s| {
                     let a = s.art(symbol)?;
                     Some((s, a, a.reshaped?))
                 }) else {
-                    return self.with_own_paint(self.visual(symbols), symbols);
+                    return self.with_own_paint(drawn, symbols);
                 };
                 let map = s.document().symbol_slice_map_of(symbol, art.frame, *xf);
                 let placed = if moves_only(*xf) && map.is_none() {
@@ -474,7 +483,7 @@ impl Node {
                     map.map_or_else(|| xf.transform_rect_bbox(all), |m| m.placement_bounds(all)).inflate(grow, grow)
                 };
                 let o = self.appearance.outset();
-                self.with_own_paint(craft_geom::union_opt(self.visual(symbols), self.projected(Some(placed)).map(|b| b.inflate(o, o))), symbols)
+                self.with_own_paint(craft_geom::union_opt(drawn, self.projected(Some(placed)).map(|b| b.inflate(o, o))), symbols)
             }
             // The letters can stand out of area type's frame or away from the path of type on a
             // path, with inline graphics among them whose strokes paint past their room. Type in

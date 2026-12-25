@@ -504,6 +504,27 @@ impl TextObject {
         let l = self.xf.transform_rect_bbox(letters).inflate(o, o);
         Vec2::new((b.x0 - l.x0).max(l.x1 - b.x1).max(0.0), (b.y0 - l.y0).max(l.y1 - b.y1).max(0.0)).hypot()
     }
+    /// Can letters of area type paint outside its frame ([`Self::letters_box`], with
+    /// [`Self::char_paint_reach_local`])? Taken to be so in a frame that is not an upright rectangle in
+    /// text space, whose edges the letters can cross inside its box, and for type on a path with
+    /// letters, which stand beside the path. `false` for point type. Unlike
+    /// [`Self::letters_past_bounds`], the answer is the same however the type is turned.
+    pub(crate) fn letters_leave_frame(&self) -> bool {
+        use craft_geom::Shape;
+        let Some(letters) = self.letters_box() else { return false };
+        match &self.kind {
+            TextKind::Point => false,
+            TextKind::OnPath { .. } => true,
+            TextKind::Area { frame } => {
+                let o = self.char_paint_reach_local();
+                frame.bounds().is_none_or(|b| {
+                    // A rectangle is as large as its box.
+                    let upright = frame.subpaths.len() == 1 && (frame.to_bezpath().area().abs() - b.area()).abs() <= b.area() * 1e-6;
+                    !upright || b.union(letters.inflate(o, o)) != b
+                })
+            }
+        }
+    }
     /// Does it hold text that draws, as far as its ink was measured ([`Self::ink`])? Not empty type,
     /// type of blanks alone, or type none of whose lines fit its frame.
     fn draws_characters(&self) -> bool {
