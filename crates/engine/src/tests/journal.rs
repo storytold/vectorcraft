@@ -2465,6 +2465,68 @@ fn canceling_an_undo_scope_preserves_redo_steps() {
     }
 }
 
+/// A scope whose edits end where they began, ended with [`Session::end_undo_scope_dropping_unchanged`], takes its step
+/// and journal entries with it and brings back the redo steps and the selection. It keeps them when a paint default,
+/// the active paint, the active Appearance row or the settings for new type changed, when it joined an open group and
+/// when an interaction is in progress.
+#[test]
+fn an_undo_scope_that_changed_nothing_leaves_no_step() {
+    let none = json!({});
+    let red_default = json!({"color": "#ff0000", "defaultsOnly": true});
+    let (row, tracking) = (json!({"index": 0}), json!({"tracking": 50}));
+    for (case, meanwhile, dropped) in [
+        ("only the opacity", None, true),
+        ("the selection", Some(("select.none", &none)), true),
+        ("a paint default", Some(("paint.setFill", &red_default)), false),
+        ("the active paint", Some(("paint.toggleActive", &none)), false),
+        ("the active row", Some(("appearance.setActiveItem", &row)), false),
+        ("new type", Some(("text.newTypeStyle", &tracking)), false),
+        ("a joined scope", None, false),
+        ("an interaction", None, false),
+    ] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
+        s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        let st = s.doc().unwrap();
+        let (doc, selection, restores) = (st.doc.clone(), st.selection.clone(), st.history_restores);
+        assert!(!selection.objects.is_empty(), "{case}: the rectangle is selected");
+        let (undo, redo, journal) = (st.history.undo.len(), st.history.redo.len(), s.journal.len());
+
+        if case == "a joined scope" {
+            s.begin_undo_group();
+        }
+        let scope = s.begin_undo_scope().unwrap();
+        for opacity in [50, 100] {
+            s.execute("object.setProps", &json!({"opacity": opacity})).unwrap();
+        }
+        if let Some((command, params)) = meanwhile {
+            s.execute(command, params).unwrap();
+        }
+        if case == "an interaction" {
+            s.begin_interaction("Drag").unwrap();
+        }
+        let kept_paint = (s.paint.clone(), s.fill_active);
+        let entries = s.journal.len();
+        assert!(entries > journal, "{case}");
+        assert_eq!(s.end_undo_scope_dropping_unchanged(scope), dropped, "{case}");
+
+        assert_eq!((s.paint.clone(), s.fill_active), kept_paint, "{case}: the paint state stays");
+        let st = s.doc().unwrap();
+        assert_eq!(st.doc, doc, "{case}");
+        assert_eq!(st.history_restores, restores, "{case}: the content is the same");
+        if dropped {
+            assert_eq!((st.history.undo.len(), st.history.redo.len(), s.journal.len()), (undo, redo, journal), "{case}");
+            assert_eq!(st.selection, selection, "{case}: the selection from before comes back");
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert_ne!(s.doc().unwrap().doc, doc, "{case}: Redo makes the earlier edit again");
+        } else {
+            assert_eq!((st.history.undo.len(), s.journal.len()), (undo + 1, entries), "{case}");
+        }
+    }
+}
+
 #[test]
 fn canceling_an_undo_group_after_undoing_its_edit_preserves_redo_steps() {
     for new_edit in [false, true] {
