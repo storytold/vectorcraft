@@ -2304,6 +2304,45 @@ fn the_width_tools_options_show_the_control_bar() {
     assert_eq!(app.session.tool_id(), "selection");
 }
 
+/// The Width tool's options show the Control bar that Tab hid.
+#[test]
+fn the_width_tools_options_show_the_bar_tab_hid() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let ctx = crate::testing::ui_context();
+    app.ui_ctx = Some(ctx.clone());
+    app.run("file.new", json!({ "width": 200, "height": 200 })).unwrap();
+    app.run("window.dock", json!({})).unwrap();
+    crate::testing::app_frame(&mut app, &ctx, Default::default());
+    assert!(crate::panel_docking::tab_hidden(&app));
+    app.run("tool.options", json!({ "tool": "width" })).unwrap();
+    crate::testing::app_frame(&mut app, &ctx, Default::default());
+    assert!(!crate::panel_docking::tab_hidden(&app));
+}
+
+/// Full Screen Mode hides the Control bar: the Width tool's options show it with their switch, also while Shift+Tab shows
+/// the panels, and running them again leaves it shown.
+#[test]
+fn the_width_tools_options_show_the_bar_in_full_screen() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let switch = |nodes: &[Node]| nodes.iter().any(|node| node.label() == Some("Show a Start Arrow with the Width Tool"));
+    for panels in [false, true] {
+        let mut app = app_with(200, 200);
+        let ctx = reader();
+        app.select_tool("width");
+        app.run("view.screenMode", json!({ "mode": 2 })).unwrap();
+        assert!(!switch(&settled(&mut app, &ctx, 0.0, 900.0)), "the mode hides the bar");
+        if panels {
+            app.run("window.panels", json!({})).unwrap();
+            assert!(!switch(&settled(&mut app, &ctx, 1.0, 900.0)), "Shift+Tab shows the panels alone");
+        }
+        for (time, run) in [(2.0, "first"), (3.0, "second")] {
+            app.run("tool.options", json!({ "tool": "width" })).unwrap();
+            assert!(switch(&settled(&mut app, &ctx, time, 900.0)), "the {run} run, panels shown before: {panels}");
+        }
+        assert_eq!(app.ui.screen_mode, 2, "the mode stays");
+    }
+}
+
 /// A double click on a tool button shows the error of options that can't open, such as the Artboard tool's with no
 /// document; a tool without options shows nothing.
 #[test]

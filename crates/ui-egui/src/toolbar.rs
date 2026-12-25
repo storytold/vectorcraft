@@ -1007,7 +1007,8 @@ pub(crate) fn width_options_off(app: &VectorcraftApp) -> Option<&'static str> {
 }
 
 /// Selects the Width tool and shows its option, Start Arrow, in the Control bar: the bar and its Tool Options group
-/// come back if they are hidden. An error where the bar can't show it ([`width_options_off`]).
+/// come back if they are hidden, and what Tab or Full Screen Mode hides shows. An error where the bar can't show it
+/// ([`width_options_off`]).
 fn show_width_options(app: &mut VectorcraftApp) -> Result<serde_json::Value, String> {
     if let Some(why) = width_options_off(app) {
         return Err(why.into());
@@ -1015,6 +1016,7 @@ fn show_width_options(app: &mut VectorcraftApp) -> Result<serde_json::Value, Str
     app.run("tool.select", json!({ "tool": WIDTH }))?;
     app.ui.control_bar = true;
     app.ui.control_bar_hidden_groups.remove("toolOptions");
+    crate::panel_docking::show_bars(app);
     Ok(json!({ "controlBar": true }))
 }
 

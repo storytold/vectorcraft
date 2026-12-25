@@ -304,6 +304,23 @@ pub(crate) fn show_panels(app: &mut VectorcraftApp) {
     }
 }
 
+/// Shows the main window's Control bar and toolbars where Tab or Full Screen Mode hides them; nothing while they show.
+pub(crate) fn show_bars(app: &mut VectorcraftApp) {
+    if !app.ui.screen_mode().body_only() {
+        if tab_hidden(app) {
+            show_panels(app);
+        }
+        return;
+    }
+    let Some(ctx) = &app.ui_ctx else { return };
+    // The shell does not tell whether Tab already shows the bars in this mode, and one more Tab would hide them. After
+    // the first two toggles the panels differ from the bars, where Tab always shows both.
+    for toggle in [ChromeToggle::ShowPanels, ChromeToggle::PanelsKeepTools, ChromeToggle::Panels] {
+        request_chrome_toggle(ctx, egui::ViewportId::ROOT, toggle);
+    }
+    invalidate_visibility(app);
+}
+
 /// A command queued a visibility change that the next shell pass will apply.
 pub(crate) fn invalidate_visibility(app: &mut VectorcraftApp) {
     app.dock_rt.visibility_pending = true;
