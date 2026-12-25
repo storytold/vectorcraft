@@ -1229,6 +1229,13 @@ fn walk_all(out: &mut Document, nodes: &[Arc<Node>], report: &mut FlattenReport)
 /// layers and opacity masks, the members are looked at the same way. `None` when nothing in `n`
 /// changes; hidden objects and template layers stay as they are.
 fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
+    let checkpoint = report.checkpoint();
+    let result = staged_inner(out, n, report);
+    report.attribute_since(checkpoint, n);
+    result
+}
+
+fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
     if let Some(group) = separate_raster_type_clip(n, report.which) {
         let mut prepared = staged(out, &group, report).unwrap_or(group);
         // Ordinary geometry may still be pending here, including ID-seeded effects.

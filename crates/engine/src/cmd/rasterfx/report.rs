@@ -173,14 +173,15 @@ impl FlattenReport {
     }
 
     /// Give the reductions and lost images recorded since `checkpoint` on pieces the flattening
-    /// made to `original`, a document object (the innermost one, as the walk returns from it).
+    /// made to `original`, a document object (the innermost one, as the walk returns from it). A
+    /// reduction on a piece with the id of `original` but no name takes its name.
     pub fn attribute_since(&mut self, (reductions, lost): (usize, usize), original: &Node) {
         let first_new_id = self.first_new_id;
         if original.id.0 >= first_new_id {
             return;
         }
         for reduction in self.reductions.iter_mut().skip(reductions) {
-            if reduction.id.0 >= first_new_id {
+            if reduction.id.0 >= first_new_id || (reduction.id == original.id && reduction.name.is_none()) {
                 reduction.id = original.id;
                 reduction.name.clone_from(&original.name);
             }
@@ -264,6 +265,27 @@ mod tests {
         let warnings = report.warnings();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains(&format!("object {}", original.id.0)), "{:?}", warnings);
+    }
+
+    /// A piece can keep the id of the object it is made of without its name.
+    #[test]
+    fn an_unnamed_piece_with_the_id_of_its_object_is_reported_under_its_name() {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raster_effects_ppi = 300.0;
+        let id = doc.alloc_id();
+        let other = Node::group(doc.alloc_id(), vec![]);
+        let mut original = Node::group(id, vec![]);
+        original.name = Some("Logo".into());
+        let mut report = FlattenReport::new(Which::All, &doc);
+
+        report.record(&other, &image(150.0));
+        report.record(&Node::group(id, vec![]), &image(72.0));
+        report.attribute_since((0, 0), &original);
+
+        let warnings = report.warnings();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains(&format!("object {}:", other.id.0)), "another object keeps its own: {warnings:?}");
+        assert!(warnings[1].contains(&format!("object {} (Logo):", id.0)), "{warnings:?}");
     }
 
     #[test]
