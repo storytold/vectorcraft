@@ -358,10 +358,11 @@ impl Headless {
             tk = None;
         }
         // An active text edit keeps Backspace and Delete after the pointer has been released.
-        // A busy tool and a tool that claims a specific key also take it before commands.
+        // A busy tool and a tool that claims a specific key with these modifiers also take it before
+        // commands.
         if let Some(k) = tk
             && (self.session.tool_busy()
-                || self.session.tool_claims_key(k, self.view)
+                || self.session.tool_claims_key_with(k, mods, self.view)
                 || matches!(k, ToolKey::Backspace | ToolKey::Delete) && self.session.tool_wants_text())
         {
             let mut out = vec![];

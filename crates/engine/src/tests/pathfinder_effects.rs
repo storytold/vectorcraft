@@ -4,7 +4,7 @@
 use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Knockout, Node, NodeKind};
 
 use crate::cmd::pathops::{node_path, operated_leaves, shape_count, shown_pf_leaves};
 use crate::*;
@@ -842,7 +842,10 @@ fn a_blend_without_3d_faces_stays_apart_when_it_is_taken_apart() {
 }
 
 /// Expanding a blend draws what the blend did, with a 3D effect that builds solids from it and with
-/// one that builds nothing.
+/// one that builds nothing. Expand leaves a knockout group. Where no solids are built, its flat
+/// steps are drawn in erase and add passes, which round a partly covered pixel at most one level
+/// away from the blend, whose opaque steps are drawn over each other. With the knockout off, the
+/// group draws exactly what the blend did.
 #[test]
 fn an_expanded_blend_with_a_3d_effect_draws_as_the_blend() {
     let pixels = |s: &Session| {
@@ -854,8 +857,12 @@ fn an_expanded_blend_with_a_3d_effect_draws_as_the_blend() {
         let id = extruded_blend(&mut s, image);
         let before = pixels(&s);
         run_in_one_step(&mut s, id, "object.blend.expand");
-        assert!(pixels(&s) == before, "image: {image}");
+        assert!(apart(&pixels(&s), &before) <= u8::from(image), "image: {image}");
         assert_eq!(combining(&s), usize::from(!image), "image: {image}: the faces of the solids are combined");
+        if image {
+            edit(&mut s, id, |n| n.knockout = Knockout::Off);
+            assert!(pixels(&s) == before, "the steps are the blend's");
+        }
     }
 }
 
@@ -1026,6 +1033,36 @@ fn expand_envelope_leaves_the_effect_of_type_off_a_clipping_path() {
         let kept: &[&str] = if clips { &["threeD.extrude"] } else { &["threeD.extrude", "pathfinder.intersect"] };
         assert_eq!(listed, kept, "clips: {clips}");
     }
+}
+
+/// Expand Appearance of an envelope in a group with a 3D effect makes the type it bends one shape in a
+/// group, and no two of the objects it leaves have the same id.
+#[test]
+fn expand_appearance_in_a_3d_group_gives_the_shape_of_bent_type_its_own_id() {
+    let mut s = session();
+    let r = s.execute("text.create", &json!({"text": "Hi", "x": 20, "y": 60})).unwrap();
+    let text = NodeId(r["id"].as_u64().unwrap());
+    edit(&mut s, text, |n| {
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        let mut run = t.runs[0].clone();
+        run.style.fill = red();
+        t.runs.push(run);
+    });
+    select(&mut s, &[text]);
+    let r = s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+    let envelope = NodeId(r["id"].as_u64().unwrap());
+    let solid = group(&mut s, &[envelope], "threeD.extrude");
+    let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true };
+    edit(&mut s, envelope, |n| n.appearance.effects.push(moved));
+    select(&mut s, &[envelope]);
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+
+    let (mut paths, mut ids) = (0, std::collections::HashSet::new());
+    node(&s, solid).walk(&mut |n| {
+        paths += usize::from(n.path_data().is_some());
+        assert!(ids.insert(n.id), "{:?} is the id of two objects", n.id);
+    });
+    assert_eq!(paths, 1, "the two runs are one shape");
 }
 
 /// Outline Stroke puts the fill and the outlined stroke of a path in a group, without the path's
