@@ -618,7 +618,7 @@ impl<'p> Builder<'p> {
                 // Another artboard's art ([`Self::shared_pages`]): in the clip group it would stay.
                 // A group the file draws stays whole.
                 run.retain(|n| self.reach(n).is_none_or(|b| touches(b, self.page)));
-                if run.is_empty() {
+                if self.only_unpainted_lines(&run) {
                     continue;
                 }
             }

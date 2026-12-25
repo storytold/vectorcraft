@@ -6,7 +6,7 @@
 use vectorcraft_doc::stroke_geometry::stretched::{FileLine, LINE_OUTLINE, MAX_OUTLINE, MAX_OUTLINED, MEAN_WEIGHTS, stretch};
 
 use super::state::{Builder, line_cap, mean_scale, stroke_layer};
-use super::{Affine, Appearance, AppearanceItem, BezPath, FillLayer, Node, Paint, PathData, StrokeLayer, StrokeProps};
+use super::{Affine, Appearance, AppearanceItem, Arc, BezPath, FillLayer, Node, Paint, PathData, StrokeLayer, StrokeProps};
 use crate::import_text::outlines_glyph;
 
 /// How many objects back the type a line may belong to is looked for.
@@ -117,6 +117,12 @@ impl Builder<'_> {
     /// takes.
     pub(super) fn unpainted_line(&mut self, along: BezPath, st: StrokeLayer) -> Node {
         self.line_outline(&BezPath::new(), Some(along), st)
+    }
+
+    /// Is nothing in `nodes` but lines that paint nothing ([`Self::unpainted_line`]), whose type is
+    /// gone?
+    pub(super) fn only_unpainted_lines(&self, nodes: &[Arc<Node>]) -> bool {
+        nodes.iter().all(|n| self.outlined_lines.contains_key(&n.id) && n.geometric_bounds().is_none())
     }
 
     /// Is the path `along`, drawn next, the outline of a glyph of the type before it, whose glyphs

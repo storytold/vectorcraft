@@ -271,6 +271,29 @@ fn a_glyph_in_a_gap_of_the_dashes_is_stroked_with_its_type() {
     assert!(art.len() == 2 && art[0].appearance.items.is_empty(), "the type and the line of H: {art:?}");
 }
 
+/// Nor is anything left of such a line when its type is on another artboard, in a clip round all of
+/// them that cuts the type.
+#[test]
+fn a_line_that_paints_nothing_leaves_no_clip_without_its_type() {
+    let ai = "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>";
+    let line = outline_under('H', 10.0, 50.0, 2.25);
+    let clipped =
+        format!("q -5 -5 310 110 re W n BT 1 0 0 rg /F1 24 Tf 301 50 Td (H) Tj ET q 2.25 0 0 1 291 0 cm 0 0 1 RG 0.5 w [1 500] 250 d {line}Q Q");
+    let pages = [clipped.clone(), format!("1 0 0 1 -200 0 cm {clipped}")].map(|c| PdfPage {
+        entries: ai.into(),
+        resources: HELVETICA.into(),
+        ..PdfPage::new(100.0, 100.0, &c)
+    });
+    let d = import(&vectorcraft_testkit::pdf::pdf(&pages, None)).unwrap();
+    let mut left = vec![];
+    d.walk(|n| {
+        if !matches!(n.kind, NodeKind::Layer { .. }) {
+            left.push(n.clone());
+        }
+    });
+    assert!(left.is_empty(), "{left:?}");
+}
+
 /// The gradient of such a stroke moves with the page the type is on.
 #[test]
 fn the_gradient_of_a_stretched_stroke_on_type_moves_with_its_page() {

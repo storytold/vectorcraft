@@ -1,6 +1,7 @@
 use std::cell::Cell;
 
 use vectorcraft_doc::cancel;
+use vectorcraft_doc::stroke_geometry::stretched::STROKED_FILL;
 use vectorcraft_text::with_deep_stack;
 
 use super::cid::drawn_paths;
@@ -557,7 +558,7 @@ fn read_opened(
             for (_, art) in &mut parts {
                 art.retain(|n| n.visual_bounds().is_none_or(|r| touches(r, ab)));
             }
-            parts.retain(|(_, art)| !art.is_empty());
+            parts.retain(|(_, art)| !b.only_unpainted_lines(art));
         }
         // Viewers show a page through its crop box, so art reaching past it (a mock-up backdrop
         // around the page, say) never showed. A clip to the page box that the file states is
@@ -735,9 +736,10 @@ fn read_opened(
 fn drop_page_fill(parts: &mut Vec<(Option<usize>, Vec<Arc<Node>>)>, page: Rect) {
     let layered = parts.iter().any(|(g, _)| g.is_some());
     let Some((None, art)) = parts.first_mut() else { return };
-    // Not a spot colour: a white ink is art.
+    // Not a spot colour: a white ink is art. So is a shape whose line comes next, as its outline.
     let fill = art.first().is_some_and(|n| {
         layered
+            && n.name.as_deref() != Some(STROKED_FILL)
             && n.blend == BlendMode::Normal
             && white_cover(n, page)
             && n.appearance.fill().is_some_and(|f| matches!(f.paint, Paint::Solid { swatch: None, .. }))
