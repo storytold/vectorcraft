@@ -476,7 +476,8 @@ fn the_shadow_of_an_intertwine_group_is_measured_where_it_is_painted() {
     }
 }
 
-/// Crop Marks draw an Intertwine group with its shadow, and it is measured with both.
+/// Crop Marks draw an Intertwine group with its shadow, and it is measured with its shadow. The marks
+/// count only in an image, as for any other object: outside one they are around the measured art.
 #[test]
 fn an_intertwine_group_with_crop_marks_is_measured_with_its_shadow() {
     for image in [false, true] {
@@ -491,7 +492,12 @@ fn an_intertwine_group_with_crop_marks_is_measured_with_its_shadow() {
         let (plain, shadowed) = (made(std::slice::from_ref(&marks)), made(&[shadow(0.0, 60.0), marks.clone()]));
         // The shadow ends at y 230, 60 pt under the squares and below the marks.
         assert!(plain.1.y1 < 220.0 && shadowed.1.y1 > 229.0, "image {image}: painted {:?}, without the shadow {:?}", shadowed.1, plain.1);
-        assert!(shadowed.0.y1 > 229.0 && shadowed.0.contains_rect(shadowed.1.inflate(-1.0, -1.0)), "image {image}: measured {:?}", shadowed.0);
+        if image {
+            assert!(shadowed.0.y1 > 229.0 && shadowed.0.contains_rect(shadowed.1.inflate(-1.0, -1.0)), "the image: measured {:?}", shadowed.0);
+        } else {
+            let unmarked = made(&[shadow(0.0, 60.0)]).1;
+            assert!(near(shadowed.0, unmarked, 1.5), "measured {:?}, painted without the marks {unmarked:?}", shadowed.0);
+        }
     }
 }
 
