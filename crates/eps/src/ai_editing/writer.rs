@@ -997,7 +997,8 @@ impl<'a> Writer<'a> {
     /// charged since, the mesh patches and piece stops its gradients used, the objects counted as
     /// written with their graphic style or a brush, the reader's work comparing the colors of brushed
     /// paths ([`Self::compare_back`]) and its checks ([`Self::checks_left`]), the image data of images
-    /// with Transforms or a Warp ([`Self::image_shape_bytes`]) and the document's own meshes
+    /// with Transforms or a Warp ([`Self::image_shape_bytes`]), whether that data left another image no
+    /// room for its effects ([`Self::image_effects_short`]) and the document's own meshes
     /// ([`Self::own_meshes`]) are given back, except those of the definitions written since,
     /// and the images `lines` marks are emptied (the others keep their indices) and no longer count
     /// in [`Self::payload_bytes`]. An image whose whole copies are all among them is no longer

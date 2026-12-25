@@ -18280,6 +18280,55 @@ fn a_transformed_image_in_a_cut_group_counts_once_against_a_shadow() {
     }
 }
 
+/// An image with a shadow in an opacity mask in a group that the object limit cuts has no room for its
+/// shadow beside a small image's Transform while the group is written with its style, and has that room
+/// once the group is written without it. The shadow and the Transform both stay live.
+#[test]
+fn a_shadowed_image_in_a_cut_group_leaves_another_image_its_transform() {
+    let put_small = |doc: &mut Document| {
+        let small = warped_photo(doc, vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))]);
+        put(doc, small);
+    };
+    let put_group = |doc: &mut Document| {
+        let mut large = speckled_photo(doc);
+        large.appearance.effects = vec![drop_shadow()];
+        let mut members = vec![masked_square(doc, large)];
+        for i in 0..6 {
+            let x = 80.0 + 20.0 * f64::from(i);
+            members.push(square(doc, Rect::new(x, 10.0, x + 10.0, 20.0), SKY));
+        }
+        let mut g = group(doc, members, false);
+        g.appearance.effects = vec![drop_shadow()];
+        put(doc, g);
+    };
+    let within = |doc: &Document, limit: usize, max: usize| {
+        let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
+        let out = export_within(doc, &opts(), max);
+        writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+        out.unwrap().program
+    };
+    let objects = |doc: &Document, limit: usize| crate::import::objects_read(&within(doc, limit, crate::import::MAX_EDITING_OBJECTS)).unwrap();
+    // The image data of each image. The mask is written with the drawn look of the group and with the
+    // group itself, where the large image would be in the data three times with its shadow.
+    let (large, small) = (SPECKLED_WHOLE - 2, 8 * 8 * 3 + 2);
+    let new = || one_swatch_document(260.0, 200.0);
+    let (empty, mut moved, mut grouped, mut doc) = (new(), new(), new(), new());
+    put_small(&mut moved);
+    put_group(&mut grouped);
+    put_small(&mut doc);
+    put_group(&mut doc);
+    // Two objects too few for the group with its style.
+    let max = objects(&moved, 4 * large) + objects(&grouped, 3 * large - 1) - objects(&empty, 4 * large) - 2;
+    // Room for the large image three times with the small one once, not twice.
+    let (back, _) = crate::ai_alone(&within(&doc, 3 * large + small + small / 2, max)).unwrap();
+    let mut kept = vec![];
+    vectorcraft_doc::swatches::walk_with_masks(&back.layers[0], &mut |n| {
+        let what = if matches!(n.kind, NodeKind::Image(_)) { "image" } else { "other" };
+        kept.extend(n.appearance.effects.iter().map(|e| format!("{what} {}", e.id)));
+    });
+    assert_eq!(kept, ["image distort.transform", "image stylize.dropShadow"], "{:#?}", lines(&back));
+}
+
 /// An image with a Transform is written moved, without a live Transform, when the object limit has
 /// no room for its drawn look's group, the clipping group of the moved image in it, with its path and
 /// its image, and the image itself.
