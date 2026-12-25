@@ -65,8 +65,13 @@ pub struct TileWriter {
     /// The most bands of one color a linear or radial gradient, or each quadrant of a diamond one, is
     /// written as, none thinner than [`MIN_GRADIENT_BAND`]; 0 for a writer of smooth gradients.
     pub gradient_bands: usize,
-    /// The bands of an overprinting gradient once for each ink it uses.
-    pub bands_by_ink: bool,
+    /// The bands, wedges and quadrants of an overprinting gradient once for each ink it uses.
+    pub gradients_by_ink: bool,
+    /// Art in an overprinting solid process color once for each process ink of the color, for a format
+    /// without color spaces that hold several inks.
+    pub solids_by_ink: bool,
+    /// All of the tile's art overprints: that of a tile in a fill that does.
+    pub overprinting: bool,
     /// How the strokes of characters are written where type is its outlines.
     pub type_strokes: TypeStrokes,
     /// How many times its stored size a tile is drawn at ([`Self::drawn_under`]), for the pieces that
@@ -121,6 +126,12 @@ fn color_levels(a: &Color, b: &Color) -> usize {
     let inks = |c: &Color| c.to_cmyk_managed(Intent::default());
     let change = most(&a.to_rgb(), &b.to_rgb()).max(most(&inks(a), &inks(b)));
     (f64::from(change) * 255.0).ceil().clamp(1.0, 255.0) as usize
+}
+
+/// How many of the four process inks the CMYK colors `inks` use.
+fn process_inks(inks: impl Iterator<Item = [f32; 4]>) -> usize {
+    let inks: Vec<_> = inks.collect();
+    (0..4).filter(|&i| inks.iter().any(|ink| ink[i] > 0.0)).count()
 }
 
 /// A pattern of dashes starts at the start of the path when its offset is shorter than this.
@@ -231,8 +242,8 @@ pub fn type_beside_text(
         }
         if !run.style.fill.is_none() {
             drawn.apply_affine(t.xf);
-            let fill = laid_out(&run.style.fill, layout.bounds, t.xf);
-            placed.extend(piece(&drawn, vec![AppearanceItem::Fill(FillLayer::new(fill))]));
+            let fill = FillLayer { overprint: run.style.overprint_fill, ..FillLayer::new(laid_out(&run.style.fill, layout.bounds, t.xf)) };
+            placed.extend(piece(&drawn, vec![AppearanceItem::Fill(fill)]));
         }
         if run.style.has_stroke() {
             let mut stroke = run.style.stroke_layer();
@@ -359,8 +370,18 @@ impl TileWork {
                     Some(Size::Over(size)) => most.max(size.saturating_mul(2)).min(self.left),
                     _ => most,
                 };
-                let mut measure =
-                    Measure { doc, writer, brush_art, type_art, left: up_to, copies: live::MAX_GENERATED, nest: 0, inlines: 0, scaled: false };
+                let mut measure = Measure {
+                    doc,
+                    writer,
+                    brush_art,
+                    type_art,
+                    left: up_to,
+                    copies: live::MAX_GENERATED,
+                    nest: 0,
+                    inlines: 0,
+                    brush_overprints: false,
+                    scaled: false,
+                };
                 let size = tile_size(def, &mut measure);
                 if measure.scaled {
                     self.scaled.insert(pattern.clone());
@@ -401,6 +422,9 @@ struct Measure<'a> {
     nest: u32,
     /// Those of them that are inline graphics.
     inlines: u32,
+    /// Whether the brush art being measured is that of an overprinting stroke, which all of it overprints
+    /// with.
+    brush_overprints: bool,
     /// Whether it came to [`TypePieces::in_type`] or a gradient written in bands.
     scaled: bool,
 }
@@ -440,7 +464,7 @@ impl Measure<'_> {
                 self.group_paint(n)
             }
             NodeKind::Text(t) => {
-                if !self.take(t.runs.iter().map(|r| r.text.len()).sum()) {
+                if !self.take(t.runs.iter().map(|r| r.text.len() * self.solid_passes(&r.style.fill, r.style.overprint_fill)).sum()) {
                     return false;
                 }
                 // The outlines leave out the inline graphics.
@@ -578,7 +602,8 @@ impl Measure<'_> {
                 let written = stroke::written_slices_placed(&path, FillRule::NonZero, st, &[], Affine::scale(scale));
                 let size = |(shape, paint): &(BezPath, Paint)| {
                     let area = shape.bounding_box();
-                    (1 + shape.elements().len()).saturating_add(self.band_points(paint, area, area, st.overprint))
+                    let shapes = (1 + shape.elements().len()).saturating_mul(self.solid_passes(paint, st.overprint));
+                    shapes.saturating_add(self.band_points(paint, area, area, st.overprint))
                 };
                 written.map_or(0, |written| written.slices.iter().map(size).fold(0, usize::saturating_add))
             });
@@ -689,15 +714,51 @@ impl Measure<'_> {
             // The padding past each end is a shape too.
             segments.iter().map(of).fold(2, usize::saturating_add)
         };
-        let passes = if overprint && self.writer.bands_by_ink {
-            let inks: Vec<_> = stops.iter().map(|(_, c, _)| c.to_cmyk_managed(Intent::default())).collect();
-            let spots = spots.iter().filter(|name| name.as_str() != REGISTRATION).count();
-            ((0..4).filter(|&i| inks.iter().any(|ink| ink[i] > 0.0)).count() + spots).max(1)
-        } else {
-            1
-        };
         // A band is an object of four points.
-        lengths.into_iter().map(bands).fold(0, usize::saturating_add).saturating_mul(5 * passes)
+        lengths.into_iter().map(bands).fold(0, usize::saturating_add).saturating_mul(5 * self.gradient_passes(&gradient, overprint))
+    }
+
+    /// Whether art marked to overprint, or not (`overprint`), does where it is written: it also takes it
+    /// from the fill its tile is in and from the stroke whose brush art it is.
+    fn overprints(&self, overprint: bool) -> bool {
+        overprint || self.brush_overprints || self.writer.overprinting
+    }
+
+    /// How many times a gradient like `gradient` is written: once for each ink with
+    /// [`TileWriter::gradients_by_ink`] where it overprints ([`Self::overprints`]).
+    fn gradient_passes(&self, gradient: &Gradient, overprint: bool) -> usize {
+        if !self.writer.gradients_by_ink || !self.overprints(overprint) {
+            return 1;
+        }
+        let cmyk = |c: &Color| c.to_cmyk_managed(Intent::default());
+        let in_process = || process_inks(gradient.expanded_stops().iter().map(|(_, c, _)| cmyk(c))).max(1);
+        let names = self.spot_names(gradient);
+        let spots = names.iter().filter(|name| name.as_str() != REGISTRATION).count();
+        // Only stops mixed the Classic way are written in their spot inks.
+        if spots == 0 || !gradient.method.is_classic() {
+            return in_process();
+        }
+        // A spot ink's stop prints no process inks but the plates it has.
+        let process = process_inks(gradient.stops.iter().map(|s| match s.swatch.as_deref() {
+            Some(REGISTRATION) => [1.0; 4],
+            Some(name) if names.contains(name) => s.plates.unwrap_or_default(),
+            _ => cmyk(&s.color),
+        }));
+        // One that mixes both is in process colors without the color spaces that hold several inks.
+        if process > 0 && self.writer.solids_by_ink { in_process() } else { process + spots }
+    }
+
+    /// How many times art in `paint` is written: once for each process ink of a solid color with
+    /// [`TileWriter::solids_by_ink`] where it overprints ([`Self::overprints`]). Spot inks and paints of
+    /// other kinds are written once.
+    fn solid_passes(&self, paint: &Paint, overprint: bool) -> usize {
+        match paint {
+            Paint::Solid { color, swatch, .. } if self.writer.solids_by_ink && self.overprints(overprint) => {
+                let spot = swatch.as_deref().is_some_and(|name| name == REGISTRATION || self.doc.swatch(name).is_some_and(|w| w.spot));
+                if spot { 1 } else { process_inks(std::iter::once(color.to_cmyk_managed(Intent::default()))).max(1) }
+            }
+            _ => 1,
+        }
     }
 
     /// The spot swatches that the stops of `gradient` are linked to: all of the document's for one linked
@@ -728,13 +789,19 @@ impl Measure<'_> {
                 // No more pieces are made once nothing is left, so one more than fits is asked for.
                 let mut left = self.left.saturating_add(1);
                 if let Some(pieces) = (self.brush_art)(Some(&path), st, &mut left) {
-                    if left == 0 || !pieces.iter().all(|piece| self.node(piece, true)) {
+                    let outer = std::mem::replace(&mut self.brush_overprints, st.overprint);
+                    let fits = left > 0 && pieces.iter().all(|piece| self.node(piece, true));
+                    self.brush_overprints = outer;
+                    if !fits {
                         return false;
                     }
                     continue;
                 }
             }
+            // The slices of a gradient along or across a stroke are counted with the stroke.
+            let sliced = self.writer.clipped_strokes && matches!(item, AppearanceItem::Stroke(st) if st.path_gradient().is_some());
             let pieces = match item.paint() {
+                _ if sliced => 0,
                 // A wedge is an object of at least three points.
                 Paint::Gradient(g) if self.writer.conic_wedges > 0 && g.gradient.kind == GradientKind::Conic => {
                     g.gradient.conic_wedge_count(self.writer.conic_wedges).saturating_mul(4)
@@ -747,12 +814,17 @@ impl Measure<'_> {
                 _ => 0,
             };
             self.scaled |= self.writer.gradient_bands > 0 && matches!(item.paint(), Paint::Gradient(_));
-            let pieces = pieces.saturating_add(self.item_bands(n, item));
+            let passes = match item.paint() {
+                Paint::Gradient(g) if pieces > 0 => self.gradient_passes(&g.gradient, item.overprint()),
+                _ => 1,
+            };
+            let pieces = pieces.saturating_mul(passes).saturating_add(self.item_bands(n, item));
             let more = match item {
                 AppearanceItem::Stroke(st) => self.stroke_points(n, st),
                 AppearanceItem::Fill(_) => 0,
             };
-            if !self.take(points.saturating_add(more).saturating_add(pieces)) {
+            let shapes = points.saturating_add(more).saturating_mul(self.solid_passes(item.paint(), item.overprint()));
+            if !self.take(shapes.saturating_add(pieces)) {
                 return false;
             }
         }

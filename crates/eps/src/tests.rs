@@ -871,6 +871,38 @@ fn the_bands_of_a_stepped_gradient_count_toward_the_tiles_limit() {
     }
 }
 
+/// On a page that the output device separates, the art in the tiles of an overprinting pattern fill is
+/// drawn once for each of its inks, though it does not overprint itself, and counts that many times.
+#[test]
+fn art_drawn_in_each_ink_of_an_overprinting_pattern_counts_toward_the_tiles_limit() {
+    let flat = |art: &Paint, overprint: bool, o: &dyn Fn(&Document) -> EpsOptions, limit: usize| {
+        let d = doc_with(|d| {
+            let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), art.clone(), Paint::None, 0.0);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+            let tiled = Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY };
+            let mut n = path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), tiled, Paint::None, 0.0);
+            n.appearance.fill_mut().unwrap().overprint = overprint;
+            vec![n]
+        });
+        let out = crate::scene::Scene::new(&d, &o(&d)).in_rip(true).with_tile_work(limit).run();
+        out.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED)
+    };
+    let level = |level: Level| move |d: &Document| EpsOptions { level, ..opts(d) };
+    let discarded = |d: &Document| EpsOptions { level: Level::Two, overprint: Overprint::Discard, ..opts(d) };
+    let stops = vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 1.0, 0.0, 0.0))];
+    let shaded = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let solid = Paint::solid(Color::cmyk(0.5, 0.5, 0.5, 0.5));
+    // Forty tiles of a square, with about 42 bands for each of the gradient's two inks, where there is
+    // room for 60, or with the square's four points in each of the solid color's four inks.
+    for (name, art, limit) in [("gradient", &shaded, 40 * (6 + 60 * 5)), ("solid", &solid, 40 * 6)] {
+        assert!(!flat(art, false, &level(Level::Two), limit), "{name}");
+        assert!(flat(art, true, &level(Level::Two), limit), "{name}, overprinting");
+        assert!(!flat(art, true, &discarded, limit), "{name}, overprints discarded");
+        assert!(!flat(art, true, &level(Level::Three), limit), "{name}, Level 3");
+        assert!(!flat(art, true, &level(Level::Two), 4 * limit), "{name}, with room");
+    }
+}
+
 /// Type in a pattern's tile that a print job's fonts show counts by its text, and the outlines drawn
 /// beside or instead of it count too: those of characters with a gradient or a stroke, and all of it in
 /// a job without fonts.

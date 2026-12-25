@@ -593,7 +593,80 @@ fn the_bands_of_a_stepped_gradient_count_its_inks() {
     assert_eq!(of(Some("White Ink"), white, false, stepped(1024)), 6 + 257 * 5);
     assert_eq!(of(Some("Process"), white, false, stepped(1024)), 6 + 3 * 5);
     let inks = [Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 1.0, 0.0, 0.0)];
-    let by_ink = TileWriter { bands_by_ink: true, ..stepped(8) };
+    let by_ink = TileWriter { gradients_by_ink: true, ..stepped(8) };
     assert_eq!(of(None, inks, false, by_ink), 6 + 10 * 5);
     assert_eq!(of(None, inks, true, by_ink), 6 + 2 * 10 * 5, "cyan and magenta");
+    assert_eq!(of(None, inks, false, TileWriter { overprinting: true, ..by_ink }), 6 + 2 * 10 * 5, "in a fill that overprints");
+}
+
+/// The art of a tile in a fill that overprints counts once for each ink where the writer writes it so,
+/// whatever it says itself: the wedges and quadrants of gradients, solid process colors, the art of
+/// brushed strokes and the characters of type. The other fills of the pattern are counted apart.
+#[test]
+fn a_tile_counts_its_inks_as_its_fill_overprints() {
+    let mut doc = Document::new(100.0, 100.0);
+    doc.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::BLACK), global: true, spot: true });
+    let (cyan, magenta) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    let shaded = |kind: GradientKind| {
+        let stops = vec![GradientStop::new(0.0, cyan), GradientStop::new(1.0, magenta)];
+        Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(kind, stops))))
+    };
+    let by_ink = TileWriter { gradients_by_ink: true, solids_by_ink: true, conic_wedges: 8, diamond_quadrants: true, ..TileWriter::default() };
+    let over = TileWriter { overprinting: true, ..by_ink };
+    for kind in [GradientKind::Conic, GradientKind::Diamond] {
+        let of = |writer: TileWriter| size(&doc, square(shaded(kind), Paint::None), writer) - 6;
+        assert!(of(by_ink) > 0, "{kind:?}");
+        assert_eq!(of(over), 2 * of(by_ink), "{kind:?}");
+        // One along a stroke is written as its slices, without wedges or quadrants.
+        let along = |writer: TileWriter| {
+            let mut n = square(Paint::None, shaded(kind));
+            n.appearance.stroke_mut().unwrap().gradient_mode = StrokeGradientMode::Along;
+            size(&doc, n, TileWriter { clipped_strokes: true, ..writer })
+        };
+        assert_eq!(along(over), along(TileWriter { conic_wedges: 0, diamond_quadrants: false, ..over }), "{kind:?}");
+    }
+    // Tints of a spot ink are written in that ink alone, whatever its color, and a mix with a process
+    // color in both, or in the process inks of the two colors without a color space for several inks.
+    let to_spot = |start: Color| {
+        let spot = GradientStop { swatch: Some("Ink".into()), ..GradientStop::new(1.0, Color::cmyk(0.0, 0.9, 0.8, 0.1)) };
+        let first = if start == Color::WHITE { GradientStop { tint: 0.0, offset: 0.0, ..spot.clone() } } else { GradientStop::new(0.0, start) };
+        square(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Conic, vec![first, spot])))), Paint::None)
+    };
+    let several = TileWriter { solids_by_ink: false, ..over };
+    for (start, writer, inks) in [(Color::WHITE, over, 1), (Color::WHITE, several, 1), (cyan, several, 2), (cyan, over, 4)] {
+        assert_eq!(size(&doc, to_spot(start), writer), 6 + inks * 8 * 4, "{start:?}, {writer:?}");
+    }
+    let green = Color::cmyk(0.5, 0.0, 0.5, 0.0);
+    let solid = |swatch: Option<&str>| Paint::Solid { color: green, swatch: swatch.map(str::to_string), tint: 1.0 };
+    let of = |swatch: Option<&str>, writer: TileWriter| size(&doc, square(solid(swatch), Paint::None), writer);
+    assert_eq!([of(None, by_ink), of(None, over)], [6, 6 + 4], "the four points in cyan and in yellow");
+    assert_eq!(of(None, TileWriter { solids_by_ink: false, ..over }), 6);
+    assert_eq!(of(Some("Ink"), over), 6, "a spot ink");
+
+    let brushed = |overprint: bool, writer: TileWriter| {
+        let mut n = square(Paint::None, red());
+        let stroke = n.appearance.stroke_mut().unwrap();
+        (stroke.brush, stroke.overprint) = (Some("Three".into()), overprint);
+        size(&doc, n, writer)
+    };
+    assert_eq!(brushed(false, by_ink), 17, "the brush's three squares");
+    assert!(brushed(true, by_ink) > 17, "all of an overprinting stroke's art overprints");
+    assert_eq!(brushed(true, by_ink), brushed(false, over));
+
+    let typed = |overprint_fill: bool, writer: TileWriter| {
+        let style = CharStyle { fill: shaded(GradientKind::Linear), overprint_fill, ..CharStyle::default() };
+        let mut t = TextObject::point(kurbo::Point::ZERO, "g", style);
+        t.xf = Affine::scale_non_uniform(2.0, 1.0);
+        let writer = TileWriter { type_outlines: true, type_strokes: TypeStrokes::InType, gradient_bands: 8, ..writer };
+        size(&doc, Node::new(NodeId(5), NodeKind::Text(Box::new(t))), writer)
+    };
+    assert_eq!(typed(true, by_ink), typed(false, by_ink) + 10 * 5, "the bands of the characters' own overprint");
+    assert_eq!(typed(true, by_ink), typed(false, over));
+
+    // One budget measures such a tile in a fill that overprints and in one that does not.
+    let (mut work, def) = (TileWork::with_limit(1000), tile("p", square(solid(None), Paint::None)));
+    for (writer, left) in [(by_ink, 994), (over, 984), (by_ink, 978)] {
+        assert!(work.reserve(&doc, &def, 1, writer, &mut |_, _, _| None));
+        assert_eq!(work.left(), left);
+    }
 }

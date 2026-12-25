@@ -1352,9 +1352,12 @@ impl<'a> Scene<'a> {
     /// Whether the page has room for `count` tiles of `def`, placed by `paint_xf`
     /// ([`TileWork::reserve_typed`]). Type that a print job's fonts show counts by its text, with the
     /// outlines that are drawn beside it ([`type_beside_text`]). Where gradients are stepped fills, each
-    /// of their bands counts ([`Self::bands`]).
+    /// of their bands counts ([`Self::bands`]). On a page that the output device separates, overprinting
+    /// art counts once for each ink it is drawn in alone ([`Self::gradient`], [`Self::overprint_passes`]),
+    /// and all of a tile's art overprints where the fill does.
     fn tiles_fit(&mut self, def: &PatternDef, paint_xf: Affine, count: usize) -> bool {
         let doc = self.doc;
+        let by_ink = self.in_rip && self.o.overprint == Overprint::Preserve;
         let writer = TileWriter {
             type_outlines: self.fonts.is_none(),
             type_strokes: TypeStrokes::InType,
@@ -1363,7 +1366,9 @@ impl<'a> Scene<'a> {
             conic_wedges: CONIC_WEDGE_COUNT,
             diamond_quadrants: true,
             gradient_bands: if self.smooth_gradients() { 0 } else { MAX_STEPS },
-            bands_by_ink: self.in_rip,
+            gradients_by_ink: by_ink,
+            solids_by_ink: by_ink && self.o.level != Level::Three,
+            overprinting: by_ink && self.overprinting,
             ..TileWriter::default()
         }
         .drawn_under(self.placed * paint_xf);
