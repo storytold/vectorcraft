@@ -99,6 +99,18 @@ impl Writer<'_> {
         if self.v14 && see_through(m) { MESH_OPACITY_14 } else { MESHES }
     }
 
+    /// May a freeform gradient be written as a mesh here? Not in art cut to a clipping object, in
+    /// pattern tiles or on a large canvas.
+    pub(super) fn meshes_here(&self) -> bool {
+        self.meshes_live && self.clip.is_none() && self.defining.is_empty()
+    }
+
+    /// Would mesh `m`, which is not one of the document's own, be written here as a mesh, whole and
+    /// with room for it ([`Self::mesh_art`])?
+    pub(super) fn mesh_fits(&self, m: &GradientMesh) -> bool {
+        self.meshes_here() && self.mesh_art(NodeId(0), m).is_some_and(|a| a.record.is_some())
+    }
+
     /// How mesh `m`, object `id`, is written as a mesh, or `None` when the reader would read it
     /// otherwise (it is then written as its drawn look). The room for it is worked out before its
     /// record is built, so a copy of a mesh past the object limit costs no record.
