@@ -77,8 +77,8 @@ pub(super) fn accent_colors(dark: bool) -> Vec<(&'static str, Rgba)> {
         .collect()
 }
 
-/// The label of the row `key` where it names a modifier key, Command on a Mac (`mac`) and Ctrl elsewhere; `None` for
-/// the other rows.
+/// The label of the row `key` where it names a modifier key, Command or Option on a Mac (`mac`) and Ctrl or Alt
+/// elsewhere; `None` for the other rows.
 pub(super) fn modifier_label(key: &str, mac: bool) -> Option<&'static str> {
     modifier_name(key, mac).map(crate::i18n::t)
 }
@@ -94,6 +94,8 @@ pub(super) fn modifier_name(key: &str, mac: bool) -> Option<&'static str> {
         ("ctrlWheelScrollsSideways", false) => tl_later!("Scroll Sideways with Ctrl + Wheel"),
         ("cmdDragScalesHandles", true) => tl_later!("Command-Drag Scales Both Handles in Proportion"),
         ("cmdDragScalesHandles", false) => tl_later!("Ctrl-Drag Scales Both Handles in Proportion"),
+        ("altDragKeepsCopy", true) => tl_later!("Option-Drag Keeps the Copy When Option Is Released First"),
+        ("altDragKeepsCopy", false) => tl_later!("Alt-Drag Keeps the Copy When Alt Is Released First"),
         ("cmdRulerDragArtboardGuides", true) => tl_later!("Artboard Guides with Command + Ruler Drag"),
         ("cmdRulerDragArtboardGuides", false) => tl_later!("Artboard Guides with Ctrl + Ruler Drag"),
         _ => return None,

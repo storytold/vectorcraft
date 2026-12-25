@@ -1257,11 +1257,12 @@ fn data_rec(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     if nbytes > x.limits.max_decompressed {
         return Err(crate::entries());
     }
-    let piece = x.c.piece(nbytes)?;
     let pad_to = mul_size(blocks, 4, x.limits.max_decompressed)?;
     if pad_to < nbytes {
         return Err(x.c.fail());
     }
+    // A cursor that does not own its stream copies the piece, so the sizes are checked first.
+    let piece = x.c.piece(nbytes)?;
     x.c.skip(pad_to - nbytes)?;
     Ok(Rec::Data(piece))
 }
@@ -1604,6 +1605,22 @@ mod tests {
             let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, items: 0 };
             let error = read_one(&mut ctx, name).unwrap_err().to_string();
             assert!(error.starts_with(&format!("the FreeHand file has {content}")), "{name}: {error}");
+        }
+    }
+    #[test]
+    fn a_data_record_too_short_for_its_piece_is_refused_before_the_piece_is_read() {
+        // Eight bytes in a record of `blocks` 4-byte blocks.
+        for (blocks, end) in [(0, 6), (1, 6), (2, 14), (3, 18)] {
+            let mut bytes = vec![0, blocks, 0, 0, 0, 8];
+            bytes.extend([7; 12]);
+            let mut cursor = Cur::new(&bytes);
+            let mut ctx = Ctx { c: &mut cursor, version: 8, limits: &Limits::default(), nodes: 0, items: 0 };
+            match read_one(&mut ctx, "Data") {
+                Ok(Rec::Data(piece)) => assert!(blocks >= 2 && piece.bytes() == [7; 8], "{blocks} blocks"),
+                Ok(other) => panic!("{blocks} blocks: {other:?}"),
+                Err(e) => assert!(blocks < 2 && e.to_string() == "the FreeHand file is cut off in a record", "{blocks} blocks: {e}"),
+            }
+            assert_eq!(cursor.pos, end, "{blocks} blocks");
         }
     }
     #[test]

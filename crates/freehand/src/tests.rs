@@ -687,8 +687,48 @@ fn text_on_a_path_opens_with_the_art_stored_after_it() {
         let [Item::Path(triangle)] = paths.as_slice() else { panic!("v{version}: {paths:?}") };
         let start = triangle.subpaths[0].start;
         assert!(near(start[0], 0.0) && near(start[1], 200.0), "v{version}: {start:?}");
-        assert!(doc.warnings.iter().any(|w| w.starts_with("placement of text on a path was left out")), "v{version}: {:?}", doc.warnings);
+        assert!(doc.warnings.iter().any(|w| w.starts_with("text on a path was laid out again")), "v{version}: {:?}", doc.warnings);
+        assert!(!doc.warnings.iter().any(|w| w.starts_with("text whose path could not be read")), "v{version}: {:?}", doc.warnings);
     }
+}
+
+fn only_text(doc: &crate::Document) -> &Text {
+    let mut texts = doc.layers.iter().flat_map(|layer| &layer.items).filter_map(|item| match item {
+        Item::Text(text) => Some(text),
+        _ => None,
+    });
+    let text = texts.next().expect("a text");
+    assert!(texts.next().is_none(), "one text");
+    text
+}
+
+/// The path runs from (20, 50) to (120, 50) up from the bottom of a 200 point page, and the text's
+/// transform moves it by (30, 40).
+#[test]
+fn text_on_a_path_follows_its_path_through_its_own_transform() {
+    for version in 9..=11u8 {
+        let doc = read(&synth::text_on_path("Curved", version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        let text = only_text(&doc);
+        assert!(near(text.x, 50.0) && near(text.y, 110.0), "v{version}: {} {}", text.x, text.y);
+        let line = text.path.as_ref().unwrap_or_else(|| panic!("v{version}: no path"));
+        assert!(!line.closed && line.start == [0.0, 0.0], "v{version}: {line:?}");
+        let [.., end] = line.cubics.last().expect("a segment");
+        assert!(near(end[0], 100.0) && near(end[1], 0.0), "v{version}: {end:?}");
+        assert_eq!(text.axes, [1.0, 0.0, 0.0, 1.0], "v{version}");
+    }
+}
+
+#[test]
+fn text_that_lost_its_path_stays_on_the_page_with_a_warning() {
+    let doc = read(&synth::text_off_its_path("Curved"), Limits::default()).expect("opens");
+    let text = only_text(&doc);
+    assert_eq!(text_of(&doc), "Curved");
+    assert!(text.path.is_none());
+    let page = doc.pages[0];
+    assert!(text.x >= page.x && text.x < page.x + page.width && text.y > page.y && text.y < page.y + page.height, "{} {}", text.x, text.y);
+    let lost = |w: &&String| w.starts_with("text whose path could not be read");
+    assert_eq!(doc.warnings.iter().filter(lost).count(), 1, "{:?}", doc.warnings);
+    assert!(!doc.warnings.iter().any(|w| w.starts_with("text on a path was laid out again")), "{:?}", doc.warnings);
 }
 
 #[test]
@@ -714,6 +754,19 @@ fn a_placed_image_keeps_its_file_and_its_place_in_every_version() {
         assert_eq!(corners(again), [[110.0, 170.0], [0.0, -40.0], [30.0, 0.0]], "v{version}");
         assert!(std::sync::Arc::ptr_eq(&image.file, &again.file), "v{version}: both share the file");
         assert_eq!(triangle.subpaths[0].start, [0.0, 200.0], "v{version}");
+    }
+}
+
+/// A data list counts its pieces in 16 bits, so a file of 65,536 pieces of 32 bytes takes longer ones.
+#[test]
+fn a_synthetic_drawing_keeps_a_placed_file_of_more_pieces_than_a_list_can_count() {
+    for size in [32 * 65_535, 32 * 65_535 + 1, 32 * 65_536] {
+        let file: Vec<u8> = (0..=250).cycle().take(size).collect();
+        let doc = read(&synth::placed_image(&file, 8), Limits::default()).unwrap_or_else(|e| panic!("{size}: {e}"));
+        let [Item::Image(image), Item::Group(_), Item::Path(_)] = doc.layers[0].items.as_slice() else {
+            panic!("{size}: {} items, {:?}", doc.layers[0].items.len(), doc.warnings)
+        };
+        assert!(*image.file == file, "{size}: {} bytes came back", image.file.len());
     }
 }
 
