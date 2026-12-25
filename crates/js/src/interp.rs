@@ -2226,7 +2226,7 @@ impl Interp {
 
     /// [[Get]] of a name that is not an array index, without the indexer of an object of a host
     /// class: a name the object and its prototypes lack is `undefined`. For names the engine looks
-    /// up itself, such as `toJSON`, which a collection's indexer would answer with an error.
+    /// up itself, such as `toJSON` and `then`, which a collection's indexer would answer with an error.
     pub(crate) fn get_property_only(&mut self, start: ObjId, k: &Key, receiver: &Value) -> JsResult<Value> {
         let (holder, found) = self.lookup_on(start, k)?;
         if matches!(found, Lookup::Found(_)) {

@@ -116,7 +116,8 @@ const FEATURE_CASES: &[(&str, &str, &str)] = &[
     ("xmp", "var m = new XMPMeta();", "var m = new Meta();"),
     ("xmp", "var ns = XMPConst.NS_DC;", "var f = new XMPFile(p, 0, 0);"),
     ("xmp.file", "var f = new XMPFile(p, 0, 0);", "var m = new XMPMeta();"),
-    ("xmp.other", "var d = new XMPDateTime();", "var m = new XMPMeta();"),
+    ("xmp", "var d = new XMPDateTime();", "var d = new Date();"),
+    ("xmp.other", "XMPUtils.composeArrayItemPath(ns, 'a', 1);", "var d = new XMPDateTime();"),
     ("xmp.other", "var s = XMPUtils.catenateArrayItems(m, ns, 'a');", "var s = Utils.catenateArrayItems(m, ns, 'a');"),
 ];
 
@@ -214,7 +215,8 @@ fn the_dollar_objects_localize_property_is_not_the_global_localize_function() {
 #[test]
 fn features_are_listed_in_alphabetical_order_of_their_ids() {
     let ids: Vec<&str> = FeatureId::ALL.iter().map(|f| f.id()).collect();
-    assert!(ids.windows(2).all(|w| w[0] < w[1]), "{ids:?}");
+    assert!(ids.len() > 1 && ids.windows(2).all(|w| w[0] < w[1]), "{ids:?}");
+    // test-lint: allow all-unguarded ids, asserted above, holds one id for each entry
     assert!(FeatureId::ALL.windows(2).all(|w| w[0] < w[1]), "the enum is declared in the order of its ids");
 }
 
@@ -309,6 +311,24 @@ fn directives_are_read_at_the_start_of_a_line_in_both_forms() {
     assert_eq!(includes, [("lib/a.jsxinc", 3, IncludeStatus::NotRead)]);
     assert_eq!(problems(&r), [("unknownDirective", Some(8), Some("#pragma")), ("unknownDirective", Some(9), Some("#!"))]);
     assert_eq!(r.needs, [Need::Language], "VectorCraft runs #targetengine");
+}
+
+#[test]
+fn the_engine_line_is_a_directive_the_language_has() {
+    let r = report("#engine library\nvar a = 1;\n");
+    let directives: Vec<_> = r.directives.iter().map(|d| (d.name, d.value.as_str(), d.line, d.form)).collect();
+    assert_eq!(directives, [("engine", "library", 1, "#")]);
+    assert!(problems(&r).is_empty(), "{:?}", problems(&r));
+    assert_eq!(feature(&r, "directive.other").map(|f| f.lines.clone()), Some(vec![1]));
+    assert_eq!(r.needs, [Need::Language]);
+    // A comment whose first word only starts with the name is a comment, as in a run.
+    let r = report("//@engine_version 2\n//@engine2\n//@target_app\nvar a = 1;\n");
+    assert!(r.directives.is_empty(), "{:?}", r.directives.iter().map(|d| d.name).collect::<Vec<_>>());
+    assert!(problems(&r).is_empty(), "{:?}", problems(&r));
+    // A class's private member with the name is not a preprocessor line.
+    let r = report("class Car {\n  #engine = 1;\n}\n");
+    assert!(r.directives.is_empty(), "{:?}", r.directives.iter().map(|d| d.name).collect::<Vec<_>>());
+    assert_eq!(problems(&r), [("newerSyntax", Some(1), Some("class")), ("newerSyntax", Some(2), Some("#engine"))]);
 }
 
 #[test]
@@ -534,6 +554,7 @@ fn braced_name_escape_reports_later_syntax_and_member() {
     ] {
         let r = report(src);
         assert!(r.members.iter().all(|m| !m.name.starts_with("app")), "{src:?}: {:?}", r.members);
+        // test-lint: allow all-unguarded a source with no name to report may have no problems at all
         assert!(r.problems.iter().all(|p| p.detail.as_deref().is_none_or(|d| !d.starts_with("\\u{"))), "{src:?}: {:?}", r.problems);
     }
     // In an included file, the report names the file.

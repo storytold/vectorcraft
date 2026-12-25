@@ -438,6 +438,38 @@ fn a_shape_tool_turn_with_alt_turns_a_copy() {
     assert!(angle(&s, id).abs() > 1.0, "the shape turned: {}", angle(&s, id));
 }
 
+/// With Preferences › Selection & Anchor Display › Alt-Drag Keeps the Copy When Alt Is Released
+/// First on, a shape tool's move from the center point and its turn from the rotate zone keep the
+/// copy they have shown once Alt is let go, during the drag or only as the mouse button comes up;
+/// the next one, without Alt, copies nothing.
+#[test]
+fn with_the_preference_on_a_shape_tool_keeps_the_copy_once_alt_is_released() {
+    let alt = Mods { alt: true, ..NONE };
+    for (from, to) in [((150.0, 140.0), (200.0, 140.0)), ((94.0, 94.0), (150.0, 70.0))] {
+        for release_during_drag in [false, true] {
+            let what = format!("from {from:?}, Alt let go during the drag: {release_during_drag}");
+            let mut s = new_doc();
+            s.execute("prefs.set", &json!({"key": "altDragKeepsCopy", "value": true})).unwrap();
+            let id = drawn_rect(&mut s);
+            let (before, steps) = (bounds(&s, id), undo_steps(&s));
+            gesture(&mut s, NONE, &[(PointerKind::Down, from.0, from.1)]);
+            gesture(&mut s, alt, &[(PointerKind::Drag, to.0, to.1)]);
+            if release_during_drag {
+                gesture(&mut s, NONE, &[(PointerKind::Drag, to.0, to.1)]);
+            }
+            gesture(&mut s, NONE, &[(PointerKind::Up, to.0, to.1)]);
+            assert_eq!(objects(&s), 2, "{what}: a copy");
+            assert_eq!((bounds(&s, id), angle(&s, id)), (before, 0.0), "{what}: the original stays");
+            assert_eq!(undo_steps(&s), steps + 1, "{what}: one undo step");
+            s.execute("edit.undo", &json!({})).unwrap();
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            gesture(&mut s, NONE, &[(PointerKind::Down, from.0, from.1), (PointerKind::Drag, to.0, to.1), (PointerKind::Up, to.0, to.1)]);
+            assert_eq!(objects(&s), 1, "{what}: no copy without Alt");
+            assert_ne!(bounds(&s, id), before, "{what}: the shape itself moved or turned");
+        }
+    }
+}
+
 /// How many objects the first layer holds.
 fn objects(s: &Session) -> usize {
     s.doc().unwrap().doc.layers[0].children().map(|c| c.len()).unwrap_or_default()

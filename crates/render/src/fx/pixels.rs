@@ -3,9 +3,9 @@ use super::entries::{Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGe
 use super::raster::{
     BandPixels, BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, ViewCrop,
     add_rasterize_band_fallbacks, band_work_fallbacks, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, draws_in_bands,
-    filter_region, filter_region_within, hard_edged, image_bands, image_size, linear_key, looks_around, note_band_work_fallback, pan_margin,
-    rasterize_band_fallbacks, rasterize_budget, reads_whole_color, restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_pixels,
-    separated_plane, transparent_bitmap,
+    filter_region, filter_region_within, filter_spread, grid_start, hard_edged, image_bands, image_owner, image_size, linear_key, margin_view,
+    note_band_work_fallback, pan_margin, rasterize_band_fallbacks, rasterize_budget, reads_whole_color, restore_band_work_fallbacks,
+    restore_rasterize_band_fallbacks, separate_pixels, separated_plane, tile_raster_side, tile_scale, transparent_bitmap, view_margin,
 };
 #[cfg(test)]
 use super::raster::{RASTERIZED, RASTERIZED_FROM_FRAME};
@@ -163,6 +163,24 @@ thread_local! {
     pub(super) static BAND_STACK_WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// Most pixels the raster of [`Renderer::pixel_content`] holds: [`PIXEL_BUDGET`].
+pub(super) fn pixel_content_budget() -> f64 {
+    #[cfg(test)]
+    {
+        PIXEL_CONTENT_BUDGET.get()
+    }
+    #[cfg(not(test))]
+    {
+        PIXEL_BUDGET
+    }
+}
+
+/// The pixels to count on for a raster of [`Renderer::pixel_content`] cropped to the view: a drag's
+/// keeps to [`DRAG_PIXEL_BUDGET`] and may cover twice the view with what the effects look at around it.
+pub(super) fn crop_budget(dragging: bool) -> f64 {
+    if dragging { 0.5 * DRAG_PIXEL_BUDGET } else { pixel_content_budget() }
+}
+
 /// How many stroke rows built a separate outline for their raster effects on this thread.
 #[cfg(test)]
 pub(super) fn stroke_row_outlines() -> usize {
@@ -297,12 +315,12 @@ impl Renderer {
         // effects after the split take it from, then placed in this one.
         let call = f.view;
         let split_frame;
-        let (f, screen) = match content.kept.and_then(|k| k.frame.map(|frame| (k.window, frame))) {
-            Some((window, (view, px, coarser))) => {
-                split_frame = Frame { exact_pans: true, view, visible: window, px, coarser, ..*f };
-                (&split_frame, view.transform_rect_bbox(window))
+        let (f, screen, tile_side) = match content.kept.and_then(|k| k.frame.map(|frame| (k, frame))) {
+            Some((kept, (view, px, coarser))) => {
+                split_frame = Frame { exact_pans: true, view, visible: kept.window, px, coarser, ..*f };
+                (&split_frame, view.transform_rect_bbox(kept.window), kept.tile_side)
             }
-            None => (f, Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64)),
+            None => (f, Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64), self.tile_side),
         };
         // A Bitmap image on a transparent background is clear where the art's color is light, and
         // the filters that draw the art again from its tones choose their colors by it, which one
@@ -333,17 +351,16 @@ impl Renderer {
         if !(full.area().is_finite() && full.x1 > screen.x0 && full.y1 > screen.y0 && full.x0 < screen.x1 && full.y0 < screen.y1) {
             return;
         }
-        #[cfg(test)]
-        let budget = PIXEL_CONTENT_BUDGET.get();
-        #[cfg(not(test))]
-        let budget = PIXEL_BUDGET;
+        let budget = pixel_content_budget();
         let fits = full.area() <= budget;
         // Device pixels from a pixel to the content deciding it (`None`: anywhere).
         // De-Interlace's field lines and Color Halftone's pixels: the rows of the document's
         // raster grid (1 to 2400 ppi).
         let ppi = doc_raster_ppi(f.doc);
         let line = 72.0 / ppi;
-        let margin = chain.iter().try_fold(2.0, |m, fx| looks_around(fx, line).map(|d| m + d / f.own_px()));
+        // The pixels an effect looks across whatever their size are wider in a raster over the budget.
+        let (size, around_budget) = margin_view(tile_side, (screen.width(), screen.height()), crop_budget(f.opts.dragging));
+        let margin = view_margin(chain.iter().copied(), line, f.own_px(), size, around_budget).map(|(m, _)| m);
         let linear = linear_key(f.view);
         let key = content.cache.map(|slot| self.raster_key(f, content.node, slot, ink));
         let band_request = BandRasterRequest::new(f, screen).filter(|_| self.rasterize_band.is_none());
@@ -353,7 +370,8 @@ impl Renderer {
         let again = band_request.is_none()
             && key.and_then(|key| self.pixel_fx.get(&key)).is_some_and(|e| e.linear == linear && e.valid.is_none())
             && content.kept.is_none_or(|k| k.shared)
-            && !f.opts.dragging;
+            && !f.opts.dragging
+            && tile_side.is_none();
         // A drag's raster of content cropped to the view covers a margin around the view too, of
         // twice the view's area with the reach around it, and is kept: the drag's later frames move
         // it with the object while what they show of it lies within.
@@ -384,11 +402,19 @@ impl Renderer {
         // or more in magnitude are kept as they are. Size fractions round ties away from zero.
         let snap_origin = |v: f64| if v.abs() < 4_294_967_296.0 { (v * 1_048_576.0).round_ties_even() / 1_048_576.0 } else { v };
         let round_size = |v: f64| v.trunc() + (v.fract() * 1_048_576.0).round() / 1_048_576.0;
-        let (x0, y0) = (snap_origin(region.x0).floor(), snap_origin(region.y0).floor());
+        let most = crop_margin.map_or(1.0, |m| tile_scale(tile_side, m, full, budget));
+        let origin = f.view.translation();
+        let (x0, y0) = if most < 1.0 {
+            (grid_start(region.x0, origin.x, 1.0 / most), grid_start(region.y0, origin.y, 1.0 / most))
+        } else {
+            (snap_origin(region.x0).floor(), snap_origin(region.y0).floor())
+        };
         let (rw, rh) = (round_size((region.x1 - x0).max(1.0)), round_size((region.y1 - y0).max(1.0)));
         // (vello_cpu panics drawing near `u16::MAX` pixels a side.)
         let side = f64::from(crate::MAX_RASTER_SIDE);
-        let k = (budget / (rw * rh)).sqrt().min(side / rw).min(side / rh).min(1.0);
+        let k = (budget / (rw * rh)).sqrt().min(side / rw).min(side / rh).min(most);
+        #[cfg(test)]
+        super::raster::note_tile_grid(tile_side, k, (x0, y0), origin);
         // A band's padded view can contain the whole effect while another band crops it and uses a different grid.
         if crop_margin.is_some() && self.rejects_reduced_band_effect(k) {
             return;
@@ -422,6 +448,7 @@ impl Renderer {
         // What the content reads (as the raster kept for it found it, else found now), with the
         // channels the effects run on and, under De-Interlace, Color Halftone (its dots are sized
         // in the grid's pixels) or Rasterize, the resolution, and what the least stroke width follows.
+        // The scale of a raster cropped to a tile of a picture follows the tile's size.
         let inputs = key.map(|key| {
             let reads = self.pixel_fx.get(&key).filter(|e| e.node.is(content.node)).map_or_else(|| Reads::of(content.node), |e| e.inputs.reads);
             let interlaced = chain
@@ -432,6 +459,7 @@ impl Renderer {
                 interlaced.then_some(ppi.to_bits()),
                 plate.map(|p| p.generation),
                 f.coarser.to_bits(),
+                tile_side.filter(|_| crop_margin.is_some()),
             ))
         });
         let interacting = f.opts.interacting;
@@ -519,10 +547,13 @@ impl Renderer {
         let size = content.object.size().to_vec2();
         let space = effects::PixelSpace { to_doc, px: frame.own_px(), center, size, channels, line, extent };
         let draw = PixelDraw { plan: f, output: &frame, size: (wu, hu), space: &space };
-        // The node can be a copy made by each renderer ([`Renderer::draw_staged`]), with the same id.
-        let image = TileId::image(content.node.id.0, colors, f.opts.plans_coverage());
+        // The node can be a copy made by each renderer ([`Renderer::draw_staged`]), with the same id and effects.
+        let image = TileId::image(image_owner(content.node), colors, f.opts.plans_coverage());
+        let side = tile_raster_side(tile_side, crop_margin, full, k);
+        let tile = std::mem::replace(&mut self.tile_side, side);
         let ((mut pm, grid), lobe_fallback) =
             with_lobe_fallback(|| self.charge_image_once(content.kept, image, |r| r.pixel_source(&draw, content, &chain, paint)));
+        self.tile_side = tile;
         let charge = self.end_raster_work(content, work);
         let failed = crate::paint::DecodeFailures::since(decoded).in_raster(raster_room);
         let band_fallbacks = rasterize_band_fallbacks().wrapping_sub(band_fallbacks);
@@ -586,8 +617,10 @@ impl Renderer {
         // A cancelled export drew part of the content, and a draft raster around a pattern tile
         // kept at stored quality is not what later drafts draw: neither is kept for later frames.
         // Nor is a raster with a frame-dependent Rasterize fallback, or one drawn in a Rasterize
-        // band that is being discarded.
+        // band that is being discarded. A kept raster draws on whole pixels ([`PixelEntry::top_left`]),
+        // which one on the coarser grid of a picture's tiles can start between.
         if !vectorcraft_doc::cancel::is_cancelled()
+            && (x0.fract(), y0.fract()) == (0.0, 0.0)
             && !showed_still
             && !work_fallback
             && matches!(self.rasterize_band, None | Some(crate::RasterizeBand::Drawing))
@@ -1063,6 +1096,9 @@ impl Renderer {
             .hash(&mut h);
         (draws_in_bands(f.opts), self.rasterize_band.is_some(), self.rasterize_band_fixed_grid, f.opts.coverage_opacity, f.opts.coverage_bands)
             .hash(&mut h);
+        // The tiles of a picture draw effects at a scale of their own ([`tile_scale`]). The size of
+        // the tiles is compared where a raster follows it.
+        self.tile_side.is_some().hash(&mut h);
         // Cached effects on containers can include paths made into guides, drawn in the guide
         // color and style, template layers, and sublayers drawn as their Layer Options show them.
         let o = f.opts;
@@ -1328,7 +1364,10 @@ impl Renderer {
         let mut off = frame.offscreen_context(w, h);
         let fixed_grid = self.rasterize_band_fixed_grid;
         self.rasterize_band_fixed_grid = self.rasterize_band.is_some() && whole_image.is_none();
+        // The image is the same whichever tile of a picture shows it.
+        let tile = self.tile_side.take();
         self.inside_layer(|s| paint(s, &mut off, &frame));
+        self.tile_side = tile;
         self.rasterize_band_fixed_grid = fixed_grid;
         off.flush();
         let mut pm = crate::group::blank_pixmap(w, h);
@@ -1814,7 +1853,10 @@ impl Renderer {
                 self.stats.view_sized += 1;
             }
         }
-        let Some((x0, y0, w, h, k)) = filter_region(device_reach, size, blur_pixels) else { return };
+        let origin = f.view.translation();
+        let Some((x0, y0, w, h, k)) = filter_region(device_reach, size, blur_pixels, self.tile_side, origin) else { return };
+        #[cfg(test)]
+        super::raster::note_tile_grid(self.tile_side, k, (x0, y0), origin);
         // A mask or group crops its source to the context, so a filter reaching beyond a
         // Rasterize band draws in the expanded region before compositing onto the band.
         let band_source = self.rasterize_band.is_some() && device_reach.union(screen) != screen;
@@ -1857,7 +1899,11 @@ impl Renderer {
         let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
         let visible = if band_source { visible.union(f.visible) } else { visible };
         let shifted = Frame { mt: false, exact_pans: true, view, visible, px: f.px / k, ..*f };
+        let spread = filter_spread(blur_pixels);
+        let side = tile_raster_side(self.tile_side, Some(spread), device_reach.inflate(spread, spread), k);
+        let tile = std::mem::replace(&mut self.tile_side, side);
         self.inside_layer(|r| draw(r, &mut off, &shifted, None));
+        self.tile_side = tile;
         off.flush();
         let mut pm = vello_cpu::Pixmap::new(w, h);
         off.render(&mut pm, &mut self.resources);
@@ -1930,7 +1976,7 @@ impl Renderer {
             });
             let item = ran.as_ref().unwrap_or(item);
             let ib = if effects::has_geometry(item_effects(item)) && !ig.elements().is_empty() { ig.bounding_box() } else { bounds };
-            let rfx = effects::raster_effects(&item_raster(n, item));
+            let rfx = item_raster(n, item);
             // Shadows alone: those of the lowest fill or stroke that paints.
             let last = f.opts.shadows_only && effects::paints(item);
             if rfx.is_empty() {

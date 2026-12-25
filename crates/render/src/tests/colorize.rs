@@ -225,6 +225,7 @@ fn shrunk_copies_are_kept_per_color() {
         let px = r.render(&d, 16, 16, view, &opts).pixel(8, 8);
         assert!(px[2] >= 250 && px[0] <= 5 && px[1] <= 5, "blue, got {px:?}");
         let px = r.render(&plain, 16, 16, view, &opts).pixel(8, 8);
+        // test-lint: allow all-unguarded a pixel always has three color channels
         assert!(px[..3].iter().all(|v| *v <= 5), "black, got {px:?}");
     }
 }
@@ -293,6 +294,7 @@ fn ink_planes_keep_the_colors_own_inks() {
         let opts = RenderOptions { smooth_images: false, ..Default::default() };
         let inks = Renderer::new().render_region_inks(&d, Rect::new(0.0, 0.0, 40.0, 20.0), 1.0, &opts);
         let at = |x: usize| inks[(10 * 40 + x) * 4..][..4].to_vec();
+        // test-lint: allow all-unguarded a pixel is always four inks
         assert!(at(10).iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1), "{color:?}: the black pixel, got {:?}", at(10));
         assert_eq!(at(30), [0, 0, 0, 0], "{color:?}: the white pixel has no ink");
     }
@@ -378,8 +380,10 @@ fn separations_preview_shows_the_image_on_its_spot_plate() {
     let shown = |plates: &[&str]| Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &separations(plates)).pixel(10, 10);
     let on = shown(&["Ink"]);
     // One plate shows as black ink.
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(on[..3].iter().all(|v| *v < 128), "the Ink plate shows the image, got {on:?}");
     let off = shown(&["Cyan", "Magenta", "Yellow", "Black"]);
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(off[..3].iter().all(|v| *v >= 250), "the process plates show paper, got {off:?}");
 }
 
@@ -412,10 +416,13 @@ fn an_overprinting_colorized_image_keeps_the_ink_below_in_the_previews() {
         Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &opts).pixel(10, 10)
     };
     let knocked = shown(false, Some(&["Cyan"]));
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(knocked[..3].iter().all(|v| *v >= 250), "knocking out, the Cyan plate is paper under the image, got {knocked:?}");
     let kept = shown(true, Some(&["Cyan"]));
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(kept[..3].iter().all(|v| *v < 128), "overprinting, the Cyan plate keeps the square, got {kept:?}");
     let on = shown(true, Some(&["Ink"]));
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(on[..3].iter().all(|v| *v < 128), "the Ink plate shows the image, got {on:?}");
     // Overprint Preview alone: the red ink over cyan darkens to near black where it knocked out
     // to red.
@@ -447,9 +454,11 @@ fn separations_preview_shows_a_dcs_image_through_its_own_plates() {
     };
     let (left, right) = shown(&["Ink"]);
     assert!(left[..3].iter().all(|v| *v < 20), "the Ink plate shows the spot plate as solid ink, got {left:?}");
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(right[..3].iter().all(|v| *v >= 250), "and nothing of cyan, got {right:?}");
     let (left, right) = shown(&["Cyan"]);
     assert!(left[..3].iter().all(|v| *v >= 250), "the Cyan plate shows nothing of the spot ink, got {left:?}");
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(right[..3].iter().all(|v| *v < 20), "and the cyan plate as solid ink, got {right:?}");
     let (left, _) = shown(&["Cyan", "Magenta", "Yellow", "Black"]);
     assert!(left[..3].iter().all(|v| *v >= 250), "the process plates show paper where only the spot ink prints, got {left:?}");
@@ -463,6 +472,7 @@ fn separations_preview_shows_a_dcs_image_through_its_own_plates() {
     let process = Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &separations(&["Cyan", "Magenta", "Yellow", "Black"])).pixel(10, 10);
     assert!(process[0] > 150 && process[1] < 100 && process[2] < 100, "the ink's magenta and yellow show, got {process:?}");
     let magenta = Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &separations(&["Magenta"])).pixel(10, 10);
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(magenta[..3].iter().all(|v| *v < 20), "the Magenta plate alone shows it as solid ink, got {magenta:?}");
 }
 
@@ -527,6 +537,7 @@ fn separations_preview_keeps_a_reduced_dcs_plates_coverage() {
     d.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
     let opts = RenderOptions { image_mips: true, ..separations(&["Ink"]) };
     let p = Renderer::new().render(&d, 16, 16, Affine::scale(0.25), &opts).pixel(8, 8);
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(p[..3].iter().all(|v| (100..=160).contains(v)), "half the ink, got {p:?}");
 }
 
@@ -2925,6 +2936,68 @@ fn a_black_and_white_colorized_image_reduced_from_its_full_pixels_is_smoothed() 
     }
     for (what, view) in [("enlarged", Affine::scale(3.0)), ("enlarged and rotated", Affine::rotate(0.5) * Affine::scale(3.0))] {
         assert_ne!(draw(view, &RenderOptions::default()), draw(view, &soft), "{what}: hard");
+    }
+}
+
+/// Colorized images marked pixelated keep hard pixels magnified, a grey one too, and drawn reduced
+/// they are drawn as images that aren't marked: from a mip or smoothed, so a dither shows its
+/// tone, and stacked on their grid with the others of it. With hard image masks off (the import's
+/// page checks) the mark changes nothing.
+#[test]
+fn a_colorized_image_marked_pixelated_draws_reduced_as_one_that_is_not() {
+    let checker = |odd: usize, dark: u8| (0..64 * 64).map(|i| if (i % 64 + i / 64) % 2 == odd { dark } else { 255 }).collect::<Vec<u8>>();
+    let two = |dark: u8, marked: bool| {
+        let mut d = doc_of(ImageBlob::new("image/png", gray_png_of(64, 64, checker(0, dark))), Some(Paint::solid(Color::BLACK)), (64, 64), 1.0);
+        // The other pixels of the grid in another ink: no gaps show between the two.
+        d.images.insert("other".into(), ImageBlob::new("image/png", gray_png_of(64, 64, checker(1, dark))));
+        let last = d.layers[0].children().unwrap().last().unwrap().clone();
+        let NodeKind::Image(im) = &last.kind else { panic!("the image is on top") };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(ImageObject { key: "other".into(), ..(**im).clone() })));
+        n.extras_mut().colorize = Some(Box::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
+        let other = d.insert(Some(d.layers[0].id), usize::MAX, n).unwrap();
+        for id in [last.id, other] {
+            d.node_mut(id).unwrap().extras_mut().pixelated = marked;
+        }
+        d
+    };
+    let draw = |dark: u8, marked: bool, view: Affine, opts: &RenderOptions| Renderer::new().render(&two(dark, marked), 40, 20, view, opts).pixels;
+    for image_mips in [false, true] {
+        let opts = RenderOptions { image_mips, ..Default::default() };
+        for scale in [0.25, 0.6] {
+            let view = Affine::scale(scale);
+            assert!(draw(0, true, view, &opts) == draw(0, false, view, &opts), "reduced to {scale}, mips {image_mips}: as unmarked");
+        }
+        let (large, soft) = (Affine::scale(3.0), RenderOptions { hard_image_masks: false, ..opts.clone() });
+        let nearest = RenderOptions { smooth_images: false, ..opts.clone() };
+        assert!(draw(64, false, large, &opts) != draw(64, false, large, &nearest), "grey plates, not marked: smoothed");
+        assert!(draw(64, true, large, &opts) == draw(64, true, large, &nearest), "grey plates, marked: hard");
+        assert!(draw(64, true, large, &soft) == draw(64, false, large, &soft), "page checks: the mark changes nothing");
+        assert!(draw(0, true, large, &soft) == draw(0, false, large, &soft), "page checks of stencils: the mark changes nothing");
+    }
+}
+
+/// The pieces of a colorized image warped with Anti-Alias off keep hard pixels drawn reduced too:
+/// each piece has its own scale, and some would be smoothed beside others that aren't.
+#[test]
+fn the_pieces_of_a_pixelated_colorized_warp_keep_hard_pixels_drawn_reduced() {
+    let checker = (0..64 * 64).map(|i| if (i % 64 + i / 64) % 2 == 0 { 64 } else { 255 }).collect();
+    let flat = doc_of(ImageBlob::new("image/png", gray_png_of(64, 64, checker)), Some(Paint::solid(Color::BLACK)), (64, 64), 1.0);
+    let warped = |pixelated: bool, masked: bool| {
+        let mut d = flat.clone();
+        let n = d.layers[0].children().unwrap()[1].clone();
+        let NodeKind::Image(im) = &n.kind else { panic!("the image is on top") };
+        let pieces = vectorcraft_doc::live::mesh_warp_image(&n, im, &|p| p, 2, pixelated, masked);
+        d.remove(n.id).unwrap();
+        d.insert(Some(d.layers[0].id), 1, pieces).unwrap();
+        d
+    };
+    let opts = RenderOptions::default();
+    let nearest = RenderOptions { smooth_images: false, ..opts.clone() };
+    let draw = |d: &Document, opts: &RenderOptions| Renderer::new().render(d, 40, 20, Affine::scale(0.6), opts).pixels;
+    for masked in [false, true] {
+        let (marked, plain) = (warped(true, masked), warped(false, masked));
+        assert!(draw(&marked, &opts) == draw(&marked, &nearest), "masked {masked}: hard pixels");
+        assert!(draw(&plain, &opts) != draw(&plain, &nearest), "masked {masked}: smoothed with Anti-Alias on");
     }
 }
 

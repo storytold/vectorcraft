@@ -5,7 +5,9 @@ use crate::Need;
 
 // The preprocessor directives, written `#name` or `//@name`:
 // https://extendscript.docsforadobe.dev/extendscript-tools-features/preprocessor-directives/
-pub(crate) const DIRECTIVES: &[&str] = &["include", "includepath", "script", "strict", "target", "targetengine"];
+// `#engine` is on page 321 of an earlier scripting reference:
+// https://web.archive.org/web/20211230134545/https://www.adobe.com/content/dam/acom/en/devnet/illustrator/pdf/AICS2-JavaScriptGuide.pdf
+pub(crate) const DIRECTIVES: &[&str] = &["engine", "include", "includepath", "script", "strict", "target", "targetengine"];
 
 // The `$` object's environment and file functions:
 // https://extendscript.docsforadobe.dev/extendscript-tools-features/dollar-object/
@@ -72,7 +74,7 @@ pub(crate) const XMP_LIBRARY: &str = "lib:AdobeXMPScript"; // brand-ok: the libr
 // https://extendscript.docsforadobe.dev/scripting-xmp/xmpscript-object-reference/
 pub(crate) const XMP: &[&str] = &["XMPMeta", "XMPFile", "XMPUtils", "XMPConst", "XMPDateTime"];
 /// The XMP objects VectorCraft's scripts have (`crates/js/src/xmp_classes.rs`), apart from `XMPFile`.
-pub(crate) const XMP_LANGUAGE: &[&str] = &["XMPMeta", "XMPConst"];
+pub(crate) const XMP_LANGUAGE: &[&str] = &["XMPMeta", "XMPConst", "XMPDateTime"];
 /// The XMP object that reads and writes files.
 pub(crate) const XMP_FILE: &str = "XMPFile";
 // https://extendscript.docsforadobe.dev/integrating-xml/the-xml-object/

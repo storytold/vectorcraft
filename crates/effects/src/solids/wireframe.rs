@@ -4,10 +4,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use craft_geom::kurbo::ParamCurveArclen;
-use craft_geom::{Anchor, CubicBez, FillRule, PathData, Point, SubPath};
+use craft_geom::{Anchor, CubicBez, FillRule, PathData, PathSeg, Point, SubPath};
 use serde_json::Value;
 use vectorcraft_doc::color::{Color, Paint};
+use vectorcraft_doc::segment_length::segment_length;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, LineJoin, Node, NodeId, RasterColorModel, StrokeLayer};
 use vectorcraft_three_d::{Facet, plane_lines};
 
@@ -258,7 +258,8 @@ fn after_geometry(
     let fx = &n.appearance.effects;
     let drawn = if revolve { fx.iter().position(|e| e.visible && crate::revolve::is_revolve(&e.id)) } else { solid(fx).map(|(i, _)| i) };
     let Some(index) = drawn else { return faces };
-    reshaped_beside(faces, shadow, outlined, fx.get(index + 1..).unwrap_or_default(), &GeomContext { doc, ..GeomContext::of(n) })
+    // The raster effects before the 3D effect stay on the drawn art, so a Transform effect measures them.
+    reshaped_beside(faces, shadow, outlined, &super::past_effect(fx, index, n.id.0), &GeomContext { doc, ..GeomContext::of(n) })
 }
 
 /// One face of a drawn 3D surface: its outline and the width of the stroke the canvas draws around
@@ -365,16 +366,20 @@ fn solid_face_paths(doc: Option<&Document>, n: &Node, strokes: WireStrokes) -> R
     let label = n.appearance.effects.iter().find(|e| e.visible && is_three_d(&e.id)).map_or("This effect", |e| label_of(&e.id));
     let (path, rule) = object_profile(n, label)?;
     let ctx = GeomContext::of(n);
-    let (sources, paints) = solid_paint_sources(n);
+    let (sources, mut paints) = solid_paint_sources(n);
     if let Some((index, fx)) = solid(&n.appearance.effects) {
         let path = geometry(&path, n.appearance.effects.get(..index).unwrap_or_default(), &ctx);
         return with_shadow(index, fx, &[Profile { path, rule, items: paints, opacity: 1.0, scopes: vec![] }]);
     }
-    let path = geometry(&path, &n.appearance.effects, &ctx);
+    let (path, ctx, ran) = super::own_geometry(&path, &n.appearance.effects, ctx);
+    // The items' raster effects follow the object's Transform effects, as on the canvas.
+    crate::raster::follow_paints(&mut paints, &ran, n.id.0);
     let mut out = vec![];
     for (source, item) in sources.into_iter().zip(&paints) {
         if let Some((index, fx)) = solid(item.effects()) {
-            let p = geometry(&path, item.effects().get(..index).unwrap_or_default(), &ctx.item(source.unwrap_or(item)));
+            // Its effects as the object's Transform effects have not changed them yet.
+            let own = source.unwrap_or(item);
+            let p = geometry(&path, own.effects().get(..index).unwrap_or_default(), &ctx.item(own));
             let shapes = [Profile { path: p, rule, items: vec![item.clone()], opacity: 1.0, scopes: vec![] }];
             let later = item.effects().get(index + 1..).unwrap_or_default();
             let outlined = drawn_faces(fx, &shapes, strokes, later)?;
@@ -399,9 +404,12 @@ pub(crate) fn facet_paths(fx: &Effect, shapes: &[Profile], strokes: WireStrokes)
     let label = label_of(&fx.id);
     let b = union_bounds(shapes).ok_or_else(|| format!("{label} requires a shape with at least two anchors"))?;
     let mut p = crate::merged_params(&fx.id, &fx.params);
-    // The edges are those of the faces the default material builds, whatever the effect's material.
-    if let Some(material) = p.get_mut(super::MATERIAL) {
-        *material = Value::Object(serde_json::Map::new());
+    // The edges are those of the faces the default material builds in the default environment,
+    // whatever the effect's own.
+    if let Some(p) = p.as_object_mut() {
+        for key in super::environment::KEYS.into_iter().chain([super::MATERIAL]) {
+            p.remove(key);
+        }
     }
     let classic = fx.id == CLASSIC_EXTRUDE || fx.id == CLASSIC_ROTATE;
     let face = |f: &Facet| WireFace { path: f.path(), stroke: if classic { super::classic::stroke_width(f, &p) } else { super::seam_width(f) } };
@@ -482,7 +490,7 @@ fn keeps_edges(path: &PathData) -> bool {
         let drawn = p.subpaths.iter().filter(|sp| sp.anchors.len() >= 2);
         drawn
             .flat_map(|sp| (0..sp.segment_count()).map(|i| sp.segment(i)))
-            .map(|c| c.arclen(((c.p0.distance(c.p1) + c.p1.distance(c.p2) + c.p2.distance(c.p3)) * 1e-7).max(1e-12)))
+            .map(|c| segment_length(&PathSeg::Cubic(c), ((c.p0.distance(c.p1) + c.p1.distance(c.p2) + c.p2.distance(c.p3)) * 1e-7).max(1e-12)))
             .sum()
     };
     match craft_pathops::try_unite_all_with(&[(path, FillRule::EvenOdd)], 1e-6) {
