@@ -1,6 +1,6 @@
 //! The Fill/Stroke proxies' "?" ([`DocState::proxy_mixed`]) finds the selected objects through the
 //! id cache: it answers as a walk of the whole document does, and with a few objects selected it
-//! reads only those.
+//! reads only those. The two edits of `transparency.set` are one undo step, or none when one fails.
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -9,10 +9,10 @@ use std::sync::Arc;
 use craft_geom::{Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, LayerColor, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, Document, LayerColor, Node, NodeId, NodeKind, Selection};
 
 use super::{live_paint_covered, painted, picked_paints, proxy_paint, same_in_proxy};
-use crate::{DocState, Session};
+use crate::{DocState, EngineError, Session};
 
 thread_local! {
     /// [`gathered`] of this thread.
@@ -478,4 +478,69 @@ fn proxy_shows_all_compares_picked_mesh_points() {
     s.set_tool_option("meshPoints", &json!([{"id": mesh.0, "index": 999_999}]));
     assert!(s.fill_mesh_points().is_empty());
     assert!(s.proxy_shows_all(false), "invalid picks leave the proxy on the whole object's paint");
+}
+
+/// The document, its selection and how many undo and redo steps it has.
+fn document_and_steps(s: &Session) -> (Arc<Document>, Selection, usize, usize) {
+    let st = s.doc().unwrap();
+    (st.doc.clone(), st.selection.clone(), st.history.undo.len(), st.history.redo.len())
+}
+
+/// The first of `transparency.set`'s two edits on `id`: its fill row at 60 %.
+fn set_fill_row(s: &mut Session, id: NodeId) -> crate::Result<serde_json::Value> {
+    s.execute("appearance.setItem", &json!({"ids": [id.0], "index": 0, "opacity": 60}))
+}
+
+/// When the second of two edits run as one is refused, the first one goes too: the document, the
+/// selection, Undo and Redo are as they were, in an open undo group and during an interaction as well.
+#[test]
+fn a_refused_second_edit_takes_the_first_one_back() {
+    for around in ["nothing", "undo group", "interaction"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let id = rect(&mut s, 10.0, "#ff0000", "#000000");
+        s.execute("object.setProps", &json!({"ids": [id.0], "opacity": 30})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        match around {
+            "undo group" => s.begin_undo_group(),
+            "interaction" => s.begin_interaction("Opacity").unwrap(),
+            _ => {}
+        }
+        let before = document_and_steps(&s);
+        assert_eq!(before.3, 1, "{around}: a step to redo");
+        let r = s.run_nested(|s| {
+            super::edits_as_one(s, |s| {
+                set_fill_row(s, id)?;
+                assert_eq!(s.doc()?.doc.node(id).unwrap().appearance.items[0].opacity(), 0.6, "{around}: the first edit was made");
+                s.execute("object.setProps", &json!({"ids": [id.0], "opacity": "half"}))
+            })
+        });
+        assert!(r.is_err(), "{around}");
+        assert!(document_and_steps(&s) == before, "{around}");
+        assert_eq!(s.doc().unwrap().interaction.is_some(), around == "interaction");
+        assert_eq!(s.doc().unwrap().undo_group.is_some(), around == "undo group");
+    }
+}
+
+/// A panic in the second edit takes the first one back and closes the undo group the two ran in:
+/// the edits after it are steps of their own.
+#[test]
+fn a_panicking_second_edit_leaves_no_undo_group_open() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let id = rect(&mut s, 10.0, "#ff0000", "#000000");
+    let before = document_and_steps(&s);
+    let r = s.run_guarded("test.panic", |s| {
+        super::edits_as_one(s, |s| {
+            set_fill_row(s, id)?;
+            panic!("boom")
+        })
+    });
+    assert!(matches!(r, Err(EngineError::Internal { .. })), "{r:?}");
+    assert!(document_and_steps(&s) == before);
+    assert!(s.doc().unwrap().undo_group.is_none());
+    for opacity in [50, 40] {
+        s.execute("object.setProps", &json!({"ids": [id.0], "opacity": opacity})).unwrap();
+    }
+    assert_eq!(s.doc().unwrap().history.undo.len(), before.2 + 2);
 }

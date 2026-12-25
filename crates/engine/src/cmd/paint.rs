@@ -2769,10 +2769,7 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
         q.remove("opacity");
         let opacity = f64::from(super::opacitymask::percent(o));
         let items: Vec<Value> = points.iter().map(|(id, v)| json!({"id": id.0, "points": v})).collect();
-        s.execute("object.mesh.setPointColor", &json!({"items": items, "opacity": opacity}))?;
-        if q.keys().all(|k| k == "ids") {
-            return ok();
-        }
+        return set_part_and_props(s, "object.mesh.setPointColor", &json!({"items": items, "opacity": opacity}), q);
     }
     let ItemTarget::Item { index, explicit, aligned, contents, .. } = item else {
         return s.execute("object.setProps", &Value::Object(q));
@@ -2829,12 +2826,59 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
                 row[key] = v;
             }
         }
-        s.execute("appearance.setItem", &row)?;
+        return set_part_and_props(s, "appearance.setItem", &row, q);
     }
     if q.keys().all(|k| k == "ids") {
         return ok();
     }
     s.execute("object.setProps", &Value::Object(q))
+}
+
+/// `transparency.set`'s two edits as one undo step: `command` with `params` for the mesh points or
+/// the Appearance row, then `object.setProps` with `props` when they hold more than `ids`.
+fn set_part_and_props(s: &mut Session, command: &str, params: &Value, props: serde_json::Map<String, Value>) -> Result<Value> {
+    if props.keys().all(|k| k == "ids") {
+        s.execute(command, params)?;
+        return ok();
+    }
+    let props = Value::Object(props);
+    edits_as_one(s, |s| {
+        s.execute(command, params)?;
+        s.execute("object.setProps", &props)
+    })
+}
+
+/// Run `f`, the edits of one command, as one undo step, and take them all back when one is refused.
+/// Typing in progress ends first, as an undo step of its own, unless `f` is refused before its first
+/// edit or changes nothing. During an interaction, whose edits record no step, a refusal puts back
+/// the document and selection `f` started from.
+fn edits_as_one(s: &mut Session, f: impl Fn(&mut Session) -> Result<Value>) -> Result<Value> {
+    if !s.previewing && super::typing_in_progress(s) {
+        let mut unchanged = false;
+        s.check_before_edit(|s| {
+            let reply = f(s)?;
+            unchanged = true;
+            Ok(reply)
+        })?;
+        if unchanged {
+            return ok();
+        }
+        super::settle_interaction(s)?;
+    }
+    let Some((uid, doc, selection)) = s.active().filter(|st| st.interaction.is_some()).map(|st| (st.uid, st.doc.clone(), st.selection.clone()))
+    else {
+        return super::library::in_one_step(s, f);
+    };
+    let r = f(s);
+    if r.is_err()
+        && let Some(st) = s.document_mut(uid)
+    {
+        st.doc = doc;
+        st.selection = selection;
+        st.revision += 1;
+        super::globaledit::follow_history(st);
+    }
+    r
 }
 
 /// Returns an error if the explicit transparency item does not exist.

@@ -1743,13 +1743,14 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Resul
 
 /// Run `f`'s commands as one undo step, or as part of the step of an undo group open in the active
 /// document, and undo them together when it fails ([`Session::begin_undo_scope`]).
-fn in_one_step<T>(s: &mut Session, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+pub(crate) fn in_one_step<T>(s: &mut Session, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
     let scope = s.begin_undo_scope();
-    let r = f(s);
+    // A panic ends the scope too, so that later edits do not join its step.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(s)));
     if let Some(scope) = scope {
-        s.end_undo_scope(scope, r.is_err());
+        s.end_undo_scope(scope, !matches!(r, Ok(Ok(_))));
     }
-    r
+    r.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {
