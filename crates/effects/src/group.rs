@@ -2051,6 +2051,35 @@ pub fn evaluate_container_rows(doc: Option<&Document>, n: &Node, keep: fn(&Appea
     evaluate_container_carrying(doc, n, keep).map(|(art, _)| art)
 }
 
+/// `solids`, the art that a 3D effect of an object builds, after the geometry effects listed after
+/// the 3D effect ([`evaluate_container`]). When each copy that a Transform effect makes of the solids
+/// carries the raster effects listed before that Transform effect ([`crate::copies_carry_raster`]),
+/// also the effects left to draw once around all the copies. With `None`, the object's own raster
+/// effects draw around the art and no copy carries them.
+pub fn finish_solids(doc: Option<&Document>, solids: Node) -> (Node, Option<Vec<Effect>>) {
+    let carried = crate::copies_carry_raster(&solids);
+    let art = evaluate_container(doc, &solids).unwrap_or(solids);
+    let around = carried.then(|| art.appearance.effects.clone());
+    (art, around)
+}
+
+/// Do the copies of the solids that `n`'s own 3D effect builds carry raster effects of `n`
+/// ([`finish_solids`])? They do when the 3D effect builds solids and the effects it leaves on them
+/// split at a Transform effect listed after it ([`crate::copies_carry_raster`]). This does not build
+/// the solids.
+pub fn solids_may_carry_raster(n: &Node) -> bool {
+    let effects = &n.appearance.effects;
+    // Checked first: this runs for every object measured or drawn.
+    if !effects.iter().any(|e| e.visible && crate::raster::follows(&e.id)) {
+        return false;
+    }
+    let at = |found: fn(&str) -> bool| effects.iter().position(|e| e.visible && found(&e.id));
+    // Revolve builds the solids of an object that also has another 3D effect.
+    let Some(index) = at(crate::is_revolve).or_else(|| at(crate::is_three_d)) else { return false };
+    crate::geometry_makes_copies(effects.get(index..).unwrap_or_default())
+        && crate::copies_carry_raster(&crate::solids::built_group(n, index, vec![]))
+}
+
 /// [`evaluate_container_rows`], and the Transform effects of `n` left out of the art
 /// ([`crate::Carry::hide_skipped`]).
 fn evaluate_container_carrying(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem) -> bool) -> Option<(Node, crate::Carry)> {
@@ -2192,11 +2221,14 @@ fn faces_bounds(source: &Node, piece: &Node) -> Option<Rect> {
 /// `n` left out of it ([`crate::Carry::hide_skipped`]).
 fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&AppearanceItem) -> bool) -> (Node, crate::Carry) {
     let (mut m, guides, source) = copied_container_source(doc, n, t, keep);
+    // An Outline Stroke effect after the Transform effect is not among the effects of the source.
+    let outlined = crate::reshape::OutlinedMembers::enter(&n.appearance.effects);
     let (mut piece, mut left) = evaluate_container_carrying(doc, &source, keep).unwrap_or_else(|| {
         let mut p = source.clone();
         p.appearance.effects = crate::raster::without_geometry(&p.appearance.effects, n.id.0);
         (p, crate::Carry::default())
     });
+    drop(outlined);
     piece.appearance.effects.retain(|e| !is_pathfinder(&e.id));
     // The piece is one copy: the transparency, opacity mask and guides stay on the art.
     piece.name = None;

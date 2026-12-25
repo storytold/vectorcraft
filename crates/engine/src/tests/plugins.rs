@@ -408,6 +408,39 @@ fn a_plugin_command_returns_its_run_s_notice() {
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
+/// A batch step that runs a command of a plug-in an earlier step installs is refused with params that
+/// are not an object before the plug-in is installed, and so is a batch's preview that names such a
+/// command. While the plug-in is not installed, the command with an object or null params is unknown,
+/// and so is a command id that is not a plug-in's, whatever its params are.
+#[test]
+fn a_batch_checks_the_params_of_a_command_whose_plugin_it_installs() {
+    let mut s = session();
+    let id = "test.engine.batch.params";
+    let commands = r#"[{"id":"count","label":"Count"}]"#;
+    let wasm = wat::parse_str(tpl::returning(&with_commands(id, "filter", commands), r#"{"objects":[]}"#)).unwrap();
+    let install = json!({"command": "plugin.install", "params": {"dataBase64": vectorcraft_format::base64_encode(&wasm)}});
+    let count = crate::cmd::plugin::command_id(id, "count");
+    let step = |params: &Value| json!({"command": count, "params": params});
+    for (params, got) in [(json!([]), "an array"), (json!("all"), "a string"), (json!(1), "a number"), (json!(true), "true or false")] {
+        let refused = format!("invalid parameters for `{count}`: the params must be an object, not {got}");
+        for batch in [
+            json!({"commands": [install, step(&params)]}),
+            json!({"commands": [install], "discard": true, "preview": step(&params)}),
+            json!({"commands": [install], "discard": true, "preview": {"command": "command.batch", "params": {"commands": [install, step(&params)]}}}),
+        ] {
+            assert_eq!(s.execute("command.batch", &batch).unwrap_err().to_string(), refused, "{batch}");
+            assert!(vectorcraft_plugins::registry::get(id).is_none(), "nothing is installed: {batch}");
+        }
+    }
+    for (command, params) in [(count.as_str(), json!({})), (count.as_str(), json!(null)), ("nope", json!([]))] {
+        let error = s.execute("command.batch", &json!({"commands": [{"command": command, "params": params}]})).unwrap_err().to_string();
+        assert!(error.contains(&format!("unknown command `{command}`")), "{error}");
+    }
+    let ran = run(&mut s, "command.batch", json!({"commands": [install, step(&json!({}))]}));
+    assert_eq!(ran["results"][1]["command"], "count", "{ran}");
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
 #[test]
 fn live_effect_plugins_reshape_editable_art_and_expand() {
     let mut s = session();

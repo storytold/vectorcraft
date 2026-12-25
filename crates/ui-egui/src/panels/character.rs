@@ -283,8 +283,9 @@ fn any_style(app: &VectorcraftApp, f: impl Fn(&CharStyle) -> bool) -> bool {
 
 /// Call `f` with each character style the panels act on, as [`shared_styles`] describes: the
 /// caret's style with the caret's paragraph at a Type tool caret, else each piece of the runs the Type tool's selection
-/// covers, else of every run of every frame of the selected stories, else once with the style new
-/// type gets ([`sets_new_type`]), on empty point type.
+/// covers (every run of every frame, empty ones included, after Select All in threaded text: [`text_story`]), else of
+/// every run of every frame of the selected stories, else once with the style new type gets ([`sets_new_type`]), on
+/// empty point type.
 pub(super) fn each_style(app: &VectorcraftApp, mut f: impl FnMut(&vectorcraft_doc::TextObject, &vectorcraft_doc::ParaStyle, &CharStyle, bool)) {
     let Some(st) = app.session.active() else {
         return;
@@ -295,6 +296,13 @@ pub(super) fn each_style(app: &VectorcraftApp, mut f: impl FnMut(&vectorcraft_do
         _ => None,
     };
     if let Some(range @ (id, start, end)) = editing_in(app, field_range_doc(app, st)) {
+        // After Select All in threaded text: all the text of every frame of the story, whose edited frame can be empty.
+        if let Some(story) = text_story(app) {
+            for t in story.into_iter().filter_map(text) {
+                each_paragraph_run(t, None, |para, style, inline| f(t, para, style, inline));
+            }
+            return;
+        }
         let pieces = shown_characters(st, range);
         if end <= start && font_menu::owns_preview(app) {
             if let Some(t) = text(id) {
@@ -314,19 +322,9 @@ pub(super) fn each_style(app: &VectorcraftApp, mut f: impl FnMut(&vectorcraft_do
             }
             return;
         }
-        match text_story(app) {
-            // After Select All in threaded text: all the text of every frame of the story.
-            Some(story) => {
-                for t in story.into_iter().filter_map(text) {
-                    each_paragraph_run(t, None, |para, style, inline| f(t, para, style, inline));
-                }
-            }
-            None => {
-                for (id, a, b) in pieces {
-                    if let Some(t) = text(id) {
-                        each_paragraph_run(t, Some((a, b)), |para, style, inline| f(t, para, style, inline));
-                    }
-                }
+        for (id, a, b) in pieces {
+            if let Some(t) = text(id) {
+                each_paragraph_run(t, Some((a, b)), |para, style, inline| f(t, para, style, inline));
             }
         }
     } else if let Some(style) = new_type_style(app) {
@@ -600,14 +598,15 @@ fn char_cmd(app: &mut VectorcraftApp, cmd: &str, mut p: Value) {
 /// it is the pair kerning after the character before the caret, as Alt+←/→ steps it
 /// (`type.step`), or at the start of a line the space before the character after it, where Auto
 /// and Optical set no space (#5111); nowhere to set at an empty line's start. Else it is a
-/// character attribute like the others: the selected range, or all the text.
+/// character attribute like the others: the selected range, the whole threaded story after Select All,
+/// or all the text.
 fn set_kerning(app: &mut VectorcraftApp, value: Value) {
     let Ok(editing) = text_editing_kept(app) else { return };
-    let Some((id, a, b)) = editing else {
+    let Some(range @ (id, a, _)) = editing else {
         format(app, json!({"kerning": value}));
         return;
     };
-    if b > a {
+    if !at_caret(app, range) {
         range_style(app, json!({"kerning": value}));
         return;
     }
@@ -634,8 +633,8 @@ fn caret_kerning(app: &mut VectorcraftApp) -> Option<(f64, bool)> {
 fn caret_kerning_with(app: &mut VectorcraftApp, auto: bool) -> Option<(f64, bool)> {
     let state = app.session.active()?;
     let range_doc = field_range_doc(app, state);
-    let (id, a, b) = editing_in(app, range_doc)?;
-    if a != b {
+    let range @ (id, a, _) = editing_in(app, range_doc)?;
+    if !at_caret(app, range) {
         return None;
     }
     let NodeKind::Text(edited) = &range_doc.node(id)?.kind else { return None };
@@ -1182,7 +1181,7 @@ fn lay_out_in_fonts_now(app: &mut VectorcraftApp) -> Result<(), &'static str> {
         Ok(())
     } else {
         let (_, warning) = app.session.poll_fonts_with_warning();
-        Err(warning.unwrap_or("The selected characters moved to another frame when the fonts changed. Select them again."))
+        Err(warning.unwrap_or(vectorcraft_engine::FONT_REFLOW_SELECTION_WARNING))
     }
 }
 
@@ -1204,6 +1203,12 @@ pub(crate) fn text_story(app: &VectorcraftApp) -> Option<Vec<NodeId>> {
     }
     let ids = st.doc.story_of(id);
     (ids.len() >= 2).then_some(ids)
+}
+
+/// Whether the Type tool's `range` is a caret: it covers no characters, and Select All has not selected a whole
+/// threaded story ([`text_story`]), whose edited frame can be empty.
+pub(crate) fn at_caret(app: &VectorcraftApp, (_, start, end): (NodeId, usize, usize)) -> bool {
+    end <= start && text_story(app).is_none()
 }
 
 /// The type objects the panels act on with the Selection tool: the selected type objects and those
@@ -2463,12 +2468,11 @@ fn set_row(key: &str, value: &str, label: &str, checked: bool, enabled: bool) ->
 /// The Character Direction submenu: Default, Left to Right and Right to Left set the characters the
 /// panel acts on ([`char_cmd`]) as the bidi algorithm sets them, or left to right or right to left
 /// inside their paragraph. The direction those characters share is checked, and none is checked
-/// when they differ. At a caret in text the Type tool edits, with no characters selected, the items
-/// are disabled.
+/// when they differ. At a caret in text the Type tool edits ([`at_caret`]) the items are disabled.
 fn char_direction_items(app: &VectorcraftApp, has: bool) -> Vec<Item> {
     use vectorcraft_doc::ParaDirection;
     let direction = shared(app, |s| s.char_direction);
-    let enabled = has && text_editing(app).is_none_or(|(_, a, b)| b > a);
+    let enabled = has && text_editing(app).is_none_or(|range| !at_caret(app, range));
     [
         (tl!("Default"), None, "default"),
         (tl!("Left to Right"), Some(ParaDirection::LeftToRight), "leftToRight"),
@@ -2575,8 +2579,8 @@ fn menu_items(app: &VectorcraftApp) -> Vec<Item> {
         ]);
     }
     if prefs.show_indic_options {
-        // A mixed selection is unchecked; choosing Kashidas enables them for the whole range.
-        let selected_characters = text_editing(app).is_none_or(|(_, start, end)| end > start);
+        // A mixed selection is unchecked; choosing Kashidas enables them for the whole range. A caret has none to set.
+        let selected_characters = text_editing(app).is_none_or(|range| !at_caret(app, range));
         items.extend([
             Item::Submenu(tl!("Digits").to_string(), digits_items(app, has)),
             Item::Submenu(tl!("Character Direction").to_string(), char_direction_items(app, has)),
