@@ -463,6 +463,8 @@ fn export_held_inner(
     // matrices come from the document at the canvas's scale).
     let mut styled = writer::styled_objects(doc);
     let (mut symbol_styled, mut pattern_styled) = writer::styled_definitions(doc);
+    let unstyled_warps = writer::unstyled_warps(doc, &styled, &symbol_styled);
+    let warped_patterns = writer::warped_patterns(doc, &pattern_styled);
     let mask_images = if scale == 1.0 {
         bake_styled_masks(doc, std::iter::once(&mut styled).chain(symbol_styled.values_mut()).chain(pattern_styled.values_mut()))
     } else {
@@ -523,13 +525,17 @@ fn export_held_inner(
     w.texts.canvas_scale = scale;
     w.max_objects = max_objects;
     w.wraps_held = wraps_held;
+    w.warped_patterns = warped_patterns;
     w.reserve_swatch_gradients();
     if scale == 1.0 {
         w.styled = styled;
         (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
         w.panel_styles();
         w.weigh_warped_paths();
-    } else if !styled.is_empty() || !symbol_styled.is_empty() || !pattern_styled.is_empty() || own_styles || links > 0 {
+        if unstyled_warps {
+            w.warnings.push(writer::WARPED_PATHS.to_string());
+        }
+    } else if !styled.is_empty() || !symbol_styled.is_empty() || !pattern_styled.is_empty() || own_styles || links > 0 || unstyled_warps {
         w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
     }
     w.mask_canvas_scale = scale;
@@ -547,6 +553,7 @@ fn export_held_inner(
     // The palette first: its gradient and pattern swatches add definitions.
     let mut palette = String::new();
     w.palette(&mut palette);
+    w.warn_warped_patterns();
     // Once every definition is written: their opacity masks' art keeps links too.
     if scale == 1.0 {
         w.lost_links(links);

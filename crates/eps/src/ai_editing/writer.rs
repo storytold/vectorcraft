@@ -37,11 +37,11 @@ pub(super) use brushes::BRUSHES;
 pub(super) use envelopes::ENVELOPES;
 #[cfg(test)]
 pub(super) use meshes::MESHES;
-pub(super) use styles::{LARGE_CANVAS_STYLES, StyledMap, style_links, styled_definitions, styled_objects};
-#[cfg(test)]
 pub(super) use styles::{
-    OUTLINES_READ, PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS, TYPE_STYLES_TRIED, WARPED_IMAGES, WARPED_PATHS, same_appearance,
+    LARGE_CANVAS_STYLES, StyledMap, WARPED_PATHS, style_links, styled_definitions, styled_objects, unstyled_warps, warped_patterns,
 };
+#[cfg(test)]
+pub(super) use styles::{OUTLINES_READ, PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS, TYPE_STYLES_TRIED, WARPED_IMAGES, same_appearance};
 pub(super) use texts::wraps_held;
 
 #[cfg(test)]
@@ -373,6 +373,8 @@ pub(super) struct Writer<'a> {
     /// a definition's art with its own as [`Self::styled`].
     pub(super) symbol_styled: BTreeMap<String, styles::StyledMap>,
     pub(super) pattern_styled: BTreeMap<String, styles::StyledMap>,
+    /// The patterns whose tile art loses the Warp of a path ([`styles::warped_patterns`]).
+    pub(super) warped_patterns: HashSet<String>,
     /// The art styles written ([`styles`]).
     styles: styles::Styles,
     /// An object's drawn look is being written: no object in it is written with a style, and its
@@ -520,6 +522,7 @@ impl<'a> Writer<'a> {
             styled: HashMap::new(),
             symbol_styled: BTreeMap::new(),
             pattern_styled: BTreeMap::new(),
+            warped_patterns: HashSet::new(),
             styles: styles::Styles::default(),
             in_look: false,
             drawn: 0,
@@ -875,6 +878,11 @@ impl<'a> Writer<'a> {
         let items = n.appearance.items.iter().filter(|i| i.visible()).flat_map(|i| i.effects());
         if n.appearance.effects.iter().chain(items).any(|e| e.visible) {
             self.warn(EFFECTS);
+        }
+        // Cut to a clipping object, a path or compound path has no art style to hold its Warp, which
+        // baking took off `n`.
+        if self.clip.is_some() && self.styled.get(&n.id).is_some_and(|orig| styles::loses_warp(orig)) {
+            self.warn(WARPED_PATHS);
         }
     }
 
@@ -1787,6 +1795,9 @@ impl<'a> Writer<'a> {
                 self.nest += 1;
                 self.drawn += 1;
                 let pattern_mask_art = std::mem::replace(&mut self.pattern_mask_art, true);
+                if self.warped_patterns.contains(pattern) {
+                    self.warn(WARPED_PATHS);
+                }
                 for t in &tiles {
                     self.node(t);
                 }

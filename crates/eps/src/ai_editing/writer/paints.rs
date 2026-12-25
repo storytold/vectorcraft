@@ -802,6 +802,15 @@ impl Writer<'_> {
         fits
     }
 
+    /// Warn when a pattern defined in the data has a path in its tile that loses its Warp
+    /// ([`Writer::warped_patterns`]). A pattern that nothing uses and no swatch holds isn't defined. A
+    /// warning while the tile is written would leave out a brush whose art first uses it.
+    pub(in crate::ai_editing) fn warn_warped_patterns(&mut self) {
+        if self.warped_patterns.iter().any(|name| self.patterns.find(name).is_some()) {
+            self.warn(super::WARPED_PATHS);
+        }
+    }
+
     /// Write pattern `name`'s definition, once, under its written name ([`written_name`]):
     /// `%AI3_BeginPattern: (name)`, `(name) llx lly urx ury` (the tile, y up), the tile's box (an
     /// unpainted path whose dictionary marks it, `AIPattern_Editor_Backing_Tile_Rect`) and the art

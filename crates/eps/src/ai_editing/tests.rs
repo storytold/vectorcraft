@@ -13920,6 +13920,112 @@ fn a_warped_path_no_style_holds_is_its_drawn_look() {
     }
 }
 
+/// A path with a Warp on its fill gives the warning where the save writes no object with an art style:
+/// in art cut to type, as the clipping object, with Define Knockout Shape, in the art of a symbol or a
+/// pattern, in a group whose Pathfinder effect joins its members (also in the opacity mask of a member)
+/// and in a repeat. The same art without
+/// the Warp doesn't give it, and on a large canvas the warning is that no object has an art style.
+#[test]
+fn a_warped_path_where_no_object_has_a_style_gives_the_warning() {
+    // GUARDS: a path lost its Warp without a warning in these places.
+    type Case = (&'static str, fn(&mut Document, Appearance));
+    fn rect(doc: &mut Document, ap: Appearance) -> Node {
+        Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 45.0)), ap)
+    }
+    let cases: [Case; 9] = [
+        ("cut to type", |doc, ap| {
+            let (cutter, bent) = (label(doc, 20.0, 40.0, "Type"), rect(doc, ap));
+            let g = group(doc, vec![cutter, bent], true);
+            put(doc, g);
+        }),
+        ("a clipping path", |doc, ap| {
+            let mut first = clipping(doc, shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 45.0)));
+            first.appearance = ap.into();
+            let inside = square(doc, Rect::new(10.0, 10.0, 90.0, 50.0), LEAF);
+            let g = group(doc, vec![first, inside], true);
+            put(doc, g);
+        }),
+        ("a clipping compound path", |doc, ap| {
+            let (first, inside) = (ring(doc, ap), square(doc, Rect::new(60.0, 10.0, 120.0, 50.0), LEAF));
+            let g = group(doc, vec![first, inside], true);
+            put(doc, g);
+        }),
+        ("a knockout shape", |doc, ap| {
+            let mut n = rect(doc, ap);
+            n.knockout_shape = true;
+            put(doc, n);
+        }),
+        ("a symbol", |doc, ap| {
+            let art = rect(doc, ap);
+            doc.symbols.push(Symbol { dynamic: false, name: "Bent".into(), art: Arc::new(art) });
+        }),
+        ("a pattern", |doc, ap| {
+            let art = rect(doc, ap);
+            let mut def = vectorcraft_doc::PatternDef::new("Bent", vec![Arc::new(art)]);
+            def.tile = Rect::new(0.0, 0.0, 80.0, 60.0);
+            doc.patterns.push(def);
+            let n = painted(doc, shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), vec![tiled_fill("Bent", Affine::IDENTITY)]);
+            put(doc, n);
+        }),
+        ("joined by Pathfinder", |doc, ap| {
+            let (bent, other) = (rect(doc, ap), square(doc, Rect::new(40.0, 30.0, 90.0, 60.0), LEAF));
+            let mut g = group(doc, vec![bent, other], false);
+            g.appearance = Appearance { effects: vec![fx("pathfinder.add", serde_json::json!({}))], ..Appearance::default() }.into();
+            put(doc, g);
+        }),
+        ("in a mask in joined art", |doc, ap| {
+            let art = rect(doc, ap);
+            let (masked, other) = (masked_square(doc, art), square(doc, Rect::new(40.0, 30.0, 90.0, 60.0), LEAF));
+            let mut g = group(doc, vec![masked, other], false);
+            g.appearance = Appearance { effects: vec![fx("pathfinder.add", serde_json::json!({}))], ..Appearance::default() }.into();
+            put(doc, g);
+        }),
+        ("repeated", |doc, ap| {
+            let n = rect(doc, ap);
+            let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(n)], 8.0, 12.0)));
+            put(doc, repeat);
+        }),
+    ];
+    let filled = |effects: Vec<vectorcraft_doc::Effect>| Appearance {
+        items: vec![AppearanceItem::Fill(FillLayer { effects, ..FillLayer::new(solid(SKY)) })],
+        ..Appearance::default()
+    };
+    for (what, make) in cases {
+        for (effects, warned) in [(vec![arc()], true), (vec![], false)] {
+            let mut doc = Document::new(200.0, 100.0);
+            make(&mut doc, filled(effects));
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            let count = out.warnings.iter().filter(|w| *w == writer::WARPED_PATHS).count();
+            assert_eq!(count, usize::from(warned), "{what}, warned {warned}: {:?}", out.warnings);
+        }
+    }
+    // An opacity mask's art in a symbol has art styles, and so has art that a path clips. A pattern that
+    // nothing uses isn't written.
+    let mut doc = Document::new(200.0, 100.0);
+    let unused = rect(&mut doc, filled(vec![arc()]));
+    doc.patterns.push(vectorcraft_doc::PatternDef::new("Unused", vec![Arc::new(unused)]));
+    let art = rect(&mut doc, filled(vec![arc()]));
+    let art = masked_square(&mut doc, art);
+    doc.symbols.push(Symbol { dynamic: false, name: "Masked".into(), art: Arc::new(art) });
+    let first = clipping(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 50.0)));
+    let bent = rect(&mut doc, filled(vec![arc()]));
+    let g = group(&mut doc, vec![first, bent], true);
+    put(&mut doc, g);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::WARPED_PATHS), "{:?}", out.warnings);
+    // A document of a knockout shape alone, on artboards that need a large canvas.
+    for (effects, warned) in [(vec![arc()], true), (vec![], false)] {
+        let mut doc = Document::new(20_000.0, 100.0);
+        let mut n = rect(&mut doc, filled(effects));
+        n.knockout_shape = true;
+        put(&mut doc, n);
+        assert!(super::canvas_scale(&doc) != 1.0);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::WARPED_PATHS), "{:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::LARGE_CANVAS_STYLES), warned, "{:?}", out.warnings);
+    }
+}
+
 /// A path in a graph written as a graph has no art style, so a Warp on its fill is in its drawn look
 /// alone, with the warning, and the graph stays live.
 #[test]

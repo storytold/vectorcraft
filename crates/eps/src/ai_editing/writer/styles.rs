@@ -19,7 +19,7 @@ use vectorcraft_brush::{BrushKind, Variation};
 use vectorcraft_color::gradient::GradientGeom;
 use vectorcraft_color::{BlendMode, GradientPaint, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, Knockout, Node, NodeId, NodeKind, StrokeLayer, TextObject,
+    Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, Knockout, Node, NodeId, NodeKind, PatternDef, StrokeLayer, TextObject,
 };
 
 use super::paints::StylePatterns;
@@ -33,7 +33,7 @@ pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with gradie
 pub(in crate::ai_editing) const PANEL_EMPTY: &str =
     "a Graphic Styles panel with no style written opens from the editing data with a new document's styles";
 pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp after the first 256 envelopes, images with a Warp, paths with a Warp and objects of type with a Warp are written as their drawn look, without their Warp, in the editing data for other apps";
-pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object or on a fill or stroke are written as their drawn look, without their Warp, in the editing data for other apps when the Warp is one an earlier version of VectorCraft made or moves a gradient, when they have patterns, a gradient on a stroke or more than one, brushes, arrowheads, dashes aligned to corners, an effect other than a Warp on a fill or stroke, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they are in a graph, when they have more than 32 Warps or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp, paths with a Warp and objects of type with a Warp or 1,024 comparisons with artboards";
+pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object or on a fill or stroke are written as their drawn look, without their Warp, in the editing data for other apps when the Warp is one an earlier version of VectorCraft made or moves a gradient, when they have patterns, a gradient on a stroke or more than one, brushes, arrowheads, dashes aligned to corners, an effect other than a Warp on a fill or stroke, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they define a knockout shape or are clipping paths, when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects, when they have more than 32 Warps or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp, paths with a Warp and objects of type with a Warp or 1,024 comparisons with artboards";
 pub(in crate::ai_editing) const STYLE_LINKS: &str = "links to graphic styles are left out of the editing data for other apps on type written as its outlines, images, symbol instances, knockout shapes and other objects that aren't written with their graphic style";
 
 /// How many objects of `doc`'s layers, opacity masks, symbols and pattern tiles are linked to a
@@ -110,6 +110,36 @@ fn styled_in(nodes: &[Arc<Node>], own: bool) -> StyledMap {
     let mut out = HashMap::new();
     walk(nodes, own, false, &mut out);
     out
+}
+
+/// Do the layers or symbols of `doc` hold a path or compound path with a Warp that no art style is
+/// looked for ([`unstyled_warp`])? `layers` and `symbols` are what [`styled_objects`] and
+/// [`styled_definitions`] find in them.
+pub(in crate::ai_editing) fn unstyled_warps(doc: &Document, layers: &StyledMap, symbols: &BTreeMap<String, StyledMap>) -> bool {
+    doc.layers.iter().any(|l| unstyled_warp(l, Some(layers), false)) || doc.symbols.iter().any(|s| unstyled_warp(&s.art, symbols.get(&s.name), false))
+}
+
+/// The names of the patterns of `doc` whose tile art holds a path or compound path with a Warp that no
+/// art style is looked for ([`unstyled_warp`]). `patterns` is what [`styled_definitions`] finds in them.
+pub(in crate::ai_editing) fn warped_patterns(doc: &Document, patterns: &BTreeMap<String, StyledMap>) -> HashSet<String> {
+    let warped = |p: &&PatternDef| p.art.iter().any(|a| unstyled_warp(a, patterns.get(&p.name), false));
+    doc.patterns.iter().filter(warped).map(|p| p.name.clone()).collect()
+}
+
+/// Is there in `n` a path or compound path with a Warp ([`loses_warp`]) that [`Writer::with_style`]
+/// never sees? Such a path is not in `styled`, the objects that may have an art style: it defines a
+/// knockout shape, or is in the art of a symbol or pattern, in a blend, or in a group whose effects
+/// change its members. Or it is a clipping object, or in one (`clips`: `n` is, outside its opacity
+/// masks).
+fn unstyled_warp(n: &Node, styled: Option<&StyledMap>, clips: bool) -> bool {
+    if n.extras().mask.as_ref().is_some_and(|m| unstyled_warp(&m.art, styled, false)) {
+        return true;
+    }
+    if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+        return loses_warp(n) && (clips || styled.is_none_or(|s| !s.contains_key(&n.id)));
+    }
+    let clipped = matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. });
+    n.children().into_iter().flatten().enumerate().any(|(i, c)| unstyled_warp(c, styled, clips || (clipped && i == 0)))
 }
 
 /// Does container `n` need baking for what it has itself, whatever its members hold?
@@ -249,6 +279,18 @@ fn warped_row(n: &Node) -> bool {
 
 fn is_warp(e: &Effect) -> bool {
     e.id.starts_with("warp.")
+}
+
+/// Is `n` a path or compound path with points, other than a guide, that has a Warp, shown or hidden,
+/// on the object or on a fill or stroke that paints: one whose drawn look alone loses the Warp?
+pub(super) fn loses_warp(n: &Node) -> bool {
+    let warped = warped_row(n) || n.appearance.effects.iter().any(is_warp);
+    warped
+        && match &n.kind {
+            NodeKind::Path { path, guide: false, .. } => has_points(path),
+            NodeKind::Compound { .. } => has_points(&compound_path(n)),
+            _ => false,
+        }
 }
 
 /// Has path or compound path `n` a Warp that shows, on the object or on a fill or stroke that paints:
@@ -1411,9 +1453,7 @@ impl Writer<'_> {
     /// reader keeps it live ([`Self::path_reads`]), and warns when it is written without.
     pub(super) fn with_style(&mut self, n: &Node, orig: &Node) -> bool {
         let NodeKind::Text(t) = &orig.kind else {
-            // A path or compound path with a Warp, shown or hidden: its drawn look alone loses the Warp.
-            let is_path = matches!(orig.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-            let warped = is_path && (warped_row(orig) || orig.appearance.effects.iter().any(is_warp));
+            let warped = loses_warp(orig);
             let placed = !self.in_graph || self.hidden > 0;
             let name = if placed && (!warped || self.path_reads(n, orig)) { self.object_style(n, orig) } else { None };
             let Some(name) = name else {
