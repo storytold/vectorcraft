@@ -1223,6 +1223,21 @@ fn text_wrap(o: &Obj, scale: f64) -> Option<TextWrap> {
 }
 
 impl<'a> Reader<'a> {
+    /// The export type and 9-slice guides of the symbol being defined ([`crate::symbol_guides`]), in
+    /// the dictionary after its art.
+    fn symbol_options(&mut self, o: &Obj) {
+        let Some(head) = self.symbol.as_mut().filter(|_| self.frames.len() == 1) else { return };
+        if typed(o, crate::symbol_guides::EXPORT_TYPE_KEY, "Int") == Some(f64::from(crate::symbol_guides::GRAPHIC)) {
+            head.graphic = true;
+        }
+        if boolean(o, crate::symbol_guides::ENABLED_KEY) == Some(true) {
+            head.guides = Some(match o.nums(crate::symbol_guides::GRID_KEY)[..] {
+                [left, right, top, bottom, ..] => Some([left, right, top, bottom]),
+                _ => None,
+            });
+        }
+    }
+
     /// An object's dictionary: its name (`AIArtName`, or the XML id `AI10_ArtUID`), the opacity
     /// mask it may carry, and in a pattern's definition the mark of the tile's box
     /// (`AIPattern_Editor_Backing_Tile_Rect`), which leaves that box out of the art.
@@ -1244,20 +1259,7 @@ impl<'a> Reader<'a> {
         {
             head.registration = Some(*r);
         }
-        // Its export type and 9-slice guides.
-        if self.frames.len() == 1
-            && let Some(head) = self.symbol.as_mut()
-        {
-            if typed(o, crate::symbol_guides::EXPORT_TYPE_KEY, "Int") == Some(f64::from(crate::symbol_guides::GRAPHIC)) {
-                head.graphic = true;
-            }
-            if boolean(o, crate::symbol_guides::ENABLED_KEY) == Some(true) {
-                head.guides = Some(match o.nums(crate::symbol_guides::GRID_KEY)[..] {
-                    [left, right, top, bottom, ..] => Some([left, right, top, bottom]),
-                    _ => None,
-                });
-            }
-        }
+        self.symbol_options(o);
         if self.frames.len() == 1
             && let Some(head) = self.symbol.as_mut()
             && o.nums(crate::ai_editing::DYNAMIC_KEY).first().is_some_and(|v| *v != 0.0)
@@ -1893,9 +1895,7 @@ impl<'a> Reader<'a> {
         // in data VectorCraft wrote.
         if let Some(s) = self.symbol_scale() {
             crate::import::scale_symbols(&mut doc, s);
-            for guide in self.symbol_guides.iter_mut().filter_map(|(_, grid)| grid.as_mut()).flatten() {
-                *guide *= s;
-            }
+            crate::symbol_guides::scale(&mut self.symbol_guides, s);
         }
         // The active artboard, when it is not the first (the default).
         let active = self.active_board.filter(|i| *i > 0 && *i < self.artboards.len());

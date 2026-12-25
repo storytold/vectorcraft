@@ -160,6 +160,13 @@ fn guides_of([left, right, top, bottom]: Grid, symbol: &Symbol, measure: &Measur
     )
 }
 
+/// Scales the guides `read` for symbols whose art is scaled by `s`.
+pub(crate) fn scale(read: &mut [(String, Option<Grid>)], s: f64) {
+    for guide in read.iter_mut().filter_map(|(_, grid)| grid.as_mut()).flatten() {
+        *guide *= s;
+    }
+}
+
 /// Gives the symbols of `doc` the guides read for them, by symbol name (`None` for guides that are
 /// on without a usable grid), once their art is whole: type in it takes part in its box. Symbols go by
 /// how deep symbols nest in their art, so that the boxes of those that hold others are measured with
