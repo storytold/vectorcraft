@@ -151,11 +151,14 @@ fn title_pages(wd: &[u8], plc: &[u8], n: usize, prl_left: &mut usize, cmd: &str)
             let grpprl = u16_at(wd, at).filter(|cb| *cb <= 0x7FFF).and_then(|cb| bytes_at(wd, at + 2, usize::from(cb)));
             let Some(grpprl) = grpprl else { return Ok(None) };
             spend(prl_left, grpprl.len(), cmd)?;
-            each_prl(grpprl, |sprm, op| {
+            let whole = each_prl(grpprl, |sprm, op| {
                 if sprm == TITLE_PAGE {
                     title_page = op.first().is_some_and(|b| *b != 0);
                 }
             });
+            if !whole {
+                return Ok(None);
+            }
         }
         out.push(title_page);
     }

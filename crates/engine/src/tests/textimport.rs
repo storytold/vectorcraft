@@ -2550,12 +2550,18 @@ fn a_doc_whose_headers_are_damaged_places_its_other_text() {
         ("no list of sections", Word97 { sections: vec![], ..doc() }),
         ("section properties outside the file", Word97 { fc_sepx: Some(0x00FF_0000), ..doc() }),
         ("section properties of a negative size", Word97 { sections: vec![Some(vec![0; 0x8000])], ..doc() }),
+        // `sprmSFTitlePage` without its operand, and its first byte alone after a whole one.
+        ("a section property without its operand", Word97 { sections: vec![Some(vec![0x0A, 0x30])], ..doc() }),
+        ("half of a section property", Word97 { sections: vec![Some(vec![0x0A, 0x30, 1, 0x0A])], ..doc() }),
         ("headers past the last piece", Word97 { stories: [0, 60, 0, 0, 0, 0], header_cps: cps(|c| c[12] = 59), ..doc() }),
         ("half of a surrogate pair", headers("T\u{FFFF}p\r")),
         ("a header that starts inside a surrogate pair", Word97 { header_cps: cps(|c| c[8] = 6), ..headers("\u{1D11E}x\r") }),
     ] {
         assert_eq!(place_doc(&mut s, &doc), Ok(("Main".into(), json!(["the Word document's headers and footers were left out"]))), "{case}");
     }
+    // A whole property that is not read, and a zero byte after it, are no damage.
+    let unknown = Word97 { sections: vec![Some(vec![0xFF, 0x3F, 1, 0])], ..doc() };
+    assert_eq!(place_doc(&mut s, &unknown), Ok(("Main\nTop".into(), json!([HEADERS_PLACED]))));
 }
 
 #[test]

@@ -661,19 +661,21 @@ thread_local! {
     pub(crate) static PRLS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Calls `f` with each Prl of `grpprl`: its sprm and its operand.
-fn each_prl(grpprl: &[u8], mut f: impl FnMut(u16, &[u8])) {
+/// Calls `f` with each Prl of `grpprl`: its sprm and its operand. False when the list is cut short: its
+/// last Prl has no whole operand and is not zero bytes that fill the list up.
+fn each_prl(grpprl: &[u8], mut f: impl FnMut(u16, &[u8])) -> bool {
     let mut at = 0;
     while let Some(sprm) = u16_at(grpprl, at) {
         #[cfg(test)]
         PRLS_READ.with(|n| n.set(n.get() + 1));
         let rest = grpprl.get(at + 2..).unwrap_or_default();
-        let Some((n, op)) = operand_len(sprm, rest).and_then(|n| Some((n, rest.get(..n)?))) else { return };
+        let Some((n, op)) = operand_len(sprm, rest).and_then(|n| Some((n, rest.get(..n)?))) else { break };
         // A variable operand's bytes follow its size.
         let op = if sprm >> 13 == 6 && !matches!(sprm, 0xD608 | 0xC615) { op.get(1..).unwrap_or_default() } else { op };
         f(sprm, op);
         at += 2 + n;
     }
+    grpprl.iter().skip(at).all(|b| *b == 0)
 }
 
 /// A style of the style sheet.
