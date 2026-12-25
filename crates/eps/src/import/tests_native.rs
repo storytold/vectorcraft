@@ -12966,17 +12966,18 @@ fn an_object_in_an_opacity_mask_of_a_symbol_needs_no_room_for_its_look() {
     assert_eq!(masks.iter().map(|m| has_appearance(m)).collect::<Vec<_>>(), [true], "{masks:#?}");
 }
 
-/// The copy of a clipping path's mask, on the path that keeps its fill, has the look of its object too:
-/// past what the page allows, both masks have the look, each with ids of its own.
+/// The fills of a compound clipping path whose subpaths paint differently are a compound path of their
+/// own, with a copy of a subpath's mask. The copy has the look of its object too: past what the page
+/// allows, both masks have the look, each with ids of its own.
 #[test]
 fn an_object_in_a_copied_opacity_mask_can_come_in_as_its_look() {
     let object = tapered_object(&tapered_look(8.0, &TAPER)).replace("%_", "");
     let (a, b) = ("20 20 m\n20 60 L\n60 60 L\n60 20 L\n", "25 25 m\n25 55 L\n70 55 L\n70 25 L\n");
-    let red = "0 1 1 0 1 0 0 Xa\n";
+    let (red, blue) = ("0 1 1 0 1 0 0 Xa\n", "1 1 0 0 0 0 1 Xa\n");
     for (object, live) in [(object.clone(), true), (with_corner_box(&object, 3.0, 3.0), false)] {
         let masked = masked_by(&object);
         let mask = masked.strip_prefix(&format!("{}\n", square(20, 20))).unwrap();
-        let art = format!("0 Ae\nq\n*u\n{red}{a}h\nW\nf\n{mask}{b}h\nW\nf\n*U\n{red}{a}f\nQ\n");
+        let art = format!("0 Ae\nq\n*u\n{red}{a}h\nW\nf\n{mask}{blue}{b}h\nW\nf\n*U\n{red}{a}f\nQ\n");
         let (masks, notes) = object_masks(&tapered_style(8.0, &TAPER, None), &art);
         assert_eq!(masks.iter().map(|m| has_appearance(m)).collect::<Vec<_>>(), [live; 2], "{masks:#?}");
         assert_eq!(notes, masked_looks_noted(if live { 0 } else { 2 }));
