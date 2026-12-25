@@ -99,7 +99,8 @@ pub(super) fn own_paint(n: &Node, t: &TextObject, lay: &TextLayout, to_user: Aff
 /// on a path and those within a line written with fewer `<tspan>`s (`fewer`), which are then set
 /// without justification, Mojikumi, Insert Aki or Tsume. Type on a path also fits on it without
 /// passing the start of a closed path, where some readers stop. Nothing is underlined or struck
-/// through: a reader chooses how thick those lines are and where they go
+/// through: browsers round the thickness that the file gives those lines to whole pixels, no property
+/// gives the height of a strikethrough, and some browsers place an underline by a rule of their own
 /// (<https://www.w3.org/TR/css-text-decor-4/#text-decoration-thickness-property>).
 fn reads_alike(t: &TextObject, lay: &TextLayout, fewer: bool) -> bool {
     let own_set = |st: &CharStyle| st.optical_kerning || uneven_scale(st) || st.rotation != 0.0 || st.underline || st.strikethrough;

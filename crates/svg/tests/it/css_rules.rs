@@ -236,6 +236,8 @@ fn type_gives_font_properties() {
     assert_eq!(prop(&r, "letter-spacing"), Some("0.9px"));
     assert_eq!(prop(&r, "line-height"), Some("24px"));
     assert_eq!(prop(&r, "text-decoration"), Some("underline"));
+    // The font's underline is 50 of its 1000 units thick, its top edge 50 below the baseline.
+    assert_eq!((prop(&r, "text-decoration-thickness"), prop(&r, "text-underline-offset")), (Some("max(5%, 0.5px)"), Some("5%")));
     assert_eq!(prop(&r, "text-align"), Some("center"));
     assert!(prop(&r, "background-color").is_none() && r.unsupported.is_none());
 }

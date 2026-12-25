@@ -423,13 +423,15 @@ impl Writer<'_> {
                             | "font-kerning"
                             | "font-optical-sizing"
                             | "text-decoration-skip-ink"
+                            | "text-decoration-thickness"
+                            | "text-underline-offset"
                     ) || css::hard_pixels_in_style(props, p)
                 });
                 let mut s: String = attrs.iter().map(|(k, v)| format!(" {k}=\"{}\"", xml_escape(v))).collect();
                 if !style.is_empty() {
                     if self.tiny() {
                         self.warn(
-                            "SVG Tiny 1.2 has no style sheets: blend modes, isolation, font features, font variation settings, optical sizes and unbroken underlines are left out",
+                            "SVG Tiny 1.2 has no style sheets: blend modes, isolation, font features, font variation settings, optical sizes and the thickness and place of underlines and strikethroughs are left out",
                         );
                     } else {
                         s.push_str(&format!(" style=\"{}\"", xml_escape(&css::declarations(style))));

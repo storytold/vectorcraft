@@ -76,6 +76,10 @@ fn assert_run_decorations(on_path: bool) {
                 let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
                 d.insert(Some(d.layers[0].id), 0, n).unwrap();
                 let svg = export(&d, &ExportOptions { fewer_tspans, ..Default::default() });
+                // The canvas draws no line on a path to give the thickness and place of.
+                let (under, lined) = (first.0 || second.0, first != (false, false) || second != (false, false));
+                assert_eq!(svg.contains("text-decoration-thickness"), lined && !on_path, "path={on_path}, fewer={fewer_tspans}: {svg}");
+                assert_eq!(svg.contains("text-underline-offset"), under && !on_path, "path={on_path}, fewer={fewer_tspans}: {svg}");
                 let xml = usvg::roxmltree::Document::parse(&svg).unwrap();
                 for (content, (underline, strike)) in [("A", first), ("B", second)] {
                     let text = xml
@@ -700,6 +704,112 @@ fn underlined_type_writes_an_unbroken_line() {
     assert!(tags[0].contains("skip-ink") && !tags[1].contains("skip-ink") && svg.matches("skip-ink").count() == 1, "{svg}");
 }
 
+/// The length in ems that the CSS in `tag` gives `property` as a percentage (`5%`, or
+/// `max(5%, 0.5px)`).
+fn ems(tag: &str, property: &str) -> Option<f64> {
+    let (_, value) = tag.split_once(&format!("{property}:"))?;
+    let (percent, _) = value.strip_prefix("max(").unwrap_or(value).split_once('%')?;
+    percent.parse::<f64>().ok().map(|v| v / 100.0)
+}
+
+/// Asserts that the SVG of `d`, a line of underlined runs, gives each run the underline that the
+/// canvas draws: as thick, and as far below the baseline.
+#[track_caller]
+fn assert_underlines_written(name: &str, d: &Document) {
+    let t = the_text(d);
+    let db = vectorcraft_text::FontDb::global();
+    let lay = vectorcraft_text::layout(db, &t);
+    let bars = vectorcraft_text::decorations(&lay, db, &t);
+    let svg = export(d, &ExportOptions::default());
+    let tags: Vec<&str> = tspans(&svg).into_iter().filter(|tag| tag.contains("underline")).collect();
+    assert!(!bars.is_empty() && tags.len() == bars.len(), "{name}: {} bars: {svg}", bars.len());
+    for ((run, bar), tag) in bars.iter().zip(tags) {
+        let bar = craft_geom::kurbo::Shape::bounding_box(bar);
+        let first = lay.glyphs.iter().find(|g| g.run == *run).unwrap();
+        let st = &t.runs[*run].style;
+        let em = st.size * st.v_scale / 100.0;
+        let points = |property: &str| em * ems(tag, property).unwrap_or_else(|| panic!("{name}, {property}: {svg}"));
+        let written = [points("text-decoration-thickness"), points("text-underline-offset")];
+        let drawn = [bar.height(), bar.y0 - (first.xf * Point::ZERO).y];
+        assert!(written.iter().zip(drawn).all(|(a, b)| (a - b).abs() < 1e-4), "{name}: {written:?} for {drawn:?}: {svg}");
+    }
+    let back = the_text(&vectorcraft_svg::import(&svg).unwrap());
+    assert!(back.runs.iter().any(|r| r.style.underline), "{name}: {svg}");
+}
+
+/// A reader draws an underline by its own choice of thickness and place unless the file gives them,
+/// as shares of the run's height, which its Vertical Scale is part of.
+#[test]
+fn underlined_type_writes_the_thickness_and_place_of_its_line() {
+    let lined = |st: CharStyle| CharStyle { underline: true, ..st };
+    for (name, runs) in [
+        ("plain", vec![run("gypsy", lined(style(12.0)))]),
+        ("scaled", vec![run("gypsy", lined(CharStyle { h_scale: 150.0, v_scale: 80.0, ..style(20.0) }))]),
+        ("raised", vec![run("gypsy", lined(CharStyle { baseline_shift: 4.0, ..style(20.0) }))]),
+        ("two sizes and fonts", vec![run("Own ", lined(style(24.0))), run("gypsy", lined(tracked("Inter", 0.0)))]),
+    ] {
+        assert_underlines_written(name, &area_doc(runs, 280.0, Justify::Left));
+    }
+    let hebrew = bidi_doc("\u{5D0}\u{5D1}\u{5D2} abc", |t| t.runs[0].style.underline = true);
+    assert!(text_tag(&export(&hebrew, &ExportOptions::default())).contains(" direction=\"rtl\""));
+    assert_underlines_written("right to left", &hebrew);
+    let turned = line_svg("gypsy", lined(CharStyle { rotation: 30.0, ..style(20.0) }));
+    let given = ["text-decoration=\"underline\"", "thickness", "underline-offset"].map(|part| turned.contains(part));
+    assert_eq!(given, [true, false, false], "turned characters: {turned}");
+}
+
+/// Every styling writes the lines' thickness and place as CSS, which SVG has no attributes for. SVG
+/// Tiny 1.2 has no CSS: they are left out, with a warning.
+#[test]
+fn the_thickness_and_place_of_lines_are_css() {
+    use vectorcraft_svg::{Profile, Styling, export_full};
+    let d = area_doc(vec![run("gypsy", CharStyle { underline: true, ..style(12.0) })], 280.0, Justify::Left);
+    for styling in [Styling::PresentationAttributes, Styling::InlineStyle, Styling::StyleEntities, Styling::InternalCss] {
+        let svg = export(&d, &ExportOptions { styling, ..Default::default() });
+        for property in ["text-decoration-thickness", "text-underline-offset"] {
+            assert_eq!(ems(&svg, property), Some(0.05), "{styling:?}, {property}: {svg}");
+            assert!(!svg.contains(&format!(" {property}=")), "{styling:?}, {property}: {svg}");
+        }
+    }
+    let tiny = export_full(&d, &ExportOptions { profile: Profile::Tiny12, ..Default::default() }, None);
+    let svg = &tiny.svg;
+    assert!(svg.contains("text-decoration=\"underline\"") && !svg.contains("thickness") && !svg.contains("underline-offset"), "{svg}");
+    assert!(tiny.warnings.iter().any(|w| w.contains("thickness and place of underlines")), "{:?}", tiny.warnings);
+}
+
+/// One thickness goes for every line of a style: where the font's underline and strikethrough differ
+/// in thickness, type with both leaves it to the reader. A strikethrough has no place to give.
+#[test]
+fn a_thickness_is_written_where_it_is_that_of_every_line() {
+    const FAMILY: &str = "SVGUnequalLines";
+    let mut font = vectorcraft_text::test_fonts::named_copy(false, (FAMILY, "Regular", "1.0", FAMILY)).unwrap();
+    // Twice the thickness of the strikethrough (`yStrikeoutSize` in the font's OS/2 table).
+    let table = font[12..].chunks(16).find(|r| r.starts_with(b"OS/2")).map(|r| u32::from_be_bytes([r[8], r[9], r[10], r[11]]) as usize).unwrap();
+    font[table + 26..table + 28].copy_from_slice(&100u16.to_be_bytes());
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    for (family, underline, strikethrough, thickness) in [
+        ("Source Sans 3", true, true, Some(0.05)),
+        ("Source Sans 3", false, true, Some(0.05)),
+        (FAMILY, true, false, Some(0.05)),
+        (FAMILY, false, true, Some(0.1)),
+        (FAMILY, true, true, None),
+    ] {
+        let svg = line_svg("Own", CharStyle { underline, strikethrough, ..tracked(family, 0.0) });
+        let written = (ems(&svg, "text-decoration-thickness"), ems(&svg, "text-underline-offset"));
+        assert_eq!(written, (thickness, underline.then_some(0.05)), "{family}, {underline}, {strikethrough}: {svg}");
+    }
+}
+
+/// A file whose lines have another thickness and place opens with the lines, drawn as the font's.
+#[test]
+fn a_file_with_lines_of_its_own_thickness_opens() {
+    let style = "text-decoration:underline;text-decoration-thickness:3px;text-underline-offset:9px";
+    let text = format!("<text x=\"5\" y=\"30\" style=\"{style}\">Own</text>");
+    let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"50\">{text}</svg>");
+    let t = the_text(&vectorcraft_svg::import(&svg).unwrap());
+    assert!(t.runs[0].style.underline && !t.runs[0].style.strikethrough, "{:?}", t.runs[0].style);
+}
+
 /// Smaller characters that Character Alignment moves off the baseline are written where they are
 /// drawn: at a `y` of their own where each run is placed, and with a `dy`, their baseline shift
 /// included, in a line that is placed once.
@@ -735,6 +845,23 @@ fn a_line_break_hyphen_stays_on_the_baseline_beside_aligned_characters() {
     let moved = shift("hyphen<").unwrap_or_else(|| panic!("the word is moved: {svg}"));
     assert!(moved.abs() > 1.0, "{svg}");
     assert_eq!(shift("-<"), Some(-moved), "{svg}");
+}
+
+/// The underline of a run whose characters stand at two heights is one straight line on the canvas,
+/// and each piece of the run in the file gives it at the same height.
+#[test]
+fn the_underline_of_a_run_at_two_heights_is_one_line() {
+    let small = CharStyle { char_align: vectorcraft_doc::CharAlign::EmBoxCenter, underline: true, ..style(12.0) };
+    let svg = export(&area_doc(vec![run("A ", style(24.0)), run("hyphen\u{ad}ation", small)], 70.0, Justify::Left), &ExportOptions::default());
+    let pieces: Vec<(&str, &str)> = svg.split("<tspan").skip(1).filter_map(|p| p.split_once('>')).collect();
+    let place = |text: &str| {
+        let (tag, _) = pieces.iter().find(|(_, t)| t.starts_with(text)).unwrap_or_else(|| panic!("{text}: {svg}"));
+        let y = attr(tag, "y").unwrap_or_else(|| panic!("{text} is placed: {svg}"));
+        (y, y + 12.0 * ems(tag, "text-underline-offset").unwrap_or_else(|| panic!("{text} is underlined: {svg}")))
+    };
+    let ((word, line), (hyphen, beside)) = (place("hyphen<"), place("-<"));
+    assert!((word - hyphen).abs() > 1.0, "the word is off the hyphen's baseline: {svg}");
+    assert!((line - beside).abs() < 0.02, "{line} and {beside}: {svg}");
 }
 
 /// The font features a file has open as the settings they were written from.

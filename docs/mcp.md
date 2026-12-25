@@ -2830,8 +2830,12 @@ Live type says what a viewer would otherwise draw differently from the canvas, w
 has the capital forms of All Caps (`"case" 1`), and the font's standard ligatures and contextual alternates
 (`liga`, `clig`, `calt`), on or off, where letter spacing would change them; `font-optical-sizing: none` or an `opsz`
 setting in `font-variation-settings` keeps the optical size that the canvas draws; `text-decoration-skip-ink: none`
-keeps underlines unbroken; and `dy` moves characters that Character Alignment takes off the baseline. SVG Tiny 1.2 has no
-attributes for the first three, so `profile: "tiny12"` leaves them out, with a warning. Import reads
+keeps underlines unbroken; `text-decoration-thickness` and `text-underline-offset` give an underline the thickness and
+distance from the baseline that the canvas draws, as percentages of the font size, and a strikethrough its thickness
+(at least 0.5 px, since browsers can drop a thinner line; type with both has no thickness when the font's two lines
+differ in it; no property gives the height of a strikethrough, and some browsers ignore the distance in SVG text); and `dy` moves
+characters that Character Alignment takes off the baseline. All but `dy` are CSS, which SVG Tiny 1.2 doesn't have, so
+`profile: "tiny12"` leaves them out, with a warning. Import ignores the thickness and distance of lines. It reads
 `font-feature-settings` back as OpenType features, Proportional Metrics and East Asian glyph forms, and as All Caps for
 characters that are all capitals. It ignores a `font-feature-settings` or `font-variation-settings` declaration that is not
 valid CSS or is longer than 4,096 bytes, and an earlier valid one applies. A declaration with a `var()` that turns out

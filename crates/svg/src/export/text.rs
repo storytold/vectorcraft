@@ -7,6 +7,7 @@ use super::{
 };
 
 use crate::import::FACE;
+use vectorcraft_text::DecorationMetrics;
 
 mod own_paint;
 
@@ -121,8 +122,8 @@ impl Writer<'_> {
 
     /// The `<text>`/`<tspan>` properties of a character style. `space`: the text's layout bounds
     /// and the map from text space to user space, which character gradients resolve against
-    /// (as on the canvas).
-    fn char_props(&mut self, st: &CharStyle, space: (Rect, Affine)) -> Props {
+    /// (as on the canvas). `lines`: how the canvas draws the underline and strikethrough.
+    fn char_props(&mut self, st: &CharStyle, space: (Rect, Affine), lines: Option<DecorationMetrics>) -> Props {
         let decimals = self.decimals;
         // Only presentation attributes take a bare number (in user units). Written as CSS, a
         // length needs its unit, a user unit being a `px`: a browser drops `font-size:8.6` (#3209).
@@ -161,7 +162,7 @@ impl Writer<'_> {
             self.stroke_props(&layer, layer.width, Some(layer.paint_bounds(bounds)), &mut p);
         }
         self.xf = saved;
-        p.extend(css::type_props(st, &face, &len));
+        p.extend(css::type_props(st, &face, lines, &len));
         p
     }
 
@@ -643,7 +644,7 @@ impl Writer<'_> {
         let space = (lay.bounds, Affine::IDENTITY);
         // The base paint belongs to a written segment, not an inline placeholder or empty run.
         let Some(first) = lines.first().and_then(|line| line.segs.first()).and_then(|seg| drawn.runs.get(seg.run)) else { return };
-        let mut base_props = self.char_props(&first.style, space);
+        let mut base_props = self.char_props(&first.style, space, None);
         // A `<tspan>` cannot undo an ancestor's decoration. Keep it on each run, including
         // when the base style comes from a decorated run after an empty run or inline graphic.
         base_props.retain(|(k, _)| !k.starts_with("text-decoration"));
@@ -712,7 +713,7 @@ impl Writer<'_> {
         let space = (lay.bounds, Affine::IDENTITY);
         let Some(first_line) = lines.first() else { return };
         let Some(first) = first_line.segs.first().and_then(|seg| drawn.runs.get(seg.run)) else { return };
-        let mut base_props = self.char_props(&first.style, space);
+        let mut base_props = self.char_props(&first.style, space, None);
         base_props.retain(|(k, _)| !k.starts_with("text-decoration"));
         let mut props = base_props.clone();
         if rtl {
@@ -846,7 +847,7 @@ impl Writer<'_> {
                 attrs.push_str(&format!(" rotate=\"{}\"", self.num(-st.rotation)));
             }
             self.note_sources(&st.fill, &st.fill_source_inks);
-            let mut diff = run_diff(&base.props, self.char_props(st, base.space));
+            let mut diff = run_diff(&base.props, self.char_props(st, base.space, seg.decoration_metrics(st)));
             diff.extend(direction_props(st));
             attrs.push_str(&self.attrs(&diff));
             write_run_language(&mut attrs, st);
@@ -1022,7 +1023,8 @@ impl Writer<'_> {
             self.decimals = decimals;
             return;
         };
-        let mut base = self.char_props(&first_run.style, space);
+        // The canvas draws no underline or strikethrough on a path, so there are no lines to measure.
+        let mut base = self.char_props(&first_run.style, space, None);
         // As for straight text, decorations belong to individual runs, not their ancestor.
         base.retain(|(k, _)| !k.starts_with("text-decoration"));
         let mut props = base.clone();
@@ -1068,7 +1070,7 @@ impl Writer<'_> {
         let mut shift = 0.0;
         for run in drawn.runs.iter().filter(|r| !r.text.is_empty()) {
             self.note_sources(&run.style.fill, &run.style.fill_source_inks);
-            let mut diff = run_diff(&base, self.char_props(&run.style, space));
+            let mut diff = run_diff(&base, self.char_props(&run.style, space, None));
             diff.extend(direction_props(&run.style));
             let mut a = self.attrs(&diff);
             write_run_language(&mut a, &run.style);
@@ -1283,6 +1285,43 @@ struct Segment {
     /// A list marker's characters and tab, written in
     /// [`vectorcraft_doc::text::ParaList::marker_style`] of the run's style.
     marker: bool,
+    /// What the canvas draws the run's underline and strikethrough on the line by.
+    lines: Option<LinesBy>,
+}
+
+/// What the underline and strikethrough of a run on a line are drawn by: the [`FontFace::id`] of the
+/// run's first glyph there, and the height the glyph stands at. That has its Baseline Shift, and how
+/// far the font moves it from its letter when it is a mark.
+type LinesBy = (u32, f64);
+
+impl Segment {
+    /// The underline and strikethrough of the segment in style `st`, from the segment's own baseline.
+    /// `None` when it has neither, and for turned characters, whose lines the canvas draws as thick and
+    /// as far off as the first one's turn makes them.
+    fn decoration_metrics(&self, st: &CharStyle) -> Option<DecorationMetrics> {
+        let (font, height) = self.lines.filter(|_| (st.underline || st.strikethrough) && st.rotation == 0.0)?;
+        let mut lines = FontDb::global().face_by_id(font)?.decoration_metrics();
+        let em = st.size * st.v_scale / 100.0;
+        if em > 0.0 {
+            lines.underline_offset += (height - (self.y - st.baseline_shift)) / em;
+        }
+        Some(lines)
+    }
+}
+
+/// For each glyph of line `line` of `lay`, what its underline and strikethrough are drawn by.
+/// [`vectorcraft_text::decorations`] draws one of each for the glyphs of one run in a row, a list
+/// marker's apart, by the first of them.
+fn lines_by(lay: &vectorcraft_text::TextLayout, line: &vectorcraft_text::LineInfo) -> Vec<LinesBy> {
+    let mut row: Option<(usize, bool, LinesBy)> = None;
+    let mut out = Vec::with_capacity(line.glyph_end.saturating_sub(line.glyph_start));
+    for (k, g) in lay.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default().iter().enumerate() {
+        let marker = lay.marker_of(line.glyph_start + k).is_some();
+        let by = row.filter(|(run, m, _)| (*run, *m) == (g.run, marker)).map_or((g.font_id, g.xf.translation().y), |(.., by)| by);
+        row = Some((g.run, marker, by));
+        out.push(by);
+    }
+    out
 }
 
 /// How far a reader may draw a character from where the layout draws it before the character is
@@ -1339,6 +1378,7 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
     // Insert Aki and Tsume move characters from where a reader draws them, with `fewer` too.
     let aki = t.runs.iter().any(|r| r.style.aki_left != 0.0 || r.style.aki_right != 0.0 || r.style.tsume != 0.0);
     for line in &lay.lines {
+        let drawn_by = lines_by(lay, line);
         let para = plain.as_bytes().get(..line.start).map_or(0, |b| b.iter().filter(|&&c| c == b'\n').count());
         let style = t.para_at(para);
         let split_words = !fewer && !matches!(style.justify, Justify::Auto | Justify::Left | Justify::Center | Justify::Right);
@@ -1452,7 +1492,8 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
                         last.brk |= moved || last.marker != marker;
                         end_segment(last, tail, t, lay, &mut unkerned);
                     }
-                    segs.push(Segment { run: g.run, x, y: g.origin.y, text: piece, advance, brk, scale, repeat_widen: widen, marker });
+                    let lines = drawn_by.get(k).copied();
+                    segs.push(Segment { run: g.run, x, y: g.origin.y, text: piece, advance, brk, scale, repeat_widen: widen, marker, lines });
                 }
             }
             tail = set.map(|_| (g.byte, advance));
@@ -1558,6 +1599,8 @@ struct BidiSource {
     /// Each cluster that takes room: its byte offset, its left edge, its advance and whether it is
     /// drawn right to left.
     clusters: Vec<(usize, f64, f64, bool)>,
+    /// What each run's underline and strikethrough are drawn by ([`runs_lines_by`]).
+    drawn_by: BTreeMap<usize, Option<LinesBy>>,
     /// The baseline.
     y: f64,
     /// The side it is anchored at: its paragraph's alignment, with [`Justify::Auto`] resolved by the
@@ -1683,7 +1726,22 @@ fn bidi_source(
         Justify::Auto => Justify::Left,
         justify => justify,
     };
-    Some(BidiSource { chars, clusters, y: y.unwrap_or(line.baseline), justify })
+    Some(BidiSource { chars, clusters, drawn_by: runs_lines_by(lay, line), y: y.unwrap_or(line.baseline), justify })
+}
+
+/// For each run on line `line` of `lay`, what its underline and strikethrough are drawn by
+/// ([`lines_by`]). `None` for a run that other characters part, when the canvas draws the lines of its
+/// parts by glyphs of different fonts or heights: the run is one `<tspan>`, which gives one line.
+fn runs_lines_by(lay: &vectorcraft_text::TextLayout, line: &vectorcraft_text::LineInfo) -> BTreeMap<usize, Option<LinesBy>> {
+    let mut out: BTreeMap<usize, Option<LinesBy>> = BTreeMap::new();
+    let glyphs = lay.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default();
+    for (g, by) in glyphs.iter().zip(lines_by(lay, line)) {
+        let known = out.entry(g.run).or_insert(Some(by));
+        if known.is_some_and(|(font, height)| font != by.0 || (height - by.1).abs() > PLACE_TOLERANCE) {
+            *known = None;
+        }
+    }
+    out
 }
 
 /// Whether a reader that takes `lines` of `t` as one paragraph with the base direction `rtl` draws
@@ -1758,7 +1816,9 @@ fn bidi_line(t: &TextObject, line: BidiSource, rtl: bool) -> BidiLine {
         .chunk_by(|a, b| a.1 == b.1)
         .filter_map(|run| {
             let text = run.iter().map(|c| c.2.as_str()).collect();
-            Some(Segment { run: run.first()?.1, x, y: line.y, text, advance: 0.0, brk: false, scale: 1.0, repeat_widen: 0.0, marker: false })
+            let run = run.first()?.1;
+            let lines = line.drawn_by.get(&run).copied().flatten();
+            Some(Segment { run, x, y: line.y, text, advance: 0.0, brk: false, scale: 1.0, repeat_widen: 0.0, marker: false, lines })
         })
         .collect();
     BidiLine { segs, at: (x, line.y), anchor }

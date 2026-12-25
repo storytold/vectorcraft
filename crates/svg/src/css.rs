@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Color, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{AppearanceItem, CharStyle, Document, Justify, LineCap, LiveShape, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, TextKind};
 use vectorcraft_effects::RasterFx;
-use vectorcraft_text::CssFaceGap;
+use vectorcraft_text::{CssFaceGap, DecorationMetrics};
 
 use crate::export::sanitize_id;
 use crate::fmt_num;
@@ -289,8 +289,8 @@ pub(crate) fn font_props(st: &CharStyle, face: &FaceNames, len: &dyn Fn(f64) -> 
 }
 
 /// The spacing, kerning, OpenType features and decorations of character style `st`, whose face
-/// `face` names, lengths written by `len`.
-pub(crate) fn type_props(st: &CharStyle, face: &FaceNames, len: &dyn Fn(f64) -> String) -> Props {
+/// `face` names, lengths written by `len`. The decorations are drawn as `lines` ([`decoration_props`]).
+pub(crate) fn type_props(st: &CharStyle, face: &FaceNames, lines: Option<DecorationMetrics>, len: &dyn Fn(f64) -> String) -> Props {
     let mut p = Props::new();
     // Tracking and manual kerning both add space after every character, in thousandths of the em
     // of the font size written (the vertical scale, see `font_props`). The canvas spaces them by
@@ -311,16 +311,45 @@ pub(crate) fn type_props(st: &CharStyle, face: &FaceNames, len: &dyn Fn(f64) -> 
         let settings: Vec<String> = listed.iter().map(|(tag, value)| format!("\"{tag}\" {value}")).collect();
         p.push(("font-feature-settings", settings.join(", ")));
     }
+    p.extend(decoration_props(st, lines));
+    p
+}
+
+/// The underline and strikethrough of character style `st`. `lines` is how the canvas draws them,
+/// `None` where it draws none or the declarations aren't kept.
+///
+/// The thickness and the underline's distance from the baseline are percentages of the font size
+/// written ([`font_props`]), which the canvas measures them by too. A browser that lays SVG text out at
+/// its size on the screen scales percentages with it, and not lengths in `em`. The distance is to the
+/// line's edge nearest the text, down from the alphabetic baseline
+/// (<https://www.w3.org/TR/css-text-decor-4/#line-offset-zero>), and the thickness is that of every
+/// line of the style (<https://www.w3.org/TR/css-text-decor-4/#text-decoration-thickness-property>).
+/// A browser that rounds the thickness to whole pixels draws no line for one under half a pixel, so
+/// that is the least. Where the canvas draws an underline and a strikethrough of different
+/// thicknesses, a reader chooses. It also chooses the height of a strikethrough, which has no
+/// property.
+fn decoration_props(st: &CharStyle, lines: Option<DecorationMetrics>) -> Props {
+    let mut p = Props::new();
     match (st.underline, st.strikethrough) {
         (true, true) => p.push(("text-decoration", "underline line-through".into())),
         (true, false) => p.push(("text-decoration", "underline".into())),
         (false, true) => p.push(("text-decoration", "line-through".into())),
-        _ => {}
+        (false, false) => return p,
     }
     if st.underline {
         // The canvas draws the underline through the letters that cross it, where a reader breaks it
         // (https://www.w3.org/TR/css-text-decor-4/#text-decoration-skip-ink-property).
         p.push(("text-decoration-skip-ink", "none".into()));
+    }
+    let Some(lines) = lines else { return p };
+    let percent = |ems: f64| format!("{}%", fmt_num(ems * 100.0, 4));
+    let (under, through) = (percent(lines.underline_thickness), percent(lines.strikethrough_thickness));
+    let thickness = if st.underline { &under } else { &through };
+    if !st.strikethrough || *thickness == through {
+        p.push(("text-decoration-thickness", format!("max({thickness}, 0.5px)")));
+    }
+    if st.underline {
+        p.push(("text-underline-offset", percent(lines.underline_offset)));
     }
     p
 }
@@ -930,7 +959,8 @@ impl Rules<'_> {
                 _ => art.unsupported("type painted with a gradient or a pattern"),
             }
         }
-        art.props.extend(type_props(&st, &face, &len));
+        let lines = (st.underline || st.strikethrough).then(|| vectorcraft_text::FontDb::global().style_face(&st)).flatten();
+        art.props.extend(type_props(&st, &face, lines.map(|f| f.decoration_metrics()), &len));
         if let Some(l) = st.leading {
             art.props.push(("line-height", self.len(l)));
         }
@@ -1154,7 +1184,7 @@ mod tests {
         use vectorcraft_doc::GlyphForm;
         let prop = |form, key: &str| {
             let st = CharStyle { proportional_metrics: true, glyph_form: form, ..CharStyle::default() };
-            type_props(&st, &FaceNames::of(&st), &|v| format!("{v}px")).into_iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+            type_props(&st, &FaceNames::of(&st), None, &|v| format!("{v}px")).into_iter().find(|(k, _)| *k == key).map(|(_, v)| v)
         };
         assert_eq!(prop(GlyphForm::Default, "font-feature-settings").as_deref(), Some("\"palt\" 1"));
         assert_eq!(prop(GlyphForm::Jis78, "font-feature-settings").as_deref(), Some("\"palt\" 1, \"jp78\" 1"));
