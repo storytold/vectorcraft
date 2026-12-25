@@ -10,7 +10,7 @@ use craft_geom::{Affine, Point, Rect};
 
 use crate::image_quad::max_stretch;
 use crate::pattern::{MIN_GRID_PITCH, MaskScope};
-use crate::symbol_nine_slice::transformed;
+use crate::symbol_nine_slice::{draws_symbol_art, transformed};
 use crate::{AppearanceItem, Document, MAX_SYMBOL_NODES, NineSliceMap, Node, NodeKind, RepeatKind, SYMBOL_HALF, SYMBOL_SIZES, Symbol};
 
 /// The box a symbol instance is measured by when its symbol's art has no box
@@ -197,6 +197,9 @@ pub struct SymbolBoxes<'a> {
     empty_clips: RefCell<HashMap<String, HashMap<Vec<u32>, bool>>>,
     /// The paint reaches [`Self::whole_art_reach`] has measured, by symbol name.
     whole_reaches: RefCell<HashMap<String, WholeReach>>,
+    /// What [`Self::places_pieces_whole`] has found in symbol art, by symbol name and whether the
+    /// hidden members counted.
+    whole_pieces: RefCell<HashMap<(String, bool), bool>>,
     /// The boxes [`Self::place_shown`] has measured, by the placement and what the paint overrides
     /// of the instances change.
     shown_placements: RefCell<HashMap<(PlacementMeasure, crate::symbol_overrides::PaintKey), Rect>>,
@@ -432,6 +435,7 @@ impl Document {
             shown_groups: RefCell::default(),
             empty_clips: RefCell::default(),
             whole_reaches: RefCell::default(),
+            whole_pieces: RefCell::default(),
             shown_placements: RefCell::default(),
             reaches: RefCell::default(),
             holders: Cell::new(0),
@@ -2010,13 +2014,15 @@ impl<'a> SymbolBoxes<'a> {
     /// ([`Self::instance_art_box`]), or [`SYMBOL_SQUARE`] when it has none. Art with 9-slice guides
     /// that is smaller than its frame is measured as the guides place it ([`Self::placed_art_box`]),
     /// along the axes of the instance. Quick boxes, and boxes past the work limit, take the art box's
-    /// corners placed by the guides ([`NineSliceMap::map_point`]).
+    /// corners placed by the guides ([`NineSliceMap::map_point`]), and with art that the guides can
+    /// place in one piece ([`Self::places_pieces_whole`]) also the box placed by every cell
+    /// ([`NineSliceMap::placement_bounds`]).
     pub(crate) fn placed_corners(&self, inst: &Node, name: &str, xf: Affine) -> [Point; 4] {
         let corners = |r: Rect| [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(Point::from);
-        let art = corners(self.instance_art_box(inst, name).unwrap_or(SYMBOL_SQUARE));
+        let art = self.instance_art_box(inst, name).unwrap_or(SYMBOL_SQUARE);
         let hides = self.art(name).is_some_and(|art| art.geometric != art.frame);
         let Some(map) = hides.then(|| self.slice_map(name, xf)).flatten() else {
-            return art.map(|p| xf * p);
+            return corners(art).map(|p| xf * p);
         };
         let axes = map.axes();
         if !self.quick.get()
@@ -2026,7 +2032,37 @@ impl<'a> SymbolBoxes<'a> {
             let shown = self.shown_by_paint(inst, name, xf, axes.inverse(), false);
             return corners(shown.map_or(placed, |shown| placed.union(shown))).map(|p| axes * p);
         }
-        art.map(|p| map.map_point(p))
+        // Without the instance's rotation, shear and reflection, the cells place boxes as boxes.
+        let cells = map.along_axes();
+        let mut placed = Rect::from_points(cells.map_point(Point::new(art.x0, art.y0)), cells.map_point(Point::new(art.x1, art.y1)));
+        if self.places_pieces_whole(inst, name) {
+            placed = placed.union(cells.placement_bounds(art));
+        }
+        corners(placed).map(|p| axes * p)
+    }
+
+    /// Whether the art that instance `inst` of the symbol named `name` shows can draw symbol art
+    /// ([`draws_symbol_art`]): the symbol's 9-slice guides then place such an object that crosses a
+    /// guide in one piece, by the cell of its center, and it can draw outside the art's corners. The
+    /// hidden members of the art count only when the instance's overrides show groups
+    /// ([`Self::shown_art`]), and a pattern that overrides a paint always counts. Each symbol's art is
+    /// searched once without its hidden members and once with them.
+    fn places_pieces_whole(&self, inst: &Node, name: &str) -> bool {
+        let patterned = |p: &Option<vectorcraft_color::Paint>| matches!(p, Some(vectorcraft_color::Paint::Pattern { .. }));
+        if inst.extras().symbol_overrides.iter().any(|o| patterned(&o.fill) || patterned(&o.stroke)) {
+            return true;
+        }
+        self.note(Reads::Symbols);
+        let key = (name.to_string(), self.shown_art(inst, name).is_some());
+        if let Some(&whole) = self.whole_pieces.borrow().get(&key) {
+            return whole;
+        }
+        let whole = self.symbol_art(name).is_some_and(|art| {
+            let art = if key.1 { Arc::clone(art) } else { self.drawn_art(name, art) };
+            draws_symbol_art(&art, self.doc)
+        });
+        self.whole_pieces.borrow_mut().insert(key, whole);
+        whole
     }
 
     /// The art `art` of the symbol named `name` as instances draw it, without its hidden members
@@ -5070,6 +5106,68 @@ mod tests {
                 assert_eq!(b.union(drawn.inflate(-1e-6, -1e-6)), b, "{b:?} holds {drawn:?}");
             }
         }
+    }
+
+    /// The corners that quick boxes and boxes past the work limit estimate hold the bar that the
+    /// guides place in one piece, turned and mirrored with the instance.
+    #[test]
+    fn estimated_corners_of_sliced_art_hold_an_instance_placed_across_a_guide() {
+        let mut d = Document::new(400.0, 200.0);
+        let bar = rect(&mut d, Rect::new(5.0, 0.0, 25.0, 10.0), 0.0);
+        symbol(&mut d, "Bar", vec![bar]);
+        let inner = instance(&mut d, "Bar", Affine::IDENTITY);
+        let far = hidden(rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0));
+        symbol(&mut d, "Sliced", vec![inner, far]);
+        d.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
+        let wide = Affine::scale_non_uniform(3.0, 1.0);
+        // The guides lie at x 10 and 30. The 20 pt between them grow to 100, so the middle cell places
+        // the bar from x -15 to 85, while its corners map to x 5 and 85.
+        let drawn = Rect::new(-15.0, 0.0, 85.0, 10.0);
+        let art = d.symbols.iter().find(|s| s.name == "Sliced").map(|s| Arc::clone(&s.art)).unwrap();
+        let placed = d.place_symbol_art("Sliced", &art, wide).unwrap();
+        let bar = placed.children().unwrap().iter().find(|c| matches!(c.kind, NodeKind::SymbolInstance { .. })).unwrap();
+        assert!(near(bar.geometric_bounds_with(&d.symbol_boxes()).unwrap(), drawn), "the bar as drawn");
+        for place in [Affine::IDENTITY, Affine::translate((30.0, 20.0)) * Affine::rotate(0.5), Affine::scale_non_uniform(-1.0, 1.0)] {
+            let n = instance(&mut d, "Sliced", place * wide);
+            // The box of the corners along the axes of the instance.
+            let span = |boxes: &SymbolBoxes| {
+                let q = n.drawn_corners(boxes).unwrap().map(|p| place.inverse() * p);
+                q[1..].iter().fold(Rect::from_points(q[0], q[0]), |b, p| b.union_pt(*p))
+            };
+            let limited = d.symbol_boxes();
+            limited.geometric_work.set(Some(0));
+            for boxes in [d.symbol_boxes().quick(), limited] {
+                let got = span(&boxes);
+                assert_eq!(got.union(drawn.inflate(-1e-6, -1e-6)), got, "{place:?}: {got:?} holds {drawn:?}");
+            }
+            let got = span(&d.symbol_boxes());
+            assert!(near(got, drawn), "{place:?}, measured: {got:?}, not {drawn:?}");
+        }
+    }
+
+    #[test]
+    fn estimated_corners_of_sliced_art_leave_out_a_hidden_instance_and_count_an_overriding_pattern() {
+        let mut d = Document::new(400.0, 200.0);
+        let tile = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Tile", vec![tile]);
+        let shown = rect(&mut d, Rect::new(5.0, 0.0, 25.0, 10.0), 0.0);
+        let frame = hidden(rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0));
+        let unseen = hidden(instance(&mut d, "Tile", Affine::IDENTITY));
+        symbol(&mut d, "Sliced", vec![shown, frame, unseen]);
+        d.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
+        let mut n = instance(&mut d, "Sliced", Affine::scale_non_uniform(3.0, 1.0));
+        let estimate = |n: &Node| {
+            let [a, _, c, _] = n.drawn_corners(&d.symbol_boxes().quick()).unwrap();
+            Rect::from_points(a, c)
+        };
+        // The path is cut at the guides, so it ends where they place its corners.
+        let got = estimate(&n);
+        assert!(near(got, Rect::new(5.0, 0.0, 85.0, 10.0)), "{got:?}");
+        // The middle cell places a path painted with a pattern of symbol art from x -15 to 85.
+        let pattern = Paint::Pattern { pattern: "Symbols".into(), xf: Affine::IDENTITY };
+        n.extras_mut().symbol_overrides = vec![crate::SymbolOverride { path: vec![0], fill: Some(pattern), ..Default::default() }];
+        let got = estimate(&n);
+        assert!(got.x0 <= -15.0 + 1e-6 && got.x1 >= 85.0 - 1e-6, "{got:?}");
     }
 
     #[test]
