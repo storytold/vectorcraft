@@ -347,8 +347,9 @@ impl Writer<'_> {
         let def = doc.pattern(name)?;
         let m = self.xf * xf;
         let key = format!("{name}|{}|{:?}", self.decimals, m.as_coeffs());
-        if let Some(id) = self.patterns.get(&key) {
-            return Some(id.clone());
+        if let Some(id) = self.patterns.get(&key).cloned() {
+            self.warn_shared_blends(&id);
+            return Some(id);
         }
         if self.pattern_nest > 4 {
             return None;
@@ -373,12 +374,14 @@ impl Writer<'_> {
         self.pattern_nest += 1;
         // The tile is its own picture: no knockout mask is around its art.
         let saved_levels = std::mem::take(&mut self.knockout_levels);
-        for o in def.offsets_covering(Rect::new(0.0, 0.0, pw, ph)) {
-            self.xf = def.instance_xf(o);
-            for a in &def.art {
-                self.node(a);
+        self.shared_art(&id, |w| {
+            for o in def.offsets_covering(Rect::new(0.0, 0.0, pw, ph)) {
+                w.xf = def.instance_xf(o);
+                for a in &def.art {
+                    w.node(a);
+                }
             }
-        }
+        });
         self.knockout_levels = saved_levels;
         self.pattern_nest -= 1;
         self.masks = masks;

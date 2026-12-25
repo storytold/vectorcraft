@@ -1246,6 +1246,117 @@ fn hidden_art_below_the_one_member_reports_no_lost_blend_mode() {
     }
 }
 
+/// The one member that a group with Isolate Blending paints has nothing below it, so its blend modes
+/// aren't lost and it is drawn as on the canvas. With art below it in the group, or without
+/// Isolate Blending, they are lost. The group clips or not.
+#[test]
+fn the_one_member_of_an_isolated_group_reports_no_lost_blend_mode() {
+    let masked = "blend modes inside some objects with an opacity mask do not blend with the art below the object";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    for member in ["masked", "knockout"] {
+        for clips in [false, true] {
+            for (isolate, over_art) in [(true, false), (true, true), (false, false)] {
+                let mut d = Document::new(20.0, 20.0);
+                let (yellow, red, mut top) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [200, 0, 0]), rect(&mut d, r, [0, 255, 255]));
+                top.blend = BlendMode::Multiply;
+                let mut inner = Node::group(d.alloc_id(), vec![red.into(), top.into()]);
+                if member == "masked" {
+                    let art = rect(&mut d, r, [255; 3]);
+                    inner.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+                } else {
+                    inner.knockout = vectorcraft_doc::Knockout::On;
+                }
+                let mut members = vec![inner.into()];
+                if over_art {
+                    members.insert(0, rect(&mut d, r, [0, 0, 200]).into());
+                }
+                if clips {
+                    members.insert(0, Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default()).into());
+                }
+                let mut outer = Node::group(d.alloc_id(), members);
+                outer.set_clips(clips);
+                outer.isolate = isolate;
+                add(&mut d, yellow);
+                add(&mut d, outer);
+                let (warnings, svg) = lost_blends(&d);
+                let case = format!("{member}, clips {clips}, isolated {isolate}, over art {over_art}");
+                if isolate && !over_art {
+                    assert_eq!(warnings, Vec::<String>::new(), "{case}: {svg}");
+                    let (canvas, file) = (render_artboard(&d).over_white(10, 10), resvg_render(&svg, 20, 20).over_white(10, 10));
+                    assert!(within(file, canvas, 3), "{case}: {file:?}, canvas {canvas:?}\n{svg}");
+                } else if member == "masked" {
+                    assert_eq!(warnings, [masked], "{case}: {svg}");
+                }
+            }
+        }
+    }
+}
+
+/// Hidden art that the options keep shows no blend modes, so the export reports none lost in it,
+/// whether a hidden group, symbol instance or square with a pattern holds the art. A symbol or a
+/// pattern that a visible object shows too reports them, in either order.
+#[test]
+fn hidden_art_reports_no_lost_blend_modes() {
+    let knockout = "blend modes inside some knockout groups do not blend with the art below the group";
+    let masked = "blend modes inside some objects with an opacity mask do not blend with the art below the object";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let art = |d: &mut Document, case: &str| {
+        let (red, mut top) = (rect(d, r, [200, 0, 0]), rect(d, r, [0, 255, 255]));
+        top.blend = BlendMode::Multiply;
+        let mut group = Node::group(d.alloc_id(), vec![red.into(), top.into()]);
+        match case {
+            "masked" => {
+                let white = rect(d, r, [255; 3]);
+                group.extras_mut().mask = Some(Box::new(OpacityMask::new(white, true)));
+            }
+            "half knockout" => (group.opacity, group.knockout) = (0.5, vectorcraft_doc::Knockout::On),
+            // An element of a knockout group that blends with the art below it, but for this.
+            _ => {
+                (group.opacity, group.knockout) = (0.5, vectorcraft_doc::Knockout::Off);
+                group = Node::group(d.alloc_id(), vec![group.into()]);
+                group.knockout = vectorcraft_doc::Knockout::On;
+            }
+        }
+        group
+    };
+    for (case, warning) in [("masked", masked), ("half knockout", knockout), ("half element", knockout)] {
+        for holder in ["group", "symbol", "pattern"] {
+            for shown in [vec![false], vec![true], vec![false, true], vec![true, false]] {
+                let mut d = Document::new(20.0, 20.0);
+                let shared = art(&mut d, case);
+                match holder {
+                    "symbol" => d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: shared.into() }),
+                    "pattern" => d.patterns.push(vectorcraft_doc::PatternDef::new("Badge", vec![shared.into()])),
+                    _ => {}
+                }
+                for visible in &shown {
+                    let mut n = match holder {
+                        "group" => {
+                            let member = art(&mut d, case);
+                            Node::group(d.alloc_id(), vec![member.into()])
+                        }
+                        "symbol" => Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY }),
+                        _ => {
+                            let mut square = rect(&mut d, r, [0; 3]);
+                            square.appearance.fill_mut().unwrap().paint =
+                                Paint::Pattern { pattern: "Badge".into(), xf: craft_geom::Affine::IDENTITY };
+                            square
+                        }
+                    };
+                    n.visible = *visible;
+                    add(&mut d, n);
+                }
+                let options = ExportOptions { hidden_layers: true, ..Default::default() };
+                let (svg, mut warnings) = vectorcraft_svg::export_with_report(&d, &options);
+                warnings.retain(|w| w.contains("do not blend with the art below"));
+                let want: &[&str] = if shown.contains(&true) { &[warning] } else { &[] };
+                assert_eq!(warnings, want, "{case} in {holder}, shown {shown:?}: {svg}");
+                assert_eq!(svg.contains("display=\"none\""), shown.contains(&false), "{case} in {holder}, shown {shown:?}: {svg}");
+            }
+        }
+    }
+}
+
 fn drop_shadow() -> vectorcraft_doc::Effect {
     vectorcraft_doc::Effect {
         id: "stylize.dropShadow".into(),

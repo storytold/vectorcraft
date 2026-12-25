@@ -570,6 +570,12 @@ fn sole_member(n: &Node) -> Option<usize> {
     Some(sole)
 }
 
+/// Whether group or layer `n` paints one member ([`sole_member`]) that has nothing below it: `n` has
+/// nothing below it (`isolated`), or is itself set to isolate blending.
+fn member_over_nothing(n: &Node, isolated: bool) -> bool {
+    (isolated || n.isolate) && sole_member(n).is_some()
+}
+
 /// Takes the blend mode [`BlendsInside::sole`] out of `n`.
 fn take_sole_blend(n: &mut Node) {
     if let Some(i) = sole_member(n) {
@@ -1166,8 +1172,8 @@ impl Writer<'_> {
         // A `<g mask>` isolates what is in it from the art below: the blend mode of the object, or the
         // one that all its paint has, goes on it.
         let Lifted { node: mut bare, blend, lost } = self.lifted(n);
-        if lost && !isolated && n.visible && !self.over_nothing() {
-            self.warn(MASK_BLENDS);
+        if lost && !isolated && !self.over_nothing() {
+            self.warn_blends(MASK_BLENDS);
         }
         bare.extras_mut().mask = None;
         // The region covers what the object and the mask art paint: readers draw the mask into an
@@ -1283,15 +1289,52 @@ impl Writer<'_> {
     /// one has nothing below it ([`Writer::wrapped`]).
     pub(super) fn warn_lost_blends(&mut self, n: &Node, isolated: bool) {
         // SVG Tiny has no blend modes.
-        if isolated || n.isolate || !n.visible || self.tiny() || self.over_nothing() {
+        if isolated || n.isolate || self.hidden || self.tiny() || self.over_nothing() {
             return;
         }
         let (found, isolates) = (self.blends_in(n), svg_isolates(n));
         if (found.any && written_as_knockout(n, self.knockout)) || (found.knockout && isolates) {
-            self.warn(KNOCKOUT_BLENDS);
+            self.warn_blends(KNOCKOUT_BLENDS);
         }
         if found.masked && isolates {
-            self.warn(MASK_BLENDS);
+            self.warn_blends(MASK_BLENDS);
+        }
+    }
+
+    /// Gives warning `w` about the blend modes of the art being written, unless that is hidden. In a
+    /// shared definition, the objects that show it give it ([`Self::shared_art`]).
+    fn warn_blends(&mut self, w: &'static str) {
+        if self.hidden {
+            return;
+        }
+        match &mut self.definition_blends {
+            Some(found) if found.contains(&w) => {}
+            Some(found) => found.push(w),
+            None => self.warn(w),
+        }
+    }
+
+    /// Writes the art of shared definition `id`, a symbol or a pattern, for the object being written.
+    /// The art is written once, for a hidden object or a visible one, so the warnings about its blend
+    /// modes are kept for every object that shows it ([`Self::warn_shared_blends`]).
+    pub(super) fn shared_art<T>(&mut self, id: &str, write: impl FnOnce(&mut Self) -> T) -> T {
+        let hidden = std::mem::take(&mut self.hidden);
+        let enclosing = self.definition_blends.replace(vec![]);
+        let art = write(self);
+        self.hidden = hidden;
+        let found = std::mem::replace(&mut self.definition_blends, enclosing).unwrap_or_default();
+        if !found.is_empty() {
+            self.shared_blends.insert(id.to_string(), found);
+            self.warn_shared_blends(id);
+        }
+        art
+    }
+
+    /// Gives the warnings about the blend modes in shared definition `id` for the object being
+    /// written, which shows it.
+    pub(super) fn warn_shared_blends(&mut self, id: &str) {
+        for w in self.shared_blends.get(id).cloned().unwrap_or_default() {
+            self.warn_blends(w);
         }
     }
 
@@ -1757,7 +1800,7 @@ impl Writer<'_> {
         let elements = Node::knockout_elements(children);
         let hidden = self.kept_hidden(children);
         if plan.lifted.iter().flatten().any(|l| l.lost) {
-            self.warn(KNOCKOUT_BLENDS);
+            self.warn_blends(KNOCKOUT_BLENDS);
         }
         let all: Vec<&Node> = elements.iter().map(|c| &***c).collect();
         let masked = !plan.plan.below.is_empty() || plan.plan.own.iter().any(Option::is_some);
@@ -2285,6 +2328,8 @@ impl Writer<'_> {
         // Hidden art and guides beside the one member a group paints leave `wrapped` to that one
         // ([`sole_member`]).
         let kept = (!n.visible || n.is_guide()).then_some(self.wrapped);
+        let hidden = self.hidden;
+        self.hidden |= !n.visible;
         let layer = usize::from(n.is_layer());
         self.layer_nest += layer;
         match n.url().filter(|_| n.visible && !self.anonymous) {
@@ -2301,6 +2346,7 @@ impl Writer<'_> {
             None => self.node_body(n),
         }
         self.layer_nest -= layer;
+        self.hidden = hidden;
         if let Some(kept) = kept {
             self.wrapped = kept;
         }
@@ -2319,7 +2365,7 @@ impl Writer<'_> {
         let a = self.attrs(&props);
         self.line(&format!("<g{id}{a}>"));
         self.depth += 1;
-        self.wrapped = isolated && sole_member(n).is_some();
+        self.wrapped = member_over_nothing(n, isolated);
         self.group_children(n, children, blending.as_ref());
         self.wrapped = false;
         self.depth -= 1;
@@ -2402,7 +2448,7 @@ impl Writer<'_> {
                     self.clip_part(fill, &mut shared);
                 }
                 let start = self.body.trim_end().len().saturating_sub(1);
-                self.wrapped = isolated && sole_member(n).is_some();
+                self.wrapped = member_over_nothing(n, isolated);
                 self.group_children(n, rest, None);
                 self.wrapped = false;
                 // The wrapper carries the isolation of the knockout group: mark that it is export's.
@@ -2680,7 +2726,9 @@ impl Writer<'_> {
             if written.filter_dependent {
                 self.filter_context.note_filter_dependent_art();
             }
-            return Some(written.id.clone());
+            let id = written.id.clone();
+            self.warn_shared_blends(&id);
+            return Some(id);
         }
         // The art in symbol space, as its own picture: no knockout or knockout masks around it,
         // and no object ids (every instance shows it).
@@ -2702,7 +2750,7 @@ impl Writer<'_> {
         let enclosing_filter = std::mem::replace(&mut self.filter_context, FilterContext { active, symbol_depends_on_filter: Some(false) });
         let masks = std::mem::take(&mut self.masks);
         let base = vectorcraft_doc::symbol_overrides::root_shown(&sym.art);
-        let art = self.detached(3, |w| w.node(painted.as_ref().unwrap_or(&base)));
+        let art = self.shared_art(&id, |w| w.detached(3, |w| w.node(painted.as_ref().unwrap_or(&base))));
         self.masks = masks;
         let filter_dependent = self.filter_context.symbol_depends_on_filter == Some(true);
         self.filter_context = enclosing_filter;
