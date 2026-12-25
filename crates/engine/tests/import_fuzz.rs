@@ -825,6 +825,19 @@ proptest! {
     }
 
     #[test]
+    fn freehand_mutated_blends_render_and_export(edits in prop::collection::vec((0usize..4000, any::<u8>()), 0..16)) {
+        // Version 8 stores its records uncompressed, so an edit changes a record.
+        let mut bytes = vectorcraft_freehand::synth::blend_of_groups(8);
+        let n = bytes.len().max(1);
+        for (at, b) in edits {
+            if let Some(slot) = bytes.get_mut(at % n) {
+                *slot = b;
+            }
+        }
+        prop_assert_ne!(freehand_artboards("FreeHand mutated blend", &bytes)?, Some(0));
+    }
+
+    #[test]
     fn freehand_path_text_renders_and_exports(text in "\\PC{0,12}", version in 9u8..=11) {
         let bytes = vectorcraft_freehand::synth::text_on_path(&text, version);
         prop_assert_eq!(freehand_artboards("FreeHand text on a path", &bytes)?, Some(1));
@@ -935,6 +948,7 @@ fn freehand_cubics(items: &[vectorcraft_freehand::Item]) -> usize {
         .map(|item| match item {
             vectorcraft_freehand::Item::Group(kids) => freehand_cubics(kids),
             vectorcraft_freehand::Item::ClipGroup { clip, children } => freehand_path_cubics(clip) + freehand_cubics(children),
+            vectorcraft_freehand::Item::Blend { ends, .. } => freehand_cubics(&ends[..]),
             vectorcraft_freehand::Item::Path(path) | vectorcraft_freehand::Item::Compound(path) => freehand_path_cubics(path),
             vectorcraft_freehand::Item::Text(_) | vectorcraft_freehand::Item::Image(_) => 0,
         })
@@ -6784,7 +6798,8 @@ fn the_written_brushes_fuzz_data_opens_live() {
     assert_eq!(brushes, [Some("Nib"), Some("Ribbon")]);
 }
 
-/// Editing data with symbols (S2's art holds an instance of S1, F's holds non-native art), the
+/// Editing data with symbols (S2's art holds an instance of S1, F's holds non-native art, S1 is a
+/// Graphic symbol with 9-slice guides), the
 /// symbol list and a layer of instances, as the format writes them.
 fn symbols_text() -> String {
     use vectorcraft_testkit::ai;
@@ -6797,8 +6812,10 @@ fn symbols_text() -> String {
     // Non-native art keeps ASCII85 data in comment lines, some of them `%_` lines holding a `(`.
     let foreign = "/ForeignObject :\n1 /Version ,\n2 0 0 2 10 20  /RTransform ,\n10 20  /Origin ,\n1 2 5 8  /Bounds ,\n/Data ,\n\
                    %,u@!!/MSk8%41#ocdN=10d&\n%_O%*mGn(RduU.]4`[u[.f\n%_;(]<[%\n%1H@<P2`V<S,pbuU7L]\\~>\n;\n";
+    let options = "%_1 /Int (AI13PatternExportType) ,\n%_1 /Bool (AI13PatternEnableGuides) ,\n\
+                   %_1 3 3 1 0 0 /RealMatrix\n%_ (AI13Pattern9SliceScalingGridKey) ,\n%_;\n";
     let defs = def("F", &format!("{foreign}-2 -2 m\n2 -2 L\n2 2 L\nf\n"), 5)
-        + &def("S1", "0 1 1 0 1 0 0 Xa\n-2 -2 m\n2 -2 L\n2 2 L\n-2 2 L\nf\n", 5)
+        + &def("S1", "0 1 1 0 1 0 0 Xa\n-2 -2 m\n2 -2 L\n2 2 L\n-2 2 L\nf\n", 5).replacen("%_;\n", options, 1)
         + &def("S2", &inst("S1", "1 0 0 -1 -8081 8237"), 1);
     let list = "%AI24_BeginSymbolList\n(S2)\n(S1)\n%AI24_EndSymbolList\n";
     let page = ai::layer(
@@ -6826,6 +6843,8 @@ fn the_symbols_fuzz_data_opens_live() {
     assert!(layered, "{warnings:?}");
     let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).filter(|n| *n != "F").collect();
     assert_eq!(names, ["S2", "S1"]);
+    assert_eq!(doc.symbol_nine_slice("S1"), Some(vectorcraft_doc::SymbolNineSlice::default()));
+    assert_eq!(doc.symbol_export_type("S1"), vectorcraft_doc::SymbolExportType::Graphic);
     let mut instances = 0;
     doc.walk(|n| instances += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::SymbolInstance { .. })));
     assert_eq!(instances, 3);
@@ -9595,14 +9614,15 @@ fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
         group.knockout = Knockout::On;
         group
     };
-    // Patterns painted with one another.
+    // As many patterns in one another's tiles as are drawn, each one's art 29 groups around a square.
     let mut patterns = nested_document(1);
-    for i in 0..MAX_DRAWN_DEPTH - 2 {
-        let fill = if i + 3 < MAX_DRAWN_DEPTH { pattern(format!("p{}", i + 1)) } else { green() };
-        let tile = square(&mut patterns, fill);
+    for i in 1..=vectorcraft_doc::pattern::MAX_TILE_DEPTH {
+        let fill = if i < vectorcraft_doc::pattern::MAX_TILE_DEPTH { pattern(format!("p{}", i + 1)) } else { green() };
+        let inner = square(&mut patterns, fill);
+        let tile = (0..29).fold(inner, |inner, _| plain(&mut patterns, inner));
         patterns.patterns.push(PatternDef::new(&format!("p{i}"), vec![std::sync::Arc::new(tile)]));
     }
-    let painted = square(&mut patterns, pattern("p0".into()));
+    let painted = square(&mut patterns, pattern("p1".into()));
     let layer = patterns.layers[0].id;
     patterns.insert(Some(layer), usize::MAX, painted).unwrap();
     for (what, doc) in [

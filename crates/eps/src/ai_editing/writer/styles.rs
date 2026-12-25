@@ -83,9 +83,11 @@ pub(in crate::ai_editing) type StyledMap = HashMap<NodeId, Arc<Node>>;
 /// The objects of the opacity masks' art in each of `doc`'s symbols' art, by symbol name, and in
 /// each of its patterns' tile art, by pattern name, that may be written with an art style, as
 /// [`styled_objects`] finds them on the layers. A definition's own objects outside its masks' art
-/// are not among them, and definitions without such objects are left out.
+/// are not among them, and definitions without such objects are left out. A symbol's objects are as
+/// its definition holds them ([`crate::symbol_guides::definition_art`]).
 pub(in crate::ai_editing) fn styled_definitions(doc: &Document) -> (BTreeMap<String, StyledMap>, BTreeMap<String, StyledMap>) {
-    let symbols = doc.symbols.iter().map(|s| (s.name.clone(), styled_in(std::slice::from_ref(&s.art), false)));
+    let art = |s| crate::symbol_guides::definition_art(doc, s);
+    let symbols = doc.symbols.iter().map(|s| (s.name.clone(), styled_in(std::slice::from_ref(&*art(s)), false)));
     let patterns = doc.patterns.iter().map(|p| (p.name.clone(), styled_in(&p.art, false)));
     let kept = |(_, m): &(String, StyledMap)| !m.is_empty();
     (symbols.filter(kept).collect(), patterns.filter(kept).collect())
