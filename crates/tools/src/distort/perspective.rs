@@ -846,9 +846,9 @@ impl MappedBounds<'_, '_> {
         }
     }
 
-    /// The region clipping path `clip` clips to: its paths and compound paths by their mapped
-    /// curves, other objects by the corners of [`Node::clip_box`]. A group that clips by its members'
-    /// overlap adds the box that the mapped boxes of all of them and of [`Node::clip_box`] share.
+    /// The region clipping path `clip` clips to. A group that clips by its members' overlap adds the
+    /// box that the mapped boxes of the shapes of all of them ([`Self::add_clip_shapes`]) and of
+    /// [`Node::clip_box`] share.
     fn add_clip(&mut self, clip: &Arc<Node>) -> Option<()> {
         if let NodeKind::Group { children, clip: true } = &clip.kind {
             return children.first().map_or(Some(()), |c| self.add_clip(c));
@@ -858,7 +858,7 @@ impl MappedBounds<'_, '_> {
             let mut shared = self.hi.map_rect_bbox(overlap);
             for c in clip.children().into_iter().flatten().filter(|c| c.visible) {
                 let mut member = MappedBounds { bounds: None, ..*self };
-                member.add_clip(c)?;
+                member.add_clip_shapes(c)?;
                 let Some(b) = member.bounds else { return Some(()) };
                 let a = shared.unwrap_or(b);
                 let (x0, y0) = (a.x0.max(b.x0), a.y0.max(b.y0));
@@ -866,6 +866,15 @@ impl MappedBounds<'_, '_> {
             }
             self.bounds = craft_geom::union_opt(self.bounds, shared);
             return Some(());
+        }
+        self.add_clip_shapes(clip)
+    }
+
+    /// The union of the shapes `clip` clips by ([`Node::clip_shapes`]): its paths and compound paths
+    /// by their mapped curves, other objects by the corners of [`Node::clip_box`].
+    fn add_clip_shapes(&mut self, clip: &Arc<Node>) -> Option<()> {
+        if let NodeKind::Group { children, clip: true } = &clip.kind {
+            return children.first().map_or(Some(()), |c| self.add_clip_shapes(c));
         }
         for c in clip.clip_objects() {
             if matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
@@ -1596,6 +1605,16 @@ mod tests {
         let mut wide = Node::group(d.alloc_id(), wide);
         wide.extras_mut().clip_intersect = true;
         let clip_by_overlap = NodeKind::Group { children: vec![Arc::new(wide), boxed(&mut d, large)], clip: true };
+        // The second member is a clip group. It counts by the union of its two clipping paths, which only
+        // share a side.
+        let sides = vec![boxed(&mut d, Rect::new(100.0, 90.0, 150.0, 200.0)), boxed(&mut d, Rect::new(150.0, 90.0, 230.0, 200.0))];
+        let mut sides = Node::group(d.alloc_id(), sides);
+        sides.extras_mut().clip_intersect = true;
+        let nested = NodeKind::Group { children: vec![Arc::new(sides), boxed(&mut d, large)], clip: true };
+        let members = vec![boxed(&mut d, Rect::new(80.0, 100.0, 200.0, 220.0)), Arc::new(Node::new(d.alloc_id(), nested))];
+        let mut members = Node::group(d.alloc_id(), members);
+        members.extras_mut().clip_intersect = true;
+        let clip_by_nested = NodeKind::Group { children: vec![Arc::new(members), boxed(&mut d, large)], clip: true };
         grid(2).store(&mut d);
         set_attachment(d.node_mut(path).unwrap(), Plane::Left, 0.0);
         let g = PerspectiveGrid::current(&d);
@@ -1605,6 +1624,7 @@ mod tests {
             ("clip group", clip),
             ("clip group with a group of paths", clip_by_group),
             ("clip group with overlapping paths", clip_by_overlap),
+            ("clip group with a nested clip group", clip_by_nested),
         ];
         for (what, kind) in objects {
             let id = d.alloc_id();
@@ -1710,33 +1730,47 @@ mod tests {
         assert!(all.width() > path.width() && all.height() > path.height(), "{all:?} holds more than {path:?}");
     }
 
-    /// A blend's own spine goes onto the plane with its key objects, and its points are among those
-    /// that have to be in front of the viewer.
+    /// A blend's own spine goes onto the plane with its key objects, as the blend draws it, and each key
+    /// object is on an anchor of it there. The points of that spine are among those that have to be in
+    /// front of the viewer, and a stored end that the blend does not draw is not.
     #[test]
     fn projecting_a_blend_projects_its_spine() {
         let mut d = Document::new(800.0, 600.0);
-        let ends = [Point::new(460.0, 380.0), Point::new(540.0, 366.0)];
-        let keys = ends.map(|p| {
-            let key = craft_geom::shapes::rectangle(Rect::from_center_size(p, (20.0, 12.0)));
-            std::sync::Arc::new(Node::path(d.alloc_id(), key, vectorcraft_doc::Appearance::default_art()))
-        });
-        let spine = craft_geom::PathData::single(craft_geom::SubPath::polyline(&ends, false));
-        let spec = vectorcraft_doc::BlendSpec { spine: Some(spine), ..Default::default() };
-        let mut n = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) });
-        let mut points = vec![];
-        super::super::collect_points_with(&n, &d.symbol_boxes(), &mut points);
-        for p in ends {
-            assert!(points.contains(&p), "{points:?} hold {p:?}, an end of the spine");
-        }
+        let [start, middle, end] = [(460.0, 380.0), (500.0, 373.0), (540.0, 366.0)].map(Point::from);
+        let far = Point::new(-3000.0, 380.0);
+        // The key objects, the stored spine and the anchors of it the key objects are pinned to.
+        let cases = [
+            ("key objects at the ends", vec![start, end], [start, end], vec![]),
+            ("a stored end away from its key object", vec![start, end], [start, far], vec![0, 1]),
+            ("a key object between the ends", vec![start, middle, end], [start, end], vec![]),
+        ];
         let h = grid(2).keep_shape_homography(Plane::Right, Rect::new(450.0, 360.0, 550.0, 400.0)).unwrap();
-        assert!(super::super::project_node(&mut n, &h));
-        let NodeKind::Blend { spec, .. } = &n.kind else { panic!("a blend") };
-        let anchors = &spec.spine.as_ref().unwrap().subpaths[0].anchors;
-        assert_eq!(anchors.len(), 2);
-        for (a, p) in anchors.iter().zip(ends) {
-            let on_plane = h.apply(p).unwrap();
-            assert!(a.p.distance(on_plane) < 1e-9, "{:?}, not {on_plane:?}", a.p);
-            assert!(on_plane.distance(p) > 1.0, "{p:?} moves");
+        for (what, centers, stored, key_anchors) in cases {
+            let mut key = |p: &Point| {
+                let key = craft_geom::shapes::rectangle(Rect::from_center_size(*p, (20.0, 12.0)));
+                Arc::new(Node::path(d.alloc_id(), key, vectorcraft_doc::Appearance::default_art()))
+            };
+            let children: Vec<_> = centers.iter().map(&mut key).collect();
+            let spine = craft_geom::PathData::single(craft_geom::SubPath::polyline(&stored, false));
+            let spec = vectorcraft_doc::BlendSpec { spine: Some(spine), key_anchors, ..Default::default() };
+            let mut n = Node::new(d.alloc_id(), NodeKind::Blend { children, spec: Box::new(spec) });
+            let mut points = vec![];
+            super::super::collect_points_with(&n, &d.symbol_boxes(), &mut points);
+            let left = points.iter().fold(f64::INFINITY, |x, p| x.min(p.x));
+            assert_eq!(left, 450.0, "{what}: the spine starts inside the first key object");
+            for p in &centers {
+                assert!(points.iter().any(|q| q.distance(*p) < 0.01), "{what}: {points:?} hold {p:?}");
+            }
+            assert!(super::super::project_node(&mut n, &h));
+            let NodeKind::Blend { spec, .. } = &n.kind else { panic!("a blend") };
+            let anchors = &spec.spine.as_ref().unwrap().subpaths[0].anchors;
+            assert_eq!(anchors.len(), centers.len(), "{what}");
+            assert_eq!(spec.key_anchors, (0..).take(centers.len()).collect::<Vec<u32>>(), "{what}");
+            for (a, p) in anchors.iter().zip(centers) {
+                let on_plane = h.apply(p).unwrap();
+                assert!(a.p.distance(on_plane) < 0.01, "{what}: {:?}, not {on_plane:?}", a.p);
+                assert!(on_plane.distance(p) > 1.0, "{what}: {p:?} moves");
+            }
         }
     }
 

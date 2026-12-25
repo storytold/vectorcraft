@@ -90,20 +90,32 @@ fn projects_finitely(n: &Node, h: &Homography) -> bool {
 /// clipping path.
 pub fn bounds_in_perspective(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
     if let Some(members) = drawn_members(n) {
-        let spine = blend_spine(n).and_then(|s| s.bounds());
+        let spine = blend_spine(n).and_then(|(path, _)| path.bounds());
         return members.fold(spine, |acc, c| craft_geom::union_opt(acc, bounds_in_perspective(c, symbols)));
     }
-    if draws_behind_the_viewer(n, symbols) {
+    if draws_behind_the_viewer(n, symbols, true) {
         return n.geometric_bounds();
     }
     if matches!(n.kind, NodeKind::Envelope { .. }) { n.envelope_drawn_box(symbols) } else { n.geometric_bounds_with(symbols) }
 }
 
 /// Whether `n` is or holds a symbol instance whose projection puts part of its art behind the viewer.
-/// The hidden objects in `n` do not count.
-fn draws_behind_the_viewer(n: &Node, symbols: &SymbolBoxes) -> bool {
+/// The hidden objects in `n` count when `hidden` is set. Those in an envelope never do, and those in a
+/// repeat or a blend always do, because [`Node::geometric_bounds_with`] measures them there. Of a clip
+/// group only the clipping path counts, and of a repeat only the art it repeats.
+fn draws_behind_the_viewer(n: &Node, symbols: &SymbolBoxes, hidden: bool) -> bool {
+    let members = match &n.kind {
+        NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } => children.get(..1).unwrap_or_default(),
+        NodeKind::Repeat(repeat) => repeat.repeated(),
+        _ => n.children().map(Vec::as_slice).unwrap_or_default(),
+    };
+    let hidden = match n.kind {
+        NodeKind::Envelope { .. } => false,
+        NodeKind::Repeat(_) | NodeKind::Blend { .. } => true,
+        _ => hidden,
+    };
     (matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.projected_corners(symbols).is_none())
-        || n.children().into_iter().flatten().any(|c| c.visible && draws_behind_the_viewer(c, symbols))
+        || members.iter().any(|c| (hidden || c.visible) && draws_behind_the_viewer(c, symbols, hidden))
 }
 
 /// The members whose drawn art is what `n` draws, for a group or layer without a clipping path, a
@@ -122,12 +134,16 @@ fn drawn_members(n: &Node) -> Option<impl Iterator<Item = &Arc<Node>>> {
     holds.then(|| n.editing_children().iter().filter(move |c| c.visible || !n.is_layer()))
 }
 
-/// The path a blend's steps follow, when it has one of its own.
-fn blend_spine(n: &Node) -> Option<&craft_geom::PathData> {
-    match &n.kind {
-        NodeKind::Blend { spec, .. } => spec.spine.as_ref(),
-        _ => None,
-    }
+/// The spine a blend with a spine of its own draws along, with the anchor of it each key object sits
+/// on: its stored spine with those anchors moved to the key objects. That is the stored spine as it is
+/// when the blend cannot be laid out.
+fn blend_spine(n: &Node) -> Option<(craft_geom::PathData, Vec<u32>)> {
+    let NodeKind::Blend { children, spec } = &n.kind else { return None };
+    let stored = spec.spine.as_ref().filter(|_| !spec.no_spine)?;
+    Some(match vectorcraft_doc::blend::pin_spine_for_edit(children, spec) {
+        Some(drawn) => (drawn.path, drawn.anchors.iter().map(|a| u32::try_from(*a).unwrap_or(u32::MAX)).collect()),
+        None => (stored.clone(), spec.key_anchors.clone()),
+    })
 }
 
 /// The corners of `b`: top left, top right, bottom right, bottom left.
@@ -159,6 +175,8 @@ fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>, s
     // Finite-difference step: 5% of the object (at least half a point).
     let eps = bounds.map_or(0.5, |b| (b.width().max(b.height()) * 0.05).max(0.5));
     n.pin_gradients();
+    // The steps follow the spine onto the plane. A puppet mesh does not cover the spine.
+    let spine = h.and_then(|_| blend_spine(n));
     match &mut n.kind {
         NodeKind::Path { path, live, .. } => {
             *live = None;
@@ -173,11 +191,10 @@ fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>, s
             for c in children.iter_mut() {
                 warp_node(Arc::make_mut(c), f, h, symbols);
             }
-            // The steps follow the spine onto the plane. A puppet mesh does not cover the spine.
-            if h.is_some()
-                && let Some(spine) = &mut spec.spine
-            {
-                warp_path(spine, f);
+            if let Some((mut path, key_anchors)) = spine {
+                warp_path(&mut path, f);
+                spec.spine = Some(path);
+                spec.key_anchors = key_anchors;
             }
         }
         _ => {
@@ -222,8 +239,8 @@ pub fn collect_points(n: &Node, out: &mut Vec<Point>) {
 /// that box behind the viewer, and other objects by the corners of [`bounds_in_perspective`]. What an
 /// envelope or a repeat is made from is left out.
 pub fn collect_points_with(n: &Node, symbols: &SymbolBoxes, out: &mut Vec<Point>) {
-    if let Some(spine) = blend_spine(n) {
-        collect_path(spine, out);
+    if let Some((spine, _)) = blend_spine(n) {
+        collect_path(&spine, out);
     }
     let opposite = |b: Rect| [Point::new(b.x0, b.y0), Point::new(b.x1, b.y1)];
     match &n.kind {
@@ -327,8 +344,10 @@ mod tests {
 
     /// An envelope is measured by what it draws while an instance in it that is projected partly
     /// behind the viewer is hidden, and as its [`Node::geometric_bounds`] once that instance is shown.
+    /// A repeat of the two is measured as its [`Node::geometric_bounds`] either way, unless a clip group
+    /// in the repeat clips the projected instance.
     #[test]
-    fn a_hidden_instance_behind_the_viewer_does_not_change_how_an_envelope_is_measured() {
+    fn a_hidden_instance_behind_the_viewer_counts_in_a_repeat_and_not_in_an_envelope() {
         let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
         // The art reaches 100 pt to each side of the 20 pt square that stands for the symbol.
         let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-100.0, -10.0, 100.0, 10.0)), Appearance::default_art());
@@ -346,8 +365,27 @@ mod tests {
             let mut behind = behind.clone();
             behind.visible = visible;
             let points = [(40.0, 40.0), (60.0, 40.0), (40.0, 60.0), (60.0, 60.0)].map(Point::from).to_vec();
+            let content = vec![Arc::new(shown.clone()), Arc::new(behind)];
+            let radial = vectorcraft_doc::RepeatKind::Radial {
+                instances: 3,
+                radius: 50.0,
+                center: Point::new(200.0, 200.0),
+                reverse_overlap: false,
+                start_angle: 0.0,
+                end_angle: 360.0,
+            };
+            let repeat = |source| Node::new(id, NodeKind::Repeat(vectorcraft_doc::RepeatSpec { source, kind: radial.clone() }));
+            let both = repeat(content.clone());
+            assert_ne!(both.geometric_bounds_with(&symbols), both.geometric_bounds(), "the art is wider than the square");
+            assert_eq!(bounds_in_perspective(&both, &symbols), both.geometric_bounds());
+            // Clipped art does not count.
+            let clip = Arc::new(Node::path(id, shapes::rectangle(Rect::new(40.0, 40.0, 60.0, 60.0)), Appearance::default_art()));
+            let clipped = Node::new(id, NodeKind::Group { children: vec![clip, content[1].clone()], clip: true });
+            let clipped = repeat(vec![content[0].clone(), Arc::new(clipped)]);
+            assert_ne!(clipped.geometric_bounds_with(&symbols), clipped.geometric_bounds(), "the art is wider than the square");
+            assert_eq!(bounds_in_perspective(&clipped, &symbols), clipped.geometric_bounds_with(&symbols));
             let envelope = NodeKind::Envelope {
-                content: vec![Arc::new(shown.clone()), Arc::new(behind)],
+                content,
                 kind: Box::new(vectorcraft_doc::EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] }),
                 fidelity: 50.0,
                 editing: false,
