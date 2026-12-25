@@ -765,7 +765,8 @@ fn the_thickness_and_place_of_lines_are_css() {
     use vectorcraft_svg::{Profile, Styling, export_full};
     let d = area_doc(vec![run("gypsy", CharStyle { underline: true, ..style(12.0) })], 280.0, Justify::Left);
     for styling in [Styling::PresentationAttributes, Styling::InlineStyle, Styling::StyleEntities, Styling::InternalCss] {
-        let svg = export(&d, &ExportOptions { styling, ..Default::default() });
+        // An entity's value has `%` as a reference.
+        let svg = export(&d, &ExportOptions { styling, ..Default::default() }).replace("&#37;", "%");
         for property in ["text-decoration-thickness", "text-underline-offset"] {
             assert_eq!(ems(&svg, property), Some(0.05), "{styling:?}, {property}: {svg}");
             assert!(!svg.contains(&format!(" {property}=")), "{styling:?}, {property}: {svg}");

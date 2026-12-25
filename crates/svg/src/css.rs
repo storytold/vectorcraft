@@ -959,7 +959,10 @@ impl Rules<'_> {
                 _ => art.unsupported("type painted with a gradient or a pattern"),
             }
         }
-        let lines = (st.underline || st.strikethrough).then(|| vectorcraft_text::FontDb::global().style_face(&st)).flatten();
+        // One element has one thickness and place for all its lines: those of the font the style names.
+        // Turned characters have neither, as in SVG export.
+        let lined = (st.underline || st.strikethrough) && st.rotation == 0.0;
+        let lines = lined.then(|| vectorcraft_text::FontDb::global().style_face(&st)).flatten();
         art.props.extend(type_props(&st, &face, lines.map(|f| f.decoration_metrics()), &len));
         if let Some(l) = st.leading {
             art.props.push(("line-height", self.len(l)));

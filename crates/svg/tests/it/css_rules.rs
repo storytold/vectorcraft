@@ -242,6 +242,21 @@ fn type_gives_font_properties() {
     assert!(prop(&r, "background-color").is_none() && r.unsupported.is_none());
 }
 
+/// Turned characters leave the thickness and place of their underline to the reader, as in SVG export.
+#[test]
+fn turned_type_gives_no_thickness_or_place_of_its_line() {
+    for (rotation, given) in [(0.0, true), (30.0, false)] {
+        let mut d = doc();
+        let st = CharStyle { font_family: "Source Sans 3".into(), size: 18.0, underline: true, rotation, ..CharStyle::default() };
+        let n = text(&mut d, "Hello", st);
+        let id = add(&mut d, n);
+        let r = one(&d, id, &CssOptions::default());
+        assert_eq!(prop(&r, "text-decoration"), Some("underline"), "{r:?}");
+        let lines = ["text-decoration-thickness", "text-underline-offset"].map(|k| prop(&r, k).is_some());
+        assert_eq!(lines, [given, given], "{rotation}: {r:?}");
+    }
+}
+
 /// Area type that Shrink Text to Fit scales down gives the size, spacing and leading it draws at.
 #[test]
 fn shrunk_area_type_gives_the_size_it_draws_at() {
