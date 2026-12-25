@@ -369,6 +369,9 @@ pub struct Renderer {
     /// Address of the knockout-group element being drawn as its knockout shape: at full object
     /// opacity and without its opacity mask (see [`Self::draw_knockout`]); 0 = none.
     shape_of: usize,
+    /// Address of the knockout-group element being drawn over transparency, where its own blend
+    /// mode has nothing to blend with (see [`Self::knockout_apart`]); 0 = none.
+    apart_of: usize,
     /// The art drawn for objects with effects that apply through it (see `fx::has_object_fx`).
     fx_arts: FrameCache<usize, FxArtEntry>,
     /// Whether the art in `fx_arts` and `measured` was made with [`RenderOptions::three_d_draft`]:
@@ -624,8 +627,8 @@ mod view_items;
 
 pub use bounds::{
     drawn_bounds, drawn_bounds_with, drawn_bounds_with_brush_art, drawn_outline, drawn_outlines, effect_bounds, effect_bounds_without_brush_art,
-    effect_source_bounds, output_bounds, painted_bounds, painted_bounds_with, rasterize_bounds, rasterize_bounds_with, rasterize_stage,
-    rasterizes_in,
+    effect_source_bounds, export_bounds, output_bounds, painted_bounds, painted_bounds_with, rasterize_bounds, rasterize_bounds_with,
+    rasterize_stage, rasterizes_in,
 };
 pub use frame::FrameStats;
 use frame::{
