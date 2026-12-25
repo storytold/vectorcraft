@@ -155,8 +155,9 @@ impl<'a> Reader<'a> {
         // (`fill_symbol_type`), in symbol space: the canvas's, which takes the art as it is written.
         // Type whose story isn't known, a threaded frame after the first, type in a symbol whose art
         // is moved off the canvas's space (an envelope's) or one without a template box to place it
-        // is left out.
-        if self.symbol.is_some() && (story.is_none() || frame > 0 || self.canvas_origin().is_none() || self.space() != Affine::IDENTITY) {
+        // is left out. A look's type leaves the symbol out only when its slot is still there at the
+        // end of the definition (`define_symbol`), as `style_marker` may yet take it out.
+        if self.symbol.is_some() && !look && (story.is_none() || frame > 0 || self.canvas_origin().is_none() || self.space() != Affine::IDENTITY) {
             self.left_out_of_symbol();
         }
         let gs = self.gs.clone();
@@ -237,7 +238,8 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         let target = self.space().transform_rect_bbox(art_box);
-        let opts = vectorcraft_pdf::ImportOptions { layers: false, ..Default::default() };
+        // The strokes are kept in range below, at the size the art is drawn at.
+        let opts = vectorcraft_pdf::ImportOptions { layers: false, strokes_in_range: false, ..Default::default() };
         let read = match cancel::quiet(|| vectorcraft_pdf::import_with_report(&pdf, &opts)) {
             Ok(r) => r,
             Err(e @ vectorcraft_pdf::PdfError::Cancelled) => return Err(e.to_string()),
@@ -263,6 +265,7 @@ impl<'a> Reader<'a> {
         self.mixed_inks |= read.warnings.iter().any(|w| vectorcraft_pdf::is_inks_note(w)) || gradients_mix_inks(&read.document);
         for n in &mut art {
             n.transform(fit, true);
+            n.keep_strokes_in_range();
             // The PDF's swatches stay with it: its colours keep their values, unlinked.
             self.reid(n);
         }
@@ -272,7 +275,10 @@ impl<'a> Reader<'a> {
         let gs = self.gs.clone();
         let mut group = self.new_node(NodeKind::Group { children: art.into_iter().map(Arc::new).collect(), clip: false }, &gs);
         group.name = Some(NON_NATIVE_ART.into());
-        self.add(group, self.obj_hidden)
+        self.add(group, self.obj_hidden)?;
+        // The state block after its dictionary is its own, as a group's follows its end.
+        self.group_ended = true;
+        Ok(())
     }
 
     // ---- paths -----------------------------------------------------------------------------
@@ -432,7 +438,7 @@ impl<'a> Reader<'a> {
             match unread_bounds {
                 Some(b) if sane(b) && b.area() > 0.0 => {
                     if !self.mark_unread("pattern fills".into()) {
-                        self.unread.push((unread_id, vec!["pattern fills".into()]));
+                        self.unread.push(unread_id, vec!["pattern fills".into()]);
                     }
                 }
                 _ => {
@@ -450,7 +456,7 @@ impl<'a> Reader<'a> {
         let to_doc = if self.pattern.is_some() { Some(self.space()) } else { self.image_space() };
         if let Some((m, _)) = self.mesh.as_mut() {
             match to_doc {
-                Some(to_doc) => m.entry(vals, to_doc),
+                Some(to_doc) => m.entry_in(vals, to_doc, &self.names),
                 None => m.unread = true,
             }
         }
@@ -553,6 +559,7 @@ impl<'a> Reader<'a> {
             d
         });
         st.overprint = gs.overprint_stroke;
+        st.keep_in_range();
         st
     }
 
@@ -913,6 +920,7 @@ impl<'a> Reader<'a> {
         // A 1-bit image mask (ImageMask 1) keeps the color that colorizes it once its file is relinked.
         let image_mask = bits == 1.0 && n.get(7) == Some(&1.0) && n.get(11) == Some(&1.0);
         let colorize = image_mask.then(|| self.mask_paint());
+        self.placeholder_images.push(NodeId(self.doc.peek_next_id()));
         self.add_image_colorized(im, None, colorize, hidden)?;
         self.mask_tail = image_mask;
         Ok(())
@@ -1201,11 +1209,8 @@ impl<'a> Reader<'a> {
             self.warn(LINKED_PREVIEWS);
         }
         let id = NodeId(self.doc.peek_next_id());
-        if let Some(shift) = elsewhere
-            && self.placed_elsewhere.len() < MAX_PLACED_ELSEWHERE
-        {
-            self.placed_elsewhere.push((id, shift));
-        }
+        let shift = elsewhere.filter(|_| self.placed_elsewhere.len() < MAX_PLACED_ELSEWHERE);
+        self.placed_elsewhere.extend(shift.map(|shift| (id, shift)));
         // One waits at each depth: a placed file in another's opacity mask doesn't take the place of the outer one.
         // An outer one waiting shares its blob with this one now: it no longer has it alone.
         let depth = self.frames.len();
@@ -1217,10 +1222,25 @@ impl<'a> Reader<'a> {
         let mut link = LinkInfo::new(path);
         link.relative = folder.and_then(|f| relative_path(&f, link.name()));
         self.add_image(ImageObject { key, width: w, height: h, xf, link: Some(link), placement: Default::default(), pixels: None }, hidden)?;
+        if shift.is_some() || deferred.is_some() {
+            self.mark_placed(id);
+        }
         if let Some((placed, blob)) = deferred {
             self.placed_eps.push(PlacedEps { id, placed, blob });
         }
         Ok(())
+    }
+
+    /// Mark the linked image `id`, the object just read, as the one that the lists of placed files name by
+    /// that id ([`vectorcraft_doc::NodeExtras::placed_image`]): its copies come in as it does. The art of a
+    /// pattern or a brush has no such lists.
+    fn mark_placed(&mut self, id: NodeId) {
+        if self.pattern.is_some() {
+            return;
+        }
+        if let Some(n) = self.last_object().filter(|n| n.id == id) {
+            n.extras_mut().placed_image = Some(id);
+        }
     }
 
     /// The dictionary `o` after the placed file just read: with a page or a box in it, that file is
@@ -1252,6 +1272,7 @@ impl<'a> Reader<'a> {
             self.doc.images.entry(key).or_insert(blob);
         }
         self.placed_pages.push(PlacedPage { id: tail.id, page, bounding, page_box, size: tail.size });
+        self.mark_placed(tail.id);
     }
 
     /// The placed EPS file at `path` whose bytes `eps` the data includes, its box (in its own space,

@@ -49,7 +49,8 @@ pub struct Hooks<'a> {
     pub outline_clip: Outliner<'a>,
     /// Outline the node at its drawing depth when evaluating print artwork.
     pub outline_at_depth: Option<DepthOutliner<'a>>,
-    /// The art being evaluated supplies clipping geometry, where symbol instances add nothing.
+    /// The art being evaluated supplies clipping geometry, where symbol instances add nothing and
+    /// a placed document gives its frame instead of its art.
     pub clipping: bool,
     /// Distort Appearance: a path's strokes and geometry effects baked into filled art (`None`
     /// when it has none to bake).
@@ -73,10 +74,10 @@ pub struct Hooks<'a> {
     pub geometry_only: bool,
     /// Distort Pattern Fills: the tiles a pattern fill lays (see [`PatternTiles`]).
     pub pattern: Option<PatternTiles<'a>>,
-    /// In a clipping path, the `appearance` and `pattern` hooks of painted art, which the linked
-    /// opacity masks in it bend with.
+    /// In a clipping path, the `appearance`, `pattern` and `outline_clip` hooks of painted art, which
+    /// the linked opacity masks in it bend with.
     #[doc(hidden)]
-    pub painted_hooks: Option<(Outliner<'a>, Option<PatternTiles<'a>>)>,
+    pub painted_hooks: Option<(Outliner<'a>, Option<PatternTiles<'a>>, Outliner<'a>)>,
     /// The document whose symbols' art counts toward the instance budget of a Repeat of their
     /// instances ([`crate::RepeatSpec::expand`]).
     pub symbols: Option<&'a crate::Document>,
@@ -93,8 +94,22 @@ pub struct Hooks<'a> {
     /// Mark the groups that hold the copies of distorted Repeaters
     /// ([`crate::NodeExtras::repeater_copies`]).
     pub mark_repeater_copies: bool,
+    /// For [`expand_deep_hooks`] and [`expand_deep_mounted_hooks`]: whether the members of the group
+    /// around the object knock each other out. Each live object then becomes one element of the group
+    /// around it, as the canvas draws it: a blend object's group knocks out where its steps do, and
+    /// the group of any other live object does not. `None` keeps the objects' knockout settings.
+    pub in_knockout: Option<bool>,
     /// A placed document's art evaluated in its file's coordinates, then placed.
     pub placed_art: Option<crate::placed_document::FileArtHook<'a>>,
+    /// An envelope gives each placed document in it as a clip group of its art, clipped to its frame
+    /// ([`Node::with_framed_placed_art`]): Expand in a clipping path. Art that a clip group in the
+    /// envelope clips adds nothing to the region, so it is given as elsewhere.
+    pub frame_placed: bool,
+    /// The art being evaluated is what a clip group clips, in Expand of an envelope that supplies a
+    /// clipping region: a placed document gives its painted art instead of its frame, and type keeps
+    /// its painted frame, also with [`Self::clipping`] set.
+    #[doc(hidden)]
+    pub clipped_art: bool,
     /// A visible live object inside the art that [`expand_deep_hooks`] evaluates, as the plain art
     /// it draws with effects of its own (`None` when it has none). It is not asked for the object
     /// that call is given, whose effects stay with the caller, nor in a clipping path, nor for the
@@ -119,6 +134,14 @@ impl Hooks<'_> {
         Self { outline_at_depth: self.outline_at_depth.map(|o| DepthOutliner { level: o.level + 1, ..o }), ..self }
     }
 
+    /// The hooks for art that is part of a clipping path evaluated apart from its container, when
+    /// `clipping` is set: type gives only its glyph outlines, clip groups only their region, strokes
+    /// and pattern fills stay paint, symbol instances stay, and placed documents give their frames. The
+    /// linked opacity masks that bend with that art are evaluated as painted art.
+    pub fn in_clipping_path(self, clipping: bool) -> Self {
+        if clipping { self.with_clipping(|_| true).keeping_paint() } else { self }
+    }
+
     fn with_clipping(self, clipping: impl FnOnce(bool) -> bool) -> Self {
         let clipping = clipping(self.clipping);
         Self { outline_at_depth: self.outline_at_depth.map(|o| DepthOutliner { clipping, ..o }), clipping, ..self }
@@ -128,22 +151,26 @@ impl Hooks<'_> {
     /// supply a region, so strokes stay strokes and pattern fills stay paint there.
     fn member(self, is_clip: bool) -> Self {
         let hooks = self.child().with_clipping(|clipping| clipping || is_clip);
-        if is_clip {
-            Self {
-                painted_hooks: hooks.painted_hooks.or(Some((hooks.appearance, hooks.pattern))),
-                appearance: hooks.clip_appearance,
-                pattern: None,
-                ..hooks
-            }
-        } else {
-            hooks
-        }
+        if is_clip { Self { clipped_art: false, ..hooks.keeping_paint() } } else { hooks }
+    }
+
+    /// The hooks of a clipping path in place of those of painted art, which
+    /// [`Self::painted_hooks`] keeps for the linked opacity masks in it.
+    fn keeping_paint(self) -> Self {
+        let painted = (self.appearance, self.pattern, self.outline_clip);
+        Self { painted_hooks: self.painted_hooks.or(Some(painted)), appearance: self.clip_appearance, pattern: None, ..self }
     }
 
     /// The hooks for the art of a linked opacity mask, which is painted art also in a clipping path.
     fn mask_art(self) -> Self {
-        let hooks = self.child().with_clipping(|_| false);
-        if let Some((appearance, pattern)) = hooks.painted_hooks { Self { appearance, pattern, painted_hooks: None, ..hooks } } else { hooks }
+        self.child().painted_art()
+    }
+
+    /// The hooks for painted art, in a clipping path too: those that [`Self::painted_hooks`] keeps.
+    fn painted_art(self) -> Self {
+        let hooks = Self { frame_placed: false, clipped_art: false, ..self.with_clipping(|_| false) };
+        let Some((appearance, pattern, outline_clip)) = hooks.painted_hooks else { return hooks };
+        Self { appearance, pattern, outline_clip, painted_hooks: None, ..hooks }
     }
 
     /// Is `n` left unevaluated because it does not draw ([`Self::visible_appearance_only`])? The art
@@ -167,7 +194,7 @@ impl Hooks<'_> {
         match self.outline_at_depth {
             Some(o) => (o.outline)(n, o.level, o.clipping),
             None => {
-                let clip = self.outline_clip.filter(|_| self.clipping && matches!(n.kind, NodeKind::Text(_)));
+                let clip = self.outline_clip.filter(|_| self.clipping && !self.clipped_art && matches!(n.kind, NodeKind::Text(_)));
                 clip.or(self.outline).and_then(|h| h(n))
             }
         }
@@ -292,7 +319,8 @@ impl Warper<'_> {
 }
 
 /// `to` (art standing in for `from`: its outlines, its art) with `from`'s name, visibility,
-/// transparency, opacity mask, mark of a graph's copy of a design and effects.
+/// transparency, opacity mask, mark of a graph's copy of a design and the effects that go on its art
+/// ([`crate::Effect::goes_on_art`]).
 fn carry_look(from: &Node, mut to: Node) -> Node {
     to.name = from.name.clone();
     to.visible = from.visible;
@@ -306,7 +334,7 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     if from.extras().graph_design_art {
         to.extras_mut().graph_design_art = true;
     }
-    to.appearance.effects = from.appearance.effects.clone();
+    to.appearance.effects = from.appearance.effects_on_art();
     to
 }
 
@@ -336,6 +364,17 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
             ..*w
         };
         &hidden
+    } else {
+        w
+    };
+    // Before the hooks below bake the effects of a group that holds placed documents.
+    let framed = if w.hooks.frame_placed { n.with_framed_placed_art() } else { None };
+    let n = framed.as_ref().unwrap_or(n);
+    // Only the clipping path of a clip group adds to a region, and it gives placed documents as frames.
+    let unframed;
+    let w = if w.hooks.frame_placed && n.clips() {
+        unframed = Warper { hooks: Hooks { frame_placed: false, clipped_art: true, ..w.hooks }, ..*w };
+        &unframed
     } else {
         w
     };
@@ -397,7 +436,10 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
             }
         }
         // Its art is plain, so it warps at this depth.
-        NodeKind::PlacedDocument(_) => return w.map_generated(&expanded_group_hooks(n, w.hooks), before),
+        NodeKind::PlacedDocument(_) => {
+            let hooks = if w.hooks.clipped_art { w.hooks.painted_art() } else { w.hooks };
+            return Warper { hooks, ..*w }.map_generated(&expanded_group_hooks(n, hooks), before);
+        }
         _ => {}
     }
     map_plain_node(n, w)
@@ -656,8 +698,9 @@ fn grown_triangle(t: [Point; 3], g: f64) -> Vec<Point> {
 
 /// Distort Pattern Fills: path or compound path `n` with each visible pattern fill turned into the
 /// tiles it paints in a clip group shaped like `n` (with the fill's opacity and blend mode), its
-/// other fills and strokes on copies of it, in paint order, under `n`'s transparency. `None`
-/// without a pattern fill whose definition `pattern` finds.
+/// other fills and strokes on copies of it, in paint order, under `n`'s transparency and the effects
+/// of `n` that go on its art ([`crate::Effect::goes_on_art`]). `None` without a pattern fill whose
+/// definition `pattern` finds.
 fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
     let (path, rule, _) = crate::blend::node_path(n)?;
     let pattern_fill = |i: &AppearanceItem| matches!(i, AppearanceItem::Fill(f) if f.visible && matches!(f.paint, Paint::Pattern { .. }));
@@ -725,7 +768,7 @@ fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
     }
     Some(Node {
         kind: NodeKind::Group { children: pieces, clip: false },
-        appearance: Appearance { effects: n.appearance.effects.clone(), ..Default::default() }.into(),
+        appearance: Appearance { effects: n.appearance.effects_on_art(), ..Default::default() }.into(),
         ..n.clone()
     })
 }
@@ -862,6 +905,14 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
                 }
             }
             art
+        }
+        // A clipping path clips by the frame, whether or not the file can be read. The frame has
+        // the object's effects, as a path in the same place has its own.
+        NodeKind::PlacedDocument(p) if hooks.clipping => {
+            if !reserve(1) {
+                return vec![];
+            }
+            vec![Node::path(n.id, p.frame(), Appearance { effects: n.appearance.effects.clone(), ..Default::default() })]
         }
         NodeKind::PlacedDocument(p) => p.art_in_budget(n, hooks.symbols, hooks.reserve, hooks.placed_art).into_iter().collect(),
         NodeKind::Intertwine { children } if PlacementBudget::active() => {
@@ -1115,14 +1166,19 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
         return n.clone();
     }
     let mut out = if is_drawn_live(n) {
-        let g = expanded_group_hooks(n, hooks);
+        let mut g = expanded_group_hooks(n, Hooks { in_knockout: None, ..hooks });
         if !Generating::charge(g.count()) {
             return Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
+        }
+        if let Some(enclosing) = hooks.in_knockout {
+            let steps = matches!(n.kind, NodeKind::Blend { .. }) && n.knockout.resolve(enclosing) && crate::blend::knockout_shows(&g);
+            g.knockout = if steps { crate::Knockout::On } else { crate::Knockout::Off };
         }
         g
     } else {
         n.clone()
     };
+    let hooks = Hooks { in_knockout: hooks.in_knockout.map(|enclosing| out.knocks_out(enclosing)), ..hooks };
     let geometry_children = geometry_children(&out);
     let clips = out.clips();
     if let Some(ch) = out.children_mut() {
@@ -1150,6 +1206,29 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
         }
     }
     out
+}
+
+/// Live object `n`, a clipping path or art in one, evaluated one level with its own effects and its
+/// mode in a compound shape, and the placed documents among its art as their frames
+/// ([`Node::with_placed_frames`]), with `region_only` those that add to the region alone. Live art
+/// without placed documents stays live. Past the limits of [`expanded_clip_group`] it is empty.
+pub(crate) fn expanded_with_placed_frames(n: &Node, text: Outliner, region_only: bool) -> Node {
+    let _generating = Generating::enter();
+    let Some(mut art) = expanded_clip_group(n, Hooks { outline: text, clipping: true, ..Default::default() }) else {
+        return Node::group(n.id, vec![]);
+    };
+    if let Some(framed) = art.placed_frames_pass(text, region_only) {
+        art = framed;
+    }
+    // The effects of a distorted Repeater's boundary run before its own. A Pathfinder effect acts on
+    // the members of a group or layer and leaves a live object as it is, so the group drops it.
+    art.appearance.effects.extend(n.appearance.effects.iter().filter(|e| !e.id.starts_with("pathfinder.")).cloned());
+    art.set_clipping_path(n.is_clipping_path());
+    let mode = n.extras().shape_mode;
+    if mode != Default::default() {
+        art.extras_mut().shape_mode = mode;
+    }
+    art
 }
 
 /// The art [`Hooks::live_member`] gives for `n`, a member of the art being evaluated. The objects
@@ -1279,6 +1358,21 @@ impl Drop for PlacementBudget {
 /// The estimate runs only during bounded placement.
 pub fn reserve_placement_work(count: impl FnOnce() -> usize) -> bool {
     !PlacementBudget::active() || (!PlacementBudget::refused() && PlacementBudget::reserve(count()))
+}
+
+/// Run `f`, which evaluates again art that this placement and the live evaluation around it were
+/// already charged for, without charging them a second time. `refusals`: [`generation_refusals`]
+/// before the first evaluation. When a budget refused some of the art, that evaluation does not
+/// bound this one, and `f` runs on what the budgets have left.
+pub fn without_second_charge<T>(refusals: u64, f: impl FnOnce() -> T) -> T {
+    if PlacementBudget::refused() || generation_refusals() != refusals {
+        return f();
+    }
+    let _charged = PlacementBudget(PLACEMENT_BUDGET.replace(None));
+    let generated_left = GENERATED_LEFT.replace(None);
+    let out = f();
+    GENERATED_LEFT.set(generated_left);
+    out
 }
 
 /// Does the placement limit running here, one of [`with_inner_placement_work`], take all the objects
@@ -1446,6 +1540,40 @@ pub(crate) fn max_char_reach(art: &Node, symbols: &crate::SymbolBoxes) -> f64 {
 #[cfg(test)]
 mod placement_tests {
     use super::*;
+
+    /// Art evaluated a second time leaves both budgets as the first evaluation left them.
+    #[test]
+    fn a_second_evaluation_is_not_charged() {
+        let mut left = 8;
+        let made = with_placement_work(&mut left, || {
+            let made = with_generation_budget(6, || {
+                let refusals = generation_refusals();
+                assert!(charge_generated(5));
+                assert!(without_second_charge(refusals, || charge_generated(5) && reserve_placement_work(|| 5)), "neither budget is charged");
+                assert!(charge_generated(1), "what the first evaluation left");
+                !charge_generated(1)
+            });
+            (made, 0)
+        });
+        assert_eq!(made, None, "the last object is past the generation budget");
+        assert_eq!(left, 1, "7 objects were charged");
+    }
+
+    /// Art that a budget refused is not made on the second evaluation either.
+    #[test]
+    fn a_second_evaluation_keeps_to_a_budget_that_refused_the_first() {
+        with_generation_budget(6, || {
+            let refusals = generation_refusals();
+            assert!(!charge_generated(7));
+            assert!(!without_second_charge(refusals, || charge_generated(1)), "the generation budget is spent");
+        });
+        with_placement_work(&mut 1, || {
+            let refusals = generation_refusals();
+            assert!(!reserve_placement_work(|| 2));
+            assert!(!without_second_charge(refusals, || reserve_placement_work(|| 1)), "the placement was refused");
+            ((), 0)
+        });
+    }
 
     fn image_envelope() -> Node {
         let image = Node::new(
