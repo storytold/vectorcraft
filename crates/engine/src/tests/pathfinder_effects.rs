@@ -875,7 +875,7 @@ fn a_blend_taken_apart_in_a_clipping_path_carries_no_pathfinder_effect() {
 /// How many pixels of `area` are drawn red, and how many blue.
 fn red_and_blue(s: &Session, area: Rect) -> [usize; 2] {
     let img = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, area, 2.0, true);
-    let count = |on: usize, off: usize| img.pixels.chunks_exact(4).filter(|p| p[on] > 200 && p[off] < 100 && p[1] < 100).count();
+    let count = |on: usize, off: usize| img.pixels.as_chunks::<4>().0.iter().filter(|p| p[on] > 200 && p[off] < 100 && p[1] < 100).count();
     [count(0, 2), count(2, 0)]
 }
 
