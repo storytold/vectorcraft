@@ -271,11 +271,7 @@ pub(super) fn pasted(
 fn insert(h: &Host, w: &Whole, at: usize, f: TypeFragment) -> std::result::Result<(), HostError> {
     let params = with_doc(h, w.item.doc, |_, st| {
         let spans = spans_of(st, &w.frames);
-        let target = if w.story {
-            frame_before(&spans, at)
-        } else {
-            spans.iter().find(|(id, ..)| *id == w.item.id)
-        };
+        let target = if w.story { frame_before(&spans, at) } else { spans.iter().find(|(id, ..)| *id == w.item.id) };
         let &(id, x, _) = target?;
         let at = at.checked_sub(x)?;
         pasted(st, &w.frames, id, (at, at), f, &[]).map(|(params, _)| params)
