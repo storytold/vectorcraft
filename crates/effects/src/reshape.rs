@@ -3042,6 +3042,8 @@ struct MovingMasks {
     /// Geometry effects apply. They leave the masks of some objects ([`Self::takes_mask_of`]) and
     /// outline the art of the instances with effects of their own.
     effects: bool,
+    /// The object is in a key of a blend, whose steps have its effects without its mask.
+    steps: bool,
 }
 
 impl MovingMasks {
@@ -3054,7 +3056,14 @@ impl MovingMasks {
             NodeKind::SymbolInstance { .. } => !symbols,
             _ => false,
         };
-        self.maps || !stays || has_own_effects_art(n) || crate::group::has_undrawn_mask(n)
+        self.maps || !stays || if has_own_effects_art(n) { self.draws_effects_of(n) } else { crate::group::has_undrawn_mask(n) }
+    }
+
+    /// Do geometry effects around `n` make its art with its own effects first ([`own_effects_art`])? An
+    /// image or symbol instance whose mask holds more than paths and type stays as it is
+    /// ([`crate::group::members_as_drawn`]), except where the mask is evaluated before them.
+    fn draws_effects_of(self, n: &Node) -> bool {
+        self.effects && has_own_effects_art(n) && (self.maps || !crate::group::has_placed_mask(n))
     }
 }
 
@@ -3122,8 +3131,8 @@ impl Typed {
 /// counts where evaluation outlines it ([`MovingMasks`]).
 struct TypeCount<'a> {
     doc: Option<&'a Document>,
-    /// Is the type in the art of every symbol instance outlined too? That of an instance in perspective
-    /// always is.
+    /// Is the type in the art of every symbol instance outlined too? Where it is not, only that of an
+    /// instance with geometry effects of its own is.
     symbols: bool,
     /// How the masks of the art being counted move, when the type in them is outlined.
     masks: Option<MovingMasks>,
@@ -3177,10 +3186,18 @@ impl<'a> TypeCount<'a> {
             self.symbols = symbols;
         }
         self.masks = member_masks(n, inside);
-        let own_effects = inside.is_some_and(|inside| inside.effects) && has_own_effects_art(n);
-        // The instances in such art can take the effects of `n`, and those in a compound shape are combined.
-        self.symbols |= own_effects || on_own_plane(n);
-        let own = self.members(n);
+        // An envelope bends the solid that a 3D effect makes of the instances in `n`.
+        self.symbols |= inside.is_some_and(|inside| inside.bends) && (crate::has_solid(n) || crate::has_revolve(n));
+        let own = match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. }
+                if inside.is_some_and(|inside| inside.draws_effects_of(n) || inside.steps && inside.effects && has_own_effects_art(n)) =>
+            {
+                // The effects of the fill and stroke of `n` go on to the instances in its art.
+                self.symbols |= has_item_geometry(n);
+                self.of_symbol(symbol)
+            }
+            _ => self.members(n),
+        };
         (self.masks, self.symbols) = (around, symbols);
         (mask, own)
     }
@@ -3201,12 +3218,17 @@ impl<'a> TypeCount<'a> {
                 } else {
                     self.of_all(r.repeated())
                 };
-                if each == Typed::default() {
+                // The boundary of a clipped Repeater clips its instances, with its mask.
+                let clip = match (&r.kind, r.boundary()) {
+                    (RepeatKind::Repeater(grid), Some(boundary)) if grid.clipped => self.parts(boundary).0,
+                    _ => Typed::default(),
+                };
+                if each == Typed::default() && clip == each {
                     return each;
                 }
                 let doc = self.doc;
-                let instances = self.copies_of(n, || vec![r.instances(doc)]);
-                instances.first().map_or(each, |instances| each.times(*instances))
+                let instances = self.copies_of(n, || vec![r.instances(doc)]).first().copied().unwrap_or(1);
+                each.times(instances).plus(clip.times(instances.min(1)))
             }
             NodeKind::Blend { children, spec } => self.of_blend(n, children, spec),
             // Each member is copied for each area where it is raised.
@@ -3219,14 +3241,19 @@ impl<'a> TypeCount<'a> {
     }
 
     /// The characters in the `children` of `n`. An envelope bends the background, fill and stroke that a
-    /// clipping path paints as copies of it, each with its opacity mask.
+    /// clipping path paints as copies of it, each with its opacity mask ([`Node::clip_paint`]). The
+    /// background holds no type, and the region of a path has no mask.
     fn of_children(&mut self, n: &'a Node, children: &'a [Arc<Node>]) -> Typed {
         if let Some((clip, clipped)) = children.split_first()
             && n.clips()
             && self.masks.is_some_and(|masks| masks.bends)
             && crate::clip::clip_paints(clip)
         {
-            return self.of(clip).times(4).plus(self.of_all(clipped));
+            let paint = clip.clip_paint();
+            let painted = usize::from(paint.fill.is_some()) + usize::from(paint.stroke.is_some());
+            let masked = painted + usize::from(paint.background.is_some()) + usize::from(matches!(clip.kind, NodeKind::Text(_)));
+            let (mask, own) = self.parts(clip);
+            return mask.times(masked).plus(own.times(1 + painted)).plus(self.of_all(clipped));
         }
         self.of_all(children)
     }
@@ -3263,9 +3290,11 @@ impl<'a> TypeCount<'a> {
         if self.recounted > SYMBOL_ART_MAX_NODES {
             return Typed::MAX;
         }
-        let cut = self.cut;
+        let (cut, symbols) = (self.cut, self.symbols);
         self.shown.push(symbol);
+        self.symbols |= combines_instances(&sym.art);
         let count = self.of(&sym.art);
+        self.symbols = symbols;
         self.shown.pop();
         self.seen.insert(key, (self.cut == cut).then_some(count));
         count
@@ -3275,6 +3304,7 @@ impl<'a> TypeCount<'a> {
     /// the keys have. Those of the members of the keys count in each step: a step between unlike members
     /// keeps them.
     fn of_blend(&mut self, n: &'a Node, keys: &'a [Arc<Node>], spec: &BlendSpec) -> Typed {
+        self.masks = self.masks.map(|masks| MovingMasks { steps: true, ..masks });
         let counts: Vec<(Typed, Typed)> = keys.iter().map(|key| self.parts(key)).collect();
         let all = counts.iter().fold(Typed::default(), |all, (mask, own)| all.plus(*mask).plus(*own));
         if all == Typed::default() {
@@ -11267,8 +11297,9 @@ mod type_count_tests {
     }
 
     /// Type in masks counts apart. Effects leave the mask of an image, which a plane takes later, but take
-    /// that of type, in which an instance stays. An envelope takes both, but leaves an instance with
-    /// effects of its own. An instance in perspective counts wherever it is.
+    /// that of type, in which an instance stays, as one in an instance with effects does. An envelope takes
+    /// both, but leaves an instance with effects of its own. An instance in perspective counts where
+    /// instances give their art.
     #[test]
     fn type_in_a_mask_counts_where_evaluation_outlines_it() {
         use vectorcraft_doc::OpacityMask;
@@ -11283,7 +11314,8 @@ mod type_count_tests {
         };
         let image =
             ImageObject { key: "k".into(), width: 1, height: 1, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
-        let mut image = Node::new(NodeId(5), NodeKind::Image(Box::new(image)));
+        let mut plain = Node::new(NodeId(5), NodeKind::Image(Box::new(image)));
+        let mut image = plain.clone();
         image.extras_mut().mask = Some(Box::new(OpacityMask::new(text(100), true)));
         let mut moved = Arc::unwrap_or_clone(instance("Around"));
         moved.appearance.effects.push(crate::new_effect("path.offsetPath", &serde_json::json!({"offset": 1})).unwrap());
@@ -11305,17 +11337,61 @@ mod type_count_tests {
         let count = |n: &Node, effects: bool| TypeCount::new(Some(&doc), false, effects).count(n);
         let group = Node::group(NodeId(6), members.clone());
         assert_eq!(count(&group, false), Typed { art: 3, masks: 0 });
-        assert_eq!(count(&group, true), Typed { art: 11, masks: 20 });
+        assert_eq!(count(&group, true), Typed { art: 4, masks: 20 });
         assert_eq!(count(&envelope(members), false), Typed { art: 3, masks: 120 });
-        // A clipping path that paints is bent as its region and up to three parts, each with the mask.
-        let mut clip = Node::path(NodeId(9), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
-        clip.extras_mut().mask = Some(Box::new(OpacityMask::new(text(5), true)));
-        let clipped = Node::new(NodeId(10), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(text(3))], clip: true });
-        assert_eq!(count(&envelope(vec![Arc::new(clipped)]), false), Typed { art: 3, masks: 20 });
+        // A clipping path is bent as its fill and its stroke, each with the mask.
+        let mut both = Node::path(NodeId(9), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        both.extras_mut().mask = Some(Box::new(OpacityMask::new(text(5), true)));
+        let mut fill = both.clone();
+        fill.appearance.items.retain(AppearanceItem::is_fill);
+        for (clip, masks) in [(both.clone(), 10), (fill, 5)] {
+            let clipped = Node::new(NodeId(10), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(text(3))], clip: true });
+            assert_eq!(count(&envelope(vec![Arc::new(clipped)]), false), Typed { art: 3, masks });
+        }
+        // The boundary of a clipped Repeater clips all instances once, with its mask.
+        let boundary = Node::path(NodeId(13), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+        let mut masked = boundary.clone();
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(text(7), true)));
+        let repeated = |boundary: Node, clipped: bool| {
+            let mut spec = RepeatSpec::repeater(vec![Arc::new(both.clone())], Arc::new(boundary));
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+            grid.clipped = clipped;
+            count(&envelope(vec![Arc::new(Node::new(NodeId(11), NodeKind::Repeat(spec)))]), false).masks
+        };
+        for (clipped, added) in [(true, 7), (false, 0)] {
+            let copies = repeated(boundary.clone(), clipped);
+            assert!(copies > 0);
+            assert_eq!(repeated(masked.clone(), clipped), copies + added, "clipped: {clipped}");
+        }
+        // Effects around an instance in perspective leave it, and those around an image with an effect of
+        // its own leave it for an image in its mask.
         let mut tilted = Arc::unwrap_or_clone(instance("Words"));
-        assert_eq!(count(&tilted, false), Typed::default());
         let plane = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
         tilted.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection: Some(plane.to_array()), ..Default::default() }));
-        assert_eq!(count(&tilted, false), Typed { art: 7, masks: 0 });
+        assert_eq!(count(&tilted, true), Typed::default());
+        assert_eq!(TypeCount::new(Some(&doc), true, false).count(&tilted), Typed { art: 7, masks: 0 });
+        plain.appearance.effects.push(crate::new_effect("path.offsetPath", &serde_json::json!({"offset": 1})).unwrap());
+        let mask = |art: Vec<Arc<Node>>| Some(Box::new(OpacityMask::new(Node::group(NodeId(12), art), true)));
+        let mut offset = plain.clone();
+        offset.extras_mut().mask = mask(vec![Arc::new(text(100))]);
+        assert_eq!(count(&offset, true), Typed { art: 0, masks: 100 });
+        let placed = mask(vec![Arc::new(text(100)), Arc::new(plain)]);
+        offset.extras_mut().mask = placed.clone();
+        assert_eq!(count(&offset, true), Typed::default());
+        // An envelope evaluates such a mask first, and bends the solid of the instances in a group.
+        let mut moved = Arc::unwrap_or_clone(instance("Words"));
+        moved.appearance.effects.push(crate::new_effect("path.offsetPath", &serde_json::json!({"offset": 1})).unwrap());
+        moved.extras_mut().mask = placed;
+        assert_eq!(count(&moved, true), Typed::default());
+        // The steps of a blend have the effects of its keys and not their masks.
+        let spec = BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(3), ..Default::default() };
+        let keys = vec![Arc::new(moved.clone()), Arc::new(moved.clone())];
+        let blend = Node::new(NodeId(15), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        assert_eq!(count(&blend, true), Typed { art: 35, masks: 0 });
+        assert_eq!(count(&envelope(vec![Arc::new(moved)]), true), Typed { art: 7, masks: 100 });
+        let mut solid = Node::group(NodeId(14), vec![instance("Words")]);
+        solid.appearance.effects.push(crate::new_effect("threeD.extrude", &serde_json::json!({})).unwrap());
+        assert_eq!(count(&solid, true), Typed::default());
+        assert_eq!(count(&envelope(vec![Arc::new(solid)]), true), Typed { art: 7, masks: 0 });
     }
 }
