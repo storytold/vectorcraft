@@ -241,6 +241,9 @@ hayro-cmap = { git = "https://github.com/storytold/craft-libs", rev = "0a8dadc9c
 hayro-postscript = { git = "https://github.com/storytold/craft-libs", rev = "0a8dadc9cceabcd29721f822fa5959f6ca34cf1d" }
 krilla = { git = "https://github.com/storytold/craft-libs", rev = "0a8dadc9cceabcd29721f822fa5959f6ca34cf1d" }
 linesweeper = { git = "https://github.com/storytold/craft-libs", rev = "0a8dadc9cceabcd29721f822fa5959f6ca34cf1d" }
+# kurbo 0.13.1 with craft-libs' fixes (vendor/kurbo): a point's winding is right beside a cubic that is almost a
+# quadratic, and the stroker skips zero tangents.
+kurbo = { git = "https://github.com/storytold/craft-libs", rev = "0a8dadc9cceabcd29721f822fa5959f6ca34cf1d" }
 # skrifa 0.44 (epaint, glifo, usvg) with the automatic hinter's long blue-zone exit (craft-libs vendor/skrifa).
 skrifa = { git = "https://github.com/storytold/craft-libs", rev = "0a8dadc9cceabcd29721f822fa5959f6ca34cf1d" }
 # The egui family at craft::egui_fork::REV: it contains storytold/egui#127 (axis and feature tags given as bytes that

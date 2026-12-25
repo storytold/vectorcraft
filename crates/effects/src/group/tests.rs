@@ -6460,6 +6460,25 @@ fn a_compound_shapes_transform_turns_its_fills_shadow() {
     }
 }
 
+/// A caller's room for symbol art covers all the instances in a compound shape. An instance past it
+/// refuses the whole area, instead of being left out of it, and the art made is counted.
+#[test]
+fn a_compound_shapes_symbol_art_is_held_to_the_callers_room() {
+    let square = |x: f64| Arc::new(Node::path(NodeId(0), craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default()));
+    let doc = doc_with_symbols(vec![("Squares", Node::group(NodeId(0), (0..8).map(|i| square(f64::from(i) * 20.0)).collect()))]);
+    let instance = |y: f64| {
+        let xf = craft_geom::Affine::translate((0.0, y));
+        Arc::new(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Squares".into(), xf }))
+    };
+    let mut shape = Node::group(NodeId(0), vec![instance(0.0), instance(50.0)]);
+    shape.extras_mut().compound_shape = true;
+    let (area, made) = compound_shape_area_within(Some(&doc), &shape, 1000).unwrap();
+    assert!((po::area(&area, FillRule::NonZero).abs() - 1600.0).abs() < 0.01);
+    assert!(made >= 16, "the squares of both instances count: {made}");
+    assert!(compound_shape_area_within(Some(&doc), &shape, 13).is_none(), "the second instance has no room");
+    assert!(compound_shape_area_within(Some(&doc), &shape, 0).is_none(), "neither has room");
+}
+
 /// A compound shape draws the area its members' modes make, one unpainted path that its own
 /// appearance paints; evaluated, it is plain art painted with that appearance.
 #[test]

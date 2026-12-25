@@ -950,6 +950,27 @@ pub fn compound_shape_area(doc: Option<&Document>, n: &Node, hook: Option<Outlin
 
 /// [`compound_shape_area`], with the symbol art given so far counted in `nodes`.
 fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<PathData> {
+    combined_members(doc, n, hook, nodes, false).map(|(area, _)| area)
+}
+
+/// [`compound_shape_area`] with the art [`member_art`] gives, for a caller with a limit on its work: its
+/// members take at most `room` objects of symbol art, and a symbol of more is not placed. With the area,
+/// how many objects of symbol art and shapes were made for it. `None` also when the members can't be
+/// combined.
+pub(crate) fn compound_shape_area_within(doc: Option<&Document>, n: &Node, room: usize) -> Option<(PathData, usize)> {
+    let nodes = SymbolNodes::default();
+    nodes.restart_with(room as u64);
+    let before = nodes.left();
+    // Charging a count past the room marks it spent, which refuses the whole area.
+    let fits = |count: u64| count <= nodes.left() || nodes.charge_count(count);
+    let (area, shapes) = combined_members(doc, n, Some(&|m: &Node| member_art_within(doc, m, Some(&fits))), &nodes, true)?;
+    let placed = usize::try_from(before.saturating_sub(nodes.left())).unwrap_or(usize::MAX);
+    Some((area, placed.saturating_add(shapes)))
+}
+
+/// The area of [`compound_shape_area_in`] and how many shapes its members gave. Members that the path
+/// operations refuse to combine leave an empty area, and give `None` when `strict`.
+fn combined_members(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, strict: bool) -> Option<(PathData, usize)> {
     if !n.is_compound_shape() {
         return None;
     }
@@ -970,11 +991,11 @@ fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<Outline
         return None;
     }
     if all.is_empty() {
-        return Some(PathData::default());
+        return Some((PathData::default(), 0));
     }
     let parts: Vec<(PathData, FillRule)> = all.iter().map(|l| geometry(l).unwrap_or_default()).collect();
     let refs: Vec<(&PathData, FillRule)> = parts.iter().map(|(p, r)| (p, *r)).collect();
-    Some(po::boolean_n(&refs, |inside| {
+    let covers = |inside: &[usize]| {
         let (mut start, mut area) = (0, false);
         for (k, (op, count)) in members.iter().enumerate() {
             // `inside` is ascending: the first leaf at or after `start` tells whether one of this member's is in it.
@@ -983,7 +1004,14 @@ fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<Outline
             area = if k == 0 { here } else { op.apply(area, here) };
         }
         area
-    }))
+    };
+    let area = po::boolean_n(&refs, covers);
+    // An empty area is that of members leaving none, or of members refused.
+    if strict && area.is_empty() && po::try_boolean_n(&refs, covers).is_err() {
+        charges.take_back();
+        return None;
+    }
+    Some((area, all.len()))
 }
 
 /// Compound shape `n` as one path of its area ([`compound_shape_area`]) with its appearance,
@@ -1642,10 +1670,16 @@ pub fn paint_groups(doc: Option<&Document>, art: &mut Node) -> bool {
 /// [`crate::outline_object`] for a member of a compound shape or a Pathfinder operation. `None` for a
 /// symbol instance while an export bakes a clipping path, whose region instances add nothing to.
 fn member_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    member_art_within(doc, n, None)
+}
+
+/// [`member_art`], with `None` for an instance whose art `fits` turns down before it is placed
+/// ([`crate::live::outline_object_within`]).
+fn member_art_within(doc: Option<&Document>, n: &Node, fits: Option<&dyn Fn(u64) -> bool>) -> Option<Node> {
     if matches!(n.kind, NodeKind::SymbolInstance { .. }) && crate::bake::baking_clipping_path() {
         return None;
     }
-    crate::outline_object(doc, n)
+    crate::live::outline_object_within(doc, n, fits)
 }
 
 /// The regions a group's or layer's own fills and strokes paint, in document space, each with its

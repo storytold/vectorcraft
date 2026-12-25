@@ -435,6 +435,9 @@ solids are ([Groups](#groups)), turned about one shared axis.
   area cut to the clip, and each stroke's outline cut to the clip and filled in the stroke's paint. The clipping path
   draws no solid. A clipping group inside another keeps what both clips show. A clip that shows none of the art
   leaves nothing to build, and the effect is refused.
+- A compound shape with a fill or stroke of its own builds from the area its members make with their shape modes, in
+  that paint, so a Subtract member cuts a hole and builds no solid of its own. The effect is refused when the members
+  are too complex to combine. A compound shape without paint of its own builds from its members, each in its own paint.
 - A blend builds from its key objects and its steps, each in its own paint, in their order.
 - An Intertwine builds from its members and from the parts of members raised over others, each cut to its raised area.
   Expanding it leaves the effect on a group of that art, which draws the same solids.
