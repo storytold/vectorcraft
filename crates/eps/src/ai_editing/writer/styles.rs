@@ -1714,6 +1714,8 @@ impl Writer<'_> {
         let on_path = self.on_path.member();
         let clip = self.clip.clone();
         let windowed = copied.then(|| self.windowed.take());
+        let gradients = (self.wrote_gradient_art, self.wrote_freeform, self.gradients_flat, self.gradients_limited);
+        let warned = self.fits_once_warned();
         let linked = orig
             .extras()
             .graphic_style
@@ -1843,7 +1845,9 @@ impl Writer<'_> {
             Some(start) => self.undo_style(orig, start),
             None => {
                 let lines = self.body.split_off(begins);
-                // The warnings stay: definitions its mask's art wrote first are kept.
+                // The other warnings stay: definitions its mask's art wrote first are kept.
+                self.fits_once_back(warned, self.definition_objects != charges.kept_objects);
+                (self.wrote_gradient_art, self.wrote_freeform, self.gradients_flat, self.gradients_limited) = gradients;
                 self.give_back(charges, &lines);
                 self.bound.truncate(bound_before);
                 self.assets_back(assets);
@@ -1959,7 +1963,21 @@ impl Writer<'_> {
             on_path: self.on_path_mark(),
             gradients: (self.wrote_gradient_art, self.wrote_freeform, self.gradients_flat, self.gradients_limited),
             taken_out: self.taken_out.len(),
-            warned: FITS_ONCE.map(|note| self.warnings.iter().any(|w| w == note)),
+            warned: self.fits_once_warned(),
+        }
+    }
+
+    /// Which of the warnings [`FITS_ONCE`] have been given.
+    fn fits_once_warned(&self) -> [bool; FITS_ONCE.len()] {
+        FITS_ONCE.map(|note| self.warnings.iter().any(|w| w == note))
+    }
+
+    /// Take back the warnings [`FITS_ONCE`] of an object taken out again, except those `warned` before
+    /// it: an image or a gradient that didn't fit twice may fit once. With `defines`, a definition
+    /// written since keeps them.
+    fn fits_once_back(&mut self, warned: [bool; FITS_ONCE.len()], defines: bool) {
+        for (note, _) in FITS_ONCE.into_iter().zip(warned).filter(|(_, warned)| !warned && !defines) {
+            self.warnings.retain(|w| w != note);
         }
     }
 
@@ -1973,12 +1991,8 @@ impl Writer<'_> {
     fn undo_style(&mut self, orig: &Node, start: StyleStart) {
         let (bound, assets) = start.lists;
         let lines = self.body.split_off(start.body);
-        // An image or a gradient that didn't fit twice may fit once; a definition written since keeps its
-        // warning.
         let defines = self.definition_objects != start.charges.kept_objects;
-        for (note, _) in FITS_ONCE.into_iter().zip(start.warned).filter(|(_, warned)| !warned && !defines) {
-            self.warnings.retain(|w| w != note);
-        }
+        self.fits_once_back(start.warned, defines);
         self.on_path_back(start.on_path, defines);
         self.give_back(start.charges, &lines);
         self.forget_left_out(start.charges);
