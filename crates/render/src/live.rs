@@ -624,7 +624,7 @@ impl Renderer {
             && vectorcraft_doc::live::steps_knockout_shows(&self.live_expanded(f.symbols, a, true));
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
         if !f.opts.outline && (opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || a.isolate || knockout) {
-            let blends = self.blends_through(a);
+            let blends = self.blends_through(f.symbols, a);
             let editor_marks = f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, a);
             let bounds = if blends || editor_marks { self.offscreen_bounds_of(f, a) } else { None };
             let comp = crate::group::Composite { blend, editor_marks, opacity, isolated: a.isolate, blends, bounds, ..Default::default() };

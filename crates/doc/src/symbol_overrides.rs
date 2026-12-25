@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use craft_geom::Affine;
+use craft_geom::{Affine, FillRule};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Color, Paint};
 
@@ -43,6 +43,20 @@ impl SymbolOverride {
     /// Does this override change nothing?
     pub fn is_empty(&self) -> bool {
         self.fill.is_none() && self.stroke.is_none() && self.opacity.is_none() && self.blend.is_none()
+    }
+
+    /// Whether path or compound path `n` has a visible fill or stroke with a blend mode other than
+    /// Normal and a paint once this override's paints are on it.
+    fn paints_a_blend(&self, n: &Node) -> bool {
+        let blends = |i: &AppearanceItem| i.visible() && i.blend() != BlendMode::Normal;
+        if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || !n.appearance.items.iter().any(blends) {
+            return false;
+        }
+        // Only its paint matters, so its outline is not copied.
+        let mut alone = Node::new(n.id, NodeKind::Compound { children: vec![], rule: FillRule::NonZero });
+        alone.appearance = n.appearance.clone();
+        self.apply(&mut alone, None);
+        alone.blends_through()
     }
 
     /// Put this override's changes on object `n`.
@@ -604,6 +618,26 @@ pub fn art_effects(n: &Node) -> Vec<Effect> {
     let mut effects = n.appearance.effects.clone();
     drop_instance_pathfinder(n, &mut effects);
     effects
+}
+
+/// Whether one of `overrides` makes an object of symbol art `art` blend with the art below the
+/// instance: it gives the object a blend mode other than Normal, or it gives a paint to a fill or
+/// stroke that has one. Not for an object that is hidden or in one that is, or in one that isolates.
+pub(crate) fn adds_blend(art: &Node, overrides: &[SymbolOverride]) -> bool {
+    overrides.iter().any(|o| {
+        let blends = o.blend.is_some_and(|b| b != BlendMode::Normal);
+        let paints = [&o.fill, &o.stroke].into_iter().flatten().any(|p| !p.is_none());
+        if !(blends || paints) || o.path.len() > MAX_PATH_DEPTH {
+            return false;
+        }
+        let mut n = art;
+        for &i in &o.path {
+            let member = if n.isolate { None } else { groups_children(n).and_then(|members| members.get(i as usize)) };
+            let Some(member) = member.filter(|c| c.visible) else { return false };
+            n = member;
+        }
+        blends || (!n.isolate && o.paints_a_blend(n))
+    })
 }
 
 /// Keep the overrides that name an object of `art` (a symbol's new art), dropping the rest.

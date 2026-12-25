@@ -11,7 +11,7 @@ use craft_geom::{Affine, Vec2};
 use vectorcraft_brush::BrushKind;
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::symbol_overrides::{instance_art, part, scales_art_strokes, stain};
-use vectorcraft_doc::{ImageBlob, ImageObject, PatternDef, StandIn};
+use vectorcraft_doc::{ImageBlob, ImageObject, PatternDef, StandIn, SymbolBoxes};
 
 use super::exporter::address;
 use super::paint::{drawn_about, may_move_object, may_move_tiles, tile_origin, writes_tiling};
@@ -65,9 +65,10 @@ impl Exporter<'_> {
     }
 }
 
-/// Whether the object opens an isolated group.
-fn isolates(n: &Node) -> bool {
-    (n.isolate && n.is_container() && !matches!(n.kind, NodeKind::Compound { .. })) || (n.opacity < 1.0 && (n.isolate || !n.blends_through()))
+/// Whether the object, in the document of `symbols`, opens an isolated group.
+fn isolates(symbols: &SymbolBoxes, n: &Node) -> bool {
+    (n.isolate && n.is_container() && !matches!(n.kind, NodeKind::Compound { .. }))
+        || (n.opacity < 1.0 && (n.isolate || !n.blends_through_in(symbols)))
 }
 
 /// Whether the object draws more than its own shape and plain paints: members it places or clips,
@@ -345,7 +346,7 @@ impl<'s, 'a> Search<'s, 'a> {
                     _ => true,
                 };
         }
-        if (self.sought == Sought::Blending && isolates(n)) || !draws_art(n) {
+        if (self.sought == Sought::Blending && isolates(&self.ex.symbols, n)) || !draws_art(n) {
             return false;
         }
         let inside = at.inside();
@@ -416,7 +417,8 @@ impl<'s, 'a> Search<'s, 'a> {
             Sought::Transparency => n.shows_own_transparency(),
             Sought::Blending => {
                 let members = n.is_container() && !matches!(n.kind, NodeKind::Compound { .. });
-                n.blend != BlendMode::Normal || (!members && !isolates(n) && n.blends_through())
+                // The art of symbols is searched where it is drawn ([`Self::relocated`]).
+                n.blend != BlendMode::Normal || (!members && !isolates(&self.ex.symbols, n) && n.blends_through())
             }
         }
     }

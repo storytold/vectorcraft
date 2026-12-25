@@ -1435,7 +1435,7 @@ impl Writer<'_> {
         let masked = n.extras().mask.as_deref().is_some_and(|m| !m.disabled);
         let is_isolated = clips || masked || n.opacity < 1.0 || n.blend != BlendMode::Normal || has_raster(&n.appearance.effects);
         // SVG Tiny has no blend modes.
-        if is_isolated && !n.isolate && !self.tiny() && n.blends_through() { MIXES_ATTR } else { "" }
+        if is_isolated && !n.isolate && !self.tiny() && n.blends_through_in(&self.symbol_lookup) { MIXES_ATTR } else { "" }
     }
 
     /// Props of a group (or layer): a knockout group is isolated, a hidden one not displayed.
@@ -2019,7 +2019,7 @@ impl Writer<'_> {
                         }
                     }
                     // The group around it is what isolates: the art still blends with the paint in there.
-                    let mixes = if n.blends_through() && !self.tiny() { MIXES_ATTR } else { "" };
+                    let mixes = if n.blends_through_in(&self.symbol_lookup) && !self.tiny() { MIXES_ATTR } else { "" };
                     self.line(&format!("<g clip-path=\"url(#{cid})\"{mixes}>"));
                 } else {
                     self.line(&format!("<g{id} clip-path=\"url(#{cid})\"{a}>"));

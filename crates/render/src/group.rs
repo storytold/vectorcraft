@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, Rect};
 use vectorcraft_color::{BlendMode as Blend, Paint};
-use vectorcraft_doc::{Knockout, Node, NodeKind};
+use vectorcraft_doc::{Knockout, Node, NodeKind, SymbolBoxes};
 use vello_cpu::peniko::{self, BlendMode, Compose, Mix};
 use vello_cpu::{Pixmap, RenderContext};
 
@@ -455,38 +455,42 @@ impl Renderer {
         out
     }
 
-    /// Whether blending inside `n` reaches its backdrop ([`Node::blends_through`], cached per
-    /// container).
-    pub(crate) fn blends_through(&mut self, n: &Node) -> bool {
-        n.blends_through_with(&mut |c| self.blends_of(c))
+    /// Whether blending inside `n`, or in the art of the `symbols` it shows, reaches its backdrop
+    /// ([`Node::blends_through_in`], cached per container).
+    pub(crate) fn blends_through(&mut self, symbols: &SymbolBoxes, n: &Node) -> bool {
+        n.blends_through_with(&mut |c| self.blends_of(symbols, c).0) || symbols.shown_art_blends(n)
     }
 
     /// [`Self::blends_through`] of the group `children` make up.
-    pub(crate) fn children_blend(&mut self, children: &[Arc<Node>]) -> bool {
-        Node::children_blend(children, &mut |c| self.blends_of(c))
+    pub(crate) fn children_blend(&mut self, symbols: &SymbolBoxes, children: &[Arc<Node>]) -> bool {
+        Node::children_blend(children, &mut |c| self.blends_of(symbols, c).0)
     }
 
     /// Whether an object inside knockout element `c` is a group of its own (by its opacity, blend
     /// mode, opacity mask or knockout setting) whose content blends with what is below it in `c`.
     /// Not when `c` is isolated or has an opacity mask, which draws its content offscreen anyway, or
     /// is a knockout group, whose elements don't blend with each other.
-    fn copies_inside(&mut self, c: &Node) -> bool {
+    fn copies_inside(&mut self, symbols: &SymbolBoxes, c: &Node) -> bool {
         let masked = c.extras().mask.as_deref().is_some_and(|m| !m.disabled);
-        !masked && !c.isolate && !c.knocks_out(self.knockout) && self.member_copies(c)
+        !masked && !c.isolate && !c.knocks_out(self.knockout) && self.member_copies(symbols, c)
     }
 
-    /// [`Self::copies_inside`] for the members of `n`, at any depth.
-    fn member_copies(&mut self, n: &Node) -> bool {
-        let Some(members) = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. })) else { return false };
+    /// [`Self::copies_inside`] for the members of `n`, at any depth. The art of an instance or an
+    /// inline graphic counts as if it held such a group when anything in it blends: `c` is then
+    /// drawn offscreen, which draws the same picture without one.
+    fn member_copies(&mut self, symbols: &SymbolBoxes, n: &Node) -> bool {
+        let Some(members) = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. })) else {
+            return symbols.shown_art_blends(n);
+        };
         members.iter().any(|m| {
             m.visible
                 && !m.isolate
-                && self.blends_of(m)
+                && self.blends_of(symbols, m).0
                 && (m.opacity < 1.0
                     || m.blend != Blend::Normal
                     || m.knockout == Knockout::On
                     || m.extras().mask.as_deref().is_some_and(|mask| !mask.disabled)
-                    || self.member_copies(m))
+                    || self.member_copies(symbols, m))
         })
     }
 
@@ -503,21 +507,36 @@ impl Renderer {
         self.blends.retain(|_, e| g - e.2 <= 3);
     }
 
-    /// [`Node::blends_through`] of `a`, kept for a container ([`Self::sweep_blends`]).
-    fn blends_of(&mut self, a: &Arc<Node>) -> bool {
+    /// [`Node::blends_through_in`] of `a`, and whether the answer depends on the `symbols`. Kept for
+    /// a container ([`Self::sweep_blends`]): one that depends on the symbols until they change.
+    fn blends_of(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> (bool, bool) {
         if !a.is_container() {
-            return a.blends_through();
+            let shows = match &a.kind {
+                NodeKind::SymbolInstance { .. } => true,
+                NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
+                _ => false,
+            };
+            return (a.blends_through_in(symbols), shows);
         }
         let key = Arc::as_ptr(a) as usize;
-        if let Some(e) = self.blends.get_mut(&key)
-            && Arc::ptr_eq(&e.0, a)
+        let kept = self.blends.get(&key).filter(|e| Arc::ptr_eq(&e.0, a)).map(|e| (e.1, e.3.clone()));
+        if let Some((blends, inputs)) = kept
+            && inputs.as_ref().is_none_or(|i| i.same_symbols(&self.doc_inputs(symbols.document())))
         {
-            e.2 = self.stamp;
-            return e.1;
+            if let Some(e) = self.blends.get_mut(&key) {
+                e.2 = self.stamp;
+            }
+            return (blends, inputs.is_some());
         }
-        let v = a.blends_through_with(&mut |c| self.blends_of(c));
-        self.blends.insert(key, (a.clone(), v, self.stamp));
-        v
+        let mut shows = false;
+        let blends = a.blends_through_with(&mut |c| {
+            let (blends, c_shows) = self.blends_of(symbols, c);
+            shows |= c_shows;
+            blends
+        });
+        let inputs = shows.then(|| self.doc_inputs(symbols.document()));
+        self.blends.insert(key, (a.clone(), blends, self.stamp, inputs));
+        (blends, shows)
     }
 
     /// Draw knockout element `c` in a layer composited with `compose`: as its knockout shape
@@ -603,7 +622,7 @@ impl Renderer {
     pub(crate) fn knockout_add(&mut self, ctx: &mut RenderContext, f: &Frame, c: &Arc<Node>, backdrop: Option<&Arc<Pixmap>>) {
         match backdrop {
             Some(b) => self.knockout_over(ctx, f, c, b),
-            None if !f.opts.outline && self.copies_inside(c) => self.knockout_apart(ctx, f, c),
+            None if !f.opts.outline && self.copies_inside(f.symbols, c) => self.knockout_apart(ctx, f, c),
             None => self.knockout_pass(ctx, f, c, Compose::Plus),
         }
     }
@@ -630,7 +649,7 @@ impl Renderer {
             blend
         };
         let as_shape = c.knockout_shape || opacity >= 1.0 && mask.is_none();
-        let copies = !f.opts.outline && self.copies_inside(c);
+        let copies = !f.opts.outline && self.copies_inside(f.symbols, c);
         if as_shape && backdrop.is_none() && !copies {
             return self.knockout_pass(ctx, f, c, Compose::SrcOver);
         }

@@ -2,6 +2,7 @@
 //! the document and measures it once, and an instance's bounds are its art's box placed by the
 //! instance's transform ([`Node::geometric_bounds_with`]).
 
+mod blending;
 mod empty_instances;
 
 use std::cell::{Cell, OnceCell, RefCell};
@@ -197,6 +198,9 @@ pub struct SymbolBoxes<'a> {
     /// Whether the art of each symbol checked so far shows a layer whose Preview is off, by symbol
     /// name ([`Self::outlines_a_layer`]).
     outlined_layers: RefCell<HashMap<String, bool>>,
+    /// Whether blending in the art of each symbol checked so far reaches the art below its
+    /// instances, by symbol name ([`Self::art_blends`]).
+    blending: RefCell<HashMap<String, bool>>,
     /// Whether the art of each symbol checked so far draws a turned or stretched Repeat in an inline
     /// graphic, by how the art is shown and symbol name ([`Self::draws_inline_repeat`]).
     inline_repeats: RefCell<HashMap<InlineUse, HashMap<String, bool>>>,
@@ -467,6 +471,7 @@ impl Document {
             depths: RefCell::default(),
             depth_objects: Cell::new(0),
             outlined_layers: RefCell::default(),
+            blending: RefCell::default(),
             inline_repeats: RefCell::default(),
             quick: Cell::new(false),
             exact_geometry: false,

@@ -287,6 +287,40 @@ fn transparent_symbol_art_puts_a_cmyk_page_in_a_group() {
     }
 }
 
+/// A half-opaque instance, or a half-opaque group around one, isolates what blends in the symbol's
+/// art from the page no more than a half-opaque group around that art does.
+#[test]
+fn half_opaque_symbol_art_blends_with_a_cmyk_page() {
+    let art = |d: &mut Document, blend| {
+        let mut member = square(|n| n.blend = blend);
+        member.id = d.alloc_id();
+        Node::group(NodeId(0), vec![Arc::new(member)])
+    };
+    for blend in [BlendMode::Multiply, BlendMode::Normal] {
+        let mut plain = magenta(ColorMode::Cmyk);
+        let mut around = art(&mut plain, blend);
+        around.opacity = 0.5;
+        add(&mut plain, around);
+        let plain = text(&plain);
+        assert_eq!(plain.contains("/S/Alpha"), blend == BlendMode::Multiply, "{blend:?}: the art in a group");
+        for grouped in [false, true] {
+            let mut d = magenta(ColorMode::Cmyk);
+            let art = art(&mut d, blend);
+            let mut n = symbol(&mut d, "Art", art);
+            if grouped {
+                n.id = d.alloc_id();
+                n = Node::group(NodeId(0), vec![Arc::new(n)]);
+            }
+            n.opacity = 0.5;
+            add(&mut d, n);
+            let t = text(&d);
+            for key in ["/S/Transparency", "/CS/DeviceCMYK", "/Itrue", "/S/Alpha", "/BM/Multiply"] {
+                assert_eq!(t.matches(key).count(), plain.matches(key).count(), "{blend:?}, grouped {grouped}: {key}");
+            }
+        }
+    }
+}
+
 #[test]
 fn transparent_inline_graphics_put_a_cmyk_page_in_a_group() {
     // The page's group next to the group of the 50% art, and the page's group with its constant mask.

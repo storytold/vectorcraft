@@ -1036,7 +1036,7 @@ impl Renderer {
     pub(crate) fn draw_object_fx(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool) {
         let (opacity, blend) = self.object_composite(f, a);
         if !f.opts.outline && (opacity < 1.0 || blend != vectorcraft_doc::color::BlendMode::Normal || a.isolate) {
-            let blends = self.blends_through(a);
+            let blends = self.blends_through(f.symbols, a);
             let editor_marks = f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, a);
             let bounds = if blends || editor_marks { self.offscreen_bounds_of(f, a) } else { None };
             let comp = crate::group::Composite { blend, editor_marks, opacity, isolated: a.isolate, blends, bounds, ..Default::default() };

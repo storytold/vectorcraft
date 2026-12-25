@@ -87,6 +87,56 @@ fn groups_without_blending_inside_stay_isolated_groups() {
     assert!(t.contains("/Itrue") && t.contains("/ca0.5") && !t.contains("/SMask"), "{t}");
 }
 
+/// `d`, made by [`half_group`], with the Multiply square of its group in the art of a symbol that an
+/// instance (with Isolate Blending as `isolate` says) shows in its place. With `nested`, through an
+/// instance in a second symbol.
+fn with_an_instance(mut d: Document, isolate: bool, nested: bool) -> Document {
+    use std::sync::Arc;
+
+    let g = d.layers[0].children().unwrap()[1].id;
+    let mut art = d.node(g).unwrap().children().unwrap()[0].clone();
+    for name in ["Mark", "Holder"].into_iter().take(1 + usize::from(nested)) {
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art });
+        let kind = vectorcraft_doc::NodeKind::SymbolInstance { symbol: name.into(), xf: craft_geom::Affine::IDENTITY };
+        art = Arc::new(Node::new(d.alloc_id(), kind));
+    }
+    Arc::make_mut(&mut art).isolate = isolate;
+    d.node_mut(g).unwrap().children_mut().unwrap()[0] = art;
+    d
+}
+
+/// A half-opaque group around an instance is written non-isolated when the symbol's art blends, as
+/// the group around that art is, and isolated when nothing in it blends with the art below.
+#[test]
+fn a_group_around_an_instance_is_written_as_around_the_symbols_art() {
+    for nested in [false, true] {
+        let t = text(&with_an_instance(half_group(false), false, nested));
+        assert!(!t.contains("/Itrue"), "nested {nested}: {t}");
+        assert!(t.contains("/SMask") && t.contains("/Alpha") && t.contains("/BM/Multiply"), "nested {nested}: {t}");
+        let isolated = text(&with_an_instance(half_group(true), false, nested));
+        assert!(isolated.contains("/Itrue") && !isolated.contains("/Alpha"), "isolated group, nested {nested}: {isolated}");
+        let isolated = text(&with_an_instance(half_group(false), true, nested));
+        assert!(isolated.contains("/Itrue") && !isolated.contains("/Alpha"), "isolated instance, nested {nested}: {isolated}");
+        let mut plain = with_an_instance(half_group(false), false, nested);
+        std::sync::Arc::make_mut(&mut plain.symbols[0].art).blend = BlendMode::Normal;
+        let plain = text(&plain);
+        assert!(plain.contains("/Itrue") && !plain.contains("/SMask"), "art that does not blend, nested {nested}: {plain}");
+    }
+}
+
+/// A knockout group around an instance is written non-isolated when the symbol's art blends.
+#[test]
+fn a_knockout_group_around_an_instance_is_non_isolated_when_its_art_blends() {
+    for blend in [BlendMode::Multiply, BlendMode::Normal] {
+        let mut d = with_an_instance(half_group(false), false, false);
+        std::sync::Arc::make_mut(&mut d.symbols[0].art).blend = blend;
+        let g = d.layers[0].children().unwrap()[1].id;
+        let n = d.node_mut(g).unwrap();
+        (n.opacity, n.knockout) = (0.5, vectorcraft_doc::Knockout::On);
+        assert_eq!(text(&d).contains("/Itrue"), blend == BlendMode::Normal, "{blend:?}");
+    }
+}
+
 #[test]
 fn a_knockout_group_with_blending_elements_is_non_isolated_unless_isolated() {
     for isolate in [false, true] {
