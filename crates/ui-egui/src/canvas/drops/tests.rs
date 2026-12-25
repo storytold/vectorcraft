@@ -888,15 +888,20 @@ fn swatch_drop_inside_an_open_undo_group_keeps_it_open() {
     assert_eq!(st.history.undo.last().unwrap().label, "Outer");
 }
 
-/// With New Art Has Basic Appearance off, stamping a swatch clears inherited extra strokes and effects.
+/// With New Art Has Basic Appearance off, stamping a swatch clears inherited extra fills, strokes,
+/// effects, opacity, isolate, knockout, and knockout-shape flags.
 #[test]
 fn swatch_drop_clears_inherited_extra_strokes() {
     let (mut app, _ctx) = app_with_canvas();
     app.run("prefs.set", json!({"key": "newArtBasic", "value": false})).unwrap();
     let multi = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    app.run("appearance.addFill", json!({"ids": [multi]})).unwrap();
     app.run("paint.setStroke", json!({"ids": [multi], "color": "#0000ff"})).unwrap();
     app.run("appearance.addStroke", json!({"ids": [multi]})).unwrap();
     app.run("paint.setStroke", json!({"ids": [multi], "color": "#00ff00"})).unwrap();
+    app.run("effect.apply", json!({"effect": "stylize.dropShadow", "ids": [multi]})).unwrap();
+    app.run("transparency.set", json!({"ids": [multi], "opacity": 50, "isolate": true, "knockout": true, "knockoutShape": true})).unwrap();
+    app.run("graphicStyle.new", json!({"name": "Fancy", "id": multi})).unwrap();
     app.run("select.none", json!({})).unwrap();
     app.run("swatch.new", json!({"name": "Brick", "color": "#ed1c24"})).unwrap();
     let payload = swatch_drop(&app, vec!["Brick"]);
@@ -904,13 +909,20 @@ fn swatch_drop_clears_inherited_extra_strokes() {
     let st = app.session.active().unwrap();
     let [placed] = st.selection.objects.as_slice() else { panic!("one object selected: {:?}", st.selection.objects) };
     let node = st.doc.node(*placed).unwrap();
+    let fills = node.appearance.items.iter().filter(|it| it.is_fill()).count();
     let painted_strokes =
         node.appearance.items.iter().filter(|it| matches!(it, vectorcraft_doc::appearance::AppearanceItem::Stroke(s) if !s.paint.is_none())).count();
-    assert_eq!(painted_strokes, 0, "{:?}", node.appearance.items);
+    assert_eq!(fills, 1, "one plain fill: {:?}", node.appearance.items);
+    assert_eq!(painted_strokes, 0, "no painted strokes: {:?}", node.appearance.items);
+    assert!(node.appearance.effects.is_empty(), "effects cleared: {:?}", node.appearance.effects);
+    assert!((node.opacity - 1.0).abs() < 1e-6, "opacity reset: {}", node.opacity);
+    assert!(!node.isolate, "isolate reset");
+    assert_eq!(node.knockout, Default::default(), "knockout reset: {:?}", node.knockout);
+    assert!(!node.knockout_shape, "knockoutShape reset");
     assert!(matches!(node.appearance.fill_paint(), Paint::Solid { swatch: None, color, .. } if color == Color::from_hex("#ed1c24").unwrap()));
 }
 
-/// When a multi-swatch drop fails partway (e.g. second stamp past canvas limit), paint defaults stay unchanged.
+/// When a multi-swatch drop fails partway (e.g. second stamp past canvas limit), art, selection, and paint defaults stay unchanged.
 #[test]
 fn failed_multi_swatch_drop_preserves_paint_defaults() {
     let (mut app, _ctx) = app_with_canvas();
@@ -920,10 +932,17 @@ fn failed_multi_swatch_drop_preserves_paint_defaults() {
     app.run("paint.setStroke", json!({"color": "#445566", "defaultsOnly": true})).unwrap();
     let before = app.session.paint.clone();
     let n = undo_len(&app);
+    let (nodes_before, selection_before) = {
+        let st = app.session.active().unwrap();
+        (st.doc.node_count(), st.selection.objects.clone())
+    };
     // Standard canvas limit is 4,000,000 pt; place the pair so the 1st stamp fits and the 2nd exceeds it.
     let payload = swatch_drop(&app, vec!["Brick", "Leaf"]);
     assert!(drop_at(&mut app, payload, Point::new(3_999_990.0, 0.0), DropOperation::Move).is_err());
+    let st = app.session.active().unwrap();
     assert_eq!(undo_len(&app), n, "failed drop records no undo step");
+    assert_eq!(st.doc.node_count(), nodes_before, "failed drop leaves no stamped rectangle");
+    assert_eq!(st.selection.objects, selection_before, "failed drop preserves selection");
     assert_eq!(app.session.paint.fill, before.fill, "default fill unchanged");
     assert_eq!(app.session.paint.stroke, before.stroke, "default stroke unchanged");
 }
