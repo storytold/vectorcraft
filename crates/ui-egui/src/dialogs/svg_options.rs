@@ -75,6 +75,8 @@ pub(crate) struct SvgCodeKey {
     roots: Option<String>,
     path: Option<String>,
     selected: Option<Vec<vectorcraft_doc::NodeId>>,
+    /// The fonts now, while a tool keeps the open document from being laid out in them.
+    fonts: Option<u64>,
 }
 
 /// The options a first SVG export starts from: the engine's defaults with Pixels,
@@ -437,15 +439,20 @@ fn code_text(app: &mut VectorcraftApp, mode: Mode, selection: bool, fields: &Dia
         roots: vectorcraft_engine::file_access::current().map(|r| r.describe()),
         path: st.path.clone(),
         selected: selection.then(|| st.selection.objects.clone()),
+        fonts: app.session.fonts_not_laid_out_in(),
     };
     if let Some((cached, text)) = &app.canvas.svg_code
         && *cached == key
     {
         return Some(text.clone());
     }
-    let mut text = match with_trim_inner_lobes(key.trim & 1 != 0, || encode_page(st, &opts, selection, fileio::selection_doc)) {
+    let encoded = app.session.with_layout_now(|session| {
+        let st = session.active().ok_or("no document")?;
+        with_trim_inner_lobes(key.trim & 1 != 0, || encode_page(st, &opts, selection, fileio::selection_doc)).map(|(_, enc)| enc)
+    });
+    let mut text = match encoded {
         // Shown as text whatever the file's encoding.
-        Ok((_, enc)) => enc
+        Ok(enc) => enc
             .files
             .into_iter()
             .next()
