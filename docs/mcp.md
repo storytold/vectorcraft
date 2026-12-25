@@ -3428,7 +3428,7 @@ an EPS as its page, a `.ai` file from its PDF content (a `.ai` saved without PDF
 ```
 
 Names in the editing data that aren't UTF-8 (layers, objects, artboards, colors, gradients, patterns, graphic styles,
-swatches, brushes, symbols, variables and data sets, and the text values of data sets) are read as Windows-1252 unless
+swatches, brushes, symbols, variables and data sets, and the text values and graph labels of data sets) are read as Windows-1252 unless
 `document.open` or `file.place` takes `legacyNameEncoding`: `macintosh`, `windows-949` (also `euc-kr`), `shift_jis`, `gbk` or `big5`. An
 unknown label is refused. The `warnings` of the result name the first three such names as read and count the rest.
 `vectorcraft-cli convert --legacy-name-encoding ENC` passes it on.
@@ -12194,10 +12194,13 @@ object `id` over the bytes `start`..`end` (one of them alone is a caret; without
 type the Type tool edits and both are left out, the text replaces the selected characters or goes in at the caret: give the
 length of its text in bytes as `start` to append. It returns `{id, caret}`, the type object and the byte in it where the
 caret goes, after the text put in. In threaded text that can be another frame than the one the text was put into; at the
-boundary of two frames it is the one the text was put into. `clear` names other frames whose text goes, as in `text.editRange`. The journal records the
+boundary of two frames it is the one the text was put into. Text put in at a caret in one frame while the Type tool edits another
+frame of the same threaded text moves the tool's caret with the characters around it, up to the end of the frame it edits. `clear` names other frames whose text goes, as in `text.editRange`. The journal records the
 Type tool's place as `selectedText` (`{id, start, end, clear?}`), which a replay reads and a recorded action leaves out.
 Each is one undo step. Any other `place` is an error. In the panel these are Place Copy, Place Without Styles and Place Inline (enabled while the Type tool
-edits type) in the item's context menu; a double click, or a drop on the canvas, places a copy. The name, the point type
+edits type) in the item's context menu; a double click places a copy. A drop on type the Type tool can edit puts the text
+into it at the character under the pointer, with `id` and `start`, and a drop elsewhere on the canvas places a copy. The canvas
+context menu of selected type has Add to Library, which runs `library.add {kind: "text"}`. The name, the point type
 made of selected characters, the threaded text and the default attributes are VectorCraft's own rules. A version of
 VectorCraft without text items shows a library's other items, and the file loses the text items when that version saves it.
 
