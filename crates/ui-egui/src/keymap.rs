@@ -129,9 +129,24 @@ pub(crate) fn read_entries(overrides: &Overrides) -> impl Iterator<Item = (Comma
     })
 }
 
+/// The bindings that the keymap on platform `p` takes from `texts`, an entry's in a set. It keeps a command's defaults
+/// when its entry has texts and none of them is one.
+pub(crate) fn usable_bindings(texts: &[String], p: Platform) -> impl Iterator<Item = Binding> {
+    let reserved = craft::keymap::reserved::system(p);
+    let is_reserved = move |chord: Chord| reserved.iter().any(|r| r.effective(p) == chord.effective(p));
+    let parsed = texts.iter().filter_map(|text| Binding::parse(text).ok());
+    parsed
+        .filter(move |b| in_known_scope(b) && b.trigger.chord().is_none_or(|chord| !is_reserved(chord) && (!b.trigger.is_hold() || holdable(chord))))
+}
+
+/// Whether the keymap takes a hold of `chord`: a letter, digit or symbol key other than the backtick, without Cmd or Ctrl.
+fn holdable(Chord { mods, key }: Chord) -> bool {
+    (key.is_letter() || key.is_digit() || key.is_symbol()) && key != Key::Backtick && !(mods.cmd || mods.ctrl)
+}
+
 /// Whether the keymap knows the scope of `binding`, which is no scope, the application's or that of a linked command set.
 /// The keymap drops a binding in any other scope (`No Such Panel: Alt+K`).
-pub(crate) fn in_known_scope(binding: &Binding) -> bool {
+fn in_known_scope(binding: &Binding) -> bool {
     static LINKED: OnceLock<HashSet<Scope>> = OnceLock::new();
     let linked = || commands::sets().into_iter().filter_map(|set| (set.defs)().ok()).flatten().map(|def| def.scope).collect();
     binding.scope.as_ref().is_none_or(|scope| scope.is_app() || LINKED.get_or_init(linked).contains(scope))

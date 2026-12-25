@@ -221,9 +221,7 @@ pub(crate) fn app_keys(defs: &[CommandDef], overrides: &Overrides) -> Vec<(&'sta
     let platform = crate::keymap::platform();
     let own = own_keys(overrides);
     // A default in a scope makes the keymap know that scope, so a binding in an unknown one stays out of the defaults.
-    let given = |texts: &[String]| -> Vec<Binding> {
-        texts.iter().filter_map(|text| Binding::parse(text).ok()).filter(crate::keymap::in_known_scope).map(without_app).collect()
-    };
+    let given = |texts: &[String]| -> Vec<Binding> { crate::keymap::usable_bindings(texts, platform).map(without_app).collect() };
     let defaults = |id: &str| defs.iter().find(|def| def.command.key_text() == id).map(|def| def.defaults.clone()).unwrap_or_default();
     APP_COMMANDS
         .iter()

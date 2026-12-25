@@ -1671,16 +1671,20 @@ fn a_sets_shortcuts_of_the_type_tools_commands_are_its_own_keys() {
     assert_eq!(crate::type_editing::own_keys(&set), keys(&["Cmd+Shift+O", "Alt+Up", "F9", "Alt+Left"]));
 }
 
-/// A set can give Underline a shortcut in a scope the app does not have, which the keymap drops: Underline keeps its own
-/// chord, also while the tool types, and the window's keymap does not take the scope from it.
+/// A set can give Underline a shortcut that the keymap drops, in a scope the app does not have, on a chord the system
+/// reserves or a hold of a key that cannot be held: Underline keeps its own chord, also while the tool types, and the
+/// window's keymap does not take the scope from it.
 #[test]
-fn a_shortcut_in_an_unknown_scope_leaves_a_type_command_its_own_while_typing() {
-    let (mut app, ctx, id) = typing_with(&[("type.underline", "No Such Panel: Cmd+Alt+Shift+F10")]);
-    key_frame(&mut app, &ctx, vec![]);
-    let keymap = craft::ui::runtime::commands::keymap(&ctx).expect("a frame ran");
-    assert!(!keymap.knows_scope(&craft::keymap::Scope::new("No Such Panel").unwrap()));
-    key_frame(&mut app, &ctx, tap(Key::U, cmd() | Modifiers::SHIFT));
-    assert_eq!(last_style(&mut app, id, "underline"), json!(true), "{}", app.ui.status);
+fn a_shortcut_the_keymap_drops_leaves_a_type_command_its_own_while_typing() {
+    let reserved = craft::keymap::reserved::system(crate::keymap::platform())[0].to_string();
+    for dropped in ["No Such Panel: Cmd+Alt+Shift+F10", reserved.as_str(), "Hold Cmd+P"] {
+        let (mut app, ctx, id) = typing_with(&[("type.underline", dropped)]);
+        key_frame(&mut app, &ctx, vec![]);
+        let keymap = craft::ui::runtime::commands::keymap(&ctx).expect("a frame ran");
+        assert!(!keymap.knows_scope(&craft::keymap::Scope::new("No Such Panel").unwrap()));
+        key_frame(&mut app, &ctx, tap(Key::U, cmd() | Modifiers::SHIFT));
+        assert_eq!(last_style(&mut app, id, "underline"), json!(true), "{dropped}: {}", app.ui.status);
+    }
 }
 
 /// A second spelling of a Type tool command in a set, which the keymap does not read, takes no shortcut from an app
