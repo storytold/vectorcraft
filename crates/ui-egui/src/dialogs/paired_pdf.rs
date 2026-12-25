@@ -104,14 +104,12 @@ mod tests {
     use vectorcraft_engine::Session;
 
     #[test]
-    fn paired_pdf_menu_follows_file_handling_changes_without_restart() {
+    fn paired_pdf_menu_is_listed_under_object_cutting_by_default() {
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
         app.run("file.new", json!({})).unwrap();
-        let listed = |app: &VectorcraftApp| crate::menus::menu_entries(app).iter().any(|e| e.command.as_deref() == Some(CMD));
-        assert!(!listed(&app));
-        for enabled in [true, false] {
-            app.run("prefs.set", json!({"key":"showPrintAndCut","value":enabled})).unwrap();
-            assert_eq!(listed(&app), enabled);
-        }
+        let entries = crate::menus::menu_entries(&app);
+        let row = entries.iter().find(|e| e.command.as_deref() == Some(CMD)).expect("paired PDF menu entry");
+        assert_eq!(row.path, ["Object", "Cutting"]);
+        assert_eq!(row.enabled, !cfg!(target_arch = "wasm32"));
     }
 }

@@ -251,6 +251,40 @@ fn a_button_is_pressed_while_its_menu_item_is_checked() {
     assert_eq!(pressed(&panel), [on, off], "the button ran its item");
 }
 
+/// A click on Snapping Preset opens the presets View › Snapping › Presets lists, with the one in use checked and Custom
+/// dimmed, and a click on one turns its switches on. The button does so with its icon and with a label of its own.
+#[test]
+fn the_snapping_preset_button_lists_the_presets() {
+    const BUTTON: &str = "Snapping Preset";
+    let mut panel = shown(&["view.snappingPreset"], draw);
+    let in_use = |panel: &Panel| panel.app().run("view.snappingPreset", json!({})).unwrap()["preset"].clone();
+    let checked = |panel: &Panel| ["Default", "Grid", "Pixel", "Glyph", "Custom"].map(|name| panel.toggled(name) == Some(Mixed::Same(true)));
+    assert_eq!(in_use(&panel), "default");
+    assert!(!panel.shows("Grid"), "the list is closed");
+
+    panel.click(BUTTON);
+    panel.frame();
+    assert_eq!(checked(&panel), [true, false, false, false, false]);
+    assert!(panel.menu_item_enabled("Grid") && !panel.menu_item_enabled("Custom"));
+    panel.click_menu_item("Grid");
+    assert_eq!(in_use(&panel), "grid");
+    let view = panel.app().ui.view.clone();
+    assert!(view.snap_to_grid && !view.smart_guides);
+    panel.frame();
+    assert!(!panel.shows("Grid"), "a pick closes the list");
+
+    panel.app().run("toolbar.renameCommand", json!({"command": "view.snappingPreset", "toolbar": "Mine", "label": "Snap"})).unwrap();
+    panel.app().run("view.snapToPixel", json!({})).unwrap();
+    assert_eq!(in_use(&panel), "custom", "Grid with Snap to Pixel on is no preset");
+    panel.frame();
+    panel.click("Snap, Snapping Preset");
+    panel.frame();
+    assert_eq!(checked(&panel), [false, false, false, false, true]);
+    panel.click_menu_item("Pixel");
+    assert_eq!(in_use(&panel), "pixel");
+    assert!(open_dialogs(&panel.app()).is_empty());
+}
+
 /// The button of a Window menu panel hides a docked panel and shows it again, as its menu item does.
 #[test]
 fn a_panel_button_hides_the_panel_it_shows() {
@@ -395,6 +429,50 @@ fn a_button_saved_before_its_item_was_built_is_the_items() {
     assert!(run("toolbar.addCommand", json!({"command": "menu:Object › No Such Item", "toolbar": "Mine"})).is_err());
     let left = run("toolbar.removeCommand", json!({"command": GROUP_BY_PATH, "toolbar": "Mine"})).unwrap();
     assert_eq!(left, json!(["object.lock"]));
+}
+
+/// A saved button for an export or a library save that writes no file without a path loads as the
+/// button that opens its dialog, with its label, and once when the toolbar holds both. A click on
+/// the one for Export Cut File opens the Cut dialog.
+#[test]
+fn a_saved_export_without_a_path_loads_as_its_dialogs_button() {
+    let moved = [
+        ("cut.export", "ui.cutDialog"),
+        ("document.exportForScreens", "file.exportForScreens"),
+        ("swatch.library.save", "ui.saveSwatchLibrary"),
+        ("graphicStyle.saveLibrary", "ui.saveGraphicStyleLibrary"),
+        ("brush.saveLibrary", "ui.saveBrushLibrary"),
+        ("symbol.saveLibrary", "ui.saveSymbolLibrary"),
+    ];
+    let mut app = app();
+    let saved = serde_json::to_value(&app.ui).unwrap();
+    let load = |commands: &[&str], labels: Value| {
+        let mut saved = saved.clone();
+        saved["custom_toolbars"] = json!([{"id": 1, "name": "Mine", "slots": [["pen"]], "commands": commands, "labels": labels}]);
+        serde_json::from_value::<UiState>(saved).unwrap().sanitized()
+    };
+    for (old, dialog) in moved {
+        assert!(!can_hold(old) && can_hold(dialog), "{old}");
+        app.ui = load(&["object.lock", old, "object.group"], json!({(old): "Mine"}));
+        assert_eq!(commands(&app), ["object.lock", dialog, "object.group"]);
+        assert_eq!(app.ui.custom_toolbars[0].labels, [(dialog.to_string(), "Mine".to_string())].into());
+        app.ui = load(&[dialog, old], json!({(old): "Old", (dialog): "New"}));
+        assert_eq!(commands(&app), [dialog], "{old} is there once");
+        assert_eq!(app.ui.custom_toolbars[0].labels[dialog], "New");
+        app.ui = load(&[dialog, old], json!({(old): "Old", (dialog): " "}));
+        assert_eq!(app.ui.custom_toolbars[0].labels[dialog], "Old", "an empty label does not keep it out");
+        app.ui = load(&[old], json!({(old): "Old", (dialog): "Stray"}));
+        assert_eq!(app.ui.custom_toolbars[0].labels[dialog], "Old", "nor does the label of no button");
+    }
+    app.ui = load(&["cut.export"], json!({}));
+    let mut panel = Panel::new(app, draw);
+    panel.room(vec2(1200.0, 5000.0));
+    panel.frame();
+    assert!(panel.enabled("Cut"));
+    panel.click("Cut");
+    panel.frame();
+    let open: Vec<_> = open_dialogs(&panel.app()).into_iter().map(|d| d.key).collect();
+    assert_eq!(open, [Some(crate::dialogs::cut::KIND.to_string())]);
 }
 
 /// Every item is held, under its own id, by its command's id and its params too.

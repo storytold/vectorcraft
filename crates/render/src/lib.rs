@@ -18,15 +18,15 @@ mod fx;
 mod group;
 mod guard;
 mod images;
-pub use images::{image_cached, image_decodable, image_known_decodable, keep_decoded_image, physical_memory};
+pub use images::{image_cached, image_decodable, image_known_decodable, keep_decoded_image, physical_memory, undecodable_images_noted};
 mod ink;
 pub use ink::display_inks;
-pub use renderer::RegionSample;
+pub use renderer::{RegionCoverage, RegionSample};
 mod live;
 mod lru;
 mod paint;
 pub use fx::{
-    band_fallback_image_lost, band_fallbacks_given, draws_transparent_bitmap, give_band_fallbacks, holds_band_fallback,
+    band_fallback_image_lost, band_fallbacks_given, draws_transparent_bitmap, effect_pixel, give_band_fallbacks, holds_band_fallback,
     leave_out_band_fallback_images, rasterize_band_fallbacks, tracks_band_fallback_images, with_band_fallback_images,
     without_rasterize_band_fallbacks,
 };
@@ -76,8 +76,8 @@ pub fn color_settings_key(cms: &vectorcraft_color::cms::Cms) -> u64 {
 }
 
 /// Art made to measure an object ([`Renderer::measured`]): the object, its art, and the key of
-/// what the art read from outside the object (`None`: nothing), with any stroke lobe fallback.
-type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>, bool);
+/// what the art read from outside the object (`None`: nothing), with its warnings.
+type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>, frame::FxArtWarnings);
 
 /// A 3D effect's art ([`Renderer::three_d_bounds`]), held weakly, and its bounds once measured at a
 /// raster effects resolution (its bits) with a brush library (its key).
@@ -107,11 +107,20 @@ impl InkPanReuse {
     }
 }
 
-/// Exact child culling bounds for one flat layer, in drawing order. An entry without
+/// Exact child culling bounds for one flat layer, in drawing order, each with the most that the
+/// child's strokes drawn wider can paint past them ([`MemberBox::hairlines`]). An entry without
 /// boxes remembers that the layer needs ordinary traversal.
 struct FlatLayerBounds {
     layer: std::sync::Weak<Node>,
-    children: Option<Arc<[Rect]>>,
+    children: Option<Arc<[(Rect, f64)]>>,
+}
+
+/// The cull bounds of a member of a wide layer, and the most that its strokes drawn wider at any
+/// zoom can paint past them, in output pixels ([`Renderer::hairlines_of`]).
+#[derive(Clone, Copy)]
+struct MemberBox {
+    bounds: Option<Rect>,
+    hairlines: f64,
 }
 
 /// The cull bounds of the members of a wide layer, in drawing order, as `layer` holds them. A
@@ -120,7 +129,7 @@ struct FlatLayerBounds {
 /// ([`Document::raster_ppi`]) they were measured at, and `stamp` the frame they were last used in.
 struct WideLayerBoxes {
     layer: Arc<Node>,
-    boxes: Arc<[Option<Option<Rect>>]>,
+    boxes: Arc<[Option<MemberBox>]>,
     raster_ppi: u64,
     stamp: u64,
 }
@@ -181,6 +190,17 @@ pub struct Renderer {
     /// keeps the art's allocation, so no other art can get its address, and does not keep the
     /// art's content.
     symbols: Vec<(String, std::sync::Weak<Node>)>,
+    /// The 9-slice guides and natural sizes of the symbols of that document, as it stores them:
+    /// they set the scales at which instances and inline graphics draw character strokes.
+    symbol_scales: [Option<vectorcraft_brush::serde_json::Value>; 2],
+    /// The reach of widened strokes measured in the documents at the addresses `reaches_of` (two
+    /// when an edit is measured), one entry for each zoom asked for, so that objects that show the
+    /// same symbol walk its art once (see [`Self::reach_past`]).
+    reaches: Vec<changed::SymbolReach>,
+    reaches_of: Vec<usize>,
+    /// How many times [`Self::reach_past`] has measured an object.
+    #[cfg(test)]
+    reaches_measured: usize,
     /// The plug-in revision ([`effects::plugin_revision`]) that `geom`, `fx_geom` and `fx_arts` were
     /// last checked against (see [`Self::check_plugins`]).
     plugin_revision: u64,
@@ -274,7 +294,8 @@ pub struct Renderer {
     /// Set while the CMY and K passes are drawn again: kept rasters draw only at the current
     /// sampling phase, as in an exact frame, and the rasters made are stored as the frame's own.
     ink_retry: bool,
-    /// Set while a transparent Bitmap effect paints its paired ink passes.
+    /// Set while an effect that reads whole colors, such as a transparent Bitmap, paints its paired
+    /// ink passes.
     bitmap_ink_pass: bool,
     /// Type drawn with an anti-aliasing method other than Sharp, per object and ink (see
     /// [`Self::draw_type_edges`]).
@@ -325,6 +346,10 @@ pub struct Renderer {
     /// entries kept at the last sweep, 1024). Until swept, an entry's weak pointer keeps the art's
     /// allocation (not its contents) alive.
     three_d_bounds: PtrMap<usize, ThreeDArt>,
+    /// By the art's address, the art made with one of its object's Transform effects left out past
+    /// the effect budget, held weakly, and the object's raster effects as they are drawn around it
+    /// ([`effects::drawn_outer_effects`]). Entries whose art is gone go when another is added.
+    drawn_effects: PtrMap<usize, (std::sync::Weak<Node>, Vec<vectorcraft_doc::Effect>)>,
     /// How many entries `three_d_bounds` kept when it last let go of the art no longer held: it
     /// does so again when it holds twice as many.
     three_d_kept: usize,
@@ -415,9 +440,9 @@ pub struct Renderer {
     /// being drawn ([`Self::shows_outline_images`]): the art inside them follows it, not the
     /// placed files' own setup.
     host_outline_images: Option<bool>,
-    /// Drawing the image a piece of a mesh-warped image clips in Outline mode
+    /// Drawing the image a piece of a mesh-warped image clips
     /// ([`vectorcraft_doc::Node::warp_piece_image`]): a copy of the whole image, which is not crossed
-    /// ([`Self::cross_linked_image`]).
+    /// in Outline mode ([`Self::cross_linked_image`]).
     in_warp_piece: bool,
     /// Inline graphics being drawn inside inline graphics (a symbol whose art holds text showing
     /// it): drawing stops at [`MAX_INLINE_DEPTH`].
@@ -447,6 +472,11 @@ pub struct Renderer {
     proof_plates: Option<Arc<proof::PlateLut>>,
     /// Plate-prepared art and its last use, kept for the placed documents the frame shows.
     placed_proof_art: HashMap<String, placed_document::PlacedProof>,
+    /// [`Self::proof_art`] for the symbols and patterns of placed files that effects and live
+    /// objects draw with ([`Self::with_placed_resources`]).
+    mounted_proof_art: Option<proof::Prepared>,
+    /// [`Self::proof_source_art`] for the same symbols and patterns.
+    mounted_proof_source_art: Option<proof::Prepared>,
     /// Width of [`Self::hairline`] in the pixels being drawn: 1, or the supersampling factor while
     /// a supersampled render draws its larger frame, so outlines stay one output pixel wide. Type
     /// outlines and dotted guides scale by it too.
@@ -510,7 +540,8 @@ mod text_geom;
 mod threads;
 
 pub use bounds::{
-    drawn_bounds, drawn_bounds_with, drawn_outline, drawn_outlines, effect_bounds, painted_bounds, painted_bounds_with, rasterize_stage,
+    drawn_bounds, drawn_bounds_with, drawn_outline, drawn_outlines, effect_bounds, effect_source_bounds, painted_bounds, painted_bounds_with,
+    rasterize_stage,
 };
 pub use frame::FrameStats;
 use frame::{

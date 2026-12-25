@@ -27,7 +27,6 @@ pub fn menu_tree() -> Vec<(&'static str, Vec<Node>)> {
 pub struct Listed {
     /// Whether Path Precision Tools lists its Centerline command.
     pub show_centerline_command: bool,
-    pub show_print_and_cut: bool,
     /// Whether Object › Repeat › Radial, Grid and Mirror open Repeat Options after making the repeat
     /// (Preferences › General › Repeat), so their labels end in "…".
     pub repeat_options_on_make: bool,
@@ -46,7 +45,6 @@ impl Listed {
     pub fn of(app: &crate::VectorcraftApp) -> Listed {
         Listed {
             show_centerline_command: app.session.prefs.show_centerline_command,
-            show_print_and_cut: app.session.prefs.show_print_and_cut,
             repeat_options_on_make: app.session.prefs.repeat_options_on_make,
             workspaces: app.ui.workspaces.set.saved.iter().map(|w| w.name.clone()).collect(),
             toolbars: app.ui.custom_toolbars.iter().map(|b| b.name.clone()).collect(),
@@ -112,6 +110,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                     ],
                 ),
                 c("Export Selection…", "file.exportSelection"),
+                c("Export Selection as Multiple Assets…", "file.exportSelectionMultiple"),
                 Sep,
                 c("Package…", "ui.packageDialog"),
                 sub("Scripts", crate::scripts_menu::items()),
@@ -180,6 +179,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         c("Blend Front to Back", "edit.colors.blendFrontToBack"),
                         c("Blend Horizontally", "edit.colors.blendHorizontally"),
                         c("Blend Vertically", "edit.colors.blendVertically"),
+                        c("Convert to CMY", "edit.colors.toCMY"),
                         c("Convert to CMYK", "edit.colors.toCMYK"),
                         c("Convert to Grayscale", "edit.colors.toGrayscale"),
                         c("Convert to Indexed Color…", "ui.indexedColorDialog"),
@@ -282,13 +282,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 ),
                 c("Vector Halftone…", "object.vectorHalftone"),
                 c("Create Trim Marks", "object.createTrimMarks"),
-                sub("Cutting", {
-                    let mut rows = vec![c("Add Registration Marks", "cut.marks")];
-                    if listed.show_print_and_cut {
-                        rows.push(c("Export Print and Cut PDFs…", crate::dialogs::paired_pdf::CMD));
-                    }
-                    rows
-                }),
+                sub("Cutting", vec![c("Add Registration Marks", "cut.marks"), c("Export Print and Cut PDFs…", crate::dialogs::paired_pdf::CMD)]),
                 c("Flatten Transparency…", "ui.flattenTransparencyDialog"),
                 Sep,
                 c("Make Pixel Perfect", "object.makePixelPerfect"),
@@ -364,6 +358,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         ),
                         Sep,
                         c("Release", "object.repeat.release"),
+                        c("Convert to Symbol Set", "object.repeater.toSymbolSet"),
                         c("Options…", "object.repeat.options"),
                     ],
                 ),
@@ -570,12 +565,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("Kinsoku Shori Settings…", crate::dialogs::kinsoku_sets::COMMAND),
                 sub(
                     "Change Case",
-                    vec![
-                        cp("UPPERCASE", "type.changeCase", json!({"case": "upper"})),
-                        cp("lowercase", "type.changeCase", json!({"case": "lower"})),
-                        cp("Title Case", "type.changeCase", json!({"case": "title"})),
-                        cp("Sentence case", "type.changeCase", json!({"case": "sentence"})),
-                    ],
+                    crate::keymap::CHANGE_CASES.iter().map(|&(label, case)| cp(label, "type.changeCase", json!({ "case": case }))).collect(),
                 ),
                 c("Smart Punctuation…", "type.smartPunctuation"),
                 sub(
@@ -879,6 +869,9 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 }),
                 panel("Variables", crate::panels::variables::ID),
             ];
+            // The web build has no font store to install into.
+            #[cfg(not(target_arch = "wasm32"))]
+            panels.push(panel("Fonts", crate::panels::FONTS_ID));
             sort_by_localized_label(&mut panels, lang);
             window_items.extend(panels);
             window_items.push(Sep);

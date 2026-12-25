@@ -40,6 +40,7 @@ mod ate;
 mod cid;
 mod data;
 mod file_fonts;
+mod font_info;
 mod graphics;
 mod interp;
 mod lex;
@@ -57,6 +58,8 @@ mod tests;
 #[cfg(test)]
 mod tests_cid;
 #[cfg(test)]
+mod tests_color_spaces;
+#[cfg(test)]
 mod tests_composite;
 #[cfg(test)]
 mod tests_fontnames;
@@ -66,6 +69,8 @@ mod tests_generators;
 mod tests_illustrator;
 #[cfg(test)]
 mod tests_images;
+#[cfg(test)]
+mod tests_memory;
 #[cfg(test)]
 mod tests_native;
 #[cfg(test)]
@@ -79,13 +84,13 @@ mod tests_type1;
 #[cfg(test)]
 mod tests_type42;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
 use vectorcraft_color::Paint;
 use vectorcraft_color::swatch::{REGISTRATION, Swatch};
-use vectorcraft_doc::{ColorMode, Document, LayerColor, Node};
+use vectorcraft_doc::{ColorMode, Document, LayerColor, Node, NodeId};
 
 use graphics::{GState, Out};
 use interp::{Fault, Interp};
@@ -96,21 +101,26 @@ pub use ai::blend_work;
 #[cfg(test)]
 pub(crate) use ai::objects_read;
 #[cfg(test)]
-pub(crate) use ai::{ART_STYLE_PARSES, ENVELOPE_DRAWN, ENVELOPE_TYPE_DRAWN};
+pub(crate) use ai::{ART_STYLE_PARSES, ENVELOPE_DRAWN, ENVELOPE_TYPE_DRAWN, PAINTED_VISITS};
 pub(crate) use ai::{
     BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, DEFORM_PLUGIN, EnvelopeGridPoint, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED,
-    MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS, MAX_GRADIENT_STOPS, MAX_LISTED,
-    MAX_LISTED_NAME, MAX_MESH_SIDE, MAX_SYMBOLS, ParsedStyle, blend_reads, brush_plugin_name, brushes_kept, envelope_outline, envelope_upright,
-    mesh_reads, parse_art_style, parsed_moves_with, parsed_type_color, read_brush_object, read_parsed_style, read_style_list, symbol_art_member,
-    turn_brush_art_over, warp_number,
+    MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS, MAX_GRADIENT_STOPS, MAX_KEY_SLOTS,
+    MAX_LISTED, MAX_LISTED_NAME, MAX_MESH_SIDE, MAX_ON_PATH_IDS, MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_SYMBOLS, MAX_TYPED_BLENDS,
+    ON_PATH_NAME, ParsedStyle, blend_reads, brush_plugin_name, brushes_kept, envelope_outline, envelope_upright, holds_type, mesh_reads,
+    parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, pathfinder_command, read_brush_object, read_parsed_style,
+    read_style_list, symbol_art_member, texts_in, turn_brush_art_over, type_as_read, warp_number, wrapped_around,
 };
 pub use ai::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
-pub(crate) use ate::{MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_SEGMENTS, MAX_STORY, MAX_VALUES as MAX_TEXT_VALUES, record_version};
+pub(crate) use ate::{
+    MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_SEGMENTS, MAX_SHEETS as MAX_TEXT_SHEETS, MAX_SPACING_NUMBER, MAX_STORY,
+    MAX_STYLE_NAME_BYTES, MAX_TAB_POSITION, MAX_TABS, MAX_VALUES as MAX_TEXT_VALUES, NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE, STRAIGHT_TURN,
+    dictionary_language_code, justification_percent, linked_own_scales, record_version, spacing_share, turn_under,
+};
 pub use file_fonts::PageFonts;
 pub use native::{
     AiLayers, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone,
     ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_opened_artboard, ai_opened_artboard_decoded, decode_ai_private, is_loss,
-    layered_ai, layered_ai_from,
+    layered_ai, layered_ai_from, layered_ai_with_mismatch,
 };
 pub(crate) use native::{MAX_TEXT, MAX_WRAP_WORK, scale_document, scale_symbols};
 pub(crate) use predefined_cmap::{JAPANESE, composite_font, japanese_code, with_selectors};
@@ -129,6 +139,8 @@ pub struct Imported {
     pub warnings: Vec<String>,
     /// The document shows the file's preview: its PostScript couldn't be read.
     pub preview: bool,
+    /// The strokes of the outlines of lines on the file's page ([`Out::line_strokes`]).
+    pub(crate) line_strokes: HashMap<NodeId, Arc<Node>>,
 }
 
 /// `img` as a PNG with fast compression, which keeps opening a file with large images quick.
@@ -149,6 +161,8 @@ struct Dsc {
     /// Its prolog is the one VectorCraft's legacy `.ai` writer includes
     /// ([`crate::legacy_ai::PROCSET`] in `%%DocumentSuppliedResources`).
     own_legacy: bool,
+    /// The page header identifies our EPS writer. The editing program has its own creator.
+    own_eps: bool,
 }
 
 /// The four numbers of a bounding box comment's value, when it has them and they make a box
@@ -167,7 +181,7 @@ impl Dsc {
     fn read(ps: &[u8]) -> Self {
         let shared = craft_eps::Comments::read_with_header_limit(ps, craft_eps::MAX_EXTENDED_HEADER);
         let head = &ps[..ps.len().min(craft_eps::MAX_EXTENDED_HEADER)];
-        let (mut bbox, mut hires, mut atend, mut own_legacy) = (None, None, false, false);
+        let (mut bbox, mut hires, mut atend, mut own_legacy, mut own_eps) = (None, None, false, false, false);
         for raw in head.split(|b| matches!(b, b'\n' | b'\r')).filter(|l| !l.is_empty()) {
             let line = String::from_utf8_lossy(raw);
             let line = line.trim_end();
@@ -178,6 +192,7 @@ impl Dsc {
             if value("%%DocumentSuppliedResources:").is_some_and(|v| v.strip_prefix("procset ") == Some(crate::legacy_ai::PROCSET)) {
                 own_legacy = true;
             }
+            own_eps |= value("%%Creator:").is_some_and(|creator| creator.starts_with("VectorCraft "));
             if let Some(v) = value("%%HiResBoundingBox:") {
                 if v.starts_with("(atend)") {
                     atend = true;
@@ -207,7 +222,7 @@ impl Dsc {
                 }
             }
         }
-        Self { bbox: hires.or(bbox), pages: shared.pages, illustrator: shared.illustrator, own_legacy }
+        Self { bbox: hires.or(bbox), pages: shared.pages, illustrator: shared.illustrator, own_legacy, own_eps }
     }
 }
 
@@ -216,6 +231,7 @@ impl Dsc {
 /// and leaves the error's name out.
 pub const POSTSCRIPT_ERRORS: &[(&str, &str)] = &[
     ("dictstackunderflow", "the program ends a dictionary it didn't begin"),
+    ("invalidaccess", "the program writes into a string that is read-only"),
     ("invalidfileaccess", "the program opens a file, which the reader can't do"),
     ("invalidrestore", "the program restores a saved state that was already restored"),
     ("ioerror", "data the program reads is damaged or cut short, or the program asks for a position in a file that has none"),
@@ -356,7 +372,7 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
     let ran = run_program(ps, &dsc, page, frame);
     let drew = !ran.out.drawn.is_empty();
     let why = match (&ran.result, drew) {
-        (Ok(()), true) if editing_data => return native::layered(ps, ran.finish(), page, trust, dsc.illustrator, ai_file, names),
+        (Ok(()), true) if editing_data => return native::layered(ps, ran.finish(), page, trust, &dsc, ai_file, names),
         (Ok(()), true) => return Ok(ran.finish()),
         (Ok(()), false) => "it draws nothing VectorCraft's PostScript reader can show".to_string(),
         (Err(e), _) => reason(e, ran.fault.as_ref()),
@@ -395,6 +411,7 @@ fn run_program(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect) -> Box<Ran> {
     doc.layers.clear();
     let mut it = Interp::new(ps, GState::default(), Out::new(doc, page, frame));
     it.illustrator = dsc.illustrator;
+    it.own_file = dsc.own_legacy || dsc.own_eps;
     let result = it.run();
     it.release();
     let fault = it.fault.take();
@@ -411,7 +428,7 @@ fn run_program(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect) -> Box<Ran> {
 fn preview_or_drawn(bytes: &[u8], ps: &[u8], frame: Rect, mut ran: Box<Ran>, why: &str) -> Result<Box<Imported>, String> {
     if let Some(p) = preview::preview(bytes, ps, frame) {
         let warnings = vec![format!("this file's PostScript couldn't be read ({why}): {}", p.what)];
-        return Ok(Box::new(Imported { document: p.document, warnings, preview: true }));
+        return Ok(Box::new(Imported { document: p.document, warnings, preview: true, line_strokes: HashMap::new() }));
     }
     if !ran.out.drawn.is_empty() {
         ran.out.warnings.insert(0, format!("the file was read up to an error ({why}): what follows it was left out"));
@@ -479,5 +496,5 @@ fn finish_with(out: Out, layers: Vec<Arc<Node>>) -> Imported {
     doc.layers = layers;
     let mut warnings = out.warnings;
     doc.limit_depth_noting(&mut warnings);
-    Imported { document: doc, warnings, preview: false }
+    Imported { document: doc, warnings, preview: false, line_strokes: out.line_strokes }
 }

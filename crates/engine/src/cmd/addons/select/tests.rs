@@ -299,6 +299,7 @@ mod by_link_status {
             .collect();
         want.sort();
         assert_eq!(reasons, want, "{r}");
+        // test-lint: allow all-unguarded reasons equals the list of four above
         assert!(reasons.iter().all(|(_, why)| ["hidden", "locked", "template", "isolation"].contains(&why.as_str())));
         // In isolation mode, those outside the isolated group are left out.
         s.execute("select.set", &json!({"ids": [mate.0]})).unwrap();
