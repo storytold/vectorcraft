@@ -159,8 +159,8 @@ struct Records {
     /// `Gz`: rows, columns, first data row and first data column.
     size: Option<[usize; 4]>,
     cells: Vec<Cell>,
-    /// The groups `Go` tags as one series, the column each names, and whether it names the right axis.
-    series: Vec<(NodeId, usize, bool)>,
+    /// The groups `Go` tags as one series, the column each names, and whether the axis it names, if any, is the right one.
+    series: Vec<(NodeId, usize, Option<bool>)>,
     /// The customizations' parameters.
     custom: Custom,
     /// The graph's style (`Gy` before the table), and those the customizations set for its series.
@@ -737,10 +737,11 @@ impl Records {
         read.all(|other| other == tags).then_some(tags)
     }
 
-    /// Whether each group tagged on the right axis, by `tags` one series, is a series `right` holds.
-    fn tagged_right(&self, tags: &HashMap<NodeId, u32>, right: &[usize]) -> bool {
+    /// Whether each group tagged on an axis, by `tags` one series, is of a series on that axis: on the right one
+    /// are those `right` holds.
+    fn tagged_as_measured(&self, tags: &HashMap<NodeId, u32>, right: &[usize]) -> bool {
         let on_right = |id: &NodeId| tags.get(id).and_then(|s| usize::try_from(*s).ok()).is_some_and(|s| right.contains(&s));
-        self.series.iter().filter(|(.., tagged)| *tagged).all(|(id, ..)| on_right(id))
+        self.series.iter().all(|(id, _, tagged)| tagged.is_none_or(|right| right == on_right(id)))
     }
 }
 
@@ -1029,8 +1030,8 @@ impl<'a> Reader<'a> {
                 // A series is the whole column, measured on the left axis (2), on the right one (4) or with no
                 // axis given (0): the model keeps no series on a row.
                 let right = match axis {
-                    Some(0 | 2) if row == Some(0) => Some(false),
-                    Some(4) if row == Some(0) => Some(true),
+                    Some(0) if row == Some(0) => Some(None),
+                    Some(axis @ (2 | 4)) if row == Some(0) => Some(Some(axis == 4)),
                     _ => None,
                 };
                 int(target).filter(|t| TARGETS.contains(t) && row.is_some() && axis.is_some()).zip(int(column)).map(|(t, c)| (t, c, right))
@@ -1059,7 +1060,7 @@ impl<'a> Reader<'a> {
         let copies = self.design_copies;
         let spec = live.as_ref().and_then(|r| {
             let (mut spec, tags) = r.finish(&mut self.names).zip(r.series_tags())?;
-            r.tagged_right(&tags, &spec.right_series).then_some(())?;
+            r.tagged_as_measured(&tags, &spec.right_series).then_some(())?;
             let designs = self.designs_used(r, &mut spec)?;
             Some((spec, tags, designs))
         });

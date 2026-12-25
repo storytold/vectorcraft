@@ -674,7 +674,7 @@ impl<'a> Reader<'a> {
             return art;
         }
         if self.nodes > MAX_NODES - 2 {
-            self.refused_nodes = self.refused_nodes.min(self.nodes.saturating_add(2));
+            self.refused_nodes = self.refused_nodes.min(self.nodes.saturating_add(2).saturating_sub(self.design_objects));
             self.warn("a pattern's tile could not clip its art within the object limit");
             return art;
         }
@@ -1077,7 +1077,8 @@ impl<'a> Reader<'a> {
     /// the patterns its art paints with.
     fn take_back_budgets(&mut self, sub: &mut Reader<'_>) {
         self.painted_patterns.extend(std::mem::take(&mut sub.painted_patterns));
-        self.refused_nodes = self.refused_nodes.min(sub.refused_nodes);
+        // The objects `sub` counted go on from this reader's, its designs among them.
+        self.refused_nodes = self.refused_nodes.min(sub.refused_nodes.saturating_sub(self.design_objects));
         self.type_state.totals = sub.type_state.totals;
         self.type_beside = sub.type_beside;
         self.blend_budget = sub.blend_budget;

@@ -19775,6 +19775,12 @@ fn a_graphs_series_on_both_axes_have_separate_scales() {
         assert_eq!((g.value_axis, g.separate_scales, g.right_series.as_slice()), (vectorcraft_doc::ValueAxisSide::Both, true, &[1][..]), "{what}");
         assert_eq!(g.series_kinds.len(), 0, "{what}");
     }
+    // A tag that names the other axis doesn't fit the style.
+    for (tag, plain) in [("%_2 1 0 2 Go", false), ("%_2 2 0 2 Go", true)] {
+        let text = one.replace(&tag.replace("0 2 Go", "0 0 Go"), tag);
+        let r = read(stream7(&layer7("Graph", &text)).as_bytes()).unwrap();
+        assert_eq!((r.warnings.len(), live_graphs(&r.doc).0.is_empty()), (usize::from(plain), plain), "{tag}: {:?}", r.warnings);
+    }
 }
 
 /// A paint style customization (`1 Gp`) of all series, one, its marks or its legend's leaves the graph
@@ -20097,6 +20103,20 @@ fn a_graph_design_takes_no_room_from_a_placed_pdf_after_the_graph() {
         assert_eq!(live_graphs(&s.doc).0.len() == 1, live, "{room} of {whole}: {:?}", s.warnings);
         assert!(!s.warnings.iter().any(|w| w.starts_with(read::NON_NATIVE_ART_UNREAD)), "{room} of {whole}: {:?}", s.warnings);
     }
+    // One before the graph that has no room is left out whether the design is made or not, so the graph is live.
+    let squares: String = (0..200).map(|i| format!("0.{i:03} 0 1 rg 1 {} 4 1 re f ", 2 + i % 5)).collect();
+    let before = placed_pdf(&tiny_pdf(10.0, &squares), 0.0, 30.0);
+    let graph = designed_columns("%_(Bars) 6 16 0 GD\n%_1 2 Gx\n%_GX\n");
+    let data = pattern_stream7(&pattern7("Bars", DESIGN_LAYERS), &layer7("Graph", &(before + &graph)));
+    let mut left_out = 0;
+    for room in 190..210 {
+        let Ok(s) = super::read::read_after(data.as_bytes(), MAX_EDITING_OBJECTS - room) else { continue };
+        if s.warnings.iter().any(|w| w.starts_with(read::NON_NATIVE_ART_UNREAD)) {
+            left_out += 1;
+            assert_eq!(live_graphs(&s.doc).0.len(), 1, "room for {room}: {:?}", s.warnings);
+        }
+    }
+    assert!((1..20).contains(&left_out), "{left_out}");
 }
 
 /// Editing data in the legacy format (`%AI5_FileFormat 2.0`, ten `Lb` operands), then `body`.
