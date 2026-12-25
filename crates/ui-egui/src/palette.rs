@@ -571,9 +571,10 @@ fn tool_homes(app: &VectorcraftApp) -> Vec<String> {
     vectorcraft_tools::catalog::tools().map(|t| tool_home(app, t.id)).collect()
 }
 
-/// Whether `e` is a tool's result.
-fn is_tool(e: &HelpEntry) -> bool {
-    e.ids().first().is_some_and(|id| id.starts_with("tool:"))
+/// The tool whose result, or whose options' setting, `e` is.
+fn tool_of(e: &HelpEntry) -> Option<&str> {
+    let tool = e.ids().first()?.strip_prefix("tool:")?;
+    Some(tool.split_once('#').map_or(tool, |(tool, _)| tool))
 }
 
 /// The palette's entries in `lang`, one per [`named_drafts`] result. A pick runs the entry's
@@ -629,6 +630,10 @@ fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> Vec<HelpEntry>
             let mut words = description(params);
             if english != plain {
                 words = if words.is_empty() { english } else { format!("{words}\n{english}") };
+            }
+            // A tool is also found by the settings of its options, listed as their own results or not.
+            for name in settings::tool_option_names(&d.id, lang) {
+                words = if words.is_empty() { name } else { format!("{words}\n{name}") };
             }
             if words.is_empty() { entry } else { entry.with_words(words) }
         })
@@ -871,8 +876,11 @@ fn kept_build(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
     let homes = tool_homes(app);
     if built.tool_homes != homes {
         let b = Arc::make_mut(&mut built);
-        for (entry, home) in b.entries.iter_mut().filter(|e| is_tool(e)).zip(&homes) {
-            *entry = entry.clone().with_home(home.clone());
+        let home_of: HashMap<&str, &String> = vectorcraft_tools::catalog::tools().map(|t| t.id).zip(&homes).collect();
+        for entry in &mut b.entries {
+            if let Some(home) = tool_of(entry).and_then(|tool| home_of.get(tool)) {
+                *entry = entry.clone().with_home((*home).clone());
+            }
         }
         b.tool_homes = homes;
     }
@@ -2365,8 +2373,10 @@ mod tests {
             assert_eq!(home(&format!("tool:{tool}")), tool_home(&app, tool), "{tool}");
         }
         assert!(!label("tool:knife").contains(" › "), "{}", label("tool:knife"));
-        let none =
-            entries.iter().find(|e| !is_tool(e) && e.home().is_some_and(|h| h.as_str() == tl!("No menu item"))).expect("a command with no menu item");
+        let none = entries
+            .iter()
+            .find(|e| tool_of(e).is_none() && e.home().is_some_and(|h| h.as_str() == tl!("No menu item")))
+            .expect("a command with no menu item");
         assert_eq!(none.label().as_str(), name_of(&names(Lang::EN), id_of(none)), "a row with no home keeps its whole name");
     }
 

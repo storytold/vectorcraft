@@ -711,6 +711,33 @@ fn only_a_preference_replaced_by_a_gesture_warns_that_it_has_no_effect() {
     assert_eq!(unread_warning(spec("cornerRadius").expect("listed")), None);
 }
 
+/// Measure & Inspect shows a curve's normals while Shift is held with `measureCurveNormals` saved as off, and setting it
+/// says that it has no effect. `measureCurveNormalDivisions` sets how many there are.
+#[test]
+fn shift_shows_curve_normals_whatever_the_stored_setting_says() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 300})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 50, "y": 50, "width": 200, "height": 200})).unwrap();
+    s.apply_prefs(serde_json::from_value(json!({"measureCurveNormals": false})).unwrap());
+    let view = ViewInfo::default();
+    s.select_tool("measureInspect", view).unwrap();
+    // The middle of the ellipse's upper right quarter.
+    let d = 100.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let normals = |s: &mut Session, shift: bool| {
+        let mods = vectorcraft_tools::Mods { shift, ..Default::default() };
+        s.pointer(&PointerEvent::new(PointerKind::Move, 150.0 + d, 150.0 - d).with_mods(mods), view).unwrap();
+        s.overlays(view).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::Line { .. })).count()
+    };
+    assert_eq!((normals(&mut s, false), normals(&mut s, true)), (0, 21), "20 divisions to start with");
+    let set = s.execute("prefs.set", &json!({"key": "measureCurveNormalDivisions", "value": 4})).unwrap();
+    assert_eq!(set.get("warnings"), None, "the number has an effect");
+    assert_eq!(normals(&mut s, true), 5);
+    let set = s.execute("prefs.set", &json!({"key": "measureCurveNormals", "value": true})).unwrap();
+    let warning = "measureCurveNormals is stored but has no effect: holding Shift or Alt over a curve with the Measure & Inspect tool always works.";
+    assert_eq!(set["warnings"], json!([warning]));
+    assert_eq!(normals(&mut s, false), 0, "the keys still have to be held");
+}
+
 /// The Scissors tool's Shift+Alt cut replaced `scissorsCutWidthProfile`: `prefs.set` stores the value and warns,
 /// `prefs.import` stores it without a warning, and `prefs.list` names the gesture.
 #[test]

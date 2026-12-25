@@ -13,6 +13,7 @@ use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, str_par
 use crate::units::Measure;
 use crate::{CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, Prefs};
 use vectorcraft_doc::{GridPrefs, Unit};
+use vectorcraft_tools::addons::measure_inspect::DIVISIONS_RANGE;
 
 /// What kind of value a preference holds.
 #[derive(Clone, Copy, Debug)]
@@ -387,8 +388,22 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("typePathAngleTicks", "Smart Guides", "Display Options", "Angle Ticks for Type on a Path", bool),
     p!("anchorPathLabels", "Smart Guides", "Display Options", "Anchor/Path Labels", bool),
     p!("measurementLabels", "Smart Guides", "Display Options", "Measurement Labels", bool),
-    p!("measureCurveNormals", "Smart Guides", "Measure & Inspect", "Show Curve Normals", bool),
-    p!("measureCurveNormalDivisions", "Smart Guides", "Measure & Inspect", "Curve Normal Divisions", int(2, 1000)),
+    p!(
+        always "holding Shift or Alt over a curve with the Measure & Inspect tool",
+        "measureCurveNormals",
+        "Smart Guides",
+        "Measure & Inspect",
+        "Show Curve Normals",
+        bool
+    ),
+    p!(
+        at "Measure & Inspect Tool Options: Curve Normal Divisions",
+        "measureCurveNormalDivisions",
+        "Smart Guides",
+        "Measure & Inspect",
+        "Curve Normal Divisions",
+        int(DIVISIONS_RANGE.0 as i64, DIVISIONS_RANGE.1 as i64)
+    ),
     p!("spacingGuides", "Smart Guides", "Display Options", "Spacing Guides", bool),
     p!("drawingSpacingGuides", "Smart Guides", "Display Options", "Drawing Spacing Guides", bool),
     p!("distanceGuides", "Smart Guides", "Display Options", "Invoke Distance Guides", bool),
