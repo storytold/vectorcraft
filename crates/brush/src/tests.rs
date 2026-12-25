@@ -821,11 +821,10 @@ fn pattern_auto_corners_join_a_curve_into_the_corner() {
     let l = track.len();
     for kind in AUTO {
         let out = stroke_pieces(&Document::new(1.0, 1.0), &auto_corner_brush(Some(kind), Some(kind)), &bp, &stroke(1.0));
-        let mut s = 0.25;
-        while s < l - 0.25 {
+        for quarter in 1..(4.0 * l).ceil() as u32 - 1 {
+            let s = 0.25 * f64::from(quarter);
             let q = track.map(s, 0.0);
             assert!(out.iter().any(|n| covers(n, q)), "{kind:?}: the band is filled at {s:.2} of {l:.2} ({q:?})");
-            s += 0.25;
         }
     }
 }
@@ -846,7 +845,7 @@ fn pattern_auto_corners_after_a_curve_meet_across_the_band() {
     for kind in [CornerSource::AutoCentered, CornerSource::AutoBetween] {
         let out = stroke_pieces(&Document::new(1.0, 1.0), &auto_corner_brush(Some(kind), Some(kind)), &bp, &stroke(1.0));
         let mut s = corner - 3.0;
-        while s < corner + 3.0 {
+        for _ in 0..120 {
             for j in -19..=19 {
                 let y = j as f64 / 10.0;
                 let q = track.map(s, y);

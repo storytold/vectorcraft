@@ -2,8 +2,9 @@ use std::collections::HashSet;
 
 use craft_geom::Shape;
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::SeriesStrokeStyle;
 use vectorcraft_doc::swatches::walk_with_masks;
+use vectorcraft_doc::{SERIES_GRAYS, SeriesStrokeStyle};
+pub(super) use vectorcraft_doc::{default_gray, default_series_color};
 
 use super::axis::radar_axis;
 use super::generate::is_dark;
@@ -14,23 +15,6 @@ use super::{
 };
 
 // ---------- generation ----------
-
-/// A gray a graph draws with by default: `level` of red, green and blue, or in a CMYK document `ink` of black alone.
-pub(super) fn default_gray(level: f32, ink: f32, mode: ColorMode) -> Color {
-    match mode {
-        ColorMode::Rgb => Color::rgb(level, level, level),
-        ColorMode::Cmyk => Color::cmyk(0.0, 0.0, 0.0, ink),
-    }
-}
-
-/// The level and ink of each default series colour ([`default_gray`]): black, then greys (graphs start in greyscale).
-const SERIES_GRAYS: [(f32, f32); 8] = [(0.0, 1.0), (0.55, 0.45), (0.8, 0.2), (0.3, 0.7), (0.68, 0.32), (0.15, 0.85), (0.9, 0.1), (0.42, 0.58)];
-
-/// The colour of series `i` in a document of color mode `mode`, of [`SERIES_GRAYS`] in turn.
-pub(super) fn default_series_color(i: usize, mode: ColorMode) -> Color {
-    let (level, ink) = SERIES_GRAYS[i % SERIES_GRAYS.len()];
-    default_gray(level, ink, mode)
-}
 
 pub(super) fn default_series_paint(i: usize, mode: ColorMode) -> Paint {
     Paint::solid(default_series_color(i, mode))

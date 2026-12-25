@@ -368,24 +368,25 @@ pub fn envelope_ink(t: &TextObject, m: Affine, projection: Option<(craft_geom::H
     glyphs.chain(bars.filter_map(|bar| projected(&bar))).chain(boxes).fold(None, union)
 }
 
-/// Make envelopes map type from [`envelope_ink`], measured again when the fonts or the hyphenation
-/// exceptions change (the first registration stays, see `vectorcraft_doc::live::set_type_ink`).
+/// Make envelopes map type from [`envelope_ink`], measured again when the [`layout_inputs`] change
+/// (the first registration stays, see `vectorcraft_doc::live::set_type_ink`).
 pub fn register_envelope_ink() {
     vectorcraft_doc::live::set_type_ink(envelope_ink, layout_inputs);
 }
 
-/// A number that changes when the fonts ([`FontDb::generation`]) or the hyphenation exceptions
-/// (Preferences › Hyphenation › Exceptions) change. Caches of layouts made with the global font
+/// A number that changes when the fonts ([`FontDb::generation`]), the hyphenation exceptions
+/// (Preferences › Hyphenation › Exceptions) or the Language packs
+/// ([`crate::hyphen::change_language_packs`]) change. Caches of layouts made with the global font
 /// database, and of art made from them, key on it.
 pub fn layout_inputs() -> u64 {
-    FontDb::global().generation().rotate_left(32) ^ crate::hyphen::exceptions_generation()
+    FontDb::global().generation().rotate_left(32) ^ crate::hyphen::generation()
 }
 
 /// [`layout_inputs`] without the composite fonts that guards on this thread lend
 /// ([`FontDb::lend_composite_fonts`]): the same on every thread. Caches shared between threads
 /// whose entries are drawn with their own documents' composite fonts key on it.
 pub fn shared_layout_inputs() -> u64 {
-    FontDb::global().own_generation().rotate_left(32) ^ crate::hyphen::exceptions_generation()
+    FontDb::global().own_generation().rotate_left(32) ^ crate::hyphen::generation()
 }
 
 /// Most layout passes Shrink Text to Fit runs past the first (bisection plus the final pass).
