@@ -498,6 +498,7 @@ impl Importer {
                     off = off.max(uneven_stroke::off_by(obj.xf, st.width, 0.0));
                 }
                 ap.scale_strokes(if non_scaling { self.screen } else { obj.xf.determinant().abs().sqrt() });
+                ap.keep_strokes_in_range();
                 ap.set_contents_at(1);
                 ap
             });
@@ -944,14 +945,15 @@ impl Importer {
         let xf = m * aff(pt.transform()) * Affine::translate((r.x() as f64, r.y() as f64));
         let key = Arc::as_ptr(pt) as usize;
         self.uneven.place_pattern(key, xf);
-        if let Some(name) = self.patterns.get(&key) {
-            return Paint::Pattern { pattern: name.clone(), xf };
+        if let Some(made) = self.patterns.get(&key) {
+            return made.clone().map_or(Paint::None, |pattern| Paint::Pattern { pattern, xf });
         }
         let tile = Rect::new(0.0, 0.0, r.width() as f64, r.height() as f64);
         let outer = self.uneven.enter_pattern(key);
         let content = self.shared_children(pt.root(), aff(pt.root().transform()));
         self.uneven.leave(outer);
         if content.is_empty() {
+            self.patterns.insert(key, None);
             return Paint::None;
         }
         let clip =
@@ -967,7 +969,7 @@ impl Importer {
         let mut def = PatternDef::new(&name, vec![Arc::new(art)]);
         def.tile = tile;
         self.doc.patterns.push(def);
-        self.patterns.insert(key, name.clone());
+        self.patterns.insert(key, Some(name.clone()));
         Paint::Pattern { pattern: name, xf }
     }
 
@@ -1025,6 +1027,7 @@ impl Importer {
                     align_corners: false,
                 });
             }
+            sl.keep_in_range();
             stroke = Some(AppearanceItem::Stroke(sl));
         }
         let items = match p.paint_order() {
@@ -1035,7 +1038,9 @@ impl Importer {
     }
 
     fn path(&mut self, p: &usvg::Path, acc: Affine) -> Option<Node> {
-        if !p.is_visible() {
+        // usvg calls a path without fill and stroke invisible. Files use such paths as frames and guides,
+        // so only the ones our export marked are objects.
+        if !p.is_visible() && !(p.fill().is_none() && p.stroke().is_none() && self.unpainted.contains(p.id())) {
             return None;
         }
         let ellipse = if self.ellipses.contains(p.id()) { drawn_ellipse(p.data()) } else { None };
@@ -1153,6 +1158,7 @@ impl Importer {
             std::mem::take(&mut self.events),
             std::mem::take(&mut self.foreign),
             std::mem::take(&mut self.ellipses),
+            std::mem::take(&mut self.unpainted),
             std::mem::take(&mut self.mixing),
             std::mem::take(&mut self.clip_paths),
             std::mem::take(&mut self.filter_sources),
@@ -1170,6 +1176,7 @@ impl Importer {
             self.events,
             self.foreign,
             self.ellipses,
+            self.unpainted,
             self.mixing,
             self.clip_paths,
             self.filter_sources,
@@ -1221,6 +1228,7 @@ mod tests {
             ellipses: HashSet::new(),
             mixing: HashSet::new(),
             clip_paths: HashSet::new(),
+            unpainted: HashSet::new(),
             blending: HashMap::new(),
             screen: 1.0,
             converted_nodes: 0,

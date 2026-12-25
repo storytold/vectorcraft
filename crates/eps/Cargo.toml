@@ -34,6 +34,8 @@ vectorcraft-pdf = { workspace = true }
 craft-pdf = { workspace = true }
 # The TIFF writer (previews) and PackBits, shared with raster export.
 vectorcraft-render = { workspace = true }
+# The settings of the Image Trace objects in `.ai` editing data.
+vectorcraft-trace = { workspace = true }
 kurbo = { workspace = true }
 image = { workspace = true }
 craft-image-codecs = { workspace = true }

@@ -866,7 +866,7 @@ impl Document {
     /// in ([`Self::adopt_pixels`]).
     pub fn reid(&mut self, node: &Node) -> Node {
         let mut n = node.clone();
-        n.id = self.alloc_id();
+        self.set_fresh_id(&mut n);
         // A copy of a symbol set keeps the Symbol Set Density recorded for its source, when the source
         // is this document's node with that id; a node from another document may share the id of an
         // unrelated set here.

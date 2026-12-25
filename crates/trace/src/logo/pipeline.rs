@@ -6,7 +6,8 @@ use super::march::{area2, contours};
 use super::outline::{Stats, Style, fit_outline};
 use super::palette::{WHITE_MIN, auto_palette, flat_fraction, fold_tones, parse_hex, unexplained_colours};
 use super::restore::RestoreParams;
-use super::unmix::{Px, Switched, count_ambiguous, unmix};
+use super::thin::{beside_strokes, thin_colours};
+use super::unmix::{Px, Switched, count_ambiguous, unmix, unmix_flat_areas};
 use crate::{Raster, TraceError, TraceParams, TraceResult, TracedPath};
 use craft_geom::{Anchor, AnchorKind, PathData, Point, SubPath};
 
@@ -323,36 +324,44 @@ fn keep_shape(s: &Shape, map: &ToSource, kept: &mut Vec<Kept>, anchors_made: &mu
 /// outline a smooth edge to find. Sources with plenty of blended edge pixels are left alone. The
 /// pixels that took another mix than their best one (`switched`) are judged by their best mix.
 fn soften_if_aliased(planes: &mut [Vec<f32>], switched: &Switched, w: usize, h: usize) -> bool {
-    let n = w * h;
-    let aliased = {
-        let at = |c: usize, i: usize| match switched.binary_search_by_key(&i, |&(j, _)| j) {
-            Ok(s) => switched.get(s).and_then(|(_, col)| col.get(c)).copied().unwrap_or(0.0),
-            Err(_) => plane_at(planes, c, i),
-        };
-        let dominant: Vec<usize> = (0..n).map(|i| (0..planes.len()).max_by(|&a, &b| at(a, i).total_cmp(&at(b, i))).unwrap_or(0)).collect();
-        let (mut boundary, mut blended) = (0usize, 0usize);
-        for y in 0..h {
-            for x in 0..w {
-                let i = y * w + x;
-                let d = dominant.get(i).copied().unwrap_or(0);
-                let strongest = (0..planes.len()).map(|c| at(c, i)).fold(0.0f32, f32::max);
-                if strongest < 0.9 {
-                    blended += 1;
-                }
-                let differs = |j: usize| dominant.get(j).is_some_and(|&o| o != d);
-                if (x + 1 < w && differs(i + 1)) || (y + 1 < h && differs(i + w)) {
-                    boundary += 1;
-                }
-            }
-        }
-        boundary > 0 && blended * 4 < boundary
-    };
+    let aliased = is_aliased(planes, switched, w, h);
     if aliased {
         for p in planes.iter_mut() {
             blur_plane(p, w, h, 0.8);
         }
     }
     aliased
+}
+
+/// Whether the planes come from a hard-edged source.
+fn is_aliased(planes: &[Vec<f32>], switched: &Switched, w: usize, h: usize) -> bool {
+    let at = |c: usize, i: usize| match switched.binary_search_by_key(&i, |&(j, _)| j) {
+        Ok(s) => switched.get(s).and_then(|(_, col)| col.get(c)).copied().unwrap_or(0.0),
+        Err(_) => plane_at(planes, c, i),
+    };
+    let dominant: Vec<usize> = (0..w * h).map(|i| (0..planes.len()).max_by(|&a, &b| at(a, i).total_cmp(&at(b, i))).unwrap_or(0)).collect();
+    let (mut boundary, mut blended) = (0usize, 0usize);
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let d = dominant.get(i).copied().unwrap_or(0);
+            let strongest = (0..planes.len()).map(|c| at(c, i)).fold(0.0f32, f32::max);
+            if strongest < 0.9 {
+                blended += 1;
+            }
+            let differs = |j: usize| dominant.get(j).is_some_and(|&o| o != d);
+            if (x + 1 < w && differs(i + 1)) || (y + 1 < h && differs(i + w)) {
+                boundary += 1;
+            }
+        }
+    }
+    boundary > 0 && blended * 4 < boundary
+}
+
+/// The same, for the planes of the colors in `palette`.
+fn is_aliased_in(palette: &[[u8; 3]], own_white: bool, pix: &[Px], w: usize, h: usize) -> bool {
+    let (planes, _, switched) = unmix(pix, w, h, &classes_for(palette, own_white));
+    is_aliased(&planes, &switched, w, h)
 }
 
 fn plane_at(planes: &[Vec<f32>], class: usize, i: usize) -> f32 {
@@ -431,6 +440,25 @@ thread_local! {
     pub(crate) static NAMED_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Adds the colours too small to be found at first to `palette`, thin strokes' up to `most` colours in
+/// all, and returns whether there were any but those, and how many (the last ones) are thin strokes'.
+fn add_small_colours(pix: &[Px], w: usize, h: usize, residual: &[f32], palette: &mut Vec<[u8; 3]>, most: usize) -> (bool, usize) {
+    // Some show up as pixels nothing explains.
+    let extra = unexplained_colours(pix, w, h, residual, palette);
+    let any = !extra.is_empty();
+    if any {
+        palette.extend(extra.into_iter().take(MAX_COLOURS.saturating_sub(palette.len())));
+        // (A colour nothing explained may be one more tone of a colour that is there.)
+        *palette = fold_tones(pix, std::mem::take(palette));
+    }
+    // A thin stroke has no flat run of pixels, so its color is found by the stroke's cross-section.
+    let room = most.min(MAX_COLOURS).saturating_sub(palette.len());
+    let thin = if room > 0 { thin_colours(pix, w, h, palette, room) } else { Vec::new() };
+    let strokes = thin.len();
+    palette.extend(thin);
+    (any, strokes)
+}
+
 /// Trace a flat-colour logo.
 pub(crate) fn trace_logo(img: &Raster, params: &TraceParams, max_anchors: usize) -> Result<TraceResult, TraceError> {
     let (w0, h0) = (img.width as usize, img.height as usize);
@@ -462,17 +490,23 @@ pub(crate) fn trace_logo(img: &Raster, params: &TraceParams, max_anchors: usize)
         (pix, w, h, factor) = working_copy(img, factor * 2);
     }
     let (mut planes, residual, switched) = unmix(&pix, w, h, &classes);
+    let mut soften = true;
     let (mut planes, mut switched) = if params.logo_colors.is_empty() && palette.len() < MAX_COLOURS {
-        // Colours too small to be found at first show up as pixels nothing explains: add them.
-        let extra = unexplained_colours(&pix, w, h, &residual, &palette);
-        if extra.is_empty() {
+        let (any, strokes) = add_small_colours(&pix, w, h, &residual, &mut palette, params.colors as usize);
+        if any || strokes > 0 {
+            let (known, thin) = palette.split_at(palette.len() - strokes);
+            // (A stroke a pixel wide is lost in the blur, so its color alone does not call for it.)
+            soften = match (any, thin.is_empty()) {
+                (_, true) => true,
+                (false, false) => is_aliased(&planes, &switched, w, h),
+                (true, false) => is_aliased_in(known, own_white, &pix, w, h),
+            };
+            classes = classes_for(&palette, own_white);
+            let (mut planes, _, switched) = unmix(&pix, w, h, &classes);
+            let beside = beside_strokes(&pix, w, h, known, thin);
+            unmix_flat_areas(&mut planes, &pix, (w, h), &classes, known.len()..palette.len(), beside.as_deref());
             (planes, switched)
         } else {
-            palette.extend(extra.into_iter().take(MAX_COLOURS - palette.len()));
-            // (A colour nothing explained may be one more tone of a colour that is there.)
-            palette = fold_tones(&pix, palette);
-            classes = classes_for(&palette, own_white);
-            let (planes, _, switched) = unmix(&pix, w, h, &classes);
             (planes, switched)
         }
     } else {
@@ -498,7 +532,7 @@ pub(crate) fn trace_logo(img: &Raster, params: &TraceParams, max_anchors: usize)
     }
     // Without a white class, `white` is an index no class has.
     let (white, transparent) = if own_white { (palette.len(), palette.len() + 1) } else { (usize::MAX, palette.len()) };
-    let aliased = soften_if_aliased(&mut planes, &switched, w, h);
+    let aliased = soften && soften_if_aliased(&mut planes, &switched, w, h);
     if own_white {
         fill_knockouts(&mut planes, w, h, white, transparent);
     }
