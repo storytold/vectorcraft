@@ -588,6 +588,23 @@ fn a_click_and_the_preview_bounds_follow_the_groups_own_effect() {
     assert!((drawn.y0 - own.y0 - 20.0).abs() < 0.01 && (drawn.y1 - own.y1 - 20.0).abs() < 0.01, "{own:?} {drawn:?}");
 }
 
+/// A Transform turns the group around the middle of the box that holds its art and the shadow listed
+/// before the Transform, here (50, 60), and a click takes the object on top in the turned art.
+#[test]
+fn a_click_follows_a_turn_around_the_art_and_its_shadow() {
+    let mut s = session();
+    let (g, a, b) = intertwined(&mut s);
+    arrange(&mut s, json!({"at": [50, 30]}));
+    for (effect, params) in [("stylize.dropShadow", json!({"x": 0, "y": 20, "blur": 0})), ("distort.transform", json!({"rotate": 180}))] {
+        select(&mut s, &[g]);
+        s.execute("effect.apply", &json!({"effect": effect, "item": null, "params": params})).unwrap();
+    }
+    let r = render(&s);
+    assert!(red(&r, 50, 90) && blue(&r, 50, 50), "the rings are turned around y 60");
+    assert_eq!(hit(&s, 50.0, 90.0), Some(a), "A is on top in the raised part");
+    assert_eq!(hit(&s, 50.0, 50.0), Some(b), "B is on top elsewhere");
+}
+
 /// Use Preview Bounds measures the shadows of an Intertwine group that its own Transform moves where
 /// they are drawn, as on the plain group of its art: a Drop Shadow of the group and one of an object
 /// in it. With a 3D effect, the shadow of the group falls from the box it is measured by without one.

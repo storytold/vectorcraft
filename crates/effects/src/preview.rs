@@ -2803,14 +2803,18 @@ fn unstroked(clip: &Node) -> Node {
 
 /// Intertwine group `n` of `children` as a plain group of its art with its visible geometry effects
 /// and every raised part under the ids of the member it is drawn from
-/// ([`vectorcraft_doc::intertwine::expand_keeping_ids`]).
+/// ([`vectorcraft_doc::intertwine::expand_keeping_ids`]). A Transform effect keeps the reference point
+/// that the raster effects listed before it give ([`crate::raster::pin_list`]).
 fn intertwine_group(n: &Node, children: &[Arc<Node>]) -> Node {
     let art = vectorcraft_doc::intertwine::expand_keeping_ids(children).into_iter().map(Arc::new).collect();
     let mut group = Node::group(n.id, art);
     group.visible = n.visible;
     (group.opacity, group.blend, group.isolate) = (n.opacity, n.blend, n.isolate);
     group.extras_mut().mask = n.extras().mask.clone();
-    group.appearance.effects = geometry_effects(n).into_iter().cloned().collect();
+    let mut effects = n.appearance.effects.clone();
+    crate::raster::pin_list(&mut effects);
+    effects.retain(|e| e.visible && crate::is_geometry(&e.id));
+    group.appearance.effects = effects;
     group
 }
 
