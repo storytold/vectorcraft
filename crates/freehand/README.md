@@ -20,6 +20,7 @@ per inch, with every transform composed. It does not write FreeHand files.
 | Linear gradients (`TaperedFillX` with a stop list) and radial gradients (`RadialFillX`) | linear and radial gradients, when a shown object uses them |
 | Text blocks (`TextColumn`, `TextInPath`) | text, best effort: string, font name, size, box, orientation, scale and colour |
 | Text on a path (`TFOnPath`), in versions 9 to 11 | type on a path, from the start of the path its property `0x13D1` names, with the same text attributes. The path is taken through the text's own transform |
+| Blends of two objects (`NewBlend`) or two groups (`MultiBlend`) with 1 to 1000 evenly spaced steps | live blends with that number of steps. The file does not store the art of the steps. VectorCraft draws them by its own rules, so a step can differ from the one FreeHand draws. As in a new VectorCraft blend, translucent steps do not show through each other |
 | Symbol instances | the symbol's artwork, with the instance matrix |
 | Placed images whose file is stored in the drawing (`ImageImport`) | embedded images, with their size, scale, rotation, skew and reflection. The picture keeps its own colors: a color given to a black-and-white or gray image is left off, with a warning. A photo's orientation tag does not turn it in its box, which is VectorCraft's own rule |
 
@@ -41,8 +42,12 @@ invert). Conic gradients become linear. Contour gradients become radial. Tapered
 without a stop list become linear. A content fill (the `contents` paint, a drawing used as a
 fill) becomes a clip group: the shape clips that drawing, and a stroke on the shape is kept.
 When the referenced art is missing or empty, the shape stays and one warning is recorded. A
-zero id is no paint. Blends, those of groups (`MultiBlend`) included, open as the objects they
-blend. The steps in between are not stored, and are left out with a warning.
+zero id is no paint. A blend opens as the objects it blends, without its steps and with a warning,
+when it has more than two objects, when its objects are not made of the same paths, compound paths
+and groups in the same order, when a compound path has more subpaths in one object than in the
+other, when an object holds text, an image or a blend, when its first or last step is not spaced
+like the others, when it has more than 1000 steps, when it is nested deeper than a VectorCraft
+document allows, or when its steps are past the safety limit.
 Arrowheads are left off: `ArrowPath` has a known size and is a closed cubic, and the description
 does not say how that art is placed, scaled or rotated onto the stroke. Brushes, envelopes,
 perspective, extrusion, shadows, glows and other filters are not applied. Guides are not drawn.
@@ -75,6 +80,14 @@ FreeHand 1 (`acf3`), 2 (`FHD2`), 3 (`FH31`), 4 and 5 (`AGD1`), 7 (`AGD2`), the `
 files that begin `ALDUS LZW`. The error names the version and says VectorCraft opens FreeHand 8
 to MX (11). A `FreeHand10` or `FreeHand11` text with no `AGD` header is recognised and reported
 as cut off in the header. The optional `0x1C` chunk wrapper is followed until the `AGD` header.
+
+A drawing in a MacBinary file (a 128-byte header, the data fork, then the resource fork) opens
+from its data fork. The header must be valid: bytes 0, 74 and 82 are zero, the name has 1 to 63
+bytes, the data fork is not empty, and the MacBinary II checksum matches or, in a MacBinary I
+file, everything from byte 99 on is zero. The drawing or its chunk wrapper must start right after
+the header. The resource fork is not read. A `FreeHand10` or `FreeHand11` text in the header's
+file name does not make a file FreeHand, even when the checksum or the length is wrong.
+
 When a PICT frame is also present, the engine tries FreeHand first only for a supported
 block with a dictionary and a nonempty record list. If decoding fails within the input
 limit, it tries the PICT frame. Open and Place report the format that actually loaded.
@@ -123,7 +136,7 @@ is not.
 ## Provenance and clean-room
 
 FreeHand has no file-format specification we can use. The initial reader was built from a
-written description of the format. Later FreeHand 9, 10 and MX compatibility adjustments were
+written description of the format. Later FreeHand 8, 9, 10 and MX compatibility adjustments were
 checked by inspecting existing files locally. All fixtures checked into this repository are synthetic.
 
 * **No FreeHand or Adobe software.** FreeHand and Adobe applications were never downloaded,
@@ -135,8 +148,16 @@ checked by inspecting existing files locally. All fixtures checked into this rep
   `85ac573dae4dd4569dc4ad2e12b3a4b80fb4a5c2`) and re-described in our own words before this Rust
   was written. No code was translated or copied.
 * **Checked locally, not committed.** The reader was checked against FreeHand 9 and 10 files and a
-  collection of MX files their owners supplied for local testing. Those files are not in this
-  repository.
+  collection of MX files their owners supplied for local testing. The record sizes of version 8 were
+  checked against one drawing copied as clipboard data. Those files are not in this repository.
+* **MacBinary files.** The header is a public format, and nothing about it is specific to
+  FreeHand. It was checked against 16 MX files stored with MacBinary II headers. No drawing with a
+  MacBinary I header was available to check.
+* **Attribute lists in version 8.** `ElemPropLst` and `StylePropLst` start with the number of pairs
+  there is room for, then the number of pairs, as in version 9. The reference leaves the first number
+  out of version 8. It comes from a drawing copied as FreeHand 8 clipboard data, whose 79 records line up
+  only with it. All of that drawing's lists are full. The room left in a list that is not full is
+  skipped, as it is in the other version 8 lists, but no such list was available to check.
 * **Placed images.** The record layout, version 8 included, is in the same reference. It was
   checked against placed bitmaps in FreeHand 9, 10 and MX files. No version 8 file with a placed
   image was available to check.
@@ -146,6 +167,12 @@ checked by inspecting existing files locally. All fixtures checked into this rep
   69 `NewBlend` records of two more FreeHand 9 files and a FreeHand 10 file, the last two lists
   repeat the paths of the first and the last object, with the same boxes and paint. No version 8
   or MX file with a blend was available to check.
+* **Steps of blends.** The reference does not describe the bytes after the lists. In all 71 of
+  those blends they start with a number, four zero bytes, and two percentages in 16.16 fixed point.
+  The percentages are where the first and the last of that many evenly spaced steps sit. That
+  holds for each of the six numbers in the files: 1, 6, 13, 18, 20 and 25. The number is used only
+  when the percentages agree with it. Every blend that was checked has evenly spaced steps between
+  two paths, or between two groups with the same number of paths.
 
 ## Validation
 
@@ -190,7 +217,11 @@ skips. Each inherited or nested style visit spends one unit, and attribute lists
 their length before traversal. Local text frames, font properties and graphic style pairs
 are decoded once per source record. Each instance keeps its transform and overrides.
 A compound path's children spend the same object budget and the same geometry budget
-as any other path, before their points are allocated. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,
+as any other path, before their points are allocated. The blends of one
+drawing may make 100_000 steps in all. Their art has an allowance as large as the segment limit.
+Each step counts its objects, the subpaths, segments, gradient stops and dash lengths of the two
+objects it goes between, and the work of giving two paths the same number of segments and of
+choosing where two closed ones start. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,
 run metadata and storage needed to resolve UTF-16 offsets. A spent budget keeps the runs
 already read. The files of placed images share 256 MiB when they are joined from their pieces, or the
 size of all the pieces stored in the drawing when that is larger. A

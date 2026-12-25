@@ -1064,7 +1064,12 @@ fn an_in_rip_pdf_page_converts_brush_art_with_the_other_art() {
     // Colors of the fill, the brush's own art and the brush that paints with the stroke's color.
     let painted = |preserve: bool| {
         let color = json!({"profile": vectorcraft_color::cms::FOGRA51_CMYK, "preserveNumbers": preserve});
-        let report = job(&d, json!({"color": color, "output": {"mode": "inRipSeparations"}}));
+        // On paper the size of the artboard, the art stands where the document has it.
+        let paper = json!({
+            "media": "custom", "width": 200, "height": 100, "autoRotate": false,
+            "color": color, "output": {"mode": "inRipSeparations"}
+        });
+        let report = job(&d, paper);
         let page = pages(&report.bytes).remove(0).1;
         [20.0, 50.0, 80.0].map(|y| {
             let (_, paint) = page.iter().find(|(r, _)| r.y0 <= y && y <= r.y1).unwrap_or_else(|| panic!("no art at {y}: {page:?}"));
@@ -1532,6 +1537,28 @@ fn a_missing_pattern_puts_no_ink_on_separations() {
     assert_eq!(missing_pattern_warnings(&plates), (true, false), "{:?}", plates.warnings);
 }
 
+/// A missing pattern in the tile of a scaled pattern is left out of plates too, whether the scaled
+/// one is written as a tiling pattern or as tile instances.
+#[test]
+fn a_missing_pattern_in_a_tile_puts_no_ink_on_separations() {
+    let missing = Paint::Pattern { pattern: "gone".into(), xf: craft_geom::Affine::IDENTITY };
+    let square = |side: f64, fill: Paint| {
+        Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::basic(fill, Paint::None, 0.0))
+    };
+    // The second placement is past the PDF number limits, a whole number of tiles away.
+    for at in [0.0, 2e9] {
+        let xf = craft_geom::Affine::translate((at, 0.0)) * craft_geom::Affine::scale(4.0);
+        let mut d = over_cyan(vec![square(80.0, Paint::Pattern { pattern: "Tile".into(), xf })]);
+        let mut tile = vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(square(5.0, missing.clone()))]);
+        tile.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        d.patterns.push(tile);
+        for (settings, expected) in [(json!({}), (false, true)), (json!({"output": {"mode": "separations"}}), (true, false))] {
+            let r = job(&d, settings);
+            assert_eq!(missing_pattern_warnings(&r), expected, "placed at {at}: {:?}", r.warnings);
+        }
+    }
+}
+
 /// A color glyph paints itself, so it prints on every plate when its characters' fill is a missing
 /// pattern.
 #[test]
@@ -1886,6 +1913,29 @@ fn separations_use_the_cmyk_profile_assigned_to_the_document() {
     assert!(working > 0.0, "the working CMYK profile separates grey into four inks: cyan {working}");
     d.color_profiles.cmyk = Some(vectorcraft_color::cms::DEVICE_CMYK.into());
     assert_eq!(cyan(&d), 0.0, "Device CMYK puts a neutral grey on the black plate only");
+}
+
+#[test]
+fn composite_print_converts_with_the_retained_printer_profile() {
+    use vectorcraft_color::cms;
+
+    let d = doc(100.0, 100.0, &[(Rect::new(10.0, 10.0, 90.0, 90.0), rgb(1.0, 0.0, 0.0))]);
+    let name = "PDF Print Test Printer";
+    let register = |builtin| cms::register_icc(&cms::icc_bytes(builtin).unwrap(), Some(name.into())).unwrap();
+    let settings = json!({"color": {"profile": name, "preserveNumbers": false}});
+    cms::with_active(Arc::new(cms::Cms::default()), || {
+        register(cms::DISPLAY_P3);
+        let before = pages(&job(&d, settings.clone()).bytes);
+        let retained = cms::RetainedProfile::resolve(name).unwrap();
+
+        register(cms::SRGB);
+        let replacement = pages(&job(&d, settings.clone()).bytes);
+        let deferred = cms::RetainedProfile::with_lookups(vec![retained], || pages(&job(&d, settings).bytes));
+        assert!(cms::unregister_icc(name));
+
+        assert_ne!(before, replacement, "the two profiles produce different output colors");
+        assert_eq!(deferred, before, "the job converts with the original profile");
+    });
 }
 
 /// PDF print embeds font subsets (where the font's license allows it) whatever Fonts says: None

@@ -32,7 +32,7 @@ pub fn export_with_warnings(letters: &Letters, family: &str, pairs: &str, format
     let family = family.trim();
     for (&ch, (path, _)) in letters.iter() {
         if !path.is_finite() || (path.area() == 0. && !crate::font_design::has_fill(path).map_err(|error| format!("{error}\n{ch}"))?) {
-            return Err(format!("Draw a closed path with a nonzero fill area on each mapped artboard.\n{ch}"));
+            return Err(crate::font_design::empty_glyph(ch));
         }
     }
     let mut warnings = Vec::new();

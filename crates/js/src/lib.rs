@@ -10,8 +10,8 @@
 //! literals that are not valid) gives a [`SyntaxError`] with its line and column.
 //!
 //! With [`Options::preprocessor_lines`], the lexer also reads the preprocessor lines scripts begin
-//! with (`#include`, `#includepath`, `#script`, `#strict`, `#target`, `#targetengine`) into
-//! [`Directive`]s. They are kept in [`Program::directives`] and never run.
+//! with (`#engine`, `#include`, `#includepath`, `#script`, `#strict`, `#target`, `#targetengine`)
+//! into [`Directive`]s. They are kept in [`Program::directives`] and never run.
 //!
 //! The lexer reads the source as UTF-16 code units, as JavaScript does: columns and spans count
 //! code units. Nesting is counted: input nested deeper than [`Options::max_depth`] gives a
@@ -178,6 +178,7 @@ pub use ast::{
     Property, PropertyKey, PropertyValue, Stmt, StmtId, SwitchCase, TemplatePiece, UnaryOp, UpdateOp, VarDecl, XmlNamePart, XmlPart, XmlQualifier,
 };
 pub use builtins::extensions::Localization;
+pub use chars::is_identifier_name;
 pub use error::{SyntaxError, TOO_DEEP, TOO_LONG};
 pub use file_classes::{FOLDER_REF_KEY, file_ref, folder_ref};
 pub use host::{Arg, CallSite, Data, DataLimits, HostError, HostFunction, HostItem, ScriptItem, SiteFunction};
