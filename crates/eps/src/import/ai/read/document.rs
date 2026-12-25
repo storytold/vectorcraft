@@ -2,7 +2,6 @@ use super::super::brush;
 use super::art::{SymbolPdfs, element_name, join_and, sane};
 use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
-use super::masks::copy_weight;
 use super::ops::appearance_from_art_style;
 use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain};
 use super::{
@@ -1328,7 +1327,7 @@ impl<'a> Reader<'a> {
                 {
                     Arc::make_mut(&mut value.art).extras_mut().compact_unlinked_mask = true;
                 }
-                self.count_linked_frames(|| copy_weight(&value.art, 1, &|_| 0))?;
+                self.count_linked_frames(|r| r.copy_weight(&value.art, 1))?;
                 // An image's alpha channel is its opacity mask already: that mask's art takes this one,
                 // so both cover the image.
                 let alpha_masked = self.last_object().map(|n| n.id).is_some_and(|id| self.alpha_masked.contains(&id));
@@ -1363,7 +1362,7 @@ impl<'a> Reader<'a> {
             && let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. }))
         {
             n.extras_mut().wrap = Some(wrap);
-            self.count_linked_frames(|| 1)?;
+            self.count_linked_frames(|_| 1)?;
             self.each_linked_frame(|n| n.extras_mut().wrap = Some(wrap));
         }
         // The object's XML id, which the variable library's bindings name it by. One of an object that

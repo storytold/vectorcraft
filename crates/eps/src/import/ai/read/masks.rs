@@ -79,6 +79,12 @@ pub(super) fn copy_weight(art: &Node, areas: usize, beside: &dyn Fn(NodeId) -> u
     weight
 }
 
+/// What a copy of `art` holds ([`copy_weight`]), with the look that `looks` has for each object in it, which can come in in
+/// the object's place ([`Reader::masked_looks`]).
+pub(super) fn weight_with_looks(art: &Node, looks: &std::collections::BTreeMap<NodeId, Node>) -> usize {
+    copy_weight(art, 1, &|id| looks.get(&id).map_or(0, |look| copy_weight(look, 1, &|_| 0)))
+}
+
 /// Where what is read next goes in `f`: its place among the children, and that of the first clipping path from there on
 /// among the frame's `clips`.
 fn masked_from(f: &Frame) -> (usize, usize) {
@@ -90,13 +96,15 @@ impl Reader<'_> {
     /// Count what a dictionary puts on every frame of the linked type just read ([`Reader::each_linked_frame`]) toward the
     /// objects read: `weight` for each frame after the first. The frames share an opacity mask's art, but whatever walks
     /// the document reads it for each of them, and moving it or giving it new ids makes a copy for each, so it weighs what
-    /// a copy holds ([`copy_weight`]). An error past the limit of objects.
-    pub(super) fn count_linked_frames(&mut self, weight: impl FnOnce() -> usize) -> Result<(), String> {
+    /// a copy holds ([`Self::copy_weight`]), the looks kept for its objects and its type included. An error past the limit of
+    /// objects.
+    pub(super) fn count_linked_frames(&mut self, weight: impl FnOnce(&Self) -> usize) -> Result<(), String> {
         let others = self.other_linked_frames().len();
         if others == 0 {
             return Ok(());
         }
-        self.count_copies(weight().saturating_mul(others))
+        let weight = weight(self);
+        self.count_copies(weight.saturating_mul(others))
     }
 
     /// Count copies that hold `weight` ([`copy_weight`]) toward the objects read. An error past the limit of objects, where

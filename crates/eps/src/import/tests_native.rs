@@ -13060,6 +13060,20 @@ fn type_with_aligned_dashes_in_an_opacity_mask_keeps_its_knockout() {
     }
 }
 
+/// Type whose own state block sets a knockout, over a half opaque look whose block sets none, has none once
+/// it is live as the mask's art: the transparency is the look's.
+#[test]
+fn type_with_aligned_dashes_takes_the_knockout_of_its_half_opaque_look() {
+    let art = dashed_in_mask(0, &dashed_type_look(2.0, aligned_dashes()), false, "");
+    let faded = art.replacen("9 () XW\n", "0 0.5 0 2 0 Xy\n0 0 Xd\n6 () XW\n", 1);
+    let object = faded.replacen(&text_object(0), &format!("{}0 1 0 1 0 Xy\n", text_object(0)), 1);
+    assert!(object.contains("0 0.5 0 2 0 Xy\n") && object.contains(";\n0 1 0 1 0 Xy\n"), "{object}");
+    let (masks, _) = dashed_masks(&masked_by(&object));
+    let [mask] = masks.as_slice() else { panic!("{masks:#?}") };
+    assert_dashed_mask(mask, true, 0.5);
+    assert_eq!(mask.knockout, vectorcraft_doc::Knockout::Neutral);
+}
+
 /// Locked type in a mask opens live and locked as the mask's art, and stays locked over a look that it
 /// doesn't draw as. So does type with a half opaque look.
 #[test]
