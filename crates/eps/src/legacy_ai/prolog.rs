@@ -47,7 +47,7 @@ pub(crate) const PROCSET: &str = "VectorCraft_Legacy 1 0";
 /// designs, are skipped. The page trailer's
 /// `annotatepage` (§3, Script Setup: `gsave annotatepage grestore showpage`) marks nothing.
 pub(super) const PROLOG: &str = "%%BeginResource: procset VectorCraft_Legacy 1 0
-/VCLegacy 112 dict def
+/VCLegacy 128 dict def
 VCLegacy begin
 /bd {bind def} bind def
 % State: the fill and stroke colours (procedures that set them), their overprints, the fill rule,
@@ -78,8 +78,8 @@ VCLegacy begin
 /H {} bd /h {closepath} bd /W {/_w true def} bd
 /A {pop} bd
 /* {pop _g {newpath /_g false def} {/_g true def} ifelse} bd
-% Colours (5.4): fill and stroke colours, overprints; a custom colour as its CMYK equivalent at
-% its tint (tint 0 is the full colour).
+% Colours (5.4): fill and stroke colours, overprints; a CMYK custom colour as its CMYK equivalent
+% at its tint (tint 0 is the full colour).
 /g {/setgray load 2 array astore cvx /_fc exch def} bd
 /G {/setgray load 2 array astore cvx /_sc exch def} bd
 /k {/setcmykcolor load 5 array astore cvx /_fc exch def} bd
@@ -88,6 +88,9 @@ VCLegacy begin
 /XA {/setrgbcolor load 4 array astore cvx /_sc exch def} bd
 /_tint {1 exch sub /_t exch def pop 4 {_t mul 4 1 roll} repeat} bd
 /x {_tint k} bd /X {_tint K} bd
+% An RGB custom colour (type 1) at its tint, mixed toward white.
+/_rgbtint {pop 1 exch sub /_t exch def pop 3 {1 exch sub _t mul 1 exch sub 3 1 roll} repeat} bd
+/Xx {_rgbtint Xa} bd /XX {_rgbtint XA} bd
 /O {1 eq /_fo exch def} bd /R {1 eq /_so exch def} bd
 /w {setlinewidth} bd /J {setlinecap} bd /j {setlinejoin} bd /M {setmiterlimit} bd /d {setdash} bd
 % Gradients (3.5): definitions are skipped; an instance fills with the colour set before it

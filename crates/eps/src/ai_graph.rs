@@ -31,23 +31,23 @@
 mod designs;
 mod labels;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fmt::Write;
 
-use craft_geom::{Affine, Rect, SubPath};
+use craft_geom::{Affine, PathData, Rect, SubPath};
 use kurbo::{ParamCurve, PathSeg, Point, Shape, Vec2};
-use vectorcraft_color::{BlendMode, Paint};
+use vectorcraft_color::{BlendMode, GradientKind, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, FillLayer, GraphKind, GraphSpec, LabelRows, LineCap, LineJoin,
-    MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, Node, NodeId, NodeKind, PiePosition, PieSort, SERIES_LINE_WIDTH, SeriesPaint,
-    StrokeLayer, TickLength, ValueAxisSide, default_series_color, graph::graph_art_without_type,
+    Appearance, AppearanceItem, DEFAULT_FILLED_LINE_WIDTH, Dash, Document, FILLED_LINE_OUTLINE_WIDTH, FillLayer, GraphKind, GraphSpec, LabelRows,
+    LineCap, LineJoin, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, Node, NodeId, NodeKind, PiePosition, PieSort,
+    SERIES_LINE_WIDTH, SeriesPaint, SeriesStrokeStyle, StrokeAlign, StrokeLayer, TextObject, TickLength, ValueAxisSide, default_series_color,
+    graph::graph_art_without_type,
 };
-use vectorcraft_effects::stroke;
 
 pub(crate) use self::designs::{Copies, Designs, definition, draws_design, framed_by};
 pub(crate) use self::labels::{CATEGORIES, LEGEND, PerKind, VALUES, drawn_styles};
-use crate::ai_ops::as_written;
+use crate::ai_ops::{as_written, plain_stroke};
 use crate::ps;
 
 /// Most cells of a graph's table, its label row and column included.
@@ -141,9 +141,10 @@ pub(crate) const END: &str = "%_GS";
 /// The records of graph `n` (a group holding [`vectorcraft_doc::NodeExtras::graph`]), its art written
 /// through `to_art` and its graph designs those of `designs`; `None` when the reader would not read
 /// them back as the same graph. They take the graph's copies of its designs from what the file's graphs
-/// may draw: a writer that doesn't use them gives those back ([`Designs::give_back`]). `editing`: they go
-/// in the editing data, which keeps the art's opacity.
-pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, editing: bool) -> Option<Records> {
+/// may draw: a writer that doesn't use them gives those back ([`Designs::give_back`]). `kept_instances`:
+/// for the editing data, which keeps the art's opacity, the symbol instances in `n` that stay instances
+/// there, where the graph keeps a stroke for its axis lines; `None` for the version 7 form, which has none.
+pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, kept_instances: Option<&HashSet<NodeId>>) -> Option<Records> {
     let g = n.extras().graph.as_deref()?;
     let NodeKind::Group { children, clip: false } = &n.kind else { return None };
     (n.visible && n.extras().mask.is_none() && all_shown(n)).then_some(())?;
@@ -191,7 +192,7 @@ pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, editing: 
     } else {
         // Lines on each side of the plot are on its edges after half a turn too, which the records don't give.
         (g.angle.abs() < 90.0 && draws_axes(n, r, edges)).then_some(())?;
-        (!draws_any(n, r, edges_without_axis(g), &|c| c.extras().series_index.is_some())).then_some(())?;
+        (!draws_any(n, r, edges_without_axis(g, series), &|c| c.extras().series_index.is_some())).then_some(())?;
         let placed = n.geometric_bounds()?;
         (r.x0 >= placed.x0 - EDGE && r.y0 >= placed.y0 - EDGE && r.x1 <= placed.x1 + EDGE && r.y1 <= placed.y1 + EDGE).then_some(())?;
     }
@@ -199,6 +200,8 @@ pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, editing: 
         None => None,
         Some(rows) => {
             let (paint, width) = kept_axis_line(rows)?;
+            // Art made of an object may hold lines the reader would take for axis lines.
+            made_art_has_no_lines(designs.document(), n, kept_instances).then_some(())?;
             // The version 7 form has no opacity, so a drop shadow's lines read back solid and count. The
             // current form keeps it, and the reader takes no stroke from a see-through group or line.
             let kept = (paint.clone(), width);
@@ -207,7 +210,7 @@ pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, editing: 
             let art = outlined.as_ref().unwrap_or(n);
             let drawn =
                 |counts: &dyn Fn(&Node) -> bool| axis_stroke(art, (r, edges), &|c| c.extras().series_index.is_some(), counts).as_ref() == Some(&kept);
-            (g.kind != GraphKind::Pie && drawn(&|c| c.visible) && (!editing || drawn(&as_drawn))).then_some(())?;
+            (g.kind != GraphKind::Pie && drawn(&|c| c.visible) && (kept_instances.is_none() || drawn(&as_drawn))).then_some(())?;
             Some((paint, width, g.kind == GraphKind::Scatter))
         }
     };
@@ -351,18 +354,13 @@ impl Edges {
         self.with(needed) == self
     }
 
-    /// Whether these and `other` share an edge.
-    fn meet(self, other: Self) -> bool {
-        (self.left && other.left) || (self.right && other.right) || (self.bottom && other.bottom)
-    }
-
-    /// Those of these edges of plot `plot`, along which path `n` has a line, whose line `window` doesn't hide
-    /// whole ([`members`]).
-    pub(crate) fn shown(self, n: &Node, plot: Rect, window: Rect) -> Self {
+    /// Those of these edges of plot `plot`, along which path `n` has a line, whose line `window` surely shows a
+    /// part of ([`surely_shows`]).
+    pub(crate) fn shown(self, n: &Node, plot: Rect, window: Window) -> Self {
         if self == Self::default() || window == UNCLIPPED {
             return self;
         }
-        let shows = shows_in(n, window);
+        let shows = surely_shows(n, window);
         let line = |x0: f64, y0: f64, x1: f64, y1: f64| shows(Rect::new(x0, y0, x1, y1));
         Self {
             left: self.left && line(plot.x0, plot.y0, plot.x0, plot.y1),
@@ -372,38 +370,132 @@ impl Edges {
     }
 }
 
-/// The window of art that no clip group cuts ([`members`]).
-pub(crate) const UNCLIPPED: Rect = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
+/// Where the clip groups around an object let it show ([`members`]).
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Window {
+    /// The box around all of it: nothing shows outside.
+    around: Rect,
+    /// A box in it that is shown whole. Empty when one of the regions isn't known to be a rectangle.
+    whole: Rect,
+}
 
-/// Whether the strokes of path `n` paint something inside `window` along a level or upright line of it, given by
-/// its box: as far beside the line as they are wide, and no farther than they paint past the whole path.
-fn shows_in(n: &Node, window: Rect) -> impl Fn(Rect) -> bool {
+/// The window of art that no clip group cuts ([`members`]).
+pub(crate) const UNCLIPPED: Window = {
+    let all = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
+    Window { around: all, whole: all }
+};
+
+/// Whether the strokes of path `n` may paint something inside `window` along a level or upright line of it, given
+/// by its box: as far beside the line as they are wide, no farther than they paint past the whole path, and
+/// over the miter spikes at the line's ends.
+fn may_show(n: &Node, window: Window) -> impl Fn(Rect) -> bool {
     let wide = |s: &StrokeLayer| (s.body(true).0.max(s.body(false).0) * s.profile_max()).max(s.arrow_reach()) + s.paint.contour_outset();
     let reach = n.appearance.painted_strokes().map(wide).fold(EDGE, f64::max);
     let painted = n.visual_bounds();
+    let shows = move |b: Rect| {
+        let b = b.inflate(reach, reach);
+        in_window(painted.map_or(b, |p| b.intersect(p)), window.around)
+    };
+    // The corners whose spike the window may show.
+    let mut spiked = vec![];
+    if let NodeKind::Path { path, .. } = &n.kind {
+        for sp in &path.subpaths {
+            for (a, b) in joints(sp) {
+                let tips = n.appearance.painted_strokes().filter_map(|s| s.miter_tip(sp.closed, &a, &b));
+                let corner = a.end();
+                if tips.map(|tip| Rect::from_points(corner, tip)).any(shows) {
+                    spiked.push(corner);
+                }
+            }
+        }
+    }
     move |line| {
-        let line = line.inflate(reach, reach);
-        in_window(painted.map_or(line, |p| line.intersect(p)), window)
+        let ends = line.inflate(EDGE, EDGE);
+        shows(line) || spiked.iter().any(|p| ends.contains(*p))
     }
 }
 
-/// The members of `n`, itself shown inside `window`, each with the box it is shown inside: for the art of a
-/// clip group, the part of `window` in the box of the region its clipping path gives, whatever the region's
-/// outline, and an empty box when it gives none. A clipping object that isn't a path cuts nothing off `window`
-/// here.
-pub(crate) fn members(n: &Node, window: Rect) -> impl Iterator<Item = (&Node, Rect)> {
+/// The segments of `sp` with length that meet at each of its corners, the one that ends there first.
+fn joints(sp: &SubPath) -> Vec<(PathSeg, PathSeg)> {
+    let mut bp = kurbo::BezPath::new();
+    sp.to_bezpath_into(&mut bp);
+    let segs: Vec<PathSeg> = bp.segments().filter(|seg| !matches!(seg, PathSeg::Line(l) if l.p0 == l.p1)).collect();
+    let closing = segs.last().copied().zip(segs.first().copied()).filter(|_| sp.closed && segs.len() > 1);
+    segs.iter().copied().zip(segs.iter().skip(1).copied()).chain(closing).collect()
+}
+
+/// Whether the strokes of path `n` surely paint something inside `window` along a level or upright line of it,
+/// given by its box: half as wide as a centered stroke of one width on each side of the line, the line alone for
+/// any other stroke, and nothing past the line's ends, where its cap or join may leave the window empty. A dashed
+/// stroke may have a gap in a window around a part of the line, so it needs all of the line's length in it.
+fn surely_shows(n: &Node, window: Window) -> impl Fn(Rect) -> bool {
+    let seen = |s: &&StrokeLayer| s.opacity > 0.0 && s.width > 0.0 && s.width.is_finite();
+    let half = |s: &StrokeLayer| if s.align == StrokeAlign::Center && s.profile.is_none() { s.width / 2.0 } else { 0.0 };
+    // Half the width of each stroke, and whether it is dashed.
+    let dashed = |s: &StrokeLayer| s.dash.as_ref().is_some_and(Dash::is_dashed);
+    let strokes: Vec<(f64, bool)> = n.appearance.painted_strokes().filter(seen).map(|s| (half(s), dashed(s))).collect();
+    move |line| {
+        let (level, w) = (line.width() > line.height(), window.whole);
+        strokes.iter().any(|&(half, dashed)| {
+            let b = if level { line.inflate(0.0, half) } else { line.inflate(half, 0.0) };
+            let long = if level { w.x0 <= b.x0 && b.x1 <= w.x1 } else { w.y0 <= b.y0 && b.y1 <= w.y1 };
+            // A line with no width inside the window counts too.
+            let meets = w.x0 < w.x1 && w.y0 < w.y1 && b.x0 < w.x1 && w.x0 < b.x1 && b.y0 < w.y1 && w.y0 < b.y1;
+            meets && (long || !dashed)
+        })
+    }
+}
+
+/// Whether the region inside `path` is the whole box around it, `b`: one outline of level and upright lines along
+/// the box's sides that goes around it once.
+fn is_whole_box(path: &kurbo::BezPath, b: Rect) -> bool {
+    // A region is closed also where its path isn't.
+    let mut path = path.clone();
+    if !matches!(path.elements().last(), None | Some(kurbo::PathEl::ClosePath)) {
+        path.close_path();
+    }
+    let near = |v: f64, sides: [f64; 2]| sides.iter().any(|s| (v - s).abs() <= EDGE);
+    let along = |s: PathSeg| match s {
+        PathSeg::Line(l) => {
+            let upright = (l.p0.x - l.p1.x).abs() <= EDGE && near(l.p0.x, [b.x0, b.x1]);
+            upright || ((l.p0.y - l.p1.y).abs() <= EDGE && near(l.p0.y, [b.y0, b.y1]))
+        }
+        _ => false,
+    };
+    let outlines = path.elements().iter().filter(|e| matches!(e, kurbo::PathEl::MoveTo(_))).count();
+    outlines == 1 && path.segments().all(along) && (path.area().abs() - b.area()).abs() <= EDGE * (b.width() + b.height())
+}
+
+/// The members of `n`, itself shown inside `window`, each with the window it is shown inside: for the art of a
+/// clip group, the part of `window` in the region its clipping path gives, and an empty one when it gives none.
+/// The region of a clipping object that isn't a path isn't measured here: its art may show anywhere in `window`
+/// and surely shows nowhere.
+pub(crate) fn members(n: &Node, window: Window) -> impl Iterator<Item = (&Node, Window)> {
     let children = n.children().map(Vec::as_slice).unwrap_or_default();
     let clip = match &n.kind {
         NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => children.first(),
         _ => None,
     };
+    // The box around the region, and whether the region fills it.
     let region = |c: &Node| match vectorcraft_effects::reshaped_clip_outline(c) {
         // The path's live effects reshape the region.
-        Some(outline) => outline.filter(|(path, _)| !path.elements().is_empty()).map(|(path, _)| path.bounding_box()),
-        None => c.clip_box(None),
+        Some(outline) => {
+            let (path, _) = outline.filter(|(path, _)| !path.elements().is_empty())?;
+            let b = path.bounding_box();
+            Some((b, is_whole_box(&path, b)))
+        }
+        None => {
+            let b = c.clip_box(None)?;
+            Some((b, vectorcraft_effects::geometric_clip_outline(c).is_some_and(|(path, _)| is_whole_box(&path, b))))
+        }
     };
-    let path = clip.filter(|c| matches!(c.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }));
-    let inside = path.map_or(window, |c| region(c).map_or(Rect::ZERO, |b| window.intersect(b)));
+    let inside = clip.map_or(window, |c| {
+        if !matches!(c.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) {
+            return Window { whole: Rect::ZERO, ..window };
+        }
+        let (b, fills) = region(c).unwrap_or((Rect::ZERO, false));
+        Window { around: window.around.intersect(b), whole: if fills { window.whole.intersect(b) } else { Rect::ZERO } }
+    });
     // The clipping path isn't cut by itself.
     children.iter().enumerate().map(move |(i, c)| (&**c, if i == 0 && clip.is_some() { window } else { inside }))
 }
@@ -427,9 +519,13 @@ pub(crate) fn axis_edges(g: &GraphSpec, series: usize) -> Edges {
 }
 
 /// The left or right plot edge the value axis of graph `g` isn't on: its art has an axis line there only when
-/// it draws an axis the graph doesn't have. None with full-length category tick marks, which may lie on both.
-pub(crate) fn edges_without_axis(g: &GraphSpec) -> Edges {
-    if g.category_tick_length == TickLength::Full {
+/// it draws an axis the graph doesn't have. None when full-length category tick marks lie on both edges: those
+/// between the labels, or at the labels of a graph of `series` series that all go from edge to edge, whose first
+/// and last labels are at the edges.
+pub(crate) fn edges_without_axis(g: &GraphSpec, series: usize) -> Edges {
+    let spans = |k| k == GraphKind::Area || (k == GraphKind::Line && g.edge_to_edge);
+    let labels_at_edges = (0..series).all(|s| spans(g.series_kind(s)));
+    if g.category_tick_length == TickLength::Full && g.kind != GraphKind::Scatter && g.ticks_between_labels != labels_at_edges {
         return Edges::default();
     }
     Edges { left: g.value_axis == ValueAxisSide::Right, right: g.value_axis == ValueAxisSide::Left, bottom: false }
@@ -443,14 +539,18 @@ pub(crate) fn stroke_shows(n: &Node) -> bool {
     })
 }
 
-/// Whether `art` draws any of the edges `unwanted` of plot `plot` as a straight line of a shown, stroked, open path
-/// outside its series' groups (the members `series` picks), whose marks may lie on an edge. A line that a clip
-/// group hides whole ([`Edges::shown`]) isn't drawn.
+/// Whether `art` draws the left or right edge of plot `plot`, where `unwanted` has it, from corner to corner in
+/// straight lines of shown, stroked, open paths outside its series' groups (the members `series` picks), whose
+/// marks may lie on an edge. The edge may be drawn in pieces, and by lines that go on past the plot. An edge
+/// whose lines clip groups hide whole along the plot ([`may_show`]) isn't drawn.
 pub(crate) fn draws_any(art: &Node, plot: Rect, unwanted: Edges, series: &dyn Fn(&Node) -> bool) -> bool {
     if unwanted == Edges::default() {
         return false;
     }
-    let mut stack: Vec<(&Node, Rect)> = members(art, UNCLIPPED).filter(|(c, _)| !series(c)).collect();
+    // Each edge with the pieces of it that have a line, from top to bottom, and whether any of them may show.
+    let sides = [(unwanted.left, plot.x0), (unwanted.right, plot.x1)];
+    let mut drawn: Vec<(f64, Vec<Rect>, bool)> = sides.into_iter().filter(|(on, _)| *on).map(|(_, x)| (x, vec![], false)).collect();
+    let mut stack: Vec<(&Node, Window)> = members(art, UNCLIPPED).filter(|(c, _)| !series(c)).collect();
     while let Some((n, window)) = stack.pop() {
         if !n.visible || n.opacity <= 0.0 {
             continue;
@@ -464,13 +564,26 @@ pub(crate) fn draws_any(art: &Node, plot: Rect, unwanted: Edges, series: &dyn Fn
             for sp in path.subpaths.iter().filter(|sp| !sp.closed && !ends(sp)) {
                 sp.to_bezpath_into(&mut open);
             }
-            if edges_along(open.segments(), plot).shown(n, plot, window).meet(unwanted) {
-                return true;
+            for (x, pieces, shown) in &mut drawn {
+                let on = |s: &PathSeg| matches!(s, PathSeg::Line(l) if (l.p0.x - *x).abs() <= EDGE && (l.p1.x - *x).abs() <= EDGE);
+                // The parts of the path's lines beside the plot.
+                let beside = |b: Rect| Rect::new(b.x0, b.y0.max(plot.y0), b.x1, b.y1.min(plot.y1));
+                let boxes = open.segments().filter(on).map(|s| s.bounding_box()).filter(|b| b.y0 < plot.y1 && plot.y0 < b.y1);
+                let lines: Vec<Rect> = boxes.map(beside).collect();
+                if lines.is_empty() {
+                    continue;
+                }
+                *shown |= window == UNCLIPPED || lines.iter().copied().any(may_show(n, window));
+                pieces.extend(lines);
             }
         }
         stack.extend(members(n, window));
     }
-    false
+    drawn.iter_mut().filter(|(_, _, shown)| *shown).any(|(_, pieces, _)| {
+        pieces.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+        let reached = pieces.iter().fold(plot.y0, |to, b| if b.y0 <= to + EDGE { to.max(b.y1) } else { to });
+        reached >= plot.y1 - EDGE
+    })
 }
 
 /// The rows a graph keeps for axis lines stroked with `paint`, `width` points wide, and not filled.
@@ -500,7 +613,7 @@ pub(crate) fn axis_stroke(
     series: &dyn Fn(&Node) -> bool,
     counts: &dyn Fn(&Node) -> bool,
 ) -> Option<(Paint, f64)> {
-    let mut stack: Vec<(&Node, Rect)> = members(art, UNCLIPPED).filter(|(c, _)| !series(c)).collect();
+    let mut stack: Vec<(&Node, Window)> = members(art, UNCLIPPED).filter(|(c, _)| !series(c)).collect();
     let mut edges = Edges::default();
     let mut stroke = None;
     while let Some((n, window)) = stack.pop() {
@@ -517,7 +630,7 @@ pub(crate) fn axis_stroke(
         }
         if window != UNCLIPPED {
             // Two lines of a path may go around the window, so each is looked at by itself.
-            let shows = shows_in(n, window);
+            let shows = may_show(n, window);
             if !path.segments().any(|s| shows(s.bounding_box())) {
                 continue;
             }
@@ -530,6 +643,146 @@ pub(crate) fn axis_stroke(
         edges = edges.with(edges_drawn(n, plot).shown(n, plot, window));
     }
     stroke.filter(|_| edges.cover(needed))
+}
+
+/// Whether the art that the writers make of objects in `n`, outside series' groups, adds no lines that
+/// [`axis_stroke`] counts in the file and not in `n`: that of a path or type written as several objects, of
+/// inline graphics, of live objects, and of the symbol instances not in `kept` (see [`records`]).
+fn made_art_has_no_lines(doc: &Document, n: &Node, kept: Option<&HashSet<NodeId>>) -> bool {
+    let legacy = kept.is_none();
+    if legacy && has_pattern(n) {
+        return false;
+    }
+    let made = match &n.kind {
+        // One object, or a compound path whose parts have the fill too.
+        NodeKind::Path { .. } | NodeKind::Compound { .. } if filled_under_stroke(n) => true,
+        NodeKind::Path { path, .. } if stroked(n) => match plain_layers(n) {
+            Some((Some(_), _)) => true,
+            // Each subpath is read as a path of its own, and the stroke of only level ones is compared.
+            Some((None, _)) => {
+                let level = |s: &PathSeg| matches!(s, PathSeg::Line(l) if (l.p0.x - l.p1.x).abs() <= EDGE || (l.p0.y - l.p1.y).abs() <= EDGE);
+                let parts = parts(path);
+                parts.iter().all(|p| p.iter().all(level)) || !parts.iter().any(|p| p.iter().all(level))
+            }
+            None => plain_strokes(n) && all_curved(path),
+        },
+        NodeKind::Compound { children, .. } if stroked(n) => plain_strokes(n) && children.iter().filter_map(|c| c.path_data()).all(all_curved),
+        NodeKind::Text(t) => !framed(t) && t.runs.iter().filter_map(|r| r.inline.as_ref()).all(|i| symbol_has_no_lines(doc, &i.symbol, legacy)),
+        NodeKind::Group { .. } | NodeKind::Image(_) => !stroked(n),
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
+        _ => return kept.is_some_and(|k| k.contains(&n.id)) || has_no_lines(doc, n, legacy),
+    };
+    made && n.children().into_iter().flatten().all(|c| c.extras().series_index.is_some() || made_art_has_no_lines(doc, c, kept))
+}
+
+/// Whether `n` has a visible stroke of its own.
+fn stroked(n: &Node) -> bool {
+    n.appearance.items.iter().any(|it| !it.is_fill() && it.visible() && !it.paint().is_none())
+}
+
+/// Whether `n`'s visible strokes are plain lines, which the writers draw along its own path: not brushed.
+fn plain_strokes(n: &Node) -> bool {
+    n.appearance.items.iter().all(|it| !matches!(it, AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() && !plain_stroke(s)))
+}
+
+/// Whether `n` paints an opaque color or a linear or radial gradient under one opaque plain line of a
+/// color, which the writers write as one object with both.
+fn filled_under_stroke(n: &Node) -> bool {
+    let shown: Vec<&AppearanceItem> = n.appearance.items.iter().filter(|it| it.visible() && !it.paint().is_none()).collect();
+    let [AppearanceItem::Fill(f), AppearanceItem::Stroke(s)] = shown.as_slice() else { return false };
+    let direct = match &f.paint {
+        Paint::Solid { .. } => true,
+        Paint::Gradient(g) => matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) && !g.gradient.stops.is_empty(),
+        _ => false,
+    };
+    direct
+        && matches!(s.paint, Paint::Solid { .. })
+        && plain_stroke(s)
+        && shown.iter().all(|it| it.opacity() == 1.0 && it.blend() == BlendMode::Normal && it.effects().is_empty())
+}
+
+/// Whether `n` or its characters are painted with a pattern, whose tiles a legacy `.ai` holds as art.
+fn has_pattern(n: &Node) -> bool {
+    let pattern = |p: &Paint| matches!(p, Paint::Pattern { .. });
+    n.appearance.items.iter().any(|it| it.visible() && pattern(it.paint()))
+        || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| pattern(&r.style.fill) || pattern(&r.style.stroke))
+            || t.type_path_appearance().is_some_and(|a| a.items.iter().any(|it| it.visible() && pattern(it.paint()))))
+}
+
+/// Whether the frame or path of type `t` has a stroke, which its outlines have as a path.
+fn framed(t: &TextObject) -> bool {
+    t.type_path_appearance().is_some_and(|a| a.items.iter().any(|it| !it.is_fill() && it.visible() && !it.paint().is_none()))
+}
+
+/// The segments of each subpath of `path` that has any.
+fn parts(path: &PathData) -> Vec<Vec<PathSeg>> {
+    let segments = path.subpaths.iter().map(|sp| {
+        let mut bp = kurbo::BezPath::new();
+        sp.to_bezpath_into(&mut bp);
+        bp.segments().collect::<Vec<_>>()
+    });
+    segments.filter(|s| !s.is_empty()).collect()
+}
+
+/// Whether every subpath of `path` has a curve: it draws no axis line, however it is placed.
+fn all_curved(path: &PathData) -> bool {
+    parts(path).iter().all(|p| p.iter().any(|s| !matches!(s, PathSeg::Line(_))))
+}
+
+/// [`has_no_lines`] for the art of symbol `name`; an unknown symbol has none.
+fn symbol_has_no_lines(doc: &Document, name: &str, legacy: bool) -> bool {
+    doc.symbols.iter().find(|s| s.name == name).is_none_or(|s| has_no_lines(doc, &s.art, legacy))
+}
+
+/// Whether the art of `n`, that of the symbols it uses included, however it is placed, has no unfilled
+/// stroked path of only straight lines. Strokes in blends, envelopes and repeats, strokes of anything but
+/// single paths, effects, an instance's own changes to its symbol's art, and in a `legacy` `.ai` patterns
+/// may make such lines, so none of those pass.
+fn has_no_lines(doc: &Document, n: &Node, legacy: bool) -> bool {
+    // Each object with whether it is in a blend, envelope or repeat; each symbol is read once for each.
+    let mut stack = vec![(n, false)];
+    let mut seen = HashSet::new();
+    while let Some((n, mut live)) = stack.pop() {
+        if !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|it| it.visible() && !it.effects().is_empty()) {
+            return false;
+        }
+        if legacy && has_pattern(n) {
+            return false;
+        }
+        let mut symbols: Vec<&str> = vec![];
+        match &n.kind {
+            NodeKind::Path { path, .. } if stroked(n) => {
+                let plain = filled_under_stroke(n) || plain_strokes(n) && all_curved(path);
+                if live || !plain {
+                    return false;
+                }
+            }
+            _ if stroked(n) => return false,
+            NodeKind::Text(t) => {
+                if framed(t) || t.runs.iter().any(|r| !r.style.stroke.is_none()) {
+                    return false;
+                }
+                symbols.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str()));
+            }
+            NodeKind::SymbolInstance { symbol, .. } => {
+                if !n.extras().symbol_overrides.is_empty() {
+                    return false;
+                }
+                symbols.push(symbol);
+            }
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => live = true,
+            NodeKind::Path { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::Mesh(_) => {}
+            _ => return false,
+        }
+        for name in symbols {
+            if seen.insert((name, live)) {
+                stack.extend(doc.symbols.iter().find(|s| s.name == name).map(|s| (&*s.art, live)));
+            }
+        }
+        // The current form keeps a hidden object hidden, and the reader passes over it.
+        stack.extend(n.children().into_iter().flatten().filter(|c| legacy || c.visible).map(|c| (&**c, live)));
+    }
+    true
 }
 
 /// `n` with the outlines of the type in it that has a stroke, of the object or of characters, in place of
@@ -655,7 +908,9 @@ fn settings_kept(g: &GraphSpec) -> bool {
         g.legend && !g.pie_legend_in_wedges && g.pie_position == PiePosition::Even && g.pie_sort == PieSort::None
     };
     let category_ticks = g.category_tick_length == TickLength::None && g.category_tick_marks <= 1;
-    let outlined = |(s, p): (usize, &SeriesPaint)| draws_lines(g.series_kind(s)) && band_outline(&p.stroke.clone().zip(p.stroke_width));
+    let outlined = |(s, p): (usize, &SeriesPaint)| {
+        draws_lines(g.series_kind(s)) && p.stroke.as_ref().zip(p.stroke_width).is_some_and(|(paint, width)| outlines_band(paint, width))
+    };
     pie && (g.kind != GraphKind::Scatter || category_ticks)
         && g.series_kinds.iter().all(|k| k.is_none_or(|k| k.combines_with(g.kind)))
         && (g.connect_points || !g.filled_lines)
@@ -698,36 +953,49 @@ fn as_drawn(n: &Node) -> bool {
         && !n.appearance.effects.iter().any(|e| e.visible)
 }
 
-/// The visible fill and line `p` is written with as one path object, the line with its weight
-/// ([`plain_layers`]). `None` when it has other paint, or isn't one path of one subpath.
-#[allow(clippy::type_complexity)]
-fn plain_paint(p: &Node) -> Option<(Option<Paint>, Option<(Paint, f64)>)> {
+/// The shown stroke of a series mark, as the graph keeps it for the series: its paint, weight, and
+/// caps, joins, miter limit and dashes (`None` for the default ones).
+pub(crate) type Line = (Paint, f64, Option<SeriesStrokeStyle>);
+
+/// The fills and strokes of `p` that draw. The writers leave out the others, and the reader reads
+/// nothing in their place.
+fn drawn_items(p: &Node) -> impl Iterator<Item = &AppearanceItem> {
+    p.appearance.items.iter().filter(|item| match item {
+        AppearanceItem::Fill(f) => f.visible && !f.paint.is_none(),
+        AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.width > 0.0 && s.width.is_finite(),
+    })
+}
+
+/// Whether a series keeps every setting of the fills and strokes that draw path `p`, one of its marks:
+/// no fill overprints, and each stroke is one the series holds ([`SeriesStrokeStyle::holds`]).
+fn held_by_series(p: &Node) -> bool {
+    drawn_items(p).all(|item| match item {
+        AppearanceItem::Fill(f) => !f.overprint,
+        AppearanceItem::Stroke(s) => SeriesStrokeStyle::holds(s),
+    })
+}
+
+/// The visible fill and [`Line`] `p` is written with as one path object ([`plain_layers`]). `None` when it
+/// has other paint, or isn't one path of one subpath.
+fn plain_paint(p: &Node) -> Option<(Option<Paint>, Option<Line>)> {
     let NodeKind::Path { path, guide: false, clipping: false, .. } = &p.kind else { return None };
     (path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count() == 1).then_some(())?;
     let (fill, line) = plain_layers(p)?;
-    Some((fill.map(|f| f.paint.clone()), line.map(|s| (s.paint.clone(), s.width))))
+    Some((fill.map(|f| f.paint.clone()), line.map(|s| (s.paint.clone(), s.width, SeriesStrokeStyle::of(s)))))
 }
 
-/// The visible fill of `p` and the visible line over it: a solid fill, and a solid plain line, each
-/// opaque, in Normal mode and without effects of its own. `None` when it has other paint, or more
-/// than one of either.
+/// The visible fill of `p` and the visible line over it: a solid fill, and a solid line written as a
+/// stroke ([`plain_stroke`]), each opaque, in Normal mode and without effects of its own. `None` when
+/// it has other paint, or more than one of either.
 fn plain_layers(p: &Node) -> Option<(Option<&FillLayer>, Option<&StrokeLayer>)> {
     let (mut fill, mut line) = (None, None);
-    for item in &p.appearance.items {
-        let drawn = match item {
-            AppearanceItem::Fill(f) => f.visible && !f.paint.is_none(),
-            AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.width > 0.0 && s.width.is_finite(),
-        };
-        if !drawn {
-            // The writers leave out what draws nothing; the reader reads nothing in its place.
-            continue;
-        }
+    for item in drawn_items(p) {
         let plain =
             item.opacity() == 1.0 && item.blend() == BlendMode::Normal && item.effects().is_empty() && matches!(item.paint(), Paint::Solid { .. });
         plain.then_some(())?;
         match item {
             AppearanceItem::Fill(f) if fill.is_none() && line.is_none() => fill = Some(f),
-            AppearanceItem::Stroke(s) if line.is_none() && stroke::is_plain(s) => line = Some(s),
+            AppearanceItem::Stroke(s) if line.is_none() && plain_stroke(s) => line = Some(s),
             _ => return None,
         }
     }
@@ -742,10 +1010,11 @@ pub(crate) fn flat(p: &Node) -> bool {
 
 /// The `Go` line of each series' group among `children` of graph `g`: a group whose series index is one
 /// of the series the table has (`right` tells for each whether it is on the right axis), each once, of
-/// paths [`as_drawn`] with one fill and one line alike
-/// ([`plain_paint`]), every path filled unless the series is drawn as lines, whose lines and
+/// paths [`as_drawn`] with one fill and one line alike,
+/// caps, joins, miter limit and dashes included ([`plain_paint`]), without a setting the series would
+/// lose ([`held_by_series`]), every path filled unless the series is drawn as lines, whose lines and
 /// markers may instead have the strokes of a series that keeps none ([`default_strokes`]). With
-/// filled lines, a filled path outlined as [`band_outline`] says is a band, any other
+/// filled lines, a filled path outlined as [`band_outline`] says, without dashes, is a band, any other
 /// filled path is a [`square`] marker or swatch, and the line of the paths that are not bands is the
 /// series' line, as the reader reads it. A series drawn with a graph design ([`draws_design`]) has a
 /// group for each copy of it, and no other mark but a [`flat`] column. Its column is the table's: the
@@ -776,9 +1045,11 @@ fn series_groups(children: &[std::sync::Arc<Node>], g: &GraphSpec, right: &[bool
             if design && matches!(p.kind, NodeKind::Group { .. }) {
                 continue;
             }
+            held_by_series(p).then_some(())?;
             let (fill, outline) = plain_paint(p)?;
-            if bands && fill.is_some() && band_outline(&outline) {
+            if bands && fill.is_some() && band_outline(outline.as_ref()) {
                 // A band, or a mark outlined as one, which the reader reads as a band.
+                (!dashed(outline.as_ref())).then_some(())?;
             } else if fill.is_some() && if design { line || !flat(p) } else { bands && !square(p) } {
                 return None;
             } else if fill.is_some() {
@@ -791,8 +1062,12 @@ fn series_groups(children: &[std::sync::Arc<Node>], g: &GraphSpec, right: &[bool
         let fill = paints.iter().find_map(Clone::clone);
         paints.iter().all(|f| f.is_none() || *f == fill).then_some(())?;
         (line || paints.iter().all(Option::is_some)).then_some(())?;
-        left_out |=
-            design && g.series_paints.get(s).is_some_and(|p| (p.fill.is_some() && fill.is_none()) || (p.stroke.is_some() && paints.is_empty()));
+        // The reader keeps an empty stroke for a series whose copies no line joins.
+        let empty_line = |p: &Paint| line && g.connect_points && !bands && p.is_none();
+        left_out |= design
+            && g.series_paints
+                .get(s)
+                .is_some_and(|p| (p.fill.is_some() && fill.is_none()) || (paints.is_empty() && p.stroke.as_ref().is_some_and(|p| !empty_line(p))));
         // A design's copies are groups, which have no line of their own.
         let default = line && paths.iter().all(|p| drawn_line_style(p)) && default_strokes(s, &lines, &marks);
         (default || one_stroke(&lines, &marks).is_some()).then_some(())?;
@@ -803,11 +1078,12 @@ fn series_groups(children: &[std::sync::Arc<Node>], g: &GraphSpec, right: &[bool
 
 /// Whether series `series` of a line or scatter graph has the strokes the graph draws when the series
 /// keeps none: each of its `lines` (the strokes of its paths without a fill) in the series' default
-/// color, as written, and 1 pt wide, and no stroke on its `marks` (those of its filled paths).
-pub(crate) fn default_strokes(series: usize, lines: &[Option<(Paint, f64)>], marks: &[Option<(Paint, f64)>]) -> bool {
+/// color, as written, and 1 pt wide, and no stroke on its `marks` (those of its filled paths). The
+/// caps, joins, miter limit and dashes are not looked at ([`drawn_line_style`]).
+pub(crate) fn default_strokes(series: usize, lines: &[Option<Line>], marks: &[Option<Line>]) -> bool {
     let color = as_written(default_series_color(series));
     lines.iter().all(|line| {
-        line.as_ref().is_some_and(|(paint, width)| {
+        line.as_ref().is_some_and(|(paint, width, _)| {
             matches!(paint, Paint::Solid { color: c, swatch: None, .. } if as_written(*c) == color) && (width - SERIES_LINE_WIDTH).abs() < 5e-5
         })
     }) && marks.iter().all(Option::is_none)
@@ -840,29 +1116,33 @@ fn default_corners(p: &Node, s: &StrokeLayer) -> bool {
     let NodeKind::Path { path, .. } = &p.kind else { return true };
     s.miter_limit == drawn.miter_limit
         || path.subpaths.iter().all(|sp| {
-            let mut bp = kurbo::BezPath::new();
-            sp.to_bezpath_into(&mut bp);
-            let segs: Vec<PathSeg> = bp.segments().filter(|seg| !matches!(seg, PathSeg::Line(l) if l.p0 == l.p1)).collect();
-            let alike = |a: &PathSeg, b: &PathSeg| s.miter_tip(sp.closed, a, b).is_some() == drawn.miter_tip(sp.closed, a, b).is_some();
-            let closing = segs.first().zip(segs.last()).filter(|_| sp.closed && segs.len() > 1);
-            segs.iter().zip(segs.iter().skip(1)).all(|(a, b)| alike(a, b)) && closing.is_none_or(|(first, last)| alike(last, first))
+            let spike = |s: &StrokeLayer, (a, b): &(PathSeg, PathSeg)| s.miter_tip(sp.closed, a, b).is_some();
+            joints(sp).iter().all(|joint| spike(s, joint) == spike(&drawn, joint))
         })
 }
 
 /// The stroke a series' `lines` and `marks` ([`default_strokes`]) all have, `Some(None)` when none has
 /// one; `None` when they differ.
-pub(crate) fn one_stroke(lines: &[Option<(Paint, f64)>], marks: &[Option<(Paint, f64)>]) -> Option<Option<(Paint, f64)>> {
+pub(crate) fn one_stroke(lines: &[Option<Line>], marks: &[Option<Line>]) -> Option<Option<Line>> {
     let mut strokes = lines.iter().chain(marks);
     let stroke = strokes.next().cloned().flatten();
     strokes.all(|s| *s == stroke).then_some(stroke)
 }
 
-/// Whether `stroke`, a path's line and its weight, is the thin black outline Draw Filled Lines
-/// draws around a band, whatever the series' own line.
-pub(crate) fn band_outline(stroke: &Option<(Paint, f64)>) -> bool {
-    stroke
-        .as_ref()
-        .is_some_and(|(paint, width)| *width == FILLED_LINE_OUTLINE_WIDTH && paint.color().is_some_and(|c| c.to_rgb_uncalibrated() == [0.0; 3]))
+/// Whether `stroke`, a path's line, has the paint and weight of the thin black outline Draw Filled
+/// Lines draws around a band, whatever the series' own line.
+pub(crate) fn band_outline(stroke: Option<&Line>) -> bool {
+    stroke.is_some_and(|(paint, width, _)| outlines_band(paint, *width))
+}
+
+/// Whether `paint` at weight `width` is the outline of a band ([`band_outline`]).
+fn outlines_band(paint: &Paint, width: f64) -> bool {
+    width == FILLED_LINE_OUTLINE_WIDTH && paint.color().is_some_and(|c| c.to_rgb_uncalibrated() == [0.0; 3])
+}
+
+/// Whether `stroke` has dashes. The graph draws a band's outline ([`band_outline`]) without them.
+pub(crate) fn dashed(stroke: Option<&Line>) -> bool {
+    stroke.is_some_and(|(.., style)| style.as_ref().is_some_and(|s| s.dash.is_some()))
 }
 
 /// Whether path `p` is a square with sides along the page's axes, as a data point's default
@@ -1700,7 +1980,9 @@ pub(crate) mod sample {
         };
         // Its lines on both sides of the plot are the left value axis and the last category's tick mark.
         let mut ticked = of(GraphKind::Column, &|g| g.value_axis = ValueAxisSide::Both);
-        edit_graphs(&mut ticked, &|g| (g.value_axis, g.category_tick_length) = (ValueAxisSide::Left, TickLength::Full));
+        edit_graphs(&mut ticked, &|g| {
+            (g.value_axis, g.category_tick_length, g.ticks_between_labels) = (ValueAxisSide::Left, TickLength::Full, true);
+        });
         // A box in the plot, away from its edges.
         let inside = Some(Rect::new(120.0, 120.0, 180.0, 180.0));
         vec![
@@ -1789,6 +2071,9 @@ pub(crate) mod sample {
             edit_graphs(&mut doc, &|g| g.value_axis = side);
             doc
         };
+        // Its labels, and so its tick marks, are at the middles of the columns, away from the plot's edges.
+        let mut ticked_at_labels = on_both(ValueAxisSide::Left);
+        edit_graphs(&mut ticked_at_labels, &|g| g.category_tick_length = TickLength::Full);
         // The graph keeps a paint its axis lines aren't drawn with.
         let mut black = document(spec(GraphKind::Column));
         edit_graphs(&mut black, &|g| g.label_styles.axis_rows = Some(painted_axes()));
@@ -1824,6 +2109,7 @@ pub(crate) mod sample {
             ("a value axis on both sides, the right one not drawn", undrawn(ValueAxisSide::Both)),
             ("a value axis on the right, drawn on both sides", on_both(ValueAxisSide::Right)),
             ("a value axis on the left, drawn on both sides", on_both(ValueAxisSide::Left)),
+            ("a value axis on the left, drawn on both sides, with full-length tick marks at the labels", ticked_at_labels),
             (
                 "a series the table doesn't have on the right axis",
                 of(&|g| (g.value_axis, g.separate_scales, g.right_series) = (ValueAxisSide::Both, true, vec![1, 2])),
@@ -1977,7 +2263,7 @@ mod tests {
 
     /// The records of a graph of a document without graph designs.
     fn records(n: &Node, to_art: Affine) -> Option<Records> {
-        super::records(n, to_art, &mut Designs::new(&vectorcraft_doc::Document::new(400.0, 300.0)), false)
+        super::records(n, to_art, &mut Designs::new(&vectorcraft_doc::Document::new(400.0, 300.0)), None)
     }
 
     /// A paint kept for a series drawn with a design is noted as left out when none of its marks shows it.
@@ -2001,7 +2287,7 @@ mod tests {
             if let Some(g) = n.extras_mut().graph.as_deref_mut() {
                 g.series_paints = paint.cloned().into_iter().collect();
             }
-            let r = super::records(&n, Affine::IDENTITY, &mut Designs::new(&doc), false).unwrap_or_else(|| panic!("{case}: records"));
+            let r = super::records(&n, Affine::IDENTITY, &mut Designs::new(&doc), None).unwrap_or_else(|| panic!("{case}: records"));
             assert_eq!(r.paint_left_out, left_out, "{case}: {paint:?}");
         }
     }
@@ -2025,12 +2311,34 @@ mod tests {
             crossed.move_to(from);
             crossed.line_to(to);
         }
-        let crossed = path(craft_geom::PathData::from_bezpath(&crossed), black, 10.0);
+        let crossed = path(craft_geom::PathData::from_bezpath(&crossed), black.clone(), 10.0);
+        let mut lines = |points: &[(f64, f64)]| {
+            let mut p = kurbo::BezPath::new();
+            for (i, at) in points.iter().enumerate() {
+                if i == 0 { p.move_to(*at) } else { p.line_to(*at) }
+            }
+            path(craft_geom::PathData::from_bezpath(&p), black.clone(), 1.0)
+        };
+        let [upper, lower] = [lines(&[(300.0, 100.0), (300.0, 160.0)]), lines(&[(300.0, 250.0), (300.0, 160.0)])];
+        let bent = lines(&[(300.0, 100.0), (300.0, 160.0), (300.0, 250.0)]);
+        let long = lines(&[(300.0, 100.0), (300.0, 300.0)]);
+        // 4 pt outside `inside`, whose corners' miters stay beside it.
+        let past = lines(&[(116.0, 184.0), (116.0, 116.0), (184.0, 116.0), (184.0, 184.0)]);
+        // Its corner's miter spike goes on past the line's end, to a point 150 pt below.
+        let mut spiked = lines(&[(300.0, 100.0), (300.0, 250.0), (301.0, 100.0)]);
+        for item in &mut spiked.appearance.items {
+            if let AppearanceItem::Stroke(s) = item {
+                (s.join, s.miter_limit) = (LineJoin::Miter, 1000.0);
+            }
+        }
         let mut window = |r| path(shapes::rectangle(r), Paint::None, 1.0);
         let inside = window(Rect::new(120.0, 120.0, 180.0, 180.0));
         let around = window(Rect::new(250.0, 120.0, 320.0, 180.0));
         let beside = window(Rect::new(303.0, 100.0, 320.0, 150.0));
+        let around_lower = window(Rect::new(250.0, 170.0, 320.0, 240.0));
+        let below = window(Rect::new(250.0, 270.0, 320.0, 290.0));
         let on_plot = window(plot);
+        let on_spike = window(Rect::new(299.0, 260.0, 301.0, 262.0));
         let offset = |n: &Node, by: i32| {
             let mut n = n.clone();
             let params = serde_json::json!({ "offset": by });
@@ -2051,15 +2359,105 @@ mod tests {
             ("a path enlarged by an effect", group(vec![&offset(&inside, 130), &line], true), true),
             ("a path around it that an effect shrinks to nothing", group(vec![&offset(&around, -40), &line], true), false),
             ("a path around a strip of a wide line", group(vec![&beside, &crossed], true), true),
+            ("a path around a part of its miter spike", group(vec![&on_spike, &spiked], true), true),
+            ("one path with a point between the corners", group(vec![&bent], false), true),
+            ("a path around one piece of it", group(vec![&around, &bent], true), true),
+            ("two paths that meet", group(vec![&upper, &lower], false), true),
+            ("a path around one of them", group(vec![&around_lower, &upper, &lower], true), true),
+            ("a path around its part past the plot", group(vec![&below, &long], true), false),
+            ("a part of the edge", group(vec![&upper], false), false),
         ];
         let right = Edges { right: true, ..Edges::default() };
         for (what, art, drawn) in &cases {
             let art = group(vec![art], false);
             assert_eq!(draws_any(&art, plot, right, &|_| false), *drawn, "{what}");
         }
-        let hidden = group(vec![&on_plot, &tick], true);
-        let art = group(vec![&axis, &hidden], false);
-        assert_eq!(axis_stroke(&art, (plot, Edges::default()), &|_| false, &|_| true), Some((red, 1.0)), "a tick outside the region");
+        for (what, hidden) in [("a tick outside the region", [&on_plot, &tick]), ("a path around the region", [&inside, &past])] {
+            let hidden = group(hidden.to_vec(), true);
+            let art = group(vec![&axis, &hidden], false);
+            assert_eq!(axis_stroke(&art, (plot, Edges::default()), &|_| false, &|_| true), Some((red.clone(), 1.0)), "{what}");
+        }
+    }
+
+    /// An axis line in a clip group counts as drawn only where the group surely shows it: the region is a
+    /// rectangle that holds a part of the line itself, not only of the space past its end that another line of
+    /// the path puts inside the path's box.
+    #[test]
+    fn an_axis_line_counts_only_when_its_clip_group_surely_shows_it() {
+        use craft_geom::{PathData, shapes};
+        let mut doc = vectorcraft_doc::Document::new(400.0, 300.0);
+        let plot = Rect::new(100.0, 100.0, 300.0, 250.0);
+        let black = Paint::solid(vectorcraft_color::Color::BLACK);
+        let mut path = |p, stroke| Node::path(doc.alloc_id(), p, Appearance::basic(Paint::None, stroke, 10.0));
+        // The right axis, and a line farther right that ends lower.
+        let mut two = kurbo::BezPath::new();
+        for (from, to) in [((300.0, 100.0), (300.0, 250.0)), ((320.0, 240.0), (320.0, 260.0))] {
+            two.move_to(from);
+            two.line_to(to);
+        }
+        let axis = path(PathData::from_bezpath(&two), black.clone());
+        // An L whose box holds the axis and whose region doesn't.
+        let mut l = kurbo::BezPath::new();
+        l.move_to((200.0, 80.0));
+        for to in [(330.0, 80.0), (330.0, 85.0), (210.0, 85.0), (210.0, 260.0), (200.0, 260.0)] {
+            l.line_to(to);
+        }
+        l.close_path();
+        let mut open = kurbo::BezPath::new();
+        open.move_to((250.0, 120.0));
+        for to in [(320.0, 120.0), (320.0, 180.0), (250.0, 180.0)] {
+            open.line_to(to);
+        }
+        let right = Edges { right: true, ..Edges::default() };
+        let cases = [
+            ("a part of the line, by an open path", PathData::from_bezpath(&open), true),
+            ("a part of the line", shapes::rectangle(Rect::new(250.0, 120.0, 320.0, 180.0)), true),
+            ("half of its width", shapes::rectangle(plot), true),
+            ("the space past its end", shapes::rectangle(Rect::new(290.0, 252.0, 310.0, 256.0)), false),
+            ("an L beside it", PathData::from_bezpath(&l), false),
+        ]
+        .map(|(what, clip, shown)| (what, path(clip, Paint::None), shown));
+        let mut group = |children: Vec<Node>, clip| {
+            let children = children.into_iter().map(std::sync::Arc::new).collect();
+            Node::new(doc.alloc_id(), NodeKind::Group { children, clip })
+        };
+        for (what, clip, shown) in cases {
+            let clipped = group(vec![clip, axis.clone()], true);
+            let art = group(vec![clipped], false);
+            let stroke = axis_stroke(&art, (plot, right), &|_| false, &|_| true);
+            assert_eq!(stroke, shown.then(|| (black.clone(), 10.0)), "{what}");
+        }
+        // A stroke on one side of a line shows where the line does, whichever side it is, a dashed
+        // one for sure only where all of the line does, and a see-through one nowhere.
+        let with = |f: &dyn Fn(&mut StrokeLayer)| {
+            let mut n = axis.clone();
+            for item in &mut n.appearance.items {
+                if let AppearanceItem::Stroke(s) = item {
+                    f(s);
+                }
+            }
+            n
+        };
+        let outside = with(&|s| s.align = StrokeAlign::Outside);
+        let dashed = with(&|s| s.dash = Some(Dash { pattern: vec![5.0, 50.0], ..Dash::default() }));
+        let clear = with(&|s| s.opacity = 0.0);
+        let around = plot.inflate(50.0, 50.0);
+        for (what, n, whole, shown) in [
+            ("an outside stroke in a region around it", &outside, around, right),
+            ("an outside stroke in a region up to it", &outside, plot, Edges::default()),
+            ("a dashed stroke in a region around it", &dashed, around, right),
+            ("a dashed stroke in a region around a part of it", &dashed, Rect::new(250.0, 120.0, 320.0, 180.0), Edges::default()),
+            ("a see-through stroke", &clear, around, Edges::default()),
+        ] {
+            assert_eq!(right.shown(n, plot, Window { around: whole, whole }), shown, "{what}");
+        }
+        // The region of a clipping group isn't measured.
+        let by_group = {
+            let clip = group(vec![outside], false);
+            group(vec![clip, axis.clone()], true)
+        };
+        let art = group(vec![by_group], false);
+        assert_eq!(axis_stroke(&art, (plot, right), &|_| false, &|_| true), None, "a clipping group");
     }
 
     /// A series of another type and one beside it on the right axis get a graph style of their own (`Gy`, `2 1 Gx`),
@@ -2153,6 +2551,59 @@ mod tests {
         assert!(records(&sized(MAX_GRAPH_CATEGORIES + 1, 1), Affine::IDENTITY).is_none());
         assert!(records(&sized(1, MAX_GRAPH_SERIES), Affine::IDENTITY).is_some_and(|r| r.tags.len() == MAX_GRAPH_SERIES));
         assert!(records(&sized(1, MAX_GRAPH_SERIES + 1), Affine::IDENTITY).is_none());
+    }
+
+    /// A graph whose first series has marks stroked alike is written with its records, dashes the
+    /// writers shorten to a list of six lengths at most included. Marks with other caps have no one
+    /// stroke, and longer dashes are written as filled outlines, which no series is read back from. A
+    /// graph with marks whose fill or stroke overprints is not written so: a series keeps no overprint.
+    #[test]
+    fn series_with_one_plain_stroke_are_written() {
+        use vectorcraft_doc::{Dash, LineCap, StrokeLayer};
+        let written_with = |strokes: &[StrokeLayer], overprint_fill: bool| {
+            let mut n = sample::graph(&mut vectorcraft_doc::Document::new(400.0, 300.0), sample::spec(GraphKind::Column));
+            let series = std::sync::Arc::make_mut(&mut n.children_mut().unwrap()[1]);
+            let marks = series.children_mut().unwrap();
+            assert_eq!(marks.len(), 3);
+            for (mark, stroke) in marks.iter_mut().zip(strokes.iter().cycle()) {
+                let mut ap = Appearance::basic(Paint::solid(vectorcraft_color::Color::gray(0.5)), Paint::None, 0.0);
+                ap.items.retain(AppearanceItem::is_fill);
+                assert_eq!(ap.items.len(), 1);
+                *ap.items[0].overprint_mut() = overprint_fill;
+                ap.items.push(AppearanceItem::Stroke(stroke.clone()));
+                std::sync::Arc::make_mut(mark).appearance = ap.into();
+            }
+            records(&n, Affine::IDENTITY).is_some()
+        };
+        let written = |strokes: &[StrokeLayer]| written_with(strokes, false);
+        let plain = StrokeLayer::new(Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
+        let dashed = |pattern: Vec<f64>| StrokeLayer { dash: Some(Dash { pattern, offset: 0.0, align_corners: false }), ..plain.clone() };
+        let round = StrokeLayer { cap: LineCap::Round, ..plain.clone() };
+        assert!(written(std::slice::from_ref(&round)), "round caps");
+        assert!(!written(&[plain.clone(), round]), "butt and round caps");
+        assert!(!written(&[plain.clone(), dashed(vec![6.0, 3.0])]), "solid and dashed");
+        assert!(written(&[dashed(vec![6.0, 3.0])]), "a dash and a gap");
+        assert!(written(&[dashed([6.0, 3.0].repeat(4))]), "a dash and a gap four times over");
+        assert!(!written(&[dashed((1..=8).map(f64::from).collect())]), "eight lengths");
+        assert!(written(std::slice::from_ref(&plain)), "a solid stroke");
+        assert!(!written_with(std::slice::from_ref(&plain), true), "an overprinting fill");
+        assert!(!written(&[StrokeLayer { overprint: true, ..plain.clone() }]), "an overprinting stroke");
+        let hidden = StrokeLayer { overprint: true, visible: false, ..plain };
+        assert!(written(&[hidden]), "an overprinting stroke that is hidden");
+    }
+
+    /// A graph whose axis lines overprint is written with its records: only the marks of its series
+    /// need a paint a series keeps.
+    #[test]
+    fn a_graph_with_overprinting_axes_is_written() {
+        let mut n = sample::graph(&mut vectorcraft_doc::Document::new(400.0, 300.0), sample::spec(GraphKind::Column));
+        let axes = std::sync::Arc::make_mut(&mut n.children_mut().unwrap()[0]).children_mut().unwrap();
+        assert_eq!(axes.len(), 2);
+        for axis in axes {
+            let stroke = std::sync::Arc::make_mut(axis).appearance.items.iter_mut().find(|item| !item.is_fill()).unwrap();
+            *stroke.overprint_mut() = true;
+        }
+        assert!(records(&n, Affine::IDENTITY).is_some());
     }
 
     /// Tick-mark counts of 0, which mean one tick mark as 1 does, are written as 1, the count the

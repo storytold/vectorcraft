@@ -188,10 +188,13 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
     for b in boards {
         let uncut_before = uncut_strokes();
         let one = super::save::artboard_doc(doc, b);
+        // Before its appearances are expanded: an open path without a fill is written without one.
+        let one = one.with_open_fills_hidden();
         let (full, placed) = crate::cmd::place::document::full_documents(&one);
         let _reads = full.use_prepared_placed_reads();
         let source = full.into_owned();
-        let mut d = source.clone();
+        // Expanding makes art of the reshaped placed files, drawn with their own brushes and resources.
+        let mut d = vectorcraft_brush::with_placed_brushes(&source).with_placed_art().into_owned();
         let (raster, fallback) = vectorcraft_render::effects::stroke::with_lobe_fallback(|| expand_appearances(&mut d));
         if raster.left > 0 {
             note(&mut enc.warnings, super::super::effectcmd::RASTER_EFFECTS_LEFT);

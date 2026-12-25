@@ -6,7 +6,7 @@ use super::prefs::{save_at_exit, save_tick};
 use super::single_instance;
 use super::{App, VectorcraftApp, file_access};
 #[cfg(target_os = "macos")]
-use super::{mac_window, open_documents};
+use super::{mac_apple_events, mac_window, open_documents};
 use craft::ui::runtime::env::WindowKey;
 use craft::ui::shell::{WindowDialogs, embed};
 use vectorcraft_ui_egui::dialogs::safe_mode;
@@ -47,6 +47,10 @@ impl eframe::App for App {
         if let Some(pen) = self.wayland_pen.as_mut() {
             pen.raw_input_hook(ctx, raw);
         }
+        // A pen whose tablet driver has Windows Ink turned off moves the mouse cursor: its readings
+        // go into the pen source before the frame's moves and presses take them.
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        super::windows_tablet::frame(raw);
         // Hidden windows run logic without a UI pass, so track caption focus on the input path too.
         super::window_frame::caption_layout_input(ctx, raw);
         // winit gives the window its caption back when it changes the window's flags (maximize,
@@ -94,7 +98,7 @@ impl eframe::App for App {
         {
             let bar = vectorcraft_ui_egui::chrome::APP_BAR_HEIGHT;
             let inset = mac_window::center_buttons(frame, ui.ctx().zoom_factor(), bar);
-            self.app.titlebar_inset = inset.unwrap_or(mac_window::DEFAULT_INSET);
+            self.app.titlebar_inset = inset.unwrap_or(0.0);
         }
         // macOS converts the frame from sRGB to the display's profile (#2249).
         #[cfg(all(target_os = "macos", feature = "wgpu"))]
@@ -168,6 +172,8 @@ impl App {
         // AppKit's terminate before `run_native` returns: the nightly session record is finished
         // here, and the return path after the event loop is then a no-op.
         nightly_session::finish_once();
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        super::windows_tablet::stop();
         // Dropping the app can wait for the clipboard handles to let go: the windows leave the
         // screen first (`quit_windows`).
         #[cfg(not(any(target_os = "macos", windows)))]
@@ -267,6 +273,8 @@ impl App {
             }
         }
         self.app.tick(ctx);
+        #[cfg(target_os = "macos")]
+        mac_apple_events::answer();
         // A hidden window runs the control channel's commands here, without a UI pass.
         #[cfg(windows)]
         self.explorer_icons_tick(ctx);
