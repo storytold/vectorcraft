@@ -2295,6 +2295,18 @@ fn bake_solids(d: &mut Document, n: &Node, art: Node) -> Node {
     bake_pieces(d, solids_as_drawn(n, art))
 }
 
+/// The baked art of the 3D effect of `n`, when each copy that a Transform effect makes of its solids
+/// carries the raster effects listed before that Transform effect ([`crate::finish_solids`]): a group
+/// of those copies, each a group with its raster effects, with the effects drawn around all of them.
+/// `None` for any other object.
+pub fn expand_carrying_solids(d: &mut Document, n: &Node) -> Option<Node> {
+    if !crate::solids_may_carry_raster(n) {
+        return None;
+    }
+    let art = crate::revolve::expand_revolve_art_in(Some(d), n).or_else(|| crate::solid_art_drawn_in(Some(d), n))?;
+    crate::copies_carry_raster(&art).then(|| bake_solids(d, n, art))
+}
+
 /// `art`, the solids that the 3D effects of `n` draw, with the Knockout Group the canvas draws them
 /// with: the solids of a live object or a symbol instance never knock each other out; those of a
 /// group or layer do as its setting says.

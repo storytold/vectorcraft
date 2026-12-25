@@ -890,6 +890,10 @@ pub struct UiState {
     /// Not saved.
     #[serde(skip)]
     pub profile_defaults_warning: Option<(String, u64)>,
+    /// The message the last paste's warnings left and its [`Self::status_sets`] value. The next paste clears the
+    /// message if the status bar still shows it. Not saved.
+    #[serde(skip)]
+    pub paste_warning: Option<(String, u64)>,
     /// The status text a save left when it omitted an SVG Source draft, and [`Self::status_sets`] after it was shown.
     /// Not saved.
     #[serde(skip)]
@@ -1374,6 +1378,9 @@ pub struct UiState {
     /// The Transform panel's reference point and popover. Not saved.
     #[serde(skip)]
     pub transform_panel: crate::panels::transform::TransformUi,
+    /// The Parametric Shape panel's W or H gesture in progress. Not saved.
+    #[serde(skip)]
+    pub(crate) parametric_shape_resize: Option<crate::addons::pathtools::shape::Resize>,
     /// The length being typed in the Path Length panel. Not saved.
     #[serde(skip)]
     pub path_length_panel: crate::panels::path_length::PathLengthUi,
@@ -1893,6 +1900,7 @@ impl Default for UiState {
             script_print_receipt: None,
             replace_font_warning: None,
             profile_defaults_warning: None,
+            paste_warning: None,
             svg_source_save_warning: None,
             live_warning: None,
             last_find: None,
@@ -2029,6 +2037,7 @@ impl Default for UiState {
             text_styles: Default::default(),
             properties_panel: Default::default(),
             transform_panel: Default::default(),
+            parametric_shape_resize: None,
             path_length_panel: Default::default(),
             hidden_parts: BTreeSet::new(),
             popup_views: Default::default(),
