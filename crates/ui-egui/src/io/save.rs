@@ -34,6 +34,14 @@ use crate::panels::actions::WriteSnapshot;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) type Done = Box<dyn FnOnce(&mut VectorcraftApp, Result<Value, String>)>;
 
+/// What follows a document's save ([`follow`]).
+#[cfg(not(target_arch = "wasm32"))]
+struct Follow {
+    then: Done,
+    /// The save waits in the queue or is written from there: the document's flow may run another save by now.
+    queued: bool,
+}
+
 /// What [`pump`] needs to go on with a document's save once its flow answers.
 #[cfg(not(target_arch = "wasm32"))]
 struct SaveDone {
@@ -272,6 +280,9 @@ pub(crate) struct Saves {
     pub(super) export_retry: Option<WriteSnapshot>,
     #[cfg(not(target_arch = "wasm32"))]
     done: HashMap<u64, SaveDone>,
+    /// What goes on once each document's save has compared the file, asked about it or picked one ([`follow`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    follows: HashMap<u64, Follow>,
 }
 
 impl Saves {
@@ -310,6 +321,8 @@ impl Saves {
             export_retry: None,
             #[cfg(not(target_arch = "wasm32"))]
             done: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            follows: HashMap::new(),
         }
     }
 
@@ -536,12 +549,89 @@ pub(crate) fn checks_pending(_: &VectorcraftApp) -> bool {
     false
 }
 
-/// Calls the `then` of the document's save, once.
+/// Calls what waits for the document's save, once.
 #[cfg(not(target_arch = "wasm32"))]
 fn terminate(app: &mut VectorcraftApp, uid: u64, r: Result<Value, String>) {
-    if let Some(then) = app.saves.done.remove(&uid).and_then(|d| d.then) {
-        then(app, r);
+    let follow = take_follow(app, uid, false);
+    let then = app.saves.done.remove(&uid).and_then(|d| d.then);
+    for f in [follow, then].into_iter().flatten() {
+        f(app, r.clone());
     }
+}
+
+/// Runs `f` once document `uid`'s save, which compares, asks about or picks its file now ([`flow_asks`]), goes on: with
+/// the reply of the write it starts (`background` while the worker writes the file), or with the error of a save that
+/// ends without one. `f` keeps the file access of the request that runs now, and is dropped when the save leaves its own
+/// questions behind, as about files written beside the document. An error when no save of the document is under way, or
+/// something follows it already.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn follow(app: &mut VectorcraftApp, uid: u64, f: impl FnOnce(&mut VectorcraftApp, Result<Value, String>) + 'static) -> Result<(), String> {
+    let (scope, automated) = (ScopeHandle::capture(), app.automation_asked());
+    let after_reply = automated && !app.file_asks.automated() && app.dialog_work.after_reply();
+    if !flow_asks(app, uid) || app.saves.follows.contains_key(&uid) {
+        return Err(SAVE_IN_PROGRESS.english.into());
+    }
+    let f = Box::new(move |app: &mut VectorcraftApp, r| {
+        app.after_reply(after_reply, |app| file_asks::as_answered(app, scope, automated && !after_reply, |app| f(app, r)));
+    });
+    app.saves.follows.insert(uid, Follow { then: f, queued: false });
+    Ok(())
+}
+
+/// Takes what follows document `uid`'s save, when that save is the one in its flow, or with `queued` the one that waited
+/// in the queue.
+#[cfg(not(target_arch = "wasm32"))]
+fn take_follow(app: &mut VectorcraftApp, uid: u64, queued: bool) -> Option<Done> {
+    app.saves.follows.get(&uid).filter(|f| f.queued == queued)?;
+    app.saves.follows.remove(&uid).map(|f| f.then)
+}
+
+/// Whether something waits to follow a save ([`follow`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn followed(app: &VectorcraftApp) -> bool {
+    !app.saves.follows.is_empty() || app.file_asks.followed()
+}
+
+/// Drops everything that follows a save ([`follow`]) → how many there were.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn drop_follows(app: &mut VectorcraftApp) -> usize {
+    std::mem::take(&mut app.saves.follows).len() + app.file_asks.drop_follows()
+}
+
+/// The web's saves compare no file, so nothing follows one.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn follow(_: &mut VectorcraftApp, _: u64, _: impl FnOnce(&mut VectorcraftApp, Result<Value, String>) + 'static) -> Result<(), String> {
+    Ok(())
+}
+
+/// Runs `step` of document `uid`'s save, and `follow` ([`follow`]) once the step has started the write or ended the
+/// save. While the flow still compares, asks or picks a file, the question whether to replace a picked file is open, or
+/// the save waits in the queue, `follow` stays for what goes on with the save.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_followed(
+    app: &mut VectorcraftApp,
+    uid: u64,
+    follow: Done,
+    step: impl FnOnce(&mut VectorcraftApp) -> Option<Result<Value, String>>,
+) -> Option<Result<Value, String>> {
+    let r = step(app);
+    let queued = matches!(&r, Some(Ok(v)) if v["queued"] == true);
+    match &r {
+        Some(Ok(v)) if v["pending"] == file_asks::REPLACE_FILE => app.file_asks.follow_replace(uid, follow),
+        Some(r) if !queued && !matches!(r, Ok(v) if v.get("pending").is_some()) => follow(app, r.clone()),
+        // Another question that the ended flow left behind runs a save of its own.
+        _ if queued || app.saves.flows.get(&uid).is_some_and(SaveFlow::is_busy) => {
+            app.saves.follows.insert(uid, Follow { then: follow, queued });
+        }
+        _ => {}
+    }
+    r
+}
+
+/// Drops what follows document `uid`'s queued save, which will not run.
+#[cfg(not(target_arch = "wasm32"))]
+fn unfollow(app: &mut VectorcraftApp, uid: u64) {
+    drop(take_follow(app, uid, true));
 }
 
 /// A written file's stamp, with the digest of the bytes written to it.
@@ -625,7 +715,14 @@ fn finish(
             }
         }
     }
-    if !matches!(out, Ok(v) if v.get("pending").is_some()) {
+    let asks = matches!(out, Ok(v) if v.get("pending").is_some());
+    if !retargets && app.saves.follows.get(&uid).is_some_and(|f| !f.queued) {
+        // A copy leaves the document unsaved: the save that something follows goes on after it.
+        return;
+    }
+    // A queued save that asks about files it would replace ends there: that question's OK is a save of its own.
+    let follow = if retargets { take_follow(app, uid, true).filter(|_| !asks) } else { None };
+    if !asks {
         // A comparison still pending belongs to the save this one ends (a save with an explicit path
         // ran meanwhile): it is dropped and its flow freed, since its answer would ask about the file
         // with no save left to apply the answer.
@@ -635,6 +732,9 @@ fn finish(
             let _ = flow.cancel(app.host.files());
         }
         terminate(app, uid, out.clone());
+    }
+    if let Some(follow) = follow {
+        follow(app, out.clone());
     }
 }
 
@@ -728,6 +828,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         }
         advance(app, uid, true);
     }
+    // A document closed while its save waited in the queue has no flow in progress above.
+    let documents = app.session.documents();
+    app.saves.follows.retain(|uid, _| documents.iter().any(|d| d.uid == *uid));
 }
 
 /// Goes on with document `uid`'s save once its flow has a step: the comparison's answer (an
@@ -755,7 +858,7 @@ fn advance(app: &mut VectorcraftApp, uid: u64, hold: bool) {
     let answered = app.saves.done.get(&uid).is_some_and(|d| d.answered_by_control);
     let after_reply = app.saves.done.get(&uid).is_some_and(|d| d.after_reply);
     let (scope, automated) = app.saves.done.get(&uid).map_or_else(|| (ScopeHandle::capture(), app.automation_asked()), |d| d.asked.clone());
-    let go_on = |app: &mut VectorcraftApp| {
+    let step = |app: &mut VectorcraftApp| {
         // The document now uses another file (a Save As finished meanwhile): the comparison is
         // dropped and its save cancelled, without asking about the old file.
         let file = app.session.documents().iter().find(|d| d.uid == uid).and_then(|d| d.path.clone());
@@ -766,6 +869,10 @@ fn advance(app: &mut VectorcraftApp, uid: u64, hold: bool) {
         }
         let step = next_step(app, uid)?;
         Some(run_step(app, uid, step))
+    };
+    let go_on = |app: &mut VectorcraftApp| match take_follow(app, uid, false) {
+        Some(follow) => run_followed(app, uid, follow, step),
+        None => step(app),
     };
     let r = scope.run(|| app.after_reply(answered || after_reply, |app| file_asks::as_automated(app, automated && !after_reply, go_on)));
     if let Some(Err(e)) = r
@@ -1113,9 +1220,17 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
             let reverts = reverts(app);
             let key = format!("{mode:?} {target:?} {reverts} {params}");
             return background::queue_once(app, Waits::Document, background::Kind::Save, label, key, move |app| {
-                not_reverted(app, reverts)?;
-                let first = plan(app, mode, &acknowledged(&params))?;
-                start_flow(app, &first, Start { mode, params: &params, ask_options, target, retry, name, directory, retrying })
+                let r = not_reverted(app, reverts).and_then(|()| plan(app, mode, &acknowledged(&params))).and_then(|first| {
+                    start_flow(app, &first, Start { mode, params: &params, ask_options, target, retry, name, directory, retrying })
+                });
+                if r.is_err() {
+                    unfollow(app, uid);
+                } else if flow_asks(app, uid)
+                    && let Some(follow) = app.saves.follows.get_mut(&uid)
+                {
+                    follow.queued = false;
+                }
+                r
             });
         }
         step = app.saves.start(app.host.files(), document, (target, compare), ui);
@@ -1181,6 +1296,7 @@ pub fn cancel_saves(app: &mut VectorcraftApp) -> Value {
     // A flow whose write was queued has no job left to end it.
     #[cfg(not(target_arch = "wasm32"))]
     for uid in queued {
+        unfollow(app, uid);
         if writes(app, uid) && !app.background.runs_flow(uid) {
             let _ = settle(app, uid, Err("cancelled".into()));
         }
@@ -1696,9 +1812,9 @@ fn start_in_place(app: &mut VectorcraftApp, first: &SavePlan, p: &Value, retry: 
     start_flow(app, first, start)
 }
 
-/// The save of the active document that a Save answer to Save Changes makes before Close, Close All or Quit goes on:
-/// File › Save's in-place flow, with its changed-on-disk question, but without the Save As offer a refused location
-/// makes. Another document is saved as [`save`] does.
+/// The save of the active document that a Save answer to Save Changes makes before Close, Close All or Quit goes on, and
+/// that Package makes first: File › Save's in-place flow, with its changed-on-disk question, but without the Save As
+/// offer a refused location makes. Another document is saved as [`save`] does.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn save_before_close(app: &mut VectorcraftApp) -> Result<Value, String> {
     let p = json!({});
@@ -1721,8 +1837,8 @@ pub(crate) fn save_before_close(app: &mut VectorcraftApp) -> Result<Value, Strin
     start_in_place(app, &first, &p, None)
 }
 
-/// Makes way for a save of the active document that Close or Quit goes on after → `{pending}` when an earlier save of
-/// it compares the file or asks about it, which the close follows instead. An open Save As panel is given up.
+/// Makes way for a save of the active document that Close, Quit or Package goes on after → `{pending}` when an earlier
+/// save of it compares the file or asks about it, which they follow instead. An open Save As panel is given up.
 #[cfg(not(target_arch = "wasm32"))]
 fn follow_flow(app: &mut VectorcraftApp) -> Option<Value> {
     let uid = app.session.active()?.uid;
@@ -2658,15 +2774,25 @@ fn not_reverted(app: &VectorcraftApp, then: u64) -> Result<(), String> {
 }
 
 /// Runs `write` ([`write_plan`]) from the background queue. The save flow of document `uid` that waits for
-/// this write, if any, ends when the write fails to start.
-fn write_queued(app: &mut VectorcraftApp, uid: u64, write: impl FnOnce(&mut VectorcraftApp) -> Result<Value, String>) -> Result<Value, String> {
+/// this write, if any, ends when the write fails to start, and so does what follows a save that `retargets`: a copy is
+/// not the save that something follows.
+fn write_queued(
+    app: &mut VectorcraftApp,
+    uid: u64,
+    retargets: bool,
+    write: impl FnOnce(&mut VectorcraftApp) -> Result<Value, String>,
+) -> Result<Value, String> {
     let r = write(app);
+    #[cfg(not(target_arch = "wasm32"))]
+    if retargets && r.is_err() {
+        unfollow(app, uid);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if writes(app, uid) && !app.background.has_flow(uid) {
         return settle(app, uid, r);
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = uid;
+    let _ = (uid, retargets);
     r
 }
 
@@ -2682,6 +2808,17 @@ fn writes(app: &VectorcraftApp, uid: u64) -> bool {
 pub(crate) fn flow_asks(app: &VectorcraftApp, uid: u64) -> bool {
     // A comparison whose answer is not taken yet writes nothing either.
     app.saves.checks.contains_key(&uid) || app.saves.flows.get(&uid).is_some_and(|flow| flow.is_busy() && flow.running_write().is_none())
+}
+
+/// The web has no save flows.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn flow_asks(_: &VectorcraftApp, _: u64) -> bool {
+    false
+}
+
+/// Whether the save panel of document `uid`'s save is open.
+pub(crate) fn picks(app: &VectorcraftApp, uid: u64) -> bool {
+    flow_asks(app, uid) && !checking(app, uid) && !asks(app, uid)
 }
 
 /// Write a planned save through the services and report it in the status bar.
@@ -2720,7 +2857,7 @@ fn write_plan(
         let flow = writes(app, uid) && !app.background.has_flow(uid);
         let reverts = reverts(app);
         let reply = background::queue(app, Waits::Document, background::Kind::Save, label, move |app| {
-            write_queued(app, uid, |app| {
+            write_queued(app, uid, plan.retargets(), |app| {
                 not_reverted(app, reverts)?;
                 write_plan(app, plan, again, retry, automatic)
             })

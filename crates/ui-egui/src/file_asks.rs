@@ -67,6 +67,9 @@ struct Replacing {
     /// Automation asked, as [`Waiting::automated`].
     automated: bool,
     then: Proceed,
+    /// What follows the save of a document (its uid) that proceeding goes on with ([`crate::io::save::follow`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    follow: Option<(u64, crate::io::save::Done)>,
 }
 
 /// The app's pending file asks ([`VectorcraftApp`]'s `file_asks`).
@@ -93,6 +96,27 @@ impl FileAsks {
     /// A file dialog or a replace question is waiting to answer.
     pub(crate) fn asking(&self) -> bool {
         self.waiting_for_pick() || !self.replacing.is_empty()
+    }
+
+    /// Runs `follow` after the save of document `uid` that proceeding past the newest replace question goes on with.
+    /// Cancel drops it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn follow_replace(&mut self, uid: u64, follow: crate::io::save::Done) {
+        if let Some(asked) = self.replacing.last_mut() {
+            asked.follow = Some((uid, follow));
+        }
+    }
+
+    /// Whether something follows a save that a replace question holds.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn followed(&self) -> bool {
+        self.replacing.iter().any(|r| r.follow.is_some())
+    }
+
+    /// Drops what follows the saves that replace questions hold → how many there were.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn drop_follows(&mut self) -> usize {
+        self.replacing.iter_mut().filter_map(|r| r.follow.take()).count()
     }
 
     /// Whether the newest open replace question goes on confined to automation roots, and whether
@@ -247,9 +271,19 @@ pub(crate) fn ask_replace(
     let prompt = StandardPrompt::replace_file(name(path), Some(name(answered))).instance(("vectorcraft.replaceFile", app.file_asks.next_question));
     let dialog = dialogs.with(|host| host.open(prompt));
     let (scope, automated) = (ScopeHandle::capture(), app.automation_asked());
-    app.file_asks.replacing.push(Replacing { dialog, scope, automated, then: Box::new(then) });
-    json!({ "pending": "replaceFile" })
+    app.file_asks.replacing.push(Replacing {
+        dialog,
+        scope,
+        automated,
+        then: Box::new(then),
+        #[cfg(not(target_arch = "wasm32"))]
+        follow: None,
+    });
+    json!({ "pending": REPLACE_FILE })
 }
+
+/// The `pending` reply of [`ask_replace`].
+pub(crate) const REPLACE_FILE: &str = "replaceFile";
 
 /// A parameter dialog's Browse button: show `pick` for `request` and give the dialog the path with
 /// `then` ([`answer_path`] for a plain answer). A cancelled or unavailable dialog ends the request;
@@ -471,8 +505,14 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         app.saves.replace_unanswered.clear();
     }
     app.file_asks.replacing.extend(open);
-    for Replacing { scope, automated, then, .. } in proceed {
-        let result = as_answered(app, scope, automated, then);
+    for asked in proceed {
+        let then = asked.then;
+        #[cfg(not(target_arch = "wasm32"))]
+        let then = |app: &mut VectorcraftApp| match asked.follow {
+            Some((uid, follow)) => crate::io::save::run_followed(app, uid, follow, |app| Some(then(app))).unwrap_or(Ok(Value::Null)),
+            None => then(app),
+        };
+        let result = as_answered(app, asked.scope, asked.automated, then);
         report(app, result);
     }
     run_replace_answer(app, files);

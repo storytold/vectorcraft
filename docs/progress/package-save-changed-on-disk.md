@@ -1,0 +1,1 @@
+File › Package… asks before the save it makes first writes over a file that another app changed since the document was opened or last saved, as File › Save does. Replace writes the document and then the package, with the artwork as it was at OK. Cancel leaves that file as it is and writes no package.
