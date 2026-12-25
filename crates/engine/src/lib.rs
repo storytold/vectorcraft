@@ -24,6 +24,7 @@ pub use font_import::{FontOutlineBrowse, FontOutlineCoverage};
 pub mod font_install;
 mod font_metadata;
 mod font_opentype;
+pub mod font_sample;
 mod font_spacing;
 pub mod font_specimen;
 pub mod guard;
@@ -66,7 +67,7 @@ pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use cmd::{EyedropperOptions, PathfinderOptions};
 pub use craft_pathops::{SIMPLIFY_LEVEL, SMOOTH_AUTO_LEVEL, simplify_level_tolerance};
 pub use journal::Journal;
-pub use tooling::{TEXT_EDIT_OUTSIDE_ONE_FRAME, UiRequest, ViewInfo};
+pub use tooling::{ScreenSample, TEXT_EDIT_OUTSIDE_ONE_FRAME, UiRequest, ViewInfo};
 /// DWG drawings are converted in a child process: a program calls `dwg::serve_if_asked` first in
 /// `main` and `dwg::use_own_worker` at startup.
 pub use vectorcraft_cad::dwg;
@@ -513,6 +514,12 @@ pub struct Session {
     /// `assets.export`: the export the command prepared, which it leaves here instead of writing
     /// it; `None` otherwise.
     pub(crate) screens_hand_off: Option<Option<cmd::fileio::ScreenExport>>,
+    /// While [`Session::prepare_mesh_export`] runs `assets.export3D`: the export the command
+    /// prepared, which it leaves here instead of making its files; `None` otherwise.
+    pub(crate) mesh_hand_off: Option<Option<cmd::MeshExport>>,
+    /// While [`Session::prepare_print`] runs `file.print`: the job the command prepared, which it
+    /// leaves here instead of composing it; `None` otherwise.
+    pub(crate) print_hand_off: Option<Option<cmd::print::PrintTask>>,
     /// The check the app makes of the files an export it runs is about to write: when it holds for
     /// any planned output before writing, `document.exportForWeb`, `document.exportForScreens`, `assets.export` and
     /// `assets.export3D` write nothing and reply `{replaces: [path…]}` with those, for the app to
