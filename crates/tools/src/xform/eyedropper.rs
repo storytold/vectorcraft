@@ -40,6 +40,10 @@
 //! other art samples the color under the cursor into those points alone (`paint.sampleColor
 //! {stroke: false, ids}` with those meshes, which recolors the points through `paint.setFill`).
 //!
+//! A press let go outside the app's window samples the color on the screen there
+//! ([`Tool::samples_screen`]): it goes where a Shift-click's sample goes, and nothing else of the
+//! art under the press is copied. An armed pick acts on the press and samples the document only.
+//!
 //! Brush Options' Key Color eyedropper sets `brushKeyColor` and `stop`: the next click samples into
 //! the open dialog (`brushKeyColor` UI request) and switches back.
 //!
@@ -110,6 +114,15 @@ fn picked_meshes(cx: &ToolContext, points: &MeshPointSelection) -> Vec<NodeId> {
         }
     }
     ids
+}
+
+/// Where `paint.sampleColor` puts a color: on the picked points of `meshes`, or with none on the active fill or stroke.
+fn sample_target(meshes: &[NodeId]) -> Value {
+    if meshes.is_empty() {
+        return json!({});
+    }
+    let ids: Vec<u64> = meshes.iter().map(|id| id.0).collect();
+    json!({ "stroke": false, "ids": ids })
 }
 
 /// The colour of `paint` at `p` (gradients are sampled along their vector, radial ones honouring
@@ -642,7 +655,7 @@ fn path_paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node,
 /// Geometry for sampling, with one path per paint in appearance order. The hit-test
 /// preview groups plain paints together, which can move them below effected paints.
 fn path_paint_art(n: &Node) -> Option<Node> {
-    use vectorcraft_effects::{GeomContext, apply_geometry_with};
+    use vectorcraft_effects::{GeomContext, apply_geometry_carrying, apply_geometry_with};
     let (path, rule) = match &n.kind {
         NodeKind::Path { path, rule, .. } => (path.clone(), *rule),
         NodeKind::Compound { children, rule } => {
@@ -651,7 +664,9 @@ fn path_paint_art(n: &Node) -> Option<Node> {
         _ => return None,
     };
     let ctx = GeomContext::of(n);
-    let geometry = apply_geometry_with(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+    let (geometry, carry) = apply_geometry_carrying(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+    // The items' effects measure their raster effects as the Transform effects that ran left them.
+    let ctx = ctx.after(&carry);
     let bounds = geometry.bounds().unwrap_or_default();
     let mut pieces = Vec::new();
     let mut appearance_base = (*n.appearance).clone();
@@ -1125,6 +1140,10 @@ impl Tool for EyedropperTool {
         self.text_selection.deactivate(cx)
     }
 
+    fn press_shown(&mut self, shown: &ToolContext, _now: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        self.pointer(shown, ev)
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         if ev.kind != PointerKind::Down {
             return vec![];
@@ -1165,16 +1184,25 @@ impl Tool for EyedropperTool {
                 vec![Action::Exec("appearance.copyFrom".into(), params)]
             }
             Click::Sample { color, meshes, stop, .. } => {
-                let color = color_json(&color);
-                if !meshes.is_empty() {
-                    let ids: Vec<u64> = meshes.iter().map(|id| id.0).collect();
-                    return vec![Action::Exec("paint.sampleColor".into(), json!({ "color": color, "stroke": false, "ids": ids }))];
-                }
-                let Some((back, i)) = stop else { return vec![Action::Exec("paint.sampleColor".into(), json!({ "color": color }))] };
+                let mut params = sample_target(&meshes);
+                params["color"] = color_json(&color);
+                let Some((back, i)) = stop.filter(|_| meshes.is_empty()) else {
+                    return vec![Action::Exec("paint.sampleColor".into(), params)];
+                };
                 self.stop = None;
-                vec![Action::Exec("paint.sampleColor".into(), json!({ "color": color, "stop": i })), Action::SwitchTool(back)]
+                params["stop"] = json!(i);
+                vec![Action::Exec("paint.sampleColor".into(), params), Action::SwitchTool(back)]
             }
         }
+    }
+
+    /// An armed pick samples the document only, on the press.
+    fn samples_screen(&self) -> bool {
+        !self.picking()
+    }
+
+    fn screen_sample(&self, cx: &ToolContext) -> Value {
+        sample_target(&picked_meshes(cx, &self.mesh_points))
     }
 
     /// The object a click there samples, recolors or copies attributes to, as [`Self::click`]
@@ -1680,6 +1708,9 @@ mod tests {
         let mut both = Selection::default();
         both.set([mesh, red]);
         assert_eq!(click(&mut t, &both, Mods::default()), sample, "only the picked mesh");
+        // A color from the screen goes to the same points, and with nothing picked to the active fill or stroke.
+        assert_eq!(t.screen_sample(&cx(&d, &both, &p)), json!({"stroke": false, "ids": [mesh.0]}));
+        assert_eq!(t.screen_sample(&cx(&d, &Selection::default(), &p)), json!({}));
         let alt = click(&mut t, &s, Mods { alt: true, ..Default::default() });
         assert_eq!(alt, vec![Action::Exec("appearance.copyFrom".into(), json!({"source": red.0, "reverse": true}))]);
         // The mesh deselected, the picks stand for nothing.
@@ -1719,6 +1750,24 @@ mod tests {
         assert_eq!(click(&mut t, &s, Mods::default()), copy);
         t.keep_mesh_points(Arc::new([(mesh, 1), (mesh, 3)].into()));
         assert_eq!(t.options()["meshPoints"], json!([{"id": mesh.0, "index": 1}, {"id": mesh.0, "index": 3}]));
+    }
+
+    /// An armed pick takes a color from the document on the press, so the press does not wait for the screen.
+    #[test]
+    fn an_armed_pick_does_not_sample_the_screen() {
+        let mut t = EyedropperTool::default();
+        assert!(t.samples_screen());
+        for (key, armed, off) in [
+            ("stop", json!("gradient"), Value::Null),
+            ("freeformPoint", json!("gradient"), Value::Null),
+            ("brushKeyColor", json!(true), json!(false)),
+            ("imageTraceIgnoreColor", json!({}), Value::Null),
+        ] {
+            t.set_option(key, &armed);
+            assert!(!t.samples_screen(), "{key}");
+            t.set_option(key, &off);
+            assert!(t.samples_screen(), "{key} disarmed");
+        }
     }
 
     #[test]
@@ -4737,6 +4786,26 @@ mod tests {
         assert!(d.node(id.unwrap()).unwrap().geometric_bounds().is_some_and(|b| !b.inflate(3.0, 3.0).contains(at)));
         assert_eq!(hit_test(&d, at, cx(&d, &s, &p).hit_options()).map(|h| h.leaf), id);
         assert_eq!(crate::xform::eyedropper::sample_color_at(&cx(&d, &s, &p), at).map(|c| c.to_hex()), Some("#0000ff".into()));
+    }
+
+    /// An object's Transform effect left out past the effects budget does not move the reference
+    /// point of its fill's Transform effect: the fill is sampled where it is drawn, as without it.
+    #[test]
+    fn a_skipped_transform_leaves_the_sampled_fill_in_place() {
+        use craft_geom::{Anchor, PathData, SubPath};
+        let anchors = (0..=30_000).map(|i| {
+            let x = 2.0 * f64::from(i);
+            Anchor::with_handles(Point::new(x, 0.0), Point::new(x - 0.5, -20.0), Point::new(x + 0.5, 20.0))
+        });
+        let wavy = PathData::single(SubPath::new(anchors.collect(), true));
+        let fx = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let mut n = Node::path(NodeId(1), wavy, vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0));
+        *n.appearance.items[0].effects_mut() =
+            vec![fx("stylize.dropShadow", json!({"x": 10, "y": 0, "blur": 0})), fx("distort.transform", json!({"reflectX": true}))];
+        let drawn = path_paint_art(&n).unwrap().geometric_bounds().unwrap();
+        n.appearance.effects = vec![fx("distort.transform", json!({"scaleH": 100_000, "scaleV": 100_000}))];
+        let sampled = path_paint_art(&n).unwrap().geometric_bounds().unwrap();
+        assert!((sampled.x0 - drawn.x0).abs() < 1e-6 && (sampled.x1 - drawn.x1).abs() < 1e-6, "{sampled:?}, not {drawn:?}");
     }
 
     /// Shift-click on an envelope samples its distorted contents where they are drawn, and a point

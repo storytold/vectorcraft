@@ -360,9 +360,6 @@ pub struct ToolContext<'a> {
     /// and the type tools select again what was selected before a new path or type object once it
     /// is finished.
     pub select_new_art: bool,
-    /// Selection & Anchor Display → Cut Width Profiles with Scissors (Shift+Alt) (off by default):
-    /// on, Shift+Alt with the Scissors tool splits/rotates variable-width profiles.
-    pub scissors_cut_width_profile: bool,
     /// Selection & Anchor Display → Select Paths Edited with Width Tool (off by default): on,
     /// modifying an unselected path's variable-width stroke with the Width tool selects it.
     pub select_width_edited_paths: bool,
@@ -424,6 +421,14 @@ pub struct ToolContext<'a> {
     /// default): on, a Direct Selection Cmd/Ctrl-drag of a direction handle scales both of its
     /// anchor's handles by one factor, each on its own line, instead of mirroring the opposite one.
     pub cmd_drag_scales_handles: bool,
+    /// Selection & Anchor Display → Alt-Drag Keeps the Copy When Alt Is Released First (off by
+    /// default): on, a drag that has shown a copy goes on copying once Alt is let go
+    /// ([`Self::drag_copies`]).
+    pub alt_drag_keeps_copy: bool,
+    /// The drag in progress has shown a copy to keep. It has shown none while each preview that asked for
+    /// one failed (a perspective move whose pointer is past the plane's horizon, for one), made no copy,
+    /// or came in the batch of samples being handled now.
+    pub copy_shown: bool,
     /// Selection & Anchor Display → Hide Corner Widget for angles greater than (degrees): corners
     /// wider than this show no Live Corners widget.
     pub corner_widget_max_angle: f64,
@@ -452,7 +457,7 @@ pub struct ToolContext<'a> {
     pub anchor_path_labels: bool,
     /// Smart Guides → Measurement Labels: the size and offset readouts while drawing and moving.
     pub measurement_labels: bool,
-    pub measure_curve_normals: bool,
+    /// Measure & Inspect Tool Options → Curve Normal Divisions: the equal steps of a segment that Shift shows normals at.
     pub measure_curve_normal_divisions: u32,
     /// Smart Guides → Transform Tools: the readouts while scaling, rotating and shearing.
     pub transform_tools_guides: bool,
@@ -516,21 +521,37 @@ pub struct ToolContext<'a> {
     /// which each preview of the interaction replaces the document with before it applies. None
     /// outside an interaction.
     pub interaction_doc: Option<&'a Document>,
+    /// While an interaction is in progress: the selection its previews start from, without the objects
+    /// that a command run during it removed, hid or locked, and the document revision
+    /// ([`Self::revision`]) at which it began or such a command last changed [`Self::interaction_doc`].
+    pub interaction_base: Option<(&'a Selection, u64)>,
 }
 
 impl<'a> ToolContext<'a> {
     /// The art snap targets are gathered from: the document, limited as Smart Guides › Snapping
-    /// Scope asks ([`Self::snap_scope`]).
+    /// Scope asks ([`Self::snap_scope`]), with the art its clipping masks show in the current view.
     pub fn snap_art(&self) -> guides::SnapArt<'a> {
-        guides::SnapArt { doc: self.doc, scope: self.snap_scope }
+        guides::SnapArt { doc: self.doc, scope: self.snap_scope, masks: self.hit_options() }
     }
 }
 
 impl ToolContext<'_> {
+    /// Whether a drag that copies while Alt is down copies now: `alt`, whether Alt is down;
+    /// `copied`, whether the drag's last preview asked for a copy, which
+    /// [`Self::alt_drag_keeps_copy`] keeps until the drag ends once one has shown
+    /// ([`Self::copy_shown`]).
+    pub fn drag_copies(&self, alt: bool, copied: bool) -> bool {
+        alt || (copied && self.alt_drag_keeps_copy && self.copy_shown)
+    }
     /// How the bounding box measures the selection: [`Self::preview_bounds`] and
     /// [`Self::glyph_bounds`].
     pub fn bounds_measure(&self) -> vectorcraft_effects::preview::Measure {
         vectorcraft_effects::preview::Measure { preview: self.preview_bounds, glyphs: self.glyph_bounds }
+    }
+    /// The geometric edges of the box [`Self::bounds_measure`] measures, which Smart Guides line up
+    /// in a resize and on whole pixels: the same measure without Use Preview Bounds.
+    pub(crate) fn edges_measure(&self) -> vectorcraft_effects::preview::Measure {
+        vectorcraft_effects::preview::Measure { preview: false, ..self.bounds_measure() }
     }
     /// The side (screen points) of the bounding box's handles as the canvas draws them:
     /// [`box_handle_side`] of [`Self::theme_handle_side`] and [`Self::anchor_size`].
@@ -667,6 +688,7 @@ impl ToolContext<'_> {
             fill_only: false,
             painted_coverage: false,
             hides_below: false,
+            erases_below: false,
             hide_templates: false,
             type_path_only: self.type_path_only,
             scope: self.isolation,

@@ -19,6 +19,8 @@ MAX_TEMPLATE_BYTES = 256 * 1024
 
 IDENTIFIER = "ai.storyteller.vectorcraft.nightly"
 ASSOCIATIONS = ("CFBundleDocumentTypes", "CFBundleURLTypes", "UTExportedTypeDeclarations", "UTImportedTypeDeclarations")
+# The ArtCraft Launcher accepts no scripting dictionary in the Nightly bundle, so its plist names none.
+SCRIPTING = ("NSAppleScriptEnabled", "OSAScriptingDefinition")
 VERSION = re.compile(r"([0-9]+\.[0-9]+\.[0-9]+)-nightly\.([0-9]{8})\.[0-9]+\.[0-9]+\.g([0-9a-f]{12})\Z")
 
 
@@ -30,7 +32,7 @@ def render(template: bytes, version: str, commit: str) -> bytes:
     data = plistlib.loads(template)
     if not isinstance(data, dict) or data.get("CFBundlePackageType") != "APPL":
         raise ValueError("expected the app-owned application plist template")
-    for key in ASSOCIATIONS:
+    for key in ASSOCIATIONS + SCRIPTING:
         data.pop(key, None)
     data.update(
         CFBundleDisplayName="VectorCraft Nightly",

@@ -17,6 +17,7 @@ mod build;
 mod face_map;
 mod inflate;
 mod membrane;
+mod mesh_art;
 mod outline;
 mod rings;
 mod side;
@@ -25,7 +26,7 @@ mod side;
 pub(crate) use build::EXTRUDED;
 #[cfg(test)]
 pub(crate) use build::PLANES;
-pub(crate) use build::{Attrs, Face3, Keep, PlaneUv, extrude_faces, plane_faces, rings_bounds};
+pub(crate) use build::{Attrs, Face3, Keep, PlaneUv, extrude_faces, extrude_surface_faces, plane_faces, rings_bounds};
 #[cfg(test)]
 use build::{Camera, cuts, edge_distance, newell, section};
 pub use build::{extrude, extrude_side_size, extrude_surfaces, plane, plane_lines};
@@ -38,6 +39,7 @@ pub(crate) use inflate::{INFLATED, PUFFED, SOLVE_FIRST};
 pub use inflate::{inflate, inflate_each, inflate_together};
 #[cfg(test)]
 use membrane::{Edges, GRID_BUDGET, MAX_EDGE_ENTRIES, MAX_GRID_WORK, Membrane, cell_triangles};
+pub use mesh_art::{extrude_mesh_art, inflate_mesh_art, plane_mesh_art, revolve_mesh_art};
 pub use rings::TOO_COMPLEX_SURFACE as TOO_COMPLEX_SOLID;
 use rings::signed_area;
 #[cfg(test)]
@@ -62,6 +64,8 @@ pub struct View {
     pub shade: bool,
     /// The surface's Roughness and Metallic, as Revolve's.
     pub material: crate::Material,
+    /// The surroundings the surface reflects, as Revolve's.
+    pub environment: crate::Environment,
 }
 
 impl Default for View {
@@ -82,6 +86,7 @@ impl Default for View {
             ambient: r.ambient,
             shade: r.shade,
             material: r.material,
+            environment: r.environment,
         }
     }
 }
@@ -98,10 +103,10 @@ impl View {
         self.revolve().active_lights()
     }
 
-    /// Whether the view shades with a material other than [`crate::Material::DEFAULT`], which also
-    /// needs RGB shading: its highlight ([`Facet::highlight`]) and a metal's tint.
+    /// Whether the view shades with its material and environment, which also needs RGB shading
+    /// ([`Revolve::shades_material`]).
     pub fn shades_material(self) -> bool {
-        crate::material::shades(&self.revolve())
+        self.revolve().shades_material()
     }
 
     /// The same rotation, projection and lighting maths as Revolve's.
@@ -121,6 +126,7 @@ impl View {
             ambient: self.ambient,
             shade: self.shade,
             material: self.material,
+            environment: self.environment,
             ..Revolve::default()
         }
         .sanitized()
