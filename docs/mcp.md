@@ -6401,6 +6401,8 @@ through `$`:
   (except an `endTValue` that adds a bracket, and a `startTValue` of 0 for type that starts before an open path):
   - `rowCount`, `columnCount` (whole numbers from 1 to 100), `rowGutter` and `columnGutter` (0 to 10000 pt) are the
     rows, columns and gutters of area type, set with `text.areaOptions`; setting one gutter leaves the other as it is.
+    A frame can read a gutter past 10000 pt that it already has, from scaled type for example, and setting that same
+    value runs no command; any other value past the range throws.
   - `flowLinksHorizontally` is area type's Text Flow, a boolean set with `text.areaOptions`' `flow`: `true` (`"rows"`)
     fills the columns of each row before the next row, and `false` (`"columns"`) the rows of each column before the next
     column. It sets the one frame; the order of the frames of a thread stays as it is.

@@ -531,6 +531,11 @@ impl Writer<'_> {
                 self.warn("type on a path with Tsume is outlined to keep its look");
                 return self.text_outlines(n, t, lay);
             }
+            // Whole-point advances are the layout's: a reader sets the font's own widths.
+            if t.system_layout || !t.fractional_widths {
+                self.warn("type on a path with System Layout on or Fractional Widths off is outlined to keep its look");
+                return self.text_outlines(n, t, lay);
+            }
             // The font size, which carries the Vertical Scale, widens the characters as well: type
             // whose Horizontal Scale differs keeps its look as outlines.
             if t.runs.iter().any(|r| !r.text.is_empty() && uneven_scale(&r.style)) {

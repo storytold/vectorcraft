@@ -640,6 +640,31 @@ fn character_styles_once_round_a_closed_path_keep_their_look() {
     }
 }
 
+/// Type on a path whose characters advance by whole points, with System Layout on or Fractional
+/// Widths off, is outlined: the reader of a `<textPath>` sets the font's own widths. On an open path,
+/// and on a closed one with an end bracket or without one.
+#[test]
+fn text_on_a_path_with_whole_point_advances_is_outlined() {
+    let mut line = craft_geom::BezPath::new();
+    line.move_to((20.0, 100.0));
+    line.line_to((180.0, 100.0));
+    let open = PathData::from_bezpath(&line);
+    let closed = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0));
+    for (path, end) in [(&open, None), (&closed, None), (&closed, Some(0.0))] {
+        for (system_layout, fractional_widths, live) in [(false, true, true), (true, true, false), (false, false, false)] {
+            let case = format!("closed {}, end {end:?}, System Layout {system_layout}, Fractional Widths {fractional_widths}", path.is_closed());
+            let mut t = TextObject::point(Point::ZERO, "Round", CharStyle { size: 13.0, ..CharStyle::default() });
+            t.kind = TextKind::OnPath { path: path.clone(), start: 0.0, end };
+            (t.system_layout, t.fractional_widths) = (system_layout, fractional_widths);
+            let id = Document::new(200.0, 200.0).alloc_id();
+            let (svg, warnings) =
+                vectorcraft_svg::export_with_report(&doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]), &ExportOptions::default());
+            assert_eq!(svg.contains("<textPath"), live, "{case}: {svg}");
+            assert_eq!(warnings.iter().any(|w| w.contains("System Layout on or Fractional Widths off")), !live, "{case}: {warnings:?}");
+        }
+    }
+}
+
 /// The start of type on a closed path is written as closely as the check that its line ends by the
 /// path's end judges it: a coarser one could take the middle of the last glyph past that end.
 #[test]

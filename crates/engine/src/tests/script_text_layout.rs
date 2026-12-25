@@ -132,6 +132,31 @@ fn area_type_reads_and_sets_its_rows_columns_and_gutters() {
     no_step(&mut s, &format!("{FRAME} t.rowCount = 3; t.columnCount = 2; t.rowGutter = 6.5; t.columnGutter = 24;"));
 }
 
+/// Scaled type can have gutters past the limit: each takes its own value back, and stays as it is
+/// when the other gutter or a count changes.
+#[test]
+fn a_gutter_past_the_limit_takes_its_own_value_back() {
+    for row_gutter in [Some(11_000.0), None] {
+        let rows = row_gutter.unwrap_or(12_000.0);
+        for (change, want) in
+            [("t.columnCount = 2;", [rows, 12_000.0]), ("t.columnGutter = 24;", [rows, 24.0]), ("t.rowGutter = 6;", [6.0, 12_000.0])]
+        {
+            let mut s = new_doc();
+            let id = area_type(&mut s, 10.0);
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("not text") };
+            (t.area.rows, t.area.gutter, t.area.row_gutter) = (2, 12_000.0, row_gutter);
+            let both = format!("{FRAME} vc.log([t.rowGutter, t.columnGutter]);");
+            assert_eq!(numbers(&mut s, &both), [rows, 12_000.0]);
+            no_step(&mut s, &format!("{FRAME} t.rowGutter = t.rowGutter; t.columnGutter = t.columnGutter;"));
+            refused(&mut s, &format!("{FRAME} t.rowGutter = 10500;"), "rowGutter must be 0 to 10000");
+            refused(&mut s, &format!("{FRAME} t.columnGutter = 10500;"), "columnGutter must be 0 to 10000");
+            one_step(&mut s, &format!("{FRAME} {change}"));
+            assert_eq!(numbers(&mut s, &both), want, "{change}");
+        }
+    }
+}
+
 #[test]
 fn area_members_refuse_bad_values_other_type_and_locked_frames() {
     let mut s = new_doc();

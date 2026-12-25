@@ -7,8 +7,9 @@
 //! - `rowCount`, `columnCount`, `rowGutter`, `columnGutter` and `flowLinksHorizontally` throw for a
 //!   frame that is not area type, `startTValue`, `endTValue` and `spacing` for one that is not type
 //!   on a path, and `anchor` for one that is not point type, read or set.
-//! - A count is a whole number from 1 to 100 and a gutter is 0 to 10000 points. Setting one gutter
-//!   leaves the other as it is.
+//! - A count is a whole number from 1 to 100 and a gutter is 0 to 10000 points. A frame that has a
+//!   gutter past that range, from scaled type, reads it and takes it back; any other value past the
+//!   range throws. Setting one gutter leaves the other as it is.
 //! - `flowLinksHorizontally` is Text Flow: true fills each row's columns before the next row, and
 //!   false each column's rows before the next column. It sets the frame alone, and the order of the
 //!   frames of a thread stays as it is.
@@ -101,10 +102,14 @@ fn count(d: &Data, name: &str) -> Result<usize, HostError> {
         .ok_or_else(|| HostError::Range(format!("{name} must be a whole number from 1 to {}", AreaOptions::MAX_ROWS_COLUMNS)))
 }
 
-/// A gutter argument, in points.
-fn gutter(d: &Data, name: &str) -> Result<f64, HostError> {
+/// A gutter argument, in points, or `None` for `now`, the gutter the frame has. Scaled type can have
+/// a gutter past the limit, and takes its own value back.
+fn gutter(d: &Data, now: f64, name: &str) -> Result<Option<f64>, HostError> {
     let n = number(d, name)?;
-    if (0.0..=MAX_GUTTER).contains(&n) { Ok(n) } else { Err(HostError::Range(format!("{name} must be 0 to {MAX_GUTTER}"))) }
+    if n == now {
+        return Ok(None);
+    }
+    if (0.0..=MAX_GUTTER).contains(&n) { Ok(Some(n)) } else { Err(HostError::Range(format!("{name} must be 0 to {MAX_GUTTER}"))) }
 }
 
 /// Runs `text.areaOptions` with `params` on the area type of `item`.
@@ -142,8 +147,8 @@ fn row_gutter(h: &Host, a: &[Data]) -> Answer {
 
 fn set_row_gutter(h: &Host, a: &[Data]) -> Answer {
     let (item, now) = read(h, a, |t| Ok(row_gutter_of(area(t, "rowGutter")?)))?;
-    let to = gutter(arg(a, 1), "rowGutter")?;
-    if to == now { Ok(Data::Undefined) } else { set_area(h, item, json!({"rowGutter": to})) }
+    let Some(to) = gutter(arg(a, 1), now, "rowGutter")? else { return Ok(Data::Undefined) };
+    set_area(h, item, json!({"rowGutter": to}))
 }
 
 fn column_gutter(h: &Host, a: &[Data]) -> Answer {
@@ -152,9 +157,9 @@ fn column_gutter(h: &Host, a: &[Data]) -> Answer {
 
 fn set_column_gutter(h: &Host, a: &[Data]) -> Answer {
     let (item, (now, rows)) = read(h, a, |t| area(t, "columnGutter").map(|o| (o.gutter, row_gutter_of(o))))?;
-    let to = gutter(arg(a, 1), "columnGutter")?;
+    let Some(to) = gutter(arg(a, 1), now, "columnGutter")? else { return Ok(Data::Undefined) };
     // A `gutter` given alone is the rows' as well, so the rows' own is given with it.
-    if to == now { Ok(Data::Undefined) } else { set_area(h, item, json!({"gutter": to, "rowGutter": rows})) }
+    set_area(h, item, json!({"gutter": to, "rowGutter": rows}))
 }
 
 /// Whether text fills each row's columns before it goes on to the next row.
