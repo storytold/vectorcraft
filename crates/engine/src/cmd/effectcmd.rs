@@ -2387,6 +2387,14 @@ fn expanded_art(
         };
         return Some(m);
     }
+    // Vector Bevel: the object becomes its shaded bevel facet group with fresh ids of its own.
+    if let Some(mut m) = effects::vector_bevel_art(d, &n) {
+        let mut seen = std::collections::HashSet::from([id]);
+        for c in m.children_mut().into_iter().flatten() {
+            effects::fresh_ids(d, Arc::make_mut(c), &mut seen);
+        }
+        return Some(m);
+    }
     // Vector Halftone: the object becomes its dots, a group (with `id`) of paths with ids of their own.
     let Some(halftone) = raster.try_complete(|_| vectorcraft_render::addons::halftone::art(d, &n)) else {
         leave(d, out, raster);

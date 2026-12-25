@@ -112,9 +112,18 @@ pub fn has_vector_bevel(n: &Node) -> bool {
     n.appearance.effects.iter().any(|e| e.visible && e.id == VECTOR_BEVEL)
 }
 
-/// Extra reach past `n`'s bounds required by `stylize.vectorBevel` (`size` when `outside`, else `0`).
+/// Extra reach past `n`'s bounds required by `stylize.vectorBevel` (`size * 4.0` for outside miter
+/// joins to account for the miter limit, `size` for outside round/bevel joins, else `0`).
 pub fn reach(n: &Node) -> f64 {
-    VectorBevel::of(n).map_or(0.0, |b| if b.outside { b.size } else { 0.0 })
+    VectorBevel::of(n).map_or(0.0, |b| {
+        if !b.outside {
+            0.0
+        } else if matches!(b.join, Join::Miter) {
+            b.size * 4.0
+        } else {
+            b.size
+        }
+    })
 }
 
 /// Return `n` without its `stylize.vectorBevel` effect(s), and the last visible one if any.
@@ -159,13 +168,31 @@ pub fn profile_points(profile: &str, steps: usize) -> Vec<(f64, f64)> {
 /// Evaluate the live Vector Bevel effect on `n`, returning a `Group` of pure-vector shaded facet
 /// paths (or `None` when `n` has no visible `stylize.vectorBevel` effect).
 pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
-    let opts = VectorBevel::of(n)?;
-    let (base_node, _) = split(n);
+    let at = n.appearance.effects.iter().rposition(|e| e.visible && e.id == VECTOR_BEVEL)?;
+    let fx = &n.appearance.effects[at];
+    let opts = VectorBevel::from_params(&fx.params);
+    let before_geom: Vec<Effect> = n.appearance.effects[..at].iter().filter(|e| e.visible && crate::is_geometry(&e.id)).cloned().collect();
+    let kept_after: Vec<Effect> = n.appearance.effects[at + 1..].iter().filter(|e| e.visible && e.id != VECTOR_BEVEL).cloned().collect();
+    let before_raster: Vec<Effect> = n.appearance.effects[..at].iter().filter(|e| e.visible && crate::is_raster(&e.id)).cloned().collect();
+    let mut base_node = n.clone();
+    base_node.appearance.effects.clear();
+
+    let mut is_clip = false;
     let mut children = Vec::new();
     match &base_node.kind {
         NodeKind::Path { path, rule, .. } => {
             let color = base_fill_color(d, &base_node);
-            children = build_bevel_nodes(&base_node, path, *rule, color, &opts);
+            let geom = if before_geom.is_empty() {
+                path.clone()
+            } else {
+                let bounds = path.bounds().unwrap_or_default();
+                crate::apply_geometry(&before_geom, path, bounds)
+            };
+            let mut cap_source = base_node.clone();
+            if let NodeKind::Path { path: cp, .. } = &mut cap_source.kind {
+                *cp = geom.clone();
+            }
+            children = build_bevel_nodes(&cap_source, &geom, *rule, color, &opts);
         }
         NodeKind::Compound { children: kids, rule, .. } => {
             let mut merged = PathData::new(vec![]);
@@ -175,19 +202,28 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
                 }
             }
             let color = base_fill_color(d, &base_node);
-            children = build_bevel_nodes(&base_node, &merged, *rule, color, &opts);
+            let geom = if before_geom.is_empty() {
+                merged
+            } else {
+                let bounds = merged.bounds().unwrap_or_default();
+                crate::apply_geometry(&before_geom, &merged, bounds)
+            };
+            let mut cap_source = solid_node(NodeId(0), geom.clone(), *rule, color);
+            cap_source.appearance = base_node.appearance.clone();
+            children = build_bevel_nodes(&cap_source, &geom, *rule, color, &opts);
         }
-        NodeKind::Group { children: kids, .. } | NodeKind::Layer { children: kids, .. } => {
-            for kid in kids {
+        NodeKind::Group { children: kids, clip } | NodeKind::Layer { children: kids, clip, .. } => {
+            is_clip = *clip;
+            for (idx, kid) in kids.iter().enumerate() {
                 if !kid.visible {
                     continue;
                 }
+                if is_clip && idx == 0 {
+                    children.push(Arc::clone(kid));
+                    continue;
+                }
                 let mut sub = (**kid).clone();
-                sub.appearance.effects.push(Effect {
-                    id: VECTOR_BEVEL.into(),
-                    params: n.appearance.effects.iter().rev().find(|e| e.visible && e.id == VECTOR_BEVEL)?.params.clone(),
-                    visible: true,
-                });
+                sub.appearance.effects.push(fx.clone());
                 if let Some(art) = vector_bevel_art(d, &sub) {
                     children.push(Arc::new(art));
                 }
@@ -196,12 +232,20 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
         _ => {
             if let Some(outlined) = crate::outline_art(Some(d), &base_node, None) {
                 let mut sub = outlined;
-                sub.appearance.effects.push(Effect {
-                    id: VECTOR_BEVEL.into(),
-                    params: n.appearance.effects.iter().rev().find(|e| e.visible && e.id == VECTOR_BEVEL)?.params.clone(),
-                    visible: true,
-                });
-                if let Some(art) = vector_bevel_art(d, &sub) {
+                sub.appearance.effects.extend(before_geom);
+                sub.appearance.effects.push(fx.clone());
+                if let Some(mut art) = vector_bevel_art(d, &sub) {
+                    art.id = n.id;
+                    art.opacity = n.opacity;
+                    art.blend = n.blend;
+                    art.visible = n.visible;
+                    art.locked = n.locked;
+                    art.isolate = n.isolate;
+                    art.knockout = n.knockout;
+                    art.knockout_shape = n.knockout_shape;
+                    art.name = n.name.clone();
+                    art.extras_mut().mask = n.extras().mask.clone();
+                    art.appearance.effects = before_raster.into_iter().chain(kept_after).collect();
                     return Some(art);
                 }
             }
@@ -211,7 +255,7 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
     if children.is_empty() {
         return None;
     }
-    let mut g = Node::group(n.id, children);
+    let mut g = Node::new(n.id, NodeKind::Group { children, clip: is_clip });
     g.opacity = n.opacity;
     g.blend = n.blend;
     g.visible = n.visible;
@@ -220,13 +264,24 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
     g.knockout = n.knockout;
     g.knockout_shape = n.knockout_shape;
     g.name = n.name.clone();
+    g.extras_mut().mask = n.extras().mask.clone();
+    g.appearance.effects = before_raster.into_iter().chain(kept_after).collect();
     Some(g)
 }
 
 /// Extract the solid RGB-convertible base color from `n`'s topmost visible fill (resolving linked
-/// swatches via `d`). Falls back to a neutral mid-gray when no solid fill is present.
+/// swatches via `d`). Falls back to a neutral mid-gray when no visible solid or gradient fill exists.
 fn base_fill_color(d: &Document, n: &Node) -> Color {
-    let paint = n.appearance.fill_paint();
+    let paint = n
+        .appearance
+        .items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            vectorcraft_doc::AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() => Some(f.paint.clone()),
+            _ => None,
+        })
+        .unwrap_or(Paint::None);
     match paint {
         Paint::Solid { color, swatch, tint, .. } => {
             if let Some(name) = swatch.as_deref()
@@ -236,7 +291,7 @@ fn base_fill_color(d: &Document, n: &Node) -> Color {
                 let c = d.linked_color(sc, w.spot);
                 let [r, g, b] = c.to_rgb();
                 let t = tint.clamp(0.0, 1.0);
-                Color::rgb(1.0 - (1.0 - r) * t, 1.0 - (1.0 - g) * t, 1.0 - (1.0 - b) * t)
+                Color::from_display_rgb([1.0 - (1.0 - r) * t, 1.0 - (1.0 - g) * t, 1.0 - (1.0 - b) * t])
             } else {
                 color
             }
@@ -258,8 +313,17 @@ fn build_bevel_nodes(source: &Node, path: &PathData, rule: FillRule, base_color:
     if profile.len() < 2 {
         return vec![];
     }
-    let normalized = craft_pathops::offset_path(path, 0.0, Join::Miter, 4.0);
-    let outline = if normalized.subpaths.is_empty() { path } else { &normalized };
+    // Derive a NonZero-consistent region using the source fill rule first so EvenOdd holes with
+    // same-winding nested contours survive `offset_path` (which treats closed subpaths as NonZero).
+    let region = if rule == FillRule::EvenOdd {
+        let empty = PathData::new(vec![]);
+        let r = craft_pathops::boolean(path, FillRule::EvenOdd, &empty, FillRule::NonZero, BoolOp::Union);
+        if r.subpaths.is_empty() { path.clone() } else { r }
+    } else {
+        path.clone()
+    };
+    let normalized = craft_pathops::offset_path(&region, 0.0, Join::Miter, 4.0);
+    let outline = if normalized.subpaths.is_empty() { &region } else { &normalized };
     let tol = (opts.size / 24.0).clamp(0.35, 1.5);
     let polys = flatten_closed_subpaths(outline, rule, tol);
     if polys.is_empty() {
@@ -353,6 +417,12 @@ fn build_bevel_nodes(source: &Node, path: &PathData, rule: FillRule, base_color:
             let mut c = source.clone();
             c.id = NodeId(0);
             c.appearance.effects.clear();
+            c.opacity = 1.0;
+            c.blend = vectorcraft_doc::color::BlendMode::Normal;
+            c.isolate = false;
+            c.knockout = Default::default();
+            c.knockout_shape = false;
+            c.extras_mut().mask = None;
             c
         } else {
             solid_node(NodeId(0), cap_path, FillRule::NonZero, flat_color)
@@ -645,7 +715,7 @@ fn shade_color(base: Color, normal: Vec3, light: Vec3, half: Vec3, opts: &Vector
         let shaded = if diff < 0.0 { c * (1.0 + diff as f32).clamp(0.0, 1.0) } else { c + (1.0 - c) * (diff as f32 * 0.65).clamp(0.0, 1.0) };
         (shaded + (1.0 - shaded) * (hl as f32).clamp(0.0, 1.0)).clamp(0.0, 1.0)
     };
-    Color::rgb(apply(r), apply(g), apply(b))
+    Color::from_display_rgb([apply(r), apply(g), apply(b)])
 }
 
 #[cfg(test)]
@@ -735,5 +805,96 @@ mod tests {
                 assert!(!art.children().unwrap().is_empty(), "{id}/{join} empty");
             }
         }
+    }
+
+    #[test]
+    fn outside_miter_reach_includes_miter_limit() {
+        let miter = rect_node(Color::rgb8(240, 140, 40), json!({"direction": "outside", "join": "miter", "size": 10.0}));
+        let round = rect_node(Color::rgb8(240, 140, 40), json!({"direction": "outside", "join": "round", "size": 10.0}));
+        let inside = rect_node(Color::rgb8(240, 140, 40), json!({"direction": "inside", "join": "miter", "size": 10.0}));
+        assert!((reach(&miter) - 40.0).abs() < 1e-9);
+        assert!((reach(&round) - 10.0).abs() < 1e-9);
+        assert!((reach(&inside) - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn hidden_top_fill_is_skipped_and_visible_fill_used() {
+        let doc = Document::new(200.0, 200.0);
+        let mut n = rect_node(Color::rgb8(220, 40, 40), json!({"profile": "flat", "size": 10.0}));
+        let mut hidden = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb8(20, 20, 240)));
+        hidden.visible = false;
+        n.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(hidden));
+        let art = vector_bevel_art(&doc, &n).expect("bevel art");
+        let cap = art.children().unwrap().last().unwrap();
+        let Paint::Solid { color, .. } = cap.appearance.fill_paint() else { panic!("solid cap") };
+        let [r, _, b] = color.to_rgb();
+        assert!(r > b, "visible red fill should win over hidden blue fill: {:?}", [r, b]);
+    }
+
+    #[test]
+    fn outside_bevel_cap_neutralizes_object_compositing_and_keeps_mask() {
+        let doc = Document::new(200.0, 200.0);
+        let mut n = rect_node(Color::rgb8(100, 180, 220), json!({"profile": "flat", "direction": "outside", "size": 8.0}));
+        n.opacity = 0.5;
+        n.isolate = true;
+        n.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": 4.0, "y": 4.0}), visible: true });
+        n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask {
+            art: Arc::new(Node::path(NodeId(99), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default())),
+            clip: true,
+            invert: false,
+            disabled: false,
+            linked: true,
+        }));
+        let art = vector_bevel_art(&doc, &n).expect("outside bevel art");
+        assert!((art.opacity - 0.5).abs() < 1e-6);
+        assert!(art.isolate);
+        assert!(art.extras().mask.is_some(), "wrapper keeps opacity mask");
+        assert!(art.appearance.effects.iter().any(|e| e.id == "stylize.dropShadow"), "wrapper keeps raster effect");
+        let cap = art.children().unwrap().last().unwrap();
+        assert!((cap.opacity - 1.0).abs() < 1e-6, "cap must not double-apply opacity");
+        assert!(!cap.isolate);
+        assert!(cap.extras().mask.is_none());
+    }
+
+    #[test]
+    fn even_odd_same_winding_hole_survives_inside_bevel() {
+        let doc = Document::new(200.0, 200.0);
+        let mut outer = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let inner = shapes::rectangle(Rect::new(30.0, 30.0, 70.0, 70.0));
+        outer.subpaths.extend(inner.subpaths);
+        let mut n = Node::path(NodeId(3), outer, Appearance::basic(Paint::solid(Color::rgb8(80, 160, 240)), Paint::None, 0.0));
+        if let NodeKind::Path { rule, .. } = &mut n.kind {
+            *rule = FillRule::EvenOdd;
+        }
+        n.appearance.effects.push(Effect { id: VECTOR_BEVEL.into(), params: json!({"profile": "flat", "size": 8.0}), visible: true });
+        let art = vector_bevel_art(&doc, &n).expect("even-odd bevel");
+        let cap = art.children().unwrap().last().unwrap();
+        let NodeKind::Path { path, .. } = &cap.kind else { panic!("cap path") };
+        assert!(path.subpaths.len() >= 2, "inner hole contour must survive: {} subpath(s)", path.subpaths.len());
+    }
+
+    #[test]
+    fn clipping_group_stays_clipping_when_beveled() {
+        let doc = Document::new(200.0, 200.0);
+        let clip_child = Arc::new(Node::new(
+            NodeId(10),
+            NodeKind::Path {
+                path: shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)),
+                rule: FillRule::NonZero,
+                live: None,
+                clipping: true,
+                guide: false,
+            },
+        ));
+        let rect = Arc::new(Node::path(
+            NodeId(11),
+            shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)),
+            Appearance::basic(Paint::solid(Color::rgb8(200, 100, 50)), Paint::None, 0.0),
+        ));
+        let mut group = Node::new(NodeId(12), NodeKind::Group { children: vec![clip_child, rect], clip: true });
+        group.appearance.effects.push(Effect { id: VECTOR_BEVEL.into(), params: json!({"profile": "flat", "size": 8.0}), visible: true });
+        let art = vector_bevel_art(&doc, &group).expect("clip group bevel");
+        assert!(matches!(art.kind, NodeKind::Group { clip: true, .. }));
+        assert_eq!(art.children().unwrap()[0].id, NodeId(10), "clipping path stays first and un-beveled");
     }
 }
