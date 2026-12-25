@@ -461,6 +461,28 @@ fn page_read_result<T>(result: Result<T, PdfError>) -> Result<T, PdfError> {
     })
 }
 
+/// The document a PDF is read into, with no artboards and layers yet.
+fn blank_document(opts: &ImportOptions) -> Document {
+    let mut doc = Document::new(1.0, 1.0);
+    doc.title = "Imported PDF".into();
+    doc.artboards.clear();
+    doc.layers.clear();
+    if !opts.default_swatches {
+        doc.swatches.clear();
+        doc.swatch_groups.clear();
+    }
+    doc
+}
+
+/// Makes `doc` a CMYK document, with the CMYK default swatches when `opts` has it take the defaults.
+fn make_cmyk(doc: &mut Document, opts: &ImportOptions) {
+    doc.color_mode = ColorMode::Cmyk;
+    if opts.default_swatches {
+        let (swatches, groups) = vectorcraft_color::default_swatches(ColorMode::Cmyk.model());
+        (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
+    }
+}
+
 /// [`read_with_reader_options`] of `original`, the PDF `bytes` read with `reader`.
 fn read_opened(
     bytes: &[u8],
@@ -485,10 +507,7 @@ fn read_opened(
     let mut settings = interpreter_settings(sink.clone(), incomplete.clone());
     ocgs.set_interpreter_visibility(&mut settings, all_on);
 
-    let mut doc = Document::new(1.0, 1.0);
-    doc.title = "Imported PDF".into();
-    doc.artboards.clear();
-    doc.layers.clear();
+    let mut doc = blank_document(opts);
     let taken: Vec<String> = doc.swatches_iter().map(|s| s.name.clone()).chain(doc.swatch_groups.iter().map(|g| g.name.clone())).collect();
     let mut b = Builder::new(doc.peek_next_id(), Colors::new(original, taken), opts.text_as, route).with_embedded_fonts(opts.embedded_fonts);
     b.strokes_in_range = opts.strokes_in_range;
@@ -711,9 +730,7 @@ fn read_opened(
     }
     // A file painted mostly in CMYK opens as a CMYK document (with CMYK default swatches).
     if b.colors.cmyk_document() {
-        doc.color_mode = ColorMode::Cmyk;
-        let (swatches, groups) = vectorcraft_color::default_swatches(ColorMode::Cmyk.model());
-        (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
+        make_cmyk(&mut doc, opts);
     }
     // CMYK colours painted in `ICCBased` spaces of one profile: the document takes that profile.
     let icc_cmyk = b.colors.icc_cmyk;

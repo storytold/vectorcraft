@@ -11168,6 +11168,29 @@ fn a_placed_pdfs_separated_image_brings_the_swatch_of_its_ink() {
     assert_eq!(spot_names(&r.doc), ["Harbor"]);
 }
 
+/// A placed PDF's spot ink that has the name of a default swatch takes the file's spot swatch of that
+/// name and color, and so does the plate of a separated image with the ink.
+#[test]
+fn a_placed_pdfs_spot_ink_named_like_a_default_swatch_takes_the_files_swatch() {
+    let ink = "White";
+    assert!(Document::new(1.0, 1.0).swatch(ink).is_some(), "a default swatch");
+    let square = patterned_pdf(&[], &harbor("0 1 1 0").replace("Harbor", ink), "/CS0 cs 1 scn 1 2 4 6 re f");
+    let shown = placed_pdf(&square, 0.0, 50.0) + &placed_pdf(&separated_image_pdf_in(ink), 50.0, 50.0);
+    let r = read(stream_with_header(&format!("%%CMYKCustomColor: 0 1 1 0 ({ink})\n"), &layer(&shown)).as_bytes()).unwrap();
+    // GUARDS: the ink came in as "White 2" beside the file's own.
+    assert_eq!(spot_names(&r.doc), [ink]);
+    let mut links = vec![];
+    vectorcraft_doc::swatches::visit_node_paints(&r.doc.layers[0], &mut |paint| {
+        if let Paint::Solid { swatch: Some(link), .. } = paint {
+            links.push(link.clone());
+        }
+    });
+    assert_eq!(links, [ink]);
+    let mut plates = vec![];
+    r.doc.visit_images(|_, image| plates.extend(r.doc.images[&image.key].spot_plates().into_iter().map(|(name, _)| name)));
+    assert_eq!(plates, [ink]);
+}
+
 /// A separated image in a placed PDF names its plate after the swatch of its ink, which has a number
 /// when another placed PDF's ink of that name has another color: on a layer, and in a symbol read
 /// for a file that opens from its page.
