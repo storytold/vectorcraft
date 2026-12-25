@@ -1092,6 +1092,11 @@ const MAX_REPEAT_INSTANCES: usize = 250_000;
 /// to 39 anchors keeps them all).
 const MAX_REPEAT_COPIES: usize = 10_000_000;
 
+/// The most work that measuring one Repeat copy by copy takes ([`RepeatSpec::drawn_bounds_in`]),
+/// that of the Repeats nested in it included: copies laid out, and nodes and anchors copied, those
+/// of the symbols in the copies too.
+const MAX_DRAWN_COPIES_WORK: u64 = 100_000;
+
 /// What the Repeats in some art make in all ([`NestedCount::nodes`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Cost {
@@ -1132,11 +1137,16 @@ struct NestedCount<'a> {
     warp_bounds: RefCell<HashMap<WarpBoundsKey, Option<Rect>>>,
     /// [`turned_grid_excess`] of single nodes, by node address and placing bound.
     turned_excess: RefCell<HashMap<TurnedExcessKey, (f64, f64)>>,
+    /// [`RepeatSpec::drawn_bounds_in`], by specification address and frame.
+    drawn_bounds: RefCell<HashMap<WarpBoundsKey, Option<Rect>>>,
+    /// Whether this walk measures the copies of one Repeat within [`MAX_DRAWN_COPIES_WORK`].
+    follows_copies: bool,
     charge_layout: Option<&'a dyn Fn(u64) -> Option<()>>,
 }
 
 type TurnedExcessKey = (usize, [u64; 4], [bool; 3]);
 
+/// A node or specification address and the coefficients of the transform it is measured in.
 type WarpBoundsKey = (usize, [u64; 6]);
 
 impl<'a> NestedCount<'a> {
@@ -1155,8 +1165,20 @@ impl<'a> NestedCount<'a> {
             layouts: RefCell::default(),
             warp_bounds: RefCell::default(),
             turned_excess: RefCell::default(),
+            drawn_bounds: RefCell::default(),
+            follows_copies: false,
             charge_layout,
         }
+    }
+
+    /// A walk that measures the copies of one Repeat, charged to `charge`. It shares the symbol art
+    /// and no measurements, so the work it takes does not depend on what was measured before.
+    fn for_copies<'b>(&self, charge: Option<&'b dyn Fn(u64) -> Option<()>>) -> NestedCount<'b>
+    where
+        'a: 'b,
+    {
+        let symbols = self.geometry().template_symbols;
+        NestedCount { follows_copies: true, ..NestedCount::with_charge(None, charge).with_template_symbols(symbols) }
     }
 
     fn with_template_symbols(mut self, symbols: Option<&'a SymbolBoxes<'a>>) -> Self {
@@ -1179,6 +1201,52 @@ impl<'a> NestedCount<'a> {
 
     fn geometry(&self) -> &Self {
         self.geometry_counts.as_deref().unwrap_or(self)
+    }
+
+    /// Charges copying and measuring `node` in `copies` copies, with the art of its symbols, which
+    /// every copy that is not placed upright measures again. Repeats that this walk lays out are
+    /// charged there. The others (`outside`) are charged the art of every copy they lay out: those in
+    /// an Envelope, a symbol or a clipping path of overlapping members, and those among sources that a
+    /// Repeater without a hex grid places one at a time. None when the work ran out, or when one of
+    /// the others is a hex grid of Repeats, which sets a limit of its own. `depth` stops symbols that
+    /// hold themselves.
+    fn charge_placed_art(&self, node: &Node, outside: bool, mut copies: u64, depth: usize) -> Option<()> {
+        if depth > crate::depth::MAX_DRAWN_DEPTH {
+            return None;
+        }
+        self.charge(crate::symbols::own_copy_work(node).saturating_mul(copies))?;
+        let outside = match &node.kind {
+            NodeKind::SymbolInstance { symbol, .. } => {
+                let art = self.template_symbols.and_then(|symbols| symbols.symbol_art(symbol));
+                return art.map_or(Some(()), |art| self.charge_placed_art(art, true, copies, depth + 1));
+            }
+            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
+                outside || children.first().is_some_and(|clip| clip.extras().clip_intersect)
+            }
+            NodeKind::Repeat(r) if outside => {
+                if r.fits_symbol_art() && r.repeated().iter().any(|n| holds_repeat(n)) {
+                    return None;
+                }
+                let laid_out = match &r.kind {
+                    // The count of a Repeater is the most it can draw.
+                    RepeatKind::Repeater(_) => {
+                        let layout = r.measured_layout(self);
+                        if layout.interrupted {
+                            return None;
+                        }
+                        layout.placement_count
+                    }
+                    kind => kind.count(),
+                };
+                copies = copies.saturating_mul(laid_out as u64);
+                self.charge(copies)?;
+                true
+            }
+            NodeKind::Repeat(r) => r.individual_grid().is_some() && !r.fits_symbol_art(),
+            NodeKind::Envelope { .. } => true,
+            _ => outside,
+        };
+        node.children().into_iter().flatten().try_for_each(|child| self.charge_placed_art(child, outside, copies, depth + 1))
     }
 
     fn warp_bounds(&self, n: &Node, to: Affine) -> Option<Rect> {
@@ -1883,6 +1951,24 @@ pub(crate) fn keeps_axes(a: Affine) -> bool {
     (b.abs() <= least && c.abs() <= least) || (a.abs() <= least && d.abs() <= least)
 }
 
+/// Whether `node` is a Repeat or holds one, symbols aside.
+fn holds_repeat(node: &Node) -> bool {
+    matches!(node.kind, NodeKind::Repeat(_)) || node.children().into_iter().flatten().any(|child| holds_repeat(child))
+}
+
+/// Whether `node` holds Repeats, or symbol instances, whose art can hold them.
+fn may_hold_repeat(node: &Node) -> bool {
+    matches!(node.kind, NodeKind::Repeat(_) | NodeKind::SymbolInstance { .. })
+        || node.children().into_iter().flatten().any(|child| may_hold_repeat(child))
+}
+
+/// The factor by which the linear part `linear` of a placement scales art that it neither turns nor
+/// flips, up to rounding. None for any other linear part.
+fn even_scale([a, b, c, d]: [f64; 4]) -> Option<f64> {
+    let least = 1e-12 * a;
+    (a > 0.0 && (a - d).abs() <= least && b.abs() <= least && c.abs() <= least).then_some(a)
+}
+
 /// The least and the most that `transforms` scale art, by area.
 fn scale_range(transforms: &[Affine]) -> (f64, f64) {
     let scales = transforms.iter().map(|m| m.determinant().abs().sqrt());
@@ -2021,12 +2107,13 @@ fn source_node_bounds(n: &Arc<Node>, m: Affine, symbol_art: bool, count: &Nested
 /// The bounds of source art that a Repeater fits by its symbols' art, in the Repeater's source
 /// frame: named Template sources, and the shapes of a hex grid. Plain art is measured with the
 /// symbol art the walk carries. With `drawn_repeats`, as for a hex grid, so are the copies a nested
-/// Repeat draws ([`RepeatSpec::drawn_layout`]). Other live art, and nested Repeats without it, use
-/// [`measured_node_bounds`].
+/// Repeat draws, each where it draws ([`RepeatSpec::drawn_bounds_in`]). Other live art, and nested
+/// Repeats without it, use [`measured_node_bounds`].
 ///
-/// Limitation: both place the measured box of a Repeat's source at each copy, and turn the box of the
-/// Repeat to `m`, as every layout of nested Repeats does. The box of turned copies can be larger than
-/// their art, and flipped copies of a Grid can draw past it ([`turned_grid_excess`]).
+/// Limitation: [`measured_node_bounds`] places the measured box of a Repeat's source at each copy, and
+/// turns the box of the Repeat to `m`, so an Envelope measures the Repeats in it that way, as the art
+/// of a symbol does. The box of turned copies can be larger than their art, and flipped copies of a
+/// Grid can draw past it ([`turned_grid_excess`]).
 fn fitted_node_bounds(n: &Arc<Node>, m: Affine, drawn_repeats: bool, count: &NestedCount, interrupted: &Cell<bool>) -> Option<Rect> {
     match &n.kind {
         NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } | NodeKind::Compound { .. } | NodeKind::Intertwine { .. } => n
@@ -2044,12 +2131,15 @@ fn fitted_node_bounds(n: &Arc<Node>, m: Affine, drawn_repeats: bool, count: &Nes
             });
             craft_geom::union_opt(children, spine)
         }
-        NodeKind::Repeat(r) if drawn_repeats && !r.measures_by_boxes_alone() => {
-            let layout = r.drawn_layout(count);
-            if layout.interrupted {
-                interrupted.set(true);
-            }
-            layout.bounds_in(m)
+        // A clipped Repeater measures as its boundary.
+        NodeKind::Repeat(r) if drawn_repeats && !matches!(&r.kind, RepeatKind::Repeater(g) if g.clipped) => r.drawn_bounds_in(m, count, interrupted),
+        // The Repeats in a clipping path, as [`measured_node_bounds`] finds them.
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
+            if drawn_repeats && children.first().is_some_and(|c| !c.extras().clip_intersect) =>
+        {
+            clip_objects_of(children)
+                .iter()
+                .fold(None, |acc, c| craft_geom::union_opt(acc, fitted_node_bounds(c, m, drawn_repeats, count, interrupted)))
         }
         NodeKind::Repeat(_) | NodeKind::Envelope { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. } => {
             measured_node_bounds(n, m, count, None, interrupted)
@@ -2496,7 +2586,10 @@ impl RepeatSpec {
             }
             kind => {
                 let total = kind.count();
-                let _ = count.charge(total.min(kept) as u64);
+                // A walk that follows the copies falls back to the layout's box when its work runs out.
+                if count.charge(total.min(kept) as u64).is_none() && count.follows_copies {
+                    return None;
+                }
                 let copies = repeat_transform_prefix(kind, bounds, kept);
                 #[cfg(test)]
                 GENERATED_PLACEMENTS.with(|n| n.set(n.get() + copies.len()));
@@ -2555,8 +2648,9 @@ impl RepeatSpec {
         Some(SourceChoices::new(grid, source?, self.individual_boxes(grid, self.fits_symbol_art(), count, symbols)))
     }
 
-    /// Each source's boxes, with symbol instances measured by their art when `symbols` is given, or
-    /// with `symbol_art` in the walk of `count` ([`source_node_bounds`]).
+    /// Each source's boxes, with symbol instances measured by their art when `symbols` is given. With
+    /// `symbol_art`, or without `symbols`, they are measured in the walk of `count`
+    /// ([`source_node_bounds`]), so a hex grid centers each source by the box that its cell fits.
     fn individual_boxes(
         &self,
         grid: &RepeaterGrid,
@@ -2566,8 +2660,8 @@ impl RepeatSpec {
     ) -> Vec<Option<SourceBox>> {
         let frame = grid.source_frame();
         let measure = |node: &Arc<Node>, to: Affine| match symbols {
-            Some(symbols) => node.bounds_in_frame(symbols, to, false),
-            None => source_node_bounds(node, to, symbol_art, count, &Cell::new(false)),
+            Some(symbols) if !symbol_art => node.bounds_in_frame(symbols, to, false),
+            _ => source_node_bounds(node, to, symbol_art, count, &Cell::new(false)),
         };
         self.repeated()
             .iter()
@@ -2974,7 +3068,8 @@ impl RepeatSpec {
     /// ([`Self::transforms`] for the document of `symbols`). A clipped Repeater with at least one
     /// copy measures as its clipping outline's geometric bounds, matching its expanded clip group;
     /// without copies, `None`. A Repeater that places its sources one at a time measures each
-    /// placed source by its own box instead, so `source` is only read for the other layouts.
+    /// placed source by its own box instead, and one with a hex grid measures the source as its cell
+    /// fits it, so `source` is only read for the other layouts.
     pub(crate) fn copies_bounds(&self, source: impl FnOnce() -> Option<Rect>, symbols: &SymbolBoxes<'_>) -> Option<Rect> {
         let count = NestedCount::new(Some(symbols.document())).with_template_symbols(Some(symbols));
         if self.individual_grid().is_some_and(|grid| !grid.clipped) {
@@ -2996,7 +3091,15 @@ impl RepeatSpec {
         }
         // A clipped Repeater measures as its outline, so its source is not measured.
         let clipped = matches!(&self.kind, RepeatKind::Repeater(g) if g.clipped);
-        self.placed_boxes(if clipped { Rect::ZERO } else { source()? }, &transforms)
+        let source = if clipped {
+            Rect::ZERO
+        } else if self.fits_symbol_art() {
+            // The box that the copies were sized and centered by.
+            self.budget_source_bounds(count.geometry()).0?
+        } else {
+            source()?
+        };
+        self.placed_boxes(source, &transforms)
     }
 
     fn placed_boxes(&self, source: Rect, transforms: &[Affine]) -> Option<Rect> {
@@ -3090,7 +3193,7 @@ impl RepeatSpec {
                 // Each copy draws one source, already centered on its cell.
                 Some(choices) => instances.iter().filter_map(|instance| Some((instance.transform, choices.bounds(instance.source?)?))).collect(),
                 None => {
-                    let source = if interrupted {
+                    let source = if interrupted || self.fits_symbol_art() {
                         source
                     } else {
                         symbols.quickly(|| self.repeated().iter().filter_map(|n| n.geometric_bounds_with(symbols)).reduce(|a, b| a.union(b)))
@@ -3125,8 +3228,11 @@ impl RepeatSpec {
         // drawn copies are. Without allowance left to measure them, the copies are centered by
         // boxes that enclose the sources, and a source whose layout stopped early keeps its estimate.
         let choices = self.individual_grid().filter(|_| !clipped).zip(grid_source).map(|(grid, layout_source)| {
-            let mut boxes =
-                if symbols.geometric_work_limit_hit() { vec![] } else { self.individual_boxes(grid, true, count.geometry(), Some(symbols)) };
+            let mut boxes = if symbols.geometric_work_limit_hit() {
+                vec![]
+            } else {
+                self.individual_boxes(grid, self.fits_symbol_art(), count.geometry(), Some(symbols))
+            };
             if symbols.geometric_work_limit_hit() {
                 let frame = grid.source_frame();
                 let enclosing = |node: &Arc<Node>| {
@@ -3313,6 +3419,141 @@ impl RepeatSpec {
     /// they show. The copies stay where the Repeat draws them, spaced by the boxes it lays out with.
     fn drawn_layout(&self, count: &NestedCount) -> Arc<RepeatLayout> {
         self.layout_measured_by(true, count)
+    }
+
+    /// The box in `m` of the copies this unclipped Repeat draws, each measured where it draws: a turned
+    /// copy by its turned art, and a flipped or turned copy of a nested Grid Repeat as that Grid lays
+    /// its tiles out again. A Repeat that takes more than [`MAX_DRAWN_COPIES_WORK`] to measure this way,
+    /// or whose work has no such limit ([`NestedCount::charge_placed_art`]), has the box of its layout
+    /// instead, so every walk that finishes gives a Repeat the same box. The work is charged to `count`,
+    /// and `interrupted` is set when that stopped the measurement.
+    fn drawn_bounds_in(&self, m: Affine, count: &NestedCount, interrupted: &Cell<bool>) -> Option<Rect> {
+        let key = (self as *const Self as usize, m.as_coeffs().map(f64::to_bits));
+        let known = count.drawn_bounds.borrow().get(&key).copied();
+        if let Some(bounds) = known {
+            return bounds;
+        }
+        let drawn = if count.follows_copies {
+            self.copies_as_drawn(m, count)
+        } else if count.charge(0).is_none() {
+            None
+        } else {
+            let (spent, refused) = (Cell::new(0_u64), Cell::new(false));
+            let charge = |work: u64| {
+                let total = spent.get().saturating_add(work);
+                refused.set(refused.get() || total > MAX_DRAWN_COPIES_WORK);
+                (!refused.get()).then(|| spent.set(total))
+            };
+            let drawn = self.copies_as_drawn(m, &count.for_copies(Some(&charge)));
+            // Once the work ran out, a measurement that did not notice is not whole.
+            let drawn = drawn.filter(|_| !refused.get());
+            count.charge(spent.get()).and(drawn)
+        };
+        let bounds = match drawn {
+            Some(bounds) => bounds,
+            // The whole Repeat that such a walk measures falls back to the box of its layout.
+            None if count.follows_copies => {
+                interrupted.set(true);
+                return None;
+            }
+            None => {
+                let layout = if self.measures_by_boxes_alone() { self.measured_layout(count) } else { self.drawn_layout(count) };
+                let bounds = layout.bounds_in(m);
+                if layout.interrupted || count.charge(0).is_none() {
+                    interrupted.set(true);
+                    return bounds;
+                }
+                bounds
+            }
+        };
+        count.drawn_bounds.borrow_mut().insert(key, bounds);
+        bounds
+    }
+
+    /// [`Self::drawn_bounds_in`] in a walk made by [`NestedCount::for_copies`]. None when the walk ran
+    /// out of work, when it cannot limit the work of a copy ([`NestedCount::charge_placed_art`]), or
+    /// when a copy has no finite box.
+    fn copies_as_drawn(&self, m: Affine, count: &NestedCount) -> Option<Option<Rect>> {
+        let template = self.template_sources(count);
+        let (source, stopped) = if template.is_some() { (None, false) } else { self.budget_source_bounds(count) };
+        if stopped {
+            return None;
+        }
+        let kept = self.kept(count, count.nodes(self.repeated()));
+        let RepeatPlacements { kept: mut instances, grid_source, .. } = self.placed_with(source, stopped, count, kept, template.as_ref())?;
+        // Sources placed one at a time without a hex grid are measured outside this walk.
+        if self.individual_grid().is_some() && !self.fits_symbol_art() {
+            self.repeated().iter().try_for_each(|node| count.charge_placed_art(node, true, 1, 0))?;
+        }
+        // The sources that a Repeater places one at a time go where [`Self::expand`] puts them.
+        if let Some(choices) = self.source_choices(grid_source, count, count.template_symbols) {
+            for instance in &mut instances {
+                (instance.transform, instance.source) = choices.place(instance);
+            }
+        }
+        // Copies that only move and evenly scale a source share the box of the source, and the other
+        // copies share one box for each linear part. A scaled copy of a Grid is laid out again with its
+        // tiles at least [`MIN_GRID_PITCH`] apart, so sources with Repeats share by scale too.
+        let laid_out_again = self.repeated().iter().any(|node| may_hold_repeat(node));
+        let placed_by = |instance: &RepeatInstance| {
+            let [a, b, c, d, ..] = instance.transform.as_coeffs();
+            match even_scale([a, b, c, d]) {
+                Some(scale) if !laid_out_again || (scale - 1.0).abs() <= 1e-12 => ([1.0, 0.0, 0.0, 1.0], scale),
+                _ => ([a, b, c, d], 1.0),
+            }
+        };
+        // All of the copies to measure are charged before the first one is.
+        let shapes: HashSet<_> = instances.iter().map(|instance| (instance.source, placed_by(instance).0.map(f64::to_bits))).collect();
+        let mut copies = HashMap::new();
+        for (source, _) in &shapes {
+            *copies.entry(*source).or_insert(0_u64) += 1;
+        }
+        for (source, copies) in copies {
+            self.instance_art(source).iter().try_for_each(|node| count.charge_placed_art(node, false, copies, 0))?;
+        }
+        let origin = m * Point::ZERO;
+        let mut measured = HashMap::with_capacity(shapes.len());
+        let mut bounds = None;
+        for instance in &instances {
+            let [.., x, y] = instance.transform.as_coeffs();
+            let (linear, scale) = placed_by(instance);
+            let key = (instance.source, linear.map(f64::to_bits));
+            let known = measured.get(&key).copied();
+            let shape: Option<Rect> = match known {
+                Some(shape) => shape,
+                None => {
+                    let shape = self.copy_as_drawn(instance, linear, m, count)?;
+                    measured.insert(key, shape);
+                    shape
+                }
+            };
+            let Some(shape) = shape else { continue };
+            let place = Affine::translate((m * Point::new(x, y)).to_vec2()) * Affine::scale(scale) * Affine::translate(-origin.to_vec2());
+            let placed = place.transform_rect_bbox(shape);
+            if !placed.is_finite() {
+                return None;
+            }
+            bounds = craft_geom::union_opt(bounds, Some(placed));
+        }
+        Some(bounds)
+    }
+
+    /// The box in `m` of the art that the copy at `instance` draws, placed by the linear part `linear`
+    /// alone, in a walk made by [`NestedCount::for_copies`] that was charged for the copy. None when
+    /// the walk ran out of work.
+    fn copy_as_drawn(&self, instance: &RepeatInstance, linear: [f64; 4], m: Affine, count: &NestedCount) -> Option<Option<Rect>> {
+        let art = self.instance_art(instance.source);
+        let interrupted = Cell::new(false);
+        let bounds = if linear == [1.0, 0.0, 0.0, 1.0] {
+            art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, fitted_node_bounds(n, m, true, count, &interrupted)))
+        } else {
+            let [a, b, c, d] = linear;
+            let transform = Affine::new([a, b, c, d, 0.0, 0.0]);
+            let copy = Arc::new(self.copy(RepeatInstance { transform, color: None, ..*instance }, false));
+            // Measurements are kept by address, so those of this copy go when it does.
+            fitted_node_bounds(&copy, m, true, &count.for_copies(count.charge_layout), &interrupted)
+        };
+        (!interrupted.get()).then_some(bounds)
     }
 
     /// Whether the art in the copies has no part in this Repeat's measured box: a clipped Repeater
@@ -4743,6 +4984,233 @@ mod tests {
         let RepeatKind::Repeater(grid) = &mut clipped.kind else { panic!("expected a Repeater") };
         grid.clipped = true;
         assert_box(fitted_source(&doc, &repeat_node(clipped), 0.0, true), Rect::new(0.0, 0.0, 100.0, 100.0), "clipped");
+    }
+
+    /// A Repeater of `source` with cells of 20 by 20 points, a hex grid and its axes turned by `angle`.
+    fn hex_repeater(source: Arc<Node>, angle: f64) -> RepeatSpec {
+        let mut repeat = laid_out_as(RepeaterGeometry::Grid, source);
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
+        (grid.extent_w, grid.extent_h, grid.angle) = (20.0, 20.0, angle);
+        grid.hex = Some(Default::default());
+        grid.follow_hex();
+        repeat
+    }
+
+    #[test]
+    fn a_turned_hex_grid_draws_a_nested_round_repeat_as_large_as_its_cell() {
+        let doc = Document::new(200.0, 200.0);
+        let circle = Arc::new(Node::path(NodeId(1), shapes::ellipse(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default()));
+        let one = repeat_node(row_of(circle, 1, false));
+        let repeat = hex_repeater(one.clone(), 45.0);
+        let copies = repeat.expand(Some(&doc));
+        assert!(copies.len() > 7, "{} copies", copies.len());
+        for copy in &copies {
+            let b = copy.geometric_bounds().unwrap();
+            // The outline of a circle is up to 0.03 percent off a true circle.
+            assert!((b.width() - 20.0).abs() < 0.02 && (b.height() - 20.0).abs() < 0.02, "{b:?}");
+        }
+        // Without a hex grid the turned box of the Repeat fits the cell, as it did before.
+        let plain = fitted_source(&doc, &one, 45.0, false);
+        assert!((plain.width() - 20.0 * std::f64::consts::SQRT_2).abs() < 1e-6, "{plain:?}");
+    }
+
+    #[test]
+    fn a_hex_grid_measures_the_copies_of_a_nested_repeat_where_they_draw() {
+        let doc = Document::new(200.0, 200.0);
+        let tile = sq(0.0, 0.0, 10.0);
+        let tiles = repeat_node(row_of(tile.clone(), 3, false));
+        // The second copy is flipped, so its three tiles start at 50 and go right.
+        let flipped = repeat_node(row_of(tiles.clone(), 2, true));
+        assert_box(fitted_source(&doc, &flipped, 0.0, true), Rect::new(0.0, 0.0, 80.0, 10.0), "flipped columns");
+        assert_box(fitted_source(&doc, &flipped, 0.0, false), Rect::new(0.0, 0.0, 60.0, 10.0), "no hex grid");
+
+        let mut turned = laid_out_as(RepeaterGeometry::Grid, tiles.clone());
+        let RepeatKind::Repeater(grid) = &mut turned.kind else { panic!("expected a Repeater") };
+        (grid.angle, grid.copy_rotation) = (20.0, 35.0);
+        let mut cycled = turned.clone();
+        cycled.source.insert(1, flipped.clone());
+        let RepeatKind::Repeater(grid) = &mut cycled.kind else { panic!("expected a Repeater") };
+        grid.source_selection = SourceSelection::Cycle;
+        let clipping = Arc::new(Node::new(NodeId(8), NodeKind::Group { children: vec![flipped.clone(), tile.clone()], clip: true }));
+        for (case, node) in [
+            ("a radial", repeat_node(RepeatSpec::radial(vec![tiles.clone()], 5, Some(40.0)))),
+            ("a mirror", repeat_node(RepeatSpec::mirror(vec![tiles.clone()], 30.0, 4.0))),
+            ("a repeater", repeat_node(turned)),
+            ("a repeater of two sources", repeat_node(cycled)),
+            ("a template", repeat_node(template_of(&tiles, 10.0, 10.0))),
+            ("a hex grid", repeat_node(hex_repeater(flipped, 15.0))),
+            ("a clipping path", clipping),
+        ] {
+            for angle in [0.0, 30.0] {
+                let exact = doc.symbol_boxes().with_exact_geometry();
+                let drawn = node.bounds_in_frame(&exact, Affine::rotate(-f64::to_radians(angle)), false).unwrap();
+                assert!(!exact.geometric_work_limit_hit());
+                assert_box(fitted_source(&doc, &node, angle, true), drawn, &format!("{case} at {angle} degrees"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_hex_grid_measures_a_nested_grid_scaled_below_the_minimum_pitch_where_it_draws() {
+        let doc = Document::new(200.0, 200.0);
+        // Fitted to its area, the 200 point row has a pitch of 0.0005, and its copy draws at MIN_GRID_PITCH.
+        let row = repeat_node(row_of(sq(0.0, 0.0, 10.0), 20, false));
+        let mut template = template_of(&row, 0.01, 0.01);
+        *template.source.last_mut().unwrap() = sq(-0.004, -0.004, 0.008);
+        let copies = template.expand(Some(&doc));
+        assert_eq!(copies.len(), 1);
+        let node = repeat_node(template);
+        for angle in [0.0, 45.0] {
+            let exact = doc.symbol_boxes().with_exact_geometry();
+            let drawn = copies[0].bounds_in_frame(&exact, Affine::rotate(-f64::to_radians(angle)), false).unwrap();
+            assert_box(fitted_source(&doc, &node, angle, true), drawn, &format!("{angle} degrees"));
+        }
+        let width = fitted_source(&doc, &node, 0.0, true).width();
+        assert!(width > 0.019, "{width} is the width of the area, not of the 19 steps between the tiles");
+    }
+
+    #[test]
+    fn a_nested_grid_past_the_work_limit_is_laid_out_once() {
+        let mut grid = RepeatSpec::grid(vec![sq(0.0, 0.0, 10.0)], 0.0, 0.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("expected a grid") };
+        (*rows, *cols) = (500, 500);
+        let m = Affine::rotate(-0.5);
+        GENERATED_PLACEMENTS.with(|n| n.set(0));
+        let boxes = grid.drawn_layout(&NestedCount::new(None)).bounds_in(m);
+        let once = GENERATED_PLACEMENTS.with(|n| n.replace(0));
+        assert!(once as u64 > MAX_DRAWN_COPIES_WORK, "{once} placements");
+        let interrupted = Cell::new(false);
+        assert_eq!(grid.drawn_bounds_in(m, &NestedCount::new(None), &interrupted), boxes);
+        assert!(!interrupted.get());
+        assert_eq!(GENERATED_PLACEMENTS.with(Cell::get), once);
+    }
+
+    #[test]
+    fn a_hex_grid_of_a_nested_repeat_has_the_box_of_the_copies_it_draws() {
+        let doc = Document::new(200.0, 200.0);
+        let flipped = repeat_node(row_of(repeat_node(row_of(sq(0.0, 0.0, 10.0), 3, false)), 2, true));
+        let repeat = hex_repeater(flipped, 0.0);
+        let symbols = doc.symbol_boxes();
+        // The copies draw 80 by 10 points, so each fills 20 by 2.5 points around the center of its cell.
+        let cells = repeat.placed_instances(Some(&doc)).into_iter().map(|copy| Rect::from_center_size(copy.center.unwrap(), (20.0, 2.5)));
+        let drawn = cells.reduce(|a, b| a.union(b)).unwrap();
+        assert_box(repeat_node(repeat).geometric_bounds_with(&symbols).unwrap(), drawn, "the whole Repeater");
+    }
+
+    #[test]
+    fn a_hex_grid_centers_a_nested_repeat_by_the_art_it_draws() {
+        let doc = Document::new(200.0, 200.0);
+        let flipped = repeat_node(row_of(repeat_node(row_of(sq(0.0, 0.0, 10.0), 3, false)), 2, true));
+        for angle in [0.0, 30.0] {
+            let mut repeat = hex_repeater(flipped.clone(), angle);
+            repeat.source.insert(1, sq(0.0, 0.0, 40.0));
+            let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
+            grid.source_selection = SourceSelection::Cycle;
+            let frame = grid.source_frame();
+            let symbols = doc.symbol_boxes().with_exact_geometry();
+            let (instances, copies) = (repeat.placed_instances(Some(&doc)), repeat.expand(Some(&doc)));
+            assert!(copies.len() > 7 && instances.len() == copies.len(), "{} copies", copies.len());
+            for (instance, copy) in instances.iter().zip(&copies) {
+                let drawn = copy.bounds_in_frame(&symbols, frame, false).unwrap();
+                let cell = frame * instance.center.unwrap();
+                assert!(drawn.center().distance(cell) < 1e-6, "{angle} degrees: {drawn:?} is not centered on {cell:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_nested_repeat_too_large_to_follow_copy_by_copy_has_its_layouts_box() {
+        // Each of the 40 by 40 turned copies takes 2,000 points.
+        let points: Vec<Point> = (0..2000).map(|i| Point::new(f64::from(i % 50), f64::from(i % 7))).collect();
+        let path = craft_geom::PathData { subpaths: vec![craft_geom::SubPath::polyline(&points, false)] };
+        let art = Arc::new(Node::path(NodeId(1), path, Appearance::default()));
+        let inner = repeat_node(RepeatSpec::radial(vec![art], 40, Some(100.0)));
+        let outer = RepeatSpec::radial(vec![inner], 40, Some(300.0));
+        let m = Affine::rotate(-0.5);
+        let boxes = outer.drawn_layout(&NestedCount::new(None)).bounds_in(m).unwrap();
+        COPIES_MADE.with(|n| n.set(0));
+        let (count, interrupted) = (NestedCount::new(None), Cell::new(false));
+        assert_eq!(outer.drawn_bounds_in(m, &count, &interrupted), Some(boxes));
+        assert!(!interrupted.get());
+        let made = COPIES_MADE.with(Cell::get);
+        // The outer copies leave too little work for the inner ones, so the box of the outer layout
+        // follows the inner Repeat alone: about 40 copies instead of 1,600.
+        assert!((1..100).contains(&made), "{made} copies");
+        assert_eq!(outer.drawn_bounds_in(m, &count, &interrupted), Some(boxes));
+        assert_eq!(COPIES_MADE.with(Cell::get), made, "the box is kept");
+
+        // Work that runs out for the caller is reported.
+        let refused = |_| None;
+        outer.drawn_bounds_in(m, &NestedCount::with_charge(None, Some(&refused)), &interrupted);
+        assert!(interrupted.get());
+    }
+
+    #[test]
+    fn a_hex_grid_measures_many_turned_copies_of_a_large_symbol_by_their_layout() {
+        let mut doc = Document::new(200.0, 200.0);
+        let points: Vec<Point> = (0..30_000).map(|i| Point::new(f64::from(i % 50), f64::from(i % 7))).collect();
+        let path = craft_geom::PathData { subpaths: vec![craft_geom::SubPath::polyline(&points, false)] };
+        let art = Arc::new(Node::path(NodeId(1), path, Appearance::default()));
+        doc.symbols.push(crate::Symbol { name: "Large".into(), art, dynamic: false });
+        let instance = Arc::new(Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Large".into(), xf: Affine::IDENTITY }));
+        // Measuring the symbol again at each of the 1,000 turns would pass the limit of the whole measurement.
+        let radial = RepeatSpec::radial(vec![instance], 1000, Some(300.0));
+        let frame = Affine::rotate(-f64::to_radians(30.0));
+        let symbols = doc.symbol_boxes();
+        let boxes = radial.drawn_layout(&NestedCount::new(None).with_template_symbols(Some(&symbols))).bounds_in(frame).unwrap();
+        assert_box(fitted_source(&doc, &repeat_node(radial), 30.0, true), boxes, "a radial of a large symbol");
+    }
+
+    #[test]
+    fn a_nested_hex_grid_that_is_measured_apart_leaves_its_repeat_to_the_layouts_box() {
+        let mut doc = Document::new(200.0, 200.0);
+        let hex = repeat_node(hex_repeater(repeat_node(row_of(sq(0.0, 0.0, 10.0), 3, false)), 15.0));
+        doc.symbols.push(crate::Symbol { name: "Hex".into(), art: hex.clone(), dynamic: false });
+        let grid = repeat_node(laid_out_as(RepeaterGeometry::Grid, sq(0.0, 0.0, 10.0)));
+        doc.symbols.push(crate::Symbol { name: "Grid".into(), art: grid, dynamic: false });
+        let rows = repeat_node(row_of(repeat_node(row_of(sq(0.0, 0.0, 0.1), 300, false)), 300, false));
+        doc.symbols.push(crate::Symbol { name: "Many".into(), art: rows, dynamic: false });
+        let many = Arc::new(Node::new(NodeId(9), NodeKind::SymbolInstance { symbol: "Many".into(), xf: Affine::IDENTITY }));
+        let plain = Arc::new(Node::new(NodeId(9), NodeKind::SymbolInstance { symbol: "Grid".into(), xf: Affine::IDENTITY }));
+        let kind = crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+        let envelope = NodeKind::Envelope {
+            content: vec![hex.clone()],
+            kind: Box::new(kind),
+            frame: Box::new(Affine::IDENTITY),
+            options: Default::default(),
+            fidelity: 1.0,
+            editing: false,
+        };
+        let mut cycled = laid_out_as(RepeaterGeometry::Grid, hex.clone());
+        cycled.source.insert(1, sq(0.0, 0.0, 10.0));
+        let RepeatKind::Repeater(grid) = &mut cycled.kind else { panic!("expected a Repeater") };
+        grid.source_selection = SourceSelection::Cycle;
+        let m = Affine::rotate(-0.5);
+        // Whether the five turned copies of `source` are measured by the box of their layout.
+        let by_layout = |source: Arc<Node>| {
+            let symbols = doc.symbol_boxes();
+            let count = NestedCount::new(None).with_template_symbols(Some(&symbols));
+            let (radial, interrupted) = (RepeatSpec::radial(vec![source], 5, Some(300.0)), Cell::new(false));
+            let measured = radial.drawn_bounds_in(m, &count, &interrupted).unwrap();
+            assert!(!interrupted.get());
+            measured == radial.drawn_layout(&count).bounds_in(m).unwrap()
+        };
+        assert!(by_layout(Arc::new(Node::new(NodeId(9), envelope))), "in an envelope");
+        assert!(by_layout(Arc::new(Node::new(NodeId(9), NodeKind::SymbolInstance { symbol: "Hex".into(), xf: Affine::IDENTITY }))), "in a symbol");
+        assert!(by_layout(repeat_node(cycled)), "one of the sources of a plain Repeater");
+        let mut overlap = Node::new(NodeId(10), NodeKind::Group { children: vec![hex.clone(), sq(0.0, 0.0, 90.0)], clip: false });
+        overlap.extras_mut().clip_intersect = true;
+        let clipped = NodeKind::Group { children: vec![Arc::new(overlap), sq(0.0, 0.0, 10.0)], clip: true };
+        assert!(by_layout(Arc::new(Node::new(NodeId(9), clipped))), "in a clipping path of overlapping members");
+        // 90,000 copies of a square for each turned copy, laid out by Repeats in a symbol, are more than the limit.
+        assert!(by_layout(many), "Repeats of Repeats in a symbol");
+        assert!(!by_layout(hex), "placed by the radial itself");
+        // A Repeater in a symbol or in a mask counts by the copies it draws, not by the most it can.
+        let mut masked = (*sq(0.0, 0.0, 10.0)).clone();
+        let mask = repeat_node(laid_out_as(RepeaterGeometry::Grid, sq(0.0, 0.0, 10.0)));
+        masked.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(Node::clone(&mask), true)));
+        assert!(!by_layout(Arc::new(masked)), "a square with a Repeater in its mask");
+        assert!(!by_layout(plain), "a Repeater in a symbol");
     }
 
     #[test]
