@@ -1,6 +1,7 @@
 //! Type › Add Selection as Characters…: the selected art, or art dragged onto the Create Font window, becomes
-//! characters of the font. The dialog shows each object in reading order with the character typed for it, and OK runs
-//! `document.addSelectionAsCharacters`.
+//! characters of the font. The dialog shows each object in reading order with the character typed for it. OK files the
+//! values, and [`pump`] runs `document.addSelectionAsCharacters` with them: the dialog closes once the characters are
+//! added and shows the reason when they can't be.
 //!
 //! Fields: `characters` (one for each object), `art` (`move` or `copy`) and `scale` (percent, or `null` for the scale
 //! that fits the glyph artboards).
@@ -12,14 +13,15 @@ use craft::behavior::keyed;
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Segmented};
 use craft::ui::contract::{Bind, Entry, Politeness, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, announce};
-use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
+use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::{Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::Row;
 use craft::ui::list::ThumbAspect;
 use craft::ui::patterns::form_dialogs::FormDialog;
 use craft::ui::primitives::textures::{Priority, ThumbPaint, ThumbRequest};
-use craft::ui::runtime::env::UnitKind;
+use craft::ui::runtime::env::{Label, UnitKind};
+use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::sections::DropAction;
 use craft::ui::text::{NumberField, TextField};
 use craft::ui::tile_grid::{Tile, TileGrid};
@@ -116,7 +118,6 @@ struct Checked {
 
 struct AddArtDialog {
     id: DialogId,
-    open: bool,
     values: Values,
     drawing: (u64, u64),
     /// The drawing as it was when the dialog opened, for the pictures of the art.
@@ -124,6 +125,8 @@ struct AddArtDialog {
     /// The art in reading order.
     items: Vec<ArtItem>,
     checked: Option<Checked>,
+    /// What OK filed, until [`pump`] has answered it.
+    held: HeldAnswer<Request>,
 }
 
 impl AddArtDialog {
@@ -136,12 +139,24 @@ impl AddArtDialog {
         self.checked.as_ref().filter(|checked| checked.values == self.values).map(|checked| &checked.answer)
     }
 
-    /// Why OK is off; `None` when the art can be added, or while the values wait for their check.
+    /// Why the art can't be added; `None` when it can, or while the values wait for their check.
     fn problem(&self) -> Option<String> {
         if typed_characters(&self.values.characters).is_empty() {
             return Some(tl!("Type a character for each object").to_owned());
         }
         self.answer()?.as_ref().err().cloned()
+    }
+
+    /// Whether OK can be pressed: the values passed their check, and no earlier press waits for its answer.
+    fn ready(&self) -> bool {
+        !self.held.is_waiting() && self.answer().is_some_and(Result::is_ok)
+    }
+
+    /// Files OK for [`pump`], unless one waits or the values are known to be wrong.
+    fn file(&mut self) {
+        if !self.held.is_waiting() && self.problem().is_none() {
+            self.held.file(self.request());
+        }
     }
 }
 
@@ -155,12 +170,12 @@ pub(crate) fn open(app: &mut VectorcraftApp, ids: Option<&[NodeId]>) -> Result<V
     }
     let dialog = AddArtDialog {
         id: dialog_id(CMD),
-        open: true,
         values: Values::default(),
         drawing: (st.uid, st.reverts),
         doc: st.doc.clone(),
         items,
         checked: None,
+        held: HeldAnswer::new(),
     };
     let dialogs = app.dialogs().ok_or(tl!("No window is open"))?;
     dialogs.with(|host| host.open(dialog));
@@ -258,7 +273,7 @@ fn fields(ui: &mut Ui, values: &mut Values, objects: usize, fitted: Option<f64>)
 }
 
 impl StackDialog for AddArtDialog {
-    type Result = Request;
+    type Result = ();
 
     fn id(&self) -> DialogId {
         self.id
@@ -268,15 +283,23 @@ impl StackDialog for AddArtDialog {
         Some(CMD)
     }
 
-    fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<Request>> {
-        let problem = self.problem();
+    /// A press of OK files the request for [`pump`]; the pass after the characters were added closes the dialog.
+    fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<()>> {
+        // A measuring run closes nothing.
+        let finish = self.held.is_accepted() && !craft::ui::runtime::measure::active(ui.ctx());
+        let (ready, waiting) = (self.ready(), self.held.is_waiting());
+        let refusal = self.held.refusal().filter(|(_, refused)| refused.values == self.values).map(|(reason, _)| reason.as_str().to_owned());
+        let wrong = self.problem();
+        let problem = wrong.clone().or(refusal);
         let fitted = self.answer().and_then(|answer| answer.as_ref().ok()).copied();
-        let AddArtDialog { open, values, drawing, doc, items, .. } = self;
-        let mut form = FormDialog::new(tl!("Add Selection as Characters"), Bind::bound(values)).opened(Bind::bound(open)).ok_label(tl!("Add"));
-        if let Some(reason) = &problem {
-            form = form.ok_reason(reason.clone());
+        let AddArtDialog { values, drawing, doc, items, .. } = self;
+        let opened = values.clone();
+        let mut form = FormDialog::new(tl!("Add Selection as Characters"), Bind::bound(values)).ok_label(tl!("Add"));
+        form = form.accept_stays_open(true).ok_enabled(wrong.is_none() && !waiting);
+        if let Some(reason) = wrong {
+            form = form.ok_reason(reason);
         }
-        let shown = form.show(ui, |ui, _, values| {
+        let shown = form.show(ui, |ui, form, values| {
             Text::new(tl!("Type one character for each object, in the order shown. A group is one character.")).show(ui);
             tiles(ui, drawing.0, doc, items, &typed_characters(&values.characters));
             FieldGroup::new(tl!("Characters")).show(ui, |ui, _| fields(ui, values, items.len(), fitted));
@@ -284,17 +307,32 @@ impl StackDialog for AddArtDialog {
             if let Some(reason) = problem.as_ref().filter(|_| !values.characters.is_empty()) {
                 Text::new(reason.clone()).shade(Shade::Muted).show(ui);
             }
-            problem.is_none()
+            if finish {
+                form.request_close_as(CloseReason::Activated);
+            }
+            // The press that ends typing in a field, such as Enter in Scale, is OK too: `pump` checks what it filed.
+            ready || (!waiting && *values != opened)
         });
-        match (shown.accepted, shown.closed) {
-            (Some(values), _) => Some(DialogResult::Ok(Request { values, ..self.request() })),
-            (None, Some(_)) => Some(DialogResult::Cancel),
-            (None, None) => None,
+        if shown.picked == Some(0) {
+            self.file();
         }
+        if finish && shown.closed == Some(CloseReason::Activated) {
+            return Some(self.held.finish().map_or(DialogResult::Cancel, |_| DialogResult::Ok(())));
+        }
+        shown.closed.map(|_| DialogResult::Cancel)
     }
 
-    fn confirm(&mut self, _: &Context) -> Option<Request> {
-        self.problem().is_none().then(|| self.request())
+    /// Files OK also for values that wait for their check: [`pump`] adds the characters or refuses the values.
+    fn confirm(&mut self, _: &Context) -> Option<()> {
+        if self.held.is_accepted() {
+            return self.held.finish().map(|_| ());
+        }
+        self.file();
+        None
+    }
+
+    fn held_state(&self) -> Option<HeldOk> {
+        self.held.state()
     }
 
     fn json_fields(&self) -> Option<Value> {
@@ -320,23 +358,54 @@ impl StackDialog for AddArtDialog {
     }
 }
 
-/// Adds the characters of a confirmed dialog, and checks the values of an open one when they or the drawing changed.
+/// What a check depends on besides the values: the uid and the revision of the drawing in front, and the settings the
+/// Create Font window shows for it.
+fn shown_state(app: &VectorcraftApp) -> (Option<(u64, u64)>, Option<Spacing>) {
+    let revision = app.session.active().map(|st| (st.uid, st.revision));
+    (revision, revision.and_then(|(uid, _)| Spacing::shown(app, uid)))
+}
+
+/// Checks the values of `request` on the drawing in front.
+fn checked(app: &VectorcraftApp, request: &Request) -> Checked {
+    let (revision, spacing) = shown_state(app);
+    let answer = match request.wrong_drawing(app) {
+        Some(reason) => Err(reason.to_owned()),
+        None => check(&app.session, &request.params(spacing)).map_err(|error| message(&error.to_string())),
+    };
+    Checked { revision, spacing, values: request.values.clone(), answer }
+}
+
+/// Adds the characters of a filed OK and answers it, and checks the values of an open dialog when they or the drawing
+/// changed.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     let Some(dialogs) = app.dialogs() else { return };
-    if let Some(DialogResult::Ok(request)) = dialogs.with(|host| host.take::<AddArtDialog>()) {
-        let said = add(app, &request).unwrap_or_else(|error| {
-            open_again(app, &request);
-            message(&error)
-        });
+    let filed = dialogs.with(|host| {
+        // The result of a closed dialog holds nothing to do; drop it.
+        let _ = host.take::<AddArtDialog>();
+        host.get_mut_by_id::<AddArtDialog>(dialog_id(CMD)).and_then(|dialog| dialog.held.take())
+    });
+    if let Some(request) = filed {
+        let outcome = add(app, &request).map_err(|error| message(&error));
+        let said = outcome.as_ref().unwrap_or_else(|reason| reason).clone();
         announce(ctx, said.clone(), Politeness::Polite);
         app.status(said);
+        // The reason shows until the values, the drawing or the spacing changes, which the next check finds from here. OK
+        // stays on for a reason the check does not have, such as a script that runs.
+        let checked = outcome.is_err().then(|| checked(app, &request));
+        dialogs.with(|host| {
+            if let Some(dialog) = host.get_mut_by_id::<AddArtDialog>(dialog_id(CMD)) {
+                dialog.checked = checked.or(dialog.checked.take());
+                dialog.held.answer(outcome.map(|_| ()).map_err(Label::from));
+            }
+        });
+        // The dialog closes or shows the reason in the next pass.
         ctx.request_repaint();
         return;
     }
-    let revision = app.session.active().map(|st| (st.uid, st.revision));
-    let spacing = revision.and_then(|(uid, _)| Spacing::shown(app, uid));
+    let (revision, spacing) = shown_state(app);
     let waiting = dialogs.with(|host| {
-        let dialog = host.get_mut_by_id::<AddArtDialog>(dialog_id(CMD))?;
+        // The characters of an accepted OK are in the drawing already.
+        let dialog = host.get_mut_by_id::<AddArtDialog>(dialog_id(CMD)).filter(|dialog| !dialog.held.is_waiting())?;
         let known = dialog
             .checked
             .as_ref()
@@ -344,30 +413,14 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
         (!known && !typed_characters(&dialog.values.characters).is_empty()).then(|| dialog.request())
     });
     let Some(request) = waiting else { return };
-    let answer = match request.wrong_drawing(app) {
-        Some(reason) => Err(reason.to_owned()),
-        None => check(&app.session, &request.params(spacing)).map_err(|error| message(&error.to_string())),
-    };
+    let checked = checked(app, &request);
     dialogs.with(|host| {
         if let Some(dialog) = host.get_mut_by_id::<AddArtDialog>(dialog_id(CMD)) {
-            dialog.checked = Some(Checked { revision, spacing, values: request.values, answer });
+            dialog.held.clear_refusal();
+            dialog.checked = Some(checked);
         }
     });
     ctx.request_repaint();
-}
-
-/// Shows the dialog of a `request` that could not be done with the values typed, so that they can be corrected. It stays
-/// closed when its drawing is no longer in front or its art can't be added at all.
-fn open_again(app: &mut VectorcraftApp, request: &Request) {
-    if request.wrong_drawing(app).is_some() || open(app, Some(&request.ids)).is_err() {
-        return;
-    }
-    let Some(dialogs) = app.dialogs() else { return };
-    dialogs.with(|host| {
-        if let Some(dialog) = host.get_mut_by_id::<AddArtDialog>(dialog_id(CMD)) {
-            dialog.values = request.values.clone();
-        }
-    });
 }
 
 /// Runs the command, goes to the first new artboard and returns what the status bar says.

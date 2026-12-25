@@ -269,6 +269,16 @@ fn given_objects_take_the_characters_in_the_order_given() {
     assert_eq!((placed(&s, &reply, 'A').0, placed(&s, &reply, 'B').0), (right, left));
 }
 
+#[test]
+fn given_objects_are_listed_in_reading_order() {
+    let mut s = session(600., 400.);
+    let left = rectangle(&mut s, 0., 0., 60., 100.);
+    let right = rectangle(&mut s, 80., 0., 60., 100.);
+    let order = s.execute(ORDER, &json!({"ids": [right, left]})).unwrap();
+    let listed: Vec<_> = order["objects"].as_array().unwrap().iter().map(|object| object["id"].as_u64().unwrap()).collect();
+    assert_eq!(listed, [left, right]);
+}
+
 /// Objects inside another one of them belong to its character, and the order is that on the page.
 #[test]
 fn dropped_objects_are_read_like_the_selection() {
@@ -471,6 +481,24 @@ fn at_most_a_thousand_objects_are_added_at_a_time() {
         .unwrap();
     let characters: String = ('\u{4E00}'..).take(ids.len()).collect();
     refused(&mut s, &json!({"characters": characters, "ids": ids}), "at most 1,000");
+}
+
+/// Typing that was not in the document yet is kept when it makes the art too wide for a character.
+#[test]
+fn typing_stays_when_the_art_is_then_refused() {
+    let mut s = font_session();
+    s.prefs.real_time_drawing = false;
+    let id = s.execute("text.create", &json!({"x": 580, "y": 500, "text": "I", "size": 100})).unwrap()["id"].as_u64().unwrap();
+    let view = crate::ViewInfo::default();
+    s.select_tool("type", view).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 1, "caret": 1}));
+    let short = bounds(&s, id);
+    s.tool_text(&"W".repeat(400), view).unwrap();
+    crate::tests::unapply_typing(&mut s);
+    assert!(s.execute(ADD, &json!({"characters": "I", "ids": [id]})).is_err());
+    assert!(!edit::typing_in_progress(&s), "the typing ended");
+    assert!(bounds(&s, id).width() > 100. * short.width(), "the typing is kept: {short:?} {:?}", bounds(&s, id));
+    assert_eq!(doc(&s).artboards.len(), 1);
 }
 
 /// The new artboards stay clear of the typing in progress, also where its edit is not in the document yet.

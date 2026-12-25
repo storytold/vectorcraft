@@ -46,11 +46,23 @@ fn pump_dialogs(app: &mut VectorcraftApp) {
     crate::dialogs::host::pump(app, &ctx);
 }
 
-/// Presses OK and runs the host pump, which adds the characters.
+fn held(app: &VectorcraftApp) -> Option<HeldOk> {
+    app.dialogs().unwrap().with(|host| host.held_state(dialog_id(CMD)))
+}
+
+/// Presses OK as a command and runs the host pump, which adds the characters. The dialog closes when they were added.
 fn ok(app: &mut VectorcraftApp) {
     let (ctx, id) = (app.ui_ctx.clone().unwrap(), open_id(app).unwrap());
     app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id));
     pump_dialogs(app);
+    if held(app) == Some(HeldOk::Accepted) {
+        assert!(app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id)));
+        pump_dialogs(app);
+    }
+}
+
+fn ready(app: &VectorcraftApp) -> bool {
+    app.dialogs().unwrap().with(|host| host.get::<AddArtDialog>().unwrap().ready())
 }
 
 fn boards(app: &VectorcraftApp) -> Vec<String> {
@@ -125,9 +137,79 @@ fn it_works_on_the_document_it_was_opened_on() {
     ok(&mut app);
     assert_eq!(boards(&app).len(), 1);
     assert_eq!(app.ui.status, "Add Selection as Characters works on the document it was opened on");
+    assert_eq!(problem(&app).as_ref(), Some(&app.ui.status));
+    assert!(app.session.set_active(0));
+    pump_dialogs(&mut app);
+    assert!(ready(&app) && held(&app).is_none(), "the reason goes with the other document");
+    ok(&mut app);
+    assert_eq!(boards(&app)[1..], ["U+0056", "U+0057"]);
 }
 
-/// OK pressed before the values were checked shows the dialog again with what was typed when they turn out wrong.
+/// Add is off until the typed characters passed their check, and a click on it adds them once.
+#[test]
+fn add_waits_for_the_check_of_the_values() {
+    let (app, _) = app();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.app().run(CMD, json!({})).unwrap();
+    set(&panel.app(), "characters", json!("VW")).unwrap();
+    assert!(!ready(&panel.app()), "nothing has checked the characters");
+    pump_dialogs(&mut panel.app());
+    assert!(ready(&panel.app()));
+    set(&panel.app(), "characters", json!("V")).unwrap();
+    assert!(!ready(&panel.app()), "the check was of other characters");
+    set(&panel.app(), "characters", json!("VW")).unwrap();
+    panel.frame();
+    panel.frame();
+    panel.click_role("Add", Role::BUTTON);
+    panel.frame();
+    panel.frame();
+    assert!(open_id(&panel.app()).is_none(), "the dialog closes once the characters are added");
+    assert_eq!(boards(&panel.app())[1..], ["U+0056", "U+0057"]);
+}
+
+/// Enter in Scale sets the scale and adds the characters.
+#[test]
+fn enter_in_the_scale_adds_the_characters() {
+    let (app, [left, _]) = app();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.app().run(CMD, json!({})).unwrap();
+    set(&panel.app(), "characters", json!("VW")).unwrap();
+    set(&panel.app(), "scale", json!(100)).unwrap();
+    panel.frame();
+    panel.frame();
+    panel.click_role("Scale", Role::SPIN_BUTTON);
+    panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+    panel.type_text("50");
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    panel.frame();
+    panel.frame();
+    assert!(open_id(&panel.app()).is_none(), "one Enter is enough");
+    assert_eq!(boards(&panel.app())[1..], ["U+0056", "U+0057"]);
+    let width = panel.app().session.active().unwrap().doc.node(NodeId(left)).unwrap().geometric_bounds().unwrap().width();
+    assert!((width - 30.).abs() < 1e-6, "{width}");
+}
+
+/// A running script refuses the characters once; Add stays on, so that it can be pressed again when the script ended.
+#[test]
+fn add_can_be_pressed_again_after_a_running_script_refused_it() {
+    let (mut app, _) = app();
+    app.run(CMD, json!({})).unwrap();
+    set(&app, "characters", json!("VW")).unwrap();
+    pump_dialogs(&mut app);
+    app.session.script_frames = true;
+    app.session.execute("script.run", &json!({"source": "confirm('Continue?');", "name": "waiting.js"})).unwrap();
+    assert!(app.session.script_pump().is_none() && app.session.script_running());
+    ok(&mut app);
+    assert!(matches!(held(&app), Some(HeldOk::Refused(reason)) if reason.as_str() == app.ui.status), "{}", app.ui.status);
+    assert_eq!(boards(&app).len(), 1);
+    assert!(ready(&app));
+    assert!(app.session.script_abandon());
+    ok(&mut app);
+    assert!(open_id(&app).is_none());
+    assert_eq!(boards(&app)[1..], ["U+0056", "U+0057"]);
+}
+
+/// OK given before the values were checked keeps the dialog open with what was typed when they turn out wrong.
 #[test]
 fn what_was_typed_is_kept_when_the_art_cannot_be_added() {
     let (mut app, ids) = app();
@@ -137,8 +219,13 @@ fn what_was_typed_is_kept_when_the_art_cannot_be_added() {
     ok(&mut app);
     assert!(app.ui.status.starts_with("Enter one character for each object. Objects: 2, characters: 1."), "{}", app.ui.status);
     assert_eq!(boards(&app).len(), 1);
+    assert!(matches!(held(&app), Some(HeldOk::Refused(reason)) if reason.as_str() == app.ui.status), "OK is answered with the reason");
     assert_eq!(fields(&app), json!({"characters": "V", "art": "copy", "scale": null}));
     assert_eq!(listed(&app), ids);
+    set(&app, "characters", json!("VW")).unwrap();
+    ok(&mut app);
+    assert!(open_id(&app).is_none());
+    assert_eq!(boards(&app)[1..], ["U+0056", "U+0057"]);
 }
 
 /// A sequence in the Characters field maps the artboards in order, so one more would leave it short.

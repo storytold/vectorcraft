@@ -428,9 +428,11 @@ tall for them is made smaller. It returns
 `characters` (each with `character`, the artboard's zero-based `index` and the
 art's `id`), the `scale` in percent, and `issues`, what
 `document.auditFontOutlines` finds in the new characters. When they could not
-be checked, `warning` says why. The command reports an error and changes
-nothing when the counts differ, a character is given twice, is unsupported or
-already has an artboard, an object is locked, hidden, a guide, a layer or part
+be checked, `warning` says why. When the characters can be added, typing in
+progress ends first, as an undo step of its own, and they are checked again: the
+typing stays when the finished text then makes the command report an error. The
+command reports an error, adds no character and moves no art when the counts
+differ, a character is given twice, is unsupported or already has an artboard, an object is locked, hidden, a guide, a layer or part
 of a clipping group, masked art, a template layer or a live object, the art does not fit at the given scale,
 or the font uses a saved character sequence. It adds at most 1,000 characters
 at a time.
