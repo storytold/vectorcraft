@@ -146,6 +146,13 @@ fn art_draws_when_a_fill_or_stroke_in_it_does() {
             assert!(draws(true), "{what}, opacity {opacity}, in a file that holds it");
         }
     }
+    // Type draws what its inline graphics draw.
+    for (name, draws) in [("shown", true), ("clear", false)] {
+        let mut t = vectorcraft_doc::TextObject::point(Point::new(10.0, 60.0), "", Default::default());
+        t.runs = vec![vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new(name), Default::default())];
+        let n = Node::new(NodeId(14), NodeKind::Text(Box::new(t)));
+        assert_eq!(art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None), draws, "type with the graphic {name}");
+    }
     let draws = |n: &Node, left: &mut usize| art_draws(&d, n, true, left, &mut |_, _, _| None);
     let mut hidden = square(9, vec![]);
     hidden.visible = false;
@@ -2739,7 +2746,14 @@ fn copies_of_area_type_in_perspective_leave_its_frame_out() {
             t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
         }
         let drawn = crate::reshape(None, &in_perspective(n), None).unwrap();
-        (paths_in(&drawn), shadows_in(&drawn).len())
+        // The letters of a copy that carries a shadow are one path, so their outlines are counted.
+        let mut outlines = 0;
+        drawn.walk(&mut |m| {
+            if let vectorcraft_doc::NodeKind::Path { path, .. } = &m.kind {
+                outlines += path.subpaths.len();
+            }
+        });
+        (outlines, shadows_in(&drawn).len())
     };
     let copies = || transform(json!({"moveH": 100, "copies": 1}));
     let (plain, _) = painted(vec![copies()]);
