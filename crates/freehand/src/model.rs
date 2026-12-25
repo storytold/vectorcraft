@@ -1351,8 +1351,9 @@ impl<'a> Builder<'a> {
     fn arrowheads(&mut self, id: u32, subpaths: &[Subpath]) -> [Option<Arc<Arrowhead>>; 2] {
         let Some(Rec::Stroke(stroke)) = self.raw.get(id) else { return [None, None] };
         let arrows = stroke.arrows;
-        // A line without a width is not drawn, and neither are its heads.
-        if arrows == [0, 0] || stroke_width(stroke.width) <= 0.0 {
+        // A line without a width keeps its heads. They are not drawn on it, but the steps of a blend
+        // that starts or ends there have a width and take them.
+        if arrows == [0, 0] {
             return [None, None];
         }
         let drawn = || subpaths.iter().filter(|sub| !sub.cubics.is_empty());
@@ -2323,14 +2324,13 @@ mod tests {
     }
 
     #[test]
-    fn a_line_without_a_width_has_no_arrowheads_and_no_warning() {
+    fn a_line_without_a_width_keeps_its_arrowheads_for_the_steps_of_a_blend() {
         let mut file = arrow_file([1, 1]);
         if let Some(Rec::Stroke(stroke)) = file.recs.last_mut() {
             stroke.width = 0.0;
         }
         let mut builder = Builder::new(&file, &Limits::default());
-        assert_eq!(builder.arrowheads(2, &[line(false)]), [None, None]);
-        assert!(builder.notes.is_empty(), "{:?}", builder.notes);
+        assert_eq!(builder.arrowheads(2, &[line(false)]).map(|head| head.is_some()), [true, true]);
     }
 
     #[test]

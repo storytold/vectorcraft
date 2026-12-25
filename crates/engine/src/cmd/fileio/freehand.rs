@@ -324,7 +324,7 @@ impl Builder {
         // The line keeps its full length, and the heads stand past its ends.
         layer.arrow_align = ArrowAlign::Extend;
         layer.keep_in_range();
-        if layer.width < StrokeLayer::LEAST_ARROW_WEIGHT && (layer.start_arrow.is_some() || layer.end_arrow.is_some()) {
+        if layer.width > 0.0 && layer.width < StrokeLayer::LEAST_ARROW_WEIGHT && (layer.start_arrow.is_some() || layer.end_arrow.is_some()) {
             self.warn("arrowheads on lines thinner than 0.25 pt were drawn as large as on a line of 0.25 pt");
         }
         Some(layer)
@@ -618,7 +618,8 @@ mod tests {
     fn arrowheads_on_lines_too_thin_for_them_give_a_warning() {
         let head = fh::Subpath { start: [-1.0, -2.0], cubics: vec![[[4.0, 0.0]; 3], [[-1.0, 2.0]; 3]], closed: true };
         let head = Arc::new(fh::Arrowhead { outline: head });
-        for (width, warns) in [(0.1, true), (0.25, false)] {
+        // Nothing is drawn on a line without a width.
+        for (width, warns) in [(0.0, false), (0.1, true), (0.25, false)] {
             let stroke =
                 Stroke { color: Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, width, dash: Vec::new(), start_arrow: None, end_arrow: Some(head.clone()) };
             let mut builder = Builder::new(Document::new(100.0, 80.0));
