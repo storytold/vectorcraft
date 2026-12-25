@@ -6490,10 +6490,11 @@ through `$`:
   does the same, and a range with no selected characters and no insertion point changes nothing. A call that
   throws leaves the selected text as it was. The selected text keeps its place through the script's edits as a text
   range does, and no text is selected any more once its range is stale, its characters come to be in several frames
-  without being the whole text of the story, a command, on its own or as a step of `command.batch`, selects or
-  deselects objects of the document, or `app.selectTool` chooses a tool that cannot hold selected text. A command for
-  selecting objects, such as `select.set`, `layer.target` or `edit.findNext`, does so also when it selects the text
-  frame that is selected already; a command that edits the text frame, given by `ids` or not, keeps the text selected.
+  without being the whole text of the story, a command, on its own or as a step of `command.batch` or
+  `action.batch`, selects or deselects objects of the document, or `app.selectTool` chooses a tool that cannot hold
+  selected text. A command for selecting objects, such as `select.set`, `layer.target` or `edit.findNext`, does so
+  also when it selects the text frame that is selected already; a command that edits the text frame, given by `ids` or
+  not, keeps the text selected.
   Selecting text changes no document and adds no undo step. When the run ends without an error and the document with
   the selected text is the active one, the text is selected in the current tool, or in the tool `app.selectTool` chose,
   when that is a type tool or the Eyedropper Tool, and otherwise in the Type Tool. A run that fails selects no text, and

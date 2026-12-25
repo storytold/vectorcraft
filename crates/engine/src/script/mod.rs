@@ -1512,7 +1512,7 @@ fn note_ids(s: &mut Session) {
 fn step(s: &mut Session, host: &Host, id: &str, params: &Value) -> Result<(Value, u64, u64, Option<Savepoint>)> {
     raise_ids(s);
     s.script_style_trail = StyleTrail::start(s, dom::holds_resources(host));
-    if id == "command.batch" {
+    if matches!(id, "command.batch" | "action.batch") {
         s.script_style_trail.text_selection = dom::held_text_selection(host);
     }
     let mutating = waits_for_tool_edit(id);
