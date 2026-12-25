@@ -369,6 +369,48 @@ fn removing_trap_in_global_edit_clears_the_marks_in_every_member() {
     assert_eq!(live_clips_and_marked(&s), (0, 2, 2), "undone");
 }
 
+/// While a symbol is edited, Expand of an envelope and Expand Appearance keep the mark of a raised
+/// member's copy whose Trap effect is gone, as removing that effect does: an instance of the symbol can
+/// be drawn inside a compound shape.
+#[test]
+fn expanding_in_symbol_editing_keeps_the_marks_of_raised_copies() {
+    let counts = |n: &Node| {
+        let (mut live, mut clips, mut marked) = (0, 0, 0);
+        n.walk(&mut |c| {
+            live += usize::from(vectorcraft_doc::live::is_live(c));
+            clips += usize::from(c.clips());
+            marked += usize::from(c.extras().raised_copy);
+        });
+        (live, clips, marked)
+    };
+    let mut s = session();
+    let (woven, group) = woven_under_trap(&mut s);
+    run(&mut s, "select.set", json!({"ids": [woven]}));
+    run(&mut s, "object.expand", json!({"fill": false, "stroke": false}));
+    run(&mut s, "select.set", json!({"ids": [group]}));
+    run(&mut s, "symbol.new", json!({"name": "Woven"}));
+    let layer = NodeId(run(&mut s, "symbol.edit", json!({"name": "Woven"}))["layer"].as_u64().unwrap());
+    assert_eq!(counts(&node(&s, layer)), (0, 1, 1), "edited");
+    run(&mut s, "effect.remove", json!({"index": 0}));
+    assert_eq!(counts(&node(&s, layer)), (0, 1, 1), "without Trap");
+
+    let id = run(&mut s, "object.envelope.makeWithWarp", json!({"style": "arc", "bend": 20}))["id"].as_u64().unwrap();
+    assert_eq!(counts(&node(&s, layer)), (1, 1, 1), "in an envelope");
+    run(&mut s, "select.set", json!({"ids": [id]}));
+    run(&mut s, "object.envelope.expand", json!({}));
+    assert_eq!(counts(&node(&s, layer)), (0, 1, 1), "envelope expanded");
+
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveH": 20}, "ids": [id]}));
+    run(&mut s, "select.set", json!({"ids": [id]}));
+    run(&mut s, "effect.expandAppearance", json!({}));
+    assert!(node(&s, NodeId(id)).appearance.effects.is_empty());
+    assert_eq!(counts(&node(&s, layer)), (0, 1, 1), "appearance expanded");
+
+    run(&mut s, "symbol.exitEditing", json!({}));
+    let art = s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Woven").unwrap().art.clone();
+    assert_eq!(counts(&art), (0, 1, 1), "in the symbol");
+}
+
 /// Each copy of a Transform effect draws the drop shadow listed before the effect under itself,
 /// scaled with it, and Expand Appearance keeps those shadows: the square (20..40) has its shadow
 /// 20 pt to its right, and its copy scaled 200 % about the center of the square with its shadow and
