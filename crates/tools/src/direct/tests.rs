@@ -280,6 +280,244 @@ fn isolation_lets_direct_selection_take_the_art_a_clip_group_hides() {
     }
 }
 
+/// #15227: a click where a clipping mask hides a corner of the art, or its interior, selects
+/// nothing, also while the clip group is selected; the cursor and the hover mark offer no anchor.
+#[test]
+fn a_click_on_an_anchor_a_mask_hides_selects_nothing() {
+    let (d, g, _, _) = doc_with_masked_square();
+    let p = paint();
+    let mut group = Selection::default();
+    group.add(g);
+    for s in [Selection::default(), group] {
+        let c = cx(&d, &s, &p);
+        for (x, y) in [(350.0, 350.0), (530.0, 450.0)] {
+            let mut t = DirectSelectionTool::new(false);
+            assert_eq!(hovered_anchor(&c, Point::new(x, y)), None);
+            assert!(!over_selected_part(&c, Point::new(x, y)));
+            assert_eq!(t.cursor(&c, Point::new(x, y), Mods::default()), Cursor::ArrowHollow);
+            assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, x, y)), vec![], "at ({x}, {y}) with {:?} selected", s.objects);
+            let up = t.pointer(&c, &PointerEvent::new(PointerKind::Up, x, y));
+            assert_eq!(up, vec![Action::Exec("select.none".into(), json!({}))], "at ({x}, {y}) with {:?} selected", s.objects);
+        }
+    }
+}
+
+/// The anchors a mask hides are still picked in isolation mode, in Outline view, with the layer's
+/// Preview off and on art that is itself selected. The clipping path's own anchors are always picked.
+#[test]
+fn hidden_anchors_are_picked_where_the_masked_art_is_edited_or_shown_whole() {
+    let (mut d, g, clip, art) = doc_with_masked_square();
+    let (none, p) = (Selection::default(), paint());
+    let mut picked = Selection::default();
+    picked.add(art);
+    let mut group = Selection::default();
+    group.add(g);
+    let corner = Point::new(350.0, 350.0);
+    let base = cx(&d, &none, &p);
+    let isolated = ToolContext { isolation: Some(g), ..base };
+    let outline = ToolContext { outline: true, ..base };
+    let selected = ToolContext { selection: &picked, ..base };
+    for (c, name) in [(&isolated, "isolated"), (&outline, "outline"), (&selected, "selected")] {
+        assert_eq!(hit_anchor(c, corner, c.point_tol()), Some((art, 0, 0, corner)), "{name}");
+        assert_eq!(hovered_anchor(c, corner), Some((art, corner)), "{name}");
+    }
+    assert!(over_selected_part(&selected, corner));
+    let own = Point::new(400.0, 400.0);
+    for s in [&none, &group] {
+        let c = ToolContext { selection: s, ..base };
+        assert_eq!(hit_anchor(&c, own, c.point_tol()), Some((clip, 0, 0, own)), "the clipping path's corner");
+    }
+    let layer = d.layers[0].id;
+    let Some(NodeKind::Layer { preview, .. }) = d.node_mut(layer).map(|n| &mut n.kind) else { panic!("a layer") };
+    *preview = false;
+    let c = cx(&d, &none, &p);
+    assert_eq!(hit_anchor(&c, corner, c.point_tol()), Some((art, 0, 0, corner)), "Preview off");
+}
+
+/// Selecting a group inside a clip group shows its paths whole, so their hidden anchors are picked;
+/// selecting the clip group around it does not.
+#[test]
+fn a_selected_group_inside_a_mask_offers_its_hidden_anchors() {
+    use vectorcraft_doc::{Appearance, Node};
+    let (mut d, g, _, inner) = doc_with_masked_square();
+    let path = d.alloc_id();
+    let square = craft_geom::shapes::rectangle(Rect::new(350.0, 350.0, 550.0, 550.0));
+    *d.node_mut(inner).unwrap() = Node::group(inner, vec![std::sync::Arc::new(Node::path(path, square, Appearance::default_art()))]);
+    let p = paint();
+    let corner = Point::new(350.0, 350.0);
+    for (id, found) in [(inner, Some((path, 0, 0, corner))), (g, None)] {
+        let mut s = Selection::default();
+        s.add(id);
+        let c = cx(&d, &s, &p);
+        assert_eq!(hit_anchor(&c, corner, c.point_tol()), found);
+    }
+}
+
+/// An anchor on the mask's edge shows, so a press takes it past a nearer one that the mask hides.
+#[test]
+fn a_press_takes_the_anchor_on_a_masks_edge_past_a_nearer_hidden_one() {
+    use vectorcraft_doc::{Appearance, Node};
+    let (mut d, _, _, art) = doc_with_masked_square();
+    let points = [Point::new(450.0, 450.0), Point::new(500.0, 450.0), Point::new(503.0, 450.0)];
+    let line = PathData::single(craft_geom::SubPath::polyline(&points, false));
+    *d.node_mut(art).unwrap() = Node::path(art, line, Appearance::default_art());
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let down = DirectSelectionTool::new(false).pointer(&c, &PointerEvent::new(PointerKind::Down, 502.0, 450.0));
+    assert_eq!(down, vec![Action::Exec("select.anchors".into(), json!({"id": art.0, "anchors": [[0, 1]], "mode": "set"}))]);
+}
+
+/// A lone anchor that a mask hides opens no way to the anchors around it.
+#[test]
+fn a_lone_anchor_a_mask_hides_is_passed_over() {
+    use vectorcraft_doc::{Appearance, Node};
+    let (mut d, g, _, art) = doc_with_masked_square();
+    let at = Point::new(530.0, 450.0);
+    *d.node_mut(art).unwrap() = Node::path(art, PathData::single(craft_geom::SubPath::polyline(&[at], false)), Appearance::default_art());
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    assert!(!lone_anchor_near(&c, at, c.point_tol(), None));
+    assert_eq!(hovered_anchor(&c, at), None);
+    let c = ToolContext { isolation: Some(g), ..c };
+    assert!(lone_anchor_near(&c, at, c.point_tol(), None));
+    assert_eq!(hovered_anchor(&c, at), Some((art, at)));
+}
+
+/// A direction handle's end keeps its press over an anchor that the mask of a selected clip group
+/// hides, and leaves it to one that shows.
+#[test]
+fn a_handle_end_yields_only_to_anchors_that_show() {
+    use vectorcraft_doc::{Appearance, Node};
+    let (mut d, g, _, _) = doc_with_masked_square();
+    let layer = d.layers[0].id;
+    let id = d.alloc_id();
+    let p = paint();
+    // The hidden corner of the art, then the corner of the clipping path.
+    for (corner, takes) in [(350.0, true), (400.0, false)] {
+        let mut path = craft_geom::SubPath::polyline(&[Point::new(300.0, 300.0), Point::new(320.0, 300.0)], false);
+        path.anchors[0].h_out = Point::new(corner + 2.0, corner);
+        let _ = d.remove(id);
+        d.insert(Some(layer), 2, Node::path(id, PathData::single(path), Appearance::default_art())).unwrap();
+        let mut s = anchors_of(id, &[(0, 0)]);
+        s.add(g);
+        let c = cx(&d, &s, &p);
+        let found = hit_handle(&c, Point::new(corner + 1.0, corner), c.point_tol());
+        assert_eq!(found, takes.then_some((id, 0, 0, true)), "beside ({corner}, {corner})");
+    }
+}
+
+/// The spine point of a blend is taken only where no mask hides it, or once the blend itself or one
+/// of its key objects is selected, which shows the whole spine.
+#[test]
+fn a_spine_point_a_mask_hides_is_passed_over() {
+    use vectorcraft_doc::{Appearance, Node};
+    let (mut d, blend, key) = blend_doc();
+    let layer = d.layers[0].id;
+    let art = d.remove(blend).unwrap();
+    let mask = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(150.0, 250.0, 300.0, 400.0)), Appearance::default_art());
+    let g = d.alloc_id();
+    d.insert(Some(layer), 1, Node::new(g, NodeKind::Group { children: vec![std::sync::Arc::new(mask), art], clip: true })).unwrap();
+    let p = paint();
+    let (hidden, shown) = (Point::new(110.0, 310.0), Point::new(210.0, 310.0));
+    for (ids, reached) in [(vec![], false), (vec![g], false), (vec![blend], true), (vec![key], true)] {
+        let mut s = Selection::default();
+        s.set(ids);
+        let c = cx(&d, &s, &p);
+        let at = |q| hit_spine_point(&c, q, c.point_tol()).map(|(id, ..)| id);
+        assert_eq!(at(shown), Some(blend));
+        assert_eq!(at(hidden), reached.then_some(blend), "{:?} selected", s.objects);
+    }
+}
+
+/// A blend inside another blend's turned key has its spine points where they are stored; the mask
+/// drawn turned with the key hides the ones whose drawn place lies outside it.
+#[test]
+fn a_spine_point_in_a_turned_key_counts_where_its_mask_is_drawn() {
+    use vectorcraft_doc::{Appearance, Node};
+    for (reach, shown) in [(20.0, true), (40.0, false)] {
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        let [mask, first, second, blend, group] = std::array::from_fn(|_| d.alloc_id());
+        let path = |id: NodeId, r: Rect| std::sync::Arc::new(Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art()));
+        let key = |id: NodeId, x: f64| path(id, Rect::new(x - 5.0, 95.0, x + 5.0, 105.0));
+        let keys = vec![key(first, 100.0 - reach), key(second, 100.0 + reach)];
+        let blend_node = Node::new(blend, NodeKind::Blend { children: keys, spec: Default::default() });
+        let children = vec![path(mask, Rect::new(70.0, 90.0, 130.0, 110.0)), std::sync::Arc::new(blend_node)];
+        add_turned_blend_key(&mut d, Node::new(group, NodeKind::Group { children, clip: true }));
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let found = hit_spine_point(&c, Point::new(100.0 - reach, 100.0), c.point_tol()).map(|(id, ..)| id);
+        assert_eq!(found, shown.then_some(blend), "{reach} pt from the middle");
+    }
+}
+
+/// A visible edge of an area type frame is taken past a nearer one that the mask cuts off.
+#[test]
+fn a_press_takes_a_shown_frame_edge_past_a_nearer_hidden_one() {
+    let (mut d, source) = doc_with_area_type();
+    let mut text = d.node(source).unwrap().clone();
+    text.id = d.alloc_id();
+    let id = text.id;
+    d.remove(source).unwrap();
+    // The frame is (300, 300)-(420, 340); the mask ends just short of its right edge.
+    add_masked_layer(&mut d, Rect::new(250.0, 250.0, 419.5, 400.0), text);
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    assert_eq!(hit_frame_edge(&c, Point::new(419.0, 302.0), c.pick_tol()), Some((id, vec![(0, 0), (0, 1)])), "the top edge");
+}
+
+/// The Selection tool can hold a move by a hidden anchor of a selected clip group's art: it stands
+/// still while the art stays, and not once the art has moved, also under another path's anchor.
+#[test]
+fn a_hidden_anchor_that_holds_a_move_is_found_again() {
+    let (mut d, g, _, art) = doc_with_masked_square();
+    let (layer, over) = (d.layers[0].id, d.alloc_id());
+    let square = craft_geom::shapes::rectangle(Rect::new(330.0, 330.0, 350.0, 350.0));
+    d.insert(Some(layer), 2, Node::path(over, square, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut moved = d.clone();
+    let square = craft_geom::shapes::rectangle(Rect::new(360.0, 350.0, 560.0, 550.0));
+    *moved.node_mut(art).unwrap() = Node::path(art, square, vectorcraft_doc::Appearance::default_art());
+    let p = paint();
+    let mut s = Selection::default();
+    s.add(g);
+    let (shown, after) = (cx(&d, &s, &p), cx(&moved, &s, &p));
+    let corner = Point::new(350.0, 350.0);
+    assert!(anchor_still_at(&shown, &shown, corner));
+    assert!(!anchor_still_at(&shown, &after, corner));
+}
+
+/// Objects behind the same mask share its prepared region within a query; the clipping path itself
+/// has none around it.
+#[test]
+fn objects_behind_one_mask_share_it_prepared() {
+    let (mut d, g, clip, art) = doc_with_masked_square();
+    let other = d.alloc_id();
+    let square = craft_geom::shapes::rectangle(Rect::new(350.0, 350.0, 380.0, 380.0));
+    d.insert(Some(g), 2, Node::path(other, square, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let masks = Masks::new(&c);
+    assert!(Rc::ptr_eq(&masks.around(art).unwrap(), &masks.around(other).unwrap()));
+    assert!(!masks.show(other)(Point::new(350.0, 350.0)));
+    assert!(masks.show(clip)(Point::new(350.0, 350.0)));
+}
+
+/// The edge of an area type frame is taken only where a layer's clipping mask shows it, or once the
+/// type itself is selected.
+#[test]
+fn a_frame_edge_a_mask_hides_is_passed_over() {
+    let (d, id, _) = doc_with_type_on_a_layer_masks_edge();
+    let p = paint();
+    let (shown, hidden) = (Point::new(300.0, 320.0), Point::new(420.0, 320.0));
+    let mut picked = Selection::default();
+    picked.add(id);
+    for (s, reached) in [(Selection::default(), false), (picked, true)] {
+        let c = cx(&d, &s, &p);
+        let at = |q| hit_frame_edge(&c, q, c.pick_tol()).map(|(id, _)| id);
+        assert_eq!(at(shown), Some(id));
+        assert_eq!(at(hidden), reached.then_some(id));
+    }
+}
+
 /// A blend of two 20 pt squares centred on (110, 310) and (210, 310), selected.
 fn blend_doc() -> (vectorcraft_doc::Document, NodeId, NodeId) {
     let (mut d, _) = doc_with_rect();

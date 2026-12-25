@@ -2703,16 +2703,21 @@ impl AncestorClips {
 
     /// The clipping ancestors of `id`, each where the blends around it draw it.
     pub fn as_drawn(doc: &Document, id: NodeId, opt: HitOptions) -> Self {
+        Self::as_drawn_where(doc, id, opt, |_| true)
+    }
+
+    /// [`Self::as_drawn`] with only the masks of the containers that `counts` holds for.
+    pub fn as_drawn_where(doc: &Document, id: NodeId, opt: HitOptions, counts: impl Fn(NodeId) -> bool) -> Self {
         let nodes = lineage(doc, id).unwrap_or_default();
         let holders = nodes.split_last().map_or(&[][..], |(_, holders)| holders);
-        if !holders.iter().any(|n| n.clips()) {
+        if !holders.iter().any(|n| n.clips() && counts(n.id)) {
             Self::default()
         } else if holders.iter().any(|n| places_keys(n)) {
             let placed = placed_chain(&nodes);
             let shown: Vec<_> = placed.iter().map(|(node, _)| node.as_ref()).collect();
-            Self::of_lineage(&shown, opt)
+            Self::of_lineage_where(&shown, opt, |n| counts(n.id))
         } else {
-            Self::of_lineage(&nodes, opt)
+            Self::of_lineage_where(&nodes, opt, |n| counts(n.id))
         }
     }
 
