@@ -213,6 +213,7 @@ fn a_blend_opens_live_with_its_steps_between_its_objects() {
     let [blend, triangle] = layer.as_slice() else { panic!("{layer:?}") };
     assert!(matches!(triangle.kind, NodeKind::Path { .. }), "{:?}", triangle.kind);
     let NodeKind::Blend { children, spec } = &blend.kind else { panic!("{:?}", blend.kind) };
+    assert_eq!(blend.knockout, vectorcraft_doc::Knockout::On, "translucent steps do not show through each other");
     let boxes: Vec<_> = vectorcraft_doc::live::blend_expand(children, spec).iter().map(|n| n.geometric_bounds().unwrap()).collect();
     let [first, .., last] = boxes.as_slice() else { panic!("{boxes:?}") };
     assert_eq!(boxes.len(), 5, "two groups and three steps");

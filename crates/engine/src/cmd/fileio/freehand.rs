@@ -11,7 +11,7 @@ use vectorcraft_doc::appearance::{Appearance, AppearanceItem, Dash, FillLayer, S
 use vectorcraft_doc::geom::{FillRule, PathData, shapes};
 use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
 use vectorcraft_doc::text::{CharStyle, TextKind, TextObject, TextRun};
-use vectorcraft_doc::{Artboard, Document, ImageObject, LayerColor, MAX_DEPTH, Node, NodeKind};
+use vectorcraft_doc::{Artboard, Document, ImageObject, Knockout, LayerColor, MAX_DEPTH, Node, NodeKind};
 use vectorcraft_freehand::{self as fh, Fill, Item, Path as FhPath, Rgba, Stroke};
 
 use super::load::{err, header_layout, is_raster_image, raster_image_shared};
@@ -147,7 +147,10 @@ impl Builder {
                 // The reader blends only paths and groups of paths, and each of those makes a node.
                 let children = ends.iter().filter_map(|end| self.item(end)).collect();
                 let spec = BlendSpec { spacing: BlendSpacing::Steps(*steps), ..BlendSpec::default() };
-                Some(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Blend { children, spec: Box::new(spec) })))
+                let mut blend = Node::new(self.doc.alloc_id(), NodeKind::Blend { children, spec: Box::new(spec) });
+                // As in a new blend, translucent steps do not show through each other.
+                blend.knockout = Knockout::On;
+                Some(Arc::new(blend))
             }
             Item::Compound(path) => Some(self.compound(path)),
             Item::Path(path) => Some(self.path_node(path, false, true)),
