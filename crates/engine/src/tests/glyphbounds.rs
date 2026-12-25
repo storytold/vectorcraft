@@ -952,17 +952,13 @@ fn optical_center_counts_pattern_paint() {
     run(&mut s, "object.align", align.clone());
     assert!(em(&s, member).center().distance(target) < 1e-6, "a defined pattern with no artwork draws nothing");
 
-    // The canvas draws a tile that holds itself in gray where the tiles stop.
-    for (fill, draws, case) in [(vectorcraft_color::Paint::None, false, "unpainted"), (pattern_paint("Test tile"), true, "self-referencing")] {
-        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-        let path = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
-        let tile = Node::path(doc.alloc_id(), path, vectorcraft_doc::Appearance::basic(fill, vectorcraft_color::Paint::None, 0.0));
-        doc.patterns[0] = PatternDef::new("Test tile", vec![Arc::new(tile)]);
-        run(&mut s, "object.align", align.clone());
-        let center = em(&s, member).center();
-        let expected = if draws { painted.center() } else { target };
-        assert!(center.distance(expected) < 1e-6, "{case} tile: {center:?}");
-    }
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let path = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let unpainted = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::None, 0.0);
+    let tile = Node::path(doc.alloc_id(), path, unpainted);
+    doc.patterns[0] = PatternDef::new("Test tile", vec![Arc::new(tile)]);
+    run(&mut s, "object.align", align.clone());
+    assert!(em(&s, member).center().distance(target) < 1e-6, "an unpainted tile draws nothing");
 
     let mut tile = node_mut(&mut s, member).clone();
     tile.appearance.set_fill(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));

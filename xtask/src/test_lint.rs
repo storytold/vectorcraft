@@ -177,6 +177,8 @@
 //!   ([`command_reads`]).
 //! - `session-fonts`: a test about composite fonts that lays out type of two sessions without
 //!   lending the fonts of each document ([`session_fonts`]).
+//! - `bare-refusal`: a loop over commands that checks the refusal of a bad parameter without the
+//!   parameters that the commands need ([`bare_refusal`]).
 //! - `set-compare`: an `assert_eq!` of a list collected into a set with another set the test builds,
 //!   which passes when an item is there twice ([`set_compare`]).
 //! - `silent-font-skip`: a test that returns when a font is missing without printing or asserting
@@ -202,8 +204,12 @@
 //!   a texture ([`dropped_frame`]).
 //! - `held-wait`: a test waits for all of the background work while its own gate still holds a part of
 //!   it ([`held_wait`]).
+//! - `unheld-answer`: a test turns `hold_answers` off and then asserts that the comparison of a save is
+//!   still pending ([`unheld_answer`]).
 //! - `written-id`: an object looked up by an id the test wrote out, in a document that can give the id
 //!   to another object ([`written_id`]).
+//! - `last-by-name`: the last control of a name in an accessibility tree, which lists the controls in no
+//!   order ([`last_by_name`]).
 //! - `empty-maximum`: an upper bound on the maximum of a collection that can be empty, which the start
 //!   value of the maximum passes ([`empty_maximum`]).
 //! - `fill-presence`: a check that some path of a list is filled, whatever its shape
@@ -251,6 +257,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+mod bare_refusal;
 mod cache_key;
 mod clock_step;
 mod color_presence;
@@ -273,6 +280,7 @@ mod font_scan;
 mod font_skip;
 mod font_version;
 mod held_wait;
+mod last_by_name;
 mod link_time;
 mod loops;
 mod memo;
@@ -296,6 +304,7 @@ mod tag_count;
 mod thread_limit;
 mod timed_gate;
 mod unbounded_wait;
+mod unheld_answer;
 mod unpainted_bounds;
 mod unpainted_stroke;
 mod value_skip;
@@ -386,6 +395,7 @@ pub enum Rule {
     CacheKey,
     UnlistedParam,
     SessionFonts,
+    BareRefusal,
     SetCompare,
     SilentFontSkip,
     DialogBeforePanel,
@@ -399,7 +409,9 @@ pub enum Rule {
     MessageBorrow,
     DroppedFrame,
     HeldWait,
+    UnheldAnswer,
     WrittenId,
+    LastByName,
     EmptyMaximum,
     FillPresence,
     ColorPresence,
@@ -412,7 +424,7 @@ pub enum Rule {
 }
 
 impl Rule {
-    pub const ALL: [Rule; 62] = [
+    pub const ALL: [Rule; 65] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -452,6 +464,7 @@ impl Rule {
         Rule::CacheKey,
         Rule::UnlistedParam,
         Rule::SessionFonts,
+        Rule::BareRefusal,
         Rule::SetCompare,
         Rule::SilentFontSkip,
         Rule::DialogBeforePanel,
@@ -465,7 +478,9 @@ impl Rule {
         Rule::MessageBorrow,
         Rule::DroppedFrame,
         Rule::HeldWait,
+        Rule::UnheldAnswer,
         Rule::WrittenId,
+        Rule::LastByName,
         Rule::EmptyMaximum,
         Rule::FillPresence,
         Rule::ColorPresence,
@@ -518,6 +533,7 @@ impl Rule {
             Rule::CacheKey => "cache-key",
             Rule::UnlistedParam => "unlisted-param",
             Rule::SessionFonts => "session-fonts",
+            Rule::BareRefusal => "bare-refusal",
             Rule::SetCompare => "set-compare",
             Rule::SilentFontSkip => "silent-font-skip",
             Rule::DialogBeforePanel => "dialog-before-panel",
@@ -531,7 +547,9 @@ impl Rule {
             Rule::MessageBorrow => "message-borrow",
             Rule::DroppedFrame => "dropped-frame",
             Rule::HeldWait => "held-wait",
+            Rule::UnheldAnswer => "unheld-answer",
             Rule::WrittenId => "written-id",
+            Rule::LastByName => "last-by-name",
             Rule::EmptyMaximum => "empty-maximum",
             Rule::FillPresence => "fill-presence",
             Rule::ColorPresence => "color-presence",
@@ -625,6 +643,9 @@ impl Rule {
             Rule::SessionFonts => {
                 "hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out: the font database keeps those of the session before"
             }
+            Rule::BareRefusal => {
+                "clone the parameters of the row and change only the one that has to be refused, or assert that the error names it: a missing parameter is refused too"
+            }
             Rule::SetCompare => "compare a sorted `Vec` on each side, or assert the length of the list too",
             Rule::SilentFontSkip => {
                 "use a bundled font and require it, or print `SKIPPED: …` before the return, after an assertion that `CRAFT_FONTS_REQUIRED` is not 1 when craft-fonts supplies the font"
@@ -656,8 +677,14 @@ impl Rule {
             Rule::HeldWait => {
                 "let the held work go on first, or wait only for the work that is not held (`font_downloads.join_list()`): the test's thread waits for a thread that waits for the test"
             }
+            Rule::UnheldAnswer => {
+                "set `hold_answers = true` before the save or the pick that starts the comparison, and take the answer with `wait_for_checks` after the assertion: the thread can answer first"
+            }
             Rule::WrittenId => {
                 "give the object an id other than 1, and call `d.fix_next_id()` after the last `insert`, or `d.raise_next_id(10_000)` on the new document, so that no other object gets its id"
+            }
+            Rule::LastByName => {
+                "look for the control among the nodes inside its dialog, or keep the controls of the name in a local and assert that `found.len()` is 1: the tree lists its nodes in the order of a hash map"
             }
             Rule::EmptyMaximum => {
                 "also assert the number of entries, or that there are some: the maximum of an empty collection is the start value of the `fold`"
@@ -3107,6 +3134,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(cache_key::hits(&file));
     hits.extend(command_params::hits(&file, &ctx.params));
     hits.extend(session_fonts::hits(&file));
+    hits.extend(bare_refusal::hits(&file));
     hits.extend(set_compare::hits(&file));
     hits.extend(font_skip::hits(&file));
     hits.extend(panel_dialog::hits(&file));
@@ -3120,7 +3148,9 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(message_borrow::hits(&file));
     hits.extend(dropped_frame::hits(&file));
     hits.extend(held_wait::hits(&file));
+    hits.extend(unheld_answer::hits(&file));
     hits.extend(written_id::hits(&file));
+    hits.extend(last_by_name::hits(&file));
     hits.extend(empty_maximum::hits(&file));
     hits.extend(fill_presence::hits(&file));
     hits.extend(color_presence::hits(&file));
@@ -3365,14 +3395,21 @@ fn let_pattern_end(body: &[u8], mut end: usize) -> usize {
 /// Whether the `let` pattern in `body[start..end]` binds `name`: not in its type annotation
 /// (`let cb: body = …`) or as a field label (`let Row { near: _ } = …`).
 fn pattern_binds(body: &[u8], name: &[u8], start: usize, end: usize) -> bool {
+    !pattern_places(body, name, start, end).is_empty()
+}
+
+/// Where the `let` pattern in `body[start..end]` binds `name`, as [`pattern_binds`] tells it.
+fn pattern_places(body: &[u8], name: &[u8], start: usize, end: usize) -> Vec<usize> {
     let annotation = annotation_start(body, start, end);
-    words(body, name, start, annotation).into_iter().any(|at| {
+    let mut places = words(body, name, start, annotation);
+    places.retain(|&at| {
         let after = skip_ws(body, at + name.len());
         let label = after != annotation && body.get(after) == Some(&b':') && body.get(after + 1) != Some(&b':');
         // A path segment (`let model::near = …`) names a constant or unit struct.
         let path = body[..at].trim_ascii_end().ends_with(b"::") || body[after..].starts_with(b"::");
         !label && !path
-    })
+    });
+    places
 }
 
 /// The offset of a `let` pattern's type annotation in `body[start..end]`: its `:` outside the
