@@ -2179,6 +2179,27 @@ fn a_doc_note_marked_with_a_symbol_or_a_field_places_and_symbols_are_warned_abou
 }
 
 #[test]
+fn a_doc_note_referred_to_at_the_start_of_a_field_without_a_result_is_left_out() {
+    // The footnotes are referred to at the start of a field that has no result, at 1, of the field
+    // around one with none, at 7, and of a field that never ends, at 20; the last text is numbered.
+    let doc = Word97 {
+        pieces: vec![("a\u{13} X \u{15}b\u{13} Y\u{13} Z\u{15}\u{14}*\u{15}c\u{2}d\u{13} E\r* p\r* q\r\u{2} r\r* s\r\r", true)],
+        ccp_text: Some(24),
+        stories: [17, 0, 0, 0, 0, 0],
+        note_refs: [vec![(1, 0), (7, 0), (18, 1), (20, 0)], vec![]],
+        note_cps: [vec![0, 4, 8, 12, 16, 17], vec![]],
+        ..Word97::default()
+    };
+    let warnings = json!([
+        "the Word document's fields were placed as the text of their results",
+        "the Word document's fields without a result that could be read were left out",
+        "the Word document's footnotes were placed after its text, numbered from 1",
+        "the Word document's footnotes referred to in hidden or deleted text or in a field's instructions were left out",
+    ]);
+    assert_eq!(place_doc(&mut session(), &doc), Ok(("ab*c1d\n* q\n1 r".into(), warnings)));
+}
+
+#[test]
 fn a_doc_whose_notes_are_damaged_places_its_other_text() {
     let mut s = session();
     let doc = || Word97 {
@@ -2264,23 +2285,26 @@ fn doc_notes_count_toward_the_limits_of_the_main_text() {
     let damaged = Word97 { note_refs: [vec![(0, 0), (4, 1)], vec![]], note_cps: [vec![0, 0, len, len + 1], vec![]], ..long(len) };
     assert_eq!(place_doc(&mut s, &damaged), Ok(("Main".into(), left_out)), "footnotes whose starts don't rise");
     // 60,000 paragraphs in the main text and 40,000 or 40,001 in a footnote, all but the last of
-    // each hidden.
+    // each hidden, and the footnote's reference too when `left_out`.
     let hidden = prls(&[(0x083C, &[1])]);
-    let paragraphs = |in_note: u32| {
+    let paragraphs = |in_note: u32, left_out: bool| {
         let text = format!("{}x\u{2}\r{}y\r\r", "\r".repeat(59_999), "\r".repeat(in_note as usize - 1));
+        let reference = left_out.then(|| (60_000, 60_001, hidden.clone()));
         Word97 {
             pieces: vec![(text.leak(), true)],
             ccp_text: Some(60_002),
             stories: [in_note + 2, 0, 0, 0, 0, 0],
             note_refs: [vec![(60_000, 1)], vec![]],
             note_cps: [vec![0, in_note + 1, in_note + 2], vec![]],
-            chpx: vec![(0, 59_999, hidden.clone()), (60_002, 60_001 + in_note, hidden.clone())],
+            chpx: [Some((0, 59_999, hidden.clone())), reference, Some((60_002, 60_001 + in_note, hidden.clone()))].into_iter().flatten().collect(),
             ..Word97::default()
         }
     };
-    let e = place_doc(&mut s, &paragraphs(40_001)).unwrap_err();
-    assert!(e.contains("at most 100000 paragraphs"), "{e}");
-    assert_eq!(place_doc(&mut s, &paragraphs(40_000)).map(|r| r.0), Ok("x1\ny".into()));
+    for (left_out, text) in [(false, "x1\ny"), (true, "x")] {
+        let e = place_doc(&mut s, &paragraphs(40_001, left_out)).unwrap_err();
+        assert!(e.contains("at most 100000 paragraphs"), "{e}");
+        assert_eq!(place_doc(&mut s, &paragraphs(40_000, left_out)).map(|r| r.0), Ok(text.into()));
+    }
 }
 
 #[test]
