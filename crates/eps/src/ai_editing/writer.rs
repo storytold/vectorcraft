@@ -61,7 +61,7 @@ pub(super) use paints::{
     SCANNED_DEFINITIONS, STOP_LINKS, SWATCH_PLACEMENT, free_gradient_name, written_name,
 };
 #[cfg(test)]
-pub(super) use styles::GROUP_STYLES_TRIED;
+pub(super) use styles::{EARLIER_WARPS, GROUP_STYLES_TRIED};
 pub(crate) use symbols::{DYNAMIC_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_decode};
 #[cfg(test)]
 pub(super) use symbols::{MISSING_SYMBOL, OVERRIDE_SERIALIZATIONS, SYMBOL_ART, SYMBOL_CHANGES, SYMBOL_COUNT, SYMBOL_OPTIONS};
