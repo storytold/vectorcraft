@@ -594,6 +594,8 @@ fn a_fading_image_with_nothing_under_it_is_not_flattened() {
 
 /// Clipped art under a fading image counts only where its clipping path shows it, in a clip group
 /// and in a clipping layer. A bar that meets the clipped art and the image keeps them in one group.
+/// Where a flattened image reaches past the shown part it keeps its fade, whose pixels are written
+/// over white with the warning. With art under all of it, none are.
 #[test]
 fn a_fading_image_beside_the_shown_part_of_clipped_art_is_not_flattened() {
     use std::sync::Arc;
@@ -603,7 +605,9 @@ fn a_fading_image_beside_the_shown_part_of_clipped_art_is_not_flattened() {
         s.execute("paint.setFill", &json!({"ids": [id], "color": "#ffdd00"})).unwrap();
         id
     };
-    for (layer, shown, flattened) in [(false, 10.0, false), (false, 60.0, true), (true, 10.0, false), (true, 60.0, true)] {
+    // The image goes from 20 to 140 pt past the left edge of the shown part.
+    let shown_parts = [(10.0, false, true), (60.0, true, true), (160.0, true, false)];
+    for (layer, (shown, flattened, over_white)) in [false, true].into_iter().flat_map(|layer| shown_parts.map(|part| (layer, part))) {
         let mut s = session(400.0, 200.0, 1);
         let art = rect(&mut s, 20.0, 20.0, 200.0, 120.0);
         let clip = rect(&mut s, 20.0, 20.0, shown, 120.0);
@@ -626,8 +630,8 @@ fn a_fading_image_beside_the_shown_part_of_clipped_art_is_not_flattened() {
             s.execute("object.group", &json!({"ids": [clipped, bar, image]})).unwrap();
         }
         let (_, code, w) = flat_eps(&mut s, "medium");
-        assert_eq!(image_notes(&w), (flattened, !flattened), "clipping layer {layer}, {shown} pt shown: {w:?}");
-        assert!(flattened || code.contains("/Width 120"), "clipping layer {layer}: {code}");
+        assert_eq!(image_notes(&w), (flattened, over_white), "clipping layer {layer}, {shown} pt shown: {w:?}");
+        assert_eq!(code.contains("/Width 120 "), !flattened, "clipping layer {layer}, {shown} pt shown: {code}");
     }
 }
 
