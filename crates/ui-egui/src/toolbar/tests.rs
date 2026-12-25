@@ -2304,7 +2304,7 @@ fn the_width_tools_options_show_the_control_bar() {
     assert_eq!(app.session.tool_id(), "selection");
 }
 
-/// The Width tool's options show the Control bar that Tab hid.
+/// The Width tool's options show the Control bar that Tab hid, also when the window has not drawn since that Tab.
 #[test]
 fn the_width_tools_options_show_the_bar_tab_hid() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -2317,6 +2317,41 @@ fn the_width_tools_options_show_the_bar_tab_hid() {
     app.run("tool.options", json!({ "tool": "width" })).unwrap();
     crate::testing::app_frame(&mut app, &ctx, Default::default());
     assert!(!crate::panel_docking::tab_hidden(&app));
+
+    app.run("window.dock", json!({})).unwrap();
+    app.run("tool.options", json!({ "tool": "width" })).unwrap();
+    crate::testing::app_frame(&mut app, &ctx, Default::default());
+    assert!(!crate::panel_docking::tab_hidden(&app), "the queued Tab does not hide the bar");
+
+    app.run("window.panels", json!({})).unwrap();
+    app.run("tool.options", json!({ "tool": "width" })).unwrap();
+    crate::testing::app_frame(&mut app, &ctx, Default::default());
+    assert!(!crate::panel_docking::panels_shown(&app), "a queued Shift+Tab still hides the panels, since it leaves the bar shown");
+}
+
+/// Show or Hide Panels from a menu, which the framework runs itself, hides the bars in the next frame; the Width tool's
+/// options run before it leave the Control bar shown.
+#[test]
+fn the_width_tools_options_show_the_bar_a_menus_tab_would_hide() {
+    use craft::ui::runtime::commands::{ChromeCommand, CommandSet as _, FireSource};
+    for options in [false, true] {
+        let mut app = app_with(200, 200);
+        let ctx = reader();
+        settled(&mut app, &ctx, 0.0, 900.0);
+        let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 900.0)));
+        let raw = egui::RawInput { time: Some(1.0), screen_rect, ..Default::default() };
+        crate::testing::part_frame(&mut app, &ctx, raw, |app, ui| {
+            commands::fire(ui.ctx(), CommandRef::new(ChromeCommand::TogglePanels.id()), FireSource::Menu);
+            app.tick(ui.ctx());
+            app.ui(ui);
+        });
+        assert!(!crate::panel_docking::tab_hidden(&app), "the bars hide in the next frame");
+        if options {
+            app.run("tool.options", json!({ "tool": "width" })).unwrap();
+        }
+        settled(&mut app, &ctx, 2.0, 900.0);
+        assert_eq!(crate::panel_docking::tab_hidden(&app), !options);
+    }
 }
 
 /// Full Screen Mode hides the Control bar: the Width tool's options show it with their switch, also while Shift+Tab shows

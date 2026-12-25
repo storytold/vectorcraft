@@ -743,6 +743,28 @@ fn shift_tab_in_full_screen_shows_the_panels_without_the_tools_panel() {
     assert_eq!(shown(&h), [(true, true); 3], "Tab shows the Tools panel with the others");
 }
 
+/// In full screen, showing the bars leaves the panels as they are while the bars already show: the ones Shift+Tab hid
+/// beside them stay hidden.
+#[test]
+fn showing_the_bars_in_full_screen_keeps_the_panels_shift_tab_hid() {
+    let mut h = Harness::new();
+    h.app.run("view.screenMode", json!({"mode": 2})).unwrap();
+    h.frames(3);
+    let bars = |h: &Harness| h.app.dock_rt.shell.as_ref().is_some_and(tab_reveals);
+    assert!(!bars(&h), "full screen hides the bars");
+    show_bars(&mut h.app);
+    h.frames(3);
+    assert!(bars(&h));
+    assert!(panel_body_shown(&h.app, "properties"), "the panels show with the bars");
+
+    request_chrome_toggle(&h.ctx, ViewportId::ROOT, ChromeToggle::PanelsKeepTools);
+    h.frames(3);
+    assert!(bars(&h) && !panel_body_shown(&h.app, "properties"), "Shift+Tab hides the panels and leaves the bars");
+    show_bars(&mut h.app);
+    h.frames(3);
+    assert!(bars(&h) && !panel_body_shown(&h.app, "properties"), "nothing changes while the bars show");
+}
+
 #[test]
 fn edge_panels_are_the_docked_panels_on_each_side_of_the_canvas() {
     let layout = default_workspace(&[]).layout().clone();
