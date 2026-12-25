@@ -4,7 +4,7 @@ use super::legacy_object::{LEGACY_TEXT, holds_art, is_legacy_text, last_kept, on
 use super::legacy_text::MASK_NOT_CLIPPED;
 use super::masks::{copy_weight, fill_weight};
 use super::ops::{keep_contents, paints_apart, path_rule, show_look_members, take_attributes};
-use super::types::{BlendArt, Frame, GState, Kind, MAX_DEPTH, MAX_NODES, MAX_TAGS, PendingEnvelope, SetFor};
+use super::types::{AddedParts, BlendArt, Frame, GState, Kind, MAX_DEPTH, MAX_NODES, MAX_TAGS, PartState, PendingEnvelope, SetFor};
 use super::{
     AppearanceItem, Arc, BezPath, BlendMode, FillRule, HashMap, HashSet, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl, Rc,
     Reader, V, obj,
@@ -296,7 +296,8 @@ impl<'a> Reader<'a> {
     /// of it. What is written about the container after its end is then about them all ([`Self::last_parts`]).
     fn add_parts(&mut self, kind: &Kind, kids: Vec<Node>, clips: &[usize], hidden: bool) -> Result<(), String> {
         let clips: HashSet<usize> = clips.iter().copied().collect();
-        let (last, count) = (kids.last().map(|n| n.id), kids.len());
+        let last = kids.last().map(|n| n.id);
+        let own = kids.iter().map(|n| (n.opacity, n.blend, n.isolate, n.knockout_shape)).collect();
         for (i, kid) in kids.into_iter().enumerate() {
             if clips.contains(&i)
                 && let Some(parent) = self.frames.last_mut()
@@ -306,32 +307,41 @@ impl<'a> Reader<'a> {
             self.add(kid, hidden)?;
         }
         if let Some(parent) = self.frames.last_mut() {
-            parent.parts = last.map(|id| (id, count));
+            parent.parts = last.map(|last| AddedParts { last, own, set: false });
         }
-        self.group_ended = matches!(kind, Kind::Group);
+        self.group_ended = !matches!(kind, Kind::Compound);
         Ok(())
     }
 
     /// The parts of the container that ended last in the innermost frame, while no object follows it, where they went to the
-    /// compound path around it ([`Self::add_parts`]). None otherwise.
-    fn last_parts(&mut self) -> &mut [Node] {
-        let Some(f) = self.frames.last_mut() else { return &mut [] };
-        let last = f.children.last().map(|n| n.id);
-        let count = f.parts.filter(|(id, _)| Some(*id) == last).map_or(0, |(_, count)| count);
-        let start = f.children.len().saturating_sub(count);
-        f.children.get_mut(start..).unwrap_or_default()
+    /// compound path around it ([`Self::add_parts`]), and what is kept about them. `None` otherwise.
+    fn last_parts(&mut self) -> Option<(&mut [Node], &mut AddedParts)> {
+        let f = self.frames.last_mut()?;
+        let last = f.children.last()?.id;
+        let added = f.parts.as_mut().filter(|p| p.last == last)?;
+        let start = f.children.len().checked_sub(added.own.len())?;
+        Some((f.children.get_mut(start..)?, added))
     }
 
     /// Give the parts of the container that ended last ([`Self::last_parts`]) the current transparency, which is its own,
-    /// over theirs. False, with nothing done, when there are none.
+    /// over theirs. False, with nothing done, when there are none. Transparency written again for the same container
+    /// replaces what they have from it and counts toward [`Reader::type_cut_work`]. Past that they keep what they have.
     pub(super) fn parts_transparency(&mut self) -> bool {
+        let Some((parts, added)) = self.last_parts() else { return false };
+        let again = if added.set { parts.len() } else { 0 };
+        if !self.spend_type_cut(again) {
+            return true;
+        }
         let gs = &self.gs;
         let state = (gs.opacity, gs.blend, gs.isolate, gs.knockout_shape);
-        let parts = self.last_parts();
-        for n in parts.iter_mut() {
-            take_transparency(n, state);
+        if let Some((parts, added)) = self.last_parts() {
+            added.set = true;
+            for (n, own) in parts.iter_mut().zip(&added.own) {
+                (n.opacity, n.blend, n.isolate, n.knockout_shape) = *own;
+                take_transparency(n, state);
+            }
         }
-        !parts.is_empty()
+        true
     }
 
     /// Can the last object take an opacity mask, `disabled` or not, that is written after it? Where it is a part of a
@@ -342,13 +352,14 @@ impl<'a> Reader<'a> {
         if !self.after_object {
             return true;
         }
-        let parts = self.last_parts();
+        let Some((parts, added)) = self.last_parts() else { return true };
         if parts.len() < 2 && parts.iter().all(|n| n.extras().mask.is_none()) {
             return true;
         }
-        let ids: Vec<NodeId> = parts.iter().map(|n| n.id).collect();
+        // One of them stands for them all: type clips with none of the parts beside it.
+        let last = added.last;
         if !disabled {
-            self.masked_parts.extend(ids);
+            self.masked_parts.insert(last);
         }
         !disabled
     }
@@ -684,9 +695,11 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The outlines of `types`, letters that paths cut: one path for each run, as a live compound shape takes them. What the
-    /// type paints isn't outlined: outlines of strokes and their dashes take work that the number of characters doesn't
-    /// bound, and the clipping path has none ([`clear_paint`]). `None` past [`MAX_CUT_CHARS`] or [`Reader::type_cut_work`].
+    /// The outlines of `types`, letters that paths cut: one path for each run, as a live compound shape takes them. `None`
+    /// past [`MAX_CUT_CHARS`] or [`Reader::type_cut_work`]. What the type paints isn't outlined, since outlines of strokes
+    /// and their dashes take work that the number of characters doesn't bound. [`vectorcraft_effects::clipping_text_runs`]
+    /// leaves them out itself, but a fill or stroke of the text object as a whole gives it all the letters once more, which
+    /// the clipping path doesn't have: [`clear_paint`] takes those off.
     fn cut_letters(&mut self, types: &[&Node]) -> Option<Vec<Node>> {
         let runs = types.iter().filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some(&t.runs) } else { None }).flatten();
         let chars: usize = runs.map(|r| r.text.chars().count()).sum();
@@ -785,7 +798,7 @@ impl<'a> Reader<'a> {
     /// Move what `n`, a member of a clipping path made of type and paths, paints to `paint`, as objects of their own that
     /// are shown and locked as `gs` says. `apart`: the fills already read apart from it, which are under its own. Counts the
     /// copies toward the objects read; an error past the limit.
-    fn take_type_paint(
+    pub(super) fn take_type_paint(
         &mut self,
         n: Option<&mut Node>,
         apart: Option<&Node>,
@@ -2781,7 +2794,7 @@ fn has_no_transparency(n: &Node) -> bool {
 
 /// Give `n`, taken out of an object, that object's transparency over its own: its opacity, blending mode, isolation and
 /// knockout shape.
-fn take_transparency(n: &mut Node, (opacity, blend, isolate, knockout_shape): (f32, BlendMode, bool, bool)) {
+fn take_transparency(n: &mut Node, (opacity, blend, isolate, knockout_shape): PartState) {
     n.opacity *= opacity;
     if blend != BlendMode::Normal {
         n.blend = blend;
@@ -3723,23 +3736,26 @@ mod tests {
     }
 
     /// Letters that paths cut are outlined without what the type paints: the dashes of its strokes, which are areas of their
-    /// own where it is placed unevenly, and the frame of area type. Painted type gives the same paths as unpainted type and
-    /// counts for the same work.
+    /// own where it is placed unevenly, the frame of area type, and the fill and stroke of the text object as a whole, which
+    /// are all the letters once more. Painted type gives the same paths as unpainted type and counts for the same work.
     #[test]
     fn letters_that_paths_cut_are_outlined_without_their_paint() {
         let ink = || Paint::solid(vectorcraft_color::Color::BLACK);
-        let outlined = |painted: bool| {
+        let outlined = |xf: kurbo::Affine, painted: bool| {
             let mut text = TextObject::point(Point::ORIGIN, "HO", Default::default());
             let corners = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)].map(craft_geom::Point::from);
             text.kind = TextKind::Area { frame: PathData::single(SubPath::polyline(&corners, true)) };
-            text.xf = kurbo::Affine::scale_non_uniform(2.0, 1.0);
+            text.xf = xf;
             if painted {
                 let style = &mut text.runs[0].style;
                 (style.stroke, style.stroke_width) = (ink(), 1.0);
                 style.stroke_dash = Some(vectorcraft_doc::Dash { pattern: vec![0.5], offset: 0.0, align_corners: false });
                 text.type_path_paint = Some(Box::new(Appearance::basic(ink(), ink(), 1.0)));
             }
-            let text = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+            let mut text = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+            if painted {
+                text.appearance = Appearance::basic(ink(), ink(), 1.0).into();
+            }
             let mut reader = Reader::new(&[]);
             let letters = reader.cut_letters(&[&text]).expect("within the limits");
             let mut paths = vec![];
@@ -3748,10 +3764,13 @@ mod tests {
             }
             (paths, reader.type_cut_work)
         };
-        let (plain, left) = outlined(false);
-        assert_eq!((plain.len(), left), (1, MAX_TYPE_CUT_WORK - 2 * CUT_CHAR_WORK), "one path for the run");
-        assert!(plain[0].subpaths.len() >= 3, "an H and an O: {plain:?}");
-        assert_eq!(outlined(true), (plain, left));
+        for xf in [kurbo::Affine::scale(2.0), kurbo::Affine::scale_non_uniform(2.0, 1.0)] {
+            let (plain, left) = outlined(xf, false);
+            assert_eq!((plain.len(), left), (1, MAX_TYPE_CUT_WORK - 2 * CUT_CHAR_WORK), "{xf:?}: one path for the run");
+            assert!(plain[0].subpaths.len() >= 3, "{xf:?}: an H and an O: {plain:?}");
+            let painted = outlined(xf, true);
+            assert_eq!(painted, (plain, left), "{xf:?}");
+        }
     }
 
     /// Where the paths of a compound path both cut letters and add to them, what they cut and what they add are two members
@@ -3797,11 +3816,34 @@ mod tests {
         for (parts, one) in [(vec![part(1, false)], true), (vec![part(1, true)], false), (vec![part(1, false), part(2, false)], false)] {
             let mut reader = Reader::new(&[]);
             reader.open(Kind::Compound, false).expect("open");
-            let ids: HashSet<NodeId> = parts.iter().map(|n| n.id).collect();
+            let last = NodeId(parts.len() as u64);
             reader.add_parts(&Kind::Compound, parts, &[0], false).expect("within the limits");
-            assert_eq!((reader.takes_mask(true), reader.masked_parts.len()), (one, 0), "disabled: {ids:?}");
-            assert!(reader.takes_mask(false), "{ids:?}");
-            assert_eq!(reader.masked_parts, if one { HashSet::new() } else { ids });
+            assert_eq!((reader.takes_mask(true), reader.masked_parts.len()), (one, 0), "disabled: {last:?}");
+            assert!(reader.takes_mask(false), "{last:?}");
+            assert_eq!(reader.masked_parts, if one { HashSet::new() } else { HashSet::from([last]) });
+        }
+    }
+
+    /// The transparency of a container whose objects are parts of the compound path around it is over their own. Written
+    /// again, it replaces the one before and counts toward the import's work. With too little left, the parts keep theirs.
+    #[test]
+    fn transparency_written_again_for_parts_of_a_compound_path_counts_toward_the_work() {
+        let part = |id, opacity: f32| {
+            let mut n = Node::path(NodeId(id), PathData::default(), Default::default());
+            n.opacity = opacity;
+            n
+        };
+        let mut reader = Reader::new(&[]);
+        reader.open(Kind::Compound, false).expect("open");
+        reader.add(part(1, 1.0), false).expect("within the limits");
+        assert!(!reader.parts_transparency(), "an object of the compound path itself");
+        reader.add_parts(&Kind::Group, vec![part(2, 1.0), part(3, 0.5)], &[], false).expect("within the limits");
+        reader.type_cut_work = 3;
+        for (opacity, expected, left) in [(0.5, [1.0, 0.5, 0.25], 3), (0.25, [1.0, 0.25, 0.125], 1), (1.0, [1.0, 0.25, 0.125], 1)] {
+            reader.gs.opacity = opacity;
+            assert!(reader.parts_transparency(), "{opacity}");
+            let opacities: Vec<f32> = reader.frames[0].children.iter().map(|n| n.opacity).collect();
+            assert_eq!((opacities, reader.type_cut_work), (expected.to_vec(), left), "{opacity}");
         }
     }
 

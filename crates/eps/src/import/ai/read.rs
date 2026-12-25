@@ -1017,7 +1017,7 @@ struct Reader<'a> {
     /// What the type and paths of the clipping paths made of a compound path with type paint, by the
     /// id of the group that clips ([`Self::type_compound`]).
     type_paints: HashMap<NodeId, containers::TypePaint>,
-    /// The parts of a compound path with type that came from a container with an opacity mask over them
+    /// The last part of each container in a compound path with type whose parts share an opacity mask
     /// ([`Self::takes_mask`]).
     masked_parts: HashSet<NodeId>,
     /// The groups (`u` … `U`) whose only object is a text object, or another such group.
@@ -1037,7 +1037,8 @@ struct Reader<'a> {
     /// ([`Reader::pop_frame`]), and the empty groups in them.
     legacy_left_out: HashSet<NodeId>,
     /// The lone clipping path, or type that clips, that is the whole art of the legacy text read last, or
-    /// the type that is a whole compound clipping path: the transparency written after the text or the compound path is its.
+    /// the type that is a whole compound clipping path: the transparency written after the text or the
+    /// compound path is its.
     legacy_clip: Option<NodeId>,
     /// The last object of the legacy text read last, when its art stayed as several objects and no
     /// other started since, and whether any of those objects draws something.

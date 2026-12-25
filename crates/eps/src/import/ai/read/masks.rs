@@ -3,7 +3,8 @@
 //! after it), `MB`. The objects of each layer the mask covers become one clipping group in that
 //! layer, its clipping path a copy of the mask's.
 
-use super::types::{Frame, Kind, MAX_NODES};
+use super::containers::TypePaint;
+use super::types::{Frame, GState, Kind, MAX_NODES};
 use super::{Arc, Node, NodeId, NodeKind, Reader};
 use crate::import::ai::brush::{held, held_extras};
 use vectorcraft_color::Paint;
@@ -21,7 +22,7 @@ pub(super) struct MultiMask {
     linked: bool,
     /// What each copy of the mask adds to the objects read ([`copy_weight`]).
     weight: usize,
-    /// The strokes of a mask made of type and paths, which each layer has a copy of over its masked objects.
+    /// The strokes of a mask that is type, alone or with paths, which each layer has a copy of over its masked objects.
     strokes: Vec<Node>,
     /// How many frames were open when the masked objects started in the frame they go in; 0
     /// outside the layers, until a layer starts.
@@ -188,11 +189,11 @@ impl Reader<'_> {
         }
         let linked = thread.is_some();
         // The mask's fill paints once, where its path is, under the objects masked after it: it stays a path of its own
-        // among them, and the copies of the mask in each layer it covers have no fill.
+        // among them, and the copies of the mask in each layer it covers have no fill. So do the fills of a mask that is
+        // type, alone or with paths, which paints nothing itself. The frames of its area type are under all the masked
+        // objects, which start after them.
+        let paint = self.mask_type_paint(&mut mask)?;
         let mut fills: Vec<Node> = self.fill_apart(&mut mask)?.into_iter().collect();
-        // So do the fills of a mask made of type and paths, which paints nothing itself. The frames of its area type are
-        // under all the masked objects, which start after them.
-        let paint = self.type_paint_of(&mask)?;
         fills.extend(paint.under);
         let behind = paint.behind.len();
         let Some(f) = self.frames.last_mut() else { return Err("a multi-layer mask's operators are out of order".into()) };
@@ -213,6 +214,22 @@ impl Reader<'_> {
         }
         self.after_object = false;
         Ok(())
+    }
+
+    /// What the multi-layer mask `mask` paints where it is type, alone or with paths, as objects apart from it. Nothing for
+    /// any other mask. An error past the limit of objects.
+    fn mask_type_paint(&mut self, mask: &mut Node) -> Result<TypePaint, String> {
+        let mut paint = self.type_paint_of(mask)?;
+        if matches!(mask.kind, NodeKind::Text(_)) {
+            let gs = GState { hidden: !mask.visible, locked: mask.locked, ..self.gs.clone() };
+            let hidden = self.hidden_ids.contains(&mask.id);
+            let own = self.own_states.get(&mask.id).copied();
+            self.take_type_paint(Some(mask), None, &mut paint, &gs, hidden)?;
+            if let Some(own) = own {
+                self.own_states.extend(paint.behind.iter().chain(&paint.under).chain(&paint.over).map(|n| (n.id, own)));
+            }
+        }
+        Ok(paint)
     }
 
     /// `MB`: the masked objects end.

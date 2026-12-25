@@ -252,6 +252,20 @@ pub(super) enum Kind {
 /// An object's transparency (`Xy`): opacity, blending mode, isolation, knockout and knockout shape.
 pub(super) type ObjectState = (f32, BlendMode, bool, Knockout, bool);
 
+/// The transparency that the parts of an object have from it: opacity, blending mode, isolation and knockout shape.
+pub(super) type PartState = (f32, BlendMode, bool, bool);
+
+/// The objects of a container that became those of the compound path around it ([`Reader::add_parts`]).
+#[derive(Debug)]
+pub(super) struct AddedParts {
+    /// The last one.
+    pub(super) last: NodeId,
+    /// The transparency that each has without the container's.
+    pub(super) own: Vec<PartState>,
+    /// Do they have the container's transparency?
+    pub(super) set: bool,
+}
+
 #[derive(Debug)]
 pub(super) struct Frame {
     pub(super) kind: Kind,
@@ -284,9 +298,8 @@ pub(super) struct Frame {
     pub(super) start: usize,
     /// The clipping paths' indexes among the children.
     pub(super) clips: Vec<usize>,
-    /// The last object of a container in it whose objects became this one's, and how many there were
-    /// ([`Reader::add_parts`]).
-    pub(super) parts: Option<(NodeId, usize)>,
+    /// The objects that the last container in it added to this one.
+    pub(super) parts: Option<AddedParts>,
     /// A compound member group explicitly declares its subpaths' winding with `D`.
     pub(super) compound_members: bool,
     /// Unread kinds belonging to this top-level object.

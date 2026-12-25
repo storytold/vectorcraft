@@ -8874,17 +8874,24 @@ fn legacy_type_used_as_a_mask_in_a_compound_path_keeps_its_paint() {
         assert_eq!((opacities(under), opacities(&children[1..])), (vec![0.5, 0.5, 1.0], vec![0.5, 0.5]), "{open}");
     }
     // It is over that of the parts: a group's that is the current one, with no `Xy` after the group, and a compound path's
-    // around another one of type alone.
+    // around another one of type alone. Set twice for one group, the last one counts. Type alone in a clipping group takes
+    // that group's, also where it is the current one.
     let half = "0 0.5 0 0 0 Xy\n";
-    let grouped = format!("u\n{half}{rect}{text}U\n0 0 Xd\n6 () XW\n0 1 0 0 0 Xy\n*U\n");
+    let grouped = |state: &str| format!("u\n{text}{half}{rect}U\n{state}6 () XW\n0 1 0 0 0 Xy\n*U\n");
     let alone = format!("*u\n{text}*U\n{half}6 () XW\n*U\n{half}6 () XW\n0 1 0 0 0 Xy\n");
-    for (inner, parts) in [(grouped, 2), (alone, 1)] {
+    let cases = [
+        (grouped("0 0 Xd\n"), vec![0.5, 0.25]),
+        (grouped(&format!("0 0 Xd\n{half}")), vec![0.5, 0.25]),
+        (grouped(&format!("0 0.25 0 0 0 Xy\n{half}")), vec![0.5, 0.25]),
+        (alone, vec![0.25]),
+        (format!("*u\nq\n{text}{half}Q\n0 0 Xd\n6 () XW\n0 1 0 0 0 Xy\n{rect}*U\n"), vec![0.5, 1.0]),
+    ];
+    for (inner, parts) in cases {
         let doc = legacy_read(&format!("q\n*u\n{inner}1 0 0 Xa\n{square}Q\n")).doc;
         let a = art(&doc);
         let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{inner}: {:?}", a[0].kind) };
         let (_, under) = clip_and_art(&children[0]);
-        let quarter = vec![0.25; parts];
-        assert_eq!((opacities(under), opacities(&children[1..])), ([&quarter[..], &[1.0]].concat(), quarter), "{inner}");
+        assert_eq!((opacities(under), opacities(&children[1..])), ([&parts[..], &[1.0]].concat(), parts), "{inner}");
     }
     // Where it clips its layer, the strokes over it leave the layer's ruler guide a guide.
     let doc = legacy_read(&format!("*u\n{rect}{text}*U\n{square}{}", guide_line(0.0, 30.0, 200.0, 30.0, "N"))).doc;
@@ -8927,26 +8934,29 @@ fn the_frame_of_type_used_as_a_mask_in_a_compound_path_is_not_clipped() {
 }
 
 /// A multi-layer mask can be a compound path with type. Each layer has a copy of it, with its strokes over the layer's
-/// masked objects. Its fills are painted once.
+/// masked objects. Its fills are painted once. So it is with type alone, in a compound path or not.
 #[test]
 fn a_multi_layer_mask_can_be_a_compound_path_with_type() {
     let red = Some(Color::rgb(1.0, 0.0, 0.0));
     let text = point_type("6 Tr\n1 0 0 XA\n1 w", "Hi");
-    let mask = format!("*u\n{}{text}*U\n", clip_rect([5.0, 45.0, 60.0, 55.0], false));
-    let body = format!("{}Mb\n{mask}Md\n{}{END7}{}{}MB\n{END7}", begin7("A", 1), masked(15.0), begin7("B", 1), masked(30.0));
-    let doc = read7(&body).doc;
-    assert_eq!(doc.layers.len(), 2);
-    for (l, fills) in [(0, 1), (1, 0)] {
-        let [group, over] = doc.layers[l].children().unwrap().as_slice() else { panic!("layer {l}: {:?}", doc.layers[l]) };
-        let (clip, art) = clip_and_art(group);
-        assert_eq!((texts_in(clip).len(), clip.is_compound_shape()), (1, true), "layer {l}");
-        assert_eq!(art.iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).count(), fills, "layer {l}");
-        assert_eq!(art.len(), fills + 1, "layer {l}");
-        assert_eq!(run_paint(over), (None, red), "layer {l}");
-    }
-    let mut ids = std::collections::HashSet::new();
-    for l in &doc.layers {
-        l.walk(&mut |n| assert!(ids.insert(n.id), "{:?} appears twice", n.id));
+    let cut = format!("*u\n{}{text}*U\n", clip_rect([5.0, 45.0, 60.0, 55.0], false));
+    for (mask, shape) in [(cut, true), (format!("*u\n{text}*U\n"), false), (text, false)] {
+        let body = format!("{}Mb\n{mask}Md\n{}{END7}{}{}MB\n{END7}", begin7("A", 1), masked(15.0), begin7("B", 1), masked(30.0));
+        let doc = read7(&body).doc;
+        assert_eq!(doc.layers.len(), 2, "{mask}");
+        for (l, fills) in [(0, 1), (1, 0)] {
+            let [group, over] = doc.layers[l].children().unwrap().as_slice() else { panic!("layer {l}: {:?}", doc.layers[l]) };
+            let (clip, art) = clip_and_art(group);
+            let [letters] = texts_in(clip)[..] else { panic!("layer {l}: {clip:?}") };
+            assert_eq!((run_paint(letters), clip.is_compound_shape()), ((None, None), shape), "layer {l}: {mask}");
+            assert_eq!(art.iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).count(), fills, "layer {l}: {mask}");
+            assert_eq!(art.len(), fills + 1, "layer {l}: {mask}");
+            assert_eq!(run_paint(over), (None, red), "layer {l}: {mask}");
+        }
+        let mut ids = std::collections::HashSet::new();
+        for l in &doc.layers {
+            l.walk(&mut |n| assert!(ids.insert(n.id), "{:?} appears twice: {mask}", n.id));
+        }
     }
 }
 
