@@ -329,7 +329,9 @@ fn a_moved_midpoint_between_blacks_uses_black_ink_alone() {
         ),
     ] {
         let text = gold_gradient_pdf(stops.clone(), false);
-        assert!(ramps.iter().all(|r| text.contains(r)), "{stops:?}: {text}");
+        for ramp in ramps {
+            assert!(text.contains(ramp), "{stops:?}: no {ramp} in {text}");
+        }
     }
 }
 

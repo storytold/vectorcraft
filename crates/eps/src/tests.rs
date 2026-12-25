@@ -1253,7 +1253,10 @@ fn a_moved_midpoint_between_blacks_uses_black_ink_alone() {
     ] {
         let d = spot_gradient_doc(vec![GradientStop { midpoint: 0.25, ..GradientStop::new(0.0, a) }, GradientStop::new(1.0, b)]);
         let page = checked_page(&text(&export(&d, &opts(&d), None, None).unwrap()));
-        assert!(page.contains("/Bounds [0.25 ]") && ramps.iter().all(|r| page.contains(r)), "{a:?}: {page}");
+        assert!(page.contains("/Bounds [0.25 ]"), "{a:?}: {page}");
+        for ramp in ramps {
+            assert!(page.contains(ramp), "{a:?}: no {ramp} in {page}");
+        }
     }
 }
 
