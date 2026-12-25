@@ -244,16 +244,19 @@ impl ReadText {
         self.texts.get_or_insert_with(|| Texts::read(data).map(|t| t.with_page_widths(page_widths))).as_ref()
     }
 
-    /// [`Self::texts`] with its characters painted by `paints` ([`Texts::with_paints`]).
+    /// [`Self::texts`] with its characters painted by `paints` ([`Texts::with_paints`]), or in the
+    /// black of a document of color mode `mode` where they have no paint
+    /// ([`Texts::with_default_black`]).
     fn texts_with(
         &mut self,
         data: &[u8],
         paints: std::collections::HashMap<String, vectorcraft_color::Paint>,
+        mode: vectorcraft_doc::ColorMode,
         page_widths: &vectorcraft_pdf::PageWidths,
     ) -> Option<&Texts> {
         self.forget_in_tests();
         let read = self.texts.take().unwrap_or_else(|| Texts::read(data).map(|t| t.with_page_widths(page_widths)));
-        self.texts.insert(read.map(|t| t.with_paints(paints))).as_ref()
+        self.texts.insert(read.map(|t| t.with_paints(paints).with_default_black(ai::default_black(mode)))).as_ref()
     }
 }
 
@@ -574,6 +577,7 @@ pub(super) fn build_weighing(
         frames_of_left_keys,
         mixed_inks,
         line_strokes,
+        unset_black: _,
         mut warnings,
     } = *structure;
     *page_inks |= mixed_inks;
@@ -724,7 +728,7 @@ pub(super) fn build_weighing(
     if outlined && (in_symbols || infos.iter().any(|i| i.shown) || doc.layers.iter().any(|l| masks_show_type(l))) {
         return Err("its type is to come in as outlines, which only its page has".into());
     }
-    let texts = text.texts_with(data, text_paints, &page_widths);
+    let texts = text.texts_with(data, text_paints, doc.color_mode, &page_widths);
     let center = template.map(|t| ((t[0] + t[2]) / 2.0, (t[1] + t[3]) / 2.0));
     // Match shown page text to symbol instances when no layer slot shows. Match hidden page text
     // to instances when the layers have no slots.
@@ -4340,6 +4344,40 @@ mod candidate_tests {
         let alone = placed.visual_bounds_with(&doc.symbol_boxes()).unwrap();
         doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
         assert_eq!(super::instance_boxes(&doc, &[id], false), [alone]);
+    }
+
+    /// A member at 0% opacity adds nothing to the box left out for a group without a fill or stroke that
+    /// draws. With one, of the group or of a group round the member's own, the box holds the member too:
+    /// the paint is drawn along it.
+    #[test]
+    fn a_groups_box_holds_a_member_at_no_opacity_only_where_the_group_paints() {
+        let far = Rect::new(80.0, 80.0, 90.0, 90.0);
+        for (case, holds) in [("no paint", false), ("fill of no paint", false), ("fill", true), ("fill round the group", true)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let boxed = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(-1.0, -2.0, 1.0, 2.0)), Default::default());
+            doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(boxed), dynamic: false });
+            let xf = Affine::translate((40.0, 30.0));
+            let placed = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Box".into(), xf });
+            let mut faded = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(far), Default::default());
+            faded.opacity = 0.0;
+            let mut inner = Node::group(doc.alloc_id(), vec![Arc::new(faded)]);
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(placed.clone())]);
+            let fill = |paint| vec![vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint))];
+            match case {
+                "fill of no paint" => inner.appearance.items = fill(vectorcraft_doc::color::Paint::None),
+                "fill" => inner.appearance.items = fill(vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK)),
+                "fill round the group" => group.appearance.items = fill(vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK)),
+                _ => {}
+            }
+            if let NodeKind::Group { children, .. } = &mut group.kind {
+                children.push(Arc::new(inner));
+            }
+            let id = group.id;
+            let alone = placed.visual_bounds_with(&doc.symbol_boxes()).unwrap();
+            doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+            let want = if holds { alone.union(far) } else { alone };
+            assert_eq!(super::instance_boxes(&doc, &[id], false), [want], "{case}");
+        }
     }
 
     /// The box left out of the comparison for a symbol instance is cut to the clipping objects round it,
