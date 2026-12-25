@@ -175,8 +175,8 @@ fn a_regions_own_pack_comes_before_the_languages() {
     }
 }
 
-/// Languages with break points bundled in VectorCraft keep them with a pack installed, and a pack's
-/// patterns add none in a language that craft-proof breaks between aksharas.
+/// Languages with break points bundled in VectorCraft, and those that craft-proof breaks between
+/// aksharas, keep their break points with a pack's patterns installed.
 #[test]
 fn bundled_and_akshara_languages_do_not_read_a_packs_patterns() {
     let _turn = serial();
@@ -184,15 +184,52 @@ fn bundled_and_akshara_languages_do_not_read_a_packs_patterns() {
     let (aksharas, one_break) = ("किकिकिकि", "कि1किकिकि");
     for (language, word, own, patterns) in [
         ("hi", aksharas, vec![2, 4, 6], one_break),
-        ("kok", aksharas, vec![], one_break),
-        ("sa", aksharas, vec![], one_break),
-        ("ks-deva", aksharas, vec![], one_break),
+        ("kok", aksharas, vec![2, 4, 6], one_break),
+        ("sa", aksharas, vec![2, 4, 6], one_break),
+        ("ks-deva", aksharas, vec![2, 4, 6], one_break),
         ("nl", "boekhandel", vec![4, 7], "boekha1ndel"),
         ("fr", "typographie", vec![2, 4, 7], "typogr1aphie"),
     ] {
         assert_eq!(points(word, language), own, "{language}: no pack");
         packs.install(language, Some(patterns));
         assert_eq!(points(word, language), own, "{language}: with a pack");
+    }
+}
+
+/// In a language broken between aksharas, a word that a pack lists as an exception breaks only where
+/// the pack marks it, and never inside an akshara. The Preferences exceptions come before it, and a
+/// region's own pack before the language's.
+#[test]
+fn a_packs_exception_words_come_before_the_akshara_rules() {
+    let _turn = serial();
+    let packs = Packs::new("aksharas");
+    let (listed, inside, other) = ("किकिकिकि", "किकिकि", "नेपाली");
+    let lists = |exceptions: &str| format!("\\hyphenation{{{exceptions}}}\nक1ख\n");
+    for (language, region) in [("sa", "sa-IN"), ("ne", "ne_NP")] {
+        for tag in [language, region] {
+            assert_eq!(points(listed, tag), [2, 4, 6], "{tag}: no pack");
+        }
+        packs.install(language, Some(&lists("किकि-किकि\nक-िकिकि")));
+        for tag in [language, region] {
+            assert_eq!(points(listed, tag), [4], "{tag}: the pack's exception");
+            assert!(points(inside, tag).is_empty(), "{tag}: a mark inside an akshara");
+            assert_eq!(points(other, tag), [2, 4], "{tag}: a word the pack doesn't list");
+        }
+        packs.install(&region.to_ascii_lowercase().replace('_', "-"), Some(&lists("किकिकि-कि")));
+        assert_eq!(points(listed, region), [6], "{region}: its own pack");
+        assert_eq!(points(listed, language), [4], "{language}: the language's pack");
+        set_hyphenation_exceptions("कि-किकिकि");
+        assert_eq!(points(listed, language), [2], "{language}: the Preferences exception");
+        set_hyphenation_exceptions("");
+        packs.remove(language);
+        assert_eq!(points(inside, language), [2, 4], "{language}: the pack removed");
+    }
+    // Qa as one letter, which normalization writes as two.
+    let qa = "\u{958}ि\u{958}ि\u{958}ि";
+    assert_eq!(points(qa, "sa"), [2, 4], "no pack");
+    packs.install("sa", Some(&lists("\u{958}ि\u{958}ि-\u{958}ि")));
+    for tag in ["sa", "sa-IN"] {
+        assert_eq!(points(qa, tag), [4], "{tag}: the pack's exception, which no pack of the region has");
     }
 }
 

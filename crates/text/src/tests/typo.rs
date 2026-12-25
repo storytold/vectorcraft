@@ -1085,6 +1085,12 @@ fn indic_language_runs_hyphenate_with_both_composers() {
         ("ml", "കി"),
         ("or", "କି"),
         ("as", "কি"),
+        ("sa", "कि"),
+        ("ne", "कि"),
+        ("kok", "कि"),
+        ("mai", "कि"),
+        ("bho", "कि"),
+        ("ks-Deva", "कि"),
     ] {
         let Some(face) = syllable.chars().next().and_then(|ch| db.face_covering(ch)).filter(|f| syllable.chars().all(|ch| f.covers(ch))) else {
             eprintln!("SKIPPED: indic hyphenation layout {tag}; no installed font covers {syllable}");

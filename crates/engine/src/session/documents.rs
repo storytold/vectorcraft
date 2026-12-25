@@ -1026,14 +1026,15 @@ fn sets_in_any(t: &TextObject, names: &HashSet<String>) -> bool {
 }
 
 /// The threads of `doc` that may break between their frames elsewhere since the Language packs
-/// changed, as a frame of each: those with type in a language that reads a pack's patterns, when
-/// `doc` was measured before that change. A word that moves to another frame can leave every frame
-/// measuring as before.
+/// changed, as a frame of each: those with type in a language whose breaks a pack changes, by its
+/// patterns or its exception words, when `doc` was measured before that change. A word that moves to
+/// another frame can leave every frame measuring as before.
 fn threads_pack_changes_reach(doc: &Document) -> Vec<NodeId> {
+    use vectorcraft_text::hyphen::language_breaks_change_with_a_pack;
     if doc.type_measured.get() >= cmd::fonts::packs_generation() {
         return vec![];
     }
-    let reads_a_pack = |t: &TextObject| t.runs.iter().any(|r| vectorcraft_text::hyphen::language_reads_pack_patterns(r.style.language.as_deref()));
+    let reads_a_pack = |t: &TextObject| t.runs.iter().any(|r| language_breaks_change_with_a_pack(r.style.language.as_deref()));
     let frame = |thread: &Vec<NodeId>| thread.iter().copied().find(|id| cmd::threads::text_of(doc, *id).is_some_and(reads_a_pack));
     doc.text_threads.iter().filter_map(frame).collect()
 }

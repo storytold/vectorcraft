@@ -23353,8 +23353,9 @@ Hunspell dictionary, hyphenation patterns and licence texts, published by storyt
 the Craft apps share, so a pack installed in another Craft app is used here too. A language's dictionary is looked up
 in an installed pack, then in the system's Hunspell dictionaries. Text also hyphenates from its language's installed
 pack, except in English, in French, Spanish, Dutch, Danish, Finnish and the eleven Indian languages with bundled
-patterns, which hyphenate without a pack and do not read a pack's patterns, and in the six languages listed under
-`proof.installPack`. The desktop app and `vectorcraft-cli` read the installed packs; the web app has none, and no
+patterns, which hyphenate without a pack and do not read a pack's patterns, and in Sanskrit, Nepali, Konkani, Maithili,
+Bhojpuri and Kashmiri, written in Devanagari, which break between orthographic syllables without a pack and take only
+a pack's exception words. The desktop app and `vectorcraft-cli` read the installed packs; the web app has none, and no
 `proof.*` commands.
 
 - `proof.packs {refresh?}` lists the packs of the index fetched last (`packs`, each with `locale`, `name`, `size` in
@@ -23373,8 +23374,9 @@ patterns, which hyphenate without a pack and do not read a pack's patterns, and 
   A word with a letter that the patterns don't have stays whole, except in Bulgarian, Turkish and Russian, where
   VectorCraft's own rules break it, as they break every word while no pack with patterns is installed. English,
   French, Spanish, Dutch, Danish, Finnish, Hindi, Marathi, Gujarati, Bengali, Punjabi, Tamil, Telugu, Kannada,
-  Malayalam, Odia and Assamese keep the break points VectorCraft has for them, with or without a pack. A pack adds
-  no break points in Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and Kashmiri, written in Devanagari. `locale` is
+  Malayalam, Odia and Assamese keep the break points VectorCraft has for them, with or without a pack. So do
+  Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and Kashmiri, written in Devanagari, except in a word that the pack
+  lists as an exception: it breaks only where the pack marks it. `locale` is
   the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`). Type tagged with a region reads that region's pack
   first (`de-AT` reads `de-at`), then the one for the language. Text in linked frames flows between them again, and the
   Type tool's caret or selected characters are followed into the frame they moved to. When the characters cannot be

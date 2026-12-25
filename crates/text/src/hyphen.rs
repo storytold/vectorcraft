@@ -13,8 +13,10 @@
 //! bundled hyph-utf8 patterns. Any other language uses the break points of its installed Language
 //! pack. Without them, German, Polish, Portuguese, Italian, Bulgarian, Turkish and Russian use
 //! craft-proof's patterns and rules (German, Polish, Portuguese and Italian only in builds that
-//! embed their patterns), and the rest only break at user exceptions. Breaks in every language but
-//! English preserve Unicode grapheme boundaries.
+//! embed their patterns), and the rest only break at user exceptions. Sanskrit, Nepali, Konkani,
+//! Maithili, Bhojpuri and Kashmiri, written in Devanagari, break between orthographic syllables
+//! (aksharas) by craft-proof's rules, and at the exception words of their pack. Breaks in every
+//! language but English preserve Unicode grapheme boundaries.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -239,10 +241,18 @@ fn onset_pair(a: char, b: char) -> bool {
 }
 
 /// Whether text in `language` (as in [`language_has_patterns`]) breaks at the hyphenation patterns
-/// of an installed Language pack. In a language where this is false (English, those with patterns
-/// bundled here, and the others broken between aksharas), a pack adds no break points.
+/// of an installed Language pack. In a language where this is false, a pack changes nothing (English
+/// and those with patterns bundled here) or only the words it lists as exceptions (the others broken
+/// between aksharas: [`language_breaks_change_with_a_pack`]).
 pub fn language_reads_pack_patterns(language: Option<&str>) -> bool {
     matches!(Language::from_tag(language), Language::Proof(lang) if proof::reads_pack_patterns(lang))
+}
+
+/// Whether installing or removing a Language pack can change where text in `language` (as in
+/// [`language_has_patterns`]) breaks: by the pack's patterns ([`language_reads_pack_patterns`]) or
+/// by its exception words.
+pub fn language_breaks_change_with_a_pack(language: Option<&str>) -> bool {
+    matches!(Language::from_tag(language), Language::Proof(_))
 }
 
 /// Whether the Language pack for `language` is known to have hyphenation patterns before the pack
@@ -808,18 +818,116 @@ mod tests {
         assert_eq!(hyphen_points_for_language("Ankara’dan", &open(), Some("tr")), vec![2, 4]);
     }
 
-    /// Sanskrit stays selectable but has no automatic rules until allowlisted patterns exist.
+    /// Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and Kashmiri, written in Devanagari, break
+    /// between aksharas with no pack, in any region.
     #[test]
-    fn sanskrit_without_allowlisted_patterns_uses_only_exceptions() {
-        let opts = HyphenationOptions { words_longer_than: 0, after_first: 1, before_last: 1, ..Default::default() };
-        for tag in ["sa", "SA-IN", "sa-Deva", "sa-Latn"] {
-            assert!(!language_has_patterns(Some(tag)), "{tag}");
-            assert!(hyphen_points_for_language("किकिकिकि", &opts, Some(tag)).is_empty());
-            assert!(hyphen_points_for_language("typography", &opts, Some(tag)).is_empty(), "no English fallback");
+    fn devanagari_languages_without_patterns_break_between_aksharas() {
+        for (tags, word, points) in [
+            (["sa", "SA-IN"], "धर्मक्षेत्रे", vec![1, 4, 8]),
+            // The last letter has no vowel, so it stays with the syllable before it.
+            (["sa", "sa-Deva"], "संस्कृतम्", vec![2, 6]),
+            (["ne", "ne_NP"], "नेपाली", vec![2, 4]),
+            // Vowels written as letters of their own.
+            (["ne", "ne-IN"], "आउनु", vec![1, 2]),
+            (["kok", "kok-IN"], "कोंकणी", vec![3, 4]),
+            (["mai", "mai-IN"], "मैथिली", vec![2, 4]),
+            (["bho", "bho-IN"], "भोजपुरी", vec![2, 3, 5]),
+            (["ks-Deva", "ks-Deva-IN"], "कॉशुर", vec![2, 4]),
+        ] {
+            for tag in tags {
+                assert!(language_has_patterns(Some(tag)), "{tag}");
+                assert_eq!(hyphen_points_for_language(word, &open(), Some(tag)), points, "{tag}: {word}");
+            }
         }
-        with_exceptions("कि-किकिकि", || {
-            assert_eq!(hyphen_points_for_language("किकिकिकि", &opts, Some("sa")), vec![2]);
+        // Three-letter codes of languages whose bundled patterns only the two-letter code selects.
+        for tag in ["hin", "hin-IN", "hin-Deva-IN", "guj-IN", "mar-IN"] {
+            assert!(language_has_patterns(Some(tag)), "{tag}");
+            assert!(!language_reads_pack_patterns(Some(tag)), "{tag}");
+        }
+        for tag in ["hin-Latn", "guj-Latn-IN"] {
+            assert!(!language_has_patterns(Some(tag)), "{tag}");
+            assert!(language_reads_pack_patterns(Some(tag)), "{tag}");
+        }
+        assert_eq!(hyphen_points_for_language("किकिकिकि", &open(), Some("hin-IN")), vec![2, 4, 6]);
+    }
+
+    /// No break falls inside an akshara or next to a joiner, and a word with a letter of another
+    /// script stays whole.
+    #[test]
+    fn aksharas_and_words_of_other_scripts_stay_whole() {
+        for (word, points) in [
+            // A conjunct as it is, with a non-joiner and with a joiner.
+            ("क्षकि", vec![3]),
+            ("क्\u{200c}षकि", vec![4]),
+            ("क्\u{200d}षकि", vec![4]),
+            // The same non-joiner after a consonant that closes a syllable: it takes no break before it.
+            ("श्रीमान्\u{200c}को", vec![4]),
+            // At the end of the word it stays with the syllable before it, which keeps its break.
+            ("श्रीमान्\u{200c}", vec![4]),
+            // In a conjunct of three, with a nukta and a joiner.
+            ("किक\u{93c}्\u{200d}त्\u{200c}रकि", vec![10]),
+            // A non-joiner between two aksharas.
+            ("कि\u{200c}किकि", vec![5]),
+            // A stored nukta, and the letters that hold one.
+            ("क\u{93c}िक\u{93c}ि", vec![3]),
+            ("\u{958}ि\u{958}ि", vec![2]),
+            // The letters on each side of an apostrophe break by themselves.
+            ("किकि’किकि", vec![2, 7]),
+            ("वाक्", vec![]),
+            ("", vec![]),
+            ("क", vec![]),
+        ] {
+            for tag in ["sa", "ne", "kok"] {
+                assert_eq!(hyphen_points_for_language(word, &open(), Some(tag)), points, "{tag}: {word:?}");
+            }
+        }
+        // The virama of another script, in a language that only its three-letter code brings here.
+        assert_eq!(hyphen_points_for_language("উদ্\u{200c}যাপন", &open(), Some("ben")), vec![6, 7]);
+        for word in ["typography", "किकिकिabc", "कিকিকি", "ॐकिकिकि", "родина"] {
+            for tag in ["sa", "ne", "kok", "mai", "bho", "ks-Deva"] {
+                assert!(hyphen_points_for_language(word, &open(), Some(tag)).is_empty(), "{tag}: {word}");
+            }
+        }
+        // Another script in the tag, and Kashmiri with none, which is written in Arabic letters.
+        for tag in ["sa-Latn", "kok-Latn", "ne-Latn", "hin-Latn", "guj-Latn-IN", "ks", "ks-Arab"] {
+            assert!(!language_has_patterns(Some(tag)), "{tag}");
+            for word in ["किकिकिकि", "typography"] {
+                assert!(hyphen_points_for_language(word, &open(), Some(tag)).is_empty(), "{tag}: {word}");
+            }
+        }
+    }
+
+    /// The paragraph's limits and the Preferences exceptions apply between aksharas.
+    #[test]
+    fn limits_and_exceptions_apply_between_aksharas() {
+        let d = HyphenationOptions::default();
+        let word = "धर्मक्षेत्रे";
+        assert_eq!(hyphen_points_for_language(word, &d, Some("sa")), vec![4, 8]);
+        assert!(hyphen_points_for_language(word, &HyphenationOptions { words_longer_than: 12, ..d.clone() }, Some("sa")).is_empty());
+        assert_eq!(hyphen_points_for_language(word, &HyphenationOptions { after_first: 5, ..d.clone() }, Some("sa")), vec![8]);
+        assert_eq!(hyphen_points_for_language(word, &HyphenationOptions { before_last: 5, ..d.clone() }, Some("sa")), vec![4]);
+        assert!(hyphen_points_for_language("नेपाली", &d, Some("ne")).is_empty(), "two letters on a side");
+        with_exceptions("धर्म-क्षेत्रे, नेपाली", || {
+            assert_eq!(hyphen_points_for_language(word, &d, Some("sa")), vec![4]);
+            assert!(hyphen_points_for_language("नेपाली", &open(), Some("ne")).is_empty());
         });
+        // Points marked after a virama and before a vowel sign.
+        with_exceptions("धर्-मक्षेत्रे, न-ेपाली", || {
+            assert!(hyphen_points_for_language(word, &d, Some("sa")).is_empty());
+            assert!(hyphen_points_for_language("नेपाली", &open(), Some("ne")).is_empty());
+        });
+    }
+
+    /// A pack changes where type breaks in every language but English and those with patterns
+    /// bundled here.
+    #[test]
+    fn a_pack_changes_the_breaks_of_languages_without_bundled_patterns() {
+        for tag in ["de", "tr", "sv", "ks", "sa", "ne-NP", "kok", "ks-Deva"] {
+            assert!(language_breaks_change_with_a_pack(Some(tag)), "{tag}");
+        }
+        for tag in [None, Some("en-GB"), Some("hi"), Some("mr-IN"), Some("fr"), Some("x-none"), Some("")] {
+            assert!(!language_breaks_change_with_a_pack(tag), "{tag:?}");
+        }
     }
 
     /// #394: a language without break points leaves words whole, but the Exceptions list is the

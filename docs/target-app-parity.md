@@ -867,7 +867,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - eleven-language pattern hyphenation in both composers, with grapheme and shaping-cluster protection (#4947, `hyphen::tests` and `layout::wrapping_tests`);
 
-- Sanskrit patterns pending an allowlisted source;
+- hyphenation between orthographic syllables in Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and Kashmiri, written in Devanagari;
 
 - recent-font groups in font pickers (#3515);
 
