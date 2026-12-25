@@ -736,11 +736,13 @@ pub(super) fn part_remove_all(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// Where the text `rel`, `add`'s `relativeObject`, is in the story of `r`, whose index is `index`:
-/// a range of the story, or a text range or text frame of one of its frames.
+/// a range or an insertion point of the story, or a text range, insertion point or text frame of one
+/// of its frames.
 fn relative(h: &Host, r: StorySpan, index: &Index, rel: &Data) -> std::result::Result<(usize, usize), HostError> {
     let other = || HostError::Error("relativeObject must be text of the same story".into());
-    if handle_of(rel, "StoryRange").is_some() {
-        let t = span_of(h, rel, &["StoryRange"])?;
+    let point = handle_of(rel, "StoryInsertionPoint").is_some();
+    if point || handle_of(rel, "StoryRange").is_some() {
+        let t = if point { lists::this_story_point(h, std::slice::from_ref(rel))?.0 } else { span_of(h, rel, &["StoryRange"])? };
         if t.story.doc.uid != r.story.doc.uid {
             return Err(other());
         }

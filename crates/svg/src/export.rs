@@ -34,8 +34,8 @@ mod variables;
 
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
+use nodes::{BlendsInside, MaskLog, SharedMasks, SymbolDef, SymbolKey};
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
-use nodes::{MaskLog, SharedMasks, SymbolDef, SymbolKey};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
 use text::{FaceKey, FontUse};
@@ -246,6 +246,13 @@ fn write(
         knockout_isolates: doc.page_isolate,
         marked_knockouts: false,
         knockout_levels: 0,
+        knockout_through: false,
+        wrapped: false,
+        hidden: false,
+        lowest: false,
+        definition_blends: None,
+        shared_blends: HashMap::new(),
+        blends_inside: Default::default(),
         anonymous: false,
         suppress_identity: false,
         knockout_filters: HashMap::new(),
@@ -444,8 +451,9 @@ pub(crate) const KNOCKOUT: &str = "data-vc-knockout";
 /// What a `<g>` marked with [`KNOCKOUT`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum KnockoutMark {
-    /// The `<g>` around the elements of the group. Export isolates every knockout group; `isolate`
-    /// is the group's own setting (Isolate Blending).
+    /// The `<g>` around the elements of the group. `isolate` is the group's own setting (Isolate
+    /// Blending). Export also isolates a group without it when it can't write the elements to blend
+    /// with the art below.
     Group { isolate: bool },
     /// The `<g>` around the clipped elements and what the clipping path paints outside the clip, of
     /// a clip group whose own setting isn't to isolate.
@@ -571,6 +579,28 @@ struct Writer<'a> {
     /// The masks around the lower elements of knockout groups that hold what is being written.
     /// Symbol definitions, opacity masks and pattern tiles are pictures of their own and start at 0.
     knockout_levels: usize,
+    /// Whether the elements of the knockout group being written blend with the art below it
+    /// ([`Writer::blending_children`]). In every other one they have nothing below them: SVG
+    /// isolates the group.
+    knockout_through: bool,
+    /// Whether a group that SVG isolates, such as a `<g mask>`, was opened only for the object
+    /// written next, which then has nothing below it. [`Writer::node_body`] takes it.
+    wrapped: bool,
+    /// Whether the object being written is hidden or a guide, or in one that is. The art of a shared
+    /// definition starts as visible ([`Writer::shared_art`]).
+    hidden: bool,
+    /// While the art of a shared definition is written: whether the definition paints nothing below
+    /// the object being written, so that it blends only with what is below a use of the definition.
+    lowest: bool,
+    /// While the art of a shared definition is written: the warnings of [`Writer::warn_blends`]
+    /// about it, each with [`Writer::lowest`]. The visible uses of the definition give them, but
+    /// those of the lowest art only where something is below the use.
+    definition_blends: Option<Vec<(&'static str, bool)>>,
+    /// Those warnings by the id of the definition, for the ones that have any.
+    shared_blends: HashMap<String, Vec<(&'static str, bool)>>,
+    /// What [`Writer::blends_of`] found in each container it looked at, by address. The container is
+    /// kept with it, so no other one takes the address.
+    blends_inside: std::cell::RefCell<HashMap<usize, (Arc<Node>, BlendsInside)>>,
     /// Writing a copy of an object (a knockout mask): no object ids, so they stay unique.
     anonymous: bool,
     /// Suppress duplicate object identity while retaining character links.
