@@ -336,14 +336,20 @@ private editing data. VectorCraft:
   gradients and instances are. The document's named character and paragraph
   styles are written as the text document's style sheets after `[Normal Character Style]` and
   `[Normal Paragraph Style]`, each with the attributes it sets, also in a document without type; a run or paragraph
-  names its style's sheet and writes only the attributes that differ from it. A character style's font, size, scales,
-  tracking, baseline shift, solid fill and solid stroke with its weight are written, the colors with their links to
-  spot colors, global process colors and Registration. A style without a name, with the name of an earlier one, with a
-  name longer than 256 bytes or past the 4,095th, and attributes of a style that its sheet doesn't hold are left out
+  names its style's sheet and writes only the attributes that differ from it. A character style's font, size, leading, scales,
+  tracking, baseline shift, rotation, kerning of 0 or Optical, capitals, position, Insert Aki, Tate-chu-yoko, Standard
+  Vertical Roman Alignment, solid fill and solid stroke with its weight, cap, join, miter limit and overprint are
+  written, the colors with their links to spot colors, global process colors and Registration. Another manual kerning,
+  small caps and a position at other proportions than Document Setup's, stroke attributes without a stroke and the
+  Normal style's Standard Vertical Roman Alignment are not held. A style without a name, with the name of an earlier one (written or left out), with a
+  name longer than 256 bytes, past the 4,095th or past half of the size the reader reads of the text document (counted
+  with the fonts the styles name; VectorCraft's own limit), and attributes of a style that its sheet doesn't hold are left out
   with a warning; an attribute that a character style sets to the value type has without it, such as No Break off, is
   left out without one. A style's gradient or pattern fill or stroke isn't held; type in the style keeps its own
-  pattern. A character style opens setting the attributes its sheet holds, and a paragraph style opens
-  setting every attribute, Normal's for those it doesn't set. A paragraph style aligned Auto opens aligned Left, and type scaled by
+  pattern. A named style opens setting the attributes that its sheet and the sheets it is based on set, those of the
+  Normal style left out, and `[Normal Paragraph Style]` opens setting every attribute. The data holds the two kinds of
+  kerning, the two kinds of capitals, Tate-chu-yoko with Standard Vertical Roman Alignment, a stroke with its weight and a
+  paragraph's direction with its alignment together, so a style that sets one of a pair opens setting both. A paragraph style aligned Auto opens aligned Left, and type scaled by
   its transform keeps the lengths its styles set as its own. A font of the text document's font set that is a variable font
   also names where in its design space the type is set (each `fvar` axis in the font's order, as 16.16 fixed: the named
   instance's setting, or the run's own Variable Font setting) and its version string, so the type doesn't open at the
