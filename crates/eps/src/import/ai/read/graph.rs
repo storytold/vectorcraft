@@ -36,8 +36,8 @@ use super::legacy_object::only_kept;
 use super::types::{GRAPH_OPS, GRAPH_PLAIN, GRAPH_UNENDED, Kind, MAX_NODES};
 use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
 use crate::ai_graph::{
-    Edges, Line, UNCLIPPED, axis_edges, axis_rows, axis_stroke, band_outline, columns_per_series, dashed, default_strokes, drawn_line_style,
-    draws_any, draws_design, draws_lines, edges_drawn, edges_without_axis, flat, framed_by, members, one_stroke, pie_layout, square, stroke_shows,
+    Edges, Line, UNCLIPPED, axis_edges, axis_rows, axis_stroke, band_outline, columns_per_series, default_strokes, drawn_line_style, draws_any,
+    draws_design, draws_lines, edges_drawn, edges_without_axis, flat, framed_by, members, one_stroke, pie_layout, square, stroke_shows,
 };
 
 /// Most cells of a graph's table, its label row and column included.
@@ -859,7 +859,7 @@ fn plainly_painted(p: &Node) -> bool {
 /// line of a series of marks alone empty. A series drawn with a graph design (`design`) has a group for
 /// each copy of it, which gives no paint, beside its lines and bands or its [`flat`] columns; with copies
 /// alone it keeps no paint but such an empty line. `None` when the strokes differ otherwise, a band has
-/// another outline or dashes, such a series has another mark, the group, its own appearance or a member is
+/// another outline or line style, such a series has another mark, the group, its own appearance or a member is
 /// drawn otherwise than [`as_drawn`], or a series a customization paints (`painted`) isn't
 /// [`plainly_painted`] or has copies of a design.
 fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, drawn: &dyn Fn(usize) -> Drawn) -> Option<Vec<SeriesPaint>> {
@@ -884,8 +884,8 @@ fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, drawn: &dyn Fn(usize) 
             let outline = shown(p, false).ok()?;
             if bands && filled.is_some() && band_outline(outline.as_ref()) {
                 // A band, or a mark outlined as one: the graph keeps no stroke for a series that draws bands, and
-                // draws their outline again without dashes.
-                (!dashed(outline.as_ref())).then_some(())?;
+                // draws their outline again with its own caps and joins and without dashes.
+                drawn_line_style(p).then_some(())?;
                 banded = true;
             } else if filled.is_some() && if design { line || !flat(p) } else { bands && !square(p) } {
                 // A mark the graph would draw again as a copy of the design, or a band outlined otherwise,
@@ -1480,6 +1480,22 @@ mod tests {
         assert!(series_paints(&stroked_marks(&[Some(outline.clone())]), &tags, true, true).is_some(), "a solid outline");
         let dash = Some(Dash { pattern: vec![1.0], offset: 0.0, align_corners: false });
         assert!(series_paints(&stroked_marks(&[Some(StrokeLayer { dash, ..outline })]), &tags, true, true).is_none(), "a dashed outline");
+    }
+
+    /// Nor is a series whose band has caps, joins or a miter limit that the graph wouldn't draw its outline with. A
+    /// limit that cuts off no corner of the band is no difference.
+    #[test]
+    fn a_filled_line_band_outlined_in_another_line_style_has_no_series_paint() {
+        let tags = HashMap::from([(NodeId(2), 0)]);
+        let outline = StrokeLayer::new(Paint::solid(Color::BLACK), FILLED_LINE_OUTLINE_WIDTH);
+        for (what, style, held) in [
+            ("round caps", StrokeLayer { cap: LineCap::Round, ..outline.clone() }, false),
+            ("bevel joins", StrokeLayer { join: LineJoin::Bevel, ..outline.clone() }, false),
+            ("a miter limit of 1", StrokeLayer { miter_limit: 1.0, ..outline.clone() }, false),
+            ("a miter limit of 4", StrokeLayer { miter_limit: 4.0, ..outline }, true),
+        ] {
+            assert_eq!(series_paints(&stroked_marks(&[Some(style)]), &tags, true, true).is_some(), held, "{what}");
+        }
     }
 
     /// A series group that is hidden, see-through or in another blending mode is not drawn again so.
