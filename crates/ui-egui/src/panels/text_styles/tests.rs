@@ -194,6 +194,20 @@ fn auto_leading_style_marks_only_real_overrides() {
     assert!(!overridden(&mut app, Kind::Char, "Automatic"), "no override after clearing");
 }
 
+/// Type in a style whose file stores a size as a whole number shows no override until its size
+/// changes.
+#[test]
+fn a_whole_number_in_a_style_is_no_override() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let id = app.run("text.create", json!({"x": 10, "y": 40, "text": "Hi", "size": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    for (size, expected) in [(20, false), (21, true)] {
+        let style = textstyles::StyleAttrs { attrs: json!({ "size": size }).as_object().unwrap().clone(), ..Default::default() };
+        assert_eq!(has_overrides(&app, Kind::Char, &style), expected, "{size}");
+    }
+}
+
 /// An imported style gives the PostScript name of its font, or null for none.
 #[test]
 fn a_style_with_a_font_selector_marks_only_real_overrides() {
@@ -880,6 +894,41 @@ fn selection_tool_styles_reach_every_frame_of_the_story() {
         app.run("edit.undo", json!({})).unwrap();
         assert!(overridden(&mut app, kind, "Plain"), "{what} Styles: undo brings the override back");
     }
+}
+
+/// After Select All in an empty threaded story, a click on a character style sets it on every frame. At a caret in the
+/// same empty frame a click sets nothing.
+#[test]
+fn clicking_a_character_style_after_select_all_sets_an_empty_story() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+    app.run("file.new", json!({"width": 900, "height": 300})).unwrap();
+    for name in ["Body", "Caption"] {
+        app.run("charStyle.new", json!({"name": name, "attrs": {"size": 26}})).unwrap();
+    }
+    let area = json!({"x": 10, "y": 10, "text": "Text", "size": 12, "area": {"width": 150, "height": 60}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 60]})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 0, "caret": 0}));
+    app.run("select.all", json!({})).unwrap();
+    super::super::character::text_key(&mut app, vectorcraft_tools::ToolKey::Delete, vectorcraft_tools::Mods::default());
+    end_typing(&mut app);
+    app.run("select.all", json!({})).unwrap();
+    assert_eq!(text_editing(&app), Some((NodeId(a), 0, 0)), "the edited frame is empty");
+    let names = |app: &VectorcraftApp| [a, b].map(|id| frame_style_names(app, Kind::Char, id));
+
+    let mut panel = Panel::new(app, |app, ui| show(app, ui, Kind::Char));
+    panel.click("Body");
+    let body = [vec![Some("Body".to_string())], vec![Some("Body".to_string())]];
+    assert_eq!(names(&panel.app()), body, "every frame takes the style");
+
+    panel.app().session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 0, "caret": 0}));
+    panel.frame();
+    panel.click("Caption");
+    assert_eq!(names(&panel.app()), body, "a click at a caret sets nothing");
 }
 
 /// The panel menus' Load Character Styles… (Load Paragraph Styles…) add that kind of style from

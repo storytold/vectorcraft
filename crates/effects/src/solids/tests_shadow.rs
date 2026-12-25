@@ -355,7 +355,7 @@ fn the_shadow_cast_from_the_solids_drawn_is_the_shadow_of_solids_built_for_it() 
                     members(&n, "").unwrap()
                 } else {
                     let (path, rule) = profile(&n).unwrap();
-                    vec![Profile { path, rule, items: solid_paint_sources(&n).1, opacity: 1.0, scopes: vec![] }]
+                    vec![Profile::new(path, rule, solid_paint_sources(&n).1)]
                 };
                 let (drawn, _) = art_for(None, &n, std::slice::from_ref(fx), &shapes, Build::Vector, false, &mut None).unwrap();
                 let p = crate::merged_params(&fx.id, &fx.params);
@@ -376,7 +376,7 @@ fn a_stroke_left_out_of_the_art_casts_no_shadow() {
     for id in [EXTRUDE, INFLATE] {
         let n = stroked_square(1, 0.0, 1.0);
         let (path, rule) = profile(&n).unwrap();
-        let shapes = [Profile { path, rule, items: solid_paints(&n), opacity: 1.0, scopes: vec![] }];
+        let shapes = [Profile::new(path, rule, solid_paints(&n))];
         let p = crate::merged_params(id, &json!({"shadow": true}));
         let (parts, bounds) = solid_parts(&shapes, union_bounds(&shapes).unwrap());
         let mut built: Vec<Option<SolidFaces>> =
@@ -439,7 +439,7 @@ fn cast_parts(n: &Node) -> [(Vec<f32>, String); 2] {
         members(n, "").unwrap()
     } else {
         let (path, rule) = profile(n).unwrap();
-        vec![Profile { path, rule, items: solid_paint_sources(n).1, opacity: 1.0, scopes: vec![] }]
+        vec![Profile::new(path, rule, solid_paint_sources(n).1)]
     };
     let p = crate::merged_params(&fx.id, &fx.params);
     let (_, built) = surfaces_for(None, n, fx, &shapes, true).unwrap();

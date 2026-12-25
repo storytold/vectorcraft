@@ -205,17 +205,39 @@ fn ids_json(ids: &[NodeId]) -> Value {
     json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() })
 }
 
+/// Moves the ends of `t`'s ruby spans to where the text before them is now. `moved` holds places in
+/// the text, each as its byte offset before and after the text was rewritten, in order. An end
+/// between two of them keeps its distance from the first.
+fn move_ruby(t: &mut TextObject, moved: &[(usize, usize)]) {
+    let to_new = |v: usize| {
+        let k = moved.partition_point(|&(old, _)| old <= v).saturating_sub(1);
+        moved.get(k).map_or(v, |&(old, new)| new + (v - old.min(v)))
+    };
+    for span in &mut t.ruby {
+        (span.start, span.end) = (to_new(span.start), to_new(span.end));
+    }
+    t.normalize_ruby();
+}
+
 /// Rewrite every run of the given text objects with `f(run text, its byte offset in the text
-/// object, state)`. The state starts afresh for each object, except that a frame given right after
+/// object, state, resized)`. `f` adds to `resized` the end of each character whose length in bytes
+/// it changes, as its offset in the run before and after, so that ruby stays over its characters.
+/// The state starts afresh for each object, except that a frame given right after
 /// the frame before it in a threaded story goes on with that frame's state, so the frames of a story
 /// in thread order read as one text (#8521). `before`, the text read ahead of the first object, sets
 /// the state it starts with and is not rewritten. When no run changes, the document and its undo
 /// history stay as they are.
-fn edit_runs<S: Default>(s: &mut Session, label: &str, ids: &[NodeId], before: &str, f: impl Fn(&str, usize, &mut S) -> String) -> Result<usize> {
+fn edit_runs<S: Default>(
+    s: &mut Session,
+    label: &str,
+    ids: &[NodeId],
+    before: &str,
+    f: impl Fn(&str, usize, &mut S, &mut Vec<(usize, usize)>) -> String,
+) -> Result<usize> {
     super::overprint::edit_counted(s, label, |d| {
         let mut changed = 0;
         let mut st = S::default();
-        f(before, 0, &mut st);
+        f(before, 0, &mut st, &mut vec![]);
         // Rewriting runs leaves the threads and the kinds of type as they are. The first object
         // follows none, so only the stories of the others are looked up.
         let links = match ids {
@@ -231,15 +253,20 @@ fn edit_runs<S: Default>(s: &mut Session, label: &str, ids: &[NodeId], before: &
             }
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
             let mut any = false;
-            let mut at = 0;
+            let (mut at, mut new_at) = (0, 0);
+            let mut moved = vec![(0, 0)];
             for r in t.runs.iter_mut() {
-                let start = at;
+                let (start, new_start) = (at, new_at);
                 at += r.text.len();
                 // Inline graphics are art, not characters to rewrite.
                 if r.inline.is_some() {
+                    new_at += r.text.len();
                     continue;
                 }
-                let n = f(&r.text, start, &mut st);
+                let mut resized = vec![];
+                let n = f(&r.text, start, &mut st, &mut resized);
+                moved.extend(resized.into_iter().map(|(old, new)| (start + old, new_start + new)));
+                new_at += n.len();
                 if n != r.text {
                     r.text = n;
                     any = true;
@@ -247,6 +274,9 @@ fn edit_runs<S: Default>(s: &mut Session, label: &str, ids: &[NodeId], before: &
             }
             if any {
                 changed += 1;
+                if moved.len() > 1 {
+                    move_ruby(t, &moved);
+                }
                 refresh_bounds(t);
             }
         }
@@ -310,7 +340,7 @@ fn change_case(s: &mut Session, p: &Value) -> Result<Value> {
     // The first call reads `before`, which only sets the state.
     let seeding = std::cell::Cell::new(true);
     let grown = std::cell::Cell::new(0isize);
-    edit_runs::<CaseState>(s, "Change Case", &ids, &before, |text, start, st| {
+    edit_runs::<CaseState>(s, "Change Case", &ids, &before, |text, start, st, resized| {
         let seed = seeding.replace(false);
         if !st.started {
             st.started = true;
@@ -319,11 +349,10 @@ fn change_case(s: &mut Session, p: &Value) -> Result<Value> {
         let mut out = String::with_capacity(text.len());
         for (i, c) in text.char_indices() {
             let changes = !seed && range.is_none_or(|(a, b)| (a..b).contains(&(start + i)));
+            let was = out.len();
             let mut put = |cased: &mut dyn Iterator<Item = char>| {
                 if changes {
-                    let was = out.len();
                     out.extend(cased);
-                    grown.set(grown.get() + (out.len() - was) as isize - c.len_utf8() as isize);
                 } else {
                     out.push(c);
                 }
@@ -353,6 +382,11 @@ fn change_case(s: &mut Session, p: &Value) -> Result<Value> {
                         st.sentence = true;
                     }
                 }
+            }
+            let (length, new_length) = (c.len_utf8(), out.len() - was);
+            if new_length != length {
+                grown.set(grown.get() + new_length as isize - length as isize);
+                resized.push((i + length, out.len()));
             }
             st.prev = Some(c);
         }
@@ -741,14 +775,7 @@ fn smart_punctuation(s: &mut Session, p: &Value) -> Result<Value> {
                 changed += 1;
                 // Each ruby end moves with the text before it; an end inside a character keeps its
                 // distance from the last place recorded before it.
-                let to_new = |v: usize| {
-                    let k = moved.partition_point(|&(old, _)| old <= v).saturating_sub(1);
-                    moved.get(k).map_or(v, |&(old, new)| new + (v - old.min(v)))
-                };
-                for span in &mut t.ruby {
-                    (span.start, span.end) = (to_new(span.start), to_new(span.end));
-                }
-                t.normalize_ruby();
+                move_ruby(t, &moved);
                 refresh_bounds(t);
             }
         }

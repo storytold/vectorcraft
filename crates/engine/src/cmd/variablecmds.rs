@@ -899,7 +899,10 @@ fn apply_dataset(s: &mut Session, name: &str) -> Result<Value> {
                     true
                 }),
                 // Swap the linked file; keep the object's bounds. A missing path skips.
-                (VariableKind::Image, DataValue::Image(path)) => links::set_image_from_path(d, id, path, doc_path.as_deref()).is_ok(),
+                (VariableKind::Image, DataValue::Image(path)) => match links::set_image_from_path(d, id, path, doc_path.as_deref()) {
+                    Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+                    set => set.is_ok(),
+                },
                 (VariableKind::Graph, DataValue::Graph(csv)) => super::graph::apply_csv(d, id, csv).is_ok(),
                 _ => false,
             };

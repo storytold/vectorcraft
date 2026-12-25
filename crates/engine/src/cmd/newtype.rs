@@ -69,8 +69,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({ "attrs": *chosen }));
     }
     let plain = plain(s)?;
-    let kept = if reset { Arc::default() } else { chosen.clone() };
     let before = with_stored_char_attrs(&plain, &chosen, ID)?;
+    let kept = if reset { Arc::default() } else { chosen.clone() };
     let mut style = if reset { plain.clone() } else { before.clone() };
     // New type is made at its own size: its points are the document's.
     change.localize(&TextObject::point(Point::ZERO, "", style.clone()), ID)?;

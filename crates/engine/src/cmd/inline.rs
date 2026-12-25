@@ -28,18 +28,30 @@ pub fn specs() -> Vec<CommandSpec> {
 /// symbol's type before the type that shows that symbol inline). `last` is the document the last
 /// refresh left resolved, with what it measured: when nothing the inline art depends on changed
 /// since, only the layer trees that differ from its own are checked
-/// ([`Document::resolve_inline_art_since`]). Returns what this refresh measured, or `None` when
-/// neither document has symbols and nothing was checked.
+/// ([`Document::resolve_inline_art_since`]). The composite fonts of `d` are lent when they are not
+/// those of `before`: the fonts an edit brings are registered after the command. Returns what this
+/// refresh measured, or `None` when neither document has symbols and nothing was checked.
 pub(crate) fn refresh(last: Option<&Resolved>, before: &Document, d: &mut Document) -> Option<InlineMeasured> {
     if before.symbols.is_empty() && d.symbols.is_empty() {
         return None;
     }
+    let _fonts = (d.composite_fonts[..] != before.composite_fonts[..])
+        .then(|| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
     #[cfg(test)]
     let last = last.filter(|_| !FULL_PASS.get());
     let pass = d.resolve_inline_art_since(last.map(|(doc, m)| (&**doc, m)), &mut refresh_bounds);
     #[cfg(test)]
     PASSES.with(|p| p.borrow_mut().push((pass.partial, pass.changed.clone())));
     Some(pass.measured)
+}
+
+/// A copy of `d` to measure type with before an edit ends: the type in its symbols is laid out around
+/// the symbols it shows inline, each symbol after those. The symbols of `d` are left to the
+/// [`refresh`] at the end of the edit, which also finds the ones whose text wrap changed.
+pub(crate) fn symbols_sized(d: &Document) -> Document {
+    let mut sized = d.clone();
+    sized.resolve_symbols_inline_art_with(&mut refresh_bounds);
+    sized
 }
 
 /// A document a [`refresh`] left resolved, and what that refresh measured.
@@ -85,7 +97,7 @@ fn insert_inline(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (mut a, mut b) = range(len)?;
     let symbol = match str_param(p, "symbol") {
-        Some(n) if doc.symbols.iter().any(|s| s.name == n) => n.to_string(),
+        Some(n) if doc.symbols.iter().any(|s| s.name == n) => doc.base_symbol(n).to_string(),
         Some(n) => return Err(bad(C, format!("no symbol named `{n}`"))),
         None if p.get("symbol").is_some_and(|v| !v.is_null()) => return Err(bad(C, "`symbol` must be a symbol name")),
         None => current_symbol(doc).ok_or_else(|| EngineError::Other("the document has no symbols".into()))?,
