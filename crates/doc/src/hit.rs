@@ -542,14 +542,15 @@ const LIVE_KEPT: usize = 4;
 
 /// Most size the evaluations [`live_art`] keeps on one thread add up to ([`art_size`]), and the
 /// shapes [`image_paint`] keeps (each shape and its path elements). Art larger than this is not
-/// kept.
-const LIVE_KEPT_SIZE: usize = 250_000;
+/// kept. [`Node::evaluated_clip`] keeps as much of its own.
+pub(crate) const LIVE_KEPT_SIZE: usize = 250_000;
 
-/// The size of `art` for [`LIVE_KEPT_SIZE`]: its objects and the anchors of their paths.
-fn art_size(art: &[Node]) -> usize {
+/// The size of `art` for [`LIVE_KEPT_SIZE`]: its objects and the anchors they store
+/// ([`Node::own_anchors`]).
+pub(crate) fn art_size(art: &[Node]) -> usize {
     let mut size = 0usize;
     for n in art {
-        n.walk(&mut |c| size = size.saturating_add(1 + c.path_data().map_or(0, |p| p.anchor_count())));
+        n.walk(&mut |c| size = size.saturating_add(1 + c.own_anchors()));
     }
     size
 }
@@ -1946,8 +1947,7 @@ fn placed_blend(n: &Node) -> Option<Rc<PlacedBlend>> {
     });
     let placed = Rc::new(PlacedBlend { node: placed, transforms });
     // The blend as stored and its placed copy, keys and spine.
-    let spine = spec.spine.as_ref().map_or(0, |s| s.subpaths.iter().map(|sp| sp.anchors.len()).sum::<usize>());
-    let size = art_size(std::slice::from_ref(n)).saturating_add(spine).saturating_mul(2);
+    let size = art_size(std::slice::from_ref(n)).saturating_mul(2);
     if size <= LIVE_KEPT_SIZE {
         PLACED.with_borrow_mut(|kept| {
             while kept.len() >= PLACED_KEPT || kept.iter().map(|e| e.2).sum::<usize>().saturating_add(size) > LIVE_KEPT_SIZE {

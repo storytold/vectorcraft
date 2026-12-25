@@ -87,18 +87,29 @@ fn expand_with(children: &[Arc<Node>], reserve: Option<&dyn Fn(usize) -> bool>, 
     out
 }
 
-/// Reserve the members, raised copies and their clips before expanding.
+/// Reserve the members, raised copies and their clips before expanding, with the anchors of each
+/// area that clips where the placement budget counts them.
 pub(crate) fn expand_bounded(
     children: &[Arc<Node>],
     reserve: impl FnOnce(usize) -> bool,
     budget: Option<&dyn Fn(usize) -> bool>,
 ) -> Option<Vec<Node>> {
     let cost = children.iter().fold(0usize, |total, child| {
-        let member = child.count_with_masks();
-        let raised = if child.visible { tier_areas(child).count() } else { 0 };
-        total.saturating_add(member).saturating_add(raised.saturating_mul(member.saturating_add(2)))
+        let areas = area_anchors(child);
+        // The expansion's members and copies do not keep the child's own areas.
+        let member = crate::live::placement_size(child).saturating_sub(areas);
+        let (raised, clips) = if child.visible { (tier_areas(child).count(), areas) } else { (0, 0) };
+        total.saturating_add(member).saturating_add(raised.saturating_mul(member.saturating_add(2))).saturating_add(clips)
     });
     reserve(cost).then(|| expand_budgeted(children, budget))
+}
+
+/// The anchors of the Intertwine areas of `n`, where the placement budget counts anchors (0 otherwise).
+pub(crate) fn area_anchors(n: &Node) -> usize {
+    if !crate::live::placement_counts_anchors() {
+        return 0;
+    }
+    tier_areas(n).fold(0, |total, (_, area)| total.saturating_add(area.anchor_count()))
 }
 
 /// `n` without its Intertwine areas (the expansion is plain art).
