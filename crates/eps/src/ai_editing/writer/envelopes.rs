@@ -383,15 +383,10 @@ impl Writer<'_> {
     /// ([`Self::take_objects`]).
     pub(super) fn write_envelope(&mut self, record: &Record, n: &Node, xy: Xy) -> bool {
         let NodeKind::Envelope { content, editing, .. } = &n.kind else { return false };
-        // These definitions outlive a failed envelope write. Write them before taking the marks
-        // for the envelope's temporary art so each rollback can restore its own text and warnings.
-        for child in content {
-            vectorcraft_doc::swatches::walk_with_masks(child, &mut |node| {
-                if let NodeKind::SymbolInstance { symbol, .. } = &node.kind {
-                    self.define_symbol(symbol);
-                }
-            });
-        }
+        // These definitions, those that the envelope's own mask asks for included, outlive a failed
+        // envelope write. Write them before taking the marks for the envelope's temporary art so each
+        // rollback can restore its own text and warnings.
+        self.define_asked_symbols(n);
         let start = self.body.len();
         let (state, gs, charges, bound, assets) = (self.state, self.gs, self.charges(), self.bound.len(), self.asset_order.len());
         let (outlined, texts, warnings) = (self.outlined, self.texts.written(), self.warnings.len());
