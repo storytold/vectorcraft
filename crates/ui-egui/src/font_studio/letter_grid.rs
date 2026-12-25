@@ -87,6 +87,8 @@ pub(super) struct Letters {
     error: Option<&'static str>,
     /// The letter selected in the grid.
     selected: Option<char>,
+    /// Whether the user selected a letter since the active artboard became active.
+    picked: bool,
     /// A letter selected from outside the grid, which the keys start from once the grid has shown it.
     start: Option<char>,
     /// The active artboard the selection follows.
@@ -103,11 +105,15 @@ struct Followed {
     board: u32,
     /// The letter of the artboard; `None` where it has none, or none that was read yet.
     character: Option<char>,
-    /// The letter that was selected when the selection last followed the artboard.
-    selected: Option<char>,
 }
 
 impl Letters {
+    /// Takes the letter that the grid has selected. One that differs from the last is the user's.
+    fn select(&mut self, selected: Option<char>) {
+        self.picked |= selected != self.selected;
+        self.selected = selected;
+    }
+
     /// Selects the letter of the active artboard `board` when another artboard became active, or when the artboard has
     /// another letter and the user has selected none since.
     fn follow(&mut self, board: Option<u32>) {
@@ -120,12 +126,12 @@ impl Letters {
         if last.is_some_and(|followed| followed.character == character) {
             return;
         }
-        let kept = last.map(|followed| followed.selected).filter(|selected| *selected != self.selected);
-        if kept.is_none() && character.is_some() {
+        self.picked &= last.is_some();
+        if !self.picked && character.is_some() {
             self.selected = character;
             self.start = character;
         }
-        self.followed = Some(Followed { board, character, selected: kept.unwrap_or(self.selected) });
+        self.followed = Some(Followed { board, character });
     }
 }
 
@@ -157,8 +163,12 @@ pub(super) fn update(studio: &mut Studio, app: &mut VectorcraftApp, ctx: &egui::
     }
     let Some(state) = app.session.active().filter(|state| studio.uid == Some(state.uid)) else { return };
     let key = Key::of(studio, state);
-    if studio.letters.read.as_ref() == Some(&key) {
+    // Preview reads the letters again after a job that found none, although nothing changed.
+    let again = studio.letters.requested && studio.letters.error.is_some();
+    if studio.letters.read.as_ref() == Some(&key) && !again {
         studio.letters.requested = false;
+        // A change that was taken back no longer waits. The same change later starts a new pause.
+        studio.letters.changed = None;
         return;
     }
     if inline && studio.letters.read.is_some() && !studio.letters.requested {
@@ -279,7 +289,7 @@ impl Contents<'_> {
             find(&entries, *character).map_or_else(|| Tile::new(character.to_string()), |entry| tile(lang, st.uid, side, entry, read))
         });
         let selected = selection.lead.or(before);
-        self.s.letters.selected = selected;
+        self.s.letters.select(selected);
         let grid = out.response.response.id;
         if painted(ui) && ui.memory(|memory| memory.has_focus(grid)) {
             // The selected letter scrolls into view in place of the whole grid. One under the pointer stays there for a
@@ -661,6 +671,27 @@ mod tests {
         assert!(panel.shows("Letter x"));
     }
 
+    /// A change that is taken back before it is read does not shorten the pause of the same change made again.
+    #[test]
+    fn a_change_made_again_waits_for_its_own_pause() {
+        let mut panel = window(&["A"]);
+        let set = |panel: &mut Panel, sequence: &str| {
+            panel.app().ui.font_studio.as_mut().unwrap().sequence = sequence.into();
+            panel.frame();
+        };
+        let running = |panel: &Panel| panel.app().ui.font_studio.as_ref().is_some_and(|studio| studio.letters.running.is_some());
+        set(&mut panel, "b");
+        set(&mut panel, "");
+        panel.advance(WAIT * 1.2);
+        set(&mut panel, "b");
+        assert!(!running(&panel), "the second change has just begun");
+        panel.advance(WAIT * 1.2);
+        panel.frame();
+        assert!(running(&panel));
+        settle_preview(&mut panel);
+        assert!(panel.shows("Letter b"));
+    }
+
     /// The letters keep their places while the drawing is read for the first time.
     #[test]
     fn the_grid_has_its_size_before_the_letters_are_read() {
@@ -777,7 +808,7 @@ mod tests {
         let letter = |character, artboard| Letter { character, artboard, drawn: false, art: None };
         let mut letters = Letters::default();
         letters.follow(Some(7));
-        letters.selected = Some('z');
+        letters.select(Some('z'));
         letters.shown = read(vec![letter('A', 7)]);
         letters.follow(Some(7));
         assert_eq!((letters.selected, letters.start), (Some('z'), None));
@@ -787,6 +818,15 @@ mod tests {
         letters.shown = read(vec![letter('A', 7), letter('C', 8)]);
         letters.follow(Some(8));
         assert_eq!((letters.selected, letters.start), (Some('C'), Some('C')), "the artboard has another letter");
+        // Back on the letter of the artboard, the selection is still the user's.
+        letters.start = None;
+        letters.select(Some('z'));
+        letters.select(Some('C'));
+        letters.shown = read(vec![letter('A', 7), letter('D', 8)]);
+        letters.follow(Some(8));
+        assert_eq!((letters.selected, letters.start), (Some('C'), None), "the user selected C");
+        letters.follow(Some(7));
+        assert_eq!((letters.selected, letters.start), (Some('A'), Some('A')), "another artboard became active again");
     }
 
     /// With a character sequence no artboard can be added, and the window says why.
@@ -913,6 +953,27 @@ mod tests {
             settle_preview(&mut panel);
             assert!(panel.shows(note), "{sequence}: {:?}", panel.texts());
         }
+    }
+
+    /// Preview reads the letters again after a job that was lost, without a change of the drawing or the settings.
+    #[test]
+    fn preview_reads_the_letters_again_after_a_lost_job() {
+        const LOST: &str = "The letters could not be read.";
+        let mut panel = studio_with_jobs(Arc::new(craft::host::InlineJobs));
+        settle_preview(&mut panel);
+        let (uid, ticket) = (panel.app().session.active().unwrap().uid, Arc::new(()));
+        let key = {
+            let mut app = panel.app();
+            let letters = &mut app.ui.font_studio.as_mut().unwrap().letters;
+            letters.running = Some(ticket.clone());
+            letters.read.clone().unwrap()
+        };
+        finish(&mut panel.app(), uid, &ticket, key, Err(LOST));
+        settle_preview(&mut panel);
+        assert!(panel.shows(LOST), "nothing asked for another read yet");
+        panel.click("Preview");
+        settle_preview(&mut panel);
+        assert!(!panel.shows(LOST) && panel.shows("1 of 62 letters drawn"), "{:?}", panel.texts());
     }
 
     /// A grid without a selected letter scrolls into view when it takes the focus.
