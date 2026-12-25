@@ -723,6 +723,81 @@ fn edit_color_group_with_a_null_removes_that_swatch() {
     assert!(s.execute("swatch.editGroup", &json!({"group": "Mine", "colors": ["#ff0000", "nope"]})).is_err());
 }
 
+/// A session with the global swatch "Ink" (red) and two tint swatches of it: "Ink 70%", ungrouped,
+/// and "Ink 40%", in the group "Inks" ahead of its base.
+fn ink_group() -> Session {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#ff0000", "global": true}));
+    run(&mut s, "swatch.new", json!({"swatch": "Ink", "tint": 70}));
+    run(&mut s, "swatch.new", json!({"swatch": "Ink", "tint": 40}));
+    run(&mut s, "swatch.newGroup", json!({"name": "Inks", "swatches": ["Ink 40%", "Ink"]}));
+    assert_eq!(names(&s, Some("Inks")), ["Ink 40%", "Ink"]);
+    s
+}
+
+fn swatch_paint(s: &Session, name: &str) -> Paint {
+    doc(s).swatch(name).unwrap().paint.clone()
+}
+
+/// `swatch.editGroup` gives each swatch the color at its place: a tint swatch given the color it
+/// has keeps it, unlinked, when its base takes another color. A tint swatch outside the group and
+/// art linked to the base follow the base.
+#[test]
+fn edit_color_group_keeps_the_color_given_to_a_tint_swatch() {
+    let mut s = ink_group();
+    let art = rect_filled(&mut s, json!({"swatch": "Ink", "tint": 40}));
+    let ink_tint = |color: Color, tint: f32| Paint::Solid { color: color.tinted(tint), swatch: Some("Ink".into()), tint };
+    let (red, blue) = (Color::from_hex("#ff0000").unwrap(), Color::from_hex("#0000ff").unwrap());
+    let own = red.tinted(0.4);
+    assert_eq!(swatch_paint(&s, "Ink 40%"), ink_tint(red, 0.4));
+    let key = vectorcraft_color::recolor::ColorKey::of(&own).to_string();
+    let before = doc(&s).clone();
+    let undo = undo_len(&s);
+    let r = run(&mut s, "swatch.editGroup", json!({"group": "Inks", "colors": [key, "#0000ff"]}));
+    assert_eq!(swatch_paint(&s, "Ink 40%"), Paint::solid(own), "the group shows the colors given");
+    assert_eq!(swatch_paint(&s, "Ink"), Paint::solid(blue));
+    assert_eq!(swatch_paint(&s, "Ink 70%"), ink_tint(blue, 0.7), "a tint swatch outside the group follows");
+    assert_eq!(fill(&s, art), ink_tint(blue, 0.4), "linked art follows");
+    assert_eq!(r["relinked"], 2, "the art and the ungrouped tint swatch");
+    assert_eq!(undo_len(&s), undo + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(*doc(&s), before);
+}
+
+/// A base that is not global changes no linked art, and its tint swatch keeps the color given to it
+/// the same way: a later edit of the base leaves it alone.
+#[test]
+fn edit_color_group_unlinks_a_tint_swatch_of_a_base_that_is_not_global() {
+    let mut s = ink_group();
+    let art = rect_filled(&mut s, json!({"swatch": "Ink", "tint": 40}));
+    let painted = fill(&s, art);
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).swatch_mut("Ink").unwrap().global = false;
+    let own = swatch_paint(&s, "Ink 40%").color().unwrap();
+    let key = vectorcraft_color::recolor::ColorKey::of(&own).to_string();
+    run(&mut s, "swatch.editGroup", json!({"group": "Inks", "colors": [key, "#0000ff"]}));
+    assert_eq!(swatch_paint(&s, "Ink 40%"), Paint::solid(own));
+    assert_eq!(fill(&s, art), painted, "art of a base that is not global stays");
+    run(&mut s, "swatch.edit", json!({"name": "Ink", "global": true, "color": "#00ff00"}));
+    assert_eq!(swatch_paint(&s, "Ink 40%"), Paint::solid(own));
+}
+
+/// A tint swatch of a rewritten group keeps its link while its base keeps its color, and loses it,
+/// not its color, when its base is removed.
+#[test]
+fn edit_color_group_unlinks_a_tint_swatch_only_when_its_base_changes() {
+    let mut s = ink_group();
+    let tint = swatch_paint(&s, "Ink 40%");
+    let own = tint.color().unwrap();
+    let key = vectorcraft_color::recolor::ColorKey::of(&own).to_string();
+    // A new color added to the group rewrites it without a change to the base.
+    run(&mut s, "swatch.editGroup", json!({"group": "Inks", "colors": [key, "#ff0000", "#00ff00"]}));
+    assert_eq!(names(&s, Some("Inks")).len(), 3);
+    assert_eq!(swatch_paint(&s, "Ink 40%"), tint, "still linked to its base");
+    run(&mut s, "swatch.editGroup", json!({"group": "Inks", "colors": [key, null, "#00ff00"]}));
+    assert!(doc(&s).swatch("Ink").is_none());
+    assert_eq!(swatch_paint(&s, "Ink 40%"), Paint::solid(own));
+}
+
 #[test]
 fn unused_leaves_out_linked_colours_gradients_and_patterns_in_use() {
     let mut s = session();

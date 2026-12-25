@@ -1728,8 +1728,10 @@ impl GroupEdit {
 /// are added as new swatches and swatches past the end are removed. With `colors_only`, a swatch
 /// that is not a color (a gradient, pattern or None swatch) keeps its place and paint and takes no
 /// entry of `colors`, which go to the group's color swatches in order. Paints linked to its global
-/// swatches follow (a removed swatch's are unlinked); `rename` renames the group. A built-in swatch
-/// (None, Registration) it would change or remove is refused.
+/// swatches follow (a removed swatch's are unlinked), except a tint swatch of the group: it shows
+/// the color `colors` gives it, without its link when its base's new color would change it.
+/// `rename` renames the group. A built-in swatch (None, Registration) it would change or remove is
+/// refused.
 pub(super) fn rewrite_group(
     d: &mut Document,
     group: &str,
@@ -1782,20 +1784,36 @@ pub(super) fn rewrite_group(
             }
         }
     }
-    let mut swatches = Vec::with_capacity(kept.len());
-    for (mut w, c) in kept {
-        if let Some(c) = c
+    // The colors that links to the changed swatches that are not global show, first of a name, where
+    // no global swatch and none outside the group has it.
+    let global: HashSet<String> = kept.iter().filter(|(w, _)| w.global).map(|(w, _)| w.name.clone()).collect();
+    let mut plain: HashMap<String, Color> = HashMap::new();
+    for (w, c) in &mut kept {
+        if let Some(c) = *c
             && w.paint.color() != Some(c)
         {
             // A tint swatch becomes a colour of its own.
             w.paint = Paint::solid(c);
+            // Art linked to a Lab spot shows it as the Spot Colors options say.
+            let shown = d.linked_color(c, w.spot);
             if w.global {
-                // Art linked to a Lab spot shows it as the Spot Colors options say.
-                relinks.push(Relink { from: w.name.clone(), to: w.name.clone(), color: Some(d.linked_color(c, w.spot)), keep: true });
+                relinks.push(Relink { from: w.name.clone(), to: w.name.clone(), color: Some(shown), keep: true });
+            } else if !global.contains(&w.name) && d.swatch(&w.name).is_none() {
+                plain.entry(w.name.clone()).or_insert(shown);
             }
         }
-        swatches.push(w);
     }
+    // A tint swatch given the color it has keeps it: it becomes a color of its own when its base
+    // takes a color that would change it.
+    for (w, c) in &mut kept {
+        if let Some(c) = *c
+            && let Some((base, tint)) = w.tint_of()
+            && relinks.iter().filter(|r| r.from == base).filter_map(|r| r.color).chain(plain.get(base).copied()).any(|n| n.tinted(tint) != c)
+        {
+            w.paint = Paint::solid(c);
+        }
+    }
+    let mut swatches: Vec<Swatch> = kept.into_iter().map(|(w, _)| w).collect();
     let mut free = d.free_swatch_names();
     free.insert(&name);
     swatches.iter().for_each(|w| free.insert(&w.name));
