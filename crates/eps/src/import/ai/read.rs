@@ -129,7 +129,9 @@
 //!   gradients are. Files of versions 10 to 13 write `a b c d tx ty /TransformMatrix` instead,
 //!   the matrix taking the symbol's art to the canvas (y down, art space's origin at the canvas
 //!   point the template box gives); in a symbol's art, it takes the art to that symbol's space.
-//!   Its hide and lock come before it (`Xw`, `A`) and its transparency (`Xy`) after it.
+//!   Its hide and lock come before it (`Xw`, `A`) and its transparency (`Xy`) after it. A dynamic
+//!   symbol's instance keeps its changes to the symbol's parts in the dictionary after it
+//!   ([`dynamic`]).
 //!
 //! Sections the reader doesn't need (styles, filters) are skipped; type, instances of symbols it
 //! can't read, fills with a pattern it can't read, placed files without a preview and operators
@@ -162,6 +164,7 @@ mod assets;
 mod containers;
 mod directives;
 mod document;
+mod dynamic;
 mod graph;
 mod legacy_object;
 mod masks;
@@ -192,13 +195,13 @@ pub(crate) use perspective::{scale_perspective, take_plane};
 pub(crate) use raster::with_image_limits;
 pub(crate) use types::BLEND_BUDGET;
 pub(crate) use types::MAX_NODES;
-pub(crate) use types::TYPE_STYLE_UNREAD;
 use types::{
     BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope, Place, PlacedTail, Raster,
     SymbolHead, UnreadMarks,
 };
 #[cfg(test)]
 pub use types::{GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
+pub(crate) use types::{INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
 pub use types::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PlacedEps, PlacedPage, STYLES_UNREAD, TypeLeftPlain};
 #[cfg(test)]
 pub(crate) use types::{blend_looks, unread_lookups};
@@ -212,6 +215,8 @@ pub(crate) use directives::symbol_art_member;
 pub(crate) use types::MAX_SYMBOLS;
 // The `.ai` writer writes the Asset Export collection within these.
 pub(crate) use assets::{MAX_ARTS as MAX_ASSET_ARTS, MAX_ASSETS, MAX_MEMBERS as MAX_ASSET_MEMBERS, MAX_TAGGED as MAX_ASSET_TAGGED};
+// And Objects on Path groups under this name, within these.
+pub(crate) use on_path::{MAX_IDS as MAX_ON_PATH_IDS, MAX_RECORDS as MAX_ON_PATH_RECORDS, MAX_TAGGED as MAX_ON_PATH_TAGGED, NAME as ON_PATH_NAME};
 
 /// What the editing data holds: the document of its art, and where its art space is.
 #[derive(Debug)]
@@ -313,6 +318,9 @@ pub struct Structure {
     /// ink (their stops are unlinked), or a placed file that shows only its preview, which may lack
     /// mixed inks. Only the notes of the file's own page report them.
     pub mixed_inks: bool,
+    /// The strokes of the outlines of lines on the file's page (`graphics::Out::line_strokes`): none
+    /// until the importer sets them.
+    pub line_strokes: HashMap<NodeId, Arc<Node>>,
     pub warnings: Vec<String>,
 }
 
@@ -792,6 +800,8 @@ struct Reader<'a> {
     /// The art boxes (symbol space) of symbols read, by their name in the file, once measured for
     /// an instance that comes in as the page draws it.
     symbol_art_bounds: HashMap<String, Option<Rect>>,
+    /// The objects with ids in the art of the symbols read, by the symbol's name in the document.
+    symbol_parts: HashMap<String, dynamic::Parts>,
     /// The symbol list's names, in the Symbols panel's order (`%AI24_BeginSymbolList`).
     symbol_list: Option<Vec<String>>,
     /// The symbols read were checked for instances of symbols the file doesn't have.
@@ -1224,6 +1234,7 @@ impl<'a> Reader<'a> {
             symbol_taken: HashSet::new(),
             symbol_suffix: HashMap::new(),
             symbol_art_bounds: HashMap::new(),
+            symbol_parts: HashMap::new(),
             symbol_list: None,
             symbols_checked: false,
             symbol: None,

@@ -1642,6 +1642,9 @@ impl Writer<'_> {
                     NodeKind::Group { children: baked, .. } if self.member_styles => baked,
                     _ => children,
                 };
+                if orig.extras().objects_on_path.is_some() {
+                    self.warn(super::on_path::ON_PATH);
+                }
                 let at_q = self.state;
                 self.line(if *clip { "q" } else { "u" });
                 if *clip {
@@ -1762,6 +1765,7 @@ impl Writer<'_> {
             brushed: self.brush_set.live_written,
             taken_out: self.taken_out.len(),
             images_left_out: self.warnings.iter().any(|w| w == super::images::IMAGE_DATA),
+            on_path: self.on_path_mark(),
         }
     }
 
@@ -1778,9 +1782,11 @@ impl Writer<'_> {
         let mut lines = self.body.split_off(start.body);
         lines.push_str(part);
         // An image that didn't fit twice may fit once; a definition written since keeps its warning.
-        if !start.images_left_out && self.definition_objects == start.charges.kept_objects {
+        let defines = self.definition_objects != start.charges.kept_objects;
+        if !start.images_left_out && !defines {
             self.warnings.retain(|w| w != super::images::IMAGE_DATA);
         }
+        self.on_path_back(start.on_path, defines);
         self.give_back(start.charges, &lines);
         self.left_out = start.charges.left_out;
         self.bound.truncate(bound);
@@ -1905,6 +1911,8 @@ struct StyleStart {
     taken_out: usize,
     /// A copy of an image had been left out, with the warning ([`super::images::IMAGE_DATA`]).
     images_left_out: bool,
+    /// The Objects on Path groups ([`super::on_path`]).
+    on_path: super::on_path::OnPathMark,
 }
 
 /// What a gradient mesh, blend or envelope is written live with ([`Writer::live_art`]): the mesh
@@ -1972,27 +1980,24 @@ fn panel_reads(g: &GraphicStyle, text: &str, parsed: &mut Parsed) -> bool {
         && same_appearance(&read.appearance, &g.appearance)
 }
 
-/// Does `n`, or a shown object in it, have a stroke that paints, and with `alone` no fill that does?
-/// A hidden member takes no part in a Pathfinder effect.
-fn holds_stroked_art(n: &Node, alone: bool) -> bool {
+/// Does `n`, or a shown object in it, have a stroke that paints and no fill that does? A hidden
+/// member takes no part in a Pathfinder effect.
+fn holds_stroke_only_art(n: &Node) -> bool {
     if let NodeKind::Group { children, .. } = &n.kind {
-        return children.iter().any(|c| c.visible && holds_stroked_art(c, alone));
+        return children.iter().any(|c| c.visible && holds_stroke_only_art(c));
     }
     let paints = |fill: bool| n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(_)) == fill && vectorcraft_effects::paints(i));
-    paints(false) && !(alone && paints(true))
+    paints(false) && !paints(true)
 }
 
-/// Does a visible Pathfinder effect on group `n` take in strokes ([`holds_stroked_art`]) that an app
-/// may leave out when it draws the effect again: Divide or Outline art drawn by its strokes alone,
-/// or Trim, Merge or Crop any stroke? The edges that an Outline before one of them leaves are
-/// drawn by their strokes alone.
+/// Does a visible Divide or Outline effect on group `n` take in art drawn by its strokes alone
+/// ([`holds_stroke_only_art`]), which an app may leave out when it draws the effect again? The edges
+/// that an Outline before one of them leaves are drawn by their strokes alone. Trim, Merge and Crop
+/// remove any strokes, so they lose none.
 fn may_lose_strokes(n: &Node) -> bool {
     let cuts = |e: &Effect| matches!(e.id.as_str(), "pathfinder.divide" | "pathfinder.outline");
-    let drops = |e: &Effect| matches!(e.id.as_str(), "pathfinder.trim" | "pathfinder.merge" | "pathfinder.crop");
     let visible = || n.appearance.effects.iter().filter(|e| e.visible);
-    visible().skip_while(|e| e.id != "pathfinder.outline").skip(1).any(|e| cuts(e) || drops(e))
-        || (visible().any(cuts) && holds_stroked_art(n, true))
-        || (visible().any(drops) && holds_stroked_art(n, false))
+    visible().skip_while(|e| e.id != "pathfinder.outline").skip(1).any(cuts) || (visible().any(cuts) && holds_stroke_only_art(n))
 }
 
 /// Does the reader read object `n` written with style text `text` as it is: a path or compound
@@ -2004,10 +2009,10 @@ fn may_lose_strokes(n: &Node) -> bool {
 /// The reader takes such an image's Warp where it draws as its drawn look. A path or compound path
 /// keeps its own fill rule, which the reader takes from the object and not from the style. A group
 /// gives its Pathfinder effects no strokes that an app may leave out when it draws them again
-/// ([`may_lose_strokes`]): Trim, Merge and Crop remove strokes, and Divide and Outline can leave out
-/// the pieces of art with no fill, as the filter's `ExtractUnpainted` is on, the value the reader
-/// reads. Type takes any style without Pathfinder effects that has a fill, a stroke or an effect,
-/// with its characters where the style has them. `parsed` holds the texts already parsed.
+/// ([`may_lose_strokes`]): Divide and Outline can leave out the pieces of art with no fill, as the
+/// filter's `ExtractUnpainted` is on, the value the reader reads. Type takes any style without
+/// Pathfinder effects that has a fill, a stroke or an effect, with its characters where the style
+/// has them. `parsed` holds the texts already parsed.
 fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
     let Some(st) = parsed.get(text) else { return false };
     // The object is painted with its gradient fill, wherever in the stack it is ([`Writer::styled_outline`]).
