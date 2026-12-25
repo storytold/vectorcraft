@@ -145,7 +145,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Placement Options",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected ones), preserve?: transforms|bounds (default)|fileDimensions|fit|fill, align?: topLeft|top|topRight|left|center (default)|right|bottomLeft|bottom|bottomRight (where the new art sits; not for bounds), clip?: false (clip it to the old bounds where it is larger)} how a file read again (links.relink, links.update) takes each image's place: transforms keeps its scale (relative to each file's 100% size), rotation and position; bounds stretches it into the old bounds; fileDimensions puts it at 100%, unrotated; fit and fill scale it proportionally to fit inside or cover the old bounds. Without options → {ids, placement} (the images read, and the placement of the first); else one undo step → {ids, placement}",
+            "{ids?: [image or placed document ids] (default: the selected ones), preserve?: transforms|bounds (default)|fileDimensions|fit|fill, align?: topLeft|top|topRight|left|center (default)|right|bottomLeft|bottom|bottomRight (where the new art sits; not for bounds), clip?: false (clip it to the old bounds where it is larger)} how a file read again (links.relink, links.update) takes each image's place: transforms keeps its scale (relative to each file's 100% size), rotation and position; bounds stretches it into the old bounds; fileDimensions puts it at 100%, unrotated; fit and fill scale it proportionally to fit inside or cover the old bounds. Without options → {ids, placement, mixed?: [the options, of preserve, align and clip, that differ between the images]} (the images read, and the placement of the first); else one undo step → {ids, placement}",
             has_doc,
             placement_options
         ),
@@ -5269,8 +5269,9 @@ fn placement_options(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = with_brush_art(&st.doc);
     let ids =
         ids_param(p, "ids", C)?.unwrap_or_else(|| st.selection.objects.iter().copied().filter(|id| placement_of(&doc, *id).is_some()).collect());
-    if let Some(id) = ids.iter().find(|id| placement_of(&doc, **id).is_none()) {
-        return Err(bad(C, format!("object {} is not an image or a linked file", id.0)));
+    let mut placements = Vec::with_capacity(ids.len());
+    for id in &ids {
+        placements.push(placement_of(&doc, *id).ok_or_else(|| bad(C, format!("object {} is not an image or a linked file", id.0)))?);
     }
     if ids.is_empty() {
         return Err(bad(C, "select the images, or pass ids"));
@@ -5288,10 +5289,20 @@ fn placement_options(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_bool().ok_or_else(|| bad(C, "clip must be true or false"))?),
     };
-    let first = ids.first().and_then(|id| placement_of(&doc, *id)).unwrap_or_default();
+    let first = placements.first().copied().unwrap_or_default();
     drop(doc);
     if preserve.is_none() && align.is_none() && clip.is_none() {
-        return Ok(json!({ "ids": ids_json(&ids), "placement": placement_json(first) }));
+        let mut r = json!({ "ids": ids_json(&ids), "placement": placement_json(first) });
+        let options = [
+            ("preserve", placements.iter().any(|o| o.preserve != first.preserve)),
+            ("align", placements.iter().any(|o| o.align != first.align)),
+            ("clip", placements.iter().any(|o| o.clip != first.clip)),
+        ];
+        let mixed: Vec<&str> = options.into_iter().filter(|(_, differs)| *differs).map(|(name, _)| name).collect();
+        if !mixed.is_empty() {
+            r["mixed"] = json!(mixed);
+        }
+        return Ok(r);
     }
     let set = |o: &mut PlacementOptions| {
         o.preserve = preserve.unwrap_or(o.preserve);

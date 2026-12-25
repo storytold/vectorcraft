@@ -607,6 +607,25 @@ fn a_relinked_file_follows_the_placement_options() {
     );
 }
 
+/// Read without options, `links.placementOptions` names the options that differ between the images. An option set for
+/// all of them is no longer named, and the others keep each image's own value.
+#[test]
+fn placement_options_name_the_options_that_differ() {
+    let dir = Folder::new("placement-mixed");
+    let pic = dir.file("photo.png");
+    write(&pic, &png(600, 300, RED));
+    let mut s = session();
+    let (a, b) = (place(&mut s, &pic).0, place(&mut s, &pic).0);
+    let read = |s: &mut Session| run(s, "links.placementOptions", json!({"ids": [a, b]}));
+    assert!(read(&mut s).get("mixed").is_none(), "the images have the same options");
+    run(&mut s, "links.placementOptions", json!({"ids": [a], "preserve": "fit", "align": "topLeft"}));
+    run(&mut s, "links.placementOptions", json!({"ids": [b], "preserve": "fill", "align": "bottomRight", "clip": true}));
+    let first = json!({"preserve": "fit", "align": "topLeft", "clip": false});
+    assert_eq!(read(&mut s), json!({"ids": [a, b], "placement": first, "mixed": ["preserve", "align", "clip"]}));
+    run(&mut s, "links.placementOptions", json!({"ids": [a, b], "preserve": "transforms"}));
+    assert_eq!(read(&mut s)["mixed"], json!(["align", "clip"]));
+}
+
 #[test]
 fn placement_options_read_set_and_round_trip() {
     let dir = Folder::new("placement");

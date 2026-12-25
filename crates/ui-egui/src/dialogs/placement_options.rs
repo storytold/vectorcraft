@@ -4,7 +4,9 @@
 //!
 //! Fields: `preserve` (transforms|bounds|fileDimensions|fit|fill), `align` (0-8, row by row from
 //! the top left) and `clip`. OK runs `links.placementOptions` with them and the `ids` the dialog
-//! opened on (by default the selected Links rows): one undo step.
+//! opened on (by default the selected Links rows): one undo step. A field the images differ in is
+//! mixed, and OK leaves it as it is in each image until it is set. With Bounds, OK leaves `align`
+//! and `clip` as they are.
 
 // PLAN: assumed craft_ui paths for ParamDialog, ParamKind, Param, DialogFields, FieldValue, HostedParamDialog and Label.
 use craft::ui::contract::Bind;
@@ -31,14 +33,18 @@ pub(crate) const ALIGN: [&str; 9] = ["topLeft", "top", "topRight", "left", "cent
 /// The centre, for a name `ALIGN` does not list.
 const CENTRE: usize = 4;
 /// Bounds stretches the art into the old bounds: with it there is nothing to align or clip.
-const FREE: [&str; 4] = ["transforms", "fileDimensions", "fit", "fill"];
+const BOUNDS: &str = "bounds";
+/// The key without a row that holds [`BOUNDS`], which `preserve` is compared with.
+const NOT_FREE: &str = "__bounds";
 
+/// The rows. The alignment and the clip take input unless Preserve is Bounds: while it is mixed, at least one image has
+/// them to set.
 fn params() -> Vec<Param> {
     let options = PRESERVE.iter().map(|(value, label)| ((*value).to_owned(), Label::from(tl!(label).to_owned()))).collect();
     vec![
         Param::new("preserve", tl!("Preserve:"), ParamKind::choice(options, Some("transforms".into()))),
-        exact_reference_param("align", tl!("Alignment:")).enabled_when_in("preserve", FREE),
-        Param::new("clip", tl!("Clip to Bounding Box"), ParamKind::bool(false)).enabled_when_in("preserve", FREE),
+        exact_reference_param("align", tl!("Alignment:")).enabled_when_differs("preserve", NOT_FREE),
+        Param::new("clip", tl!("Clip to Bounding Box"), ParamKind::bool(false)).enabled_when_differs("preserve", NOT_FREE),
     ]
 }
 
@@ -60,6 +66,10 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         ("align", FieldValue::Int(align as i64)),
         ("clip", FieldValue::Bool(placement["clip"].as_bool().unwrap_or(false))),
     ]);
+    for option in r["mixed"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        fields.set_mixed(option);
+    }
+    fields.set(NOT_FREE, FieldValue::Text(BOUNDS.to_owned()));
     fields.set(OPENING, FieldValue::Json(json!({"uid": source.0, "reverts": source.1, "historyRestores": source.2, "ids": ids})));
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let dialog = HostedParamDialog::new(&ctx, KEY, fields, |fields| {
@@ -80,14 +90,21 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         if Some(active.history_restores) != opening["historyRestores"].as_u64() {
             return Err(tl!("Reopen Placement Options after Undo, Redo or a canceled edit.").to_owned());
         }
-        let align = f.int("align").and_then(|i| usize::try_from(i).ok()).and_then(|i| ALIGN.get(i).copied());
-        // Bounds has nothing to align: with it, OK leaves out an alignment that is not an index.
-        if align.is_none() && f.text("preserve").is_none_or(|preserve| FREE.contains(&preserve)) {
-            return Err(tl!("Pick an alignment point.").to_owned());
+        // A mixed field is absent from the answer, and each image keeps its own value.
+        let mut params = json!({ "ids": opening["ids"] });
+        let preserve = f.text("preserve");
+        if let Some(preserve) = preserve {
+            params["preserve"] = json!(preserve);
         }
-        let mut params = json!({ "ids": opening["ids"], "preserve": f.text("preserve"), "clip": f.bool("clip").unwrap_or(false) });
-        if let Some(align) = align {
-            params["align"] = json!(align);
+        // Bounds has nothing to align or clip: with it, each image keeps the alignment and the clip it has.
+        if preserve != Some(BOUNDS) {
+            if f.contains("align") {
+                let align = f.int("align").and_then(|i| usize::try_from(i).ok()).and_then(|i| ALIGN.get(i));
+                params["align"] = json!(align.ok_or_else(|| tl!("Pick an alignment point.").to_owned())?);
+            }
+            if let Some(clip) = f.bool("clip") {
+                params["clip"] = json!(clip);
+            }
         }
         app.run(CMD, params).map(|_| ())
     })
