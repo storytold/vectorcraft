@@ -2043,7 +2043,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             .filter_map(|(id, hidden)| Some((id, shown_colors(d, d.node(id)?), hidden)))
             .collect();
         map.converted.set(false);
-        let changed = keeping_series_paint(d, &ids, |d| Ok(Recolor::with_links(scope, &f, &lf).run(d, &ids)))?;
+        let changed = keeping_series_paint(d, &ids, |d| Recolor::with_links(scope, &f, &lf).run(d, &ids))?;
         let edit = group.map(|g| super::swatch::rewrite_group(d, g, &new, true, rename, C)).transpose()?;
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(C, e))?;
         // Rewriting the group's swatches can change the colors of art linked to them, left out or

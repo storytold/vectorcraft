@@ -147,7 +147,7 @@ fn object_fx(n: &Node, containers: bool) -> bool {
 /// Marks, Vector Halftone or copies paint its own, and not when one of those fills and strokes with
 /// raster effects paints through art made from `n` rather than on its path.
 pub fn casts_alone(n: &Node, rows: usize) -> bool {
-    if effects::has_crop_marks(n) || effects::addons::halftone::has_halftone(n) || effects::outer_effects(n).len() != n.appearance.effects.len() {
+    if effects::has_crop_marks(n) || effects::addons::halftone::has_halftone(n) || effects::copies_carry_raster(n) {
         return false;
     }
     let on_path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !has_object_fx(n);

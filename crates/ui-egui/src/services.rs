@@ -80,9 +80,9 @@ pub struct Services {
     /// The pen the host reads itself (tablet APIs the window system doesn't route): the same
     /// handle the host installs for the framework's pointer feed ([`crate::stylus::share_pen`]).
     pub pen: Option<PenSource>,
-    /// Told whether the active tool reads an airbrush pen's finger wheel (Windows: the host opens
-    /// the tablet driver's Wintab context only while it does). Without it nothing is told.
-    pub stylus_wheel: Option<Box<dyn FnMut(bool)>>,
+    /// Told what the active tool takes from a pen (Windows: the host opens the tablet driver's
+    /// Wintab context only while the tool takes what the context reads). Without it nothing is told.
+    pub pen_use: Option<Box<dyn FnMut(crate::stylus::PenUse)>>,
     pub read: Option<ReadFn>,
     pub open_reader: Option<OpenReaderFn>,
     /// Read at most a number of bytes from a file (desktop). A file with a size limit is read one

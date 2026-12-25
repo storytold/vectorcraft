@@ -253,6 +253,11 @@ pub(super) struct ArtStyle {
     /// instance, a pattern that names none, a color that isn't read) or has
     /// no `Xd`. `None` for a style with filters, whose paint is [`Self::items`].
     pub one_paint: Option<Result<Vec<StyleItem>, ()>>,
+    /// One of its fills or strokes overprints (`1 O`, `1 R`), which its items don't say.
+    pub overprint: bool,
+    /// Its opacity and mask, or those of one of its items, define the knockout shape, which
+    /// [`Self::transparency`] and [`Self::looks`] don't say.
+    pub knockout_shape: bool,
 }
 
 impl ArtStyle {
@@ -380,6 +385,10 @@ struct Filter {
     dash: Option<Dash>,
     /// `stroke fill Xd`.
     paints: (bool, bool),
+    /// The stroke's `R` and the fill's `O`.
+    overprint: (bool, bool),
+    /// The fifth number of its `Xy`: its opacity and mask define the knockout shape.
+    knockout_shape: bool,
     gradient: bool,
     /// The gradient's swatch and angle (`Bg`).
     gradient_of: Option<(Option<String>, f64)>,
@@ -427,6 +436,8 @@ impl Default for Filter {
             miter: 10.0,
             dash: None,
             paints: (false, false),
+            overprint: (false, false),
+            knockout_shape: false,
             gradient: false,
             gradient_of: None,
             pattern: None,
@@ -440,6 +451,13 @@ impl Default for Filter {
             xy_group: None,
             data: None,
         }
+    }
+}
+
+impl Filter {
+    /// Does a fill or stroke it turns on overprint?
+    fn overprints(&self) -> bool {
+        (self.paints.0 && self.overprint.0) || (self.paints.1 && self.overprint.1)
     }
 }
 
@@ -570,6 +588,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap
                 st.named.extend(one.paint.named.iter().cloned());
                 st.simple_pattern_fill = one.fill_pattern.is_some() && (!one.xd || one.paint.paints.1);
                 st.pattern_stroke = one.stroke_unread && one.paint.stroke_pattern.is_some() && (!one.xd || one.paint.paints.0);
+                (st.overprint, st.knockout_shape) = (one.paint.overprints(), one.paint.knockout_shape);
                 st.one_paint = Some(one.items());
             }
             styles.insert(name, st);
@@ -891,6 +910,8 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) -> Option<O
                 (f.stroke, f.stroke_pattern) = (Some(p), None);
             }
         }
+        "O" => f.overprint.1 = last == Some(1.0),
+        "R" => f.overprint.0 = last == Some(1.0),
         "w" => f.width = last.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(f.width),
         "J" => {
             f.cap = match last.map(|v| v as i64) {
@@ -939,6 +960,7 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) -> Option<O
                     _ => Knockout::Off,
                 };
                 f.xy_group = Some((rest.first().is_some_and(|v| *v != 0.0), knockout));
+                f.knockout_shape = rest.get(2).is_some_and(|v| *v != 0.0);
             }
         }
         // `flag (name) x y angle length a b c d tx ty Bg`.
@@ -2143,7 +2165,13 @@ fn affine(p: &serde_json::Value) -> bool {
 }
 
 fn style(filters: &[Filter]) -> ArtStyle {
-    let mut st = ArtStyle { named: filters.iter().flat_map(|f| f.named.iter().cloned()).collect(), plain: true, ..ArtStyle::default() };
+    let mut st = ArtStyle {
+        named: filters.iter().flat_map(|f| f.named.iter().cloned()).collect(),
+        plain: true,
+        overprint: filters.iter().any(Filter::overprints),
+        knockout_shape: filters.iter().any(|f| f.knockout_shape),
+        ..ArtStyle::default()
+    };
     let Some(root) = filters.iter().position(|f| f.parent.is_none()) else { return st };
     let mut b = Builder { filters, plain: true };
     let chained = filters[root].compound && filters[root].name == CHAIN;

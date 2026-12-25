@@ -1126,6 +1126,7 @@ impl<'a> Reader<'a> {
         match o.ty.as_str() {
             "ArtDictionary" => {
                 let envelope = o.get("AIDeformOptionsKey").is_some();
+                self.dynamic_entries(&o);
                 self.art_dictionary(&o);
                 let before = self.envelope_art.take();
                 if envelope {
@@ -2066,8 +2067,8 @@ fn rename_uses(node: &mut Node, names: &HashMap<String, String>, depth: usize) {
     }
 }
 
-/// Whether a symbol instance's dictionary carries appearance of its own (a dynamic symbol's
-/// edits), which isn't read.
+/// Whether a symbol instance's own record carries appearance of its own (a dynamic symbol's edits).
+/// Only changes in the art dictionary after it are read ([`Reader::instance_changes`]).
 fn overrides(o: &Obj) -> bool {
     const KEYS: [&str; 5] = [
         "AI19SymbolAppearanceMap",

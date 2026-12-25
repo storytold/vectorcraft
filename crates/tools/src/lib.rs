@@ -438,6 +438,12 @@ pub trait Tool: Send {
     fn reads_wheel(&self, _cx: &ToolContext) -> bool {
         false
     }
+    /// Does a stroke the tool draws now take anything a pen reports besides its place: its pressure,
+    /// tilt, bearing, rotation or finger wheel? A host that has to open a tablet interface of its own
+    /// to read a pen opens it only while this is so.
+    fn reads_pen(&self) -> bool {
+        false
+    }
     /// Is the tool waiting for work it runs on another thread (the planar map of a large selection
     /// for the Shape Builder and the Live Paint Bucket, a Shape Builder merge of one)? It
     /// highlights nothing under the pointer until a map is done. While this holds, the desktop app

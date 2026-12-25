@@ -705,9 +705,10 @@ impl Mapper {
         let mut out = TextOut::default();
         if dx.is_empty() {
             let mut text = whole;
-            let laid = vectorcraft_text::layout(db, &text);
+            let (laid, ink) = vectorcraft_text::layout_and_ink(db, &text);
             text.xf = base * Affine::translate((0.0, drop));
             text.cached_bounds = Some(laid.bounds);
+            text.cached_ink = Some((laid.bounds, ink));
             if background.is_some() {
                 // How far one line's glyphs reach each way, and the sum of their advances, its
                 // trailing blanks included.
@@ -853,6 +854,7 @@ impl Mapper {
             at += span;
             text.xf = line.base * Affine::translate((start, line.drop + down));
             text.cached_bounds = Some(laid.bounds);
+            text.cached_ink = Some((laid.bounds, vectorcraft_effects::preview::laid_out_ink(&laid, &text)));
             // An underline or strikethrough runs on across the space an advance leaves before
             // the next piece, or after the line's last character, as one bar per piece from where
             // its own bars end.

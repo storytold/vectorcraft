@@ -96,6 +96,7 @@ pub mod repeater_shapes;
 pub mod repeater_sources;
 pub mod repeater_template;
 pub mod resample;
+pub mod segment_length;
 pub mod selection;
 pub mod separated;
 pub mod setup;

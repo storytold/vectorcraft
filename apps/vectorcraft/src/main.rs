@@ -82,6 +82,7 @@ mod windows_display_size;
 mod windows_explorer_icons;
 mod windows_stylus;
 mod windows_symbol_chars;
+mod windows_tablet;
 mod windows_wintab;
 mod xwayland;
 
@@ -1102,6 +1103,8 @@ fn main() -> std::process::ExitCode {
                     .frame(decision);
                 let mut services = services(winit_window.clone());
                 let (pen, wayland_reader) = start_pen(&winit_window);
+                #[cfg(all(windows, not(target_vendor = "win7")))]
+                windows_tablet::start(&winit_window, ctx);
                 #[cfg(target_os = "linux")]
                 let caps_lock = caps_lock::watch(winit_window.as_ref());
                 let spec = vectorcraft_ui_egui::stylus::share_pen(spec, &mut services, pen);

@@ -326,6 +326,51 @@ fn planar_cmyk_tiffs_open_and_place_with_their_inks() {
     assert!(image::load_from_memory(&blob.bytes).is_ok(), "the image decoder reads the stored image");
 }
 
+/// A CMYK TIFF is refused as too large when there isn't enough memory for its samples: it isn't
+/// placed as RGB, without its inks. So are its bytes, stored as they are, and the samples of one
+/// with alpha. With the memory each needs, it opens.
+#[test]
+fn a_cmyk_tiff_without_the_memory_for_its_inks_is_refused() {
+    use vectorcraft_doc::cmyk::with_image_room;
+    let channels = [vec![255u16, 0, 12, 0, 40, 9], vec![0, 255, 34, 0, 50, 8], vec![0, 0, 56, 0, 60, 7], vec![0, 0, 78, 255, 70, 6], vec![128; 6]];
+    let inks = |planar| hand_tiff(5, 8, &[], planar, &channels[..4]);
+    let alpha = |planar| hand_tiff(5, 8, &[2], planar, &channels);
+    let turned = |planar| tiff_oriented(&inks(planar), 6, false, None);
+    let whole = inks(false).len();
+    // (what, the file, the bytes of its largest buffer, are its inks kept?): 6 pixels of 4 inks, or of
+    // 4 inks and alpha.
+    let cases = [
+        ("chunky", inks(false), whole, true),
+        ("planar", inks(true), 24, true),
+        ("chunky, turned", turned(false), 24, true),
+        ("planar, turned", turned(true), 24, true),
+        ("chunky, alpha", alpha(false), 30, false),
+        ("planar, alpha", alpha(true), 30, false),
+    ];
+    for (what, file, need, kept) in cases {
+        for room in [need - 1, 1] {
+            let e = with_image_room(room, || raster_image(&file)).err().unwrap_or_else(|| panic!("{what}: read with {room} bytes"));
+            assert_eq!(e.to_string(), "the image is too large to read", "{what}: {room} bytes");
+        }
+        let read = with_image_room(need, || raster_image(&file)).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(read.blob.is_cmyk(), kept, "{what}: its inks");
+    }
+}
+
+/// A fax TIFF is refused as too large to draw when there isn't enough memory for its gray or its
+/// RGBA pixels.
+#[test]
+fn a_fax_tiff_without_the_memory_for_its_pixels_is_too_large() {
+    use vectorcraft_doc::cmyk::with_image_room;
+    let file = group3_tiff(2, 0, 7);
+    let (gray, rgba) = (70 * 7, 70 * 7 * 4);
+    for room in [gray - 1, rgba - 1] {
+        let e = with_image_room(room, || raster_image(&file)).err().expect("refused");
+        assert_eq!(e.to_string(), "an image of 70 × 7 pixels is too large to draw", "{room} bytes");
+    }
+    assert!(with_image_room(rgba, || raster_image(&file)).is_ok());
+}
+
 /// A 70 × 7 picture, `true` for black: a white row and a black row (runs past 63 take a make-up
 /// code), then runs of several lengths.
 fn fax_picture() -> Vec<Vec<bool>> {
