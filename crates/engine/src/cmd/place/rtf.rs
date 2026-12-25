@@ -770,9 +770,9 @@ impl Reader {
         let dest = self.group.dest;
         self.items += usize::from(dest == Dest::Body);
         match dest {
-            Dest::Body if self.left_out() => {}
             // A line feed written as an escape: each `\n` of the text ends a paragraph.
-            Dest::Body if c == '\n' => self.end_paragraph(),
+            Dest::Body if c == '\n' => self.paragraph_mark(),
+            Dest::Body if self.left_out() => {}
             Dest::Body => {
                 self.cell_tab();
                 self.push(c);
@@ -854,10 +854,10 @@ impl Reader {
     }
 
     /// A paragraph mark or the end of a table row. A hidden or deleted one takes the number or bullet
-    /// of a list item without other text with it.
+    /// of a list item without other text with it, unless it is part of the number itself.
     fn paragraph_mark(&mut self) {
         self.finish_bytes();
-        if self.group.dest == Dest::Body && self.left_out() {
+        if self.group.dest == Dest::Body && self.left_out() && !self.group.marker {
             self.joined = true;
             if let Some(m) = self.marker.take() {
                 self.flow.spans.truncate(m.spans);
@@ -1246,6 +1246,14 @@ impl Reader {
         s
     }
 
+    /// Ends the note and the fields the text read last is in, which a file cut short leaves open.
+    fn cut_short(&mut self) {
+        self.finish_bytes();
+        let last = self.stack.iter().chain([&self.group]).filter_map(|g| g.field).max();
+        self.fields_left_out |= last == Some(self.items);
+        self.end_note();
+    }
+
     /// The document's text, then its footnotes and endnotes, then the headers and footers of the
     /// file's `bytes`, without blank paragraphs at the end of each, with each paragraph's attributes
     /// and the warnings [`import`] gives.
@@ -1258,9 +1266,7 @@ impl Reader {
                 ),
             )
         };
-        // A file cut short can end inside a note.
-        self.finish_bytes();
-        self.end_note();
+        self.cut_short();
         let headers = if self.full { Flow::default() } else { self.place_headers(bytes) };
         if self.numbers > text::MAX_TEXT {
             return Err(bad(cmd, format!("the RTF file has too many note numbers to place as type (at most {} MB)", text::MAX_TEXT >> 20)));
@@ -1552,6 +1558,13 @@ mod tests {
             (r"a\par{\deleted{\listtext\pard\plain 1.\tab}b\par}c", "a\nc", vec![accepted]),
             (r"a\par{\listtext\pard\plain 1.\tab}{\deleted b\par}{\listtext 2.\tab}c", "a\n2.\tc", vec![accepted]),
             (r"a\cell{\pntext 1.\tab}{\deleted b\par}c\cell\row", "a\tc", vec![accepted]),
+            // A mark written as an escaped line feed.
+            (r"{\listtext 1.\tab}{\deleted b\'0a}c", "c", vec![accepted]),
+            (r"{\listtext 1.\tab}{\v b\u10?}{\listtext 2.\tab}c", "2.\tc", vec![]),
+            (r"{\listtext 1.\tab}b{\deleted\'0a}{\listtext 2.\tab}c", "1.\tbc", vec![accepted]),
+            // One in the number is not the item's.
+            (r"{\listtext 1.{\v\'0a}\tab}b", "1.\tb", vec![]),
+            (r"{\listtext 1.{\deleted\par}\tab}b", "1.\tb", vec![accepted]),
             // It stays with an item that has other text, a cell, or a mark.
             (r"{\listtext 1.\tab}b{\deleted c\par}d", "1.\tbd", vec![accepted]),
             (r"{\listtext 1.}{\deleted b}\cell{\deleted\par}c", "1.\tc", vec![accepted]),

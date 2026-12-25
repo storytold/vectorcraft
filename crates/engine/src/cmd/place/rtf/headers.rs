@@ -258,8 +258,7 @@ impl Reader {
             ..Reader::default()
         };
         r.read(bytes.get(h.start..h.end).unwrap_or_default());
-        r.finish_bytes();
-        r.end_note();
+        r.cut_short();
         r
     }
 
@@ -501,6 +500,18 @@ mod tests {
             r"a{\field{\*\fldinst X}{\fldrslt{\v h}}}{\field{\*\fldinst X}{\fldrslt{\pict 00}}}{\field{\*\fldinst X}{\fldrslt{\*\shppict{\pict 00}}}}b",
         ] {
             check(body, "ab", &[]);
+        }
+        // A file cut short in a field, also in one of a note or a header.
+        for (rtf, text, warnings) in [
+            (r"{\rtf1 a{\field{\*\fldinst PAGE", "a", vec![fields]),
+            (r"{\rtf1 a{\field{\*\fldinst PAGE}{\fldrslt b", "ab", vec![]),
+            (r"{\rtf1 a{\footnote x{\field{\*\fldinst PAGE", "a\nx", vec![fields]),
+            (r"{\rtf1 a{\header h{\field{\*\fldinst PAGE", "a\nh", vec![PLACED, fields]),
+        ] {
+            let (story, given) = import(rtf.as_bytes(), "file.place").unwrap();
+            let placed: String = story.runs.iter().map(|r| r.text.as_str()).collect();
+            assert_eq!(placed, text, "{rtf}");
+            assert_eq!(given, warnings, "{rtf}");
         }
     }
 
