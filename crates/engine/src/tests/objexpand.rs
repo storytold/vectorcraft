@@ -1549,7 +1549,9 @@ fn the_tiles_of_an_overprinting_pattern_fill_overprint() {
         let (clip, tiles) = clip_parts(&g);
         let painted: Vec<bool> = tiles.iter().filter_map(|t| t.appearance.fill()).map(|f| f.overprint).collect();
         assert!(!painted.is_empty() && painted.iter().all(|o| *o == marked), "overprint {overprint}, blends {blends}: {painted:?}");
-        assert!(clip.appearance.items.is_empty(), "the clipping path paints nothing");
+        // A clipping path keeps a fill and a stroke row of None.
+        let clip_paints = clip.appearance.items.iter().filter(|i| !i.paint().is_none()).count();
+        assert_eq!(clip_paints, 0, "the clipping path paints nothing");
         assert_eq!(g.isolate, !marked, "overprint {overprint}, blends {blends}");
     }
 }
@@ -1602,6 +1604,8 @@ fn overprinting_tiles_with_a_symbol_stay_isolated() {
     let id = pattern_rect(&mut s, Rect::new(25.0, 25.0, 85.0, 65.0), false);
     run(&mut s, "attributes.set", json!({"ids": [id.0], "overprintFill": true}));
     let mark = run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 6, "height": 6}))["id"].as_u64().unwrap();
+    // New art takes the pattern fill, and a pattern can't hold a symbol that is filled with the same pattern.
+    run(&mut s, "paint.setFill", json!({"ids": [mark], "color": "#00ff00"}));
     run(&mut s, "transparency.set", json!({"ids": [mark], "blend": "multiply"}));
     run(&mut s, "symbol.new", json!({"ids": [mark], "name": "Mark"}));
     let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
