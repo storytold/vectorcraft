@@ -1465,17 +1465,25 @@ fn member_effects_reach(symbols: &SymbolBoxes, n: &Node, bent: bool, baked: bool
     members.iter().filter(|c| c.visible).map(|c| member_reach(symbols, c, bent, baked || holds_baking(c))).fold(0.0, f64::max)
 }
 
-/// [`member_effects_reach`] of one object, `c`. An object with visible effects is measured with
-/// everything in it ([`cull_bounds`]), so only the outermost ones are. With `bent`, the effects of
+/// Has `n` a visible effect of its own, or on a fill or stroke of its own that draws
+/// ([`effects::draws_effects`])?
+fn has_visible_effects(n: &Node) -> bool {
+    let visible = |fx: &[Effect]| fx.iter().any(|e| e.visible);
+    visible(&n.appearance.effects) || n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && visible(item_effects(i)))
+}
+
+/// [`member_effects_reach`] of one object, `c`. An object with visible effects, on itself or on its
+/// fills and strokes ([`has_visible_effects`]), is measured with everything in it ([`cull_bounds`]),
+/// so only the outermost ones are. With `bent`, the effects of
 /// the Intertwine groups in `c`, which draw only in an envelope, count too
 /// ([`with_bent_intertwines`], [`bent_art_reach`]). With `baked`, the layers in such an object whose
 /// Preview is off are measured in Preview ([`with_layers_in_preview`]).
 fn member_reach(symbols: &SymbolBoxes, c: &Node, bent: bool, baked: bool) -> f64 {
-    let shown = if baked && c.appearance.effects.iter().any(|e| e.visible) { with_layers_in_preview(c) } else { None };
+    let shown = if baked && has_visible_effects(c) { with_layers_in_preview(c) } else { None };
     let c = shown.as_ref().unwrap_or(c);
     match &c.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => 0.0,
-        _ if c.appearance.effects.iter().any(|e| e.visible) => {
+        _ if has_visible_effects(c) => {
             let (shown, left) = with_bent_intertwines(symbols, c, bent, baked);
             past_box(cull_bounds(symbols, &shown), c.visual_bounds_with(symbols)) + left
         }

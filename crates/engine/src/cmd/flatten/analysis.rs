@@ -657,7 +657,9 @@ impl Scratch {
     }
 
     /// [`Self::report`] when `n` is a group or layer whose appearance could not be baked before an
-    /// envelope bent it.
+    /// envelope bent it. It counts wherever the group or layer paints, also when a single stroke in it
+    /// is at fault: its effects and its own fills and strokes then apply to the bent art instead of
+    /// bending with it, which puts every member in the wrong place.
     fn report_failed_container(&mut self, n: &Node, output: Option<OutlineOutput<'_>>) {
         let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
         if container && !self.preserve_strokes && !self.preparing && self.failed_bakes.contains(&n.id) {
@@ -4705,6 +4707,46 @@ mod tests {
         let envelope = arched(&mut sc.doc, vec![placed], EnvelopeOptions { distort_linear_gradients: true, ..options });
         sc.plain(&envelope);
         assert_eq!(sc.outline_error.take().map(|e| e.to_string()).as_deref(), Some(crate::cmd::pathops::OUTLINE_TOO_COMPLEX));
+    }
+
+    /// A stroke too complex to outline leaves the effect of the group that holds it unbaked, so the
+    /// other art in the group is out of place as well: a region that holds only that art reports it.
+    /// Without an effect on the group, only the region with the stroke does.
+    #[test]
+    fn plain_envelopes_report_a_group_that_could_not_be_baked_wherever_it_paints() {
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::live::EnvelopeOptions;
+
+        let options = EnvelopeOptions { distort_appearance: true, ..Default::default() };
+        // The stroke is at the left end of the envelope's art and a square at its right end.
+        let halves = [Rect::new(-1000.0, -1000.0, 95.0, 1000.0), Rect::new(95.0, -1000.0, 1000.0, 1000.0)];
+        for moves in [false, true] {
+            let mut d = Document::new(400.0, 400.0);
+            let mut path = craft_geom::BezPath::new();
+            for _ in 0..2048 {
+                path.move_to((2.0, 2.0));
+                path.line_to((3.0, 2.0));
+                path.line_to((3.0, 3.0));
+            }
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0);
+            look.stroke_mut().unwrap().profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+            let dense = Node::path(d.alloc_id(), PathData::from_bezpath(&path), look);
+            let inner = arched(&mut d, vec![dense], options);
+            let far = black_square(&mut d, Rect::new(200.0, 2.0, 210.0, 10.0));
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(inner), Arc::new(far)]);
+            if moves {
+                group.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 6.0}), visible: true });
+            }
+            let envelope = arched(&mut d, vec![group], options);
+            let source = d.clone();
+            let mut sc = Scratch::new(d, Default::default());
+            for (region, reports) in halves.iter().zip([true, moves]) {
+                sc.plain_in(&envelope, Some(OutlineOutput::new(std::slice::from_ref(region), &source, envelope.id)));
+                let error = sc.outline_error.take().map(|e| e.to_string());
+                let want = reports.then_some(crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
+                assert_eq!(error.as_deref(), want, "an effect on the group: {moves}, in {region:?}");
+            }
+        }
     }
 
     #[test]
