@@ -331,8 +331,9 @@ impl<'a> SymbolArt<'a> {
 /// The areas the art of `symbol` paints, back to front, at the symbol's natural size: the fills of
 /// its paths, compound paths and type (as outlines), and its strokes' outlines, through the symbol
 /// instances it holds (with their changes to dynamic symbols, and through 9-slice guides). Hidden
-/// objects in the art, guides, clipping paths and images are left out, and clipping groups draw
-/// their art unclipped. The root of a symbol's art counts as visible, as an instance draws it.
+/// objects in the art, the original shapes of its Shaper groups, guides, clipping paths and images
+/// are left out, and clipping groups draw their art unclipped. The root of a symbol's art counts as
+/// visible, as an instance draws it.
 ///
 /// The work of `cx` counts the objects visited so far, hidden ones included, the members of each
 /// compound path, and for each symbol instance the objects of the symbol's art, counted before that
@@ -464,7 +465,7 @@ fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Resul
                 None
             }
             _ => {
-                for c in n.children().into_iter().flatten() {
+                for c in n.editing_children() {
                     walk(doc, c, opacity, xf, (depth, level + 1), out, cx)?;
                 }
                 None
@@ -714,10 +715,12 @@ pub(super) fn face_art(
     Some(Node::new(id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(Node::group(id, children))], clip: true }))
 }
 
-/// The graphics on one planar face of a solid's mesh ([`super::SolidMesh`]): those mapped onto
-/// `face`, placed about `center` (the center of the bounds the solids were built with), and the
-/// point of the art's plane that each corner of the mesh shows (document coordinates of the art
-/// before its 3D effect, y down).
+/// The graphics on one face of a solid's mesh ([`super::SolidMesh`]): those mapped onto `face`,
+/// placed about `center`, and the point each corner of the mesh shows. On a planar face, the points
+/// are of the art's plane (document coordinates of the art before its 3D effect, y down) and
+/// `center` is the center of the bounds the solids were built with. On Extrude & Bevel's side and
+/// Revolve's (face [`PlanarFace::Front`] there), the points are of the side unrolled, whose middle
+/// `center` is the origin.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshGraphics {
     pub face: PlanarFace,
@@ -726,28 +729,39 @@ pub struct MeshGraphics {
     /// symbols with one reader, within one work limit.
     pub graphics: Vec<MappedGraphic>,
     pub center: Point,
+    /// Are the points in `art` of a side unrolled, and not of the art's plane, where a gradient or
+    /// pattern lies ([`super::SolidMesh::paint`])?
+    pub unrolled: bool,
     /// One for each position of the mesh.
     pub art: Vec<Point>,
-    /// The opacity of the fill or stroke the face is painted with, which the graphics take too, as
-    /// the canvas draws them; neither a gradient's stops nor the object's own opacity is in it.
+    /// On a planar face, the opacity of the fill or stroke the face is painted with, which the
+    /// graphics take too, as the canvas draws them; neither a gradient's stops nor the object's own
+    /// opacity is in it. 1 on a side.
     pub opacity: f32,
     /// The opacity of the object the face belongs to, which applies to the face and its graphics
-    /// together.
+    /// together. On a side, the opacity of the fill or stroke is in it too: the canvas draws the
+    /// side's graphics within its surface.
     pub object: f32,
 }
 
 impl MeshGraphics {
     /// The bounds of the art points of the mesh's corners; `None` without corners.
     pub fn art_bounds(&self) -> Option<Rect> {
-        let first = *self.art.first()?;
-        Some(self.art.iter().fold(Rect::from_points(first, first), |r, p| r.union_pt(*p)))
+        points_bounds(&self.art)
     }
 }
 
-/// The art `graphics` draws on its face, flat in the art's plane, unshaded and unclipped: each
-/// graphic's fills and stroke outlines at its place ([`MappedGraphic`]), back to front, as one
-/// group of objects with id `id`. A graphic whose symbol the document of `symbols` does not have,
-/// or whose art is past the limits of [`pieces_in`], is left out, as the canvas leaves it out.
+/// The bounds of `points`; `None` without any.
+pub(super) fn points_bounds(points: &[Point]) -> Option<Rect> {
+    let first = *points.first()?;
+    Some(points.iter().fold(Rect::from_points(first, first), |r, p| r.union_pt(*p)))
+}
+
+/// The art `graphics` draws on its face, flat in the art's plane or on the side unrolled, unshaded
+/// and unclipped: each graphic's fills and stroke outlines at its place ([`MappedGraphic`]), back to
+/// front, as one group of objects with id `id`. A graphic whose symbol the document of `symbols`
+/// does not have, or whose art is past the limits of [`pieces_in`], is left out, as the canvas
+/// leaves it out.
 /// Every call that shares `symbols` (the pictures of one export) reads each symbol once, within one
 /// work limit. `Ok(None)` when nothing is drawn; an error when the graphics' art draws more than
 /// [`MAX_ELEMENTS`] path elements together.

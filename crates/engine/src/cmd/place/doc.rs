@@ -39,11 +39,16 @@
 //!   `sprmPIncLvl`) or the text's (`sprmCIstdPermute`), and give text back the formatting of its
 //!   paragraph's style (`sprmCMajority`). A Prm1 that names no list of the Clx changes nothing.
 //!
-//! Hidden text, deleted revisions, field instructions, pictures and embedded objects, note and
-//! comment references and the other stories (footnotes, endnotes, headers, footers, comments and
-//! text boxes) are left out. The reply's warnings name each kind of content that was left out or
-//! changed, once: pictures and objects, fields, fields left out (no result, or nested too deep), the
-//! other stories, tracked changes and tables. A stream larger than [`MAX_STREAM`] bytes, a main
+//! - Pictures ([`pictures`]): an inline picture (U+0001 with `sprmCFSpec` and `sprmCPicLocation`) is
+//!   an inline graphic where it is in the text, and so is the picture an embedded object shows.
+//!
+//! Hidden text, deleted revisions, field instructions, floating pictures and shapes (whose anchor
+//! is U+0008), shapes drawn in the text, note and comment references and the other stories
+//! (footnotes, endnotes, headers, footers, comments and text boxes) are left out. The reply's
+//! warnings name each kind of content that was left out or changed, once: floating pictures and
+//! shapes, fields, fields left out (no result, or nested too deep), the other stories, tracked
+//! changes and tables, and the inline pictures left out for each reason. A stream larger than
+//! [`MAX_STREAM`] bytes (the `Data` stream, which holds the pictures, has their limits instead), a main
 //! text longer than [`text::MAX_TEXT`] characters, more than [`MAX_PIECES`] pieces or
 //! [`MAX_PAGES`] property pages, more than [`MAX_RUNS`] runs of character or of paragraph
 //! properties, more than [`MAX_PRL_BYTES`] bytes of properties in the styles, the property runs and
@@ -56,11 +61,14 @@
 use std::borrow::Cow;
 
 use craft_cfb::CompoundFile;
-use vectorcraft_doc::text::Kashida;
+use vectorcraft_doc::text::{INLINE_CHAR, Kashida};
 use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
 
+use super::docx::pictures::Limits;
 use super::text::{self, Story};
 use super::{EngineError, Paint, Result, bad, fileio};
+
+mod pictures;
 
 /// Word 97-2003 documents as `file.place` reports them.
 pub(super) const FORMAT: fileio::Format = fileio::Format {
@@ -121,7 +129,8 @@ pub(super) fn is_doc(name: &str, bytes: &[u8]) -> bool {
 }
 
 /// The main text of a Word 97-2003 document's `bytes` (a compound file) with its character and
-/// paragraph formatting, and a warning for each kind of content left out or changed.
+/// paragraph formatting and its inline pictures, and a warning for each kind of content left out or
+/// changed.
 pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     let file = CompoundFile::open(bytes).map_err(|_| damaged(cmd, "its compound file structure is damaged"))?;
     let wd = stream(&file, "WordDocument", cmd)?.ok_or_else(|| bad(cmd, "not a Word document: its compound file has no WordDocument stream"))?;
@@ -149,7 +158,10 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
         None => vec![],
     };
     let mut r = Reader::new(&sheet, &fonts, &modifiers);
+    r.pictures = pictures::Inline::new(&file, Limits::default());
     r.read(&text, &chpx, &papx, &mut prl_left, cmd)?;
+    // Pictures aren't read after Cancel.
+    vectorcraft_doc::cancel::check()?;
     let warnings = r.warnings(&fib);
     Ok((r.finish(cmd)?, warnings))
 }
@@ -310,12 +322,13 @@ fn pieces(clx: &[u8], prl_left: &mut usize, cmd: &str) -> Result<(Vec<Piece>, Ve
 
 /// The sprms the reader knows that a Prm0 can name, by their `isprm` (§2.9.215); each has a
 /// one-byte operand.
-const PRM0: [(u16, u16); 17] = [
+const PRM0: [(u16, u16); 18] = [
     (0x04, 0x2602),
     (0x05, 0x2461),
     (0x19, 0x2417),
     (0x41, 0x0800),
     (0x42, 0x0801),
+    (0x47, 0x0806),
     (0x53, 0x2A33),
     (0x55, 0x0835),
     (0x56, 0x0836),
@@ -799,6 +812,12 @@ struct Chars {
     inserted: bool,
     /// A special character (sprmCFSpec): a picture, a note reference or a symbol.
     special: bool,
+    /// Of a picture character, the position of its picture in the `Data` stream (sprmCPicLocation),
+    /// and whether it stands for binary data instead (sprmCFData).
+    location: Option<i32>,
+    data: bool,
+    /// Of an [`INLINE_CHAR`], the number of the picture it shows.
+    picture: Option<usize>,
 }
 
 impl Default for Chars {
@@ -821,6 +840,9 @@ impl Default for Chars {
             deleted: false,
             inserted: false,
             special: false,
+            location: None,
+            data: false,
+            picture: None,
         }
     }
 }
@@ -866,6 +888,9 @@ impl Chars {
             deleted: c.deleted.on(self.deleted),
             inserted: c.inserted.on(self.inserted),
             special: c.special.on(self.special),
+            location: c.location.or(self.location),
+            data: c.data.on(self.data),
+            picture: self.picture,
         }
     }
 }
@@ -930,6 +955,8 @@ struct CharsChange {
     deleted: Toggle,
     inserted: Toggle,
     special: Toggle,
+    location: Option<i32>,
+    data: Toggle,
 }
 
 impl CharsChange {
@@ -955,6 +982,8 @@ impl CharsChange {
         match sprm {
             0x0800 => toggle(&mut self.deleted),
             0x0801 => toggle(&mut self.inserted),
+            0x0806 => toggle(&mut self.data),
+            0x6A03 => self.location = u32_at(op, 0).map(|v| v as i32).or(self.location),
             0x0835 => toggle(&mut self.bold),
             0x0836 => toggle(&mut self.italic),
             0x0837 => toggle(&mut self.strike),
@@ -1037,6 +1066,8 @@ impl CharsChange {
             deleted: toggle(self.deleted, later.deleted),
             inserted: toggle(self.inserted, later.inserted),
             special: toggle(self.special, later.special),
+            location: later.location.or(self.location),
+            data: toggle(self.data, later.data),
         }
     }
 }
@@ -1073,10 +1104,10 @@ impl Direct {
     }
 
     /// Takes character style `istd`, or none, dropping the formatting listed before it apart from
-    /// whether the text is deleted, inserted or a special character.
+    /// whether the text is deleted, inserted or a special character, and the picture it stands for.
     fn restyle(&mut self, istd: Option<u16>) {
-        let CharsChange { deleted, inserted, special, .. } = self.change;
-        *self = Self { style: Some(istd), change: CharsChange { deleted, inserted, special, ..CharsChange::default() } };
+        let CharsChange { deleted, inserted, special, location, data, .. } = self.change;
+        *self = Self { style: Some(istd), change: CharsChange { deleted, inserted, special, location, data, ..CharsChange::default() } };
     }
 
     /// This, then `later` in the same list of properties.
@@ -1224,6 +1255,7 @@ impl Para {
 /// The kinds of content a warning names.
 #[derive(Clone, Copy, Default)]
 struct Seen {
+    /// The anchors of floating pictures and shapes.
     pictures: bool,
     /// Fields with a result.
     fields: bool,
@@ -1238,6 +1270,7 @@ struct Reader<'a> {
     fonts: &'a [String],
     /// The lists of properties the pieces' Prm1s name.
     modifiers: &'a [Modifier],
+    pictures: pictures::Inline<'a>,
     /// The paragraph being read.
     para: Para,
     /// A paragraph that has ended (its formatting and its mark's): its break goes before the
@@ -1272,6 +1305,7 @@ impl<'a> Reader<'a> {
             sheet,
             fonts,
             modifiers,
+            pictures: pictures::Inline::default(),
             para: Para::default(),
             pending: None,
             cell_end: None,
@@ -1492,6 +1526,9 @@ impl<'a> Reader<'a> {
             return;
         }
         let para = self.para;
+        let (location, data) = (chars.location, chars.data);
+        // They are of no other character, whose run they would split.
+        let chars = Chars { location: None, data: false, ..chars };
         match c {
             '\r' if para.row_end => self.row_end(para, chars),
             '\r' if para.cell_end => self.cell(para, chars),
@@ -1500,7 +1537,14 @@ impl<'a> Reader<'a> {
             '\u{7}' => self.cell(para, chars),
             '\u{C}' if mark => self.end_paragraph(para, chars),
             '\u{B}' => self.end_paragraph(para, chars),
-            '\u{1}' | '\u{8}' => self.seen.pictures = true,
+            // The data of a form field or a hyperlink, which shows nothing.
+            '\u{1}' if data => {}
+            '\u{1}' => {
+                if let Some(picture) = self.pictures.read(location) {
+                    self.put(INLINE_CHAR, Chars { picture: Some(picture), ..chars });
+                }
+            }
+            '\u{8}' => self.seen.pictures = true,
             '\u{1E}' => self.put('\u{2011}', chars),
             '\u{1F}' => self.put('\u{AD}', chars),
             '\t' => self.put('\t', chars),
@@ -1560,8 +1604,12 @@ impl<'a> Reader<'a> {
         self.push('\n', mark);
     }
 
-    /// Adds `c` to the text in formatting `chars`.
-    fn push(&mut self, c: char, chars: Chars) {
+    /// Adds `c` to the text in formatting `chars`; each picture is a run of its own.
+    fn push(&mut self, c: char, mut chars: Chars) {
+        // A tab or a break written in the formatting of a picture shows none.
+        if c != INLINE_CHAR {
+            chars.picture = None;
+        }
         self.len += c.len_utf8();
         if self.len > text::MAX_TEXT {
             self.full = true;
@@ -1569,7 +1617,7 @@ impl<'a> Reader<'a> {
         }
         let runs = self.spans.len();
         match self.spans.last_mut() {
-            Some((s, f)) if *f == chars => s.push(c),
+            Some((s, f)) if *f == chars && chars.picture.is_none() => s.push(c),
             _ if runs >= MAX_RUNS => self.full = true,
             _ => self.spans.push((c.to_string(), chars)),
         }
@@ -1579,8 +1627,8 @@ impl<'a> Reader<'a> {
     /// the other stories `fib` gives a length.
     fn warnings(&self, fib: &Fib) -> Vec<String> {
         let mut out = vec![];
-        if self.seen.pictures {
-            out.push("the Word document's pictures and embedded objects were left out".to_string());
+        if self.seen.pictures || self.pictures.shapes {
+            out.push("the Word document's floating pictures and drawn shapes were left out".to_string());
         }
         if self.seen.fields {
             out.push("the Word document's fields were placed as the text of their results".to_string());
@@ -1603,6 +1651,7 @@ impl<'a> Reader<'a> {
             let list = if rest.is_empty() { (*last).to_string() } else { format!("{} and {last}", rest.join(", ")) };
             out.push(format!("the Word document's {list} were left out"));
         }
+        out.extend(self.pictures.warnings());
         out
     }
 
@@ -1658,6 +1707,7 @@ impl<'a> Reader<'a> {
             all.truncate(at);
             self.paras.pop();
         }
+        let mut pictures = self.pictures.take();
         let mut keep = all.len();
         let mut runs: Vec<TextRun> = vec![];
         for (s, chars) in &self.spans {
@@ -1667,13 +1717,18 @@ impl<'a> Reader<'a> {
                 continue;
             }
             let style = self.style(chars);
+            if let Some(picture) = chars.picture {
+                runs.push(super::pictures::run(style));
+                pictures.shown.push(picture);
+                continue;
+            }
             match runs.last_mut() {
-                Some(r) if r.style == style => r.text.push_str(piece),
+                Some(r) if r.style == style && r.inline.is_none() => r.text.push_str(piece),
                 _ => runs.push(TextRun::new(piece, style)),
             }
         }
         let paras = self.paras.iter().map(Para::style).collect();
-        Ok(Story { runs, paras, right_markers: vec![] })
+        Ok(Story { runs, paras, right_markers: vec![], pictures })
     }
 }
 

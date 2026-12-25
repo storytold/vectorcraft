@@ -223,6 +223,7 @@ fn a_whole_path_converts_with_the_tools_that_edit_anchors() {
     }
     click_button(&mut app, &ctx, "Convert:", 1);
     let sp = app.session.active().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].clone();
+    assert_eq!(sp.anchors.len(), 4, "a rectangle's corners");
     assert!(sp.anchors.iter().all(|a| a.has_in() && a.has_out()), "every corner made smooth: {sp:?}");
 }
 

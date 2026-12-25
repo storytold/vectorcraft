@@ -5,20 +5,22 @@ use crate::{
 use craft::behavior::{ColumnKey, ColumnWidth, keyed};
 use craft::host::{PickKind, PickRequest, Picked};
 use craft::theme::variant::Tone;
-use craft::ui::buttons::Button;
+use craft::ui::buttons::{Button, ButtonOutput};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
     Bind, ColumnSpec, Entry, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, announce,
 };
 use craft::ui::dialog::Dialog;
-use craft::ui::form::{Field, FieldGroup};
+use craft::ui::display::Text;
+use craft::ui::form::{Field, FieldGroup, SliderField, SliderFieldLayout};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::ListRow;
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::focus::{self, FocusTarget, Initial};
+use craft::ui::sections::Section;
 use craft::ui::table::Table;
-use craft::ui::text::TextField;
+use craft::ui::text::{NumberField, TextField};
 use vectorcraft_engine::font_collection::{STYLES, collection_documents, export_collection, face_detail};
 use vectorcraft_engine::font_export::GlyphFilter;
 use vectorcraft_engine::font_export::{
@@ -353,7 +355,7 @@ fn variation_sequences_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcr
     let tr = |text| crate::i18n::tr(lang, text);
     let mut changed = false;
     section(ui, tr("Unicode variation sequences"), |ui| {
-        ui.label(tr("Name an alternate artboard glyph:A.alt. Leave the target name empty for the original glyph."));
+        Text::new(tr("Name an alternate artboard glyph:A.alt. Leave the target name empty for the original glyph.")).show(ui);
         TextField::new(tr("Variation base character (U+0041)"), Bind::bound(&mut studio.variation_base)).show(ui);
         TextField::new(tr("Variation selector (U+FE00)"), Bind::bound(&mut studio.variation_selector)).show(ui);
         TextField::new(tr("Alternate glyph name"), Bind::bound(&mut studio.variation_target)).show(ui);
@@ -386,7 +388,7 @@ fn variation_sequences_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcr
         for (index, sequence) in studio.features.variation_sequences.iter().enumerate() {
             ui.horizontal_wrapped(|ui| {
                 let pair = format!("U+{:04X} U+{:04X}", u32::from(sequence.base), u32::from(sequence.selector));
-                ui.label(format!("{pair}  {}", sequence.glyph.as_deref().unwrap_or_else(|| tr("Original glyph"))));
+                Text::new(format!("{pair}  {}", sequence.glyph.as_deref().unwrap_or_else(|| tr("Original glyph")))).show(ui);
                 if Button::new(format!("{} {pair}", tr("Remove"))).show(ui).clicked() {
                     remove = Some(index);
                 }
@@ -419,25 +421,22 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
             Notice::new(Tone::Bad, message).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
         }
         let mut reorder = None;
-        egui::ScrollArea::vertical().id_salt("font-layers-order").max_height(160.).show(ui, |ui| {
+        control_list(ui, "font-layers-order", 160., |ui, view| {
             for (ch, layers) in features.color_layer_rows() {
-                ui.label(format!("{} {ch}", tr("Layers for")));
+                Text::new(format!("{} {ch}", tr("Layers for"))).show(ui);
                 for (index, layer) in layers.iter().enumerate() {
                     let occurrence = layers[..index].iter().filter(|previous| *previous == layer).count();
                     ui.push_id((ch, layer, occurrence), |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(*layer);
+                            Text::new((*layer).to_owned()).show(ui);
                             let number = index + 1;
                             let glyph = ch.to_string();
                             let number = number.to_string();
                             let up = tr("Move {glyph} layer {number} up").replace("{number}", &number).replace("{glyph}", &glyph);
                             let down = tr("Move {glyph} layer {number} down").replace("{number}", &number).replace("{glyph}", &glyph);
-                            let up = ui.button(up);
-                            if up.gained_focus() {
-                                up.scroll_to_me(None);
-                            }
-                            if *focus == Some((ch, index, true)) {
-                                up.request_focus();
+                            let up = Button::new(up).id_salt("up").show(ui);
+                            reveal_in_list(&up, view);
+                            if *focus == Some((ch, index, true)) && focus::request(ui.ctx(), FocusTarget::Id(up.id)) {
                                 up.scroll_to_me(None);
                                 *focus = None;
                             }
@@ -448,12 +447,9 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
                                     *notice = Some((true, format!("This is the first layer for\n{ch}")));
                                 }
                             }
-                            let down = ui.button(down);
-                            if down.gained_focus() {
-                                down.scroll_to_me(None);
-                            }
-                            if *focus == Some((ch, index, false)) {
-                                down.request_focus();
+                            let down = Button::new(down).id_salt("down").show(ui);
+                            reveal_in_list(&down, view);
+                            if *focus == Some((ch, index, false)) && focus::request(ui.ctx(), FocusTarget::Id(down.id)) {
                                 down.scroll_to_me(None);
                                 *focus = None;
                             }
@@ -501,25 +497,23 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
             changed = true;
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(count < 15 && !colors.is_empty(), egui::Button::new(tr("Add palette"))).clicked() {
+            if Button::new(tr("Add palette")).enabled(count < 15 && !colors.is_empty()).show(ui).clicked() {
                 features.palettes.push(Default::default());
                 features.preview_palette = count + 1;
                 changed = true;
             }
-            if ui.add_enabled(selected > 0 && selected <= count, egui::Button::new(tr("Remove palette"))).clicked() {
+            if Button::new(tr("Remove palette")).enabled(selected > 0 && selected <= count).show(ui).clicked() {
                 features.palettes.remove(selected - 1);
                 features.preview_palette = 0;
                 changed = true;
             }
         });
         if let Some(palette) = features.preview_palette.checked_sub(1).and_then(|i| features.palettes.get_mut(i)) {
-            egui::ScrollArea::vertical().id_salt("font-palette-colors").max_height(150.).show(ui, |ui| {
+            control_list(ui, "font-palette-colors", 150., |ui, view| {
                 let (replacements, stale) = palette_rows(palette, colors, cache.error.is_none());
                 for key in stale {
-                    let remove = ui.button(format!("{} #{key}", tr("Remove unused replacement")));
-                    if remove.gained_focus() {
-                        remove.scroll_to_me(None);
-                    }
+                    let remove = Button::new(format!("{} #{key}", tr("Remove unused replacement"))).id_salt(("remove", &key)).show(ui);
+                    reveal_in_list(&remove, view);
                     if remove.clicked() {
                         palette.remove(&key);
                         changed = true;
@@ -527,16 +521,11 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
                 }
                 for (key, original) in colors {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(format!("#{key}"));
+                        Text::new(format!("#{key}")).show(ui);
                         let mut color = replacements.get(key).copied().unwrap_or(*original);
                         let mut updated = false;
                         for (component, name) in color.iter_mut().zip(["Red", "Green", "Blue"]) {
-                            let label = ui.label(format!("{} #{key}", tr(name)));
-                            let field = ui.add(egui::DragValue::new(component).range(0..=255)).labelled_by(label.id);
-                            if field.gained_focus() {
-                                field.scroll_to_me(None);
-                            }
-                            updated |= field.changed();
+                            updated |= listed_number(ui, view, &format!("{} #{key}", tr(name)), component, 0..=255);
                         }
                         if updated {
                             palette.retain(|code, _| !code.eq_ignore_ascii_case(key));
@@ -546,7 +535,7 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
                             changed = true;
                         }
                         let [r, g, b] = color;
-                        ui.label(format!("#{r:02X}{g:02X}{b:02X}"));
+                        Text::new(format!("#{r:02X}{g:02X}{b:02X}")).show(ui);
                     });
                 }
             });
@@ -588,30 +577,32 @@ fn linked_metrics_ui(ui: &mut egui::Ui, studio: &mut Studio, action: &mut Option
     let tr = |text: &'static str| crate::i18n::tr(lang, text);
     let mut changed = false;
     section(ui, tr("Linked glyph metrics"), |ui| {
-        ui.label(tr("Linked values update when you set a link or select Update linked metrics."));
+        Text::new(tr("Linked values update when you set a link or select Update linked metrics.")).show(ui);
         let target_label = tr("Target character");
-        ui.label(target_label);
+        Text::new(target_label).show(ui);
         let target_field = TextField::new(target_label, Bind::bound(&mut studio.metric_character)).limit(None).escape_keeps().show(ui).response.id;
         let target = studio.metric_link_target.unwrap_or(Metric::Advance);
         let source = studio.metric_link_source_kind.unwrap_or(Metric::Advance);
         let entries = [Metric::Advance, Metric::Left, Metric::Right].map(|metric| Entry::new(metric, tr(metric_label(metric))));
         studio.metric_link_target =
             Some(Select::new(tr("Target metric"), Bind::given(target), &entries).show(ui).events.committed().copied().unwrap_or(target));
-        let label = tr("Source character");
-        ui.label(label);
-        TextField::new(label, Bind::bound(&mut studio.metric_link_source)).limit(None).escape_keeps().show(ui);
+        captioned_text(ui, tr("Source character"), &mut studio.metric_link_source);
         studio.metric_link_source_kind =
             Some(Select::new(tr("Source metric"), Bind::given(source), &entries).show(ui).events.committed().copied().unwrap_or(source));
         ui.horizontal_wrapped(|ui| {
-            let scale = ui.label(tr("Scale"));
-            ui.add(egui::DragValue::new(studio.metric_link_scale.get_or_insert(1.0)).speed(0.05).range(-100.0..=100.0)).labelled_by(scale.id);
-            let offset = ui.label(tr("Offset"));
-            ui.add(egui::DragValue::new(&mut studio.metric_link_offset).range(-16000..=16000)).labelled_by(offset.id);
+            let label = tr("Scale");
+            Text::new(label).show(ui);
+            let mut scale = Some(studio.metric_link_scale.unwrap_or(1.0));
+            // A step is a twentieth; a typed scale keeps its decimals.
+            NumberField::new(label, Bind::bound(&mut scale)).range(-100.0..=100.0).step(0.05).typing_decimals(12).id_salt(("number", label)).show(ui);
+            // An emptied field keeps the scale.
+            studio.metric_link_scale = scale.or(studio.metric_link_scale);
+            captioned_number(ui, tr("Offset"), &mut studio.metric_link_offset, -16000..=16000);
         });
-        if ui.button(tr("Set metric link")).clicked() {
+        if Button::new(tr("Set metric link")).show(ui).clicked() {
             *action = Some("metric-link-set");
         }
-        if ui.add_enabled(!studio.features.glyph_metric_links.is_empty(), egui::Button::new(tr("Update linked metrics"))).clicked() {
+        if Button::new(tr("Update linked metrics")).enabled(!studio.features.glyph_metric_links.is_empty()).show(ui).clicked() {
             *action = Some("metric-link-update");
         }
         let mut remove = None;
@@ -621,9 +612,8 @@ fn linked_metrics_ui(ui: &mut egui::Ui, studio: &mut Studio, action: &mut Option
                     ui.push_id((ch, metric as u8), |ui| {
                         ui.horizontal_wrapped(|ui| {
                             let link_name = format!("{ch} {} = {} {}", tr(metric_label(metric)), link.glyph, tr(metric_label(link.metric)));
-                            ui.label(format!("{link_name} × {} + {}", link.scale, link.offset));
-                            let button = ui.button(tr("Remove link"));
-                            ui.ctx().accesskit_node_builder(button.id, |node| node.set_label(format!("{} {link_name}", tr("Remove link"))));
+                            Text::new(format!("{link_name} × {} + {}", link.scale, link.offset)).show(ui);
+                            let button = Button::new(format!("{} {link_name}", tr("Remove link"))).painted(tr("Remove link")).show(ui);
                             if button.clicked() {
                                 remove = Some((ch, metric, button.has_focus()));
                             }
@@ -1566,7 +1556,7 @@ fn import_font_params(app: &mut VectorcraftApp, params: serde_json::Map<String, 
 fn choose_collection_face(ui: &mut egui::Ui, pending: &mut PendingCollection, lang: crate::i18n::Lang) -> Option<bool> {
     let tr = |text: &'static str| crate::i18n::tr(lang, text);
     if let Some(characters) = pending.params.get("characters").and_then(serde_json::Value::as_str) {
-        ui.label(format!("{}: {characters}", tr("Characters to import")));
+        Text::new(format!("{}: {characters}", tr("Characters to import"))).show(ui);
     }
     let mut entries = vec![Entry::new(None, tr("Choose a face").to_owned())];
     entries.extend(pending.faces.iter().map(|face| {
@@ -1594,7 +1584,7 @@ fn choose_collection_face(ui: &mut egui::Ui, pending: &mut PendingCollection, la
 
 fn choose_font_characters(ui: &mut egui::Ui, pending: &mut PendingFontCoverage, lang: crate::i18n::Lang) -> Option<bool> {
     let tr = |text: &'static str| crate::i18n::tr(lang, text);
-    ui.label(pending.font.name());
+    Text::new(pending.font.name().to_owned()).show(ui);
     if let Some(faces) = pending.font.faces() {
         let mut entries = vec![Entry::new(None, tr("Choose a face").to_owned())];
         entries.extend(faces.iter().map(|face| {
@@ -1615,7 +1605,7 @@ fn choose_font_characters(ui: &mut egui::Ui, pending: &mut PendingFontCoverage, 
     }
     show_coverage_page(ui, pending, lang);
     let import_label = if matches!(&pending.import, CoverageImport::NativeStandalone) {
-        ui.label(tr("The selected characters will be entered for outline import. Choose the font file again to import them."));
+        Text::new(tr("The selected characters will be entered for outline import. Choose the font file again to import them.")).show(ui);
         tr("Choose font for import")
     } else {
         tr("Import selected characters")
@@ -1632,17 +1622,87 @@ fn choose_font_characters(ui: &mut egui::Ui, pending: &mut PendingFontCoverage, 
     .inner
 }
 
-/// The header of a section of the dialog. A long title wraps to the width of the dialog; the plain text of an egui
-/// collapsing header never wraps, and in a narrow dialog it would widen the body past the view.
-fn section_header(ui: &egui::Ui, title: &str) -> egui::CollapsingHeader {
-    let width = ui.available_width() - ui.spacing().indent - ui.spacing().button_padding.x;
-    let title = egui::WidgetText::from(title).into_galley(ui, Some(egui::TextWrapMode::Wrap), width, egui::TextStyle::Button);
-    egui::CollapsingHeader::new(title)
+/// A section of the dialog over `body` that starts closed.
+fn section<R>(ui: &mut egui::Ui, title: &str, body: impl FnMut(&mut egui::Ui) -> R) {
+    section_from(ui, title, false, body);
 }
 
-/// A closed section with [`section_header`] over `body`.
-fn section<R>(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui) -> R) {
-    section_header(ui, title).show(ui, body);
+/// A section of the dialog over `body` that starts open where `open` is set. Its state belongs to `title`, so the
+/// sections beside it can come and go.
+fn section_from<R>(ui: &mut egui::Ui, title: &str, open: bool, mut body: impl FnMut(&mut egui::Ui) -> R) {
+    Section::new(title.to_owned()).initially_open(open).id_salt(("section", title)).show(ui, |ui, _| body(ui));
+}
+
+/// A text field under its caption, which also names it. → whether the text changed.
+fn captioned_text(ui: &mut egui::Ui, caption: &str, value: &mut String) -> bool {
+    let before = value.clone();
+    Text::new(caption.to_owned()).show(ui);
+    TextField::new(caption.to_owned(), Bind::bound(&mut *value)).limit(None).escape_keeps().id_salt(("text", caption)).show(ui);
+    *value != before
+}
+
+/// A check box with its caption. → whether the value changed.
+fn captioned_check(ui: &mut egui::Ui, caption: &str, enabled: bool, value: &mut bool) -> bool {
+    let before = *value;
+    Checkbox::new(Bind::bound(&mut *value)).label(caption.to_owned()).enabled(enabled).id_salt(("check", caption)).show(ui);
+    *value != before
+}
+
+/// A whole number field named `label`. → its response, and whether the value changed.
+fn number_field<N: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+) -> (egui::Response, bool) {
+    let before = *value;
+    let mut number = Some(before.to_f64());
+    let field = NumberField::new(label.to_owned(), Bind::bound(&mut number)).range(range.start().to_f64()..=range.end().to_f64());
+    let shown = field.step(1.).fixed_decimals(0).commit_decimals(0).id_salt(("number", label)).show(ui);
+    if let Some(number) = number {
+        *value = N::from_f64(number.round());
+    }
+    (shown.edit.response.clone(), *value != before)
+}
+
+/// A [`number_field`] after its caption, laid out as `ui` lays out its widgets. → whether the value changed.
+fn captioned_number<N: egui::emath::Numeric>(ui: &mut egui::Ui, caption: &str, value: &mut N, range: std::ops::RangeInclusive<N>) -> bool {
+    Text::new(caption.to_owned()).show(ui);
+    number_field(ui, caption, value, range).1
+}
+
+/// A list of controls that scrolls once its rows are taller than `height`. It takes the same height wherever it lies in the
+/// dialog's view, so a list of a few wrapped rows never cuts one off. `rows` gets the part of the screen the list shows
+/// its rows in, for [`reveal_in_list`].
+fn control_list(ui: &mut egui::Ui, salt: &str, height: f32, rows: impl FnOnce(&mut egui::Ui, egui::Rect)) {
+    let list = egui::ScrollArea::vertical().id_salt(salt).max_height(height).min_scrolled_height(height);
+    list.show_viewport(ui, |ui, view| {
+        let view = view.translate(ui.max_rect().min.to_vec2());
+        rows(ui, view);
+    });
+}
+
+/// Scrolls the [`control_list`] around `control`, which shows its rows in `view`, when the control takes the focus outside of `view`.
+/// The dialog's body scrolls by itself to a control that the list shows ([`reveal_focused`]).
+fn reveal_in_list(control: &egui::Response, view: egui::Rect) {
+    let shown = view.expand(0.5).y_range();
+    if control.gained_focus() && !(shown.contains(control.rect.top()) && shown.contains(control.rect.bottom())) {
+        control.scroll_to_me(None);
+    }
+}
+
+/// A [`captioned_number`] in a [`control_list`] that shows its rows in `view`. → whether the value changed.
+fn listed_number<N: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    view: egui::Rect,
+    caption: &str,
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+) -> bool {
+    Text::new(caption.to_owned()).show(ui);
+    let (field, changed) = number_field(ui, caption, value, range);
+    reveal_in_list(&field, view);
+    changed
 }
 
 /// The least width a drag gives the dialog, in points; a narrower window still shows the dialog at the window's width.
@@ -1658,32 +1718,18 @@ fn fitted_select<'a, T: craft::behavior::Value>(ui: &egui::Ui, select: Select<'a
     if ui.available_width() < NARROW_SELECT { select.sizing(Sizing::FillWidth) } else { select }
 }
 
-/// Shows [`slider_in_row`] on a row of its own.
+/// A slider with its number field under `caption`, which names both. → whether the value changed: a step past an end of
+/// the range leaves the value and is no change.
 fn captioned_slider<N: egui::emath::Numeric>(ui: &mut egui::Ui, value: &mut N, range: std::ops::RangeInclusive<N>, caption: &str) -> bool {
-    ui.horizontal_wrapped(|ui| slider_in_row(ui, value, range, caption)).inner
-}
-
-/// Adds a slider, its number field and `caption`, which names both, to a wrapping row, and returns whether the value
-/// changed: a step past an end of the range leaves the value and is no change. The caption wraps to the width of the
-/// dialog; the text of an egui slider never wraps, and in a narrow dialog it would widen the body past the view.
-fn slider_in_row<N: egui::emath::Numeric>(ui: &mut egui::Ui, value: &mut N, range: std::ops::RangeInclusive<N>, caption: &str) -> bool {
     let before = *value;
-    let rail = ui.add(egui::Slider::new(value, range.clone()).show_value(false));
-    // A drag over the number changes it as fast as a drag along the rail; a key steps it by one.
-    let along_rail = (range.end().to_f64() - range.start().to_f64()) / f64::from(ui.spacing().slider_width);
-    let (key, dragging) =
-        ui.input(|input| (input.key_pressed(egui::Key::ArrowUp) || input.key_pressed(egui::Key::ArrowDown), input.pointer.any_down()));
-    let speed = if dragging && !key { along_rail } else { 1. };
-    let number = ui.add(egui::DragValue::new(value).range(range.clone()).speed(speed));
-    // The field limits a value it is given, not the step a key adds to it.
-    if *value < *range.start() {
-        *value = *range.start();
-    } else if *value > *range.end() {
-        *value = *range.end();
-    }
-    let label = ui.label(caption);
-    rail.labelled_by(label.id);
-    number.labelled_by(label.id);
+    let mut number = before.to_f64();
+    Text::new(caption.to_owned()).show(ui);
+    SliderField::new(caption.to_owned(), Bind::bound(&mut number), range.start().to_f64()..=range.end().to_f64())
+        .layout(SliderFieldLayout::Inline)
+        .step(1.)
+        .id_salt(("slider", caption))
+        .show(ui);
+    *value = N::from_f64(number.round());
     *value != before
 }
 
@@ -1692,10 +1738,10 @@ fn show_coverage_page(ui: &mut egui::Ui, pending: &mut PendingFontCoverage, lang
     let tr = |text: &'static str| crate::i18n::tr(lang, text);
     let Some(coverage) = &pending.coverage else { return };
     if coverage.partial {
-        ui.label(tr("This font's nominal character coverage is incomplete."));
+        Text::new(tr("This font's nominal character coverage is incomplete.")).show(ui);
     }
-    ui.label(format!("{} {}", coverage.characters.len(), tr("mapped characters")));
-    ui.label(tr("Mapped characters. Visible outlines are checked when importing."));
+    Text::new(format!("{} {}", coverage.characters.len(), tr("mapped characters"))).show(ui);
+    Text::new(tr("Mapped characters. Visible outlines are checked when importing.")).show(ui);
     let previous = pending.find.clone();
     TextField::new(tr("Find character or U+ code point"), Bind::bound(&mut pending.find)).limit(Some(32)).show(ui);
     if pending.find != previous {
@@ -1708,7 +1754,7 @@ fn show_coverage_page(ui: &mut egui::Ui, pending: &mut PendingFontCoverage, lang
         if Button::new(tr("Previous")).enabled(pending.page > 0).show(ui).clicked() {
             pending.page -= 1;
         }
-        ui.label(format!("{} / {pages}", pending.page + 1));
+        Text::new(format!("{} / {pages}", pending.page + 1)).show(ui);
         if Button::new(tr("Next")).enabled(pending.page + 1 < pages).show(ui).clicked() {
             pending.page += 1;
         }
@@ -1742,14 +1788,14 @@ fn show_coverage_page(ui: &mut egui::Ui, pending: &mut PendingFontCoverage, lang
         }
     });
     ui.horizontal_wrapped(|ui| {
-        ui.label(format!("{} / 256 {}", pending.chosen.len(), tr("selected")));
+        Text::new(format!("{} / 256 {}", pending.chosen.len(), tr("selected"))).show(ui);
         if Button::new(tr("Clear selection")).enabled(!pending.chosen.is_empty()).show(ui).clicked() {
             pending.chosen.clear();
             pending.error = None;
         }
     });
     if !pending.chosen.is_empty() {
-        ui.label(pending.chosen.iter().collect::<String>());
+        Text::new(pending.chosen.iter().collect::<String>()).show(ui);
     }
 }
 
@@ -1903,18 +1949,20 @@ fn coverage_ui(
     let mut jump = None;
     let mut add = None;
     section(ui, tr("Glyph coverage"), |ui| {
-        let label = ui.label(tr("Characters to check"));
-        let coverage_input = ui.text_edit_singleline(&mut studio.coverage).labelled_by(label.id);
-        if coverage_input.changed() {
+        let label = tr("Characters to check");
+        Text::new(label).show(ui);
+        let before = studio.coverage.clone();
+        let coverage_input = TextField::new(label, Bind::bound(&mut studio.coverage)).limit(None).escape_keeps().show(ui).response.id;
+        if studio.coverage != before {
             studio.character_set = 0;
             studio.missing_page = 0;
         }
-        character_sets_ui(ui, studio, ui_language, coverage_input.id);
+        character_sets_ui(ui, studio, ui_language, coverage_input);
         let glyphs = match mapping.get_or_init(|| glyph_artboards(doc, &studio.sequence)) {
             Ok(glyphs) => glyphs,
             Err(error) => {
                 let (message, detail) = error.split_once('\n').unwrap_or((error, ""));
-                ui.label(format!("{} {detail}", crate::i18n::tr(ui_language, message)));
+                Text::new(format!("{} {detail}", crate::i18n::tr(ui_language, message))).show(ui);
                 return;
             }
         };
@@ -1926,7 +1974,8 @@ fn coverage_ui(
                 format!("{} {}. {} {}.", tr("Missing glyph artboards"), missing.len(), tr("Unsupported characters"), coverage.unsupported.len());
             Notice::new(Tone::Neutral, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
             if !coverage.unsupported.is_empty() {
-                ui.label(coverage.unsupported.into_iter().take(32).map(|ch| format!("U+{:04X}", u32::from(ch))).collect::<Vec<_>>().join(" "));
+                let codes: Vec<_> = coverage.unsupported.into_iter().take(32).map(|ch| format!("U+{:04X}", u32::from(ch))).collect();
+                Text::new(codes.join(" ")).show(ui);
             }
         }
         if !missing.is_empty() {
@@ -1944,15 +1993,15 @@ fn coverage_ui(
             }
             let mut too_many = missing.len() > MAX_ADDED_GLYPH_ARTBOARDS;
             if too_many {
-                ui.label(tr("Check at most 1,000 missing characters to add them all at once."));
+                Text::new(tr("Check at most 1,000 missing characters to add them all at once.")).show(ui);
             } else if unavailable.is_none() && glyphs.len() + missing.len() > MAX_MAPPED_GLYPHS {
                 too_many = true;
-                ui.label(tr("Adding all missing characters would map more than 65,000 glyphs."));
+                Text::new(tr("Adding all missing characters would map more than 65,000 glyphs.")).show(ui);
             }
             if Button::new(tr("Add all missing artboards")).enabled(unavailable.is_none() && !too_many).show(ui).clicked() {
                 studio.add_all_missing = true;
                 // The button goes away once nothing is missing.
-                coverage_input.request_focus();
+                focus::request(ui.ctx(), FocusTarget::Id(coverage_input));
             }
             ui.push_id("missing-glyphs", |ui| {
                 let page = glyph_page(ui, missing.len(), &mut studio.missing_page, ui_language);
@@ -1960,7 +2009,7 @@ fn coverage_ui(
                     for &ch in &missing[page] {
                         if glyph_button(ui, ch, tr("Add glyph artboard"), unavailable.is_none()).clicked() {
                             add = Some(ch);
-                            coverage_input.request_focus();
+                            focus::request(ui.ctx(), FocusTarget::Id(coverage_input));
                         }
                     }
                 });
@@ -1984,8 +2033,7 @@ fn coverage_ui(
 
 fn filtered_glyphs_ui(ui: &mut egui::Ui, studio: &mut Studio, glyphs: &[(char, usize)], ui_language: crate::i18n::Lang) -> Vec<(char, usize)> {
     let tr = |message: &'static str| crate::i18n::tr(ui_language, message);
-    let label = ui.label(tr("Find a glyph by character or code point"));
-    if ui.text_edit_singleline(&mut studio.coverage_filter).labelled_by(label.id).changed() {
+    if captioned_text(ui, tr("Find a glyph by character or code point"), &mut studio.coverage_filter) {
         studio.coverage_page = 0;
     }
     let entries = [
@@ -2096,14 +2144,14 @@ fn character_sets_ui(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::
         pick_character_set(studio, picked);
     }
     let label = tr("Character set name");
-    ui.label(label);
+    Text::new(label).show(ui);
     TextField::new(label, Bind::bound(&mut studio.character_set_name)).show(ui);
     let name = studio.character_set_name.trim();
     let exists = studio.character_sets.contains_key(name);
     let checked = validate_character_set(name, &studio.coverage);
     if let (Err(error), false) = (&checked, name.is_empty()) {
         let (message, detail) = error.split_once('\n').unwrap_or((error.as_str(), ""));
-        ui.label(format!("{} {detail}", crate::i18n::tr(lang, message)));
+        Text::new(format!("{} {detail}", crate::i18n::tr(lang, message))).show(ui);
     }
     let valid = (exists || studio.character_sets.len() < MAX_CUSTOM_CHARACTER_SETS) && checked.is_ok();
     let custom = studio.character_set > CHARACTER_SETS.len();
@@ -2115,7 +2163,7 @@ fn character_sets_ui(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::
         if Button::new(tr("Remove character set")).enabled(custom).show(ui).clicked() {
             remove_character_set(studio);
             // The button is disabled once Typed characters is selected.
-            ui.memory_mut(|memory| memory.request_focus(characters_field));
+            focus::request(ui.ctx(), FocusTarget::Id(characters_field));
         }
     });
     if studio.character_set_notice.as_ref().is_some_and(|(_, characters)| *characters != studio.coverage) {
@@ -2133,7 +2181,7 @@ fn character_sets_ui(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::
     }
     let saved = studio.saved.as_ref().and_then(|settings| settings.get("characterSets")).cloned().unwrap_or_else(|| serde_json::json!({}));
     if serde_json::to_value(&studio.character_sets).ok().as_ref() != Some(&saved) {
-        ui.label(tr("Click Save Settings to keep custom character sets with the document."));
+        Text::new(tr("Click Save Settings to keep custom character sets with the document.")).show(ui);
     }
 }
 
@@ -2145,7 +2193,7 @@ fn show_set_coverage(ui: &mut egui::Ui, glyphs: &[(char, usize)], custom: &std::
                 .replace("{mapped}", &row.mapped.to_string())
                 .replace("{total}", &row.total.to_string())
                 .replace("{missing}", &row.missing.to_string());
-            ui.label(format!("{name}: {mapped}"));
+            Text::new(format!("{name}: {mapped}")).show(ui);
         }
     });
 }
@@ -2159,10 +2207,10 @@ fn glyph_page(ui: &mut egui::Ui, count: usize, page: &mut usize, lang: crate::i1
         let status = format!("{} {} / {pages}", crate::i18n::tr(lang, "Page"), *page + 1);
         Notice::new(Tone::Neutral, status).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(*page > 0, egui::Button::new(crate::i18n::tr(lang, "Previous page"))).clicked() {
+            if Button::new(crate::i18n::tr(lang, "Previous page")).enabled(*page > 0).show(ui).clicked() {
                 *page -= 1;
             }
-            if ui.add_enabled(*page + 1 < pages, egui::Button::new(crate::i18n::tr(lang, "Next page"))).clicked() {
+            if Button::new(crate::i18n::tr(lang, "Next page")).enabled(*page + 1 < pages).show(ui).clicked() {
                 *page += 1;
             }
         });
@@ -2175,24 +2223,11 @@ fn glyph_label(ch: char) -> String {
     format!("{ch}  U+{:04X}", u32::from(ch))
 }
 
-fn glyph_button(ui: &mut egui::Ui, ch: char, action: &str, enabled: bool) -> egui::Response {
+/// The button of `ch` in a list of glyphs: it paints the character and its code point, and reads `action` after them. Its
+/// id belongs to the character and `action`, so the focus stays on it when the list changes.
+fn glyph_button(ui: &mut egui::Ui, ch: char, action: &str, enabled: bool) -> ButtonOutput {
     let label = glyph_label(ch);
-    let id = ui.make_persistent_id(ch);
-    // Allocate directly in the wrapping row so the whole button moves to the next line.
-    let response = ui.add_enabled(enabled, |ui: &mut egui::Ui| {
-        let style: egui::widget_style::ButtonStyle = ui.widget_style(id, &Default::default());
-        let button = egui::WidgetAtom::new(&label).id(id).sense(egui::Sense::click());
-        let response = style.atom_layout.apply(button).show(ui).response;
-        if let Some(cursor) = ui.visuals().interact_cursor
-            && response.hovered()
-        {
-            ui.ctx().set_cursor_icon(cursor);
-        }
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
-        response
-    });
-    ui.ctx().accesskit_node_builder(response.id, |node| node.set_label(format!("{label} {action}")));
-    response.on_hover_text(action)
+    Button::new(format!("{label} {action}")).painted(label).tooltip(action.to_owned()).enabled(enabled).id_salt((ch, action)).show(ui)
 }
 
 fn matches_glyph(ch: char, filter: &str) -> bool {
@@ -2216,12 +2251,12 @@ fn kerning_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Doc
     let mut changed = false;
     section(ui, tr("Edit kerning pairs"), |ui| {
         let Ok(mut pairs) = kerning_pairs(&studio.pairs) else {
-            ui.label(tr("Correct the kerning rules before editing individual pairs."));
+            Text::new(tr("Correct the kerning rules before editing individual pairs.")).show(ui);
             return;
         };
         let mut choices: std::collections::BTreeSet<_> = pairs.iter().map(|&(left, right, _)| (left, right)).collect();
         if choices.len() != pairs.len() {
-            ui.label(tr("Remove duplicate kerning rules before editing individual pairs."));
+            Text::new(tr("Remove duplicate kerning rules before editing individual pairs.")).show(ui);
             return;
         }
         if pairs.len() < MAX_KERNING_PAIRS
@@ -2237,7 +2272,7 @@ fn kerning_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Doc
             );
         }
         if choices.is_empty() {
-            ui.label(tr("Enter sample text to choose a pair."));
+            Text::new(tr("Enter sample text to choose a pair.")).show(ui);
             return;
         }
         if !studio.pair.is_some_and(|pair| choices.contains(&pair)) {
@@ -2250,8 +2285,9 @@ fn kerning_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Doc
         let Some((left, right)) = studio.pair else { return };
         let index = pairs.iter().position(|&(a, b, _)| a == left && b == right);
         let mut delta = index.map_or(0, |i| pairs[i].2);
-        let label = ui.label(tr("Kerning adjustment in font units"));
-        if ui.add(egui::DragValue::new(&mut delta)).labelled_by(label.id).changed() {
+        // Each pair has a field of its own, so a number being typed is not carried to another pair.
+        let edited = ui.push_id((left, right), |ui| captioned_number(ui, tr("Kerning adjustment in font units"), &mut delta, i16::MIN..=i16::MAX));
+        if edited.inner {
             if let Some(index) = index {
                 pairs[index].2 = delta;
             } else {
@@ -2614,7 +2650,7 @@ fn show_outline_audit(
                             if issue.detail.is_empty() { message.to_owned() } else { format!("{message} {}", issue.detail) }
                         })
                         .collect();
-                    ui.label(text.join(" "));
+                    Text::new(text.join(" ")).show(ui);
                 });
             } else if let Some((name, index, issues)) = named.get(row - glyphs.len()) {
                 ui.horizontal_wrapped(|ui| {
@@ -2628,7 +2664,7 @@ fn show_outline_audit(
                             if issue.detail.is_empty() { message.to_owned() } else { format!("{message} {}", issue.detail) }
                         })
                         .collect();
-                    ui.label(text.join(" "));
+                    Text::new(text.join(" ")).show(ui);
                 });
             }
         }
@@ -2651,9 +2687,9 @@ fn show_spacing_table(ui: &mut egui::Ui, rows: &[vectorcraft_engine::font_export
     ];
     let columns = headings.map(|(key, label, tip)| ColumnSpec::new(ColumnKey::new(key), tr(label), ColumnWidth::fill(1.0)).tip(tr(tip)));
     let keys: Vec<_> = (0..rows.len()).collect();
-    ui.label(tr("Monochrome bearings use TrueType metrics and can differ from visible margins. Color bearings use visible layer bounds."));
+    Text::new(tr("Monochrome bearings use TrueType metrics and can differ from visible margins. Color bearings use visible layer bounds.")).show(ui);
     if rows.iter().any(|row| row.estimated_bearings) {
-        ui.label(tr("A tilde marks an estimated color bearing."));
+        Text::new(tr("A tilde marks an estimated color bearing.")).show(ui);
     }
     ui.allocate_ui(egui::vec2(ui.available_width(), 180.), |ui| {
         Stack::new().fill().scroll(Scroll::horizontal()).show(ui, |ui, _| {
@@ -2763,8 +2799,7 @@ mod tests {
             }
         });
         panel.room(egui::vec2(800., 1000.));
-        panel.click("Color palettes");
-        panel.frame();
+        open_section(&mut panel, "Color palettes");
         assert!(panel.shows_assertive_alert("Enter one character for each artboard, in artboard order."));
         assert!(!panel.shows("Remove unused replacement #FF0000"));
         assert!(!panel.shows("Remove unused replacement #123456"));
@@ -3507,31 +3542,43 @@ mod tests {
         Ok(())
     }
 
+    /// What the glyph lists of Glyph coverage asked for: the artboard to go to and the character to add.
+    type CoverageAction = std::rc::Rc<std::cell::Cell<(Option<usize>, Option<char>)>>;
+
+    /// Glyph coverage alone, opened, over the active drawing of `app` and `studio`, with the last action it asked for.
+    fn coverage_panel(mut app: VectorcraftApp, studio: Studio) -> (crate::tests::panel_harness::Panel, CoverageAction) {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        app.ui.font_studio = Some(studio);
+        let action = CoverageAction::default();
+        let asked = action.clone();
+        let mut panel = crate::tests::panel_harness::Panel::showing(app, move |app, ui| {
+            let Some(mut studio) = app.ui.font_studio.take() else { return };
+            if let Some(state) = app.session.active() {
+                let next = coverage_ui(ui, &mut studio, &state.doc, &FrameGlyphMapping::new(), crate::i18n::Lang::EN);
+                if next != (None, None) {
+                    asked.set(next);
+                }
+            }
+            app.ui.font_studio = Some(studio);
+        });
+        panel.room(egui::vec2(640., 2400.)).frame();
+        open_section(&mut panel, "Glyph coverage");
+        (panel, action)
+    }
+
     #[test]
     fn glyph_coverage_names_navigation_and_addition_in_the_tree() {
-        use egui::accesskit::Role;
-        use egui_kittest::{
-            Harness,
-            kittest::{NodeT, Queryable},
-        };
+        use craft::ui::contract::Role;
 
-        let mut doc = Document::new(275., 275.);
-        doc.artboards[0].name = "A".into();
         for disabled in [false, true] {
+            let mut app = app_with_artboards(&[]);
             if disabled {
+                let doc = std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
                 doc.unknown.insert(KEY.into(), serde_json::json!({"sequence": "A"}));
             }
-            let mut studio = Studio { coverage: "AB".into(), ..Default::default() };
-            let mut harness = Harness::builder().build_ui(|ui| {
-                coverage_ui(ui, &mut studio, &doc, &FrameGlyphMapping::new(), crate::i18n::Lang::EN);
-            });
-            harness.get_by_label("Glyph coverage").click();
-            harness.run();
-            for (label, is_disabled) in [("A  U+0041 Go to glyph artboard", false), ("B  U+0042 Add glyph artboard", disabled)] {
-                let button = harness.get_by_label(label);
-                assert_eq!(button.accesskit_node().role(), Role::Button);
-                assert_eq!(button.accesskit_node().is_disabled(), is_disabled);
-            }
+            let (panel, _) = coverage_panel(app, Studio { coverage: "AB".into(), ..Default::default() });
+            assert!(panel.enabled_role("A  U+0041 Go to glyph artboard", Role::BUTTON));
+            assert_eq!(panel.enabled_role("B  U+0042 Add glyph artboard", Role::BUTTON), !disabled);
         }
     }
 
@@ -3614,66 +3661,59 @@ mod tests {
 
     #[test]
     fn character_sets_save_remove_and_add_every_missing_glyph() {
-        use egui_kittest::{
-            Harness,
-            kittest::{NodeT, Queryable},
-        };
+        use crate::tests::panel_harness::Panel;
 
-        let mut doc = Document::new(275., 275.);
-        doc.artboards[0].name = "0".into();
-        let studio = Studio { coverage: "xyz".into(), character_set_name: "Mine ".into(), ..Default::default() };
-        let mut harness = Harness::builder().with_size(egui::vec2(640., 2400.)).build_ui_state(
-            |ui, studio: &mut Studio| {
-                coverage_ui(ui, studio, &doc, &FrameGlyphMapping::new(), crate::i18n::Lang::EN);
-            },
-            studio,
-        );
-        harness.get_by_label("Glyph coverage").click();
-        harness.run();
-        let disabled = |harness: &Harness<'_, Studio>, label: &str| harness.get_by_label(label).accesskit_node().is_disabled();
-        assert!(!disabled(&harness, "Save as character set"));
-        assert!(disabled(&harness, "Remove character set"));
-        assert!(!disabled(&harness, "Add all missing artboards"));
-        save_character_set(harness.state_mut());
-        harness.run();
-        assert_eq!(harness.state().character_sets.get("Mine").map(String::as_str), Some("xyz"));
-        assert_eq!(harness.state().character_set, CHARACTER_SETS.len() + 1);
-        assert!(!disabled(&harness, "Remove character set"));
-        assert!(!disabled(&harness, "Replace character set"), "the name now names a saved set");
-        harness.get_by_label("Character set saved.");
-        assert!(
-            harness.query_by_label("Mine (custom)").is_some() || harness.query_by_value("Mine (custom)").is_some(),
-            "the picker marks a custom set"
-        );
-        save_character_set(harness.state_mut());
-        harness.run();
-        harness.get_by_label("Character set replaced.");
-        harness.state_mut().coverage = "xyw".into();
-        harness.run();
-        assert!(harness.query_by_label("Character set replaced.").is_none(), "editing the characters clears the notice");
-        save_character_set(harness.state_mut());
-        harness.run();
-        harness.get_by_label("Character set replaced.");
-        harness.get_by_label("Click Save Settings to keep custom character sets with the document.");
-        harness.get_by_label("Character set coverage").click();
-        harness.run();
-        harness.get_by_label("Digits: 1 of 10 mapped, 9 missing");
-        harness.get_by_label("Mine: 0 of 3 mapped, 3 missing");
-        remove_character_set(harness.state_mut());
-        harness.run();
-        assert!(harness.state().character_sets.is_empty());
-        assert_eq!(harness.state().character_set, 0);
-        harness.get_by_label("Character set removed.");
-        assert!(harness.query_by_label("Click Save Settings to keep custom character sets with the document.").is_none());
-        harness.state_mut().character_set_name = "Greek".into();
-        harness.run();
-        assert!(disabled(&harness, "Save as character set"), "a built-in set name is taken");
-        harness.get_by_label("A built-in character set already uses this name. Greek");
-        harness.state_mut().character_set_name = "Spaced".into();
-        harness.state_mut().coverage = "x y".into();
-        harness.run();
-        assert!(disabled(&harness, "Save as character set"));
-        harness.get_by_label("Use only characters that can have glyph artboards in a character set. Spaced");
+        /// Changes the studio, then draws it.
+        fn edit(panel: &mut Panel, change: impl FnOnce(&mut Studio)) {
+            change(panel.app().ui.font_studio.as_mut().unwrap());
+            panel.frame();
+        }
+
+        let mut app = app_with_artboards(&[]);
+        std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc).artboards[0].name = "0".into();
+        let (mut panel, _) = coverage_panel(app, Studio { coverage: "xyz".into(), character_set_name: "Mine ".into(), ..Default::default() });
+        assert!(panel.enabled("Save as character set"));
+        assert!(!panel.enabled("Remove character set"));
+        assert!(panel.enabled("Add all missing artboards"));
+        edit(&mut panel, save_character_set);
+        {
+            let app = panel.app();
+            let studio = app.ui.font_studio.as_ref().unwrap();
+            assert_eq!(studio.character_sets.get("Mine").map(String::as_str), Some("xyz"));
+            assert_eq!(studio.character_set, CHARACTER_SETS.len() + 1);
+        }
+        assert!(panel.enabled("Remove character set"));
+        assert!(panel.enabled("Replace character set"), "the name now names a saved set");
+        assert!(panel.shows("Character set saved."));
+        assert!(panel.shows("Mine (custom)") || panel.shows_value("Mine (custom)"), "the picker marks a custom set");
+        edit(&mut panel, save_character_set);
+        assert!(panel.shows("Character set replaced."));
+        edit(&mut panel, |studio| studio.coverage = "xyw".into());
+        assert!(!panel.shows("Character set replaced."), "editing the characters clears the notice");
+        edit(&mut panel, save_character_set);
+        assert!(panel.shows("Character set replaced."));
+        assert!(panel.shows("Click Save Settings to keep custom character sets with the document."));
+        open_section(&mut panel, "Character set coverage");
+        assert!(panel.shows("Digits: 1 of 10 mapped, 9 missing"));
+        assert!(panel.shows("Mine: 0 of 3 mapped, 3 missing"));
+        edit(&mut panel, remove_character_set);
+        {
+            let app = panel.app();
+            let studio = app.ui.font_studio.as_ref().unwrap();
+            assert!(studio.character_sets.is_empty());
+            assert_eq!(studio.character_set, 0);
+        }
+        assert!(panel.shows("Character set removed."));
+        assert!(!panel.shows("Click Save Settings to keep custom character sets with the document."));
+        edit(&mut panel, |studio| studio.character_set_name = "Greek".into());
+        assert!(!panel.enabled("Save as character set"), "a built-in set name is taken");
+        assert!(panel.shows("A built-in character set already uses this name. Greek"));
+        edit(&mut panel, |studio| {
+            studio.character_set_name = "Spaced".into();
+            studio.coverage = "x y".into();
+        });
+        assert!(!panel.enabled("Save as character set"));
+        assert!(panel.shows("Use only characters that can have glyph artboards in a character set. Spaced"));
     }
 
     /// A second save with the same message, while the first notice still shows, is announced again.
@@ -3689,7 +3729,7 @@ mod tests {
                 coverage_ui(ui, studio, &doc, &FrameGlyphMapping::new(), crate::i18n::Lang::EN);
             }
         });
-        panel.click("Glyph coverage");
+        open_section(&mut panel, "Glyph coverage");
         panel.take_said();
         panel.click("Save as character set");
         panel.frame();
@@ -3787,7 +3827,7 @@ mod tests {
         app.run("type.createFont", serde_json::json!({}))?;
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 1600.));
-        panel.click("Assign glyph artboards");
+        open_section(&mut panel, "Assign glyph artboards");
         let notice = "Assigning checks fitted advances with the default margin of 50 and baseline of 800 until settings are saved.";
         if let Some(studio) = panel.app().ui.font_studio.as_mut() {
             studio.auto_space = true;
@@ -3819,45 +3859,26 @@ mod tests {
 
     #[test]
     fn glyph_coverage_focus_follows_the_character_when_mappings_change() -> Result<(), String> {
-        use egui_kittest::{Harness, kittest::Queryable};
-
         let mut app = app_with_artboards(&[]);
         let d = add_glyph_artboard(&mut app, 'D', false)?;
-        let mut studio = Studio { coverage: "ABCD".into(), ..Default::default() };
-        let action = std::cell::Cell::new((None, None));
-        let mut harness = Harness::builder().build_ui_state(
-            |ui, app: &mut VectorcraftApp| {
-                let doc = &app.session.active().unwrap().doc;
-                let next = coverage_ui(ui, &mut studio, doc, &FrameGlyphMapping::new(), crate::i18n::Lang::EN);
-                if next != (None, None) {
-                    action.set(next);
-                }
-            },
-            app,
-        );
-        harness.get_by_label("Glyph coverage").click();
-        harness.run();
+        let (mut panel, action) = coverage_panel(app, Studio { coverage: "ABCD".into(), ..Default::default() });
 
         let add_b = "B  U+0042 Add glyph artboard";
-        harness.get_by_label(add_b).focus();
-        harness.run();
-        assert!(harness.get_by_label(add_b).is_focused());
-        add_glyph_artboard(harness.state_mut(), 'B', false)?;
-        harness.run();
-        let c_inherited_focus = harness.get_by_label("C  U+0043 Add glyph artboard").is_focused();
-        harness.key_press(egui::Key::Enter);
-        harness.run();
+        panel.focus(add_b);
+        assert!(panel.focused(add_b));
+        add_glyph_artboard(&mut panel.app(), 'B', false)?;
+        panel.frame();
+        let c_inherited_focus = panel.focused("C  U+0043 Add glyph artboard");
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         let after_addition = action.take();
 
         let go_to_d = "D  U+0044 Go to glyph artboard";
-        harness.get_by_label(go_to_d).focus();
-        harness.run();
-        assert!(harness.get_by_label(go_to_d).is_focused());
-        add_glyph_artboard(harness.state_mut(), 'C', false)?;
-        harness.run();
-        let d_kept_focus = harness.get_by_label(go_to_d).is_focused();
-        harness.key_press(egui::Key::Enter);
-        harness.run();
+        panel.focus(go_to_d);
+        assert!(panel.focused(go_to_d));
+        add_glyph_artboard(&mut panel.app(), 'C', false)?;
+        panel.frame();
+        let d_kept_focus = panel.focused(go_to_d);
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         assert!(!c_inherited_focus, "C inherited focus from the removed Add B button");
         assert_eq!(after_addition, (None, None));
         assert!(d_kept_focus, "Go to D lost focus when C entered the list before it");
@@ -3865,38 +3886,52 @@ mod tests {
         Ok(())
     }
 
+    /// The outline comparison shows one glyph on a row that chooses it and on a row that goes to its artboard.
+    #[test]
+    fn one_glyph_s_buttons_with_two_actions_are_two_controls() {
+        use crate::tests::panel_harness::Panel;
+
+        let ids = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let shown = std::rc::Rc::clone(&ids);
+        let app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let mut panel = Panel::showing(app, move |_, ui| {
+            *shown.borrow_mut() = ["Compare masters", "Go to glyph artboard"]
+                .map(|action| ui.horizontal_wrapped(|ui| glyph_button(ui, 'A', action, true).id).inner)
+                .to_vec();
+        });
+        panel.frame();
+        let ids = ids.borrow();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+    }
+
     #[test]
     fn glyph_coverage_wraps_whole_buttons() {
-        let context = egui::Context::default();
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
-            for (action, enabled) in [("Go to glyph artboard", true), ("Add glyph artboard", false)] {
-                ui.push_id(action, |ui| {
-                    let (first, second) =
-                        ui.horizontal_wrapped(|ui| (glyph_button(ui, 'A', action, enabled).rect, glyph_button(ui, 'B', action, enabled).rect)).inner;
-                    let narrow_width = first.width() + ui.spacing().item_spacing.x + second.width() * 0.65;
-                    ui.push_id("narrow", |ui| {
-                        ui.set_max_width(narrow_width);
-                        ui.horizontal_wrapped(|ui| {
-                            let first = glyph_button(ui, 'A', action, enabled).rect;
-                            let wrapped = glyph_button(ui, 'B', action, enabled).rect;
-                            assert!(wrapped.top() >= first.bottom(), "{action}: the second button should start a new row");
-                            assert!(wrapped.width() >= second.width() - 1.0, "{action}: the button should keep its full width");
-                            assert!(wrapped.height() <= second.height() + 1.0, "{action}: the label should stay on one line");
-                        });
-                    });
+        use crate::tests::panel_harness::Panel;
+
+        for (action, enabled) in [("Go to glyph artboard", true), ("Add glyph artboard", false)] {
+            let app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            let mut panel = Panel::showing(app, move |_, ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for ch in ['A', 'B'] {
+                        glyph_button(ui, ch, action, enabled);
+                    }
                 });
-            }
-        });
-        output.drop_without_applying_deltas();
+            });
+            let buttons = |panel: &Panel| (panel.rect(&format!("A  U+0041 {action}")), panel.rect(&format!("B  U+0042 {action}")));
+            panel.room(egui::vec2(600., 200.)).frame();
+            let (first, second) = buttons(&panel);
+            assert!(second.left() >= first.right(), "{action}: the buttons share a row in a wide window");
+            panel.room(egui::vec2(second.right() - second.width() * 0.35, 200.)).frame();
+            let (first, wrapped) = buttons(&panel);
+            assert!(wrapped.top() >= first.bottom(), "{action}: the second button starts a new row");
+            assert!(wrapped.width() >= second.width() - 1.0, "{action}: the button keeps its full width");
+            assert!(wrapped.height() <= second.height() + 1.0, "{action}: the label stays on one line");
+        }
     }
 
     #[test]
     fn glyph_coverage_disables_addition_at_the_mapped_limit() {
-        use egui_kittest::{
-            Harness,
-            kittest::{NodeT, Queryable},
-        };
-
         let mut doc = Document::new(275., 275.);
         let template = doc.artboards[0].clone();
         let limit = 65_000;
@@ -3912,18 +3947,12 @@ mod tests {
             if at_limit {
                 doc.artboards.push(last.clone());
             }
-            let mut studio = Studio { coverage: "!".into(), coverage_filter: "A".into(), ..Default::default() };
-            let mut harness = Harness::builder().build_ui(|ui| {
-                coverage_ui(ui, &mut studio, &doc, &FrameGlyphMapping::new(), crate::i18n::Lang::EN);
-            });
-            harness.get_by_label("Glyph coverage").click();
-            harness.run();
-            let add = harness.get_by_label("!  U+0021 Add glyph artboard");
-            assert_eq!(add.accesskit_node().is_disabled(), at_limit);
-            assert!(!harness.get_by_label("A  U+0041 Go to glyph artboard").accesskit_node().is_disabled());
-            if at_limit {
-                harness.get_by_label("The font already has the maximum number of mapped glyphs.");
-            }
+            let mut app = app_with_artboards(&[]);
+            app.session.active_mut().unwrap().doc = doc.clone().into();
+            let (panel, _) = coverage_panel(app, Studio { coverage: "!".into(), coverage_filter: "A".into(), ..Default::default() });
+            assert_eq!(panel.enabled("!  U+0021 Add glyph artboard"), !at_limit);
+            assert!(panel.enabled("A  U+0041 Go to glyph artboard"));
+            assert_eq!(panel.shows("The font already has the maximum number of mapped glyphs."), at_limit);
         }
     }
 
@@ -4132,8 +4161,7 @@ mod tests {
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 1600.)).frame();
         open_tab(&mut panel, "Spacing");
-        panel.click("Linked glyph metrics");
-        panel.frame();
+        open_section(&mut panel, "Linked glyph metrics");
         panel.set_text("Target character", "B");
         panel.set_text("Source character", "A");
         panel.click("Set metric link");
@@ -4164,8 +4192,7 @@ mod tests {
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 1600.)).frame();
         open_tab(&mut panel, "Spacing");
-        panel.click("Linked glyph metrics");
-        panel.frame();
+        open_section(&mut panel, "Linked glyph metrics");
         panel.set_text("Target character", "B");
         panel.set_text("Source character", "A");
         panel.click("Set metric link");
@@ -4201,8 +4228,7 @@ mod tests {
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 1600.)).frame();
         open_tab(&mut panel, "Spacing");
-        panel.click("Linked glyph metrics");
-        panel.frame();
+        open_section(&mut panel, "Linked glyph metrics");
         let advance = "Remove link B Advance = A Advance";
         let left = "Remove link B Left bearing = A Left bearing";
         let names = panel.read_out();
@@ -5533,7 +5559,12 @@ mod tests {
             assert!((current_floor - floor).abs() < 0.5, "the body width floor stays stable");
         }
 
+        // The dialog keeps its height, so the wrapped rows can put the button below the view, which then scrolls to it.
         panel.focus("Reset metrics A");
+        for _ in 0..6 {
+            panel.advance(0.1);
+            panel.frame();
+        }
         assert!(panel.focused("Reset metrics A"), "Reset metrics A receives focus");
         let ctx = panel.ctx();
         let reset = ctx.memory(|memory| memory.focused()).and_then(|id| ctx.read_response(id)).expect("Reset metrics A has a focused response");
@@ -5557,6 +5588,8 @@ mod tests {
     /// In a constrained window, the primary actions stay keyboard reachable and uncut.
     #[test]
     fn create_font_actions_fit_in_a_narrow_window() {
+        use craft::ui::contract::Role;
+
         let mut panel = studio_with_a_clean_glyph();
         panel.ctx().global_style_mut(|style| {
             style.animation_time = 0.;
@@ -5565,9 +5598,9 @@ mod tests {
         panel.exact_window(egui::vec2(320., 1600.)).frame();
         panel.frame();
 
-        // The first control in the dialog's body.
-        panel.focus("Import font outlines");
-        assert!(panel.focused("Import font outlines"), "Import font outlines receives focus");
+        // The first control on the Glyphs tab.
+        panel.focus_role("Import font outlines", Role::BUTTON);
+        assert!(panel.focused_role("Import font outlines", Role::BUTTON), "Import font outlines receives focus");
         for action in ["Save Settings", "Check", "Spacing proof", "Export format", "Export"] {
             let mut path = Vec::new();
             for _ in 0..200 {
@@ -6069,6 +6102,13 @@ mod tests {
         panel.frame();
     }
 
+    /// Opens the closed section `name` of Create Font and lets its animation end.
+    pub(super) fn open_section(panel: &mut crate::tests::panel_harness::Panel, name: &str) {
+        panel.click(name);
+        panel.advance(1.);
+        panel.frame();
+    }
+
     /// Picks `format` from the Export format menu of Create Font.
     pub(super) fn choose_export(panel: &mut crate::tests::panel_harness::Panel, format: &str) {
         panel.click_role("Export format", craft::ui::contract::Role::COMBO_BOX);
@@ -6121,12 +6161,12 @@ mod tests {
         }
         panel.frame();
         // The comparison is at the end of the Style tab.
-        let wheel_at =
-            egui::pos2(panel.rect_role("Create Font", craft::ui::contract::Role::DIALOG).center().x, panel.rect("Family style").center().y);
+        let dialog = panel.rect_role("Create Font", craft::ui::contract::Role::DIALOG);
+        let wheel_at = egui::pos2(dialog.center().x, panel.rect_role("Family style", craft::ui::contract::Role::BUTTON).center().y);
         panel.scroll_at(wheel_at, -2000.);
         panel.advance(1.);
         panel.frame();
-        // Static labels report their text as an accessibility value, not a name.
+        // Static text reads its words by value.
         assert!(panel.shows_value("Master Compatibility"), "{:?}", panel.values());
         assert!(panel.shows_value("Select a point to show its correspondence."), "{:?}", panel.values());
         assert!(panel.shows_role("Master outline comparison", craft::ui::contract::Role::GRAPHICS_OBJECT));
@@ -6293,7 +6333,7 @@ mod tests {
         let view = |window: &Panel| window.app().canvas_view().map(|view| (view.center, view.zoom, view.rotation));
         let row_y = |window: &Panel| window.rect("License text").center().y;
         let dialog = window.rect_role("Create Font", Role::DIALOG);
-        let at = egui::pos2(dialog.center().x, window.rect("Font metadata").center().y);
+        let at = egui::pos2(dialog.center().x, window.rect_role("Font metadata", Role::BUTTON).center().y);
         assert!(dialog.contains(at));
         assert!(at.y > window.rect("Sample").bottom(), "the wheel starts inside the body below the title");
         assert!(row_y(&window) > dialog.bottom(), "the tracked row starts below the viewport");
@@ -6332,6 +6372,8 @@ mod tests {
     /// canvas behind it.
     #[test]
     fn the_canvas_tool_cursor_does_not_show_over_create_font() {
+        use craft::ui::contract::Role;
+
         use crate::tests::panel_harness::Panel;
 
         crate::i18n::set_current(crate::i18n::Lang::EN);
@@ -6345,7 +6387,7 @@ mod tests {
         window.frame();
         open_tab(&mut window, "Spacing");
         let fit = window.rect("Fit margins to visible outlines");
-        let next = window.rect("Font metrics");
+        let next = window.rect_role("Font metrics", Role::BUTTON);
         // A canvas point outside the dialog, and the gap between two of the dialog's rows.
         let clear = canvas_point_beside_create_font(&window);
         let gap = egui::pos2(next.center().x, (fit.bottom() + next.top()) / 2.);
@@ -6378,8 +6420,7 @@ mod tests {
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 1600.)).frame();
         open_tab(&mut panel, "Spacing");
-        panel.click("Glyph metrics");
-        panel.frame();
+        open_section(&mut panel, "Glyph metrics");
         assert!(!panel.focused_role_with_value(Role::TEXT_INPUT, "Q"), "the character field starts without the focus");
         panel.focus("Reset metrics A");
         panel.key(egui::Key::Space, egui::Modifiers::NONE);
@@ -6434,32 +6475,39 @@ mod tests {
         });
         open_tab(&mut panel, "Spacing");
         for section in ["Font metrics", "Glyph metrics"] {
-            panel.click(section);
-            panel.frame();
+            open_section(&mut panel, section);
         }
         panel.exact_window(egui::vec2(800., 400.)).frame();
         panel.frame();
         let reset = "Reset metrics A";
         let shown = |panel: &Panel| panel.rect_role("Create Font", Role::DIALOG).contains_rect(panel.rect(reset));
         assert!(!shown(&panel), "in a short window {reset} starts out of sight");
-        panel.focus("Font metrics");
+        panel.focus_role("Font metrics", Role::BUTTON);
+        assert!(panel.focused_role("Font metrics", Role::BUTTON), "Font metrics receives focus");
         for _ in 0..200 {
             panel.key(egui::Key::Tab, egui::Modifiers::NONE);
             if panel.focused(reset) {
                 break;
             }
         }
-        panel.frame();
-        panel.frame();
+        // The scroll starts the frame after the focus moved, and the rows take their new place a frame after it ends.
+        for _ in 0..6 {
+            panel.advance(0.1);
+            panel.frame();
+        }
         assert!(panel.focused(reset), "Tab reaches {reset}");
         assert!(shown(&panel), "focused {reset} scrolls into the dialog");
-        assert!(focused_shows_whole(&panel), "no clip cuts off focused {reset}");
+        let control = panel.ctx().memory(|memory| memory.focused()).and_then(|id| panel.ctx().read_response(id));
+        let bounds = control.map(|control| (control.rect, control.interact_rect));
+        assert!(focused_shows_whole(&panel), "no clip cuts off focused {reset}, whose full and visible bounds are {bounds:?}");
     }
 
     /// Shift+Tab back into a long glyph metrics list focuses its last row, which the list and then the dialog's body
     /// scroll into sight, with their scroll animations running.
     #[test]
     fn shift_tab_into_a_long_glyph_metrics_list_shows_its_last_row() {
+        use craft::ui::contract::Role;
+
         use crate::tests::panel_harness::Panel;
 
         crate::i18n::set_current(crate::i18n::Lang::EN);
@@ -6488,7 +6536,7 @@ mod tests {
         let last = "Reset metrics T";
         panel.focus("Target character");
         panel.key(egui::Key::Tab, egui::Modifiers::SHIFT);
-        assert!(panel.focused("Linked glyph metrics"), "Shift+Tab visits the linked metrics section");
+        assert!(panel.focused_role("Linked glyph metrics", Role::BUTTON), "Shift+Tab visits the linked metrics section");
         panel.key(egui::Key::Tab, egui::Modifiers::SHIFT);
         // Both scrolls run their animations to the end.
         for _ in 0..30 {

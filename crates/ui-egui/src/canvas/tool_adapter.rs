@@ -557,10 +557,11 @@ impl CanvasTool for SessionTool<'_> {
         let before = self.app().session.tool_id();
         dispatch(&mut self.app(), &PointerEvent { kind: follow, ..up }, self.view);
         // A double click on type switched a selection tool to the Type tool: the caret goes where the type was
-        // clicked, so typing edits it at once.
+        // clicked, so typing edits it at once, on a port of the type too.
         let switched = follow == PointerKind::DoubleClick && before != "type" && self.app().session.tool_id() == "type";
         if switched {
             self.app().session.set_tool_option("prevTool", &json!(before));
+            self.app().session.set_tool_option("editAtPress", &json!(true));
             for kind in [PointerKind::Down, PointerKind::Up] {
                 // Without Cmd, so the Type tool takes the click instead of lending a selection tool.
                 let mut ev = pointer_event(kind, pointer, cx);
@@ -1154,10 +1155,29 @@ fn drop_lost_press(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) {
     if app.canvas.grab.is_none() || ToolHost::in_gesture(ui.ctx(), pass.id) || ui.input(|i| i.pointer.any_down()) {
         return;
     }
+    drop_press(app);
+}
+
+/// Drops the press the canvas gave the tool, as the tool drops a press the framework cancels.
+pub(crate) fn drop_press(app: &mut VectorcraftApp) {
     app.canvas.grab = None;
     let view = app.view_info();
     let r = app.session.drop_tool_press(view).map(|()| vec![]);
     apply_requests(app, r);
+}
+
+/// Ends what the tool started between presses, such as the picks of a dimension, as Escape does. The Circle tool's
+/// first Escape only empties the value typed for the circle, so a tool that is still busy gets a second one.
+pub(crate) fn end_picks(app: &mut VectorcraftApp) {
+    for _ in 0..2 {
+        let view = app.view_info();
+        let r = app.session.tool_key(EngineKey::Escape, Mods::default(), view);
+        apply_requests(app, r);
+        // A key made while the tool computes an edit waits for that edit.
+        if !busy_tool(app) || app.session.tool_editing() {
+            break;
+        }
+    }
 }
 
 /// The optional Space-and-move gesture. Pressed buttons still belong to the tool host.
@@ -1210,6 +1230,10 @@ fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> Too
     drop(app);
     let response = ToolHost::new().momentary(&mut momentary).navigates(crate::touch::finger_navigates_only()).run(ui, pass, tool);
     tool.app().canvas.momentary = Some(momentary);
+    if tool.carrying.get() {
+        // The art goes to the window in front at the pointer: a panel or tab in a window behind it takes nothing.
+        craft::ui::runtime::drag::front_window_only(ui.ctx());
+    }
     response
 }
 
@@ -1296,6 +1320,9 @@ pub fn dispatch(app: &mut VectorcraftApp, ev: &PointerEvent, view: ViewInfo) {
     if ev.kind == PointerKind::Down && crate::panels::image_trace::discard_stale_ignore_click(app) {
         return;
     }
+    if ev.kind == PointerKind::Down {
+        crate::panels::settle_corner_edit_before_press(app);
+    }
     // A press lent to a selection tool (Cmd/Ctrl held) does not use the tool of a held key.
     if ev.kind == PointerKind::Down && !app.session.press_lends_tool(ev, view) {
         crate::shortcuts::note_tool_use(app);
@@ -1366,7 +1393,8 @@ fn pressed_with(app: &mut VectorcraftApp, index: Option<usize>, pos: Point, tool
 
 /// Act on what a tool event asked the UI for (dialogs, tool switches), or show its error. When an edit the tool
 /// committed or ran no longer fits in the action being recorded, the edit stays and the status bar names the limit
-/// ([`crate::panels::actions::after_journaled_edit`]).
+/// ([`crate::panels::actions::after_journaled_edit`]). An event that left another selection ends the Color panel's
+/// picked mode, also when a later event of the same `ui.pointer` request selects the objects again.
 pub fn apply_requests(app: &mut VectorcraftApp, r: vectorcraft_engine::Result<Vec<vectorcraft_engine::UiRequest>>) {
     match r {
         Ok(reqs) => {
@@ -1409,6 +1437,7 @@ pub fn apply_requests(app: &mut VectorcraftApp, r: vectorcraft_engine::Result<Ve
         }
         Err(e) => app.status(e.to_string()),
     }
+    crate::panels::color::forget_passed_view(app);
 }
 
 /// Show and select `panel` where it is (`window.panel.activate`): a panel already on show stays on show, and a dock

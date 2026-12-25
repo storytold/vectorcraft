@@ -57,6 +57,30 @@ fn all_finite(p: &PathData) -> bool {
     p.subpaths.iter().flat_map(|s| &s.anchors).all(|a| a.p.x.is_finite() && a.p.y.is_finite() && a.h_in.x.is_finite() && a.h_out.y.is_finite())
 }
 
+/// Plug-in, 3D, Pathfinder and Vector Halftone effects can draw another shape for another paint;
+/// raster effects, color adjustments, Crop Marks and the built-in geometry effects do not.
+#[test]
+fn effects_shaped_by_the_paint_they_are_given() {
+    let with = |on_fill: bool, e: Effect| {
+        let mut n = Node::path(vectorcraft_doc::NodeId(1), square(), vectorcraft_doc::Appearance::default_art());
+        if on_fill {
+            n.appearance.items[0].effects_mut().push(e);
+        } else {
+            n.appearance.effects.push(e);
+        }
+        n
+    };
+    for on_fill in [false, true] {
+        for id in ["plugin.test.not-installed", EXTRUDE, REVOLVE, ROTATE, "pathfinder.add", addons::halftone::HALFTONE] {
+            assert!(has_effect_shaped_by_paint(&with(on_fill, fx(id, json!({})))), "{id}, on a fill {on_fill}");
+            assert!(!has_effect_shaped_by_paint(&with(on_fill, Effect { visible: false, ..fx(id, json!({})) })), "hidden {id}");
+        }
+        for id in ["stylize.dropShadow", "blur.gaussian", RASTERIZE, "stylize.roundCorners", "distort.transform", CROP_MARKS] {
+            assert!(!has_effect_shaped_by_paint(&with(on_fill, fx(id, json!({})))), "{id}, on a fill {on_fill}");
+        }
+    }
+}
+
 /// Every geometry effect with non-trivial parameters.
 fn geometry_cases() -> Vec<(&'static str, Value)> {
     let mut v = vec![
@@ -1574,14 +1598,32 @@ fn transform_copies_of_images_stop_at_the_reach_limit() {
 
 #[test]
 fn pucker_bloat_moves_anchors_in_opposite_directions() {
-    let bloat = run("distort.puckerBloat", json!({"amount": 50}), &square());
-    let a = bloat.subpaths[0].anchors[0].p;
-    // Half the amount of the way to the centre (50, 50): 25% of 50 pt.
-    assert!((a.x - 12.5).abs() < 1e-9 && (a.y - 12.5).abs() < 1e-9, "bloat pulls corners in: {a:?}");
-    let pucker = run("distort.puckerBloat", json!({"amount": -50}), &square());
-    let a = pucker.subpaths[0].anchors[0].p;
-    assert!((a.x + 12.5).abs() < 1e-9 && (a.y + 12.5).abs() < 1e-9, "pucker pushes corners out: {a:?}");
+    // The corner (0, 0) of the square around (50, 50), whose handles lie on it.
+    let corner = |amount: f64| {
+        let out = run("distort.puckerBloat", json!({"amount": amount}), &square());
+        assert_eq!(out.subpaths[0].anchors.len(), 4, "{amount}: no anchors are added");
+        out.subpaths[0].anchors[0]
+    };
+    let near = |p: Point, x: f64, y: f64| (p.x - x).abs() < 1e-9 && (p.y - y).abs() < 1e-9;
+    // Where the anchor goes, on both axes; its handles go as far the other way.
+    for (amount, anchor) in [(50.0, 25.0), (-50.0, -25.0), (100.0, 50.0), (200.0, 100.0), (-200.0, -100.0)] {
+        let (a, handle) = (corner(amount), -anchor);
+        assert!(near(a.p, anchor, anchor), "{amount}: the anchor {a:?}");
+        assert!(near(a.h_in, handle, handle) && near(a.h_out, handle, handle), "{amount}: the handles {a:?}");
+    }
     assert_eq!(run("distort.puckerBloat", json!({"amount": 0}), &square()), square());
+}
+
+#[test]
+fn pucker_bloat_moves_a_curves_own_handles() {
+    use craft_geom::Anchor;
+    let (p, q) = (Point::new(0.0, 0.0), Point::new(100.0, 100.0));
+    let anchors = vec![Anchor::with_handles(p, p, Point::new(40.0, 0.0)), Anchor::with_handles(q, Point::new(100.0, 60.0), q)];
+    let path = PathData::single(SubPath::new(anchors, false));
+    let out = crate::distort::pucker_bloat(&path, Rect::new(0.0, 0.0, 100.0, 100.0), -50.0);
+    let [a, z] = [out.subpaths[0].anchors[0], out.subpaths[0].anchors[1]];
+    assert_eq!((a.p, a.h_out), (Point::new(-25.0, -25.0), Point::new(45.0, 25.0)));
+    assert_eq!((z.p, z.h_in), (Point::new(125.0, 125.0), Point::new(75.0, 55.0)));
 }
 
 #[test]
@@ -1786,6 +1828,7 @@ fn zigzag_on_a_circle_is_regular() {
         assert!(close(turn, turn.round(), 0.02), "point {i} at {turn} sixteenths");
         radii.push(q.to_vec2().hypot().round());
     }
+    // test-lint: allow all-unguarded radii holds one for each of the 16 points asserted above
     assert!(radii.iter().all(|r| *r == 60.0 || *r == 40.0) && (0..16).all(|i| radii[i] != radii[(i + 1) % 16]), "{radii:?}");
 }
 
