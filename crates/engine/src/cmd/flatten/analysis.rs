@@ -4698,13 +4698,17 @@ mod tests {
     }
 
     /// A rendered member of a group with a Transform in an opacity mask draws its image, as on the
-    /// canvas. It draws its shaded faces under effects that leave a mask with an image as it is: those
-    /// of the placed document, of the masked object, or of a group around it. An effect of another
-    /// object in the art does not reach the mask.
+    /// canvas. It draws its shaded faces under an effect of the placed document that leaves a mask with an
+    /// image as it is, and under every geometry effect of a group around the masked object, a Transform
+    /// included. The effects of the masked object itself and of another object in the art do not reach
+    /// the mask, and no effect reaches an unlinked one. The mask of a symbol instance draws the faces only
+    /// where the members of the group around it do, also when a mask shows the instance. A Transform does
+    /// not reach the mask of an object whose 3D effect makes no art, nor the members of a group that takes
+    /// their geometry for its own fill.
     #[test]
     fn rendered_members_in_a_mask_draw_their_image_unless_later_effects_reshape_the_mask() {
         use serde_json::json;
-        use vectorcraft_doc::OpacityMask;
+        use vectorcraft_doc::{ImageObject, OpacityMask, Symbol};
 
         let mut d = Document::new(200.0, 200.0);
         let rect = Rect::new(50.0, 50.0, 100.0, 100.0);
@@ -4724,28 +4728,91 @@ mod tests {
         let beside = Node::group(d.alloc_id(), vec![Arc::new(art.clone()), Arc::new(other)]);
         let mut around = Node::group(d.alloc_id(), vec![Arc::new(art.clone())]);
         around.appearance.effects.push(warp.clone());
+        let mut unlinked = art.clone();
+        unlinked.extras_mut().mask.as_mut().unwrap().linked = false;
+        let mut placed = instance(&mut d, "None");
+        placed.extras_mut().mask = art.extras().mask.clone();
+        let holder = instance(&mut d, "Masked");
+        let offset = effect("path.offsetPath", json!({"offset": 5}));
+        // The art of a placed document with a group in it that has the effect.
+        let mut in_group = |member: &Node, effect: &Effect| {
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(member.clone())]);
+            group.appearance.effects.push(effect.clone());
+            Node::group(d.alloc_id(), vec![Arc::new(group)])
+        };
+        let transformed = in_group(&art, &moved);
+        let (unlinked_moved, unlinked_warped) = (in_group(&unlinked, &moved), in_group(&unlinked, &warp));
+        let (placed_moved, placed_warped, placed_offset) = (in_group(&placed, &moved), in_group(&placed, &warp), in_group(&placed, &offset));
+        // The group around keeps the 3D effects of its members: its own fill takes their geometry.
+        let mut painted = in_group(&transformed, &moved);
+        let fill = art.appearance.items.clone();
+        painted.children_mut().unwrap().iter_mut().for_each(|c| Arc::make_mut(c).appearance.items.clone_from(&fill));
+        // A 3D effect on a group that holds an image makes no art.
+        let pixels =
+            ImageObject { key: "k".into(), width: 4, height: 4, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let mut no_art = Node::group(NodeId(9_000), vec![Arc::new(Node::new(NodeId(9_001), NodeKind::Image(Box::new(pixels))))]);
+        no_art.appearance.effects.push(effect("threeD.extrude", json!({"depth": 60})));
+        no_art.extras_mut().mask = art.extras().mask.clone();
+        let no_art = in_group(&no_art, &moved);
+        // A mask that shows the masked object, or a masked symbol instance, whose own mask is looked at.
+        let mut masked = art.clone();
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art.clone(), true)));
+        let nested = in_group(&masked, &moved);
+        let mut shown = placed.clone();
+        if let NodeKind::SymbolInstance { symbol, .. } = &mut shown.kind {
+            *symbol = "Shown".into();
+        }
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(shown, true)));
+        let nested_placed = in_group(&masked, &moved);
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(holder, true)));
+        let nested_symbol = in_group(&masked, &moved);
+        // The group with a fill around the symbol instance keeps the 3D effects past the Offset Path.
+        let mut filled = Node::group(NodeId(9_002), vec![Arc::new(placed.clone())]);
+        filled.appearance.items.clone_from(&fill);
+        let filled = in_group(&filled, &offset);
+        let square = black_square(&mut d, rect);
+        d.symbols.push(Symbol { name: "Shown".into(), art: Arc::new(square), dynamic: false });
+        d.symbols.push(Symbol { name: "Masked".into(), art: Arc::new(art.clone()), dynamic: false });
         let sc = Scratch::new(d, Default::default());
 
         for (what, art, after, image) in [
+            ("a Transform of a group in one with a fill and a Transform", &painted, None, true),
+            ("a Transform around an object whose 3D effect makes no art", &no_art, None, true),
+            ("a Transform around a mask in a mask", &nested, None, false),
+            ("a Transform around a symbol instance in a mask", &nested_placed, None, true),
+            ("a Transform around a symbol in a mask with a mask in its art", &nested_symbol, None, true),
+            ("an Offset Path around a symbol instance in a group with a fill", &filled, None, true),
             ("no later effect", &art, None, true),
             ("a Transform", &art, Some(moved), true),
             ("a Warp", &art, Some(warp), false),
-            ("a Warp of the masked object", &warped, None, false),
+            ("a Warp of the masked object", &warped, None, true),
             ("a Warp of the group around it", &around, None, false),
+            ("a Transform of a group around it", &transformed, None, false),
+            ("a Transform around an unlinked mask", &unlinked_moved, None, true),
+            ("a Warp around an unlinked mask", &unlinked_warped, None, true),
+            ("a Transform around a symbol instance", &placed_moved, None, true),
+            ("a Warp around a symbol instance", &placed_warped, None, true),
+            ("an Offset Path around a symbol instance", &placed_offset, None, false),
             ("a Warp of an object beside it", &beside, None, true),
         ] {
             let (mut n, mut left) = (art.clone(), 100_000);
 
             assert!(sc.draw_mask_art(&mut n, &mut left, false, None, after.as_slice(), &|_| ()), "{what}");
 
-            let mut mask = None;
-            n.walk(&mut |c| {
-                if let Some(m) = &c.extras().mask {
-                    mask = Some(m.art.clone());
-                }
-            });
+            let (mut mask, mut depth) = (Arc::new(n), 0);
+            loop {
+                let mut inside = None;
+                mask.walk(&mut |c| {
+                    if let Some(m) = &c.extras().mask {
+                        inside = Some(m.art.clone());
+                    }
+                });
+                let Some(art) = inside else { break };
+                (mask, depth) = (art, depth + 1);
+            }
+            assert!(depth > 0, "{what}: a mask");
             let (mut images, mut paths, mut effects) = (0, 0, 0);
-            mask.unwrap().walk(&mut |c| {
+            mask.walk(&mut |c| {
                 images += usize::from(matches!(&c.kind, NodeKind::Image(_)));
                 paths += usize::from(matches!(&c.kind, NodeKind::Path { .. }));
                 effects += c.appearance.effects.len();

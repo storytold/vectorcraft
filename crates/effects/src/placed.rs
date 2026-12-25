@@ -752,9 +752,10 @@ pub fn draw_mask_art(doc: &Document, n: &mut Node, left: &mut u64, parent_knocko
 }
 
 /// [`draw_mask_art`] where the 3D effects in Render Settings › Rendered in a mask give their image, as
-/// on the canvas ([`crate::drawing_three_d_members`]). They give their shaded faces where `after`, the
-/// effects applied to `n` later, or those of the masked object or of an object around it in `n` reshape
-/// the mask: except Transform, they leave a mask with an image as it is.
+/// on the canvas ([`crate::drawing_three_d_members`]). They give their shaded faces where the effects around
+/// the masked object need them ([`Around`]): those of `after`, applied to `n` later, and those of `n` and of
+/// the objects in it around the masked one. `n` stands for a placed document, a live object or a symbol
+/// instance.
 pub fn draw_rendered_mask_art(
     doc: &Document,
     n: &mut Node,
@@ -763,7 +764,72 @@ pub fn draw_rendered_mask_art(
     after: &[Effect],
     shown: &dyn Fn(&[usize]) -> bool,
 ) -> bool {
-    draw_masks(doc, n, left, parent_knockout, shown, Some(reshapes_masks(after)))
+    draw_masks(doc, n, left, parent_knockout, shown, Some(Around { paths: reshapes_masks(after), ..Default::default() }))
+}
+
+/// What the effects around an object ask of the rendered 3D effects in its opacity mask.
+#[derive(Clone, Copy, Default)]
+struct Around {
+    /// A group or layer around the object has geometry effects, a Transform included. They reshape the 3D art
+    /// of its members, and that in their linked masks is then the shaded faces
+    /// ([`crate::group::with_three_d_members_drawn`]).
+    reshaped: bool,
+    /// The members around the object keep their 3D effects past those effects, and so do those in its mask
+    /// ([`crate::group::reshapes_three_d_members`]).
+    kept: bool,
+    /// An effect other than Transform reshapes the art around the object. It leaves a mask with an image as
+    /// it is.
+    paths: bool,
+    /// The members of a group or layer around the object draw their shaded faces for its effects
+    /// ([`crate::rendered::reshapes_paths_only`]).
+    paths_only: bool,
+}
+
+impl Around {
+    /// What is around the members of `n`, an object that this is around. The effects of `n` itself leave its
+    /// own mask as it is. With `root`, `n` stands for a live object or symbol instance, whose Transform
+    /// effects move the images of its members.
+    fn inside(self, n: &Node, root: bool) -> Self {
+        let effects = &n.appearance.effects;
+        let reshapes = crate::group::reshapes_three_d_members(n);
+        let has_effects = || crate::group::has_pathfinder(n) || !crate::reshape::geometry_effects(n).is_empty();
+        let reshaped = self.reshaped || !root && has_effects();
+        let kept = self.kept || reshaped && !reshapes;
+        Self {
+            reshaped,
+            kept,
+            paths: self.paths || reshapes_masks(effects),
+            paths_only: !kept && (self.paths_only || reshapes && crate::rendered::reshapes_paths_only(effects)),
+        }
+    }
+
+    /// What is around the members of the art given in place of an object that this is around, a live one or,
+    /// with `placed`, an image or symbol instance. The effects around it do not draw the 3D art in it, and
+    /// leave the masks in a placed one as they are.
+    fn inside_apart(self, placed: bool) -> Self {
+        Self { reshaped: false, paths: self.paths && !placed, ..self }
+    }
+
+    /// Do the rendered 3D effects in the mask of `n` give their shaded faces? An unlinked mask stays as it is
+    /// under the effects around `n`. With `placed`, `n` is the art of an object that [`is_placed`].
+    fn faces(self, doc: &Document, n: &Node, placed: bool) -> bool {
+        if placed || is_placed(n) {
+            return self.paths_only && n.extras().mask.as_ref().is_some_and(|m| m.linked);
+        }
+        // An object whose 3D effect makes no art keeps its mask as it is.
+        let reshaped = || self.reshaped && !self.kept && !crate::group::stays(n) && crate::group::draws_as_member(doc, n);
+        crate::group::drawn_mask_follows(n) && (self.paths || reshaped())
+    }
+}
+
+/// Is `n` an image or a symbol instance without a 3D effect of its own? Its linked mask is not reshaped with
+/// the paths around it.
+fn is_placed(n: &Node) -> bool {
+    match n.kind {
+        NodeKind::Image(_) => true,
+        NodeKind::SymbolInstance { .. } => !(crate::has_solid(n) || crate::has_revolve(n)),
+        _ => false,
+    }
 }
 
 /// Does a visible effect of `effects` reshape the paths in an opacity mask and leave a mask with an
@@ -772,15 +838,15 @@ fn reshapes_masks(effects: &[Effect]) -> bool {
     effects.iter().any(|e| e.visible && e.id != "distort.transform" && (crate::is_geometry(&e.id) || crate::is_pathfinder(&e.id)))
 }
 
-/// [`draw_mask_art`] with the [`MaskOwner::faces`] of `n`.
-fn draw_masks(doc: &Document, n: &mut Node, left: &mut u64, parent_knockout: bool, shown: &dyn Fn(&[usize]) -> bool, faces: Option<bool>) -> bool {
+/// [`draw_mask_art`] with the [`MaskOwner::around`] of `n`.
+fn draw_masks(doc: &Document, n: &mut Node, left: &mut u64, parent_knockout: bool, shown: &dyn Fn(&[usize]) -> bool, around: Option<Around>) -> bool {
     if !masks_change(n, Some(parent_knockout)) {
         return true;
     }
     let symbols = doc.symbol_boxes();
     let drawn = |n: &Node| drawn_instance(&symbols, n);
     let nodes = SymbolNodes::default();
-    let mut owner = MaskOwner { place: vec![], shown, left: Some(left), fits: true, faces };
+    let mut owner = MaskOwner { place: vec![], shown, left: Some(left), fits: true, around, apart: vec![] };
     crate::group::limiting_dropped_work(|| masks_as_art(doc, n, &drawn, &nodes, &mut owner, (0, Some(parent_knockout))));
     owner.fits
 }
@@ -795,16 +861,33 @@ struct MaskOwner<'a> {
     left: Option<&'a mut u64>,
     /// No mask has passed `left`, the symbol art limit or the limit of live evaluation yet.
     fits: bool,
-    /// Do the effects around the object reshape its mask, so that rendered 3D effects in the mask give
-    /// their shaded faces ([`draw_rendered_mask_art`])? With `None` they give what they give around the
-    /// call.
-    faces: Option<bool>,
+    /// Whether the effects around the object have rendered 3D effects in its mask give their shaded faces
+    /// ([`draw_rendered_mask_art`]). With `None` they give what they give around the call.
+    around: Option<Around>,
+    /// The objects in the art of an opacity mask that [`is_placed`] holds for, with `true`, and the live
+    /// objects in it. Their art, which has their ids, can be in their place. Art without ids of its own, such
+    /// as a copy in a repeat, has none here.
+    apart: Vec<(NodeId, bool)>,
 }
 
 impl MaskOwner<'_> {
     /// The root of art whose masks are all drawn.
     fn any() -> Self {
-        Self { place: vec![], shown: &|_| true, left: None, fits: true, faces: None }
+        Self { place: vec![], shown: &|_| true, left: None, fits: true, around: None, apart: vec![] }
+    }
+
+    /// [`Self::any`] for `art`, that of an opacity mask before it is drawn, with `around` around it.
+    fn in_mask(art: &Node, around: Option<Around>) -> Self {
+        let mut apart = vec![];
+        if around.is_some() {
+            art.walk(&mut |c| {
+                let placed = is_placed(c);
+                if c.id != NodeId(0) && (placed || vectorcraft_doc::live::is_live(c)) {
+                    apart.push((c.id, placed));
+                }
+            });
+        }
+        Self { around, apart, ..Self::any() }
     }
 }
 
@@ -872,8 +955,9 @@ fn masks_as_art(
     }
     let inside = mask_knockout(n, knockout);
     let shows = shows_through_mask(n, knockout);
-    let faces_around = owner.faces;
-    owner.faces = faces_around.map(|faces| faces || reshapes_masks(&n.appearance.effects));
+    let around = owner.around;
+    let apart = owner.apart.iter().find(|(id, _)| *id == n.id).map(|(_, placed)| *placed);
+    let faces = around.map(|around| around.faces(doc, n, apart == Some(true)));
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| shows && !m.disabled && (owner.shown)(&owner.place)) {
         if let Some(left) = owner.left.as_deref() {
             nodes.restart_with(*left);
@@ -881,16 +965,19 @@ fn masks_as_art(
         let available = nodes.left();
         let refusals = vectorcraft_doc::live::generation_refusals();
         let mut art = Node::group(NodeId(0), vec![mask.drawn_art()]);
+        // What reshapes this mask reshapes the linked masks in its art too.
+        let around_art = around.zip(faces).map(|(around, faces)| Around { reshaped: faces, kept: false, paths: faces && around.paths, ..around });
+        let mut masked = MaskOwner::in_mask(&art, around_art);
         let mut draw = || {
             // The mask is painted art, also that of an object in a clipping path.
             crate::group::as_painted(|| {
                 if members_as_drawn(doc, &mut art, nodes, IN_MASK) {
                     members_as_art(doc, &mut art, outline, nodes, &[], (0, IN_MASK));
-                    masks_as_art(doc, &mut art, outline, nodes, &mut MaskOwner::any(), (depth + 1, IN_MASK));
+                    masks_as_art(doc, &mut art, outline, nodes, &mut masked, (depth + 1, IN_MASK));
                 }
             });
         };
-        if owner.faces == Some(false) {
+        if faces == Some(false) {
             crate::drawing_three_d_members(false, draw)
         } else {
             draw()
@@ -915,14 +1002,19 @@ fn masks_as_art(
         }
     }
     let clips = knockout.is_some() && n.clips();
+    let root = depth == 0 && owner.place.is_empty();
+    let around_members = around.map(|around| apart.map_or_else(|| around.inside(n, root), |placed| around.inside_apart(placed)));
+    let first = crate::group::first_member(n);
     for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
         if masks_change(c, inside(i)) && !(clips && i == 0 && !paints_as_clip(c)) {
+            // A clipping path, or the source art of a Shaper group, keeps its 3D effects.
+            owner.around = around_members.map(|around| Around { kept: around.kept || around.reshaped && i < first, ..around });
             owner.place.push(i);
             masks_as_art(doc, Arc::make_mut(c), outline, nodes, owner, (depth, inside(i)));
             owner.place.pop();
         }
     }
-    owner.faces = faces_around;
+    owner.around = around;
 }
 
 /// The art `make` gives, with what `nodes` has left as its placement limit

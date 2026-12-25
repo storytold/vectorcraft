@@ -242,7 +242,7 @@ fn is_marked(n: &Node) -> bool {
 
 /// The members of `n` that its effects reshape: without its clipping path, and without the source art of
 /// a Shaper group.
-fn first_member(n: &Node) -> usize {
+pub(crate) fn first_member(n: &Node) -> usize {
     usize::from(n.clips() || n.extras().shaper.is_some())
 }
 
@@ -253,34 +253,38 @@ fn mask_follows(n: &Node) -> bool {
 
 /// [`mask_follows`] for `n` once [`draw`] has drawn it: the art of a 3D effect of its own, a group that
 /// carries its mask, takes the place of a symbol instance too.
-fn drawn_mask_follows(n: &Node) -> bool {
+pub(crate) fn drawn_mask_follows(n: &Node) -> bool {
     let art = matches!(n.kind, NodeKind::SymbolInstance { .. }) && has_three_d(n);
     mask_follows(n) || art && n.extras().mask.as_ref().is_some_and(|m| m.linked)
 }
 
 /// Does [`draw`] leave `n` as it is, a hidden object, a guide or one with crop marks or a Vector Halftone?
-fn stays(n: &Node) -> bool {
-    !n.visible || n.is_ruler_guide() || matches!(n.kind, NodeKind::Path { guide: true, .. }) || is_marked(n) || n.extras().measured_by_last
+pub(crate) fn stays(n: &Node) -> bool {
+    !n.visible || stays_shown(n)
+}
+
+/// [`stays`] for `n` as if it were visible.
+fn stays_shown(n: &Node) -> bool {
+    n.is_ruler_guide() || matches!(n.kind, NodeKind::Path { guide: true, .. }) || is_marked(n) || n.extras().measured_by_last
 }
 
 /// Does `n`, a visible member, have a 3D effect whose art [`draw`] makes, or hold a member that does?
 fn holds_three_d(n: &Node) -> bool {
-    holds_drawn(n, has_three_d, true)
+    n.visible && holds_three_d_shown(n)
 }
 
-/// [`holds_three_d`] with `has` for the 3D effect. With `disabled`, disabled opacity masks count too.
-fn holds_drawn(n: &Node, has: fn(&Node) -> bool, disabled: bool) -> bool {
-    if stays(n) {
-        return false;
-    }
-    has(n)
-        || mask_holds_drawn(n, has, disabled)
-        || reshapes_three_d_members(n) && n.children().into_iter().flatten().skip(first_member(n)).any(|c| holds_drawn(c, has, disabled))
+/// [`holds_three_d`] for `n` as if it were visible.
+fn holds_three_d_shown(n: &Node) -> bool {
+    !stays_shown(n)
+        && (has_three_d(n)
+            || drawn_mask_follows(n) && n.extras().mask.as_deref().is_some_and(mask_holds_three_d)
+            || reshapes_three_d_members(n) && n.children().into_iter().flatten().skip(first_member(n)).any(|c| holds_three_d(c)))
 }
 
-/// [`holds_drawn`] for the linked opacity mask of `n`.
-fn mask_holds_drawn(n: &Node, has: fn(&Node) -> bool, disabled: bool) -> bool {
-    drawn_mask_follows(n) && n.extras().mask.as_ref().is_some_and(|m| (disabled || !m.disabled) && holds_drawn(&m.art, has, disabled))
+/// [`holds_three_d`] for the art of `mask`. An enabled mask draws the root of its art whether that is shown
+/// or hidden ([`vectorcraft_doc::OpacityMask::drawn_art`]); a disabled one keeps a hidden root as it is.
+fn mask_holds_three_d(mask: &vectorcraft_doc::OpacityMask) -> bool {
+    (mask.art.visible || !mask.disabled) && holds_three_d_shown(&mask.art)
 }
 
 /// The 3D art of members is not used: it had no room ([`State::nodes`]), or an effect or the evaluation it
@@ -353,9 +357,13 @@ fn draw(doc: &Document, n: &mut Node, faces: bool) -> Result<(), NoRoom> {
     // An image in an opacity mask takes only Transform effects, so the mask has the shaded faces.
     if mask_follows(n)
         && let Some(mask) = n.extras_if_any().and_then(|x| x.mask.as_mut())
-        && holds_three_d(&mask.art)
+        && mask_holds_three_d(mask)
     {
-        draw(doc, Arc::make_mut(&mut mask.art), true)?;
+        // The root of the art keeps its visibility.
+        let root = Arc::make_mut(&mut mask.art);
+        let shown = std::mem::replace(&mut root.visible, true);
+        draw(doc, root, true)?;
+        root.visible = shown;
     }
     Ok(())
 }
@@ -482,9 +490,28 @@ pub fn has_paths_only_effects_around(doc: &Document, n: &Node) -> bool {
 
 /// Does the linked opacity mask of `n`, a visible member in `doc`, hold an object that `renders`, with a 3D
 /// effect whose shaded faces the mask shows for the geometry effects of a group or layer around `n`? Every
-/// such effect takes the faces in a mask ([`draw`]). A disabled mask shows nothing.
+/// such effect takes the faces in a mask ([`draw`]). A disabled mask shows nothing, and neither does a 3D
+/// effect that makes no art.
 pub(crate) fn mask_shows_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool) -> bool {
-    mask_holds_drawn(n, renders, false) && reshaped_around(doc, n, |p| !crate::reshape::geometry_effects(p).is_empty())
+    mask_draws_faces(doc, n, renders) && reshaped_around(doc, n, |p| !crate::reshape::geometry_effects(p).is_empty())
+}
+
+/// Does [`draw`] make the faces of an object that `renders` in the enabled, linked opacity mask of `n`?
+fn mask_draws_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool) -> bool {
+    drawn_mask_follows(n) && n.extras().mask.as_ref().is_some_and(|m| !m.disabled && draws_faces(doc, &m.art, renders))
+}
+
+/// [`mask_draws_faces`] for `n` as if it were visible, an object in that mask. An object whose 3D effect makes
+/// no art keeps its own mask as it is too.
+fn draws_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool) -> bool {
+    if stays_shown(n) {
+        return false;
+    }
+    if has_three_d(n) {
+        return (renders(n) || mask_draws_faces(doc, n, renders)) && draws_as_member(doc, n);
+    }
+    let mut members = n.children().into_iter().flatten().skip(first_member(n)).filter(|c| c.visible);
+    mask_draws_faces(doc, n, renders) || reshapes_three_d_members(n) && members.any(|c| draws_faces(doc, c, renders))
 }
 
 /// Does `reshapes` hold for a group or layer around `n` in `doc` whose effects reshape the 3D art of the
@@ -508,7 +535,13 @@ fn reshaped_around(doc: &Document, n: &Node, reshapes: impl Fn(&Node) -> bool) -
         }
         around |= !kept && reshapes(p);
     }
-    around && (!has_three_d(n) || crate::rendered::three_d_art(Some(doc), n, Build::Vector).is_some())
+    around && draws_as_member(doc, n)
+}
+
+/// Does [`draw`] go on to the opacity mask of `n`, an object without a 3D effect or one whose 3D effect makes
+/// art?
+pub(crate) fn draws_as_member(doc: &Document, n: &Node) -> bool {
+    !has_three_d(n) || crate::rendered::three_d_art(Some(doc), n, Build::Vector).is_some()
 }
 
 /// Run `f` as if the evaluation running had room for `left` more objects in the 3D art of members.

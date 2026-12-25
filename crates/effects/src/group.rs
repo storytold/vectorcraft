@@ -39,8 +39,8 @@ pub use three_d::{
     reshapes_three_d_members,
 };
 pub(crate) use three_d::{
-    ends_paths_only, keeping_three_d_members, limiting_dropped_work, mask_shows_faces, measured_bounds, measuring_beside_members, take_measured_art,
-    taken_from_around, with_three_d_members_drawn,
+    drawn_mask_follows, draws_as_member, ends_paths_only, first_member, keeping_three_d_members, limiting_dropped_work, mask_shows_faces,
+    measured_bounds, measuring_beside_members, stays, take_measured_art, taken_from_around, with_three_d_members_drawn,
 };
 
 /// Effect ids of the Pathfinder submenu with their operation, in Illustrator's menu order.

@@ -165,6 +165,29 @@ fn the_3d_art_in_a_members_linked_mask_takes_its_groups_effects() {
     assert_eq!((three_d_left(&unlinked), unlinked.geometric_bounds()), (1, mask.geometric_bounds()));
 }
 
+/// An enabled mask draws its root also when that is hidden, so the group's effect reshapes the 3D art of a
+/// hidden root, which stays hidden. In a disabled mask a hidden root keeps its 3D effect.
+#[test]
+fn the_3d_art_of_a_masks_hidden_root_takes_its_groups_effects() {
+    let d = doc();
+    let mask = square_with(4, vec![extrude()]);
+    let source = own_box(&d, &mask);
+    for disabled in [false, true] {
+        let mut member = masked_by(square_with(1, vec![]), Node { visible: false, ..mask.clone() }, true);
+        member.extras_mut().mask.as_mut().unwrap().disabled = disabled;
+        let art = drawn_group(&d, vec![member], scaled(50.0));
+        let mut roots = vec![];
+        art.walk(&mut |c| roots.extend(c.extras().mask.as_deref().map(|m| (*m.art).clone())));
+        assert_eq!(roots.len(), 1, "one mask: {roots:?}");
+        let root = roots.remove(0);
+        assert_eq!((root.visible, three_d_left(&root)), (false, usize::from(disabled)), "disabled: {disabled}");
+        if !disabled {
+            let drawn = drawn_bounds(&Node { visible: true, ..root }).unwrap();
+            assert!((drawn.width() - source.width() / 2.0).abs() < 1e-6, "{drawn:?} from {source:?}");
+        }
+    }
+}
+
 /// The 3D art of a hidden member is not built, and that of one at 0% opacity keeps the opacity.
 #[test]
 fn hidden_members_build_no_3d_art_and_transparent_ones_keep_their_opacity() {
@@ -522,7 +545,8 @@ fn a_rendered_object_in_a_members_linked_mask_gives_its_group_the_warning() {
 /// The warning for an object in a linked opacity mask follows what is drawn: the mask of a symbol instance
 /// that draws the art of a 3D effect of its own shows the faces, a disabled mask inside a mask shows
 /// nothing, and the group's effects do not reach the mask of its clipping path or of a member whose 3D
-/// effect makes no art.
+/// effect makes no art. The hidden root of an enabled mask shows its faces. A rendered 3D effect in a mask
+/// that makes no art shows none, and the mask of its object stays as it is.
 #[test]
 fn the_warning_for_masks_follows_what_the_group_draws() {
     let params = serde_json::json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
@@ -540,7 +564,13 @@ fn the_warning_for_masks_follows_what_the_group_draws() {
     clipped.set_clips(true);
     let refused = with_effect(Node::group(NodeId(3), vec![Arc::new(image_node(7))]), extrude());
     let refused = Node::group(NodeId(10), vec![Arc::new(masked_by(refused, rendered(), true))]);
+    let masked = |mask: Node| Node::group(NodeId(10), vec![Arc::new(masked_by(square_with(3, vec![]), mask, true))]);
+    let no_art = with_effect(Node::group(NodeId(5), vec![Arc::new(image_node(7))]), effect(crate::solids::EXTRUDE, params.clone()));
     for (what, group, warning) in [
+        ("the hidden root of a mask", masked(Node { visible: false, ..rendered() }), Some(crate::rendered::PATHS_ONLY)),
+        ("a rendered group of an image in a mask", masked(no_art.clone()), None),
+        ("a mask on a rendered group of an image in a mask", masked(masked_by(no_art, rendered(), true)), None),
+        ("a mask in a mask", masked(masked_by(square_with(5, vec![]), rendered(), true)), Some(crate::rendered::PATHS_ONLY)),
         ("a group of an image with a 3D effect", refused, None),
         ("an instance with a 3D effect", instance(vec![extrude()]), Some(crate::rendered::PATHS_ONLY)),
         ("an instance without one", instance(vec![]), None),
