@@ -2282,6 +2282,14 @@ fn images_take_their_nearest_pixel_without_smoothing() {
     // A pixelated image (an envelope's with Anti-Alias off) takes its nearest pixel either way.
     d.node_mut(id).unwrap().extras_mut().pixelated = true;
     assert_eq!(greys(&d, true), 0, "pixelated: black, then white");
+    // The import's page checks draw it smoothed, as the same image without the mark: with mips too.
+    let checked = |d: &Document, image_mips| {
+        let opts = RenderOptions { hard_image_masks: false, image_mips, ..Default::default() };
+        [1.0, 0.2].map(|zoom| Renderer::new().render(d, 40, 20, Affine::scale(zoom), &opts).pixels)
+    };
+    let marked = [false, true].map(|mips| checked(&d, mips));
+    d.node_mut(id).unwrap().extras_mut().pixelated = false;
+    assert!(marked == [false, true].map(|mips| checked(&d, mips)), "page checks: the mark changes nothing");
 }
 
 /// An image masked by one white shape with Clip on draws as an image clipped by that shape, with

@@ -71,8 +71,8 @@ pub struct RasterExportOptions {
     /// Appearance of Black › Printing / Exporting › Output All Blacks as Rich Black: pure CMYK
     /// black (K alone at 100%) becomes RGB black in RGB raster exports (document values unchanged).
     pub rich_black: bool,
-    /// JPEG, TIFF and WebP: an XMP packet to store in the file, at most [`jpeg::MAX_XMP`] bytes in a
-    /// JPEG. The other formats leave it out.
+    /// JPEG, TIFF, WebP and PSD: an XMP packet to store in the file, at most [`jpeg::MAX_XMP`] bytes
+    /// in a JPEG. The other formats leave it out.
     pub xmp: Option<String>,
 }
 
@@ -148,7 +148,7 @@ impl RasterExportOptions {
             RasterFormat::Tiff => tiff::encode(img, self.ppi, self.xmp.as_deref(), &self.tiff),
             RasterFormat::Bmp => bmp::encode(&img.to_straight(), img.width, img.height, self.ppi, &self.bmp, &self.palette),
             RasterFormat::Tga => tga::encode(&img.to_straight(), img.width, img.height, &self.tga),
-            RasterFormat::Psd => psd::encode(img, self.ppi, &self.psd),
+            RasterFormat::Psd => psd::encode(img, self.ppi, self.xmp.as_deref(), &self.psd),
         }
     }
 

@@ -317,6 +317,28 @@ fn groups_flatten_as_they_composite() {
     }
 }
 
+/// A square under an opaque card leaves no outline in it: the card becomes the regions it becomes
+/// without the square, and the page looks as before. Moved until it sticks out, the square shows.
+#[test]
+fn covered_art_does_not_divide_what_covers_it() {
+    let _settings = settings_lock();
+    for (under, vector) in [(None, 4), (Some(40.0), 4), (Some(10.0), 6)] {
+        let mut s = session();
+        rect(&mut s, 0.0, 0.0, 200.0, 200.0, "#fff5e8");
+        if let Some(x) = under {
+            rect(&mut s, x, 40.0, 20.0, 20.0, "#202020");
+        }
+        rect(&mut s, 20.0, 20.0, 100.0, 100.0, "#0c6b78");
+        let glass = rect(&mut s, 90.0, 90.0, 80.0, 80.0, "#ff8000");
+        run(&mut s, "transparency.set", json!({"ids": [glass], "opacity": 50}));
+        let before = picture(&s);
+        run(&mut s, "select.all", json!({}));
+        let got = flatten(&mut s, json!({}));
+        assert_eq!((got.1, got.2), (vector, 0), "square at {under:?}");
+        assert!(changed(&before, &picture(&s)) < 0.005, "square at {under:?}: the look changed");
+    }
+}
+
 #[test]
 fn balance_trades_vector_regions_for_an_image() {
     let _settings = settings_lock();
