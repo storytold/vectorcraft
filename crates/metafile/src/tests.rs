@@ -1053,6 +1053,48 @@ fn an_image_with_a_profile_and_a_fill_is_as_dark_as_it_is_in_srgb() {
     assert!(a.abs_diff(109) <= 3, "{a}");
 }
 
+/// A gray ICC profile (version 2.1, display class, D50 white) whose tone curve is a straight line.
+fn linear_gray_profile() -> Vec<u8> {
+    let mut icc = vec![0u8; 192];
+    icc[..4].copy_from_slice(&192u32.to_be_bytes());
+    icc[8..12].copy_from_slice(&[2, 0x10, 0, 0]);
+    icc[12..24].copy_from_slice(b"mntrGRAYXYZ ");
+    icc[36..40].copy_from_slice(b"acsp");
+    icc[128..132].copy_from_slice(&2u32.to_be_bytes());
+    for (e, (sig, at, len)) in [(132, (b"kTRC", 156u32, 14u32)), (144, (b"wtpt", 172, 20))] {
+        icc[e..e + 4].copy_from_slice(sig);
+        icc[e + 4..e + 8].copy_from_slice(&at.to_be_bytes());
+        icc[e + 8..e + 12].copy_from_slice(&len.to_be_bytes());
+    }
+    icc[156..160].copy_from_slice(b"curv");
+    icc[164..168].copy_from_slice(&1u32.to_be_bytes());
+    icc[168..170].copy_from_slice(&0x0100u16.to_be_bytes());
+    icc[172..176].copy_from_slice(b"XYZ ");
+    for (i, v) in [0x0000_F6D6u32, 0x0001_0000, 0x0000_D32D].into_iter().enumerate() {
+        icc[68 + i * 4..72 + i * 4].copy_from_slice(&v.to_be_bytes());
+        icc[180 + i * 4..184 + i * 4].copy_from_slice(&v.to_be_bytes());
+    }
+    icc
+}
+
+/// The dark tones of a 16-bit image are converted from its profile before they become 8-bit: a
+/// linear gray too dark for the first 8-bit step is a visible step from black in sRGB.
+#[test]
+fn a_16_bit_image_with_a_profile_and_a_fill_keeps_its_dark_steps() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+    let img = Image::from_u16(2, 1, ChannelLayout::Gray, &[0, 126]).unwrap().with_icc(Some(linear_gray_profile()));
+    let bytes = craft_image_codecs::encode(&img, Format::Png, &EncodeOptions { embed_icc: true, ..Default::default() }).unwrap();
+    let mut d = doc_with(100.0, 100.0, vec![]);
+    let image = image_node(&mut d, bytes, 2, 1, Affine::translate((20.0, 20.0)));
+    add(&mut d, colored(image, red(), false));
+    let pixels = image_pixels(&d, Kind::Emf);
+    // 126 / 65,535 of the light is 6.3 / 255 in sRGB, and 0 when it is rounded to 8 bits first.
+    let [black, dark] = [pixels[0][0], pixels[0][1]];
+    assert_eq!(black, [255, 0, 0, 255]);
+    assert_eq!(dark[..3], [255, 0, 0]);
+    assert!(dark[3].abs_diff(249) <= 1, "{}", dark[3]);
+}
+
 /// An image colored with a fill that can't be decoded is left out with the warning a plain one
 /// gives.
 #[test]

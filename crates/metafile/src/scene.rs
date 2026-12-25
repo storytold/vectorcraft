@@ -852,17 +852,28 @@ impl ImageColor {
     /// darkness is that of the pixels in sRGB, converted from the gray or RGB ICC profile the image
     /// embeds. `None` when the image can't be decoded.
     fn pixels(self, blob: &ImageBlob) -> Option<image::RgbaImage> {
-        use vectorcraft_doc::source_icc::{Scratch, rgba_in_srgb, source_profile};
+        use vectorcraft_doc::source_icc::{Scratch, rgba_in_srgb, rgba16_in_srgb, source_profile};
         // Not turned upright, as the canvas reads the pixels.
         let opts = craft_image_codecs::DecodeOptions { keep_orientation: true, ..Default::default() };
         let img = vectorcraft_doc::decode::decode_stored(&blob.bytes, &opts).ok()?;
         let (w, h, gray) = (img.width(), img.height(), img.layout().is_gray());
-        let mut rgba = img.to_rgba8();
+        // Pixels that can't be converted stay as they are, as on the canvas.
+        let mut rgba = match source_profile(img.icc.as_deref(), !gray) {
+            // 16-bit samples are converted before they lose their low byte, which keeps the steps of
+            // dark tones that a profile spreads apart.
+            Some(profile) if img.sample_type() == craft_image_codecs::SampleType::U16 => {
+                let mut deep = img.to_rgba16();
+                let _converted = rgba16_in_srgb(deep.as_chunks_mut::<4>().0, &profile, gray, &mut Scratch::default());
+                deep.into_iter().map(|v| (v >> 8) as u8).collect()
+            }
+            Some(profile) => {
+                let mut rgba = img.to_rgba8();
+                let _converted = rgba_in_srgb(rgba.as_chunks_mut::<4>().0, &profile, gray, &mut Scratch::default());
+                rgba
+            }
+            None => img.to_rgba8(),
+        };
         let pixels = rgba.as_chunks_mut::<4>().0;
-        if let Some(profile) = source_profile(img.icc.as_deref(), !gray) {
-            // Without a conversion the pixels stay as they are, as on the canvas.
-            let _converted = rgba_in_srgb(pixels, &profile, gray, &mut Scratch::default());
-        }
         let full = rgb_of(&self.color);
         // The color is tinted in its own model, then converted, once for each darkness.
         let tints: Option<[[u8; 3]; 256]> = self.opaque.then(|| std::array::from_fn(|dark| rgb_of(&self.color.tinted(dark as f32 / 255.0))));
