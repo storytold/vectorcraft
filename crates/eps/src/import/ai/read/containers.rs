@@ -2416,7 +2416,7 @@ mod tests {
             if let Some(own) = own {
                 reader.own_states.insert(path.id, own);
             }
-            let fill = reader.fill_apart(&mut path).unwrap();
+            let fill = reader.fill_apart(&mut path).unwrap().unwrap();
             assert_ne!(fill.id, path.id);
             assert_eq!(reader.own_states.get(&fill.id).copied(), own);
         }
