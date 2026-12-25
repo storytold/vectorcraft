@@ -43,7 +43,8 @@ impl<'a> EmptyInstances<'a> {
     /// For `objects`, whose instances show the symbols of `doc`. No symbol made for an instance gets
     /// the name of a missing symbol that an instance in them shows.
     pub fn new(doc: &'a Document, objects: &'a [Node]) -> Self {
-        Self { boxes: doc.symbol_boxes().quick(), objects, arts: HashMap::new(), shows: HashMap::new(), own: HashMap::new(), named: 0, taken: None }
+        let boxes = doc.symbol_boxes().quick().with_drawn_envelopes();
+        Self { boxes, objects, arts: HashMap::new(), shows: HashMap::new(), own: HashMap::new(), named: 0, taken: None }
     }
 
     /// `n` hidden when it is an empty instance, a template layer, or a blend, envelope or repeat of
@@ -60,18 +61,11 @@ impl<'a> EmptyInstances<'a> {
     /// the art of a symbol is measured once for all calls, and a turned instance has the box around
     /// that turned box, which can be larger than the box of the turned art. The box of a symbol that
     /// draws something holds the guides and empty instances in its art too. An envelope of instances
-    /// is measured where it draws their art, which can be past its surface. `None` for an empty
-    /// instance, and for a blend, envelope or repeat of those only.
+    /// is measured where it draws their art, which can be past its surface, also inside `n` and in
+    /// symbol art ([`SymbolBoxes::with_drawn_envelopes`]). `None` for an empty instance, and for a
+    /// blend, envelope or repeat of those only.
     pub fn drawn_box(&mut self, n: &Node) -> Option<Rect> {
-        if self.is_empty(n) {
-            return None;
-        }
-        match &n.kind {
-            NodeKind::Envelope { content, kind, frame, options, .. } => {
-                crate::live::envelope_drawn_bounds(content, kind, **frame, *options, &self.boxes)
-            }
-            _ => n.geometric_bounds_with(&self.boxes),
-        }
+        if self.is_empty(n) { None } else { n.geometric_bounds_with(&self.boxes) }
     }
 
     /// The symbols of the document as they are, and after them the symbols made for instances, with

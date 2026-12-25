@@ -2999,6 +2999,24 @@ impl RepeatSpec {
         self.placed_boxes(if clipped { Rect::ZERO } else { source()? }, &transforms)
     }
 
+    /// The bounds of all instances, each source measured once with `symbols` and its box placed by
+    /// each copy's transform. The copies are laid out with [`SymbolBoxes::layout_boxes`], so what
+    /// envelopes draw past their surfaces does not move them. A clipped Repeater measures as in
+    /// [`Self::copies_bounds`].
+    pub(crate) fn drawn_copies_bounds(&self, symbols: &SymbolBoxes<'_>) -> Option<Rect> {
+        if matches!(&self.kind, RepeatKind::Repeater(g) if g.clipped) {
+            let layout = symbols.layout_boxes().unwrap_or(symbols);
+            return if self.template_layout() { self.template_bounds(layout, Affine::IDENTITY, 0.0) } else { self.copies_bounds(|| None, layout) };
+        }
+        let mut boxes = HashMap::new();
+        self.unclipped_copy_reach(symbols, |art, m| {
+            // The art is a part of the repeat's sources, so its place among them names it.
+            let measure = || art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.geometric(Some(symbols))));
+            let source: Option<Rect> = *boxes.entry((art.as_ptr(), art.len())).or_insert_with(measure);
+            source.map(|b| m.transform_rect_bbox(b))
+        })
+    }
+
     fn placed_boxes(&self, source: Rect, transforms: &[Affine]) -> Option<Rect> {
         if let RepeatKind::Repeater(g) = &self.kind
             && g.clipped
@@ -3015,8 +3033,15 @@ impl RepeatSpec {
         symbols: &SymbolBoxes<'_>,
         mut reach: impl FnMut(&[Arc<Node>], Affine) -> Option<Rect>,
     ) -> Option<Rect> {
-        let layout = symbols.document().symbol_boxes();
-        let count = NestedCount::new(Some(symbols.document())).with_template_symbols(Some(&layout));
+        let own;
+        let layout = match symbols.layout_boxes() {
+            Some(layout) => layout,
+            None => {
+                own = symbols.document().symbol_boxes();
+                &own
+            }
+        };
+        let count = NestedCount::new(Some(symbols.document())).with_template_symbols(Some(layout));
         let mut measured = HashMap::new();
         let mut bounds = None;
         let mut placed_any = false;
@@ -3033,7 +3058,7 @@ impl RepeatSpec {
             let (source, interrupted) = self.budget_source_bounds(count.geometry());
             let kept = self.kept(&count, count.nodes(self.repeated()));
             let placements = self.placed_in(source, interrupted, count.geometry(), kept)?;
-            let choices = self.source_choices(placements.grid_source, count.geometry(), Some(&layout));
+            let choices = self.source_choices(placements.grid_source, count.geometry(), Some(layout));
             for instance in &placements.kept {
                 let (m, source) = choices.as_ref().map_or((instance.transform, instance.source), |choices| choices.place(instance));
                 add(m, source);

@@ -216,6 +216,9 @@ pub struct SymbolBoxes<'a> {
     /// Set while the frame of symbol art is measured ([`Self::measuring_frames`]): instances are
     /// then measured by their art's frame, hidden objects included.
     frames: Cell<bool>,
+    /// Set in boxes made by [`Self::with_drawn_envelopes`]: the boxes the copies of repeats are laid
+    /// out with, which measure envelopes by their surfaces.
+    layout: Option<Box<SymbolBoxes<'a>>>,
     /// The art of each symbol as instances draw it, pruned so far ([`Self::drawn_art`]), by symbol
     /// name.
     drawn: RefCell<HashMap<String, Arc<Node>>>,
@@ -473,6 +476,7 @@ impl Document {
             brush_art: Cell::new(false),
             art_strokes: Cell::new(true),
             frames: Cell::new(false),
+            layout: None,
             drawn: RefCell::default(),
             shown_groups: RefCell::default(),
             empty_clips: RefCell::default(),
@@ -729,6 +733,15 @@ impl<'a> SymbolBoxes<'a> {
     /// Callers must check [`Self::geometric_work_limit_hit`] before using the result.
     pub fn with_exact_geometry(mut self) -> Self {
         self.exact_geometry = true;
+        self
+    }
+
+    /// Makes the geometric boxes measured with these boxes take in an envelope where it draws the
+    /// art of the symbol instances in it ([`crate::live::envelope_drawn_bounds`]), which can be past
+    /// its surface: in symbol art, blends, repeats and other envelopes too. The frames of symbol art
+    /// ([`Self::art_bounds`]) and the places of a repeat's copies stay as they are.
+    pub(crate) fn with_drawn_envelopes(mut self) -> Self {
+        self.layout = Some(Box::new(self.doc.symbol_boxes()));
         self
     }
 
@@ -1375,6 +1388,18 @@ impl<'a> SymbolBoxes<'a> {
     /// Whether [`Self::measuring_frames`] runs.
     pub(crate) fn measures_frames(&self) -> bool {
         self.frames.get()
+    }
+
+    /// Whether geometric boxes hold what envelopes draw past their surfaces
+    /// ([`Self::with_drawn_envelopes`]).
+    pub(crate) fn measures_drawn_envelopes(&self) -> bool {
+        self.layout.is_some() && !self.frames.get()
+    }
+
+    /// The boxes that lay out the copies of repeats measured with these boxes, shared by all of
+    /// them. `None` unless [`Self::with_drawn_envelopes`] made these boxes.
+    pub(crate) fn layout_boxes(&self) -> Option<&SymbolBoxes<'a>> {
+        self.layout.as_deref()
     }
 
     pub(crate) fn measures_exact_geometry(&self) -> bool {

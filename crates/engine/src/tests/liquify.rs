@@ -347,6 +347,15 @@ fn instance(s: &mut Session, symbol: &str, dy: f64) -> Node {
     object(s, NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::translate((200.0, 150.0 + dy)) })
 }
 
+/// An envelope around `inst`, an instance with its symbol's origin at (x, y). Its mesh lies on the
+/// 20 pt square the envelope maps an instance from, so it moves nothing.
+fn envelope(s: &mut Session, inst: Node, x: f64, y: f64) -> Node {
+    let points = [(-10.0, -10.0), (10.0, -10.0), (-10.0, 10.0), (10.0, 10.0)].map(|(dx, dy)| Point::new(x + dx, y + dy)).to_vec();
+    let kind = Box::new(EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] });
+    let (content, options, frame) = (vec![Arc::new(inst)], EnvelopeOptions::NEW, Box::new(Affine::IDENTITY));
+    object(s, NodeKind::Envelope { content, kind, fidelity: 50.0, editing: false, options, frame })
+}
+
 /// Puts `n` on the first layer.
 fn place(s: &mut Session, n: Node) -> u64 {
     let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
@@ -383,13 +392,7 @@ fn symbol_instances_left_alone_are_reported_where_their_art_is() {
                 let lower = instance(&mut s, "Away", 100.0);
                 object(&mut s, NodeKind::Blend { children: vec![Arc::new(inst), Arc::new(lower)], spec: Box::default() })
             }
-            _ => {
-                // The mesh lies on the 20 pt square the envelope maps an instance from: it moves nothing.
-                let points = [(190.0, 140.0), (210.0, 140.0), (190.0, 160.0), (210.0, 160.0)].map(|(x, y)| Point::new(x, y)).to_vec();
-                let kind = Box::new(EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] });
-                let (content, options, frame) = (vec![Arc::new(inst)], EnvelopeOptions::NEW, Box::new(Affine::IDENTITY));
-                object(&mut s, NodeKind::Envelope { content, kind, fidelity: 50.0, editing: false, options, frame })
-            }
+            _ => envelope(&mut s, inst, 200.0, 150.0),
         };
         let id = place(&mut s, n);
         let art = dab(&mut s, 320.0, 170.0);
@@ -397,6 +400,49 @@ fn symbol_instances_left_alone_are_reported_where_their_art_is() {
         assert_eq!(art["warning"], format!("Bloat left 1 object under the brush as it was ({what}): it reshapes paths only"));
         let origin = dab(&mut s, 200.0, 150.0);
         assert_eq!((&origin["skipped"], origin.get("warning")), (&json!([]), None), "{what}: over the origin");
+    }
+}
+
+/// An envelope inside a symbol, repeat, blend or another envelope draws its instance's art past its
+/// own surface: the object is reported under the brush there, and not where only the surface is.
+#[test]
+fn envelopes_inside_objects_left_alone_are_measured_where_they_draw() {
+    let holders = [("symbol", "symbols"), ("turned symbol", "symbols"), ("repeat", "repeats"), ("blend", "blends"), ("envelope", "envelopes")];
+    for (holder, what) in holders {
+        let mut s = session_with_away();
+        let enveloped = |s: &mut Session, x: f64, y: f64| {
+            let inst = object(s, NodeKind::SymbolInstance { symbol: "Away".into(), xf: Affine::translate((x, y)) });
+            envelope(s, inst, x, y)
+        };
+        let inner = enveloped(&mut s, 0.0, 0.0);
+        add_symbol(&mut s, "Bent", vec![inner]);
+        let n = match holder {
+            "symbol" => instance(&mut s, "Bent", 0.0),
+            // Turned by a half turn, the art is at (60, 110)–(100, 150).
+            "turned symbol" => {
+                let xf = Affine::translate((200.0, 150.0)) * Affine::rotate(std::f64::consts::PI);
+                object(&mut s, NodeKind::SymbolInstance { symbol: "Bent".into(), xf })
+            }
+            "repeat" => {
+                let source = enveloped(&mut s, 200.0, 150.0);
+                object(&mut s, NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(source)], 10.0, 10.0)))
+            }
+            "blend" => {
+                let (upper, lower) = (enveloped(&mut s, 200.0, 150.0), enveloped(&mut s, 200.0, 250.0));
+                object(&mut s, NodeKind::Blend { children: vec![Arc::new(upper), Arc::new(lower)], spec: Box::default() })
+            }
+            _ => {
+                let bent = instance(&mut s, "Bent", 0.0);
+                envelope(&mut s, bent, 200.0, 150.0)
+            }
+        };
+        let id = place(&mut s, n);
+        let (x, y) = if holder == "turned symbol" { (80.0, 130.0) } else { (320.0, 170.0) };
+        let art = dab(&mut s, x, y);
+        assert_eq!(art["skipped"], json!([id]), "{holder}: over the art");
+        assert_eq!(art["warning"], format!("Bloat left 1 object under the brush as it was ({what}): it reshapes paths only"));
+        let surface = dab(&mut s, 200.0, 150.0);
+        assert_eq!((&surface["skipped"], surface.get("warning")), (&json!([]), None), "{holder}: over the surface");
     }
 }
 
