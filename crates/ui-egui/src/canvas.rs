@@ -68,7 +68,8 @@ pub use selection::HoverObjectKey;
 pub(crate) use task_bar::{TASK_BAR_ACTIONS, TASK_BAR_CHIPS, has_colors, is_task_bar_action, read_hidden_task_bar_actions};
 pub use text_highlight::InvertTriangles;
 pub(crate) use tool_adapter::{
-    RotateViewCanvasTool, busy_tool, canvas_has_keys, drop_press, edit_in_progress, end_picks, in_gesture, pose_on_page, tool_enter, view_tool_held,
+    RotateViewCanvasTool, ScreenPress, busy_tool, canvas_has_keys, drop_press, edit_in_progress, end_picks, in_gesture, pose_on_page, press_held,
+    tool_enter, view_tool_held,
 };
 pub use tool_adapter::{apply_requests, dispatch, mods};
 

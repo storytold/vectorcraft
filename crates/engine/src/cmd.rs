@@ -1080,6 +1080,7 @@ pub(crate) use paint::SelectionPaints;
 /// The faces and edges of Live Paint groups among objects that count with their group
 /// ([`crate::DocState::live_paint_covered_kept`] keeps an empty answer).
 pub(crate) use paint::live_paint_covered;
+pub(crate) use paint::picked_mesh_points_of;
 #[cfg(test)]
 pub(crate) use paint::{PAINTS_READ, WEIGHTS_READ};
 #[cfg(test)]

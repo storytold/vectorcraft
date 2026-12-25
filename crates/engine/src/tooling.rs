@@ -19,6 +19,17 @@ pub(crate) struct FreeformPointPick {
     index: usize,
 }
 
+/// Where a color sampled from the screen goes ([`Session::tool_screen_sample`]).
+#[derive(Clone, Debug)]
+pub struct ScreenSample {
+    /// The params of `paint.sampleColor` besides the color, with the fill or stroke named.
+    params: Value,
+    /// The picked points of the gradient meshes that `params` names ([`Session::sampled_mesh_points`]).
+    points: Vec<(NodeId, usize)>,
+    /// The selected characters ([`Session::proxy_text_selection`]).
+    characters: Option<(NodeId, usize, usize, bool)>,
+}
+
 /// What a hover's lend decision holds for ([`Session::hover_tool_at`]).
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct HoverKey {
@@ -1617,6 +1628,67 @@ impl Session {
         let acts = self.with_tool_cx(view, |t, cx| t.tick(cx, dt));
         self.take_tool_panic()?;
         self.apply_actions(acts)
+    }
+
+    /// Would the press `ev` go to a tool that samples the screen when the press is let go outside
+    /// the app's window ([`Tool::samples_screen`])? False for a press on the Plane Switching Widget,
+    /// one lent to a selection tool, and one that waits for an edit or is refused during a script.
+    pub fn press_samples_screen(&mut self, ev: &PointerEvent, view: ViewInfo) -> bool {
+        ev.kind == PointerKind::Down
+            && self.active().is_some()
+            && self.tool.samples_screen()
+            && !self.script_running()
+            && !self.tool_edit_pending()
+            && self.held_input.is_empty()
+            && self.plane_widget_hit(ev.pos, view).is_none()
+            && !self.press_lends_tool(ev, view)
+    }
+
+    /// Where a color the active tool samples from the screen now goes ([`Tool::screen_sample`]):
+    /// the active fill or stroke, the picked gradient mesh points and the selected characters.
+    pub fn tool_screen_sample(&mut self, view: ViewInfo) -> Result<ScreenSample> {
+        let mut params = self.with_tool_cx(view, |t, cx| t.screen_sample(cx));
+        self.take_tool_panic()?;
+        if params.get("stroke").is_none() {
+            params["stroke"] = Value::Bool(!self.fill_active);
+        }
+        Ok(ScreenSample { points: self.sampled_mesh_points(&params), characters: self.proxy_text_selection(), params })
+    }
+
+    /// The params of `paint.sampleColor`, besides the color, that give a color to `target`. None
+    /// when the mesh points or characters it was meant for are no longer the picked ones, since the
+    /// color would then go to other points, or to whole objects. The selection is named while the
+    /// active tool paints with the color itself ([`Self::tool_paints`]), so that the color still
+    /// goes to the selection.
+    pub fn screen_sample_params(&self, target: &ScreenSample) -> Option<Value> {
+        let ScreenSample { params, points, characters } = target;
+        if self.sampled_mesh_points(params) != *points || (characters.is_some() && self.proxy_text_selection() != *characters) {
+            return None;
+        }
+        let mut params = params.clone();
+        let selected = self.active().map(|st| st.selection.objects.as_slice()).unwrap_or_default();
+        if params.get("ids").is_none() && !selected.is_empty() && self.tool_paints(params["stroke"] == true) {
+            params["ids"] = selected.iter().map(|id| id.0).collect();
+        }
+        Some(params)
+    }
+
+    /// The active tool's picked points of the gradient meshes in the `ids` of `params`, in order.
+    /// Empty without `ids`, and when one of the meshes has no point picked, is locked or is no
+    /// longer selected: a tool keeps the picks of a mesh that was deselected.
+    fn sampled_mesh_points(&self, params: &Value) -> Vec<(NodeId, usize)> {
+        let ids: Vec<_> = params.get("ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).map(NodeId).collect();
+        let takes_color = self.active().is_some_and(|st| {
+            let editable = st.doc.editable();
+            ids.iter().all(|id| st.selection.contains(*id) && editable(*id))
+        });
+        if !takes_color {
+            return vec![];
+        }
+        let picked = crate::cmd::picked_mesh_points_of(self, &ids).unwrap_or_default();
+        let mut points: Vec<_> = picked.into_iter().flat_map(|(id, points)| points.into_iter().map(move |i| (id, i))).collect();
+        points.sort_unstable();
+        points
     }
 
     /// Does the active tool want [`Session::tool_tick`]s now?

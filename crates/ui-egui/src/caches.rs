@@ -236,6 +236,11 @@ pub struct CanvasCache {
     /// Escape cancelled the tool's press while the button is still down: its release still sends the tool its Up,
     /// which gives back a selection tool Cmd lent.
     pub escaped_press: bool,
+    /// The press of a tool that samples the screen when it is let go outside the window
+    /// (`tool_adapter::ScreenPress`), while the button is down.
+    pub(crate) screen_press: Option<canvas::ScreenPress>,
+    /// Where the color of a screen pick started by such a press goes, as the tool had it at the release.
+    pub(crate) screen_sample: Option<vectorcraft_engine::ScreenSample>,
     /// The open document uid and selection when a selection tool's press landed: its release makes the artboard of a
     /// new selection in that same document the active one (`tool_adapter::released_with`, #10842).
     pub press_selection: Option<(u64, Vec<vectorcraft_doc::NodeId>)>,

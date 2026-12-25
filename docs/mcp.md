@@ -1863,6 +1863,12 @@ shows "this system has no screen color sampler" in the status bar, a portal that
 within 25 seconds (VectorCraft's own limit) or leaves the bus before it answers shows "the screen color sampler
 did not answer", and a portal that ends the request in another way shows "the screen color sampler failed"; each
 ends the wait, so the sampler can be shown again. The BSDs and headless sessions have no screen color sampler.
+An Eyedropper press that the person at the computer lets go outside the window samples the color under the release too;
+on Wayland and in browsers with an EyeDropper, the system's picker opens after the release and the color picked in it is
+taken instead. A press that `ui.drag` or `ui.release` lets go outside the window captures nothing and says so in the
+status bar. A press that picks for a gradient stop, a freeform gradient point, a brush's Key Color or Image Trace's
+ignored color, and a touch press, act on the press and never sample the screen or show that message. Where the screen
+cannot be captured, the press acts at once.
 
 | Tool | Arguments | Notes |
 |---|---|---|

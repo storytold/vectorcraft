@@ -866,6 +866,25 @@ fn click(s: &mut Session, p: Point, view: ViewInfo) {
     }
 }
 
+/// The Eyedropper's press can sample the screen; one on the Plane Switching Widget, one lent to a selection tool with
+/// Cmd or Ctrl, and one with another tool cannot.
+#[test]
+fn only_a_press_the_eyedropper_gets_samples_the_screen() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    let view = windowed();
+    let on_widget = face(&s, view, WidgetCorner::TopLeft, Plane::Right);
+    let press = |p: Point| PointerEvent::new(PointerKind::Down, p.x, p.y);
+    let art = Point::new(350.0, 225.0);
+    s.select_tool("eyedropper", view).unwrap();
+    assert!(s.press_samples_screen(&press(art), view));
+    assert!(!s.press_samples_screen(&press(on_widget), view), "the widget takes it");
+    let cmd = vectorcraft_tools::Mods { cmd: true, ..Default::default() };
+    assert!(!s.press_samples_screen(&press(art).with_mods(cmd), view), "a selection tool takes it");
+    s.select_tool("rectangle", view).unwrap();
+    assert!(!s.press_samples_screen(&press(art), view));
+}
+
 #[test]
 fn the_plane_widget_stays_on_screen_and_takes_clicks_with_any_tool() {
     let mut s = session();
