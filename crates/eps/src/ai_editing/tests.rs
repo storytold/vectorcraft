@@ -3720,14 +3720,17 @@ fn stacked_gradient_fills_keep_their_own_positions() {
 
 /// A stack with a gradient too short, or a radial one too flat, for the written decimals to hold its
 /// place is its drawn look, with the warning that its drop shadow is left out; one large enough keeps
-/// its style. A linear gradient's aspect ratio doesn't count.
+/// its style and the gradient's length, also one so short that `Bg`, which writes it as a part of the
+/// path's size, has 0 for it. A linear gradient's aspect ratio doesn't count.
 #[test]
 fn a_stack_with_a_gradient_too_small_to_place_is_its_drawn_look() {
     use vectorcraft_color::gradient::GradientGeom;
     let cases = [
         (GradientKind::Linear, 0.00002, 1.0, false),
+        (GradientKind::Linear, 0.0011, 1.0, true),
         (GradientKind::Linear, 0.01, 1.0, true),
         (GradientKind::Linear, 10.0, 0.000004, true),
+        (GradientKind::Radial, 0.0011, 1.0, true),
         (GradientKind::Radial, 10.0, 0.000004, false),
         (GradientKind::Radial, 10.0, 0.5, true),
     ];
@@ -3744,7 +3747,18 @@ fn a_stack_with_a_gradient_too_small_to_place_is_its_drawn_look() {
         assert_eq!(shown(&out.program).contains("\n1 (Anon 1) XW\n"), held, "{what}: {:?}", out.warnings);
         assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), !held, "{what}: {:?}", out.warnings);
         let back = read_back(&doc);
-        assert_eq!(back.layers[0].children().unwrap()[0].appearance.effects.len(), usize::from(held), "{what}");
+        let first = &back.layers[0].children().unwrap()[0];
+        assert_eq!(first.appearance.effects.len(), usize::from(held), "{what}");
+        if held {
+            let lengths: Vec<f64> = first
+                .appearance
+                .items
+                .iter()
+                .filter_map(|i| if let Paint::Gradient(g) = i.paint() { g.geom.as_ref().map(GradientGeom::length) } else { None })
+                .collect();
+            assert_eq!(lengths.len(), 2, "{what}: {first:#?}");
+            assert!((lengths[1] - length).abs() < 2e-4, "{what}: {lengths:?}");
+        }
     }
 }
 
@@ -20380,7 +20394,9 @@ fn warped_images_past_the_readers_checks_are_written_as_their_drawn_look() {
 }
 
 /// Art that is taken out again gives back the check that an image with a Warp in it took: with one
-/// check left, an image after an opacity mask that doesn't fit in the object limit keeps its Warp.
+/// check left, an image after an opacity mask that doesn't fit in the object limit keeps its Warp, and
+/// a second image in that mask leaves no warning about its own. An image left without its Warp
+/// before the mask keeps the warning.
 #[test]
 fn a_warped_image_in_art_taken_out_gives_its_check_back() {
     // GUARDS: the image in the mask kept its check, and the image after it lost its Warp.
@@ -20394,7 +20410,7 @@ fn a_warped_image_in_art_taken_out_gives_its_check_back() {
     }
     let arc = || vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
     // The mask takes more objects than the image after it, which then has room without the mask.
-    let mut art = vec![warped_photo(&mut doc, arc())];
+    let mut art = vec![warped_photo(&mut doc, arc()), warped_photo(&mut doc, arc())];
     art.extend((0..3).map(|i| square(&mut doc, Rect::new(f64::from(i) * 10.0, 10.0, f64::from(i) * 10.0 + 8.0, 40.0), LEAF)));
     let art = group(&mut doc, art, false);
     let mut masked = square(&mut doc, Rect::new(10.0, 10.0, 110.0, 90.0), LEAF);
@@ -20409,6 +20425,18 @@ fn a_warped_image_in_art_taken_out_gives_its_check_back() {
     // With the mask written, the image after it is past the checks.
     let all = export_ai_editing(&doc, &opts()).unwrap();
     assert!(all.warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{:?}", all.warnings);
+    // Two images before the mask: the second one is past the checks, whether or not the mask is written.
+    let layer = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+    let after = layer.pop().unwrap();
+    let masked = layer.pop().unwrap();
+    layer.push(after);
+    let photo = warped_photo(&mut doc, arc());
+    put(&mut doc, photo);
+    Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(masked);
+    let read = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    let out = export_within(&doc, &opts(), read - 1).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
+    assert!(out.warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{:?}", out.warnings);
 }
 
 /// An image with a Warp whose pixels can't be read is written as its gray outline, which the reader

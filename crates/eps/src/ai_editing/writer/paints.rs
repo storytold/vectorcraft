@@ -277,7 +277,8 @@ fn written_radial(kind: GradientKind) -> bool {
     matches!(kind, GradientKind::Radial | GradientKind::Diamond)
 }
 
-/// The size in points under which the 4 decimals a gradient's place is written with can lose it.
+/// The size in points under which the 4 decimals a gradient's place is written with (`Xm`, or a
+/// radial one's `Bm`, which the reader takes over `Bg`'s numbers; [`Writer::instance`]) can lose it.
 const SMALLEST_PLACE: f64 = 1e-3;
 
 /// Is gradient `g`, placed on `bounds`, long enough, and one written as a radial gradient also wide

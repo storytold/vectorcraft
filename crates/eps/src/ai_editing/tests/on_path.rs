@@ -200,6 +200,28 @@ fn objects_on_path_records_stay_within_the_readers_limit() {
     assert_eq!(program(&doc).matches("(Constraint Dict)").count(), crate::import::MAX_ON_PATH_RECORDS);
 }
 
+/// An object of a group on a path that is written without its style, as there is no room for it, keeps
+/// its place in the group: the group opens live, or the save warns that it doesn't.
+#[test]
+fn an_object_on_a_path_cut_at_the_object_limit_keeps_its_place_in_the_group() {
+    // GUARDS: the object's place went with the style taken out, and the group opened plain without
+    // a warning.
+    let mut doc = one_swatch_document(200.0, 200.0);
+    let path = spine(&mut doc, bend());
+    let fills = [sunset(), two_stops(Color::WHITE)].map(|g| AppearanceItem::Fill(FillLayer::new(gradient_paint(g, None, None))));
+    let stack = painted(&mut doc, shapes::rectangle(Rect::new(5.0, 5.0, 25.0, 17.0)), fills.to_vec());
+    let g = attached(&mut doc, path, vec![stack], CENTER, 0.0);
+    let doc = holding(doc, g);
+    let read = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    for less in 0..=2 {
+        let out = export_within(&doc, &opts(), read - less).unwrap();
+        assert_eq!(shown(&out.program).contains("\n1 (Anon 1) XW\n"), less == 0, "{less} less: {:?}", out.warnings);
+        let back = crate::ai_alone(&out.program).unwrap().0;
+        let warned = out.warnings.iter().any(|w| w == writer::ON_PATH);
+        assert_eq!(record(first(&back)).is_none(), warned, "{less} less: {:?}", out.warnings);
+    }
+}
+
 /// A group the reader would leave plain, or whose objects would move otherwise when its path
 /// changes, is written as a plain group with its art, with a warning.
 #[test]
