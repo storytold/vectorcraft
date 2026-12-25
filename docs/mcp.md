@@ -7622,8 +7622,9 @@ error, and leave the document and its undo history as they were:
   pattern, brush or opacity mask; `symbol.breakLink` and `symbol.delete`, for the art of an instance; and
   `transparency.releaseOpacityMask`, for the mask's art. `object.expand` makes the Repeats and Intertwine groups in the
   art of a placed document or an instance plain groups, so it refuses only art that holds a graph or a Live Paint
-  group. It refuses the tiles of a pattern fill that hold any of these objects. With the Intertwine group itself
-  selected and Object on, `object.expand` makes that a plain group too and refuses none of them.
+  group, except one that a raster effect such as a blur makes an image. It refuses the tiles of a pattern fill that hold
+  any of these objects. With the Intertwine group itself selected and Object on, `object.expand` makes that a plain
+  group too and refuses none of them.
 - `object.repeat.grid`, `object.repeat.radial`, `object.repeat.mirror`, `object.repeater.make` and `livePaint.make`, when
   the topmost object they take is a member.
 - `object.group`, `object.clippingMask.make`, `object.compoundShape.make`, `object.blend.make`,

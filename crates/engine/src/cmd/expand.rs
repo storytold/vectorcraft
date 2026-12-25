@@ -27,6 +27,7 @@ use super::edit::selected_roots;
 use super::effectcmd::{
     EFFECT_INCOMPLETE, EFFECTS_LEFT, PATTERN_NESTING_LIMIT, PATTERNS_LEFT, RASTER_EFFECTS_LEFT, STROKE_TOO_COMPLEX, STROKES_LEFT,
 };
+use super::intertwine::Arrivals;
 use super::menucmds::{run_raw, squash};
 use super::object::as_clipping_path;
 use super::pathops::{assemble, node_path, outlinable, replace_leaves, styled_copy, try_outline_strokes, with_transparency, with_trim_param};
@@ -483,7 +484,7 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // Before the steps below copy what the groups hold, copies whose ids are new too.
-    let mut brought = super::intertwine::refused_since(&s.doc()?.doc, &selected_roots(s)?, &refused_before);
+    let mut arrivals = vec![Arrivals::placed(&s.doc()?.doc, &selected_roots(s)?, &refused_before)];
     // Intertwine groups before what they hold: their objects, and the copies of the parts drawn
     // over the others, expand below.
     if object && e.intertwines {
@@ -498,6 +499,7 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
     // Repeats too: their instances are copies of art that expands below.
     let mut linked = if object && e.repeats {
         let roots = selected_roots(s)?;
+        arrivals.push(Arrivals::instances_in_repeats(&s.doc()?.doc, &roots));
         s.edit_with_placed_backdrops("Expand", |d, _, placed| super::patterncmds::expand_repeats(d, &roots, placed))?
     } else {
         Vec::new()
@@ -509,13 +511,8 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
         // Outline projected type with its own geometry effects before unchecked appearance baking.
         super::typecmd::outline_plane_effects(s)?;
         // The step makes art of the instances with effects, or in perspective, that are left.
-        let instances = super::intertwine::refused_instances(&s.doc()?.doc, &selected_roots(s)?);
+        arrivals.push(Arrivals::instances(&s.doc()?.doc, &selected_roots(s)?));
         appearance = AppearanceExpansion::run(s, &mut linked)?;
-        // The art has the instance's id, and holds none of the symbol's objects when it is an image.
-        // Copies of it that an effect of a group around it makes have new ids.
-        let d = &s.doc()?.doc;
-        let came = |id, refusal| d.node(id).is_none() || super::intertwine::refused_under(d, &[id]).values().any(|r| *r == refusal);
-        brought.extend(instances.into_iter().filter(|(id, refusal)| came(*id, *refusal)).map(|(_, refusal)| refusal));
         // What is left to expand is in the baked art: Expand Appearance leaves strokes strokes
         // (#3089), a group's own as stroked paths among its members, which Stroke outlines below.
         e = Expandable::of(&s.doc()?.doc, &selected_roots(s)?);
@@ -580,6 +577,7 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(e);
     }
     let mut fills_left = false;
+    let mut brought = BTreeSet::new();
     if fill {
         let doc = &s.doc()?.doc;
         let mut contour = false;
@@ -623,7 +621,9 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
         super::live::check_mesh_document_budget(&s.doc()?.doc)?;
     }
     // Checked last: the Repeats and Intertwine groups in the art of placed documents and instances are
-    // plain groups by now.
+    // plain groups by now, and a graph that a raster effect made an image of is a graph no more.
+    let d = &s.doc()?.doc;
+    brought.extend(arrivals.iter().flat_map(|a| a.still_refused(d)));
     super::intertwine::check_refused_under(&s.doc()?.doc, &selected_roots(s)?, &refused_before, &brought, C)?;
     squash(s, from, "Expand");
     let state = s.doc()?;

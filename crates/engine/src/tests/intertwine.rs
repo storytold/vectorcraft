@@ -738,9 +738,15 @@ fn members_already_in_an_intertwine_group_can_be_grouped_and_unmasked() {
     assert_eq!(kids(&s, group), [repeat, a]);
     assert_eq!(kids(&s, g)[1..], [group, b]);
     // Another Intertwine group doesn't take the Repeat.
-    let (_, _, other) = intertwined(&mut s);
+    let (inner, first, other) = intertwined(&mut s);
     select(&mut s, &[repeat, other]);
     refused(&mut s, "object.group", json!({}), "a Repeat");
+    // Nor does one nested in the group that holds the Repeat, as a file can have it.
+    put_in(&mut s, g, &[inner]);
+    refused(&mut s, "object.group", json!({}), "a Repeat");
+    select(&mut s, &[first, other]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    assert_eq!(kids(&s, group), [first, other]);
 }
 
 /// The tiles of a pattern fill hold the Repeat that the pattern was made from.
@@ -771,6 +777,72 @@ fn expand_beside_a_graph_already_in_an_intertwine_group_is_not_refused() {
     s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();
     let kept = s.doc().unwrap().doc.node(g).unwrap();
     assert!(!kept.children().unwrap().iter().any(|c| matches!(c.kind, NodeKind::SymbolInstance { .. })), "the instance is art");
+}
+
+/// A graph from a symbol instance that a blur makes an image of doesn't count as a new graph: the
+/// copies of the graph that the group already holds are still taken. Without the blur it does.
+#[test]
+fn expand_takes_a_new_graph_that_its_blur_makes_an_image() {
+    for blurred in [true, false] {
+        let mut s = session();
+        let graph_at = |s: &mut Session, x: i32| {
+            id_of(&s.execute("graph.create", &json!({"type": "column", "x": x, "y": 10, "width": 50, "height": 50})).unwrap())
+        };
+        let kept = graph_at(&mut s, 10);
+        let kept = id_of(&s.execute("object.repeat.grid", &json!({"ids": [kept.0], "rows": 2, "cols": 1})).unwrap());
+        let graph = graph_at(&mut s, 80);
+        if blurred {
+            let blur = json!({"ids": [graph.0], "effect": "blur.gaussian", "params": {"radius": 2}, "item": null});
+            s.execute("effect.apply", &blur).unwrap();
+        }
+        let instance = id_of(&s.execute("symbol.new", &json!({"ids": [graph.0], "name": "Chart"})).unwrap());
+        let (g, _, _) = intertwined(&mut s);
+        put_in(&mut s, g, &[kept, instance]);
+        select(&mut s, &[kept, instance]);
+        let expand = json!({"fill": false, "stroke": false});
+        if blurred {
+            s.execute("object.expand", &expand).unwrap();
+            let mut graphs = 0;
+            s.doc().unwrap().doc.node(g).unwrap().walk(&mut |n| graphs += usize::from(n.extras().graph.is_some()));
+            assert_eq!(graphs, 2, "the copies of the graph that the group held");
+        } else {
+            refused(&mut s, "object.expand", expand, "a graph");
+        }
+    }
+}
+
+/// A sampled instance of a graph's symbol becomes a graph when Expand places its Repeat's copies:
+/// a graph elsewhere in the group doesn't let it in. A linked instance beside a graph in the Repeat
+/// stays linked, and the copies of that graph are taken.
+#[test]
+fn expand_refuses_a_graph_that_a_repeat_makes_of_a_sampled_instance() {
+    for sampled in [true, false] {
+        let mut s = session();
+        let graph_at = |s: &mut Session, x: i32| {
+            id_of(&s.execute("graph.create", &json!({"type": "column", "x": x, "y": 10, "width": 50, "height": 50})).unwrap())
+        };
+        let kept = graph_at(&mut s, 10);
+        let graph = graph_at(&mut s, 80);
+        let instance = id_of(&s.execute("symbol.new", &json!({"ids": [graph.0], "name": "Chart"})).unwrap());
+        let mut d = (*s.doc().unwrap().doc).clone();
+        if sampled {
+            let color = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+            d.node_mut(instance).unwrap().extras_mut().repeater_color = Some(Box::new(color));
+        }
+        s.doc_mut().unwrap().doc = std::sync::Arc::new(d);
+        let repeated = if sampled { vec![instance.0] } else { vec![kept.0, instance.0] };
+        let repeat = id_of(&s.execute("object.repeat.grid", &json!({"ids": repeated, "rows": 2, "cols": 1})).unwrap());
+        let (g, _, _) = intertwined(&mut s);
+        let members = if sampled { vec![kept, repeat] } else { vec![repeat] };
+        put_in(&mut s, g, &members);
+        select(&mut s, &members);
+        let expand = json!({"fill": false, "stroke": false});
+        if sampled {
+            refused(&mut s, "object.expand", expand, "a graph");
+        } else {
+            s.execute("object.expand", &expand).unwrap();
+        }
+    }
 }
 
 /// Moves `ids` into Intertwine group `g`, as a file can hold them there.
