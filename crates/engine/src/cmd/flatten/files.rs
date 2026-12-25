@@ -520,7 +520,8 @@ mod tests {
         };
         let plain = opened(None);
         let first = &plain.children().unwrap()[0];
-        assert!(matches!(first.kind, NodeKind::Path { .. }) && first.appearance.items.iter().all(|i| i.paint().is_none()), "the box");
+        assert!(matches!(first.kind, NodeKind::Path { .. }), "the box");
+        assert!(*first.appearance == Appearance::basic(Paint::None, Paint::None, 0.0), "the box has no paint");
         for on in [id, envelope] {
             assert!(opened(Some(on)) == plain, "{on:?}");
         }
