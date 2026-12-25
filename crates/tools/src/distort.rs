@@ -136,7 +136,7 @@ fn drawn_members(n: &Node) -> Option<impl Iterator<Item = &Arc<Node>>> {
 
 /// The spine a blend with a spine of its own draws along, with the anchor of it each key object sits
 /// on: its stored spine with those anchors moved to the key objects. That is the stored spine as it is
-/// when the blend cannot be laid out.
+/// when the blend cannot be laid out. `None` with fewer than two key objects, which have no steps.
 fn blend_spine(n: &Node) -> Option<(craft_geom::PathData, Vec<u32>)> {
     let NodeKind::Blend { children, spec } = &n.kind else { return None };
     spine_of(children, spec)
@@ -144,11 +144,22 @@ fn blend_spine(n: &Node) -> Option<(craft_geom::PathData, Vec<u32>)> {
 
 /// [`blend_spine`] of a blend of `children`.
 fn spine_of(children: &[Arc<Node>], spec: &BlendSpec) -> Option<(craft_geom::PathData, Vec<u32>)> {
-    let stored = spec.spine.as_ref().filter(|_| !spec.no_spine)?;
+    let stored = spec.spine.as_ref().filter(|_| !spec.no_spine && children.len() > 1)?;
     Some(match vectorcraft_doc::blend::pin_spine_for_edit(children, spec) {
         Some(drawn) => (drawn.path, drawn.anchors.iter().map(|a| u32::try_from(*a).unwrap_or(u32::MAX)).collect()),
         None => (stored.clone(), spec.key_anchors.clone()),
     })
+}
+
+/// The stored spine of a blend with fewer than two key objects and the anchors for them, which the
+/// blend keeps for the key objects it gets later. `None` when `h` maps part of that spine beyond the
+/// horizon, where it has no place.
+fn unused_spine(n: &Node, h: &Homography) -> Option<(craft_geom::PathData, Vec<u32>)> {
+    let NodeKind::Blend { children, spec } = &n.kind else { return None };
+    let stored = spec.spine.as_ref().filter(|_| !spec.no_spine && children.len() < 2)?;
+    let mut points = vec![];
+    collect_path(stored, &mut points);
+    points.iter().all(|p| h.apply(*p).is_some()).then(|| (stored.clone(), spec.key_anchors.clone()))
 }
 
 /// The corners of `b`: top left, top right, bottom right, bottom left.
@@ -184,7 +195,7 @@ fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>, s
     let near = |p: Point| h.and_then(|h| projection_near(h, p)).unwrap_or_else(|| affine_near(f, p, eps));
     n.pin_gradients();
     // The steps follow the spine onto the plane. A puppet mesh does not cover the spine.
-    let spine = h.and_then(|_| blend_spine(n));
+    let spine = h.and_then(|h| blend_spine(n).or_else(|| unused_spine(n, h)));
     match &mut n.kind {
         NodeKind::Path { path, live, .. } => {
             *live = None;
@@ -261,8 +272,9 @@ pub fn collect_points(n: &Node, out: &mut Vec<Point>) {
 
 /// The points that [`project_node_with`] needs in front of the viewer. That is every anchor and handle
 /// it maps, those of blend spines, hidden objects and the clipped art of clip groups included: a point
-/// beyond the horizon has no place on the plane, drawn or not. The objects it moves as a whole count
-/// by what they draw: a symbol instance by the corners of the box of its art
+/// beyond the horizon has no place on the plane, drawn or not. The spine of a blend with a single key
+/// object is left out, because it places no steps. The objects it moves as a whole count by what they
+/// draw: a symbol instance by the corners of the box of its art
 /// ([`Node::projected_corners`]), or of its [`Node::geometric_bounds`] when its projection puts part of
 /// that box behind the viewer, and other objects by the corners of [`bounds_in_perspective`]. What an
 /// envelope or a repeat is made from is left out.
@@ -402,6 +414,48 @@ mod tests {
         let geom = g.geom.expect("pinned before the projection");
         near(geom.start, (150.0, 1250.0));
         near(geom.end, (650.0, 3750.0));
+    }
+
+    /// A blend with a single key object left is measured by that object, so its stored spine does not
+    /// keep it off a plane. The spine is projected with the key object while all of it is in front of
+    /// the viewer, and is kept as it is otherwise.
+    #[test]
+    fn the_spine_of_a_blend_with_one_key_object_does_not_count() {
+        // Points to the right of x = 100 are behind the viewer. (50, 20) goes to (100, 40), and
+        // (80, 20) to (400, 100).
+        let h = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.01, 0.0, 1.0]]);
+        let d = vectorcraft_doc::Document::new(500.0, 500.0);
+        let symbols = d.symbol_boxes();
+        let line = |a: (f64, f64), b: (f64, f64)| PathData::single(craft_geom::SubPath::polyline(&[a.into(), b.into()], false));
+        let start = (50.0, 20.0);
+        for (what, end, projected) in [("in front", (80.0, 20.0), Some((400.0, 100.0))), ("behind", (150.0, 20.0), None)] {
+            let key = shapes::rectangle(Rect::new(40.0, 10.0, 60.0, 30.0));
+            let key = Node::path(vectorcraft_doc::NodeId(1), key, Appearance::default_art());
+            let mut key_points = vec![];
+            collect_points_with(&key, &symbols, &mut key_points);
+            let key_box = key.geometric_bounds();
+            let stored = line(start, end);
+            let spec = BlendSpec { spine: Some(stored.clone()), key_anchors: vec![0, 1], ..Default::default() };
+            let mut n = Node::new(vectorcraft_doc::NodeId(2), NodeKind::Blend { children: vec![Arc::new(key)], spec: Box::new(spec) });
+            let mut points = vec![];
+            collect_points_with(&n, &symbols, &mut points);
+            assert_eq!(points, key_points, "{what}: the points of the key object alone");
+            assert_eq!(bounds_in_perspective(&n, &symbols), key_box, "{what}: the box of the key object alone");
+
+            assert!(project_node_with(&mut n, &h, Some(&symbols)));
+            let NodeKind::Blend { spec, .. } = &n.kind else { panic!("a blend") };
+            let want = projected.map_or(stored, |end| line((100.0, 40.0), end));
+            let [got, want] = [spec.spine.as_ref().unwrap(), &want].map(|path| {
+                let mut points = vec![];
+                collect_path(path, &mut points);
+                points
+            });
+            assert_eq!(got.len(), want.len(), "{what}");
+            for (a, b) in got.iter().zip(&want) {
+                assert!(a.distance(*b) < 1e-9, "{what}: {got:?}, not {want:?}");
+            }
+            assert_eq!(spec.key_anchors, vec![0, 1], "{what}: the anchors for later key objects");
+        }
     }
 
     /// An envelope is measured by what it draws while an instance in it that is projected partly
