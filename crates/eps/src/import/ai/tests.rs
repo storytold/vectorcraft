@@ -9838,6 +9838,28 @@ fn styled_objects_in_a_hidden_layer_leave_no_area_out() {
     }
 }
 
+/// Objects read with their art style in a hidden group leave nothing out of the comparison with the
+/// page either, though they are set to show there.
+#[test]
+fn styled_objects_in_a_hidden_group_leave_no_area_out() {
+    // GUARDS: a path, a group or an instance in a hidden group left its look's box out of the comparison.
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let grouped = format!("0 Ae\nu\n{square}U\n{}1 (Shadow) XW\n", on_hidden_lines(&format!("0 Ae\nu\n{square}U\n")));
+    let art_of = styled_instance("Shadow", true) + &styled_square("Shadow") + &grouped;
+    for (open, close) in [("u\n", "U\n"), ("q\n", "Q\n"), ("u\nu\n", "U\nU\n")] {
+        for (hide, visible, left_out) in [("0 Xw\n", true, (1, 3)), ("1 Xw\n", false, (0, 0))] {
+            let body = layer(&format!("0 Ae\n{hide}{open}0 Xw\n{art_of}{close}"));
+            let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &body));
+            assert_eq!(art(&r.doc)[0].visible, visible, "{hide}{open}");
+            let mut effects = 0;
+            vectorcraft_doc::swatches::walk_with_masks(&r.doc.layers[0], &mut |n| effects += n.appearance.effects.len());
+            assert_eq!(effects, 3, "{hide}{open}");
+            assert_eq!((r.restyled_instances.len(), r.restyled.len()), left_out, "{hide}{open}");
+        }
+    }
+}
+
 #[test]
 fn an_object_whose_transparency_differs_from_its_listed_style_is_not_linked() {
     let hidden_rect = rect_path(0.0, 0.0, 10.0, 10.0).replace('\n', "\n%_");
