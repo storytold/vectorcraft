@@ -534,6 +534,12 @@ fn an_effect_on_a_group_moves_a_gradient_stroke_in_an_envelope_in_it() {
             });
             bounds.into_iter().reduce(|a: Rect, b| a.union(b)).expect("the stroke's meshes")
         };
+        // A path with that stroke alone is its own art, so an envelope does not bake it again and again.
+        let mut alone = path.clone();
+        alone.appearance.items.retain(|i| matches!(i, AppearanceItem::Stroke(_)));
+        assert!(crate::bake::bake_appearance_for_effects(None, &alone).is_none(), "{mode:?}: the stroke alone");
+        assert!(crate::bake::bake_appearance_for_effects(None, &path).is_some(), "{mode:?}: the fill and the stroke apart");
+
         let (far, close) = (meshes(40.0), meshes(10.0));
         let edges = [far.x0 - close.x0 - 30.0, far.x1 - close.x1 - 30.0, far.y0 - close.y0, far.y1 - close.y1];
         assert!(edges.iter().all(|e| e.abs() < 0.1), "{mode:?}: the meshes {far:?} and {close:?}");

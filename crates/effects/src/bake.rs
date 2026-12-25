@@ -1802,7 +1802,8 @@ type OutlineStroke = fn(&PathData, FillRule, &StrokeLayer) -> Result<Option<Path
 
 /// Bake path appearance using `outline` for unbrushed strokes, or preserve the strokes if it is `None`.
 /// With `weightless`, the strokes of no weight whose effects can draw stay ([`crate::draws_effects`]).
-/// `Ok(None)` as well when the placement work limit refuses the art.
+/// `Ok(None)` as well when the placement work limit refuses the art, and for a path whose only paint
+/// is a stroke that `outline` keeps and that has no geometry effect: it is its own art already.
 fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineStroke>, weightless: bool) -> Result<Option<Node>, TooComplex> {
     use vectorcraft_doc::live::reserve_placement_work;
 
@@ -1851,6 +1852,9 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
         pieces.push(match (&it, outline) {
             (AppearanceItem::Stroke(st), Some(outline)) if st.brush.is_none() => {
                 let Some(outline) = outline(&ig, rule, st)? else {
+                    if !geometric && n.appearance.items.len() == 1 {
+                        return Ok(None);
+                    }
                     pieces.push(piece(ig, rule, it));
                     continue;
                 };

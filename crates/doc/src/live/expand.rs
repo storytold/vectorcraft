@@ -376,14 +376,7 @@ impl OutlineMarks {
     }
 
     /// Add those in `n` and in the symbols it shows. `seen` has the names of the symbols added.
-    fn add(
-        &mut self,
-        n: &Node,
-        doc: Option<&crate::Document>,
-        within: InFile,
-        seen: &mut HashSet<String>,
-        files: &mut HashMap<String, Rc<Self>>,
-    ) {
+    fn add(&mut self, n: &Node, doc: Option<&crate::Document>, within: InFile, seen: &mut HashSet<String>, files: &mut HashMap<String, Rc<Self>>) {
         let (mut instances, mut placed) = (vec![], vec![]);
         crate::swatches::walk_with_masks(n, &mut |c| match &c.kind {
             NodeKind::Text(_) => {
@@ -1306,7 +1299,7 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
                 let _hidden = hooks.enter_if_hidden(c);
                 let art = live_member_art(c, hooks).unwrap_or_else(|| {
                     let _entered = hooks.enter_member.and_then(|enter| enter(c));
-                    expand_deep_drawing(c, hooks, keep)
+                    expand_deep_drawing(c, hooks, keep_mounted)
                 });
                 *c = Arc::new(art);
             }
