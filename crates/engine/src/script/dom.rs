@@ -110,6 +110,7 @@ mod colors;
 mod defaults;
 mod gradients;
 mod images;
+mod item_settings;
 pub(super) mod layers;
 mod matrix;
 mod paths;
@@ -3540,6 +3541,7 @@ fn preset_type(field: &str) -> &'static str {
 const ENUMS: &[(&str, &[&str])] = &[
     ("ElementPlacement", &["INSIDE", "PLACEAFTER", "PLACEATBEGINNING", "PLACEATEND", "PLACEBEFORE"]),
     ("ZOrderMethod", &["BRINGFORWARD", "SENDBACKWARD", "BRINGTOFRONT", "SENDTOBACK"]),
+    ("KnockoutState", &["DISABLED", "ENABLED", "INHERITED", "Unknown"]),
     ("RulerUnits", &["Centimeters", "Qs", "Inches", "Pixels", "Millimeters", "Unknown", "Picas", "Points"]),
     ("DocumentColorSpace", &["CMYK", "RGB"]),
     ("CoordinateSystem", &["ARTBOARDCOORDINATESYSTEM", "DOCUMENTCOORDINATESYSTEM"]),
@@ -3715,6 +3717,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     document.extend(text::styles::doc_members(l));
     document.extend(layers::document_members(l));
     document.extend(perspective::document_members(l));
+    document.extend(item_settings::document_members(l));
     document.extend(variables::document_members(l));
     document.extend(save_open::document_members(l));
     document.extend(print::document_members(l));
@@ -3860,11 +3863,8 @@ fn classes(link: &Link) -> Vec<HostClass> {
         ),
     ]);
     page_item.extend(layers::page_item_members(l));
-    page_item.extend(
-        ["artworkKnockout", "isIsolated", "pixelAligned", "uRL", "uuid", "wrapInside", "wrapOffset", "wrapped", "bringInPerspective"]
-            .into_iter()
-            .map(|m| later(l, "PageItem", m)),
-    );
+    page_item.extend(item_settings::page_item_members(l));
+    page_item.extend(perspective::page_item_members(l));
     page_item.extend(variables::page_item_members(l));
     classes.push(class("PageItem", None, page_item, None));
     let own = |c: &&&str| **c == "TextFrame" || images::CLASSES.contains(c) || tracing::CLASSES.contains(c);

@@ -102,7 +102,7 @@ pub use encode::{
     note_texts,
 };
 pub(crate) use encode::{anti_alias, background, with_single_artboard};
-pub(crate) use export::{EXPORT_PARAMS, HiddenArtwork, export_crop, isolated};
+pub(crate) use export::{EXPORT_PARAMS, HiddenArtwork, ObjectCrops, export_crop, isolated};
 pub use export::{expand_export_presets, export_doc, export_source, for_format, selection_doc, unused_option_notes};
 pub(crate) use export::{include_artboard_fill, keep_clip_outline, rasterize_band_fallback_over, uncut_strokes_warning_over};
 pub(crate) use load::clear_resolved_preview_notices;
@@ -159,7 +159,9 @@ pub use screens::{
     first_file_at as screen_first_file_at, naming_time as screen_naming_time, preset_list as screen_export_preset_list,
     preset_rows as screen_preset_rows, validate_naming as validate_screen_naming,
 };
-pub(crate) use svg::{lost_artboards_warning as svg_lost_artboards_warning, preserves_editing as svg_preserves_editing};
+pub(crate) use svg::{
+    art_page_bounds as svg_art_page_bounds, lost_artboards_warning as svg_lost_artboards_warning, preserves_editing as svg_preserves_editing,
+};
 
 /// Does a save in `format` (a format id) with options `p` write a legacy version 7 `.ai` file,
 /// which holds the artboards its own options pick? An unknown version counts as one.
@@ -244,6 +246,8 @@ mod tests;
 mod tests_affinity;
 #[cfg(test)]
 mod tests_artboard_fill;
+#[cfg(test)]
+mod tests_brushpage;
 #[cfg(test)]
 mod tests_cdr;
 #[cfg(test)]

@@ -421,6 +421,172 @@ fn rasterize_takes_in_brush_art_wider_than_the_stroke() {
     assert!(pixel(&r, 100, 52)[3] > 128, "{:?}", pixel(&r, 100, 52));
 }
 
+/// Give the 3 pt. Round brush of `d` a round nib of `size` pt.
+fn set_nib(d: &mut Document, size: f64) {
+    let mut lib = vectorcraft_brush::library(d);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    c.size = size;
+    vectorcraft_brush::store(d, &lib);
+}
+
+/// An effect on a brushed stroke itself is made over all of the brush art, here a 40 pt nib on a
+/// 1 pt stroke: along the path, along the path a Transform effect of the object or of the stroke
+/// makes, and with an arrowhead on the stroke. Feather, Inner Glow and Create Clipping Mask cut the
+/// art to its own outline. The brush art is made and measured once for two frames, and measured
+/// once when the brush cache has no room for it.
+#[test]
+fn effects_of_a_brushed_stroke_hold_its_brush_art() {
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 90}), visible: true };
+    let glow = json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 4, "source": "center"});
+    let effects = [
+        ("rasterize", json!({})),
+        ("rasterize", json!({"clippingMask": true})),
+        ("blur.gaussian", json!({"radius": 2})),
+        ("stylize.feather", json!({"radius": 2})),
+        ("stylize.innerGlow", glow),
+    ];
+    for (id, params) in effects {
+        for what in ["plain", "moved object", "moved stroke", "arrowhead"] {
+            let mut d = Document::new(200.0, 100.0);
+            set_nib(&mut d, 40.0);
+            let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            let st = ap.stroke_mut().unwrap();
+            st.brush = Some("3 pt. Round".into());
+            match what {
+                "moved stroke" => st.effects.push(moved.clone()),
+                "arrowhead" => st.start_arrow = Some(vectorcraft_doc::Arrowhead::Triangle),
+                _ => {}
+            }
+            st.effects.push(Effect { id: id.into(), params: params.clone(), visible: true });
+            let mut n = Node::path(d.alloc_id(), shapes::line((40.0, 30.0).into(), (40.0, 70.0).into()), ap);
+            if what == "moved object" {
+                n.appearance.effects.push(moved.clone());
+            }
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, n).unwrap();
+            let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+            let case = format!("{id} {params}, {what}");
+            // What two frames of a renderer draw, and how many times it had made and measured brush
+            // art after each. The cache of the art of the second renderer has no room.
+            let [kept, full] = super::widelayer::with_bounds_kept(|| {
+                [false, true].map(|full| {
+                    let mut r = Renderer::new();
+                    if full {
+                        r.brushes.entries = FrameCache::new(0, 0);
+                    }
+                    [1, 2].map(|_| {
+                        let drawn = r.render(&d, 200, 100, Affine::IDENTITY, &opts);
+                        (drawn, r.brushes.made, r.brushes.measured)
+                    })
+                })
+            });
+            let first = &kept[0].0;
+            // 15.5 pt right of the line, inside the nib's 20 pt.
+            let (nib, before) = if what.starts_with("moved") { (145, 55) } else { (55, 145) };
+            let drawn = pixel(first, nib, 50);
+            assert!(drawn[3] > 240, "{case}: {drawn:?}");
+            assert_eq!(drawn[0] > 200, id == "stylize.innerGlow", "{case}: the glow is red there: {drawn:?}");
+            assert_eq!(pixel(first, before, 50)[3], 0, "{case}");
+            for (what, frames) in [("room", &kept), ("no room", &full)] {
+                for (drawn, _, measured) in frames {
+                    assert!(drawn.pixels == first.pixels, "{case}, {what}: every frame draws the same");
+                    assert_eq!(*measured, 1, "{case}, {what}: the brush art is measured once");
+                }
+            }
+            assert_eq!([kept[0].1, kept[1].1], [1, 1], "{case}: the brush art measured is the art drawn");
+        }
+    }
+}
+
+/// Inner Glow and Feather in the effects of a stroke that scatters a clip group follow the round art
+/// in it, which leaves the corners of its square clipping path clear.
+#[test]
+fn effects_of_a_brushed_stroke_follow_the_clipped_art_it_scatters() {
+    let glow = json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 4, "source": "center"});
+    let [glowing, feathered] = [("stylize.innerGlow", glow), ("stylize.feather", json!({"radius": 4}))].map(|(id, params)| {
+        let mut d = Document::new(120.0, 100.0);
+        let disc = shapes::ellipse(Rect::new(-20.0, -20.0, 20.0, 20.0));
+        let disc = Node::path(d.alloc_id(), disc, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let square = shapes::rectangle(Rect::new(-20.0, -20.0, 20.0, 20.0));
+        let square = Node::path(d.alloc_id(), square, Appearance::basic(Paint::None, Paint::None, 0.0));
+        let art = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(square), Arc::new(disc)], clip: true });
+        let mut lib = vectorcraft_brush::library(&d);
+        let scatter = vectorcraft_brush::Scatter { art, ..Default::default() };
+        lib.push(vectorcraft_brush::Brush { name: "Discs".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) });
+        vectorcraft_brush::store(&mut d, &lib);
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let st = ap.stroke_mut().unwrap();
+        st.brush = Some("Discs".into());
+        // The glow covers half opaque art at its own full strength.
+        st.opacity = if id == "stylize.innerGlow" { 0.5 } else { 1.0 };
+        st.effects.push(Effect { id: id.into(), params, visible: true });
+        // As long as the disc is wide, so one copy lies at the middle of the line.
+        let n = Node::path(d.alloc_id(), shapes::line((40.0, 50.0).into(), (80.0, 50.0).into()), ap);
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, n).unwrap();
+        Renderer::new().render(&d, 120, 100, Affine::IDENTITY, &RenderOptions { background: None, artboards: false, ..Default::default() })
+    });
+    let center = pixel(&glowing, 60, 50);
+    assert!(center[0] > 200 && center[3] > 240, "the glow is red over the disc: {center:?}");
+    assert_eq!(pixel(&glowing, 43, 33)[3], 0, "and paints nothing in the corner of the square");
+    assert!(pixel(&feathered, 60, 50)[3] > 240, "{:?}", pixel(&feathered, 60, 50));
+    // 1 pt inside the disc and 6 pt inside the square.
+    let edge = pixel(&feathered, 73, 63)[3];
+    assert!((1..110).contains(&edge), "the disc fades to its edge: {edge}");
+}
+
+/// A stroke whose width profile is zero all along paints nothing plain. The image of a Rasterize on
+/// white of its brush art starts at the art, which takes no width from the profile.
+#[test]
+fn the_image_of_a_brushed_stroke_without_a_plain_line_holds_the_brush_art_alone() {
+    let mut d = Document::new(200.0, 100.0);
+    set_nib(&mut d, 40.0);
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    let st = ap.stroke_mut().unwrap();
+    st.brush = Some("3 pt. Round".into());
+    st.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)] });
+    st.effects.push(Effect { id: "rasterize".into(), params: json!({"background": "white"}), visible: true });
+    let n = Node::path(d.alloc_id(), shapes::line((140.0, 40.0).into(), (140.0, 60.0).into()), ap);
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    let r = Renderer::new().render(&d, 200, 100, Affine::IDENTITY, &RenderOptions { background: None, artboards: false, ..Default::default() });
+    assert_eq!(pixel(&r, 155, 50), [0, 0, 0, 255], "inside the nib");
+    assert_eq!(pixel(&r, 122, 22), [255; 4], "the image is white in the corner of the nib's box");
+    assert_eq!(pixel(&r, 50, 10)[3], 0, "and ends at that box");
+}
+
+/// A renderer that drew the Rasterize image of a group or a symbol instance keeps its bounds, and
+/// measures it again when the brush of a path in it changes while the object stays the same.
+#[test]
+fn a_rasterize_image_grows_with_the_brush_of_the_paths_in_it() {
+    for what in ["a group", "a symbol instance"] {
+        let mut d = Document::new(200.0, 100.0);
+        set_nib(&mut d, 10.0);
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        ap.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        let line = Node::path(d.alloc_id(), shapes::line((60.0, 50.0).into(), (140.0, 50.0).into()), ap);
+        let mut object = if what == "a group" {
+            Node::group(d.alloc_id(), vec![Arc::new(line)])
+        } else {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Line".into(), art: Arc::new(line) });
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Line".into(), xf: Affine::IDENTITY })
+        };
+        object.appearance.effects.push(Effect { id: "rasterize".into(), params: json!({}), visible: true });
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, object).unwrap();
+        let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+        let mut r = Renderer::new();
+        // 12 pt below the line: outside a 10 pt nib and inside a 40 pt one.
+        assert_eq!(pixel(&r.render(&d, 200, 100, Affine::IDENTITY, &opts), 100, 62)[3], 0, "{what}");
+        assert_eq!(r.rasterize_bounds.len(), 1, "{what}");
+        set_nib(&mut d, 40.0);
+        assert!(pixel(&r.render(&d, 200, 100, Affine::IDENTITY, &opts), 100, 62)[3] > 250, "{what}");
+    }
+}
+
 #[test]
 fn rasterize_takes_in_type_that_its_own_fills_effects_move() {
     // "IIII" is set at 40 pt from x 5 pt with a red fill of its own under the characters, and a
