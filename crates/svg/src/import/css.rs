@@ -13,6 +13,7 @@ use std::rc::Rc;
 
 use craft_svg::tree::usvg::roxmltree;
 
+use super::scan::find_any;
 use super::variables;
 
 pub(super) type XNode<'a, 'i> = roxmltree::Node<'a, 'i>;
@@ -471,14 +472,16 @@ fn parse_sheet(css: &str, out: &mut Vec<Rule>, unsupported: &mut Vec<Decls>) {
         if s.is_empty() {
             break;
         }
-        let Some(open) = s.find('{') else { break };
+        let at_rule = s.starts_with('@');
+        // Statement at-rules end at `;` before any block. One search finds whichever comes first.
+        let ends: &[char] = if at_rule { &['{', ';'] } else { &['{'] };
+        let Some(open) = find_any(s, ends) else { break };
+        if s[open..].starts_with(';') {
+            s = &s[open + 1..];
+            continue;
+        }
         let head = s[..open].trim();
-        if head.starts_with('@') {
-            // Statement at-rules end at `;` before any block.
-            if let Some(semi) = s.find(';').filter(|&semi| semi < open) {
-                s = &s[semi + 1..];
-                continue;
-            }
+        if at_rule {
             // Skip the (possibly nested) block.
             let mut depth = 0usize;
             let mut end = s.len();
@@ -498,7 +501,7 @@ fn parse_sheet(css: &str, out: &mut Vec<Rule>, unsupported: &mut Vec<Decls>) {
             s = &s[end..];
             continue;
         }
-        let close = s[open..].find('}').map_or(s.len(), |i| open + i);
+        let close = find_any(&s[open..], &['}']).map_or(s.len(), |i| open + i);
         let decls = Rc::new(parse_decls(&s[open + 1..close]));
         for sel in top_level_commas(head) {
             match Selector::parse(sel) {

@@ -232,8 +232,15 @@ impl Rasterize {
     pub fn image(&self, bounds: Rect, line: f64) -> Rect {
         let cell = self.cell(line);
         let area = bounds.inflate(self.add_around, self.add_around);
-        let (cols, rows) = ((area.width() / cell).ceil().max(1.0), (area.height() / cell).ceil().max(1.0));
+        let (cols, rows) = (Self::whole_pixels(area.width() / cell), Self::whole_pixels(area.height() / cell));
         Rect::new(area.x0, area.y0, area.x0 + cols * cell, area.y0 + rows * cell)
+    }
+
+    /// The columns or rows of an image whose art is `pixels` wide or tall: the whole pixels that hold
+    /// it, at least one. Less than a millionth of a pixel past the last one, as the rounding of
+    /// measured bounds can leave, adds none.
+    pub fn whole_pixels(pixels: f64) -> f64 {
+        (pixels - 1e-6).ceil().max(1.0)
     }
 
     /// Give `pixels` (premultiplied RGBA8), the art drawn on the image's own grid, the background

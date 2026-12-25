@@ -1105,7 +1105,9 @@ File menu details: `file.openRecent1`…`file.openRecent30` open the recent file
 lists (0 hides them all; `file.recentFiles` returns the listed paths; under a read root, `ui.menu.list` and
 `file.recentFiles` leave out the files outside it and `file.openRecentN` answers `no such recent file` for one), `file.reveal` shows the document's file in the
 system file manager (desktop only; answers `{path}`), and `file.newFromTemplate` without params opens a file picker
-in the Templates folder (preference `templatesFolder`). Older native files open as "<name> [Converted]" (preference
+in the Templates folder (preference `templatesFolder`). In the desktop app the picked file is decoded off the UI
+thread as File › Open does it: `file.cancelOpen` drops it and `file.openInBackground` closes its progress window. With
+`path` the document opens before the reply. Older native files open as "<name> [Converted]" (preference
 `appendConverted`), so their Save asks for a new `.vectorcraft` name. Native files reopen at the view they were saved
 with.
 
@@ -1222,7 +1224,7 @@ Native save options: File → Save As to a native or `.ai` file opens the `saveO
 (heading "VectorCraft Options" or "PDF-compatible .ai Options"). Fields: `separateArtboards`, `all` (true: every
 artboard; false: `range`, such as "1-3, 5"), `includeLinked`, `embedProfiles`, `pdfCompatible`, `compress`, and for
 native files `version` and `preview`. A bad range keeps the dialog open; `ui.dialog.confirm` writes the file and the
-artboards' files. A `.ai` file's `aiVersion` comes first: `"pdf"` (the default), `"14"` (the same options; its editing copy is in the older form of version 14) or `"7"` (legacy, heading "Legacy .ai
+artboards' files. A `.ai` file's `aiVersion` comes first: `"pdf"` (the default), `"16"`, `"15"`, `"14"` (the same options, except that `editingData` can't be false; the editing copy is in the older form of that version) or `"7"` (legacy, heading "Legacy .ai
 Options"), which takes only `transparentImages` (`"flatten"` or `"omit"`), `hiddenObjects` (`"layer"`, `"omit"` or
 `"visible"`, the Hidden Objects menu), `outlineText` (the Text menu: false Editable, true Outlines) and, with several artboards, the artboard
 picker: `boards`, one bool per artboard (default: those last saved, else all), saved as `range`, one file per checked
