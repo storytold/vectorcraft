@@ -88,11 +88,7 @@ fn open_bytes_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Opt
     // drawing (DXF Import Options), a text file (Text Import Options, unless `p` gives `text`) and
     // a PSD file with several layers or with slices (PSD Import Options), unless `p` says how its
     // layers come in.
-    if crate::dialogs::import_pdf::offer(app, name, bytes, path.clone(), None)
-        || crate::dialogs::dxf_import::offer(app, name, bytes, path.clone(), None)
-        || crate::dialogs::text_import::offer_open(app, name, bytes, path.clone(), p)
-        || (p.get("layers").is_none() && crate::dialogs::psd_import::offer(app, name, bytes, path.clone(), None))
-    {
+    if dialogs::import_opens::offer(app, name, bytes, path.as_deref(), p) {
         return Ok(Value::Null);
     }
     open_document(app, name, bytes, path, p)
@@ -264,13 +260,14 @@ fn follow_opened(app: &mut VectorcraftApp, r: &Value) {
 }
 
 /// Whether the file `path` (`canonical`: its resolved form) is being read to open. A file that waits
-/// for its profile question, asked or queued, is being read too. One read as a template is not: it
-/// opens as another document.
+/// for its profile question or its import options, asked or queued, is being read too. One read as a
+/// template is not: it opens as another document.
 fn being_read(app: &VectorcraftApp, path: &str, canonical: Option<&Path>) -> bool {
     let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical);
     app.opening.pending.iter().any(|p| !p.template && same(&p.path))
         || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(same))
         || dialogs::profile_mismatch::waits_for(app, same)
+        || dialogs::import_opens::waits_for(app, same)
 }
 
 /// Opens the document at `path`, or shows it when it is open, for a program that answers no
@@ -1127,11 +1124,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
         // A PDF with several pages or a password, a DXF drawing, a text file, or a PSD file with
         // several layers or with slices asks first, as at once. It goes on the recent files once
         // its options are confirmed and it opens.
-        if crate::dialogs::import_pdf::offer(app, path, &bytes, Some(path.to_string()), None)
-            || crate::dialogs::dxf_import::offer(app, path, &bytes, Some(path.to_string()), None)
-            || crate::dialogs::text_import::offer_open(app, path, &bytes, Some(path.to_string()), p)
-            || (p.get("layers").is_none() && crate::dialogs::psd_import::offer(app, path, &bytes, Some(path.to_string()), None))
-        {
+        if dialogs::import_opens::offer(app, path, &bytes, Some(path), p) {
             return Ok(Value::Null);
         }
         let params = crate::dialogs::import_pdf::with_preferred_text_as(app, Value::Null);

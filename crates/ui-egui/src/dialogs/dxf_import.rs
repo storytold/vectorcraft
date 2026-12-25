@@ -629,11 +629,19 @@ pub(crate) fn is_dwg_ext(ext: &str) -> bool {
 /// Open `bytes` (or place them with the `file.place` params `place`) through the dialog when they
 /// are a DXF or DWG drawing; false when they aren't (or can't be read: the loader then says why).
 pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, place: Option<&Value>) -> bool {
-    if fileio::detect(name, bytes).is_none_or(|f| !is_drawing_ext(f.id)) {
-        return false;
-    }
-    let Ok(info) = vectorcraft_cad::info(bytes) else { return false };
+    let Some(info) = drawing_info(name, bytes) else { return false };
     show(app, name, bytes, path, place, &info, None)
+}
+
+/// Whether [`offer`] asks about `bytes`: a drawing that can be read.
+pub(super) fn asks(name: &str, bytes: &[u8]) -> bool {
+    drawing_info(name, bytes).is_some()
+}
+
+/// What `bytes` holds when it is a DXF or DWG drawing that can be read.
+fn drawing_info(name: &str, bytes: &[u8]) -> Option<vectorcraft_cad::DxfInfo> {
+    fileio::detect(name, bytes).filter(|f| is_drawing_ext(f.id))?;
+    vectorcraft_cad::info(bytes).ok()
 }
 
 /// [`offer`] for a file the user opens or places where files are read off the UI thread: a DWG
@@ -688,7 +696,10 @@ pub(crate) fn converted(
     let (bytes, info) = conversion;
     match info {
         Ok((info, held)) => {
-            show(app, name, &bytes, path, place, &info, Some(Converted { held, placement }));
+            let asked = show(app, name, &bytes, path.clone(), place, &info, Some(Converted { held, placement }));
+            if asked && place.is_none() {
+                super::import_opens::note_asked(app, path.as_deref());
+            }
         }
         Err(e) if place.is_some() => app.status(e),
         Err(e) => io::report_open_error(app, &fileio::file_name(name), &e),
@@ -950,7 +961,7 @@ fn empty_preview() -> Arc<ColorImage> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use crate::tests::panel_harness::Panel;
     use craft::ui::contract::Role;
     use egui::{Key, Modifiers};
@@ -960,7 +971,7 @@ mod tests {
     use super::*;
 
     /// A millimetre drawing: a line in model space and a circle on a paper layout.
-    fn drawing() -> Vec<u8> {
+    pub(in crate::dialogs) fn drawing() -> Vec<u8> {
         let pairs: &[(i32, &str)] = &[
             (0, "SECTION"),
             (2, "HEADER"),
@@ -1872,6 +1883,21 @@ mod tests {
             host::confirm(&mut app, KIND).unwrap();
             assert!(app.session.active().unwrap().doc.symbols.is_empty(), "OK leaves out what the preview could not read");
         }
+    }
+
+    /// A drawing that waited for another one's dialog asks in the file access scope it was opened in.
+    #[test]
+    fn a_drawing_that_waits_keeps_the_scope_it_was_opened_in() {
+        let folder = crate::tests_folder::Folder::new("dxf-waiting-scope");
+        let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*folder], &[]).unwrap().unwrap();
+        let mut app = host::app();
+        let confined = |app: &VectorcraftApp| app.dialogs().unwrap().with(|h| h.get::<DxfImportDialog>().map(|d| d.scope.is_confined()));
+        io::open_bytes(&mut app, "first.dxf", &drawing(), None).unwrap();
+        vectorcraft_engine::file_access::confine(Some(&roots), || io::open_bytes(&mut app, "second.dxf", &drawing(), None)).unwrap();
+        assert_eq!(confined(&app), Some(false), "the first drawing is still asked about");
+        host::cancel(&app, KIND);
+        super::super::import_opens::open_next(&mut app);
+        assert_eq!(confined(&app), Some(true));
     }
 
     /// OK given inside automation roots on a dialog the person opened reads no reference outside those roots.

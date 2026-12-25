@@ -226,7 +226,7 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::find_links::pump,
     );
     super::missing_fonts::open_next(app);
-    super::text_import::open_next(app);
+    super::import_opens::open_next(app);
     pumps!(app, ctx;
         super::dxf_import::pump,
         super::import_pdf::pump,

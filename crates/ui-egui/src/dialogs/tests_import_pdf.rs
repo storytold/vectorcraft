@@ -279,6 +279,8 @@ fn picking_all_or_a_range_sets_the_links_default() {
     assert_eq!(field(&app, "__linkable"), true);
     assert!(try_set(&app, "__linkable", json!(false)).is_err(), "the facts about the file are not editable");
     // A file given without its path can't link its pages: the box stays clear.
+    let (ctx, id) = (ctx(&app), dialog_id(&app).unwrap());
+    app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, id));
     io::open_bytes(&mut app, "three.pdf", &three_pages(), None).unwrap();
     assert!(!on(&app));
 }
@@ -1191,7 +1193,7 @@ fn pdfs_picked_together_ask_for_their_pages_in_turn() {
 /// The batch action remains reachable in Import PDF; its ordinary Cancel skips just this PDF.
 #[test]
 fn import_pdf_can_cancel_waiting_files_or_skip_only_the_current_file() {
-    for action in ["batch", "skip", "failure", "single", "place"] {
+    for action in ["batch", "import", "skip", "failure", "single", "place"] {
         let mut app = app();
         let mut drawing = vectorcraft_doc::Document::new(120.0, 80.0);
         drawing.title = "Later picked drawing".into();
@@ -1208,7 +1210,15 @@ fn import_pdf_can_cancel_waiting_files_or_skip_only_the_current_file() {
             place(&mut app, &three_pages(), json!({"link": false})).unwrap();
             files.remove(0);
         }
+        if action == "import" {
+            // The second file waits for the first one's dialog, not in the picker's batch.
+            files.remove(1);
+        }
         crate::opening::queue(&mut app, files);
+        if action == "import" {
+            io::open_bytes(&mut app, "second.pdf", &three_pages(), None).unwrap();
+            assert_eq!(app.import_opens.len(), 1);
+        }
         let mut fonts = false;
         let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 700.0)).build_ui_state(
             move |ui, app: &mut VectorcraftApp| {
@@ -1225,7 +1235,7 @@ fn import_pdf_can_cancel_waiting_files_or_skip_only_the_current_file() {
         assert_eq!(crate::menus::enabled(h.state(), "file.cancelOpen"), action != "single");
         if matches!(action, "single" | "place") {
             assert!(h.query_by_label("Cancel Opening").is_none(), "a single open or a place has no batch action");
-        } else if action == "batch" {
+        } else if matches!(action, "batch" | "import") {
             h.get_by_label("Cancel Opening").focus();
             h.run_steps(2);
             assert!(h.get_by_label("Cancel Opening").accesskit_node().is_focused());

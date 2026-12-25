@@ -381,6 +381,7 @@ impl VectorcraftApp {
             pending_plugin_install: None,
             pending_profile_open: None,
             queued_profile_opens: Default::default(),
+            import_opens: Default::default(),
             pen_end: Default::default(),
             ticked_pass: None,
             #[cfg(not(target_arch = "wasm32"))]

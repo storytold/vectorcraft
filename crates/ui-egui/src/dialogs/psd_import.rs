@@ -110,21 +110,38 @@ fn build<'b>(
     ParamDialog::new(KIND, title, params(summary, comps, comps_error, token)).values(Bind::bound(fields))
 }
 
-/// Open `bytes` (or place them with the `file.place` params `place`) through the dialog when they
-/// are a PSD or PSB file with [`MIN_LAYERS`] layers or more, with slices or with layers and layer
-/// comps, or with unreadable layer comps. Returns false for other files
-/// (the loader then opens or places the file, or says why it can't).
-pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, place: Option<&Value>) -> bool {
-    let Ok(info) = fileio::psd_info(bytes) else { return false };
+/// What the dialog asks about a PSD or PSB file.
+struct Question {
+    info: fileio::PsdInfo,
+    comps: Vec<PsdLayerComp>,
+    /// The layer comps can't be read.
+    comps_error: bool,
+}
+
+/// The question [`offer`] asks about `bytes`; `None` when there is none.
+fn question(bytes: &[u8]) -> Option<Question> {
+    let info = fileio::psd_info(bytes).ok()?;
     let (comps, comps_error) = match fileio::psd_layer_comps(bytes) {
         Ok(comps) if info.layers > 0 => (comps, false),
         Err(_) if info.layers > 0 => (vec![], true),
         // A file without layers opens as its merged image, which no comp changes.
         Ok(_) | Err(_) => (vec![], false),
     };
-    if info.layers < MIN_LAYERS && info.slices == 0 && comps.is_empty() && !comps_error {
-        return false;
-    }
+    let asks = info.layers >= MIN_LAYERS || info.slices > 0 || !comps.is_empty() || comps_error;
+    asks.then_some(Question { info, comps, comps_error })
+}
+
+/// Whether [`offer`] asks about `bytes`.
+pub(super) fn asks(bytes: &[u8]) -> bool {
+    question(bytes).is_some()
+}
+
+/// Open `bytes` (or place them with the `file.place` params `place`) through the dialog when they
+/// are a PSD or PSB file with [`MIN_LAYERS`] layers or more, with slices or with layers and layer
+/// comps, or with unreadable layer comps. Returns false for other files
+/// (the loader then opens or places the file, or says why it can't).
+pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, place: Option<&Value>) -> bool {
+    let Some(Question { info, comps, comps_error }) = question(bytes) else { return false };
     let comps: Arc<[PsdLayerComp]> = comps.into();
     let (layers, hidden, slices) = last_choices(app);
     let has_slices = info.slices > 0;
@@ -251,7 +268,7 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, result: &ParamResult) -> R
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use vectorcraft_engine::Session;
     use vectorcraft_engine::doc::NodeKind;
 
@@ -259,7 +276,7 @@ mod tests {
     use super::*;
 
     /// A PSD file of three layers, the middle one hidden, written by `document.export`.
-    fn layered() -> Vec<u8> {
+    pub(in crate::dialogs) fn layered() -> Vec<u8> {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
         let back = s.doc().unwrap().doc.layers[0].id.0;

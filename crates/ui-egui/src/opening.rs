@@ -419,7 +419,7 @@ pub(crate) fn may_switch(app: &mut VectorcraftApp) -> bool {
         || app.pending_plugin_install.is_some()
         || app.pending_profile_open.is_some()
         || !app.queued_profile_opens.is_empty()
-        || !app.ui.text_opens.is_empty()
+        || !app.import_opens.is_empty()
         || crate::dialogs::missing_fonts::waiting(app)
     {
         return false;
@@ -531,8 +531,9 @@ pub fn poll(app: &mut VectorcraftApp) {
     open_queued(app);
 }
 
-/// The progress window's Cancel: the files being read, and the files picked with them that wait
-/// their turn ([`queue`]), don't open, and the DWG drawings being converted don't open or place.
+/// The progress window's Cancel: the files being read, the files picked with them that wait their
+/// turn ([`queue`]) and the files that wait to ask for their import options don't open, and the DWG
+/// drawings being converted don't open or place.
 /// A PDF page import stops before its next page, reading linked files stops, and converting the
 /// colors of an image file stops. An importer plug-in stops between two slices of its budget. Other
 /// built-in readers and conversions run to completion, and their results are dropped. Returns
@@ -540,7 +541,7 @@ pub fn poll(app: &mut VectorcraftApp) {
 pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
     let cancelled = std::mem::take(&mut app.opening.pending);
     let converting = std::mem::take(&mut app.opening.converting);
-    let queued = std::mem::take(&mut app.opening.queued).len();
+    let waiting = std::mem::take(&mut app.opening.queued).len() + app.import_opens.cancel_waiting();
     for p in &cancelled {
         p.token.cancel();
     }
@@ -550,12 +551,18 @@ pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
             app.ui.status.clear();
         }
     }
-    json!({ "cancelled": cancelled.len() + converting.len() + queued })
+    json!({ "cancelled": cancelled.len() + converting.len() + waiting })
 }
 
-/// Can a pending read, conversion, or file waiting in a picker batch be canceled?
+/// Can a pending read, conversion, or waiting file ([`files_wait`]) be canceled?
 pub fn can_cancel(app: &VectorcraftApp) -> bool {
-    !app.opening.pending.is_empty() || !app.opening.converting.is_empty() || !app.opening.queued.is_empty()
+    !app.opening.pending.is_empty() || !app.opening.converting.is_empty() || files_wait(app)
+}
+
+/// Do files wait their turn: files picked together ([`queue`]), or files that ask for their import
+/// options once another one's dialog closes?
+pub(crate) fn files_wait(app: &VectorcraftApp) -> bool {
+    !app.opening.queued.is_empty() || !app.import_opens.is_empty()
 }
 
 /// The progress window's Continue in Background: the files go on being read, and the drawings
@@ -588,7 +595,7 @@ pub fn any_shown(app: &VectorcraftApp) -> bool {
 pub(crate) fn shown(app: &mut VectorcraftApp) -> Option<Shown> {
     // These questions hold pending reads in `may_switch`. Give them the dialog slot even
     // while another read is pending, or progress and the question wait for each other.
-    if !app.queued_profile_opens.is_empty() || !app.ui.text_opens.is_empty() || crate::dialogs::missing_fonts::waiting(app) {
+    if !app.queued_profile_opens.is_empty() || !app.import_opens.is_empty() || crate::dialogs::missing_fonts::waiting(app) {
         return None;
     }
     let pending = app.opening.pending.iter().filter(|p| !p.hidden).map(|p| (&p.label, p.started, p.pages.counts()));
