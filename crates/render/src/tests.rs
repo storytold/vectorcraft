@@ -51,6 +51,7 @@ mod tileedge;
 mod typeedges;
 mod viewraster;
 mod widelayer;
+mod widenedcull;
 mod widthzoom;
 mod words;
 
@@ -560,7 +561,8 @@ fn outline_view_measures_the_effects_on_an_overridden_paint_in_a_template_layer_
     let fill = SymbolOverride { path: vec![0, 0], fill: Some(Paint::solid(Color::BLACK)), ..Default::default() };
     changed.extras_mut().symbol_overrides = vec![fill];
     let symbols = d.symbol_boxes();
-    let _outline = crate::placed_document::LayerMode { options: false, outline: true, images: false }.enter();
+    // Only a view that Layer Options apply to keeps a template layer in Preview.
+    let _outline = crate::placed_document::LayerMode { options: true, outline: true, images: false }.enter();
     let right = |n: &Node| crate::fx::cull_bounds(&symbols, n).unwrap().x1;
     assert!(right(&plain) < 2.0, "no shadow without paint: {}", right(&plain));
     assert!(right(&changed) >= 9.0, "the shadow ends at x = 9: {}", right(&changed));
@@ -2281,6 +2283,14 @@ fn images_take_their_nearest_pixel_without_smoothing() {
     // A pixelated image (an envelope's with Anti-Alias off) takes its nearest pixel either way.
     d.node_mut(id).unwrap().extras_mut().pixelated = true;
     assert_eq!(greys(&d, true), 0, "pixelated: black, then white");
+    // The import's page checks draw it smoothed, as the same image without the mark: with mips too.
+    let checked = |d: &Document, image_mips| {
+        let opts = RenderOptions { hard_image_masks: false, image_mips, ..Default::default() };
+        [1.0, 0.2].map(|zoom| Renderer::new().render(d, 40, 20, Affine::scale(zoom), &opts).pixels)
+    };
+    let marked = [false, true].map(|mips| checked(&d, mips));
+    d.node_mut(id).unwrap().extras_mut().pixelated = false;
+    assert!(marked == [false, true].map(|mips| checked(&d, mips)), "page checks: the mark changes nothing");
 }
 
 /// An image masked by one white shape with Clip on draws as an image clipped by that shape, with

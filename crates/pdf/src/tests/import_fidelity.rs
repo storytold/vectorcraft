@@ -1166,8 +1166,13 @@ fn elements_beside_a_group_in_the_box_of_a_knockout_group_replace_each_other() {
     }
 }
 
+/// Does the import say that it took a group of a knockout group apart?
+fn notes_group_taken_apart(r: &ImportReport) -> bool {
+    r.warnings.iter().any(|w| w.contains("was taken apart"))
+}
+
 /// The objects of a group over other art of its knockout group are elements of that group: none of the
-/// art below shows through them, whether the box of the form cuts the art or not.
+/// art below shows through them, whether the box of the form cuts the art or not. The import says so.
 #[test]
 fn a_see_through_group_over_other_art_of_a_knockout_group_replaces_it() {
     let x = first_extra(1);
@@ -1179,7 +1184,9 @@ fn a_see_through_group_over_other_art_of_a_knockout_group_replaces_it() {
             ),
             "0 0.5 0 rg 0 0 100 100 re f /X1 Do",
         );
-        let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&form, &two_in_a_group(100, isolated, 0.5)]));
+        let r = open_with(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&form, &two_in_a_group(100, isolated, 0.5)]), |_| {});
+        assert!(notes_group_taken_apart(&r), "{width}, {isolated}: {:?}", r.warnings);
+        let d = r.document;
         assert_eq!(knockout_groups(&d), [3], "{width}, {isolated}");
         let drawn = vectorcraft_testkit::raster::render_artboard(&d);
         // Red alone, and blue in place of it, on white with no green.
@@ -1201,7 +1208,9 @@ fn art_beside_a_see_through_group_in_a_knockout_group_leaves_it_whole() {
             ),
             &format!("{beside} /X1 Do"),
         );
-        let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&form, &two_in_a_group(100, false, 0.5)]));
+        let r = open_with(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&form, &two_in_a_group(100, false, 0.5)]), |_| {});
+        assert!(!notes_group_taken_apart(&r), "{beside}: {:?}", r.warnings);
+        let d = r.document;
         assert_eq!(knockout_groups(&d), [elements], "{beside}");
         let drawn = vectorcraft_testkit::raster::render_artboard(&d);
         for (at, want) in [(20, [255, 128, 128]), (40, [128, 64, 191])] {
@@ -3241,24 +3250,28 @@ fn different_outlines_filled_and_stroked_stay_apart() {
 }
 
 #[test]
-fn a_stroke_under_a_stretched_transform_stays_a_stroke() {
-    // Stretched twice as wide: the stroke keeps its average width (√2 × 2 pt) rather than
-    // becoming a filled outline.
+fn a_stroke_under_a_stretched_transform_has_the_weight_of_each_direction() {
+    // Stretched twice as wide: the level leg is 2 pt thick and the upright one 4 pt.
     let d = open(&one_page("0 0 1 RG 2 w q 2 0 0 1 0 0 cm 10 10 m 40 10 l 40 40 l S Q", "", &[]));
     let objs = objects(&d);
     assert_eq!(objs.len(), 1);
-    assert!(objs[0].appearance.fill().is_none());
-    let st = objs[0].appearance.stroke().expect("a stroke");
-    assert!((st.width - 2.0 * 2f64.sqrt()).abs() < 1e-6, "{}", st.width);
-    let b = objs[0].geometric_bounds().unwrap();
-    assert!((b.x0 - 20.0).abs() < 1e-6 && (b.x1 - 80.0).abs() < 1e-6, "{b:?}");
+    assert!(objs[0].appearance.stroke().is_none());
+    assert_eq!(fill_color(&objs[0]), Some(Color::rgb(0.0, 0.0, 1.0)));
+    assert!(near(objs[0].geometric_bounds().unwrap(), Rect::new(20.0, 60.0, 82.0, 91.0)), "{:?}", objs[0].geometric_bounds());
 }
 
-/// A nonuniform stroke can reach the page although its path is entirely outside it and the
-/// usual editable average-width stroke would lose that visible strip.
+/// A nonuniform stroke can reach the page although its path is entirely outside it and a stroke of
+/// its average width would lose that visible strip.
 #[test]
 fn a_stretched_stroke_whose_path_misses_the_page_keeps_its_visible_art() {
+    // A straight line takes the weight across it, 16 pt, and reaches 2 pt into the page.
     let d = open(&one_page("0 G 8 w q 2 0 0 1 0 0 cm -3 20 m -3 80 l S Q", "", &[]));
+    let objs = objects(&d);
+    assert_eq!(objs.len(), 1);
+    assert!(objs[0].appearance.stroke().is_some_and(|st| (st.width - 16.0).abs() < 1e-6), "{:?}", objs[0].appearance);
+
+    // One that ends in round caps has no one weight.
+    let d = open(&one_page("0 G 8 w 1 J q 2 0 0 1 0 0 cm -3 20 m -3 80 l S Q", "", &[]));
     let objs = objects(&d);
     let stroke = objs.iter().find(|n| n.appearance.fill().is_some() && n.appearance.stroke().is_none()).expect("visible stroke artwork");
     let path = stroke.path_data().expect("a painted path").to_bezpath();
@@ -3296,7 +3309,8 @@ fn an_off_page_corner_keeps_its_stretched_stroke() {
 /// A bounded dashed outline retains both visible dashes and gaps in the strip.
 #[test]
 fn a_bounded_dashed_stroke_keeps_its_visible_gaps() {
-    let d = open(&one_page("0 G 8 w [4 4] 0 d q 2 0 0 1 0 0 cm -3 20 m -3 80 l S Q", "", &[]));
+    // The line turns off at its end, far from the strip: straight, it would stay a stroke.
+    let d = open(&one_page("0 G 8 w [4 4] 0 d q 2 0 0 1 0 0 cm -3 20 m -3 80 l -30 80 l S Q", "", &[]));
     let objs = objects(&d);
     assert_eq!(objs.len(), 1);
     let art = &objs[0];
