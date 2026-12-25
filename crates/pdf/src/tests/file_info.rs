@@ -212,6 +212,8 @@ fn the_producer_is_the_property_of_the_xmp_packet() {
         ("comment", None, description("", &format!("<!-- {ours} -->{}", element("Another App"))), false),
         ("comment alone", None, description("", &format!("<!-- {ours} -->")), false),
         ("another resource", None, description("", &nested), false),
+        ("a description of another resource", None, description("", &ours).replace("rdf:about=\"\"", "rdf:about=\"urn:example:part\""), false),
+        ("a packet in a value", None, description("", &format!("<dc:source><rdf:RDF>{}</rdf:RDF></dc:source>", description("", &ours))), false),
         ("information dictionary", Some("/Producer (Another App)"), description("", &ours), false),
     ] {
         let file = crate::pages::open(&pdf(info, Some(&packet(&xmp))), None).unwrap();

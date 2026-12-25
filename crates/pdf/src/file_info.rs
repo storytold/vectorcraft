@@ -84,13 +84,14 @@ pub(crate) fn file_info_in(pdf: &Pdf) -> FileInfo {
 const PRODUCERS: [&str; 2] = [crate::APP, "DrawCraft"];
 
 /// Whether this app wrote `pdf`: the information dictionary names it as the Producer or, in a file
-/// that gives none there (PDF 2.0), the `pdf:Producer` property of the XMP packet does.
+/// that gives none there (PDF 2.0), the `pdf:Producer` property that the XMP packet gives the file
+/// itself does.
 pub(crate) fn written_here(pdf: &Pdf) -> bool {
     let name = match &pdf.metadata().producer {
         Some(name) => Some(text_string(name)),
         None => packet(pdf).and_then(|p| {
             let root = xmp_root(&p)?;
-            property(&descriptions(&root)?, "pdf:Producer").into_iter().next()
+            property(&own_descriptions(&root), "pdf:Producer").into_iter().next()
         }),
     };
     name.is_some_and(|name| PRODUCERS.contains(&name.as_str()))
@@ -105,8 +106,7 @@ fn packet(pdf: &Pdf) -> Option<Vec<u8>> {
 }
 
 /// The File Info fields of an XMP packet; `None` when it isn't XML in UTF-8 or UTF-16, or when its
-/// [`xmp`] of `packet`; `None` when it isn't XML in UTF-8 or UTF-16, or when its elements nest
-/// more than [`MAX_NESTING`] deep.
+/// elements nest more than [`MAX_NESTING`] deep.
 fn xmp(packet: &[u8]) -> Option<FileInfo> {
     read_xmp(packet, false)
 }
@@ -133,11 +133,18 @@ fn xmp_root(packet: &[u8]) -> Option<El> {
     opts.parse(xml_text(packet)?.as_bytes()).ok()
 }
 
-/// The resource's own descriptions in the packet `root`: those right under `rdf:RDF`, not the ones
-/// inside a value. `None` when it has no `rdf:RDF` element.
+/// The descriptions right under each `rdf:RDF` element of the packet `root`, at any depth. `None` when
+/// it has no `rdf:RDF` element.
 fn descriptions(root: &El) -> Option<Vec<&El>> {
     let rdfs: Vec<&El> = std::iter::once(root).chain(root.descendants()).filter(|n| n.is("rdf:RDF")).collect();
     (!rdfs.is_empty()).then(|| rdfs.iter().flat_map(|rdf| rdf.children("rdf:Description")).collect())
+}
+
+/// The descriptions of the file itself in the packet `root`: those with no `rdf:about`, or an empty one,
+/// right under the `rdf:RDF` that is the root element or its child.
+fn own_descriptions(root: &El) -> Vec<&El> {
+    let rdfs = std::iter::once(root).chain(root.elements()).filter(|n| n.is("rdf:RDF"));
+    rdfs.flat_map(|rdf| rdf.children("rdf:Description")).filter(|d| d.attr("rdf:about").is_none_or(str::is_empty)).collect()
 }
 
 /// [`xmp`]; with `need_rdf`, `None` for XML that has no `rdf:RDF` element.
