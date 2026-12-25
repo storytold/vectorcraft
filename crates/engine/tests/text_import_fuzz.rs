@@ -48,11 +48,12 @@ proptest! {
 
     #[test]
     fn any_rtf_places_without_panics(
+        lists in prop_oneof![3 => Just(vec![]), 2 => arb_rtf_lists()],
         tokens in prop::collection::vec(arb_rtf_token(), 0..200),
         name in prop::sample::select(vec!["fuzz.rtf", "fuzz.doc"]),
     ) {
         vectorcraft_text::FontDb::global().set_system_fallback(false);
-        let data = [&b"{\\rtf1"[..], &tokens.concat()].concat();
+        let data = [&b"{\\rtf1"[..], &lists, &tokens.concat()].concat();
         let r = catch_quiet(|| {
             let mut s = vectorcraft_engine::Session::new();
             s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
@@ -825,7 +826,44 @@ fn arb_docx_leaf() -> impl Strategy<Value = String> {
 
 /// Control words the RTF reader knows, and one it doesn't.
 const RTF_WORDS: &str = "par line pard plain b i ul ulnone fs f cf u uc qc qj li fi sb sa rtlpar cell row tab fonttbl colortbl red blue \
-                         pict bin deff super sub up dn scaps caps ansi ansicpg mac pc pca fcharset cpg stylesheet upr ud zzunknown";
+                         pict bin deff super sub up dn scaps caps ansi ansicpg mac pc pca fcharset cpg stylesheet upr ud zzunknown \
+                         v line sect intbl ls ilvl listtext pntext pn pnlvl pnlvlblt pnlvlcont pnseclvl pndec pnprev \
+                         pnstart pnhang pnindent pnf pntxta pntxtb listtable list listlevel listid listoverridetable \
+                         listoverride lfolevel levelstartat levelnfcn leveltext";
+
+/// A pair of list tables, whose levels have number formats, starts, indents and texts in or out of
+/// range, and paragraphs in their lists, some in table cells or with hidden marks.
+fn arb_rtf_lists() -> impl Strategy<Value = Vec<u8>> {
+    let number = || prop_oneof![4 => 0i64..12, 1 => prop::sample::select(vec![-1, 23, 62, 255, i64::from(i32::MAX), i64::from(i32::MIN)])];
+    let text = prop::collection::vec(prop::sample::select(vec!["\\'00", "\\'01", "\\'08", "%", "1", ".", "\\'b7", "\\u-3913 ?", "\\tab "]), 0..5);
+    let level = (number(), number(), number(), number(), text).prop_map(|(format, start, jc, indent, text)| {
+        let (length, text) = (text.len(), text.concat());
+        format!(
+            "{{\\listlevel\\levelnfcn{format}\\levelstartat{start}\\leveljcn{jc}{{\\leveltext\\'{length:02}{text};}}\\f1\\li{indent}\\fi-{indent}}}"
+        )
+    });
+    let list = prop::collection::vec(level.clone(), 0..11).prop_map(|levels| format!("{{\\list{}\\listid1}}", levels.concat()));
+    let change =
+        (number(), level).prop_map(|(start, level)| format!("{{\\lfolevel\\listoverridestartat\\listoverrideformat\\levelstartat{start}{level}}}"));
+    let given = (1..4, prop::collection::vec(change, 0..11))
+        .prop_map(|(ls, changes): (i32, _)| format!("{{\\listoverride\\listid1{}\\ls{ls}}}", changes.concat()));
+    let end = prop::sample::select(vec!["\\par ", "\\line ", "{\\v\\par}", "\\cell ", "\\row ", "\\sect "]);
+    let marker = prop::sample::select(vec![
+        "",
+        "{\\listtext 1.\\tab}",
+        "{\\*\\pn\\pnlvl2\\pndec\\pnprev{\\pntxta .}}",
+        "{\\*\\pn\\pnlvlblt\\pnf1{\\pntxtb\\'b7}}",
+    ]);
+    let para = (0..4, number(), marker, any::<bool>(), any::<bool>(), end).prop_map(|(ls, level, marker, table, rtl, end): (i32, _, _, _, _, _)| {
+        let (table, rtl) = (if table { "\\intbl" } else { "" }, if rtl { "\\rtlpar" } else { "" });
+        format!("\\pard{table}{rtl}\\ls{ls}\\ilvl{level}{marker} text{end}")
+    });
+    (prop::collection::vec(list, 1..3), prop::collection::vec(given, 0..4), prop::collection::vec(para, 0..12)).prop_map(|(lists, given, paras)| {
+        let fonts = "{\\fonttbl{\\f0 Arial;}{\\f1\\fcharset2 Symbol;}}";
+        let (lists, given, paras) = (lists.concat(), given.concat(), paras.concat());
+        format!("{fonts}{{\\*\\listtable{lists}}}{{\\*\\listoverridetable{given}}}{paras}").into_bytes()
+    })
+}
 
 /// A piece of an RTF file: a brace, a control word the reader knows or doesn't (with a parameter
 /// in or out of range, or none), a control symbol, text or raw bytes.

@@ -726,6 +726,43 @@ fn docx_numbers_and_bullets_place_as_lists() {
     assert_eq!(indents, [(36.0, -18.0), (72.0, -18.0), (108.0, -18.0), (0.0, 0.0), (144.0, -18.0)]);
 }
 
+/// An RTF file's lists, from its list tables, place with the markers and indents of a Word
+/// document's: the third level's numbers end where the first line starts.
+#[test]
+fn rtf_numbers_and_bullets_place_as_lists() {
+    let level = |format: usize, jc: usize, indents: &str, text: &str| {
+        format!(r"{{\listlevel\levelnfc{format}\leveljc{jc}\levelfollow0\levelstartat1{{\leveltext{text};}}{{\levelnumbers;}}{indents}}}")
+    };
+    let levels = [
+        level(0, 0, r"\fi-360\li720", r"\'02\'00."),
+        level(23, 0, r"\f1\fi-360\li1440", r"\'01\u-3913 ?"),
+        level(2, 2, r"\fi-180\li2160", r"\'02\'02."),
+        level(23, 0, r"\f2\fi-360\li2880", r"\'01\u-3880 ?"),
+    ]
+    .concat();
+    let rtf = [
+        r"{\rtf1\ansi\deff0{\fonttbl{\f0 Arial;}{\f1\fcharset2 Symbol;}{\f2\fcharset2 Wingdings;}}{\*\listtable{\list",
+        &levels,
+        r"\listid7}}{\*\listoverridetable{\listoverride\listid7\listoverridecount0\ls1}}",
+        r"\pard{\listtext 1.\tab}\ls1\ilvl0 one\par\pard{\listtext\f1\'b7\tab}\ls1\ilvl1 dot\par",
+        r"\pard\ls1\ilvl2 third\par\pard\ls1\ilvl3 arrow\par\pard\ls1\ilvl0 two\par}",
+    ]
+    .concat();
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"name": "lists.rtf", "dataBase64": vectorcraft_format::base64_encode(rtf.as_bytes())})).unwrap();
+    let n = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
+    let NodeKind::Text(t) = n.kind else { panic!("not type") };
+    assert_eq!(t.plain_text(), "one\ndot\nthird\narrow\ntwo", "the markers are not text");
+    let markers = list_markers(&t);
+    let markers: Vec<_> = markers.iter().map(|m| m.as_deref().unwrap_or("none")).collect();
+    assert_eq!(markers, ["1.", "\u{2022}", "i.", "\u{2022}", "2."]);
+    let paras = t.paragraph_styles();
+    let indents: Vec<_> = paras.iter().map(|p| (p.laid_out_left_indent(), p.first_line_indent)).collect();
+    // The right-aligned third level hangs 9 pt in the document and 18 pt in the list.
+    assert_eq!(indents, [(36.0, -18.0), (72.0, -18.0), (108.0, -18.0), (144.0, -18.0), (36.0, -18.0)]);
+    assert_eq!(r["warnings"], json!(["the RTF file's list bullets from a symbol font that no list bullet is like were placed as dots"]));
+}
+
 #[test]
 fn docx_list_markers_without_a_list_of_their_own_place_as_text() {
     let indent = |left: u32, hanging: u32| format!(r#"<w:pPr><w:ind w:left="{left}" w:hanging="{hanging}"/></w:pPr>"#);

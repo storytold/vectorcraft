@@ -24,7 +24,8 @@
 //!   document instead, as a VectorCraft document does (below).
 //! - A text file becomes area type, decoded and cleaned up with the Text Import Options (`text`,
 //!   [`text`]).
-//! - An RTF file becomes area type with its character and paragraph formatting ([`rtf`]).
+//! - An RTF file becomes area type with its character and paragraph formatting and its list numbers
+//!   and bullets ([`rtf`]).
 //! - A Word document (`.docx`) becomes area type with the character and paragraph formatting its
 //!   styles and direct formatting give ([`docx`]), its pictures as inline graphics in the text
 //!   ([`pictures`]).
@@ -255,7 +256,8 @@ fn text_story(name: &str, bytes: &[u8], p: &Value, cmd: &str) -> Result<Option<(
     }
     // An RTF file is recognized by its content, whatever its name says (a .txt file is plain text).
     if rtf::is_rtf(bytes) {
-        return Ok(Some((rtf::import(bytes, cmd)?, &rtf::FORMAT, vec![])));
+        let (story, warnings) = rtf::import(bytes, cmd)?;
+        return Ok(Some((story, &rtf::FORMAT, warnings)));
     }
     // A Word document is recognized by its name or by its package's `word/document.xml`.
     if docx::is_docx(name, bytes) {

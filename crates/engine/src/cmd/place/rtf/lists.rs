@@ -1,0 +1,1537 @@
+//! The lists of an RTF file: the number or bullet each paragraph of a list is placed with, read as
+//! the sections "List Tables" and "Bullets and Numbering" of the Rich Text Format (RTF)
+//! Specification 1.9.1 describe them.
+//!
+//! A file can give a paragraph's marker in three ways, and one of them is placed:
+//! - `\lsN` names an entry of the list override table (`\listoverridetable`), whose list is in the
+//!   list table (`\listtable`), and `\ilvlN` the level. The marker is counted and written from the
+//!   level, and the text in `\listtext` is left out, as the specification asks of a reader that
+//!   reads the tables, also when it says something else.
+//! - Else `\pn`, the numbering of older files: a level of multilevel numbering (`\pnlvlN`, with the
+//!   defaults of `\pnseclvlN`), whose numbers go on through the text between them as those of
+//!   headings do, or simple numbering or a bullet (`\pnlvlbody`, `\pnlvlblt`), which starts again
+//!   after a paragraph without either. Simple numberings with other formats, texts or starts count
+//!   by themselves. The file doesn't say where a numbering starts again, so its text in `\pntext`
+//!   decides: when a number isn't the one there, the numbering goes on from that one. So it is for
+//!   the numbers in a table, which go down the columns. A text that isn't a number in the format
+//!   of `\pn` is placed as it is, and so is that of a bullet that `\pn` gives no character.
+//! - Else the text in `\listtext` or `\pntext` is placed as it is, also for a level of the list table
+//!   without a `\leveltext`.
+//!
+//! The markers are counted, written and placed as those of a Word document are
+//! ([`Lists`](docx::Lists)), and the same limits hold.
+
+use std::collections::HashMap;
+
+use craft_rtf::TextDecoder;
+use vectorcraft_doc::text::{LIST_LEVELS, NumberStyle};
+
+use super::super::docx::{self, Format, Level, MAX_MARKER, ParaProps, RunProps, symbol_font};
+use super::{Chars, Dest, Justify, MAX_RUNS, MAX_TABLE, Para, Reader, Script, text};
+
+/// The most bytes and characters read of a `\leveltext` group: its length and up to 255 UTF-16 code
+/// units.
+const MAX_LEVEL_TEXT: usize = 1024;
+
+/// A part of a marker's text as the file writes it, before the marker's font is known: a byte and
+/// its code page, or a character.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Unit {
+    Byte(u8, u16),
+    Char(char),
+}
+
+impl Unit {
+    /// Its code, when it is a byte or one of the first 256 characters.
+    fn code(self) -> Option<u8> {
+        match self {
+            Unit::Byte(b, _) => Some(b),
+            Unit::Char(c) => u8::try_from(c).ok(),
+        }
+    }
+}
+
+/// The characters of `units`, their bytes read in code page `page`, else each in its own.
+fn decoded(units: &[Unit], page: Option<u16>) -> String {
+    let (mut decoder, mut out) = (TextDecoder::default(), String::new());
+    for &unit in units {
+        match unit {
+            Unit::Byte(b, own) => decoder.byte(b, page.unwrap_or(own), &mut out),
+            Unit::Char(c) => decoder.char(c, &mut out),
+        }
+    }
+    decoder.finish(&mut out);
+    out
+}
+
+/// The part of the list destinations that a group is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Part {
+    /// `\listtable` or `\listoverridetable`.
+    Table,
+    /// `\list`.
+    List,
+    /// `\listlevel`.
+    Level,
+    /// `\leveltext`.
+    Text,
+    /// `\listoverride`.
+    Override,
+    /// `\lfolevel`.
+    Change,
+    /// `\listtext` or `\pntext`: the marker written as text.
+    Drawn,
+    /// `\pn` or `\pnseclvl`.
+    Pn,
+    /// `\pntxtb`.
+    Before,
+    /// `\pntxta`.
+    After,
+}
+
+/// What the marker of a list level needs that [`Level`] doesn't hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Kind {
+    #[default]
+    Usual,
+    /// It is a picture bullet.
+    Picture,
+    /// The level has no `\leveltext`, so only the text in `\listtext` says what its marker is.
+    Untold,
+}
+
+/// The kind of each level of a list.
+type Kinds = [Kind; LIST_LEVELS];
+
+/// The list being read.
+#[derive(Default)]
+struct ListDraft {
+    id: i32,
+    levels: Vec<Level>,
+    kinds: Kinds,
+}
+
+/// The list level being read.
+#[derive(Default)]
+struct LevelDraft {
+    /// `\levelnfc`, and `\levelnfcn`, which has priority over it.
+    format: (Option<i32>, Option<i32>),
+    /// `\leveljc`, and `\leveljcn`, which has priority over it.
+    align: (Option<i32>, Option<i32>),
+    /// What `\leveltext` holds: the length, the text and what follows it.
+    text: Vec<Unit>,
+    start: Option<i32>,
+    follow: i32,
+    legal: bool,
+    no_restart: bool,
+    picture: bool,
+    left: Option<i32>,
+    first: Option<i32>,
+    run: RunProps,
+}
+
+impl LevelDraft {
+    fn kind(&self) -> Kind {
+        match self {
+            // An empty text has its length, 0.
+            LevelDraft { text, .. } if text.is_empty() => Kind::Untold,
+            LevelDraft { picture: true, .. } => Kind::Picture,
+            _ => Kind::Usual,
+        }
+    }
+}
+
+/// The list override being read.
+#[derive(Default)]
+struct OverrideDraft {
+    list: i32,
+    ls: i32,
+    /// How many of its levels have been read.
+    read: usize,
+    starts: [Option<u32>; LIST_LEVELS],
+    levels: Vec<Level>,
+    /// The kind of each level it replaces.
+    kinds: [Option<Kind>; LIST_LEVELS],
+}
+
+/// The level of a list override being read.
+#[derive(Default)]
+struct ChangeDraft {
+    start: Option<i32>,
+    starts: bool,
+    formats: bool,
+    /// Its own level.
+    level: Option<(Level, Kind)>,
+}
+
+/// The numbering of a paragraph in an older file (`\pn`).
+#[derive(Clone, Default)]
+struct Pn {
+    /// Simple numbering or a bullet, not a level of the multilevel numbering (`\pnlvlN`).
+    simple: bool,
+    /// The level, 0 to 8; simple numbering and bullets are at 0.
+    index: usize,
+    /// The level these are the defaults of (`\pnseclvl`).
+    section: Option<usize>,
+    /// The paragraph has no number, and the numbers go on after it (`\pnlvlcont`).
+    skipped: bool,
+    format: Option<Format>,
+    start: Option<i32>,
+    before: Vec<Unit>,
+    after: Vec<Unit>,
+    /// The number of the level before comes first (`\pnprev`).
+    previous: bool,
+    right: bool,
+    hangs: bool,
+    indent: Option<i32>,
+    run: RunProps,
+}
+
+impl Pn {
+    /// Are the numbers of `other` this list's?
+    fn goes_on(&self, other: &Pn) -> bool {
+        (self.format, self.start, self.previous) == (other.format, other.start, other.previous)
+            && self.before == other.before
+            && self.after == other.after
+    }
+
+    /// The list level this numbering is, with text `text`.
+    fn level(&self, text: String) -> Level {
+        let left = self.indent.filter(|_| self.hangs).map(f64::from);
+        Level {
+            index: self.index,
+            start: self.start.map_or(1, count_from),
+            format: self.format.unwrap_or(Format::Number(NumberStyle::Arabic)),
+            text,
+            suffix: "\t",
+            right: self.right,
+            para: ParaProps::indents(left, left.map(|v| -v)),
+            run: self.run,
+            ..Level::default()
+        }
+    }
+}
+
+/// A simple numbering of `\pn`.
+struct Simple {
+    pn: Pn,
+    /// Where [`Self::pn`] is in [`FileLists::pns`].
+    id: usize,
+    /// The list instance that counts it.
+    num: usize,
+}
+
+/// A level of the multilevel numbering of `\pn`.
+#[derive(Default)]
+struct PnLevel {
+    pn: Option<Pn>,
+    /// The text of its number, which levels with `\pnprev` start with.
+    number: String,
+    /// The defaults (`\pnseclvl`) of the last section with a paragraph at this level or after it.
+    defaults: Option<Pn>,
+}
+
+/// The lists of the file and what the reader keeps to place their markers.
+#[derive(Default)]
+pub(super) struct FileLists {
+    lists: docx::Lists,
+    /// The definition of each `\listid`, and the kinds of its levels.
+    defined: HashMap<i32, (usize, Kinds)>,
+    /// The list instance of each `\ls`, and the kinds of its levels.
+    instances: HashMap<i32, (usize, Kinds)>,
+    list: ListDraft,
+    level: LevelDraft,
+    list_override: OverrideDraft,
+    change: ChangeDraft,
+    pn: Pn,
+    /// The defaults of each level of `\pn` in the section.
+    sections: [Option<Pn>; LIST_LEVELS],
+    /// The `\pn` of paragraphs, which [`Para::pn`] numbers.
+    pns: Vec<Pn>,
+    /// The simple numberings, at most [`LIST_LEVELS`]. The first [`Self::simple_used`] have had
+    /// paragraphs since one without simple numbering.
+    simple: Vec<Simple>,
+    simple_used: usize,
+    /// The list instance that counts the paragraphs with multilevel numbering, and its levels.
+    level_list: Option<usize>,
+    /// The number of the `\pn` that set those levels last; None: the section's have changed since.
+    level_id: Option<usize>,
+    pn_levels: [PnLevel; LIST_LEVELS],
+    /// The font table's number and the name of each font of a marker or paragraph mark, and the
+    /// place of each number there.
+    font_numbers: Vec<i32>,
+    font_names: Vec<String>,
+    font_places: HashMap<i32, usize>,
+    /// The color table's number of each color of a marker.
+    colors: HashMap<[u8; 3], i32>,
+    /// The text of `\listtext` or `\pntext` of the paragraph being read.
+    drawn: Vec<(String, Chars)>,
+    /// The bytes of the markers placed as text.
+    placed: usize,
+    /// They are more than [`text::MAX_TEXT`].
+    pub(super) too_long: bool,
+    /// A picture bullet was placed as its character.
+    picture_bullets: bool,
+}
+
+impl FileLists {
+    /// What the markers placed changed.
+    pub(super) fn warnings(&self) -> Vec<String> {
+        let numbers = "the RTF file's list numbers in a format VectorCraft doesn't have were written in Arabic digits";
+        let bullets = "the RTF file's list bullets from a symbol font that no list bullet is like were placed as dots";
+        let mut warnings = self.lists.told(numbers, bullets);
+        if self.picture_bullets {
+            warnings.push("the RTF file's picture bullets were left out, and the characters it has for them were placed".into());
+        }
+        warnings
+    }
+
+    /// Adds `unit` to the text that part `part` holds.
+    fn unit(&mut self, part: Part, unit: Unit) {
+        let (text, most) = match part {
+            Part::Text => (&mut self.level.text, MAX_LEVEL_TEXT),
+            Part::Before => (&mut self.pn.before, MAX_MARKER),
+            Part::After => (&mut self.pn.after, MAX_MARKER),
+            Part::Table | Part::List | Part::Level | Part::Override | Part::Change | Part::Drawn | Part::Pn => return,
+        };
+        if text.len() < most {
+            text.push(unit);
+        }
+    }
+
+    /// The font table named font `number` `name`.
+    pub(super) fn name_font(&mut self, number: i32, name: &str) {
+        if let Some(n) = self.font_places.get(&number).and_then(|&i| self.font_names.get_mut(i)) {
+            *n = name.to_string();
+        }
+    }
+}
+
+/// The line of text whose marker is still to be placed: the one being read, or the first one with
+/// text of its paragraph.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Line {
+    /// It has a character.
+    begun: bool,
+    /// The paragraph being read has added one to it.
+    added: bool,
+    /// Where its first character is: the span and the byte in it.
+    at: (usize, usize),
+    /// The paragraph goes on after a line break: the place in [`Reader::paras`] of its first line
+    /// with text, where [`Self::at`] is too.
+    first: Option<usize>,
+    /// The formatting of the paragraph with a marker that the line starts with, when a hidden
+    /// paragraph mark joins it to the paragraph being read.
+    joined: Option<Para>,
+    /// The line starts with a paragraph without a marker, which a hidden paragraph mark joins to
+    /// the paragraph being read.
+    unmarked: bool,
+}
+
+/// The list instance and level that count a paragraph.
+#[derive(Clone, Copy)]
+struct List {
+    num: usize,
+    level: usize,
+    kind: Kind,
+    /// It is the numbering of `\pn`, and the text in `\pntext` is its number or bullet.
+    older: bool,
+    /// It is a bullet of `\pn`.
+    bullet: bool,
+    /// Its numbers are in a format VectorCraft doesn't have.
+    other: bool,
+}
+
+impl Reader {
+    /// Reads control word `w` when it is part of a list destination or starts one; false: it is
+    /// read like any other.
+    pub(super) fn list_word(&mut self, w: &str, n: Option<i32>, starred: bool) -> bool {
+        // Groups nested too deep share a destination.
+        if self.overflow > 0 {
+            return false;
+        }
+        let (on, v) = (n != Some(0), n.unwrap_or(0));
+        let part = match self.group.dest {
+            Dest::List(part) => Some(part),
+            Dest::Body => None,
+            Dest::Fonts | Dest::Colors | Dest::Skip => return false,
+        };
+        let opened = match (part, w) {
+            (None, "listtable" | "listoverridetable") => Part::Table,
+            (None, "listtext" | "pntext") if !starred => {
+                self.lists.drawn.clear();
+                Part::Drawn
+            }
+            (None, "pn") => {
+                self.lists.pn = Pn { simple: true, ..Pn::default() };
+                Part::Pn
+            }
+            (None, "pnseclvl") => {
+                let Some(index) = usize::try_from(v).ok().and_then(|v| v.checked_sub(1)).filter(|i| *i < LIST_LEVELS) else { return false };
+                self.lists.pn = Pn { index, section: Some(index), ..Pn::default() };
+                Part::Pn
+            }
+            (Some(Part::Table), "list") => {
+                self.lists.list = ListDraft::default();
+                Part::List
+            }
+            (Some(Part::Table), "listoverride") => {
+                self.lists.list_override = OverrideDraft::default();
+                Part::Override
+            }
+            (Some(Part::List | Part::Change), "listlevel") => {
+                self.lists.level = LevelDraft::default();
+                Part::Level
+            }
+            (Some(Part::Level), "leveltext") => {
+                self.lists.level.text.clear();
+                Part::Text
+            }
+            (Some(Part::Override), "lfolevel") => {
+                self.lists.change = ChangeDraft::default();
+                Part::Change
+            }
+            (Some(Part::Pn), "pntxtb") => {
+                self.lists.pn.before.clear();
+                Part::Before
+            }
+            (Some(Part::Pn), "pntxta") => {
+                self.lists.pn.after.clear();
+                Part::After
+            }
+            (Some(Part::List), "listid") => {
+                self.lists.list.id = v;
+                return true;
+            }
+            (Some(Part::Override), "listid") => {
+                self.lists.list_override.list = v;
+                return true;
+            }
+            (Some(Part::Override), "ls") => {
+                self.lists.list_override.ls = v;
+                return true;
+            }
+            (Some(Part::Change), "listoverridestartat") => {
+                self.lists.change.starts = on;
+                return true;
+            }
+            (Some(Part::Change), "listoverrideformat") => {
+                self.lists.change.formats = on;
+                return true;
+            }
+            (Some(Part::Change), "levelstartat") => {
+                self.lists.change.start = Some(v);
+                return true;
+            }
+            (Some(Part::Level), _) if !starred => return self.level_word(w, n),
+            (Some(Part::Pn), _) if !starred => return self.pn_word(w, n),
+            // The section's own defaults follow `\sectd`.
+            (None, "sectd") => {
+                self.lists.sections = Default::default();
+                self.lists.level_id = None;
+                return true;
+            }
+            _ => return false,
+        };
+        self.begin(Dest::List(opened));
+        true
+    }
+
+    /// Reads control word `w` of a list level.
+    fn level_word(&mut self, w: &str, n: Option<i32>) -> bool {
+        let (on, v) = (n != Some(0), n.unwrap_or(0));
+        let level = &mut self.lists.level;
+        match w {
+            "levelnfc" => level.format.0 = Some(v),
+            "levelnfcn" => level.format.1 = Some(v),
+            "leveljc" => level.align.0 = Some(v),
+            "leveljcn" => level.align.1 = Some(v),
+            "levelfollow" => level.follow = v,
+            "levelstartat" => level.start = Some(v),
+            "levellegal" => level.legal = on,
+            "levelnorestart" => level.no_restart = on,
+            "levelpicture" => level.picture = true,
+            "levelnumbers" => self.group.dest = Dest::Skip,
+            "li" => level.left = Some(v),
+            "fi" => level.first = Some(v),
+            _ => {
+                let mut run = level.run;
+                let read = self.run_word(&mut run, w, n);
+                self.lists.level.run = run;
+                return read;
+            }
+        }
+        true
+    }
+
+    /// Reads control word `w` of a `\pn` group.
+    fn pn_word(&mut self, w: &str, n: Option<i32>) -> bool {
+        let (on, v) = (n != Some(0), n.unwrap_or(0));
+        let lists = &mut self.lists;
+        let pn = &mut lists.pn;
+        let number = |style| Some(Format::Number(style));
+        match w {
+            "pnlvl" if pn.section.is_none() => {
+                let index = usize::try_from(v).unwrap_or(0).clamp(1, LIST_LEVELS) - 1;
+                let defaults = lists.sections.get(index).cloned().flatten().unwrap_or_default();
+                *pn = Pn { index, section: None, ..defaults };
+            }
+            "pnlvlblt" => pn.format = Some(Format::Bullet),
+            "pnlvlcont" => pn.skipped = true,
+            "pndec" => pn.format = number(NumberStyle::Arabic),
+            "pnucltr" => pn.format = number(NumberStyle::UpperLetters),
+            "pnucrm" => pn.format = number(NumberStyle::UpperRoman),
+            "pnlcltr" => pn.format = number(NumberStyle::LowerLetters),
+            "pnlcrm" => pn.format = number(NumberStyle::LowerRoman),
+            "pncard" | "pnord" | "pnordt" | "pnbidia" | "pnbidib" | "pnaiu" | "pnaiud" | "pnaiueo" | "pnaiueod" | "pnchosung" | "pncnum"
+            | "pndbnum" | "pndbnumd" | "pndbnumk" | "pndbnuml" | "pndbnumt" | "pndecd" | "pnganada" | "pngbnum" | "pngbnumd" | "pngbnumk"
+            | "pngbnuml" | "pniroha" | "pnirohad" | "pnzodiac" | "pnzodiacd" | "pnzodiacl" => pn.format = Some(Format::Other),
+            "pnstart" => pn.start = Some(v),
+            "pnindent" => pn.indent = Some(v),
+            "pnhang" => pn.hangs = on,
+            "pnprev" => pn.previous = on,
+            "pnqr" => pn.right = true,
+            "pnql" | "pnqc" => pn.right = false,
+            _ => {
+                let Some(w) = w.strip_prefix("pn") else { return false };
+                let mut run = pn.run;
+                let read = self.run_word(&mut run, w, n);
+                self.lists.pn.run = run;
+                return read;
+            }
+        }
+        true
+    }
+
+    /// Sets the character formatting of control word `w` in `run`; false when it isn't one.
+    fn run_word(&mut self, run: &mut RunProps, w: &str, n: Option<i32>) -> bool {
+        let on = Some(n != Some(0));
+        let shift = f64::from(n.unwrap_or(6));
+        match w {
+            "plain" => *run = RunProps::default(),
+            "f" => run.font = self.marker_font(n.unwrap_or(0)),
+            "fs" => run.half_points = Some(f64::from(n.unwrap_or(24))),
+            "b" => run.bold = on,
+            "i" => run.italic = on,
+            "ulnone" => run.underline = Some(false),
+            // `\ulc` is the underline's color.
+            _ if w.starts_with("ul") && w != "ulc" => run.underline = on,
+            "strike" | "striked" => run.strike = on,
+            "caps" => run.caps = on,
+            "scaps" => run.small_caps = on,
+            "super" => run.script = Some(docx::Script::Super),
+            "sub" => run.script = Some(docx::Script::Sub),
+            "nosupersub" => run.script = Some(docx::Script::Normal),
+            "up" => run.shift = Some(shift),
+            "dn" => run.shift = Some(-shift),
+            "cf" => {
+                let color = n.unwrap_or(0);
+                let rgb = usize::try_from(color).ok().and_then(|i| self.colors.get(i)).copied().flatten();
+                if let Some(rgb) = rgb {
+                    self.lists.colors.entry(rgb).or_insert(color);
+                }
+                run.color = Some(rgb);
+            }
+            "v" => run.hidden = on,
+            _ => return false,
+        }
+        true
+    }
+
+    /// The place in [`FileLists::font_names`] of the font table's font `number`.
+    fn marker_font(&mut self, number: i32) -> Option<usize> {
+        let lists = &mut self.lists;
+        if let Some(&place) = lists.font_places.get(&number) {
+            return Some(place);
+        }
+        let place = lists.font_names.len();
+        if place >= MAX_TABLE {
+            return None;
+        }
+        lists.font_names.push(self.fonts.get(&number).cloned().unwrap_or_default());
+        lists.font_numbers.push(number);
+        lists.font_places.insert(number, place);
+        Some(place)
+    }
+
+    /// Is font `font` of a character's formatting one with symbols at its own codes?
+    fn draws_symbols(&self, font: Option<i32>) -> bool {
+        let number = font.unwrap_or(self.default_font);
+        self.font_sets.get(&number).is_some_and(|s| s.charset == Some(2)) || self.fonts.get(&number).is_some_and(|f| symbol_font(f).is_some())
+    }
+
+    /// Byte `b`, of code page `page`, in part `part` of the list destinations. False: it is read as a
+    /// byte of the document's text is, and [`Self::list_text`] takes its character.
+    pub(super) fn list_byte(&mut self, part: Part, b: u8, page: u16) -> bool {
+        if part != Part::Drawn {
+            self.lists.unit(part, Unit::Byte(b, page));
+        }
+        part != Part::Drawn
+    }
+
+    /// Character `c` in part `part` of the list destinations.
+    pub(super) fn list_text(&mut self, part: Part, c: char) {
+        if part != Part::Drawn {
+            self.lists.unit(part, Unit::Char(c));
+            return;
+        }
+        let chars = self.group.chars;
+        match self.lists.drawn.last_mut() {
+            _ if chars.hidden || matches!(c, '\n' | '\r') => {}
+            Some((s, f)) if *f == chars => s.push(c),
+            _ => self.lists.drawn.push((c.to_string(), chars)),
+        }
+    }
+
+    /// The group of part `part` has ended, and the group it is in is the current one again.
+    pub(super) fn end_list_part(&mut self, part: Part) {
+        match part {
+            Part::List => {
+                let list = std::mem::take(&mut self.lists.list);
+                if let Some(definition) = self.lists.lists.define(list.levels) {
+                    self.lists.defined.insert(list.id, (definition, list.kinds));
+                }
+            }
+            Part::Level => {
+                let draft = std::mem::take(&mut self.lists.level);
+                match self.group.dest {
+                    Dest::List(Part::List) => {
+                        let index = self.lists.list.levels.len();
+                        if let Some(kind) = self.lists.list.kinds.get_mut(index) {
+                            *kind = draft.kind();
+                            let level = self.level(&draft, index);
+                            self.lists.list.levels.push(level);
+                        }
+                    }
+                    Dest::List(Part::Change) if self.lists.list_override.read < LIST_LEVELS => {
+                        let level = self.level(&draft, self.lists.list_override.read);
+                        self.lists.change.level = Some((level, draft.kind()));
+                    }
+                    _ => {}
+                }
+            }
+            Part::Change => {
+                let change = std::mem::take(&mut self.lists.change);
+                let given = &mut self.lists.list_override;
+                let index = given.read;
+                given.read += 1;
+                let (Some(start), Some(kind)) = (given.starts.get_mut(index), given.kinds.get_mut(index)) else { return };
+                if change.starts {
+                    let level_start = || change.level.as_ref().map(|(l, _)| l.start);
+                    *start = change.start.map(count_from).or_else(level_start);
+                }
+                if change.formats
+                    && let Some((level, own)) = change.level
+                {
+                    *kind = Some(own);
+                    given.levels.push(level);
+                }
+            }
+            Part::Override => {
+                let given = std::mem::take(&mut self.lists.list_override);
+                // A paragraph with `\ls0` is in no list.
+                let Some(&(definition, mut kinds)) = self.lists.defined.get(&given.list).filter(|_| given.ls != 0) else { return };
+                if self.lists.instances.contains_key(&given.ls) {
+                    return;
+                }
+                for (kind, own) in kinds.iter_mut().zip(given.kinds) {
+                    *kind = own.unwrap_or(*kind);
+                }
+                if let Some(num) = self.lists.lists.instance(definition, given.starts, given.levels) {
+                    self.lists.instances.insert(given.ls, (num, kinds));
+                }
+            }
+            Part::Pn => {
+                let mut pn = std::mem::take(&mut self.lists.pn);
+                // The texts of numbers are compared, so they are characters, whatever font the
+                // paragraph is in. The codes of a bullet are read with its font.
+                if pn.format != Some(Format::Bullet) {
+                    let read = |units: &[Unit]| self.in_font(units, pn.run.font).chars().map(Unit::Char).collect::<Vec<_>>();
+                    (pn.before, pn.after) = (read(&pn.before), read(&pn.after));
+                }
+                if let Some(section) = pn.section {
+                    if let Some(defaults) = self.lists.sections.get_mut(section) {
+                        *defaults = Some(Pn { section: None, ..pn });
+                        self.lists.level_id = None;
+                    }
+                } else if self.lists.lists.keep(size_of::<Pn>() + size_of_val(&*pn.before) + size_of_val(&*pn.after)) {
+                    self.group.para.pn = Some(self.lists.pns.len());
+                    self.last.pn = self.group.para.pn;
+                    self.lists.pns.push(pn);
+                }
+            }
+            Part::Table | Part::Text | Part::Drawn | Part::Before | Part::After => {}
+        }
+    }
+
+    /// Level `index` of a list as `draft` gives it.
+    fn level(&self, draft: &LevelDraft, index: usize) -> Level {
+        let format = match draft.format.1.or(draft.format.0).unwrap_or(0) {
+            0 => Format::Number(NumberStyle::Arabic),
+            1 => Format::Number(NumberStyle::UpperRoman),
+            2 => Format::Number(NumberStyle::LowerRoman),
+            3 => Format::Number(NumberStyle::UpperLetters),
+            4 => Format::Number(NumberStyle::LowerLetters),
+            22 => Format::Number(NumberStyle::TwoDigits),
+            62 => Format::Number(NumberStyle::ThreeDigits),
+            23 => Format::Bullet,
+            255 => Format::None,
+            _ => Format::Other,
+        };
+        // The first character is the length of the text, in UTF-16 code units, and the characters 0
+        // to 8 of the text stand for the numbers of the levels.
+        let (length, units) = draft.text.split_first().map_or((0, &[][..]), |(first, units)| (first.code().unwrap_or(0), units));
+        let mut written = if format == Format::Bullet { self.bullet(units, draft.run.font) } else { self.in_font(units, draft.run.font) };
+        // Where the length is too long, the `;` that ends the group isn't in the text.
+        if units.last().and_then(|u| u.code()) == Some(b';') && written.encode_utf16().count() <= usize::from(length) {
+            written.pop();
+        }
+        let (mut text, mut read) = (String::new(), 0);
+        for c in written.chars() {
+            read += c.len_utf16();
+            if read > usize::from(length) {
+                break;
+            }
+            let piece = match c {
+                _ if format == Format::Bullet && c.is_control() => continue,
+                _ if format == Format::Bullet => c.into(),
+                '\0'..='\u{8}' => format!("%{}", u32::from(c) + 1),
+                _ => number_piece(c),
+            };
+            if text.len() + piece.len() > MAX_MARKER {
+                break;
+            }
+            text.push_str(&piece);
+        }
+        Level {
+            index,
+            start: draft.start.map_or(1, count_from),
+            format,
+            text,
+            suffix: match draft.follow {
+                1 => " ",
+                2 => "",
+                _ => "\t",
+            },
+            right: draft.align.1.or(draft.align.0) == Some(2),
+            legal: draft.legal,
+            restart: draft.no_restart.then_some(0),
+            para: ParaProps::indents(draft.left.map(f64::from), draft.first.map(f64::from)),
+            run: draft.run,
+            ..Level::default()
+        }
+    }
+
+    /// The characters of a marker's text in font `font`, given by its place in
+    /// [`FileLists::font_names`]: its bytes are read in that font's code page.
+    fn in_font(&self, units: &[Unit], font: Option<usize>) -> String {
+        let number = font.and_then(|i| self.lists.font_numbers.get(i));
+        decoded(units, number.map(|&n| self.font_page(n, false)))
+    }
+
+    /// The characters of a bullet as [`Self::in_font`] gives them, but in a symbol font those at the
+    /// codes the file gives.
+    fn bullet(&self, units: &[Unit], font: Option<usize>) -> String {
+        let number = font.and_then(|i| self.lists.font_numbers.get(i)).copied();
+        let Some(number) = number.filter(|&n| self.draws_symbols(Some(n))) else { return self.in_font(units, font) };
+        let named = self.fonts.get(&number).is_some_and(|f| symbol_font(f).is_some());
+        let symbol = |unit: &Unit| match (unit.code(), *unit) {
+            (Some(code @ (0x20..=0x7E | 0xA0..)), _) if named => char::from(code),
+            (Some(code @ 0x20..), _) => char::from_u32(0xF000 + u32::from(code)).unwrap_or_default(),
+            (_, Unit::Char(c)) => c,
+            (_, Unit::Byte(b, _)) => char::from(b),
+        };
+        units.iter().map(symbol).collect()
+    }
+
+    /// The list instance and level that count paragraph `para`. None: the paragraph is in no list.
+    /// `table`: it is in a table.
+    fn list_of(&mut self, para: &Para, table: bool) -> Option<List> {
+        let level = usize::try_from(para.ilvl).unwrap_or(LIST_LEVELS);
+        let instance = self.lists.instances.get(&para.ls).copied().filter(|&(num, _)| self.lists.lists.para(num, level).is_some());
+        if let (None, Some(id)) = (instance, para.pn) {
+            return self.pn_level(id);
+        }
+        // Simple numbers go on only in paragraphs that follow each other, or that are in the same
+        // table. A paragraph at level 12 has no number and doesn't end them.
+        if !table && para.ilvl != 12 {
+            self.lists.simple_used = 0;
+        }
+        let (num, kinds) = instance?;
+        Some(List { num, level, kind: kinds.get(level).copied().unwrap_or_default(), older: false, bullet: false, other: false })
+    }
+
+    /// The list instance that counts the paragraphs with the `\pn` at `id` in [`FileLists::pns`],
+    /// with that numbering at its level. None: the paragraph has no number.
+    fn pn_level(&mut self, id: usize) -> Option<List> {
+        let pn = self.lists.pns.get(id).filter(|pn| !pn.skipped)?.clone();
+        let (level, bullet, other) = (pn.index, pn.format == Some(Format::Bullet), pn.format == Some(Format::Other));
+        let num = if pn.simple { self.simple_list(id, pn)? } else { self.multilevel_list(id, pn)? };
+        Some(List { num, level, kind: Kind::Usual, older: true, bullet, other })
+    }
+
+    /// A list instance without levels.
+    fn new_list(&mut self) -> Option<usize> {
+        let definition = self.lists.lists.define(vec![])?;
+        self.lists.lists.instance(definition, [None; LIST_LEVELS], vec![])
+    }
+
+    /// The list instance that counts the paragraphs with simple numbering `pn`, number `id`.
+    fn simple_list(&mut self, id: usize, pn: Pn) -> Option<usize> {
+        let used = self.lists.simple_used;
+        let same = self.lists.simple.iter().take(used).position(|s| s.pn.goes_on(&pn));
+        // Past the most, the last one gives its place up.
+        let at = same.unwrap_or(used.min(LIST_LEVELS - 1));
+        let num = match self.lists.simple.get(at) {
+            Some(s) if same.is_some() && s.id == id => return Some(s.num),
+            Some(s) => s.num,
+            None => self.new_list()?,
+        };
+        let text = self.pn_text(&pn, "");
+        self.lists.lists.set_level(num, pn.level(text), same.is_none());
+        let simple = Simple { pn, id, num };
+        match self.lists.simple.get_mut(at) {
+            Some(s) => *s = simple,
+            None => self.lists.simple.push(simple),
+        }
+        self.lists.simple_used = used.max(at + 1);
+        Some(num)
+    }
+
+    /// The list instance that counts the paragraphs with multilevel numbering, with `pn`, number
+    /// `id`, as one of its levels.
+    fn multilevel_list(&mut self, id: usize, pn: Pn) -> Option<usize> {
+        self.lists.simple_used = 0;
+        let num = match self.lists.level_list {
+            Some(num) if self.lists.level_id == Some(id) => return Some(num),
+            Some(num) => num,
+            None => self.new_list()?,
+        };
+        (self.lists.level_list, self.lists.level_id) = (Some(num), Some(id));
+        let index = pn.index;
+        for (i, defaults) in self.lists.sections.clone().into_iter().enumerate().take(index + 1) {
+            let (Some(defaults), Some(level)) = (defaults, self.lists.pn_levels.get_mut(i)) else { continue };
+            let known = level.defaults.as_ref().is_some_and(|d| d.goes_on(&defaults));
+            level.defaults = Some(defaults.clone());
+            // A level before this one is the section's when no paragraph has set it, or when the
+            // sections before had another one.
+            if i < index && (level.pn.is_none() || !known) {
+                self.set_pn_level(num, defaults);
+            }
+        }
+        self.set_pn_level(num, pn);
+        Some(num)
+    }
+
+    /// The marker of a paragraph of list `list` whose mark has font `font`; `drawn` is the text in
+    /// the file for it. None: it has none, or that text is it.
+    fn marker(&mut self, list: List, font: Option<usize>, drawn: &[(String, Chars)]) -> Option<docx::Marker> {
+        let untold = list.kind == Kind::Untold;
+        let text: String = if list.older || untold { drawn.iter().map(|(s, _)| s.as_str()).collect() } else { String::new() };
+        let text = text.trim();
+        if list.other && !text.is_empty() {
+            return None;
+        }
+        // The text of a bullet is in the font's own codes, so only a missing one is told from it.
+        let is_drawn = |m: &docx::Marker| text.is_empty() || if list.bullet { !m.text.is_empty() } else { m.text.trim() == text };
+        let marker = self.lists.lists.marker(list.num, list.level, font, &self.lists.font_names)?;
+        if is_drawn(&marker) {
+            return Some(marker);
+        }
+        if untold || list.bullet || !self.lists.lists.count_again(list.num, list.level, text) {
+            return None;
+        }
+        self.lists.lists.marker(list.num, list.level, font, &self.lists.font_names).filter(is_drawn)
+    }
+
+    /// Makes `pn` its level of list instance `num`, which starts again when the level was another.
+    fn set_pn_level(&mut self, num: usize, pn: Pn) {
+        let before = pn.index.checked_sub(1).filter(|_| pn.previous).and_then(|i| self.lists.pn_levels.get(i));
+        let text = self.pn_text(&pn, before.map_or("", |l| &l.number));
+        let Some(set) = self.lists.pn_levels.get_mut(pn.index) else { return };
+        let restart = set.pn.as_ref().is_some_and(|old| !old.goes_on(&pn));
+        // A level of bullets has no number for the levels after it.
+        let number = if pn.format == Some(Format::Bullet) || text.len() > MAX_MARKER { String::new() } else { text.clone() };
+        let level = pn.level(text);
+        (set.pn, set.number) = (Some(pn), number);
+        self.lists.lists.set_level(num, level, restart);
+    }
+
+    /// The text of the level `pn` gives, as [`Level::text`] has it. `before`: that of the number of
+    /// the level before, which comes first.
+    fn pn_text(&self, pn: &Pn, before: &str) -> String {
+        if pn.format == Some(Format::Bullet) {
+            let mut text = self.bullet(&pn.before, pn.run.font);
+            text.retain(|c| !c.is_control());
+            text.truncate(text.floor_char_boundary(MAX_MARKER));
+            return text;
+        }
+        let pieces = |units: &[Unit]| self.in_font(units, pn.run.font).chars().map(number_piece).collect::<String>();
+        format!("{before}{}%{}{}", pieces(&pn.before), pn.index + 1, pieces(&pn.after))
+    }
+
+    /// Remembers where the line's text starts, before a character of it is read.
+    pub(super) fn begin_line(&mut self) {
+        self.line.added = true;
+        if !self.line.begun {
+            self.line.begun = true;
+            self.line.at = self.end();
+        }
+    }
+
+    /// Where the text read so far ends.
+    fn end(&self) -> (usize, usize) {
+        self.spans.last().map_or((0, 0), |(s, _)| (self.spans.len() - 1, s.len()))
+    }
+
+    /// Ends the line being read at control word `w`, places its paragraph's marker where the
+    /// paragraph ends too, and gives its paragraph formatting.
+    pub(super) fn end_line(&mut self, w: &str) -> Para {
+        let (para, mark) = (self.group.para, self.group.chars);
+        match w {
+            // The marker is on the paragraph's first line with text, in the formatting of the mark
+            // that ends the paragraph.
+            "line" => {
+                if self.line.begun && self.line.first.is_none() {
+                    self.line.first = Some(self.paras.len());
+                }
+                para
+            }
+            // The cells of a row have their markers.
+            "row" | "nestrow" => {
+                if self.line.begun {
+                    self.end_marked(para, mark, true);
+                }
+                self.lists.drawn.clear();
+                self.line = Line::default();
+                para
+            }
+            _ => {
+                let (para, _) = self.end_marked(para, mark, para.table);
+                self.line = Line::default();
+                para
+            }
+        }
+    }
+
+    /// Ends the paragraph being read at a hidden paragraph mark: the next one goes on in its line,
+    /// or starts one after a line break.
+    pub(super) fn join_line(&mut self) {
+        // A paragraph that is all hidden has no marker.
+        if !self.line.added {
+            self.lists.drawn.clear();
+            return;
+        }
+        let para = self.group.para;
+        let (para, marked) = self.end_marked(para, self.group.chars, para.table);
+        if self.spans.last().is_some_and(|(s, _)| s.ends_with('\n')) {
+            self.line = Line::default();
+            return;
+        }
+        (self.line.first, self.line.added) = (None, false);
+        self.line.joined = marked.then_some(para);
+        self.line.unmarked = !marked;
+    }
+
+    /// Ends the cell being read and places its marker.
+    pub(super) fn end_cell(&mut self) {
+        self.end_marked(self.group.para, self.group.chars, true);
+        self.line = Line::default();
+    }
+
+    /// The formatting of the document's last paragraph, which no paragraph mark ends, with its
+    /// marker placed.
+    pub(super) fn end_text(&mut self) -> Para {
+        if !self.line.begun && self.lists.drawn.is_empty() {
+            return self.last;
+        }
+        let mark = self.spans.last().map(|(_, chars)| *chars).unwrap_or_default();
+        self.end_marked(self.last, mark, self.last.table).0
+    }
+
+    /// Places the marker of the paragraph being read on its first line with text, as
+    /// [`Self::place_marker`] does. Gives the formatting of its last line, and whether it has a
+    /// marker.
+    fn end_marked(&mut self, mut para: Para, mark: Chars, table: bool) -> (Para, bool) {
+        let first = self.line.first.and_then(|first| Some((first, *self.paras.get(first)?)));
+        let Some((first, line)) = first else { return self.place_marker(para, mark, table) };
+        let (line, marked) = self.place_marker(Para { ls: para.ls, ilvl: para.ilvl, pn: para.pn, ..line }, mark, table);
+        if marked && !table {
+            // The text after a line break starts at the start indent.
+            for later in self.paras.iter_mut().skip(first + 1).chain([&mut para]) {
+                (later.left, later.right, later.first) = (later.left.or(line.left), later.right.or(line.right), Some(0));
+                later.rtl = later.rtl.or(line.rtl);
+            }
+        }
+        if let Some(p) = self.paras.get_mut(first) {
+            *p = line;
+        }
+        (para, marked)
+    }
+
+    /// Places the marker of the line being read, whose paragraph has formatting `para` and a mark
+    /// with formatting `mark`. Gives the paragraph's formatting with its list, and whether the
+    /// paragraph has a marker. `table`: it is in a table.
+    fn place_marker(&mut self, mut para: Para, mark: Chars, table: bool) -> (Para, bool) {
+        let mut drawn = std::mem::take(&mut self.lists.drawn);
+        if let Some(line) = self.line.joined {
+            // The line keeps its marker and the indents that go with it.
+            (para.list, para.marker_tab, para.right_marker) = (line.list, line.marker_tab, line.right_marker);
+            (para.left, para.right, para.first, para.rtl) = (line.left, line.right, line.first, line.rtl.or(para.rtl));
+            return (para, true);
+        }
+        let list = self.list_of(&para, table);
+        // A table row has one paragraph for all its cells, which no cell's list indents.
+        if !table && let Some(level) = list.and_then(|l| self.lists.lists.para(l.num, l.level)) {
+            let (start, first) = (level.start.map(|v| v as i32), level.first.map(|v| v as i32));
+            // The start of a right-to-left paragraph is on the right.
+            let own = if para.rtl == Some(true) { &mut para.right } else { &mut para.left };
+            // Writers leave out a first-line indent of 0 next to the paragraph's own start indent.
+            para.first = para.first.or(if own.is_some() { Some(0) } else { first });
+            *own = own.or(start);
+        }
+        let begun = self.line.begun;
+        if !begun {
+            if ((table && list.is_some()) || !drawn.is_empty()) && std::mem::take(&mut self.cell_tab) {
+                self.push('\t');
+            }
+            self.line.at = self.end();
+        }
+        let rtl = para.rtl == Some(true);
+        // In right-aligned type a tab would leave the marker at the left edge, away from its text,
+        // and in a right-to-left paragraph its width would follow the length of the text.
+        let spaced = table || rtl || para.justify == Justify::Right;
+        let font = self.marker_font(mark.font.unwrap_or(self.default_font));
+        let marker = list.and_then(|l| Some((l, self.marker(l, font, &drawn)?)));
+        // The first-line indent of a line without a marker to hang before the start indent, and of a
+        // right-to-left one with its marker placed as text: only a list hangs at the right.
+        let indented = para.first.map(|v| v.max(0));
+        let Some((List { kind, .. }, m)) = marker else {
+            let marked = !drawn.is_empty();
+            if marked && !table && (self.line.unmarked || rtl) {
+                para.first = indented;
+            }
+            if self.line.unmarked {
+                return (para, marked);
+            }
+            para.marker_tab = !spaced && drawn.last().is_some_and(|(s, _)| s.ends_with('\t'));
+            if spaced {
+                for (s, _) in &mut drawn {
+                    *s = s.replace('\t', " ");
+                }
+            }
+            self.insert(drawn);
+            return (para, marked);
+        };
+        self.lists.picture_bullets |= kind == Kind::Picture;
+        if m.text.is_empty() {
+            // The tab after a blank marker takes the first line's text to the start indent.
+            if !table && m.suffix == "\t" {
+                para.first = indented;
+            }
+            return (para, true);
+        }
+        // The list draws its marker in the font of the paragraph's first character.
+        let text_font = self.first_chars().map(|c| c.font);
+        let in_symbols = begun && text_font.is_some_and(|f| self.draws_symbols(f));
+        // A paragraph with a marker is left to right unless it says otherwise, whatever script its
+        // text starts in, so that its marker is on that side.
+        let direction = para.rtl.or(Some(false));
+        if !table && m.list.is_some() && !in_symbols {
+            (para.rtl, para.list, para.right_marker) = (direction, m.list, m.right);
+            return (para, true);
+        }
+        // A marker in the middle of a line, after a hidden paragraph mark, is left out, and the line
+        // has none to hang before the start indent.
+        if self.line.unmarked {
+            if !table {
+                para.first = indented;
+            }
+            return (para, true);
+        }
+        if !table {
+            if !begun {
+                return (para, true);
+            }
+            para.rtl = direction;
+            para.marker_tab = m.suffix == "\t" && !spaced;
+            para.right_marker = m.right && para.marker_tab;
+            if rtl {
+                para.first = indented;
+            }
+        }
+        let mut chars = mark;
+        if m.not_in_mark_font {
+            chars.font = text_font.flatten().filter(|&f| !self.draws_symbols(Some(f)));
+        }
+        self.format(&mut chars, &m.run);
+        let suffix = match m.suffix {
+            _ if !begun => "",
+            "\t" if spaced => " ",
+            s => s,
+        };
+        let text = m.text + suffix;
+        self.lists.placed = self.lists.placed.saturating_add(text.len());
+        if self.lists.placed > text::MAX_TEXT {
+            (self.lists.too_long, self.full) = (true, true);
+            return (para, true);
+        }
+        self.insert(vec![(text, chars)]);
+        (para, true)
+    }
+
+    /// The formatting of the first character of the line being read.
+    fn first_chars(&self) -> Option<Chars> {
+        let (span, at) = self.line.at;
+        self.spans.get(span).filter(|(s, _)| at < s.len()).or_else(|| self.spans.get(span + 1)).map(|(_, chars)| *chars)
+    }
+
+    /// Applies a marker's own formatting `run` over that of its paragraph's mark. The marker isn't
+    /// underlined or hidden like the mark.
+    fn format(&self, chars: &mut Chars, run: &RunProps) {
+        if let Some(&number) = run.font.and_then(|i| self.lists.font_numbers.get(i)) {
+            chars.font = Some(number);
+        }
+        chars.half_points = run.half_points.map_or(chars.half_points, |v| v as i32);
+        chars.bold = run.bold.unwrap_or(chars.bold);
+        chars.italic = run.italic.unwrap_or(chars.italic);
+        chars.caps = run.caps.unwrap_or(chars.caps);
+        chars.small_caps = run.small_caps.unwrap_or(chars.small_caps);
+        chars.strike = run.strike.unwrap_or(chars.strike);
+        chars.script = match run.script {
+            Some(docx::Script::Normal) => Script::Normal,
+            Some(docx::Script::Super) => Script::Super,
+            Some(docx::Script::Sub) => Script::Sub,
+            None => chars.script,
+        };
+        chars.shift = run.shift.map_or(chars.shift, |v| v as i32);
+        if let Some(color) = run.color {
+            // No entry of the color table is at -1: the default color.
+            chars.color = color.and_then(|rgb| self.lists.colors.get(&rgb).copied()).unwrap_or(-1);
+        }
+        (chars.underline, chars.hidden) = (run.underline.unwrap_or_default(), false);
+    }
+
+    /// Puts `runs` before the first character of the line being read.
+    fn insert(&mut self, runs: Vec<(String, Chars)>) {
+        if runs.is_empty() {
+            return;
+        }
+        let (mut span, at) = self.line.at;
+        let mut after = vec![];
+        if let Some((s, chars)) = self.spans.get_mut(span)
+            && at > 0
+        {
+            if let Some(rest) = s.get(at..).filter(|rest| !rest.is_empty()) {
+                after.push((rest.to_string(), *chars));
+                s.truncate(at);
+            }
+            span += 1;
+        }
+        after.extend(self.spans.drain(span.min(self.spans.len())..));
+        for (text, chars) in runs.into_iter().chain(after) {
+            match self.spans.last_mut() {
+                Some((s, f)) if *f == chars => s.push_str(&text),
+                _ => self.spans.push((text, chars)),
+            }
+        }
+        self.full |= self.spans.len() > MAX_RUNS;
+    }
+}
+
+/// The number a level starts at.
+fn count_from(start: i32) -> u32 {
+    u32::try_from(start).unwrap_or(0)
+}
+
+/// Character `c` of the text of a number, as [`Level::text`] has it.
+fn number_piece(c: char) -> String {
+    match c {
+        '%' => "\0".into(),
+        c if c.is_control() => String::new(),
+        c => c.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vectorcraft_doc::ParaDirection;
+    use vectorcraft_doc::text::ParaList;
+
+    use super::super::{Paint, Story, import};
+    use super::*;
+
+    /// A level of a list: the control words of its format, those after it, and its text with its
+    /// length.
+    fn level(words: &str, rest: &str, text: &str) -> String {
+        format!(r"{{\listlevel{words}\leveljcn0\levelfollow0\levelstartat1{{\leveltext\leveltemplateid1{text};}}{{\levelnumbers\'01;}}{rest}}}")
+    }
+
+    /// An RTF file with list number `n` holding the `n`th of `lists`, the list overrides
+    /// `overrides`, or one with the number of each list, and `body`.
+    fn file(lists: &[String], overrides: &str, body: &str) -> String {
+        let table: String = lists.iter().zip(1..).map(|(l, id)| format!(r"{{\list\listtemplateid{id}{l}{{\listname ;}}\listid{id}}}")).collect();
+        let own = (1..=lists.len()).map(|id| format!(r"{{\listoverride\listid{id}\listoverridecount0\ls{id}}}")).collect();
+        let overrides = if overrides.is_empty() { own } else { overrides.to_string() };
+        let fonts = r"{\f0 Arial;}{\f1\fcharset2 Symbol;}{\f2\fnil\fcharset2 Wingdings;}{\f3\fcharset2 Some Signs;}";
+        let colors = r"{\colortbl;\red255\green0\blue0;}";
+        format!(r"{{\rtf1\ansi\deff0{{\fonttbl{fonts}}}{colors}{{\*\listtable{table}}}{{\*\listoverridetable{overrides}}}{body}}}")
+    }
+
+    /// A paragraph holding `text` at level `ilvl` of list override `ls`.
+    fn para(ls: usize, ilvl: usize, text: &str) -> String {
+        format!(r"\pard\plain\ls{ls}\ilvl{ilvl} {text}\par ")
+    }
+
+    fn read(rtf: &str) -> (Story, Vec<String>) {
+        import(rtf.as_bytes(), "file.place").unwrap()
+    }
+
+    /// The marker that a list draws before each paragraph of `story` ("-": none), and its text.
+    fn lines(story: &Story) -> Vec<(String, String)> {
+        let text = story.plain_text();
+        assert_eq!(text.split('\n').count(), story.paras.len());
+        let mut counts = vectorcraft_doc::text::ListCounts::default();
+        let marker = |list, line: &str, counts: &mut _| ParaList::next_marker(list, line.is_empty(), counts).unwrap_or_else(|| "-".into());
+        text.split('\n').zip(&story.paras).map(|(line, p)| (marker(p.list, line, &mut counts), line.to_string())).collect()
+    }
+
+    /// The markers and texts of `story`, each marker before its text.
+    fn shown(story: &Story) -> Vec<String> {
+        lines(story).into_iter().map(|(marker, text)| format!("{marker} {text}")).collect()
+    }
+
+    /// Three levels: 1, 2, 3; a, b, c; and i, ii, iii.
+    fn nested() -> String {
+        [
+            level(r"\levelnfc0\levelnfcn0", r"\fi-360\li720\jclisttab\tx720", r"\'02\'00."),
+            level(r"\levelnfc4\levelnfcn4", r"\fi-360\li1440", r"\'02\'01."),
+            level(r"\levelnfc2", r"\fi-180\li2160", r"\'02\'02."),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn numbers_come_from_the_list_tables_without_listtext() {
+        let body = [
+            para(1, 0, "one"),
+            para(1, 1, "one a"),
+            para(1, 1, "one b"),
+            para(1, 2, "one b i"),
+            para(1, 0, "two"),
+            para(1, 1, "two a"),
+            r"\pard plain\par ".into(),
+            para(1, 0, "three"),
+            r"\pard\ls1\li100\fi0 four\par ".into(),
+            r"\pard\ls1\li200 five\par ".into(),
+        ]
+        .concat();
+        let (story, warnings) = read(&file(&[nested()], "", &body));
+        assert_eq!(
+            shown(&story),
+            ["1. one", "a. one a", "b. one b", "i. one b i", "2. two", "a. two a", "- plain", "3. three", "4. four", "5. five"],
+            "a deeper level starts again after a number before it, and a plain paragraph doesn't end the list"
+        );
+        assert_eq!(warnings, Vec::<String>::new());
+        let indents: Vec<_> = story.paras.iter().map(|p| (p.laid_out_left_indent(), p.first_line_indent)).collect();
+        let (first, second, third) = ((36.0, -18.0), (72.0, -18.0), (108.0, -9.0));
+        let expected = [first, second, second, third, first, second, (0.0, 0.0), first, (5.0, 0.0), (10.0, 0.0)];
+        assert_eq!(indents, expected, "the level's, or the paragraph's own");
+    }
+
+    #[test]
+    fn listtext_is_placed_only_without_the_tables() {
+        let numbered = r"\pard\fi-360\li720{\listtext\pard\plain\b 9)\tab}\ls1 text\par ";
+        let (story, _) = read(&file(&[nested()], "", numbered));
+        assert_eq!(shown(&story), ["1. text"], "the tables give the marker, once");
+        // Without the tables, and with a list or a level the tables don't have.
+        for (lists, words) in [(vec![], r"\ls1"), (vec![nested()], r"\ls7"), (vec![nested()], r"\ls1\ilvl5"), (vec![nested()], r"\ls1\ilvl-1")] {
+            let (story, _) = read(&file(&lists, "", &numbered.replace(r"\ls1", words)));
+            assert_eq!(shown(&story), ["- 9)\ttext"], "{words}");
+            let bold: Vec<_> = story.runs.iter().map(|r| (r.text.as_str(), r.style.font_style.as_str())).collect();
+            assert_eq!(bold, [("9)\t", "Bold"), ("text", "Regular")], "{words}");
+            let stops: Vec<_> = story.paras.iter().flat_map(|p| &p.tabs).map(|t| t.position).collect();
+            assert_eq!(stops, [36.0], "{words}: the tab goes to the left indent");
+        }
+    }
+
+    #[test]
+    fn bullets_of_symbol_fonts_are_the_list_bullets_like_them() {
+        let bullets = [
+            level(r"\levelnfcn23", r"\f1", r"\'01\'b7"),
+            level(r"\levelnfcn23", r"\f2", r"\'01\u-3929 ?"),
+            level(r"\levelnfcn23", r"\f3", r"\'01n"),
+            level(r"\levelnfcn23", r"\f0", r"\'01\endash"),
+        ];
+        let body: String = (0..4).map(|l| para(1, l, "x")).collect();
+        let (story, warnings) = read(&file(&[bullets.concat()], "", &body));
+        assert_eq!(shown(&story), ["\u{2022} x", "\u{25AA} x", "\u{25AA} x", "\u{2013} x"]);
+        assert_eq!(warnings, Vec::<String>::new());
+        // An arrow, and a bullet with a picture.
+        let others = [level(r"\levelnfcn23", r"\f2", r"\'01\'d8"), level(r"\levelnfcn23\levelpicture0", r"\f1", r"\'01\'b7")].concat();
+        let (story, warnings) = read(&file(&[others], "", &[para(1, 0, "x"), para(1, 1, "y")].concat()));
+        assert_eq!(shown(&story), ["\u{2022} x", "\u{2022} y"]);
+        assert_eq!(
+            warnings,
+            [
+                "the RTF file's list bullets from a symbol font that no list bullet is like were placed as dots",
+                "the RTF file's picture bullets were left out, and the characters it has for them were placed",
+            ]
+        );
+    }
+
+    /// In the file's double-byte code page the byte of Symbol's dot starts a character.
+    #[test]
+    fn markers_read_in_the_code_page_of_their_font() {
+        let lists = [
+            level(r"\levelnfcn23", r"\f1", r"\'01\'b7"),
+            level(r"\levelnfcn23", r"\f3", r"\'01\'a7"),
+            level(r"\levelnfcn0", "", r"\'03\'b5\'da\'00\'d5\'c2"),
+        ];
+        let older = r"\pard{\*\pn\pnlvlblt\pnf1{\pntxtb\'b7}}x\par\pard{\*\pn\pnlvlbody\pndec{\pntxtb\'b5\'da}}x\par";
+        let drawn = r"\pard{\listtext\'b5\'da\tab}x\par";
+        let body: String = (1..=3).map(|ls| para(ls, 0, "x")).chain([older.into(), drawn.into()]).collect();
+        let (story, _) = read(&file(&lists, "", &body).replace(r"\ansi", r"\ansi\ansicpg936"));
+        let dot = "\u{2022} x";
+        assert_eq!(shown(&story), [dot, "\u{25AA} x", "- \u{7B2C}1\u{7AE0}\tx", dot, "- \u{7B2C}1\tx", "- \u{7B2C}\tx"]);
+        // A Russian font in a Western file.
+        let body = [para(1, 0, "x"), r"\pard{\pntext\f3 1\'e0)\tab}{\*\pn\pnlvlbody\pndec\pnf3{\pntxta\'e0)}}x\par".into()].concat();
+        let rtf = file(&[level(r"\levelnfcn0", r"\f3", r"\'03\'b9 \'00")], "", &body).replace(r"\f3\fcharset2", r"\f3\fcharset204");
+        assert_eq!(shown(&read(&rtf).0), ["- \u{2116} 1\tx", "- 1\u{430})\tx"]);
+    }
+
+    #[test]
+    fn an_older_bullet_without_its_text_is_the_one_written_in_the_file() {
+        let body = r"\pard{\pntext\f1\'b7\tab}{\*\pn\pnlvlblt\pnf1\pnindent360\pnhang}x\par\pard{\*\pn\pnlvlblt\pnf1}y\par";
+        let (story, _) = read(&file(&[], "", body));
+        assert_eq!(shown(&story), ["- \u{B7}\tx", "- y"]);
+        let indents: Vec<_> = story.paras.iter().map(|p| (p.left_indent, p.first_line_indent)).collect();
+        assert_eq!(indents, [(18.0, -18.0), (0.0, 0.0)]);
+    }
+
+    #[test]
+    fn lists_that_share_a_definition_count_on_and_overrides_start_and_format_them() {
+        let start = r"{\listoverride\listid1\listoverridecount1{\lfolevel\listoverridestartat\levelstartat5}\ls2}";
+        let letters = level(r"\levelnfcn3", "", r"\'02\'00.");
+        let format = format!(r"{{\listoverride\listid1\listoverridecount1{{\lfolevel\listoverrideformat{letters}}}\ls3}}");
+        let overrides = format!(r"{{\listoverride\listid1\listoverridecount0\ls1}}{start}{format}{{\listoverride\listid9\ls4}}");
+        let body: String = [1, 1, 2, 2, 1, 3, 4].into_iter().map(|ls| para(ls, 0, "x")).collect();
+        let (story, _) = read(&file(&[nested()], &overrides, &body));
+        assert_eq!(shown(&story), ["1. x", "2. x", "5. x", "6. x", "7. x", "H. x", "- x"]);
+    }
+
+    #[test]
+    fn markers_without_a_list_of_their_own_are_text_in_their_levels_formatting() {
+        let lists = [
+            level(r"\levelnfcn0", r"\b\cf1\fs40\fi-360\li720", r"\'07Step \'00:").replace(r"\levelfollow0", r"\levelfollow1"),
+            level(r"\levelnfcn0", r"\fi-360\li720", r"\'04%1\'00.").replace(r"\levelstartat1", r"\levelstartat7"),
+            level(r"\levelnfcn5", "", r"\'02\'00."),
+            level(r"\levelnfcn255", r"\fi-360\li720", r"\'00"),
+        ];
+        let body: String = (1..=4).map(|ls| para(ls, 0, "go")).collect();
+        let (story, warnings) = read(&file(&lists, "", &body));
+        assert_eq!(shown(&story), ["- Step 1: go", "- %17.\tgo", "1. go", "- go"]);
+        assert_eq!(warnings, ["the RTF file's list numbers in a format VectorCraft doesn't have were written in Arabic digits"]);
+        let red = Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
+        let runs: Vec<_> =
+            story.runs.iter().take(2).map(|r| (r.text.as_str(), r.style.font_style.as_str(), r.style.size, r.style.fill == red)).collect();
+        assert_eq!(runs, [("Step 1: ", "Bold", 20.0, true), ("go\n%17.\tgo\ngo\ngo", "Regular", 12.0, false)]);
+        let stops: Vec<Vec<f64>> = story.paras.iter().map(|p| p.tabs.iter().map(|t| t.position).collect()).collect();
+        assert_eq!(stops, [vec![], vec![36.0], vec![], vec![]], "a tab after a marker goes to the left indent");
+        let first: Vec<_> = story.paras.iter().map(|p| p.first_line_indent).collect();
+        assert_eq!(first, [-18.0, -18.0, 0.0, 0.0], "text without a marker starts at the left indent");
+    }
+
+    #[test]
+    fn older_numbering_goes_on_through_paragraphs_that_follow_each_other() {
+        let numbered = r"{\*\pn\pnlvlbody\pndec\pnstart1\pnindent360\pnhang{\pntxta .}}";
+        let body = [
+            format!(r"\pard{{\pntext 1.\tab}}{numbered}one\par {{\pntext 2.\tab}}two\par "),
+            format!(r"\pard{{\pntext 3.\tab}}{numbered}three\par "),
+            r"\pard plain\par ".into(),
+            format!(r"\pard{{\pntext 1.\tab}}{numbered}one\par "),
+            r"\pard{\*\pn\pnlvlcont}skipped\par ".into(),
+            format!(r"\pard{{\pntext 2.\tab}}{numbered}two\par "),
+            r"\pard{\pntext\f1\'b7\tab}{\*\pn\pnlvlblt\pnf1{\pntxtb\'b7}}dot\par ".into(),
+        ]
+        .concat();
+        let (story, _) = read(&file(&[], "", &body));
+        let texts = ["1. one", "2. two", "3. three", "- plain", "1. one", "- skipped", "2. two", "\u{2022} dot"];
+        assert_eq!(shown(&story), texts);
+        assert_eq!(story.paras.first().map(|p| (p.left_indent, p.first_line_indent)), Some((18.0, -18.0)));
+        // The section's levels, the second one with the number of the first.
+        let levels = r"\sectd{\*\pnseclvl1\pndec\pnstart1{\pntxta .}}{\*\pnseclvl2\pnlcltr\pnstart1\pnprev{\pntxtb (}{\pntxta )}}";
+        let body = [r"\pard{\*\pn\pnlvl1}one\par ", r"\pard{\*\pn\pnlvl2}one a\par ", r"\pard{\*\pn\pnlvl2}one b\par "].concat();
+        let (story, _) = read(&file(&[], "", &format!("{levels}{body}")));
+        assert_eq!(shown(&story), ["1. one", "- 1.(a)\tone a", "- 1.(b)\tone b"]);
+    }
+
+    #[test]
+    fn older_multilevel_numbering_goes_on_through_text_and_takes_each_sections_levels() {
+        let heading = |text: &str| format!(r"\pard{{\*\pn\pnlvl1}}{text}\par ");
+        let first = r"\sectd{\*\pnseclvl1\pndec\pnstart1{\pntxta .}}{\*\pnseclvl2\pnlcltr\pnstart1\pnprev}";
+        let body = [first, &heading("Intro"), r"\pard Body\par ", &heading("Methods")].concat();
+        let (story, _) = read(&file(&[], "", &body));
+        assert_eq!(shown(&story), ["1. Intro", "- Body", "2. Methods"]);
+        // The first level of the next section has another format, and no paragraph there is at it.
+        let second = r"\sectd{\*\pnseclvl1\pnucrm\pnstart1{\pntxta .}}{\*\pnseclvl2\pnlcltr\pnstart1\pnprev}\pard{\*\pn\pnlvl2}part\par ";
+        let (story, _) = read(&file(&[], "", &format!("{body}{second}")));
+        assert_eq!(shown(&story), ["1. Intro", "- Body", "2. Methods", "- I.a\tpart"]);
+        // The same defaults in each section, which the headings have a format of their own over.
+        let section = r"\sectd{\*\pnseclvl1\pnucrm\pnstart1{\pntxta .}}{\*\pnseclvl2\pnlcltr\pnstart1\pnprev}";
+        let own = r"\pard{\*\pn\pnlvl1\pndec\pnstart1{\pntxta .}}";
+        let body = format!(r"{section}{own}one\par {own}two\sect{section}\pard{{\*\pn\pnlvl2}}part\par {own}three\par ");
+        let (story, _) = read(&file(&[], "", &body));
+        assert_eq!(shown(&story), ["1. one", "2. two", "- 2.a\tpart", "3. three"]);
+    }
+
+    #[test]
+    fn older_numbers_follow_the_numbers_written_in_the_file() {
+        let item = |format: &str, number: &str| format!(r"\pard{{\pntext {number}\tab}}{{\*\pn\pnlvlbody{format}\pnstart1{{\pntxta .}}}}x\par ");
+        // Letters inside numbers, twice, numbers left out, a text that is no number, and a format
+        // that lists don't have.
+        let (dec, letter, roman) = (r"\pndec", r"\pnlcltr", r"\pnucrm");
+        let items = [(dec, "1."), (letter, "a."), (letter, "b."), (dec, "2."), (letter, "a."), (dec, "7."), (dec, "8."), (dec, "3-4.")];
+        let more = [(dec, "3."), (letter, "bb."), (roman, "XLIV."), (roman, "XLV."), (roman, "IIII."), (r"\pncard", "One.")];
+        let body: String = items.iter().chain(&more).map(|(format, number)| item(format, number)).collect();
+        let (story, warnings) = read(&file(&[], "", &body));
+        let first = ["1. x", "a. x", "b. x", "2. x", "a. x", "7. x", "8. x", "- 3-4.\tx"];
+        assert_eq!(shown(&story).get(..8), Some(&first.map(String::from)[..]));
+        assert_eq!(shown(&story).get(8..), Some(&["3. x", "bb. x", "XLIV. x", "XLV. x", "- IIII.\tx", "- One.\tx"].map(String::from)[..]));
+        assert_eq!(warnings, Vec::<String>::new());
+        // A numbering that goes on after a paragraph without one.
+        let body = [item(dec, "1."), item(dec, "2."), r"\pard plain\par ".into(), item(dec, "3."), item(dec, "4.")].concat();
+        assert_eq!(shown(&read(&file(&[], "", &body)).0), ["1. x", "2. x", "- plain", "3. x", "4. x"]);
+    }
+
+    /// The code page of the paragraph's font isn't that of the number's text.
+    #[test]
+    fn older_numbers_go_on_in_paragraphs_with_other_fonts() {
+        let item = |font: &str| format!(r"\pard{font}{{\*\pn\pnlvlbody\pndec\pnstart1{{\pntxta .}}}}x\par ");
+        let (story, _) = read(&file(&[], "", &[item(r"\f0"), item(r"\f3"), item(r"\f0")].concat()).replace(r"\f3\fcharset2", r"\f3\fcharset238"));
+        assert_eq!(shown(&story), ["1. x", "2. x", "3. x"]);
+    }
+
+    #[test]
+    fn a_level_without_its_text_has_the_marker_written_in_the_file() {
+        let bare = r"{\listlevel\levelnfc0\levelstartat1\fi-360\li720}".to_string();
+        let empty = level(r"\levelnfcn0", "", r"\'00");
+        let body = [r"\pard{\listtext 1.\tab}\ls1 one\par\pard{\listtext 2.\tab}\ls2 two\par", &para(1, 0, "three")].concat();
+        let (story, _) = read(&file(&[bare, empty], "", &body));
+        assert_eq!(shown(&story), ["- 1.\tone", "- two", "- three"], "an empty text is a marker without one");
+        assert_eq!(story.paras.first().map(|p| (p.left_indent, p.first_line_indent)), Some((36.0, -18.0)));
+    }
+
+    #[test]
+    fn a_list_item_after_a_line_break_and_a_hidden_paragraph_mark_has_its_marker() {
+        let list = level(r"\levelnfcn0", "", r"\'02\'00)");
+        let body = r"\pard one\line{\v\par}\pard\ls1 two\par\pard\ls1 three\line{\v\par}\pard\ls1 four\par";
+        let (story, _) = read(&file(&[list], "", body));
+        assert_eq!(shown(&story), ["- one", "- 1)\ttwo", "- 2)\tthree", "- 3)\tfour"]);
+    }
+
+    #[test]
+    fn a_marker_written_in_the_file_is_next_to_the_text_of_right_aligned_type() {
+        let body = r"\pard\qr\fi-360\li720{\listtext 1.\tab}x\par\pard\rtlpar\fi-360\ri720{\listtext 1.\tab}y\par";
+        let (story, _) = read(&file(&[], "", body));
+        assert_eq!(shown(&story), ["- 1. x", "- 1. y"]);
+        assert_eq!(story.paras.iter().map(|p| p.tabs.len()).collect::<Vec<_>>(), [0, 0]);
+        assert_eq!(story.paras.last().map(|p| p.first_line_indent), Some(0.0), "text doesn't hang at the right");
+    }
+
+    #[test]
+    fn a_hidden_list_item_gives_no_marker_and_no_number() {
+        let body = r"\pard Intro{\v\par\pard\ls1 hidden\par}\pard  plain\par\pard\ls1 one\par";
+        let (story, _) = read(&file(&[nested()], "", body));
+        assert_eq!(shown(&story), ["- Intro plain", "1. one"]);
+    }
+
+    #[test]
+    fn older_numbers_in_a_table_go_down_its_columns() {
+        let cell = |number: &str, text: &str| format!(r"{{\pntext {number}.\tab}}{{\*\pn\pnlvlbody\pndec\pnstart1{{\pntxta .}}}}{text}\cell ");
+        let row = |cells: [String; 2]| format!(r"\trowd\pard\intbl {}\row ", cells.concat());
+        let body = [row([cell("1", "a"), cell("3", "b")]), row([cell("2", "c"), cell("4", "d")])].concat();
+        let (story, _) = read(&file(&[], "", &body));
+        assert_eq!(shown(&story), ["- 1. a\t3. b", "- 2. c\t4. d"]);
+    }
+
+    #[test]
+    fn line_end_codes_in_text_and_markers_end_no_paragraph() {
+        let body = concat!(r"\pard{\*\pn\pnlvlblt{\pntxtb x\'0ay}}one\par\pard{\listtext z\'0d\tab}t\'0awo\par", r"\pard\qc three\par");
+        let (story, _) = read(&file(&[], "", body));
+        assert_eq!(shown(&story), ["- xy\tone", "- z\ttwo", "- three"]);
+        let justify: Vec<_> = story.paras.iter().map(|p| p.justify).collect();
+        assert_eq!(justify, [Justify::Left, Justify::Left, Justify::Center]);
+    }
+
+    #[test]
+    fn a_marker_placed_as_text_starts_its_line_and_is_formatted_like_the_paragraphs_mark() {
+        let list = level(r"\levelnfcn0", r"\fi-360\li720", r"\'02\'00)");
+        let body = r"\pard plain{\v\par}\pard\ls1  on\par\pard\ls1{\b\fs40 Title\line}body\par";
+        let (story, _) = read(&file(&[list], "", body));
+        assert_eq!(shown(&story), ["- plain on", "- 2)\tTitle", "- body"], "a marker in the middle of a line is counted and left out");
+        let runs: Vec<_> = story.runs.iter().map(|r| (r.text.as_str(), r.style.font_style.as_str(), r.style.size)).collect();
+        assert_eq!(runs, [("plain on\n2)\t", "Regular", 12.0), ("Title\n", "Bold", 20.0), ("body", "Regular", 12.0)]);
+        let indents: Vec<_> = story.paras.iter().map(|p| (p.left_indent, p.first_line_indent)).collect();
+        assert_eq!(indents, [(36.0, 0.0), (36.0, -18.0), (36.0, 0.0)]);
+    }
+
+    #[test]
+    fn markers_in_table_cells_are_text() {
+        let body = r"\trowd\pard\intbl a\cell\ls1 b\cell\row\trowd\pard\intbl\ls1 c\cell\cell\row\pard\ls1 after\par";
+        let (story, _) = read(&file(&[nested()], "", body));
+        assert_eq!(shown(&story), ["- a\t1. b", "- 2. c\t3.", "4. after"], "an empty cell shows its marker");
+        let indents: Vec<_> = story.paras.iter().map(|p| p.left_indent).collect();
+        assert_eq!(indents, [0.0, 0.0, 36.0], "a list in a cell doesn't indent its row");
+        let (story, _) = read(&file(&[], "", r"\trowd\pard\intbl a\cell{\listtext 1)\tab}b\cell\row"));
+        assert_eq!(shown(&story), ["- a\t1) b"], "a tab would be the next cell");
+    }
+
+    #[test]
+    fn line_breaks_and_hidden_paragraph_marks_keep_one_marker() {
+        let body = [
+            para(1, 0, r"one\line more"),
+            para(1, 0, r"\line two"),
+            r"\pard\ls1 three{\v\par}\pard\ls1  on\par ".into(),
+            r"\pard\ls1\par ".into(),
+            r"\pard\rtlpar\ls1 five".into(),
+        ]
+        .concat();
+        let (story, _) = read(&file(&[nested()], "", &body));
+        assert_eq!(shown(&story), ["1. one", "- more", "- ", "2. two", "3. three on", "- ", "5. five"], "an empty paragraph is counted");
+        let indents: Vec<_> = story.paras.iter().map(|p| (p.left_indent, p.right_indent, p.first_line_indent)).collect();
+        assert_eq!(indents.get(..2), Some(&[(36.0, 0.0, -18.0), (36.0, 0.0, 0.0)][..]), "the text after a line break starts at the left indent");
+        assert_eq!(indents.last(), Some(&(36.0, 0.0, -18.0)), "a right-to-left list measures its indent from the right");
+        assert_eq!(story.paras.last().and_then(|p| p.direction), Some(ParaDirection::RightToLeft));
+    }
+
+    #[test]
+    fn numbers_out_of_range_end_cleanly() {
+        let big = level(r"\levelnfcn0", r"\li2147483647\fi-2147483648", r"\'02\'00.").replace(r"\levelstartat1", r"\levelstartat99999999999");
+        let below = level(r"\levelnfcn-9", r"\f-1\cf-1\fs-1", r"\'ff\'00.").replace(r"\levelstartat1", r"\levelstartat-3");
+        let many = level(r"\levelnfcn0", "", r"\'02\'00.").repeat(20);
+        let body = [
+            para(1, 0, "a"),
+            para(1, 0, "b"),
+            para(2, 0, "c"),
+            para(3, 8, "d"),
+            para(3, 9, "e"),
+            r"\pard\ls-2147483648\ilvl2147483647 f\par ".into(),
+            r"\pard{\*\pn\pnlvl99\pndec\pnstart-5\pnindent-2147483648\pnhang}g\par ".into(),
+        ]
+        .concat();
+        let (story, _) = read(&file(&[big, below, many], "", &body));
+        let texts = ["- 2147483647.\ta", "- 2147483648.\tb", "- 0.\tc", "1. d", "- e", "- f", "- 0\tg"];
+        assert_eq!(shown(&story), texts, "only the first nine levels of a list are read");
+        assert_eq!(story.paras.first().map(|p| (p.left_indent, p.first_line_indent)), Some((1296.0, -1296.0)));
+    }
+
+    #[test]
+    fn too_much_text_of_markers_is_refused() {
+        let long = level(r"\levelnfcn0", "", &format!(r"\'ff{}", "x".repeat(255)));
+        let cells = |n: usize| file(std::slice::from_ref(&long), "", &format!(r"\pard\intbl\ls1{}\row", r"\cell".repeat(n)));
+        assert_eq!(read(&cells(3)).0.plain_text().len(), 255 * 3 + 2);
+        let error = import(cells(text::MAX_TEXT / 255 + 1).as_bytes(), "file.place").err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains("the RTF file's list numbers and bullets are too much text to place as type (at most 4 MB)"), "{error}");
+    }
+}

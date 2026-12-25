@@ -18594,7 +18594,10 @@ the font table names with `\cpg` or `\fcharset`, or else in the document's (`\an
 (Mac Roman) and the double-byte 932, 936, 949 and 950; another one counts as not named. When a font names
 no `\cpg` that is read, text in a symbol font (`\fcharset2`) is read as Windows-1252, in a Mac font (`\fcharset77`) as
 Mac Roman, in a Vietnamese font (`\fcharset163`) in 1258 and in a PC or OEM font (`\fcharset254`, `\fcharset255`) in
-437. `file.place` answers `format: "rtf"`.
+437. The number or bullet of a paragraph in a list places as a Word document's does (below). It comes from the
+file's list tables (`\ls`), else from the paragraph's `\pn`, counted on from the number in `\pntext`, else from the text in
+`\listtext` or `\pntext`, which places as it is, with the tab after it going to a hanging paragraph's left indent;
+`warnings` names what was changed in list markers. `file.place` answers `format: "rtf"`.
 
 A Word document (a ZIP package named `.docx`, or one that holds `word/document.xml`, except a `.txt` file) is placed
 the same way and keeps the same formatting, taken from the document defaults, the paragraph style and the character

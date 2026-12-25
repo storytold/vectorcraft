@@ -23,9 +23,11 @@
 //!   right and first-line indents, space before and after, and direction (`\rtlpar`, `\ltrpar`).
 //!   `\ql` and `\qr` are the left and right edges in either direction, and a justified (`\qj`)
 //!   paragraph marked right to left (`\rtlpar`) ends its last line on the right.
+//! - Lists: the number or bullet of a paragraph in a list (`\ls`, `\pn`, `\listtext` or `\pntext`),
+//!   and its level's indents where the paragraph gives none ([`lists`]).
 //!
 //! Other control words are skipped, and so are hidden text (`\v`) and the groups of destinations
-//! that are not the document's text: every `\*` destination, the style sheet, document
+//! that are not the document's text: every other `\*` destination, the style sheet, document
 //! information, pictures, objects, shapes, headers, footers, notes, note separators, the text for
 //! readers without nested tables (`\nonesttables`) and field instructions (a field's result is
 //! read).
@@ -37,10 +39,14 @@ use std::collections::HashMap;
 
 use craft_codepage::{MAC_ROMAN_CODE_PAGE, SYMBOL_CODE_PAGE, charset_code_page, is_text_code_page};
 use craft_rtf::TextDecoder;
+use vectorcraft_doc::text::ParaList;
 use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
 
+use super::docx::{marker_stop, settle};
 use super::text::{self, Story};
 use super::{Paint, Result, bad, fileio};
+
+mod lists;
 
 /// RTF files as `file.place` reports them (not a format `document.open` reads).
 pub(super) const FORMAT: fileio::Format = fileio::Format {
@@ -106,8 +112,9 @@ pub(super) fn is_complete(bytes: &[u8]) -> bool {
     false
 }
 
-/// The text of an RTF file's `bytes` with its character and paragraph formatting.
-pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<Story> {
+/// The text of an RTF file's `bytes` with its character and paragraph formatting and its lists, and
+/// warnings about what changed.
+pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     if bytes.len() > text::MAX_TEXT {
         return Err(bad(cmd, format!("the RTF file is too large to place as type (at most {} MB)", text::MAX_TEXT >> 20)));
     }
@@ -223,6 +230,8 @@ enum Dest {
     Fonts,
     /// The color table: `\red`, `\green` and `\blue` entries ended by `;`.
     Colors,
+    /// The list tables, and the numbers and bullets of paragraphs.
+    List(lists::Part),
     /// Anything else: skipped.
     Skip,
 }
@@ -280,12 +289,27 @@ impl Default for Chars {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Para {
     justify: Justify,
-    left: i32,
-    right: i32,
-    first: i32,
+    /// None: the paragraph's list level gives this indent, or it is 0; so are the next two.
+    left: Option<i32>,
+    right: Option<i32>,
+    first: Option<i32>,
     before: i32,
     after: i32,
     rtl: Option<bool>,
+    /// The list override (`\ls`) and the level in its list (`\ilvl`); no list is number 0.
+    ls: i32,
+    ilvl: i32,
+    /// The number of the paragraph's `\pn` among those read.
+    pn: Option<usize>,
+    /// In a table (`\intbl`, `\itap`).
+    table: bool,
+    /// The list that draws the paragraph's marker; a numbered one starts at the paragraph's number.
+    list: Option<ParaList>,
+    /// The paragraph starts with a marker placed as text and a tab, which goes to its left indent.
+    marker_tab: bool,
+    /// The paragraph's marker ends where the first line starts and a tab goes after it, so
+    /// [`text::area_text`] starts the line further out by the marker's width.
+    right_marker: bool,
 }
 
 /// The state a group keeps: it is restored when the group ends.
@@ -353,7 +377,9 @@ struct Reader {
     /// The formatting of the paragraph being read, as at its last character or paragraph
     /// formatting word.
     last: Para,
-    /// Past [`MAX_PARAGRAPHS`] or [`MAX_RUNS`].
+    lists: lists::FileLists,
+    line: lists::Line,
+    /// Past [`MAX_PARAGRAPHS`], [`MAX_RUNS`] or the most text of list markers.
     full: bool,
 }
 
@@ -384,7 +410,12 @@ impl Reader {
         }
         match self.stack.pop() {
             Some(g) => {
-                self.group = g;
+                let ended = std::mem::replace(&mut self.group, g).dest;
+                if let Dest::List(part) = ended
+                    && ended != self.group.dest
+                {
+                    self.end_list_part(part);
+                }
                 !self.stack.is_empty()
             }
             None => false,
@@ -395,6 +426,7 @@ impl Reader {
         let name = std::mem::take(&mut self.font_name);
         let name = name.trim();
         if !name.is_empty() && self.fonts.len() < MAX_TABLE {
+            self.lists.name_font(self.font, name);
             self.fonts.insert(self.font, name.to_string());
         }
     }
@@ -417,17 +449,21 @@ impl Reader {
     /// The code page of bytes read now: that of the current font (in the font table, the font being
     /// named), else the document's.
     fn code_page(&self) -> u16 {
+        match self.group.dest {
+            Dest::Fonts => self.font_page(self.font, true),
+            _ => self.font_page(self.group.chars.font.unwrap_or(self.default_font), false),
+        }
+    }
+
+    /// The code page of bytes set in font `font`, or of those of its name (`name`).
+    fn font_page(&self, font: i32, name: bool) -> u16 {
         let document = self.ansicpg.or(self.charset).unwrap_or(1252);
-        let font = match self.group.dest {
-            Dest::Fonts => self.font,
-            _ => self.group.chars.font.unwrap_or(self.default_font),
-        };
         let set = self.font_sets.get(&font).copied().unwrap_or_default();
         let named = set.cpg.or_else(|| match set.charset? {
             0 => (document != MAC_ROMAN_CODE_PAGE).then_some(1252),
             n => match charset_code_page(n) {
                 // A symbol font's bytes number its glyphs; its name is the document's text.
-                Some(SYMBOL_CODE_PAGE) => (self.group.dest != Dest::Fonts).then_some(1252),
+                Some(SYMBOL_CODE_PAGE) => (!name).then_some(1252),
                 page => page,
             },
         });
@@ -445,6 +481,11 @@ impl Reader {
             return;
         }
         let page = self.code_page();
+        if let Dest::List(part) = self.group.dest
+            && self.list_byte(part, b, page)
+        {
+            return;
+        }
         if page != self.byte_page {
             self.finish_bytes();
         }
@@ -500,13 +541,16 @@ impl Reader {
     /// Character `c` in the current destination.
     fn character(&mut self, c: char) {
         match self.group.dest {
-            Dest::Body if self.group.chars.hidden => {}
+            // A line end's code (`\'0a`) isn't a paragraph's end.
+            Dest::Body if self.group.chars.hidden || matches!(c, '\n' | '\r') => {}
             Dest::Body => {
                 if std::mem::take(&mut self.cell_tab) {
                     self.push('\t');
                 }
+                self.begin_line();
                 self.push(c);
             }
+            Dest::List(part) => self.list_text(part, c),
             Dest::Fonts if c == ';' => self.commit_font(),
             Dest::Fonts if self.font_name.len() < MAX_NAME => self.font_name.push(c),
             Dest::Colors if c == ';' => self.commit_color(),
@@ -529,18 +573,25 @@ impl Reader {
         self.last = self.group.para;
     }
 
-    /// Ends the paragraph being read (unless its mark is hidden text).
-    fn end_paragraph(&mut self) {
+    /// Ends the paragraph being read at control word `w` (unless its mark is hidden text).
+    fn end_paragraph(&mut self, w: &str) {
         self.finish_bytes();
-        if self.group.dest != Dest::Body || self.group.chars.hidden {
+        if self.group.dest != Dest::Body {
             return;
         }
-        self.cell_tab = false;
+        if self.group.chars.hidden {
+            if matches!(w, "par" | "sect") {
+                self.join_line();
+            }
+            return;
+        }
         if self.paras.len() >= MAX_PARAGRAPHS {
             self.full = true;
             return;
         }
-        self.paras.push(self.group.para);
+        let para = self.end_line(w);
+        self.cell_tab = false;
+        self.paras.push(para);
         self.push('\n');
     }
 
@@ -597,7 +648,10 @@ impl Reader {
             self.group.dest = parent.dest;
             return;
         }
-        // An ignorable destination (`\*`): VectorCraft reads none of them.
+        if self.list_word(w, n, starred) {
+            return;
+        }
+        // An ignorable destination (`\*`): VectorCraft reads none of the others.
         if starred {
             self.begin(Dest::Skip);
             return;
@@ -654,14 +708,14 @@ impl Reader {
             }
             "uc" => self.group.uc = usize::try_from(v).unwrap_or(0),
             "u" => self.unicode(v),
-            "par" | "line" | "sect" => self.end_paragraph(),
+            "par" | "line" | "sect" => self.end_paragraph(w),
             "row" | "nestrow" => {
-                self.finish_bytes();
+                self.end_paragraph(w);
                 self.cell_tab = false;
-                self.end_paragraph();
             }
             "cell" | "nestcell" if self.group.dest == Dest::Body && !c.hidden => {
                 self.finish_bytes();
+                self.end_cell();
                 if self.cell_tab {
                     self.push('\t');
                 }
@@ -708,9 +762,13 @@ impl Reader {
             "qr" => p.justify = Justify::Right,
             "qj" => p.justify = Justify::JustifyLeft,
             "qd" => p.justify = Justify::JustifyAll,
-            "li" => p.left = v,
-            "ri" => p.right = v,
-            "fi" => p.first = v,
+            "li" => p.left = Some(v),
+            "ri" => p.right = Some(v),
+            "fi" => p.first = Some(v),
+            "ls" => p.ls = v,
+            "ilvl" => p.ilvl = v,
+            "intbl" => p.table = true,
+            "itap" => p.table = v > 0,
             "sb" => p.before = v,
             "sa" => p.after = v,
             "rtlpar" => p.rtl = Some(true),
@@ -754,8 +812,9 @@ impl Reader {
         s
     }
 
-    /// The text read, without blank paragraphs at its end, and each paragraph's attributes.
-    fn finish(mut self, cmd: &str) -> Result<Story> {
+    /// The text read, without blank paragraphs at its end, and each paragraph's attributes, with
+    /// warnings about what changed.
+    fn finish(mut self, cmd: &str) -> Result<(Story, Vec<String>)> {
         let too_many = || {
             bad(
                 cmd,
@@ -765,10 +824,15 @@ impl Reader {
             )
         };
         self.finish_bytes();
+        let last = if self.full { self.last } else { self.end_text() };
+        if self.lists.too_long {
+            let most = text::MAX_TEXT >> 20;
+            return Err(bad(cmd, format!("the RTF file's list numbers and bullets are too much text to place as type (at most {most} MB)")));
+        }
         if self.full {
             return Err(too_many());
         }
-        self.paras.push(self.last);
+        self.paras.push(last);
         let mut all: String = self.spans.iter().map(|(s, _)| s.as_str()).collect();
         while self.paras.len() > 1
             && let Some(at) = all.rfind('\n')
@@ -780,6 +844,8 @@ impl Reader {
         if self.paras.len() > MAX_PARAGRAPHS {
             return Err(too_many());
         }
+        let right = settle(&all, &self.spans, self.paras.iter_mut().map(|p| (&mut p.list, p.marker_tab, p.right_marker)));
+        let right_markers = right.into_iter().map(|(i, text, chars)| (i, TextRun::new(text, self.style(&chars)))).collect();
         let mut keep = all.len();
         let mut runs: Vec<TextRun> = vec![];
         for (s, chars) in &self.spans {
@@ -794,26 +860,37 @@ impl Reader {
                 _ => runs.push(TextRun::new(piece, style)),
             }
         }
-        let twips = |v: i32| (f64::from(v) / 20.0).clamp(-1296.0, 1296.0);
+        let points = |v: f64| (v / 20.0).clamp(-1296.0, 1296.0);
         let paras = self
             .paras
             .iter()
-            .map(|p| ParaStyle {
-                // `\qj` in an `\rtlpar` paragraph justifies it with its last line on the right.
-                justify: match p.justify {
-                    Justify::JustifyLeft if p.rtl == Some(true) => Justify::JustifyRight,
-                    j => j,
-                },
-                left_indent: twips(p.left),
-                right_indent: twips(p.right),
-                first_line_indent: twips(p.first),
-                space_before: twips(p.before),
-                space_after: twips(p.after),
-                direction: p.rtl.map(|rtl| if rtl { ParaDirection::RightToLeft } else { ParaDirection::LeftToRight }),
-                ..ParaStyle::default()
+            .map(|p| {
+                let rtl = p.rtl == Some(true);
+                let [left, right, first] = [p.left, p.right, p.first].map(|v| f64::from(v.unwrap_or(0)));
+                // A right-to-left list paragraph measures its left indent from the right.
+                let (left, right) = if rtl && p.list.is_some() { (right, left) } else { (left, right) };
+                // The layout adds the indent of the paragraph's list level to its left indent.
+                let left = left - p.list.map_or(0.0, |l| 20.0 * l.level_indent());
+                ParaStyle {
+                    list: p.list,
+                    tabs: marker_stop(p.marker_tab, first, left).into_iter().collect(),
+                    // `\qj` in an `\rtlpar` paragraph justifies it with its last line on the right.
+                    justify: match p.justify {
+                        Justify::JustifyLeft if rtl => Justify::JustifyRight,
+                        j => j,
+                    },
+                    left_indent: points(left),
+                    right_indent: points(right),
+                    first_line_indent: points(first),
+                    space_before: points(f64::from(p.before)),
+                    space_after: points(f64::from(p.after)),
+                    direction: p.rtl.map(|rtl| if rtl { ParaDirection::RightToLeft } else { ParaDirection::LeftToRight }),
+                    ..ParaStyle::default()
+                }
             })
             .collect();
-        Ok(Story { runs, paras, right_markers: vec![], pictures: Default::default() })
+        let warnings = self.lists.warnings();
+        Ok((Story { runs, paras, right_markers, pictures: Default::default() }, warnings))
     }
 }
 
@@ -822,7 +899,7 @@ mod tests {
     use super::*;
 
     fn read(rtf: &str) -> Story {
-        import(rtf.as_bytes(), "file.place").unwrap()
+        import(rtf.as_bytes(), "file.place").unwrap().0
     }
 
     fn text_of(s: &Story) -> String {
