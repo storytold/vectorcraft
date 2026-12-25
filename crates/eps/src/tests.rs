@@ -847,6 +847,30 @@ fn a_pattern_with_too_much_in_its_tiles_is_written_as_one_color() {
     assert_eq!(run(true, 239), (1, true));
 }
 
+/// A gradient in a pattern's tile counts as the bands it is written in, where gradients are written as
+/// stepped fills.
+#[test]
+fn the_bands_of_a_stepped_gradient_count_toward_the_tiles_limit() {
+    let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let shaded = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let d = doc_with(|d| {
+        let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), shaded, Paint::None, 0.0);
+        d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+        let tiled = Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY };
+        vec![path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), tiled, Paint::None, 0.0)]
+    });
+    // Forty tiles of a square, six each without the bands.
+    for (name, o, limit, flat) in [
+        ("smooth", EpsOptions { level: Level::Three, ..opts(&d) }, 240, false),
+        ("Level 2", EpsOptions { level: Level::Two, ..opts(&d) }, 2400, true),
+        ("compatible", EpsOptions { compatible_gradients: true, ..opts(&d) }, 2400, true),
+        ("Level 2 with room", EpsOptions { level: Level::Two, ..opts(&d) }, 100_000, false),
+    ] {
+        let out = crate::scene::Scene::new(&d, &o).with_tile_work(limit).run();
+        assert_eq!(out.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED), flat, "{name}: {:?}", out.warnings);
+    }
+}
+
 /// Type in a pattern's tile that a print job's fonts show counts by its text, and the outlines drawn
 /// beside or instead of it count too: those of characters with a gradient or a stroke, and all of it in
 /// a job without fonts.

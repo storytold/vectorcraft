@@ -1,10 +1,13 @@
 //! How much the tiles of pattern fills take to write, for the exporters that write them one by one.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape};
-use vectorcraft_doc::color::{GradientKind, Paint};
+use vectorcraft_doc::color::cms::Intent;
+use vectorcraft_doc::color::swatch::REGISTRATION;
+use vectorcraft_doc::color::{Color, Gradient, GradientKind, Paint};
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::pattern::MAX_TILE_WORK;
@@ -59,9 +62,16 @@ pub struct TileWriter {
     /// A diamond gradient as four linear ones, each on a piece of its own
     /// ([`vectorcraft_doc::color::GradientGeom::diamond_quadrants`]).
     pub diamond_quadrants: bool,
+    /// The most bands of one color a linear or radial gradient, or each quadrant of a diamond one, is
+    /// written as, none thinner than [`MIN_GRADIENT_BAND`]; 0 for a writer of smooth gradients.
+    pub gradient_bands: usize,
+    /// The bands of an overprinting gradient once for each ink it uses.
+    pub bands_by_ink: bool,
+    /// How the strokes of characters are written where type is its outlines.
+    pub type_strokes: TypeStrokes,
     /// How many times its stored size a tile is drawn at ([`Self::drawn_under`]), for the pieces that
-    /// distorted images in live art are cut into and the points of outlines: 2 to the power of this
-    /// many sixteenths.
+    /// distorted images in live art are cut into, the points of outlines and the bands of gradients: 2 to
+    /// the power of this many sixteenths.
     pub scale: i32,
 }
 
@@ -78,6 +88,22 @@ impl TileWriter {
     }
 }
 
+/// The thinnest band that a writer of stepped gradients writes, in points at the size it is drawn at.
+pub const MIN_GRADIENT_BAND: f64 = 0.25;
+
+/// How a writer writes the strokes of the characters of type that is its outlines, where the type's
+/// transform stretches or slants them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TypeStrokes {
+    /// As outlines made for the type's own size ([`crate::outline_text`]).
+    #[default]
+    Filled,
+    /// As strokes in the type's space.
+    InType,
+    /// As outlines made for the size they are drawn at.
+    Outlined,
+}
+
 /// The sixteenths that 2 is raised to the power of for how much `placed` stretches art, rounded up.
 fn sixteenths_of(placed: Affine) -> i32 {
     (max_stretch(placed).log2() * 16.0).ceil() as i32
@@ -86,6 +112,15 @@ fn sixteenths_of(placed: Affine) -> i32 {
 /// 2 to the power of `sixteenths` sixteenths.
 fn power(sixteenths: i32) -> f64 {
     (f64::from(sixteenths) / 16.0).exp2()
+}
+
+/// How many of 255 levels the color component that changes most goes through from `a` to `b`, in RGB or
+/// in CMYK inks, at least 1.
+fn color_levels(a: &Color, b: &Color) -> usize {
+    let most = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+    let inks = |c: &Color| c.to_cmyk_managed(Intent::default());
+    let change = most(&a.to_rgb(), &b.to_rgb()).max(most(&inks(a), &inks(b)));
+    (f64::from(change) * 255.0).ceil().clamp(1.0, 255.0) as usize
 }
 
 /// A pattern of dashes starts at the start of the path when its offset is shorter than this.
@@ -196,10 +231,13 @@ pub fn type_beside_text(
         }
         if !run.style.fill.is_none() {
             drawn.apply_affine(t.xf);
-            placed.extend(piece(&drawn, vec![AppearanceItem::Fill(FillLayer::new(run.style.fill.clone()))]));
+            let fill = laid_out(&run.style.fill, layout.bounds, t.xf);
+            placed.extend(piece(&drawn, vec![AppearanceItem::Fill(FillLayer::new(fill))]));
         }
         if run.style.has_stroke() {
-            in_type.extend(piece(&whole, vec![AppearanceItem::Stroke(run.style.stroke_layer())]));
+            let mut stroke = run.style.stroke_layer();
+            stroke.paint = laid_out(&stroke.paint, stroke.paint_bounds(layout.bounds), Affine::IDENTITY);
+            in_type.extend(piece(&whole, vec![AppearanceItem::Stroke(stroke)]));
         }
         all.extend(whole.iter());
     }
@@ -209,21 +247,48 @@ pub fn type_beside_text(
     TypePieces { placed: Node::group(n.id, placed), in_type: (!in_type.is_empty()).then(|| Node::group(n.id, in_type)) }
 }
 
+/// `paint` of characters in type whose layout fits a gradient to `bounds`, moved by `xf`.
+fn laid_out(paint: &Paint, bounds: Rect, xf: Affine) -> Paint {
+    let mut paint = paint.clone();
+    if let Paint::Gradient(g) = &mut paint {
+        g.pin(bounds);
+        g.transform(xf);
+    }
+    paint
+}
+
+/// Type `n` (`t`) as the outlines that a writer with `strokes` writes. The strokes of characters that the
+/// type's transform stretches or slants are [`TypePieces::in_type`] for one that writes them at the size
+/// they are drawn at.
+pub fn type_as_outlines(n: &Node, t: &TextObject, strokes: TypeStrokes) -> Option<TypePieces> {
+    if strokes == TypeStrokes::Filled || crate::reshape::is_similarity(t.xf) {
+        return crate::outline_text(n).map(TypePieces::from);
+    }
+    let layout = vectorcraft_text::layout(FontDb::global(), t);
+    Some(type_beside_text(n, t, &layout, &n.appearance.items, &mut |_, _, _| false))
+}
+
 /// What the tiles of the pattern fills on one page may still hold: objects, path points and bytes of
 /// the text of type, [`MAX_TILE_WORK`] in all. A path counts its points once for each fill and stroke, and
 /// live art, symbols, brushed strokes, and strokes and type written as outlines count as the art they make.
 ///
 /// The fills in a pattern's own tile are not counted with it. Its writer reserves the tiles of each one
 /// it comes to, in every tile.
+///
+/// The documents given to one `TileWork` are all kept, unmoved and unchanged, for as long as it is used:
+/// it tells the patterns of two of them apart by where the documents are.
 #[derive(Debug)]
 pub struct TileWork {
     left: usize,
-    /// The size of one tile, by the pattern's name and what is written of it.
-    sizes: HashMap<(String, TileWriter), Size>,
-    /// The patterns with [`TypePieces::in_type`], which any scale changes the size of. The tiles of
-    /// others are the same size at every scale below their own.
-    scaled_type: HashSet<String>,
+    /// The size of one tile, by its pattern and what is written of it.
+    sizes: HashMap<(PatternKey, TileWriter), Size>,
+    /// The patterns with [`TypePieces::in_type`] or gradients written in bands, which any scale changes
+    /// the size of. The tiles of others are the same size at every scale below their own.
+    scaled: HashSet<PatternKey>,
 }
+
+/// A pattern: the address of its document and its name there.
+type PatternKey = (usize, String);
 
 /// The size of a tile, as far as it was measured.
 #[derive(Clone, Copy, Debug)]
@@ -242,7 +307,7 @@ impl Default for TileWork {
 impl TileWork {
     /// Room for `limit` in place of [`MAX_TILE_WORK`].
     pub fn with_limit(limit: usize) -> Self {
-        Self { left: limit, sizes: HashMap::new(), scaled_type: HashSet::new() }
+        Self { left: limit, sizes: HashMap::new(), scaled: HashSet::new() }
     }
 
     /// What is left, for [`Self::give_back`].
@@ -279,11 +344,12 @@ impl TileWork {
             return true;
         }
         let most = self.left / tiles;
-        let key = |scaled_type: &HashSet<String>| {
-            let scale = if scaled_type.contains(&def.name) { writer.scale } else { writer.scale.max(0) };
-            (def.name.clone(), TileWriter { scale, ..writer })
+        let pattern: PatternKey = (std::ptr::from_ref(doc) as usize, def.name.clone());
+        let key = |scaled: &HashSet<PatternKey>| {
+            let scale = if scaled.contains(&pattern) { writer.scale } else { writer.scale.max(0) };
+            (pattern.clone(), TileWriter { scale, ..writer })
         };
-        let seen = self.sizes.get(&key(&self.scaled_type)).copied();
+        let seen = self.sizes.get(&key(&self.scaled)).copied();
         let size = match seen {
             Some(Size::Whole(size)) => Some(size),
             Some(Size::Over(size)) if size >= most => None,
@@ -294,12 +360,12 @@ impl TileWork {
                     _ => most,
                 };
                 let mut measure =
-                    Measure { doc, writer, brush_art, type_art, left: up_to, copies: live::MAX_GENERATED, nest: 0, inlines: 0, scaled_type: false };
+                    Measure { doc, writer, brush_art, type_art, left: up_to, copies: live::MAX_GENERATED, nest: 0, inlines: 0, scaled: false };
                 let size = tile_size(def, &mut measure);
-                if measure.scaled_type {
-                    self.scaled_type.insert(def.name.clone());
+                if measure.scaled {
+                    self.scaled.insert(pattern.clone());
                 }
-                self.sizes.insert(key(&self.scaled_type), size.map_or(Size::Over(up_to), Size::Whole));
+                self.sizes.insert(key(&self.scaled), size.map_or(Size::Over(up_to), Size::Whole));
                 size
             }
         };
@@ -335,8 +401,8 @@ struct Measure<'a> {
     nest: u32,
     /// Those of them that are inline graphics.
     inlines: u32,
-    /// Whether it came to [`TypePieces::in_type`].
-    scaled_type: bool,
+    /// Whether it came to [`TypePieces::in_type`] or a gradient written in bands.
+    scaled: bool,
 }
 
 impl Measure<'_> {
@@ -368,29 +434,28 @@ impl Measure<'_> {
             NodeKind::Path { .. } => self.shape(n, points(n)),
             NodeKind::Compound { children, .. } => self.shape(n, children.iter().map(|c| points(c)).sum()),
             NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
-                let before = self.left;
                 if !children.iter().all(|c| self.node(c, false)) {
                     return false;
                 }
-                // The fills and strokes of a group paint the shapes of its members.
-                let rows = n.appearance.items.iter().filter(|i| self.writes(i)).count();
-                self.take((before - self.left).saturating_mul(rows))
+                self.group_paint(n)
             }
             NodeKind::Text(t) => {
                 if !self.take(t.runs.iter().map(|r| r.text.len()).sum()) {
                     return false;
                 }
                 // The outlines leave out the inline graphics.
-                let art = if self.writer.type_outlines { crate::outline_text(n).map(TypePieces::from) } else { (self.type_art)(n, t) };
+                let strokes = self.writer.type_strokes;
+                let art = if self.writer.type_outlines { type_as_outlines(n, t, strokes) } else { (self.type_art)(n, t) };
                 if let Some(TypePieces { placed, in_type }) = art {
                     if !self.node(&placed, true) {
                         return false;
                     }
-                    self.scaled_type |= in_type.is_some();
-                    let scale = self.writer.scale;
-                    self.writer.scale = scale.saturating_add(sixteenths_of(t.xf));
+                    self.scaled |= in_type.is_some();
+                    let writer = self.writer;
+                    self.writer.scale = writer.scale.saturating_add(sixteenths_of(t.xf));
+                    self.writer.stroke_outlines |= strokes == TypeStrokes::Outlined;
                     let fits = in_type.is_none_or(|art| self.node(&art, true));
-                    self.writer.scale = scale;
+                    self.writer = writer;
                     if !fits {
                         return false;
                     }
@@ -424,6 +489,18 @@ impl Measure<'_> {
                 art.is_some_and(|(group, _)| self.node(&group, true))
             }
         }
+    }
+
+    /// Take the fills and strokes that group or layer `n` has of its own, each on the shapes of its
+    /// members ([`crate::group::member_shapes`]).
+    fn group_paint(&mut self, n: &Node) -> bool {
+        let rows: Vec<&AppearanceItem> = n.appearance.items.iter().filter(|i| self.writes(i)).collect();
+        if rows.is_empty() {
+            return true;
+        }
+        let shapes = crate::group::member_shapes(Some(self.doc), n);
+        let bounds = crate::reshape::clip_bounds(n);
+        rows.into_iter().all(|row| crate::group::item_art(n.id, row, &shapes, bounds).is_none_or(|art| self.node(&art, true)))
     }
 
     /// Take the art of the inline graphics in `t` that the writer draws, placed as the type places it. A
@@ -499,7 +576,11 @@ impl Measure<'_> {
             // A slice is an object too.
             let slices = self.drawn_points(|scale| {
                 let written = stroke::written_slices_placed(&path, FillRule::NonZero, st, &[], Affine::scale(scale));
-                written.map_or(0, |written| written.slices.iter().map(|(shape, _)| 1 + shape.elements().len()).sum())
+                let size = |(shape, paint): &(BezPath, Paint)| {
+                    let area = shape.bounding_box();
+                    (1 + shape.elements().len()).saturating_add(self.band_points(paint, area, area, st.overprint))
+                };
+                written.map_or(0, |written| written.slices.iter().map(size).fold(0, usize::saturating_add))
             });
             points = points.saturating_add(slices);
         }
@@ -554,6 +635,83 @@ impl Measure<'_> {
         self.drawn_points(outline)
     }
 
+    /// [`Self::band_points`] of fill or stroke `item` of `n`, without those of the slices of a gradient
+    /// along or across a stroke ([`Self::stroke_points`]).
+    fn item_bands(&self, n: &Node, item: &AppearanceItem) -> usize {
+        let paint = item.paint();
+        if self.writer.gradient_bands == 0 || !matches!(paint, Paint::Gradient(_)) {
+            return 0;
+        }
+        let area = item_path(n).map_or(Rect::ZERO, |path| path.bounding_box());
+        match item {
+            AppearanceItem::Stroke(st) if st.path_gradient().is_some() => 0,
+            AppearanceItem::Stroke(st) => self.band_points(paint, st.paint_bounds(area), area.inflate(st.reach(), st.reach()), st.overprint),
+            AppearanceItem::Fill(f) => self.band_points(paint, area, area, f.overprint),
+        }
+    }
+
+    /// About how many points and objects the bands of `paint` take, up to [`TileWriter::gradient_bands`] in
+    /// each of its linear or radial gradients at the size the tile is drawn at: 0 for a paint of another
+    /// kind. An unplaced gradient fits `bounds`, and one that repeats goes on over `area`.
+    fn band_points(&self, paint: &Paint, bounds: Rect, area: Rect, overprint: bool) -> usize {
+        let Paint::Gradient(g) = paint else { return 0 };
+        if self.writer.gradient_bands == 0 {
+            return 0;
+        }
+        let geom = g.resolve(bounds);
+        // One that repeats or reflects is written with its stops repeated.
+        let (gradient, geom) = match g.gradient.padded_over(&geom, area) {
+            Some(padded) => (Cow::Owned(padded.gradient), padded.geom),
+            None => (g.gradient.unrolled(), geom),
+        };
+        let lengths = match gradient.kind {
+            GradientKind::Linear | GradientKind::Radial => vec![geom.length()],
+            GradientKind::Diamond => {
+                geom.diamond_quadrants(area).map_or_else(Vec::new, |quadrants| quadrants.iter().map(|(_, q)| q.length()).collect())
+            }
+            _ => return 0,
+        };
+        let stops = gradient.expanded_stops();
+        let segments: Vec<_> = stops.windows(2).filter(|w| w[1].0 > w[0].0).collect();
+        let most = (self.writer.gradient_bands / segments.len().max(1)).max(1);
+        // Spot inks are stepped by their tints, which the stops here don't have.
+        let spots = self.spot_names(&gradient);
+        let tinted =
+            !spots.is_empty() && gradient.stops.windows(2).any(|w| (w[0].tint, &w[0].swatch, w[0].plates) != (w[1].tint, &w[1].swatch, w[1].plates));
+        let bands = |length: f64| {
+            let thinnest = length * power(self.writer.scale) / MIN_GRADIENT_BAND;
+            let of = |w: &&[(f32, Color, f32)]| {
+                // A band for each level the colors go through, of 255.
+                let levels = if tinted { 255 } else { color_levels(&w[0].1, &w[1].1) };
+                let by_size = (f64::from(w[1].0 - w[0].0) * thinnest).ceil().max(1.0) as usize;
+                levels.min(by_size).min(most)
+            };
+            // The padding past each end is a shape too.
+            segments.iter().map(of).fold(2, usize::saturating_add)
+        };
+        let passes = if overprint && self.writer.bands_by_ink {
+            let inks: Vec<_> = stops.iter().map(|(_, c, _)| c.to_cmyk_managed(Intent::default())).collect();
+            let spots = spots.iter().filter(|name| name.as_str() != REGISTRATION).count();
+            ((0..4).filter(|&i| inks.iter().any(|ink| ink[i] > 0.0)).count() + spots).max(1)
+        } else {
+            1
+        };
+        // A band is an object of four points.
+        lengths.into_iter().map(bands).fold(0, usize::saturating_add).saturating_mul(5 * passes)
+    }
+
+    /// The spot swatches that the stops of `gradient` are linked to: all of the document's for one linked
+    /// to Registration, which prints with every ink.
+    fn spot_names(&self, gradient: &Gradient) -> BTreeSet<String> {
+        let linked = || gradient.stops.iter().filter_map(|s| s.swatch.as_deref());
+        let mut names: BTreeSet<String> = linked().filter(|n| self.doc.swatch(n).is_some_and(|w| w.spot)).map(str::to_string).collect();
+        if linked().any(|n| n == REGISTRATION) {
+            names.insert(REGISTRATION.to_string());
+            names.extend(self.doc.spot_ink_names());
+        }
+        names
+    }
+
     /// Take the `points` points of path or compound path `n` for each fill and stroke it is painted
     /// with, or once when it has none, as a clipping path.
     fn shape(&mut self, n: &Node, points: usize) -> bool {
@@ -588,6 +746,8 @@ impl Measure<'_> {
                 }
                 _ => 0,
             };
+            self.scaled |= self.writer.gradient_bands > 0 && matches!(item.paint(), Paint::Gradient(_));
+            let pieces = pieces.saturating_add(self.item_bands(n, item));
             let more = match item {
                 AppearanceItem::Stroke(st) => self.stroke_points(n, st),
                 AppearanceItem::Fill(_) => 0,

@@ -110,6 +110,7 @@ impl<'a> Exporter<'a> {
             pattern_depth: 0,
             tile_work: Default::default(),
             mask_tile_work: Default::default(),
+            nested_mask_tiles: 0,
             left_out: HashSet::new(),
         }
     }
@@ -160,7 +161,11 @@ pub(super) fn in_range(values: &[f64]) -> bool {
 /// Can art spanning `b`, in the space `space` maps into the one `s` draws in, be written: `b`, the
 /// transform of `s` followed by `space`, and `b` through that transform all within [`MAX_COORD`]?
 pub(super) fn writable(s: &Surface, space: Affine, b: Rect) -> bool {
-    let t = ctm(s) * space;
+    writable_through(ctm(s) * space, b)
+}
+
+/// [`writable`] for art drawn under the transform `t`.
+pub(super) fn writable_through(t: Affine, b: Rect) -> bool {
     let to = t.transform_rect_bbox(b);
     in_range(&t.as_coeffs()) && in_range(&[b.x0, b.y0, b.x1, b.y1, to.x0, to.y0, to.x1, to.y1])
 }

@@ -19,7 +19,7 @@ use vectorcraft_doc::{
     SymbolBoxes, TextObject, TextRun,
 };
 use vectorcraft_effects::stroke::{self, WrittenShape};
-use vectorcraft_effects::{TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWork, TileWriter, type_beside_text};
+use vectorcraft_effects::{TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWork, TileWriter, TypeStrokes, type_beside_text};
 use vectorcraft_pdf::CmykImages;
 use vectorcraft_text::PositionedGlyph;
 
@@ -35,7 +35,7 @@ const MAX_FIELD_PX: f64 = 512.0;
 /// Most bands a stepped gradient is drawn with.
 const MAX_STEPS: usize = 1024;
 /// Thinnest band of a stepped gradient (points).
-const MIN_BAND: f64 = 0.25;
+const MIN_BAND: f64 = vectorcraft_effects::MIN_GRADIENT_BAND;
 /// Largest image written (pixels).
 const MAX_IMAGE_PIXELS: u64 = 1 << 26;
 /// Most pairs of contours compared to tell whether a shape's contours overlap.
@@ -1351,15 +1351,19 @@ impl<'a> Scene<'a> {
 
     /// Whether the page has room for `count` tiles of `def`, placed by `paint_xf`
     /// ([`TileWork::reserve_typed`]). Type that a print job's fonts show counts by its text, with the
-    /// outlines that are drawn beside it ([`type_beside_text`]).
+    /// outlines that are drawn beside it ([`type_beside_text`]). Where gradients are stepped fills, each
+    /// of their bands counts ([`Self::bands`]).
     fn tiles_fit(&mut self, def: &PatternDef, paint_xf: Affine, count: usize) -> bool {
         let doc = self.doc;
         let writer = TileWriter {
             type_outlines: self.fonts.is_none(),
+            type_strokes: TypeStrokes::InType,
             trimmed_outlines: true,
             clipped_strokes: true,
             conic_wedges: CONIC_WEDGE_COUNT,
             diamond_quadrants: true,
+            gradient_bands: if self.smooth_gradients() { 0 } else { MAX_STEPS },
+            bands_by_ink: self.in_rip,
             ..TileWriter::default()
         }
         .drawn_under(self.placed * paint_xf);
@@ -2145,6 +2149,11 @@ impl<'a> Scene<'a> {
         self.keep_below = keep;
     }
 
+    /// Whether linear, radial and diamond gradients are written as smooth shadings, else as stepped fills.
+    fn smooth_gradients(&self) -> bool {
+        self.o.level == Level::Three && !self.o.compatible_gradients
+    }
+
     /// [`Self::gradient`] placed as `geom`, with its stops `stops` in `space`.
     fn gradient_in(
         &mut self,
@@ -2161,7 +2170,7 @@ impl<'a> Scene<'a> {
             }
             return;
         }
-        let smooth = self.o.level == Level::Three && !self.o.compatible_gradients;
+        let smooth = self.smooth_gradients();
         let spans = if g.gradient.kind == GradientKind::Conic { None } else { self.inked_spans(space, stops, smooth) };
         match g.gradient.kind {
             GradientKind::Conic => self.conic_steps(geom, area, space, stops, &g.gradient),

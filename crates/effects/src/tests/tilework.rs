@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, PathData, Rect, shapes};
-use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{
     Appearance, CharStyle, Dash, Document, InlineArt, Node, NodeId, NodeKind, OpacityMask, PatternDef, RepeatKind, RepeatSpec, StrokeAlign,
     StrokeGradientMode, StrokeLayer, Symbol, TextObject, TextRun, pattern::MAX_TILE_WORK,
@@ -447,4 +447,153 @@ fn tiles_are_reserved_whole_or_not_at_all() {
     assert!(!work.reserve(&doc, &def, 1, plain, &mut brush));
     work.give_back(10);
     assert!(work.reserve(&doc, &def, 1, plain, &mut brush));
+}
+
+/// Patterns with one name in two documents, such as a document and one placed in it, are measured apart.
+#[test]
+fn patterns_of_one_name_in_two_documents_are_measured_apart() {
+    let docs = [Document::new(100.0, 100.0), Document::new(100.0, 100.0)];
+    let defs = [tile("p", square(red(), Paint::None)), tile("p", square(red(), red()))];
+    let mut work = TileWork::with_limit(100);
+    let mut left = vec![];
+    for (doc, def) in docs.iter().zip(&defs).chain(docs.iter().zip(&defs)) {
+        assert!(work.reserve(doc, def, 1, TileWriter::default(), &mut |_, _, _| None));
+        left.push(work.left());
+    }
+    assert_eq!(left, [94, 84, 78, 68]);
+}
+
+/// The fills and strokes of a group count as they are written on its members' shapes: a dashed stroke
+/// as the outline of its dashes, and a brushed one as the brush's art.
+#[test]
+fn a_tile_counts_the_strokes_of_a_group_as_they_are_written() {
+    let doc = Document::new(100.0, 100.0);
+    let group = |edit: &dyn Fn(&mut StrokeLayer)| {
+        let mut stroke = StrokeLayer::new(red(), 1.0);
+        edit(&mut stroke);
+        let mut group = Node::group(NodeId(2), vec![Arc::new(square(Paint::None, Paint::None))]);
+        group.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() }.into();
+        group
+    };
+    let outlined = TileWriter { stroke_outlines: true, ..TileWriter::default() };
+    let dashed = group(&|st| st.dash = Some(Dash { pattern: vec![1.0, 1.0], offset: 0.0, align_corners: false }));
+    // The tile, the group and its member take seven, and the stroke's object one.
+    assert_eq!(size(&doc, dashed.clone(), TileWriter::default()), 12);
+    assert!(size(&doc, dashed, outlined) >= 8 + 80, "twenty dashes of four points");
+    let brushed = group(&|st| st.brush = Some("Three".into()));
+    assert!(size(&doc, brushed, TileWriter::default()) >= 7 + 15, "the brush's three squares");
+}
+
+/// The strokes of characters that the type's transform stretches count as the writer of outlined type
+/// writes them: at the size they are drawn at, or as strokes in the type's space.
+#[test]
+fn a_tile_counts_the_strokes_of_stretched_characters_at_the_size_they_are_drawn() {
+    let doc = Document::new(100.0, 100.0);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let shaded = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let of = |stroke: &Paint, type_strokes: TypeStrokes, scale: f64| {
+        let style = CharStyle { fill: red(), stroke: stroke.clone(), stroke_width: 1.0, ..CharStyle::default() };
+        let mut t = TextObject::point(kurbo::Point::ZERO, "gab", style);
+        t.xf = Affine::scale_non_uniform(2.0 * scale, scale);
+        let n = Node::new(NodeId(5), NodeKind::Text(Box::new(t)));
+        size(&doc, n, TileWriter { type_outlines: true, type_strokes, ..TileWriter::default() })
+    };
+    for (name, stroke, strokes) in [("outlined", red(), TypeStrokes::Outlined), ("a gradient", shaded, TypeStrokes::InType)] {
+        let (large, small) = (of(&stroke, strokes, 128.0), of(&stroke, strokes, 1.0));
+        assert!(large > small, "{name}: {large} and {small}");
+    }
+    assert_eq!(of(&red(), TypeStrokes::InType, 128.0), of(&red(), TypeStrokes::InType, 1.0), "a plain line at any size");
+}
+
+/// A gradient that a writer steps counts the bands it is written in, which are more the larger it is
+/// drawn, up to the most the writer writes.
+#[test]
+fn a_tile_counts_the_bands_of_a_stepped_gradient() {
+    let doc = Document::new(100.0, 100.0);
+    let shaded = |kind: GradientKind, end: Color| {
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, end)];
+        square(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(kind, stops)))), Paint::None)
+    };
+    let at = |n: Node, gradient_bands: usize, scale: f64| {
+        size(&doc, n, TileWriter { gradient_bands, ..TileWriter::default() }.drawn_under(Affine::scale(scale)))
+    };
+    for kind in [GradientKind::Linear, GradientKind::Radial] {
+        let of = |bands: usize, scale: f64| at(shaded(kind, Color::WHITE), bands, scale);
+        assert_eq!(of(0, 1.0), 6, "{kind:?}, smooth");
+        // Eight bands and the padding at both ends, each an object of four points.
+        assert_eq!(of(8, 1.0), 6 + 10 * 5, "{kind:?}");
+        let (small, large) = (of(1024, 1.0), of(1024, 1000.0));
+        assert!(large > small, "{kind:?}: {small} and {large}");
+        assert_eq!(large, 6 + 257 * 5, "{kind:?}: a band for each of 255 levels");
+        assert!(of(1024, 0.05) < small, "{kind:?}: fewer where the tile is drawn small");
+    }
+    let near = Color::rgb(0.02, 0.02, 0.02);
+    assert!(at(shaded(GradientKind::Linear, near), 1024, 1000.0) < 6 + 50 * 5, "colors a few levels apart");
+    // One budget measures such a tile at each scale it is drawn at.
+    let (mut work, def) = (TileWork::with_limit(100_000), tile("p", shaded(GradientKind::Linear, Color::WHITE)));
+    let mut taken = vec![];
+    for scale in [1.0, 0.05] {
+        let before = work.left();
+        let writer = TileWriter { gradient_bands: 1024, ..TileWriter::default() }.drawn_under(Affine::scale(scale));
+        assert!(work.reserve(&doc, &def, 1, writer, &mut |_, _, _| None));
+        taken.push(before - work.left());
+    }
+    assert!(taken[1] < taken[0], "{taken:?}");
+    assert_eq!(at(shaded(GradientKind::Linear, Color::BLACK), 1024, 1000.0), 6 + 3 * 5, "one color");
+    assert_eq!(at(shaded(GradientKind::Diamond, Color::WHITE), 8, 1.0), 6 + 4 * 10 * 5, "four quadrants");
+    assert_eq!(at(shaded(GradientKind::Conic, Color::WHITE), 8, 1.0), 6, "a kind without bands");
+}
+
+/// The bands of a stepped gradient are those of the box it is fitted to: a stroke's own, and for
+/// characters the whole type's. Each slice of a gradient along or across a stroke has bands too.
+#[test]
+fn the_bands_of_strokes_and_characters_count_where_their_gradients_run() {
+    let doc = Document::new(100.0, 100.0);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let shaded = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let mut bp = BezPath::new();
+    bp.move_to((0.0, 0.0));
+    bp.line_to((0.0, 10.0));
+    let line = |mode: StrokeGradientMode, gradient_bands: usize| {
+        let mut n = Node::path(NodeId(1), PathData::from_bezpath(&bp), Appearance::basic(Paint::None, shaded.clone(), 20.0));
+        n.appearance.stroke_mut().unwrap().gradient_mode = mode;
+        size(&doc, n, TileWriter { gradient_bands, clipped_strokes: true, ..TileWriter::default() })
+    };
+    assert!(line(StrokeGradientMode::Within, 1024) > 60 * 5, "twenty points across a line without a width of its own");
+    for mode in [StrokeGradientMode::Along, StrokeGradientMode::Across] {
+        assert!(line(mode, 1024) > line(mode, 0), "{mode:?}");
+    }
+    let style = CharStyle { fill: shaded.clone(), ..CharStyle::default() };
+    let mut t = TextObject::point(kurbo::Point::ZERO, "", style.clone());
+    t.runs = vec![TextRun { text: "g".into(), style, inline: None }; 10];
+    t.xf = Affine::scale_non_uniform(1.0, 2.0);
+    let n = Node::new(NodeId(5), NodeKind::Text(Box::new(t)));
+    let writer = TileWriter { type_outlines: true, type_strokes: TypeStrokes::InType, gradient_bands: 1024, ..TileWriter::default() };
+    assert!(size(&doc, n, writer) > 10 * 100 * 5, "each run in the bands of the whole line");
+}
+
+/// The bands between tints of a spot ink count though its color looks the same, those between global
+/// process colors as between any others, and an overprinting gradient's once for each ink where the
+/// writer writes them so.
+#[test]
+fn the_bands_of_a_stepped_gradient_count_its_inks() {
+    let mut doc = Document::new(100.0, 100.0);
+    for (name, spot) in [("White Ink", true), ("Process", false)] {
+        doc.swatches.push(Swatch { name: name.into(), paint: Paint::solid(Color::WHITE), global: true, spot });
+    }
+    let of = |swatch: Option<&str>, [start, end]: [Color; 2], overprint: bool, writer: TileWriter| {
+        let stop = |offset: f32, color: Color| GradientStop { swatch: swatch.map(str::to_string), tint: offset, ..GradientStop::new(offset, color) };
+        let gradient = Gradient::new(GradientKind::Linear, vec![stop(0.0, start), stop(1.0, end)]);
+        let mut n = square(Paint::Gradient(Box::new(GradientPaint::new(gradient))), Paint::None);
+        n.appearance.fill_mut().unwrap().overprint = overprint;
+        size(&doc, n, writer.drawn_under(Affine::scale(1000.0)))
+    };
+    let stepped = |gradient_bands: usize| TileWriter { gradient_bands, ..TileWriter::default() };
+    let white = [Color::WHITE; 2];
+    assert_eq!(of(Some("White Ink"), white, false, stepped(1024)), 6 + 257 * 5);
+    assert_eq!(of(Some("Process"), white, false, stepped(1024)), 6 + 3 * 5);
+    let inks = [Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 1.0, 0.0, 0.0)];
+    let by_ink = TileWriter { bands_by_ink: true, ..stepped(8) };
+    assert_eq!(of(None, inks, false, by_ink), 6 + 10 * 5);
+    assert_eq!(of(None, inks, true, by_ink), 6 + 2 * 10 * 5, "cyan and magenta");
 }

@@ -13,7 +13,7 @@ use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMA
 use crate::gradient_key::gradient_key;
 use crate::scene::{PATTERN_TILES, colorized_coverage};
 use vectorcraft_doc::PatternDef;
-use vectorcraft_effects::{DashPen, TILES_TOO_DETAILED, TileWork, TileWriter, TypePieces};
+use vectorcraft_effects::{DashPen, TILES_TOO_DETAILED, TileWork, TileWriter, TypePieces, TypeStrokes, type_as_outlines};
 
 #[cfg(test)]
 thread_local! {
@@ -733,7 +733,8 @@ impl<'a> Writer<'a> {
     /// ([`TileWork::reserve_typed`]). A brushed stroke is written as its outline, so it has no pieces
     /// to count, and so is every stroke in a tile that is stretched or slanted
     /// ([`Self::direct_stroke`]) and one whose dashes a file can't list ([`ai_ops::dash_fits`]). So is
-    /// type that a text object can't hold ([`Self::text`]).
+    /// type that a text object can't hold ([`Self::text`]), with its characters' strokes made for the
+    /// size they are drawn at ([`Self::run_art`]).
     fn tiles_fit(&mut self, def: &PatternDef, paint_xf: Affine, count: usize) -> bool {
         let placed = self.to_art * paint_xf;
         let writer = TileWriter {
@@ -742,6 +743,7 @@ impl<'a> Writer<'a> {
             dash_pen: Some(DashPen::Repeating(ai_ops::DASH_LIST)),
             hidden: self.in_hidden || !matches!(self.hidden, HiddenObjects::Omit),
             type_outlines: self.outline_text,
+            type_strokes: TypeStrokes::Outlined,
             conic_wedges: CONIC_WEDGES,
             diamond_quadrants: true,
             ..TileWriter::default()
@@ -749,7 +751,7 @@ impl<'a> Writer<'a> {
         .drawn_under(placed);
         let doc = self.doc;
         self.tile_work.reserve_typed(doc, def, count, writer, &mut |_, _, _| None, &mut |n, t| {
-            if writable(doc, t) { n.type_path_shape() } else { vectorcraft_effects::outline_text(n) }.map(TypePieces::from)
+            if writable(doc, t) { n.type_path_shape().map(TypePieces::from) } else { type_as_outlines(n, t, writer.type_strokes) }
         })
     }
 

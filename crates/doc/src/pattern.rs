@@ -911,16 +911,16 @@ fn has_area(path: &BezPath) -> bool {
 pub const MAX_TILE_WORK: usize = 10_000_000;
 
 /// The objects, anchor points, mesh points and bytes of text `n` holds, with the art of its opacity
-/// masks.
+/// masks, the paths its objects keep (the frame or path of type, the spine of a blend, the shape of an
+/// envelope) and its Intertwine areas.
 pub fn art_size(n: &Node) -> usize {
-    let own = match &n.kind {
-        NodeKind::Path { path, .. } => path.subpaths.iter().map(|s| s.anchors.len()).fold(0, usize::saturating_add),
-        NodeKind::Mesh(m) => m.points.len(),
+    let text = match &n.kind {
         NodeKind::Text(t) => t.runs.iter().map(|r| r.text.len()).fold(0, usize::saturating_add),
         _ => 0,
     };
+    let areas = crate::intertwine::tier_areas(n).map(|(_, area)| area.anchor_count()).fold(0, usize::saturating_add);
     let mask = n.extras().mask.as_deref().map_or(0, |m| art_size(&m.art));
-    let own = own.saturating_add(mask).saturating_add(1);
+    let own = [n.own_anchors(), text, areas, mask].into_iter().fold(1, usize::saturating_add);
     n.children().into_iter().flatten().map(|c| art_size(c)).fold(own, usize::saturating_add)
 }
 
@@ -5946,6 +5946,59 @@ mod tests {
         assert_eq!(def.offsets_covering(Rect::new(0.0, 0.0, 1010.0, 10.0)).len(), 101);
         assert_eq!(def.instances_in_for_warp(Affine::IDENTITY, Rect::new(0.0, 0.0, 1010.0, 10.0)), None);
         assert!(def.instances_in_for_warp(Affine::IDENTITY, Rect::new(0.0, 0.0, 20.0, 10.0)).is_some_and(|tiles| tiles.len() == 2));
+    }
+
+    /// The paths that objects of other kinds keep count toward the detail of a tile as a path's own do:
+    /// each copy of an object holds them too.
+    #[test]
+    fn a_tiles_detail_counts_the_paths_its_objects_keep() {
+        use crate::{BlendSpec, CharStyle, EnvelopeKind, LiveShape, TextKind, TextObject};
+        let line = |points: u32| {
+            let points: Vec<Point> = (0..points).map(|i| Point::new(f64::from(i) / 1e4, 5.0)).collect();
+            craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false))
+        };
+        let text = |kind: Option<TextKind>| {
+            let mut t = TextObject::point(Point::ZERO, "A", CharStyle::default());
+            t.kind = kind.unwrap_or(t.kind);
+            Node::new(NodeId(1), NodeKind::Text(Box::new(t)))
+        };
+        assert_eq!(art_size(&text(None)), 2, "the type and its one byte");
+        // The type, its one byte and the frame's points: 100 tiles hold exactly the limit.
+        let mut def = PatternDef::new("p", vec![Arc::new(text(Some(TextKind::Area { frame: line(99_998) })))]);
+        def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        assert_eq!(art_size(&def.art[0]), 100_000);
+        assert!(def.copies_fit(100) && !def.copies_fit(101));
+        assert_eq!(art_size(&text(Some(TextKind::OnPath { path: line(7), start: 0.0, end: None }))), 2 + 7);
+
+        let square = || (*sq(0.0, 0.0, 10.0)).clone();
+        let plain = art_size(&square());
+        assert_eq!(plain, 5);
+        let mut live = square();
+        let NodeKind::Path { live: shape, .. } = &mut live.kind else { panic!("expected a path") };
+        *shape = Some(Box::new(LiveShape::Path { base: line(7), radii: vec![], kinds: vec![], radii_relative: false }));
+        assert_eq!(art_size(&live), plain + 7, "the uncut outline of a live path");
+        let mut woven = square();
+        woven.extras_mut().intertwine = Some(Box::new(line(7)));
+        woven.extras_mut().intertwine_tiers = vec![line(3)];
+        assert_eq!(art_size(&woven), plain + 7 + 3, "the Intertwine areas");
+
+        let children = vec![Arc::new(square()), Arc::new(square())];
+        let spec = BlendSpec { spine: Some(line(7)), ..Default::default() };
+        let blend = Node::new(NodeId(2), NodeKind::Blend { children, spec: Box::new(spec) });
+        assert_eq!(art_size(&blend), 1 + 7 + 2 * plain, "the spine of a blend");
+        let envelope = |kind: EnvelopeKind| {
+            let kind = NodeKind::Envelope {
+                content: vec![Arc::new(square())],
+                kind: Box::new(kind),
+                frame: Box::new(Affine::IDENTITY),
+                options: Default::default(),
+                fidelity: 50.0,
+                editing: false,
+            };
+            art_size(&Node::new(NodeId(3), kind))
+        };
+        assert_eq!(envelope(EnvelopeKind::TopObject { path: line(7), corners: None }), 1 + 7 + plain);
+        assert_eq!(envelope(EnvelopeKind::Mesh { rows: 1, cols: 1, points: vec![Point::ZERO; 4], handles: vec![] }), 1 + 4 + plain);
     }
 
     /// The paint that stands in for a pattern is the first one its art shows; art that paints
