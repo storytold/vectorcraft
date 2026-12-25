@@ -16,7 +16,7 @@ use craft_geom::{Affine, BezPath, PathData, Point, Rect, SubPath, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::freeform::spread_scale;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
-use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
+use vectorcraft_doc::appearance::{AppearanceItem, FillLayer, StrokeLayer};
 use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_doc::pattern::{PatternDef, place_art};
 use vectorcraft_doc::swatches::walk_with_masks;
@@ -29,8 +29,12 @@ use super::effectcmd::{
 };
 use super::menucmds::{run_raw, squash};
 use super::object::as_clipping_path;
-use super::pathops::{assemble, node_path, outlinable, replace_leaves, styled_copy, try_outline_strokes, with_transparency, with_trim_param};
+use super::pathops::{
+    assemble, node_path, outlinable, replace_leaves, stroke_brush, styled_copy, try_outline_strokes, with_transparency, with_trim_param,
+};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_selection, number_or, switch_or, text_param};
+
+pub(crate) use vectorcraft_render::effects::is_id_seeded as seeded;
 
 const C: &str = "object.expand";
 /// Expand Gradient To → Specify … Objects: the default and the most.
@@ -51,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand…",
             ["Object"],
             None,
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry), object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances), type → outlines (its own fills and strokes on paths of its whole outline, which Fill and Stroke expand; Expand fails and changes nothing if a perspective type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or if the art of an inline graphic they reshape can't be made in full), live shapes → paths, effects baked, blends → groups of their steps, including blends inside generated steps (too many generated objects fail the entire Expand), repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), gradient meshes → groups of flat-colored pieces in their place (as object.mesh.expand), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches and images joining the document. With Object on and Stroke off, Expand fails if a stroke too complex to outline or a geometry effect that can't be applied in full stops Expand Appearance and no other step changes the art. Expand fails and changes nothing if an envelope's content has a geometry effect that can't be applied in full), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object. A pattern fill stays a pattern fill when placing its tiles needs the outline of a stroke that is too complex to outline. A path whose geometry effects can't be applied in full keeps its gradient and pattern fills, with a warning, or an error when nothing else changes), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included; with Stroke on, Expand fails and changes nothing if a path's stroke is too complex to outline or a geometry effect on a path with strokes can't be applied in full), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked → {ids, linkedSampledSymbols?, warning? (a stroke outline was too complex to trim, from Expand Appearance, fills left because a geometry effect could not be applied in full, or sampled symbol copies stayed linked)}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry), object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances, and so does an instance that is a clipping path or in one, where it adds nothing to the region: one in an envelope there stays undistorted, and a repeat's copies with sampled colors stay linked), type → outlines (its own fills and strokes on paths of its whole outline, which Fill and Stroke expand; Expand fails and changes nothing if a perspective type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or if the art of an inline graphic they reshape can't be made in full), live shapes → paths, effects baked, blends → groups of their steps, including blends inside generated steps (too many generated objects fail the entire Expand), repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), gradient meshes → groups of flat-colored pieces in their place (as object.mesh.expand), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches and images joining the document (in a clipping path, clipped to their frames, by which the path keeps clipping). With Object on and Stroke off, Expand fails if a stroke too complex to outline or a geometry effect that can't be applied in full stops Expand Appearance and no other step changes the art. Expand fails and changes nothing if an envelope's content has a geometry effect that can't be applied in full), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object. A pattern fill stays a pattern fill when placing its tiles needs the outline of a stroke that is too complex to outline. A path whose geometry effects can't be applied in full keeps its gradient and pattern fills, with a warning, or an error when nothing else changes), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included; with Stroke on, Expand fails and changes nothing if a path's stroke is too complex to outline or a geometry effect on a path with strokes can't be applied in full), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked → {ids, linkedSampledSymbols?, warning? (a stroke outline was too complex to trim, from Expand Appearance, fills left because a geometry effect could not be applied in full, or sampled symbol copies stayed linked)}",
             has_selection,
             expand
         ),
@@ -825,7 +829,7 @@ fn expand_piece_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node
             continue;
         };
         if !rest.is_empty() {
-            parts.push(styled_copy(d, l, std::mem::take(&mut rest)));
+            parts.push(unexpanded_copy(d, l, std::mem::take(&mut rest)));
         }
         parts.push(art);
         expanded = true;
@@ -834,7 +838,7 @@ fn expand_piece_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node
         return None;
     }
     if !rest.is_empty() {
-        parts.push(styled_copy(d, l, rest));
+        parts.push(unexpanded_copy(d, l, rest));
     }
     assemble(d, l, parts)
 }
@@ -874,7 +878,7 @@ fn gradient_art(d: &mut Document, l: &Node, path: &PathData, bounds: Rect, f: &F
         Node::new(d.alloc_id(), NodeKind::Group { children, clip: true })
     };
     let mut art = with_transparency(d, art, f.opacity, f.blend);
-    art.appearance.effects = fill_effects(f);
+    art.appearance.effects = fill_effects(l, f);
     Some(art)
 }
 
@@ -942,7 +946,7 @@ pub(crate) fn reshaped(doc: &Document, l: &Node) -> Option<Node> {
     // moved it.
     carry.hide_skipped(&mut m.appearance.effects);
     vectorcraft_render::effects::follow_items(&mut m);
-    m.appearance.effects = without_geometry(&m.appearance.effects);
+    m.appearance.effects = without_geometry(&m.appearance.effects, l.id.0);
     Some(m)
 }
 
@@ -985,11 +989,30 @@ fn with_path(l: &Node, path: PathData) -> Node {
     m
 }
 
-/// The effects of fill `f` that stay on its expanded art: all but its geometry effects, which
-/// shape the outline it paints ([`fill_shape`]), with each raster effect following the Transform
-/// effects after it ([`without_geometry`](vectorcraft_render::effects::without_geometry)).
-fn fill_effects(f: &FillLayer) -> Vec<vectorcraft_doc::Effect> {
-    vectorcraft_render::effects::without_geometry(&f.effects)
+/// Fills and strokes `items` of path `l` that stay beside its expanded fills, on a copy of the path
+/// ([`styled_copy`]). When a Transform effect of theirs has Random on, their geometry effects are
+/// applied first: the effect takes its shares from the id of `l`, and the copy gets a new one.
+/// Strokes stay strokes, those of no weight too: their effects can still draw. The pieces of a path
+/// do not knock each other out: Knockout Group acts on a group's members.
+fn unexpanded_copy(d: &mut Document, l: &Node, items: Vec<AppearanceItem>) -> Node {
+    let random = items.iter().any(|i| i.effects().iter().any(seeded));
+    let copy = styled_copy(d, l, items);
+    if !random {
+        return copy;
+    }
+    let mut own = copy.clone();
+    own.id = l.id;
+    match vectorcraft_render::effects::bake_whole_appearance(Some(&*d), &own) {
+        Some(baked) => d.reid(&Node { knockout: vectorcraft_doc::Knockout::Off, ..baked }),
+        None => copy,
+    }
+}
+
+/// The effects of fill `f` of path `l` that stay on its expanded art: all but its geometry effects,
+/// which shape the outline it paints ([`fill_shape`]), with each raster effect following the
+/// Transform effects after it ([`without_geometry`](vectorcraft_render::effects::without_geometry)).
+fn fill_effects(l: &Node, f: &FillLayer) -> Vec<vectorcraft_doc::Effect> {
+    vectorcraft_render::effects::without_geometry(&f.effects, l.id.0)
 }
 
 /// Replace every pattern fill of the selected paths by the tiles it paints (see [`expand_patterns`]).
@@ -1137,7 +1160,7 @@ fn fresh_ids(d: &mut Document, n: &mut Node) {
     n.remap_blend_child_ids(|n| {
         for c in n.children_mut().into_iter().flatten() {
             let c = Arc::make_mut(c);
-            c.id = d.alloc_id();
+            d.set_fresh_id(c);
             fresh_ids(d, c);
         }
     });
@@ -1257,7 +1280,11 @@ fn transparent_image(d: &Document, n: &Node, keys: &BTreeSet<String>, colorize: 
     let on = on || blended(n);
     match &n.kind {
         NodeKind::Image(im) => {
-            on || keys.contains(&im.key) || keys.contains(&d.shown_image(n, im).key) || (n.extras().colorize.is_some() && colorize(d, n))
+            let shown = d.shown_image(n, im);
+            let colorized = n.extras().colorize.is_some() && d.image_blob(&shown).is_none_or(vectorcraft_doc::ImageBlob::takes_colorize);
+            let counted = n.extras().colorize.is_some() && colorize(d, n);
+            // A colorized image that `colorize` leaves out is written in its color.
+            on || counted || (!colorized && (keys.contains(&im.key) || keys.contains(&shown.key)))
         }
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
             (n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) && (on || n.shows_transparency_with(&|c| colorize(d, c))))
@@ -1346,7 +1373,7 @@ fn expand_piece_patterns(d: &mut Document, l: &Node, which: impl Fn(&Document, &
         };
         left -= art.count_with_masks();
         if !rest.is_empty() {
-            parts.push(styled_copy(d, l, std::mem::take(&mut rest)));
+            parts.push(unexpanded_copy(d, l, std::mem::take(&mut rest)));
         }
         parts.push(art);
         expanded = true;
@@ -1355,7 +1382,7 @@ fn expand_piece_patterns(d: &mut Document, l: &Node, which: impl Fn(&Document, &
         return None;
     }
     if !rest.is_empty() {
-        parts.push(styled_copy(d, l, rest));
+        parts.push(unexpanded_copy(d, l, rest));
     }
     assemble(d, l, parts)
 }
@@ -1435,7 +1462,7 @@ fn random_brushes_baked<'a>(
     brushes: &[vectorcraft_brush::Brush],
     def: std::borrow::Cow<'a, PatternDef>,
 ) -> Option<std::borrow::Cow<'a, PatternDef>> {
-    if !def.art.iter().any(|a| has_random_brush(brushes, a)) {
+    if !def.art.iter().any(|a| has_random_brush(d, brushes, a)) {
         return Some(def);
     }
     let mut def = def.into_owned();
@@ -1443,14 +1470,14 @@ fn random_brushes_baked<'a>(
     Some(std::borrow::Cow::Owned(def))
 }
 
-/// Does brush `name` of `brushes`, with the stroke's own brush settings `options`, draw different
+/// Does the brush of `st` ([`stroke_brush`]), with the stroke's own brush settings, draw different
 /// art for different points: a calligraphic or scatter brush with Random variation, or a bristle
 /// brush?
-fn draws_random_art(brushes: &[vectorcraft_brush::Brush], name: &str, options: &serde_json::Map<String, Value>) -> bool {
+fn draws_random_art(d: &Document, brushes: &[vectorcraft_brush::Brush], st: &StrokeLayer) -> bool {
     use vectorcraft_brush::{BrushKind, Variation};
-    let Some(brush) = brushes.iter().find(|b| b.name == name) else { return false };
-    let edited = if options.is_empty() { None } else { brush.with_stroke_options(options).ok() };
-    let b = edited.as_ref().unwrap_or(brush);
+    let Some(brush) = stroke_brush(d, brushes, st) else { return false };
+    let edited = if st.brush_options.is_empty() { None } else { brush.with_stroke_options(&st.brush_options).ok() };
+    let b = edited.as_ref().unwrap_or(&brush);
     match &b.kind {
         BrushKind::Calligraphic(c) => c.modes().contains(&Variation::Random),
         BrushKind::Scatter(s) => s.modes().contains(&Variation::Random),
@@ -1460,29 +1487,27 @@ fn draws_random_art(brushes: &[vectorcraft_brush::Brush], name: &str, options: &
 }
 
 /// Is `n` a path with a visible stroke whose brush varies at random ([`draws_random_art`])?
-fn random_brushed(brushes: &[vectorcraft_brush::Brush], n: &Node) -> bool {
-    let random = |st: &vectorcraft_doc::appearance::StrokeLayer| {
-        st.visible && st.brush.as_deref().is_some_and(|b| draws_random_art(brushes, b, &st.brush_options))
-    };
+fn random_brushed(d: &Document, brushes: &[vectorcraft_brush::Brush], n: &Node) -> bool {
+    let random = |st: &StrokeLayer| st.visible && draws_random_art(d, brushes, st);
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
         && n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if random(st)))
 }
 
 /// Does `n`, something in it or one of their opacity masks have a stroke whose brush varies at
 /// random ([`random_brushed`])?
-fn has_random_brush(brushes: &[vectorcraft_brush::Brush], n: &Node) -> bool {
-    random_brushed(brushes, n)
-        || n.extras().mask.as_ref().is_some_and(|m| has_random_brush(brushes, &m.art))
-        || (!matches!(n.kind, NodeKind::Compound { .. }) && n.children().is_some_and(|c| c.iter().any(|c| has_random_brush(brushes, c))))
+fn has_random_brush(d: &Document, brushes: &[vectorcraft_brush::Brush], n: &Node) -> bool {
+    random_brushed(d, brushes, n)
+        || n.extras().mask.as_ref().is_some_and(|m| has_random_brush(d, brushes, &m.art))
+        || (!matches!(n.kind, NodeKind::Compound { .. }) && n.children().is_some_and(|c| c.iter().any(|c| has_random_brush(d, brushes, c))))
 }
 
 /// `n` with the paths in it whose brush varies at random [`prepared`] ([`random_brushes_baked`]).
 /// `None` when a stroke cannot be outlined.
 fn bake_random_brushes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &Node) -> Option<Node> {
-    if !has_random_brush(brushes, n) {
+    if !has_random_brush(d, brushes, n) {
         return Some(n.clone());
     }
-    if random_brushed(brushes, n) {
+    if random_brushed(d, brushes, n) {
         return prepared(d, brushes, n);
     }
     let mut n = n.clone();
@@ -1518,11 +1543,6 @@ fn moves_only(a: Affine) -> bool {
     let [m0, m1, m2, m3, _, _] = a.as_coeffs();
     let eps = 1e-9;
     (m0 - 1.0).abs() <= eps && m1.abs() <= eps && m2.abs() <= eps && (m3 - 1.0).abs() <= eps
-}
-
-/// Is `e` a visible Transform effect with Random on (which takes its seed from the object's id)?
-pub(crate) fn seeded(e: &vectorcraft_doc::Effect) -> bool {
-    e.visible && e.id == "distort.transform" && vectorcraft_render::effects::flag(&e.params, "random", false)
 }
 
 /// Does `n` have a visible Transform effect with Random on, its own or a fill's or stroke's?
@@ -1650,7 +1670,7 @@ fn tile_art(d: &mut Document, l: &Node, f: &FillLayer, tiles: &[Node]) -> Option
     let mut art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
     art.isolate = true;
     let mut art = with_transparency(d, art, f.opacity, f.blend);
-    art.appearance.effects = fill_effects(f);
+    art.appearance.effects = fill_effects(l, f);
     Some(art)
 }
 
@@ -1769,9 +1789,14 @@ fn breaks(g: &Gradient, t0: f64, t1: f64, max_gap: f64) -> Vec<(f64, (Color, f32
     let mut v = vec![at(t0)];
     // A Perceptual gradient, or one mixed around the hue wheel, curves between its stops: the mesh
     // takes a column at each of the stops its expansion adds, so the linear mix between columns
-    // follows that curve.
-    if !g.method.is_classic() {
-        v.extend(g.expanded().map(|(o, ..)| f64::from(o)).filter(|o| *o > t0 && *o < t1).map(at));
+    // follows that curve. The gradient's own stops are added below, and its midpoints are among
+    // the curve's stops.
+    let classic = g.method.is_classic();
+    if !classic {
+        let mut own: Vec<f32> = g.stops.iter().map(|s| s.offset).collect();
+        own.sort_by(f32::total_cmp);
+        let between = |o: &f32| own.binary_search_by(|s| s.total_cmp(o)).is_err();
+        v.extend(g.expanded().map(|(o, ..)| o).filter(between).map(f64::from).filter(|o| *o > t0 && *o < t1).map(at));
     }
     for (i, s) in g.stops.iter().enumerate() {
         let o = s.offset as f64;
@@ -1779,9 +1804,10 @@ fn breaks(g: &Gradient, t0: f64, t1: f64, max_gap: f64) -> Vec<(f64, (Color, f32
             v.push((o, (s.color, s.opacity)));
         }
         if let Some(n) = g.stops.get(i + 1)
+            && classic
             && (s.midpoint - 0.5).abs() > 1e-3
         {
-            let m = (s.offset + (n.offset - s.offset) * s.midpoint) as f64;
+            let m = f64::from(s.half_mix_offset(n));
             if m > t0 && m < t1 {
                 v.push(at(m));
             }

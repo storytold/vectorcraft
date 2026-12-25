@@ -1,0 +1,171 @@
+//! Files a person picked for a plug-in run ([`crate::cmd::plugin_files`]): only the run they were
+//! handed to reads them, once. The test filters return the contents of their first file, so a file
+//! holding a filter's output shows in the document that the run read it.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use vectorcraft_plugins::picked::PickedFiles;
+use vectorcraft_plugins::{registry, wat as tpl};
+
+use crate::cmd::plugin::{FilterRun, command_id};
+use crate::*;
+
+const TRIANGLE: &str = r#"{"objects":[{"path":{"subpaths":[{"anchors":[{"p":[0,0]},{"p":[30,0]},{"p":[15,20]}]}]}}]}"#;
+const NOTHING: &str = r#"{"objects":[]}"#;
+const ART: &str = r#"{"art":{"type":"file","label":"Art"}}"#;
+
+/// A file of a test's own, removed when the test ends.
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new(id: &str, contents: &str) -> Temp {
+        let path = std::env::temp_dir().join(format!("vc-{id}-{}.json", std::process::id()));
+        std::fs::write(&path, contents).unwrap();
+        Temp(path)
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A session with an empty document and filter `id`, which reads files for its parameter `art` and
+/// for the one of its command Load.
+fn session(id: &str) -> Session {
+    let mut s = Session::new();
+    s.allow_plugin_grants_from_requests();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    install(&mut s, id, "1");
+    s
+}
+
+fn install(s: &mut Session, id: &str, version: &str) {
+    let grant = json!(["doc.read", "doc.write", "files.read"]);
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Reader","version":"{version}","kind":"filter","api":8,"permissions":{grant},"params":{ART},"commands":[{{"id":"load","label":"Load","params":{ART}}}]}}"#
+    );
+    let wasm = wat::parse_str(tpl::returning_file(&manifest, "", 4096, NOTHING)).unwrap();
+    let data = vectorcraft_format::base64_encode(&wasm);
+    s.execute("plugin.install", &json!({"dataBase64": data, "grant": grant, "replace": true})).unwrap();
+}
+
+/// `file`, picked for parameter `art` of the installed plug-in `id`.
+fn picked(s: &Session, id: &str, file: &Temp) -> Arc<PickedFiles> {
+    let plugin = registry::get(id).unwrap();
+    let file = Arc::new(s.open_plugin_file(&file.0).unwrap());
+    Arc::new(PickedFiles::new(&plugin, plugin.manifest(), vec![("art".to_string(), file)]).unwrap())
+}
+
+fn steps(s: &Session) -> usize {
+    s.doc().unwrap().history.undo.len()
+}
+
+/// Whether a run of `command` with nothing selected adds the triangle. A run leaves what it made
+/// selected, and one that is given no file would delete it.
+fn draws(s: &mut Session, command: &str, params: &Value) -> bool {
+    s.execute("select.none", &json!({})).unwrap();
+    let before = steps(s);
+    s.execute(command, params).unwrap();
+    steps(s) > before
+}
+
+/// The run the files were handed to reads them; the next run, and a run of anything else, does not.
+#[test]
+fn only_the_run_they_were_picked_for_reads_the_files() {
+    let id = "test.engine.files.once";
+    let (mut s, file) = (session(id), Temp::new(id, TRIANGLE));
+    let load = command_id(id, "load");
+    let (filter, none) = (json!({"id": id}), json!({}));
+    for (command, params) in [("plugin.run", &filter), (load.as_str(), &none)] {
+        assert!(!draws(&mut s, command, params), "{command}: no file was picked");
+        let files = picked(&s, id, &file);
+        s.hand_plugin_files(command, files);
+        assert!(draws(&mut s, command, params), "{command}: the picked file was read");
+        assert!(!draws(&mut s, command, params), "{command}: the files were spent");
+    }
+
+    let files = picked(&s, id, &file);
+    s.hand_plugin_files(&load, files);
+    assert!(!draws(&mut s, "plugin.run", &filter), "they were for the command Load");
+    assert!(!draws(&mut s, &load, &none), "the other run dropped them");
+
+    let files = picked(&s, id, &file);
+    install(&mut s, id, "2");
+    s.hand_plugin_files("plugin.run", files);
+    assert!(!draws(&mut s, "plugin.run", &filter), "they were for the module installed before");
+    registry::remove(id);
+}
+
+/// A run that fails spends its files, and a parameter can't name a file.
+#[test]
+fn a_failed_run_spends_its_files_and_no_parameter_names_one() {
+    let id = "test.engine.files.failed";
+    let (mut s, file, broken) = (session(id), Temp::new(id, TRIANGLE), Temp::new("test.engine.files.broken", "not an output"));
+    let before = steps(&s);
+    let files = picked(&s, id, &broken);
+    s.hand_plugin_files("plugin.run", files);
+    assert!(s.execute("plugin.run", &json!({"id": id})).is_err());
+    s.execute("plugin.run", &json!({"id": id})).unwrap();
+    assert_eq!(steps(&s), before);
+    let path = file.0.to_string_lossy();
+    for art in [json!([path]), json!(path), json!([{"handle": 1, "name": "art.json", "size": 1}])] {
+        let r = s.execute("plugin.run", &json!({"id": id, "params": {"art": art}}));
+        assert!(matches!(r, Err(EngineError::BadParams { .. })), "{art}: {r:?}");
+    }
+    assert_eq!(steps(&s), before);
+    registry::remove(id);
+}
+
+/// An action that recorded a run with picked files stops at that step, which says why and leaves the
+/// selected art alone: played without the files, the filter would return nothing and delete it. A
+/// run without files plays again.
+#[test]
+fn a_recorded_run_that_read_files_does_not_play_without_them() {
+    let id = "test.engine.files.recorded";
+    let (mut s, file) = (session(id), Temp::new(id, TRIANGLE));
+    for (command, params) in [("plugin.run".to_string(), json!({"id": id})), (command_id(id, "load"), json!({}))] {
+        let files = picked(&s, id, &file);
+        s.hand_plugin_files(&command, files);
+        s.execute(&command, &params).unwrap();
+        let (recorded, step) = s.journal_for_action(0).pop().unwrap();
+        assert_eq!(recorded, command);
+        assert!(!step.to_string().contains(&*file.0.file_name().unwrap().to_string_lossy()), "the step does not name the file: {step}");
+        let before = steps(&s);
+        let e = s.replay(&command, &step).unwrap_err().to_string();
+        assert!(e.contains("choose the files again"), "{e}");
+        assert_eq!(steps(&s), before, "{command}");
+
+        s.execute(&command, &params).unwrap();
+        assert_eq!(steps(&s), before + 1, "{command}: without a file it deletes the selected triangle");
+        let (_, step) = s.journal_for_action(0).pop().unwrap();
+        s.replay(&command, &step).unwrap();
+    }
+    registry::remove(id);
+}
+
+/// A run made away from the session keeps its files, and its output, handed in, is applied without
+/// running the plug-in again: the file has changed since, and what was read before is what applies.
+#[test]
+fn a_run_made_in_the_background_reads_its_files_once() {
+    let id = "test.engine.files.background";
+    let (mut s, file) = (session(id), Temp::new(id, TRIANGLE));
+    for (command, params) in [("plugin.run".to_string(), json!({"id": id})), (command_id(id, "load"), json!({}))] {
+        std::fs::write(&file.0, TRIANGLE).unwrap();
+        let before = steps(&s);
+        let files = picked(&s, id, &file);
+        s.hand_plugin_files(&command, files);
+        let made = FilterRun::prepare_for(&s, &command, &params).unwrap();
+        s.clear_plugin_files();
+        let output = made.run().unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), serde_json::from_str::<Value>(TRIANGLE).unwrap());
+        std::fs::write(&file.0, NOTHING).unwrap();
+        made.hand_in(&mut s, output);
+        s.execute(&command, &params).unwrap();
+        assert_eq!(steps(&s), before + 1, "{command}");
+    }
+    registry::remove(id);
+}

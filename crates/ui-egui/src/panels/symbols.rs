@@ -43,6 +43,9 @@ use crate::caches::SymbolInstances;
 use crate::menus::{Sep, c, cp, sub};
 use crate::panel_drag::PanelDrag;
 
+/// The icon of the panel's tab and of its empty state.
+pub(crate) const ICON: &str = "dc-symbols-panel";
+
 /// The largest side of a symbol thumbnail, in pixels. A larger chip draws its thumbnail scaled up.
 const MAX_THUMB_PX: f32 = 1024.0;
 
@@ -625,7 +628,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             DropAction::<PanelDrag>::new(move |drag| art_of(drag, uid, reverts).is_some()).show(ui, |ui, _| {
                 // With no symbols the body says how to make one, as the other panels' empty states do.
                 if doc.symbols.is_empty() {
-                    super::empty_state(ui, "spray-can", tl!("No symbols in this document"), tl!("Select art and click New Symbol to make one."));
+                    super::empty_state(ui, ICON, tl!("No symbols in this document"), tl!("Select art and click New Symbol to make one."));
                     return None;
                 }
                 let mut state = PresetState::new();

@@ -19,8 +19,9 @@
 //! - The paragraph after the place, and the one after the text a move takes away, keep their own
 //!   attributes.
 //! - Moving a range to its own start or end changes nothing, and a place inside it is refused.
-//! - A text frame that would change and is hidden, locked or on a locked artboard is refused. A
-//!   story's range edits every frame of the story it reaches, as its `contents` does.
+//! - A text frame that is hidden, locked or on a locked artboard is refused when it holds some of the
+//!   range's text, or is the one the text is put into. The rest of a story flows through its other
+//!   frames, also while a `move` runs, as it does after a range's `contents` is set.
 
 use std::rc::Rc;
 
@@ -101,9 +102,27 @@ fn units(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-/// Throws `Cannot edit` when `w` is the text of a frame that is hidden, locked or on a locked artboard.
-fn check(h: &Host, w: &Whole) -> std::result::Result<(), HostError> {
-    if w.story { Ok(()) } else { refuse_protected(h, w.item, "TextFrame") }
+/// Throws `Cannot edit` when a frame that is hidden, locked or on a locked artboard holds some of
+/// bytes `a..b` of the text of `w`'s story, or when text put at `a`, when they are the same, goes
+/// into one.
+fn check(h: &Host, w: &Whole, a: usize, b: usize) -> std::result::Result<(), HostError> {
+    let reached: Vec<NodeId> = with_doc(h, w.item.doc, |_, st| {
+        if !w.story {
+            return vec![w.item.id];
+        }
+        let spans = frame_spans(st, &w.frames);
+        if a == b {
+            return taking(&spans, a).map(|(f, ..)| *f).into_iter().collect();
+        }
+        spans.into_iter().filter(|&(_, x, y)| x < y && x < b && a < y).map(|(f, ..)| f).collect()
+    });
+    reached.into_iter().try_for_each(|id| refuse_protected(h, Item { doc: w.item.doc, id }, "TextFrame"))
+}
+
+/// The frame of a story that text put at byte `at` of its text goes into: the one that holds the
+/// character before it.
+fn taking(spans: &[(NodeId, usize, usize)], at: usize) -> Option<&(NodeId, usize, usize)> {
+    spans.iter().find(|(_, x, y)| *x < at && at <= *y).or(spans.first())
 }
 
 /// Runs `f`, whose commands edit `item`'s document, as one change and one undo step.
@@ -156,7 +175,7 @@ fn change_case(h: &Host, a: &[Data]) -> Answer {
         return Ok(Data::Undefined);
     }
     let w = &p.whole;
-    check(h, w)?;
+    check(h, w, p.start, p.end)?;
     let story = |h: &Host| with_doc(h, w.item.doc, |_, st| story_text(st, &w.frames));
     let was = story(h);
     h.charge_call(was.len() as u64)?;
@@ -253,11 +272,7 @@ pub(super) fn pasted(
 fn insert(h: &Host, w: &Whole, at: usize, f: TypeFragment) -> std::result::Result<(), HostError> {
     let params = with_doc(h, w.item.doc, |_, st| {
         let spans = frame_spans(st, &w.frames);
-        let target = if w.story {
-            spans.iter().find(|(_, x, y)| *x < at && at <= *y).or(spans.first())
-        } else {
-            spans.iter().find(|(id, ..)| *id == w.item.id)
-        };
+        let target = if w.story { taking(&spans, at) } else { spans.iter().find(|(id, ..)| *id == w.item.id) };
         let &(id, x, _) = target?;
         let at = at.checked_sub(x)?;
         pasted(st, &w.frames, id, (at, at), f, &[]).map(|(params, _)| params)
@@ -332,9 +347,9 @@ fn transfer(h: &Host, a: &[Data], moves: bool) -> Answer {
     if length == 0 {
         return range_at(h, to_text, at, at);
     }
-    check(h, to_text)?;
+    check(h, to_text, at, at)?;
     if moves {
-        check(h, from_text)?;
+        check(h, from_text, from.start, from.end)?;
     }
     h.charge_call((length + to_text.index.text.len()) as u64)?;
     let fragment = copied(h, &from);
@@ -348,7 +363,8 @@ fn transfer(h: &Host, a: &[Data], moves: bool) -> Answer {
             let start = if same_story && at <= from.start { from.start + inserted.len() } else { from.start };
             let now = whole(h, from_text.item, from_text.story)?;
             let style = kept_style(h, &now, start, start + length, |gone, _| gone.contains('\n'));
-            threads::replace(h, from_text.item, start, start + length, "")?;
+            // The text put in can have moved the range's text into a frame that is not checked.
+            threads::replace(h, from_text.item, start, start + length, "", true)?;
             keep_style(h, &now, start, style)?;
             note(h, &now, start, length, "", How::Replaced)?;
         }

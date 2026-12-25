@@ -1,0 +1,300 @@
+//! The Fonts panel over a stand-in for the font store: nothing here makes a request.
+
+use std::collections::HashMap;
+
+use craft::font_manager::store::{Call, FakeStore};
+use craft::host::{AppInfo, Host, InlineJobs, Jobs, ManualJobs};
+use vectorcraft_doc::{NodeId, NodeKind};
+use vectorcraft_engine::Session;
+use vectorcraft_text::FontDb;
+
+use super::*;
+use crate::Services;
+use crate::panel_docking::PANEL_MIN_WIDTH;
+use crate::tests::folder::Folder;
+use crate::tests::panel_harness::{Panel, Place, floated};
+
+/// As long as "Source Sans 3", so [`vectorcraft_testkit::fonts::renamed`] can make its font.
+const FETCHED: &str = "Fetching Sans";
+const FETCHED_FILE: &str = "ofl/fetching/Fetching-Regular.ttf";
+const OTHER: &str = "Zz Plain";
+
+fn list() -> Index {
+    let commit = "45e3d5269e4a17d823f6d84470bc084dc5ae46f6";
+    let family = |name: &str, path: &str| {
+        json!({ "family": name, "license": "OFL", "license_path": null, "files": [{
+            "path": path, "size": 1000, "sha256": "0a".repeat(32), "style": "normal", "weight": 400, "axes": [], "postscript": []
+        }] })
+    };
+    let list = json!({
+        "schema": 1, "version": "1.0", "source": "google/fonts", "commit": commit,
+        "base_url": format!("https://cdn.jsdelivr.net/gh/google/fonts@{commit}/"),
+        "fallback_base_url": format!("https://raw.githubusercontent.com/google/fonts/{commit}/"),
+        "languages": [], "scripts": [],
+        "families": [family(FETCHED, FETCHED_FILE), family(OTHER, "ofl/zzplain/ZzPlain-Regular.ttf")],
+    });
+    Index::from_json(list.to_string().as_bytes()).expect("the test list reads")
+}
+
+/// A store that writes to `folder` and has the bytes of [`FETCHED`] to "download".
+fn store(folder: &Folder) -> Arc<FakeStore> {
+    let files = HashMap::from([(FETCHED_FILE.to_owned(), vectorcraft_testkit::fonts::renamed(FETCHED))]);
+    Arc::new(FakeStore::new(folder.to_path_buf(), files).with_index(list()))
+}
+
+/// An app with a new document, over `store`, whose background work goes to `jobs`: the app's own through the host of the
+/// window's context, and the panel's installs through the host each frame gets.
+fn app(store: Arc<FakeStore>, jobs: Arc<dyn Jobs>) -> VectorcraftApp {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let host = Host::builder(AppInfo { id: "vectorcraft", name: "VectorCraft", version: env!("CARGO_PKG_VERSION") }).jobs(jobs).build();
+    host.clone().install(&ctx);
+    app.host = Arc::new(host);
+    app.ui_ctx = Some(ctx);
+    app.fonts_panel.store = Some(store);
+    app
+}
+
+/// Opens the panel of `app` with the test list already read and a store that installs nothing, for tests of every
+/// panel.
+pub(crate) fn open_sample(app: &mut VectorcraftApp) {
+    open_over(app, Arc::new(NoStore));
+}
+
+fn open_over(app: &mut VectorcraftApp, store: Arc<dyn Installer>) {
+    app.fonts_panel.model = Model::Open(Box::new(panel(store, Ok(list()), &app.ui.fonts_panel)));
+}
+
+fn lists(panel: &Panel, family: &str) -> bool {
+    panel.texts().iter().any(|(text, _)| text == family)
+}
+
+fn create_text(app: &mut VectorcraftApp) -> NodeId {
+    let made = app.run("text.create", json!({"x": 20, "y": 60, "text": "Ab", "size": 20})).unwrap();
+    NodeId(made["id"].as_u64().unwrap())
+}
+
+/// The family and style of the first characters of the type `id`.
+fn font_of(app: &VectorcraftApp, id: NodeId) -> (String, String) {
+    let Some(NodeKind::Text(text)) = app.session.active().unwrap().doc.node(id).map(|node| &node.kind) else { panic!("type") };
+    let style = text.first_style();
+    (style.font_family, style.font_style)
+}
+
+fn undo_steps(app: &VectorcraftApp) -> usize {
+    app.session.active().unwrap().history.undo.len()
+}
+
+/// A bundled face that new type does not start in.
+fn bold() -> FaceInfo {
+    let faces = catalog().faces();
+    faces.iter().find(|face| face.family == "Source Sans 3" && face.style == "Bold").expect("the bundled bold face").clone()
+}
+
+#[test]
+fn the_window_menu_opens_the_panel_and_no_workspace_shows_it_first() {
+    let folder = Folder::new("fonts-panel-menu");
+    let mut app = app(store(&folder), Arc::new(InlineJobs));
+    assert!(!crate::panel_docking::open(&app.ui, FONTS_ID));
+    let entries = crate::menus::menu_entries(&app);
+    let item = entries.iter().find(|entry| entry.path == ["Window"] && entry.label == "Fonts").expect("Window > Fonts");
+    let (id, params) = crate::menus::click_target(&item.label, item.command.as_deref().unwrap(), &item.params);
+    crate::menus::invoke(&mut app, &id, params);
+    assert!(crate::panel_docking::showing(&app.ui, FONTS_ID));
+}
+
+/// The list is read by a job, not by the frame that opens the panel, and a closed panel gives it back.
+#[test]
+fn the_font_list_is_read_off_the_first_frame_and_dropped_on_close() {
+    let folder = Folder::new("fonts-panel-list");
+    let jobs = Arc::new(ManualJobs::new());
+    let mut panel = Panel::new(app(store(&folder), jobs.clone()), show);
+    assert!(!lists(&panel, FETCHED), "the first frames do not wait for the list");
+    assert!(jobs.run_all() > 0, "a job reads the list");
+    panel.frame();
+    panel.frame();
+    assert!(lists(&panel, FETCHED) && lists(&panel, OTHER));
+
+    tick(&mut panel.app());
+    assert!(matches!(panel.app().fonts_panel.model, Model::Closed), "the panel is in no dock or window");
+}
+
+/// The job that reads the list can end without an answer.
+#[test]
+fn a_font_list_that_was_not_read_says_so() {
+    let folder = Folder::new("fonts-panel-no-list");
+    let store = store(&folder);
+    let mut app = app(store.clone(), Arc::new(InlineJobs));
+    let (_, list) = channel();
+    app.fonts_panel.model = Model::Reading { installer: store, list };
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    let texts = panel.texts();
+    assert!(texts.iter().any(|(text, _)| text.contains(LIST_ENDED)), "{texts:?}");
+}
+
+/// A panel behind another tab keeps its search.
+#[test]
+fn a_panel_that_is_open_but_not_in_front_is_kept() {
+    let folder = Folder::new("fonts-panel-tab");
+    let mut app = app(store(&folder), Arc::new(InlineJobs));
+    app.run("window.panel", json!({"panel": FONTS_ID})).unwrap();
+    app.run("window.panel.float", json!({"panel": "glyphs", "onto": FONTS_ID})).unwrap();
+    app.run("window.panel.activate", json!({"panel": "glyphs"})).unwrap();
+    assert!(!crate::panel_docking::showing(&app.ui, FONTS_ID));
+    open_sample(&mut app);
+    tick(&mut app);
+    assert!(matches!(app.fonts_panel.model, Model::Open(_)));
+}
+
+/// A font that another dialog or app put in the store stays out of the operating system's font folder.
+#[test]
+fn opening_the_panel_copies_no_font_for_the_other_apps() {
+    let folder = Folder::new("fonts-panel-share");
+    std::fs::create_dir_all(folder.to_path_buf().join("Kept Sans")).unwrap();
+    let store = store(&folder);
+    assert_eq!(store.store_families().len(), 1);
+    let mut panel = Panel::new(app(store.clone(), Arc::new(InlineJobs)), show);
+    panel.frame();
+    assert!(lists(&panel, FETCHED));
+    assert!(store.calls().is_empty(), "{:?}", store.calls());
+}
+
+/// The sample typed in the panel is saved with the interface's settings, and a panel opened later starts with it.
+#[test]
+fn the_sample_is_kept_after_the_panel_closes() {
+    let folder = Folder::new("fonts-panel-settings");
+    let mut panel = Panel::new(app(store(&folder), Arc::new(InlineJobs)), show);
+    panel.frame();
+    panel.type_into("Sample text", "Kept");
+    let saved = serde_json::to_value(&panel.app().ui).unwrap();
+    let restored: crate::state::UiState = serde_json::from_value(saved).unwrap();
+    assert_eq!(restored.fonts_panel.sample, "Kept");
+
+    let mut app = app(store(&folder), Arc::new(InlineJobs));
+    app.ui.fonts_panel = restored.fonts_panel;
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    let model = &panel.app().fonts_panel.model;
+    assert!(matches!(model, Model::Open(open) if open.settings().sample == "Kept"));
+}
+
+#[test]
+fn an_install_goes_on_after_the_panel_closes() {
+    let folder = Folder::new("fonts-panel-busy");
+    let store = store(&folder);
+    let jobs = Arc::new(ManualJobs::new());
+    let mut app = app(store.clone(), jobs.clone());
+    open_over(&mut app, store.clone());
+    let mut panel = Panel::new(app, show);
+    store.allow_downloads(true).unwrap();
+    panel.type_into("Search", FETCHED);
+    panel.click("Install");
+    panel.frame();
+    tick(&mut panel.app());
+    assert!(matches!(panel.app().fonts_panel.model, Model::Open(_)), "the install still runs");
+
+    jobs.run_all();
+    assert!(store.calls().contains(&Call::Install(FETCHED.into())));
+    panel.frame();
+    tick(&mut panel.app());
+    assert!(matches!(panel.app().fonts_panel.model, Model::Closed), "nothing is left to finish");
+}
+
+#[test]
+fn search_narrows_the_list_and_nothing_downloads_before_the_person_allows_it() {
+    let folder = Folder::new("fonts-panel-consent");
+    let store = store(&folder);
+    let mut panel = Panel::new(app(store.clone(), Arc::new(InlineJobs)), show);
+    panel.frame();
+    panel.type_into("Search", FETCHED);
+    panel.frame();
+    assert!(lists(&panel, FETCHED));
+    assert!(!lists(&panel, OTHER));
+
+    panel.click("Install");
+    panel.frame();
+    assert!(store.calls().is_empty(), "Install asks first");
+    assert!(!store.downloads_allowed());
+    panel.click("Cancel");
+    panel.frame();
+    assert!(store.calls().is_empty() && !store.downloads_allowed());
+}
+
+/// The scanned folders are the whole process's, so this runs in one of its own.
+#[test]
+fn an_installed_font_is_in_the_font_menus_without_a_restart() {
+    if !crate::testing::in_own_process("panels::fonts::tests::an_installed_font_is_in_the_font_menus_without_a_restart") {
+        return;
+    }
+    let folder = Folder::new("fonts-panel-install");
+    vectorcraft_text::set_user_font_dirs(vec![folder.to_path_buf()]);
+    let in_menus = || FontDb::global().menu_family_list().iter().any(|family| family == FETCHED);
+    assert!(!in_menus());
+
+    let store = store(&folder);
+    let mut panel = Panel::new(app(store, Arc::new(InlineJobs)), show);
+    panel.frame();
+    panel.type_into("Search", FETCHED);
+    panel.click("Install");
+    panel.frame();
+    panel.click("Download");
+    panel.frame();
+    assert!(in_menus());
+}
+
+#[test]
+fn apply_sets_the_selected_type_in_one_undo_step() {
+    let folder = Folder::new("fonts-panel-apply");
+    let mut app = app(store(&folder), Arc::new(InlineJobs));
+    let id = create_text(&mut app);
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let (before, steps) = (font_of(&app, id), undo_steps(&app));
+    let face = bold();
+    assert_ne!(before, (face.family.clone(), face.style.clone()));
+
+    apply(&mut app, &face);
+    assert_eq!(font_of(&app, id), (face.family.clone(), face.style.clone()));
+    assert_eq!(undo_steps(&app), steps + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(font_of(&app, id), before);
+}
+
+#[test]
+fn with_no_type_selected_apply_sets_the_font_of_the_next_type() {
+    let folder = Folder::new("fonts-panel-next");
+    let mut app = app(store(&folder), Arc::new(InlineJobs));
+    let earlier = create_text(&mut app);
+    app.run("select.none", json!({})).unwrap();
+    let (before, steps) = (font_of(&app, earlier), undo_steps(&app));
+    let face = bold();
+
+    apply(&mut app, &face);
+    assert_eq!(font_of(&app, earlier), before, "type already there keeps its font");
+    assert_eq!(undo_steps(&app), steps);
+    assert!(app.ui.status.contains(&face.family), "{}", app.ui.status);
+    let next = crate::panels::character::char_style(&app).unwrap();
+    assert_eq!((next.font_family, next.font_style), (face.family.clone(), face.style.clone()));
+
+    // A font whose file went away between the list and the click.
+    let mut gone = face;
+    gone.family = "Gone Sans".into();
+    apply(&mut app, &gone);
+    assert!(!app.ui.status.starts_with("New type starts in"), "{}", app.ui.status);
+}
+
+#[test]
+fn the_panel_fits_a_narrow_and_a_wide_dock() {
+    let names = ["Search", "Filters", "Size"];
+    for width in [PANEL_MIN_WIDTH, 2.0 * PANEL_MIN_WIDTH] {
+        let folder = Folder::new("fonts-panel-width");
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        app.run("file.new", json!({})).unwrap();
+        app.run("window.panel", json!({"panel": FONTS_ID})).unwrap();
+        open_over(&mut app, store(&folder));
+        let shown = floated(app, FONTS_ID, "en", Place::Floating(width), &names);
+        let past = shown.past_named(&names);
+        assert!(past.is_empty(), "past the {width} pt wide panel: {past:?}");
+    }
+}

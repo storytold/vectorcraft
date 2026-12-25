@@ -1,0 +1,364 @@
+//! How far type can paint past the bounds of the objects that hold it ([`type_reach_within`]).
+
+use std::sync::Arc;
+
+use craft_geom::{Affine, Point, Rect, Shape, shapes};
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+use vectorcraft_doc::{
+    Appearance, CharStyle, Document, LineJoin, Node, NodeId, NodeKind, PerspectiveAttachment, RepeatKind, RepeatSpec, Symbol, TextKind, TextObject,
+};
+use vectorcraft_text::test_fonts::wedge_type;
+
+use crate::*;
+
+fn wedge(origin: Point, mitered: bool) -> Arc<Node> {
+    let stroke = if mitered { Paint::solid(Color::BLACK) } else { Paint::None };
+    let style = CharStyle { stroke, stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+    Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(wedge_type(origin, style).unwrap()))))
+}
+
+fn square() -> Arc<Node> {
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), red))
+}
+
+fn clip_group(children: Vec<Arc<Node>>) -> Node {
+    Node::new(NodeId(3), NodeKind::Group { children, clip: true })
+}
+
+/// A wide stroke of the type's own holds the spikes at the symbol's size, but not in an instance
+/// that scales the characters' strokes and keeps that stroke's weight.
+#[test]
+fn a_scaled_symbol_holds_the_spikes_its_types_own_stroke_covers_at_its_size() {
+    for (area, mitered, width) in [(false, true, 100.0), (true, true, 100.0), (true, false, 100.0), (true, false, 0.0)] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut text = (*wedge(Point::new(40.0, 100.0), mitered)).clone();
+        if area {
+            let NodeKind::Text(t) = &mut text.kind else { panic!("expected type") };
+            // The area frame matches the cached glyph layout bounds.
+            t.kind = TextKind::Area { frame: shapes::rectangle(t.cached_bounds.unwrap()) };
+            t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), width)));
+        } else {
+            text.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width).into();
+        }
+        assert_eq!(type_reach_within(&d.symbol_boxes(), &text), 0.0, "the glyphs and their strokes stay inside the visual bounds");
+        d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
+        let quadruple = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::scale(4.0) });
+        // The character stroke's reach includes the spike 28.3 pt past the tip and scales by four.
+        let reach = type_reach_within(&d.symbol_boxes(), &quadruple);
+        if mitered {
+            assert!(reach > 113.2, "area={area}: {reach}");
+        } else {
+            assert_eq!(reach, 0.0, "area={area}, width={width}");
+        }
+    }
+}
+
+/// Each object that shows the type's spike counts it, and a clip group counts only the type it
+/// clips by. Type without strokes stays in its box.
+#[test]
+fn the_reach_of_type_holds_its_miter_spikes_in_every_object() {
+    for mitered in [true, false] {
+        let mut d = Document::new(200.0, 200.0);
+        let text = wedge(Point::new(40.0, 100.0), mitered);
+        d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: text.clone() });
+        let instance = |xf| Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf });
+        let double = instance(Affine::scale(2.0));
+        let objects = [
+            ("type", (*text).clone(), 1.0),
+            ("group", Node::group(NodeId(5), vec![square(), text.clone()]), 1.0),
+            ("symbol", instance(Affine::IDENTITY), 1.0),
+            ("symbol at twice its size", double.clone(), 2.0),
+            ("symbol in a group", Node::group(NodeId(5), vec![Arc::new(double)]), 2.0),
+            ("repeat", Node::new(NodeId(6), NodeKind::Repeat(RepeatSpec::radial(vec![text.clone()], 4, Some(40.0)))), 1.0),
+            ("clipping type", clip_group(vec![text.clone(), square()]), 1.0),
+        ];
+        let symbols = d.symbol_boxes();
+        // The spike's point is 28 pt past the tip, and the box of the type ends 4 pt past it.
+        for (what, n, scale) in &objects {
+            let reach = type_reach_within(&symbols, n);
+            assert_eq!(reach >= 24.0 * scale, mitered, "{what}: {reach}");
+            assert!(mitered || reach == 0.0, "{what}: {reach}");
+        }
+        assert_eq!(type_reach_within(&symbols, &clip_group(vec![square(), text.clone()])), 0.0, "clipped type stays in the clip");
+    }
+}
+
+/// A clip group in a symbol, a repeat or a blend counts only the type it clips by, as one on its own
+/// does.
+#[test]
+fn a_clip_group_in_other_art_counts_only_the_type_it_clips_by() {
+    let text = wedge(Point::new(40.0, 100.0), true);
+    for (by_type, members) in [(true, vec![text.clone(), square()]), (false, vec![square(), text.clone()])] {
+        let mut d = Document::new(200.0, 200.0);
+        let group = Arc::new(clip_group(members));
+        d.symbols.push(Symbol { dynamic: false, name: "Clipped".into(), art: group.clone() });
+        let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::IDENTITY });
+        let repeat = Node::new(NodeId(6), NodeKind::Repeat(RepeatSpec::grid(vec![group.clone()], 10.0, 10.0)));
+        let blend = Node::new(NodeId(7), NodeKind::Blend { children: vec![group.clone(), group], spec: Box::default() });
+        for (what, n) in [("symbol", &instance), ("repeat", &repeat), ("blend", &blend)] {
+            let reach = type_reach_within(&d.symbol_boxes(), n);
+            assert_eq!(reach > 0.0, by_type, "{what}: {reach}");
+        }
+    }
+}
+
+/// A symbol instance that gives type in the symbol's art a character stroke counts its spikes only
+/// where the type is not inside a clip: the clipping path of a clip group counts, and the art it
+/// clips does not. Every one counts for Outline view, which draws past the clip.
+#[test]
+fn type_that_an_instance_strokes_counts_only_outside_a_clip() {
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+    let text = wedge(Point::new(40.0, 100.0), false);
+    let clipped = Arc::new(clip_group(vec![square(), text.clone()]));
+    let clipping = Arc::new(clip_group(vec![text.clone(), square()]));
+    let nested = Node::group(NodeId(5), vec![square(), clipped.clone()]);
+    let cases = [
+        ("a group", Arc::new(Node::group(NodeId(5), vec![square(), text])), vec![1], true),
+        ("the clipping path", clipping, vec![0], true),
+        ("clipped art", clipped, vec![1], false),
+        ("clipped art in a group", Arc::new(nested), vec![1, 1], false),
+    ];
+    for (what, art, path, counts) in cases {
+        let mut d = Document::new(200.0, 200.0);
+        d.symbols.push(Symbol { dynamic: true, name: "Wedge".into(), art });
+        let mut n = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY });
+        let symbols = d.symbol_boxes();
+        assert_eq!(type_reach_within(&symbols, &n), 0.0, "{what}, without the stroke");
+        n.extras_mut().symbol_overrides = vec![SymbolOverride { path, stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
+        let reach = type_reach_within(&symbols, &n);
+        assert_eq!(reach > 0.0, counts, "{what}: {reach}");
+        let outline = placed_type_reach(&symbols, &n, |_, _| None);
+        assert!(outline > 0.0, "{what}, in outline: {outline}");
+    }
+}
+
+/// 40 pt point type at (40, 100) with its layout bounds kept, their ink, and its one underline or
+/// strikethrough bar, in text space.
+fn barred(text: &str, style: CharStyle) -> (TextObject, Option<Rect>, Rect) {
+    let db = vectorcraft_text::FontDb::global();
+    let mut t = TextObject::point(Point::new(40.0, 100.0), text, CharStyle { size: 40.0, ..style });
+    let (laid, ink) = vectorcraft_text::layout_and_ink(db, &t);
+    let bars = vectorcraft_text::decorations(&laid, db, &t);
+    assert_eq!(bars.len(), 1, "{text:?}");
+    t.cached_bounds = Some(laid.bounds);
+    (t, ink, bars[0].1.bounding_box())
+}
+
+/// The box of type's glyphs holds its underline and strikethrough bars, which follow a baseline
+/// shift out of the layout bounds. With the ink kept it lays nothing out, and type without bars
+/// keeps its layout bounds.
+#[test]
+fn the_box_of_types_glyphs_holds_its_bars() {
+    let d = Document::new(200.0, 200.0);
+    let symbols = d.symbol_boxes();
+    let lowered = CharStyle { underline: true, baseline_shift: -80.0, ..Default::default() };
+    let raised = CharStyle { strikethrough: true, baseline_shift: 80.0, ..Default::default() };
+    let cases = [
+        ("a lowered underline", "nnn", lowered.clone(), true),
+        ("a lowered underline of scaled letters", "nnn", CharStyle { h_scale: 50.0, v_scale: 200.0, ..lowered.clone() }, true),
+        ("a raised strikethrough", ".", raised, true),
+        ("a lowered underline of turned letters", "nnn", CharStyle { rotation: 20.0, ..lowered }, false),
+        ("an underline of trailing spaces", "n   ", CharStyle { underline: true, ..Default::default() }, false),
+    ];
+    for (what, text, style, outside) in cases {
+        let (mut t, ink, bar) = barred(text, style);
+        let bounds = t.cached_bounds.unwrap();
+        if outside {
+            assert!(!bounds.contains_rect(bar), "{what}: {bar:?} is outside the layout bounds {bounds:?}");
+        }
+        let drawn = t.xf.transform_rect_bbox(bar);
+        for cached in [None, Some((bounds, ink))] {
+            t.cached_ink = cached;
+            let before = vectorcraft_text::test_fonts::layouts_on_this_thread();
+            let b = glyphs_box(&symbols, &t, 0.0).unwrap();
+            let layouts = vectorcraft_text::test_fonts::layouts_on_this_thread() - before;
+            assert!(b.inflate(1e-6, 1e-6).contains_rect(drawn), "{what}, {cached:?}: {b:?} holds {drawn:?}");
+            assert!(cached.is_none() || layouts == 0, "{what}: {layouts} layouts with the ink kept");
+        }
+        // The same letters without the bar.
+        t.runs[0].style.underline = false;
+        t.runs[0].style.strikethrough = false;
+        t.cached_ink = None;
+        let before = vectorcraft_text::test_fonts::layouts_on_this_thread();
+        assert_eq!(glyphs_box(&symbols, &t, 0.0), Some(t.xf.transform_rect_bbox(bounds)), "{what}, without the bar");
+        assert_eq!(vectorcraft_text::test_fonts::layouts_on_this_thread(), before, "{what}: type without bars is not laid out");
+    }
+}
+
+/// An underline below its type's layout bounds counts in the type, in a group and in an instance
+/// that scales it.
+#[test]
+fn the_reach_of_type_holds_an_underline_below_its_lines() {
+    let (t, _, bar) = barred("nnn", CharStyle { underline: true, baseline_shift: -80.0, ..Default::default() });
+    let drawn = t.xf.transform_rect_bbox(bar);
+    let text = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(t))));
+    let mut d = Document::new(400.0, 400.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: text.clone() });
+    let twice = Affine::scale(2.0);
+    let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Type".into(), xf: twice });
+    let symbols = d.symbol_boxes();
+    let cases = [
+        ("type", (*text).clone(), drawn),
+        ("a group", Node::group(NodeId(5), vec![text]), drawn),
+        ("a symbol instance", instance, twice.transform_rect_bbox(drawn)),
+    ];
+    for (what, n, drawn) in cases {
+        let visual = n.visual_bounds_with(&symbols).unwrap();
+        assert!(visual.y1 < drawn.y0, "{what}: the bar {drawn:?} is below {visual:?}");
+        let reach = type_reach_within(&symbols, &n);
+        assert!(visual.y1 + reach > drawn.y1 - 1e-6, "{what}: {reach} pt past {visual:?} holds {drawn:?}");
+    }
+}
+
+/// Type clips by its glyphs without their bars, so an underline below its lines counts for a clip
+/// group only when a stroke of its characters or of the type paints the bar over the clipped art. The
+/// type in a clipping group, repeat, blend or intertwined object paints nothing.
+#[test]
+fn a_clipping_types_underline_counts_only_where_a_stroke_paints_it() {
+    let black = || Paint::solid(Color::BLACK);
+    let shifted =
+        |stroke| CharStyle { underline: true, baseline_shift: -80.0, stroke, stroke_width: 1.0, stroke_miter_limit: 1.0, ..Default::default() };
+    let node = |t: TextObject| Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+    let plain = node(barred("nnn", shifted(Paint::None)).0);
+    let characters = node(barred("nnn", shifted(black())).0);
+    let mut own = plain.clone();
+    own.appearance = Appearance::basic(Paint::None, black(), 1.0).into();
+    // Only the characters without the underline have a stroke.
+    let mut beside = barred("nnn", shifted(Paint::None)).0;
+    let mut run = beside.runs[0].clone();
+    (run.style.underline, run.style.baseline_shift, run.style.stroke) = (false, 0.0, black());
+    beside.runs.push(run);
+    beside.cached_bounds = None;
+    let (laid, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), &beside);
+    (beside.cached_bounds, beside.cached_ink) = (Some(laid.bounds), Some((laid.bounds, ink)));
+    let grouped = Node::group(NodeId(5), vec![Arc::new(characters.clone())]);
+    let shared = Arc::new(plain.clone());
+    let repeat = Node::new(NodeId(6), NodeKind::Repeat(RepeatSpec::grid(vec![shared.clone()], 10.0, 10.0)));
+    let blend = Node::new(NodeId(7), NodeKind::Blend { children: vec![shared.clone(), shared.clone()], spec: Box::default() });
+    let intertwined = Node::new(NodeId(8), NodeKind::Intertwine { children: vec![shared.clone(), shared] });
+    let cases = [
+        ("no stroke", plain, false),
+        ("stroked characters", characters, true),
+        ("a stroke of the type's own", own, true),
+        ("stroked characters beside the underline", node(beside), false),
+        ("a group of stroked type", grouped, false),
+        ("a repeat of type", repeat, false),
+        ("a blend of type", blend, false),
+        ("intertwined type", intertwined, false),
+    ];
+    for (which, clip, counts) in cases {
+        let text = Arc::new(clip);
+        let mut d = Document::new(400.0, 400.0);
+        let group = clip_group(vec![text.clone(), square()]);
+        d.symbols.push(Symbol { dynamic: false, name: "Clipped".into(), art: Arc::new(group.clone()) });
+        let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::IDENTITY });
+        let symbols = d.symbol_boxes();
+        assert!(type_reach_within(&symbols, &text) > 2.0, "{which}: the art on its own draws its bar more than 2 pt below the letters");
+        for (what, n) in [("a clip group", group), ("a symbol instance", instance)] {
+            let reach = type_reach_within(&symbols, &n);
+            // The strokes reach half a point.
+            assert!(if counts { reach > 2.0 } else { reach < 1.0 }, "{what} by {which}: {reach}");
+        }
+    }
+}
+
+/// An envelope bends clipping type as its glyphs and bars together, so the unpainted underline of
+/// the clipping path in it counts, in a symbol instance too, though the same symbol measured outside
+/// an envelope leaves the bar out. An envelope that is the clipping path keeps its bars, as the box
+/// of its contents places its shape.
+#[test]
+fn an_unpainted_underline_of_clipping_type_counts_in_an_envelope() {
+    let style = CharStyle { underline: true, baseline_shift: -80.0, ..Default::default() };
+    let text = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(barred("nnn", style).0))));
+    let envelope = |content: Arc<Node>| {
+        Node::new(
+            NodeId(9),
+            NodeKind::Envelope {
+                content: vec![content],
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(Affine::IDENTITY),
+                options: EnvelopeOptions::default(),
+                fidelity: 50.0,
+                editing: false,
+            },
+        )
+    };
+    let mut d = Document::new(400.0, 400.0);
+    let group = clip_group(vec![text.clone(), square()]);
+    d.symbols.push(Symbol { dynamic: false, name: "Clipped".into(), art: Arc::new(group.clone()) });
+    let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::IDENTITY });
+    let symbols = d.symbol_boxes();
+    for (what, n) in [("a clip group", group), ("a symbol instance", instance)] {
+        let flat = type_reach_within(&symbols, &n);
+        assert!(flat < 1.0, "{what}: {flat}");
+        let bent = type_reach_within(&symbols, &envelope(Arc::new(n)));
+        assert!(bent > 2.0, "{what} in an envelope: {bent}");
+    }
+    let bent = envelope(text);
+    let repeat = Node::new(NodeId(6), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(bent.clone())], 10.0, 10.0)));
+    for (what, clip) in [("an envelope", bent), ("a repeat of an envelope", repeat)] {
+        assert!(matches!(clipping_type(&clip), std::borrow::Cow::Borrowed(_)), "{what} keeps its bars");
+    }
+}
+
+/// The perspective of a symbol instance enlarges what hangs past a type area in it, so the room for
+/// it grows too. One that makes the art smaller leaves the room, as strokes keep their weight.
+#[test]
+fn the_reach_of_type_in_a_symbol_follows_the_perspective_of_its_instance() {
+    let mut text = (*wedge(Point::new(40.0, 100.0), false)).clone();
+    let NodeKind::Text(t) = &mut text.kind else { panic!("expected type") };
+    // The area ends 40 pt short of the glyph's tip.
+    let glyphs = t.cached_bounds.unwrap();
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(glyphs.x0, glyphs.y0, glyphs.x1 - 40.0, glyphs.y1)) };
+    let mut d = Document::new(200.0, 200.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
+    let mut n = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY });
+    let symbols = d.symbol_boxes();
+    let flat = type_reach_within(&symbols, &n);
+    assert!((39.0..41.0).contains(&flat), "{flat}");
+    for (scale, least) in [(3.0, 2.8 * flat), (0.25, flat)] {
+        let mut attachment = PerspectiveAttachment::new("left", 0.0);
+        // Less toward the right.
+        attachment.projection = Some([scale, 0.0, 0.0, 0.0, scale, 0.0, 0.0001, 0.0, 1.0]);
+        n.extras_mut().perspective = Some(Box::new(attachment));
+        assert!(n.projection().is_some());
+        let reach = type_reach_within(&symbols, &n);
+        assert!(reach >= least, "{scale} times: {reach}, not {least}");
+    }
+}
+
+/// A Repeater counts character strokes that fit the source's visual bounds because its copies
+/// scale the strokes while its visual bounds keep the source margin.
+#[test]
+fn a_repeater_counts_the_reach_of_its_scaled_character_strokes() {
+    for stroked in [true, false] {
+        let mut d = Document::new(400.0, 400.0);
+        let stroke = if stroked { Paint::solid(Color::BLACK) } else { Paint::None };
+        let style = CharStyle { stroke, stroke_width: 8.0, stroke_join: LineJoin::Round, ..Default::default() };
+        let text = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(wedge_type(Point::new(40.0, 100.0), style).unwrap()))));
+        d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: text.clone() });
+        let instance = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY }));
+        let boundary = Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default_art()));
+        let symbols = d.symbol_boxes();
+        let projected: ProjectedBounds = |_, _| None;
+        assert_eq!(placed_type_reach(&symbols, &text, projected), 0.0);
+        // The ordinary instance measurement populates the cache before the Repeater measures it.
+        assert_eq!(placed_type_reach(&symbols, &instance, projected), 0.0);
+        for (name, source) in [("type", text), ("symbol", instance.clone())] {
+            let mut spec = RepeatSpec::repeater(vec![source], boundary.clone());
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+            grid.clipped = false;
+            grid.content = 300.0;
+            let repeat = Node::new(NodeId(6), NodeKind::Repeat(spec));
+            let reach = placed_type_reach(&symbols, &repeat, projected);
+            if stroked {
+                assert!(reach > 0.0, "{name}: {reach}");
+            } else {
+                assert_eq!(reach, 0.0, "{name}");
+            }
+        }
+        assert_eq!(placed_type_reach(&symbols, &instance, projected), 0.0);
+    }
+}

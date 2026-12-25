@@ -13,13 +13,15 @@
 //! encoding pairs of the current font's `TZ`, then by the file's `TE` encoding unless that `TZ`'s
 //! `useDefault` is 0, else as Windows-1252; a re-encoded font `/_name` is the font its `%AI3_BeginEncoding` or `TZ` names
 //! (else `name`). Strings in a composite font named `base-CMap` (CJK type) whose `TZ` gives no
-//! encoding pairs are decoded by that predefined CMap instead, and the font is `base`.
+//! encoding pairs are decoded by that predefined CMap instead, and the font is `base`. Strings in a
+//! plain Chinese system font (SimSun, MingLiU and their kin, [`chinese_font_encoding`]) whose
+//! `TZ` gives no encoding pairs and has `useDefault` 0 are in that font's own encoding, GBK or Big5.
 
 use std::sync::Arc;
 
 use craft_geom::AnchorKind;
 use kurbo::{Affine, BezPath, ParamCurve, ParamCurveArclen};
-use vectorcraft_color::Paint;
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
     AppearanceItem, Burasagari, CharStyle, FillLayer, Justify, NodeKind, ParaStyle, TabAlign, TabStop, TextKind, TextObject, TextRun,
 };
@@ -50,6 +52,8 @@ const MAX_STORY_TABS: usize = 1 << 20;
 const TABS_LEFT_OUT: &str = "tab stops past VectorCraft's limits were left out";
 /// A pattern on the frame or path of type that isn't read: that fill or stroke is left out.
 const TYPE_PATH_PATTERN_LEFT_OUT: &str = "pattern fills on the frame or path of type were left out";
+/// Characters are filled or stroked with a pattern that isn't read: that fill or stroke is black.
+const TYPE_PATTERN_BLACK: &str = "type painted with a pattern that couldn't be read opens in black";
 /// Most values read before one operator in a re-encoding section.
 const MAX_ENCODING_VALUES: usize = 1024;
 /// Most text paths read in one text object (its linked areas); the frames of others are left out,
@@ -61,9 +65,13 @@ const MAX_TEXT_PATHS: usize = 4096;
 const MAX_THREAD_WORK: usize = MAX_CHARS;
 /// The warning when [`MAX_TEXT_PATHS`] or [`MAX_THREAD_WORK`] leaves frames of linked areas out.
 const LINKED_AREAS_LEFT_OUT: &str = "linked type areas past VectorCraft's limits were left out";
-/// The warning when type set in a mask rendering mode can't be a clipping path: type in linked
-/// areas (several frames), in wraparound text or in a compound path doesn't clip.
-const MASK_NOT_CLIPPED: &str = "type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
+/// The warning when type set in a mask rendering mode can't be a clipping path: type in wraparound
+/// text or in a compound path, and type in linked areas that can't clip with the letters in all of
+/// them, or not without losing something: the type or a frame is painted (a group used as a
+/// clipping path isn't), a limit left some areas out, the art is an opacity mask's, a symbol's or a
+/// pattern's (the story flows from area to area only in the document's layers), or the group of the
+/// frames would be deeper than a document can hold.
+pub(super) const MASK_NOT_CLIPPED: &str = "some type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
 /// The warning when `TV` changes after a text object's first character: the object keeps the
 /// direction of that character.
 const DIRECTION_CHANGE_LEFT_OUT: &str = "type that changes writing direction inside a text object opens in the direction of its first character";
@@ -129,6 +137,8 @@ pub(super) struct LegacyText {
     past_limit: bool,
     /// The story: the characters after every text path, in file order.
     runs: Vec<TextRun>,
+    /// Characters of the story other than white space were painted with a pattern that isn't read.
+    unread_paint: bool,
     /// The paragraphs' attributes, as they were at the first character of each, by runs of
     /// paragraphs with the same attributes.
     paras: Vec<ParaRun>,
@@ -282,6 +292,9 @@ pub(super) struct TypeState {
     font: Option<String>,
     /// How strings in that font decode, when it is a composite font ([`composite_font`]).
     cmap: Option<Arc<CMapCodes>>,
+    /// The encoding strings in that font are in, when it is a plain Chinese font
+    /// ([`chinese_font_encoding`]) whose `TZ` leaves it in its own encoding.
+    multibyte: Option<&'static encoding_rs::Encoding>,
     /// The predefined CMaps read so far, by name (`None` when one couldn't be read).
     cmaps: Vec<(String, Option<Arc<CMapCodes>>)>,
     /// Between `Xb` and `XB`: the tab stops of the tab definition read so far.
@@ -306,6 +319,7 @@ impl Default for TypeState {
             paired_fonts: vec![],
             font: None,
             cmap: None,
+            multibyte: None,
             cmaps: vec![],
             tabs: None,
             chars: 0,
@@ -335,6 +349,20 @@ impl TypeState {
         if let Some(cmap) = &self.cmap {
             return cmap.decode(bytes);
         }
+        if let Some(encoding) = self.multibyte {
+            let (text, errors) = encoding.decode_without_bom_handling(bytes);
+            // A string with bytes that aren't valid in the encoding and no character of more than
+            // one byte decodes byte by byte, below. Bytes that do make a pair are read as that character.
+            // GBK's euro sign is also the single byte 0x80, the one such byte outside ASCII; Big5 has none.
+            let paired = || {
+                let single_euros = if encoding == encoding_rs::GBK { bytes.iter().filter(|&&b| b == 0x80).count() } else { 0 };
+                text.chars().any(|c| !c.is_ascii() && c != '€' && c != char::REPLACEMENT_CHARACTER) || text.matches('€').count() > single_euros
+            };
+            if !errors || paired() {
+                // `\r` ends a paragraph, as below; it is one byte in GBK and Big5.
+                return text.replace('\r', "\n");
+            }
+        }
         let own = self.font.as_ref().and_then(|f| self.font_encodings.iter().find(|(n, _, _)| n == f));
         let (own, te) = own.map_or((None, true), |(_, e, te)| (Some(e.as_slice()), *te));
         bytes
@@ -358,6 +386,31 @@ impl TypeState {
         let codes = predefined_cmap::codes(cmap).map(Arc::new);
         self.cmaps.push((cmap.to_string(), codes.clone()));
         codes
+    }
+}
+
+/// The encoding of a plain Chinese system font, by its PostScript name: GBK for the Simplified
+/// Chinese families (SimSun, SimHei, Microsoft YaHei and their kin), Big5 for the Traditional ones
+/// (MingLiU, DFKaiShu, Microsoft JhengHei, LiGothic and their kin). Such a font sets the bytes of
+/// a string in its own encoding, two to a character outside ASCII, so they aren't one character
+/// each in `TE`'s encoding or Windows-1252 (#9375). `None` for any other font, for the Extension B
+/// and G faces (`SimSun-ExtB`), whose characters lie outside both encodings, and for a name that
+/// ends in a CMap [`composite_font`] doesn't read (`SimSun-Identity-H`), whose codes are the CMap's.
+fn chinese_font_encoding(name: &str) -> Option<&'static encoding_rs::Encoding> {
+    const GBK: [&str; 10] = ["simsun", "nsimsun", "simhei", "simkai", "kaiti", "simfang", "fangsong", "microsoftyahei", "dengxian", "stsong"];
+    // `STSongti-TC` is the Traditional face of a family whose other names start with a GBK one.
+    const BIG5: [&str; 9] = ["mingliu", "pmingliu", "dfkaishu", "dfkaisb", "microsoftjhenghei", "ligothic", "lisung", "biaukai", "stsongtitc"];
+    let extension = |part: &str| part.eq_ignore_ascii_case("ExtB") || part.eq_ignore_ascii_case("ExtG");
+    if name.split(|c: char| !c.is_ascii_alphanumeric()).any(extension) || name.ends_with("-H") || name.ends_with("-V") {
+        return None;
+    }
+    let key: String = name.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect();
+    if BIG5.iter().any(|f| key.starts_with(f)) {
+        Some(encoding_rs::BIG5)
+    } else if GBK.iter().any(|f| key.starts_with(f)) {
+        Some(encoding_rs::GBK)
+    } else {
+        None
     }
 }
 
@@ -560,6 +613,7 @@ impl Reader<'_> {
         let unread_fill = fill && self.pending_unread_fill && fill_paint.is_none();
         let unread_stroke = stroke && self.pending_unread_stroke && stroke_paint.is_none();
         let unread = unread_fill || unread_stroke;
+        self.gs.used_by_art();
         let gs = self.gs.clone();
         let mut items = vec![];
         if fill && !unread_fill {
@@ -594,6 +648,7 @@ impl Reader<'_> {
             && (p.paint.is_some() || p.unread_paint)
             && !p.stroked
         {
+            self.gs.used_by_art();
             p.stroked = true;
             if close_path && let Some((path, _)) = p.path.as_mut() {
                 close(path);
@@ -636,11 +691,15 @@ impl Reader<'_> {
                     // A font whose `TZ` gives encoding pairs is re-encoded, which a composite font
                     // can't be; a `TZ` without pairs only names the font.
                     let reencoded = st.paired_fonts.contains(name);
-                    let (name, cmap) = match composite_font(&full).filter(|_| !reencoded) {
-                        Some((base, cmap)) => (base, st.cmap_codes(cmap)),
-                        None => (full.as_str(), None),
+                    // Only a `TZ` with `useDefault` 0 leaves the strings in the font's own encoding:
+                    // with 1, as this crate's writer gives fonts that aren't TrueType, they are in `TE`'s.
+                    let own_encoding = !reencoded && st.font_encodings.iter().any(|(n, _, te)| n == name && !te);
+                    let (name, cmap, multibyte) = match composite_font(&full).filter(|_| !reencoded) {
+                        Some((base, cmap)) => (base, st.cmap_codes(cmap), None),
+                        None => (full.as_str(), None, chinese_font_encoding(&full).filter(|_| own_encoding)),
                     };
                     st.cmap = cmap;
+                    st.multibyte = multibyte;
                     // The installed face of that PostScript name, as type from a text document
                     // takes it; else the name split into a family and style.
                     // Without one, a family and style that are another installed font's keep the name.
@@ -912,6 +971,7 @@ impl Reader<'_> {
             t.vertical = brk.as_ref().map_or(st.vertical, |b| b.vertical);
         }
         t.direction_changed |= st.vertical != t.vertical || brk.as_ref().is_some_and(|b| b.vertical != t.vertical);
+        self.gs.used_by_art();
         let gs = &self.gs;
         let mut style = st.style.clone();
         style.tate_chu_yoko |= st.kumi_recorded && !t.vertical;
@@ -924,10 +984,21 @@ impl Reader<'_> {
             2 | 6 => (true, true),
             _ => (false, false),
         };
-        style.fill = if fill { gs.fill.clone() } else { Paint::None };
-        style.stroke = if stroke { gs.stroke.clone() } else { Paint::None };
+        // A pattern that isn't read leaves its fill or stroke black: the state still has the paint
+        // set before it. A gray black (`0 g`) is black ink alone in a CMYK file; which model the
+        // file has isn't settled until its end.
+        let (unread_fill, unread_stroke) = (fill && self.pending_unread_fill, stroke && self.pending_unread_stroke);
+        t.unread_paint |= (unread_fill || unread_stroke) && decoded.chars().any(|c| !c.is_whitespace());
+        let paint = |painted: bool, unread: bool, set: &Paint| match (painted, unread) {
+            (false, _) => Paint::None,
+            (true, true) => Paint::solid(Color::gray(1.0)),
+            (true, false) => set.clone(),
+        };
+        style.fill = paint(fill, unread_fill, &gs.fill);
+        style.stroke = paint(stroke, unread_stroke, &gs.stroke);
         style.stroke_width = if stroke { gs.line_width() } else { 0.0 };
         (style.stroke_cap, style.stroke_join, style.stroke_miter_limit, style.stroke_dash) = (gs.cap, gs.join, gs.miter, gs.dash.clone());
+        style.keep_stroke_in_range();
         (style.overprint_fill, style.overprint_stroke) = (gs.overprint_fill, gs.overprint_stroke);
         let mut text = String::new();
         if let Some(brk) = brk {
@@ -967,13 +1038,31 @@ impl Reader<'_> {
         push_run(&mut t.runs, text, style);
     }
 
+    /// A text object just added has a fill or stroke whose pattern isn't read, on its frame or path
+    /// or on its characters: `warning` says how it opens where it shows. The type is kept rather than
+    /// replaced by page art, which would match only its frame or path and drop the characters.
+    /// `on_hidden_line`: it is on `%_` lines; `hidden_object`: its own state hides it, whatever an
+    /// `Xw` inside the text object set for the art after it.
+    fn unread_type_paint(&mut self, on_hidden_line: bool, hidden_object: bool, warning: &str) {
+        // In a pattern tile or an opacity mask, the art is incomplete as it is for a path.
+        if self.pattern.is_some() {
+            self.unsupported.insert("pattern fills".into());
+        } else if (on_hidden_line && !self.in_mask()) || hidden_object || !self.shown() {
+            self.hidden_unread.insert("pattern fills".into());
+        } else if !self.defer_to_mask("pattern fills") {
+            // A symbol's art without a pattern it has in the file is not a complete definition.
+            self.left_out_of_symbol();
+            self.warn(warning);
+        }
+    }
+
     /// `TO`: the text object ends. Area type with several linked areas becomes one frame for each
     /// area, threaded in file order: the first frame holds the story, and the flow from area to
     /// area (final-form, §15.1) is laid out again. The frames are added last to first, so the
     /// object's dictionary that follows names the first one ([`Reader::each_linked_frame`]).
     /// Point type is read at its first text path; area type and type on a path at the first one
-    /// that has a frame or path (else at the first one, as point type). Unresolved frame paint
-    /// follows ordinary paths' handling for patterns, hidden art, masks, and unread objects.
+    /// that has a frame or path (else at the first one, as point type). Patterns that aren't read,
+    /// on a frame or path or on characters, are reported by [`Self::unread_type_paint`].
     pub(super) fn end_text(&mut self, hidden: bool) -> Result<(), String> {
         let Some(mut t) = self.text.take() else { return Ok(()) };
         if t.runs.is_empty() {
@@ -983,8 +1072,6 @@ impl Reader<'_> {
         let chars: usize = t.runs.iter().map(|r| r.text.chars().count()).sum();
         let most = (MAX_THREAD_WORK / chars.max(1)).max(1);
         let all_areas = t.paths.iter().filter(|p| p.path.is_some()).count();
-        // Area type with linked areas, also when the limits leave one frame of it.
-        let linked = t.kind == 1 && (all_areas > 1 || t.past_limit);
         let areas: Vec<&TextPath> = t.paths.iter().filter(|p| p.path.is_some()).take(most).collect();
         let picked: Vec<(i64, Option<&TextPath>)> = match t.kind {
             1 if areas.len() > 1 => areas.into_iter().map(|p| (1, Some(p))).collect(),
@@ -999,7 +1086,8 @@ impl Reader<'_> {
                 (m, kind, p.and_then(|p| p.paint.clone()), p.is_some_and(|p| p.unread_paint))
             })
             .collect();
-        if t.kind == 1 && (t.past_limit || all_areas > placed.len()) {
+        let areas_left_out = t.kind == 1 && (t.past_limit || all_areas > placed.len());
+        if areas_left_out {
             self.warn(LINKED_AREAS_LEFT_OUT);
         }
         if t.direction_changed {
@@ -1042,50 +1130,47 @@ impl Reader<'_> {
                 }
                 None => obj.set_all_paras(within_tabs(&last_para, &mut copied, &mut t.tabs_left_out)),
             }
+            // The story of linked areas is all in the first frame, which places its patterns.
+            super::ops::place_character_patterns(&mut obj.runs, obj.xf.inverse());
             nodes.push((self.new_node(NodeKind::Text(Box::new(obj)), &t.gs), unread));
         }
         if t.tabs_left_out {
             self.warn(TABS_LEFT_OUT);
         }
         let frames: Vec<NodeId> = nodes.iter().map(|(n, _)| n.id).collect();
-        // Type used as a mask clips the objects of its clipping group, as a `W` path does. A
-        // clipping path is one object, and wraparound text and compound paths don't clip their
-        // objects with type, so the frames of linked areas and type in those don't clip, with a
-        // warning. The frames up to the clipping group or opacity mask's art are checked, a group in
-        // either included.
+        // Type used as a mask clips the objects of its clipping group, as a `W` path does. The frames
+        // of linked areas are one mask: they become one clipping path when the container around them
+        // closes ([`Reader::group_linked_type`]), whose paint would not be drawn, so painted ones
+        // don't clip. The art of opacity masks, symbols and patterns is outside the layers, where the
+        // story isn't laid out through its frames: they don't clip there. Wraparound text and compound
+        // paths don't clip their objects with type, so type in those doesn't clip either. The frames up
+        // to the clipping group or opacity mask's art are checked, a group in either included.
         let in_wrap_or_compound = self
             .frames
             .iter()
             .rev()
             .take_while(|f| !matches!(f.kind, Kind::Clip | Kind::Mask | Kind::Layer(_)))
             .any(|f| matches!(f.kind, Kind::Wrap | Kind::Compound));
-        let can_clip = !linked && nodes.len() == 1 && !in_wrap_or_compound;
-        if t.clips && !can_clip {
+        let one_clip = frames.len() == 1
+            || !(self.in_mask() || self.symbol.is_some() || self.pattern.is_some() || nodes.iter().any(|(n, unread)| *unread || is_painted(n)));
+        let clips = t.clips && one_clip && !areas_left_out && !in_wrap_or_compound;
+        if t.clips && !clips {
             self.warn(MASK_NOT_CLIPPED);
         }
+        if clips && let [first, _, ..] = frames.as_slice() {
+            self.linked_clips.extend(frames.iter().map(|id| (*id, *first)));
+        }
         for (node, unread) in nodes.into_iter().rev() {
-            if t.clips
-                && can_clip
-                && let Some(f) = self.frames.last_mut()
-            {
+            if clips && let Some(f) = self.frames.last_mut() {
                 f.clips.push(f.children.len());
             }
             self.add(node, t.hidden || hidden)?;
-            // A type path fill or stroke whose pattern isn't read is left out with a warning; the
-            // type is kept rather than replaced by page art, which would match only its frame or
-            // path and drop the characters.
-            // In a pattern tile or an opacity mask, the art is incomplete as it is for a path.
-            if unread && self.pattern.is_some() {
-                self.unsupported.insert("pattern fills".into());
-            } else if unread && (((t.hidden || hidden) && !self.in_mask()) || t.gs.hidden || !self.shown()) {
-                self.hidden_unread.insert("pattern fills".into());
-            } else if unread && self.in_mask() {
-                self.unreadable("pattern fills", false);
-            } else if unread {
-                // A symbol's art missing a fill or stroke is not a complete definition.
-                self.left_out_of_symbol();
-                self.warn(TYPE_PATH_PATTERN_LEFT_OUT);
+            if unread {
+                self.unread_type_paint(t.hidden || hidden, t.gs.hidden, TYPE_PATH_PATTERN_LEFT_OUT);
             }
+        }
+        if t.unread_paint {
+            self.unread_type_paint(t.hidden || hidden, t.gs.hidden, TYPE_PATTERN_BLACK);
         }
         if frames.len() > 1 {
             self.doc.text_threads.push(frames);
@@ -1108,6 +1193,12 @@ impl Reader<'_> {
             f(n);
         }
     }
+}
+
+/// Does type `n` paint its characters, or its frame?
+fn is_painted(n: &Node) -> bool {
+    let NodeKind::Text(t) = &n.kind else { return false };
+    t.type_path_paint.is_some() || t.runs.iter().any(|r| !(r.style.fill.is_none() && r.style.stroke.is_none()))
 }
 
 /// A text object of type `kind` on text path `p` (none: at the origin): the matrix from text space

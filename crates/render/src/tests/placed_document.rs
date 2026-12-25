@@ -26,7 +26,37 @@ use crate::*;
 /// A file starting with `nested-extent` places a tall file under a prepared resource key;
 /// the `symbol` suffix wraps it in a symbol and the `bad` suffix makes the inner file unreadable.
 /// A file starting with `blank-result` returns a moved Divide result with one painted piece.
+/// A file starting with `brushed-wide` or `brushed-thin` reads as a white artboard with a black
+/// [`nib_line`] across its middle, along its bottom edge when the bytes end with `edge`, drawn with
+/// the file's own [`nib`] of 8 or 2 points. A `-symbol` suffix puts the line in a symbol of the file.
+/// In one starting with `brushed-stamp` the file's brush of that name scatters a black square symbol.
+/// A file starting with `tiles` also shows the red image of `pict` over its left half, a rectangle
+/// filled with a green pattern from x 20 to 30, and from x 30 to 40 an instance of a symbol whose
+/// art is another such rectangle.
 fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
+    if let Some(file) = bytes.strip_prefix(b"brushed-") {
+        let mut d = Document::new(40.0, 20.0);
+        let instance = |id, symbol: &str| Node::new(id, NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let brush = if file.starts_with(b"stamp") {
+            let square = shapes::rectangle(Rect::new(-4.0, -4.0, 4.0, 4.0));
+            let square = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Stamp".into(), art: Arc::new(square) });
+            let scatter = vectorcraft_brush::Scatter { art: instance(d.alloc_id(), "Stamp"), ..Default::default() };
+            vectorcraft_brush::Brush { kind: vectorcraft_brush::BrushKind::Scatter(scatter), ..nib(8.0) }
+        } else {
+            nib(if file.starts_with(b"wide") { 8.0 } else { 2.0 })
+        };
+        vectorcraft_brush::store(&mut d, &[brush]);
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let page = Node::path(d.alloc_id(), shapes::rectangle(frame), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+        let mut line = nib_line(d.alloc_id(), 5.0, 35.0, if bytes.ends_with(b"edge") { 20.0 } else { 10.0 });
+        if file.starts_with(b"wide-symbol") || file.starts_with(b"thin-symbol") {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Line".into(), art: Arc::new(line) });
+            line = instance(d.alloc_id(), "Line");
+        }
+        let art = Node::group(d.alloc_id(), vec![Arc::new(page), Arc::new(line)]);
+        return Some((d, art, frame));
+    }
     if bytes.starts_with(b"blank-result") {
         let mut d = Document::new(40.0, 20.0);
         let near = Node::path(
@@ -101,7 +131,21 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         };
         children.push(Arc::new(Node::new(NodeId(3), NodeKind::Image(Box::new(im)))));
     }
-    if bytes.starts_with(b"pict") {
+    if bytes.starts_with(b"tiles") {
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let green = Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0);
+        let mut def = vectorcraft_doc::pattern::PatternDef::new("Green", vec![Arc::new(Node::path(NodeId(11), shapes::rectangle(tile), green))]);
+        def.tile = tile;
+        d.patterns.push(def);
+        let filled = |id: u64, x: f64| {
+            let look = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Green"), Paint::None, 0.0);
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 20.0)), look))
+        };
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Tiled".into(), art: filled(12, 30.0) });
+        children.push(filled(13, 20.0));
+        children.push(Arc::new(Node::new(NodeId(14), NodeKind::SymbolInstance { symbol: "Tiled".into(), xf: Affine::IDENTITY })));
+    }
+    if bytes.starts_with(b"pict") || bytes.starts_with(b"tiles") {
         let raw = [255u8, 0, 0, 255].repeat(16);
         let red = craft_image_codecs::Image::from_raw(4, 4, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw).ok()?;
         let png = craft_image_codecs::encode(&red, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok()?;
@@ -177,6 +221,19 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
     Some((d, Node::new(NodeId(0), NodeKind::Group { children, clip: false }), Rect::new(0.0, 0.0, 40.0, 20.0)))
 }
 
+/// A round calligraphic brush named "Nib" that is `size` points wide.
+fn nib(size: f64) -> vectorcraft_brush::Brush {
+    let nib = vectorcraft_brush::Calligraphic { size, ..Default::default() };
+    vectorcraft_brush::Brush { name: "Nib".into(), kind: vectorcraft_brush::BrushKind::Calligraphic(nib) }
+}
+
+/// A black horizontal line with a 1 pt stroke that uses the brush "Nib".
+fn nib_line(id: NodeId, x0: f64, x1: f64, y: f64) -> Node {
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Nib".into());
+    Node::path(id, shapes::line((x0, y).into(), (x1, y).into()), look)
+}
+
 /// The live-effect plug-in that files read by [`blue_page`] whose bytes start with `plugin` use.
 const PLACED_PLUGIN: &str = "test.render.placed-art";
 
@@ -249,9 +306,9 @@ fn shut_gate() -> Gate {
 
 /// Held by the tests that draw placed documents from bitmaps, which share the bitmaps, their
 /// generation and the jobs being made: one test's bitmaps don't push out another's, and
-/// [`settle`] waits for its own. Registry-mutating tests hold it too, so a profile reload cannot
-/// invalidate a bitmap between the frames that check its reuse.
-pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
+/// [`settle`] waits for its own. Tests that load a color profile, which also makes the bitmaps
+/// again, run in a process of their own ([`super::in_own_process`]).
+fn serial() -> std::sync::MutexGuard<'static, ()> {
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -814,6 +871,343 @@ fn a_placed_document_with_a_drop_shadow_shows_its_file_once_read() {
     assert!(after == Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels, "as a new renderer draws it");
 }
 
+/// `placed` in the object that `made` names: with a geometry effect of its own, in a group with
+/// that effect, or in an envelope that leaves its shape alone, a `new envelope` with the options new
+/// envelopes get.
+fn reshaped(mut placed: Arc<Node>, made: &str) -> Node {
+    let params = serde_json::json!({"moveH": 4});
+    let moved = vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+    match made {
+        "effect" => {
+            Arc::make_mut(&mut placed).appearance.effects.push(moved);
+            Arc::unwrap_or_clone(placed)
+        }
+        "group effect" => {
+            let mut group = Node::group(NodeId(60), vec![placed]);
+            group.appearance.effects.push(moved);
+            group
+        }
+        _ => {
+            use vectorcraft_doc::live::EnvelopeOptions;
+            let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+            let envelope = NodeKind::Envelope {
+                content: vec![placed],
+                kind: Box::new(kind),
+                fidelity: 50.0,
+                editing: false,
+                options: if made == "new envelope" { EnvelopeOptions::NEW } else { EnvelopeOptions::default() },
+                frame: Box::new(Affine::IDENTITY),
+            };
+            Node::new(NodeId(60), envelope)
+        }
+    }
+}
+
+/// The placed file's line, in its art or in a symbol of the file (`-symbol`), runs along y 30 and its
+/// 8 pt brush paints it at least 4 points to each side. The document's own 2 pt brush, or a stroke
+/// without its brush, reaches y 32 at most.
+#[test]
+fn a_reshaped_placed_document_draws_with_the_brushes_of_its_file() {
+    let _serial = serial();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: false, ..Default::default() };
+    let dark = |img: &Rendered, x, y| img.pixel(x, y)[0] < 64;
+    let made = ["effect", "group effect", "envelope", "new envelope"];
+    for (made, holder) in made.map(|made| [(made, ""), (made, "-symbol")]).into_iter().flatten() {
+        for own in [false, true] {
+            let case = format!("{made}{holder}, a brush of that name in the document: {own}");
+            let key = format!("reshaped-brush-{made}{holder}-{own}");
+            let mut d = doc_with(&key, format!("brushed-wide{holder} {case}").as_bytes());
+            let placed = d.remove(NodeId(50)).unwrap();
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, reshaped(placed, made)).unwrap();
+            if own {
+                vectorcraft_brush::store(&mut d, &[nib(2.0)]);
+                d.insert(Some(l), 0, nib_line(NodeId(70), 10.0, 90.0, 80.0)).unwrap();
+            }
+            d.with_placed_art();
+            let mut r = Renderer::new();
+            let img = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+            assert!(dark(&img, 50, 30) && dark(&img, 50, 32), "{case}: the file's brush: {:?}", img.pixel(50, 32));
+            assert!(!dark(&img, 50, 45), "{case}: {:?}", img.pixel(50, 45));
+            if own {
+                assert!(dark(&img, 50, 79) || dark(&img, 50, 80), "{case}: the document's own stroke");
+                assert!(!dark(&img, 50, 82), "{case}: the document's own brush draws its own stroke");
+            }
+            let made_once = r.brushes.made;
+            let again = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+            assert!(again.pixels == img.pixels, "{case}: the next frame draws the same");
+            assert_eq!(r.brushes.made, made_once, "{case}: the next frame keeps the brush art");
+
+            // The file is read again with a thinner brush of the same name.
+            d.images.insert(key.clone(), ImageBlob::new("application/json", format!("brushed-thin{holder} {case}").into_bytes()));
+            d.with_placed_art();
+            let thin = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+            assert!(!dark(&thin, 50, 33), "{case}: the brush as read again: {:?}", thin.pixel(50, 33));
+            assert!(thin.pixels == Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels, "{case}: as a new renderer draws it");
+        }
+    }
+}
+
+/// The art of the placed file's brush shows a symbol of the file, a square that the brush paints 16
+/// points wide along the line at y 30, first around x 44. A document that does not hold the file's
+/// symbols takes its own brush of that name, or none.
+#[test]
+fn a_reshaped_placed_document_draws_with_a_brush_that_shows_a_symbol_of_its_file() {
+    use vectorcraft_brush::{BrushKind, BrushLookup};
+    let _serial = serial();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: false, ..Default::default() };
+    for own in [false, true] {
+        let key = format!("reshaped-stamp-{own}");
+        let mut d = doc_with(&key, format!("brushed-stamp {own}").as_bytes());
+        let placed = d.remove(NodeId(50)).unwrap();
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, reshaped(placed, "group effect")).unwrap();
+        if own {
+            vectorcraft_brush::store(&mut d, &[nib(48.0)]);
+        }
+        d.with_placed_art();
+        let mut r = Renderer::new();
+        let img = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        assert!(img.pixel(44, 36)[0] < 64, "own brush {own}: the file's symbol: {:?}", img.pixel(44, 36));
+        // The document's nib would paint 48 points to each side of the line.
+        assert!(img.pixel(44, 60)[0] > 192, "own brush {own}: the document's brush: {:?}", img.pixel(44, 60));
+        let bounds = crate::drawn_bounds(&d, d.node(NodeId(60)).unwrap()).unwrap();
+        assert!(bounds.y1 < 53.0, "own brush {own}: measured as drawn: {bounds:?}");
+        let made_once = r.brushes.made;
+        assert!(r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels == img.pixels, "own brush {own}: the next frame draws the same");
+        assert_eq!(r.brushes.made, made_once, "own brush {own}: the next frame keeps the brush art");
+
+        let mut line = nib_line(NodeId(70), 0.0, 10.0, 0.0);
+        let stroke = line.appearance.stroke_mut().unwrap();
+        stroke.brush_placement = Some(Arc::from(key.as_str()));
+        let brush = |d: &Document| BrushLookup::default().stroke(d, stroke);
+        match brush(&d).as_deref().map(|b| &b.kind) {
+            Some(BrushKind::Calligraphic(c)) => assert!(own && c.size == 48.0, "{}", c.size),
+            None => assert!(!own, "the document's own brush"),
+            Some(other) => panic!("a document without the file's symbols: {other:?}"),
+        }
+        let resources = d.symbol_boxes().placed_resources().unwrap();
+        assert!(matches!(brush(&resources).unwrap().kind, BrushKind::Scatter(_)), "own brush {own}: a document that holds them");
+    }
+}
+
+/// The placed file's line runs along the bottom edge of its box, y 50, and its brush reaches past it.
+#[test]
+fn the_drawn_bounds_of_a_reshaped_placed_document_hold_the_brush_art_of_its_file() {
+    let _serial = serial();
+    let mut d = doc_with("reshaped-brush-bounds", b"brushed-wide edge");
+    let placed = d.remove(NodeId(50)).unwrap();
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, reshaped(placed, "group effect")).unwrap();
+    d.with_placed_art();
+    let bounds = crate::drawn_bounds(&d, d.node(NodeId(60)).unwrap()).unwrap();
+    assert!(bounds.y1 > 53.0, "{bounds:?}");
+}
+
+fn envelope(content: Arc<Node>, options: vectorcraft_doc::live::EnvelopeOptions) -> Node {
+    let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 10.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+    let envelope = NodeKind::Envelope {
+        content: vec![content],
+        kind: Box::new(kind),
+        fidelity: 50.0,
+        editing: false,
+        options,
+        frame: Box::new(Affine::IDENTITY),
+    };
+    Node::new(NodeId(60), envelope)
+}
+
+/// The options of an envelope with Distort Pattern Fills.
+fn bent_tiles() -> vectorcraft_doc::live::EnvelopeOptions {
+    vectorcraft_doc::live::EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() }
+}
+
+/// A rectangle over the box of the placed document of [`doc_with`], filled with one tile of the new
+/// pattern `name`, which holds `art`.
+fn tiled(d: &mut Document, name: &str, art: Arc<Node>) -> Arc<Node> {
+    let area = Rect::new(10.0, 10.0, 90.0, 50.0);
+    let mut def = vectorcraft_doc::pattern::PatternDef::new(name, vec![art]);
+    def.tile = area;
+    d.patterns.push(def);
+    let fill = Paint::Pattern { pattern: name.into(), xf: Affine::translate((10.0, 10.0)) };
+    Arc::new(Node::path(NodeId(61), shapes::rectangle(area), Appearance::basic(fill, Paint::None, 0.0)))
+}
+
+/// Pattern tiles that hold a placed document need its resources only where an envelope with Distort
+/// Pattern Fills makes them part of its art: not in a fill beside the envelope, and in a fill of the
+/// tiles it bends only when another such envelope bends those.
+#[test]
+fn only_the_tiles_an_envelope_bends_need_the_resources_of_placed_files() {
+    let _serial = serial();
+    let mut d = doc_with("bent-tiles", b"bent tiles");
+    d.with_placed_art();
+    let placed = Arc::new(d.node(NodeId(50)).unwrap().clone());
+    let shape = tiled(&mut d, "Placed", placed);
+    let nested = tiled(&mut d, "Nested", shape.clone());
+    let plain = Arc::new(Node::path(NodeId(62), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 50.0)), Appearance::default_art()));
+    let symbols = d.symbol_boxes();
+    let shows = |art: &Node| crate::placed_document::shown_resources(&symbols, art).is_some();
+    assert!(shows(&envelope(shape.clone(), bent_tiles())), "the tiles the envelope bends");
+    for linked in [true, false] {
+        let mut masked = (*plain).clone();
+        let mut mask = vectorcraft_doc::OpacityMask::new((*shape).clone(), true);
+        mask.linked = linked;
+        masked.extras_mut().mask = Some(Box::new(mask));
+        assert_eq!(shows(&envelope(Arc::new(masked), bent_tiles())), linked, "a fill of a mask the envelope bends when it is linked");
+    }
+    let beside = Node::group(NodeId(63), vec![Arc::new(envelope(plain, bent_tiles())), shape]);
+    assert!(!shows(&beside), "a fill beside the envelope");
+    let once = envelope(nested, bent_tiles());
+    assert!(!shows(&once), "a fill of the tiles the envelope bends");
+    assert!(shows(&envelope(Arc::new(once), bent_tiles())), "a fill of the tiles, bent by the envelope around it");
+}
+
+/// Envelopes in a symbol and around its instance bend more tiles in one another than one symbol's
+/// art can nest envelopes.
+#[test]
+fn envelopes_in_and_around_a_symbol_bend_tiles_past_the_depth_of_its_art() {
+    use vectorcraft_doc::depth::{DrawnHeights, MAX_DEPTH, MAX_DRAWN_DEPTH};
+    let _serial = serial();
+    let mut d = doc_with("bent-chain", b"bent chain");
+    d.with_placed_art();
+    // A chain of patterns, each painted with the one before it, whose first tile holds the file.
+    let patterns = MAX_DEPTH + 1;
+    let placed = Arc::new(d.node(NodeId(50)).unwrap().clone());
+    let shape = (0..patterns).fold(placed, |art, i| tiled(&mut d, &format!("Tile {i}"), art));
+    let bent = |art: Arc<Node>, times: usize| (0..times).fold(art, |art, _| Arc::new(envelope(art, bent_tiles())));
+    let inner = MAX_DEPTH / 2;
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Bent".into(), art: bent(shape, inner), dynamic: false });
+    let instance = Arc::new(Node::new(NodeId(64), NodeKind::SymbolInstance { symbol: "Bent".into(), xf: Affine::IDENTITY }));
+    let art = bent(instance.clone(), patterns - inner);
+    let drawn = DrawnHeights::of(&d).deepest(&art, 2);
+    assert!((2 * patterns..=MAX_DRAWN_DEPTH).contains(&drawn), "a document can hold the art, which draws {drawn} objects deep");
+    let symbols = d.symbol_boxes();
+    let shows = |art: &Node| crate::placed_document::shown_resources(&symbols, art).is_some();
+    assert!(shows(&art), "one envelope for each pattern");
+    assert!(!shows(&bent(instance.clone(), patterns - inner - 1)), "one envelope too few");
+    // The instance alone is walked last, then first.
+    for members in [[instance.clone(), art.clone()], [art, instance]] {
+        assert!(shows(&Node::group(NodeId(65), members.to_vec())), "the instance with fewer envelopes around it does not hide the other");
+    }
+}
+
+/// The images, the pattern fills and the symbols of a placed file show in the art that a geometry
+/// effect on the placed document or on a group around it, a raster effect or an envelope makes of
+/// it, or an envelope with Distort Pattern Fills of a pattern whose tile holds it, the same in each
+/// frame.
+#[test]
+fn a_placed_files_images_patterns_and_symbols_show_in_the_art_made_of_it() {
+    let _serial = serial();
+    let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let moved = || effect("distort.transform", serde_json::json!({"moveV": 4}));
+    let around = |d: &mut Document, wrap: &dyn Fn(Arc<Node>) -> Node| {
+        let placed = d.remove(NodeId(50)).unwrap();
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, wrap(placed)).unwrap();
+    };
+    let own = |d: &mut Document, e| d.node_mut(NodeId(50)).unwrap().appearance.effects.push(e);
+    type Make<'a> = &'a dyn Fn(&mut Document);
+    let cases: [(&str, Make); 5] = [
+        ("own-effect", &|d| own(d, moved())),
+        ("group-effect", &|d| {
+            around(d, &|placed| {
+                let mut group = Node::group(NodeId(60), vec![placed]);
+                group.appearance.effects.push(moved());
+                group
+            })
+        }),
+        ("raster-effect", &|d| own(d, effect("stylize.dropShadow", serde_json::json!({"x": 4, "y": 4, "blur": 1, "opacity": 100})))),
+        ("envelope", &|d| around(d, &|placed| envelope(placed, Default::default()))),
+        ("envelope-pattern", &|d| {
+            let placed = d.remove(NodeId(50)).unwrap();
+            let shape = tiled(d, "Placed", placed);
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, envelope(shape, bent_tiles())).unwrap();
+        }),
+    ];
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    for (name, make) in cases {
+        let mut d = doc_with(&format!("made-art-{name}"), format!("tiles {name}").as_bytes());
+        make(&mut d);
+        // Exporting the document as PDF, SVG or EPS reads the file.
+        d.with_placed_art();
+        let mut r = Renderer::new();
+        let drawn = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        // Away from the edges of the 20-point tiles, which start at (10, 10), and from those of the
+        // triangles that the envelope cuts the image into.
+        for (x, shown, [red, green]) in [(32, "image", [true, false]), (60, "pattern fill", [false, true]), (80, "symbol", [false, true])] {
+            let [r, g, b, _] = drawn.pixel(x, 20);
+            assert!((r > 200, g > 200) == (red, green) && r.min(g) < 60 && b < 60, "{name}: the {shown}: {:?}", [r, g, b]);
+        }
+        assert!(r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels == drawn.pixels, "{name}: the next frame");
+        assert!(Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels == drawn.pixels, "{name}: a new renderer");
+    }
+}
+
+/// Halftone dots made of a live object that holds a placed document and a white stroke take the
+/// colors of the file's image, pattern fill and symbol, though taking the stroke out replaces the
+/// placed document with its file's art.
+#[test]
+fn halftone_dots_of_a_live_object_with_a_white_stroke_show_a_placed_files_resources() {
+    use vectorcraft_effects::addons::halftone::Halftone;
+    let _serial = serial();
+    let mut d = doc_with("halftone-tiles", b"tiles halftone");
+    d.with_placed_art();
+    let placed = d.remove(NodeId(50)).unwrap();
+    let white = Appearance::basic(Paint::None, Paint::solid(Color::WHITE), 1.0);
+    let stroked = Arc::new(Node::path(NodeId(51), shapes::rectangle(Rect::new(14.0, 14.0, 20.0, 20.0)), white));
+    let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![placed, stroked], 0.0, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
+        (*rows, *cols) = (1, 1);
+    }
+    let repeat = Node::new(NodeId(60), NodeKind::Repeat(spec));
+    let ht = Halftone::from_params(&serde_json::json!({"frequency": 18, "angle": 0, "fromArt": true, "clip": false}));
+    let bounds = Rect::new(10.0, 10.0, 90.0, 50.0);
+    let (region, scale) = ht.plan(bounds).unwrap();
+    let read = crate::addons::halftone::read(&d, vec![repeat], &ht, region, scale, false).unwrap();
+    assert_eq!((read.below.len() + read.above.len(), read.uncut), (1, false), "the white stroke is taken out");
+    let (layers, _) = read.layers(&ht, bounds);
+    let across = |red: bool| {
+        let shown = layers.iter().filter(|(_, color)| {
+            let [r, g, b] = color.to_rgb();
+            (r > 0.8, g > 0.8) == (red, !red) && r.min(g) < 0.2 && b < 0.2
+        });
+        shown.filter_map(|(path, _)| path.bounds()).reduce(|a, b| a.union(b))
+    };
+    assert!(across(true).is_some_and(|b| b.x0 < 20.0 && b.x1 > 40.0), "the image: {:?}", across(true));
+    assert!(across(false).is_some_and(|b| b.x0 < 60.0 && b.x1 > 80.0), "the pattern fill and the symbol: {:?}", across(false));
+}
+
+/// In Separations Preview, the pattern fills of a placed file, those in its symbols included, show
+/// the same plates in the art that a geometry effect makes of it as in the placed document alone.
+#[test]
+fn separations_preview_proofs_the_pattern_fills_of_placed_art_made_by_an_effect() {
+    let _serial = serial();
+    let original = doc_with("tiles-effect-proof", b"tiles effect proof");
+    original.with_placed_art();
+    let mut d = original.clone();
+    let params = serde_json::json!({"moveV": 4});
+    d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    let mut r = Renderer::new();
+    let mut reference = Renderer::new();
+    let mut previous: Option<[[u8; 4]; 2]> = None;
+    for plate in ["Cyan", "Magenta"] {
+        let proof = proof::ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() };
+        let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), progressive_placed: false, ..Default::default() };
+        let expected = reference.render(&original, 100, 100, Affine::IDENTITY, &opts);
+        let drawn = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        let pixels = [60, 80].map(|x| drawn.pixel(x, 22));
+        for (pixel, x, shown) in [(pixels[0], 60, "pattern fill"), (pixels[1], 80, "pattern fill of a symbol")] {
+            assert_eq!(pixel, expected.pixel(x, 18), "{shown} on the {plate} plate");
+        }
+        if let Some(previous) = previous {
+            assert_ne!(pixels[0], previous[0], "the pattern follows the selected plate");
+            assert_ne!(pixels[1], previous[1], "the pattern in the symbol follows the selected plate");
+        }
+        previous = Some(pixels);
+    }
+}
+
 #[test]
 fn a_pathfinder_groups_bounds_contain_the_placed_box_before_its_file_is_read() {
     let _serial = serial();
@@ -1039,6 +1433,7 @@ fn on_screen_a_placed_document_shows_a_placeholder_then_its_bitmap() {
     assert_eq!(&later.pixel(50, 30)[..3], &[0, 0, 255]);
     for (x, y) in [(12, 12), (50, 30), (88, 48), (95, 95), (5, 5)] {
         let (a, b) = (later.pixel(x, y), exact.pixel(x, y));
+        // test-lint: allow all-unguarded a pixel is always four channels
         assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 24), "at ({x}, {y}): {a:?} vs {b:?}");
     }
 }
@@ -1809,13 +2204,20 @@ fn a_ready_bitmap_draws_again_where_its_file_shows() {
     let Changed::Area(area) = placed_area(&d, &made) else { panic!("an area") };
     let after = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
     let [x0, y0, x1, y1] = view_pixels(area, Affine::IDENTITY, 100, 100).expect("on screen");
-    let part = r.render(&d, x1 - x0, y1 - y0, Affine::translate((-f64::from(x0), -f64::from(y0))), &opts);
+    let from_corner = Affine::translate((-f64::from(x0), -f64::from(y0)));
+    let part = r.render(&d, x1 - x0, y1 - y0, from_corner, &opts);
+    // The part has its own origin, from which coordinates round differently on an edge: it is
+    // exactly the whole drawn from that corner, and `after` to within one level there.
+    let cornered = Renderer::new().render(&d, 100 - x0, 100 - y0, from_corner, &opts);
     let mut patched = before.pixels.clone();
     for y in 0..y1 - y0 {
         let (from, to, n) = ((y * (x1 - x0) * 4) as usize, (((y0 + y) * 100 + x0) * 4) as usize, ((x1 - x0) * 4) as usize);
-        patched[to..to + n].copy_from_slice(&part.pixels[from..from + n]);
+        let (drawn, expected) = (&part.pixels[from..from + n], (y * (100 - x0) * 4) as usize);
+        assert!(drawn == &cornered.pixels[expected..expected + n], "drawn again in {area:?}, row {y} differs from the whole from its corner");
+        super::changed::assert_drawn_alike(drawn, &after, &after, [x0, y0 + y], &format!("drawn again in {area:?}"));
+        patched[to..to + n].copy_from_slice(&after.pixels[to..to + n]);
     }
-    assert!(patched == after.pixels, "drawn again in {area:?}, it differs from drawing it all");
+    assert!(patched == after.pixels, "around {area:?}, nothing changed");
     assert!(before.pixels != after.pixels, "the bitmaps show");
     // Other files change nothing; art of a brush or a symbol showing the file changes everything.
     assert_eq!(placed_area(&d, &files(&["area-z"])), Changed::Nothing);
@@ -2009,6 +2411,9 @@ fn placed_bitmaps_keep_requested_color_settings() {
 /// A reload invalidates a placed bitmap without changing its settings; a failed load preserves reuse.
 #[test]
 fn placed_bitmaps_follow_profile_generation() {
+    if !super::in_own_process("tests::placed_document::placed_bitmaps_follow_profile_generation") {
+        return;
+    }
     use vectorcraft_color::cms;
     let _serial = serial();
     let key = "placed-profile-generation";

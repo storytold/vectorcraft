@@ -20,6 +20,13 @@ pub(super) fn weight(art: &Node) -> usize {
     art.children().into_iter().flatten().fold(total, |total, c| total.saturating_add(weight(c)))
 }
 
+/// About how many bytes of memory a copy of `art` takes, its objects included.
+pub(in crate::cmd::place) fn copied_bytes(art: &Node) -> u64 {
+    let mut objects = 0_u64;
+    art.walk(&mut |_| objects += 1);
+    objects.saturating_mul(size_of::<Node>() as u64).saturating_add((weight(art) as u64).saturating_mul(size_of::<Anchor>() as u64))
+}
+
 /// The weight of object `n` without its members and opacity mask.
 fn own(n: &Node) -> usize {
     kind(&n.kind)

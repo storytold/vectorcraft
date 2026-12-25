@@ -116,6 +116,7 @@ fn classic_tool_icon(name: &str) -> Option<&'static str> {
         "tool-objects-on-path" => "dc-objects-on-path-classic",
         "tool-width" => "dc-width-classic",
         // The Path Precision Tools add-on's tools.
+        "dc-arrow-extend" => "dc-arrow-extend-classic",
         "dc-measure-inspect" => "classic-ruler",
         "dc-parametric-shape" => "hexagon",
         _ => return None,
@@ -285,6 +286,27 @@ mod tests {
         assert!(off.is_empty(), "app icons whose outlines do not draw at the catalog width: {off:#?}");
     }
 
+    /// The app paints an icon in one ink by its coverage, so a white line drawn to part two shapes would show as ink.
+    /// The arrow over the dashed line and the dashed fold lines inside the box outline have real gaps round them.
+    #[test]
+    fn the_gaps_in_an_icon_are_transparent() {
+        const SCALE: f32 = 10.0;
+        // The points are in the icon's 24-unit box: one in a gap, then two in the shapes round it.
+        for (name, gap, inked) in
+            [("dc-arrow-extend", [14.0, 7.75], [[14.0, 5.0], [15.0, 12.0]]), ("dc-check-fold-lines", [7.75, 6.5], [[9.0, 6.5], [6.5, 3.5]])]
+        {
+            let svg = APP_ICONS.icons.iter().chain(crate::custom_toolbars::icons::COMMAND_ICONS.icons).find(|(n, _)| *n == name);
+            let svg = svg.unwrap_or_else(|| panic!("{name} isn't an app icon")).1;
+            let side = (24.0 * SCALE) as u32;
+            let image = craft::ui::primitives::svg_tree::rasterise(svg, side, side).unwrap_or_else(|| panic!("{name} does not draw"));
+            let coverage = |[x, y]: [f32; 2]| image[((x * SCALE) as usize, (y * SCALE) as usize)].a();
+            assert_eq!(coverage(gap), 0, "{name} paints its gap at {gap:?}");
+            for point in inked {
+                assert_eq!(coverage(point), 255, "{name} leaves {point:?} empty");
+            }
+        }
+    }
+
     /// The ways a source line writes an icon id as a literal; a `const` that holds one is read by `const_icon`.
     const FORMS: [&str; 3] = ["IconId::new(\"", "icon(\"", "icon = \""];
 
@@ -390,6 +412,20 @@ mod tests {
         let pathfinder = String::from_utf8_lossy(include_bytes!("../../../assets/icons/dc-pathfinder.svg"));
         assert_ne!(appearance.as_bytes(), pathfinder.as_bytes());
         assert!(appearance.contains("<circle") && !pathfinder.contains("<circle"), "appearance should read as a list, not overlapping squares");
+    }
+
+    /// The Symbols panel showed a spray can, the picture of the Symbol Sprayer tool, and the Glyphs panel showed a text
+    /// cursor (storytold/vectorcraft#13988).
+    #[test]
+    fn symbols_and_glyphs_panel_icons_are_not_a_spray_can_or_a_text_cursor() {
+        let panel = |id: &str| crate::state::rail_panel(id).unwrap_or_else(|| panic!("{id} is a panel")).2;
+        let symbols = panel("symbols");
+        assert!(resolves(symbols), "{symbols} is not an icon");
+        assert!(!symbols.contains("spray"), "{symbols} pictures a spray can, as the Symbol Sprayer tool does");
+        assert_ne!(app_svg(symbols), app_svg(tool_icon("tool-symbol")), "the panel and the Symbol Sprayer tool share a drawing");
+        let glyphs = panel("glyphs");
+        assert!(resolves(glyphs), "{glyphs} is not an icon");
+        assert_ne!(glyphs, "text-cursor-input", "the Glyphs panel shows a text cursor");
     }
 
     // Regression test for storytold/vectorcraft#9229: the Stroke panel's three cap icons looked
@@ -603,7 +639,7 @@ mod tests {
     #[test]
     fn classic_keeps_the_0_24_drawing_of_a_redrawn_tool_icon() {
         let svg = |name: &str| APP_ICONS.icons.iter().find(|(n, _)| *n == name).map(|(_, svg)| *svg);
-        for id in ["blend", "pathEraser", "width"] {
+        for id in ["blend", "pathEraser", "width", "extendPath"] {
             let icon = vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool")).icon;
             let (classic, current) = (ToolIcons::Classic.tool_icon(icon), ToolIcons::Current.tool_icon(icon));
             assert_ne!(classic, current, "{id} shows the redrawn icon in Classic");
