@@ -5820,7 +5820,7 @@ fn a_gradient_too_dense_for_a_piece_beside_a_bend_is_written_as_its_average_colo
 
 /// A freeform gradient's mesh and the pieces of a stroke are written only when all of them fit
 /// within the object limit, in art cut to a clipping object too: with less room, the shape or the
-/// stroke's outline is painted whole in the gradient's average color.
+/// stroke's outline is painted whole in the gradient's average color. The mesh counts as its patches.
 #[test]
 fn a_gradient_past_the_object_limit_is_written_as_its_average_color() {
     let red_to_blue = [(0.0, Color::rgb(1.0, 0.0, 0.0), 1.0, 0.5), (1.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5)];
@@ -5851,10 +5851,18 @@ fn a_gradient_past_the_object_limit_is_written_as_its_average_color() {
         assert!(all.warnings.iter().any(|w| w == writer::GRADIENT_ART), "{what}: {:?}", all.warnings);
         let read = crate::import::objects_read(&all.program).unwrap();
         assert!(read > around + 2, "{what}: {read} objects");
-        for max in around + 1..read {
+        // The reader counts a mesh as one object, the writer the gradient's as its patches.
+        let meshes = meshes_in(&crate::ai_alone(&all.program).unwrap().0);
+        let need = meshes.iter().fold(read, |need, n| match &n.kind {
+            NodeKind::Mesh(m) => need - 1 + (m.rows * m.cols) as usize,
+            _ => need,
+        });
+        let whole = export_within(&doc, &opts(), need).unwrap();
+        assert_eq!(whole.warnings, all.warnings, "{what}, room for {need}");
+        for max in around + 1..need {
             let out = export_within(&doc, &opts(), max).unwrap();
             for w in [writer::OBJECT_LIMIT, writer::GRADIENTS] {
-                assert!(out.warnings.iter().any(|x| x == w), "{what}, room for {max} of {read}: {:?}", out.warnings);
+                assert!(out.warnings.iter().any(|x| x == w), "{what}, room for {max} of {need}: {:?}", out.warnings);
             }
             let (back, mut paints) = (crate::ai_alone(&out.program).unwrap().0, vec![]);
             for layer in &back.layers {
@@ -5864,7 +5872,7 @@ fn a_gradient_past_the_object_limit_is_written_as_its_average_color() {
                     }
                 });
             }
-            assert!(matches!(paints.as_slice(), [Paint::Solid { .. }]), "{what}, room for {max} of {read}: {paints:?}");
+            assert!(matches!(paints.as_slice(), [Paint::Solid { .. }]), "{what}, room for {max} of {need}: {paints:?}");
         }
     }
 }
