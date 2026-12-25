@@ -1710,7 +1710,8 @@ fn a_replacement_takes_the_text_wrap_of_its_source() {
 }
 
 /// Art of a symbol instance keeps the wrap objects inside it working, so it goes without the
-/// instance's options when it has some.
+/// instance's options when it has some. The instance's options replace those of the art itself, and
+/// the objects inside keep theirs.
 #[test]
 fn symbol_art_with_wrap_objects_inside_keeps_them_in_place_of_the_instances() {
     let (outer, own) = (crate::TextWrap { offset: 9.0, invert: true }, crate::TextWrap::default());
@@ -1719,10 +1720,18 @@ fn symbol_art_with_wrap_objects_inside_keeps_them_in_place_of_the_instances() {
     let square = || Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art());
     let mut wrapped = square();
     wrapped.extras_mut().wrap = Some(own);
-    for (part, expected) in [(square(), (1, outer)), (wrapped, (2, own))] {
+    let root = Some(crate::TextWrap { offset: 2.0, invert: false });
+    let cases = [
+        (square(), None, vec![(1, outer)]),
+        (wrapped.clone(), None, vec![(2, own)]),
+        (square(), root, vec![(1, outer)]),
+        (wrapped, root, vec![(1, outer), (2, own)]),
+    ];
+    for (part, wrap, expected) in cases {
         let mut art = Node::group(NodeId(1), vec![Arc::new(part)]);
+        art.extras_mut().wrap = wrap;
         art.take_text_wrap(&instance);
-        assert_eq!(text_wraps(&art), [expected]);
+        assert_eq!(text_wraps(&art), expected, "the art has {wrap:?}");
     }
 }
 

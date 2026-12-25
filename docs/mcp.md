@@ -22541,12 +22541,15 @@ The text wrap of an object stays on the art that Create Outlines, Outline Stroke
 to Symbol, Rasterize, Image Trace and its Release make of it, and on the type and strokes that Flatten Transparency
 outlines. The outermost object made has the options once. The image that Rasterize makes of several objects has no text
 wrap, and neither has the image of a group that has none itself, even with a wrap object in it. The art of a symbol
-instance with wrap objects of its own inside keeps those in place of the instance's options. Art whose outline has more
-than 20,000 anchors and subpaths, and more than the object had, does not have the object's options; a symbol's art that
-large keeps the options it has in the symbol. An Image Trace object that large leaves them on its hidden image, so
-Release gives them back, tracing again gives them to a smaller result, and Expand drops them. `object.textWrap.make`,
-`object.textWrap.options` and `object.textWrap.release` on an Image Trace object take them off that image. These rules
-are VectorCraft's own.
+instance that has wrap objects inside it, but no text wrap itself, keeps those in place of the instance's options. When
+the art itself has a text wrap in the symbol, Break Link to Symbol and Expand replace it with the instance's, and wrap
+objects inside the art keep their own; Expand Appearance keeps the art's text wrap and drops the instance's. Art whose
+outline has more than 20,000 anchors and subpaths, and more than the object had, does not have the object's options; a
+symbol's art that large keeps the options it has in the symbol. An Image Trace object that large leaves them on its
+hidden image, so Release gives them back, tracing again gives them to a smaller result, and Expand drops them. On an
+Image Trace object, `object.textWrap.make`, `object.textWrap.release`, and `object.textWrap.options` with an `offset`
+or `invert` take them off that image. `object.textWrap.options` with neither reads the options of the Image Trace
+object and leaves those of the image. These rules are VectorCraft's own.
 
 ### Vertical alignment
 

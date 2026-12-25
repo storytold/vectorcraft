@@ -458,8 +458,9 @@ impl Node {
     /// type goes on wrapping around it. The options stay on one object: the parts made of a path,
     /// compound path, type, image or gradient mesh lose the copies they hold. What a group or live
     /// object holds keeps its own. Art of a symbol instance or placed document that has wrap objects
-    /// inside goes without the options, which would stop those objects from moving type. An object
-    /// whose outline is over [`crate::text::MAX_TAKEN_WRAP`] and larger than that of `from` has none,
+    /// inside and no options itself goes without the options, which would stop those objects from
+    /// moving type. Options that the art itself has are replaced, and what it holds keeps its own. An
+    /// object whose outline is over [`crate::text::MAX_TAKEN_WRAP`] and larger than that of `from` has none,
     /// not even options it held already, and its parts lose their copies in the same way. Nothing
     /// changes when `from` has no text wrap.
     pub fn take_text_wrap(&mut self, from: &Node) {
