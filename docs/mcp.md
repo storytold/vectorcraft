@@ -3258,9 +3258,9 @@ changed before the check ends (even when a later one restores it), when a comman
 preset or activates another drawing before then, when the document then has other content than at the press, or when the
 check fails. `ui.pdfSummary.save {path}` writes the same text for the open Save PDF dialog or PDF preset editor to `path`
 and returns `{path, bytes}`. It reuses the last finished check when the fields, document, saved PDF and flattener presets,
-loaded color profiles, available fonts and file access (automation read roots) have not changed since. It waits for a
+color settings, loaded color profiles, available fonts and file access (automation read roots) have not changed since. It waits for a
 matching check that is still running, and computes the settings and runs its own check if there is no match. It checks
-again when fonts or color profiles arrive during the check, up to four checks in all, and then fails. A check canceled
+again when fonts or color profiles arrive or the color settings change during the check, up to four checks in all, and then fails. A check canceled
 while it is writing pages, by this command, a changed option or a closed dialog, ends before the next one starts, so two
 checks never run at once. No such dialog open, a `path` that is missing, empty or not a string, a path outside the automation write roots and
 settings that `document.pdfSettings` refuses are errors that write nothing. The dialog stays open and the document does
