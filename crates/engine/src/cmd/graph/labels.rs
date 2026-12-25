@@ -116,6 +116,9 @@ pub(super) fn defaults_in_mode(g: &mut GraphSpec, mode: ColorMode) {
     });
 }
 
+/// The least type size and leading a graph keeps for its labels, in points along its own axes.
+const MIN_KEPT_SIZE: f64 = 0.01;
+
 /// The character style labels of `role` are set in, in a document of color mode `mode`: the kept one, else 9 pt in the
 /// mode's black.
 pub(super) fn label_style(styles: &vectorcraft_doc::LabelStyles, role: Role, mode: ColorMode) -> CharStyle {
@@ -125,10 +128,11 @@ pub(super) fn label_style(styles: &vectorcraft_doc::LabelStyles, role: Role, mod
         Role::Legend => &styles.legend,
     };
     let mut st = kept.clone().unwrap_or_else(|| CharStyle { size: LABEL_SIZE, fill: Paint::solid(default_black(mode)), ..CharStyle::default() });
-    // A file's style within the limits the Character controls keep to (it is copied onto every label).
+    // A file's style within the limits the Character controls keep to (it is copied onto every label). A sheared graph
+    // keeps sizes shorter than its labels show them, so the least size and leading are below the controls' 0.1 pt.
     let within = |v: f64, lo: f64, hi: f64, or: f64| if v.is_finite() { v.clamp(lo, hi) } else { or };
-    st.size = within(st.size, 0.1, 1296.0, LABEL_SIZE);
-    st.leading = st.leading.map(|l| within(l, 0.1, 5000.0, LABEL_SIZE * 1.2));
+    st.size = within(st.size, MIN_KEPT_SIZE, 1296.0, LABEL_SIZE);
+    st.leading = st.leading.map(|l| within(l, MIN_KEPT_SIZE, 5000.0, LABEL_SIZE * 1.2));
     st.tracking = within(st.tracking, -1000.0, 10000.0, 0.0);
     st.h_scale = within(st.h_scale, 1.0, 10000.0, 100.0);
     st.v_scale = within(st.v_scale, 1.0, 10000.0, 100.0);

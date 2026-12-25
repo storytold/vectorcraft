@@ -9234,6 +9234,14 @@ fn a_size_given_to_a_sheared_graphs_labels_stays_when_drawn_again() {
     let NodeKind::Text(t) = &label.kind else { panic!("not type") };
     let size = t.effective_char_style(&t.first_style()).unwrap().size;
     assert!((size - 24.0).abs() < 1e-6, "a category label shows {size} pt");
+    // The least type size, which the graph keeps shorter along its axes.
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("text.setStyle", &json!({"size": 0.1, "leading": 0.1})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4"})).unwrap();
+    let label = s.doc().unwrap().doc.node(text_id(&s, id, "Axes", "Q2")).unwrap().clone();
+    let NodeKind::Text(t) = &label.kind else { panic!("not type") };
+    let st = t.effective_char_style(&t.first_style()).unwrap();
+    assert!((st.size - 0.1).abs() < 1e-6 && (st.leading.unwrap() - 0.1).abs() < 1e-6, "{} pt on {:?}", st.size, st.leading);
 }
 
 /// The size and horizontal scale that the characters of label `text` of graph `id` show on the page.

@@ -1226,7 +1226,7 @@ pub(crate) fn square(p: &Node) -> bool {
         && near(x1 - x0, y1 - y0)
 }
 
-/// Whether graph `n`'s art is where it was drawn from `g`, neither turned nor moved nor scaled since,
+/// Whether graph `n`'s art is where it was drawn from `g`, neither turned, sheared, moved nor scaled since,
 /// so that `g`'s plot is the plot of the art. The pies of a pie graph don't show the plot's edges.
 fn unmoved(n: &Node, g: &GraphSpec) -> bool {
     let near = |a: Rect, b: Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() <= EDGE);
@@ -1234,7 +1234,7 @@ fn unmoved(n: &Node, g: &GraphSpec) -> bool {
         Some(_) => n.children().and_then(|c| graph_art_without_type(c)),
         None => n.geometric_bounds(),
     };
-    g.angle == 0.0 && g.placed_art.or(g.placed).is_none_or(|drawn| now.is_some_and(|now| near(drawn, now)))
+    g.angle == 0.0 && g.shear == 0.0 && g.placed_art.or(g.placed).is_none_or(|drawn| now.is_some_and(|now| near(drawn, now)))
 }
 
 /// The position and the sort of pie graph `g`, which the records don't give, from the wedges drawn in
@@ -2247,6 +2247,7 @@ pub(crate) mod sample {
             ("a pie with a negative value", with(&|g| (g.kind, g.rows[0][0]) = (GraphKind::Pie, -5.0))),
             ("a pie graph moved since it was drawn", with(&|g| (g.kind, g.placed) = (GraphKind::Pie, Some(Rect::new(0.0, 0.0, 200.0, 150.0))))),
             ("a turned pie graph", with(&|g| (g.kind, g.angle) = (GraphKind::Pie, 90.0))),
+            ("a sheared pie graph", with(&|g| (g.kind, g.shear) = (GraphKind::Pie, 0.5))),
             ("a scatter graph with category ticks", with(&|g| (g.kind, g.category_tick_length) = (GraphKind::Scatter, TickLength::Short))),
             ("a scatter graph with category tick marks", with(&|g| (g.kind, g.category_tick_marks) = (GraphKind::Scatter, 3))),
             ("red lines beside markers without a stroke", with_markers(GraphKind::Line, &|_| Color::rgb(1.0, 0.0, 0.0))),
