@@ -3963,8 +3963,9 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   step that has any. Images without a profile, gray images and DCS plates stay as they are. The opaque layers of a
   CMYK PSD or PSB file placed with `layers: true` follow the policies too, unless they are merged. Its other layers,
   and a CMYK PSD, PSB or TIFF image with transparency, are stored as RGB without a profile when they are read, their
-  inks converted through the color settings and not through the profile the file embeds. An RGB PSD or
-  PSB file is read without its profile. A JPEG 2000 or HEIC file is converted to sRGB through its own ICC profile when
+  inks converted through the CMYK profile the file embeds or, without a usable one, the active color settings, whatever
+  `cmykPolicy` is. The images of an RGB PSD or PSB file, its layers included, follow the policies when they carry the
+  file's profile. A JPEG 2000 or HEIC file is converted to sRGB through its own ICC profile when
   it is read, and stored without a profile. A HEIC file whose ICC profile can't be read or is not of RGB colors is read
   as sRGB. One without an ICC profile is converted when its `nclx` color description names the Display P3 primaries
   with the sRGB curve, and its numbers are read as sRGB with any other description. A JPEG 2000 file whose ICC profile
@@ -17834,7 +17835,8 @@ Opaque CMYK PSD/PSB merged images retain their 8-bit or 16-bit ink samples, CMYK
 clipping path when placed, linked, relinked, updated, or embedded. `file.place.info`, `image.info`, and `links.info`
 report CMYK for these images. VectorCraft's native CMYK limit is 536,870,912 pixels (134,217,728 on the web). Composites with transparency,
 images beyond that limit, and native samples beyond the allocation allowance use the RGB import path, subject to
-its allocation limit. With `layers: true`, the layers of an 8-bit or 16-bit CMYK file keep their inks as described
+its allocation limit; their inks convert through the CMYK profile the file embeds or, without a usable one, the
+active color settings. With `layers: true`, the layers of an 8-bit or 16-bit CMYK file keep their inks as described
 for `document.open` below.
 Editable art that `file.place` places (with `link: false` or from `dataBase64`) and that `links.embed` embeds brings
 the composite fonts its type and graph labels name, including those of the symbols, patterns and brushes it uses.
@@ -20970,7 +20972,7 @@ VectorCraft's own rules:
 
 PSD files (`.psd`, and `.psb`, the large document format) place as their merged image, the
 flattened picture every PSD file carries: Bitmap, Grayscale, Duotone, Indexed, RGB, CMYK
-(converted with the colour settings' CMYK) and Lab, at 1, 8, 16 and 32 bits per channel, sized by their resolution.
+and Lab, at 1, 8, 16 and 32 bits per channel, sized by their resolution.
 A document with transparency keeps it. `file.place {path}` links the file like any image (`links.update` reads it
 again when it changes).
 
@@ -20982,6 +20984,27 @@ the opened file needs `acknowledgeLoss: true`. The rest are VectorCraft's own ru
 ink from a color book shows in the plain color the file stores as its alternate, or in black when it stores none; a
 channel the file does not describe is a black ink; saved selections stay out, and a file that holds only those shows
 its first channel in gray.
+
+The merged image, and the image of each layer that comes in as RGB, of an RGB PSD or PSB file carries the RGB ICC
+profile the file embeds (image resource 1039 in the
+[published PSD file format specification](https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/)), as does the
+merged image of an Indexed file. The color numbers stay in the profile's space, those of a 16-bit file rounded to 8
+bits per channel, and the image shows, exports and samples its colors through the profile, as a tagged PNG does. These
+are VectorCraft's own rules:
+
+- A profile that is damaged, not of RGB colors, of 10 MiB or more or that can't convert to sRGB is left out, and the
+  file opens as one without a profile. So is the profile of a 32-bit file, whose colors are stored as sRGB.
+- A solid color fill layer's CMYK, Lab or Grayscale color is converted into the file's profile. When the profile only
+  converts out of its space, the color keeps its sRGB numbers and the fill's image carries no profile. Layer masks
+  carry no profile.
+- Merged layers, blend modes and adjustments work on the file's color numbers. When a fill whose color
+  can't be converted into the profile is merged with other layers, their colors are converted to sRGB first, and the
+  image of that merge carries no profile. A fill that is hidden doesn't cause this: one at 0 opacity, one its layer mask
+  hides, one in a group that is merged at 0 opacity or whose mask hides the fill, and one clipped to a layer it doesn't
+  overlap or whose mask hides it. When a group or a layer that others are clipped to keeps its mask in the document, the
+  mask can be turned off there, and the fill's color is then only approximate.
+- The copies of the profile the layers of one file carry take at most the memory allowed for one image. The layers past
+  that are converted to sRGB and carry none.
 
 `file.place` with `layers: true` embeds a PSD or PSB file's layers as objects instead, and `hiddenLayers: true`
 brings the hidden layers in, hidden. The

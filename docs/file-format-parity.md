@@ -617,7 +617,9 @@ Gradient meshes in the editing data keep each point's own color where a patch's 
 Opaque CMYK PSD/PSB merged images preserve their 8-bit or 16-bit ink samples, CMYK ICC profile, resolution,
 and clipping path through placement, relinking, updating, and embedding (#8316). VectorCraft stores these images
 as CMYK TIFFs up to its native limit of 536,870,912 pixels (134,217,728 on the web) and within its allocation allowance. Other CMYK composites
-use the RGB import path, subject to its allocation limit. Opened or placed with its layers, an 8-bit or 16-bit CMYK
+use the RGB import path, subject to its allocation limit, and convert through the CMYK profile the file embeds or,
+without a usable one, the active color settings. The images of an RGB PSD/PSB file carry the RGB ICC profile it
+embeds. Opened or placed with its layers, an 8-bit or 16-bit CMYK
 file's layers that come in on their own, store all four ink channels and are opaque keep their ink samples and the
 file's CMYK profile, within the same pixel limit and allocation allowance; a solid color fill drawn over the canvas in
 a CMYK color keeps its inks. Other layers, and layers merged with others, use the RGB import path. Synthetic regressions in
