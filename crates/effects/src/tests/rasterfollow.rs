@@ -3383,6 +3383,36 @@ fn a_later_copying_transform_maps_the_svg_filters_of_earlier_copies() {
     assert!(has_spaces(&art, &want), "group baked {:?}", filters_in(&art));
 }
 
+/// The object's own Transform effect without copies, listed after the one that copies, leaves the
+/// SVG filters that the copies carry as they are, on a path and on a group, whatever its options.
+/// The Transform effect of a group that holds the object moves each copy's filter with the copy.
+#[test]
+fn a_later_transform_without_copies_moves_the_svg_filters_of_copies_only_from_an_outer_group() {
+    let copies = || transform(json!({"moveH": 100, "copies": 1}));
+    let spaces = |by: f64| [(2.0, [110.0 + by, 10.0], UPRIGHT), (2.0, [10.0 + by, 10.0], UPRIGHT)];
+    for options in [json!({}), json!({"strokes": true}), json!({"patterns": true}), json!({"strokes": true, "objects": false})] {
+        let mut params = json!({"scaleH": 200, "scaleV": 200, "moveH": 300});
+        params.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        let effects = || vec![placed_filter(), copies(), transform(params.clone())];
+        let path = square(324, effects());
+        let holder = group(325, vec![square(326, vec![])], effects());
+        let arts = [
+            ("path drawn", crate::reshape(None, &path, None).unwrap()),
+            ("path expanded", expand_outlined(None, &path, None).unwrap()),
+            ("group", crate::evaluate_container(None, &holder).unwrap()),
+        ];
+        for (how, art) in arts {
+            assert!(has_spaces(&art, &spaces(0.0)), "{options}: {how} {:?}", filters_in(&art));
+        }
+    }
+    for option in ["strokes", "patterns"] {
+        let member = square(327, vec![placed_filter(), copies()]);
+        let outer = group(328, vec![member], vec![transform(json!({"moveH": 300, option: true}))]);
+        let art = crate::evaluate_container(None, &outer).unwrap();
+        assert!(has_spaces(&art, &spaces(300.0)), "outer group, {option}: {:?}", filters_in(&art));
+    }
+}
+
 /// Copies of an image, a symbol instance and type each carry the SVG filter listed before the
 /// Transform effect that makes them, also of an instance and type in perspective. Built without
 /// fonts, type lays out no glyphs and only the image and the instances are checked.

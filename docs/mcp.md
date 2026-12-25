@@ -14203,8 +14203,12 @@ compound path, compound shape, type, image, symbol instance, group or layer, suc
 that an object's 3D effect listed before the Transform effect draws carry the filter too. The copies of type and of
 a symbol instance in perspective are made flat, each with its own filter, and then projected. When each copy places the
 image that a Rasterize effect made, as the description of Effect › Rasterize below says, the image includes a filter
-listed before Rasterize. A Transform effect without copies leaves the
-`scale`, `origin` and `axes` of a filter as they are, on the object and on its copies. `ui.svgFilterDialog {}` opens Apply
+listed before Rasterize. The object's or group's own Transform effect without copies leaves the
+`scale`, `origin` and `axes` of a filter among its own effects as they are, on the object and on its copies. The
+`origin` of a filter on a path's fill or stroke moves with the path when that Transform effect has Transform Objects on
+and Scale Strokes & Effects or Transform Patterns on, and Scale Strokes & Effects scales its `scale`. The Transform
+effect of a group or layer that holds a path does the same, without copies, to the path's own filter and to the filter
+of each copy of the path. `ui.svgFilterDialog {}` opens Apply
 SVG Filter (New, Edit, Delete, Import…), and from the Appearance panel it edits which filter an applied effect runs;
 `ui.importSvgFilter {}` picks an SVG file and imports its filters.
 
