@@ -89,13 +89,15 @@ pub(super) fn text_uses(
         edits,
         warnings,
         copies: HashMap::new(),
+        rebound: HashSet::new(),
         copied: 0,
         read: 0,
         made: 0,
     };
-    // Those in definitions, which nothing may show, come last: the limits leave them out first.
+    // One that nothing shows takes nothing from the limits, and those in definitions come last.
+    let displayed = displayed(xml, &uses.ids);
     let defined = |n: &XNode| n.ancestors().any(|a| a.is_element() && is_definition(a.tag_name().name()));
-    let (last, first): (Vec<_>, Vec<_>) = xml.descendants().filter(is_use).partition(defined);
+    let (last, first): (Vec<_>, Vec<_>) = xml.descendants().filter(is_use).filter(|n| displayed.contains(&n.id())).partition(defined);
     for u in first.into_iter().chain(last) {
         let Some(q) = qualifier(svg, u) else { continue };
         match uses.shown(cx, u) {
@@ -125,16 +127,14 @@ fn is_use(n: &XNode) -> bool {
 /// means something else in `n`: declaring it could change what the element declaring it is.
 fn declarations(n: XNode, root: XNode) -> Option<String> {
     let known: HashMap<_, _> = root.namespaces().map(|n| (n.name(), n.uri())).collect();
+    // Before anything is written: a URI can be as long as the file.
+    if n.namespaces().any(|n| known.get(&n.name()).is_some_and(|uri| *uri != n.uri())) {
+        return None;
+    }
     let mut out = String::new();
-    for namespace in n.namespaces() {
-        match known.get(&namespace.name()) {
-            Some(uri) if *uri == namespace.uri() => {}
-            Some(_) => return None,
-            None => {
-                let name = namespace.name().map_or_else(String::new, |name| format!(":{name}"));
-                let _ = write!(out, " xmlns{name}=\"{}\"", xml_escape(namespace.uri()));
-            }
-        }
+    for namespace in n.namespaces().filter(|n| !known.contains_key(&n.name())) {
+        let name = namespace.name().map_or_else(String::new, |name| format!(":{name}"));
+        let _ = write!(out, " xmlns{name}=\"{}\"", xml_escape(namespace.uri()));
     }
     Some(out)
 }
@@ -142,6 +142,37 @@ fn declarations(n: XNode, root: XNode) -> Option<String> {
 /// Is the element `name` one that draws nothing where it stands?
 fn is_definition(name: &str) -> bool {
     ELSEWHERE.contains(&name) || matches!(name, "style" | "linearGradient" | "radialGradient")
+}
+
+/// The elements of `xml` that can show: those outside definitions, what they link to or name in a
+/// `url(#…)`, and what those hold and name in turn. What a style sheet names counts as shown.
+/// `shown` holds the elements a `<use>` finds by their ids; the other links find theirs in
+/// [`depth::by_id`].
+fn displayed<'a, 'i>(xml: &'a roxmltree::Document<'i>, shown: &HashMap<&'a str, XNode<'a, 'i>>) -> HashSet<roxmltree::NodeId> {
+    let named = depth::by_id(xml);
+    let mut todo = vec![xml.root_element()];
+    for sheet in xml.descendants().filter(|n| n.has_tag_name("style")) {
+        todo.extend(sheet.children().filter_map(|c| c.text()).flat_map(urls).filter_map(|id| named.get(id).copied()));
+    }
+    let (mut found, mut read) = (HashSet::new(), HashSet::new());
+    while let Some(n) = todo.pop() {
+        if !found.insert(n.id()) {
+            continue;
+        }
+        todo.extend(link_target(n, if n.tag_name().name() == "use" { shown } else { &named }));
+        // What the elements around it name can be inherited. Those around one already read are read too.
+        for a in n.ancestors().take_while(|a| read.insert(a.id())) {
+            todo.extend(a.attributes().flat_map(|a| urls(a.value())).filter_map(|id| named.get(id).copied()));
+        }
+        todo.extend(n.children().filter(|c| c.is_element() && !is_definition(c.tag_name().name())));
+    }
+    found
+}
+
+/// The ids of the `url(#…)`s in `value` ([`depth::urls`]), and in each declaration and comment of it
+/// by itself: one that can't be read ends only its own.
+fn urls(value: &str) -> impl Iterator<Item = &str> {
+    depth::urls(value).chain(value.split([';', '{', '}', '*']).flat_map(depth::urls))
 }
 
 /// The `<use>` elements usvg leaves out because they lead back to themselves (`budget`).
@@ -222,6 +253,8 @@ struct Uses<'r, 'a, 'i, 'b, 'j> {
     /// The copy made of each element for what it inherits ([`Ctx::environment`]); `None` where the
     /// element itself serves.
     copies: HashMap<(roxmltree::NodeId, usize), Option<usize>>,
+    /// The elements whose children can't be copied, for the namespaces in scope ([`declarations`]).
+    rebound: HashSet<roxmltree::NodeId>,
     /// The bytes of the elements copied so far, up to [`MAX_COPIED`].
     copied: usize,
     /// The elements read for copies so far, up to [`MAX_READ`].
@@ -334,7 +367,8 @@ impl<'a, 'i> Uses<'_, 'a, 'i, '_, '_> {
         let root = c.document().root_element();
         let q = qualifier(self.svg, root)?;
         let range = c.range();
-        if c == root || !holds(&root.range(), &range) {
+        let around = c.parent_element()?;
+        if c == root || !holds(&root.range(), &range) || self.rebound.contains(&around.id()) {
             return None;
         }
         let at = content(self.svg, root)?.end;
@@ -390,16 +424,17 @@ impl<'a, 'i> Uses<'_, 'a, 'i, '_, '_> {
             );
             return None;
         }
-        let around = c.parent_element()?;
         let names: usize = around.namespaces().map(|n| n.name().map_or(0, str::len) + n.uri().len()).sum();
         let copied = self.copied.saturating_add(range.len()).saturating_add(names);
         if copied > MAX_COPIED {
             self.warn_of_limit();
             return None;
         }
-        self.copied = copied;
 
-        let declared = declarations(around, root)?;
+        let Some(declared) = declarations(around, root) else {
+            self.rebound.insert(around.id());
+            return None;
+        };
         let k = self.made;
         let id = self.copy_id(k);
         let mut edits = vec![];
@@ -417,6 +452,8 @@ impl<'a, 'i> Uses<'_, 'a, 'i, '_, '_> {
             }
         }
         self.edits.push((at..at, format!("<{q}defs{declared}>{}</{q}defs>", edited(self.svg, range, edits))));
+        // Only what is written counts towards the limit.
+        self.copied = copied;
         self.made += 1;
         self.slots.has_copies = true;
         Some(k)

@@ -664,6 +664,17 @@ fn qualifier<'s>(svg: &'s str, n: XNode) -> Option<&'s str> {
     qname.strip_suffix(n.tag_name().name()).filter(|q| q.is_empty() || q.ends_with(':'))
 }
 
+/// The declaration that what takes the place of element `n`, written with namespace prefix `q`, needs
+/// on its outermost elements: empty where the elements around `n` bind the prefix, as only `n` itself
+/// may.
+fn binding(q: &str, n: XNode) -> String {
+    let prefix = q.strip_suffix(':');
+    if n.parent_element().is_some_and(|p| p.lookup_namespace_uri(prefix) == Some(SVG_NS)) {
+        return String::new();
+    }
+    format!(" xmlns{}=\"{SVG_NS}\"", prefix.map_or_else(String::new, |p| format!(":{p}")))
+}
+
 /// Replace each `<use>` in a clip path that shows a text by the clip placeholder of that text,
 /// placed by the `<use>` (usvg drops ids and paints clip path content black, so the text a
 /// placeholder group stands for couldn't be found again inside one).
@@ -711,7 +722,7 @@ fn clip_uses(
         let mut out = String::new();
         match (style_t.and_then(clipped), clipped(style_u)) {
             (Some(text_clip), Some(use_clip)) => {
-                let both = both_clips(&mut out, q, &id, &text_clip, &use_clip, parse_transform(Some(&text_xf)), marker);
+                let both = both_clips(&mut out, q, u, &id, [&text_clip, &use_clip], parse_transform(Some(&text_xf)), marker);
                 let props = match (both, props.split_once(';')) {
                     (Some(both), Some((_, rest))) => format!("clip-path:url(#{both});{rest}"),
                     _ => props,
@@ -862,7 +873,7 @@ fn use_placement(cx: &Ctx, u: XNode, style_u: XNode) -> String {
 /// on it (from `style_u`), then its placement ([`use_placement`]) and its non-inherited properties
 /// and `visibility`, so no rule that matches the group changes it. The group's id is `id`.
 fn use_group(out: &mut String, q: &str, cx: &Ctx, u: XNode, style_u: XNode, id: Option<&str>) {
-    let _ = write!(out, "<{q}g");
+    let _ = write!(out, "<{q}g{}", binding(q, u));
     if let Some(id) = id {
         let _ = write!(out, " id=\"{}\"", xml_escape(id));
     }
@@ -893,7 +904,7 @@ fn use_group(out: &mut String, q: &str, cx: &Ctx, u: XNode, style_u: XNode, id: 
 /// Write a copy of `<use>` `u` in a `<defs>`: its attributes in no namespace, its link as `href`,
 /// and the properties set on it by rules and its `style` (from `style_u`) as its `style`.
 fn use_copy(out: &mut String, q: &str, css: &Styles, u: XNode, style_u: XNode) {
-    let _ = write!(out, "<{q}defs><{q}use");
+    let _ = write!(out, "<{q}defs{}><{q}use", binding(q, u));
     for a in u.attributes().filter(|a| a.namespace().is_none() && !matches!(a.name(), "style" | "href")) {
         let _ = write!(out, " {}=\"{}\"", a.name(), xml_escape(a.value()));
     }
@@ -947,7 +958,7 @@ fn clip_props(css: &Styles, t: Option<XNode>, u: Option<XNode>) -> String {
 /// usvg drops a group in a clip path and paints clip path content black whatever its fill, so the
 /// placeholder is a path, and the importer finds it by its id ([`TextSlots::find`]).
 fn clip_placeholder(out: &mut String, q: &str, id: &str, transform: &str, props: &str, n: XNode, b: Rect) {
-    let _ = write!(out, "<{q}path id=\"{}\"", xml_escape(id));
+    let _ = write!(out, "<{q}path{} id=\"{}\"", binding(q, n), xml_escape(id));
     for a in ["systemLanguage", "requiredFeatures", "requiredExtensions"] {
         if let Some(v) = n.attribute(a) {
             let _ = write!(out, " {a}=\"{}\"", xml_escape(v));
@@ -960,12 +971,12 @@ fn clip_placeholder(out: &mut String, q: &str, id: &str, transform: &str, props:
 }
 
 /// Write, in a `<defs>` (which a clip path leaves out), a clip path for the placeholder `id` of a
-/// text with bounds `b` and transform `text_xf` shown by a `<use>`, when both have a clip path:
+/// text with bounds `b` and transform `text_xf` shown by `<use>` `u`, when both have a clip path:
 /// it clips by the text's clip path `text_clip` in the text's user space and by the `<use>`'s
 /// `use_clip` in the `<use>`'s, each on a rectangle over the text's bounds there, so a clip path in
 /// bounding box units measures the text. Its id, or `None` when `text_xf` can't be inverted (the
 /// text then draws nothing).
-fn both_clips(out: &mut String, q: &str, id: &str, text_clip: &str, use_clip: &str, text_xf: Affine, b: Rect) -> Option<String> {
+fn both_clips(out: &mut String, q: &str, u: XNode, id: &str, [text_clip, use_clip]: [&str; 2], text_xf: Affine, b: Rect) -> Option<String> {
     let det = text_xf.determinant();
     if !det.is_finite() || det == 0.0 {
         return None;
@@ -987,7 +998,8 @@ fn both_clips(out: &mut String, q: &str, id: &str, text_clip: &str, use_clip: &s
     };
     // The `<use>`'s clip path, moved back by the inverse of the text's transform from the
     // placeholder's user space to the `<use>`'s.
-    let _ = write!(out, "<{q}defs><{q}clipPath id=\"{}\" style=\"transform:matrix({a} {b2} {c} {d} {e} {f})\">", xml_escape(&id_u));
+    let _ = write!(out, "<{q}defs{}>", binding(q, u));
+    let _ = write!(out, "<{q}clipPath id=\"{}\" style=\"transform:matrix({a} {b2} {c} {d} {e} {f})\">", xml_escape(&id_u));
     rect(out, use_clip, ub);
     let _ = write!(out, "</{q}clipPath><{q}clipPath id=\"{}\" style=\"clip-path:url(#{})\">", xml_escape(&id_t), xml_escape(&id_u));
     rect(out, text_clip, b);
@@ -1010,7 +1022,7 @@ fn placeholder(
     paints: &[String],
     with_id: bool,
 ) {
-    let _ = write!(out, "<{q}g");
+    let _ = write!(out, "<{q}g{}", binding(q, t));
     for a in ["id", "systemLanguage", "requiredFeatures", "requiredExtensions"].into_iter().skip(usize::from(!with_id)) {
         if let Some(v) = t.attribute(a) {
             let _ = write!(out, " {a}=\"{}\"", xml_escape(v));

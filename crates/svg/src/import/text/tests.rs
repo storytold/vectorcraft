@@ -90,6 +90,51 @@ fn copies_of_groups_with_text_stay_within_the_limits() {
     let icons = r##"<use href="#i"/>"##.repeat(1000);
     let (_, copied, limited) = written(&format!(r##"<defs>{icon}<g id="g"><text y="9">x</text>{icons}</g></defs><use href="#g" font-size="20"/>"##));
     assert_eq!((copied, limited), (false, true));
+    // A `<use>` that nothing shows asks for no such copy, so the group that is shown keeps its own.
+    let unused = r##"<symbol><use href="#g" font-size="30"/></symbol><g id="h"><text y="9">x</text></g>"##;
+    let (_, copied, limited) =
+        written(&format!(r##"<defs>{icon}<g id="g"><text y="9">x</text>{icons}</g>{unused}</defs><use href="#h" font-size="40"/>"##));
+    assert_eq!((copied, limited), (true, false));
+}
+
+/// A `<use>` in a definition passes its properties on when something shown refers to the definition,
+/// however it does.
+#[test]
+fn uses_in_definitions_that_show_pass_their_properties_on() {
+    let copies = |body: &str| {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400"><defs><g id="g"><text y="9">x</text></g></defs>{body}</svg>"##
+        );
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        prepare(&svg, &xml, None, 96.0, &mut vec![]).1.has_copies
+    };
+    let shows = r##"<use href="#g" font-size="30"/>"##;
+    let mask = format!(r#"<mask id="m">{shows}</mask>"#);
+    for body in [
+        format!(r##"<symbol id="s">{shows}</symbol><use href="#s"/>"##),
+        format!(r##"<symbol id="s">{shows}</symbol><symbol id="r"><use href="#s"/></symbol><use href="#r"/>"##),
+        format!(r##"{mask}<path mask="url(#m)"/>"##),
+        format!(r##"{mask}<path style="mask:url( ' #m ' )"/>"##),
+        format!(r##"{mask}<path style="fill:url(#n;mask:url(#m)"/>"##),
+        format!(r##"{mask}<path style="/* was url(#n o */ mask:url(#m)"/>"##),
+        format!(r##"<filter id="m"><feImage href="#s"/></filter><symbol><g id="s">{shows}</g></symbol><path filter="url (#m)"/>"##),
+        // A link other than that of a `<use>` finds the last element with the id, also by its `xml:id`.
+        format!(r##"<mask id="m"/>{mask}<path mask="url(#m)"/>"##),
+        format!(r##"<mask xml:id="m">{shows}</mask><path mask="url(#m)"/>"##),
+        format!(r##"<pattern id="p">{shows}</pattern><pattern id="q" href="#p"/><path fill="none" stroke="url(#q) red"/>"##),
+        // A name that what is shown inherits from around it.
+        format!(r##"<pattern id="p">{shows}</pattern><defs fill="url(#p)"><mask id="m"><path/></mask></defs><path mask="url(#m)"/>"##),
+    ] {
+        assert!(copies(&body), "{body}");
+    }
+    for body in [
+        format!(r#"<symbol id="s">{shows}</symbol>"#),
+        format!(r##"<symbol id="s">{shows}</symbol><symbol><use href="#s"/></symbol>"##),
+        mask.clone(),
+        format!(r##"{mask}<defs><path mask="url(#m)"/></defs>"##),
+    ] {
+        assert!(!copies(&body), "{body}");
+    }
 }
 
 /// The languages of the runs [`prepare`] builds from `body`, text by text, and how many language

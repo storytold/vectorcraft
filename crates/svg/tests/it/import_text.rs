@@ -418,6 +418,59 @@ fn a_use_of_a_container_past_the_limit_leaves_the_others_theirs() {
     assert!(close(sizes[0], 12.0, 1e-9) && close(sizes[1], 40.0, 1e-9), "{sizes:?} {w:?}");
 }
 
+/// A container that can't be copied takes nothing from the limit on what is copied.
+#[test]
+fn a_container_that_is_not_copied_leaves_the_limit_to_the_others() {
+    let group = |id: &str| format!(r##"<g id="{id}"><!--{}--><text y="50">HI</text></g>"##, "x".repeat(600 << 10));
+    // The elements around the first give a prefix of the root another meaning.
+    let (d, w) = import_with_report(&svg(&format!(
+        r##"<defs><g xmlns:xlink="urn:other">{}</g>{}</defs><use href="#a" font-size="30"/><use href="#b" font-size="40"/>"##,
+        group("a"),
+        group("b")
+    )))
+    .unwrap();
+    let sizes: Vec<f64> = texts(&d).iter().map(|t| t.first_style().size).collect();
+    assert_eq!(sizes.len(), 2, "{sizes:?}");
+    assert!(close(sizes[0], 12.0, 1e-9) && close(sizes[1], 40.0, 1e-9), "{sizes:?} {w:?}");
+    // Nor is it read again for each `<use>`: 1,100 elements 1,000 times over are past what is read.
+    let unread = "<o/>".repeat(1100);
+    let uses: String = (0..1000).map(|i| format!(r##"<use href="#a" font-size="{}"/>"##, 50 + i)).collect();
+    let (d, w) = import_with_report(&svg(&format!(
+        r##"<defs><g xmlns:xlink="urn:other"><g id="a"><text y="50">HI</text>{unread}</g></g><g id="b"><text y="50">HI</text></g></defs>
+        {uses}<use href="#b" font-size="40"/>"##
+    )))
+    .unwrap();
+    let last = texts(&d).last().unwrap().first_style().size;
+    assert!(close(last, 40.0, 1e-9), "{last} {w:?}");
+}
+
+/// A text or a `<use>` of one that declares its own namespace prefix opens as one without a prefix.
+#[test]
+fn texts_and_uses_that_declare_their_prefix_open_as_the_others() {
+    let text = r#"<text id="t" y="50">HI</text>"#;
+    for body in [
+        // In a copy, where the text it links to stands for the `<use>`.
+        format!(r##"<defs>{text}<g id="g"><S:use NS href="#t"/></g></defs><use href="#g" fill="red"/>"##),
+        format!(r##"<defs>{text}</defs><S:use NS href="#t" fill="red"/>"##),
+        r##"<S:text NS y="50" fill="red">HI</S:text>"##.to_string(),
+        r##"<clipPath id="c"><S:text NS id="t" y="50">HI</S:text></clipPath><rect width="99" height="99" clip-path="url(#c)"/><use href="#t"/>"##
+            .to_string(),
+        format!(
+            r##"<defs>{}</defs><clipPath id="d"><rect width="40" height="90"/></clipPath>
+            <clipPath id="c"><S:use NS id="u" href="#t" clip-path="url(#d)"/></clipPath><rect width="99" height="99" clip-path="url(#c)"/><use href="#u"/>"##,
+            text.replace("<text", r##"<text clip-path="url(#d)""##)
+        ),
+    ] {
+        let plain = import_with_report(&svg(&body.replace("S:", "").replace("NS ", ""))).unwrap();
+        let prefixed = body.replace("S:", "s:").replace("NS ", r#"xmlns:s="http://www.w3.org/2000/svg" "#);
+        assert_eq!(import_with_report(&svg(&prefixed)).unwrap(), plain, "{body}");
+        assert!(!texts(&plain.0).is_empty(), "{body}");
+    }
+    let d =
+        open(&format!(r##"<defs>{text}<g id="g"><s:use xmlns:s="http://www.w3.org/2000/svg" href="#t"/></g></defs><use href="#g" fill="red"/>"##));
+    assert_eq!(only_text(&d).first_style().fill, red());
+}
+
 /// Style sheets with too many rules to write in the elements stay, and the text in a group a
 /// `<use>` shows then keeps its own properties, with a warning.
 #[test]
