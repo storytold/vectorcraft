@@ -14371,30 +14371,66 @@ fn an_art_style_a_definition_uses_stays_without_the_instances() {
 
 /// The type in the opacity mask of an instance with Round Corners has one story in the text document
 /// when the instance doesn't fit the object limit with its art style, also when a symbol in its
-/// symbol's art was defined for the style: that definition stays, and names no story.
+/// symbol's art was defined for the style: that definition stays, with the story of its own type, if
+/// it has any.
 #[test]
 fn a_rounded_instance_written_without_its_art_style_adds_its_masks_story_once() {
-    let mut doc = one_swatch_document(200.0, 100.0);
-    let placed = boxed_instance(&mut doc, false);
-    let mut art = square(&mut doc, Rect::new(10.0, 10.0, 190.0, 90.0), LEAF);
-    art.extras_mut().mask = Some(Box::new(OpacityMask::new(placed, true)));
-    doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(art) });
-    let mut n = instance(&mut doc, "Outer", Affine::translate((5.0, 0.0)));
-    n.appearance = Appearance { effects: vec![fx("stylize.roundCorners", serde_json::json!({"radius": 3.0}))], ..Appearance::default() }.into();
-    n.extras_mut().mask = Some(Box::new(OpacityMask::new(black_type(&mut doc, (12.0, 40.0), "Masked words"), true)));
-    put(&mut doc, n);
-    let all = export_ai_editing(&doc, &opts()).unwrap();
-    assert_eq!(own_styles(&shown(&all.program)), 1);
-    let read = crate::import::objects_read(&all.program).unwrap();
-    let mut again = 0;
-    for max in 1..read {
-        let out = export_within(&doc, &opts(), max).unwrap();
-        let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
-        // Each story is named by one text object.
-        let stories = named_stories(&text, &["Masked words"], &format!("room for {max} of {read}"));
-        again += usize::from(!stories.is_empty() && own_styles(&text) == 0);
+    for typed in [false, true] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let placed = boxed_instance(&mut doc, typed);
+        let mut art = square(&mut doc, Rect::new(10.0, 10.0, 190.0, 90.0), LEAF);
+        art.extras_mut().mask = Some(Box::new(OpacityMask::new(placed, true)));
+        doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(art) });
+        let mut n = instance(&mut doc, "Outer", Affine::translate((5.0, 0.0)));
+        n.appearance = Appearance { effects: vec![fx("stylize.roundCorners", serde_json::json!({"radius": 3.0}))], ..Appearance::default() }.into();
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(black_type(&mut doc, (12.0, 40.0), "Masked words"), true)));
+        put(&mut doc, n);
+        let all = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(own_styles(&shown(&all.program)), 1, "typed {typed}");
+        let read = crate::import::objects_read(&all.program).unwrap();
+        let mut again = 0;
+        for max in 1..read {
+            let what = format!("typed {typed}, room for {max} of {read}");
+            let out = export_within(&doc, &opts(), max).unwrap();
+            let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+            // Each story is named by one text object.
+            let stories = named_stories(&text, &["Masked words", "Badge"], &what);
+            let masked = stories.iter().filter(|(words, _)| *words == "Masked words").count();
+            assert!(masked <= 1, "{what}: {stories:?}");
+            again += usize::from(masked == 1 && own_styles(&text) == 0);
+        }
+        assert!(again > 0, "typed {typed}: the rounded art alone with the type in its mask");
     }
-    assert!(again > 0, "the rounded art alone with the type in its mask");
+}
+
+/// A symbol instance with Round Corners is written as its rounded art when it and an instance in an
+/// opacity mask of its symbol's art scale that art by more than 100 together, which no definition
+/// takes. No definition is written for it first, so it takes no room from the objects above it.
+#[test]
+fn a_rounded_instance_scaled_past_the_limit_leaves_the_room_to_what_is_above_it() {
+    let mut doc = one_swatch_document(400.0, 400.0);
+    let dot = square(&mut doc, Rect::new(0.0, 0.0, 0.5, 0.5), Color::BLACK);
+    doc.symbols.push(Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
+    let mut art = square(&mut doc, Rect::new(0.0, 0.0, 2.0, 2.0), LEAF);
+    art.extras_mut().mask = Some(Box::new(OpacityMask::new(instance(&mut doc, "Dot", Affine::scale(2.0)), true)));
+    doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(art) });
+    let mut n = instance(&mut doc, "Outer", Affine::scale(60.0));
+    n.appearance = Appearance { effects: vec![fx("stylize.roundCorners", serde_json::json!({"radius": 3.0}))], ..Appearance::default() }.into();
+    put(&mut doc, n);
+    for i in 0..6 {
+        let x = f64::from(i) * 20.0;
+        let above = square(&mut doc, Rect::new(x, 300.0, x + 10.0, 310.0), LEAF);
+        put(&mut doc, named(above, "Above"));
+    }
+    let above = |program: &[u8]| {
+        let back = crate::ai_alone(program).unwrap().0;
+        back.layers[0].children().unwrap().iter().filter(|n| n.name.as_deref() == Some("Above")).count()
+    };
+    let all = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!((own_styles(&shown(&all.program)), above(&all.program)), (0, 6));
+    // The Symbols panel's own definitions, written after the layers, lack the room.
+    let read = crate::import::objects_read(&all.program).unwrap();
+    assert_eq!(above(&export_within(&doc, &opts(), read - 1).unwrap().program), 6);
 }
 
 /// A symbol instance that no art style would hold, with a Gaussian Blur, or isolated or a scaled
@@ -14455,6 +14491,11 @@ fn a_rounded_instance_warns_about_the_limit_only_when_it_loses_its_art_style() {
             art.kind = NodeKind::Path { path: live.to_path(), rule: FillRule::NonZero, live: Some(Box::new(live)), clipping: false, guide: false };
         }
         doc.symbols.push(Symbol { dynamic: false, name: "Leaf".into(), art: Arc::new(art) });
+        // Below it, an instance without effects, which takes the symbol's definition: the limit leaves
+        // that in the file whatever room there is for the rounded one.
+        let below = instance(&mut doc, "Leaf", Affine::translate((100.0, 50.0)));
+        put(&mut doc, below);
+        let room = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
         let scale = if what == "scaled" { 2.0 } else { 1.0 };
         let mut n = instance(&mut doc, "Leaf", Affine::new([scale, 0.0, 0.0, scale, 50.0, 50.0]));
         n.appearance = Appearance { effects: vec![fx("stylize.roundCorners", serde_json::json!({"radius": 3.0}))], ..Appearance::default() }.into();
@@ -14463,7 +14504,7 @@ fn a_rounded_instance_warns_about_the_limit_only_when_it_loses_its_art_style() {
         let all = export_ai_editing(&doc, &opts()).unwrap();
         assert_eq!(own_styles(&shown(&all.program)), usize::from(warns), "{what}");
         // Two objects hold the rounded art, a group of its path at most: one fewer than an art style needs.
-        let out = export_within(&doc, &opts(), 2).unwrap();
+        let out = export_within(&doc, &opts(), room + 2).unwrap();
         assert_eq!(own_styles(&shown(&out.program)), 0, "{what}");
         let back = crate::ai_alone(&out.program).unwrap().0;
         let mut paths = 0;

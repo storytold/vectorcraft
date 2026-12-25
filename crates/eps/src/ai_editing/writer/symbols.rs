@@ -354,6 +354,12 @@ fn even_scale(xf: Affine) -> bool {
     (close(b, 0.0) && close(c, 0.0) && close(a, d)) || (close(a, 0.0) && close(d, 0.0) && close(b, c))
 }
 
+/// The most that `xf` scales along an axis of the art it places.
+fn stretch(xf: Affine) -> f64 {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    a.hypot(b).max(c.hypot(d))
+}
+
 impl Writer<'_> {
     /// Whether instance `n` of symbol `symbol`, placed by `xf`, is written as an instance: not on the
     /// layers of a large canvas, in a pattern's tile or in art cut to a clipping object, without a
@@ -398,19 +404,57 @@ impl Writer<'_> {
 
     /// Whether instance `n` of `symbol`, placed by `xf`, would be written as an instance
     /// ([`Self::live_instance`]) with room for all of it, without writing its symbol's definition.
-    /// Meant for a symbol whose art is plain paths, compound paths and groups: other art's definition
-    /// may take fewer matrices than this finds.
+    /// The instances in the opacity masks of its art count as its definition would hold them
+    /// ([`Self::scale_held`]). Meant for a symbol whose art is plain paths, compound paths and groups:
+    /// other art's definition may take fewer matrices than this finds.
     pub(super) fn instance_with_room(&mut self, n: &Node, symbol: &str, xf: Affine) -> bool {
         let Some(sym) = self.symbol_doc.symbols.iter().find(|s| s.name == symbol) else { return false };
         let overrides = &n.extras().symbol_overrides;
         if !self.placed_as_instance(n, symbol, xf) || self.symbol_paints_pattern(symbol) {
             return false;
         }
-        let mut fixed = self.fixed_symbols.contains(symbol);
-        vectorcraft_doc::swatches::walk_with_masks(&sym.art, &mut |m| fixed |= redrawn(m));
+        let (scale, fixed) = self.scale_held(symbol, 0, &mut HashMap::new());
         self.scale_kept(symbol, xf, fixed)
+            && (fixed || stretch(xf) * scale <= MAX_SCALE)
             && (overrides.is_empty()
-                || (serialized(overrides, MAX_OVERRIDES_BYTES).is_some() && changes_kept(&sym.art, overrides, &mut self.symbol_omissions, self.v14)))
+                || (serialized(overrides, MAX_OVERRIDES_BYTES).is_some()
+                    && changes_kept(&sym.art, overrides, &mut self.symbol_omissions, self.version)))
+    }
+
+    /// The most that instances in the art of `symbol` scale the art of theirs, as
+    /// [`Self::symbol_scales`] holds it, and whether the definition of `symbol` takes only matrices
+    /// that move it ([`Self::fixed_symbols`]): both as far as the art tells while the symbol isn't
+    /// defined. `known` keeps what was found of each symbol, and `depth` is how many symbols this one
+    /// is looked through in: an instance that [`Self::define_symbol`] finds too deep, of a symbol the
+    /// document doesn't have, or of a symbol in its own art is written as its art.
+    fn scale_held(&self, symbol: &str, depth: u32, known: &mut HashMap<String, (f64, bool)>) -> (f64, bool) {
+        if self.defined_symbols.contains(symbol) {
+            return (self.symbol_scales.get(symbol).copied().unwrap_or(1.0), self.fixed_symbols.contains(symbol));
+        }
+        if let Some(held) = known.get(symbol) {
+            return *held;
+        }
+        let Some(sym) = self.symbol_doc.symbols.iter().find(|s| s.name == symbol) else { return (1.0, true) };
+        if depth >= MAX_NEST {
+            return (1.0, true);
+        }
+        known.insert(symbol.to_string(), (1.0, true));
+        let (mut scale, mut fixed) = (1.0, false);
+        vectorcraft_doc::swatches::walk_with_masks(&sym.art, &mut |m| {
+            fixed |= redrawn(m);
+            if let NodeKind::SymbolInstance { symbol, xf } = &m.kind {
+                let (inner, inner_fixed) = self.scale_held(symbol, depth + 1, known);
+                let within = stretch(*xf) * inner;
+                // One written as its art doesn't scale with the art around it.
+                if inner_fixed || within > MAX_SCALE || !self.needs_definition(m, symbol, *xf) {
+                    fixed = true;
+                } else {
+                    scale = f64::max(scale, within);
+                }
+            }
+        });
+        known.insert(symbol.to_string(), (scale, fixed));
+        (scale, fixed)
     }
 
     /// The part of [`Self::live_instance`] that needs no definition: where instance `n` of `symbol`,
@@ -501,8 +545,7 @@ impl Writer<'_> {
 
     /// The scale instance matrix `xf` gives symbol `symbol`'s art, nested instances' scales included.
     fn scale_within(&self, symbol: &str, xf: Affine) -> f64 {
-        let [a, b, c, d, ..] = xf.as_coeffs();
-        a.hypot(b).max(c.hypot(d)) * self.symbol_scales.get(symbol).copied().unwrap_or(1.0)
+        stretch(xf) * self.symbol_scales.get(symbol).copied().unwrap_or(1.0)
     }
 
     /// [`Self::keeps_scale`] for a definition that takes only matrices that move it (`fixed`) or others

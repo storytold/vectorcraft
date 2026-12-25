@@ -1273,8 +1273,12 @@ impl<'a> Writer<'a> {
         self.copied += 1;
         if self.made_art_left_out(n) {
             // An art style's drawn look would be empty.
-            self.styled.remove(&n.id);
+            let entry = self.styled.remove(&n.id);
             self.object(&copies::emptied(n), around);
+            // As in [`Self::with_style`]: what is around it may be written once more, with more room.
+            if self.nest <= styles::MAX_RETRY_NEST {
+                self.styled.extend(entry.map(|e| (n.id, e)));
+            }
         } else {
             self.object(n, around);
         }

@@ -669,6 +669,34 @@ fn an_instance_with_an_art_style_and_its_mask_are_no_part_of_the_copy_in_its_loo
     assert_eq!(written(1), (0, 3, true));
 }
 
+/// An instance with Round Corners in the opacity mask of a styled group's member keeps its art style
+/// when the group is written without its own, although the first try left no room for its art.
+#[test]
+fn an_instance_left_out_of_a_styled_groups_first_try_keeps_its_art_style() {
+    // GUARDS: the instance was written without its style from the first try on.
+    let make = |effects: Vec<vectorcraft_doc::Effect>| {
+        let mut doc = Document::new(400.0, 100.0);
+        let leaf = polygon(&mut doc, 100);
+        add_symbol(&mut doc, "Leaf", leaf);
+        let mut n = instance(&mut doc, "Leaf", Affine::IDENTITY);
+        n.appearance = Appearance { effects: vec![fx("stylize.roundCorners", serde_json::json!({"radius": 1.0}))], ..Appearance::default() }.into();
+        let member = with_mask(polygon(&mut doc, 4), n);
+        let mut g = group(&mut doc, vec![member], false);
+        g.appearance.effects = effects;
+        put(&mut doc, g);
+        doc
+    };
+    let styles = |doc: &Document, limit: usize| {
+        let out = with_copied_anchors(limit, || export_ai_editing(doc, &opts()).unwrap());
+        own_styles(&shown(&out.program).replace("%_", ""))
+    };
+    let (plain, styled) = (make(vec![]), make(vec![drop_shadow()]));
+    assert_eq!((styles(&plain, writer::MAX_COPIED_ANCHORS), styles(&styled, writer::MAX_COPIED_ANCHORS)), (1, 2));
+    // Room for the art once: the group's look takes it all.
+    let once = (1..=400).find(|&limit| styles(&plain, limit) == 1).expect("room for the rounded art");
+    assert_eq!(styles(&styled, once), 1, "room for {once} anchors");
+}
+
 /// The definitions that the art of a clipping object's opacity mask writes stay in the data when the
 /// mask is left out, and still count: with room for 100 objects, no more than 4 of 10 symbols of 20
 /// squares in a group are defined.

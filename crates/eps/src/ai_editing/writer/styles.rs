@@ -1323,7 +1323,14 @@ impl Writer<'_> {
                 }
                 _ => self.object_style(n, orig),
             };
-            let Some(name) = name else { return false };
+            let texts_unused = |w: &mut Self| {
+                // The texts an instance was to be written with ([`Self::instance_changes`]) take no room.
+                w.copied_anchors = charges.copied_anchors + (w.definition_copied_anchors - charges.kept_copied_anchors);
+            };
+            let Some(name) = name else {
+                texts_unused(self);
+                return false;
+            };
             // The definitions that its opacity masks and those in its brushes' art ask for stay when it
             // is taken out again; the stories of type in those masks go with it. An instance's own symbol
             // is defined last ([`Self::define_styled`]), or already is.
@@ -1340,8 +1347,7 @@ impl Writer<'_> {
             if styling != Styling::Written {
                 // Its style took comparisons for its own brush.
                 self.compare_back(charges);
-                // The texts an instance was to be written with ([`Self::instance_changes`]) take no room.
-                self.copied_anchors = charges.copied_anchors + (self.definition_copied_anchors - charges.kept_copied_anchors);
+                texts_unused(self);
             }
             if instance && styling == Styling::NoRoom {
                 // The instance alone, without a style, may still fit.
@@ -1554,7 +1560,7 @@ impl Writer<'_> {
         let start = self.body.len();
         let (state, gs, block_start, block_end) = (self.state, self.gs, self.block_start, self.block_end);
         let (bound_before, assets) = (self.bound.len(), self.asset_order.len());
-        let (texts, definitions) = (self.texts.written(), self.typed_definitions);
+        let (mut texts, mut definitions) = (self.texts.written(), self.typed_definitions);
         let (placed, was_typed, wrap_moved, deform) = (self.placed, self.typed, self.wrap_moved, self.deform);
         let (wrote_fixed, wrote_pattern, inner_scale) = (self.wrote_fixed, self.wrote_pattern, self.inner_scale);
         // An instance's entries ([`Self::styled_instance`]) go in the object's own dictionary; the
@@ -1608,6 +1614,11 @@ impl Writer<'_> {
         self.line("0 0 Xd\n6 () XW");
         self.in_look = was;
         self.copied = around;
+        if matches!(orig.kind, NodeKind::SymbolInstance { .. }) {
+            // The masks in its look write their type as outlines, so the stories so far are those of the
+            // definitions they asked for, which stay: only its own mask's go with it.
+            (texts, definitions) = (self.texts.written(), self.typed_definitions);
+        }
         // The object, on `%_` lines, in its own state (the look's members may have changed it).
         self.state(orig.locked, !orig.visible);
         let saved = std::mem::take(&mut self.body);
@@ -1789,7 +1800,7 @@ impl Writer<'_> {
 
 /// The deepest opacity mask whose objects are tried with their art styles again after a cut
 /// ([`Writer::with_style`]).
-const MAX_RETRY_NEST: u32 = 2;
+pub(super) const MAX_RETRY_NEST: u32 = 2;
 
 /// What [`Writer::styled_object`] did with an object.
 #[derive(Clone, Copy, PartialEq, Eq)]
