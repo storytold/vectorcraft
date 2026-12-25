@@ -233,8 +233,26 @@ pub struct PatternDef {
     pub show_swatch_bounds: bool,
 }
 
+/// `tile` with a side that has no length, as a level or upright line gives it, made 1 pt long around
+/// its middle: a tile next to nothing high would need too many rows to fill anything.
+fn with_sides(tile: Rect) -> Rect {
+    let side = |a: f64, b: f64| if (b - a).abs() < 1e-3 { ((a + b) / 2.0 - 0.5, (a + b) / 2.0 + 0.5) } else { (a, b) };
+    let ((x0, x1), (y0, y1)) = (side(tile.x0, tile.x1), side(tile.y0, tile.y1));
+    Rect::new(x0, y0, x1, y1)
+}
+
 impl PatternDef {
-    /// A pattern of `art` whose tile is the art's bounds.
+    /// A pattern of `art` whose tile is the art's bounds, each symbol instance in it measured by its
+    /// art from `symbols`. A side on which the art has no length is 1 pt.
+    pub fn sized_to_art(name: &str, art: Vec<Arc<Node>>, symbols: &SymbolBoxes) -> Self {
+        let tile = crate::live::nodes_bounds_with(&art, symbols);
+        let mut def = Self::new(name, art);
+        def.tile = with_sides(tile.unwrap_or(def.tile));
+        def
+    }
+    /// A pattern of `art` whose tile is the art's bounds. A symbol instance is measured by a
+    /// 20 × 20 square ([`Node::geometric_bounds`]): use [`Self::sized_to_art`] for art that can
+    /// hold one, unless the tile is set afterwards.
     pub fn new(name: &str, art: Vec<Arc<Node>>) -> Self {
         let tile = crate::live::nodes_bounds(&art).unwrap_or(Rect::new(0.0, 0.0, 10.0, 10.0));
         Self {
@@ -279,10 +297,12 @@ impl PatternDef {
         }
         self.art.iter().find_map(|n| first(n))
     }
-    /// Re-derive the tile from the art (Size Tile to Art).
-    pub fn fit_tile_to_art(&mut self) {
-        if let Some(b) = crate::live::nodes_bounds(&self.art) {
-            self.tile = Rect::new(b.x0 - self.h_spacing / 2.0, b.y0 - self.v_spacing / 2.0, b.x1 + self.h_spacing / 2.0, b.y1 + self.v_spacing / 2.0);
+    /// Re-derive the tile from the art (Size Tile to Art), each symbol instance in it measured by its
+    /// art from `symbols`. A side that the art and the spacing leave without a length is 1 pt.
+    pub fn fit_tile_to_art(&mut self, symbols: &SymbolBoxes) {
+        if let Some(b) = crate::live::nodes_bounds_with(&self.art, symbols) {
+            let (h, v) = (self.h_spacing / 2.0, self.v_spacing / 2.0);
+            self.tile = with_sides(Rect::new(b.x0 - h, b.y0 - v, b.x1 + h, b.y1 + v));
         }
     }
     /// Offset of instance (column `i`, row `j`) in pattern space.

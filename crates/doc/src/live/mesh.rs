@@ -2074,9 +2074,16 @@ fn lines_around(gone: &BTreeSet<usize>) -> impl Iterator<Item = (usize, usize)> 
 // Envelopes
 // =====================================================================================
 
-/// Union of the geometric bounds of `nodes`.
+/// Union of the geometric bounds of `nodes`. A symbol instance is measured by a 20 × 20 square
+/// ([`Node::geometric_bounds`]); [`nodes_bounds_with`] measures it by its art.
 pub fn nodes_bounds(nodes: &[Arc<Node>]) -> Option<Rect> {
     nodes.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric_bounds()))
+}
+
+/// [`nodes_bounds`] with each symbol instance measured by its artwork from `symbols`
+/// ([`Node::geometric_bounds_with`]).
+pub fn nodes_bounds_with(nodes: &[Arc<Node>], symbols: &crate::SymbolBoxes) -> Option<Rect> {
+    nodes.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric_bounds_with(symbols)))
 }
 
 /// A `(rows+1)×(cols+1)` grid over `r` (row-major).

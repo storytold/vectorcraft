@@ -512,11 +512,48 @@ fn a_patched_patterns_tile_holds_the_symbol_its_type_shows_inline() {
     let tile = d.patterns[0].tile;
     assert!(wide > 80.0 && tile.width() > wide, "{tile:?} around a graphic {wide} wide");
     let mut fitted = d.patterns[0].clone();
-    fitted.fit_tile_to_art();
+    fitted.fit_tile_to_art(&d.symbol_boxes());
     assert_eq!(tile, fitted.tile);
 }
 
-/// The same with a symbol between the two that is sent before the one its own type shows: the tile
+/// The tile of a pattern whose art is an instance of a symbol the same patch brings is as large as
+/// the art the instance draws, and Size Tile to Art fits it to that art.
+#[test]
+fn a_patched_patterns_tile_is_the_size_of_a_symbol_instances_art() {
+    let mut s = session();
+    let bar = serde_json::to_value(&*bar(5000).art).unwrap();
+    let instance = Node::new(NodeId(5001), NodeKind::SymbolInstance { symbol: "Bar".into(), xf: Affine::translate((100.0, 50.0)) });
+    let art = serde_json::to_value(instance).unwrap();
+    patch(&mut s, json!({"symbols": [{"name": "Bar", "art": bar}], "patterns": [{"name": "Rows", "art": [art]}]}));
+    assert_eq!(doc(&s).pattern("Rows").unwrap().tile, Rect::new(100.0, 50.0, 160.0, 60.0));
+    patch(&mut s, json!({"patterns": [{"name": "Rows", "sizeTileToArt": true, "hSpacing": 4, "vSpacing": 6}]}));
+    assert_eq!(doc(&s).pattern("Rows").unwrap().tile, Rect::new(98.0, 47.0, 162.0, 63.0));
+}
+
+/// Size Tile to Art without new art fits the tile to a symbol instance whose symbol shows, inline in
+/// its type, a symbol the same patch makes wider.
+#[test]
+fn a_patched_symbol_shown_inside_a_symbol_instance_widens_the_tile() {
+    let mut s = session();
+    let small = serde_json::to_value(&*bar(5000).art).unwrap();
+    let label = serde_json::to_value(&*node(5001, showing(type_object("a"), "Bar"))).unwrap();
+    let instance = Node::new(NodeId(5002), NodeKind::SymbolInstance { symbol: "Label".into(), xf: Affine::IDENTITY });
+    let art = serde_json::to_value(instance).unwrap();
+    let symbols = json!([{"name": "Bar", "art": small}, {"name": "Label", "art": label}]);
+    patch(&mut s, json!({"symbols": symbols, "patterns": [{"name": "Rows", "art": [art]}]}));
+    let before = doc(&s).pattern("Rows").unwrap().tile.width();
+    let wide = Node::path(NodeId(5003), shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 10.0)), Appearance::default_art());
+    let wide = serde_json::to_value(wide).unwrap();
+    patch(&mut s, json!({"symbols": [{"name": "Bar", "art": wide}], "patterns": [{"name": "Rows", "sizeTileToArt": true}]}));
+    let d = doc(&s);
+    let rows = d.pattern("Rows").unwrap();
+    assert!(rows.tile.width() > before + 50.0, "{} from {before}", rows.tile.width());
+    let mut fitted = rows.clone();
+    fitted.fit_tile_to_art(&d.symbol_boxes());
+    assert_eq!(rows.tile, fitted.tile, "the size of the art once the edit has ended");
+}
+
+/// When the pattern's type shows a symbol that is sent before the one its own type shows, the tile
 /// is as large as the pattern's art is once the edit has ended.
 #[test]
 fn a_patched_patterns_tile_holds_a_symbol_sent_before_the_one_it_shows() {
@@ -534,7 +571,7 @@ fn a_patched_patterns_tile_holds_a_symbol_sent_before_the_one_it_shows() {
     let tile = d.patterns[0].tile;
     assert!(wide > 60.0 && tile.width() > wide, "{tile:?} around a graphic {wide} wide");
     let mut fitted = d.patterns[0].clone();
-    fitted.fit_tile_to_art();
+    fitted.fit_tile_to_art(&d.symbol_boxes());
     assert_eq!(tile, fitted.tile);
 }
 
@@ -553,6 +590,6 @@ fn patched_symbols_and_patterns_have_their_type_laid_out() {
     lay_out_again(&mut s);
     assert_eq!((&doc(&s).symbols, &doc(&s).patterns), (&symbols, &patterns));
     let mut fitted = patterns[0].clone();
-    fitted.fit_tile_to_art();
+    fitted.fit_tile_to_art(&doc(&s).symbol_boxes());
     assert_eq!(patterns[0].tile, fitted.tile, "the tile is the laid out type's size");
 }

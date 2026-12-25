@@ -305,8 +305,11 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     for (name, art) in &ops.symbols {
         super::brushsym::set_symbol(doc, name, art).map_err(|e| bad(CMD, format!("symbols: {e}")))?;
     }
-    // A symbol sent before one that its type shows inline was laid out without that symbol's size.
-    let sized = (!ops.symbols.is_empty() && ops.patterns.iter().any(|p| p.art.is_some())).then(|| super::inline::symbols_sized(doc));
+    // A symbol sent before one that its type shows inline was laid out without that symbol's size, and
+    // so was a symbol of the document that shows a sent one. Art sent and a tile sized to the art need
+    // the symbols laid out again.
+    let measures = ops.patterns.iter().any(|p| p.art.is_some() || p.tile.is_none());
+    let sized = (!ops.symbols.is_empty() && measures).then(|| super::inline::symbols_sized(doc));
     for PatternEntry { name, tile, art, options } in &ops.patterns {
         let set = super::patterncmds::set_pattern(doc, name, *tile, art.as_deref(), options, sized.as_ref());
         set.map_err(|e| bad(CMD, format!("patterns: {e}")))?;
