@@ -78,6 +78,25 @@ fn native_help_and_app_menus_keep_community_routes_on_home() {
     assert!(app.children.iter().any(|row| matches!(row, Node::Item(item) if item.command.id == "help.about")));
 }
 
+/// While the window shows only an error, Clear in the menu bar leaves the document as it is and Close asks about its
+/// changes.
+#[test]
+fn a_stopped_window_takes_only_the_native_clicks_that_save_or_close() {
+    let mut m = Mac::new(true);
+    m.app.stop_window("the window failed");
+    let selected = |m: &Mac| m.app.session.active().unwrap().selection.objects.len();
+    assert_eq!(selected(&m), 1, "the rectangle is selected");
+    m.fake.report(MenuEvent::Click("edit.clear".into()));
+    m.frame(vec![]);
+    m.frame(vec![]);
+    assert_eq!(selected(&m), 1, "Clear did not run");
+    m.fake.report(MenuEvent::Click("file.close".into()));
+    m.frame(vec![]);
+    m.frame(vec![]);
+    let dialogs = m.app.dialogs().expect("the window has a dialog host");
+    assert!(dialogs.with(|host| host.is_open::<craft::ui::dialog::HostedUnsavedChangesDialog>()), "Close asks about the changes");
+}
+
 /// The default shortcut of command `id`, as the shortcut editor lists it.
 fn default_chord(id: &str) -> Option<Chord> {
     crate::shortcut_editor::default_command_shortcut(id).and_then(crate::keymap::stored::parse_vc)

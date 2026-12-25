@@ -255,6 +255,10 @@ fn a_repeated_clip_is_an_unpainted_path_only_when_nothing_is_between() {
     let [path] = &objects(&unpainted.document)[..] else { panic!("one object") };
     let NodeKind::Path { path: held, .. } = &path.kind else { panic!("a path") };
     assert!(!held.subpaths[0].closed && held.subpaths[0].anchors.len() == 3 && path.appearance.items.is_empty());
+    // So it is when an open `save` keeps the state the `grestore` goes back to.
+    let kept = read(&format!("save {PATH} clip {PATH} clip grestore restore"));
+    let [path] = &objects(&kept.document)[..] else { panic!("one object") };
+    assert!(matches!(path.kind, NodeKind::Path { .. }) && path.appearance.items.is_empty());
     // A state saved and restored inside the clips does not end them: they hold what is drawn next.
     let nested = read(&format!("gsave {PATH} clip {PATH} clip newpath gsave 1 setlinewidth grestore {DRAW} grestore"));
     let unpainted = |n: &Arc<Node>| matches!(n.kind, NodeKind::Path { clipping: false, .. }) && n.appearance.items.is_empty();
@@ -399,6 +403,24 @@ fn line_state_reaches_the_stroke() {
     assert_eq!((dash.pattern.clone(), dash.offset), (vec![6.0, 2.0], 1.0));
     // A zero-width line is a hairline.
     assert!(stroke(&objects(&read("0 setlinewidth 0 0 moveto 9 9 lineto stroke").document)[0]).unwrap().width > 0.0);
+}
+
+/// The miter limit and dashes of a stroke are kept within the ranges a document takes.
+#[test]
+fn stroke_numbers_are_kept_in_range() {
+    let max = vectorcraft_doc::MAX_COORD;
+    let r = read("2 setlinewidth 900 setmiterlimit [90000000 2] 0 setdash 0 0 moveto 10 0 lineto stroke");
+    let objects = objects(&r.document);
+    let st = stroke(&objects[0]).unwrap();
+    assert_eq!((st.width, st.miter_limit), (2.0, 500.0));
+    assert_eq!(st.dash.as_ref().map(|d| (d.pattern.clone(), d.offset)), Some((vec![max, 2.0], 0.0)));
+}
+
+/// `strokepath` outlines the line at the width the program sets, also past the widest stroke a
+/// document takes: the outline of a line 6,000,000 points wide is that high.
+#[test]
+fn strokepath_outlines_the_whole_width_of_a_line() {
+    check("6000000 setlinewidth 0 0 moveto 10 0 lineto strokepath pathbbox exch pop exch sub exch pop 6000000 sub abs 1 lt");
 }
 
 /// `setdash` takes a dash pattern of up to 65,535 entries, the most elements an array has in a
@@ -1167,6 +1189,68 @@ fn languagelevel_is_an_integer_and_runs() {
     check("{ languagelevel } bind exec 3 eq");
 }
 
+/// `true`, `false` and `null` are values in systemdict too (PLRM 3rd ed., §8.2), so what `get` and
+/// `load` find is a boolean or null rather than an operator, and a bound procedure still pushes it.
+#[test]
+fn true_false_and_null_are_values_in_systemdict() {
+    check("systemdict /true get type /booleantype eq /true load and");
+    check("/false load not systemdict /false get not and");
+    check("/null load null eq systemdict /null get type /nulltype eq and");
+    check("{ true false null } bind exec null eq exch not and and");
+}
+
+/// `version`, `product`, `revision` and `serialnumber` are values in systemdict, and statusdict
+/// has `product` and `revision` with the same values (PLRM 3rd ed., §8.2 and §A.2.5; PostScript
+/// Language Reference Supplement for versions 3010 and 3011, §6.2).
+#[test]
+fn the_product_and_version_are_values_in_systemdict_and_statusdict() {
+    check("systemdict /version get version eq systemdict /version get cvr 47.1 gt and");
+    check("systemdict /revision get revision eq revision type /integertype eq and");
+    check("systemdict /serialnumber get serialnumber eq serialnumber type /integertype eq and");
+    check("systemdict /product get product eq product type /stringtype eq and product length 0 gt and");
+    check("statusdict /product known statusdict /product get product eq and");
+    check("statusdict /revision known statusdict /revision get revision eq and");
+    check("statusdict begin product revision end systemdict /revision get eq exch systemdict /product get eq and");
+    // Run from a bound procedure, or from what `load` or `get` found.
+    check("{ version cvr } bind exec 47.1 gt statusdict /product get exec product eq and");
+    // A program may keep its own product there.
+    check("statusdict /product (Example) put statusdict /product get (Example) eq product (Example) ne and");
+}
+
+/// The interpreter's own strings are read-only (PLRM 3rd ed., `product` in §8.2): every operator
+/// that writes into a string refuses them with `invalidaccess`, through any dictionary or interval,
+/// and later reads find them unchanged. A copy a program makes of them stays writable.
+#[test]
+fn the_product_and_version_strings_are_read_only() {
+    for s in ["product", "version", "statusdict /product get", "systemdict /version get", "product 1 2 getinterval", "/product load"] {
+        for write in [
+            "0 88 put",
+            "0 (X) putinterval",
+            "(X) exch copy",
+            "7 exch cvs",
+            "7 10 3 -1 roll cvrs",
+            "(X) /ReusableStreamDecode filter exch readstring",
+            "(58) /ReusableStreamDecode filter exch readhexstring",
+            "(X\n) /ReusableStreamDecode filter exch readline",
+            "(*) exch { pop } exch /Category resourceforall",
+        ] {
+            // Not caught, the error stops the file with its name and the operator: the last one of `write`.
+            let op = write.rsplit(' ').next().unwrap();
+            let err = import(&eps(&format!("{s} {write}"))).unwrap_err();
+            assert!(err.contains(&format!("invalidaccess in `{op}`")), "{s} {write}: {err}");
+            check(&format!(
+                "/before {s} dup length string copy def mark {{ {s} {write} }} stopped /refused exch def cleartomark refused {s} before eq and"
+            ));
+        }
+        check(&format!("{s} wcheck not {s} rcheck and {s} dup length string copy wcheck and"));
+        check(&format!("/s {s} dup length string copy def s 0 88 put s 0 get 88 eq"));
+    }
+    // A refused read leaves the file where it was: its first byte comes next.
+    for read in ["readstring", "readhexstring", "readline"] {
+        check(&format!("/f (58\n) /ReusableStreamDecode filter def mark {{ f product {read} }} stopped cleartomark f read pop 53 eq"));
+    }
+}
+
 #[test]
 fn intervals_share_their_arrays_and_strings() {
     // #234: astore into a subarray stores into the array.
@@ -1403,7 +1487,7 @@ fn read_counting(body: &str, secs: u64) -> (crate::Imported, u64, u64) {
 /// bounding box, and returns what `look` finds in the interpreter when the program has ended. It
 /// does not read the file's comments or make a document. The test fails when the program stops on
 /// an error.
-fn run_looking<T>(body: &str, look: fn(&Interp) -> T) -> T {
+pub(super) fn run_looking<T>(body: &str, look: fn(&Interp) -> T) -> T {
     let file = eps(body);
     let ps = super::program(&file).unwrap();
     let mut doc = Document::new(100.0, 100.0);
@@ -1892,11 +1976,21 @@ fn big_operators_in_a_loop_run_out_of_the_budget() {
     for body in [
         format!("{strings} {{ a 0 b putinterval }} loop"),
         format!("{strings} {{ b a copy pop }} loop"),
+        format!("{strings} {{ a b eq pop }} loop"),
         "99990 { 0 } repeat { 99990 1 roll } loop".to_string(),
         "mark 99990 { 0 } repeat { counttomark pop } loop".to_string(),
     ] {
         runs_out_of_budget(&body);
     }
+}
+
+/// A dictionary keeps a copy of a string it is given as a key, and the copies count against the
+/// memory budget as the strings do: 300 keys of 4 MiB are over it.
+#[test]
+fn long_string_keys_count_against_the_memory_budget() {
+    let r = read_soon("0 0 10 10 rectfill /s 4194304 string def 300 { 1 dict s 0 put } repeat");
+    assert_eq!(objects(&r.document).len(), 1, "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains("uses too much memory")), "{:?}", r.warnings);
 }
 
 /// #3568: an image dictionary with more data sources than colour components is a `rangecheck`.

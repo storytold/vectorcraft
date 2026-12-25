@@ -149,6 +149,24 @@ fn assigned_object_opacity_keys_set_the_selection_and_undo() {
     assert!(node.get("opacityPct").is_none());
 }
 
+/// The digit keys belong to the raw develop dialog's ratings and labels. With the dialog closed they do nothing, while
+/// the key of one of the app's own commands that can't run still says why.
+#[test]
+fn the_raw_develop_rating_keys_do_nothing_while_its_dialog_is_closed() {
+    let mut app = new_app();
+    let ctx = ready(&mut app);
+    let mut status_after = |key, mods| {
+        app.ui.status.clear();
+        key_frame(&mut app, &ctx, tap(key, mods));
+        key_frame(&mut app, &ctx, vec![]);
+        app.ui.status.clone()
+    };
+    for key in [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9] {
+        assert_eq!(status_after(key, Modifiers::NONE), "", "{key:?}");
+    }
+    assert_ne!(status_after(Key::G, cmd()), "", "Group with nothing selected says why it can't run");
+}
+
 fn app_with_a_selected_rectangle() -> VectorcraftApp {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
@@ -2581,6 +2599,39 @@ fn a_hold_shortcut_takes_a_tool_key_from_hold_tool_keys() {
     idle(&mut app, &ctx, HOLD_FRAMES);
     assert_ne!(app.session.tool_id(), "pen", "the hold binding took the key");
     assert!(app.session.active().unwrap().selection.objects.is_empty(), "and ran its command");
+}
+
+/// A Hold assignment to a tool stays chosen after release, even with temporary tool shortcuts on.
+#[test]
+fn a_hold_tool_assignment_takes_priority_over_temporary_tool_shortcuts() {
+    let mut app = app_with_a_selected_rectangle();
+    app.session.prefs.hold_shortcuts = true;
+    app.session.prefs.hold_tool_keys = true;
+    app.select_tool("pen");
+    bind(&mut app, "tool:selection", "L");
+    bind(&mut app, "tool:directSelection", "Hold L");
+    let ctx = ready(&mut app);
+
+    key_frame(&mut app, &ctx, press(Key::L, Modifiers::NONE));
+    idle(&mut app, &ctx, HOLD_FRAMES);
+    assert_eq!(app.session.tool_id(), "directSelection", "the timed Hold assignment wins over L's ordinary tool shortcut");
+    key_frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Key { key: Key::L, physical_key: Some(Key::L), pressed: false, repeat: false, modifiers: Modifiers::NONE }],
+    );
+    assert_eq!(app.session.tool_id(), "directSelection", "releasing L keeps the tool chosen by its Hold assignment");
+    assert!(app.held_tool.is_empty(), "the Hold assignment did not start a temporary tool return");
+
+    key_frame(&mut app, &ctx, press(Key::P, Modifiers::NONE));
+    idle(&mut app, &ctx, HOLD_FRAMES);
+    assert_eq!(app.session.tool_id(), "pen", "an ordinary tool shortcut is still temporary");
+    key_frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Key { key: Key::P, physical_key: Some(Key::P), pressed: false, repeat: false, modifiers: Modifiers::NONE }],
+    );
+    assert_eq!(app.session.tool_id(), "directSelection", "the ordinary held shortcut returns to the explicit Hold tool");
 }
 
 /// A tool key with no hold binding still starts a held tool.

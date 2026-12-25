@@ -3002,6 +3002,201 @@ fn typed_in(family: &str, text: &str, change: impl FnOnce(&mut vectorcraft_doc::
     doc
 }
 
+/// The art of `doc` with its type written as outlines: the file from its setup on.
+fn outlined_art(doc: &Document) -> String {
+    let o = LegacyAiOptions { outline_text: true, created: Some(0), ..LegacyAiOptions::default() };
+    let text = String::from_utf8(export_legacy_ai(doc, &o).unwrap().bytes).unwrap();
+    text.split_once("%%BeginSetup\n").unwrap().1.to_string()
+}
+
+/// Type of two runs under a quarter turn that doubles its size, written as outlines, is written as
+/// a group of its glyphs' paths with the type's paints placed by the same transform: a pattern, a
+/// gradient fitted across both runs, a gradient placed in the type's space, and a dashed stroke.
+#[test]
+fn outlined_type_takes_its_paints_through_its_transform() {
+    let xf = Affine::new([0.0, 2.0, -2.0, 0.0, 120.0, 20.0]);
+    let own = Affine::translate((3.0, 1.0));
+    let striped = |xf: Affine| Paint::Pattern { pattern: "Stripes".into(), xf };
+    let placed = vectorcraft_color::GradientGeom { start: (0.0, -10.0).into(), end: (20.0, -10.0).into(), aspect: 1.0, focal: None };
+    for fill in [striped(own), white_to_navy(GradientKind::Linear, None), white_to_navy(GradientKind::Linear, Some(placed))] {
+        let mut st = style(20.0, fill.clone());
+        st.stroke = red();
+        st.stroke_width = 1.0;
+        st.stroke_dash = Some(vectorcraft_doc::Dash { pattern: vec![3.0, 2.0], offset: 1.0, align_corners: false });
+        let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "HH", st.clone());
+        t.runs.push(vectorcraft_doc::TextRun::new("E", vectorcraft_doc::CharStyle { overprint_fill: true, ..st.clone() }));
+        t.xf = xf;
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+
+        let mut doc = Document::new(200.0, 200.0);
+        let bar = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 8.0)), red(), Paint::None);
+        let mut stripes = vectorcraft_doc::PatternDef::new("Stripes", vec![Arc::new(bar)]);
+        stripes.tile = Rect::new(0.0, 0.0, 8.0, 8.0);
+        doc.patterns.push(stripes);
+        let mut paths = doc.clone();
+
+        let paint = match &fill {
+            Paint::Gradient(g) => {
+                let geom = g.resolve(layout.bounds);
+                let geom = vectorcraft_color::GradientGeom { start: xf * geom.start, end: xf * geom.end, ..geom };
+                Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..(**g).clone() }))
+            }
+            _ => striped(xf * own),
+        };
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(red(), 2.0);
+        stroke.dash = Some(vectorcraft_doc::Dash { pattern: vec![6.0, 4.0], offset: 2.0, align_corners: false });
+        let glyphs = (0..2).map(|run| {
+            let mut bp = kurbo::BezPath::new();
+            for g in layout.glyphs.iter().filter(|g| g.run == run) {
+                bp.extend(g.outline.iter());
+            }
+            assert!(!bp.elements().is_empty(), "run {run} has ink");
+            let mut n = Node::path(vectorcraft_doc::NodeId(0), PathData::from_bezpath(&bp).transformed(xf), Appearance::default());
+            let fill = vectorcraft_doc::FillLayer { overprint: run == 1, ..vectorcraft_doc::FillLayer::new(paint.clone()) };
+            n.appearance =
+                Appearance { items: vec![AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke.clone())], ..Default::default() }.into();
+            Arc::new(n)
+        });
+        let group = Node::group(paths.alloc_id(), glyphs.collect());
+        let layer = paths.layers[0].id;
+        paths.insert(Some(layer), usize::MAX, group).unwrap();
+
+        let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+        assert_eq!(outlined_art(&doc), outlined_art(&paths), "{fill:?}");
+    }
+}
+
+/// A character stroke under a transform that widens the type three times is as thick as the canvas
+/// draws it in each direction: a filled path over the run's fill, or alone for a run without a fill.
+#[test]
+fn a_stretched_character_stroke_is_written_as_its_outline() {
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let xf = Affine::translate((20.0, 60.0)) * Affine::scale_non_uniform(3.0, 1.0);
+    for fill in [red(), Paint::None] {
+        let mut st = style(20.0, fill.clone());
+        st.stroke = Paint::solid(blue);
+        st.stroke_width = 2.0;
+        let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "HH", st);
+        t.xf = xf;
+        let mut glyphs = kurbo::BezPath::new();
+        for g in &vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).glyphs {
+            glyphs.extend(g.outline.iter());
+        }
+        // Half the weight past the glyphs on every side in the type's space, then stretched.
+        let half = t.runs[0].style.stroke_width / 2.0;
+        let want = xf.transform_rect_bbox(PathData::from_bezpath(&glyphs).to_bezpath().bounding_box().inflate(half, half));
+
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+        let out = export_legacy_ai(&doc, &LegacyAiOptions { outline_text: true, ..LegacyAiOptions::default() }).unwrap();
+        assert!(out.warnings.iter().any(|w| w == STROKES), "{:?}", out.warnings);
+
+        let back = crate::import(&out.bytes).unwrap().document;
+        let runs = children(&children(&back.layers[0])[0]);
+        let colors: Vec<_> = runs.iter().map(|n| n.appearance.fill_paint().color()).collect();
+        let expected: Vec<_> = fill.color().into_iter().chain([blue]).map(Some).collect();
+        assert_eq!(colors, expected);
+        assert!(runs.iter().all(|n| n.appearance.stroke_paint().is_none()), "no plain line");
+        let drawn = runs.last().unwrap().visual_bounds().unwrap();
+        for (got, want) in [(drawn.x0, want.x0), (drawn.y0, want.y0), (drawn.x1, want.x1), (drawn.y1, want.y1)] {
+            assert!((got - want).abs() < 0.05, "{drawn:?} {want}");
+        }
+    }
+}
+
+/// A character stroke whose outline fails under a transform that widens the type four times stays a
+/// stroke, its weight scaled by the transform's mean, with a warning. Its alignment would need an
+/// outline, so the file has it as a line centered on the path over the fill. A stroke that is
+/// outlined does not give that warning.
+#[test]
+fn a_character_stroke_too_complex_to_outline_stays_a_stroke() {
+    let doc = Document::new(100.0, 100.0);
+    let mut st = style(20.0, red());
+    st.stroke = Paint::solid(Color::BLACK);
+    st.stroke_width = 4.0;
+    st.stroke_align = vectorcraft_doc::StrokeAlign::Inside;
+    st.stroke_dash = Some(vectorcraft_doc::Dash { pattern: vec![20.0, 1_000_000.0], ..Default::default() });
+    let triangle: [craft_geom::Point; 3] = [(0.0, 0.0).into(), (100.0, 0.0).into(), (0.0, 100.0).into()];
+    // The triangle repeated on itself has too many overlapping edges to keep its stroke inside.
+    for (times, outlined) in [(1, true), (1024, false)] {
+        let path = PathData::single(craft_geom::SubPath::polyline(&triangle.repeat(times), true));
+        let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+        let xf = Affine::scale_non_uniform(4.0, 1.0);
+        let paths = w.run_paths(path.clone(), &st, bounds, xf);
+        assert_eq!(paths.len(), if outlined { 2 } else { 1 });
+        let stroke = paths[0].appearance.stroke().map(|s| (s.width, s.align));
+        assert_eq!(stroke, (!outlined).then_some((2.0 * st.stroke_width, vectorcraft_doc::StrokeAlign::Center)));
+
+        w.run_art(path, &st, bounds, xf);
+        assert_eq!(w.warnings, [if outlined { STROKES } else { TYPE_STROKES }]);
+        let painted = |op: &str| w.body.lines().filter(|l| *l == op).count();
+        assert_eq!(painted("b"), usize::from(!outlined), "one path, filled and stroked:\n{}", w.body);
+        assert_eq!(painted("f") > 0, outlined, "filled paths");
+    }
+}
+
+/// A character stroke whose dashes are too thin to outline in the type's space stays a stroke, with
+/// its dashes scaled by the transform's mean, instead of being left out. A gradient on it, which a
+/// line can't have, is written as the average of its colors, with the warning about transparency
+/// for a stop that isn't opaque, and a dash pattern longer than the format holds as a solid line.
+#[test]
+fn a_character_stroke_too_thin_to_outline_stays_a_stroke() {
+    let doc = Document::new(100.0, 100.0);
+    let faded = GradientStop { opacity: 0.5, ..GradientStop::new(1.0, Color::BLACK) };
+    let fade = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::BLACK), faded]);
+    let fade = Paint::Gradient(Box::new(GradientPaint::new(fade)));
+    let even = vec![1.0, 1.0];
+    let long = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    for (paint, pattern, line, dashes, warnings) in [
+        (red(), even.clone(), red(), Some(vec![2.0, 2.0]), vec![TYPE_STROKES]),
+        (fade, even, Paint::solid(Color::BLACK), Some(vec![2.0, 2.0]), vec![TYPE_STROKES, TRANSPARENCY]),
+        (red(), long, red(), None, vec![TYPE_STROKES]),
+    ] {
+        let mut st = style(20.0, Paint::None);
+        st.stroke = paint;
+        st.stroke_width = 0.001;
+        st.stroke_dash = Some(vectorcraft_doc::Dash { pattern, ..Default::default() });
+        let bounds = Rect::new(0.0, 0.0, 1000.0, 100.0);
+        let xf = Affine::scale_non_uniform(4.0, 1.0);
+        let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+        let paths = w.run_paths(shapes::rectangle(bounds), &st, bounds, xf);
+        let [path] = paths.as_slice() else { panic!("{} paths", paths.len()) };
+        let stroke = path.appearance.stroke().unwrap();
+        assert_eq!(stroke.paint, line);
+        assert_eq!(stroke.width, 2.0 * st.stroke_width);
+        assert_eq!(stroke.dash.as_ref().map(|d| d.pattern.clone()), dashes);
+
+        w.run_art(shapes::rectangle(bounds), &st, bounds, xf);
+        assert_eq!(w.warnings, warnings);
+        assert_eq!(w.body.lines().filter(|l| *l == "s").count(), 1, "one stroked path:\n{}", w.body);
+    }
+}
+
+/// A character stroke whose dashes all miss the glyph is left out without a warning, as on the
+/// canvas: the 40 points around the square lie in the 42-point gap. The square stretched to a
+/// quarter of its height would be long enough for a dash of the evenly scaled pattern.
+#[test]
+fn a_character_stroke_whose_dashes_miss_the_glyph_is_left_out() {
+    let doc = Document::new(100.0, 100.0);
+    let bounds = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let mut st = style(20.0, red());
+    st.stroke = Paint::solid(Color::BLACK);
+    st.stroke_width = 1.0;
+    // With no offset the first dash is on the square, and the stroke is outlined.
+    for (offset, drawn) in [(2.0, false), (0.0, true)] {
+        st.stroke_dash = Some(vectorcraft_doc::Dash { pattern: vec![1.0, 42.0], offset, align_corners: false });
+        let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+        w.run_art(shapes::rectangle(bounds), &st, bounds, Affine::scale_non_uniform(1.0, 0.25));
+        assert_eq!(w.warnings, if drawn { vec![STROKES] } else { vec![] }, "offset {offset}");
+        assert_eq!(w.body.lines().filter(|l| *l == "f").count(), if drawn { 2 } else { 1 }, "the filled paths:\n{}", w.body);
+    }
+}
+
 /// Horizontal Japanese type is written as text in its font's Japanese form (`name-83pv-RKSJ-H`,
 /// specification §15.4.12), with é, which that encoding lacks, in the font's Windows-1252 form;
 /// it reads back as one run with its characters and paragraphs. 鍵 reads back with the

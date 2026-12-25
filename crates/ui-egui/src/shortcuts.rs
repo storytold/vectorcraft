@@ -22,8 +22,14 @@ use presentation::{escape_resets_rotation, rotation_escape, take_rotation_escape
 
 /// Runs one command the key stage fired. A tool key chooses its tool (and starts or ends a hold), `Select All`
 /// with the Artboard tool selects artboards, Paste, Select All, Copy and Cut act on an open value box, and every other
-/// command runs as its menu item does.
+/// command runs as its menu item does. While the window is stopped after an error, only the commands their gate lets
+/// through run.
 pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
+    // A command waits for the next frame, and the window may have stopped since it was fired. A release still ends the
+    // hold of its key.
+    if app.window_stopped() && fired.phase != FirePhase::Release && !crate::menus::model::gate_lets(app, &fired.command) {
+        return;
+    }
     // Paste while a drawing tool's on-canvas value box has the keys types in its value instead of pasting objects
     // ([`crate::canvas::value_box::paste_command`]); Select All, Copy and Cut act on its value instead of on the
     // document ([`crate::canvas::value_box::edit_command`]).
@@ -115,12 +121,19 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     }
     // While a tool's gesture runs, keys run no command; the active tool's own shortcut, between clicks, chooses it
     // again, which ends the gesture. The view's own zoom keys navigate without ending the gesture, as the canvas's
-    // commands did.
-    if fired.source == FireSource::Key
-        && fired.phase != FirePhase::Release
-        && crate::canvas::busy_tool(app)
-        && !matches!(command.id.as_str(), "view.zoomIn" | "view.zoomOut")
-    {
+    // commands did. A window stopped after an error draws no canvas to end the gesture on: its commands save and close.
+    // Behind an error in place of the canvas no Escape reaches the gesture, which a client started: the key ends it.
+    let waits = |app: &VectorcraftApp| {
+        fired.source == FireSource::Key
+            && fired.phase != FirePhase::Release
+            && !app.window_stopped()
+            && crate::canvas::busy_tool(app)
+            && !matches!(command.id.as_str(), "view.zoomIn" | "view.zoomOut")
+    };
+    if waits(app) && crate::doc_windows::current_stopped(app) {
+        app.end_canvas_work();
+    }
+    if waits(app) {
         let active = app.session.tool_id().to_owned();
         if command.id.strip_prefix("tool:") == Some(active.as_str()) && !app.session.pointer_held() {
             app.select_tool(&active);
@@ -234,7 +247,12 @@ pub(crate) fn canvas_zoom_reachable(ctx: &egui::Context) -> bool {
 /// item's action, which says why it can't run or does nothing; nothing while a dialog or a text field has the keys or the
 /// gate holds the commands (a file dialog, a shortcut being recorded, Presentation Mode). A focused control that types
 /// no text (a document tab, a button) and an icon column's flyout leave the key to the window, as nothing focused does.
+/// The key of a framework component's own command, such as the raw develop dialog's rating keys 0 to 5, does nothing
+/// while that component is not shown or can't take it.
 pub(crate) fn run_dimmed(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
+    if app.menus.states.get(&fired.command).is_none() && engine_id(&fired.command.id).is_none() {
+        return;
+    }
     if !app.dialog_has_keys() && !text_has_keys(app, ctx) && crate::menus::model::gate_lets(app, &fired.command) {
         run_fired(app, ctx, fired);
     }
