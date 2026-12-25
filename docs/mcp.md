@@ -13291,6 +13291,12 @@ and `layerRows`, the rows highlighted in the panel.
   `#rrggbb` or a preset name; a hex color with an alpha part, `#rrggbbaa` or `#rgba`, is an error, and so it is in
   `layer.new` and `layer.newSublayer`). Several rows change in one undo step (a drag down the eye or lock column).
   When every row already has every option given, the call records no undo step.
+  The eye cell of a hidden row is blank, and a click on it shows the row again. While the rows have the keys,
+  Cmd/Ctrl+Shift+2 locks or unlocks rows, VectorCraft's own shortcut, which is not in Edit › Keyboard Shortcuts (a command
+  given that shortcut there runs instead, and the rows then have no lock key): every highlighted row the panel
+  lists takes the new state of the row with the focus ring, in one undo step. When that row is not highlighted
+  (Ctrl/Cmd with an arrow key moves the ring alone), it changes alone. Only a row's own lock changes: a row inside a
+  locked layer or group stays uneditable until that layer or group is unlocked.
   The Label Color submenu at the end of a layer or sublayer row's menu, and the label colors of the eye's menu, run
   `layer.setProps {ids, color}` on the layer rows they act on (every highlighted layer when the row is one of them),
   one undo step. Each label sets a layer color: Red, Orange, Yellow, Green, Blue, Magenta, Violet and Gray set the
