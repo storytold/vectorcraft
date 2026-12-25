@@ -718,7 +718,7 @@ fn window_panels_peek_rejects_what_it_cannot_show_and_changes_nothing() {
 fn shift_tab_in_full_screen_shows_the_panels_without_the_tools_panel() {
     const TOOLS: &str = crate::toolbar::TOOLS;
     let mut h = Harness::new();
-    h.app.run("window.panel.dock", json!({"panel": "layers", "column": true, "side": "Start"})).unwrap();
+    h.app.run("window.panel.dock", json!({"panel": "layers", "side": "Start"})).unwrap();
     h.app.run("view.screenMode", json!({"mode": 2})).unwrap();
     h.frames(3);
     let layout = h.layout();

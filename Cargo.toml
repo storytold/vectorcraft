@@ -238,6 +238,9 @@ inherits = "release"
 codegen-units = 16
 
 [patch.crates-io]
+# kurbo 0.13.1 with craft-libs' fixes (vendor/kurbo): a point's winding is right beside a cubic that is almost a
+# quadratic, and the stroker skips zero tangents.
+kurbo = { git = "https://github.com/storytold/craft-libs", rev = "af3bf05e98b7dc071eef414028e6d8e10d38d192" }
 hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "af3bf05e98b7dc071eef414028e6d8e10d38d192" }
 hayro-interpret = { git = "https://github.com/storytold/craft-libs", rev = "af3bf05e98b7dc071eef414028e6d8e10d38d192" }
 hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "af3bf05e98b7dc071eef414028e6d8e10d38d192" }
