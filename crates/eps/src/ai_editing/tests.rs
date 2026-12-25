@@ -14221,6 +14221,114 @@ fn a_mask_stays_when_its_instances_art_style_does_not_fit() {
     }
 }
 
+/// A symbol instance with Round Corners that fits the object limit only without its art style keeps all
+/// its rounded art, at every limit between the two: its symbol's definition takes no room from it.
+/// Alone, with an opacity mask of its own, and as another object's opacity mask.
+#[test]
+fn a_rounded_instance_whose_art_style_does_not_fit_keeps_its_art() {
+    let count = |n: &Node| {
+        let mut paths = 0;
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| paths += usize::from(matches!(m.kind, NodeKind::Path { .. })));
+        paths
+    };
+    for (what, paths) in [("alone", 3), ("masked", 4), ("in a mask", 4)] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let art = three_squares(&mut doc, false);
+        doc.symbols.push(Symbol { dynamic: false, name: "Three".into(), art: Arc::new(art) });
+        let mut n = instance(&mut doc, "Three", Affine::translate((5.0, 0.0)));
+        n.appearance = Appearance { effects: vec![fx("stylize.roundCorners", serde_json::json!({"radius": 3.0}))], ..Appearance::default() }.into();
+        let mut other = square(&mut doc, Rect::new(10.0, 10.0, 190.0, 90.0), LEAF);
+        match what {
+            "masked" => n.extras_mut().mask = Some(Box::new(OpacityMask::new(other, true))),
+            "in a mask" => {
+                other.extras_mut().mask = Some(Box::new(OpacityMask::new(n, true)));
+                n = other;
+            }
+            _ => {}
+        }
+        put(&mut doc, n);
+        let styled = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+        // The definition takes four objects, the group and its squares, and the art style one, the
+        // instance itself.
+        for max in styled - 5..=styled {
+            let what = format!("{what}, room for {max} of {styled}");
+            let out = export_within(&doc, &opts(), max).unwrap();
+            let program = shown(&out.program).replace("%_", "");
+            assert_eq!(own_styles(&program), usize::from(max == styled), "{what}");
+            assert_eq!(program.contains("(Anon "), max == styled, "{what}: a style nothing uses");
+            assert_eq!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), max < styled, "{what}: {:?}", out.warnings);
+            let back = crate::ai_alone(&out.program).unwrap().0;
+            let kids = back.layers[0].children().unwrap();
+            assert_eq!(kids.len(), 1, "{what}: {kids:#?}");
+            if max < styled {
+                assert_eq!(count(&kids[0]), paths, "{what}: {kids:#?}");
+            }
+        }
+    }
+}
+
+/// An art style that a symbol's opacity mask uses stays when an instance of the symbol with the same
+/// effect doesn't fit the object limit with it.
+#[test]
+fn an_art_style_a_definition_uses_stays_without_the_instances() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let shadow = || Appearance { effects: vec![drop_shadow()], ..Appearance::default() };
+    let mut mask = three_squares(&mut doc, false);
+    mask.appearance = shadow().into();
+    let mut art = square(&mut doc, Rect::new(10.0, 10.0, 190.0, 90.0), LEAF);
+    art.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    doc.symbols.push(Symbol { dynamic: false, name: "Masked".into(), art: Arc::new(art) });
+    let mut n = instance(&mut doc, "Masked", Affine::translate((5.0, 0.0)));
+    n.appearance = shadow().into();
+    n.extras_mut().mask = Some(Box::new(OpacityMask::new(square(&mut doc, Rect::new(0.0, 0.0, 100.0, 90.0), LEAF), true)));
+    put(&mut doc, n);
+    // The styles that objects name, and those written.
+    let styles = |program: &[u8]| {
+        let program = shown(program).replace("%_", "");
+        let of = |before: &str, after: &str| {
+            let names = program.lines().filter_map(|l| l.strip_prefix(before)?.strip_suffix(after));
+            names.filter(|n| n.starts_with("(Anon ")).map(str::to_string).collect::<Vec<_>>()
+        };
+        (of("1 ", " XW"), of("", " /Name ,"))
+    };
+    let all = export_ai_editing(&doc, &opts()).unwrap();
+    let (named, written) = styles(&all.program);
+    assert_eq!((named.len(), written.len()), (2, 1), "{named:?} {written:?}");
+    let read = crate::import::objects_read(&all.program).unwrap();
+    // Without room for the instance's own mask beside its art style, the definition alone has one.
+    let (named, written) = styles(&export_within(&doc, &opts(), read - 1).unwrap().program);
+    assert_eq!(named.len(), 1);
+    assert_eq!(named, written);
+}
+
+/// The type in the opacity mask of an instance with Round Corners has one story in the text document
+/// when the instance doesn't fit the object limit with its art style, also when a symbol in its
+/// symbol's art was defined for the style: that definition stays, and names no story.
+#[test]
+fn a_rounded_instance_written_without_its_art_style_adds_its_masks_story_once() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let placed = boxed_instance(&mut doc, false);
+    let mut art = square(&mut doc, Rect::new(10.0, 10.0, 190.0, 90.0), LEAF);
+    art.extras_mut().mask = Some(Box::new(OpacityMask::new(placed, true)));
+    doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(art) });
+    let mut n = instance(&mut doc, "Outer", Affine::translate((5.0, 0.0)));
+    n.appearance = Appearance { effects: vec![fx("stylize.roundCorners", serde_json::json!({"radius": 3.0}))], ..Appearance::default() }.into();
+    n.extras_mut().mask = Some(Box::new(OpacityMask::new(black_type(&mut doc, (12.0, 40.0), "Masked words"), true)));
+    put(&mut doc, n);
+    let all = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(own_styles(&shown(&all.program)), 1);
+    let read = crate::import::objects_read(&all.program).unwrap();
+    let mut again = 0;
+    for max in 1..read {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+        // Each story is named by one text object.
+        let stories = named_stories(&text, &["Masked words"], &format!("room for {max} of {read}"));
+        again += usize::from(!stories.is_empty() && own_styles(&text) == 0);
+    }
+    assert!(again > 0, "the rounded art alone with the type in its mask");
+}
+
 /// A symbol instance that no art style would hold, with a Gaussian Blur, or isolated or a scaled
 /// rounded rectangle and written as its art, gives the effects' warning alone when its file has room
 /// for just its objects: the limit leaves nothing out.

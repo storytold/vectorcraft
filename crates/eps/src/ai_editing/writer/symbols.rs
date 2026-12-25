@@ -354,12 +354,33 @@ impl Writer<'_> {
     /// ([`Self::keeps_scale`]), and in a copy of art only while the symbol's name and the changes fit
     /// in the room for copies ([`Self::instance_text`]).
     pub(super) fn live_instance(&mut self, n: &Node, symbol: &str, xf: Affine) -> bool {
-        let sym = self.symbol_doc.symbols.iter().find(|s| s.name == symbol);
         self.placed_as_instance(n, symbol, xf)
             && self.define_symbol(symbol)
             && !self.symbol_paints_pattern(symbol)
             && self.keeps_scale(symbol, xf)
-            && sym.is_some_and(|s| self.instance_text(n.id, s, &n.extras().symbol_overrides))
+            && self.instance_changes(n, symbol)
+    }
+
+    /// [`Self::instance_text`] of instance `n` of `symbol`.
+    pub(super) fn instance_changes(&mut self, n: &Node, symbol: &str) -> bool {
+        let sym = self.symbol_doc.symbols.iter().find(|s| s.name == symbol);
+        sym.is_some_and(|s| self.instance_text(n.id, s, &n.extras().symbol_overrides))
+    }
+
+    /// The part of [`Self::live_instance`] that needs the definition of `symbol`, for an instance placed
+    /// by `xf` whose record is written already ([`Self::instance_record`]).
+    pub(super) fn live_instance_defined(&mut self, symbol: &str, xf: Affine) -> bool {
+        let live = self.define_symbol(symbol) && !self.symbol_paints_pattern(symbol) && self.keeps_scale(symbol, xf);
+        if live {
+            self.instance_of(symbol);
+        }
+        live
+    }
+
+    /// An instance of `symbol`, which is defined, is written: it holds what the definition does.
+    fn instance_of(&mut self, symbol: &str) {
+        self.wrote_gradient_art |= self.gradient_symbols.contains(symbol);
+        self.rebound_instance(symbol);
     }
 
     /// Whether instance `n` of `symbol`, placed by `xf`, would be written as an instance
@@ -565,8 +586,7 @@ impl Writer<'_> {
         if self.instance_entries.as_ref().is_some_and(|(id, _)| *id == n.id) {
             self.warn(SYMBOL_CHANGES);
         }
-        self.wrote_gradient_art |= self.gradient_symbols.contains(symbol);
-        self.rebound_instance(symbol);
+        self.instance_of(symbol);
         let m = self.instance_space * xf;
         let _ = write!(self.body, "/SymbolInstance :\n{} /SymbolRef ,\n", ps::bytes(symbol.as_bytes()));
         for v in m.as_coeffs() {

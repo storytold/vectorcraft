@@ -478,6 +478,17 @@ impl Styles {
         self.known.push((name.clone(), text));
         name
     }
+
+    /// Leave out the style `name`, which no object is written with, when it alone was added to the
+    /// first `known` styles.
+    fn unname(&mut self, name: &str, known: usize) {
+        if self.known.len() == known + 1
+            && let Some((name, text)) = self.known.pop_if(|(last, _)| last == name)
+        {
+            self.names.remove(&name);
+            self.by_text.remove(&text);
+        }
+    }
 }
 
 /// One style as the reader's section holds it: `/KnownStyle :`, `(name) /Name ,`, its text.
@@ -1308,6 +1319,7 @@ impl Writer<'_> {
             if self.in_graph && self.hidden == 0 {
                 return false;
             }
+            let (known, charges) = (self.styles.known.len(), self.charges());
             let name = match &orig.kind {
                 NodeKind::SymbolInstance { symbol, xf } => {
                     let around = self.around_look(n, orig);
@@ -1320,8 +1332,17 @@ impl Writer<'_> {
             };
             let Some(name) = name else { return false };
             let left_out = self.left_out;
+            if self.styled_object(n, orig, &name, None) {
+                return true;
+            }
+            // The texts an instance was to be written with ([`Self::instance_changes`]) take no room.
+            self.copied_anchors = charges.copied_anchors + (self.definition_copied_anchors - charges.kept_copied_anchors);
+            // A definition written since may use the style.
+            if self.definition_objects == charges.kept_objects {
+                self.styles.unname(&name, known);
+            }
             // Without room even for the start of it, the object is left out.
-            return self.styled_object(n, orig, &name, None) || self.left_out != left_out;
+            return self.left_out != left_out;
         };
         self.styled.remove(&orig.id);
         let on_layers = self.hidden == 0 && self.nest == 0 && !self.in_symbol && !self.in_graph;
@@ -1353,9 +1374,10 @@ impl Writer<'_> {
     /// nothing but its effects that baking changes, with a style that holds them
     /// ([`Self::found_style`]), and with room for its look's group, the instance
     /// in it and the instance itself ([`STYLED_INSTANCE`]), kept before its symbol's definition is
-    /// written. Its style's name (`n` is the instance as baking left it), or `None`. An instance that
-    /// only lacks that room is written without a style, with the limit's warning; without room for
-    /// any object it isn't looked at, and is left out as other objects are.
+    /// written. The definition for an instance that baking made into its art is written last
+    /// ([`Self::define_styled`]). Its style's name (`n` is the instance as baking left it), or `None`.
+    /// An instance that only lacks that room is written without a style, with the limit's warning;
+    /// without room for any object it isn't looked at, and is left out as other objects are.
     fn styled_instance(&mut self, n: &Node, orig: &Node, symbol: &str, xf: Affine) -> Option<String> {
         let mut plain = orig.clone();
         plain.appearance.effects.clear();
@@ -1378,7 +1400,12 @@ impl Writer<'_> {
             }
             return None;
         }
-        let mut live = self.live_instance_beside(kept, orig, symbol, xf);
+        let mut live = if baked {
+            // The definition is written after all else of the instance ([`Self::define_styled`]).
+            self.instance_with_room(orig, symbol, xf) && self.instance_changes(orig, symbol)
+        } else {
+            self.live_instance_beside(kept, orig, symbol, xf)
+        };
         if !live && !baked && !warned && limited(self) && kept > 1 {
             // The definition may fit beside the instance alone, which tells whether the room is all
             // that the instance lacks.
@@ -1407,6 +1434,16 @@ impl Writer<'_> {
         let live = self.live_instance(orig, symbol, xf);
         self.objects -= kept;
         live
+    }
+
+    /// Whether the symbol of `orig`, when it is an instance, has a definition that takes the instance,
+    /// written here when it isn't yet. All else of the object is written and charged by then, so a
+    /// definition that doesn't fit beside it takes no room from the art written without a style.
+    fn define_styled(&mut self, orig: &Node) -> bool {
+        match &orig.kind {
+            NodeKind::SymbolInstance { symbol, xf } => self.live_instance_defined(symbol, *xf),
+            _ => true,
+        }
     }
 
     /// How many copies of art ([`Self::copied`]) object `orig` itself is in when it is written with an
@@ -1458,8 +1495,9 @@ impl Writer<'_> {
     /// a placed file with its path, folder and preview; type as the text object of its story,
     /// `typed`), its name, opacity mask and visibility variables and, for type, text variables (those
     /// of a group's members too, [`Self::own_level`]); then `1 (name) XW`. A group or symbol instance
-    /// whose look, object and mask don't all fit within the limits is taken out again
-    /// ([`Self::undo_style`]; false), to be written without a style.
+    /// whose look, object and mask don't all fit within the limits, with the definition of the
+    /// instance's symbol ([`Self::define_styled`]), is taken out again ([`Self::undo_style`]; false),
+    /// to be written without a style.
     /// The look's group, the object itself and in a copy of art the style's name are counted first
     /// ([`Self::take_art`]), and an image written before is checked against the limit on image data
     /// after writing: without room for the objects, the name or all the image's pixels, nothing is
@@ -1610,7 +1648,7 @@ impl Writer<'_> {
         self.shown = shown_by;
         let part = std::mem::replace(&mut self.body, saved);
         if let Some(twice) = twice
-            && self.left_out_since(twice.charges)
+            && (self.left_out_since(twice.charges) || !self.define_styled(orig))
         {
             self.undo_style(orig.id, twice, &part);
             return false;
@@ -1646,8 +1684,8 @@ impl Writer<'_> {
             entries: [own(&self.root_entries), own(&self.blend_role), own(&self.on_path.role)],
             charges: self.charges(),
             body: self.body.len(),
-            lists: (self.bound.len(), self.asset_order.len(), self.defined_symbols.len()),
-            texts: self.texts.written(),
+            lists: (self.bound.len(), self.asset_order.len()),
+            texts: (self.texts.written(), self.typed_definitions),
             state: (self.state, self.gs),
         }
     }
@@ -1656,17 +1694,15 @@ impl Writer<'_> {
     /// body, and the object itself, `part`. Symbols defined since stay. The object is written without
     /// a style from here on, so objects nested in one another's masks aren't each tried again.
     fn undo_style(&mut self, id: NodeId, start: StyleStart, part: &str) {
-        let (bound, assets, defined) = start.lists;
+        let (bound, assets) = start.lists;
         let mut lines = self.body.split_off(start.body);
         lines.push_str(part);
         self.give_back(start.charges, &lines);
         self.forget_left_out(start.charges);
         self.bound.truncate(bound);
         self.assets_back(assets);
-        // A definition written since may name some of the stories.
-        if self.defined_symbols.len() == defined {
-            self.texts.take_back(start.texts);
-        }
+        let (texts, typed) = start.texts;
+        self.texts_back(texts, typed);
         (self.state, self.gs) = start.state;
         self.block_end = usize::MAX;
         self.instance_entries = None;
@@ -1768,9 +1804,10 @@ struct StyleStart {
     charges: super::Charges,
     /// Where the body ended.
     body: usize,
-    /// How many objects were bound to variables, objects of assets written and symbols defined.
-    lists: (usize, usize, usize),
-    texts: texts::TextMark,
+    /// How many objects were bound to variables and objects of assets written.
+    lists: (usize, usize),
+    /// The stories written, and how many definitions held type ([`Writer::texts_back`]).
+    texts: (texts::TextMark, usize),
     /// The lock and hidden state, and the transparency, in force.
     state: (Option<(bool, bool)>, Option<Xy>),
     /// The entries kept for the object's dictionary: as a symbol's or mask's art
