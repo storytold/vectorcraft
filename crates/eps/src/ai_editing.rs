@@ -553,6 +553,7 @@ fn export_held_inner(
     w.symbols_live = scale == 1.0;
     w.brushes_live = scale == 1.0;
     w.blends_live = scale == 1.0;
+    w.meshes_live = scale == 1.0;
     w.unbaked_blends = unbaked_blends;
     w.unbaked_on_path = unbaked_on_path;
     w.hidden_moved = hidden_moved;

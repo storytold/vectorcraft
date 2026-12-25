@@ -1,5 +1,5 @@
 use super::exporter::{OWN_COLORS, UNCONVERTED, UNDECODED, UNWRITABLE_IMAGE, over_budget, q, scaled_down, too_large, writable, xf};
-use super::{Arc, BlendMode, Color, Exporter, Image, Node, NodeKind, Paint, Rect, Size, Surface, cmyk, krilla};
+use super::{Arc, BlendMode, Color, Exporter, Image, Node, NodeKind, Paint, Rect, Size, Standard, Surface, cmyk, krilla};
 use krilla::color::device_n::{Colorant, DeviceNSpace, Process};
 use krilla::image::{BitsPerComponent, CustomImage, ImageColorspace};
 
@@ -98,6 +98,22 @@ impl CustomImage for Tinted {
 }
 
 impl Exporter<'_> {
+    /// Can the file not hold the overprint of an image colorized with `paint`? A PDF/A file has no
+    /// DeviceN space ([`Self::colorized_image`]), so an image in a spot, gray or CMYK color sets
+    /// every process plate there, and knocks out.
+    pub(super) fn loses_overprint(&mut self, paint: &Paint) -> bool {
+        let Paint::Solid { color, swatch, .. } = paint else { return false };
+        if self.out.standard != Standard::PdfA2b || swatch.as_deref() == Some(vectorcraft_color::swatch::REGISTRATION) {
+            return false;
+        }
+        swatch.as_deref().is_some_and(|name| self.doc.swatch(name).is_some_and(|w| w.spot))
+            || match self.pixel_color(color) {
+                Color::Gray { k } => k > 0.0,
+                Color::Cmyk { c, m, y, k } => [c, m, y, k].iter().any(|v| *v > 0.0),
+                Color::Rgb { .. } | Color::Lab { .. } => false,
+            }
+    }
+
     /// Image `im` colorized with `paint` ([`vectorcraft_doc::NodeExtras::colorize`]): every pixel
     /// in the paint's color, with the image's coverage ([`vectorcraft_doc::ImageBlob::coverage`])
     /// as its soft mask, so white pixels are transparent. A spot color is written as its tint of
@@ -117,7 +133,9 @@ impl Exporter<'_> {
     /// knocks out the inks below, as an image in one ink does; its soft mask is the alpha of its own
     /// pixels, and it has none when they are opaque. `preserved_stencil` keeps the hard sampling of
     /// a stencil made opaque by Flatten Transparency with Preserve Overprints, while its resampled
-    /// image still holds fully opaque binary coverage.
+    /// image still holds fully opaque binary coverage. In PDF/A files, where the PDF writer refuses
+    /// the calculator function every DeviceN space has, a spot color is written in gray, RGB or
+    /// CMYK as a process color is, with a warning.
     pub(super) fn colorized_image(
         &mut self,
         im: &vectorcraft_doc::ImageObject,
@@ -170,10 +188,16 @@ impl Exporter<'_> {
         } else {
             swatch.as_deref().and_then(|name| self.spot_ink(name)).into_iter().collect()
         };
-        let direct_tints = registration || !inks.is_empty();
+        let pdf_a = self.out.standard == Standard::PdfA2b;
+        let direct_tints = registration || (!inks.is_empty() && !pdf_a);
+        if pdf_a && !inks.is_empty() {
+            self.warn("images colored with a spot color are written in process colors in PDF/A files, without the spot ink");
+        }
         let spot_colorants =
             inks.into_iter().map(|(name, full)| Colorant::Spot { name, alternate: cmyk::Color::new_f32(full[0], full[1], full[2], full[3]) });
-        let device_n = if registration {
+        let device_n = if pdf_a {
+            None
+        } else if registration {
             DeviceNSpace::new(Process::ALL.into_iter().map(Colorant::Process).chain(spot_colorants))
         } else {
             DeviceNSpace::new(spot_colorants)
