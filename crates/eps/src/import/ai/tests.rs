@@ -11282,6 +11282,30 @@ fn an_object_with_pucker_bloat_comes_in_as_itself_where_its_look_has_that_outlin
     }
 }
 
+#[test]
+fn a_path_with_zig_zag_past_a_corner_comes_in_as_itself() {
+    // GUARDS: the live effect drew the ridge on a corner halfway between the two sides' normals and
+    // smooth ridges with handles a third of a step long, so such a path came in as its drawn look.
+    // The looks are worked out by hand: Zig Zag of 6 pt with one ridge per segment on the line from
+    // (20, 20) to (60, 20) to (60, 50). The steps beside the corner are 20 pt across and 15 pt up
+    // the page, so its ridge runs along (-0.6, 0.8) and its handles along (0.8, 0.6).
+    let bent = "20 20 m\n60 20 L\n60 50 L\n".replace('\n', "\n%_");
+    let object = |look: &str| format!("0 Ae\nu\n0 0 0 0 0 0 1 Xa\n{look}F\nU\n%_{bent}F\n1 (Bent) XW\n");
+    let corner = "20 26 m\n40 14 L\n56.4 24.8 L\n66 35 L\n54 50 L\n";
+    let smooth = "20 26 m\n30 26 30 14 40 14 C\n50 14 48.4 18.8 56.4 24.8 C\n62.4 29.3 66 27.5 66 35 C\n66 42.5 54 42.5 54 50 C\n";
+    for (roundness, points, look) in [(0, "corner", corner), (1, "smooth", smooth)] {
+        let keys = format!("6 /Real (amount) ,\n1 /Real (absoluteness) ,\n1 /Real (ridges) ,\n{roundness} /Real (roundness) ,\n");
+        let r = read_ok(&format!("{}{}", distort_styles("Adobe Zigzag", &keys, BLUE_FILL), layer(&object(look))));
+        assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{points}: {:?}", r.warnings);
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{points}: {a:#?}");
+        assert!(matches!(a[0].kind, NodeKind::Path { .. }), "{points}: the object, not its look: {a:#?}");
+        let e = &a[0].appearance.effects;
+        assert_eq!(e.len(), 1, "{points}: {e:?}");
+        assert_eq!((e[0].id.as_str(), e[0].params["points"].as_str()), ("distort.zigZag", Some(points)));
+    }
+}
+
 /// The gradient `G`, white to black, defined for a document.
 const GRADIENT_G: &str = "%AI5_BeginGradient: (G)\n(G) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
 
