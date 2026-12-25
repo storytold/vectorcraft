@@ -86,7 +86,9 @@ fn three_clicks_draw_the_arc_and_the_tool_shows_it_on_the_way() {
     let b = preview(&o).expect("the arc");
     assert!((b.x0 - 300.0).abs() < 0.1 && (b.x1 - 380.0).abs() < 0.1 && (b.y0 - 260.0).abs() < 0.1 && (b.y1 - 300.0).abs() < 1e-9, "{b:?}");
     let radius = format!("R: {}", cx.len(40.0));
-    assert!(o.iter().any(|o| matches!(o, Overlay::Measure { text, .. } if *text == radius)), "{o:?}");
+    // Below and right of the pointer, clear of the mark beside its crosshair.
+    let clear = |p: &Point| p.x > 340.0 && p.y > 260.0;
+    assert!(o.iter().any(|o| matches!(o, Overlay::Measure { p, text } if *text == radius && clear(p))), "{o:?}");
     // The center cross at (340, 300).
     assert!(o.iter().any(|o| matches!(o, Overlay::Line { a, b, dashed: false, .. } if a.midpoint(*b).distance(Point::new(340.0, 300.0)) < 1e-9)));
     let quiet = ToolContext { measurement_labels: false, ..cx };

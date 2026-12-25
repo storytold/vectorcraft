@@ -15,7 +15,7 @@
 //! that of the vertical or concentric ones.
 //! Escape cancels the drag and puts back the options its keys and modifiers changed.
 
-use craft_geom::Point;
+use craft_geom::{Point, Vec2};
 use serde_json::{Value, json};
 
 use crate::guides::{DrawSnap, Leave};
@@ -458,12 +458,19 @@ impl Tool for FamilyTool {
             // An arc's or a grid's along the Constrain Angle's axes, as it is drawn.
             let r = turned_box(s, self.last, self.mods, cx.constrain_angle).0;
             let (w, h) = if self.id == "spiral" { ((self.last - s).x.abs(), (self.last - s).y.abs()) } else { (r.width(), r.height()) };
-            o.push(Overlay::Measure { p: self.last, text: cx.size_label(w, h) });
+            // Past the pointer's mark.
+            o.push(Overlay::Measure { p: self.last + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: cx.size_label(w, h) });
         }
         o
     }
     fn cursor(&self, _cx: &ToolContext, _p: Point, _m: Mods) -> Cursor {
-        Cursor::Crosshair
+        match self.id {
+            "arc" => Cursor::Arc,
+            "spiral" => Cursor::Spiral,
+            "rectangularGrid" => Cursor::RectangularGrid,
+            "polarGrid" => Cursor::PolarGrid,
+            _ => Cursor::Crosshair,
+        }
     }
     fn options(&self) -> Value {
         match self.id {
@@ -813,7 +820,9 @@ mod tests {
             assert_eq!(c, "shape.arc");
             assert_eq!((v["x1"].clone(), v["y1"].clone(), v["x2"].clone(), v["y2"].clone()), (json!(100.0), json!(100.0), json!(x), json!(y)), "{v}");
             let label = cx.size_label(60.0, 40.0);
-            assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Measure { text, .. } if *text == label)), "to ({x}, {y})");
+            // Below and right of the pointer, clear of the mark beside its crosshair.
+            let clear = |p: &Point| p.x > x && p.y > y;
+            assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Measure { p, text } if *text == label && clear(p))), "to ({x}, {y})");
         }
     }
 

@@ -1152,7 +1152,7 @@ impl Tool for ShapeTool {
     }
     /// The Selection tool's pointer over a Live Shape widget, a handle of the selection's box, its
     /// centre point or the rotate zone just outside its box's corner; the crosshair everywhere
-    /// else, where a press draws.
+    /// else, where a press draws (with a small line beside it for the Line Segment tool).
     fn cursor(&self, cx: &ToolContext, p: Point, m: Mods) -> Cursor {
         // Over a widget a press would drag (or dragging one), the Selection tool's pointer for it.
         let idle = self.start.is_none();
@@ -1191,7 +1191,7 @@ impl Tool for ShapeTool {
                 return Cursor::rotate_about_in_view(center, p, cx.view_angle());
             }
         }
-        Cursor::Crosshair
+        if self.id == "lineSegment" { Cursor::LineSegment } else { Cursor::Crosshair }
     }
     fn options(&self) -> Value {
         json!({

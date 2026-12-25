@@ -479,6 +479,8 @@ impl Tool for ThreePointArcTool {
                         o.push(Overlay::Line { a: c - Vec2::new(arm, 0.0), b: c + Vec2::new(arm, 0.0), color, dashed: false });
                         o.push(Overlay::Line { a: c - Vec2::new(0.0, arm), b: c + Vec2::new(0.0, arm), color, dashed: false });
                         if cx.measurement_labels {
+                            // Past the pointer's mark.
+                            let p = p + Vec2::new(cx.tol(12.0), cx.tol(12.0));
                             o.push(Overlay::Measure { p, text: format!("R: {}", cx.len(arc.radius)) });
                         }
                     }
@@ -496,7 +498,7 @@ impl Tool for ThreePointArcTool {
     }
 
     fn cursor(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Cursor {
-        Cursor::Crosshair
+        Cursor::ThreePointArc
     }
 
     fn options(&self) -> Value {
