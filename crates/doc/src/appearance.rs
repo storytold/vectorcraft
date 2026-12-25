@@ -606,6 +606,12 @@ impl Appearance {
         }
         had
     }
+
+    /// The effects that the group of the art of an object with this appearance carries, for an object
+    /// that is no group or layer ([`Effect::goes_on_art`]).
+    pub fn effects_on_art(&self) -> Vec<Effect> {
+        self.effects.iter().filter(|e| e.goes_on_art()).cloned().collect()
+    }
 }
 
 /// The contents slot: where a group's or layer's members (type: its characters) paint among the
