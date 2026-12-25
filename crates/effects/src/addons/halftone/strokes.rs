@@ -13,9 +13,9 @@ use vectorcraft_doc::live::{is_live, reserve_placement_work, with_placement_work
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Knockout, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
 
 /// How many times a node is replaced by the art it draws on the way down to its strokes.
-const DEEPEST: usize = 16;
+pub(super) const DEEPEST: usize = 16;
 /// The shared limit on nodes made by evaluations.
-const MOST_EVALUATED: usize = 1_000_000;
+pub(super) const MOST_EVALUATED: usize = 1_000_000;
 /// The shared limit for clipping covers and cutting strokes.
 const MOST_CUTS: usize = 4096;
 /// The limit on clip path elements copied for kept strokes.
@@ -194,7 +194,7 @@ fn uses_object_stroke(n: &Node) -> bool {
         || crate::has_plugin_effect(n)
 }
 
-fn not_drawn(n: &Node, live_member: bool) -> bool {
+pub(super) fn not_drawn(n: &Node, live_member: bool) -> bool {
     (!n.visible && !live_member) || n.is_ruler_guide() || n.hidden_by_view(true, true)
 }
 
@@ -349,13 +349,13 @@ struct Cover {
 }
 
 /// One fill or stroke of a path as it draws: `item` without its effects along its own geometry.
-struct Piece {
+pub(super) struct Piece {
     /// Its place in the path's appearance.
     index: usize,
-    item: AppearanceItem,
+    pub(super) item: AppearanceItem,
     keeps_paint: bool,
-    path: PathData,
-    rule: FillRule,
+    pub(super) path: PathData,
+    pub(super) rule: FillRule,
 }
 
 /// A stroke for above the dots.
@@ -432,13 +432,15 @@ impl Walk<'_> {
     }
 
     /// With [`Rules::fills_clips`], note the bounds of the area the dots of `n` are clipped to when it
-    /// may have parts without paint.
+    /// may have parts without paint. The strokes of a path without a visible fill are in that area
+    /// ([`super::art_outline`]).
     fn fill_outline(&mut self, n: &Node) {
-        if self.rules.fills_clips
-            && has_empty_area(n)
-            && let Some((outline, _)) = crate::clip_outline(n)
-            && let Some(bounds) = PathData::from_bezpath(&outline).bounds().and_then(|b| self.clipped_bounds(b))
-        {
+        if !self.rules.fills_clips || !has_empty_area(n) {
+            return;
+        }
+        let outline = crate::clip_outline(n).and_then(|(outline, _)| PathData::from_bezpath(&outline).bounds());
+        let strokes = if n.clips() || not_drawn(n, false) || n.opacity <= 0.0 { None } else { self.painted_extent(n) };
+        if let Some(bounds) = craft_geom::union_opt(outline, strokes).and_then(|b| self.clipped_bounds(b)) {
             add_bounds(&mut self.filled, bounds);
         }
     }
@@ -963,7 +965,7 @@ fn has_solid_fills(n: &Node) -> bool {
 }
 
 /// Does group or layer `n` draw its members as they are, with nothing of its own but a shadow?
-fn is_plain_container(n: &Node) -> bool {
+pub(super) fn is_plain_container(n: &Node) -> bool {
     !n.is_compound_shape() && !crate::group::has_own_paint(n) && !crate::has_geometry(&n.appearance.effects) && !paints_clip(n)
 }
 
@@ -993,7 +995,7 @@ fn paints_clip(n: &Node) -> bool {
 }
 
 /// The fills and strokes of path or compound path `n` that paint, bottom to top.
-fn pieces(n: &Node) -> Vec<Piece> {
+pub(super) fn pieces(n: &Node) -> Vec<Piece> {
     let Some((path, rule, ctx, base)) = crate::bake::leaf_base(n) else { return vec![] };
     let items = n.appearance.items.iter().zip(&base.appearance.items).enumerate();
     items
@@ -1024,7 +1026,7 @@ fn clipped(n: Node, area: PathData, rule: FillRule) -> Node {
 }
 
 /// `n` as the art it draws in `doc`, when that takes evaluating ([`Walk::evaluated`]).
-fn drawn_art(doc: &Document, n: &Node) -> Option<Node> {
+pub(super) fn drawn_art(doc: &Document, n: &Node) -> Option<Node> {
     let of = Some(doc);
     match &n.kind {
         NodeKind::Group { .. } if n.is_compound_shape() => {
