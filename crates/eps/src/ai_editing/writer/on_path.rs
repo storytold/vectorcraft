@@ -42,6 +42,19 @@ pub(super) struct OnPath {
     records: Vec<String>,
 }
 
+impl OnPath {
+    /// What an object's dictionary takes ([`Writer::on_path_role`]), for [`Self::member_back`].
+    pub(super) fn member(&self) -> (Option<(NodeId, String)>, bool) {
+        (self.role.clone(), self.styled)
+    }
+
+    /// The object written since [`Self::member`] was taken out: what its dictionary took is left for
+    /// the object written in its place.
+    pub(super) fn member_back(&mut self, member: (Option<(NodeId, String)>, bool)) {
+        (self.role, self.styled) = member;
+    }
+}
+
 /// The `Persistent ID` number `n`.
 fn uuid(n: usize) -> String {
     format!("00000000-0000-4000-8000-{n:012x}")
