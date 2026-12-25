@@ -1169,27 +1169,71 @@ fn convert_to_cmy_lists_each_warning() {
     assert_eq!(r["warning"], format!("{}. {}", objects.as_str().unwrap(), images.as_str().unwrap()));
 }
 
+/// A 2×1 TIFF of `C`'s pixels `px` that embeds ICC profile `icc` and declares 300 × 150 ppi.
+fn tagged<C: tiff::encoder::colortype::ColorType>(px: &[C::Inner], icc: &[u8]) -> vectorcraft_doc::ImageBlob
+where
+    [C::Inner]: tiff::encoder::TiffValue,
+{
+    use tiff::encoder::Rational;
+    let mut file = std::io::Cursor::new(Vec::new());
+    let mut encoder = tiff::encoder::TiffEncoder::new(&mut file).unwrap();
+    let mut image = encoder.new_image::<C>(2, 1).unwrap();
+    image.encoder().write_tag(tiff::tags::Tag::IccProfile, icc).unwrap();
+    image.resolution_unit(tiff::tags::ResolutionUnit::Inch);
+    image.x_resolution(Rational { n: 300, d: 1 });
+    image.y_resolution(Rational { n: 150, d: 1 });
+    image.write_data(px).unwrap();
+    vectorcraft_doc::ImageBlob::new("image/tiff", file.into_inner())
+}
+
+/// Recolor Artwork gives the pixels of a 32-bit CMYK image that embeds a profile the color asked
+/// for, as the image shows: through its own profile, or through the document's when its own is off.
+/// The other pixels keep the color they showed.
+#[test]
+fn recoloring_a_deep_cmyk_image_shows_the_color_asked_for() {
+    use tiff::encoder::colortype::CMYK32;
+    use vectorcraft_color::cms;
+
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    // Two inks at 80%: cyan, then yellow.
+    let ink = 0xCCCC_CCCCu32;
+    let file = tagged::<CMYK32>(&[ink, 0, 0, 0, 0, 0, ink, 0], &icc);
+    let asked = [150u8, 120, 100];
+    for embedded in [true, false] {
+        let mut s = session();
+        let id = place_blob(&mut s, file.clone());
+        s.edit("Use Embedded Profile", |d, _| {
+            d.node_mut(id).unwrap().extras_mut().embedded_profile = embedded;
+            Ok(())
+        })
+        .unwrap();
+        // The two pixels of the image as it shows with its own profile, or without.
+        let shown = |s: &Session, own: bool| -> [[u8; 3]; 2] {
+            let d = &s.doc().unwrap().doc;
+            let blob = &d.images[&image_key(s, id)];
+            let (_, _, px) = cms::with_active(crate::cmd::colormgmt::doc_cms(d), || vectorcraft_render::cmyk_rgba(blob, own)).expect("a CMYK image");
+            [[px[0], px[1], px[2]], [px[4], px[5], px[6]]]
+        };
+        let before = shown(&s, embedded);
+        s.execute("recolor.apply", &json!({"map": {"cmyk 80 0 0 0": "#967864"}, "method": "exact", "model": "keep"})).unwrap();
+        let after = shown(&s, embedded);
+        let off = |px: [u8; 3]| px.iter().zip(asked).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+        assert!(off(after[0]) <= 10, "own profile {embedded}: {:?}, not {asked:?}", after[0]);
+        let other = shown(&s, !embedded)[0];
+        assert!(off(other) > off(after[0]), "own profile {embedded}: the other profile shows the inks as {other:?}");
+        assert_eq!(after[1], before[1], "own profile {embedded}: the yellow stays");
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(d.node(id).unwrap().extras().embedded_profile, embedded);
+        assert!(d.images[&image_key(&s, id)].cmyk_icc_profile().as_deref() == Some(&*icc), "own profile {embedded}: the profile it embeds");
+    }
+}
+
 /// Convert to CMY takes the black out of a CMYK image of 16-bit or 32-bit samples, also black too
 /// faint for 8-bit inks. The image keeps its ICC profile and the resolution its file declares, and
 /// one without black stays as it is.
 #[test]
 fn convert_to_cmy_takes_faint_black_out_of_a_deep_image() {
-    use tiff::encoder::Rational;
-    use tiff::encoder::colortype::{CMYK16, CMYK32, ColorType};
-    fn tagged<C: ColorType>(px: &[C::Inner], icc: &[u8]) -> vectorcraft_doc::ImageBlob
-    where
-        [C::Inner]: tiff::encoder::TiffValue,
-    {
-        let mut file = std::io::Cursor::new(Vec::new());
-        let mut encoder = tiff::encoder::TiffEncoder::new(&mut file).unwrap();
-        let mut image = encoder.new_image::<C>(2, 1).unwrap();
-        image.encoder().write_tag(tiff::tags::Tag::IccProfile, icc).unwrap();
-        image.resolution_unit(tiff::tags::ResolutionUnit::Inch);
-        image.x_resolution(Rational { n: 300, d: 1 });
-        image.y_resolution(Rational { n: 150, d: 1 });
-        image.write_data(px).unwrap();
-        vectorcraft_doc::ImageBlob::new("image/tiff", file.into_inner())
-    }
+    use tiff::encoder::colortype::{CMYK16, CMYK32};
     let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::FOGRA52_CMYK).unwrap();
     let deep = |black: u16, bits: u32| {
         let px = [25700, 0, 5140, black, 0, 0, 0, 0];
