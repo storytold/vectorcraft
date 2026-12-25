@@ -16684,8 +16684,8 @@ Pathfinder effects, or with a fill or stroke of its own that has geometry effect
 effects, is measured by its evaluated art. A blend, envelope or repeat whose objects have geometry effects is
 measured by its evaluated art, with those objects measured after their effects, which run before the geometry effects of
 the blend, envelope or repeat itself. The own effects of a blend, envelope, repeat, intertwine or placed document
-in the contents of an envelope are measured as they draw there: a placed document draws without its 3D effect, and a
-clipping path takes only the object's shape, without its own effects. A 100 pt square without a stroke,
+in the contents of an envelope are measured as they draw there: a placed document draws without its 3D effect, and an
+object that is itself a clipping path gives only its shape, without its own effects. A 100 pt square without a stroke,
 with Offset Path 10, measures 120 pt, and type with Outline Object is measured by its glyph outlines.
 Extrude & Bevel, Revolve, Inflate and Rotate are measured by their projected vector art, including effects on
 individual fills or strokes and geometry effects after projection. Groups and symbol instances include their
@@ -26482,8 +26482,8 @@ mesh bends as flat pieces. When the bent pieces of an object's images need more 
 its 4,000,000 objects, a Warp effect on it leaves its images unwarped. The pieces count when they are made and again in
 the finished art. A 3D effect builds its solid from the bent art, and the effects listed with it apply in order, with
 Distort Appearance on too. As outside an envelope, a placed document draws without its 3D effect. The own effects of a
-live object in a clipping path do not change the region it clips to. Without Distort Appearance all these effects,
-fills and strokes apply to the bent art. PNG, JPEG, WebP, GIF, TIFF, BMP, TGA and PSD exports, web exports
+live object that is itself a clipping path do not change the region it clips to. Without Distort Appearance all these
+effects, fills and strokes apply to the bent art. PNG, JPEG, WebP, GIF, TIFF, BMP, TGA and PSD exports, web exports
 and EPS previews draw the envelope as the canvas does. Legacy version 7 `.ai` files also bend these effects with the
 art when Distort Appearance is on. The art of PDF, `.ai`, SVG, EPS, EMF, WMF, PICT, CMX, DXF, DWG and HP-GL files,
 printing and Flatten Transparency differ from the canvas here: with the option on or off, they apply the geometry
