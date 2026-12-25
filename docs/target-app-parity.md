@@ -1335,8 +1335,6 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - context menus in the remaining panels that have none;
 
-- macOS Application Frame and Application Bar on/off in the Window menu;
-
 - the Discover panel's articles, Quick Actions and preferences
 
 <a id="parity-area-ui-chrome-panels-properties-workspaces-preferences-basis"></a>
