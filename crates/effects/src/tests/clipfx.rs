@@ -24,6 +24,15 @@ fn clipping_path(id: u64, effects: Vec<Effect>) -> Node {
     p
 }
 
+/// Black 40 pt point type at (5, 60) with `effects`.
+fn text(id: u64, effects: Vec<Effect>) -> Node {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    let style = CharStyle { size: 40.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let mut t = Node::new(NodeId(id), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(5.0, 60.0), "IIII", style))));
+    t.appearance.effects = effects;
+    t
+}
+
 /// A clip group: `clip` clipping a red 200 pt square at the origin.
 fn clip_group(id: u64, clip: Node) -> Node {
     let art = Node::path(
@@ -461,13 +470,6 @@ fn clipping_type_keeps_its_effect_where_other_type_stays_type() {
     // Type moved 30 pt right by its Transform clips a red square, beside other type, in a group
     // that a Transform moves 10 pt down: the export keeps the other type as type and outlines the
     // clipping type, which still clips where the canvas clips.
-    use vectorcraft_doc::text::{CharStyle, TextObject};
-    let text = |id: u64, effects: Vec<Effect>| {
-        let style = CharStyle { size: 40.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
-        let mut t = Node::new(NodeId(id), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(5.0, 60.0), "IIII", style))));
-        t.appearance.effects = effects;
-        t
-    };
     let clipped = clip_group(2, text(3, vec![fx("distort.transform", json!({"moveH": 30}))]));
     let mut outer = Node::group(NodeId(1), vec![Arc::new(clipped), Arc::new(text(5, vec![]))]);
     outer.appearance.effects.push(fx("distort.transform", json!({"moveV": 10})));
@@ -506,6 +508,10 @@ fn clipping_type_keeps_its_effect_where_other_type_stays_type() {
 /// The crop marks that the copies of clipping type carry clip nothing.
 #[test]
 fn the_crop_marks_on_copies_of_clipping_type_clip_nothing() {
+    if vectorcraft_text::CRAFT_FONTS.is_empty() {
+        eprintln!("skipped: built without craft-fonts (set CRAFT_FONTS_DIR to a craft-fonts checkout to run it)");
+        return;
+    }
     let copies = |marks: bool| {
         let effects = marks.then(|| fx(crate::CROP_MARKS, json!({}))).into_iter().chain([fx("distort.transform", json!({"moveH": 80, "copies": 1}))]);
         crate::clip::with_clip_effects_applied(&text(3, effects.collect())).unwrap()
