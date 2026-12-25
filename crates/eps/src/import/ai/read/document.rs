@@ -2,7 +2,7 @@ use super::super::brush;
 use super::art::{element_name, join_and, sane};
 use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
-use super::ops::appearance_from_art_style;
+use super::ops::{OutlineChecks, appearance_from_art_style};
 use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD};
 use super::{
     Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point, Reader, Rect,
@@ -993,12 +993,14 @@ impl Reader<'_> {
 }
 
 /// A reader of all of `data` for what doesn't depend on how its art draws (its artboards, its
-/// variable library): it checks no envelope and no stroke with aligned dashes or a centered width
-/// array against its drawn look, so it spends none of the import's checks ([`super::MAX_CHECKED`],
-/// [`super::MAX_DASH_CHECKS`]), which are the layers' reader's.
+/// variable library): it checks no envelope, no stroke with aligned dashes or a centered width
+/// array and no outline that Zig Zag or Pucker & Bloat draws against its drawn look, so it spends
+/// none of the import's checks ([`super::MAX_CHECKED`], [`super::MAX_DASH_CHECKS`],
+/// [`OutlineChecks`]), which are the layers' reader's.
 fn reader_aside(data: &[u8]) -> Reader<'_> {
     let mut r = Reader::new(data);
     (r.envelope_checks, r.dash_checks) = (0, 0);
+    r.outlines = OutlineChecks::default();
     r
 }
 

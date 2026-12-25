@@ -2,7 +2,7 @@ use super::directives::holds_text_slot;
 use super::document::{BindingRef, slot_of};
 use super::legacy_object::{LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
 use super::legacy_text::MASK_NOT_CLIPPED;
-use super::ops::{paints_apart, path_rule, take_attributes};
+use super::ops::{OutlineChecks, paints_apart, path_rule, take_attributes};
 use super::types::{BlendArt, Frame, GState, Kind, MAX_DEPTH, MAX_NODES, MAX_TAGS, PendingEnvelope, SetFor};
 use super::{
     AppearanceItem, Arc, BezPath, BlendMode, FillRule, HashMap, HashSet, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl, Rc,
@@ -41,6 +41,7 @@ impl<'a> Reader<'a> {
             self.check_symbols();
             if self.defs_only {
                 (self.envelope_checks, self.dash_checks) = (0, 0);
+                self.outlines = OutlineChecks::default();
             }
         }
         let base = if matches!(kind, Kind::Obj(_)) { self.stack.len() } else { self.frames.last().map_or(0, |f| f.base) };

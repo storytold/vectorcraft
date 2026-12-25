@@ -17,6 +17,15 @@ use vectorcraft_effects::preview::{Measure, bounds_in_with};
 /// of the tile's shorter side.
 const TILE_TOLERANCE: f64 = 1e-3;
 
+/// The comment that declares a file's large canvas scale.
+const CANVAS_SCALE: &[u8] = b"%AI24_LargeCanvasScale:";
+
+/// The large canvas scale in `v`, the value of its comment: `None` for one outside the range
+/// Illustrator writes, which is left alone.
+fn canvas_scale_in(v: &str) -> Option<f64> {
+    v.trim().parse::<f64>().ok().filter(|n| (1.0..=100.0).contains(n))
+}
+
 impl<'a> Reader<'a> {
     pub(super) fn push(&mut self, v: V) -> Result<(), String> {
         if self.stack.len() >= MAX_STACK {
@@ -288,16 +297,44 @@ impl<'a> Reader<'a> {
     fn large_canvas_scale(&mut self, v: &str) {
         // Illustrator's Large Canvas writes the editing data (art and boxes) at 1/N scale, N
         // being this; the printed page applies the same factor, so the art reaches the page's
-        // size once it is applied to the art space ([`Self::ensure_space`]). A value outside
-        // the range Illustrator writes is left alone.
-        if let Ok(n) = v.trim().parse::<f64>()
-            && (1.0..=100.0).contains(&n)
-        {
+        // size once it is applied to the art space ([`Self::ensure_space`]).
+        if let Some(n) = canvas_scale_in(v) {
             self.canvas_scale = n;
             if let Some(scale) = &mut self.large_canvas {
                 *scale = n;
+            } else {
+                // The layers are read at the file's size, and the caller draws them this many times
+                // as large when that fits the page.
+                self.outlines.scale = n;
             }
         }
+    }
+
+    /// The large canvas scale the file declares before its layers, for a definition read now: the
+    /// declaration can come after the definitions, which the document draws at that scale all the
+    /// same. What is left to read is searched once, up to the first layer, without the documents it
+    /// includes (a placed file declares a scale of its own).
+    fn scale_for_definitions(&mut self) -> f64 {
+        if let Some(scale) = self.definitions_scale {
+            return scale;
+        }
+        let (mut scale, mut included) = (self.canvas_scale, 0_usize);
+        for line in self.lex.rest().split(|b| matches!(b, b'\r' | b'\n')) {
+            let line = line.strip_prefix(b"%_").unwrap_or(line);
+            if line.starts_with(b"%%BeginDocument") {
+                included += 1;
+            } else if line.starts_with(b"%%EndDocument") {
+                included = included.saturating_sub(1);
+            } else if included > 0 {
+                continue;
+            } else if line.starts_with(b"%AI5_BeginLayer") {
+                break;
+            } else if let Some(v) = line.strip_prefix(CANVAS_SCALE) {
+                scale = std::str::from_utf8(v).ok().and_then(canvas_scale_in).unwrap_or(scale);
+            }
+        }
+        self.definitions_scale = Some(scale);
+        scale
     }
 
     /// The scale [`Self::finish`] draws symbols' art at: a Large Canvas copy's, except in data
@@ -999,14 +1036,29 @@ impl<'a> Reader<'a> {
     }
 
     /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends,
-    /// checking envelopes and aligned dashes, and listing the type beside type that lost its look
-    /// ([`Reader::take_back_budgets`] takes back what is left).
+    /// checking envelopes, aligned dashes and outlines, and listing the type beside type that lost
+    /// its look ([`Reader::take_back_budgets`] takes back what is left), with the scale to compare
+    /// the outlines at.
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
         sub.type_beside = self.type_beside;
         sub.blend_budget = self.blend_budget;
         sub.envelope_checks = self.envelope_checks;
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);
         sub.dash_checks = self.dash_checks;
+        sub.outlines.left = self.outlines.left;
+        sub.outlines.scale = if self.pattern.is_some() || self.symbol.is_some() {
+            self.outlines.scale
+        } else if sub.symbol.is_some() && self.symbols_own_size {
+            1.0
+        } else if sub.symbol.is_none() && self.defs_only && self.large_canvas.is_none() {
+            // Patterns read alone keep the size they have in the file.
+            1.0
+        } else {
+            // A pattern's tile is placed at this scale, and a brush's art is drawn by the weight of
+            // its stroke, which has it too. When the reader doesn't apply the scale, the caller draws
+            // the art at it where that fits the page.
+            self.scale_for_definitions()
+        };
     }
 
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent.
@@ -1016,6 +1068,7 @@ impl<'a> Reader<'a> {
         self.envelope_checks = sub.envelope_checks;
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);
         self.dash_checks = sub.dash_checks;
+        self.outlines.left = sub.outlines.left;
     }
 
     /// In a pattern's definition, the operands of its first operator start with its head,
@@ -1495,6 +1548,18 @@ mod tests {
         format!("({name})\n0 A\n0 Xw\n0 Ae\nu\n{art}U\n")
     }
 
+    /// The art style `Bent`: a Zig Zag of 3 pt with one ridge in each segment and corner points, over
+    /// a blue fill.
+    fn zig_zag_style() -> String {
+        let keys = "3 /Real (amount) ,\n1 /Real (absoluteness) ,\n1 /Real (ridges) ,\n0 /Real (roundness) ,\n";
+        crate::import::ai::tests::distort_styles("Adobe Zigzag", keys, Some("0 0 0 0 0 0 1 Xa\n"))
+    }
+
+    /// Whether `n` or an object in it has a Zig Zag.
+    fn zig_zags(n: &Node) -> bool {
+        n.appearance.effects.iter().any(|e| e.id == "distort.zigZag") || n.children().is_some_and(|c| c.iter().any(|k| zig_zags(k)))
+    }
+
     /// Whether `n` or an object in it is a live blend.
     fn holds_blend(n: &Node) -> bool {
         matches!(n.kind, NodeKind::Blend { .. }) || n.children().is_some_and(|c| c.iter().any(|k| holds_blend(k)))
@@ -1544,5 +1609,109 @@ mod tests {
         reader.define_symbol(symbol_section("One", &envelope).as_bytes());
         reader.define_symbol(symbol_section("Two", &envelope).as_bytes());
         assert_eq!(reader.envelope_checks, 0);
+    }
+
+    /// Outlines in symbols' definitions are checked within the import's one total: with what one
+    /// object needs left, the first definition's Zig Zag is live and the next one keeps its look.
+    #[test]
+    fn outlines_in_symbol_definitions_spend_the_imports_total() {
+        use super::super::ops::OutlineWork;
+        let styles = zig_zag_style();
+        // A definition's art is read y down, so the ridges stand the other way than on a layer.
+        let art = "0 Ae\nu\n0 0 1 0 0 0 1 Xa\n20 17 m\n40 23 L\n60 17 L\nF\nU\n%_0 Ae\n%_20 20 m\n%_60 20 L\n%_F\n1 (Bent) XW\n";
+        // What a reader with `left` to spend has left after the definitions, and which are live.
+        let define = |left: Option<OutlineWork>, names: &[&str]| {
+            let mut reader = Reader::new(b"");
+            reader.styles = crate::import::ai::style::art_styles(styles.as_bytes());
+            let all = left.unwrap_or(reader.outlines.left);
+            reader.outlines.left = all;
+            for name in names {
+                reader.define_symbol(symbol_section(name, art).as_bytes());
+            }
+            let live: Vec<bool> = reader.doc.symbols.iter().map(|s| zig_zags(&s.art)).collect();
+            (all, reader.outlines.left, live)
+        };
+        let (all, left, live) = define(None, &["One"]);
+        assert_eq!(live, [true]);
+        let one = OutlineWork { lines: all.lines - left.lines, pairs: all.pairs - left.pairs };
+        assert!(one.lines > 0 && one.pairs > 0, "{one:?}");
+        let (_, left, live) = define(Some(one), &["One", "Two"]);
+        assert_eq!((left, live), (OutlineWork::default(), vec![true, false]));
+    }
+
+    /// Outlines in the definitions of a Large Canvas file, which are read at the file's size, are
+    /// compared at the size the document draws them: a look 0.1 pt from what its Zig Zag draws is
+    /// 1 pt away in a file at 1/10 scale, so it stays, and the exact look is live there. The
+    /// symbols of data VectorCraft wrote are drawn at the size they have in the file.
+    #[test]
+    fn outlines_in_a_large_canvas_files_definitions_are_checked_at_the_documents_scale() {
+        // GUARDS: the outlines in definitions were compared at the file's size, so an object there
+        // opened live with outlines up to the file's scale times the tolerance away from its look.
+        let styles = zig_zag_style();
+        let object = "%_0 Ae\n%_20 20 m\n%_60 20 L\n%_F\n1 (Bent) XW\n";
+        // Its look drawn `off` to the right, with ridges `up` at the ends and down in the middle.
+        let art = |off: f64, up: f64| {
+            let (x0, x1, x2) = (20.0 + off, 40.0 + off, 60.0 + off);
+            format!("0 Ae\nu\n0 0 1 0 0 0 1 Xa\n{x0} {} m\n{x1} {} L\n{x2} {} L\nF\nU\n{object}", 20.0 + up, 20.0 - up, 20.0 + up)
+        };
+        // Whether the Zig Zag is live in a symbol (read y down) and in a pattern (read y up), with
+        // `set` done to the reader first.
+        let live = |off: f64, set: &dyn Fn(&mut Reader<'_>)| {
+            let mut reader = Reader::new(b"");
+            reader.styles = crate::import::ai::style::art_styles(styles.as_bytes());
+            set(&mut reader);
+            reader.define_symbol(symbol_section("One", &art(off, -3.0)).as_bytes());
+            reader.define_pattern(format!("(P) 0 0 200 100\n0 A\n0 Xw\n0 Ae\n{}E\n", art(off, 3.0)).as_bytes());
+            let ([symbol], [pattern]) = (reader.doc.symbols.as_slice(), reader.doc.patterns.as_slice()) else {
+                panic!("a symbol and a pattern: {:?} {:?}", reader.doc.symbols, reader.doc.patterns)
+            };
+            (zig_zags(&symbol.art), pattern.art.iter().any(|n| zig_zags(n)))
+        };
+        let large = |r: &mut Reader<'_>| (r.canvas_scale, r.large_canvas) = (10.0, Some(10.0));
+        assert_eq!(live(0.1, &|_| {}), (true, true), "at the file's own size");
+        assert_eq!(live(0.1, &large), (false, false), "a look 1 pt away in the document");
+        assert_eq!(live(0.0, &large), (true, true), "the exact look");
+        let own = |r: &mut Reader<'_>| {
+            large(r);
+            r.symbols_own_size = true;
+        };
+        assert_eq!(live(0.1, &own), (true, false), "a symbol drawn at the file's size");
+        // The definitions alone, whose symbols the caller scales and whose patterns stay as read.
+        let alone = |r: &mut Reader<'_>| (r.canvas_scale, r.defs_only) = (10.0, true);
+        assert_eq!(live(0.1, &alone), (false, true), "definitions read alone");
+        // The scale declared after the definitions, whether the reader applies it, reads the
+        // definitions alone or leaves the scale to the caller.
+        let after = |data: &'static str, apply: bool, alone: bool| {
+            move |r: &mut Reader<'_>| {
+                r.lex = Lexer::new(data.as_bytes());
+                (r.large_canvas, r.defs_only) = (apply.then_some(1.0), alone);
+            }
+        };
+        let late = "%%EndSetup\n%AI24_LargeCanvasScale: 10\n%AI5_BeginLayer\n";
+        assert_eq!(live(0.1, &after(late, true, false)), (false, false), "declared after the definitions");
+        assert_eq!(live(0.0, &after(late, true, false)), (true, true), "the exact look, declared after the definitions");
+        assert_eq!(live(0.1, &after(late, false, true)), (false, true), "definitions read alone, declared after them");
+        assert_eq!(live(0.1, &after(late, false, false)), (false, false), "a scale left to the caller");
+        assert_eq!(live(0.0, &after(late, false, false)), (true, true), "the exact look, the scale left to the caller");
+        let past = "%%BeginDocument: a\n%AI24_LargeCanvasScale: 1\n%AI5_BeginLayer\n%%EndDocument\n%AI24_LargeCanvasScale: 10\n%AI5_BeginLayer\n";
+        assert_eq!(live(0.1, &after(past, true, false)), (false, false), "declared after an included document");
+        // Not the scale of an included document, or one in the middle of a line or out of range.
+        for other in [
+            "%%BeginDocument: a\n%AI24_LargeCanvasScale: 10\n%%EndDocument\n",
+            "%AI5_BeginLayer\n%AI24_LargeCanvasScale: 10\n",
+            "% %AI24_LargeCanvasScale: 10\n",
+            "%AI24_LargeCanvasScale: 1000\n",
+        ] {
+            assert_eq!(live(0.1, &after(other, true, false)), (true, true), "{other:?}");
+        }
+    }
+
+    /// The scale declared in the header is the one definitions are compared at when a file placed in
+    /// the data declares its own.
+    #[test]
+    fn a_placed_files_canvas_scale_is_not_the_definitions() {
+        let mut reader = Reader::new(b"%%BeginDocument: a\n%AI24_LargeCanvasScale: 1\n%%EndDocument\n");
+        reader.canvas_scale = 10.0;
+        assert_eq!(reader.scale_for_definitions(), 10.0);
     }
 }
