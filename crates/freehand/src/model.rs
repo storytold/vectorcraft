@@ -502,7 +502,7 @@ impl<'a> Builder<'a> {
                 let objects = self.list(objects);
                 self.spend_work(objects.len())?;
                 self.blends = self.blends.saturating_add(1);
-                let blends = self.blends;
+                let (blends, halvings) = (self.blends, self.halvings);
                 let mut ends = [Vec::new(), Vec::new()];
                 let mut between = Vec::new();
                 // Whether an end went to the page as text, out of a perspective envelope.
@@ -537,7 +537,10 @@ impl<'a> Builder<'a> {
                 // of other blends are made is not known. A blend left without its steps looks like plain
                 // objects here, so blends inside this one are counted.
                 let nested = self.blends != blends;
-                let size = if objects.len() == 2 && !nested && has_art(&out) { step_size(&out, &last) } else { None };
+                // Envelopes in the two objects cut their curves apart, so the corners no longer pair up.
+                let uneven = self.halvings != halvings;
+                let whole = objects.len() == 2 && !nested && !uneven && has_art(&out);
+                let size = if whole { step_size(&out, &last) } else { None };
                 match steps.zip(size) {
                     Some((steps, size)) => {
                         if self.spend_steps(steps, size) {
@@ -624,7 +627,7 @@ impl<'a> Builder<'a> {
         let to = envelope.corners.map(|corners| corners.map(|corner| apply(matrix, corner)));
         let projection = to.and_then(|to| Projection::new(art_box(&items)?, to));
         if projection.is_some() && (self.lost != lost || has_unsized_text(&items)) {
-            self.note("perspective envelopes were fitted without art that was left out or has no size, and the rest can be too large");
+            self.note("perspective envelopes were fitted without art that was left out or text without a size, so the art can be too large");
         }
         let map = projection.unwrap_or_else(|| {
             self.note("art was drawn without its perspective, because its envelope could not be used");
@@ -2770,7 +2773,7 @@ mod tests {
             envelope(14, corners),
             envelope(6, corners),
         ]);
-        let fitted = "perspective envelopes were fitted without art that was left out or has no size, and the rest can be too large";
+        let fitted = "perspective envelopes were fitted without art that was left out or text without a size, so the art can be too large";
         for (id, text, warns) in [(10, true, true), (11, true, true), (12, true, false), (15, false, true), (16, false, false)] {
             let mut builder = Builder::new(&file, &Limits::default());
             builder.corner = [300.0, 50.0];
@@ -2802,6 +2805,30 @@ mod tests {
             let items = Builder::new(&file, &Limits::default()).one(id, IDENTITY).unwrap();
             assert_eq!(items.len(), 2, "{id}: {items:?}");
             assert_eq!(items.iter().filter(|item| matches!(item, Item::Text(_))).count(), 1, "{id}: {items:?}");
+        }
+    }
+
+    #[test]
+    fn a_blend_of_two_envelopes_keeps_its_steps_only_without_cut_curves() {
+        let node = |a: [f64; 2], cout: [f64; 2]| Node3 { a, cin: a, cout };
+        for (out, live) in [([0.0, 0.0], true), ([0.0, 10.0], false)] {
+            let nodes = vec![node([0.0, 0.0], out), node([10.0, 0.0], [10.0, 0.0]), node([10.0, 10.0], [10.0, 10.0])];
+            let envelope = |right: f64| {
+                let corners = Some([[0.0, 0.0], [right, 20.0], [right, 70.0], [0.0, 90.0]]);
+                Rec::Perspective(PerspectiveRec { style: 0, art: 1, corners, plain: true })
+            };
+            let recs = vec![
+                Rec::Path { style: 0, closed: false, even_odd: false, nodes },
+                envelope(100.0),
+                envelope(30.0),
+                Rec::List { ids: vec![2, 3] },
+                Rec::Blend { lists: [4, 0, 0], steps: Some(3) },
+            ];
+            let file = RawFile { version: 10, block_id: 0, props_id: 0, fallback: None, names: vec![], recs };
+            let mut builder = Builder::new(&file, &Limits::default());
+            let items = builder.one(5, IDENTITY).unwrap();
+            assert_eq!(matches!(items.as_slice(), [Item::Blend { steps: 3, .. }]), live, "{items:?}");
+            assert_eq!(builder.notes.contains_key("blends were drawn without their steps"), !live);
         }
     }
 

@@ -56,11 +56,11 @@ does not say how that art is placed, scaled or rotated onto the stroke. Brushes,
 (`Envelope`), extrusion, shadows, glows and other filters are not applied. Guides are not drawn.
 In a perspective envelope, strokes keep one width, and the steps of a blend are spaced evenly
 between its projected objects. A blend opens without its steps when a part of an object was left
-out, or when the projection gives two open paths different numbers of segments. A clip group is measured by its clipping path. Art that the
-projection cannot show, far outside the envelope, is left out. A fill or stroke of the envelope
-itself is not drawn. When some of the art was left out, or is text without a stored size, the rest
-fills the whole envelope and can be too large. An envelope with bent sides, or with more than four nodes, is drawn from its
-four corners. Art stays as it was drawn when its box has no area, or when the four corners do not
+out, or when its two objects hold envelopes with curves. A clip group is measured by its clipping
+path. A path that reaches too far outside the envelope to be projected is left out whole, also when
+a clipping path would hide that part. A fill or stroke of the envelope itself is not drawn. When
+some of the art was left out, or is text on a path or without a stored size, the art can be too
+large. An envelope with bent sides, or with more than four nodes, is drawn from its four corners. Art stays as it was drawn when its box has no area, or when the four corners do not
 go around a convex shape. Each of these cases gives a warning.
 Text on a path is laid out again from the start of its path with its baseline on the path, and a
 warning says so. The letter positions the file stores and the other placement properties of

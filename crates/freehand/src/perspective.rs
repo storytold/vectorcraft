@@ -126,12 +126,13 @@ pub(crate) fn art_size(items: &[Item]) -> usize {
     items.iter().map(|item| size(item) + 1).sum()
 }
 
-/// Whether `items` hold text without a box of its own, so that [`art_box`] can be too small.
+/// Whether `items` hold text without a box of its own, so that [`art_box`] can be too small. Only
+/// the line of text on a path is measured, not its letters.
 pub(crate) fn has_unsized_text(items: &[Item]) -> bool {
     items.iter().any(|item| match item {
         Item::Group(kids) => has_unsized_text(kids),
         Item::Blend { ends, .. } => has_unsized_text(&ends[..]),
-        Item::Text(text) => text_box(text).is_none(),
+        Item::Text(text) => text.path.is_some() || text_box(text).is_none(),
         Item::ClipGroup { .. } | Item::Path(_) | Item::Compound(_) | Item::Image(_) => false,
     })
 }
@@ -166,30 +167,18 @@ fn turned(a: Affine, [x, y]: [f64; 2]) -> [f64; 2] {
     [xx * x + xy * y, yx * x + yy * y]
 }
 
-/// Whether each open path in `a` has as many segments as its counterpart in `b`. The steps of a
-/// blend between open paths with other numbers of segments do not follow their corners.
-fn open_paths_match(a: &[Item], b: &[Item]) -> bool {
-    let paths = |a: &Path, b: &Path| a.subpaths.iter().zip(&b.subpaths).all(|(a, b)| (a.closed && b.closed) || a.cubics.len() == b.cubics.len());
-    a.iter().zip(b).all(|pair| match pair {
-        (Item::Group(a), Item::Group(b)) => open_paths_match(a, b),
-        (Item::ClipGroup { clip: a, children: held_a }, Item::ClipGroup { clip: b, children: held_b }) => {
-            paths(a, b) && open_paths_match(held_a, held_b)
-        }
-        (Item::Path(a) | Item::Compound(a), Item::Path(b) | Item::Compound(b)) => paths(a, b),
-        _ => true,
-    })
-}
-
 /// Draws items through a [`Projection`].
 pub(crate) struct Bend<'a> {
     map: &'a Projection,
     /// Halvings still allowed. Each one adds a segment.
     halvings: &'a mut usize,
-    /// How often every curve is halved, so that the ends of a blend still match. `None` when each
+    /// How often every segment is halved, so that the ends of a blend still match. `None` when each
     /// curve is halved as often as it needs.
     even: Option<u8>,
     /// Whether an evenly halved curve is not near enough to the projected one.
     rough: bool,
+    /// Whether the halvings ran out.
+    spent: bool,
     /// Art still allowed in the steps of live blends.
     step_art: &'a mut usize,
     pub notes: BTreeSet<&'static str>,
@@ -199,7 +188,7 @@ pub(crate) struct Bend<'a> {
 
 impl<'a> Bend<'a> {
     pub(crate) fn new(map: &'a Projection, halvings: &'a mut usize, step_art: &'a mut usize) -> Self {
-        Self { map, halvings, even: None, rough: false, step_art, notes: BTreeSet::new(), lost: 0 }
+        Self { map, halvings, even: None, rough: false, spent: false, step_art, notes: BTreeSet::new(), lost: 0 }
     }
 
     pub(crate) fn items(&mut self, items: Vec<Item>) -> Vec<Item> {
@@ -229,16 +218,15 @@ impl<'a> Bend<'a> {
     }
 
     /// The steps lie between the two objects as they are drawn, so only those are projected. Both
-    /// objects stay without a live blend when a part of one was left out, when their open paths no
-    /// longer have the same number of segments, or when the added segments make the steps too large.
+    /// objects stay without a live blend when a part of one was left out, when the halvings ran out,
+    /// or when the added segments make the steps too large.
     fn blend(&mut self, ends: [Item; 2], steps: u32) -> Item {
         let size = |ends: &[Item]| if let [first, last] = ends { step_size(from_ref(first), from_ref(last)) } else { None };
-        let matched = |ends: &[Item]| matches!(ends, [first, last] if open_paths_match(from_ref(first), from_ref(last)));
-        let (before, was_matched, lost) = (size(&ends).unwrap_or(0), matched(&ends), self.lost);
+        let (before, lost) = (size(&ends).unwrap_or(0), self.lost);
         let ends = self.even_ends(&ends);
-        // An end that lost a part could still match the other one and blend the wrong parts.
-        let whole = self.lost == lost && (matched(&ends) || !was_matched);
-        let after = if whole { size(&ends) } else { None };
+        // An end that lost a part, or was cut in other pieces, could still match the other one and
+        // blend the wrong parts.
+        let after = if self.lost == lost && !self.spent { size(&ends) } else { None };
         let steps_art = after.map(|size| size.saturating_sub(before).saturating_mul(usize::try_from(steps).unwrap_or(usize::MAX)));
         let room = steps_art.and_then(|art| self.step_art.checked_sub(art));
         let (room, ends) = match (room, <Box<[Item; 2]>>::try_from(ends)) {
@@ -255,7 +243,8 @@ impl<'a> Bend<'a> {
         Item::Blend { ends, steps }
     }
 
-    /// The ends of a blend, with every curve cut in as many pieces as the one that needs the most.
+    /// The ends of a blend, with every segment cut in as many pieces as the one that needs the most.
+    /// Straight sides are cut too, so that the corners of the two ends stay together.
     fn even_ends(&mut self, ends: &[Item; 2]) -> Vec<Item> {
         if self.even.is_some() {
             return self.items(ends.to_vec());
@@ -263,9 +252,9 @@ impl<'a> Bend<'a> {
         let (halvings, lost) = (*self.halvings, self.lost);
         let mut halve = 0;
         let bent = loop {
-            (self.even, self.rough, *self.halvings) = (Some(halve), false, halvings);
+            (self.even, self.rough, self.spent, *self.halvings) = (Some(halve), false, false, halvings);
             let bent = self.items(ends.to_vec());
-            if !self.rough || self.lost != lost || halve == HALVINGS || *self.halvings == 0 {
+            if !self.rough || self.lost != lost || halve == HALVINGS || self.spent {
                 break bent;
             }
             halve += 1;
@@ -305,6 +294,11 @@ impl<'a> Bend<'a> {
         // A straight side stays straight. Its handles lie on its ends and go with them.
         let on_end = |p: Point| if p == curve.p0 { Some(from) } else { (p == curve.p3).then_some(to) };
         if let (Some(a), Some(b)) = (on_end(curve.p1), on_end(curve.p2)) {
+            if self.even.is_some_and(|times| halvings > HALVINGS - times) && self.halve() {
+                let half = curve.p0.midpoint(curve.p3);
+                let side = |from, to| CubicBez::new(from, from, to, to);
+                return self.curve(side(curve.p0, half), halvings - 1, out) && self.curve(side(half, curve.p3), halvings - 1, out);
+            }
             out.push([a, b, to].map(pair));
             return true;
         }
@@ -324,18 +318,26 @@ impl<'a> Bend<'a> {
             None => !close && halvings > 0,
         };
         self.rough |= !more && !close;
-        if more {
-            if let Some(room) = self.halvings.checked_sub(1) {
-                *self.halvings = room;
-                let (first, second) = curve.subdivide();
-                return self.curve(first, halvings - 1, out) && self.curve(second, halvings - 1, out);
-            }
-            self.notes.insert("curves in perspective past the safety limit were approximated");
+        if more && self.halve() {
+            let (first, second) = curve.subdivide();
+            return self.curve(first, halvings - 1, out) && self.curve(second, halvings - 1, out);
         }
         if bent.is_finite() {
             out.push([bent.p1, bent.p2, bent.p3].map(pair));
         }
         bent.is_finite()
+    }
+
+    /// Spend one halving. False with a warning when none is left.
+    fn halve(&mut self) -> bool {
+        let room = self.halvings.checked_sub(1);
+        if let Some(room) = room {
+            *self.halvings = room;
+        } else {
+            self.spent = true;
+            self.notes.insert("curves in perspective past the safety limit were approximated");
+        }
+        room.is_some()
     }
 
     /// `fill` for the outline `to`, which was `from` before the projection.
@@ -584,7 +586,8 @@ mod tests {
         assert_eq!(lengths(&ends[..])[0], lengths(&ends[..])[1]);
         // The pieces of the curve follow the projection as closely as those of a path by itself.
         let Item::Path(first) = &ends[0] else { panic!("{ends:?}") };
-        let [pieces @ .., _] = first.subpaths[0].cubics.as_slice() else { panic!("{first:?}") };
+        // The straight side after it has as many pieces.
+        let (pieces, side) = first.subpaths[0].cubics.split_at(first.subpaths[0].cubics.len() / 2);
         let whole = CubicBez::new((12.0, 20.0), (20.0, 20.0), (20.0, 30.0), (12.0, 30.0));
         let mut from = point(first.subpaths[0].start);
         for (i, piece) in pieces.iter().enumerate() {
@@ -593,12 +596,22 @@ mod tests {
             assert!(CubicBez::new(from, a, b, end).eval(0.5).distance(exact) < 0.011, "piece {i}");
             from = end;
         }
-        // The other end has a straight side in place of the curve.
-        let mut straight = open(45.0, 4.0);
-        straight.subpaths[0].cubics[0] = [[45.0, 30.0]; 3];
-        let (items, notes) = bend(&map, vec![blend(straight)]);
-        assert!(matches!(items.as_slice(), [Item::Group(ends)] if lengths(ends)[1] == 2), "{items:?}");
-        assert_eq!(notes, ["blends in perspective were drawn without their steps"]);
+        assert!(close(pair(from), shown(&map, whole.p3)), "the corner is half way along the segments: {from:?}");
+        assert!(side.iter().all(|&[a, b, end]| (a[0] - end[0]).abs() < 1e-9 && (b[0] - end[0]).abs() < 1e-9), "{side:?}");
+        assert!(close(side[side.len() - 1][2], shown(&map, Point::new(12.0, 38.0))));
+        // The other end has the straight side before the curve.
+        let mut swapped = open(45.0, 4.0);
+        swapped.subpaths[0].cubics = vec![[[45.0, 30.0]; 3], [[49.0, 30.0], [49.0, 38.0], [45.0, 38.0]]];
+        let (items, _) = bend(&map, vec![blend(swapped)]);
+        let [Item::Blend { ends, .. }] = items.as_slice() else { panic!("{items:?}") };
+        let Item::Path(last) = &ends[1] else { panic!("{ends:?}") };
+        let cubics = &last.subpaths[0].cubics;
+        assert!(close(cubics[cubics.len() / 2 - 1][2], shown(&map, Point::new(45.0, 30.0))), "{cubics:?}");
+        // With too few halvings the ends can be cut in different pieces.
+        let (mut halvings, mut step_art) = (3, 10_000);
+        let mut bend = Bend::new(&map, &mut halvings, &mut step_art);
+        assert!(matches!(bend.items(vec![blend(open(45.0, 4.0))]).as_slice(), [Item::Group(_)]));
+        assert!(bend.notes.contains("blends in perspective were drawn without their steps"));
     }
 
     #[test]
@@ -688,7 +701,10 @@ mod tests {
         let [Item::Text(found)] = items.as_slice() else { panic!("{items:?}") };
         assert!(close([found.x, found.y], [0.0, 50.0]), "{found:?}");
         let line = Subpath { start: [0.0, 0.0], cubics: vec![[[30.0, 10.0]; 3]], closed: false };
-        assert_eq!(art_box(&[Item::Text(text(0.0, 0.0, Some(line)))]), Some(Rect::new(10.0, 20.0, 40.0, 30.0)));
+        let on_line = [Item::Text(text(0.0, 0.0, Some(line)))];
+        assert_eq!(art_box(&on_line), Some(Rect::new(10.0, 20.0, 40.0, 30.0)));
+        assert!(has_unsized_text(&on_line), "the letters reach out of the box of their line");
+        assert!(!has_unsized_text(&[Item::Text(text(100.0, 100.0, None))]));
     }
 
     #[test]
