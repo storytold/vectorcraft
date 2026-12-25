@@ -411,6 +411,14 @@ pub(crate) fn objects_read(data: &[u8]) -> Result<usize, String> {
     Ok(r.nodes)
 }
 
+/// [`read`] with room for `left` bytes of the styles of legacy type.
+#[cfg(test)]
+pub(super) fn read_with_styles_left(data: &[u8], left: usize) -> Result<Box<Structure>, String> {
+    let mut r = Reader::boxed(data, NameEncoding::default(), &[]);
+    r.type_state.totals = legacy_text::TypeTotals::with_styles_left(left);
+    r.read_as(true, false)
+}
+
 /// [`read`] for editing data kept apart from the program `ps` it came with (an EPS's private
 /// data): the program's header gives the author and the custom colors the editing data's header
 /// doesn't, and the version that decides whether crop areas are artboards when the editing data has

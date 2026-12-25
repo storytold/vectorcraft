@@ -19044,7 +19044,12 @@ style (and the styles each is based on) and direct formatting; theme fonts are r
 justified with a low, medium or high kashida length (`w:jc` `lowKashida`, `mediumKashida` or `highKashida`) is
 justified with `kashida` `"short"`, `"medium"` or `"long"` (see [Insert Kashidas](#insert-kashidas)), and one
 justified with `both` has none. Table cells
-are separated by tabs and each row is a paragraph. A paragraph in a list, or in a style that puts it in one, takes the
+are separated by tabs and each row is a paragraph. Of cells merged into one, only the first gives its text: one that
+`w:hMerge` merges into the cell to its left adds no tab, and one that `w:vMerge` merges into the cell above it is blank.
+What such a cell holds is left out without a warning, its pictures, text boxes, tables and note references included, and
+its paragraphs don't count in lists. A complex field that begins or ends in one still does, so that the text after the
+field is placed. A cell that says it is merged but follows no merged cell, in its row or in the same
+grid columns of the row above, keeps its text. A paragraph in a list, or in a style that puts it in one, takes the
 list level's indents and its number. Numbers written with a period after them in Arabic digits, letters, roman numerals
 or two or three digits, and bullets that are a dot, circle, square or dash, place as a list (`list`, with its `start`
 where the list would count to another number) when a tab follows them, as it does unless the level's `w:suff` says
@@ -19062,16 +19067,29 @@ of such markers in the document, and is an em for each character of the ones aft
 as text is at the frame's edge when the start indent is before it. A marker of spaces only is left out. A paragraph with
 a marker and no `w:bidi` is left to right. A paragraph that names a list without a level keeps the level of its style,
 or takes the first level of a list that doesn't have that one. Two changes are named in `warnings`: a number in any
-other format is written in Arabic digits, and a symbol font's bullet with no list bullet like it is a dot. A paragraph
+other format is written in Arabic digits, and a symbol font's bullet with no list bullet like it is a dot. A picture
+bullet (`w:lvlPicBulletId`) is an inline graphic, as the pictures below are, for each character of the level's marker, at
+the size the document's list part gives it, or scaled down to the marker's type size when it is taller than that. Its
+paragraph has no `list`, and a right-aligned one starts where the first line does. Picture bullets count apart from the
+other pictures, up to 1,000 characters replaced. A bullet whose drawing holds several pictures is the first of them that
+can be placed: nothing is read of the drawing after it, and the ones before it have no warning. The text in a bullet's
+drawing isn't placed, and a form of the drawing (`mc:AlternateContent`) with only text is passed over. When no picture of the
+bullet can be placed, since each one is linked to a file outside the document, missing, damaged, hidden, in another
+format or past the limits, the marker is the one the level's text gives, and `warnings` says so once, with the reason for
+the first one, and names the two changes above when that marker has them. A paragraph
 whose mark is hidden or deleted goes on in the next one; the next one's marker is left out when it would be text in the
 middle of that line. A level that a list skips counts as used once: after `1` and `1.1.1`, the next number of the second
 level is `1.2`, and in a list that starts at `1.1`, the next number of the first level is `2`. Hidden and deleted text,
-table rows and cells deleted with Track Changes, field instructions, shapes, charts, headers, footers and notes are left
+table rows and cells deleted with Track Changes, field instructions, shapes, charts and comments are left
 out. A package with more than 10,000 files, an XML part that unpacks to more than 16 MiB or nests elements more than 256
-deep, and a document with more than 4 MiB of text, 100,000 paragraphs or runs (those of its text boxes and blank ones
-that are left out included) or 10,000 text boxes are refused, except that a document whose numbering part is too large,
-nested too deep or damaged is placed without its lists, with a warning. A document that names a numbering, styles or
-theme part its package doesn't have is placed without its lists, its styles or its theme's fonts, with a warning for
+deep, and a document with more than 4 MiB of text (markers placed as text included; those a list draws are not text),
+100,000 paragraphs or runs (those of its text boxes, notes, headers and footers and blank ones that are left out
+included) or 10,000 text boxes are refused, except that a document whose numbering part is too large, nested too deep or
+damaged is placed without its lists, with a warning, and one whose notes, headers or footers can't be read is placed
+without them, as below. One whose settings part can't be read is placed too, with a warning when a section has a header
+or footer for even pages, which then have none of their own, and one when the document has a page background other than
+plain white, which its pages may show. A document that names a numbering,
+styles or theme part its package doesn't have is placed without its lists, its styles or its theme's fonts, with a warning for
 each. List definitions past 16 MiB of them are ignored, and a marker is cut to 256 bytes. `file.place` answers
 `format: "docx"`.
 
@@ -19080,18 +19098,81 @@ with its formatting, in the order of their anchors: each text box starts a new p
 comes right after it, and blank paragraphs at its end are left out. Where the text goes is VectorCraft's own rule, and
 `warnings` says that text boxes were placed after the text. A text box anchored in hidden or deleted text or in a
 field's instructions is left out with that text, and so is a hidden one. A text box or picture that the file holds in two
-forms (`mc:AlternateContent`) is placed once.
+forms (`mc:AlternateContent`) is placed once. When a form's only pictures fill
+shapes, the text of the next form that has some is placed if it has none, and the fills of the next form that has one are
+placed if none of its own can be read.
+
+The text of a shape in a locked canvas (`lc:lockedCanvas`), which is DrawingML, is placed as that of a text box, in the
+same order and within the same limits. Its size, font, bold, italic, underline, strikethrough, caps, superscript and
+subscript, RGB color, alignment, indents, direction and the paragraph spacing given in points are read, from its runs,
+its paragraphs and their levels of the shape's list styles; a size that none of these gives is 18 pt. Bullets, line
+spacing and theme colors are not, and the document's styles don't format it: these are VectorCraft's own rules.
+
+The text of a DrawingML table (`a:tbl`), in a locked canvas or another drawing, is one such text box: each row is a
+paragraph with its cells separated by tabs, as in a table of the main text, in the paragraph formatting of its last cell
+that has a paragraph and is not merged into another, without a bullet's indents. Of cells merged into one, only the
+first gives its text. A cell merged into the one to its left adds no tab, and one merged into the cell above it is
+blank, as in a table of the main text, but the cell above only has to take its first column, not the same columns. A
+table without text is left out. Table styles, fills and borders are not placed.
+
+The footnotes, then the endnotes, of a Word document are placed after its text and text boxes with their formatting, in
+the order in which the text refers to them. Each note starts a new paragraph, and the text of the text boxes anchored in
+it comes right after it. The automatic marks are text, at the reference and in the note: 1, 2, 3 for footnotes and i, ii,
+iii for endnotes, counted through the document. A reference with a custom mark (`w:customMarkFollows`) keeps that mark
+and is not counted; a mark that is a symbol character (`w:sym`) is left out, as such characters are everywhere in the
+document. The place of the notes is VectorCraft's own rule, and so is that the number formats and restarts the
+document sets for its notes are not read. A note is placed once, and another reference to it repeats its number. A note
+that is only referred to in hidden or deleted text or in a field's instructions is left out and not counted. `warnings`
+says that notes were placed after the text. It also says when a reference to a note the document doesn't hold, or one in
+the text of a note, a header or a footer, was left out, and when the footnotes or the endnotes were left out because
+their part is missing, damaged or too large. The main text's part, the footnotes part and the endnotes part share 16 MiB
+unpacked, in that order, each notes part with its relationships: a notes part that doesn't fit in what the parts before
+it leave is left out. With a main text's part of 4 MiB and notes parts of 7 MiB each, the footnotes are placed and the
+endnotes are left out. A notes part that the text doesn't refer to, or that is itself left out for its size, takes none
+of the 16 MiB. References in hidden or deleted text, in a field's instructions and in a cell merged into another don't
+count here; one in content that the file holds for programs that can't show a picture (`mc:AlternateContent`) does, even
+when the picture is placed.
+
+The headers and footers of a Word document come after its notes with their formatting, each from a new paragraph and each
+one once, not once for each page: for each section its headers and then its footers, those of the first page, of odd
+pages (every page, when even pages have none of their own) and of even pages. Each one comes with the first section
+whose pages show it, which can be a section that takes it from the section before, and is not placed again for a later
+section. The text of the text boxes anchored in them
+follows after the last one. A list starts again in each header or footer, and in the text boxes of each one, instead of
+counting on from the main text. One for the first page places only when a section that has it, or takes it from the section
+before, has a different first page (`w:titlePg`), and one for even pages only when the document's settings give even pages
+their own (`w:evenAndOddHeaders`); the others are left out, with a warning when one has text or a picture. A page number
+places as the result its field holds. Of two references of a section for the same pages, the first is read. A section
+break deleted with Track Changes ends no section: the next section takes its headers and footers where it has none of
+its own, and the others are left out with a warning. Where the headers and footers go is VectorCraft's own rule, and
+`warnings` says that they were placed after the text. It also says when some or all of them were left out, and why the
+first one was: its part is missing, damaged, holds something else or doesn't fit, with its relationships, in what the
+parts before it (the main text's, the notes', the document's settings and the other headers and footers) leave of the
+16 MiB. When the settings can't be read, even pages have none of their own.
+
+The page background of a Word document (`w:background`), a color, a picture or another fill, is left out, since placed
+type has no pages. A plain white background, or one without a color or another fill, has no warning, and the document's
+settings aren't read for it. A theme color goes before the color written beside it: one other than `light1` and
+`background1`, or a darker shade of these (`w:themeShade`), isn't plain white. For any background that has a warning,
+`warnings` says that it was left out when the settings show it on the pages (`w:displayBackgroundShape`), and also when
+the settings can't be read, such as when they don't fit in what the other parts leave of the 16 MiB. Unless a section
+has a header or footer for even pages, the settings come after the headers and footers in that.
 
 Each picture in a Word document, inline or anchored, is an inline graphic (see
 [Inline graphics in type](#inline-graphics-in-type)) where the picture or its anchor is in the text, and shows a symbol
 named `Picture`, `Picture 2` and so on. The symbol holds the image, embedded, at the size the document gives it, with its
-crop, turn and flip; its outline, effects and recoloring are not read. Each picture in a group or a drawing canvas is an
-inline graphic of its own, with the size, turn and flip its groups give it; where it is in its group is not read. The
-picture stands on the baseline, its line's leading makes room for it, and a picture larger than the frame, or the
+crop, turn and flip, and the transparency of the picture in the document (`a:alphaModFix`) is the opacity of the
+symbol's art: one below 0% or above 100% is read as 0% or 100%, and a picture at 0% is placed and takes its room. Its
+outline, its other effects, those on its transparency included, and its recoloring are not read. Each picture
+in a group, a drawing canvas or a locked canvas is an inline graphic of its own, with the size, turn and flip its groups
+give it; where it is in its group is not read. A turned picture in a stretched group is stretched along its own sides and
+is not skewed, as ECMA-376 Part 1 §L.4.7.5 describes. The picture stands on the baseline, its line's leading makes room
+for it, and a picture larger than the frame, or the
 largest leading (5,000 pt), has room for is scaled down without a warning. A picture that fits a line of its own but not
 the rest of the line it is on, such as the line of a list marker, goes to the next line. Of a drawing with several
 frames, only the last one's pictures and text boxes are placed. A picture shown several times is one symbol, and
-pictures of one file share its image. PNG, JPEG, GIF, WebP, BMP, TIFF and the other raster images File › Place reads
+pictures of one file share its image, also when their sizes or opacities differ.
+PNG, JPEG, GIF, WebP, BMP, TIFF and the other raster images File › Place reads
 whose header gives their size are placed, and so are EMF, WMF and PICT pictures, as vector art. These pictures are
 left out, each kind with a warning: one linked to a file outside the document, which is never read; one in another
 format; and one that is missing or damaged. So are pictures past the limits: 1,000 pictures, 64 MB in a picture's file, and for all of them together
@@ -19099,6 +19180,17 @@ format; and one that is missing or damaged. So are pictures past the limits: 1,0
 deleted pictures, and ones whose crop leaves less than a thousandth of the image's width or height, are left out without
 a warning. A photo's camera orientation is not applied: the size, crop and turn in the document are those of its pixels
 as they are stored.
+
+A picture that is stretched to fill a shape or a drawing canvas in a Word document places in the same way, with the
+shape's size, turn and flip, at the place in the text where the shape is anchored; the shape's own text follows with that
+of the other text boxes. A shape without a fill of its own can have a picture of the document's theme (`a:fillRef`). The
+shape itself is not placed, and its outline doesn't cut the picture, whatever its geometry; its opacity is read as that
+of the other pictures is, and in VML it is the `opacity` of the fill, or else of the shape.
+The part of the picture that the shape shows is placed (`a:srcRect`, `a:fillRect`), and one with a margin around it has the
+size it covers. These have a warning instead: a picture repeated as tiles, one that a group shares among its shapes, one
+that doesn't turn with its shape, one behind another picture, one whose shape has no size or shows less than a thousandth of
+the picture's width or height, and in VML one with a size, a position or proportions of its own. The other fills of a shape,
+the two-color pattern of a VML image (`type="pattern"`) included, are left out with it without a warning.
 
 A compressed metafile (`.emz`, `.wmz`) in a Word document places as the EMF or WMF file in it. What it unpacks to counts
 towards the total and can be 64 MB at most. The decoded pixels of a damaged picture, and what a compressed file that is
@@ -23015,7 +23107,8 @@ pair as one glyph, and is drawn as it is when the font draws two. A mark is draw
 paragraph, and inside tate-chu-yoko or warichu. Off by default. It is saved with the paragraph
 (`kurikaeshi_moji_shori` in `para`) only when on, paragraph styles carry it (`kurikaeshi_moji_shori` in a paragraph
 style's attributes), and Reset Panel turns it off. A value that is not true, false or null is refused, `null` leaves the
-setting as it is, and a call that gives the value the paragraphs already have records no undo step. One undo step. `.ai` editing data does not hold it, and a
+setting as it is, and a call that gives the value the paragraphs already have records no undo step. One undo step. Legacy
+`.ai` type with the repeat character (`Tg`) on opens with it on. `.ai` editing data does not hold it, and a
 save reports a paragraph with it on as left out. The help page:
 https://helpx.adobe.com/illustrator/using/formatting-asian-characters.html
 
