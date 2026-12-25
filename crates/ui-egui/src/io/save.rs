@@ -628,6 +628,16 @@ pub(crate) fn run_followed(
     r
 }
 
+/// Document `uid`'s queued save goes on in the document's flow when that asks now: what follows it goes on there too.
+#[cfg(not(target_arch = "wasm32"))]
+fn left_queue(app: &mut VectorcraftApp, uid: u64) {
+    if flow_asks(app, uid)
+        && let Some(follow) = app.saves.follows.get_mut(&uid)
+    {
+        follow.queued = false;
+    }
+}
+
 /// Drops what follows document `uid`'s queued save, which will not run.
 #[cfg(not(target_arch = "wasm32"))]
 fn unfollow(app: &mut VectorcraftApp, uid: u64) {
@@ -1225,10 +1235,8 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
                 });
                 if r.is_err() {
                     unfollow(app, uid);
-                } else if flow_asks(app, uid)
-                    && let Some(follow) = app.saves.follows.get_mut(&uid)
-                {
-                    follow.queued = false;
+                } else {
+                    left_queue(app, uid);
                 }
                 r
             });
@@ -3041,6 +3049,8 @@ fn write_plan(
             && let Some(r) = retry.instead(app, uid)
         {
             handing.set(true);
+            #[cfg(not(target_arch = "wasm32"))]
+            left_queue(app, uid);
             return r;
         }
         // Not written: the document keeps its file, format and modified state, and the user is told,

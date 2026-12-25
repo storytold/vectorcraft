@@ -839,21 +839,64 @@ fn canceling_a_copys_panel_keeps_the_package_of_a_running_save() {
     assert!(std::path::Path::new(&out).join("card Folder/second.vectorcraft").is_file(), "{}", app.ui.status);
 }
 
-/// Package follows an earlier File › Save that still compares the file. When the background write finds a location that
-/// refuses writes and the save goes on with a save panel, the package follows the file picked there.
+/// Two packages of a modified document that wait behind an export are both written, when the save that the first one
+/// makes compares the file.
+#[test]
+fn packages_queued_together_follow_one_comparing_save() {
+    let dir = Folder::new("two-packages");
+    let gate = Gate::default();
+    let mut app = saved(&dir);
+    let held = gate.clone();
+    app.services.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| {
+        held.wait();
+        std::fs::write(p, b).map_err(|e| e.to_string())
+    }));
+    let later = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(4_000_000_000);
+    std::fs::File::options().write(true).open(dir.path("card.vectorcraft")).unwrap().set_modified(later).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    crate::io::export(&mut app, Some("svg"), Some(dir.path("first.svg")), &json!({})).unwrap();
+    for out in ["a", "b"] {
+        package_dialog(&mut app, &dir.path(out));
+        assert!(press_ok(&mut app), "OK closes the dialog");
+    }
+    app.saves.hold_answers = true;
+    gate.open();
+    background::wait_all(&mut app);
+    crate::io::save::wait_for_checks(&mut app);
+    background::wait_all(&mut app);
+    for out in ["a", "b"] {
+        assert!(dir.0.join(out).join("card Folder/card.vectorcraft").is_file(), "{out}: {}", app.ui.status);
+    }
+}
+
+/// Package follows an earlier File › Save that still compares the file. When the write finds a location that refuses
+/// writes and the save goes on with a save panel, the package follows the file picked there. It is not made once Cancel
+/// Export dropped it, or once the panel is canceled, also when the document is saved later.
 #[test]
 fn a_package_follows_the_save_panel_of_a_refused_location() {
-    let dir = Folder::new("refused-location");
+    for (queued, end) in [(false, "pick"), (false, "cancel export"), (true, "pick"), (true, "cancel panel")] {
+        check_refused_location(queued, end);
+    }
+}
+
+/// With `queued`, the refused write waits in the queue behind an export.
+fn check_refused_location(queued: bool, end: &str) {
+    let dir = Folder::new(&format!("refused-{queued}-{}", end.replace(' ', "-")));
     let mut app = saved(&dir);
     let picker = crate::tests::picks::scripted(&mut app);
     let ctx = app.ui_ctx.clone().unwrap();
     let (doc, out) = (dir.path("card.vectorcraft"), dir.path("out"));
     let packaged = std::path::Path::new(&out).join("card Folder/second.vectorcraft");
     let write = |p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string());
-    app.services.write_shared = Some(Arc::new(write));
+    let (gate, refuses) = (Gate::default(), Arc::new(std::sync::atomic::AtomicBool::new(true)));
+    let (held, refusing) = (gate.clone(), refuses.clone());
+    app.services.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| {
+        held.wait();
+        write(p, b)
+    }));
     let refused = doc.clone();
     app.services.save_write = Some(Arc::new(move |p: &str, b: &[u8]| {
-        if p == refused {
+        if p == refused && refusing.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(vectorcraft_engine::EngineError::ReadOnlyLocation(format!("{p}: refused")));
         }
         write(p, b).map_err(vectorcraft_engine::EngineError::Other)
@@ -866,14 +909,32 @@ fn a_package_follows_the_save_panel_of_a_refused_location() {
     app.run("file.save", json!({})).unwrap();
     package_dialog(&mut app, &out);
     assert!(press_ok(&mut app), "OK closes the dialog");
+    if queued {
+        crate::io::export(&mut app, Some("svg"), Some(dir.path("first.svg")), &json!({})).unwrap();
+    }
     crate::io::save::wait_for_checks(&mut app);
+    if end == "cancel export" {
+        assert_eq!(crate::io::cancel_exports(&mut app)["cancelled"], 1, "the package waits for the save");
+    }
+    gate.open();
     background::wait_all(&mut app);
-    assert_eq!(picker.requests().len(), 1, "the refused save opens its panel: {}", app.ui.status);
+    assert_eq!(picker.requests().len(), 1, "{queued}, {end}: the refused save opens its panel: {}", app.ui.status);
     assert!(!packaged.exists(), "no package before the pick");
-    picker.answer_saved(&dir.path("second.vectorcraft"), None);
-    crate::tests::picks::poll(&mut app, &ctx);
+    if end == "cancel panel" {
+        picker.cancel();
+        crate::tests::picks::poll(&mut app, &ctx);
+        assert!(!crate::io::save::followed(&app), "nothing waits for a save");
+        refuses.store(false, std::sync::atomic::Ordering::SeqCst);
+        app.run("file.save", json!({})).unwrap();
+        crate::io::save::wait_for_checks(&mut app);
+    } else {
+        picker.answer_saved(&dir.path("second.vectorcraft"), None);
+        crate::tests::picks::poll(&mut app, &ctx);
+    }
     background::wait_all(&mut app);
-    assert!(packaged.is_file(), "{}", app.ui.status);
+    assert!(!app.session.active().unwrap().is_dirty(), "{queued}, {end}: the document is saved");
+    assert_eq!(packaged.is_file(), end == "pick", "{queued}, {end}: {}", app.ui.status);
+    assert_eq!(std::path::Path::new(&out).join("card Folder").exists(), end == "pick", "{queued}, {end}");
 }
 
 /// The save applies an SVG Source draft that is not applied yet: the package that waited for the changed-on-disk

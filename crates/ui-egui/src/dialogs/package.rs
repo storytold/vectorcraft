@@ -145,8 +145,16 @@ pub(super) fn confirm(app: &mut VectorcraftApp, fields: &DialogFields) -> Result
     if app.session.active().is_some_and(|st| st.is_dirty()) && background::queues(app, Waits::Document) {
         let task = prepare_ahead(app, &job)?;
         job.later.set(true);
+        #[cfg(not(target_arch = "wasm32"))]
+        let key = format!("package {:?} {}", app.session.active().map(|st| st.revision), job.params);
         let start = move |app: &mut VectorcraftApp| save_and_package(app, job, Some(task));
-        return background::queue(app, Waits::Document, background::Kind::Export, format!("Packaging {}", text("name")), start);
+        let label = format!("Packaging {}", text("name"));
+        // With a key, it waits for a save of the document that still compares its file or asks. The same package of
+        // the same version of the document is queued once.
+        #[cfg(not(target_arch = "wasm32"))]
+        return background::queue_once(app, Waits::Document, background::Kind::Export, label, key, start);
+        #[cfg(target_arch = "wasm32")]
+        return background::queue(app, Waits::Document, background::Kind::Export, label, start);
     }
     save_and_package(app, job, None)
 }
@@ -234,12 +242,13 @@ fn package_once_saved(app: &mut VectorcraftApp, job: PackageJob, task: Arc<Mutex
         let label = job.label.clone();
         let waiting = Rc::new(RefCell::new(Some((job, task))));
         if let Some(id) = saving {
-            let (waiting, scope) = (waiting.clone(), ScopeHandle::capture());
+            // Cancel Export drops the queued package, which alone keeps it.
+            let (waiting, scope) = (Rc::downgrade(&waiting), ScopeHandle::capture());
             background::after(app, id, move |app, r| {
                 // A location that refuses the file makes an earlier File › Save go on with the save panel.
                 if matches!(r, Ok(r) if r.get("pending").is_some())
                     && io::save::flow_asks(app, document)
-                    && let Some((job, task)) = waiting.take()
+                    && let Some((job, task)) = waiting.upgrade().and_then(|w| w.take())
                     && let Err(e) = scope.run(|| package_once_saved(app, job, task))
                 {
                     app.status(e);
