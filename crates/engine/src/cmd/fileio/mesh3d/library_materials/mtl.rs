@@ -123,10 +123,7 @@ pub(super) fn block(
             if let AlphaMode::Mask(cutoff) = material.alpha_mode {
                 cut(&mut image, a, cutoff);
             }
-            let alpha = split_alpha(&mut image);
-            if alpha.is_some() {
-                drawn.reserve(pixels)?;
-            }
+            let alpha = split_alpha(&mut image, || drawn.reserve(pixels))?;
             let mut made = vec![encode(image)?];
             if let Some(alpha) = alpha {
                 made.push(encode(alpha)?);

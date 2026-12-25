@@ -572,7 +572,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("backgroundSave", "On the desktop, a save to a file is written in the background while you keep editing; off, you wait until it is written."),
     (
         "backgroundExport",
-        "On the desktop, exports to files and packages are written in the background while you keep editing, except 3D exports; off, you wait for them.",
+        "On the desktop, exports to files and packages are written in the background while you keep editing; off, you wait for them.",
     ),
     ("exportAsRasterOptions", "Shows raster format settings in Export As before you choose a destination."),
     (

@@ -80,11 +80,13 @@ impl Pictures {
     }
 
     /// The indices of the pictures `draw` makes for `of`, which are drawn once. `draw` reserves the
-    /// pixels of each picture before it decodes, changes or encodes it.
+    /// pixels of each picture before it decodes, changes or encodes it. A canceled export draws no
+    /// more of them.
     pub fn draw(&mut self, of: Use, draw: impl FnOnce(&mut Drawn) -> Result<Vec<Vec<u8>>, String>) -> Result<Vec<usize>, String> {
         if let Some(known) = self.drawn.get(&of) {
             return Ok(known.clone());
         }
+        vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
         let made = draw(&mut self.drawn_pixels)?;
         let made = made.into_iter().map(|png| self.add(png)).collect::<Result<Vec<_>, _>>()?;
         self.drawn.insert(of, made.clone());
@@ -144,15 +146,17 @@ pub(super) fn cut(image: &mut RgbaImage, alpha: f32, cutoff: f32) {
 }
 
 /// Move the alpha of `image` into a picture of its own as gray levels, when some of it is not opaque.
-pub(super) fn split_alpha(image: &mut RgbaImage) -> Option<GrayImage> {
+/// `reserve` runs before that picture is made, and its error stops it.
+pub(super) fn split_alpha(image: &mut RgbaImage, reserve: impl FnOnce() -> Result<(), String>) -> Result<Option<GrayImage>, String> {
     if image.pixels().all(|p| p.0[3] == 255) {
-        return None;
+        return Ok(None);
     }
+    reserve()?;
     let gray = GrayImage::from_fn(image.width(), image.height(), |x, y| image::Luma([image.get_pixel(x, y).0[3]]));
     for pixel in image.pixels_mut() {
         pixel.0[3] = 255;
     }
-    Some(gray)
+    Ok(Some(gray))
 }
 
 /// One channel of `image`, times `factor`, as gray levels.

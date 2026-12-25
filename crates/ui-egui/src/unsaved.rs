@@ -11,8 +11,9 @@
 //! A close of a document whose file is still being written, and a Quit while any file is, is put off
 //! ([`Waiting`]): the interface keeps drawing, and [`pump_waiting`] goes on with the close once the
 //! writing is done. Work that has run [`export_progress::DELAY`] shows a prompt ([`WAITS`]) with
-//! Cancel, which keeps the document open; Quit's can also quit without waiting. A control client's
-//! close waits for the files before it replies.
+//! Cancel, which keeps the document open; Quit's can also quit without waiting. A question that the
+//! writing ends with (whether to replace files) is answered before the close goes on. A control
+//! client's close waits for the files before it replies.
 
 use craft::quit::{CloseAnswer, CloseGuard, CloseScope, GuardStep};
 use craft::ui::dialog::{DialogResult, HostedUnsavedChangesDialog, PromptChoice, StandardPrompt, UnsavedChangesDialog, dialog_id};
@@ -169,9 +170,14 @@ fn covered(app: &VectorcraftApp, subject: Subject, doc: Option<u64>) -> bool {
 /// Puts the close `subject` off while the files it follows, or the Save answer of a close before it,
 /// are still being written → its reply. A control client waits for the files first, and the close
 /// before it goes on. When that one then asks about unsaved changes, this one follows the answer.
+/// While a save or export of a document it closes asks about replacing files, or any does while the
+/// close before it still waits, that one is not written yet: the client's close is given up and the
+/// reply is `{pending: "replaceFiles"}`.
 fn put_off(app: &mut VectorcraftApp, subject: Subject) -> Option<Value> {
     let mut asked = None;
     if background::answers_client(app) {
+        // Its answer to a replace question may be younger than the last frame.
+        crate::file_asks::settle_replace_answer(app);
         let answered = answer_writing(app);
         if writing(app, subject) || answered.is_some() {
             background::wait_all(app);
@@ -180,6 +186,12 @@ fn put_off(app: &mut VectorcraftApp, subject: Subject) -> Option<Value> {
             finish_save(app, uid);
             // The document was edited since, or Close All or Quit goes on with the next one.
             asked = app.closing.as_ref().is_some_and(|closing| closing.saving.is_none()).then_some(uid);
+        }
+        // A close before it that still waits for its Save answer is not replaced by this one.
+        let saving = app.closing.as_ref().is_some_and(|closing| closing.saving.is_some());
+        let follows = |doc: &u64| saving || subject.1.is_none_or(|uid| uid == *doc);
+        if asked.is_none() && app.saves.replace_unanswered.iter().any(follows) {
+            return Some(json!({ "pending": crate::dialogs::confirm::REPLACE_FILES }));
         }
         if asked.is_none() && !writing(app, subject) {
             return None;
@@ -258,10 +270,14 @@ pub(crate) fn pump_waiting(app: &mut VectorcraftApp, ctx: &egui::Context) {
     show_prompt(app, ctx);
 }
 
-/// Whether a question, a menu, a file dialog or a drag keeps a document from closing under it.
+/// Whether a question, a menu, a file dialog or a drag keeps a document from closing under it. A
+/// dialog that waited behind another one, such as the message about an export that failed under the
+/// prompt of a waiting close, counts too: it opens in the next frame drawn. The question whether to
+/// replace the files of a save or export counts until it is answered, also beside a script's palette.
 fn interrupted(app: &VectorcraftApp) -> bool {
     let dragging = app.canvas.grab.is_some() || app.session.active().is_some_and(|d| d.interaction.as_ref().is_some_and(|it| it.label != "Typing"));
-    dragging || app.file_dialog_open() || app.asking_dialog_open()
+    let queued = || app.dialogs().is_some_and(|d| d.with(|h| !h.is_empty() && h.open_dialogs().is_empty()));
+    dragging || app.file_dialog_open() || app.asking_dialog_open() || !app.saves.replace_unanswered.is_empty() || queued()
 }
 
 /// Starts one close that no longer waits → whether there was one. It waits while it would be

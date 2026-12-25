@@ -254,6 +254,11 @@ pub(crate) struct Saves {
     pub(crate) written_beside: HashMap<u64, Vec<String>>,
     /// The files the OK of the replace question allows the save it runs again to replace.
     pub(crate) replace_files_ok: Vec<String>,
+    /// The documents (by uid) those questions are about, in the order asked, while they are open or
+    /// wait for the dialogs before them.
+    pub(crate) replace_unanswered: Vec<u64>,
+    /// One was asked since the frame last read their answers, so it may not have opened yet.
+    pub(crate) replace_asked: bool,
     /// What that OK lets it lose of the file the document was read from.
     replace_losing_ok: LosingOk,
     /// The original snapshot for the export command a confirmation runs again.
@@ -292,6 +297,8 @@ impl Saves {
             waker,
             written_beside: HashMap::new(),
             replace_files_ok: Vec::new(),
+            replace_unanswered: Vec::new(),
+            replace_asked: false,
             replace_losing_ok: LosingOk::default(),
             export_retry: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2080,11 +2087,6 @@ impl ReplaceAsk {
     /// Whether to ask about a file, for an export that checks its files itself.
     pub(crate) fn check(&self) -> Option<&fileio::ReplaceCheck> {
         self.rules.check()
-    }
-
-    /// The files among `paths` to ask about.
-    pub(crate) fn files(&self, paths: &[String]) -> Vec<String> {
-        fileio::replaced(self.check(), paths.iter().map(String::as_str))
     }
 
     /// Runs `export` on the app with the engine's exports checking the files they write

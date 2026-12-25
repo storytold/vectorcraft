@@ -1508,8 +1508,12 @@ while a long call runs (#2165, #2171, #2172):
   ([spec](https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/cancellation))
   removes a queued request or asks a running call to stop. **The canceled request
   gets no reply.** A running export, flatten, bake or render notices at its next checkpoint (between pages
-  and artboards, between flattened groups, while drawing objects), returns, and writes nothing: the
-  document is exactly as it was and the engine is free for the next call. `object.pushTogether` checks
+  and artboards, between 3D assets, between flattened groups, while drawing objects), returns, and writes nothing: the
+  document is exactly as it was and the engine is free for the next call. `assets.export3D` writes the
+  files of an export together: it checks for a cancel for the last time just before it puts the first one in
+  place, and a cancel seen by then leaves none of them. A later one does not stop the rest, and its reply is dropped all the same, so look in the output folder to
+  see whether the files are there.
+  `object.pushTogether` checks
   while it follows and places outlines, and once more before it moves anything. An unknown, finished or
   malformed `requestId` is ignored, and so is a cancel of `initialize`. A call without checkpoints
   (every ordinary edit is over in milliseconds) runs to its end, but its reply is dropped all the
@@ -1526,7 +1530,8 @@ while a long call runs (#2165, #2171, #2172):
   ([spec](https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/progress)) before
   its reply: the PDF writer reports "Writing page 2 of 5" with `progress` 2 and `total` 5, raster
   export reports each artboard, `document.exportForScreens` and `assets.export` report each file
-  ("Exporting file 3 of 250", in place of their encoders' steps), and the PDF flattening stage
+  ("Exporting file 3 of 250", in place of their encoders' steps), `assets.export3D` reports each 3D
+  asset ("Making the 3D assets"), and the PDF flattening stage
   reports a message without a total. Each update increases `progress`, and updates stop before
   the reply. The server sends updates at least 200 ms apart and can send a final step with a known
   total sooner. A slow client can miss progress updates while the server waits to deliver the reply.
@@ -20213,15 +20218,17 @@ end cap the paint of its rim. Transparent stops and a pattern's gaps are clear i
 VectorCraft's own rule. A gradient fitted to type fits its layout, and art inside a clipping path keeps the part of the
 gradient that the clipping path shows. A contour gradient, a gradient along or across a stroke, a freeform gradient on
 type or on art inside a clipping path, a gradient on art that a Transform, Free Distort or Warp effect changes before the
-3D effect, a pattern on art that a Transform effect with Transform Patterns changes before it, and the paint of a Revolve's
-side that carries graphics are exported in one color, the average of the gradient's stops, or gray for a pattern. So is
-a pattern that the document does not have. A solid with a library surface has no texture of its gradient or pattern
-either: the surface's own base color replaces the paint, and a surface without one takes the paint's one color.
+3D effect, a pattern on art that a Transform effect with Transform Patterns changes before it, and the paint of a Revolve's or
+an Extrude & Bevel's side that shows graphics are exported in one color, the average of the gradient's stops, or gray
+for a pattern. So is a pattern that the document does not have. A solid with a library surface has no texture of its
+gradient or pattern either: the surface's own base color replaces the paint, and a surface without one takes the paint's
+one color.
 Graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (`threeD.mapGraphic`) are exported as a PNG
 texture of that face: the face's paint with its graphics drawn over it, flat and unlit, on a mesh of the face's own
 triangles with texture coordinates and a material that shows the texture. A face that is not opaque keeps its opacity
 in the texture's alpha: as on the canvas, the graphics take the opacity of the face's fill or stroke, and the object's
-opacity applies to the face and its graphics together. glTF embeds the PNG as a data URI
+opacity applies to the face and its graphics together. On a side, described below, the opacity of the fill or stroke
+applies to the side and its graphics together too. glTF embeds the PNG as a data URI
 (`TEXCOORD_0`, `baseColorTexture`), USDZ stores it after the layer, USDA reads it through `primvars:st`, a
 `UsdPrimvarReader_float2` and a `UsdUVTexture` connected to the surface's `diffuseColor`, and OBJ gives `vt` coordinates
 and an MTL `map_Kd`; OBJ and USDA write the PNG beside them as `<name>-texture-1.png`, `-texture-2.png` and so on
@@ -20230,14 +20237,49 @@ whose face is not opaque also gets `<name>-texture-1-opacity.png`, the alpha as 
 Faces of one asset with the same paint, opacity, graphics and bounds share one texture. Different assets share none: each
 asset's textures count toward the limits below. `textureSize` (128 to
 4096, default 1024, VectorCraft's own values) is the number of pixels along the longer side of each texture. The
-textures of one export hold at most 67,108,864 pixels and 128 MiB of encoded PNG files. A texture's opacity picture
+textures of the gradients, patterns and graphics of one export hold at most 67,108,864 pixels and 128 MiB of encoded PNG
+files. The maps of library surfaces do not count toward these limits: each asset with a library surface has limits of
+its own, given below. A texture's opacity picture
 counts toward the bytes but not the pixels. Graphics past either limit are refused. Gradients and patterns without
 graphics take at most half of each limit; past that, or when the graphics or library materials would otherwise be refused, they are exported in one color and `warnings`
 says so. Graphics on Revolve's side are a texture
 of the side unrolled as the canvas lays it out (around the axis, the angle times the distance from the axis; along the
 profile, its length), on a mesh of the side's triangles; its end caps and cut sides stay plain, and a full turn's
 texture is cut at the back, where the canvas cuts the graphics. In a group, the graphics go on the side of the member
-with the longest profile. The layouts follow glTF 2.0, UsdPreviewSurface (<https://openusd.org/release/spec_usdpreviewsurface.html>)
+with the longest profile. Graphics on Extrude & Bevel's side are a texture of its walls and bevels unrolled as the
+canvas lays them out ([three-d.md](three-d.md#graphics)), on a mesh of those walls' and bevels' triangles, whose material
+in glTF, USDA and USDZ shows the texture from both sides, so on a hollow object the graphics also show on the inside. OBJ
+has no such setting: there they show on the inside only in an app that draws both sides of a face. As on the canvas, they
+go once, around the longest contour that is not a hole of the solid with the longest outline; the walls of its holes and other contours,
+its caps and the other solids stay plain, or carry the graphics of their own caps. The texture of a side is as long as
+its outline, so a small graphic on a large object needs a larger `textureSize` there than on a cap.
+The [Map Art](#map-art) of Extrude & Bevel (Classic) and Revolve (Classic) is exported the same way: each cap, wall, bevel
+or Revolve's side with a map is a mesh of its own (in glTF, a primitive of its own in the object's one mesh), and its
+texture is that surface laid out flat, the face's paint under the symbol, at the place the canvas gives it.
+In glTF, USDA and USDZ the material shows the texture from both sides. As on
+the canvas, the opacity of the fill or stroke and the transparent stops of a gradient apply to the face and its mapped art together. A
+wall, a bevel or Revolve's side that shows mapped art takes one color under it, the average of its gradient's stops or
+gray for a pattern. These rules are VectorCraft's own:
+
+- The files hold no lights, so Shade Artwork is left out: the mapped art keeps the symbol's own colors.
+- With Invisible Geometry only the surfaces that a map's art overlaps are written, clear around the art. An object is
+  refused when there are none. Art that lies past its surface or in a hole of a cap does not overlap it, and neither does
+  art that draws nothing, such as a fill with no opacity or contours that cancel each other. The test of one surface
+  stops after 67,108,864 steps, and art still untested then counts as overlapping the surface when its bounds do.
+- The Wireframe surface exports the solid without mapped art. So do maps past the limits under
+  [Map Art in three-d.md](three-d.md#map-art): 400,000 path elements on the caps, and 400,000 points on the walls, the
+  bevels or Revolve's side, with at most 400,000 path elements on each of them. The file holds every surface, so the art
+  on surfaces that the view hides counts too.
+- On a facet of a bevel whose opposite edges differ in length, the canvas stretches the art over the whole facet, and a
+  texture over two triangles would not match it. The export divides such facets, into up to 64 cells along an edge, so
+  that the art lies within about a quarter of a point of its place on the canvas. The cells put corners along the
+  facet's edges that the surfaces beside it do not have. This adds at most 65,536 triangles to an asset, and none past
+  the limit on its triangles below. On a facet that would need more cells, in an asset with no more triangles to add, and
+  on a facet at a sharp corner whose four corners are not in one plane, which is not divided, the art can lie farther
+  away.
+- Mapped art counts toward the limits on textures as graphics do.
+
+The layouts follow glTF 2.0, UsdPreviewSurface (<https://openusd.org/release/spec_usdpreviewsurface.html>)
 and OBJ/MTL (<https://www.loc.gov/preservation/digital/formats/fdd/fdd000508.shtml>).
 Library surfaces keep their supported PBR maps and UV transforms in all four formats, the pictures embedded, stored or
 beside the file as above ([three-d.md](three-d.md#material-library) lists what each format holds). glTF export is refused
@@ -20246,7 +20288,8 @@ library surface every picture has a number of its own, `<name>-texture-2.png` an
 height maps are present, the export keeps the normal map and omits the height map. Retain an original texture package to
 keep both maps. OBJ, USDA and USDZ hold only the base color and opacity maps of an unlit material, and no emissive map
 when the emissive color is black. OBJ has no place for an ambient occlusion map or for the edge pixels a clamped texture extends past its
-picture, and leaves them out. The reply's `warnings` names certain changes and omissions, such as maps scaled down to
+picture, and leaves them out. Graphics mapped onto an object with a library surface are left out too: the surface
+shows its own maps. The reply's `warnings` names certain changes and omissions, such as maps scaled down to
 4096 pixels along a side, and is not a full list. No warning is added for maps left out because they have no effect on
 the surface, for a factor drawn into a picture (a color in OBJ, or a normal map's strength in OBJ, USDA and USDZ),
 for a mirror image that OBJ draws beside a picture, or for a gradient or pattern exported in one color because of its

@@ -6,8 +6,9 @@ use craft_geom::{FillRule, PathData, PathEl, Point, Rect, Vec2};
 use serde_json::Value;
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, NodeId, NodeKind};
-use vectorcraft_three_d::{Edge, PlanarFace, Revolve, SolidFaces};
+use vectorcraft_three_d::{Edge, PlanarFace, Revolve, SolidFaces, SurfaceKind};
 
+use crate::solids::graphics::map_art::MeshMaps;
 use crate::solids::graphics::{self, SymbolArt};
 use crate::solids::wireframe::{WireFace, wireframe_params};
 use crate::solids::{
@@ -864,18 +865,21 @@ pub(crate) fn expand_revolve_art_in(doc: Option<&Document>, n: &Node) -> Option<
 /// The surfaces [`revolve_art`] draws, as meshes ([`crate::three_d_meshes`]): with the effect on
 /// the object, one in its top visible fill (else its stroke); with it on fills and strokes, one for
 /// each of them. Each mesh adds its triangles to `total` as it is built, and the first that takes
-/// `total` past `limit` stops with an error before the next is built.
-pub(crate) fn revolve_meshes(n: &Node, total: &mut usize, limit: usize) -> Result<Vec<crate::SolidMesh>, String> {
+/// `total` past `limit` stops with an error before the next is built. With `doc`, the side of Revolve
+/// (Classic) that Map Art maps a symbol of `doc` onto is a mesh of its own.
+pub(crate) fn revolve_meshes(doc: Option<&Document>, n: &Node, total: &mut usize, limit: usize) -> Result<Vec<crate::SolidMesh>, String> {
     if is_container(n) {
-        return group_meshes(n, total, limit);
+        return group_meshes(doc, n, total, limit);
     }
     let (path, rule) = object_profile(n, "Revolve")?;
     let ctx = GeomContext::of(n);
     let mut keep = |out: &mut Vec<crate::SolidMesh>, path: &PathData, fx: &Effect, item: &AppearanceItem| -> Result<(), String> {
         let b = path.bounds().ok_or("Revolve requires a shape with at least two anchors")?;
-        surface_meshes(path, rule, b, fx, fx_options(fx), (item, 1.0), true)?
-            .into_iter()
-            .try_for_each(|m| crate::solids::keep_mesh(out, total, m, limit))
+        // As on the canvas, a profile with no side to lay out takes no maps.
+        let options = fx_options(fx);
+        let maps = side_maps(doc, fx).filter(|_| vectorcraft_three_d::revolve_surface_size(path, b, options).is_some());
+        let art = maps.as_ref().map_or(SideArt::Graphics, |maps| SideArt::Mapped { maps, carries: true });
+        surface_meshes(path, rule, b, fx, options, (item, 1.0), art)?.into_iter().try_for_each(|m| crate::solids::keep_mesh(out, total, m, limit))
     };
     if let Some(index) = n.appearance.effects.iter().position(|e| e.visible && is_revolve(&e.id)) {
         let before = n.appearance.effects.get(..index).unwrap_or_default();
@@ -900,16 +904,33 @@ pub(crate) fn revolve_meshes(n: &Node, total: &mut usize, limit: usize) -> Resul
     Ok(out)
 }
 
+/// The Map Art of `fx`, when it is Revolve (Classic) and its side, surface 1, draws it.
+fn side_maps(doc: Option<&Document>, fx: &Effect) -> Option<MeshMaps> {
+    let side = |surface| (surface == 1).then_some((SurfaceKind::Side, Point::ZERO));
+    MeshMaps::of(doc, &fx.id, &merged_params(&fx.id, &fx.params)).filter(|maps| maps.fits(side))
+}
+
+/// The art on the side of a surface's mesh ([`surface_meshes`]).
+#[derive(Clone, Copy)]
+enum SideArt<'a> {
+    /// None: another member of the group carries it.
+    None,
+    /// The graphics of Revolve, when it has some.
+    Graphics,
+    /// The Map Art of Revolve (Classic), on this surface's side when it `carries` it.
+    Mapped { maps: &'a MeshMaps, carries: bool },
+}
+
 /// The surface Revolve `fx` sweeps from `path` (filled under `rule`) about the axis of `b` with
 /// `options`, painted with fill or stroke `item` in a group member of opacity `member` (1 for an
-/// object of its own), as meshes. When `graphics` and `fx` maps graphics onto the side, the side's
+/// object of its own), as meshes. When `art` puts art on the side, the side's
 /// triangles are a mesh of their own with the point of the unrolled side surface each corner shows
 /// ([`crate::MeshGraphics`]), the points the canvas places the graphics by
 /// ([`crate::solids::graphics::surface_parts`]), after a mesh of the rest (the end caps and the cut
-/// sides). As on the canvas, the graphics take the item's opacity, and `member` applies to the side
-/// and its graphics together. Otherwise the surface is one mesh. Every mesh carries the item's
-/// blending mode, and each without graphics or a library surface its gradient or pattern
-/// ([`crate::MeshPaint`]).
+/// sides). As on the canvas, the item's opacity and `member` apply to the side and its graphics or
+/// Map Art together. With Invisible Geometry only a side with a map is given. Otherwise the surface
+/// is one mesh. Every mesh carries the item's blending mode, and each without a library surface its
+/// gradient or pattern ([`crate::MeshPaint`]), which Invisible Geometry leaves out.
 fn surface_meshes(
     path: &PathData,
     rule: FillRule,
@@ -917,18 +938,19 @@ fn surface_meshes(
     fx: &Effect,
     options: Revolve,
     (item, member): (&AppearanceItem, f32),
-    graphics: bool,
+    art: SideArt<'_>,
 ) -> Result<Vec<crate::SolidMesh>, String> {
+    let bare = matches!(art, SideArt::Mapped { maps, .. } if maps.bare);
     let params = merged_params(&fx.id, &fx.params);
     let material = crate::solids::material::of(&fx.id, &params);
     let surface = crate::solids::material::surface(&fx.id, &params).map(Arc::new);
     let projection = Some(vectorcraft_three_d::revolve_mesh_projection(b, options));
     let (paint, opacity, blend) = paint_of(item);
-    let meshes = surface_meshes_of(path, rule, b, fx, options, (&paint, opacity, member), graphics)?;
+    let meshes = surface_meshes_of(path, rule, b, fx, options, (&paint, opacity, member), art)?;
     Ok(meshes
         .into_iter()
         .map(|m| {
-            let paint = if surface.is_none() && m.graphics.is_none() {
+            let paint = if surface.is_none() && !bare {
                 crate::MeshPaint::of(item, path.bounds(), opacity * member, || vectorcraft_three_d::revolve_mesh_art(&m.mesh, b, options))
             } else {
                 None
@@ -946,10 +968,30 @@ fn surface_meshes_of(
     fx: &Effect,
     options: Revolve,
     (paint, opacity, member): (&Paint, f32, f32),
-    graphics: bool,
+    art: SideArt<'_>,
 ) -> Result<Vec<crate::SolidMesh>, String> {
     let color = crate::solids::mesh_color(paint, opacity * member);
-    let list: Vec<crate::MappedGraphic> = if graphics && fx.id == REVOLVE && options.map_surface {
+    if let SideArt::Mapped { maps, carries } = art {
+        // The side is the surface's one numbered surface.
+        let map = maps.on(0).filter(|_| carries);
+        let (side, on_side, rest) = match map {
+            Some(_) => {
+                let (mesh, on) = vectorcraft_three_d::revolve_mesh_surface(path, rule, b, options)?;
+                crate::solids::take_triangles(&mesh, |k, _, _| on.get(k).copied().flatten())
+            }
+            None if maps.bare => return Ok(vec![]),
+            None => (vectorcraft_three_d::Mesh::default(), vec![], vectorcraft_three_d::revolve_mesh(path, rule, b, options)?),
+        };
+        let mut out = vec![];
+        if !rest.is_empty() && !maps.bare {
+            out.push(crate::SolidMesh::plain(rest, color));
+        }
+        if let Some(map) = map.filter(|_| !side.is_empty()) {
+            out.extend(maps.mesh((side, on_side), map, (PlanarFace::Front, Point::ZERO, true), color));
+        }
+        return Ok(out);
+    }
+    let list: Vec<crate::MappedGraphic> = if matches!(art, SideArt::Graphics) && fx.id == REVOLVE && options.map_surface {
         crate::solids::mapped_graphics(&merged_params(&fx.id, &fx.params)).into_iter().filter(|g| g.face == crate::PlanarFace::Front).collect()
     } else {
         vec![]
@@ -986,8 +1028,16 @@ fn surface_meshes_of(
         out.push(crate::SolidMesh::plain(rest, color));
     }
     if !side.is_empty() {
-        let graphics =
-            crate::MeshGraphics { face: crate::PlanarFace::Front, graphics: list, center: Point::ZERO, art, opacity, object: member.clamp(0.0, 1.0) };
+        let graphics = crate::MeshGraphics {
+            face: crate::PlanarFace::Front,
+            graphics: list,
+            map: None,
+            center: Point::ZERO,
+            unrolled: true,
+            art,
+            opacity: 1.0,
+            object: (opacity * member).clamp(0.0, 1.0),
+        };
         out.push(crate::SolidMesh { graphics: Some(graphics), ..crate::SolidMesh::plain(side, color) });
     }
     Ok(out)
@@ -1078,7 +1128,7 @@ fn wire_art<'a>(id: NodeId, paths: impl IntoIterator<Item = (&'a PathData, FillR
 }
 
 /// [`revolve_meshes`] of group or layer `n`: one mesh for each member, about one shared axis.
-fn group_meshes(n: &Node, total: &mut usize, limit: usize) -> Result<Vec<crate::SolidMesh>, String> {
+fn group_meshes(doc: Option<&Document>, n: &Node, total: &mut usize, limit: usize) -> Result<Vec<crate::SolidMesh>, String> {
     let index = n
         .appearance
         .effects
@@ -1090,32 +1140,44 @@ fn group_meshes(n: &Node, total: &mut usize, limit: usize) -> Result<Vec<crate::
     reshape_members(n, n.appearance.effects.get(..index).unwrap_or_default(), &mut shapes);
     let b = union_bounds(&shapes).ok_or("Revolve requires a group holding a shape with at least two anchors")?;
     let options = shared_options(&shapes, fx_options(fx))?;
-    members_meshes(fx, &shapes, b, options, total, limit, false)
+    members_meshes(doc, fx, &shapes, (b, options), total, limit, false)
 }
 
 /// The meshes of the members `shapes` of a group with Revolve `fx`, each swept about the axis of `b`
 /// with `options` and painted with its surface's fill or stroke at its member's opacity, in order.
 /// Members with no fill or stroke are left out. Each mesh is counted against `limit`
 /// ([`crate::solids::keep_mesh`]) before the next is built. With `rendered`, zero-opacity
-/// members add no meshes or triangles to the budget; the shared axis stays the same.
+/// members add no meshes or triangles to the budget; the shared axis stays the same. With `doc`, Map
+/// Art goes on the side of one member, and Invisible Geometry leaves the other members out.
 fn members_meshes(
+    doc: Option<&Document>,
     fx: &Effect,
     shapes: &[Profile],
-    b: Rect,
-    options: Revolve,
+    (b, options): (Rect, Revolve),
     total: &mut usize,
     limit: usize,
     rendered: bool,
 ) -> Result<Vec<crate::SolidMesh>, String> {
-    // The graphics go on the side of the member with the longest profile, as the canvas draws them.
+    // The graphics and the mapped art go on the side of the member with the longest profile, as the
+    // canvas draws them.
     let longest = if options.map_surface { graphics_member(shapes, b, options) } else { None };
+    let maps = side_maps(doc, fx).filter(|_| longest.is_some());
     let mut out = vec![];
     for (k, s) in shapes.iter().enumerate() {
         let Some(item) = surface_item(&s.items) else { continue };
+        if !rendered {
+            vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
+        }
         if rendered && !crate::solids::shadow::casts(item.opacity() * s.opacity) {
             continue;
         }
-        for mesh in surface_meshes(&s.path, s.rule, b, fx, options, (item, s.opacity), longest == Some(k))? {
+        let carries = longest == Some(k);
+        let art = match &maps {
+            Some(maps) => SideArt::Mapped { maps, carries },
+            None if carries => SideArt::Graphics,
+            None => SideArt::None,
+        };
+        for mesh in surface_meshes(&s.path, s.rule, b, fx, options, (item, s.opacity), art)? {
             crate::solids::keep_mesh(&mut out, total, mesh, limit)?;
         }
     }
@@ -1294,7 +1356,7 @@ fn surface_image(
         Err(crate::solids::rendered::OPAQUE_ONLY.into())
     } else if let Some(b) = path.bounds() {
         let options = rule_options(fx, rule);
-        surface_meshes(path, rule, b, fx, options, (item, 1.0), true).and_then(|meshes| {
+        surface_meshes(path, rule, b, fx, options, (item, 1.0), SideArt::Graphics).and_then(|meshes| {
             let lighting = crate::solids::rendered::lighting(&fx.id, &p);
             let lighting = match crate::solids::rendered::plane_settings(&p, &lighting).filter(|_| crate::solids::shadow::casts(opacity)) {
                 Some(shadow) => {
@@ -1348,7 +1410,7 @@ fn members_image(
     }) {
         Err(crate::solids::rendered::GROUP_OPAQUE_ONLY.into())
     } else {
-        members_meshes(fx, shapes, b, options, &mut 0, crate::solids::MAX_MESH_TRIANGLES, true).and_then(|meshes| {
+        members_meshes(None, fx, shapes, (b, options), &mut 0, crate::solids::MAX_MESH_TRIANGLES, true).and_then(|meshes| {
             let lighting = crate::solids::rendered::lighting(&fx.id, &p);
             let lighting = match crate::solids::rendered::plane_settings(&p, &lighting) {
                 Some(shadow) => {
@@ -1772,12 +1834,12 @@ mod tests {
         let shapes = members(&group, "Revolve").unwrap();
         let b = union_bounds(&shapes).unwrap();
         let options = shared_options(&shapes, fx_options(&fx)).unwrap();
-        let exported = members_meshes(&fx, &shapes, b, options, &mut 0, usize::MAX, false).unwrap();
+        let exported = members_meshes(None, &fx, &shapes, (b, options), &mut 0, usize::MAX, false).unwrap();
         assert_eq!(exported.len(), 2);
         let limit = exported[0].mesh.triangles.len();
-        assert!(members_meshes(&fx, &shapes, b, options, &mut 0, limit, false).is_err());
+        assert!(members_meshes(None, &fx, &shapes, (b, options), &mut 0, limit, false).is_err());
         let mut total = 0;
-        let rendered = members_meshes(&fx, &shapes, b, options, &mut total, limit, true).unwrap();
+        let rendered = members_meshes(None, &fx, &shapes, (b, options), &mut total, limit, true).unwrap();
         assert_eq!(rendered.len(), 1);
         assert_eq!(total, limit);
         assert_eq!(rendered[0].projection, exported[0].projection);
