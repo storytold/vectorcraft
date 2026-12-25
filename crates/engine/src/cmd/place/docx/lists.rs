@@ -128,7 +128,7 @@ pub(in crate::cmd::place) struct Lists {
 
 /// What the text of a marker changed.
 #[derive(Clone, Copy, Default)]
-pub(super) struct Changed {
+pub(in crate::cmd::place) struct Changed {
     /// A number is in Arabic digits instead of its own format ([`Format::Other`]).
     number: bool,
     /// A symbol font's bullet that no list bullet is like is a dot.
@@ -144,9 +144,9 @@ pub(in crate::cmd::place) struct Marker {
     /// The number of the picture bullet that replaces the marker's characters, and how many it
     /// replaces.
     pub(super) picture: Option<(u32, usize)>,
-    /// What `text` changed. A marker with a picture bullet has the text placed, and a warning of this
-    /// ([`Lists::tell`]), only when the picture isn't.
-    pub(super) changed: Changed,
+    /// What `text` changed, for the reader to give to [`Lists::tell`] when it places the text. A marker
+    /// with a picture bullet has the text placed only when the picture isn't.
+    pub(in crate::cmd::place) changed: Changed,
     /// What is between the marker and the paragraph's text.
     pub(in crate::cmd::place) suffix: &'static str,
     /// The marker ends at the first line's start instead of starting there.
@@ -181,7 +181,7 @@ impl Lists {
     }
 
     /// A marker is placed whose text `changed` something.
-    pub(super) fn tell(&mut self, changed: Changed) {
+    pub(in crate::cmd::place) fn tell(&mut self, changed: Changed) {
         self.changed.number |= changed.number;
         self.changed.bullet |= changed.bullet;
     }
@@ -300,7 +300,7 @@ impl Lists {
     /// A level before this one that no paragraph has counted is at its start, and the next
     /// paragraph there counts on from it. The levels after this one start again, unless their
     /// `w:lvlRestart` says otherwise.
-    fn count(&mut self, num: usize, index: usize) -> Option<u32> {
+    pub(in crate::cmd::place) fn count(&mut self, num: usize, index: usize) -> Option<u32> {
         let start = self.start(num, index);
         let level_starts: [u32; LIST_LEVELS] = std::array::from_fn(|l| self.start(num, l));
         let restarts: [bool; LIST_LEVELS] =
@@ -375,11 +375,7 @@ impl Lists {
         let symbols = text.chars().all(|c| matches!(c, '\0'..='\u{FF}' | '\u{F000}'..='\u{F0FF}'));
         run.font = run.font.filter(|_| symbols || symbol_font(name(run.font)).is_none());
         let not_in_mark_font = !symbols && symbol_font(name(mark)).is_some();
-        let marker = Marker { list, text, picture, changed, suffix: level.suffix, right: level.right, run, not_in_mark_font };
-        if picture.is_none() {
-            self.tell(changed);
-        }
-        Some(marker)
+        Some(Marker { list, text, picture, changed, suffix: level.suffix, right: level.right, run, not_in_mark_font })
     }
 
     /// What `text`, the text of `level` or a part of it, is in a paragraph numbered `number` at that
@@ -782,6 +778,17 @@ mod tests {
         let others = [(NumberStyle::Arabic, "05"), (NumberStyle::TwoDigits, "5"), (upper, "e"), (lower, "E"), (roman, "v")];
         for (style, text) in others {
             assert_eq!(number_of(text, style), Some(5), "{text:?} in {style:?}");
+        }
+        for (text, style, number) in [
+            ("IV", NumberStyle::LowerRoman, Some(4)),
+            ("B", NumberStyle::LowerLetters, Some(2)),
+            ("07", NumberStyle::Arabic, Some(7)),
+            ("7", NumberStyle::TwoDigits, Some(7)),
+            ("iiii", NumberStyle::LowerRoman, None),
+            ("", NumberStyle::LowerRoman, None),
+            ("ab", NumberStyle::LowerLetters, None),
+        ] {
+            assert_eq!(number_of(text, style), number, "{text:?} in {style:?}");
         }
     }
 
