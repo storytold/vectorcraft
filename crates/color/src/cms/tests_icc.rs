@@ -748,8 +748,8 @@ fn dark_grays_separate_to_distinct_inks() {
 }
 
 /// Inks carried with a built-in press's profile stay as they are when another version of the app
-/// wrote the file: the same tables, with curves around them that change nothing. K alone must not
-/// become four inks.
+/// wrote the file: the same tables, with curves around them that change nothing, or tables that
+/// separate colors into other inks. K alone must not become four inks.
 #[test]
 fn inks_of_a_builtin_press_written_by_another_version_are_kept() {
     let black = [0.0, 0.0, 0.0, 1.0];
@@ -763,6 +763,10 @@ fn inks_of_a_builtin_press_written_by_another_version_are_kept() {
         for lut in written.a2b.iter_mut().chain(&mut written.b2a).flatten() {
             let line = craft_cms::Curve::Gamma(1.0);
             lut.stages.insert(0, craft_cms::pipeline::Stage::Curves(vec![line; lut.inputs]));
+        }
+        for lut in written.b2a.iter_mut().flatten() {
+            let bend = craft_cms::Curve::Gamma(1.1);
+            lut.stages.push(craft_cms::pipeline::Stage::Curves(vec![bend; 4]));
         }
         let written = Arc::new(IccProfile::from_profile(None, written).unwrap());
         let dest = Cms::new(&ColorSettings { cmyk: name.into(), ..ColorSettings::default() }).unwrap();

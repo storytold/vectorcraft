@@ -382,6 +382,27 @@ fn the_dialogs_own_rows_and_settings_get_no_unused_option_notes() {
     assert!(unused.is_empty(), "{unused:?}");
 }
 
+/// A resolution kept in a format's settings, which no file uses, is left out of the dialog, from the
+/// document's settings and from a preset. The format's other settings and the row's resolution stay.
+#[test]
+fn a_resolution_in_kept_format_settings_is_left_out_of_the_dialog() {
+    let (mut app, _) = app(1, true);
+    let kept = json!({"formats": [{"format": "png", "scale": "300ppi"}], "settings": {"png": {"ppi": 150, "interlaced": true}}});
+    app.run("assets.settings.set", kept.clone()).unwrap();
+    app.run("document.exportPresets.save", json!({"name": "Print", "settings": kept})).unwrap();
+    open(&mut app);
+    let opened = values(&app);
+    let mut applied = opened.clone();
+    applied.insert("formats".into(), json!([{"format": "png", "scale": "1x", "suffix": ""}]));
+    applied.insert("settings".into(), json!({}));
+    screen_formats::apply_preset(&mut applied, &preset(&mut app, "Print")).unwrap();
+    for (from, fields) in [("document", &opened), ("preset", &applied)] {
+        let png = &fields["settings"]["png"];
+        assert_eq!((png.get("ppi"), &png["interlaced"]), (None, &json!(true)), "{from}: {png}");
+        assert_eq!(fields["formats"][0]["scale"], "300ppi", "{from}");
+    }
+}
+
 #[test]
 fn checked_artboards_read_as_a_range() {
     let (mut app, _) = app(5, false);
