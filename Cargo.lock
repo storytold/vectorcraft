@@ -9035,6 +9035,7 @@ dependencies = [
 name = "vectorcraft-doc"
 version = "0.25.3"
 dependencies = [
+ "bytemuck",
  "chrono",
  "craft-geom",
  "craft-i18n",
