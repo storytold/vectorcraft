@@ -1,17 +1,17 @@
 use super::encoding::{
-    Ink, average, direct_fill, direct_stroke, finite, font_of, holds_as_text, in_japanese, invertible, latin_string, lost_attributes, rotated,
-    segment_point, shown_text, unit, writable,
+    Ink, SpotColor, average, direct_fill, direct_stroke, draws_nothing, finite, font_of, holds_as_text, in_japanese, invertible, latin_string,
+    lost_attributes, near_color, plain_line, rotated, segment_point, shown_text, unit, writable,
 };
 use super::{
-    Affine, AppearanceItem, Arc, BezPath, BlendMode, CharStyle, Cms, Color, DYNAMIC_TEXT, Document, ELLIPTICAL, FREEFORM, FillLayer, FillRule,
-    Gradient, GradientKind, GradientPaint, HEX_LINE, HIDDEN, HIDDEN_LAYER, HIDDEN_SHOWN, HiddenObjects, IMAGE_ALPHA, ImageBlob, JAPANESE, Justify,
-    LARGE_IMAGE, LAYER_NAME, LIVE, LegacyAiOptions, MAX_IMAGE_PIXELS, MAX_NEST, NAMES, Node, NodeKind, PATTERNS, Paint, ParaDirection, ParaStyle,
-    PathData, ROTATED_TYPE, Rect, STROKES, SUBLAYERS, Shape, StrokeLayer, SubPath, TITLE_AND_COLOR_NAMES, TRANSPARENCY, TYPE, TYPE_ATTRIBUTES,
-    TextKind, TextObject, UNDECODED, Vec2, Write, ai_ops, japanese_code, latin, ps, stroke, with_selectors,
+    Affine, AppearanceItem, Arc, BezPath, BlendMode, CharStyle, Cms, Color, ColorMode, DYNAMIC_TEXT, Document, ELLIPTICAL, FREEFORM, FillLayer,
+    FillRule, Gradient, GradientKind, GradientPaint, HEX_LINE, HIDDEN, HIDDEN_LAYER, HIDDEN_SHOWN, HiddenObjects, IMAGE_ALPHA, ImageBlob, JAPANESE,
+    Justify, LARGE_IMAGE, LAYER_NAME, LIVE, LegacyAiOptions, MAX_IMAGE_PIXELS, MAX_NEST, NAMES, Node, NodeKind, PATTERNS, Paint, ParaDirection,
+    ParaStyle, PathData, ROTATED_TYPE, Rect, STROKES, SUBLAYERS, Shape, StrokeLayer, SubPath, TITLE_AND_COLOR_NAMES, TRANSPARENCY, TYPE,
+    TYPE_ATTRIBUTES, TextKind, TextObject, UNDECODED, Vec2, Write, ai_ops, japanese_code, latin, ps, stroke, with_selectors,
 };
-use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SPREAD, SPREAD_CAPPED};
+use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SPREAD, SPREAD_CAPPED, TYPE_STROKES};
 use crate::gradient_key::gradient_key;
-use crate::scene::PATTERN_TILES;
+use crate::scene::{PATTERN_TILES, colorized_coverage};
 use vectorcraft_doc::PatternDef;
 
 #[cfg(test)]
@@ -88,8 +88,8 @@ fn scaled_stroke(st: &StrokeLayer, k: f64) -> StrokeLayer {
     s
 }
 
-/// An image's coverage ([`ImageBlob::coverage`]): its width, its height and one byte a pixel.
-type Coverage = (u32, u32, Arc<Vec<u8>>);
+/// A colorized image's coverage and alpha ([`colorized_coverage`]).
+type Coverage = Arc<vectorcraft_doc::DarknessAndAlpha>;
 
 /// A font as the file names it.
 pub(super) struct Font {
@@ -109,8 +109,8 @@ pub(super) struct Writer<'a> {
     pub(super) body: String,
     /// Gradient definitions, by the name objects use.
     pub(super) gradients: Vec<(String, Gradient)>,
-    /// Spot colors used: the name written and full CMYK equivalent.
-    pub(super) spots: Vec<(String, [f32; 4])>,
+    /// Spot colors used: the name written and the full color.
+    pub(super) spots: Vec<(String, SpotColor)>,
     /// The name each spot color (by its swatch's name) is written with ([`Self::spot`]).
     spot_names: std::collections::HashMap<String, String>,
     pub(super) warnings: Vec<String>,
@@ -141,9 +141,10 @@ pub(super) struct Writer<'a> {
     /// The image decoded last (`None` when it can't be): the pieces of a warped image, which follow
     /// one another, decode it once.
     last_image: Option<(ImageBlob, Option<Arc<image::DynamicImage>>)>,
-    /// The coverage of [`Self::last_image`] once a colorized piece of it asked for it (`Some(None)`
-    /// when it can't be worked out), so the pieces of a colorized warped image work it out once.
-    last_coverage: Option<Option<Coverage>>,
+    /// The coverage of [`Self::last_image`] once a colorized piece of it asked for it (`None` in it
+    /// when it can't be worked out), and whether that piece is opaque, so the pieces of a colorized
+    /// warped image work it out once.
+    last_coverage: Option<(bool, Option<Coverage>)>,
     /// Whether the last decoded source has transparent pixels, once requested.
     last_alpha: Option<bool>,
     /// The images written whole so far, by the address of their data (which each entry keeps).
@@ -247,11 +248,11 @@ impl<'a> Writer<'a> {
         latin_string(&self.latin_name(name, LAYER_NAME))
     }
 
-    /// Note spot color `name` (its swatch's name), of full CMYK equivalent `cmyk`, as a custom
+    /// Note spot color `name` (its swatch's name), of full color `full`, as a custom
     /// color of the document, and give the name it is written with. Its characters outside
     /// Windows-1252 are written as `?` (with a warning), and it is numbered when another spot color
     /// is already written with that name; the name is the same each time.
-    fn spot(&mut self, name: &str, cmyk: [f32; 4]) -> String {
+    fn spot(&mut self, name: &str, full: SpotColor) -> String {
         let written = match self.spot_names.get(name) {
             Some(w) => w.clone(),
             None => {
@@ -263,7 +264,7 @@ impl<'a> Writer<'a> {
         };
         if !self.spot_set.contains(&written) {
             self.spot_set.insert(written.clone());
-            self.spots.push((written.clone(), cmyk));
+            self.spots.push((written.clone(), full));
         }
         written
     }
@@ -880,11 +881,7 @@ impl<'a> Writer<'a> {
     /// gradient with stops as their average color, any other paint as a middle gray.
     pub(super) fn ink(&self, p: &Paint) -> Ink {
         let Paint::Solid { color, swatch, tint } = p else {
-            let near = match p {
-                Paint::Gradient(g) if !g.gradient.stops.is_empty() => average(&g.gradient),
-                _ => Color::gray(0.5),
-            };
-            return self.ink(&Paint::solid(near));
+            return self.ink(&Paint::solid(near_color(p)));
         };
         let doc = self.doc;
         let intent = self.cms.settings().intent;
@@ -893,7 +890,12 @@ impl<'a> Writer<'a> {
             && let Some(full) = sw.paint.color()
         {
             let full = doc.linked_color(full, true);
-            return Ink::Spot { cmyk: self.cms.to_cmyk(&full, intent).map(unit), name: name.clone(), tint: unit(*tint) };
+            // In an RGB document, a color that a plain fill writes in RGB is an RGB custom color.
+            let full = match self.ink(&Paint::solid(full)) {
+                Ink::Rgb(cmyk, rgb) if doc.color_mode == ColorMode::Rgb => SpotColor { cmyk, rgb: Some(rgb) },
+                _ => SpotColor { cmyk: self.cms.to_cmyk(&full, intent).map(unit), rgb: None },
+            };
+            return Ink::Spot { full, name: name.clone(), tint: unit(*tint) };
         }
         match *color {
             // Grey is ink coverage; the format's grey is lightness.
@@ -908,7 +910,7 @@ impl<'a> Writer<'a> {
     /// Set the fill (or with `stroke`, the stroke) colour to solid paint `p`.
     fn color(&mut self, p: &Paint, stroke: bool) {
         let ink = match self.ink(p) {
-            Ink::Spot { cmyk, name, tint } => Ink::Spot { name: self.spot(&name, cmyk), cmyk, tint },
+            Ink::Spot { full, name, tint } => Ink::Spot { name: self.spot(&name, full), full, tint },
             ink => ink,
         };
         let op = |fill: &'static str, line: &'static str| if stroke { line } else { fill };
@@ -926,12 +928,16 @@ impl<'a> Writer<'a> {
                 ps::push_nums(s, &rgb.map(f64::from));
                 let _ = writeln!(s, "{}", op("Xa", "XA"));
             }
-            Ink::Spot { cmyk, name, tint } => {
-                ps::push_nums(s, &cmyk.map(f64::from));
+            Ink::Spot { full, name, tint } => {
+                match full.rgb {
+                    Some(rgb) => ps::push_nums(s, &rgb.map(f64::from)),
+                    None => ps::push_nums(s, &full.cmyk.map(f64::from)),
+                }
                 let _ = write!(s, "{} ", latin_string(&name));
                 // The format's tint is how much lighter than the full colour (0: full).
                 ps::push_num(s, f64::from(1.0 - tint));
-                let _ = writeln!(s, " {}", op("x", "X"));
+                // `Xx` has the type of the custom color after its tint (1: RGB).
+                let _ = writeln!(s, " {}", if full.rgb.is_some() { op("1 Xx", "1 XX") } else { op("x", "X") });
             }
         }
     }
@@ -977,8 +983,8 @@ impl<'a> Writer<'a> {
             if let Some(sw) = &stop.swatch {
                 // Spot colours in stops are custom colours too.
                 let p = Paint::Solid { color: stop.color, swatch: Some(sw.clone()), tint: stop.tint };
-                if let Ink::Spot { cmyk, name, .. } = self.ink(&p) {
-                    self.spot(&name, cmyk);
+                if let Ink::Spot { full, name, .. } = self.ink(&p) {
+                    self.spot(&name, full);
                 }
             }
         }
@@ -1309,12 +1315,78 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// Type as its glyphs' outlines with their underline and strikethrough bars: a group of a
-    /// compound path for each run, with the run's fill and stroke, over the run's color glyphs.
+    /// The paths of a run's glyphs `path` (in the type's space, where the layout's bounds are
+    /// `bounds`) in style `style`, placed by the type's transform `xf` as the canvas paints them
+    /// ([`vectorcraft_effects::paint_type_piece`]): one path, or when the transform stretches or
+    /// shears a stroke, that stroke as a filled path over the run's fill. A stroke too complex
+    /// or too thin for that keeps its weight scaled evenly, as a plain line ([`plain_line`]) when
+    /// its outline at that weight fails or is empty too. A stroke whose dashes all miss the glyphs
+    /// is left out, as on the canvas.
+    pub(super) fn run_paths(&mut self, path: PathData, style: &CharStyle, bounds: Rect, xf: Affine) -> Vec<Node> {
+        let mut piece = Node::path(vectorcraft_doc::NodeId(0), path, vectorcraft_doc::Appearance::default());
+        let painted = vectorcraft_effects::try_live_outlines(|| {
+            let mut fill = piece.clone();
+            let stroke = vectorcraft_effects::paint_type_piece(&mut fill, style, bounds, xf);
+            (fill, stroke)
+        });
+        match painted {
+            Ok((fill, None))
+                if !style.has_stroke()
+                    || fill.appearance.stroke().is_some()
+                    || piece.path_data().is_some_and(|p| draws_nothing(p, &style.stroke_layer())) =>
+            {
+                vec![fill]
+            }
+            Ok((fill, Some(stroke))) => {
+                self.warn(STROKES);
+                if style.fill.is_none() { vec![stroke] } else { vec![fill, stroke] }
+            }
+            Ok((_, None)) | Err(_) => {
+                self.warn(TYPE_STROKES);
+                let mut ap = style.appearance();
+                ap.pin_gradients(bounds);
+                piece.appearance = ap.into();
+                piece.transform(xf, vectorcraft_doc::Scaling { strokes: true, patterns: true, ..Default::default() });
+                // `shape` writes a stroke that isn't direct as its outline, which must be whole.
+                let plain = piece.appearance.stroke().filter(|s| !direct_stroke(s)).and_then(|s| {
+                    let outline = stroke::try_outline_region(piece.path_data()?, FillRule::NonZero, s);
+                    (!outline.is_ok_and(|o| !o.is_empty())).then(|| plain_line(s))
+                });
+                if let Some(plain) = plain
+                    && let Some(s) = piece.appearance.stroke_mut()
+                {
+                    let faded = matches!(&s.paint, Paint::Gradient(g) if g.gradient.stops.iter().any(|s| s.opacity < 1.0));
+                    *s = plain;
+                    if faded {
+                        self.warn(TRANSPARENCY);
+                    }
+                }
+                vec![piece]
+            }
+        }
+    }
+
+    /// The paths of a run's glyphs ([`Self::run_paths`]), written in a space of the type's own size,
+    /// where its dashes have the lengths that decide whether they are drawn.
+    pub(super) fn run_art(&mut self, path: PathData, style: &CharStyle, bounds: Rect, xf: Affine) {
+        let scale = xf.determinant().abs().sqrt();
+        let (scale, own) = if scale > 0.0 && scale.is_finite() { (scale, scale.recip()) } else { (1.0, 1.0) };
+        let to_art = self.to_art;
+        for mut n in self.run_paths(path, style, bounds, xf) {
+            n.transform(Affine::scale(own), vectorcraft_doc::Scaling { strokes: true, patterns: true, ..Default::default() });
+            if let Some(path) = n.path_data() {
+                self.to_art = to_art * Affine::scale(scale);
+                self.shape(&n, path, FillRule::NonZero);
+                self.to_art = to_art;
+            }
+        }
+    }
+
+    /// Type as its glyphs' outlines with their underline and strikethrough bars: a group of the
+    /// paths of each run ([`Self::run_art`]) over the run's color glyphs.
     fn outlines(&mut self, t: &TextObject) {
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
         let bars = vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t);
-        let scale = t.xf.determinant().abs().sqrt();
         self.line("u");
         let glyphs = vectorcraft_text::ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
         let ruby = vectorcraft_text::ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
@@ -1343,27 +1415,7 @@ impl<'a> Writer<'a> {
             if bp.elements().is_empty() {
                 continue;
             }
-            bp.apply_affine(t.xf);
-            let path = PathData::from_bezpath(&bp);
-            let fill =
-                (!run.style.fill.is_none()).then(|| FillLayer { overprint: run.style.overprint_fill, ..FillLayer::new(run.style.fill.clone()) });
-            let stroke = run.style.has_stroke().then(|| run.style.stroke_layer());
-            let items: Vec<AppearanceItem> = fill.map(AppearanceItem::Fill).into_iter().chain(stroke.map(AppearanceItem::Stroke)).collect();
-            // The run's gradients are placed in text space, unplaced ones over the whole type.
-            let mut appearance = vectorcraft_doc::Appearance { items, ..vectorcraft_doc::Appearance::default() };
-            appearance.pin_gradients(layout.bounds);
-            appearance.transform_gradients(t.xf);
-            let mut n = Node::path(vectorcraft_doc::NodeId(0), path, vectorcraft_doc::Appearance::default());
-            n.appearance = appearance.into();
-            // The width and dashes of the stroke are in text space. The run is written in a space of
-            // that size, so the type and the tiles around it scale them once, together.
-            n.transform(Affine::scale(scale.recip()), vectorcraft_doc::Scaling { patterns: true, ..Default::default() });
-            if let NodeKind::Path { path, .. } = &n.kind {
-                let to_art = self.to_art;
-                self.to_art = to_art * Affine::scale(scale);
-                self.shape(&n, path, FillRule::NonZero);
-                self.to_art = to_art;
-            }
+            self.run_art(PathData::from_bezpath(&bp), &run.style, layout.bounds, t.xf);
         }
         self.line("U");
     }
@@ -1409,7 +1461,7 @@ impl<'a> Writer<'a> {
         let fit = Affine::scale_non_uniform(f64::from(width.max(1)) / f64::from(w), f64::from(height.max(1)) / f64::from(h));
         let coverage = match colorize {
             Some((paint, overprint, opaque)) => {
-                let Some((_, _, coverage)) = self.coverage(blob).filter(|(cw, ch, _)| (*cw, *ch) == (w, h)) else {
+                let Some(coverage) = self.coverage(blob, opaque).filter(|c| (c.0, c.1) == (w, h)) else {
                     self.warn(UNDECODED);
                     return;
                 };
@@ -1431,7 +1483,8 @@ impl<'a> Writer<'a> {
         // Over white.
         let over = |c: u8, a: u8| ((u32::from(c) * u32::from(a) + 255 * (255 - u32::from(a)) + 127) / 255) as u8;
         if let Some((paint, overprint, opaque, coverage)) = coverage {
-            let coverage = ai_ops::window_samples(&coverage, img.width(), 1, window);
+            let alpha = coverage.3.as_ref().map(|alpha| ai_ops::window_samples(alpha, img.width(), 1, window));
+            let coverage = ai_ops::window_samples(&coverage.2, img.width(), 1, window);
             if !opaque && coverage.iter().all(|&v| v == 0 || v == 255) {
                 let stride = (w as usize).div_ceil(8);
                 let mut bits = vec![0xFF; stride.saturating_mul(h as usize)];
@@ -1457,16 +1510,14 @@ impl<'a> Writer<'a> {
                 .enumerate()
                 .flat_map(|(i, &a)| {
                     if opaque {
-                        // Coverage already includes alpha. Recover darkness from the decoded
-                        // source instead, then flatten the converted color over paper.
-                        let [r, g, b, alpha] = image::GenericImageView::get_pixel(img.as_ref(), x0 + i as u32 % w, y0 + i as u32 / w).0;
-                        let dark = (255.0 - (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b))).clamp(0.0, 255.0).round() as u8;
-                        // Scale the source inks before converting, once per darkness level.
-                        let tinted = *tints[usize::from(dark)].get_or_insert_with(|| {
+                        // `a` is how dark the stored pixel is. Scale the source inks before
+                        // converting, once per darkness level, then flatten the color over paper.
+                        let tinted = *tints[usize::from(a)].get_or_insert_with(|| {
                             paint
                                 .color()
-                                .map_or([0; 3], |c| c.tinted(f32::from(dark) / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8))
+                                .map_or([0; 3], |c| c.tinted(f32::from(a) / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8))
                         });
+                        let alpha = alpha.as_ref().and_then(|alpha| alpha.get(i)).copied().unwrap_or(255);
                         tinted.map(|c| over(c, alpha))
                     } else {
                         rgb.map(|c| over(c, a))
@@ -1496,7 +1547,8 @@ impl<'a> Writer<'a> {
         self.raster(m, &format!("0 0 {w} {h} {w} {h} 8 3 0 0 0 0"), &samples);
     }
 
-    /// The pixels of `blob`, decoded once for images that follow one another with the same data.
+    /// The pixels of `blob` in sRGB, converted from the profile it embeds, decoded once for images
+    /// that follow one another with the same data.
     fn decoded(&mut self, blob: &ImageBlob) -> Option<Arc<image::DynamicImage>> {
         if let Some((last, img)) = &self.last_image
             && Arc::ptr_eq(&last.bytes, &blob.bytes)
@@ -1511,7 +1563,7 @@ impl<'a> Writer<'a> {
             vectorcraft_doc::decode::decode_within(&blob.bytes, MAX_IMAGE_PIXELS.saturating_mul(8))
                 .ok()
                 .flatten()
-                .map(|(img, _)| img)
+                .map(|(img, icc)| vectorcraft_doc::source_icc::in_srgb(img, icc.as_deref()))
                 .filter(|img| !too_large(img.width(), img.height()))
         }
         .map(Arc::new);
@@ -1533,18 +1585,22 @@ impl<'a> Writer<'a> {
         alpha
     }
 
-    /// The coverage of `blob` ([`ImageBlob::coverage`]), worked out once for images that follow one
-    /// another with the same data, as [`Self::decoded`] decodes them.
-    fn coverage(&mut self, blob: &ImageBlob) -> Option<Coverage> {
+    /// How much of its color each pixel of `blob` shows, colorized and `opaque` or not
+    /// ([`colorized_coverage`]), from the numbers the image stores. Worked out once for images that
+    /// follow one another with the same data, as [`Self::decoded`] decodes them.
+    fn coverage(&mut self, blob: &ImageBlob, opaque: bool) -> Option<Coverage> {
         let last = self.last_image.as_ref().is_some_and(|(last, _)| Arc::ptr_eq(&last.bytes, &blob.bytes) && last.mime == blob.mime);
-        if last && let Some(coverage) = &self.last_coverage {
+        if last
+            && let Some((of, coverage)) = &self.last_coverage
+            && *of == opaque
+        {
             return coverage.clone();
         }
         #[cfg(test)]
         COVERAGE_RUNS.with(|n| n.set(n.get() + 1));
-        let coverage = ImageBlob::coverage(blob).map(|(w, h, c)| (w, h, Arc::new(c)));
+        let coverage = colorized_coverage(blob, opaque).map(Arc::new);
         if last {
-            self.last_coverage = Some(coverage.clone());
+            self.last_coverage = Some((opaque, coverage.clone()));
         }
         coverage
     }

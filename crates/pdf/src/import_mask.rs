@@ -31,10 +31,18 @@ pub(crate) fn luminance(c: &Color) -> f32 {
     rgb.iter().zip(MASK_LUM).map(|(v, w)| v * w).sum()
 }
 
-/// A rectangle (at most 6 path elements, its area that of its bounds).
+/// A rectangle (at most 6 path elements, its area that of its bounds). An open path counts as closed,
+/// as a clip or a fill takes it.
 pub(crate) fn is_rectangle(p: &kurbo::BezPath) -> bool {
+    if p.elements().len() > 6 {
+        return false;
+    }
     let b = p.bounding_box();
-    p.elements().len() <= 6 && b.area() > 0.0 && (p.area().abs() - b.area()).abs() <= b.area() * 1e-3
+    let mut closed = p.clone();
+    if !matches!(closed.elements().last(), Some(kurbo::PathEl::ClosePath)) {
+        closed.close_path();
+    }
+    b.area() > 0.0 && (closed.area().abs() - b.area()).abs() <= b.area() * 1e-3
 }
 
 /// Is the luminance of `c` a gray, more than an 8-bit level from black and from white? Full black
@@ -97,9 +105,11 @@ pub(crate) fn contains(outer: Rect, inner: Rect) -> bool {
 }
 
 /// How a soft mask drawing `art` acts: `alpha` for an alpha mask, `backdrop` the luminance outside
-/// the art, `inverted` when its transfer function inverts it. `page`: the area masks cover.
+/// the art, `inverted` when its transfer function inverts it. `page`: the area masks cover. The bottom
+/// object stays art with `keep_bottom`.
 pub(crate) fn mask_spec(
     mut art: Vec<Arc<Node>>,
+    keep_bottom: bool,
     alpha: bool,
     backdrop: f32,
     inverted: bool,
@@ -128,6 +138,7 @@ pub(crate) fn mask_spec(
             invert = !invert;
         }
         if art.len() > 1
+            && !keep_bottom
             && let Some(first) = art.first()
             && first.blend == BlendMode::Normal
             && let Some((c, a)) = cover(first, page)

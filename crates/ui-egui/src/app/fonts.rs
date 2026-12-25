@@ -1,4 +1,4 @@
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::VectorcraftApp;
 
@@ -19,6 +19,41 @@ impl VectorcraftApp {
         r.retain(|f| !f.eq_ignore_ascii_case(font));
         r.insert(0, font.to_string());
         r.truncate(MAX_RECENT_FONTS);
+    }
+
+    /// After the command `id` ran with `params` and answered `reply`: a font it applied, with a font menu, Compare
+    /// Fonts or Find Font's Change, becomes the newest recent font when some text, or new type, took it. The steps of
+    /// a `command.batch` count in the order they ran, except with `discard: true`, which undoes their edits.
+    pub(crate) fn note_applied_font(&mut self, id: &str, params: &Value, reply: &Value) {
+        if id == "command.batch" {
+            if params["discard"] != true
+                && let (Some(steps), Some(results)) = (params["commands"].as_array(), reply["results"].as_array())
+            {
+                for (step, result) in steps.iter().zip(results) {
+                    self.note_applied_font(step["command"].as_str().unwrap_or_default(), &step["params"], result);
+                }
+            }
+            return;
+        }
+        let given = || params.get("font").and_then(Value::as_str).map(str::to_string);
+        let applied = match id {
+            "text.setStyle" | "text.setRangeStyle" | "text.newTypeStyle" if reply["fontChanged"] == true => given(),
+            // The command reads its family without the spaces around it.
+            "text.keepFont" if reply["fontChanged"] == true => given().map(|font| font.trim().to_string()),
+            // The family the text now carries: any name of it is stored as its own name. The name given stands for a
+            // composite font that a later step of the batch took out of use, by switching documents for one.
+            "text.replaceFont" if reply["runs"].as_u64().is_some_and(|n| n > 0) => {
+                let to = &params["to"];
+                to["family"].as_str().map(|family| {
+                    let style = to["style"].as_str().unwrap_or("Regular");
+                    vectorcraft_text::FontDb::global().stored_family(family, style).unwrap_or_else(|| family.to_string())
+                })
+            }
+            _ => None,
+        };
+        if let Some(font) = applied {
+            self.note_recent_font(&font);
+        }
     }
 }
 
@@ -48,18 +83,27 @@ impl VectorcraftApp {
     }
 
     /// Once per frame, and before each document check that `ui.pdfSummary.save` runs: when the watch ([`Self::watch_fonts`]) found fonts installed or removed since the last look,
+    /// or the Fonts panel scanned them after an install or a removal,
     /// runs `text.rescanFonts`, so documents and lists take up the fonts it found. It reads no input, so a second pass
     /// of a frame changes nothing. While a script or a plug-in holds the documents, the fonts wait, so the layout stays as it is.
+    /// The command is not added to an action being recorded, since nobody chose it.
     // PLAN: contract row ty.S2 keys this on the catalog's generation; that also moves when a document's own fonts are
     // added or removed and when another app in the process rescans, which production's look at the installed fonts
     // never rescanned for, so it is keyed on what the watch found.
     pub(crate) fn follow_fonts(&mut self) {
+        use std::sync::atomic::Ordering;
+
+        // Noted before the wait for a script, which can outlast the panel.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.fonts_panel.fonts_scanned() {
+            self.fonts_changed.store(true, Ordering::Release);
+        }
         if self.session.script_running() || self.session.plugin_calls_open() {
             return;
         }
-        if self.fonts_changed.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        if self.fonts_changed.swap(false, Ordering::AcqRel) {
             // A failure shows in the status bar, as the menu item's does.
-            let _ = self.run("text.rescanFonts", json!({}));
+            let _ = self.run_for_download("text.rescanFonts", json!({}));
         }
     }
 

@@ -109,10 +109,15 @@ fn a_sidecar_packet_reads_and_writes() {
              x.putXMP(m); x.closeFile();\n\
              var y = new XMPFile(p, XMPConst.FILE_UNKNOWN, XMPConst.OPEN_FOR_READ); var n = y.getXMP();\n\
              out.push(n.getProperty(XMPConst.NS_DC, 'format').value, n.getArrayItem(XMPConst.NS_DC, 'subject', 3).value, y.getPacketInfo().offset, y.canPutXMP(n));\n\
-             y.closeFile(); vc.log(out); vc.log(p);"
+             y.closeFile();\n\
+             n.setStructField(XMPConst.NS_XMP, 'size', XMPConst.NS_XMP, 'w', '5');\n\
+             var z = new XMPFile(p, XMPConst.FILE_UNKNOWN, XMPConst.OPEN_FOR_UPDATE); var bytes = n.serializeToArray();\n\
+             out.push(z.canPutXMP(bytes), z.canPutXMP([60]), z.getFileInfo().handlerFlags === XMPFile.getFormatInfo(XMPConst.FILE_XML)); z.putXMP(bytes); z.closeFile();\n\
+             out.push(new XMPFile(p).getXMP().getStructField(XMPConst.NS_XMP, 'size', XMPConst.NS_XMP, 'w').value);\n\
+             vc.log(out); vc.log(p);"
         ),
     );
-    assert_eq!(log[0], json!(["image/svg+xml", 2, true, true, "text/plain", "c", 0, false]));
+    assert_eq!(log[0], json!(["image/svg+xml", 2, true, true, "text/plain", "c", 0, false, true, false, true, "5"]));
     let path = PathBuf::from(log[1].as_str().unwrap());
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("<dc:format>text/plain</dc:format>"), "{text}");
@@ -178,6 +183,32 @@ fn packet_info_gives_the_padding() {
          }));",
     );
     assert_eq!(log[0], json!([5, 10, 5, 0]));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A packet serialized to an exact length, read only, has that length and mark in the file it is
+/// written to.
+#[test]
+fn a_packet_of_an_exact_length_reads_back_from_its_file() {
+    let base = folder("exact");
+    let mut s = with_data(&base);
+    let log = logged(
+        &mut s,
+        &base,
+        &format!(
+            "var p = Folder.userData.fsName + '/a.xmp'; var f = new File(p); f.encoding = 'UTF-8'; f.open('w'); f.write({PACKET:?}); f.close();\n\
+             var x = new XMPFile(p, XMPConst.FILE_UNKNOWN, XMPConst.OPEN_FOR_UPDATE); var m = x.getXMP(); m.setProperty(XMPConst.NS_DC, 'format', 'caf\\u00E9');\n\
+             var least = m.serializeToArray(XMPConst.SERIALIZE_READ_ONLY_PACKET).length;\n\
+             x.putXMP(m.serialize(XMPConst.SERIALIZE_EXACT_PACKET_LENGTH | XMPConst.SERIALIZE_READ_ONLY_PACKET, 3000)); x.closeFile();\n\
+             var y = new XMPFile(p, XMPConst.FILE_UNKNOWN, XMPConst.OPEN_FOR_READ), i = y.getPacketInfo();\n\
+             vc.log([i.length, i.padSize - (3000 - least), i.writeable, y.getXMP().getProperty(XMPConst.NS_DC, 'format').value]); y.closeFile();\n\
+             var z = new XMPFile(p, XMPConst.FILE_UNKNOWN, XMPConst.OPEN_FOR_UPDATE); vc.log(z.canPutXMP(m)); z.putXMP(m); z.closeFile();\n\
+             var w = new XMPFile(p, XMPConst.FILE_UNKNOWN, XMPConst.OPEN_FOR_READ); i = w.getPacketInfo(); vc.log([i.writeable, i.padSize]);"
+        ),
+    );
+    // The newline after the last element counts as padding when a packet is read. The packet
+    // `putXMP(m)` writes has the default padding.
+    assert_eq!(log, json!([[3000, 1, false, "caf\u{e9}"], true, [true, 2001]]));
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -470,7 +501,8 @@ fn a_replaced_sidecar_keeps_its_permissions() {
     let _ = std::fs::remove_dir_all(base);
 }
 
-/// A sidecar in UTF-16 is read by its byte order mark, and one that is not text is refused.
+/// A sidecar in UTF-16 is read by its byte order mark, and one that is not text is refused. The length
+/// given is that of the file, not of its text in UTF-8.
 #[test]
 fn a_utf16_sidecar_reads_by_its_byte_order_mark() {
     let base = folder("utf16");
@@ -483,10 +515,10 @@ fn a_utf16_sidecar_reads_by_its_byte_order_mark() {
         &mut s,
         &base,
         "var x = new XMPFile(File('le.xmp').fsName, XMPConst.FILE_UNKNOWN, XMPConst.OPEN_FOR_READ);\n\
-         var out = [x.getXMP().getProperty(XMPConst.NS_DC, 'format').value, x.getPacketInfo().charForm];\n\
+         var out = [x.getXMP().getProperty(XMPConst.NS_DC, 'format').value, x.getPacketInfo().charForm, x.getPacketInfo().length];\n\
          try { new XMPFile(File('bad.xmp').fsName, XMPConst.FILE_UNKNOWN, XMPConst.OPEN_FOR_READ); } catch (e) { out.push(e.message); } vc.log(out);",
     );
-    assert_eq!(log[0], json!(["image/svg+xml", 3, "Script file cannot be decoded"]));
+    assert_eq!(log[0], json!(["image/svg+xml", 3, le.len(), "Script file cannot be decoded"]));
     let _ = std::fs::remove_dir_all(base);
 }
 
