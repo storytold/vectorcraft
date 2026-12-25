@@ -129,10 +129,11 @@ fn classify(magic: &[u8]) -> Option<Class> {
     }
 }
 
-/// `FreeHand10` or `FreeHand11` inside the first 24 bytes, when present.
+/// `FreeHand10` or `FreeHand11` inside the first 24 bytes, when present. In a MacBinary header,
+/// valid or not, those bytes hold the file's name, which says nothing about the contents.
 fn product_text(bytes: &[u8]) -> bool {
     let head = bytes.get(..24).unwrap_or(bytes);
-    head.windows(10).any(|w| w == b"FreeHand11" || w == b"FreeHand10")
+    head.windows(10).any(|w| w == b"FreeHand11" || w == b"FreeHand10") && !macbinary::has_name_field(bytes)
 }
 
 /// Header offset and declared payload length. A bounded probe can see the header

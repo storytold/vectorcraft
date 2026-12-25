@@ -8,8 +8,7 @@ const HEADER: usize = 128;
 /// with a whole, valid MacBinary header.
 pub(crate) fn data_fork(bytes: &[u8]) -> Option<&[u8]> {
     let (header, rest) = bytes.split_first_chunk::<HEADER>()?;
-    // The format's own test: these three bytes are zero and the file name has 1 to 63 bytes.
-    if header[0] != 0 || header[74] != 0 || header[82] != 0 || !(1..=63).contains(&header[1]) {
+    if !names_a_file(header) {
         return None;
     }
     // MacBinary II and III store a checksum. The first version leaves the end of the header zero.
@@ -19,6 +18,17 @@ pub(crate) fn data_fork(bytes: &[u8]) -> Option<&[u8]> {
     }
     let len = u32::from_be_bytes([header[83], header[84], header[85], header[86]]) as usize;
     (len > 0).then(|| rest.get(..len).unwrap_or(rest))
+}
+
+/// Whether `bytes` start with the fixed fields of a MacBinary header, so that a file name follows
+/// at byte 2. The checksum and the length of the data fork can still be wrong.
+pub(crate) fn has_name_field(bytes: &[u8]) -> bool {
+    bytes.first_chunk::<HEADER>().is_some_and(names_a_file)
+}
+
+/// The format's own test: these three bytes are zero and the file name has 1 to 63 bytes.
+fn names_a_file(header: &[u8; HEADER]) -> bool {
+    header[0] == 0 && header[74] == 0 && header[82] == 0 && (1..=63).contains(&header[1])
 }
 
 /// The CRC-16 of MacBinary: polynomial 0x1021, starting at zero, high bit first.

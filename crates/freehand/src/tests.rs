@@ -400,6 +400,15 @@ fn a_macbinary_file_named_after_freehand_is_not_a_drawing() {
     assert!(!is_freehand(&file));
     assert_eq!(message(&file), "not a FreeHand file");
     assert!(is_freehand(&synth::macbinary(b"Drawing", b"FreeHand11")), "the product text of the data fork still counts");
+
+    // The name does not count either when the rest of the header is invalid.
+    let empty = synth::macbinary(b"FreeHand11 notes", b"");
+    let mut damaged = file;
+    damaged[124] ^= 1;
+    for (case, file) in [("an empty data fork", empty), ("a wrong checksum", damaged)] {
+        assert!(!is_freehand(&file), "{case}");
+        assert_eq!(message(&file), "not a FreeHand file", "{case}");
+    }
 }
 
 #[test]

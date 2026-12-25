@@ -85,7 +85,8 @@ A drawing in a MacBinary file (a 128-byte header, the data fork, then the resour
 from its data fork. The header must be valid: bytes 0, 74 and 82 are zero, the name has 1 to 63
 bytes, the data fork is not empty, and the MacBinary II checksum matches or, in a MacBinary I
 file, everything from byte 99 on is zero. The drawing or its chunk wrapper must start right after
-the header. The resource fork is not read.
+the header. The resource fork is not read. A `FreeHand10` or `FreeHand11` text in the header's
+file name does not make a file FreeHand, even when the checksum or the length is wrong.
 
 When a PICT frame is also present, the engine tries FreeHand first only for a supported
 block with a dictionary and a nonempty record list. If decoding fails within the input
