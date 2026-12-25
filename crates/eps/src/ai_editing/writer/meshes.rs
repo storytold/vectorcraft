@@ -110,10 +110,14 @@ impl Writer<'_> {
         self.meshes_live && self.clip.is_none() && self.defining.is_empty()
     }
 
-    /// Would mesh `m`, which is not one of the document's own, be written here as a mesh, whole and
-    /// with room for it ([`Self::mesh_art`])?
-    pub(super) fn mesh_fits(&self, m: &GradientMesh) -> bool {
-        self.meshes_here() && self.mesh_art(NodeId(0), m).is_some_and(|a| a.record.is_some())
+    /// Is there room within the object limit for mesh `m`, which is not one of the document's own, to
+    /// be written here as a mesh, whole ([`Self::mesh_art`])? `None` when it isn't written as one here
+    /// however much room there is.
+    pub(super) fn mesh_fits(&self, m: &GradientMesh) -> Option<bool> {
+        if !self.meshes_here() {
+            return None;
+        }
+        self.mesh_art(NodeId(0), m).map(|a| a.record.is_some())
     }
 
     /// How mesh `m`, object `id`, is written as a mesh, or `None` when the reader would read it

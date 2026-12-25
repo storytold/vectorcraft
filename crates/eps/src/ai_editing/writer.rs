@@ -365,8 +365,9 @@ pub(super) struct Writer<'a> {
     member_styles: bool,
     /// A member of that group isn't written as itself: a gradient mesh, blend, envelope or symbol
     /// instance that isn't live, type that isn't type, an image that isn't an image, an object
-    /// without its live effects or a gradient that is art in the drawn look alone
-    /// ([`Self::gradients_flat`]). The group is written without the style.
+    /// without its live effects, or a gradient that is its average color in the drawn look for the
+    /// object limit or that is art in the drawn look alone ([`Self::gradients_flat`]). The group is
+    /// written without the style.
     member_lost: bool,
     /// The members without live effects of groups written with an art style that were written without
     /// their own, before baking, in the order they were ([`Self::undo_style`]).
@@ -493,9 +494,10 @@ pub(super) struct Writer<'a> {
     freeform_patches: usize,
     piece_stops: usize,
     /// How many of those gradients were written as their average color for want of room: past those
-    /// patches or stops, or past the object limit. A gradient of a group written after its art
-    /// style's drawn look counts once ([`Self::styled_object`]), and one in a definition doesn't
-    /// count.
+    /// patches or stops, or past the object limit, which in the drawn look of a group written with an
+    /// art style also costs the group the style ([`Self::member_lost`]). A gradient of a group written
+    /// after its art style's drawn look counts once ([`Self::styled_object`]), and one in a definition
+    /// doesn't count.
     gradients_flat: usize,
     /// How many of the saved document's gradient meshes are not written yet, by id, from before
     /// baking, which copies them ([`meshes::own_meshes`]), in each place one is written

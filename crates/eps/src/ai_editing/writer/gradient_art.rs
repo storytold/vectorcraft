@@ -69,12 +69,13 @@ impl Writer<'_> {
     /// back as it is or there is no room for it ([`Self::fitted_art`]).
     pub(super) fn freeform_art(&mut self, path: &PathData, rule: FillRule, g: &GradientPaint, xy: Xy) -> bool {
         let Some(mesh) = self.freeform_mesh(path.to_bezpath().bounding_box(), g).filter(|_| self.nest < MAX_NEST) else { return false };
-        if !self.mesh_fits(&mesh) {
-            if !self.has_room(patches(&mesh)) {
-                self.warn(super::OBJECT_LIMIT);
-                self.gradients_flat += 1;
+        match self.mesh_fits(&mesh) {
+            Some(true) => {}
+            Some(false) => {
+                self.flat_at_limit();
+                return false;
             }
-            return false;
+            None => return false,
         }
         let Some(left) = self.freeform_patches.checked_sub(patches(&mesh)) else {
             self.gradients_flat += 1;
@@ -203,13 +204,20 @@ impl Writer<'_> {
             n.saturating_add(own)
         });
         if self.objects.saturating_add(count) > self.max_objects {
-            self.warn(super::OBJECT_LIMIT);
-            self.gradients_flat += 1;
-            // A group's drawn look is a group more than the group written once, where this fits.
-            self.member_lost |= self.in_look && self.group_level.is_some() && self.has_room(count - 1);
+            self.flat_at_limit();
             return None;
         }
         Some(members)
+    }
+
+    /// Count a gradient written as its average color because its art passes the object limit, with the
+    /// limit's warning. In the drawn look of a group written with an art style, the group is written
+    /// without the style ([`Writer::member_lost`]): written once, it takes fewer objects, which may
+    /// leave room for the gradient's art.
+    fn flat_at_limit(&mut self) {
+        self.warn(super::OBJECT_LIMIT);
+        self.gradients_flat += 1;
+        self.member_lost |= self.in_look && self.group_level.is_some();
     }
 
     /// `members` ([`Self::fitted_art`]) as a clipping group of transparency `xy`

@@ -6067,6 +6067,93 @@ fn a_group_with_room_for_its_freeform_gradient_once_keeps_the_gradient() {
     }
 }
 
+/// The least object limit at which `doc` is written without the limit's warning.
+fn least_room(doc: &Document) -> usize {
+    let (mut short, mut enough) = (0, 1_000);
+    while enough - short > 1 {
+        let max = usize::midpoint(short, enough);
+        if export_within(doc, &opts(), max).unwrap().warnings.iter().any(|w| w == writer::OBJECT_LIMIT) {
+            short = max;
+        } else {
+            enough = max;
+        }
+    }
+    enough
+}
+
+/// A freeform gradient after type in a group with a drop shadow, in a clipping group with one, and in a
+/// group with one in another keeps its mesh at every object limit from the least with room for it once,
+/// and the outer group keeps its shadow only where all of it fits. The drawn look of type is its
+/// outlines, more objects than the type, and that of a clipping group is two objects more than the group.
+#[test]
+fn a_groups_freeform_gradient_keeps_its_mesh_at_every_object_limit_with_room_for_it_once() {
+    let build = |case: &str, effects: &[vectorcraft_doc::Effect]| {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        // A small square, whose mesh has few patches.
+        let free = freeform_square(&mut doc, Rect::new(10.0, 10.0, 18.0, 18.0));
+        let first = match case {
+            "type" => label(&mut doc, 40.0, 60.0, "Deep"),
+            "a clipping group" => clipping(&mut doc, shapes::rectangle(Rect::new(5.0, 5.0, 25.0, 25.0))),
+            _ => square(&mut doc, Rect::new(30.0, 10.0, 40.0, 20.0), LEAF),
+        };
+        let mut held = with_effects(group(&mut doc, vec![first, free], case == "a clipping group"), effects);
+        if case == "nested groups" {
+            held = with_effects(group(&mut doc, vec![held], false), effects);
+        }
+        put(&mut doc, held);
+        doc
+    };
+    for case in ["type", "a clipping group", "nested groups"] {
+        let doc = build(case, &[drop_shadow()]);
+        let (least, most) = (least_room(&build(case, &[])), least_room(&doc));
+        assert!(least < most, "{case}: {least} and {most} objects");
+        for max in least..=most {
+            let what = format!("{case}, room for {max} of {most}");
+            let out = export_within(&doc, &opts(), max).unwrap();
+            let program = shown(&out.program);
+            let back = crate::ai_alone(&out.program).unwrap().0;
+            let [held] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", back.layers) };
+            assert_eq!(held.appearance.effects.len(), usize::from(max == most), "{what}: {held:#?}");
+            assert_eq!(meshes_and_ramps(held), (1, 0), "{what}: {held:#?}");
+            assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), max != most, "{what}: {:?}", out.warnings);
+            assert_eq!(program.matches("/AI11Text :").count(), usize::from(case == "type"), "{what}");
+            if case == "nested groups" && max + 1 == most {
+                // Without its own shadow, the outer group leaves room for the inner one's.
+                assert_eq!(held.children().unwrap()[0].appearance.effects.len(), 1, "{what}: {held:#?}");
+            }
+        }
+    }
+}
+
+/// A freeform gradient whose mesh doesn't fit the object limit even once is its average color, and the
+/// group with a drop shadow that holds it is written without the shadow.
+#[test]
+fn a_group_whose_freeform_gradient_never_fits_the_object_limit_loses_its_effect() {
+    let mut doc = Document::new(200.0, 100.0);
+    let plain = square(&mut doc, Rect::new(30.0, 10.0, 40.0, 20.0), Color::BLACK);
+    let free = freeform_square(&mut doc, Rect::new(10.0, 10.0, 18.0, 18.0));
+    let held = group(&mut doc, vec![plain, free], false);
+    let mut once = doc.clone();
+    put(&mut once, held.clone());
+    put(&mut doc, with_effects(held, &[drop_shadow()]));
+    // The group with its two squares, and beside it its drawn look with both.
+    let flat = 6;
+    let least = least_room(&once);
+    assert!(flat < least, "{least} objects");
+    for max in flat..least {
+        let what = format!("room for {max} of {least}");
+        let out = export_within(&doc, &opts(), max).unwrap();
+        assert_eq!(own_styles(&shown(&out.program)), 0, "{what}");
+        for w in [writer::OBJECT_LIMIT, writer::EFFECTS, writer::GRADIENTS] {
+            assert!(out.warnings.iter().any(|x| x == w), "{what}: {w} in {:?}", out.warnings);
+        }
+        let back = crate::ai_alone(&out.program).unwrap().0;
+        let [held] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", back.layers) };
+        assert_eq!((held.appearance.effects.len(), held.children().unwrap().len()), (0, 2), "{what}: {held:#?}");
+        assert_eq!(meshes_and_ramps(held), (0, 0), "{what}: {held:#?}");
+    }
+}
+
 /// A group with a drop shadow whose opacity mask holds a freeform gradient, without room for the
 /// gradient's mesh after the group's drawn look, is written without the shadow, and the mask keeps the
 /// gradient's mesh.
