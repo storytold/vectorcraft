@@ -6,7 +6,7 @@ use super::prefs::{save_at_exit, save_tick};
 use super::single_instance;
 use super::{App, VectorcraftApp, file_access};
 #[cfg(target_os = "macos")]
-use super::{mac_window, open_documents};
+use super::{mac_apple_events, mac_window, open_documents};
 use craft::ui::runtime::env::WindowKey;
 use craft::ui::shell::{WindowDialogs, embed};
 use vectorcraft_ui_egui::application_frame::Phase;
@@ -289,6 +289,8 @@ impl App {
             }
         }
         self.app.tick(ctx);
+        #[cfg(target_os = "macos")]
+        mac_apple_events::answer();
         // A hidden window runs the control channel's commands here, without a UI pass.
         #[cfg(windows)]
         self.explorer_icons_tick(ctx);

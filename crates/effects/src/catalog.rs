@@ -439,7 +439,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.coloredPencil",
             "Colored Pencil…",
             ARTISTIC,
-            "{pencilWidth: 1..24 (4; wider bands of pencil along the edges), strokePressure: 0..15 (8; how much paper the lines hide, all of it from 9 up), paperBrightness: 0..50 (25; black paper to white)} redraws the object in crossed diagonal pencil lines of its own colors over its edges and busy areas; its flat areas stay plain gray paper. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{pencilWidth: pt 1..24 (4; wider bands of pencil along the edges), strokePressure: 0..15 (8; how much paper the lines hide, all of it from 9 up), paperBrightness: 0..50 (25; black paper to white)} redraws the object in crossed diagonal pencil lines of its own colors over its edges and busy areas; its flat areas stay plain gray paper. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"pencilWidth": 4.0, "strokePressure": 8.0, "paperBrightness": 25.0}),
         ),
         r(
