@@ -16,6 +16,7 @@ use vectorcraft_doc::{
     CharStyle, ColorMode, CompositeFont, CompositePart, CompositeParts, Document, LinkInfo, Node, NodeKind, PlacedDocument, TextObject,
     placed_document,
 };
+use vectorcraft_engine::cmd::clipboard;
 use vectorcraft_engine::{DocState, Session, waits_for_fonts};
 use vectorcraft_testkit::pdf::{PdfPage, pdf};
 use vectorcraft_testkit::wait_until;
@@ -118,6 +119,12 @@ fn settled_by_the_installed_fonts(folder: &std::path::Path) -> Vec<(&'static str
             "the fonts a document next to a Fonts folder lacks",
             Box::new(move || {
                 Session::new().execute("document.open", &json!({"path": packaged, "loadDocumentFonts": true})).unwrap();
+            }),
+        ),
+        (
+            "FreeHand type on the clipboard",
+            Box::new(|| {
+                clipboard::read_art(clipboard::FREEHAND_9, &vectorcraft_freehand::synth::repeated_paragraph("Two lines", 1)).unwrap();
             }),
         ),
         ("a placed document", Box::new(move || drop(placed_document::read(&placed, &Arc::new(type_file()))))),
