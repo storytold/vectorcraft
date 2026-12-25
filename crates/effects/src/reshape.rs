@@ -8633,6 +8633,68 @@ mod row_effect_transfer_tests {
         assert!(print(charged - 1).0.is_none(), "one object too few refuses the transfer");
     }
 
+    /// An envelope or a repeat in symbol art never knocks out its parts when its instance's fill has
+    /// a geometry or a raster effect, on the canvas and in print. The group around it keeps its
+    /// setting.
+    #[test]
+    fn an_instances_row_effects_never_make_live_art_knock_itself_out() {
+        use vectorcraft_doc::Knockout;
+        use vectorcraft_doc::color::{Color, Paint};
+        use vectorcraft_doc::live::EnvelopeKind;
+
+        let square = |id, x| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let path = shapes::rectangle(Rect::new(x, 100.0, x + 100.0, 200.0));
+            Arc::new(Node { opacity: 0.5, ..Node::path(NodeId(id), path, look) })
+        };
+        let squares = || vec![square(21, 100.0), square(22, 150.0)];
+        let envelope = NodeKind::Envelope {
+            content: squares(),
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(Affine::IDENTITY),
+            options: Default::default(),
+            fidelity: 50.0,
+            editing: false,
+        };
+        let repeat = NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(squares(), 10.0, 10.0));
+        for (what, kind) in [("envelope", envelope), ("repeat", repeat)] {
+            for (own, around) in [(Knockout::On, Knockout::Off), (Knockout::Neutral, Knockout::On)] {
+                let live = Arc::new(Node { knockout: own, ..Node::new(NodeId(20), kind.clone()) });
+                let art = Node { knockout: around, ..Node::group(NodeId(30), vec![live]) };
+                let mut doc = Document::new(500.0, 500.0);
+                doc.symbols.push(vectorcraft_doc::Symbol { name: "S".into(), art: Arc::new(art.clone()), dynamic: false });
+                for (id, params) in [("distort.transform", serde_json::json!({ "moveH": 3 })), ("stylize.dropShadow", serde_json::json!({}))] {
+                    let mut instance = Node::new(NodeId(40), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+                    let mut fill = vectorcraft_doc::FillLayer::new(Paint::None);
+                    fill.effects.push(Effect { id: id.into(), params, visible: true });
+                    instance.appearance.items.push(AppearanceItem::Fill(fill));
+
+                    let mut canvas = art.clone();
+                    add_instance_row_effects(Some(&doc), &instance, &mut canvas);
+                    let symbols = doc.symbol_boxes().quick();
+                    let transfer = InstanceEffectTransfer::new(&symbols);
+                    let mut print = art.clone();
+                    assert!(transfer.transfer_instance(&instance, &mut print, &|_| true, &|_, _, _, _| None, &HashSet::new()).is_some());
+                    for (output, art) in [("canvas", canvas), ("print", print)] {
+                        let what = format!("{what} with {own:?} in a group with {around:?}, {id}, {output}");
+                        assert_eq!(art.knockout, around, "{what}: the group keeps its setting");
+                        let drawn = &art.children().unwrap()[0];
+                        assert!(matches!(drawn.kind, NodeKind::Group { .. }), "{what}: {:?}", drawn.kind);
+                        assert_eq!(drawn.knockout, Knockout::Off, "{what}");
+                        let mut fills = 0;
+                        drawn.walk(&mut |n| {
+                            for item in n.appearance.items.iter().filter(|item| crate::paints(item)) {
+                                assert!(item.effects().iter().any(|e| e.id == id), "{what}: a fill without the effect");
+                                fills += 1;
+                            }
+                        });
+                        assert!(fills >= 2, "{what}: {fills} fills");
+                    }
+                }
+            }
+        }
+    }
+
     /// In print, the character stroke that a stretched type's outlines turn into a filled path takes
     /// the instance's stroke effects also inside a live object with geometry effects of its own.
     #[test]

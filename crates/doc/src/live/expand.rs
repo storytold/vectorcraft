@@ -1170,7 +1170,9 @@ pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
 /// [`MAX_GENERATED`] ([`Generating`]): blends of blends kept their inner blends live, and each
 /// copy expanded on its own, so step counts capped one by one multiplied. Past it, live art
 /// expands to nothing. The effects of the live objects are left out, except those inside `n` that
-/// [`Hooks::live_member`] gives as the art they draw with them.
+/// [`Hooks::live_member`] gives as the art they draw with them. When `n` itself
+/// [`draws_as_one_element`], its group has Knockout Group Off whatever its own setting, so its
+/// parts do not knock each other out in a knockout group either.
 pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
     expand_deep_drawing(n, hooks, false, true)
 }
@@ -1203,6 +1205,8 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool, enclosing: bo
         if let Some(enclosing) = hooks.in_knockout {
             let steps = matches!(n.kind, NodeKind::Blend { .. }) && n.knockout.resolve(enclosing) && crate::blend::knockout_shows(&g);
             g.knockout = if steps { crate::Knockout::On } else { crate::Knockout::Off };
+        } else if draws_as_one_element(n) {
+            g.knockout = group_knockout(n, enclosing);
         }
         g
     } else {
@@ -1755,7 +1759,8 @@ mod tests {
 
     /// A repeat that becomes a group never knocks out its copies: On becomes Off, and so does
     /// Neutral in a knockout group, in a plain group and in the contents of an envelope alike. The
-    /// groups around it keep their setting.
+    /// groups around it keep their setting. A repeat expanded without what is around it gives a
+    /// group with Off, which draws the same in any group.
     #[test]
     fn a_repeat_in_other_art_never_knocks_out_its_copies() {
         use crate::Knockout::{Neutral, Off, On};
@@ -1763,6 +1768,7 @@ mod tests {
         for (own, around, want) in [(On, Off, Off), (Neutral, Off, Neutral), (Off, Off, Off), (On, On, Off), (Neutral, On, Off)] {
             let mut repeat = Node::new(NodeId(2), NodeKind::Repeat(crate::RepeatSpec::grid(vec![Arc::new(mark.clone())], 2.0, 2.0)));
             repeat.knockout = own;
+            assert_eq!(expand_deep(&repeat, None).knockout, Off, "a repeat with {own:?} expanded on its own");
             let mut group = Node::group(NodeId(3), vec![Arc::new(repeat)]);
             group.knockout = around;
             let kind = crate::live::EnvelopeKind::Mesh {
