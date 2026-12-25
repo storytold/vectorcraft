@@ -129,6 +129,19 @@ pub enum Cursor {
     /// open end of another path selected at the press, where releasing the mouse button connects the
     /// two. The pencil with a short line rising to the right.
     PencilContinue,
+    /// Use Precise Cursors on (or Caps Lock), for the Pencil where its cursor has no badge (before a
+    /// press that draws a new path, while a stroke is drawn, and over a selected path the press would
+    /// redraw) and for the Paintbrush in every state. A cross turned 45°, so it differs at a glance
+    /// from the crosshair the Pencil's closing, continuing and straight-line cursors keep.
+    PreciseCross,
+    /// [`Cursor::PencilClose`] with Use Precise Cursors on (or Caps Lock): a crosshair with a ring.
+    PencilClosePrecise,
+    /// [`Cursor::PencilStraight`] with Use Precise Cursors on (or Caps Lock): a crosshair with a short
+    /// level line.
+    PencilStraightPrecise,
+    /// [`Cursor::PencilContinue`] with Use Precise Cursors on (or Caps Lock): a crosshair with a short
+    /// line rising to the right.
+    PencilContinuePrecise,
     /// The Paintbrush tool.
     Paintbrush,
     /// The Paintbrush tool with Alt held: releasing the mouse button with Alt still held closes
@@ -267,7 +280,11 @@ impl Cursor {
 
     /// General › Use Precise Cursors: the drawing tools' pointers (the Pen's in every state, the
     /// Anchor Point and Curvature tools', the Eyedropper's, the Slice and Blend tools', the Objects
-    /// on Path tool's, the Live Paint tools') become a plain crosshair at the hotspot.
+    /// on Path tool's, the Live Paint tools') become a plain crosshair at the hotspot. The Paintbrush's
+    /// cursors, and the Pencil's own and new-path ones, become the precise cross
+    /// ([`Cursor::PreciseCross`]). The Pencil's closing, continuing and straight-line cursors become a
+    /// crosshair that keeps their badge, which says what the release or the press will do (close the
+    /// path, carry it on, draw a straight line): the badge says nothing about where the pointer is.
     pub fn precise(self) -> Self {
         match self {
             Cursor::Pen
@@ -290,13 +307,6 @@ impl Cursor {
             | Cursor::ShapeBuilderErase
             | Cursor::Lasso
             | Cursor::MagicWand
-            | Cursor::Pencil
-            | Cursor::PencilNew
-            | Cursor::PencilClose
-            | Cursor::PencilStraight
-            | Cursor::PencilContinue
-            | Cursor::Paintbrush
-            | Cursor::PaintbrushClose
             | Cursor::BlobBrush
             | Cursor::Eraser
             | Cursor::Smooth
@@ -331,6 +341,10 @@ impl Cursor {
             | Cursor::SlideAnchor
             | Cursor::SharedEdge
             | Cursor::SmartPen => Cursor::Crosshair,
+            Cursor::Pencil | Cursor::PencilNew | Cursor::Paintbrush | Cursor::PaintbrushClose => Cursor::PreciseCross,
+            Cursor::PencilClose => Cursor::PencilClosePrecise,
+            Cursor::PencilStraight => Cursor::PencilStraightPrecise,
+            Cursor::PencilContinue => Cursor::PencilContinuePrecise,
             c => c,
         }
     }

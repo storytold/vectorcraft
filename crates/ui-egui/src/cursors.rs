@@ -22,6 +22,9 @@ pub static CURSOR_ICONS: AppIcons = AppIcons::new(
         ("cursor-loaded-text-link", include_bytes!("../../../assets/cursors/cursor-loaded-text-link.svg")),
         ("cursor-mark-bracket", include_bytes!("../../../assets/cursors/cursor-mark-bracket.svg")),
         ("cursor-mark-edge", include_bytes!("../../../assets/cursors/cursor-mark-edge.svg")),
+        ("cursor-mark-line-level", include_bytes!("../../../assets/cursors/cursor-mark-line-level.svg")),
+        ("cursor-mark-line-rising", include_bytes!("../../../assets/cursors/cursor-mark-line-rising.svg")),
+        ("cursor-mark-ring", include_bytes!("../../../assets/cursors/cursor-mark-ring.svg")),
         ("cursor-magic-wand", include_bytes!("../../../assets/cursors/cursor-magic-wand.svg")),
         ("cursor-mark-square", include_bytes!("../../../assets/cursors/cursor-mark-square.svg")),
         ("cursor-move", include_bytes!("../../../assets/cursors/cursor-move.svg")),
@@ -39,6 +42,7 @@ pub static CURSOR_ICONS: AppIcons = AppIcons::new(
         ("cursor-pencil-continue", include_bytes!("../../../assets/cursors/cursor-pencil-continue.svg")),
         ("cursor-pencil-new", include_bytes!("../../../assets/cursors/cursor-pencil-new.svg")),
         ("cursor-pencil-straight", include_bytes!("../../../assets/cursors/cursor-pencil-straight.svg")),
+        ("cursor-precise-cross", include_bytes!("../../../assets/cursors/cursor-precise-cross.svg")),
         ("cursor-puppet-pin", include_bytes!("../../../assets/cursors/cursor-puppet-pin.svg")),
         ("cursor-reshape-segment", include_bytes!("../../../assets/cursors/cursor-reshape-segment.svg")),
         ("cursor-resize-h", include_bytes!("../../../assets/cursors/cursor-resize-h.svg")),
@@ -69,6 +73,8 @@ const WAND_TIP: Vec2 = Vec2::new(2.5, 2.5);
 const ROPE_END: Vec2 = Vec2::new(4.52, 20.65);
 /// Where the scissors' blades cross.
 const BLADES_CROSS: Vec2 = Vec2::new(9.5, 9.5);
+/// The middle of the box, where the precise cross meets.
+const CENTRE: Vec2 = Vec2::new(12.0, 12.0);
 /// The middle of the Anchor Point caret's square.
 const CARET: Vec2 = Vec2::new(12.0, 6.0);
 /// The blade's point of the knife, at the box's upper right.
@@ -179,6 +185,11 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
         Cursor::PencilClose => tool("cursor-pencil-close", HELD_TIP, None),
         Cursor::PencilStraight => tool("cursor-pencil-straight", HELD_TIP, None),
         Cursor::PencilContinue => tool("cursor-pencil-continue", HELD_TIP, None),
+        // Use Precise Cursors: the crosshair, with the badge that says what the release or the press will do.
+        Cursor::PencilClosePrecise => marked(Crosshair, "cursor-mark-ring"),
+        Cursor::PencilStraightPrecise => marked(Crosshair, "cursor-mark-line-level"),
+        Cursor::PencilContinuePrecise => marked(Crosshair, "cursor-mark-line-rising"),
+        Cursor::PreciseCross => tool("cursor-precise-cross", CENTRE, None),
         Cursor::Paintbrush => tool("cursor-paintbrush", HELD_TIP, None),
         Cursor::PaintbrushClose => tool("cursor-paintbrush-close", HELD_TIP, None),
         Cursor::Smooth => tool("cursor-smooth", HELD_TIP, None),
@@ -302,7 +313,7 @@ pub(crate) fn trimmed_image(image: &egui::CustomCursorImage) -> Option<egui::Cus
 
 /// The cursors the tools show on the canvas.
 #[cfg(test)]
-const GLYPHS: [Cursor; 102] = [
+const GLYPHS: [Cursor; 106] = [
     Cursor::Hand,
     Cursor::HandGrab,
     Cursor::ZoomIn,
@@ -363,6 +374,10 @@ const GLYPHS: [Cursor; 102] = [
     Cursor::PencilClose,
     Cursor::PencilStraight,
     Cursor::PencilContinue,
+    Cursor::PencilClosePrecise,
+    Cursor::PencilStraightPrecise,
+    Cursor::PencilContinuePrecise,
+    Cursor::PreciseCross,
     Cursor::Paintbrush,
     Cursor::PaintbrushClose,
     Cursor::BlobBrush,

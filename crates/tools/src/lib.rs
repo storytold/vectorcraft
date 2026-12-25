@@ -1164,15 +1164,24 @@ mod cursor_tests {
             ("mesh", Cursor::MeshAdd),
         ] {
             assert_eq!(cursor_of(id), c, "{id}");
-            assert_eq!(c.precise(), Cursor::Crosshair, "{id}");
+            let precise = if id == "paintbrush" { Cursor::PreciseCross } else { Cursor::Crosshair };
+            assert_eq!(c.precise(), precise, "{id}");
         }
         // Away from a selected path the Pencil shows its new-path cursor, drawn with a star.
         assert_eq!(cursor_at("pencil", &d, away), Cursor::PencilNew);
-        // Its badged cursors too: Use Precise Cursors shows the plain crosshair.
-        for c in [Cursor::PencilNew, Cursor::PencilClose, Cursor::PencilStraight, Cursor::PencilContinue, Cursor::PaintbrushClose] {
-            assert_eq!(c.precise(), Cursor::Crosshair, "{c:?}");
+        // Use Precise Cursors shows the precise cross for the Pencil's own and new-path cursors and for
+        // the Paintbrush's closing one; the Pencil's closing, continuing and straight-line ones become a
+        // crosshair that keeps their badge.
+        for c in [Cursor::Pencil, Cursor::PencilNew, Cursor::PaintbrushClose] {
+            assert_eq!(c.precise(), Cursor::PreciseCross, "{c:?}");
         }
-        assert_eq!(Cursor::Pencil.precise(), Cursor::Crosshair);
+        for (c, precise) in [
+            (Cursor::PencilClose, Cursor::PencilClosePrecise),
+            (Cursor::PencilContinue, Cursor::PencilContinuePrecise),
+            (Cursor::PencilStraight, Cursor::PencilStraightPrecise),
+        ] {
+            assert_eq!(c.precise(), precise, "{c:?}");
+        }
         // The Objects on Path tool over a path it can attach to: a badged crosshair otherwise.
         assert_eq!(Cursor::ObjectsOnPath.precise(), Cursor::Crosshair);
     }
