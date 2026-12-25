@@ -1757,10 +1757,23 @@ fn the_light_in_a_distorted_repeater_is_rounded_once() {
     assert!(lights.iter().all(|light| light == "topLeft"), "{lights:?}");
 }
 
-/// A 3D effect on a live object other than a blend draws nothing on its own, so the art of that
-/// object in a group has only its geometry effects applied.
+/// An Intertwine draws flat with a 3D effect, so its art in a group is without the effect.
 #[test]
 fn a_3d_effect_on_a_live_member_that_draws_flat_is_left_out() {
+    let woven = Node::new(NodeId(20), NodeKind::Intertwine { children: vec![Arc::new(square_at_100())] });
+    let member = with_effect(woven, effect(crate::solids::EXTRUDE, serde_json::json!({})));
+    let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), effect("distort.transform", serde_json::json!({"moveH": 50})));
+    let art = evaluate_container(None, &g).unwrap();
+    let member = &art.children().unwrap()[0];
+    assert!(member.appearance.effects.is_empty(), "{:?}", member.appearance.effects);
+    let w = member.geometric_bounds().unwrap().width();
+    assert!((w - 100.0).abs() < 0.1, "{w}");
+}
+
+/// An envelope or a repeat in a group keeps its 3D effect, with its other effects in their order, on
+/// the group of its art, as a blend does.
+#[test]
+fn an_envelope_and_a_repeat_in_a_group_keep_their_3d_effects() {
     let solid = || effect(crate::solids::EXTRUDE, serde_json::json!({}));
     let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(square_at_100())], 0.0, 0.0);
     if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
@@ -1776,14 +1789,51 @@ fn a_3d_effect_on_a_live_member_that_draws_flat_is_left_out() {
         editing: false,
     };
     for (what, kind) in [("repeat", NodeKind::Repeat(grid)), ("envelope", envelope)] {
-        for (own, width) in [(vec![solid()], 100.0), (vec![solid(), scaled(50.0)], 50.0)] {
+        for own in [vec![solid()], vec![solid(), scaled(50.0)], vec![scaled(50.0), solid()]] {
+            let expected: Vec<String> = own.iter().map(|e| e.id.clone()).collect();
             let member = own.into_iter().fold(Node::new(NodeId(20), kind.clone()), with_effect);
             let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), effect("distort.transform", serde_json::json!({"moveH": 50})));
             let art = evaluate_container(None, &g).unwrap();
             let member = &art.children().unwrap()[0];
-            assert!(member.appearance.effects.is_empty(), "{what}: {:?}", member.appearance.effects);
-            let w = member.geometric_bounds().unwrap().width();
-            assert!((w - width).abs() < 0.1, "{what}: {w}");
+            assert!(matches!(member.kind, NodeKind::Group { .. }), "{what}: {:?}", member.kind);
+            let kept: Vec<String> = member.appearance.effects.iter().map(|e| e.id.clone()).collect();
+            assert_eq!(kept, expected, "{what}");
+        }
+    }
+}
+
+/// The solids of a live object in a group with a geometry effect show through each other whatever
+/// the Knockout Group of the object, as on the object alone. Without a 3D effect the art keeps the
+/// setting.
+#[test]
+fn a_live_members_solids_never_knock_each_other_out() {
+    use vectorcraft_doc::Knockout;
+    let grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(square_at_100())], -50.0, -50.0);
+    let envelope = NodeKind::Envelope {
+        content: vec![Arc::new(square_at_100())],
+        kind: Box::new(vectorcraft_doc::live::EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+        options: Default::default(),
+        fidelity: 0.0,
+        editing: false,
+    };
+    let mut front = square_at_100();
+    front.opacity = 0.5;
+    let blend = NodeKind::Blend { children: vec![Arc::new(square_at_100()), Arc::new(front)], spec: Default::default() };
+    let knockout = |kind: &NodeKind, own: Effect, set: Knockout| {
+        let mut member = with_effect(Node::new(NodeId(20), kind.clone()), own);
+        member.knockout = set;
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), effect("distort.transform", serde_json::json!({"moveH": 50})));
+        evaluate_container(None, &g).unwrap().children().unwrap()[0].knockout
+    };
+    for (what, kind) in [("repeat", NodeKind::Repeat(grid)), ("envelope", envelope), ("blend", blend)] {
+        for id in [crate::solids::EXTRUDE, crate::REVOLVE] {
+            for set in [Knockout::On, Knockout::Neutral] {
+                assert_eq!(knockout(&kind, effect(id, serde_json::json!({})), set), Knockout::Off, "{id} on the {what}, {set:?}");
+            }
+        }
+        if what != "blend" {
+            assert_eq!(knockout(&kind, scaled(50.0), Knockout::On), Knockout::On, "{what}");
         }
     }
 }
