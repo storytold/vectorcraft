@@ -1456,7 +1456,8 @@ undo step:
 - `threads` links type frames, `patterns` and `symbols` add or replace definitions the objects use, and `images` adds
   image data. To give an image object other data, also `replace` it with the new content key as its `key`.
 - What a patch sends is kept within the ranges a file's is: type values out of range are put back in it, and tags
-  and opacity-mask art whose ids are missing or taken get ids of their own.
+  and opacity-mask art whose ids are missing or taken get ids of their own. Ruler guides in the art of a symbol or
+  pattern are left out, as they are when a file is opened.
 
 Every patch names the document its client's copy came from: `uid`, `revision` and `identity`, as `document.inspect`
 returns them, and each patch's reply returns them for the next one. A patch from another document, or from before
@@ -8895,9 +8896,13 @@ already walks Image Trace. Short agent entry points:
   `symbol.edit {id?, ids?, name?, x?, y?, artboard?, viewCenter?}` (symbol editing mode: the symbol's art on a temporary
   isolated layer, where the instance `id` shows it or centered on (x, y), by default on the center of artboard
   `artboard`, the active one the app passes, or in a document without artboards on `viewCenter`, the view's center the
-  app passes; every instance follows each edit and stays linked; while another symbol is edited, that edit ends first,
+  app passes; every instance follows each edit and stays linked; ruler guides on that layer and on its sublayers are not
+  part of the symbol, and they stay in the document when the mode ends; while another symbol is edited, that edit ends first,
   and a call that fails leaves it open), `symbol.exitEditing`
-  (leaves the mode; without an edit it adds no undo step), `symbol.duplicate`,
+  (leaves the mode; with nothing changed since the mode was entered it adds no undo step; it keeps ruler guides changed or
+  reordered since then, also in the undo group or batch that entered the mode, and is then an undo step of its own; in an
+  open undo group or a batch it is part of that group's or batch's step instead, and undoing that step takes back
+  everything in it, the changes to the guides included), `symbol.duplicate`,
   `symbol.selectInstances {name}`, `symbol.delete {name | names, expandInstances?}` (`names` deletes several in one
   undo step). `symbol.new` and `symbol.duplicate {name, newName?}` trim the white space around the
   name they are given, as `symbol.options` trims `newName`; a blank one gives "New Symbol" or "<name> copy".
@@ -25519,10 +25524,13 @@ effect outlines each character's fill by that character's own stroke, or a 1 pt 
 the fill does not reach the edge of an area that a wider stroke of the type object gives.
 When a clip group is itself inside a clipping path, its own clipping path gives only a region: the fill and strokes of
 that path do not paint, and Expand does not separate them.
-There is one exception to Distort Pattern Fills, in clipping paths and in other art. A composite print that flattens
-transparency with `advanced.overprints` set to `simulate` keeps the tiles straight in the envelopes inside a symbol's
-art, for an instance that has geometry or raster effects on its fill or stroke and shows type with overprinting
-characters. An envelope around the instance bends its tiles in that print too.
+There is one exception to Distort Pattern Fills, in clipping paths and in other art: the envelopes inside a symbol's
+art, for an instance that has geometry or raster effects on its fill or stroke. The canvas and the exports keep the
+pattern tiles there straight. A composite print that flattens transparency with `advanced.overprints` set to `simulate`
+bends them when the instance shows type with overprinting characters. An envelope around the instance bends its tiles
+on the canvas and in print. A pattern fill whose tiles would take more than 250,000 positions does not bend: it stays
+a pattern fill. EPS, version 7 `.ai`, EMF, WMF and PICT files leave a pattern fill out, in an envelope or not, when the
+part they write takes more than that many positions.
 Type's strokes (its characters'
 and those on its own appearance) don't bend, with Distort Appearance or without: they paint along the bent glyph
 outlines at their own weight, as `.ai` files draw type in an envelope, so a squeezed or stretched envelope keeps them

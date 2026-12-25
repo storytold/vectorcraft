@@ -678,6 +678,15 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
         let paint = first.clip_paint();
         Some(without_clip_region(node.clone(), paint.background.map(Arc::new), paint.stroke.map(Arc::new)))
     };
+    // Tiles are copies of the swatch's art, charged before they are made, as placed symbols are. The
+    // tiles of a fill are marked, so that they take the instance's effects as one fill. Art whose
+    // shapes something else takes keeps its pattern fills.
+    let tiles = |name: &str, xf: Affine, region: Rect| {
+        if PathShapes::on() {
+            return None;
+        }
+        transfer.doc?.pattern(name)?.instances_in_for_warp_reserving(xf, region, charge)
+    };
     // Distort Appearance bakes strokes and geometry effects as ordinary evaluation does. The
     // envelope charges each baked or separated node before it maps it.
     let _marked = MarkedStrokes::enter();
@@ -687,6 +696,8 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
             enter_member: Some(&enter_member),
             outline_at_depth: Some(DepthOutliner::new(&outline)),
             separate_clip: Some(&separate_type_clip),
+            pattern: Some(&tiles),
+            mark_pattern_tiles: true,
             symbols: transfer.doc,
             reserve: Some(&charge),
             ..h
@@ -865,6 +876,10 @@ fn add_row_effects(outer: &str, n: &mut Node, fill: &[Effect], stroke: &[Effect]
             *n = art;
             evaluated_on_canvas = transfer.print.is_none();
         }
+        _ if n.extras().pattern_tiles => {
+            let row = if n.extras().outlined_text_stroke { stroke } else { fill };
+            return add_pattern_row_effects(transfer.doc, n, row, transfer.print.map(|(_, reserve, _)| reserve));
+        }
         _ => {}
     }
     let outlined_stroke = n.extras().outlined_text_stroke;
@@ -915,6 +930,69 @@ fn clear_stroke_marks(n: &mut Node) {
     for c in n.children_mut().into_iter().flatten() {
         clear_stroke_marks(Arc::make_mut(c));
     }
+}
+
+/// The objects of `n` and its opacity masks, with the copies that visible Transform effects on `n` and
+/// on the visible objects in it make of them.
+fn count_with_copies(n: &Node) -> usize {
+    let members = n.children().into_iter().flatten();
+    let own = members.clone().fold(n.count_with_masks(), |nodes, c| nodes.saturating_sub(c.count_with_masks()));
+    let nodes = members.fold(own, |nodes, c| nodes.saturating_add(if c.visible { count_with_copies(c) } else { c.count_with_masks() }));
+    n.appearance.effects.iter().filter(|e| e.visible && e.id == "distort.transform").fold(nodes, |nodes, e| {
+        let copies = crate::distort::transform_map(Rect::ZERO, &merged_params(&e.id, &e.params), 0).1;
+        nodes.saturating_mul(copies.saturating_add(1))
+    })
+}
+
+/// Add the effects of `row` to `n`, the bent tiles of a pattern fill, in order: Transform and
+/// raster effects act on the tiles together, while other geometry effects reshape the clipping
+/// paths alone. The tiles are paths, so Transform Objects moves them, as it moves other bent art,
+/// and Transform Patterns does not. Pending Transforms, and those of the art in the tiles, are charged
+/// to the print limit before they are evaluated to keep the effect order. `false` when `reserve`
+/// refuses.
+fn add_pattern_row_effects(doc: Option<&Document>, n: &mut Node, row: &[Effect], reserve: Option<ReserveArtwork<'_>>) -> bool {
+    // Raster effects before a copying Transform can leave a plain group of clip groups.
+    fn add_to_clips(n: &mut Node, e: &Effect) {
+        match &mut n.kind {
+            NodeKind::Group { children, clip: true } => {
+                if let Some(clip) = children.first_mut() {
+                    // Clip outline evaluation applies geometry to a clipping group of copies too.
+                    Arc::make_mut(clip).appearance.effects.push(e.clone());
+                }
+            }
+            NodeKind::Group { children, clip: false } => {
+                for c in children {
+                    add_to_clips(Arc::make_mut(c), e);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for e in row {
+        if is_geometry(&e.id) && e.id != "distort.transform" {
+            // Evaluate pending Transforms before a visible geometry effect reshapes the clips,
+            // so a copy's scale does not change the later effect's dimensions.
+            if e.visible && n.appearance.effects.iter().any(|fx| fx.visible && fx.id == "distort.transform") {
+                let nodes = count_with_copies(n);
+                if reserve.is_some_and(|reserve| !reserve(nodes)) {
+                    return false;
+                }
+                if let Some(art) = crate::group::evaluate_container(doc, n) {
+                    // Charge what other effects of the art in the tiles add, too.
+                    let more = art.count_with_masks().saturating_sub(nodes);
+                    if more > 0 && reserve.is_some_and(|reserve| !reserve(more)) {
+                        return false;
+                    }
+                    *n = art;
+                }
+            }
+            add_to_clips(n, e);
+            continue;
+        }
+        n.appearance.effects.push(e.clone());
+    }
+    true
 }
 
 /// Add `fill` to the effects of symbol instance `n`'s active fill and `stroke` to those of its
@@ -9510,6 +9588,85 @@ mod row_effect_transfer_tests {
     use super::*;
 
     #[test]
+    fn pattern_row_geometry_respects_transform_order() {
+        use craft_geom::Shape;
+        use serde_json::json;
+
+        let mut clip = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default());
+        if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+            *clipping = true;
+        }
+        let tile = Node::path(NodeId(3), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), Appearance::default_art());
+        let mut group = Node::new(NodeId(1), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(tile)], clip: true });
+        group.extras_mut().pattern_tiles = true;
+        let scale = Effect { id: "distort.transform".into(), params: json!({"scaleH": 200, "scaleV": 200}), visible: true };
+        let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true };
+        for (row, width) in [([scale.clone(), offset.clone()], 100.0 * 2.0 + 4.0), ([offset.clone(), scale.clone()], (100.0 + 4.0) * 2.0)] {
+            let mut art = group.clone();
+            assert!(add_pattern_row_effects(None, &mut art, &row, None));
+            let art = crate::group::evaluate_container(None, &art).unwrap_or(art);
+            assert!(art.extras().pattern_tiles);
+            let NodeKind::Group { children, clip: true } = &art.kind else { panic!("expected a clip group") };
+            assert_eq!(children.len(), 2);
+            let region = crate::clip_outline(&children[0]).unwrap().0.bounding_box();
+            assert!((region.width() - width).abs() < 0.5, "{region:?}, expected width {width}");
+            let tile_width = children[1].geometric_bounds().unwrap().width();
+            assert!((tile_width - 40.0).abs() < 0.5, "tile width {tile_width}");
+        }
+
+        let copies = Effect { params: json!({"scaleH": 200, "scaleV": 200, "copies": 1, "moveH": 500}), ..scale };
+        let row = [copies, offset];
+        let mut hidden = group.clone();
+        let hidden_row = [row[0].clone(), Effect { visible: false, ..row[1].clone() }];
+        assert!(add_pattern_row_effects(None, &mut hidden, &hidden_row, Some(&|_| false)));
+        assert!(geometry_makes_copies(&hidden.appearance.effects));
+        for raster in [false, true] {
+            let mut art = group.clone();
+            if raster {
+                art.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+            }
+            let mut refused = art.clone();
+            let reserve = |nodes| {
+                assert_eq!(nodes, group.count_with_masks() * 2);
+                false
+            };
+            assert!(!add_pattern_row_effects(None, &mut refused, &row, Some(&reserve)));
+            assert!(add_pattern_row_effects(None, &mut art, &row, None));
+            let art = crate::group::evaluate_container(None, &art).unwrap_or(art);
+            let mut widths = vec![];
+            art.walk(&mut |n| {
+                if let NodeKind::Group { children, clip: true } = &n.kind {
+                    let region = crate::clip_outline(&children[0]).unwrap().0;
+                    for subpath in PathData::from_bezpath(&region).subpaths {
+                        widths.push(PathData::single(subpath).to_bezpath().bounding_box().width());
+                    }
+                }
+            });
+            widths.sort_by(f64::total_cmp);
+            assert_eq!(widths.len(), 2, "{widths:?}");
+            for (width, expected) in widths.into_iter().zip([104.0, 204.0]) {
+                assert!((width - expected).abs() < 0.5, "{width}, expected {expected}");
+            }
+        }
+
+        // The copies that an effect of a tile's own makes are charged before they are made.
+        let mut copying = group.clone();
+        let spread = Effect { id: "distort.transform".into(), params: json!({"copies": 3, "moveH": 40}), visible: true };
+        Arc::make_mut(&mut copying.children_mut().unwrap()[1]).appearance.effects.push(spread);
+        let moved = [Effect { params: json!({"moveH": 5}), ..row[0].clone() }, row[1].clone()];
+        let nodes = group.count_with_masks();
+        for (mut art, copies) in [(group, 0), (copying, 3)] {
+            let charged = Cell::new(0);
+            let reserve = |more: usize| {
+                charged.set(charged.get() + more);
+                charged.get() <= nodes
+            };
+            assert_eq!(add_pattern_row_effects(None, &mut art, &moved, Some(&reserve)), copies == 0);
+            assert_eq!(charged.get(), nodes + copies);
+        }
+    }
+
+    #[test]
     fn print_outline_refuses_run_paths_before_placing_later_inline_art() {
         use vectorcraft_doc::{CharStyle, InlineArt, Symbol, TextRun};
 
@@ -9672,8 +9829,9 @@ mod row_effect_transfer_tests {
     }
 
     /// The stroke that an envelope with Distort Appearance in symbol art outlines takes the
-    /// instance's stroke effects, not its fill effects, and its pattern fill takes the fill effects
-    /// as one fill, on the canvas and in print.
+    /// instance's stroke effects, not its fill effects, on the canvas and in print. Its pattern fill
+    /// takes the fill effects as one fill: a pattern on the canvas, and the group of its bent tiles
+    /// in print.
     #[test]
     fn strokes_an_envelope_outlines_take_the_instances_stroke_effects() {
         use vectorcraft_doc::color::{Color, Paint};
@@ -9714,13 +9872,18 @@ mod row_effect_transfer_tests {
         let outline = |_: &Node, _: usize, _: usize, _: bool| None;
         let mut print = art;
         assert!(transfer.transfer_instance(&instance, &mut print, &|_| true, &outline, &HashSet::new()).is_some());
-        for (what, art) in [("canvas", canvas), ("print", print)] {
-            // Whether each painted row is a fill with a pattern, a plain fill or a stroke, and the
-            // moves of its effects.
+        let printed = vec![("tiles", vec![3.0]), ("fill", vec![]), ("fill", vec![7.0])];
+        for (what, art, expected) in [("canvas", canvas, vec![("pattern", vec![3.0]), ("fill", vec![7.0])]), ("print", print, printed)] {
+            // Whether each painted row is a fill with a pattern, a plain fill or a stroke, or a
+            // group of tiles, and the moves of its effects.
             let mut rows = vec![];
+            let moves = |effects: &[Effect]| effects.iter().filter_map(|e| e.params["moveH"].as_f64()).collect::<Vec<f64>>();
             art.walk(&mut |n| {
+                if n.extras().pattern_tiles {
+                    rows.push(("tiles", moves(&n.appearance.effects)));
+                }
                 for item in n.appearance.items.iter().filter(|item| crate::paints(item)) {
-                    let by: Vec<f64> = item.effects().iter().filter_map(|e| e.params["moveH"].as_f64()).collect();
+                    let by = moves(item.effects());
                     let kind = match item {
                         AppearanceItem::Fill(f) if matches!(f.paint, Paint::Pattern { .. }) => "pattern",
                         AppearanceItem::Fill(_) => "fill",
@@ -9729,7 +9892,7 @@ mod row_effect_transfer_tests {
                     rows.push((kind, by));
                 }
             });
-            assert_eq!(rows, [("pattern", vec![3.0]), ("fill", vec![7.0])], "{what}: the fill, then the outlined stroke");
+            assert_eq!(rows, expected, "{what}: the fill, then the outlined stroke");
         }
     }
 
