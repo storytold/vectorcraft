@@ -549,6 +549,58 @@ fn an_export_places_the_moved_image_of_one_fill_over_the_other() {
     assert_eq!(ids.len(), 3);
 }
 
+/// PDF export, SVG export and Expand Appearance place the turned image of a fill's own Rasterize effect
+/// where they do without `imagesAround` and `movesArt`, params that no command sets, on its Transform
+/// effect and on a hidden one of the object.
+#[test]
+fn params_in_a_file_do_not_change_an_exported_image() {
+    let made = |extra: &[(&str, Value)]| {
+        let mut s = session();
+        let r = red_rectangle(&mut s);
+        s.execute("paint.setStroke", &json!({"none": true, "ids": [r.0]})).unwrap();
+        s.edit("Turn the image of the fill", |d, _| {
+            let n = d.node_mut(r).unwrap();
+            let effect = |id: &str, params: Value, visible| vectorcraft_doc::Effect { id: id.into(), params, visible };
+            let mut turn = json!({"rotate": 30});
+            for (key, value) in extra {
+                turn[*key] = value.clone();
+            }
+            let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white"});
+            let fill = n.appearance.items.iter_mut().find(|i| i.is_fill()).unwrap();
+            fill.effects_mut().extend([effect("rasterize", raster, true), effect("distort.transform", turn.clone(), true)]);
+            n.appearance.effects.push(effect("distort.transform", turn, false));
+            Ok(())
+        })
+        .unwrap();
+        let image = |d: &Document, n: &vectorcraft_doc::Node| {
+            // Exports keep the object as a group around the image.
+            let n = match &n.kind {
+                NodeKind::Group { children, clip: false } if children.len() == 1 => &*children[0],
+                _ => n,
+            };
+            let (w, h, xf, png, _) = rasterized(d, n);
+            (w, h, xf.as_coeffs(), png)
+        };
+        let source = &s.doc().unwrap().doc;
+        let mut images = vec![];
+        for flat in [crate::flatten_raster_effects(source), crate::cmd::rasterfx::flatten_pixel_effects(source)] {
+            let flat = flat.unwrap();
+            images.push(image(&flat, &flat.layers[0].children().unwrap()[0]));
+        }
+        s.execute("effect.expandAppearance", &json!({"ids": [r.0]})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        images.push(image(d, d.node(r).unwrap()));
+        images
+    };
+    let plain = made(&[]);
+    let turn = plain[0].2[1].atan2(plain[0].2[0]).to_degrees();
+    assert!((turn + 30.0).abs() < 1e-6, "{turn}");
+    for around in [json!([0, 0]), json!([u64::MAX, u64::MAX])] {
+        let marked = made(&[("imagesAround", around.clone()), ("movesArt", json!(true))]);
+        assert!(marked == plain, "{around}: the same images in the same places");
+    }
+}
+
 /// PDF export and Expand Appearance keep the image that Rasterize makes of type or an image when a
 /// Transform effect follows it, and place it where the canvas draws it: turned about the center of
 /// the art.

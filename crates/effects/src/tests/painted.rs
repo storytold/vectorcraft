@@ -112,8 +112,8 @@ fn an_image_with_a_painted_effect_has_no_places_for_its_rasterize_image() {
         fill.effects = on_fill;
         fill.visible = shown;
         image.appearance.items = vec![vectorcraft_doc::AppearanceItem::Fill(fill)];
-        image.appearance.effects = crate::staged_effects(&effects, &[at], image.id.0);
-        crate::art_stage_maps(Some(&doc), &image, &effects, &[at]).map(|maps| maps.len())
+        image.appearance.effects = effects;
+        crate::art_stage_maps(Some(&doc), &crate::staged(&image, &[at]), &image, &[at]).map(|maps| maps.len())
     };
     assert_eq!(places(vec![], vec![], true), Some(1));
     assert_eq!(places(vec![painting()], vec![], true), None, "its own");

@@ -833,7 +833,7 @@ fn rasterize_effect_art(d: &Document, n: &Node) -> Option<(Node, effects::Raster
     let mut whole = effect_source(n);
     if !before.is_empty() {
         // The limits on placed images count this effect, so they apply before it is taken out.
-        whole.appearance.effects = effects::staged_effects(&whole.appearance.effects, &[], n.id.0);
+        whole = effects::staged(&whole, &[]);
     }
     whole.appearance.effects.remove(at);
     if !before.is_empty() && vectorcraft_render::rasterize_stage(d, &whole).is_none() {
@@ -1412,7 +1412,7 @@ fn staged_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> 
 /// image the Transform effects after it move ([`effects::rasterize_stage`]), with or without raster
 /// effects after those ([`effects::placed_image_group`])?
 fn holds_stage(n: &Node) -> bool {
-    effects::rasterize_stage(&n.appearance.effects, n.id.0).is_some()
+    effects::rasterize_stage(n).is_some()
         || effects::placed_image_group(n).is_some()
         || n.type_path_shape().is_some_and(|shape| holds_stage(&shape))
         || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && holds_stage(&m.art))

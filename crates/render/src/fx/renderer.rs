@@ -738,7 +738,7 @@ impl Renderer {
     /// (then `true` in the third place: the stage is kept, and so are its caches).
     fn rasterize_stage_of(&mut self, f: &Frame, n: &Node, owner: Option<Arc<Node>>) -> Option<(Arc<Node>, Arc<[Affine]>, bool)> {
         // Checked first: this runs for every path with effects drawn.
-        effects::rasterize_stage(&n.appearance.effects, n.id.0)?;
+        effects::rasterize_stage(n)?;
         let Some(owner) = owner else {
             return rasterize_stage(f.symbols.document(), n).map(|(stage, maps)| (Arc::new(stage), maps.into(), false));
         };

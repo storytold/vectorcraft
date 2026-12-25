@@ -23,6 +23,24 @@ fn fx(id: &str, params: Value) -> Effect {
     Effect { id: id.into(), params, visible: true }
 }
 
+/// A path with the id `id` and the effects `effects`.
+fn listed(effects: &[Effect], id: u64) -> Node {
+    let mut n = Node::path(vectorcraft_doc::NodeId(id), square(), vectorcraft_doc::Appearance::default_art());
+    n.appearance.effects = effects.to_vec();
+    n
+}
+
+/// [`crate::rasterize_stage`] of an object with the id `id` and the effects `effects`.
+fn stage_of(effects: &[Effect], id: u64) -> Option<Vec<usize>> {
+    crate::rasterize_stage(&listed(effects, id))
+}
+
+/// [`crate::stage_maps`] of an object with the id `id` and the effects `effects`, whose geometry
+/// `geometry` makes.
+fn places_of(effects: &[Effect], at: &[usize], geometry: &dyn Fn(&[Effect]) -> (PathData, Carry), id: u64) -> Option<Vec<Affine>> {
+    crate::stage_maps(&listed(effects, id), at, geometry)
+}
+
 /// Every image under `n`, in document order (its placement's x).
 fn image_xs(n: &Node, out: &mut Vec<f64>) {
     if let NodeKind::Image(im) = &n.kind {

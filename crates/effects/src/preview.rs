@@ -72,7 +72,7 @@ use crate::{
     copies_carry_raster, crop_marks_art, evaluate_container, expanded_live_group, expanded_live_group_charged, has_adjustment,
     has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry, has_pathfinder,
     has_revolve, has_solid, has_transform_art, is_pathfinder, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints,
-    placed_image_group, raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, stage_maps, staged_effects,
+    placed_image_group, raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, stage_maps, staged,
     without_clipped_raster,
 };
 
@@ -2418,11 +2418,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
 
     /// See [`Self::raster_stage`]. The stage of a node that places share is shared as well.
     fn make_raster_stage(&self, n: &Node) -> Option<RasterStage> {
-        let at = rasterize_stage(&n.appearance.effects, n.id.0)?;
+        let at = rasterize_stage(n)?;
         #[cfg(test)]
         STAGES_MADE.set(STAGES_MADE.get() + 1);
-        let mut stage = n.clone();
-        stage.appearance.effects = staged_effects(&n.appearance.effects, &at, n.id.0);
+        let stage = staged(n, &at);
         if self.projects(&stage) || has_crop_marks(&stage) || has_halftone(&stage) || has_adjustment(&stage) {
             return None;
         }
@@ -2438,9 +2437,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
             Some((path, _)) => {
                 let ctx = GeomContext { doc, ..GeomContext::of(&stage) };
                 let geometry = |fx: &[vectorcraft_doc::Effect]| apply_geometry_carrying(fx, &path, path.bounds().unwrap_or_default(), &ctx);
-                stage_maps(&n.appearance.effects, &at, &geometry, n.id.0)?
+                stage_maps(n, &at, &geometry)?
             }
-            None => art_stage_maps(doc, &stage, &n.appearance.effects, &at)?,
+            None => art_stage_maps(doc, &stage, n, &at)?,
         };
         maps.retain(|m| m.determinant().is_finite() && m.determinant().abs() > 1e-12);
         Some(RasterStage { node: stage, maps })

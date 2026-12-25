@@ -27,7 +27,7 @@ use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::placed_document::FileArt;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, ImageObject, InlineBounds, InlinePlacement, Node, NodeId, NodeKind, ObjectAttributes,
+    Appearance, AppearanceItem, Document, Effect, ImageMarks, ImageObject, InlineBounds, InlinePlacement, Node, NodeId, NodeKind, ObjectAttributes,
     PerspectiveAttachment, SymbolBoxes, TextObject,
 };
 
@@ -4246,15 +4246,15 @@ fn measured_art(doc: Option<&Document>, n: &Node, fx: &[Effect]) -> (PathData, c
     (letters.unwrap_or_else(|| paths(&art)), carry)
 }
 
-/// The places that the Transform effects at `at` of `effects` put the Rasterize image of type or an
-/// image in ([`crate::stage_maps`]). `stage` is the object with those effects hidden
-/// ([`crate::staged_effects`]). `None` for any other object, for one in perspective or drawn through
-/// other art ([`places_no_image`]), and when its art is empty.
-pub fn art_stage_maps(doc: Option<&Document>, stage: &Node, effects: &[Effect], at: &[usize]) -> Option<Vec<Affine>> {
+/// The places that the Transform effects at `at` of `n`, type or an image, put its Rasterize image in
+/// ([`crate::stage_maps`]). `stage` is `n` with those effects hidden ([`crate::staged`]). `None` for
+/// any other object, for one in perspective or drawn through other art ([`places_no_image`]), and when
+/// its art is empty.
+pub fn art_stage_maps(doc: Option<&Document>, stage: &Node, n: &Node, at: &[usize]) -> Option<Vec<Affine>> {
     if !matches!(stage.kind, NodeKind::Text(_) | NodeKind::Image(_)) || stage.projection().is_some() || places_no_image(stage) {
         return None;
     }
-    crate::stage_maps(effects, at, &|fx| measured_art(doc, stage, fx), stage.id.0)
+    crate::stage_maps(n, at, &|fx| measured_art(doc, stage, fx))
 }
 
 /// The group that draws `n`, a path, compound path, type or image, with images that Transform effects
@@ -4269,14 +4269,14 @@ pub fn art_stage_maps(doc: Option<&Document>, stage: &Node, effects: &[Effect], 
 ///   Transform effects after it in that list or in the object's ([`item_image_group`]), each such fill
 ///   or stroke is a member of its own. It is `None` while Transform effects of the object place the
 ///   image of the object's own Rasterize effect: that image is made of what the object draws without
-///   them ([`crate::staged_effects`]), which has this group.
+///   them ([`crate::staged`]), which has this group.
 ///
 /// `None` for any other object, for one in perspective, and for one drawn through other art: with a 3D
 /// effect, Crop Marks, Vector Halftone, a color adjustment, a live-effect plug-in that paints what it
 /// returns, or copies that each carry the raster effects listed before them ([`copied_raster_at`]).
 pub fn placed_image_group(n: &Node) -> Option<Node> {
     own_image_group(n).or_else(|| {
-        let own = || crate::rasterize_stage(&n.appearance.effects, n.id.0).is_some();
+        let own = || crate::rasterize_stage(n).is_some();
         if has_item_image(n) && !own() { item_image_group(n) } else { None }
     })
 }
@@ -4293,15 +4293,25 @@ fn images_item(n: &Node, item: &AppearanceItem) -> bool {
     let own = &n.appearance.effects;
     let mut from = item.effects().iter().skip_while(|e| !(e.visible && e.id == crate::RASTERIZE));
     let moves = crate::raster::moves_image;
-    if from.next().is_none() || !crate::paints(item) || !(from.any(moves) || own.iter().any(moves)) {
+    if from.next().is_none() || !crate::paints(item) || n.extras().image_marks.as_ref().is_some_and(|marks| marks.items_stay) {
+        return false;
+    }
+    let art = crate::raster::moves_art(n);
+    if !from.any(moves) && !own.iter().enumerate().any(|(i, e)| moves(e) && art.binary_search(&i).is_err()) {
         return false;
     }
     // The object's Transform effects before another of its geometry effects apply before the image is
     // made ([`ItemPieces::before`]).
     let end = own.iter().rposition(|e| e.visible && is_geometry(&e.id) && e.id != "distort.transform").map_or(0, |last| last + 1);
-    let after = own.iter().skip(end).filter(|e| e.visible && e.id == "distort.transform");
-    let list: Vec<Effect> = item.effects().iter().chain(after).cloned().collect();
-    crate::raster::image_draws(&list, n.id.0).is_some()
+    let mut list = item.effects().to_vec();
+    let mut moves_art = vec![];
+    for (i, e) in own.iter().enumerate().skip(end).filter(|(_, e)| moves(e)) {
+        if art.binary_search(&i).is_ok() {
+            moves_art.push(list.len());
+        }
+        list.push(e.clone());
+    }
+    crate::raster::image_draws(&list, &moves_art, n.id.0).is_some()
 }
 
 /// Does `item`, a fill or stroke of path or compound path `n`, draw anything? One that paints does, and
@@ -4358,6 +4368,9 @@ struct ItemPieces<'a> {
     /// reference points they have on `n`.
     before: Vec<Effect>,
     after: Vec<Effect>,
+    /// The indices in `after` of those that move the art a later image is made of
+    /// ([`crate::raster::moves_art`]).
+    after_moves_art: Vec<usize>,
     /// What one more path of `n`'s geometry costs, and what is left for them.
     cost: Budget,
     budget: Budget,
@@ -4376,14 +4389,18 @@ impl<'a> ItemPieces<'a> {
         let own = &n.appearance.effects;
         let mut geometry = own.clone();
         crate::raster::pin_list(&mut geometry);
-        geometry.retain(|e| e.visible && is_geometry(&e.id));
+        let art = crate::raster::moves_art(n);
+        let kept = geometry.into_iter().enumerate().filter(|(_, e)| e.visible && is_geometry(&e.id));
+        let (geometry, moves_art): (Vec<Effect>, Vec<bool>) = kept.map(|(i, e)| (e, art.binary_search(&i).is_ok())).unzip();
         let end = geometry.iter().rposition(|e| e.id != "distort.transform").map_or(0, |last| last + 1);
+        let after_moves_art = moves_art.iter().skip(end).enumerate().filter(|(_, moves)| **moves).map(|(i, _)| i).collect();
         let (before, after) = geometry.split_at(end);
         let (after, made) = fixed_transforms(n, path, before, after)?;
         let (before, cost) = (before.to_vec(), Budget::of(&made));
         let budget = Budget::EFFECTS.at_least(cost.plus(cost));
-        let room = crate::raster::ImageRoom::of(own, paints);
-        Some(Self { n, geometry, before, after, cost, budget, room, plain: vec![], refused: false, made: vec![], imaged: false })
+        let room = crate::raster::ImageRoom::of(n, paints);
+        let (plain, made) = (vec![], vec![]);
+        Some(Self { n, geometry, before, after, after_moves_art, cost, budget, room, plain, refused: false, made, imaged: false })
     }
 
     /// A path of `n`'s geometry painted by `items` alone, with the effects `effects` and without `n`'s
@@ -4416,9 +4433,7 @@ impl<'a> ItemPieces<'a> {
             self.imaged = true;
         } else {
             // The member that it goes into is drawn without a group of its own.
-            let mut item = item.clone();
-            crate::raster::move_art(item.effects_mut());
-            self.plain.push(item);
+            self.plain.push(item.clone());
             self.refused = true;
         }
     }
@@ -4429,10 +4444,14 @@ impl<'a> ItemPieces<'a> {
     fn image_of(&mut self, item: &AppearanceItem) -> Option<Node> {
         let effects = crate::item_effects_in(&self.before, item.effects(), self.n.id.0);
         let list: Vec<Effect> = self.before.iter().chain(&*effects).chain(&self.after).cloned().collect();
+        let after = self.before.len() + effects.len();
+        let moves_art: Vec<usize> = self.after_moves_art.iter().map(|i| after + i).collect();
         let mut alone = item.clone();
         alone.effects_mut().clear();
-        let image = self.piece(vec![alone], list);
-        (places_own_image(&image) && self.room.take(&image.appearance.effects, self.n.id.0)).then_some(image)
+        let mut image = self.piece(vec![alone], list);
+        // The fill or stroke of `image` has no effects left, so no more images are counted from its marks.
+        image.extras_mut().image_marks = (!moves_art.is_empty()).then(|| Box::new(ImageMarks { moves_art, ..Default::default() }));
+        (places_own_image(&image) && self.room.take(&image)).then_some(image)
     }
 
     /// Make a member of the fills and strokes since the last one, when one of them draws anything.
@@ -4440,11 +4459,12 @@ impl<'a> ItemPieces<'a> {
         let items = std::mem::take(&mut self.plain);
         let refused = std::mem::take(&mut self.refused);
         if items.iter().any(|i| draws_item(self.n, i)) {
-            let mut effects = self.geometry.clone();
-            if refused {
-                crate::raster::move_art(&mut effects);
-            }
-            self.made.push(Arc::new(self.piece(items, effects)));
+            let mut plain = self.piece(items, self.geometry.clone());
+            // None of these fills and strokes has an image that moves, whatever is left of the marks of
+            // `n` in the shorter list of effects.
+            let stay = refused || !crate::raster::moves_art(self.n).is_empty();
+            plain.extras_mut().image_marks = stay.then(|| Box::new(ImageMarks { items_stay: true, ..Default::default() }));
+            self.made.push(Arc::new(plain));
         }
     }
 
@@ -4480,9 +4500,8 @@ fn places_own_image(n: &Node) -> bool {
     }
     let group = own_image_group(n);
     let image = group.as_ref().and_then(|g| g.children()?.first()).map_or(n, |c| &**c);
-    let Some(at) = crate::rasterize_stage(&image.appearance.effects, image.id.0) else { return false };
-    let mut stage = image.clone();
-    stage.appearance.effects = crate::staged_effects(&image.appearance.effects, &at, image.id.0);
+    let Some(at) = crate::rasterize_stage(image) else { return false };
+    let stage = crate::staged(image, &at);
     !has_transform_art(&stage) || own_image_group(&stage).is_some()
 }
 
@@ -4496,25 +4515,26 @@ fn own_image_group(n: &Node) -> Option<Node> {
     if !placed || n.projection().is_some() {
         return None;
     }
-    let end = crate::raster::placed_image_end(&n.appearance.effects, n.id.0)?;
+    let end = crate::raster::placed_image_end(n)?;
     if places_no_image(n) {
         return None;
     }
-    let mut effects = crate::raster::within_image_limits(&n.appearance.effects, n.id.0);
+    let effects = &n.appearance.effects;
+    let mut marks = crate::raster::image_marks_within(n);
     // Transform effects that go into the member keep the reference point that the raster effects
     // before them give them.
-    let later = crate::raster::pinned_in_image(&effects, end, n.id.0);
+    let later = crate::raster::pinned_in_image(effects, &marks.moves_art, end, n.id.0);
     let (around, on_the_art): (Vec<Effect>, Vec<Effect>) = later.into_iter().filter(|e| e.visible).partition(|e| crate::is_raster(&e.id));
-    let (placed, _) = effects.split_at_mut(end);
-    if has_item_image(n) {
-        crate::raster::note_paints_around(placed, &n.appearance.effects, around.len());
-    }
+    // The raster effects around the image draw what is in it once more each.
+    marks.draws = marks.draws.saturating_mul(around.len().saturating_add(1));
+    marks.moves_art.retain(|i| *i < end);
     let mut group = one_piece(n);
     for piece in group.children_mut()?.iter_mut().map(Arc::make_mut) {
         (piece.name, piece.visible) = (None, true);
         // A Transform effect with Transform Objects off can still scale the strokes and move the
         // patterns of the art.
-        piece.appearance.effects = placed.iter().chain(&on_the_art).cloned().collect();
+        piece.appearance.effects = effects.iter().take(end).chain(&on_the_art).cloned().collect();
+        piece.extras_mut().image_marks = Some(Box::new(marks.clone()));
     }
     group.appearance.effects = around;
     Some(dressed_keeping_effects(group, n))

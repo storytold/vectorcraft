@@ -115,7 +115,7 @@ pub use placement::pinned_gradient_item;
 pub use raster::{
     GAUSSIAN_BLUR_MAX_RADIUS, MAX_IMAGE_DRAWS, PixelGrid, RASTERIZE, RasterFx, Rasterize, blend_mode, color_param, follow_items, has_raster_effects,
     item_effects_in, nested_places, outline_in_places, outset, pin_transforms, placed_outline, raster_effects, raster_effects_draw,
-    raster_effects_of, rasterize_stage, stage_maps, staged_effects, valid_stored_raster_effects, white_image_outline, without_geometry,
+    raster_effects_of, rasterize_stage, stage_maps, staged, valid_stored_raster_effects, white_image_outline, without_geometry,
 };
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, art_stage_maps,

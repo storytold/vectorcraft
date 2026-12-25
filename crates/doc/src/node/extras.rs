@@ -67,6 +67,28 @@ pub struct ShapeSource {
     pub stroke: bool,
 }
 
+/// How the images that Transform effects place are counted for an object in evaluated art
+/// ([`NodeExtras::image_marks`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageMarks {
+    /// How often the placed images around the object draw it: at least 1.
+    pub draws: usize,
+    /// How many placed images the object is in.
+    pub images: usize,
+    /// The indices, in order, of the Transform effects of the object that move the art a later
+    /// Rasterize effect makes its image of, not the image of an earlier one.
+    pub moves_art: Vec<usize>,
+    /// No image that a fill's or stroke's own Rasterize effect makes is moved: the Transform effects
+    /// after it move the art the image is made of.
+    pub items_stay: bool,
+}
+
+impl Default for ImageMarks {
+    fn default() -> Self {
+        Self { draws: 1, images: 0, moves_art: Vec::new(), items_stay: false }
+    }
+}
+
 /// The parts of a [`Node`] that few objects have: kept out of line, so that the nodes without
 /// them stay small ([`Node::extras`]).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -97,6 +119,10 @@ pub struct NodeExtras {
     /// With [`Self::drawn_object`]: the object is a symbol instance, whose pieces have the ids of its
     /// symbol's art. Copies keep it. Documents do not save it.
     pub drawn_instance: bool,
+    /// While the images that Transform effects place are measured, drawn or exported: how often those
+    /// around this object draw it, and which of its Transform effects place none. Copies keep it.
+    /// Documents do not save it, and nothing in a document sets it.
+    pub image_marks: Option<Box<ImageMarks>>,
     /// While a Pathfinder operation makes the art of symbols: the names of the symbols, outermost
     /// first, whose art this symbol instance is in, for an instance drawn after the effects around it.
     /// Copies keep them. Documents do not save them.
@@ -342,6 +368,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     mask_copied_whole: None,
     drawn_object: false,
     drawn_instance: false,
+    image_marks: None,
     inside_symbols: None,
     kept_shape: false,
     mesh_grid: None,

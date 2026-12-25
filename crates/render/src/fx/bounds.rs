@@ -166,11 +166,10 @@ pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Aff
     if !art && !has_fx(n) {
         return None;
     }
-    let at = effects::rasterize_stage(&n.appearance.effects, n.id.0)?;
-    let mut stage = n.clone();
-    stage.appearance.effects = effects::staged_effects(&n.appearance.effects, &at, n.id.0);
+    let at = effects::rasterize_stage(n)?;
+    let stage = effects::staged(n, &at);
     if art {
-        let maps = effects::art_stage_maps(Some(doc), &stage, &n.appearance.effects, &at)?;
+        let maps = effects::art_stage_maps(Some(doc), &stage, n, &at)?;
         return Some((stage, maps));
     }
     if has_object_fx(&stage) && effects::placed_image_group(&stage).is_none() {
@@ -182,7 +181,7 @@ pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Aff
         let (g, carry) = apply_carrying(fx, &bp, &ctx);
         (craft_geom::PathData::from_bezpath(&g), carry)
     };
-    let maps = effects::stage_maps(&n.appearance.effects, &at, &geometry, n.id.0)?;
+    let maps = effects::stage_maps(n, &at, &geometry)?;
     Some((stage, maps))
 }
 

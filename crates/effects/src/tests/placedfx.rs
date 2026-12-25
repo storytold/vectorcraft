@@ -399,7 +399,7 @@ fn a_reference_point_stays_for_solids_and_images() {
 
         let maps = |e: &Effect, a: Affine| {
             let made = |_: &[Effect]| (file[1].transformed(a), crate::Carry::default());
-            crate::stage_maps(&[fx(crate::RASTERIZE, json!({})), e.clone()], &[1], &made, 1).unwrap()
+            super::places_of(&[fx(crate::RASTERIZE, json!({})), e.clone()], &[1], &made, 1).unwrap()
         };
         assert_same(maps(&followed[0], a)[0], a * maps(&effect, Affine::IDENTITY)[0] * a.inverse(), &format!("image, {a:?}"));
     }
@@ -420,7 +420,7 @@ fn a_reference_point_stays_for_the_places_of_an_image_of_many_anchors() {
         let maps = |[copies, last]: &[Effect; 2], a: Affine| {
             let art = file.transformed(a);
             let made = |_: &[Effect]| (art.clone(), crate::Carry::default());
-            crate::stage_maps(&[fx(crate::RASTERIZE, json!({})), copies.clone(), last.clone()], &[1, 2], &made, 1).unwrap()
+            super::places_of(&[fx(crate::RASTERIZE, json!({})), copies.clone(), last.clone()], &[1, 2], &made, 1).unwrap()
         };
         let (got, want) = (maps(&followed, a), maps(&effects, Affine::IDENTITY));
         assert_eq!((got.len(), want.len()), (41, 41), "{a:?}");

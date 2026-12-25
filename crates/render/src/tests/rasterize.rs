@@ -1829,6 +1829,47 @@ fn assert_same_boxes((a, n): (&Document, &Node), (b, g): (&Document, &Node), wha
     }
 }
 
+/// Params of a Transform effect that no command sets, such as `imagesAround` and `movesArt` in a file,
+/// change neither what the canvas draws nor the bounds of an object whose own Rasterize effect, or that
+/// of its fill or stroke, has its image turned.
+#[test]
+fn params_in_a_file_do_not_change_a_turned_image() {
+    let turn = |params: &Value| {
+        let mut turn = json!({"rotate": 30});
+        turn.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+        ("distort.transform", turn)
+    };
+    // The object with the effect on its fill, on its stroke or on itself, and `params` in its Transform
+    // effects, the last of which is hidden.
+    let object = |on: &str, params: &Value| {
+        let fx = [white_raster(), turn(params)];
+        let mut d = match on {
+            "fill" => on_item(doc(triangle(), &fx, 72.0), &[turn(params)]),
+            "stroke" => on_item(stroked(&fx), &[turn(params)]),
+            _ => doc(triangle(), &[white_raster(), turn(params), hard_shadow(), turn(params), turn(params)], 72.0),
+        };
+        let l = d.layers[0].id;
+        Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]).appearance.effects.last_mut().unwrap().visible = false;
+        d
+    };
+    let params = [
+        json!({"imagesAround": [0, 0]}),
+        json!({"imagesAround": [u64::MAX, u64::MAX]}),
+        json!({"imagesAround": "0"}),
+        json!({"movesArt": true}),
+        json!({"movesArt": true, "imagesAround": [1, 9]}),
+    ];
+    for on in ["fill", "stroke", "object"] {
+        let want = object(on, &json!({}));
+        let picture = draw(&want, 10.0, 400);
+        for p in &params {
+            let (d, what) = (object(on, p), format!("{on} {p}"));
+            assert_same_picture(&draw(&d, 10.0, 400), &picture, &what);
+            assert_same_boxes((&d, &first(&d)), (&want, &first(&want)), &what);
+        }
+    }
+}
+
 /// The image of one fill turns alone, above the fill under it, and the object's raster effects paint
 /// around both: the canvas draws, and the bounds take in, what a group of a path for each fill does.
 #[test]
