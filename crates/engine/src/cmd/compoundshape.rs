@@ -234,8 +234,12 @@ fn adds_no_area(d: &Document, n: &Node, hook: effects::OutlineHook) -> bool {
 /// art it draws, without its geometry effects; a symbol instance those of its symbol's art (with
 /// `hook`); type its first style; a compound shape its own; a group those of its frontmost member
 /// that has a shape. A shape taken from inside a group, or from the art of a blend, an envelope or
-/// a warped group, also takes that object's opacity and blend mode.
+/// a warped group, also takes that object's opacity and blend mode. `None` for a compound shape that its
+/// own Pathfinder effects leave nothing of, which adds no area.
 fn top_style(d: &Document, n: &Node, hook: effects::OutlineHook) -> Option<Style> {
+    if n.is_compound_shape() && super::pathops::effect_leaves_nothing(d, n) {
+        return None;
+    }
     if let Some(art) = effects::shape_art(Some(d), n, Some(hook)) {
         let mut lv = vec![];
         pf_leaves(d, &art, &mut lv);

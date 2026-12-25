@@ -6730,7 +6730,7 @@ fn the_image_of_a_refused_compound_area_gives_its_room_back_under_the_effect_of_
 
 /// A compound shape whose members leave no area adds no shape, also when the group's effect gives each
 /// shape a box. One past the budget takes part as its members, each with its own effect applied before
-/// the one of the group, and its own fill adds nothing.
+/// the one of the group, and its own fill adds nothing, also with a Pathfinder effect of its own.
 #[test]
 fn a_compound_shape_without_an_area_under_the_effect_of_a_group() {
     let mut apart = (*sq(2, 30.0, Color::BLACK)).clone();
@@ -6751,12 +6751,16 @@ fn a_compound_shape_without_an_area_under_the_effect_of_a_group() {
     many.extras_mut().compound_shape = true;
     many.appearance = black().into();
     assert!(compound_shape_area(None, &many, None).is_none());
-    let leaves = member_leaves(None, &with_effect(Node::group(NodeId(40), vec![Arc::new(many)]), scaled(50.0)), None);
-    assert_eq!(leaves.len(), 200);
-    for leaf in &leaves {
-        // 10 pt, offset by 10 pt on each side and then halved.
-        let b = leaf.geometric_bounds().unwrap();
-        assert!((b.width() - 15.0).abs() < 1e-3, "{:?}: {b:?}", leaf.id);
+    let divided = with_effect(many.clone(), effect("pathfinder.divide", serde_json::json!({})));
+    for many in [many, divided] {
+        let own = many.appearance.effects.clone();
+        let leaves = member_leaves(None, &with_effect(Node::group(NodeId(40), vec![Arc::new(many)]), scaled(50.0)), None);
+        assert_eq!(leaves.len(), 200, "{own:?}");
+        for leaf in &leaves {
+            // 10 pt, offset by 10 pt on each side and then halved.
+            let b = leaf.geometric_bounds().unwrap();
+            assert!((b.width() - 15.0).abs() < 1e-3, "{own:?}, {:?}: {b:?}", leaf.id);
+        }
     }
 }
 

@@ -252,6 +252,62 @@ fn a_compound_shape_with_a_pathfinder_effect_of_its_own_gives_no_pieces() {
     vectorcraft_plugins::registry::remove(id);
 }
 
+/// A compound shape with a visible Pathfinder effect of its own takes part as the same one path, with
+/// its fill and its stroke, in a group with an effect and as a member of the operation itself: its two
+/// squares apart, an Offset Path of its own, or the outline of what a painting plug-in returns.
+#[test]
+fn a_compound_shape_with_a_pathfinder_effect_of_its_own_is_one_path_under_the_effect_of_a_group() {
+    let id = "test.effects.compoundoperatesgrouped";
+    let plugin = two_squares(id);
+    let offset = visible("path.offsetPath", json!({"offset": 10}));
+    for op in ["pathfinder.divide", "pathfinder.outline", "pathfinder.add"] {
+        for (later, want) in [(None, [0.0, 0.0, 80.0, 20.0]), (Some(&offset), [-10.0, -10.0, 90.0, 30.0]), (Some(&plugin), [0.0, 0.0, 50.0, 20.0])] {
+            let squares = [0.0, 60.0].map(|x| Node::path(NodeId(1), square_at(x), Appearance::default()));
+            let mut shape = compound_shape_of(2, squares.to_vec());
+            shape.opacity = 0.5;
+            shape.appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::solid(Color::BLACK), 1.0).into();
+            shape.appearance.effects = std::iter::once(visible(op, json!({}))).chain(later.cloned()).collect();
+            let group = grouped(vec![shape.clone()], visible("distort.transform", json!({"moveH": 5})));
+            for (what, n, dx) in [("a member itself", &shape, 0.0), ("in a group", &group, 5.0)] {
+                let leaves = crate::member_leaves(None, n, None);
+                let at = [want[0] + dx, want[1], want[2] + dx, want[3]];
+                assert_eq!(looks(&leaves), [(Some(Color::rgb(0.0, 1.0, 0.0)), 0.5, at)], "{op}, {later:?}, {what}");
+                assert_eq!(leaves[0].appearance.items, shape.appearance.items, "{op}, {later:?}, {what}");
+            }
+        }
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
+/// Crop leaves nothing of the area of a compound shape, and so does Divide with Remove Unpainted Artwork
+/// of one without a fill. The shape then draws nothing: it gives Add neither its area nor its paint and
+/// Subtract takes nothing away with it, as a member of the operation itself and in a group with an
+/// effect, also with an Offset Path of its own. Intersect with it as a member itself leaves nothing.
+#[test]
+fn a_compound_shape_its_own_pathfinder_effect_leaves_nothing_of_takes_part_without_an_area() {
+    let offset = visible("path.offsetPath", json!({"offset": 1}));
+    let square = Node::path(NodeId(4), square_at(0.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let stroked = Appearance::basic(Paint::None, Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 1.0);
+    let crop = (green(), visible("pathfinder.crop", json!({})));
+    let divide = (stroked, visible("pathfinder.divide", json!({"removeUnpainted": true})));
+    for ((appearance, own), later) in [(crop.clone(), None), (crop, Some(offset.clone())), (divide.clone(), None), (divide, Some(offset))] {
+        let mut shape = compound_shape_of(2, vec![Node::path(NodeId(1), square_at(10.0), Appearance::default())]);
+        shape.appearance = appearance.into();
+        shape.appearance.effects = std::iter::once(own.clone()).chain(later.clone()).collect();
+        let made = |member: &Node, op: &str| {
+            let made = crate::pathfinder_children(None, &grouped(vec![square.clone(), member.clone()], visible(op, json!({}))), None).unwrap();
+            looks(&made.iter().map(|m| (**m).clone()).collect::<Vec<_>>())
+        };
+        let group = grouped(vec![shape.clone()], visible("distort.transform", json!({"moveH": 5})));
+        for (what, n) in [("a member itself", &shape), ("in a group", &group)] {
+            for op in ["pathfinder.add", "pathfinder.subtract"] {
+                assert_eq!(made(n, op), [(Some(Color::BLACK), 1.0, [0.0, 0.0, 20.0, 20.0])], "{op}, {own:?}, {later:?}, {what}");
+            }
+        }
+        assert_eq!(made(&shape, "pathfinder.intersect").len(), 0, "{own:?}, {later:?}");
+    }
+}
+
 /// A compound shape whose members leave no area adds nothing to a Pathfinder operation, whatever its
 /// own effects make of an empty path: the pieces of a painting plug-in or a rectangle.
 #[test]
