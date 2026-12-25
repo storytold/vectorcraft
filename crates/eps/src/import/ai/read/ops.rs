@@ -900,7 +900,8 @@ impl<'a> Reader<'a> {
         // text slots, hidden, between its look and its art.
         let (object_read, ended) = (std::mem::take(&mut self.after_object), std::mem::take(&mut self.envelope_ended));
         let after = object_read || ended.is_some();
-        let slots = ended.filter(|_| !object_read).unwrap_or(0);
+        let last = self.frames.last().and_then(|f| f.children.last()).map(|n| n.id);
+        let slots = ended.filter(|(id, _)| last == Some(*id)).map_or(0, |(_, slots)| slots);
         // An object's own state block ends `6 () XW` (a layer's `7 () XW`): an `Xy` before it isn't the layer's.
         if code == 6.0 {
             self.layer_state = None;

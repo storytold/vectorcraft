@@ -260,6 +260,8 @@ pub(super) struct Frame {
     pub(super) hidden: bool,
     /// [`Reader::after_object`] when it opened.
     pub(super) after: bool,
+    /// [`Reader::envelope_ended`] when it opened.
+    pub(super) envelope_ended: Option<(NodeId, usize)>,
     /// [`Reader::group_ended`] when it opened.
     pub(super) group_ended: bool,
     /// [`Reader::look_ended`] when it opened.

@@ -773,9 +773,10 @@ struct Reader<'a> {
     /// The last object read is the last child of the innermost frame, and nothing started since.
     after_object: bool,
     /// An envelope's plugin `XP` was just read: the envelope, or the drawn art it stays, is the last
-    /// child of the innermost frame, and its style marker ([`Reader::style_marker`]) may follow. How
-    /// many of its text slots are the children right before it, after its drawn look when it has one.
-    envelope_ended: Option<usize>,
+    /// child of the innermost frame, and its style marker ([`Reader::style_marker`]) may follow. Its
+    /// id, and how many of its text slots are the children right before it, after its drawn look when
+    /// it has one.
+    envelope_ended: Option<(NodeId, usize)>,
     /// The last object read is an image, and only the operators that end its raster (`XH`, `Xr`,
     /// `N`, or an image mask's `F`) came since: its name and opacity mask still follow.
     image_tail: bool,
