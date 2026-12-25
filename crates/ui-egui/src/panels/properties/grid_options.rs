@@ -70,10 +70,11 @@ fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
             });
             let parts = parts.inner.and_then(|out| out.edit.events.committed().copied().flatten());
             if every.is_some() || parts.is_some() {
-                // Both numbers, so the one that was not changed stays as shown when the preferences hold another.
+                // Both numbers, so the one that was not changed stays as shown when the preferences hold another. A file
+                // can hold a grid outside the ranges, which `prefs.set` would refuse.
                 let values = json!({
-                    "gridlineEvery": every.unwrap_or(grid.spacing),
-                    "gridSubdivisions": parts.unwrap_or(f64::from(grid.subdivisions)),
+                    "gridlineEvery": every.unwrap_or(grid.spacing).clamp(1.0, 16383.0),
+                    "gridSubdivisions": parts.unwrap_or(f64::from(grid.subdivisions)).clamp(1.0, 1000.0),
                 });
                 changes.push(("prefs.set", json!({ "values": values })));
             }
@@ -172,6 +173,25 @@ mod tests {
         assert_eq!(grid(&panel), (72.0, 3), "the preferences' size replaces the document's, and its subdivisions stay");
         let preferred = panel.app().session.prefs.grid();
         assert_eq!((preferred.spacing, preferred.subdivisions), (72.0, 3), "new documents get the same grid");
+    }
+
+    /// A file can hold a grid outside the ranges: a change of its other number still applies.
+    #[test]
+    fn a_number_changes_in_a_document_whose_other_number_is_out_of_range() {
+        let mut panel = opened();
+        let mut doc = (*panel.app().session.active().unwrap().doc).clone();
+        doc.grid.subdivisions = 0;
+        let native = vectorcraft_format::save(&doc, false);
+        let file = json!({"name": "zero.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&native)});
+        panel.app().run("document.open", file).unwrap();
+        panel.app().run("select.none", json!({})).unwrap();
+        panel.frame();
+        if !panel.shows("Gridline Every") {
+            panel.click("Grid Options");
+        }
+        panel.type_into("Gridline Every", "36 pt");
+        let grid = panel.app().session.active().unwrap().doc.grid.clone();
+        assert_eq!((grid.spacing, grid.subdivisions), (36.0, 1));
     }
 
     /// Dots and Lines each set the look they name, and picking the look in use changes nothing.
