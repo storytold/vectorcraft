@@ -214,9 +214,16 @@ fn serialized(overrides: &[SymbolOverride], most: usize) -> Option<Vec<u8>> {
     Some(json.bytes)
 }
 
-/// Whether the targets of the changes `overrides` to `art` remain safe after import. `version`: the
+/// Whether the targets of the changes `overrides` to `art` remain safe after import. `held`: symbol
+/// space → the art as its definition holds it ([`symbol_guides::definition_xf`]). `version`: the
 /// data's.
-fn changes_kept(art: &Node, overrides: &[SymbolOverride], omissions: &mut HashMap<*const Node, OmissionFacts>, version: AiVersion) -> bool {
+fn changes_kept(
+    art: &Node,
+    overrides: &[SymbolOverride],
+    omissions: &mut HashMap<*const Node, OmissionFacts>,
+    held: Affine,
+    version: AiVersion,
+) -> bool {
     for o in overrides {
         let Some(n) = kept_part(art, &o.path, !o.is_empty(), omissions, version) else { return false };
         // A part written as several objects is a group, and one with a stroke alone written as its
@@ -232,6 +239,19 @@ fn changes_kept(art: &Node, overrides: &[SymbolOverride], omissions: &mut HashMa
                 _ => true,
             };
             if !kept {
+                return false;
+            }
+        }
+        // Type with fills, strokes or effects of its object's own is a group of its outlines, which a
+        // new fill or stroke would paint over, and a path past it names an object in the group. A
+        // stroke that type is given must keep its weight.
+        if let NodeKind::Text(t) = &n.kind
+            && !o.is_empty()
+        {
+            let grouped = !super::texts::plain(n);
+            let repainted = o.fill.is_some() || o.stroke.is_some() || vectorcraft_doc::symbol_overrides::part(art, &o.path).is_none();
+            let stroked = o.stroke.as_ref().is_some_and(|p| !p.is_none());
+            if (grouped && repainted) || (stroked && !super::texts::keeps_given_stroke(t, held)) {
                 return false;
             }
         }
@@ -436,11 +456,12 @@ impl Writer<'_> {
             let most = MAX_OVERRIDES_BYTES.min(room.saturating_add(SHORT_TEXT) / 2);
             let mut json = serialized(overrides, most);
             if json.is_some() {
-                if !changes_kept(&sym.art, overrides, &mut self.symbol_omissions, self.version) {
+                let to_held = self.definition_xf(&sym.name);
+                if !changes_kept(&sym.art, overrides, &mut self.symbol_omissions, to_held, self.version) {
                     return false;
                 }
                 // Changes past the limit aren't copied to place their gradients.
-                if let Cow::Owned(held) = changes_held(&sym.art, overrides, self.definition_xf(&sym.name)) {
+                if let Cow::Owned(held) = changes_held(&sym.art, overrides, to_held) {
                     json = serialized(&held, most);
                 }
             }

@@ -27055,6 +27055,83 @@ fn a_dynamic_instances_gradient_on_type_keeps_its_place() {
     }
 }
 
+/// A stroke that a dynamic symbol's instance gives type without one stays as wide as on the canvas. An
+/// instance stays live only where the characters read back, which have no stroke weight, get that
+/// width from the change: type drawn at its own size, in characters without a weight or with one of
+/// 1 pt. The others are written as their art, whose characters hold the width.
+#[test]
+fn a_stroke_given_to_type_keeps_its_width() {
+    let blue = solid(Color::rgb(0.0, 0.0, 1.0));
+    // The type's own scale, its characters' stroke weight without paint, whether the symbol has
+    // 9-slice guides at twice its size, and the width on the canvas.
+    for (scale, weight, guided, width) in
+        [(1.0, 0.0, false, 1.0), (1.0, 1.0, false, 1.0), (1.0, 3.0, false, 3.0), (2.0, 0.0, false, 2.0), (1.0, 0.0, true, 2.0), (0.5, 0.0, true, 1.0)]
+    {
+        let what = format!("scale {scale}, weight {weight}, guided {guided}");
+        let change = vectorcraft_doc::SymbolOverride { path: vec![1], stroke: Some(blue.clone()), ..Default::default() };
+        let art = |doc: &mut Document| {
+            let frame = square(doc, Rect::new(0.0, 0.0, 20.0, 20.0), LEAF);
+            let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Tag", style(6.0, Color::BLACK));
+            t.xf = Affine::translate((2.0, 14.0)) * Affine::scale(scale);
+            t.runs[0].style.stroke_width = weight;
+            let label = text_node(doc, t);
+            group(doc, vec![frame, label], false)
+        };
+        let mut doc = dynamic_instance_doc(art, vec![change]);
+        if guided {
+            doc.unknown.insert("symbolSizes".into(), serde_json::json!({"Leaf": [40.0, 40.0]}));
+            doc.set_symbol_nine_slice("Leaf", Some(vectorcraft_doc::SymbolNineSlice::default()));
+            let xf = Affine::translate((10.0, 10.0)) * doc.symbol_natural_xf("Leaf");
+            let id = doc.layers[0].children().unwrap()[0].id;
+            doc.node_mut(id).unwrap().kind = NodeKind::SymbolInstance { symbol: "Leaf".into(), xf };
+        }
+        let back = read_back(&doc);
+        let one = &back.layers[0].children().unwrap()[0];
+        assert_eq!(matches!(one.kind, NodeKind::SymbolInstance { .. }), width == 1.0, "{what}");
+        let drawn = match &one.kind {
+            NodeKind::SymbolInstance { .. } => {
+                let changes = &one.extras().symbol_overrides;
+                vectorcraft_doc::symbol_overrides::changed_parts(&back.symbols[0].art, changes).next().unwrap()
+            }
+            _ => (**one).clone(),
+        };
+        let mut widths = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(&drawn, &mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                let [a, b, ..] = t.xf.as_coeffs();
+                widths.extend(t.runs.iter().filter(|r| r.style.stroke == blue).map(|r| r3(r.style.stroke_width * a.hypot(b))));
+            } else if let Some(s) = n.appearance.stroke().filter(|s| s.paint == blue) {
+                widths.push(r3(s.width));
+            }
+        });
+        assert!(!widths.is_empty() && widths.iter().all(|w| *w == r3(width)), "{what}: {widths:?}");
+    }
+}
+
+/// Type with a stroke of its object's own is a group of its outlines in the definition, which a new
+/// fill would paint over: an instance that gives it one is written as its art, with the fill under
+/// the stroke. One that changes its opacity stays live.
+#[test]
+fn a_fill_given_to_type_with_a_stroke_of_its_own_is_written_as_its_art() {
+    let red = solid(Color::rgb(1.0, 0.0, 0.0));
+    let make = |change: vectorcraft_doc::SymbolOverride| {
+        let art = |doc: &mut Document| {
+            let frame = square(doc, Rect::new(0.0, 0.0, 20.0, 20.0), LEAF);
+            let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(2.0, 14.0), "Tag", style(6.0, Color::BLACK));
+            let mut label = text_node(doc, t);
+            let line = vectorcraft_doc::StrokeLayer::new(solid(Color::BLACK), 2.0);
+            label.appearance = Appearance { items: vec![AppearanceItem::Stroke(line)], ..Appearance::default() }.into();
+            group(doc, vec![frame, label], false)
+        };
+        dynamic_instance_doc(art, vec![vectorcraft_doc::SymbolOverride { path: vec![1], ..change }])
+    };
+    let (fills, _) = dynamic_instance_as_art(&make(vectorcraft_doc::SymbolOverride { fill: Some(red.clone()), ..Default::default() }));
+    assert!(fills.contains(&red), "{fills:?}");
+    let faded = make(vectorcraft_doc::SymbolOverride { opacity: Some(0.5), ..Default::default() });
+    let back = read_back(&faded);
+    assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
+}
+
 /// Exports `doc`, checks that its one instance is written as its art with [`writer::SYMBOL_ART`], and
 /// returns the fills of the paths it reads back as and the opacities of all its objects.
 fn dynamic_instance_as_art(doc: &Document) -> (Vec<Paint>, Vec<f32>) {

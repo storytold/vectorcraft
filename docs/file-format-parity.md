@@ -415,7 +415,9 @@ private editing data. VectorCraft:
   an art style is written as type; around one written with a path for each fill and stroke, one with a gradient fill,
   one with a brush on a stroke or one with dashes fitted to corners, it is written as outlines. A dynamic symbol's
   instance is written as its art when it changes the fill or stroke of a part written as several paths, of a part with a
-  stroke written as its outline or of a part with a gradient written as a gradient mesh or as pieces of its stroke, anything of a part whose one shown fill or stroke has an opacity or a blending mode of
+  stroke written as its outline, of a part with a gradient written as a gradient mesh or as pieces of its stroke or of type with
+  a fill, stroke or effect on the type object itself, when it gives unstroked type a stroke that isn't 1 pt wide at the size the
+  symbol is written at, or when it changes anything of a part whose one shown fill or stroke has an opacity or a blending mode of
   its own, anything in a clipping group whose clipping path's fills are paths of their own, or a clipping path whose
   strokes are paths of their own. A group with a Pathfinder effect is
   written as its drawn look when a path whose paint the effect uses is written as several paths, or has an opacity or a
