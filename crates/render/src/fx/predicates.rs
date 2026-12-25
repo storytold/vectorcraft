@@ -1,5 +1,6 @@
 use super::bounds::drawn_bounds;
-use super::{Affine, AppearanceItem, Effect, Frame, Node, NodeKind, RasterFx, Rect, SymbolBoxes, Vec2, effects};
+use super::brush_reach::brush_art_bounds_before_raster;
+use super::{Affine, AppearanceItem, Effect, Frame, Node, NodeKind, Rect, SymbolBoxes, Vec2, effects};
 
 fn visible(effects: &[Effect]) -> bool {
     effects.iter().any(|e| e.visible)
@@ -193,10 +194,10 @@ pub(super) fn reads_outside(n: &Node) -> bool {
     reads
 }
 
-/// The [`Content::bounds`] of `n` under raster effects `rfx`: its [`drawn_bounds`] when `rfx`
-/// holds a Rasterize.
-pub(super) fn rasterize_bounds(symbols: &SymbolBoxes, n: &Node, rfx: &[RasterFx]) -> Option<Rect> {
-    rfx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(_))).then(|| drawn_bounds(symbols, n)).flatten()
+/// The [`Content::bounds`] of `n`, drawn through its art, under a Rasterize effect: its
+/// [`drawn_bounds`] and the brush art of the objects in it.
+pub(super) fn rasterize_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    craft_geom::union_opt(drawn_bounds(symbols, n), brush_art_bounds_before_raster(symbols, n))
 }
 
 /// `f` with the content moved by (`dx`, `dy`) document units (a shadow's offset), as an exact

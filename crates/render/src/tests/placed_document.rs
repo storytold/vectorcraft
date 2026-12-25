@@ -26,6 +26,7 @@ use crate::*;
 /// A file starting with `torn` reads as a 400×300 page with a Torn Edges rectangle.
 /// A file starting with `nested-extent` places a tall file under a prepared resource key;
 /// the `symbol` suffix wraps it in a symbol and the `bad` suffix makes the inner file unreadable.
+/// With the `nib` suffix the inner file is a `nib` file under a key of its own.
 /// A file starting with `blank-result` returns a moved Divide result with one painted piece.
 /// A file starting with `tiles` also shows the red image of `pict` over its left half, a rectangle
 /// filled with a green pattern from x 20 to 30, and from x 30 to 40 an instance of a symbol whose
@@ -50,9 +51,15 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
     }
     if bytes.starts_with(b"nested-extent") {
         let mut d = Document::new(40.0, 20.0);
-        let inner = if bytes.ends_with(b"bad") { b"bad".as_slice() } else { b"tall".as_slice() };
-        d.images.insert("inner-extent".into(), ImageBlob::new("application/json", inner.to_vec()));
-        let mut art = placed_node(2, "inner-extent", 40.0, 20.0, Affine::IDENTITY);
+        let (key, inner) = if bytes.ends_with(b"nib") {
+            ("inner-nib", b"nib".as_slice())
+        } else if bytes.ends_with(b"bad") {
+            ("inner-extent", b"bad".as_slice())
+        } else {
+            ("inner-extent", b"tall".as_slice())
+        };
+        d.images.insert(key.into(), ImageBlob::new("application/json", inner.to_vec()));
+        let mut art = placed_node(2, key, 40.0, 20.0, Affine::IDENTITY);
         if bytes.ends_with(b"symbol") {
             d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nested extent".into(), art: Arc::new(art) });
             art = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Nested extent".into(), xf: Affine::IDENTITY });
@@ -1086,6 +1093,32 @@ fn output_bounds_hold_the_brush_art_of_a_placed_document() {
     let clipped = doc_with("nib-output-clipped", b"nib output clipped");
     clipped.with_placed_art();
     assert_eq!(encode::output_bounds(&clipped), encode::art_bounds(&clipped));
+}
+
+/// The Rasterize image of a symbol instance showing a placed file with another file placed in it
+/// takes in the inner file's brush art once that file is read, in a renderer that measured the
+/// image before then.
+#[test]
+fn a_rasterize_image_grows_once_a_file_placed_in_a_placed_file_is_read() {
+    let _serial = serial();
+    let mut d = doc_with("rasterize-outer", b"nested-extent nib");
+    let bytes = d.images.get("rasterize-outer").unwrap().bytes.clone();
+    let card = d.remove(NodeId(50)).unwrap();
+    let NodeKind::PlacedDocument(p) = &card.kind else { panic!("a placed file") };
+    let outer = vectorcraft_doc::placed_document::read(p, &bytes).expect("the outer file is read");
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: card.clone() });
+    let mut instance = Node::new(NodeId(82), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::translate((20.0, 0.0)) });
+    instance.appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params: serde_json::json!({}), visible: true });
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, instance).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: false, ..Default::default() };
+    let mut r = Renderer::new();
+    r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    let (inner, inner_bytes) = (&outer.art, outer.doc.images.get("inner-nib").unwrap().bytes.clone());
+    let NodeKind::PlacedDocument(p) = &inner.kind else { panic!("a file placed in the file") };
+    assert!(vectorcraft_doc::placed_document::read(p, &inner_bytes).is_some(), "the inner file is read");
+    // The box starts at x 30, and the inner file's nib paints 20 pt left of it.
+    assert_eq!(r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(20, 30), [0, 0, 0, 255]);
 }
 
 /// Two placed files that each hold a file under the same key, placed after the first 4,096

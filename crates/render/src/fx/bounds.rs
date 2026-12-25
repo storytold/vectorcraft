@@ -1,3 +1,4 @@
+use super::brush_reach::path_brush_bounds;
 use super::predicates::{has_fx, has_object_fx, is_container};
 use super::raster::doc_raster_ppi;
 use super::{
@@ -467,9 +468,9 @@ pub(super) fn spread(symbols: &SymbolBoxes, fx: &[effects::RasterFx], b: Rect) -
 }
 
 /// [`drawn_bounds`] before the raster effects of `n`'s fills and strokes: its art, and the art of
-/// its brushed strokes (a symbol's brushed art as far as [`crate::brush_fx::pad`] reaches). A path
-/// whose live-effect plug-ins paint their pieces is measured by those pieces, each with the art
-/// its brushed strokes draw along it.
+/// its brushed strokes along the path its geometry effects make (a symbol's brushed art as far as
+/// [`crate::brush_fx::pad`] reaches). A path whose live-effect plug-ins paint their pieces is
+/// measured by those pieces, each with the art its brushed strokes draw along it.
 fn art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     if let Some(art) = painted_art(symbols, n) {
         let mut b = art.visual_bounds_with(symbols);
@@ -478,7 +479,15 @@ fn art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         });
         return b;
     }
-    let b = craft_geom::union_opt(shape_bounds(symbols, n), crate::brush_fx::art_bounds(symbols, n))?;
+    let b = shape_bounds(symbols, n);
+    let brushed = if !crate::brush_fx::measures_brush_art(n) {
+        None
+    } else if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+        path_brush_bounds(symbols, n)
+    } else {
+        crate::brush_fx::art_bounds(symbols, n)
+    };
+    let b = craft_geom::union_opt(b, brushed)?;
     let pad = if matches!(n.kind, NodeKind::SymbolInstance { .. }) { crate::brush_fx::pad(symbols, n) } else { 0.0 };
     Some(b.inflate(pad, pad))
 }

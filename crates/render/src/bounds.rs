@@ -334,7 +334,8 @@ pub(crate) fn retain_painted_results(doc: &Document, source: &Node, art: &mut No
 
 /// Bounds of what `n` draws with its own and its members' geometry effects applied and with the
 /// reach of its own and its members' raster effects, measured as [`Node::visual_bounds_with`]
-/// measures art without effects: what Object › Rasterize makes its image over.
+/// measures art without effects. The brush art of a clipping path, of a blend, envelope or repeat
+/// and of a placed document can reach past it ([`drawn_bounds_with_brush_art`]).
 pub fn drawn_bounds(doc: &Document, n: &Node) -> Option<Rect> {
     as_drawn(doc, n, drawn_bounds_with)
 }
@@ -352,11 +353,11 @@ pub fn effect_source_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 
 /// [`drawn_bounds`] of `n` grown to the brush art its brushed strokes draw, and to that of the
 /// objects, symbol instances and placed documents in it, as [`output_bounds`] takes it in: what a
-/// picture of `n` alone covers. Without brush art it is [`drawn_bounds`], which leaves less room
-/// around some live objects and type than [`output_bounds`].
+/// picture of `n` alone covers and what Object › Rasterize makes its image over. Without brush art
+/// it is [`drawn_bounds`], which leaves less room around some live objects and type than
+/// [`output_bounds`].
 pub fn drawn_bounds_with_brush_art(doc: &Document, n: &Node) -> Option<Rect> {
-    let symbols = doc.symbol_boxes();
-    craft_geom::union_opt(drawn_bounds_with(&symbols, n), fx::brush_art_bounds(&symbols, n))
+    as_drawn(doc, n, |symbols, n| craft_geom::union_opt(drawn_bounds_with(symbols, n), fx::brush_art_bounds(symbols, n)))
 }
 
 /// For a path or compound path whose own Rasterize effect is followed by Transform effects that

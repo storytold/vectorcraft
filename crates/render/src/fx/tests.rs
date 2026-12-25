@@ -1582,6 +1582,56 @@ fn feather_fades_to_nothing_at_the_outline_on_a_coarse_grid() {
     assert!(row.windows(2).all(|w| w[1] <= w[0]), "it darkens all the way in: {row:?}");
 }
 
+/// Feather on a stroke that scatters a clip group fades a faint patch of the art as it fades an
+/// opaque one, also where the raster is cropped to a view that leaves the opaque patch out.
+#[test]
+fn feather_fades_faint_brush_art_like_opaque_art_in_and_out_of_a_crop() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    use vectorcraft_doc::NodeKind;
+
+    let mut d = Document::new(200.0, 100.0);
+    let mut square = |bounds: Rect, paint: Paint, opacity: f32| {
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(bounds), Appearance::basic(paint, Paint::None, 0.0));
+        n.opacity = opacity;
+        Arc::new(n)
+    };
+    let children = vec![
+        square(Rect::new(-40.0, -20.0, 40.0, 20.0), Paint::None, 1.0),
+        square(Rect::new(-40.0, -20.0, -10.0, 20.0), Paint::solid(Color::BLACK), 1.0),
+        square(Rect::new(10.0, -20.0, 40.0, 20.0), Paint::solid(Color::BLACK), 0.25),
+    ];
+    let art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+    let mut lib = vectorcraft_brush::library(&d);
+    let scatter = vectorcraft_brush::Scatter { art, ..Default::default() };
+    lib.push(vectorcraft_brush::Brush { name: "Patches".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) });
+    vectorcraft_brush::store(&mut d, &lib);
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    let st = ap.stroke_mut().unwrap();
+    st.brush = Some("Patches".into());
+    st.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 4}), visible: true });
+    // As long as the art is wide, so one copy lies at the middle of the line: the opaque patch is at
+    // x 60 to 90 pt and the faint one at 110 to 140 pt, both at y 30 to 70 pt.
+    let line = Node::path(d.alloc_id(), shapes::line(Point::new(60.0, 50.0), Point::new(140.0, 50.0)), ap);
+    d.insert(Some(d.layers[0].id), 0, line).unwrap();
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+
+    let whole = Renderer::new().render(&d, 200, 100, Affine::IDENTITY, &opts);
+    assert!(whole.pixel(75, 50)[3] > 250, "the opaque patch is solid in the middle: {:?}", whole.pixel(75, 50));
+    for x in 60..90 {
+        let (opaque, faint) = (whole.pixel(x, 50)[3], whole.pixel(x + 50, 50)[3]);
+        assert!((f64::from(opaque) / 4.0 - f64::from(faint)).abs() <= 2.0, "x {x}: {opaque} and {faint}");
+    }
+
+    // The raster of all of the art takes more pixels than this, and that of the view less.
+    let budget = PIXEL_CONTENT_BUDGET.replace(3000.0);
+    let cropped = Renderer::new().render(&d, 40, 50, Affine::translate((-105.0, -25.0)), &opts);
+    PIXEL_CONTENT_BUDGET.set(budget);
+    for (x, y) in (0..40).flat_map(|x| (0..50).map(move |y| (x, y))) {
+        let (seen, all) = (cropped.pixel(x, y)[3], whole.pixel(x + 105, y + 25)[3]);
+        assert!(seen.abs_diff(all) <= 1, "({x}, {y}): {seen} in the crop and {all} in the whole raster");
+    }
+}
+
 #[test]
 fn feather_keeps_a_silhouette_thinner_than_a_pixel() {
     // A strip under half a pixel wide covers no pixel half: it still shows, not wiped out as all outline.
@@ -3062,8 +3112,18 @@ fn a_rasterize_band_with_a_reduced_filter_falls_back_to_the_frame() {
     with_small_banded_rasterize(|f, effect| {
         let node = Node::group(f.doc.layers[0].id, vec![]);
         let rect = f.visible;
-        let content =
-            Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None, split: None };
+        let content = Content {
+            node: &node,
+            owner: None,
+            cache: None,
+            reach: rect,
+            object: rect,
+            outline: None,
+            loose: false,
+            bounds: None,
+            kept: None,
+            split: None,
+        };
         let chain = [RasterFx::Rasterize(effect)];
         let mut r = Renderer::new();
         let before = crate::rasterize_band_fallbacks();
@@ -3106,8 +3166,18 @@ fn a_rasterize_band_with_reduced_pixel_content_falls_back_to_the_frame() {
     with_small_banded_rasterize(|f, effect| {
         let node = Node::group(f.doc.layers[0].id, vec![]);
         let rect = f.visible;
-        let content =
-            Content { node: &node, owner: None, cache: Some(0), reach: rect, object: rect, outline: None, bounds: None, kept: None, split: None };
+        let content = Content {
+            node: &node,
+            owner: None,
+            cache: Some(0),
+            reach: rect,
+            object: rect,
+            outline: None,
+            loose: false,
+            bounds: None,
+            kept: None,
+            split: None,
+        };
         let child = Content { cache: None, ..content };
         let outer = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
         let blur = [RasterFx::GaussianBlur { radius: 2.0, linear: false }];
@@ -3158,8 +3228,18 @@ fn a_rasterize_band_with_reduced_croppable_pixel_content_falls_back_to_the_frame
     with_small_banded_rasterize(|f, effect| {
         let node = Node::group(f.doc.layers[0].id, vec![]);
         let rect = f.visible;
-        let content =
-            Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None, split: None };
+        let content = Content {
+            node: &node,
+            owner: None,
+            cache: None,
+            reach: rect,
+            object: rect,
+            outline: None,
+            loose: false,
+            bounds: None,
+            kept: None,
+            split: None,
+        };
         let blur_rect = Rect::new(3.0, 3.0, 9.0, 5.5);
         let child = Content { reach: blur_rect, object: blur_rect, ..content };
         let outer = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
@@ -3190,8 +3270,18 @@ fn a_rasterize_band_with_a_reduced_cropped_shadow_falls_back_to_the_frame() {
     with_small_banded_rasterize(|f, effect| {
         let node = Node::group(f.doc.layers[0].id, vec![]);
         let rect = f.visible;
-        let content =
-            Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None, split: None };
+        let content = Content {
+            node: &node,
+            owner: None,
+            cache: None,
+            reach: rect,
+            object: rect,
+            outline: None,
+            loose: false,
+            bounds: None,
+            kept: None,
+            split: None,
+        };
         let child = Content { cache: Some(0), ..content };
         let outer = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
         let shadow =
@@ -3236,8 +3326,18 @@ fn a_rasterize_band_that_exceeds_the_group_offscreen_budget_falls_back_to_the_fr
         let mut art = Node::group(NodeId(15), vec![Arc::new(background), Arc::new(middle)]);
         art.isolate = true;
         let art = Arc::new(art);
-        let content =
-            Content { node: &art, owner: None, cache: Some(0), reach: rect, object: rect, outline: None, bounds: None, kept: None, split: None };
+        let content = Content {
+            node: &art,
+            owner: None,
+            cache: Some(0),
+            reach: rect,
+            object: rect,
+            outline: None,
+            loose: false,
+            bounds: None,
+            kept: None,
+            split: None,
+        };
         let chain = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
         let before = crate::rasterize_band_fallbacks();
         let from_frame = RASTERIZED_FROM_FRAME.get();
@@ -3272,8 +3372,18 @@ fn a_rasterize_band_with_reduced_whole_object_pixel_content_keeps_the_bands() {
     with_small_banded_rasterize(|f, effect| {
         let node = Node::group(f.doc.layers[0].id, vec![]);
         let rect = f.visible;
-        let content =
-            Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None, split: None };
+        let content = Content {
+            node: &node,
+            owner: None,
+            cache: None,
+            reach: rect,
+            object: rect,
+            outline: None,
+            loose: false,
+            bounds: None,
+            kept: None,
+            split: None,
+        };
         let outer = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
         let blur = [RasterFx::Pixel(PixelFx::RadialBlur { amount: 10.0, zoom: false, passes: 6, center: [0.5, 0.5] })];
         let mut r = Renderer::new();
@@ -3308,8 +3418,18 @@ fn a_reduced_filter_on_a_nested_rasterize_grid_keeps_the_outer_bands() {
     with_small_banded_rasterize(|f, effect| {
         let node = Node::group(f.doc.layers[0].id, vec![]);
         let rect = f.visible;
-        let content =
-            Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None, split: None };
+        let content = Content {
+            node: &node,
+            owner: None,
+            cache: None,
+            reach: rect,
+            object: rect,
+            outline: None,
+            loose: false,
+            bounds: None,
+            kept: None,
+            split: None,
+        };
         let outer = [RasterFx::Rasterize(effect)];
         let nested = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(36.0), ..effect })];
         let mut r = Renderer::new();
@@ -3370,8 +3490,18 @@ fn only_kept_rasterize_bands_report_stroke_lobe_fallbacks() {
     with_small_banded_rasterize(|f, effect| {
         let node = Node::group(f.doc.layers[0].id, vec![]);
         let rect = f.visible;
-        let content =
-            Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None, split: None };
+        let content = Content {
+            node: &node,
+            owner: None,
+            cache: None,
+            reach: rect,
+            object: rect,
+            outline: None,
+            loose: false,
+            bounds: None,
+            kept: None,
+            split: None,
+        };
         let chain = [RasterFx::Rasterize(effect)];
         for reject in [false, true] {
             let mut r = Renderer::new();
@@ -3581,8 +3711,18 @@ fn a_nested_rasterize_reports_a_fallback_when_it_uses_the_band_resolution() {
     with_small_banded_rasterize(|f, effect| {
         let node = Node::group(f.doc.layers[0].id, vec![]);
         let rect = f.visible;
-        let content =
-            Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None, split: None };
+        let content = Content {
+            node: &node,
+            owner: None,
+            cache: None,
+            reach: rect,
+            object: rect,
+            outline: None,
+            loose: false,
+            bounds: None,
+            kept: None,
+            split: None,
+        };
         let cached_child = Content { cache: Some(0), ..content };
         let outer = [RasterFx::Rasterize(effect)];
         let budget = RASTERIZE_BUDGET.replace(72.0);
@@ -3813,8 +3953,18 @@ fn extra_rasterize_band_work_skips_later_attempts_in_the_same_frame() {
     with_small_banded_rasterize(|f, effect| {
         let node = Node::group(f.doc.layers[0].id, vec![]);
         let rect = f.visible;
-        let content =
-            Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None, split: None };
+        let content = Content {
+            node: &node,
+            owner: None,
+            cache: None,
+            reach: rect,
+            object: rect,
+            outline: None,
+            loose: false,
+            bounds: None,
+            kept: None,
+            split: None,
+        };
         let chain = [RasterFx::Rasterize(effect)];
         let mut r = Renderer::new();
         r.set_stack_budget(10);

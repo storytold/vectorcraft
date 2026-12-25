@@ -554,7 +554,7 @@ pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
 }
 
 /// Whether the page of a format is measured by plain paths and strokes. HP-GL plots the paths;
-/// DXF and DWG use the region to set the drawing's origin and omit objects wholly outside it.
+/// DXF and DWG use the region to set the drawing's origin.
 pub(super) fn page_uses_paths(format: &str) -> bool {
     matches!(format, "hpgl" | "dxf" | "dwg")
 }

@@ -666,11 +666,12 @@ pub(crate) fn images_made(n: &Node) -> u32 {
 /// art of the object's own Rasterize effect when that is its only one ([`rasterize_effect_image`]);
 /// 0 when it paints nothing.
 pub(crate) fn raster_pixels(d: &Document, n: &Node, below: bool, members: bool) -> u64 {
-    if !below && let Some((art, r, _)) = rasterize_effect_art(d, n) {
-        // Measured as Object › Rasterize measures it.
+    if !below && let Some((mut art, r, _)) = rasterize_effect_art(d, n) {
+        // Measured as Object › Rasterize measures it, hidden art as if shown.
+        art.visible = true;
         let scale = r.ppi.unwrap_or(d.raster_effects_ppi) / 72.0;
         let side = f64::from(vectorcraft_render::MAX_RASTER_SIDE);
-        let size = vectorcraft_render::drawn_bounds(d, &art).map(|b| {
+        let size = vectorcraft_render::drawn_bounds_with_brush_art(d, &art).map(|b| {
             let b = b.inflate(r.add_around, r.add_around);
             ((b.width() * scale).ceil().max(1.0), (b.height() * scale).ceil().max(1.0))
         });

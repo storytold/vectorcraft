@@ -664,6 +664,43 @@ fn output_bounds_hold_brush_art() {
     }
 }
 
+/// The bounds Rasterize makes its image over hold the brush art along the path a Transform effect
+/// of the object or of its stroke makes, and leave out where the path was before the effect.
+#[test]
+fn rasterize_bounds_hold_brush_art_only_where_an_effect_moves_it() {
+    let params = serde_json::json!({"moveH": 30});
+    let moves = vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+    for (what, on_stroke) in [("the object's effect", false), ("the stroke's effect", true)] {
+        let mut d = nib_doc();
+        let mut line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        let effects = if on_stroke { &mut line.appearance.stroke_mut().unwrap().effects } else { &mut line.appearance.effects };
+        effects.push(moves.clone());
+        for (measure, b) in [("drawn", crate::drawn_bounds(&d, &line)), ("with brush art", crate::drawn_bounds_with_brush_art(&d, &line))] {
+            let b = b.unwrap();
+            let off = [b.x0 - 70.0, b.y0 - 30.0, b.x1 - 90.0, b.y1 - 70.0];
+            assert!(off.iter().fold(0.0, |a: f64, o| a.max(o.abs())) < 0.5, "{what}, {measure}: {b:?}");
+        }
+    }
+}
+
+/// The bounds with brush art of a filled open path leave out the shadow of its fill while Don't Fill
+/// Open Paths is on, and hold it while it is off.
+#[test]
+fn bounds_with_brush_art_leave_out_the_fill_an_open_path_does_not_draw() {
+    for (on, right) in [(false, 150.0), (true, 60.0)] {
+        let mut d = nib_doc();
+        d.setup.dont_fill_open_paths = on;
+        let mut line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        let fill = line.appearance.fill_mut().unwrap();
+        fill.paint = Paint::solid(Color::BLACK);
+        let params = serde_json::json!({"x": 100, "y": 0, "blur": 0});
+        fill.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        let b = crate::drawn_bounds_with_brush_art(&d, &line).unwrap();
+        assert!((b.x0 - 40.0).abs() < 0.5, "setting on: {on}, the brush art starts at x 40: {b:?}");
+        assert!(if on { (b.x1 - right).abs() < 0.5 } else { b.x1 >= right }, "setting on: {on}, the right edge: {b:?}");
+    }
+}
+
 /// A clipping path with a brush and no paint in symbol art draws its brush art only in the dynamic
 /// instance whose override paints its stroke.
 #[test]

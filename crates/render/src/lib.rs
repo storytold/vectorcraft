@@ -83,6 +83,12 @@ type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>, frame::FxArtWarnings);
 /// raster effects resolution (its bits) with a brush library (its key).
 type ThreeDArt = (std::sync::Weak<Node>, Option<((u64, u64), Option<Rect>)>);
 
+/// An object with a Rasterize effect ([`Renderer::rasterize_bounds`]), held weakly, what the bounds
+/// of its image were measured with (the inputs of its raster, the stroke trimming key with the placed
+/// documents' reads revision, and what its art reads from outside it, with the file reads that key is
+/// made from), and those bounds.
+type RasterizeBounds = (std::sync::Weak<Node>, (fx::Inputs, (u64, u64), Option<live::Found>), Option<Rect>);
+
 /// A node whose Rasterize image the Transform effects after it place ([`fx::rasterize_stage`]):
 /// the node, the node it draws its image from, the maps that place the image, and the frame it
 /// was last drawn in, with any stroke lobe fallback.
@@ -336,6 +342,9 @@ pub struct Renderer {
     /// How many times `three_d_bounds` was swept for art no longer held between frames.
     #[cfg(test)]
     three_d_sweeps: usize,
+    /// The bounds of the Rasterize images of objects drawn through their art, by the object's
+    /// address. Entries whose object is gone are swept when a frame ends (`let_go_of_measured`).
+    rasterize_bounds: PtrMap<usize, RasterizeBounds>,
     /// Symbol art as instances and inline graphics draw it (see [`Self::placed_art`]).
     placed_arts: FrameCache<PlacedKey, PlacedEntry>,
     /// The bitmap clock of [`placed_document`] when this frame first drew a placed document from

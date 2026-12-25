@@ -21,6 +21,9 @@ pub(super) struct Content<'a> {
     /// Its silhouette: Feather and Inner Glow clip to it (without one, Feather only blurs and
     /// Inner Glow is skipped).
     pub(super) outline: Option<(&'a BezPath, FillRule)>,
+    /// Whether the content can leave parts of `outline` clear: Feather and Inner Glow then follow
+    /// the pixels it draws there.
+    pub(super) loose: bool,
     /// What Rasterize makes its image over: the object's [`drawn_bounds`] as far as the effects
     /// before it spread them (`None`: `reach`).
     pub(super) bounds: Option<Rect>,
@@ -42,20 +45,42 @@ pub(crate) struct Kept {
     /// The view, pixel size and [`crate::Frame::coarser`] of the split's frame, when the image is over
     /// [`Renderer::rasterize_image`]'s limits: the content is then drawn in that frame.
     pub(super) frame: Option<(Affine, f64, f64)>,
-    /// The kept pixels in live draws and in those that plan Rasterize bands for coverage
-    /// ([`crate::RenderOptions::plans_coverage`]), respectively.
-    images: [std::cell::RefCell<Option<KeptImage>>; 2],
+    /// The kept pixels of each [`KeptMode`].
+    images: [std::cell::RefCell<Option<KeptImage>>; 3],
     /// The symbols that making each of them charged.
-    works: [std::cell::Cell<RasterWork>; 2],
+    works: [std::cell::Cell<RasterWork>; 3],
     /// The band pixels that making each of them charged.
-    bands: [std::cell::RefCell<KeptBands>; 2],
+    bands: [std::cell::RefCell<KeptBands>; 3],
     /// The charge of each of them in this draw, once it is made or a reused raster that holds it
     /// has charged it.
-    charges: [std::cell::Cell<Option<ImageCharge>>; 2],
+    charges: [std::cell::Cell<Option<ImageCharge>>; 3],
     /// Kept for the placements of a path's Rasterize image that the Transform effects after it
     /// copy ([`Renderer::draw_staged`]): it holds only the image on its own grid
     /// ([`KeptImage::Grid`]), and each placement keeps its own raster across frames.
     pub(super) shared: bool,
+}
+
+/// The draws that share a [`Kept`] image: one frame can draw the same content in more than one mode,
+/// as Feather and Inner Glow draw brush art at full opacity too.
+#[derive(Clone, Copy)]
+pub(super) enum KeptMode {
+    Live,
+    /// Live opacity, with Rasterize bands planned for coverage ([`crate::RenderOptions::coverage_bands`]).
+    CoverageBands,
+    /// Full opacity ([`crate::RenderOptions::coverage_opacity`]).
+    Coverage,
+}
+
+impl KeptMode {
+    pub(super) const ALL: [Self; 3] = [Self::Live, Self::CoverageBands, Self::Coverage];
+
+    pub(super) fn of(opts: &crate::RenderOptions) -> Self {
+        match opts {
+            o if o.coverage_opacity => Self::Coverage,
+            o if o.coverage_bands => Self::CoverageBands,
+            _ => Self::Live,
+        }
+    }
 }
 
 /// The band pixels of a [`Kept`] image.
@@ -85,34 +110,34 @@ impl Kept {
         }
     }
 
-    /// The pixels kept for this opacity mode.
-    pub(super) fn image(&self, coverage_opacity: bool) -> &std::cell::RefCell<Option<KeptImage>> {
-        &self.images[usize::from(coverage_opacity)]
+    /// The pixels kept for this mode.
+    pub(super) fn image(&self, mode: KeptMode) -> &std::cell::RefCell<Option<KeptImage>> {
+        &self.images[mode as usize]
     }
 
-    /// The symbols that making the image of this opacity mode charged.
-    pub(super) fn work(&self, coverage_opacity: bool) -> &std::cell::Cell<RasterWork> {
-        &self.works[usize::from(coverage_opacity)]
+    /// The symbols that making the image of this mode charged.
+    pub(super) fn work(&self, mode: KeptMode) -> &std::cell::Cell<RasterWork> {
+        &self.works[mode as usize]
     }
 
-    /// The band pixels that making the image of this opacity mode charged.
-    pub(super) fn bands(&self, coverage_opacity: bool) -> &std::cell::RefCell<KeptBands> {
-        &self.bands[usize::from(coverage_opacity)]
+    /// The band pixels that making the image of this mode charged.
+    pub(super) fn bands(&self, mode: KeptMode) -> &std::cell::RefCell<KeptBands> {
+        &self.bands[mode as usize]
     }
 
-    /// The charge of the image of this opacity mode in this draw.
-    pub(super) fn charge(&self, coverage_opacity: bool) -> &std::cell::Cell<Option<ImageCharge>> {
-        &self.charges[usize::from(coverage_opacity)]
+    /// The charge of the image of this mode in this draw.
+    pub(super) fn charge(&self, mode: KeptMode) -> &std::cell::Cell<Option<ImageCharge>> {
+        &self.charges[mode as usize]
     }
 
-    /// Whether the kept image of this opacity mode is on its own grid.
-    pub(super) fn holds_grid(&self, coverage_opacity: bool) -> bool {
-        matches!(&*self.image(coverage_opacity).borrow(), Some(KeptImage::Grid(..)))
+    /// Whether the kept image of this mode is on its own grid.
+    pub(super) fn holds_grid(&self, mode: KeptMode) -> bool {
+        matches!(&*self.image(mode).borrow(), Some(KeptImage::Grid(..)))
     }
 
     /// Share images on their own grids, and their charges, with another placement of the same effect.
     pub(super) fn copy_grids_from(&self, source: &Self) {
-        for mode in [false, true] {
+        for mode in KeptMode::ALL {
             let target = self.image(mode);
             if target.borrow().is_none()
                 && let Some(grid @ KeptImage::Grid(..)) = source.image(mode).borrow().clone()

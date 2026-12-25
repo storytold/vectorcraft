@@ -708,27 +708,38 @@ impl Renderer {
         let reach = drawn_box(g, paints.appearance.painted_strokes().any(dotted)).unwrap_or_default().inflate(outset, outset);
         // Object filters cover paint moved or spread by fill and stroke effects. Rasterize also
         // uses the same painted bounds for its image.
-        let (bounds, drawn) = if rfx.is_empty() {
-            (None, None)
+        let drawn = if rfx.is_empty() {
+            None
         } else if let Some(cache) = cached.as_deref_mut().filter(|_| keeps_painted_bounds(n)) {
             let ppi = doc_raster_ppi(f.symbols.document()).to_bits();
-            let drawn = match cache.painted_bounds {
+            match cache.painted_bounds {
                 Some((at, bounds)) if at == ppi => bounds,
                 _ => {
                     let bounds = measure_shape_bounds(f.symbols, n);
                     cache.painted_bounds = Some((ppi, bounds));
                     bounds
                 }
-            };
-            (drawn.filter(|_| rfx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(_)))), drawn)
+            }
         } else {
-            (rasterize_bounds(f.symbols, n, &rfx), measure_shape_bounds(f.symbols, n))
+            measure_shape_bounds(f.symbols, n)
         };
-        let reach = bounds.into_iter().chain(drawn).fold(reach, |acc, b| acc.union(b));
+        let bounds = drawn.filter(|_| rfx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(_))));
+        let reach = drawn.map_or(reach, |b| reach.union(b));
         // One of several placements of a path's Rasterize image ([`Self::draw_staged`]).
         let placement = self.fx_placement.take();
         let (slot, kept) = placement.as_ref().map_or((0, None), |(slot, kept)| (*slot, Some(&**kept)));
-        let content = Content { node: n, owner: None, cache: Some(slot), reach, object: reach, outline: Some((g, rule)), bounds, kept, split: None };
+        let content = Content {
+            node: n,
+            owner: None,
+            cache: Some(slot),
+            reach,
+            object: reach,
+            outline: Some((g, rule)),
+            loose: false,
+            bounds,
+            kept,
+            split: None,
+        };
         let mut items = cached.map(|cache| &mut cache.items);
         self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.paint_items(c, fr, paints, g, rule, &gctx, items.as_deref_mut()));
         ctx.set_transform(Affine::IDENTITY);
@@ -880,15 +891,15 @@ impl Renderer {
                     matches!(x, RasterFx::Feather { .. } | RasterFx::InnerGlow { .. }) || matches!(x, RasterFx::Rasterize(r) if r.clipping_mask)
                 });
                 let region = if clipped { self.clip_of(art) } else { None };
-                // A symbol's art can change while the instance doesn't: no cached shadows.
-                let cache = (cache && !matches!(a.kind, NodeKind::SymbolInstance { .. })).then_some(0);
                 // A 3D effect's art is in hand: Rasterize takes its bounds, measured once while it is
                 // kept, without building it again.
                 let rasterizes = rfx.iter().any(|x| matches!(x, RasterFx::Rasterize(_)));
                 let bounds = match rasterizes.then(|| self.three_d_art_bounds(f.symbols, art)).flatten() {
                     Some(b) => b,
-                    None => rasterize_bounds(f.symbols, a, &rfx),
+                    None => rasterizes.then(|| self.rasterize_bounds(f, a, cache)).flatten(),
                 };
+                // A symbol's art can change while the instance doesn't: no cached shadows.
+                let cache = (cache && !matches!(a.kind, NodeKind::SymbolInstance { .. })).then_some(0);
                 // Rasterize's bounds hold the brush art already.
                 let reach = bounds.map_or_else(|| with_brush_art(f.symbols, art, reach), |b| reach.union(b));
                 let content = Content {
@@ -898,6 +909,7 @@ impl Renderer {
                     reach,
                     object: reach,
                     outline: region.as_deref().map(|r| (&r.0, r.1)),
+                    loose: false,
                     bounds,
                     kept: None,
                     split: None,
@@ -1083,6 +1095,31 @@ impl Renderer {
         Some(b)
     }
 
+    /// The bounds of the Rasterize image of `a` ([`rasterize_bounds`]). With `cache`, they are
+    /// measured once while `a` is kept and what its raster and its art read from outside it
+    /// ([`Self::raster_inputs`], [`Self::outside_found`]) stays the same and no placed file is read.
+    fn rasterize_bounds(&mut self, f: &Frame, a: &Arc<Node>, cache: bool) -> Option<Rect> {
+        let symbols = f.symbols;
+        if !cache {
+            return rasterize_bounds(symbols, a);
+        }
+        let key = Arc::as_ptr(a) as usize;
+        let inputs = self.raster_inputs(f, a, Reads::of(a));
+        // The key of what the art reads holds the files placed in it, not those placed in them.
+        let at = (effects::stroke::trim_key(), vectorcraft_doc::placed_document::reads_revision());
+        let found = self.outside_found(symbols, a);
+        if let Some((node, (was, was_at, was_found), b)) = self.rasterize_bounds.get(&key)
+            && std::ptr::eq(node.as_ptr(), Arc::as_ptr(a))
+            && (was, *was_at) == (&inputs, at)
+            && was_found.as_ref().map(|f| f.0) == found.as_ref().map(|f| f.0)
+        {
+            return *b;
+        }
+        let b = rasterize_bounds(symbols, a);
+        self.rasterize_bounds.insert(key, (Arc::downgrade(a), (inputs, at, found), b));
+        b
+    }
+
     /// The inputs to effect art, including the brush libraries sampled by Vector Halftone.
     fn fx_art_found(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> crate::live::Found {
         let mut found = self.live_found(symbols, a);
@@ -1095,10 +1132,14 @@ impl Renderer {
         found
     }
 
-    /// The key of what `a`'s art reads from outside it ([`Self::fx_art_found`]), `None` when it reads
-    /// nothing.
+    /// What `a`'s art reads from outside it ([`Self::fx_art_found`]), `None` when it reads nothing.
+    fn outside_found(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Option<crate::live::Found> {
+        (evaluates_live(a) || reads_outside(a)).then(|| self.fx_art_found(symbols, a))
+    }
+
+    /// The key of what `a`'s art reads from outside it ([`Self::outside_found`]).
     fn outside_key(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Option<u64> {
-        (evaluates_live(a) || reads_outside(a)).then(|| self.fx_art_found(symbols, a).0)
+        self.outside_found(symbols, a).map(|f| f.0)
     }
 
     /// The art [`Self::fx_art`] draws for `a`, made now.
@@ -1338,6 +1379,7 @@ impl Renderer {
                     reach: content.reach,
                     object: content.object,
                     outline: content.outline,
+                    loose: content.loose,
                     bounds: content.bounds,
                     kept: kept.as_ref(),
                     split: None,
@@ -1352,6 +1394,7 @@ impl Renderer {
                     reach,
                     object: content.object,
                     outline,
+                    loose: content.loose && image.is_none(),
                     bounds: spread,
                     kept: content.kept.filter(|_| split == at),
                     split: kept.as_ref(),
@@ -1484,9 +1527,11 @@ impl Renderer {
             paint(self, ctx, f);
         }
         // Above the content: inner glows, clipped to its outline. An image's glow follows its
-        // visible pixels, not its frame (#5308).
+        // visible pixels, not its frame (#5308), as does that of brush art that is not only paths.
         let Some((g, rule)) = content.outline else { return };
-        let pixels = matches!(content.node.kind, NodeKind::Image(_));
+        let pixels = content.loose || matches!(content.node.kind, NodeKind::Image(_));
+        // Brush art casts its glow at full opacity, as the outline of paths does.
+        let solid = content.loose.then(|| crate::RenderOptions { coverage_opacity: true, ..f.opts.clone() });
         for fx in rfx {
             let RasterFx::InnerGlow { mode, opacity, blur, color, center } = fx else { continue };
             if *opacity == 0.0 {
@@ -1501,7 +1546,13 @@ impl Renderer {
             ctx.set_transform(f.view);
             ctx.set_fill_rule(fill_rule(rule));
             ctx.push_clip_layer(g);
+            let before = content.loose.then(|| self.draw_work());
+            // The area that the source of the glow is culled to, which can differ from the frame's.
+            let mut visible = f.visible;
             self.with_filters(ctx, f, FilterReach::Clipped(g.bounding_box()), *blur, None, |r, c, fr, _| {
+                // Objects up to two pixels outside it draw too, and a coarser source has larger pixels.
+                let coarser = 2.0 * (fr.px - f.px).max(0.0);
+                visible = fr.visible.inflate(coarser, coarser);
                 c.set_transform(fr.view);
                 c.push_layer(None, None, None, None, Some(filter));
                 c.set_paint(peniko::Color::BLACK);
@@ -1513,7 +1564,7 @@ impl Renderer {
                         c.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestOut)), None, None, None);
                     }
                     // The glow is cast by the pixels' alpha alone (the filter takes no color from them).
-                    paint(r, c, fr);
+                    paint(r, c, &Frame { opts: solid.as_ref().unwrap_or(fr.opts), ..*fr });
                     if !*center {
                         c.pop_layer();
                     }
@@ -1531,11 +1582,20 @@ impl Renderer {
                 c.pop_layer();
             });
             if pixels {
-                // Mask only this isolated glow, never the base image or the canvas. The image's
+                // Mask only this isolated glow, never the content or the canvas. The content's
                 // alpha is painted again on the destination grid, even when the source was coarse.
                 ctx.set_transform(Affine::IDENTITY);
                 ctx.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestIn)), None, None, None);
-                self.inside_layer(|r| paint(r, ctx, f));
+                let opts = solid.as_ref().unwrap_or(f.opts);
+                match &before {
+                    // The mask has the room for symbols that the source of the glow had and is culled
+                    // to the same area, so it holds the same symbols.
+                    Some(before) => {
+                        let mask = Frame { opts, visible, ..*f };
+                        self.charge_with_last_draw(content, opts, before, |r| r.inside_layer(|r| paint(r, ctx, &mask)));
+                    }
+                    None => self.inside_layer(|r| paint(r, ctx, &Frame { opts, ..*f })),
+                }
                 ctx.pop_layer();
             }
             ctx.pop_layer();

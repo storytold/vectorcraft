@@ -180,6 +180,7 @@ impl Renderer {
             three_d_kept: 0,
             #[cfg(test)]
             three_d_sweeps: 0,
+            rasterize_bounds: PtrMap::default(),
             placed_arts: FrameCache::new(lru::PLACED_ART_BUDGET, 256),
             placed_frame: None,
             nested: 0,
@@ -760,6 +761,7 @@ impl Renderer {
         self.let_go_of_measured();
         self.placed_arts.sweep(g);
         self.brushes.entries.sweep(g);
+        self.brushes.bounds.sweep(g);
         self.live.sweep(g);
     }
 
