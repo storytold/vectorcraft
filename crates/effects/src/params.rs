@@ -209,8 +209,8 @@ pub fn check_returned_effect(e: &Effect, row: bool) -> Result<(), String> {
 
 /// The values in `given`, the parameters of built-in effect `id` that a painted live-effect plug-in
 /// returned, that are checked further: an SVG filter's XML, `scale`, `origin`, `axes` and
-/// `name`; a Free Distort's four `corners`; Curves' `points` as pairs from 0 to 255; a Transform's whole
-/// `copies` and `reference`; a Warp's `version`; a `color` the effect can draw; a
+/// `name`; a pixel filter's texture frame; a Free Distort's four `corners`; Curves' `points` as
+/// pairs from 0 to 255; a Transform's whole `copies` and `reference`; a Warp's `version`; a `color` the effect can draw; a
 /// shadow's or glow's blend `mode`; a Levels or Curves `channel`; a Radial
 /// Blur's center; the `_scaled` sizes of Mosaic Tiles and Patchwork; and the type of each parameter
 /// without a default.
@@ -236,6 +236,11 @@ fn check_returned_values(id: &str, given: &Map<String, Value>) -> Result<(), Str
         if given.contains_key("name") && !given.contains_key("xml") {
             return Err("an SVG filter is named by its id: give `xml` with `name`".into());
         }
+    }
+    if crate::pixel::TEXTURE_BASIS_EFFECTS.contains(&id)
+        && given.get(crate::pixel::TEXTURE_BASIS).is_some_and(|b| crate::pixel::valid_texture_basis(b).is_none())
+    {
+        return Err("`_textureBasis` must be four finite coefficients [a, b, c, d] with a finite inverse".into());
     }
     let pair = |p: &Value| p.as_array().is_some_and(|p| p.len() == 2 && p.iter().all(|v| v.as_f64().is_some_and(f64::is_finite)));
     if id == "distort.freeDistort" && given.get("corners").is_some_and(|c| !c.as_array().is_some_and(|c| c.len() == 4 && c.iter().all(pair))) {

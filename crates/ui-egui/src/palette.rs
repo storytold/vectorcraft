@@ -571,9 +571,10 @@ fn tool_homes(app: &VectorcraftApp) -> Vec<String> {
     vectorcraft_tools::catalog::tools().map(|t| tool_home(app, t.id)).collect()
 }
 
-/// Whether `e` is a tool's result.
-fn is_tool(e: &HelpEntry) -> bool {
-    e.ids().first().is_some_and(|id| id.starts_with("tool:"))
+/// The tool whose result, or whose options' setting, `e` is.
+fn tool_of(e: &HelpEntry) -> Option<&str> {
+    let tool = e.ids().first()?.strip_prefix("tool:")?;
+    Some(tool.split_once('#').map_or(tool, |(tool, _)| tool))
 }
 
 /// The palette's entries in `lang`, one per [`named_drafts`] result. A pick runs the entry's
@@ -629,6 +630,10 @@ fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> Vec<HelpEntry>
             let mut words = description(params);
             if english != plain {
                 words = if words.is_empty() { english } else { format!("{words}\n{english}") };
+            }
+            // A tool is also found by the settings of its options, listed as their own results or not.
+            for name in settings::tool_option_names(&d.id, lang) {
+                words = if words.is_empty() { name } else { format!("{words}\n{name}") };
             }
             if words.is_empty() { entry } else { entry.with_words(words) }
         })
@@ -871,8 +876,11 @@ fn kept_build(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
     let homes = tool_homes(app);
     if built.tool_homes != homes {
         let b = Arc::make_mut(&mut built);
-        for (entry, home) in b.entries.iter_mut().filter(|e| is_tool(e)).zip(&homes) {
-            *entry = entry.clone().with_home(home.clone());
+        let home_of: HashMap<&str, &String> = vectorcraft_tools::catalog::tools().map(|t| t.id).zip(&homes).collect();
+        for entry in &mut b.entries {
+            if let Some(home) = tool_of(entry).and_then(|tool| home_of.get(tool)) {
+                *entry = entry.clone().with_home((*home).clone());
+            }
         }
         b.tool_homes = homes;
     }
@@ -1353,6 +1361,40 @@ mod tests {
             assert_eq!(app.session.active().unwrap().history.undo.len(), before, "{id} changes nothing yet");
             assert!(app.ui.status.is_empty(), "{id}: {}", app.ui.status);
         }
+    }
+
+    /// A pick of Snapping Preset opens a dialog on the preset in use, and OK applies the one chosen. For switches that match
+    /// no preset it opens on Custom, and OK waits for a preset. The command run directly reports the preset in use and opens
+    /// nothing.
+    #[test]
+    fn a_pick_of_snapping_preset_asks_for_the_preset() {
+        let command = menus::snapping_presets::COMMAND;
+        let mut app = app_on(Session::new());
+        let in_use = |app: &mut VectorcraftApp| app.run(command, json!({})).unwrap()["preset"].clone();
+        app.run(command, json!({"preset": "grid"})).unwrap();
+        assert_eq!(in_use(&mut app), "grid");
+        assert!(!app.any_dialog_open());
+
+        pick(&mut app, command);
+        assert!(app.any_dialog_open(), "{}", app.ui.status);
+        close_dialogs(&mut app, true);
+        assert_eq!(in_use(&mut app), "grid", "OK with nothing changed keeps the preset in use");
+
+        pick(&mut app, command);
+        let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the dialog").id;
+        crate::tests::picks::answer_dialog(&mut app, dialog, &[("preset", json!("glyph"))], true);
+        assert!(!app.any_dialog_open());
+        assert_eq!(in_use(&mut app), "glyph");
+
+        app.run("view.snapToPixel", json!({})).unwrap();
+        assert_eq!(in_use(&mut app), "custom");
+        pick(&mut app, command);
+        close_dialogs(&mut app, true);
+        assert_eq!(in_use(&mut app), "custom", "OK with no preset chosen changes no switch");
+        let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the dialog waits for a preset").id;
+        crate::tests::picks::answer_dialog(&mut app, dialog, &[("preset", json!("default"))], true);
+        assert!(!app.any_dialog_open());
+        assert_eq!(in_use(&mut app), "default");
     }
 
     /// Every palette command whose menu bar items all give it the same params does what a click on
@@ -2331,8 +2373,10 @@ mod tests {
             assert_eq!(home(&format!("tool:{tool}")), tool_home(&app, tool), "{tool}");
         }
         assert!(!label("tool:knife").contains(" › "), "{}", label("tool:knife"));
-        let none =
-            entries.iter().find(|e| !is_tool(e) && e.home().is_some_and(|h| h.as_str() == tl!("No menu item"))).expect("a command with no menu item");
+        let none = entries
+            .iter()
+            .find(|e| tool_of(e).is_none() && e.home().is_some_and(|h| h.as_str() == tl!("No menu item")))
+            .expect("a command with no menu item");
         assert_eq!(none.label().as_str(), name_of(&names(Lang::EN), id_of(none)), "a row with no home keeps its whole name");
     }
 
@@ -2702,6 +2746,8 @@ mod tests {
         assert_eq!(first("ea"), "file.exportAs", "the initials of Export As…");
         assert_eq!(first("save"), "file.save");
         assert!(within("export", "file.exportAs", 3));
+        assert_eq!(first("export selection as multiple assets"), "file.exportSelectionMultiple");
+        assert!(place("multiple assets", "file.exportSelectionMultiple").is_some());
         assert_eq!(first("rect"), "tool:rectangle");
         let (tool, effect) = (place("rect", "tool:rectangle"), place("rect", "effect:convertToShape.rectangle"));
         assert!(effect.is_some() && tool < effect, "{tool:?} {effect:?}");

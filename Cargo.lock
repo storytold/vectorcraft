@@ -1208,6 +1208,7 @@ dependencies = [
  "craft-font-cmap",
  "craft-font-instructions",
  "craft-font-manager",
+ "craft-font-marks",
  "craft-font-store",
  "craft-host",
  "craft-i18n",
@@ -1744,6 +1745,18 @@ dependencies = [
  "log",
  "serde",
  "skrifa 0.47.0",
+]
+
+[[package]]
+name = "craft-font-marks"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=23db73ff1e58dbad99eb2c1f1b17b2a2b0ff3bfe#23db73ff1e58dbad99eb2c1f1b17b2a2b0ff3bfe"
+dependencies = [
+ "craft-font-catalog",
+ "craft-settings",
+ "serde",
+ "skrifa 0.47.0",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -2388,6 +2401,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-rtf"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=23db73ff1e58dbad99eb2c1f1b17b2a2b0ff3bfe#23db73ff1e58dbad99eb2c1f1b17b2a2b0ff3bfe"
+dependencies = [
+ "craft-codepage",
+ "encoding_rs",
+]
+
+[[package]]
 name = "craft-settings"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=23db73ff1e58dbad99eb2c1f1b17b2a2b0ff3bfe#23db73ff1e58dbad99eb2c1f1b17b2a2b0ff3bfe"
@@ -2472,6 +2494,9 @@ dependencies = [
  "raw-window-handle",
  "wasm-bindgen",
  "web-sys",
+ "windows",
+ "wintab",
+ "wintab-sys",
  "x11rb",
 ]
 
@@ -9010,6 +9035,7 @@ dependencies = [
 name = "vectorcraft-doc"
 version = "0.25.3"
 dependencies = [
+ "bytemuck",
  "chrono",
  "craft-geom",
  "craft-i18n",
@@ -9089,6 +9115,7 @@ dependencies = [
  "craft-pbr",
  "craft-proof",
  "craft-psd",
+ "craft-rtf",
  "craft-stream-codecs",
  "craft-texture",
  "craft-xml",
@@ -9189,6 +9216,7 @@ dependencies = [
  "vectorcraft-render",
  "vectorcraft-testkit",
  "vectorcraft-text",
+ "vectorcraft-trace",
 ]
 
 [[package]]
@@ -9494,6 +9522,7 @@ dependencies = [
  "skrifa 0.47.0",
  "subsetter",
  "thiserror 2.0.21",
+ "ttf-parser",
  "unicode-bidi",
  "unicode-general-category",
  "unicode-normalization",
@@ -9566,6 +9595,7 @@ dependencies = [
  "chrono",
  "craft",
  "craft-dwg",
+ "craft-fonts-build",
  "craft-geom",
  "craft-image-codecs",
  "craft-pathops",
@@ -10645,6 +10675,25 @@ name = "winsafe"
 version = "0.0.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ef0ffc427f045c0cc9ebffd6f4f91153dcd2a1547b5c3c29ee3f541e16e95c6"
+
+[[package]]
+name = "wintab"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e05efdae68aa69ef1f4bc0148a5c6cf7f2bc234963a723252fd75f2f9e70d86"
+dependencies = [
+ "windows",
+ "wintab-sys",
+]
+
+[[package]]
+name = "wintab-sys"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d3d0743ba07fe30ca1ccc1471ee50adf32bc70932b86a00c8f1051177950de2"
+dependencies = [
+ "windows",
+]
 
 [[package]]
 name = "winx"

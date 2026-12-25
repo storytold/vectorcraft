@@ -52,6 +52,7 @@ mod prefs;
 mod tests;
 pub(crate) mod view;
 
+pub(crate) use control::DialogWork;
 pub use fonts::MAX_RECENT_FONTS;
 
 /// VectorCraft as the framework's services know it: the settings id, the name and the version.
@@ -191,9 +192,12 @@ impl VectorcraftApp {
                 hover_object: None,
                 hover_outline: Default::default(),
                 grab: None,
+                kept_copy: false,
                 carry_target: None,
                 carry_cursor: None,
                 last_drag: None,
+                brush_rest: None,
+                brush_press: false,
                 escaped_press: false,
                 press_selection: None,
                 pressed_at: None,
@@ -264,6 +268,7 @@ impl VectorcraftApp {
             held_set: None,
             held_before: crate::control::Hiding::default(),
             held_confirms: Vec::new(),
+            dialog_work: Default::default(),
             control_rotate_press: None,
             pointer_waits: Vec::new(),
             context: 0,
@@ -303,6 +308,7 @@ impl VectorcraftApp {
             language_packs: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             font_downloads: Default::default(),
+            font_library: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             fonts_panel: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -719,10 +725,10 @@ impl VectorcraftApp {
         self.perf.fps = self.frame_rate.frame(now, self.perf.frame_ms / 1000.0);
         self.sync_views();
         self.canvas.selection_descriptions.retain(|uid, _| self.view_uids.contains(uid));
-        // With no document open too, so closing the last one stops the host reading the wheel. A
+        // With no document open too, so closing the last one stops the host reading the tablet. A
         // held press, whose previews change the document each frame, keeps what it was told.
         if self.canvas.grab.is_none() {
-            crate::stylus::sync_wheel_use(self);
+            crate::stylus::sync_pen_use(self);
         }
         // A document that moved between the main window and a floating OS window, or opened, takes
         // the density of the display that shows it.
@@ -749,6 +755,8 @@ impl VectorcraftApp {
             self.watch_fonts(ctx);
         }
         self.follow_fonts();
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::font_library::poll(self, ctx, now);
         file_asks::poll(self);
         io::save::pump(self, ctx);
         // A Paste the host read before this frame's formats were written must still wait for

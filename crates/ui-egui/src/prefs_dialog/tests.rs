@@ -653,7 +653,8 @@ fn accent_color_shows_each_accents_swatch() {
     assert_ne!(controls::accent_colors(true), controls::accent_colors(false));
 }
 
-/// Labels are in title case, and a label that names a modifier key names Command on a Mac and Ctrl elsewhere.
+/// Labels are in title case, and a label that names a modifier key names Command or Option on a Mac and Ctrl or Alt
+/// elsewhere.
 /// Hyphenation › Exceptions says how to list the words.
 #[test]
 fn labels_are_title_case_and_name_the_platforms_modifier_key() {
@@ -673,6 +674,9 @@ fn labels_are_title_case_and_name_the_platforms_modifier_key() {
             assert_eq!((label.contains("Command"), label.contains("Ctrl"), label.contains("Cmd")), (mac, !mac, false), "{label}");
             labels.push(label);
         }
+        let label = controls::modifier_label("altDragKeepsCopy", mac).expect("a label");
+        assert_eq!((label.contains("Option"), label.contains("Alt")), (mac, !mac), "{label}");
+        labels.push(label);
     }
     let bad: Vec<&str> = labels
         .iter()
@@ -690,7 +694,7 @@ fn labels_are_title_case_and_name_the_platforms_modifier_key() {
     let mut a = app();
     open(&mut a, None);
     let mac = crate::keymap::platform().is_mac();
-    for key in keys {
+    for key in keys.into_iter().chain(["altDragKeepsCopy"]) {
         assert_eq!(built_row(&mut a, key, |r| r.label.to_string()), controls::modifier_label(key, mac).unwrap_or_default(), "{key}");
     }
     let help = built_row(&mut a, "hyphenationExceptions", |r| r.help.map(str::to_string)).unwrap_or_default();
@@ -2843,6 +2847,7 @@ fn search_finds_settings_by_section_title_and_other_words() {
         ("undo", "Performance", "historyStates"),
         ("Panels and Tools", "User Interface", "__taskBar"),
         ("Artboards", "General", "moveLockedWithArtboard"),
+        ("Artboards", "General", "artboardsPanelSelectsTool"),
     ] {
         let hits = found(&mut a, query);
         assert!(hits.contains(&(page.into(), key.into())), "{query}: {hits:?}");

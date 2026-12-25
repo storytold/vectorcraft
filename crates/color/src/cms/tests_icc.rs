@@ -433,6 +433,54 @@ fn a_forward_only_rgb_profile_is_a_source_of_tagged_colors() {
     assert!(dest.tagged_to_rgb(&source, &[0.6, 0.3, 0.2]).is_some());
 }
 
+/// Black-point compensation takes the black of an RGB profile to the black of the document's, for one
+/// color and for a run of pixels. Without it, and with the absolute intent, that black stays a gray.
+#[test]
+fn a_raised_rgb_black_is_compensated_when_asked() {
+    let source = raised_black_rgb();
+    // Black and white, as a run converts them, and black as one color does.
+    let converted = |intent, bpc| {
+        let dest = Cms::new(&ColorSettings { rgb: DISPLAY_P3.into(), intent, bpc, ..ColorSettings::default() }).unwrap();
+        let mut run = [0.0; 6];
+        dest.tagged_to_rgb_pixels(&source, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], &mut run).unwrap();
+        let [r, g, b, white @ ..] = run;
+        ([r, g, b], white, dest.tagged_to_rgb(&source, &[0.0; 3]).unwrap())
+    };
+    for intent in [Intent::Perceptual, Intent::RelativeColorimetric, Intent::Saturation] {
+        for bpc in [true, false] {
+            let (black, white, one) = converted(intent, bpc);
+            let as_asked = |v| if bpc { v < 0.02 } else { v > 0.3 };
+            for [r, g, b] in [black, one] {
+                assert!(as_asked(r) && as_asked(g) && as_asked(b), "{intent:?}, {bpc}: {r} {g} {b}");
+            }
+            let [r, g, b] = white;
+            assert!(r > 0.98 && g > 0.98 && b > 0.98, "{intent:?}, {bpc}: {white:?}");
+        }
+    }
+    let absolute = Intent::AbsoluteColorimetric;
+    assert_eq!(converted(absolute, true), converted(absolute, false));
+}
+
+#[test]
+fn a_run_of_tagged_pixels_converts_as_each_color_does() {
+    let source = IccProfile::from_bytes(None, &icc_bytes(WIDE_GAMUT_RGB).unwrap()).unwrap();
+    let colors = [[0.6, 0.3, 0.2], [0.0, 1.0, 0.0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0], [0.12, 0.4, 0.9]];
+    for name in [SRGB, DISPLAY_P3] {
+        let dest = Cms::new(&ColorSettings { rgb: name.into(), ..ColorSettings::default() }).unwrap();
+        let mut out = [0.0; 15];
+        dest.tagged_to_rgb_pixels(&source, colors.as_flattened(), &mut out).unwrap();
+        for (color, got) in colors.iter().zip(out.as_chunks::<3>().0) {
+            let want = dest.tagged_to_rgb(&source, color).unwrap();
+            for (a, b) in want.iter().zip(got) {
+                assert!((a - b).abs() < 0.002, "{name} {color:?}: {got:?}, not {want:?}");
+            }
+        }
+        assert!(dest.tagged_to_rgb_pixels(&source, &[0.5; 4], &mut [0.0; 3]).is_none(), "part of a pixel");
+        assert!(dest.tagged_to_rgb_pixels(&source, &[0.5; 6], &mut [0.0; 3]).is_none(), "no room for the second pixel");
+        assert_eq!(dest.rgb_icc_bytes().unwrap(), icc_bytes(name).unwrap());
+    }
+}
+
 #[test]
 fn untagged_srgb_converts_with_the_destination_intent_as_tagged_srgb_does() {
     // Tables that differ by intent, read as Lab to RGB.
@@ -749,16 +797,16 @@ fn relative_colorimetric_maps_black_to_the_black_of_the_perceptual_table() {
 }
 
 /// The file of a built-in press has the black of that press, though its version 4 tables start at
-/// zero and not at the reference medium's black. So has one of an earlier version, with somewhat
-/// different tables.
+/// zero and not at the reference medium's black. So has a file whose inks show as somewhat different
+/// colors, which is not recognized as that press.
 #[test]
 fn the_file_of_a_builtin_press_keeps_its_black() {
     let rel = Intent::RelativeColorimetric;
     let current = parse(&icc_bytes(GENERIC_CMYK).unwrap());
-    let mut earlier = current.clone();
+    let mut similar = current.clone();
     let slightly = craft_cms::Curve::Gamma(1.001);
-    earlier.b2a[2].as_mut().unwrap().stages.push(craft_cms::pipeline::Stage::Curves(vec![slightly; 4]));
-    for (file, profile, same) in [("current", current, true), ("earlier", earlier, false)] {
+    similar.a2b[2].as_mut().unwrap().stages.push(craft_cms::pipeline::Stage::Curves(vec![slightly; 3]));
+    for (file, profile, same) in [("current", current, true), ("similar", similar, false)] {
         let press = IccProfile::from_profile(None, profile).unwrap();
         assert_eq!(press.builtin_cmyk().is_some(), same, "{file}");
         let printed = |inks: &[f32]| lab::srgb_to_lab(press.to_srgb(inks, rel).unwrap()).l;
@@ -796,8 +844,11 @@ fn inks_stay_as_they_are_between_spaces_with_one_profile() {
     for gamma in [0.8, 1.3] {
         let mut profile = parse(&icc_bytes(GENERIC_CMYK).unwrap());
         profile.description = "Bent".into();
-        let [l, a, b] = [gamma, 1.0, 1.0].map(craft_cms::Curve::Gamma);
-        profile.b2a[1].as_mut().unwrap().stages.insert(0, craft_cms::pipeline::Stage::Curves(vec![l, a, b]));
+        // Bent in the table's own input curves: a file has no room for curves before them.
+        let table = profile.b2a[1].as_mut().unwrap();
+        let Some(craft_cms::pipeline::Stage::Curves(curves)) = table.stages.first_mut() else { panic!("{:?}", table.kind) };
+        let lightness = curves[0].clone();
+        curves[0] = craft_cms::Curve::Table((0..4096).map(|i| lightness.eval((i as f32 / 4095.0).powf(gamma))).collect());
         let bytes = IccProfile::from_profile(None, profile.with_encoded_bytes()).unwrap().bytes().unwrap();
         let loaded = || Cms::new(&ColorSettings { bpc: true, ..ColorSettings::default() }).unwrap().with_cmyk_icc(&bytes).unwrap();
         let (source, dest) = (loaded(), loaded());

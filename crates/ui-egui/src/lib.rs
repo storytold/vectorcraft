@@ -60,6 +60,7 @@ pub mod find_font;
 /// Downloads into the Craft apps' shared font store (desktop: the web has no store).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod font_downloads;
+pub mod font_library;
 pub mod font_menu;
 mod font_studio;
 mod frame_rate;
@@ -216,6 +217,8 @@ pub struct VectorcraftApp {
     pub(crate) held_before: control::Hiding,
     /// The confirms whose replies wait for the app's answer to a dialog's held OK.
     pub(crate) held_confirms: Vec<control::HeldConfirm>,
+    /// What the control requests left to the dialog pumps ([`Self::with_dialog_origin`]).
+    dialog_work: app::DialogWork,
     /// Where a control-channel Rotate View drag began, kept between its requests.
     pub(crate) control_rotate_press: Option<control::RotateViewPress>,
     /// The `ui.pointer` replies that wait for the edit their gesture started on another thread.
@@ -305,6 +308,8 @@ pub struct VectorcraftApp {
     /// The Fonts panel's browser while it is open ([`panels::fonts`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fonts_panel: panels::fonts::Runtime,
+    /// The user's font library, whose marks the font menu filters by ([`font_library`]). The web has none.
+    pub(crate) font_library: font_library::Runtime,
     /// The Retype panel's fonts to download that look like the selection ([`panels::retype::similar`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) similar_fonts: panels::retype::similar::Similar,
