@@ -1950,12 +1950,12 @@ fn a_film_and_video_startup_preset_shows_the_transparency_grid() {
 #[test]
 fn page_item_members_not_built_yet_throw_on_read_and_assignment() {
     let (mut s, _, _) = doc();
-    for source in ["app.activeDocument.pageItems[0].polarity;", "app.activeDocument.pageItems[0].polarity = PolarityValues.POSITIVE;"] {
-        assert!(failure(&mut s, source).contains("PathItem.polarity is not available yet"), "{source}");
+    for source in ["app.activeDocument.pageItems[0].resolution;", "app.activeDocument.pageItems[0].resolution = 72;"] {
+        assert!(failure(&mut s, source).contains("PathItem.resolution is not available yet"), "{source}");
     }
     assert!(failure(&mut s, "app.activeDocument.patterns = 1;").contains("Document.patterns is not available yet"));
     // A deleted item or an earlier run's document is stale first.
-    let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.polarity;");
+    let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.resolution;");
     assert!(e.contains("Stale page item"), "{e}");
     let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.sliced;");
     assert!(e.contains("Stale page item"), "{e}");
@@ -3954,6 +3954,72 @@ fn collections_of_a_live_paint_group_make_nothing() {
     assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before);
 }
 
+/// A Live Paint group renamed by a script stays one: its collections make nothing in it and the
+/// Live Paint commands take it, also after an object in it was sent to the back. Ungroup takes it
+/// apart, and the group it was in does not become a Live Paint group.
+#[test]
+fn a_renamed_live_paint_group_stays_one() {
+    use vectorcraft_tools::builder::is_live_paint;
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let g = s.execute("livePaint.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let live = |s: &Session, id: u64| is_live_paint(s.active().unwrap().doc.node(NodeId(id)).unwrap());
+    for name in ["Badge", ""] {
+        let out = log(
+            &mut s,
+            &format!(
+                "var d = app.activeDocument, g = d.pageItems[0], m = []; g.name = {}; vc.log(g.name);\
+                 var makes = [function () {{ g.pathItems.add(); }}, function () {{ g.pathItems.rectangle(10, 10, 5, 5); }},\
+                              function () {{ g.groupItems.add(); }}, function () {{ g.compoundPathItems.add(); }},\
+                              function () {{ g.placedItems.add(); }}];\
+                 for (var i = 0; i < makes.length; i++) {{ try {{ makes[i](); m.push('made'); }} catch (e) {{ m.push(e.message); }} }}\
+                 vc.log(m);",
+                json!(name)
+            ),
+        );
+        assert_eq!(out[0], json!(name));
+        assert_eq!(out[1], json!(vec!["Cannot add an object to a Live Paint group"; 5]), "{name}");
+        assert!(live(&s, g), "{name}");
+    }
+    let r = s.execute("livePaint.fill", &json!({"group": g, "point": [25, 40], "color": "#00ff00"}));
+    assert!(r.is_ok(), "{r:?}");
+    // Type drawn in the group and sent to the back, below the group's sources.
+    s.execute("object.isolate", &json!({"id": g})).unwrap();
+    let t = s.execute("text.create", &json!({"x": 20, "y": 20, "text": "Hi"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+    s.execute("object.exitIsolation", &json!({})).unwrap();
+    assert!(live(&s, g));
+    // Back to the default Gap Options, and renamed by either command from the default name.
+    for command in ["object.setProps", "layer.setProps"] {
+        s.execute("livePaint.gapOptions", &json!({"id": g, "detect": true})).unwrap();
+        s.execute("livePaint.gapOptions", &json!({"id": g, "detect": false})).unwrap();
+        assert!(live(&s, g), "{command}");
+        s.edit("default name", |d, _| {
+            let n = d.node_mut(NodeId(g)).unwrap();
+            n.name = Some("Live Paint Group".into());
+            n.extras_mut().live_paint_gaps = None;
+            Ok(())
+        })
+        .unwrap();
+        s.execute(command, &json!({"id": g, "name": "Badge"})).unwrap();
+        assert!(live(&s, g), "{command}");
+    }
+    // Expand keeps the name it was given.
+    s.execute("livePaint.expand", &json!({"ids": [g]})).unwrap();
+    assert!(!live(&s, g));
+    assert_eq!(s.active().unwrap().doc.node(NodeId(g)).unwrap().name.as_deref(), Some("Badge"));
+    s.execute("edit.undo", &json!({})).unwrap();
+    // Ungrouped inside a plain group.
+    let c = rect(&mut s, 300.0, 10.0, 5.0, 5.0);
+    s.execute("select.set", &json!({"ids": [g, c.0]})).unwrap();
+    let outer = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [g]})).unwrap();
+    s.execute("object.ungroup", &json!({})).unwrap();
+    assert!(s.active().unwrap().doc.node(NodeId(g)).is_none());
+    assert!(!live(&s, outer), "the group around it is a plain group");
+}
+
 #[test]
 fn compound_path_items_add_makes_an_empty_compound_path_that_takes_paths() {
     let (mut s, a, b) = doc();
@@ -5937,7 +6003,7 @@ fn every_page_item_has_its_layer_and_members_check_this() {
 /// `later`, which a path, a group and type do not have available yet, are read only when
 /// `hasOwnProperty` reports them, so they are never read.
 const NAME_PICKED: &str = "\
-    var picked = app.selection, k = picked.length, named = 0, later = ['polarity', 'symbolItems', 'textPath'];\
+    var picked = app.selection, k = picked.length, named = 0, later = ['resolution','symbolItems', 'textPath'];\
     if (!k) alert('Select something first.');\
     while (k--) {\
         var obj = picked[k];\
@@ -6022,9 +6088,9 @@ fn page_items_report_their_available_members_as_their_own() {
          vc.log([p.hasOwnProperty('opacity'), p.hasOwnProperty('typename'), p.hasOwnProperty('duplicate'),\
            Object.prototype.hasOwnProperty.call(p, 'name'), p.propertyIsEnumerable('opacity'), d.hasOwnProperty('selection'),\
            app.hasOwnProperty('activeDocument')]);\
-         vc.log([p.hasOwnProperty('polarity'), p.propertyIsEnumerable('polarity'), d.hasOwnProperty('patterns'),\
+         vc.log([p.hasOwnProperty('resolution'), p.propertyIsEnumerable('resolution'), d.hasOwnProperty('patterns'),\
            p.hasOwnProperty('nosuch'), p.hasOwnProperty('hasOwnProperty'), p.hasOwnProperty('constructor')]);\
-         vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('polarity')]);",
+         vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('resolution')]);",
     );
     assert_eq!(out[0], json!([true, true, true, true, true, true, true]));
     // Members that are not available yet, unknown names and inherited ones are not the object's own.

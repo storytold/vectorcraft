@@ -62,13 +62,22 @@ pub fn needs_bake(n: &Node) -> bool {
     needs_own_bake(n) || n.children().is_some_and(|ch| ch.iter().any(|c| needs_bake(c)))
 }
 
-/// Does `n` itself need baking, whatever its members need?
-fn needs_own_bake(n: &Node) -> bool {
-    has_adjustment(n) || reshapes_own(n)
+/// Does anything in `n`'s subtree need baking for more than its color adjustments, which leave the
+/// shape as it is?
+pub fn needs_reshaping(n: &Node) -> bool {
+    needs_own_reshaping(n)
+        || n.type_path_shape().is_some_and(|shape| needs_reshaping(&shape))
+        || n.children().is_some_and(|ch| ch.iter().any(|c| needs_reshaping(c)))
 }
 
-/// Does baking `n` itself do more than recolor it?
-fn reshapes_own(n: &Node) -> bool {
+/// Does `n` itself need baking, whatever its members need?
+fn needs_own_bake(n: &Node) -> bool {
+    has_adjustment(n) || needs_own_reshaping(n) || n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
+}
+
+/// Does `n` itself need baking for more than color adjustments, whatever its members and the frame
+/// of its type need?
+fn needs_own_reshaping(n: &Node) -> bool {
     crate::has_revolve(n)
         || crate::has_solid(n)
         || has_crop_marks(n)
@@ -80,7 +89,6 @@ fn reshapes_own(n: &Node) -> bool {
         || n.projection().is_some()
         || n.appearance.items.iter().any(|i| has_geometry(item_effects(i)))
         || has_instance_row_raster(n)
-        || n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
 }
 
 fn geometry(n: &Node) -> Option<(PathData, FillRule)> {
@@ -635,9 +643,10 @@ pub enum UndistortedCopies {
     All,
 }
 
-/// Live object `n` expanded ([`crate::expand_live_deep`]), and where that art has the copies of
-/// distorted Repeaters. The copies that the expansion had no room for are not in it.
-pub fn expand_with_undistorted_copies(doc: &Document, n: &Node, written: WrittenArt) -> (Node, UndistortedCopies) {
+/// Live object `n` expanded for a writer that draws it under `placed`
+/// ([`crate::expand_live_deep_placed`]), and where that art has the copies of distorted Repeaters.
+/// The copies that the expansion had no room for are not in it.
+pub fn expand_with_undistorted_copies(doc: &Document, n: &Node, written: WrittenArt, placed: Affine) -> (Node, UndistortedCopies) {
     fn in_groups(n: &Node, written: WrittenArt) -> bool {
         (written.hidden || n.visible)
             && (written.clear || n.opacity > 0.0)
@@ -645,7 +654,7 @@ pub fn expand_with_undistorted_copies(doc: &Document, n: &Node, written: Written
                 || n.children().is_some_and(|c| c.iter().any(|c| in_groups(c, written)))
                 || (written.masks && n.extras().mask.as_ref().is_some_and(|m| in_groups(&m.art, written))))
     }
-    let art = crate::live::expand_live_deep_marked(doc, n);
+    let art = crate::live::expand_live_deep_marked(doc, n, placed);
     let copies = if is_undistorted_group(&art) {
         UndistortedCopies::All
     } else if art.children().is_some_and(|c| c.iter().any(|c| in_groups(c, written))) {
@@ -753,13 +762,10 @@ fn bake_live_object(d: &mut Document, n: &Node, place: Place) -> Option<Node> {
 /// when the art does not fit in the allowance; the contents of `n` are then baked and `n` stays live.
 /// The art takes the `place` of `n`.
 fn bake_live_contents(d: &mut Document, n: &Node, place: Place) -> Option<Node> {
-    fn reshapes(n: &Node) -> bool {
-        reshapes_own(n) || n.children().is_some_and(|ch| ch.iter().any(|c| reshapes(c)))
-    }
     // `in_blend`: a blend's steps can show `n` when it is hidden or at 0% opacity.
     fn holds(n: &Node, in_blend: bool) -> bool {
         match &n.kind {
-            NodeKind::Repeat(r) if !r.distorted() => reshapes(n) || placed_symbol_in(n, false),
+            NodeKind::Repeat(r) if !r.distorted() => needs_reshaping(n) || placed_symbol_in(n, false),
             _ => {
                 let shown = shows_hidden_members(n, in_blend);
                 n.children().is_some_and(|ch| ch.iter().any(|c| (shown || !undrawn(c)) && holds(c, shown)))

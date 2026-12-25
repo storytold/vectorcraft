@@ -190,23 +190,26 @@ private editing data. VectorCraft:
   relative to the document's and a preview; images that can't be decoded or have more than 33,554,432 pixels are
   written as their outlines filled mid gray, images of 16 bits a channel at 8 bits, and linked images in opacity
   masks, pattern tiles and symbols as embedded images, each with a warning. Every symbol is written as a symbol
-  definition (its art, its registration point and its place in the Symbols panel's order, nested symbols included)
+  definition (its art, its registration point, its export type, its 9-slice guides, with the art at its natural
+  size, and its place in the Symbols panel's order, nested symbols included)
   and its instances as symbol instances with their matrix, name, hide, lock, opacity, blending mode and opacity
   mask; instances with a fill, appearance changes (a dynamic symbol's instance only when its changes take more than
   1 MiB, or omitting paths or compound paths without anchors removes a changed part, shifts its index or leaves a
   root group with one kept child, regardless of its state or the override path), isolation, knockout or knockout
-  shape of their own, instances of symbols with 9-slice guides or pattern paint, instances in pattern tiles or in art cut to a clipping object,
-  instances scaled almost flat, instances that turn, mirror or scale symbols holding type, live objects,
+  shape of their own, instances of symbols with pattern paint, instances in pattern tiles or in art cut to a clipping object,
+  instances scaled almost flat, instances that turn, mirror or scale symbols whose 9-slice guides are left out,
+  that have such guides and freeform gradients, or that hold type, live objects,
   instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art,
-  instances that scale their symbol more than 100 times, instances that stretch symbols painted with freeform gradients
-  or turn them by other than quarter turns, and instances on the layers of a large canvas are written as their art. Pattern fills in
+  instances that scale their symbol or the part between its 9-slice guides more than 100 times, instances that stretch
+  symbols painted with freeform gradients or turn them by other than quarter turns, and instances on the layers of a
+  large canvas are written as their art. Pattern fills in
   large-canvas symbol art are written as their tiles cut to the shape. On normal canvases, supported pattern
   fills in symbol definitions retain the shared pattern resource and their affine; VectorCraft declares that
   coordinate convention in its own dictionary entry, while unmarked foreign symbol patterns keep the reader's
   conservative fallback. Tile fallback transforms stroke outlines with the full pattern affine, including
   strokes in opacity masks. Symbols past 4,096 are written only as their
-  instances' art, and symbols' 9-slice guides and export types are left out, each with a
-  warning. A dynamic symbol instance whose only changes of its own are its parts' changes is not written as its
+  instances' art, and the 9-slice guides of symbols whose art has no width, no height, brushed strokes, strokes
+  written as outlines that change its size or live effects that change its shape are left out, each with a warning. A dynamic symbol instance whose only changes of its own are its parts' changes is not written as its
   art when it otherwise qualifies: it stays a live instance. The symbol's dynamic type and the instance's changes
   are written in VectorCraft's own entries, which VectorCraft reads back and other apps leave out; writing the
   changes gives a warning, and writing the dynamic type alone does not. The changes name the symbol's parts by
@@ -412,7 +415,9 @@ private editing data. VectorCraft:
   an art style is written as type; around one written with a path for each fill and stroke, one with a gradient fill,
   one with a brush on a stroke or one with dashes fitted to corners, it is written as outlines. A dynamic symbol's
   instance is written as its art when it changes the fill or stroke of a part written as several paths, of a part with a
-  stroke written as its outline or of a part with a gradient written as a gradient mesh or as pieces of its stroke, anything of a part whose one shown fill or stroke has an opacity or a blending mode of
+  stroke written as its outline, of a part with a gradient written as a gradient mesh or as pieces of its stroke or of type with
+  a fill, stroke or effect on the type object itself, when it gives unstroked type a stroke that isn't 1 pt wide at the size the
+  symbol is written at, or when it changes anything of a part whose one shown fill or stroke has an opacity or a blending mode of
   its own, anything in a clipping group whose clipping path's fills are paths of their own, or a clipping path whose
   strokes are paths of their own. A group with a Pathfinder effect is
   written as its drawn look when a path whose paint the effect uses is written as several paths, or has an opacity or a
@@ -487,7 +492,12 @@ private editing data. VectorCraft:
   the effect live, and type that draws differently, or that the file's limit of checks has no check left for, opens
   as that art, with one note that counts them. Type stays live without a comparison when the saved art paints
   nothing or draws type of its own, in frames of threaded type, when a text variable binds it, and when its text
-  object doesn't come in as one text object.
+  object doesn't come in as one text object. Warped type in an opacity mask is compared the same way, within the
+  same limit. Type stays, with a note, where that art would nest past the depth limit in a mask, or where the type
+  clips its group and that art would clip by more than the letters: it draws the type's painted frame, the shape
+  an effect gives one fill or stroke, crop marks, or a stroke as filled shapes (Outline Stroke, Scribble, a brush, a
+  width profile, an inside or outside alignment, dashes aligned to corners), or it holds more than painted paths,
+  such as an image.
   Legacy `.ai` type keeps its manual kerning pairs (`Tk`, `TK`: the kerning after the character before the
   pair, or at a line's start the space before its first character), its discretionary hyphens (`T+`, `T-`) as
   soft hyphens and its hyphenation language (`XL`); a line breaking value (`TG`) and Japanese layout rules
@@ -629,11 +639,11 @@ Gradient meshes in the editing data keep each point's own color where a patch's 
 | PNG / JPEG / GIF / BMP / TIFF / Targa | open, place, export | yes (PNG: `.png` and `.pns`; JPEG: `.jpg`, `.jpeg`, `.jpe`, and the JFIF names `.jfif`, `.jfi` and `.jif`; BMP: `.bmp`, `.dib` and `.rle`; Targa: `.tga`, `.vda`, `.icb` and `.vst`, raw or run-length encoded, with a 16-bit file's one-bit alpha) | yes; TIFF is also selectable in Export for Screens and Asset Export with its existing options | Targa: `tests_tiffbmp.rs`, `tests/links.rs`; TIFF: grayscale with an alpha channel or other extra channels reads (#1466 in part), and so do files that store each channel as its own plane (PlanarConfiguration 2), CMYK ones with their ink amounts, and 1-bit files compressed with CCITT Group 3 (Compression 2 and 3, one- and two-dimensional rows); the ICC profiles embedded in JPEG and TIFF have 4-byte aligned tags (#1584); PNG export marks its colours as sRGB (`embedIcc`, an `sRGB` chunk; no ICC profile is embedded, #2221) |
 | WebP | export (Export for Screens) | yes | yes (lossless by default; `lossless: false` writes lossy WebP at `quality` 0–100, default 90; `embedIcc`, default on, writes the sRGB profile in an `ICCP` chunk) | lossy files are `VP8 `, with an `ALPH` chunk when some pixels are not opaque; `tests_text.rs` |
 | JPEG XL `.jxl` | — | yes (first frame; 16-bit and floating-point samples as 8 bits, alpha kept; CMYK refused) | no | decoded with jxl-oxide; the size is checked from the header before decoding; container Exif resolution sizes opened and placed images; tests in `crates/engine/src/cmd/fileio/tests_jxlread.rs` and `crates/engine/tests/import_fuzz.rs` |
-| HEIC / HEIF | open, place | yes (HEVC-coded still images: single pictures and grids of tiles, 8 to 10 bits, with an alpha image; image sequences, other codings and grids of cropped tiles are refused) | no | `.heic`, `.heif`; decoded by heic-rs in the engine's default `heif` feature (a build without it refuses the files with a message); the container's rotation, mirror and crop are applied; without an `nclx` box the HEVC stream's video signal type gives the matrix and range; an RGB ICC profile, or Display P3 with the sRGB curve named by an `nclx` box or, without a color box, by the stream, is converted to sRGB; EXIF resolution tags size the image, or 72 ppi; bounded decoding; `tests_heifread.rs` |
+| HEIC / HEIF | open, place | yes (HEVC-coded still images: single pictures and grids of tiles, 8 to 10 bits, with an alpha image; image sequences, other codings and grids of cropped tiles are refused) | no | `.heic`, `.heif`; decoded by heic-rs in the engine's default `heif` feature (a build without it refuses the files with a message); the container's rotation, mirror and crop are applied; without an `nclx` box the HEVC stream's video signal type gives the matrix and range; an RGB ICC profile stays with the image, whose numbers are not converted; Display P3 with the sRGB curve named by an `nclx` box or, without a color box, by the stream, is converted to sRGB; EXIF resolution tags size the image, or 72 ppi; bounded decoding; `tests_heifread.rs` |
 | AVIF | open, place | yes (AV1-coded still images: single pictures and grids, 8 to 12 bits, 4:2:0, 4:2:2, 4:4:4 and monochrome, with an alpha image; an image sequence opens as its primary still image, and sequences without one and layered images are refused) | no | `.avif`; decoded by craft-image-codecs's `avif-decode` (craft-video's pure-Rust AV1 decoder) in the engine's default `avif` feature, native builds only (the web build and builds without the feature refuse the files with a message); the container's crop, rotation and mirror are applied; an RGB ICC profile is converted to sRGB; without one, an `nclx` box's BT.709, linear or sRGB curve and its Display P3 or BT.2020 primaries are; PQ and HLG images are clipped at SDR reference white, without their ICC profile; EXIF resolution tags from 1 to 100,000 ppi size the image, or 72 ppi; bounded decoding, the tiles that grids list included; not read as a material map; an SVG's linked image is read with its other links; `tests_avifread.rs` |
 | Layered raster `.pcraft` | open, place | yes (as one image: the full-size composite when the file has one; else the layers combined at the canvas size when the document is RGB at 8 or 16 bits and every visible layer is a Normal raster layer without clipping, layer effects, a vector mask, a frame, advanced blending or a feathered layer mask; else the composite preview, with a warning when it is smaller than the canvas) | no | read with craft-doc; sized by the document's resolution, the preview at the canvas's size (at least 1 ppi); a linked file is read the same way again when it is updated; a missing or damaged full-size composite or preview is an error; `tests_pcraftread.rs` |
 | PCX | open, place | yes (1 bit in the header palette's first two colors, black and white without them; 1 bit in two to four planes and 4 bits with up to 16 colors; 2 bits in the CGA colors the header's CGA palette settings pick; 8 bits with the 256-color palette, gray without one; 24-bit color in three planes) | no | the header's HDpi and VDpi size the image; a file of another depth or plane count, cut short or past the pixel allowance is refused with a message; tests in `crates/engine/src/cmd/fileio/tests_pcxread.rs` and `crates/engine/tests/import_fuzz.rs` |
-| JPEG 2000 | open, place | yes (JP2 and raw codestream images; multiple codestreams and JPX composition or layers are refused) | no | `.jpf`, `.jpx`, `.jp2`, `.j2k`, `.j2c`, `.jpc`; resolution uses the valid `resd` (display) value on each axis, or else the valid `resc` (capture) value, or 72 ppi; bounded decoding; `tests_jp2read.rs` |
+| JPEG 2000 | open, place | yes (JP2 and raw codestream images; multiple codestreams and JPX composition or layers are refused) | no | `.jpf`, `.jpx`, `.jp2`, `.j2k`, `.j2c`, `.jpc`; resolution uses the valid `resd` (display) value on each axis, or else the valid `resc` (capture) value, or 72 ppi; the ICC profile of an RGB image stays with it, and its numbers are not converted, while gray and CMYK images are converted to sRGB; bounded decoding; `tests_jp2read.rs` |
 | PICT | open, place (legacy) | yes (versions 1 and 2: shapes, lines, regions, text, bitmaps, pixel maps and QuickTime JPEG images; placed as one group clipped to the picture's frame) | yes (a version 2 `.pct` of an artboard, or one per artboard: fills as polygons cut to the frame, strokes as their outlines, images as 24-bit pixel maps over white, at up to 16 device units a point) | `.pct`, `.pic` and `.pict`; a version 2 picture also opens by its content; export writes clipping masks, gradients, patterns and transparency as WMF does and reports each loss, and `crates/metafile/src/tests/pict_export.rs` reads its pictures back through the reader; a two-color pattern and a pixel pattern fill with a pattern; inverted shapes, transfer modes other than a copy and QuickTime images in other formats come back as warnings; a picture cut short keeps what came before it; tests in `crates/metafile/src/tests/pict.rs`, `crates/engine/src/cmd/fileio/tests_pict.rs` and `crates/engine/tests/import_fuzz.rs` |
 | Pixar PXR | open, place (legacy) | yes (any set of the R, G, B and A channels in 8 or 12 bits, dumped or run-length encoded, in tiles; R alone is gray; alpha matted to black or unassociated) | no | recognized by its magic number; 12-bit samples are clamped to 0.0 to 1.0; null tiles are transparent with A and black without; the offsets aren't read, and the image takes the default resolution; a file cut short, with header values or packets the format doesn't define, or past the pixel allowance is refused with a message; tested on synthetic files only; tests in `crates/engine/src/cmd/fileio/tests_pxrread.rs` and `crates/engine/tests/import_fuzz.rs` |
 | FreeHand `.fh*` / `.ft*` | open (legacy) | yes (read-only, FH8-11, subset) | no | see `crates/freehand/README.md` |
