@@ -10,7 +10,7 @@
 //! as 3D assets (`assets.add3D`) and shows that panel with their assets selected.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use craft::behavior::EditEvents;
@@ -65,6 +65,9 @@ const EDIT_BEVELS: &str = "__editBevels";
 /// The setting that holds the single light's color.
 const LIGHT_COLOR: &str = "lightColor";
 
+/// One converted 3D effect: (document uid, object id, appearance item, effect index).
+type RememberedSlot = (u64, u64, Option<usize>, usize);
+
 /// The panel's view state and the edit in progress, kept on the app between passes.
 #[derive(Default)]
 pub(crate) struct Model {
@@ -90,9 +93,11 @@ pub(crate) struct Model {
     before: Value,
     /// [`crate::state::UiState::status_sets`] when the gesture began: a live warning shown after it is the gesture's own.
     began_sets: u64,
-    /// Each object type's last settings, keyed by type (`plane`, `extrude`, …): switching types
-    /// drops the settings the new type doesn't take, so switching back seeds them again (#14013).
-    remembered: HashMap<String, Map<String, Value>>,
+    /// Each 3D type's last settings for each converted object, keyed by [`RememberedSlot`]
+    /// and then by type (`plane`, `extrude`, …): switching types drops the settings the new
+    /// type doesn't take, so switching back seeds them again (#14013). Entries are pruned to
+    /// the open documents on the next switch.
+    remembered: HashMap<RememberedSlot, HashMap<String, Map<String, Value>>>,
 }
 
 /// Whether a drag of one of the panel's controls is previewing a change: the canvas then draws
@@ -143,50 +148,76 @@ pub(crate) fn set_type(app: &mut VectorcraftApp, kind: &str) -> Result<(), Strin
         let key = "threeDType";
         return Err(format!("`{key}` must be one of {}", THREE_D_TYPES.map(|(k, _)| k).join(", ")));
     };
-    // Switching tabs forgets the settings only the old type takes: keep each type's last
-    // settings, and seed the new type with its own (#14013).
-    if let Some(t) = target(app)
-        && let Some(from) = type_of(&t.effect)
-        && from != kind
-        && let Some(remembered) = merged_params(&t.effect, &t.params).as_object().cloned()
+    // Drop the entries of closed documents: the cache is keyed by document.
     {
-        app.three_d.remembered.insert(from.into(), remembered);
+        let open: HashSet<u64> = app.session.documents().iter().map(|d| d.uid).collect();
+        app.three_d.remembered.retain(|slot, _| open.contains(&slot.0));
     }
-    // Only the settings the new type takes seed the switch (a custom bevel's name and points go
-    // with `bevel`, as `effect.setParams` checks them); the lights stay with the conversion,
-    // which keeps the settings both types take.
+    // Only the settings the new type takes seed the switch, and only those the outgoing type
+    // could not keep: the conversion carries the settings both types take (rotation, lights,
+    // graphics, …), so seeding them would bring back older values (#14013). A custom bevel's
+    // name and points go with `bevel`, as `effect.setParams` checks them.
     let takes = default_params(effect).and_then(|v| v.as_object().cloned()).unwrap_or_default();
-    let seed: Map<String, Value> = app
-        .three_d
-        .remembered
-        .get(kind)
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(k, _)| {
-            !["lights", LIGHT_COLOR].contains(&k.as_str())
-                && (takes.contains_key(k.as_str()) || ((k == BEVEL_NAME || k == BEVEL_PROFILE) && takes.contains_key("bevel")))
+    let takes_bevel = takes.contains_key("bevel");
+    // The active document and each selected object's 3D effect, with its object id.
+    let (uid, found): (u64, Vec<(u64, Option<Target>)>) = app.session.active().map_or((0, Vec::new()), |st| {
+        let uid = st.uid;
+        let found = st.selection.objects.iter().filter_map(|id| st.doc.node(*id).map(|n| (id.0, find(n)))).collect();
+        (uid, found)
+    });
+    // What each converted object leaves behind, and the seed each one takes: stored only once
+    // the switch succeeds, so a refused switch leaves the cache as it was.
+    let mut outgoing: Vec<(RememberedSlot, String, Map<String, Value>)> = Vec::new();
+    let mut seeds: HashMap<RememberedSlot, Map<String, Value>> = HashMap::new();
+    for (id, t) in &found {
+        let Some(t) = t else { continue };
+        let Some(from) = type_of(&t.effect) else { continue };
+        if from == kind {
+            continue;
+        }
+        let slot = (uid, *id, t.item, t.index);
+        if let Some(merged) = merged_params(&t.effect, &t.params).as_object().cloned() {
+            outgoing.push((slot, from.into(), merged));
+        }
+        let source_takes = default_params(&t.effect).and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        let source_bevel = source_takes.contains_key("bevel");
+        let seed: Map<String, Value> = app
+            .three_d
+            .remembered
+            .get(&slot)
+            .and_then(|by_type| by_type.get(kind))
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(k, _)| {
+                if k == "lights" || k == LIGHT_COLOR {
+                    return false;
+                }
+                if k == BEVEL_NAME || k == BEVEL_PROFILE {
+                    return takes_bevel && !source_bevel;
+                }
+                takes.contains_key(k.as_str()) && !source_takes.contains_key(k.as_str())
+            })
+            .collect();
+        if !seed.is_empty() {
+            seeds.insert(slot, seed);
+        }
+    }
+    let steps: Vec<(&str, Value)> = found
+        .iter()
+        .map(|(id, t)| match t {
+            Some(t) if type_of(&t.effect).is_some_and(|from| from != kind) => {
+                let mut step = json!({"ids": [id], "index": t.index, "item": t.item, "threeDType": kind});
+                if let Some(seed) = seeds.get(&(uid, *id, t.item, t.index)) {
+                    step["params"] = Value::Object(seed.clone());
+                }
+                ("effect.setParams", step)
+            }
+            Some(t) => ("effect.setParams", json!({"ids": [id], "index": t.index, "item": t.item, "threeDType": kind})),
+            None => ("effect.apply", json!({"ids": [id], "effect": effect, "item": null})),
         })
         .collect();
-    let steps: Vec<(&str, Value)> = app.session.active().map_or_else(Vec::new, |st| {
-        st.selection
-            .objects
-            .iter()
-            .filter_map(|id| st.doc.node(*id).map(|n| (id.0, find(n))))
-            .map(|(id, t)| match t {
-                Some(t) if type_of(&t.effect).is_some_and(|from| from != kind) => {
-                    let mut step = json!({"ids": [id], "index": t.index, "item": t.item, "threeDType": kind});
-                    if !seed.is_empty() {
-                        step["params"] = Value::Object(seed.clone());
-                    }
-                    ("effect.setParams", step)
-                }
-                Some(t) => ("effect.setParams", json!({"ids": [id], "index": t.index, "item": t.item, "threeDType": kind})),
-                None => ("effect.apply", json!({"ids": [id], "effect": effect, "item": null})),
-            })
-            .collect()
-    });
-    match steps.as_slice() {
+    let result = match steps.as_slice() {
         // Without a selection, `effect.apply` says why nothing changed.
         [] => app.run("effect.apply", json!({"effect": effect, "item": null})).map(|_| ()),
         [(id, p)] => app.run(id, p.clone()).map(|_| ()),
@@ -200,7 +231,13 @@ pub(crate) fn set_type(app: &mut VectorcraftApp, kind: &str) -> Result<(), Strin
             }
             app.run("edit.undoGroup.end", json!({})).map(|_| ())
         }
+    };
+    if result.is_ok() {
+        for (slot, from, merged) in outgoing {
+            app.three_d.remembered.entry(slot).or_default().insert(from, merged);
+        }
     }
+    result
 }
 
 /// Commits the gesture in progress, when the panel has one.
