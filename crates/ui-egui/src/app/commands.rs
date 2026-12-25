@@ -17,7 +17,7 @@ fn completed_pathfinder_operation<'a>(id: &'a str, params: &'a Value) -> Option<
 /// The warnings and notes of the reply `v` that the status bar shows. `cut.export`
 /// lists its encoding's warnings, which a cut file written once the replace question is answered reports here, and Use
 /// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. Engine open,
-/// template, library graphic and Revert replies list import and color-policy warnings, and so do the replies of
+/// template, library item and Revert replies list import and color-policy warnings, and so do the replies of
 /// the commands that embed linked images and replace embedded ones. Link updates and paste commands list image and
 /// swatch warnings, and `prefs.import` warns when the build cannot show the imported Regular-Width Tab Titles
 /// setting. Direct saves include warnings from the save and any omitted draft.
@@ -32,6 +32,7 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
             | "file.newProfiles.applyDefaults"
             | "file.revert"
             | "library.editGraphic"
+            | "library.editText"
             | "links.embed"
             | "links.replaceEmbedded"
             | "links.update"

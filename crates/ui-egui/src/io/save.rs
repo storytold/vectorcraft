@@ -1718,7 +1718,7 @@ pub(super) fn save_current_in(app: &mut VectorcraftApp, p: &Value, _folder: Opti
 
 /// File → Save, Save As…, Save a Copy…, Save as Template… and the options dialogs' OK. `p` is the
 /// engine command's `{path?, format?, options?, svg?}`. Save in a document opened from a library
-/// graphic puts the art back into the library ([`fileio::saves_library_graphic`]).
+/// graphic or text item puts it back into the library ([`fileio::saves_library_graphic`]).
 ///
 /// When no path is known, desktop asks with a save panel (one file type per save format, or one
 /// per template format for Save as Template) and the web opens the Save As dialog (file name and
@@ -1734,8 +1734,8 @@ pub fn save(app: &mut VectorcraftApp, mode: SaveMode, p: &Value, ask_options: bo
     save_suggesting(app, mode, p, ask_options, None)
 }
 
-/// Puts the active document's art back into the library graphic it was opened from, without a file
-/// or a dialog.
+/// Puts the active document's art or text back into the library item it was opened from, without a
+/// file or a dialog.
 fn save_library_graphic(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let r = app.run("document.save", p.clone())?;
     let name = r["name"].as_str().unwrap_or_default();

@@ -575,8 +575,8 @@ const ONE_FILE_WARNING: &str = "each data set saves over the same file, which ke
 /// Documents or Export Cut File step that gives a `path`; a Save step without a `path` when the
 /// document has a file of its own (saved, and not converted from an older version or restored by
 /// Data Recovery) and the step gives no `format` or
-/// the document's own; a Save step that puts the document back into the library graphic it was opened
-/// from ([`super::saves_library_graphic`]); an Export for Screens step whose `folder`, given or from its
+/// the document's own; a Save step that puts the document back into the library graphic or text item it
+/// was opened from ([`super::saves_library_graphic`]); an Export for Screens step whose `folder`, given or from its
 /// `exportPreset`, names a folder, or an Export Assets or Export 3D Assets step that gives a
 /// `folder`, when Override Export does not give each data set its own folder.
 /// Other save steps fail without writing a file, and other export steps return their data.

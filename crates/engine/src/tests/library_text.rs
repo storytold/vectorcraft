@@ -537,3 +537,369 @@ fn imported_text_items_are_made_consistent() {
     }
     assert_eq!(steps(&s), before);
 }
+
+/// Text item `item` of the current library opened for editing: its one type object.
+fn opened(s: &mut Session, item: &str) -> NodeId {
+    let r = run(s, "library.editText", json!({"item": item}));
+    assert_eq!((&r["item"], &r["title"], &r["warnings"]), (&json!(item), &json!(item), &json!([])), "{r}");
+    let mut found = vec![];
+    s.doc().unwrap().doc.walk(|n| {
+        if matches!(n.kind, NodeKind::Text(_)) {
+            found.push(n.id);
+        }
+    });
+    assert_eq!(found.len(), 1, "the item's type object is all the document holds");
+    found[0]
+}
+
+/// Bytes `start`..`end` of type `id` replaced with `insert`.
+fn retype(s: &mut Session, id: NodeId, start: usize, end: usize, insert: &str) {
+    run(s, "text.editRange", json!({"id": id.0, "start": start, "end": end, "insert": insert}));
+}
+
+/// The text items the first library keeps.
+fn kept(s: &Session) -> Vec<cmd::library::LibraryText> {
+    s.libraries.all()[0].1.texts.clone()
+}
+
+/// Why `document.save` in the front document fails.
+fn refused(s: &mut Session) -> String {
+    s.execute("document.save", &json!({})).unwrap_err().to_string()
+}
+
+/// Edited, saved and placed again, a text item has its new text with its character and paragraph
+/// styles. It keeps its name, group and place in the list, and the copy placed before keeps its text.
+#[test]
+fn an_edited_text_item_is_saved_and_placed_again() {
+    let (mut s, _) = sale();
+    let second = text(&mut s, "Second");
+    run(&mut s, "library.add", json!({"kind": "text", "ids": [second.0]}));
+    let third = text(&mut s, "Third");
+    run(&mut s, "library.add", json!({"kind": "text", "ids": [third.0]}));
+    let items = json!([{"kind": "text", "item": "Second"}, {"kind": "text", "item": "Sale now"}]);
+    run(&mut s, "library.createGroup", json!({"name": "Ads", "items": items}));
+    let early = placed(&run(&mut s, "library.use", json!({"kind": "text", "item": "Sale now"})));
+    let before = run(&mut s, "library.get", json!({}));
+    let (order, old) = (names(&mut s), kept(&s));
+
+    let id = opened(&mut s, "Sale now");
+    assert_eq!(s.documents().len(), 2);
+    assert_eq!(look(&obj(&s, id)), [("Sale ".into(), 20.0, None), ("now".into(), 30.0, Some("Loud"))]);
+    assert!(!s.doc().unwrap().is_dirty());
+    retype(&mut s, id, 0, 4, "Deals");
+    let r = run(&mut s, "document.save", json!({}));
+    assert_eq!((&r["kind"], &r["item"], &r["name"]), (&json!("text"), &json!("Sale now"), &json!("Sale now")));
+    assert_eq!((&r["library"], &r["warnings"]), (&json!(s.libraries.all()[0].0), &json!([])));
+    assert!(!s.doc().unwrap().is_dirty() && s.doc().unwrap().path.is_none());
+
+    assert_eq!(names(&mut s), order);
+    assert_eq!(run(&mut s, "library.get", json!({}))["groups"], before["groups"]);
+    for (now, old) in kept(&s).iter().zip(&old) {
+        assert_eq!(now != old, now.name == "Sale now", "{}: only the edited item changes", now.name);
+        assert_eq!(now.thumbnail != old.thumbnail, now.name == "Sale now", "{}: its thumbnail shows the new text", now.name);
+    }
+
+    s.set_active(0);
+    let again = placed(&run(&mut s, "library.use", json!({"kind": "text", "item": "Sale now"})));
+    let t = obj(&s, again);
+    assert_eq!(look(&t), [("Deals ".into(), 20.0, None), ("now".into(), 30.0, Some("Loud"))]);
+    assert_eq!(t.para.style_name.as_deref(), Some("Head"));
+    assert_eq!(obj(&s, early).plain_text(), "Sale now");
+}
+
+/// A document opened to edit a text item and saved or closed without a change leaves the library as
+/// it is. Opened again meanwhile, the item brings that document to the front.
+#[test]
+fn a_text_item_closed_without_a_change_is_not_written() {
+    let (mut s, _) = sale();
+    let (before, changes) = (kept(&s), s.libraries.changes());
+    opened(&mut s, "Sale now");
+    s.set_active(0);
+    assert_eq!(run(&mut s, "library.editText", json!({"item": "Sale now"}))["index"], 1);
+    assert_eq!((s.documents().len(), s.active_index()), (2, Some(1)), "one document edits the item");
+    assert_eq!(run(&mut s, "document.save", json!({}))["kind"], "text");
+    run(&mut s, "file.close", json!({}));
+    assert_eq!(s.documents().len(), 1);
+    assert_eq!((s.libraries.saves(), s.libraries.changes()), (0, changes), "the library's file is not written");
+    assert_eq!(kept(&s), before);
+}
+
+/// An item that is missing, of another kind or damaged is an error that opens no document.
+#[test]
+fn a_text_item_that_cannot_be_edited_opens_nothing() {
+    let (mut s, _) = sale();
+    let art = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}))["id"].clone();
+    run(&mut s, "library.add", json!({"kind": "graphic", "ids": [art], "name": "Logo"}));
+    let square = s.libraries.all()[0].1.graphics[0].data.clone();
+    let texts = json!([{"name": "Art", "data": square}, {"name": "Garbled", "data": "?"}, {"name": "Other", "data": "AAAA"}]);
+    run(&mut s, "library.import", json!({"data": json!({"name": "Bad", "texts": texts}).to_string()}));
+    for (command, p, says) in [
+        ("library.editText", json!({"library": "Copy"}), "missing `item`"),
+        ("library.editText", json!({"library": "Copy", "item": "Missing"}), "no text item `Missing`"),
+        ("library.editText", json!({"library": "Copy", "item": "Logo"}), "no text item `Logo`"),
+        ("library.editGraphic", json!({"library": "Copy", "item": "Sale now"}), "no graphic `Sale now`"),
+        ("library.editText", json!({"library": "Nowhere", "item": "Sale now"}), "Nowhere"),
+        ("library.editText", json!({"library": "Bad", "item": "Art"}), "damaged"),
+        ("library.editText", json!({"library": "Bad", "item": "Garbled"}), "damaged"),
+        ("library.editText", json!({"library": "Bad", "item": "Other"}), "can't be read"),
+    ] {
+        let e = s.execute(command, &p).unwrap_err().to_string();
+        assert!(e.contains(says), "{command} {p}: {e}");
+        assert_eq!(s.documents().len(), 1, "{command} {p}");
+    }
+}
+
+/// Other art, a second text and a text without characters are refused: the item stays as it was and
+/// the document still has its change to save. A guide and empty type are left out, and the look that
+/// the item does not keep is named.
+#[test]
+fn an_edited_text_item_holds_one_text() {
+    let (mut s, _) = sale();
+    let before = kept(&s);
+    let id = opened(&mut s, "Sale now");
+    let ellipse = json!({"x": 0, "y": 0, "width": 9, "height": 9});
+    for (command, p, says) in [
+        ("shape.ellipse", ellipse.clone(), "holds one text"),
+        ("text.create", json!({"x": 10, "y": 50, "text": "Two"}), "holds one text"),
+        ("text.editRange", json!({"id": id.0, "start": 0, "end": 8, "insert": ""}), "no characters"),
+    ] {
+        run(&mut s, command, p);
+        let e = refused(&mut s);
+        assert!(e.contains(says), "{command}: {e}");
+        assert!(s.doc().unwrap().is_dirty(), "{command}");
+        assert_eq!(kept(&s), before, "{command}");
+        run(&mut s, "edit.undo", json!({}));
+    }
+
+    // A path and a compound path made into guides, and empty type with a look of its own.
+    let guide = run(&mut s, "shape.ellipse", ellipse.clone())["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [guide]}));
+    run(&mut s, "view.guides.make", json!({}));
+    let a = run(&mut s, "shape.ellipse", ellipse)["id"].clone();
+    let b = run(&mut s, "shape.rectangle", json!({"x": 5, "y": 5, "width": 9, "height": 9}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [a, b]}));
+    let compound = run(&mut s, "object.compoundPath.make", json!({}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [compound]}));
+    run(&mut s, "view.guides.make", json!({}));
+    let empty = text(&mut s, "Gone");
+    retype(&mut s, empty, 0, 4, "");
+    run(&mut s, "select.set", json!({"ids": [empty.0]}));
+    run(&mut s, "transparency.set", json!({"opacity": 40}));
+    retype(&mut s, id, 0, 4, "Deal");
+    assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!([]));
+
+    let notes = [
+        "the text item does not keep the effects, transparency, fills and strokes of its object, groups and layers",
+        "the text item does not keep the variables and data sets",
+    ];
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "transparency.set", json!({"knockout": "on"}));
+    assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!(notes[..1]));
+    run(&mut s, "object.hide", json!({"ids": [id.0]}));
+    let hidden = "the text, which is hidden or does not print in the document, shows and prints as a text item";
+    assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!([notes[0], hidden]));
+    run(&mut s, "object.showAll", json!({}));
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "transparency.set", json!({"opacity": 40}));
+    run(&mut s, "dataset.new", json!({"name": "A"}));
+    retype(&mut s, id, 5, 8, "today");
+    assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!(notes));
+    s.set_active(0);
+    let new = placed(&run(&mut s, "library.use", json!({"kind": "text", "item": "Sale now"})));
+    assert_eq!((obj(&s, new).plain_text().as_str(), s.doc().unwrap().doc.node(new).unwrap().opacity), ("Deal today", 1.0));
+}
+
+/// Text threaded through several frames while it is edited is saved whole, in the first frame's shape.
+#[test]
+fn an_edited_text_item_saves_all_its_frames() {
+    let mut s = session();
+    let story = "The quick brown fox jumps over the lazy dog and keeps running far beyond the first frame. ".repeat(4);
+    let (a, b) = threaded(&mut s, &story);
+    run(&mut s, "library.create", json!({"name": "Copy"}));
+    run(&mut s, "library.add", json!({"kind": "text", "ids": [a.0, b.0], "name": "Story"}));
+    let id = opened(&mut s, "Story");
+    let frame = frame_size(&obj(&s, id));
+    let next = run(&mut s, "shape.rectangle", json!({"x": 200, "y": 10, "width": 150, "height": 200}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [id.0, next]}));
+    run(&mut s, "text.thread.create", json!({}));
+    assert_ne!(obj(&s, id).plain_text(), story, "the text runs on into the second frame");
+    retype(&mut s, id, 0, 3, "One");
+    run(&mut s, "document.save", json!({}));
+    s.set_active(0);
+    let new = placed(&run(&mut s, "library.use", json!({"kind": "text", "item": "Story"})));
+    let t = obj(&s, new);
+    assert_eq!((t.plain_text(), frame_size(&t)), (story.replacen("The", "One", 1), frame));
+}
+
+/// Deleting an item leaves its open document as one that was never saved. Save there does not write
+/// to a later item of the same name.
+#[test]
+fn an_edited_text_item_that_was_deleted_leaves_its_document_unsaved() {
+    let (mut s, id) = sale();
+    opened(&mut s, "Sale now");
+    assert!(!s.doc().unwrap().is_dirty());
+    run(&mut s, "library.removeItem", json!({"kind": "text", "item": "Sale now"}));
+    assert!(s.doc().unwrap().is_dirty(), "the document holds the only copy of the text");
+    s.set_active(0);
+    run(&mut s, "library.add", json!({"kind": "text", "ids": [id.0], "name": "Sale now"}));
+    let new = kept(&s);
+    s.set_active(1);
+    run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Two"}));
+    assert!(run(&mut s, "document.save", json!({}))["dataBase64"].is_string(), "saved as a document without a file");
+    assert_eq!(kept(&s), new);
+}
+
+/// Save follows an item renamed while it is open, and leaves a new item with the old name alone.
+#[test]
+fn an_edited_text_item_is_saved_under_its_new_name() {
+    let (mut s, first) = sale();
+    let id = opened(&mut s, "Sale now");
+    run(&mut s, "library.renameItem", json!({"kind": "text", "item": "Sale now", "name": "Offer"}));
+    s.set_active(0);
+    retype(&mut s, first, 0, 4, "Look");
+    run(&mut s, "library.add", json!({"kind": "text", "ids": [first.0], "name": "Sale now"}));
+    let new = kept(&s)[1].clone();
+    assert_eq!(new.name, "Sale now");
+    assert_eq!(run(&mut s, "library.editText", json!({"item": "Offer"}))["index"], 1, "still the open document");
+    retype(&mut s, id, 0, 4, "Deal");
+    let r = run(&mut s, "document.save", json!({}));
+    assert_eq!((&r["item"], &r["name"]), (&json!("Offer"), &json!("Offer")));
+    assert_eq!(kept(&s)[1], new);
+    s.set_active(0);
+    let placed = placed(&run(&mut s, "library.use", json!({"kind": "text", "item": "Offer"})));
+    assert_eq!(obj(&s, placed).plain_text(), "Deal now");
+}
+
+/// A failed `command.batch` that closed a text item's document and opened another item's puts the
+/// first one back, and Save there writes to its own item.
+#[test]
+fn a_failed_batch_leaves_a_text_items_document_saving_to_it() {
+    let (mut s, _) = sale();
+    let second = text(&mut s, "Second");
+    run(&mut s, "library.add", json!({"kind": "text", "ids": [second.0]}));
+    let id = opened(&mut s, "Sale now");
+    retype(&mut s, id, 0, 4, "Deal");
+    let steps = json!([
+        {"command": "file.close", "params": {}},
+        {"command": "library.editText", "params": {"item": "Second"}},
+        {"command": "library.removeItem", "params": {"kind": "text", "item": "Nothing"}},
+    ]);
+    assert!(s.execute("command.batch", &json!({"commands": steps})).is_err());
+    assert_eq!(s.documents().len(), 2);
+    assert_eq!(obj(&s, id).plain_text(), "Deal now");
+    let other = kept(&s)[1].clone();
+    assert_eq!(run(&mut s, "document.save", json!({}))["item"], "Sale now");
+    assert_eq!(kept(&s)[1], other);
+}
+
+/// [`sale`]'s library in a file in `dir`: a session with a document, and the file.
+#[cfg(not(target_arch = "wasm32"))]
+fn sale_on_disk(dir: &std::path::Path) -> (Session, std::path::PathBuf) {
+    let (mut s, _) = sale();
+    let data = run(&mut s, "library.export", json!({}))["data"].clone();
+    s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    run(&mut s, "library.import", json!({"data": data}));
+    let file = dir.join(format!("{}.vclibrary", s.libraries.all()[0].0));
+    assert!(file.is_file());
+    (s, file)
+}
+
+/// A library file that can't be written keeps the old item, and the document stays open with its
+/// change. Once it can be written, Save puts the text there.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_text_item_that_cannot_be_written_keeps_its_old_text() {
+    let dir = vectorcraft_testkit::TempDir::new("library-edit-text-failed");
+    let (mut s, file) = sale_on_disk(&dir);
+    let before = kept(&s);
+    let id = opened(&mut s, "Sale now");
+    retype(&mut s, id, 0, 4, "Deal");
+    // A folder where the file goes.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    refused(&mut s);
+    assert_eq!(kept(&s), before);
+    assert!(s.doc().unwrap().is_dirty());
+    assert_eq!(obj(&s, id).plain_text(), "Deal now");
+
+    std::fs::remove_dir(&file).unwrap();
+    assert_eq!(run(&mut s, "document.save", json!({}))["kind"], "text");
+    assert!(!s.doc().unwrap().is_dirty());
+    assert_ne!(kept(&s), before);
+}
+
+/// Save does not write over an item that another program changed in the library's file, or bring back
+/// one it deleted or renamed there. The library then has what its file has. The document stays open
+/// with its change and can be saved to its own file, and the item opened again is the one in the
+/// library's file, which Save writes to.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_text_item_changed_in_the_librarys_file_is_not_overwritten() {
+    for how in ["edited", "deleted", "renamed"] {
+        let dir = vectorcraft_testkit::TempDir::new("library-edit-text-elsewhere");
+        let folder = dir.join("libraries");
+        std::fs::create_dir(&folder).unwrap();
+        let (mut s, file) = sale_on_disk(&folder);
+        let id = opened(&mut s, "Sale now");
+        retype(&mut s, id, 0, 4, "Deal");
+
+        let mut other = session();
+        other.libraries.set_dir(Some(folder.to_string_lossy().to_string()));
+        match how {
+            "edited" => {
+                run(&mut other, "library.setCurrent", json!({"library": "Copy"}));
+                let id = opened(&mut other, "Sale now");
+                retype(&mut other, id, 0, 4, "Look");
+                run(&mut other, "document.save", json!({}));
+            }
+            "deleted" => {
+                run(&mut other, "library.removeItem", json!({"library": "Copy", "kind": "text", "item": "Sale now"}));
+            }
+            _ => {
+                run(&mut other, "library.renameItem", json!({"library": "Copy", "kind": "text", "item": "Sale now", "name": "Offer"}));
+            }
+        }
+        let written = std::fs::read(&file).unwrap();
+
+        let e = refused(&mut s);
+        assert!(e.contains("changed or deleted in the library's file"), "{how}: {e}");
+        assert_eq!(std::fs::read(&file).unwrap(), written, "{how}");
+        assert!(s.doc().unwrap().is_dirty(), "{how}");
+        assert_eq!(obj(&s, id).plain_text(), "Deal now", "{how}");
+        assert_eq!(kept(&s), kept(&other), "{how}: the library has what its file has");
+        let own = dir.join("Deal.vectorcraft").to_string_lossy().to_string();
+        assert_eq!(run(&mut s, "document.save", json!({"path": own}))["path"], own.as_str());
+        if how == "edited" {
+            let again = opened(&mut s, "Sale now");
+            assert_eq!(obj(&s, again).plain_text(), "Look now");
+            retype(&mut s, again, 0, 4, "Deal");
+            assert_eq!(run(&mut s, "document.save", json!({}))["kind"], "text");
+        }
+    }
+}
+
+/// A graphic that another program changed in the library's file is not overwritten either.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_graphic_changed_in_the_librarys_file_is_not_overwritten() {
+    let dir = vectorcraft_testkit::TempDir::new("library-edit-graphic-elsewhere");
+    let folder = dir.to_string_lossy().to_string();
+    let mut s = session();
+    s.libraries.set_dir(Some(folder.clone()));
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let id = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}))["id"].clone();
+    run(&mut s, "library.add", json!({"kind": "graphic", "ids": [id], "name": "Logo"}));
+    let mut other = session();
+    other.libraries.set_dir(Some(folder));
+    for (session, x) in [(&mut s, 80), (&mut other, 180)] {
+        run(session, "library.editGraphic", json!({"library": "Brand", "item": "Logo"}));
+        run(session, "shape.rectangle", json!({"x": x, "y": 0, "width": 20, "height": 20}));
+    }
+    run(&mut other, "document.save", json!({}));
+    let e = refused(&mut s);
+    assert!(e.contains("changed or deleted in the library's file"), "{e}");
+    assert!(s.doc().unwrap().is_dirty());
+    let width = |s: &Session| s.libraries.all()[0].1.graphics[0].width;
+    assert!(width(&other) > 180.0);
+    assert_eq!(width(&s), width(&other), "the library has what its file has");
+}

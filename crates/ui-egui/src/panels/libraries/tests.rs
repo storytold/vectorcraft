@@ -747,8 +747,7 @@ fn type_objects(panel: &Harness) -> Vec<(String, f64)> {
 
 /// Add Content adds the selected type as text, shown under Text in both views. Its menu places a
 /// copy, or the text without its styles, or puts it into the type the Type tool edits, a row that is
-/// disabled otherwise. A double click places a copy and a click does not. Rename… and Delete act on
-/// the library's item.
+/// disabled otherwise. A click places nothing. Rename… and Delete act on the library's item.
 #[test]
 fn a_text_item_is_added_and_placed_from_the_panel() {
     let mut app = app();
@@ -776,15 +775,7 @@ fn a_text_item_is_added_and_placed_from_the_panel() {
     panel.advance(2.0);
     panel.secondary_click("Sale");
     panel.click_menu_item("Place Without Styles");
-    assert_eq!(type_objects(&panel), [styled.clone(), plain]);
-    for list in [false, true] {
-        panel.app().ui.libraries_list_view = list;
-        panel.advance(2.0);
-        panel.frame();
-        let before = type_objects(&panel).len();
-        panel.double_click("Sale");
-        assert_eq!(type_objects(&panel).len(), before + 1, "a double click places a copy, list view {list}");
-    }
+    assert_eq!(type_objects(&panel), [styled, plain]);
 
     let into = panel.app().run("text.create", json!({"x": 10, "y": 50, "text": "Big "})).unwrap()["id"].as_u64().unwrap();
     {
@@ -810,6 +801,79 @@ fn a_text_item_is_added_and_placed_from_the_panel() {
     panel.secondary_click("Offer");
     panel.click_menu_item("Delete");
     assert!(panel.app().session.libraries.all()[0].1.texts.is_empty());
+}
+
+/// The panel with library `Brand` holding text item `Sale`, over a new document without type.
+fn with_sale() -> Harness {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    let id = sale(&mut app);
+    app.run("library.add", json!({"kind": "text", "ids": [id.0]})).unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    panel
+}
+
+/// A double click opens a text item as a document of its own in both views, placing nothing. File ›
+/// Save there puts the text back into the library without asking for a file.
+#[test]
+fn a_double_click_edits_a_text_item_and_save_puts_it_back() {
+    for list in [false, true] {
+        let mut panel = with_sale();
+        panel.app().ui.libraries_list_view = list;
+        panel.frame();
+        let open = panel.app().session.documents().len();
+        panel.double_click("Sale");
+        assert_eq!(panel.app().session.documents().len(), open + 1, "list view {list}");
+        assert_eq!(front(&panel), ("Sale".to_string(), 1), "the item's own document is in front");
+        assert_eq!(type_objects(&panel), [("Sale".to_string(), 31.0)]);
+
+        let id = panel.app().session.active().unwrap().doc.layers[0].children().unwrap()[0].id.0;
+        panel.app().run("text.setText", json!({"id": id, "text": "Offer"})).unwrap();
+        let picker = scripted(&mut panel.app());
+        let r = panel.app().run("file.save", json!({})).unwrap();
+        assert_eq!(r["kind"], "text", "{r}");
+        assert!(picker.requests().is_empty(), "no save panel");
+        assert_eq!(panel.app().ui.status, "Saved Sale to its library");
+        assert!(!panel.app().session.active().unwrap().is_dirty());
+
+        // The item placed again has the new text.
+        panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        panel.advance(2.0);
+        panel.frame();
+        panel.secondary_click("Sale");
+        panel.click_menu_item("Place Copy");
+        assert_eq!(type_objects(&panel), [("Offer".to_string(), 31.0)]);
+    }
+}
+
+/// Edit in a text item's menu opens the item once: a second Edit brings its document to the front.
+/// It needs no open document.
+#[test]
+fn a_text_items_menu_edits_it() {
+    let mut panel = with_sale();
+    let open = panel.app().session.documents().len();
+    for _ in 0..2 {
+        panel.advance(2.0);
+        panel.secondary_click("Sale");
+        panel.click_menu_item("Edit");
+        assert_eq!(panel.app().session.documents().len(), open + 1);
+        assert_eq!(front(&panel), ("Sale".to_string(), 1));
+        panel.app().session.set_active(0);
+        panel.frame();
+    }
+
+    while panel.app().session.active().is_some() {
+        panel.app().session.execute("file.close", &json!({})).unwrap();
+    }
+    panel.advance(2.0);
+    panel.frame();
+    panel.secondary_click("Sale");
+    assert!(!panel.menu_item_enabled("Place Copy") && panel.menu_item_enabled("Edit"));
+    panel.click_menu_item("Edit");
+    assert_eq!(panel.app().session.documents().len(), 1);
+    assert_eq!(front(&panel), ("Sale".to_string(), 1));
 }
 
 /// One type object dragged off the canvas is added as text, and with Ctrl or Command held at the
