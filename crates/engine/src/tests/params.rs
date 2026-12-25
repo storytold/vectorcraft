@@ -74,6 +74,50 @@ fn an_unknown_key_is_named_with_the_nearest_accepted_one() {
     assert!(check_keys("x", "{a, …as file.new}", &json!({"b": 1})).is_err());
 }
 
+/// Params that are neither an object nor null are refused with the kind of value they are, also for a command
+/// whose keys aren't checked and one whose switch is checked first.
+#[test]
+fn params_that_are_not_an_object_are_refused() {
+    assert!(UNCHECKED.contains(&"artboard.rearrange"));
+    for (id, params, got) in [
+        ("prefs.reset", json!("General"), "a string"),
+        ("prefs.reset", json!(["General"]), "an array"),
+        ("select.none", json!(5), "a number"),
+        ("artboard.rearrange", json!(true), "true or false"),
+        ("object.ungroup", json!([]), "an array"),
+    ] {
+        assert_eq!(refusal(id, params), format!("the params must be an object, not {got}"), "{id}");
+    }
+    assert!(check_keys("x", "{a}", &json!([])).is_err());
+    assert!(check_keys("x", "{a}", &json!(null)).is_ok());
+}
+
+/// A command given a string as its params, on its own, as a step of a `command.batch` or as the
+/// preview of one, does not run with its defaults, and the batch's other steps do not run.
+#[test]
+fn a_command_does_not_run_with_params_that_are_not_an_object() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let before = (s.active().unwrap().doc.clone(), s.active().unwrap().history.undo.len());
+    let rectangle = json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}});
+    let reset = json!({"command": "prefs.reset", "params": "General"});
+    for (id, params) in [
+        ("prefs.reset", json!("General")),
+        ("command.batch", json!({"commands": [rectangle, reset]})),
+        ("command.batch", json!({"commands": [rectangle], "discard": true, "preview": reset})),
+    ] {
+        let error = s.execute(id, &params).unwrap_err().to_string();
+        assert!(error.contains("`prefs.reset`: the params must be an object, not a string"), "{id} {params}: {error}");
+        assert_eq!(s.execute("prefs.get", &json!({"key": "usePreviewBounds"})).unwrap(), json!(true), "{id} {params}: nothing is reset");
+        let st = s.active().unwrap();
+        assert_eq!((&st.doc, st.history.undo.len()), (&before.0, before.1), "{id} {params}: no step ran");
+    }
+    // Null params are none given: every category is reset.
+    s.execute("command.batch", &json!({"commands": [{"command": "prefs.reset", "params": null}]})).unwrap();
+    assert_eq!(s.execute("prefs.get", &json!({"key": "usePreviewBounds"})).unwrap(), json!(false));
+}
+
 /// An export's options: a key no format reads is refused, at the top level and in the PDF objects,
 /// under each command that takes them.
 #[test]
@@ -582,6 +626,7 @@ fn a_malformed_object_id_is_not_reported_as_missing() {
             ("text.reshapePath", id(), "id"),
             ("text.setPathHandle", id(), "id"),
             ("text.editRange", id(), "id"),
+            ("text.paste", id(), "id"),
             ("text.startList", id(), "id"),
             ("text.getRange", id(), "id"),
             ("text.setGlyphAlternate", id(), "id"),

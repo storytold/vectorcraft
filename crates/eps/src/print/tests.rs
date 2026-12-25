@@ -1631,8 +1631,24 @@ fn white_art_in_an_overprinting_pattern_on_an_in_rip_page_knocks_out_with_discar
     let magenta = "VCdn0 setcolorspace 1 setcolor\n";
     let ps = text(&in_rip(&d, serde_json::json!({}), Level::Three));
     assert!(ps.contains(magenta) && ps.contains("false op\n0 0 0 0 k\n"), "{ps}");
-    // Overprinting is on again for the next tile.
-    assert!(ps.contains(&format!("true op\n{magenta}")), "{ps}");
+    // Each fill with its color and whether it overprints. `q` and `Q`, around each tile, save and
+    // restore both.
+    let (mut state, mut saved, mut fills) = (("", false), vec![], vec![]);
+    for line in ps.lines() {
+        match line {
+            "q" => saved.push(state),
+            "Q" => state = saved.pop().unwrap(),
+            "true op" => state.1 = true,
+            "false op" => state.1 = false,
+            "f" => fills.push(state),
+            l if l.ends_with(" k") || l.ends_with(" setcolor") => state.0 = l,
+            _ => {}
+        }
+    }
+    // The page's cyan, then the two squares of each tile: overprinting is on again for the next one.
+    assert_eq!(fills.first(), Some(&("1 0 0 0 k", false)), "{ps}");
+    let tiles = &fills[1..];
+    assert!(tiles.len() > 2 && tiles.chunks(2).all(|t| t == [(magenta.trim_end(), true), ("0 0 0 0 k", false)]), "{fills:?}");
     d.setup.discard_white_overprint = false;
     let ps = text(&in_rip(&d, serde_json::json!({}), Level::Three));
     assert!(overprinted(&ps).contains(magenta) && !ps.contains("\n0 0 0 0 k\n"), "{ps}");

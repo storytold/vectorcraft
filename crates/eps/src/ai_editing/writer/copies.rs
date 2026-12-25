@@ -144,8 +144,9 @@ pub(super) struct Shortfall {
     tries: u32,
 }
 
-/// How many times the art of a definition is written, in all, for others written since it fell short.
-const MAX_TRIES: u32 = 8;
+/// How many times the art of a definition is written, in all, for others written since it fell short,
+/// and the story of a thread for frames that fell short ([`Writer::styled_frame`]).
+pub(super) const MAX_TRIES: u32 = 8;
 
 /// The anchors of `subpaths`.
 pub(super) fn anchor_count<'a>(subpaths: impl IntoIterator<Item = &'a SubPath>) -> usize {

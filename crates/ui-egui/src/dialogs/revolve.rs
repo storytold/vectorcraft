@@ -5,12 +5,12 @@
 
 use std::sync::{Arc, RwLock};
 
-use craft::behavior::{DisplayOrder, IconId, ItemSource, Mixed, SelectionChange};
+use craft::behavior::{DisplayOrder, IconId, ItemSource, Mixed};
 use craft::theme::Srgba;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::Swatch;
 use craft::ui::contract::Entry;
-use craft::ui::contract::{Bind, CollectionEvent, Gap, Props as _, Show as _, ShowCollection as _, ShowContainer as _, clicked};
+use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowCollection as _, ShowContainer as _, clicked};
 use craft::ui::dialog::FieldRefusal;
 use craft::ui::form::SliderFieldLayout;
 use craft::ui::layout_components::{Row, Stack};
@@ -23,10 +23,12 @@ use craft::ui::value_drag::SliderScale;
 use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
 use vectorcraft_effects::{BEVEL_NAME, BEVEL_PROFILE, CLASSIC_EXTRUDE, CLASSIC_REVOLVE, EXTRUDE, INFLATE, REVOLVE, ROTATION_PRESETS};
+use vectorcraft_three_d::DEFAULT_LIGHT;
 
 use super::form::json_of;
 use super::three_d::Data;
 use crate::VectorcraftApp;
+use crate::tab_picks::picked_tab;
 
 /// Where the rows are shown: the dialog has the gizmos' companions (Show axis, Reset all); the panel adds Materials.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,22 +94,21 @@ impl ItemSource<usize> for Titles {}
 /// The row of page tabs; a pick writes `__page`.
 fn page_row(pages: Vec<(&'static str, &'static str)>) -> Param {
     Param::custom("__page", "", move |ui, fields, _| {
-        let titles = Titles(pages.iter().map(|(_, t)| (*t).to_string()).collect());
-        let out = TabStrip::new(tl!("Page")).id_salt("three-d-page").kind(TabKind::Text).shown(page_at(fields, &pages)).show_items(
-            ui,
-            &titles,
-            &mut |k, _| Tab::new(titles.0[*k].clone()).id_salt(("tab", *k)),
-        );
-        let picked = out.response.events.into_iter().find_map(|e| match e {
-            CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => keys.last().copied(),
-            _ => None,
-        });
-        if let Some((key, _)) = picked.and_then(|k| pages.get(k)) {
-            fields.set("__page", (*key).to_string());
-        }
+        page_tabs(ui, fields, &pages);
         ui.response()
     })
     .full_width()
+}
+
+/// The strip of page tabs over `fields`.
+fn page_tabs(ui: &mut egui::Ui, fields: &mut DialogFields, pages: &[(&'static str, &'static str)]) {
+    let titles = Titles(pages.iter().map(|(_, t)| (*t).to_string()).collect());
+    let shown = page_at(fields, pages);
+    let strip = TabStrip::new(tl!("Page")).id_salt("three-d-page").kind(TabKind::Text).shown(shown);
+    let out = strip.show_items(ui, &titles, &mut |k, _| Tab::new(titles.0[*k].clone()).id_salt(("tab", *k)));
+    if let Some((key, _)) = picked_tab(out, Some(&shown)).and_then(|k| pages.get(k)) {
+        fields.set("__page", (*key).to_string());
+    }
 }
 
 /// A field's value as JSON: structured values as stored, scalars by their kind.
@@ -898,6 +899,30 @@ fn editor_light(fields: &DialogFields) -> DialogFields {
     selected
 }
 
+/// The default Rotation as the Rotation row holds it: the row rounds to a tenth of a degree, and the default has more digits.
+fn default_rotation_in_row() -> f64 {
+    super::revolve_lights::round(DEFAULT_LIGHT.0)
+}
+
+/// Gives the Rotation row of `selected` the default Rotation in the row's own tenths, so its reset mark is clear.
+/// Returns the Rotation from before, for [`rotation_from_row`]; none while it is mixed.
+fn rotation_to_row(selected: &mut DialogFields) -> Option<f64> {
+    let stored = selected.number("lightRotation");
+    if stored == Some(DEFAULT_LIGHT.0) {
+        selected.set("lightRotation", default_rotation_in_row());
+    }
+    stored
+}
+
+/// Stores the exact default Rotation when the row shows it: after a reset, and when the row left the default as it was.
+/// `stored` is what [`rotation_to_row`] returned; the row's rounded default stored in a file stays until an edit.
+fn rotation_from_row(selected: &mut DialogFields, stored: Option<f64>) {
+    let shown = Some(default_rotation_in_row());
+    if stored != shown && selected.number("lightRotation") == shown {
+        selected.set("lightRotation", DEFAULT_LIGHT.0);
+    }
+}
+
 /// The rows of one light's settings. The classic effects' lights have no color.
 fn light_rows(classic: bool) -> Vec<Param> {
     let settings = [
@@ -910,11 +935,11 @@ fn light_rows(classic: bool) -> Vec<Param> {
         .decimals(1)
         .unit(UnitKind::Percent)
         .resettable(),
-        Param::new("lightRotation", tl!("Rotation"), ParamKind::range(-180.0, 180.0, 0.0, SliderScale::Linear))
+        Param::new("lightRotation", tl!("Rotation"), ParamKind::range(-180.0, 180.0, default_rotation_in_row(), SliderScale::Linear))
             .decimals(1)
             .unit(UnitKind::Degrees)
             .resettable(),
-        Param::new("lightHeight", tl!("Height"), ParamKind::range(0.0, 90.0, 90.0, SliderScale::Linear))
+        Param::new("lightHeight", tl!("Height"), ParamKind::range(0.0, 90.0, DEFAULT_LIGHT.1, SliderScale::Linear))
             .decimals(1)
             .unit(UnitKind::Degrees)
             .resettable(),
@@ -943,6 +968,7 @@ pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
                 Stack::new().show(ui, |ui, _| light_list(ui, fields, cx, place, classic));
                 let mut selected = editor_light(fields);
                 let before = light_record(&selected);
+                let rotation = rotation_to_row(&mut selected);
                 let pick = LIGHT_PICKS.get(light_index(fields, explicit_lights(fields).map_or(1, |list| list.len())));
                 // The light's rows share the page's label column, and in the dialog their sliders stand under their
                 // captions as the page's do, so their controls start where the page's do.
@@ -968,6 +994,7 @@ pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
                 if let (Some(request), Some(key)) = (out.pick_color, pick) {
                     cx.pick_color(key, request.color.unwrap_or(Srgba::rgb(1.0, 1.0, 1.0)));
                 }
+                rotation_from_row(&mut selected, rotation);
                 if light_record(&selected) != before {
                     store_selected(fields, &selected);
                 }

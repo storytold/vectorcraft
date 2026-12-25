@@ -13,7 +13,7 @@ use craft_geom::{FillRule, PathData, Rect, SubPath};
 use craft_pathops as po;
 use vectorcraft_doc::{Appearance, AppearanceItem, BlendSpacing, Document, FillLayer, Node, NodeKind, RepeatKind};
 
-use super::{MAX_MEMBERS, Scope, bent_type, geometry, is_container, members, mesh_paint, profile, region, reshape_members, solid_paints};
+use super::{Adrift, MAX_MEMBERS, Profile, Room, Scope, bent_type, carried, is_container, members_apart, mesh_paint, profile, region, solid_paints};
 use crate::{GeomContext, is_geometry, is_pathfinder};
 
 /// The deepest nesting of objects that [`resolves`] takes resolved for one 3D effect.
@@ -131,43 +131,71 @@ fn fewest_of(doc: Option<&Document>, n: &Node, depth: usize, placed: bool) -> us
 /// or numbering past the limits, or a clipping path too complex to cut the art with. `label` is the
 /// effect's name. The art is cut for the solid effect `n` carries ([`resolve_for`]).
 pub(crate) fn resolve<'a>(doc: Option<&Document>, n: &'a Node, label: &str) -> Result<Cow<'a, Node>, String> {
-    let every_fill = super::solid(&n.appearance.effects).is_some_and(|(_, fx)| super::is_plane(&fx.id));
-    resolve_for(doc, n, label, every_fill)
+    resolve_for(doc, n, label, carried_solid(n))
 }
 
-/// [`resolve`] for the 3D effect that builds from `n`: `every_fill` for Rotate, which turns every
-/// fill, so each fill a clipping path cuts keeps its own place among the strokes. Otherwise the
-/// effect builds from the top fill, and the fills cut go together in the top fill's place. The
+/// The id and parameters of a 3D effect.
+type Fx<'a> = (&'a str, &'a serde_json::Value);
+
+/// The Extrude & Bevel, Inflate or Rotate effect `n` carries.
+fn carried_solid(n: &Node) -> Option<Fx<'_>> {
+    super::solid(&n.appearance.effects).map(|(_, fx)| (fx.id.as_str(), &fx.params))
+}
+
+/// [`resolve`] for the 3D effect `fx` that builds from `n`, `None` for the Revolve it carries.
+/// Rotate turns every fill, so each fill a clipping path cuts keeps its own place among the strokes. The other
+/// effects build from the top fill, and the fills cut go together in the top fill's place. The
 /// Pathfinder effects of a symbol instance do nothing on it, so the group holds them hidden: they
 /// keep their places in the list, by which callers name the 3D effect.
-pub(crate) fn resolve_for<'a>(doc: Option<&Document>, n: &'a Node, label: &str, every_fill: bool) -> Result<Cow<'a, Node>, String> {
-    resolve_with(doc, n, label, every_fill, false)
+pub(crate) fn resolve_for<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>) -> Result<Cow<'a, Node>, String> {
+    resolve_with(doc, n, label, fx, false)
 }
 
 /// [`resolve`] for the meshes of the solids, with the gradients of the art placed where it is
 /// painted without the 3D effect ([`mesh_paint::settled`]).
 pub(super) fn resolve_placed<'a>(doc: Option<&Document>, n: &'a Node, label: &str) -> Result<Cow<'a, Node>, String> {
-    let every_fill = super::solid(&n.appearance.effects).is_some_and(|(_, fx)| super::is_plane(&fx.id));
-    let resolved = resolve_with(doc, n, label, every_fill, true)?;
+    let resolved = resolve_with(doc, n, label, carried_solid(n), true)?;
     Ok(mesh_paint::settled(&resolved).map_or(resolved, Cow::Owned))
 }
 
 /// [`resolve_for`], with the gradients of art a clipping path cuts placed before the cut when `place`
 /// is set. Type in it that an envelope has bent is joined into one object first
 /// ([`bent_type::joined`]), as [`Resolver::content`] joins the type that the envelopes in it bend.
-fn resolve_with<'a>(doc: Option<&Document>, n: &'a Node, label: &str, every_fill: bool, place: bool) -> Result<Cow<'a, Node>, String> {
+fn resolve_with<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>, place: bool) -> Result<Cow<'a, Node>, String> {
     match bent_type::joined(n) {
-        Some(joined) => resolve_plain(doc, &joined, label, every_fill, place).map(|art| Cow::Owned(art.into_owned())),
-        None => resolve_plain(doc, n, label, every_fill, place),
+        Some(joined) => resolve_plain(doc, &joined, label, fx, place).map(|art| Cow::Owned(art.into_owned())),
+        None => resolve_plain(doc, n, label, fx, place),
     }
 }
 
-fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, every_fill: bool, place: bool) -> Result<Cow<'a, Node>, String> {
+fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>, place: bool) -> Result<Cow<'a, Node>, String> {
     if !needs(n) {
         return Ok(without_originals(n));
     }
-    let mut r = Resolver { doc, label, every_fill, place, leaves: 0, work: 0, cuts: 0, shown: None };
-    let children = r.content(n, 0);
+    let every_fill = fx.is_some_and(|(id, _)| super::is_plane(id));
+    let resolver = |room| Resolver { doc, label, every_fill, place, room, leaves: 0, work: 0, cuts: 0, apart: false, shown: None };
+    let room = Room::of(n, fx.map_or(crate::REVOLVE, |(id, _)| id));
+    let mut r = resolver(room);
+    // The effect builds from the outlines of the objects, not from the faces that 3D effects in them draw.
+    let mut children = crate::group::keeping_three_d_members(|| r.content(n, 0));
+    // Are the solids of the pieces, after the geometry effects before the 3D effect, past the limits
+    // of one object?
+    let past = |kids: &[Arc<Node>]| {
+        let (Some(fx), Ok(mut shapes)) = (fx, members_apart(&Node::group(n.id, kids.to_vec()), label, room)) else { return false };
+        let effects = &n.appearance.effects;
+        let before = super::solid(effects).and_then(|(index, _)| effects.get(..index)).unwrap_or(effects);
+        carried::reshape(before, &mut shapes, &GeomContext::of(n), room);
+        carried::past_limits(fx, &shapes)
+    };
+    let refused = match &children {
+        Ok(kids) => r.apart && past(kids),
+        Err(_) => r.apart,
+    };
+    if refused {
+        // Art past the limits with its copies apart may fit them with the copies as one outline.
+        r = resolver(room.none());
+        children = crate::group::keeping_three_d_members(|| r.content(n, 0));
+    }
     #[cfg(test)]
     WORK.with(|w| w.set(r.work));
     let mut out = n.clone();
@@ -216,12 +244,17 @@ struct Resolver<'a> {
     every_fill: bool,
     /// Are the gradients of art a clipping path cuts placed before the cut ([`resolve_placed`])?
     place: bool,
+    /// The most shapes the copies of one Transform effect in a clipping group are cut as, each with
+    /// its own paints ([`carried::reshape`]).
+    room: Room,
     /// The objects other than groups and layers kept so far, counted against [`MAX_MEMBERS`].
     leaves: usize,
     /// The objects visited or made so far, counted against [`MAX_WORK`].
     work: usize,
     /// The image frames cut to clipping paths so far, counted against [`MAX_IMAGE_CUTS`].
     cuts: usize,
+    /// Was a Transform effect's copy cut as a shape of its own?
+    apart: bool,
     /// Inside clipping groups, what their clipping paths show together.
     shown: Option<Shown>,
 }
@@ -240,6 +273,17 @@ impl Resolver<'_> {
         self.work = self.work.saturating_add(steps);
         if self.work > MAX_WORK {
             return Err(self.too_much_work());
+        }
+        Ok(())
+    }
+
+    /// Count `shapes` more shapes that Transform effects' copies are cut as, or an error past
+    /// [`MAX_MEMBERS`].
+    fn count_apart(&mut self, shapes: usize) -> Result<(), String> {
+        self.apart |= shapes > 0;
+        self.leaves = self.leaves.saturating_add(shapes);
+        if self.leaves > MAX_MEMBERS {
+            return Err(self.too_many());
         }
         Ok(())
     }
@@ -382,7 +426,7 @@ impl Resolver<'_> {
                 let (inner, _) = listed?;
                 let mut out = vec![];
                 for c in &inner {
-                    let placed = self.place.then(|| mesh_paint::settled_member(c)).flatten();
+                    let placed = self.place.then(|| mesh_paint::settled(c)).flatten();
                     if let Some(c) = self.clipped(placed.as_ref().unwrap_or(c), &clip, depth + 1)? {
                         out.push(Arc::new(c));
                     }
@@ -479,11 +523,20 @@ impl Resolver<'_> {
                 if nested_past(n, MAX_DEPTH.saturating_sub(depth)) {
                     return Err(self.too_deep());
                 }
-                let mut shapes = members(n, self.label)?;
-                reshape_members(n, &n.appearance.effects, &mut shapes);
+                let mut shapes = members_apart(n, self.label, self.room)?;
+                carried::reshape(&n.appearance.effects, &mut shapes, &GeomContext::of(n), self.room);
+                // Copies cut as shapes of their own count beside the objects counted already.
+                self.count_apart(shapes.iter().filter(|s| s.is_copy).count())?;
                 let mut cut = vec![];
-                for s in shapes {
-                    if let Some(c) = self.clipped(&shape(n, s.path, s.rule, s.items), clip, depth + 1)? {
+                for mut s in shapes {
+                    let one_color = if self.place { s.in_one_color() } else { Adrift::default() };
+                    if self.place
+                        && let Some(b) = s.path.bounds()
+                    {
+                        mesh_paint::before_cut(&mut s.items, b);
+                    }
+                    let whole = one_color.on(shape(n, s.path, s.rule, s.items));
+                    if let Some(c) = self.clipped(&whole, clip, depth + 1)? {
                         cut.push((s.scopes, c));
                     }
                 }
@@ -501,7 +554,7 @@ impl Resolver<'_> {
             return Ok((!kids.is_empty()).then(|| wrap(n, kids)));
         }
         let Some((path, rule)) = profile(n) else { return Ok(Some(n.clone())) };
-        let mut items = solid_paints(n);
+        let items = solid_paints(n);
         // The fills' piece goes where the top fill is, the one Extrude & Bevel and Inflate build
         // their solid from, so the strokes above and below it keep their places. Rotate turns
         // every fill, so each fill is a piece in its own place.
@@ -515,41 +568,53 @@ impl Resolver<'_> {
         if self.leaves > MAX_MEMBERS {
             return Err(self.too_many());
         }
-        let path = geometry(&path, &n.appearance.effects, &GeomContext::of(n));
-        if self.place
-            && let Some(b) = path.bounds()
-        {
-            mesh_paint::before_cut(&mut items, b);
-        }
+        let mut shapes = vec![carried::profile_of(n, path, rule, items)];
+        carried::reshape(&n.appearance.effects, &mut shapes, &GeomContext::of(n), self.room);
+        let more = made.saturating_mul(shapes.len().saturating_sub(1));
+        self.count_apart(more)?;
+        self.spend(more)?;
         let cut = |area: &PathData, rule: FillRule| -> Result<Option<PathData>, String> {
             let inside =
                 po::try_boolean(area, rule, &clip.0, clip.1, po::BoolOp::Intersect, po::DEFAULT_PRECISION).map_err(|_| self.too_complex())?;
             Ok(inside.bounds().is_some().then_some(inside))
         };
-        let fills: Vec<AppearanceItem> = items.iter().filter(|i| matches!(i, AppearanceItem::Fill(_))).cloned().collect();
-        // Every fill paints the same area: it is cut once.
-        let mut fill_area: Option<Option<PathData>> = None;
         let mut pieces = vec![];
-        for (k, item) in items.iter().enumerate() {
-            match item {
-                AppearanceItem::Fill(_) if self.every_fill || Some(k) == top_fill => {
-                    let area = match &fill_area {
-                        Some(area) => area.clone(),
-                        None => fill_area.insert(cut(&path, rule)?).clone(),
-                    };
-                    if let Some(area) = area {
-                        let painted = if self.every_fill { vec![item.clone()] } else { fills.clone() };
-                        pieces.push(Arc::new(shape(n, area, FillRule::NonZero, painted)));
+        for mut art in shapes {
+            // The points of a freeform gradient spread by the size of the area it paints, which the
+            // cut changes.
+            let one_color = if self.place { art.in_one_color().with_freeform() } else { Adrift::default() };
+            if self.place
+                && let Some(b) = art.path.bounds()
+            {
+                mesh_paint::before_cut(&mut art.items, b);
+            }
+            let Profile { path, rule, items, .. } = art;
+            let fills: Vec<AppearanceItem> = items.iter().filter(|i| matches!(i, AppearanceItem::Fill(_))).cloned().collect();
+            // Every fill paints the same area: it is cut once.
+            let mut fill_area: Option<Option<PathData>> = None;
+            for (k, item) in items.iter().enumerate() {
+                match item {
+                    AppearanceItem::Fill(_) if self.every_fill || Some(k) == top_fill => {
+                        let area = match &fill_area {
+                            Some(area) => area.clone(),
+                            None => fill_area.insert(cut(&path, rule)?).clone(),
+                        };
+                        if let Some(area) = area {
+                            let painted = if self.every_fill { vec![item.clone()] } else { fills.clone() };
+                            pieces.push(Arc::new(one_color.on(shape(n, area, FillRule::NonZero, painted))));
+                        }
                     }
-                }
-                AppearanceItem::Fill(_) => {}
-                AppearanceItem::Stroke(s) => {
-                    let (outline, outline_rule) = region(&path, rule, item);
-                    if let Some(area) = cut(&outline, outline_rule)? {
-                        let mut fill = FillLayer::new(s.paint.stroke_as_fill());
-                        fill.opacity = s.opacity;
-                        fill.blend = s.blend;
-                        pieces.push(Arc::new(shape(n, area, FillRule::NonZero, vec![AppearanceItem::Fill(fill)])));
+                    AppearanceItem::Fill(_) => {}
+                    AppearanceItem::Stroke(s) => {
+                        let (outline, outline_rule) = region(&path, rule, item);
+                        if let Some(area) = cut(&outline, outline_rule)? {
+                            let mut fill = FillLayer::new(s.paint.stroke_as_fill());
+                            fill.opacity = s.opacity;
+                            fill.blend = s.blend;
+                            // The cut leaves an area to fill in place of the stroke that a gradient runs along or across.
+                            let one_color = if self.place && s.path_gradient().is_some() { one_color.with_gradients() } else { one_color };
+                            pieces.push(Arc::new(one_color.on(shape(n, area, FillRule::NonZero, vec![AppearanceItem::Fill(fill)]))));
+                        }
                     }
                 }
             }
@@ -598,7 +663,7 @@ fn has_effects(n: &Node) -> bool {
 }
 
 /// Does the group `n` hold shown objects nested more than `levels` deep in groups and layers?
-/// Only the members [`members`] walks are followed: hidden members and the original shapes of a
+/// Only the members [`super::members`] walks are followed: hidden members and the original shapes of a
 /// Shaper group are skipped, and the paths of a compound path are one shape. Walked without
 /// recursion.
 fn nested_past(n: &Node, levels: usize) -> bool {
@@ -669,7 +734,7 @@ fn wrap(n: &Node, children: Vec<Arc<Node>>) -> Node {
 }
 
 /// `g`, the group `n` was resolved into, with `n`'s appearance: a 3D effect's group reshapes its
-/// members with its geometry effects ([`members`]), which read its stroke as they do when `n` is
+/// members with its geometry effects ([`super::members`]), which read its stroke as they do when `n` is
 /// drawn. A group's own fills and strokes build no solid.
 fn with_effects(mut g: Node, n: &Node) -> Node {
     g.appearance = n.appearance.clone();
