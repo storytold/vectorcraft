@@ -513,18 +513,21 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 /// questions open in the order asked, so one asked before the question answered or open now went with a window's
 /// replaced graphics context: it is dropped with what follows its save.
 fn take_replace_answer(app: &mut VectorcraftApp) -> Option<(DialogResult<PromptAnswer>, Option<SaveQuestion>)> {
-    let (files, open) = app.dialogs()?.with(|host| {
-        let files = host.take::<ReplaceFilesPrompt>();
-        (files, host.get::<ReplaceFilesPrompt>().and_then(ReplaceFilesPrompt::number))
-    });
-    // OK says which question it answers. Cancel does not: it answers the oldest one left.
-    let answered = match &files {
-        Some(DialogResult::Ok(answer)) => answer.tag::<ReplaceFiles>().map(|asked| asked.number),
-        _ => None,
-    };
+    let dialogs = app.dialogs()?;
     let unanswered = &mut app.saves.replace_unanswered;
-    let question = files.is_some().then(|| answered.or(unanswered.first().map(|(_, number)| *number))).flatten();
-    let first = answered.or(open).unwrap_or(0);
+    let (question, files, open) = dialogs.with(|host| {
+        let answered = unanswered.iter().find_map(|&(_, number)| {
+            let files = host.take_by_id::<ReplaceFilesPrompt>(ReplaceFilesPrompt::id_of(number))?;
+            Some((number, files))
+        });
+        // An answer to a question that no longer counts as unanswered still runs its command.
+        let (question, files) = match answered {
+            Some((number, files)) => (Some(number), Some(files)),
+            None => (None, host.take::<ReplaceFilesPrompt>()),
+        };
+        (question, files, host.get::<ReplaceFilesPrompt>().map(ReplaceFilesPrompt::number))
+    });
+    let first = question.or(open).unwrap_or(0);
     let mut lost = Vec::new();
     unanswered.retain(|(_, number)| {
         let left = Some(*number) != question;

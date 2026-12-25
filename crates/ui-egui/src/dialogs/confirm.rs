@@ -35,14 +35,18 @@ pub const MISSING_FONT_EDIT: &str = vectorcraft_tools::text::MISSING_FONT_EDIT;
 /// Writes the `StackDialog` impl of a wrapper around `$inner` that forwards everything to it and
 /// answers `$key` as its id and key. `StandardPrompt` derives its id from the kind of question and
 /// the host keeps results per type, so each family of questions is a type of its own: taking one
-/// family's answer never takes another's.
+/// family's answer never takes another's. With `|dialog| id` after the key, the id is that one.
 macro_rules! wrapped_dialog {
     ($wrapper:ident, $inner:ty, $key:expr) => {
+        $crate::dialogs::confirm::wrapped_dialog!($wrapper, $inner, $key, |_dialog| ::craft::ui::dialog::dialog_id($key));
+    };
+    ($wrapper:ident, $inner:ty, $key:expr, |$dialog:ident| $id:expr) => {
         impl ::craft::ui::dialog::StackDialog for $wrapper {
             type Result = <$inner as ::craft::ui::dialog::StackDialog>::Result;
 
             fn id(&self) -> ::craft::ui::dialog::DialogId {
-                ::craft::ui::dialog::dialog_id($key)
+                let $dialog = self;
+                $id
             }
 
             fn instance(&self) -> Option<::craft::ui::dialog::DialogId> {
@@ -200,21 +204,25 @@ wrapped_dialog!(Message, HostedAlert, MESSAGE);
 pub(crate) struct MissingFontQuestion(StandardPrompt);
 wrapped_dialog!(MissingFontQuestion, StandardPrompt, MISSING_FONT_EDIT);
 
-/// The question whether a save or export may replace files; its tag is a [`ReplaceFiles`].
-pub(crate) struct ReplaceFilesPrompt(StandardPrompt);
-wrapped_dialog!(ReplaceFilesPrompt, StandardPrompt, REPLACE_FILES);
+/// The question whether a save or export may replace files; its tag is a [`ReplaceFiles`]. Its second field is its
+/// number in [`crate::io::save::Saves::replace_unanswered`]: later questions have higher ones.
+pub(crate) struct ReplaceFilesPrompt(StandardPrompt, u64);
+wrapped_dialog!(ReplaceFilesPrompt, StandardPrompt, REPLACE_FILES, |question| ReplaceFilesPrompt::id_of(question.1));
 
 impl ReplaceFilesPrompt {
-    /// The question's number ([`ReplaceFiles::number`]).
-    pub(crate) fn number(&self) -> Option<u64> {
-        self.0.tag_as::<ReplaceFiles>().map(|asked| asked.number)
+    /// The question's number.
+    pub(crate) fn number(&self) -> u64 {
+        self.1
+    }
+
+    /// The dialog id of question `number`: an answer, Cancel included, is stored under its own question.
+    pub(crate) fn id_of(number: u64) -> DialogId {
+        dialog_id((REPLACE_FILES, number))
     }
 }
 
 /// The tag of the question whether a save or export may replace files ([`ask_replace_files`]).
 pub(crate) struct ReplaceFiles {
-    /// The question's number in [`crate::io::save::Saves::replace_unanswered`]: later questions have higher ones.
-    pub(crate) number: u64,
     /// The uid of the document that asked.
     pub(crate) doc: u64,
     /// The files that are there and which the question names.
@@ -395,7 +403,6 @@ pub(crate) fn ask_replace_files_noting(app: &mut VectorcraftApp, doc: u64, files
     let number = app.saves.replace_count;
     let prompt =
         StandardPrompt::replace_file(first, None).paragraph(note.to_string()).lines(files.iter().skip(1).map(|f| name(f).into())).tag(ReplaceFiles {
-            number,
             doc,
             files: files.to_vec(),
             allowed: allowed.to_vec(),
@@ -405,7 +412,7 @@ pub(crate) fn ask_replace_files_noting(app: &mut VectorcraftApp, doc: u64, files
         });
     // Asked when a Background Save or Export ends: a dialog open then stays, and this waits its turn
     // (however many messages wait: the save or export needs the answer).
-    dialogs.with(|host| open_or_wait(host, ReplaceFilesPrompt(prompt)));
+    dialogs.with(|host| open_or_wait(host, ReplaceFilesPrompt(prompt, number)));
     app.saves.replace_unanswered.push((doc, number));
     app.saves.replace_asked = true;
 }

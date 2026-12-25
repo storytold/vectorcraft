@@ -514,9 +514,7 @@ fn a_replace_files_answer_reaches_only_the_save_that_asked() {
         }
         answer_replace(&mut app, proceed);
         assert_eq!(*answers.borrow(), if proceed { vec!["open"] } else { vec![] }, "proceed {proceed}");
-        // The lost question's document no longer waits, once a frame has shown that no question is open.
-        let ctx = app.ui_ctx.clone().unwrap();
-        crate::dialogs::host::pump(&mut app, &ctx);
+        // Cancel names its own question too: neither save waits any more, before another frame.
         assert!(!crate::io::save::followed(&app), "proceed {proceed}: nothing waits for a save");
     }
 }
