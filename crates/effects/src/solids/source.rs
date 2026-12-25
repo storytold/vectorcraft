@@ -55,7 +55,7 @@ fn needs(n: &Node) -> bool {
             return true;
         }
         if is_container(n) {
-            stack.extend(kids(n).iter().filter(|c| c.visible).map(|c| &**c));
+            stack.extend(n.editing_children().iter().filter(|c| c.visible).map(|c| &**c));
         }
     }
     false
@@ -63,10 +63,12 @@ fn needs(n: &Node) -> bool {
 
 /// `n` as a 3D effect builds from it: unchanged when neither it nor a visible member of its groups
 /// is a symbol instance, a blend or a clipping group, otherwise a group with `n`'s id, appearance
-/// and transparency holding that art (a symbol instance's symbol art from `doc`). An error names
-/// what can't be resolved: an image, a missing symbol, art nested or numbering past the limits, or
-/// a clipping path too complex to cut the art with. `label` is the effect's name. The art is cut
-/// for the solid effect `n` carries ([`resolve_for`]).
+/// and transparency holding that art (a symbol instance's symbol art from `doc`). A Shaper group
+/// becomes a plain group without its original shapes, which are not drawn, so the first piece of
+/// the art made from it is not taken for them. An error names what can't be resolved: an image, a
+/// missing symbol, art nested or numbering past the limits, or a clipping path too complex to cut
+/// the art with. `label` is the effect's name. The art is cut for the solid effect `n` carries
+/// ([`resolve_for`]).
 pub(crate) fn resolve<'a>(doc: Option<&Document>, n: &'a Node, label: &str) -> Result<Cow<'a, Node>, String> {
     let every_fill = super::solid(&n.appearance.effects).is_some_and(|(_, fx)| super::is_plane(&fx.id));
     resolve_for(doc, n, label, every_fill)
@@ -89,15 +91,29 @@ pub(super) fn resolve_placed<'a>(doc: Option<&Document>, n: &'a Node, label: &st
 
 fn resolve_with<'a>(doc: Option<&Document>, n: &'a Node, label: &str, every_fill: bool, place: bool) -> Result<Cow<'a, Node>, String> {
     if !needs(n) {
-        return Ok(Cow::Borrowed(n));
+        return Ok(without_originals(n));
     }
     let mut r = Resolver { doc, label, every_fill, place, leaves: 0, work: 0, cuts: 0, shown: None };
     let children = r.content(n, 0);
     #[cfg(test)]
     WORK.with(|w| w.set(r.work));
     let mut out = n.clone();
+    out.extras_mut().shaper = None;
     out.kind = NodeKind::Group { children: children?, clip: false };
     Ok(Cow::Owned(out))
+}
+
+/// `n`, or when it is a Shaper group a plain group of the shapes it draws.
+fn without_originals(n: &Node) -> Cow<'_, Node> {
+    if n.extras().shaper.is_none() {
+        return Cow::Borrowed(n);
+    }
+    let mut out = n.clone();
+    out.extras_mut().shaper = None;
+    if let Some(children) = out.children_mut() {
+        *children = n.editing_children().to_vec();
+    }
+    Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -256,14 +272,15 @@ impl Resolver<'_> {
                 }
                 Ok(out)
             }
-            _ => Ok(self.list(kids(n), depth + 1)?.0),
+            _ => Ok(self.list(n.editing_children(), depth + 1)?.0),
         }
     }
 
-    /// The visible members of `children` as plain art: images refused, guides left out, symbol
-    /// instances, blends and clipping groups resolved into groups with their transparency and
-    /// geometry effects, groups holding them rebuilt. Also whether any member changed: a group
-    /// whose members did not is kept as it is. Each object is visited once.
+    /// The visible members of `children` as plain art: images refused, guides and the original
+    /// shapes of a Shaper group among them left out, symbol instances, blends and clipping groups
+    /// resolved into groups with their transparency and geometry effects, groups holding them
+    /// rebuilt. Also whether any member changed: a group whose members did not is kept as it is.
+    /// Each object is visited once.
     fn list(&mut self, children: &[Arc<Node>], depth: usize) -> Result<(Vec<Arc<Node>>, bool), String> {
         let mut out = Vec::with_capacity(children.len());
         let mut changed = false;
@@ -298,7 +315,7 @@ impl Resolver<'_> {
                     out.push(c.clone());
                     continue;
                 }
-                let (kids, inner) = self.inside(c, |r| r.list(kids(c), depth + 1))?;
+                let (kids, inner) = self.inside(c, |r| r.list(c.editing_children(), depth + 1))?;
                 if inner {
                     out.push(Arc::new(with_effects(wrap(c, kids), c)));
                     changed = true;
@@ -355,7 +372,7 @@ impl Resolver<'_> {
                 }
                 kids = nest(n, cut, 0);
             } else {
-                for c in n.children().into_iter().flatten() {
+                for c in n.editing_children() {
                     if !c.visible || c.is_guide() {
                         continue;
                     }
@@ -464,8 +481,9 @@ fn has_effects(n: &Node) -> bool {
 }
 
 /// Does the group `n` hold shown objects nested more than `levels` deep in groups and layers?
-/// Only the members [`members`] walks are followed: hidden members are skipped, and the paths of
-/// a compound path are one shape. Walked without recursion.
+/// Only the members [`members`] walks are followed: hidden members and the original shapes of a
+/// Shaper group are skipped, and the paths of a compound path are one shape. Walked without
+/// recursion.
 fn nested_past(n: &Node, levels: usize) -> bool {
     let mut stack = vec![(n, 0usize)];
     while let Some((n, level)) = stack.pop() {
@@ -473,7 +491,7 @@ fn nested_past(n: &Node, levels: usize) -> bool {
             return true;
         }
         if level == 0 || is_container(n) {
-            stack.extend(kids(n).iter().filter(|c| c.visible).map(|c| (&**c, level + 1)));
+            stack.extend(n.editing_children().iter().filter(|c| c.visible).map(|c| (&**c, level + 1)));
         }
     }
     false

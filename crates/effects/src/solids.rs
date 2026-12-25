@@ -757,7 +757,8 @@ const MAX_FACE_COMPOSITES: usize = 30_720;
 /// effects, then those of each group it is in (on that group's members together), and painted
 /// with its own fills and strokes. Like the effect on a group in the
 /// reference app, they turn about one shared axis (the centre of their bounds together) rather
-/// than each about its own. An error names what the group holds that can't become a solid.
+/// than each about its own. The original shapes of a Shaper group, its first member, are not drawn
+/// and take no part. An error names what the group holds that can't become a solid.
 pub(crate) fn members(n: &Node, label: &str) -> Result<Vec<Profile>, String> {
     struct Walk<'a> {
         label: &'a str,
@@ -766,7 +767,7 @@ pub(crate) fn members(n: &Node, label: &str) -> Result<Vec<Profile>, String> {
     }
     fn walk(n: &Node, opacity: f32, scopes: &[Scope], w: &mut Walk) -> Result<(), String> {
         let label = w.label;
-        for c in n.children().into_iter().flatten() {
+        for c in n.editing_children() {
             if !c.visible || c.is_guide() {
                 continue;
             }
