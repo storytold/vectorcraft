@@ -1250,7 +1250,8 @@ fn gradient_session() -> Session {
     let rect = |s: &mut Session, x: f64, y: f64, w: f64, h: f64| {
         id(s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": w, "height": h})).unwrap())
     };
-    let three = json!({"kind": "linear", "stops": [
+    // Smooth midpoints, as the copy draws them: Straight ones would be stops in it.
+    let three = json!({"kind": "linear", "midpoints": "smooth", "stops": [
         {"offset": 0, "color": "#ff0000", "midpoint": 0.3},
         {"offset": 0.4, "color": "#00ff00", "opacity": 0.5},
         {"offset": 1, "color": "#0000ff"}
@@ -1281,7 +1282,7 @@ fn gradient_session() -> Session {
     let outer = rect(&mut s, 190.0, 70.0, 90.0, 40.0);
     let hole = rect(&mut s, 210.0, 80.0, 40.0, 20.0);
     let ring = id(s.execute("object.compoundPath.make", &json!({"ids": [outer, hole]})).unwrap());
-    let mixed = json!({"kind": "linear", "stops": [
+    let mixed = json!({"kind": "linear", "midpoints": "smooth", "stops": [
         {"offset": 0, "color": {"gray": 0.8}},
         {"offset": 0.5, "color": {"c": 1, "m": 0, "y": 0, "k": 0}, "midpoint": 0.7},
         {"offset": 1, "swatch": "Ink", "tint": 70}

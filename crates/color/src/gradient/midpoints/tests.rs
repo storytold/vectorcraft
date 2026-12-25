@@ -1,0 +1,196 @@
+use super::*;
+use crate::GradientKind;
+use crate::gradient::{GradientSpread, SpotMix};
+
+/// A linear gradient from black to white with its midpoint at `midpoint` on a Smooth curve.
+fn smooth(midpoint: f32) -> Gradient {
+    let stops = vec![GradientStop { midpoint, ..GradientStop::new(0.0, Color::BLACK) }, GradientStop::new(1.0, Color::WHITE)];
+    Gradient { midpoints: MidpointCurve::Smooth, ..Gradient::new(GradientKind::Linear, stops) }
+}
+
+/// The gray level (0..255) `g` shows at `t`.
+fn level(g: &Gradient, t: f32) -> f32 {
+    g.sample(t).0.to_rgb()[0] * 255.0
+}
+
+/// The gray level a renderer that mixes `stops` in straight lines shows at `t`.
+fn expanded_level(stops: &[(f32, Color, f32)], t: f32) -> f32 {
+    let w = stops.windows(2).find(|w| t <= w[1].0).unwrap();
+    let (a, b) = (w[0].1.to_rgb()[0], w[1].1.to_rgb()[0]);
+    (a + (b - a) * (t - w[0].0) / (w[1].0 - w[0].0)) * 255.0
+}
+
+/// The gray levels measured for a black to white gradient with its midpoint at 80% (issue #13742).
+#[test]
+fn a_smooth_midpoint_at_80_percent_shows_the_measured_grays() {
+    let g = smooth(0.8);
+    let stops = g.expanded_stops();
+    for (t, want) in [(0.25, 3.0), (0.5, 30.0), (0.7, 84.0), (0.8, 128.0), (0.9, 184.0)] {
+        assert!((level(&g, t) - want).abs() < 1.0, "at {t}: {} is not {want}", level(&g, t));
+        assert!((expanded_level(&stops, t) - want).abs() < 1.5, "expanded, at {t}: {} is not {want}", expanded_level(&stops, t));
+    }
+    assert!(stops.len() < 40, "{} stops", stops.len());
+    assert_eq!(g.expanded().filter_map(|s| s.3).collect::<Vec<_>>(), [0.8], "one stop stands for the midpoint");
+}
+
+/// A midpoint before the center is the mirror of the one as far after it: the values of
+/// `1 - (1 - t)^N` halfway.
+#[test]
+fn a_midpoint_before_the_center_mirrors_the_one_after_it() {
+    for (midpoint, want) in [(0.35, 171.4), (0.21, 221.8)] {
+        let g = smooth(midpoint);
+        assert!((level(&g, 0.5) - want).abs() < 1.0, "midpoint {midpoint}: {}", level(&g, 0.5));
+        let mut reversed = g.clone();
+        reversed.reverse();
+        for t in [0.1, 0.4, 0.75] {
+            assert!((level(&reversed, 1.0 - t) - level(&g, t)).abs() < 0.01, "midpoint {midpoint}, reversed at {t}");
+        }
+    }
+}
+
+#[test]
+fn a_centered_midpoint_mixes_evenly_on_either_curve() {
+    let g = smooth(0.5);
+    assert_eq!(g.expanded().count(), 2);
+    assert!((level(&g, 0.25) - 63.75).abs() < 0.01);
+    assert_eq!(g.painted_midpoints(), MidpointCurve::Straight);
+}
+
+/// Past the limit every midpoint is one stop, as with Straight, and samples agree with that.
+#[test]
+fn many_smooth_midpoints_stay_within_a_limit() {
+    let with = |moved: usize| {
+        let stop = |i: usize| GradientStop {
+            midpoint: 0.87,
+            ..GradientStop::new(i as f32 / moved as f32, if i.is_multiple_of(2) { Color::BLACK } else { Color::WHITE })
+        };
+        Gradient { midpoints: MidpointCurve::Smooth, ..Gradient::new(GradientKind::Linear, (0..=moved).map(stop).collect()) }
+    };
+    let most = with(MAX_SMOOTH_MIDPOINTS);
+    assert!(most.expanded().count() < 64 * MAX_SMOOTH_MIDPOINTS, "{} stops", most.expanded().count());
+    assert_eq!(most.painted_midpoints(), MidpointCurve::Smooth);
+    let over = with(MAX_SMOOTH_MIDPOINTS + 1);
+    let straight = Gradient { midpoints: MidpointCurve::Straight, ..over.clone() };
+    assert_eq!(over.expanded_stops(), straight.expanded_stops());
+    assert_eq!(over.sample(0.001), straight.sample(0.001));
+}
+
+/// A document saved without the setting reads as Straight and is written without it again, and a
+/// name this version does not have reads as Straight.
+#[test]
+fn the_curve_is_saved_only_when_it_is_smooth() {
+    let g = smooth(0.8);
+    let saved = serde_json::to_value(&g).unwrap();
+    assert_eq!(saved["midpoints"], "Smooth");
+    assert_eq!(serde_json::from_value::<Gradient>(saved.clone()).unwrap(), g);
+    let mut old = saved.clone();
+    old.as_object_mut().unwrap().remove("midpoints");
+    let read: Gradient = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!((read.midpoints, read.stops[0].midpoint), (MidpointCurve::Straight, 0.8));
+    assert!((level(&read, 0.4) - 63.75).abs() < 0.01, "two straight lines through the midpoint");
+    assert_eq!(serde_json::to_value(&read).unwrap(), old);
+    let mut later = saved;
+    later["midpoints"] = serde_json::json!("Stepped");
+    assert_eq!(serde_json::from_value::<Gradient>(later).unwrap().midpoints, MidpointCurve::Straight);
+}
+
+/// Opacity runs on the same curve as the colors, between two stops of one color too.
+#[test]
+fn opacity_follows_the_curve() {
+    let mut g = smooth(0.8);
+    g.stops[1] = GradientStop { opacity: 0.0, ..GradientStop::new(1.0, Color::BLACK) };
+    assert!((g.sample(0.5).1 - 0.884).abs() < 0.002, "{}", g.sample(0.5).1);
+    let near = g.expanded_stops().into_iter().min_by(|a, b| (a.0 - 0.5).abs().total_cmp(&(b.0 - 0.5).abs())).unwrap();
+    assert!((near.2 - g.sample(near.0).1).abs() < 1e-3 && near.0 > 0.4 && near.0 < 0.6, "{near:?}");
+}
+
+/// Repeated so often that the runs hold more Smooth midpoints than one gradient draws, each run
+/// still shows the curve.
+#[test]
+fn repeated_runs_keep_the_curve() {
+    let g = Gradient { spread: GradientSpread::Reflect, repeats: 100, ..smooth(0.8) };
+    let wide = Gradient {
+        stops: [0.0, 0.3, 0.6].iter().map(|&o| GradientStop { offset: o, ..g.stops[0].clone() }).chain([g.stops[1].clone()]).collect(),
+        ..g
+    };
+    let unrolled = wide.unrolled();
+    assert_eq!(unrolled.painted_midpoints(), MidpointCurve::Straight);
+    for t in [0.7f32, 0.8, 0.9] {
+        for run in [0.0, 40.0] {
+            let (got, want) = (level(&unrolled, (run + t) / 100.0), level(&wide, t));
+            assert!((got - want).abs() < 2.0, "run {run} at {t}: {got} is not {want}");
+        }
+    }
+}
+
+/// Runs whose curves are written as stops keep an ink running to paper white as its tints, and a
+/// midpoint between two inks as it is.
+#[test]
+fn repeated_runs_keep_their_inks() {
+    let linked = |offset: f32, name: &str| GradientStop { midpoint: 0.8, swatch: Some(name.into()), ..GradientStop::new(offset, Color::BLACK) };
+    let paper = |offset: f32| GradientStop { midpoint: 0.8, ..GradientStop::new(offset, Color::WHITE) };
+    let runs = |stops: Vec<GradientStop>| {
+        let g = Gradient {
+            spread: GradientSpread::Reflect,
+            repeats: 100,
+            midpoints: MidpointCurve::Smooth,
+            ..Gradient::new(GradientKind::Linear, stops)
+        };
+        g.unrolled().into_owned()
+    };
+    let tints = runs(vec![linked(0.0, "Gold"), paper(0.3), linked(0.6, "Gold"), paper(1.0)]);
+    assert!(tints.stops.iter().all(|s| s.swatch.is_some() || s.color == Color::WHITE), "a stop lost its ink");
+    let middle = tints.stops.iter().find(|s| (s.offset - 0.0024).abs() < 1e-6).expect("a stop at the first midpoint");
+    assert!((middle.tint - 0.5).abs() < 1e-6 && middle.swatch.as_deref() == Some("Gold"), "{middle:?}");
+    let two = runs(vec![linked(0.0, "Gold"), linked(0.3, "Leaf"), linked(0.6, "Gold"), linked(1.0, "Leaf")]);
+    assert!(two.stops.iter().all(|s| s.swatch.is_some()) && two.stops[0].midpoint == 0.8, "{:?}", two.stops[0]);
+}
+
+/// The first stop of a run that starts past 0 is copied to 0, which adds no midpoint of its own.
+#[test]
+fn a_run_at_the_limit_keeps_the_curve() {
+    let stops = (0..=MAX_SMOOTH_MIDPOINTS).map(|i| GradientStop {
+        midpoint: 0.8,
+        ..GradientStop::new((i + 1) as f32 / (MAX_SMOOTH_MIDPOINTS + 1) as f32, if i.is_multiple_of(2) { Color::BLACK } else { Color::WHITE })
+    });
+    let g = Gradient { spread: GradientSpread::Repeat, midpoints: MidpointCurve::Smooth, ..Gradient::new(GradientKind::Linear, stops.collect()) };
+    let t = (g.stops[0].offset + g.stops[1].offset) / 2.0;
+    let (got, want) = (level(&g.unrolled(), t), level(&g, t));
+    assert!((got - want).abs() < 2.0, "{got} is not {want}");
+}
+
+/// Written as stops of their own, midpoints between two tints of one swatch keep the link.
+#[test]
+fn midpoint_stops_keep_a_shared_swatch() {
+    let mut g = Gradient { midpoints: MidpointCurve::Straight, ..smooth(0.8) };
+    for (s, tint) in g.stops.iter_mut().zip([1.0, 0.0]) {
+        (s.swatch, s.tint) = (Some("Ink".into()), tint);
+    }
+    let kept = g.with_midpoint_stops(|_, _| true);
+    assert_eq!(*kept, g);
+    let written = g.with_midpoint_stops(|_, _| false);
+    let stops: Vec<_> = written.stops.iter().map(|s| (s.offset, s.midpoint, s.swatch.as_deref(), s.tint)).collect();
+    assert_eq!(stops, [(0.0, 0.5, Some("Ink"), 1.0), (0.8, 0.5, Some("Ink"), 0.5), (1.0, 0.5, Some("Ink"), 0.0)]);
+}
+
+/// Ink planes and two overprinting spot inks take the curve as well.
+#[test]
+fn inks_follow_the_curve() {
+    let mut g = smooth(0.8);
+    (g.stops[0].color, g.stops[1].color) = (Color::cmyk(0.0, 0.0, 0.0, 1.0), Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    let ink = g.ink_ramp().unwrap().at(0.5)[3];
+    assert!((ink - 0.884).abs() < 0.003, "{ink}");
+    let black = g.with_black_midpoints().unwrap();
+    let ink = black.sample_keep_model(0.5).0.black_ink().unwrap();
+    assert!((ink - 0.884).abs() < 0.003, "{ink}");
+    assert!(black.stops.len() > 4 && black.stops.iter().all(|s| s.midpoint == 0.5), "{:?}", black.stops);
+
+    (g.stops[0].swatch, g.stops[1].swatch) = (Some("First".into()), Some("Second".into()));
+    (g.stops[0].color, g.stops[1].color) = (Color::rgb(1.0, 0.3, 0.0), Color::BLACK);
+    let mut even = g.clone();
+    even.stops[0].midpoint = 0.5;
+    let mixed = |g: &Gradient| g.with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color).unwrap();
+    // The curve has gone 0.1161 of the way at 0.5.
+    let (got, want) = (mixed(&g).sample(0.5).0.to_rgb(), mixed(&even).sample(0.1161).0.to_rgb());
+    assert!(got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max) < 0.006, "{got:?} is not {want:?}");
+}

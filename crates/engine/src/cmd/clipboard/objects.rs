@@ -50,6 +50,8 @@ pub enum Requirement {
     GradientSpread,
     /// How a gradient interpolates colors.
     GradientMethod,
+    /// A gradient's smooth mix through its midpoints.
+    GradientMidpoints,
     /// How a gradient follows or crosses a stroke.
     StrokeGradient,
     /// A brush applied to a stroke.
@@ -133,6 +135,7 @@ pub fn requirement(name: &str) -> Option<Requirement> {
         needs::DIAMOND_GRADIENT => Requirement::DiamondGradient,
         needs::GRADIENT_SPREAD => Requirement::GradientSpread,
         needs::GRADIENT_METHOD => Requirement::GradientMethod,
+        needs::GRADIENT_MIDPOINTS => Requirement::GradientMidpoints,
         needs::STROKE_GRADIENT => Requirement::StrokeGradient,
         needs::BRUSH => Requirement::Brush,
         needs::WIDTH_PROFILE => Requirement::WidthProfile,

@@ -1,0 +1,9 @@
+# Gradient midpoints can mix along a smooth curve
+
+The Gradient panel has a Midpoints menu under Method: Straight, the default, or Smooth. It sets how the colors run through a midpoint that is off center. Straight mixes evenly from the first stop to the midpoint and evenly on to the next stop, with a bend at the midpoint. Smooth mixes along one curve through the midpoint, without a bend. The setting is saved with the gradient, in swatches and presets too, and a document saved without it opens as Straight, so it looks as it did. A centered midpoint looks the same either way. `paint.editGradient` and a gradient given to `paint.setFill` and `paint.setStroke` take `midpoints`: `straight` or `smooth`.
+
+A gradient read from the editing data of an `.ai` file keeps its midpoints and opens as Smooth when one is off center (#13742). At a midpoint of 80% the middle of a black to white gradient is now 30 of 255, where the two straight lines gave 80. Writing `.ai` keeps a Smooth midpoint as a midpoint. A Straight one off center is written as a stop of its own, so it opens with the colors it had; between a spot ink and white the added stop is a tint of that ink. One between a spot ink and another ink, and those that would take the gradient past 256 stops, stay midpoints and open as Smooth, and the save warns.
+
+The canvas, Expand, blend steps, the panel's preview, separations and SVG, PDF and EPS export draw the curve with added stops, as many as keep it within half a color level. SVG marks them with `data-vc-midpoint`, so the file opens again with one editable midpoint. A gradient with more than 256 midpoints off center draws all of them Straight.
+
+Tests cover measured gray levels at 80%, mirrored midpoints, centered midpoints, the limit, saved documents, opacity, repeated runs, spot inks and ink plates, blend steps, Expand to a mesh, the commands, presets, swatches, the panel, plug-in paints, the clipboard report, and SVG, PDF, EPS and `.ai` files.

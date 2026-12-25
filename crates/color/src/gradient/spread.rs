@@ -4,7 +4,8 @@
 
 use kurbo::{Point, Rect, Vec2};
 
-use super::{Gradient, GradientGeom, GradientKind, GradientMethod, GradientSpread, GradientStop};
+use super::midpoints::moved_midpoints;
+use super::{Gradient, GradientGeom, GradientKind, GradientMethod, GradientSpread, GradientStop, MAX_SMOOTH_MIDPOINTS, MidpointCurve};
 use crate::Color;
 
 /// Most runs of the stops [`Gradient::padded_over`] writes.
@@ -85,7 +86,7 @@ impl Gradient {
             _ => lo,
         };
         let n = (hi - lo).min(most as f64).max(1.0);
-        let one = fit_run(whole_run(&self.stops), budget / n as usize, self.method);
+        let (one, midpoints) = self.one_run(n as usize, budget / n as usize);
         // A radial or diamond writes its runs among the levels from 0, which its stops' offsets
         // (single-precision fractions of the outermost level) tell apart only so far out, the
         // nearer the closer its stops lie: past that, the runs end there and the gradient pads.
@@ -106,7 +107,7 @@ impl Gradient {
                 GradientGeom { start: period.start + u * lo, end: period.start + u * (lo + n), ..period },
             )
         };
-        let gradient = Gradient { stops, spread: GradientSpread::Pad, repeats: 1, ..self.clone() };
+        let gradient = Gradient { stops, spread: GradientSpread::Pad, repeats: 1, midpoints, ..self.clone() };
         let first = if centered { lo / (lo + n) } else { 0.0 };
         Some(Padded { gradient, geom, first, runs: n as usize, capped })
     }
@@ -137,9 +138,9 @@ impl Gradient {
         let n = self.repeat_count() as usize;
         let budget = max_stops.min(MAX_SPREAD_STOPS);
         let kept = n.min(budget / 2).max(1);
-        let one = fit_run(whole_run(&self.stops), budget / kept, self.method);
+        let (one, midpoints) = self.one_run(kept, budget / kept);
         let stops = self.runs(&one, false, 0.0, kept, n as f64);
-        Cow::Owned(Gradient { stops, spread: GradientSpread::Pad, repeats: 1, ..self.clone() })
+        Cow::Owned(Gradient { stops, spread: GradientSpread::Pad, repeats: 1, midpoints, ..self.clone() })
     }
 
     /// The gradient as [`Self::unrolled`] gives it with at most `max_stops` stops (at least two):
@@ -154,7 +155,24 @@ impl Gradient {
         if self.stops.len() <= max_stops.max(2) {
             return Cow::Borrowed(self);
         }
-        Cow::Owned(Gradient { stops: fit_run(whole_run(&self.stops), max_stops, self.method), ..self.clone() })
+        let (stops, midpoints) = self.one_run(1, max_stops);
+        Cow::Owned(Gradient { stops, midpoints, ..self.clone() })
+    }
+
+    /// One run of the stops ([`whole_run`]) with at most `budget` of them ([`fit_run`]), to be
+    /// written `runs` times, and the curve of its midpoints. When the runs would hold more Smooth
+    /// midpoints than one gradient draws ([`MAX_SMOOTH_MIDPOINTS`]), the run has stops on their
+    /// curves instead, so every run still looks the same, except between two inks that one stop
+    /// can't hold: those keep their inks and their midpoint, drawn Straight.
+    fn one_run(&self, runs: usize, budget: usize) -> (Vec<GradientStop>, MidpointCurve) {
+        let midpoints = self.painted_midpoints();
+        let whole = whole_run(&self.stops);
+        if !midpoints.is_straight() && moved_midpoints(&whole).saturating_mul(runs) > MAX_SMOOTH_MIDPOINTS {
+            let run = Gradient { stops: whole, ..self.clone() };
+            let stops = run.midpoint_stops_on(midpoints, |a, b| !a.shares_ink(b)).into_owned().stops;
+            return (fit_run(stops, budget, self.method), MidpointCurve::Straight);
+        }
+        (fit_run(whole, budget, self.method), midpoints)
     }
 
     /// One cycle of a gradient that repeats or reflects, which repeated end to end paints it, as
@@ -168,10 +186,10 @@ impl Gradient {
         if self.mirrors_a_hue_turn() {
             return self.as_classic_curve().cycle();
         }
-        let one = whole_run(&self.stops);
         let runs = if self.spread == GradientSpread::Reflect { 2 } else { 1 };
+        let (one, midpoints) = self.one_run(runs, usize::MAX);
         let stops = self.runs(&one, false, 0.0, runs, runs as f64);
-        Some((Gradient { stops, spread: GradientSpread::Pad, repeats: 1, ..self.clone() }, runs as u32))
+        Some((Gradient { stops, spread: GradientSpread::Pad, repeats: 1, midpoints, ..self.clone() }, runs as u32))
     }
 
     /// Does the gradient reflect while mixing around the hue wheel? A mirrored run of its stops

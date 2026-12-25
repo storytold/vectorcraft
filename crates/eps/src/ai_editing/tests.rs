@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect, Shape, shapes};
 use vectorcraft_color::swatch::{Swatch, SwatchGroup};
-use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, MidpointCurve, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Artboard, Dash, Document, FillLayer, ImageBlob, ImageObject, Knockout, LayerColor, LineCap, LineJoin, Node, NodeKind,
     OpacityMask, StrokeLayer, Symbol,
@@ -4360,12 +4360,70 @@ fn ramp(kind: GradientKind, stops: &[(f32, Color, f32, f32)]) -> Gradient {
 }
 
 /// The three-stop linear gradient of the `Sunset` swatch: its middle stop half opaque, its first
-/// midpoint at 30%.
+/// midpoint at 30%, which the data draws Smooth.
 fn sunset() -> Gradient {
-    ramp(
-        GradientKind::Linear,
-        &[(0.0, Color::rgb(1.0, 0.0, 0.0), 1.0, 0.3), (0.4, Color::rgb(0.0, 1.0, 0.0), 0.5, 0.5), (1.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5)],
-    )
+    let stops = [(0.0, Color::rgb(1.0, 0.0, 0.0), 1.0, 0.3), (0.4, Color::rgb(0.0, 1.0, 0.0), 0.5, 0.5), (1.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5)];
+    Gradient { midpoints: MidpointCurve::Smooth, ..ramp(GradientKind::Linear, &stops) }
+}
+
+/// A hundred runs of a gradient with a Straight midpoint have no room for a stop at each: the
+/// midpoints stay, with a warning, and none is lost.
+#[test]
+fn repeated_runs_without_room_for_more_stops_keep_their_midpoints() {
+    let stops = [(0.0, Color::rgb(1.0, 0.0, 0.0), 1.0, 0.3), (1.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5)];
+    let g = Gradient { spread: vectorcraft_color::GradientSpread::Repeat, repeats: 100, ..ramp(GradientKind::Linear, &stops) };
+    let doc =
+        one_object(shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 60.0)), vec![AppearanceItem::Fill(FillLayer::new(gradient_paint(g, None, None)))]);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::GRADIENT_MIDPOINTS), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    let Paint::Gradient(g) = back.layers[0].children().unwrap()[0].appearance.items[0].paint() else { panic!("a gradient") };
+    let kept = g.gradient.stops.iter().filter(|s| (s.midpoint - 0.3).abs() < 0.01).count();
+    assert!(kept >= 100, "{kept} midpoints of 100");
+}
+
+/// The data mixes on a smooth curve through a midpoint. A Straight one is written as a stop, so it
+/// opens with the colors it had, a tint of a spot ink beside white; a Smooth one is written as the
+/// midpoint it is; and one between two spot inks, which one stop can't mix, stays a midpoint either
+/// way, with a warning.
+#[test]
+fn midpoints_are_written_as_the_data_draws_them() {
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let mut inks = [GradientStop { midpoint: 0.3, ..GradientStop::new(0.0, red) }, GradientStop::new(1.0, blue)];
+    let plain = Gradient::new(GradientKind::Linear, inks.to_vec());
+    for (stop, name) in inks.iter_mut().zip(["Ink A", "Ink B"]) {
+        stop.set_color(stop.color, Some((name.into(), 1.0)));
+    }
+    let written = |g: &Gradient| {
+        let mut doc = one_object(
+            shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 60.0)),
+            vec![AppearanceItem::Fill(FillLayer::new(gradient_paint(g.clone(), None, None)))],
+        );
+        let mut swatches: Vec<Swatch> = doc.swatches.iter().cloned().collect();
+        swatches.extend([("Ink A", red), ("Ink B", blue)].map(|(name, c)| Swatch { name: name.into(), paint: solid(c), global: true, spot: true }));
+        doc.swatches = swatches.into();
+        let warned = export_ai_editing(&doc, &opts()).unwrap().warnings.iter().any(|w| w == writer::GRADIENT_MIDPOINTS);
+        assert_eq!(warned, g.stops.iter().all(|s| s.swatch.is_some()), "only two spot inks are drawn otherwise");
+        let back = read_back(&doc);
+        let Paint::Gradient(g) = back.layers[0].children().unwrap()[0].appearance.items[0].paint() else { panic!("a gradient") };
+        g.gradient.clone()
+    };
+    let midpoints = |g: &Gradient| g.stops.iter().map(|s| (s.midpoint * 100.0).round() as i32).collect::<Vec<_>>();
+
+    let back = written(&plain);
+    assert_eq!((back.midpoints, midpoints(&back)), (MidpointCurve::Straight, vec![50, 50, 50]));
+    same_curve(&plain, &back, "a Straight midpoint");
+    let smooth = Gradient { midpoints: MidpointCurve::Smooth, ..plain };
+    let back = written(&smooth);
+    assert_eq!((back.midpoints, midpoints(&back)), (MidpointCurve::Smooth, vec![30, 50]));
+    same_curve(&smooth, &back, "a Smooth midpoint");
+    let back = written(&Gradient::new(GradientKind::Linear, inks.to_vec()));
+    assert_eq!(midpoints(&back), [30, 50], "two spot inks");
+    let [ink, _] = inks;
+    let back = written(&Gradient::new(GradientKind::Linear, vec![ink, GradientStop::new(1.0, Color::rgb(1.0, 1.0, 1.0))]));
+    let middle = &back.stops[1];
+    assert_eq!((midpoints(&back), middle.swatch.as_deref()), (vec![50, 50, 50], Some("Ink A")), "a spot ink to white");
+    assert!((middle.tint - 0.5).abs() < 0.01, "{middle:?}");
 }
 
 fn gradient_paint(g: Gradient, geom: Option<vectorcraft_color::gradient::GradientGeom>, swatch: Option<&str>) -> Paint {

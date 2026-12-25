@@ -42,7 +42,7 @@ fn key(g: &GradientPaint, path: &BezPath, scale: f64, sampling: Sampling, cms: &
     if let Some(c) = g.contour() {
         (c.direction as u8, c.distance.to_bits()).hash(&mut key);
     }
-    (g.gradient.method as u8, g.gradient.dither).hash(&mut key);
+    (g.gradient.method as u8, g.gradient.dither, g.gradient.midpoints).hash(&mut key);
     for s in &g.gradient.stops {
         (s.offset.to_bits(), s.opacity.to_bits(), s.midpoint.to_bits(), s.color.key()).hash(&mut key);
     }

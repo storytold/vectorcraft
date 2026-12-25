@@ -297,6 +297,22 @@ fn a_pasted_character_strokes_weight_is_kept_in_range() {
     }
 }
 
+/// The report names a Smooth curve only for a gradient that draws one.
+#[test]
+fn a_smooth_midpoint_is_reported() {
+    for (midpoint, reported) in [(0.8, true), (0.5, false)] {
+        let first = GradientStop { midpoint, ..GradientStop::new(0.0, Color::rgb(0.0, 0.0, 0.0)) };
+        let ramp = Gradient::new(GradientKind::Linear, vec![first, GradientStop::new(1.0, Color::rgb(1.0, 1.0, 1.0))]);
+        let smooth = Gradient { midpoints: vectorcraft_color::MidpointCurve::Smooth, ..ramp };
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(smooth)));
+        let n = path(1, shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 40.0)), vec![fill(paint)]);
+        let (_, report) = round_trip(&Clipboard { nodes: vec![n], ..Clipboard::default() });
+        let named = report.dropped().contains(&Feature::Other("vectorcraft_gradient_midpoints".into()));
+        assert_eq!(named, reported, "midpoint {midpoint}: {:?}", report.dropped());
+    }
+    assert_eq!(requirement("vectorcraft_gradient_midpoints"), Some(Requirement::GradientMidpoints));
+}
+
 /// A contour gradient, which no gradient shape of the format draws, pastes as its fallback and the
 /// report names it.
 #[test]

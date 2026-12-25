@@ -18,6 +18,7 @@ use super::folds::{Fold, NestedForm, TileForm};
 use super::{MAX_NEST, Writer, Xy};
 use crate::ai_ops::{self, average, unit};
 use crate::gradient_key::gradient_key;
+use crate::gradient_midpoints::{rounds_midpoints, written_midpoints, written_runs};
 use crate::ps;
 
 pub(in crate::ai_editing) const GRADIENTS: &str = "freeform gradients on a large canvas, in art cut to a clipping object and on brushed strokes, those that overprint, those with a see-through point in version 14 files and those past 262,144 mesh patches, gradients along or across brushed strokes or strokes whose pieces are too many or show too many stops, and both kinds on clipping paths with an opacity mask and in pattern tiles, live envelopes and blends are written as their average color in the editing data for other apps";
@@ -27,6 +28,7 @@ pub(in crate::ai_editing) const SWATCH_PLACEMENT: &str =
 pub(in crate::ai_editing) const GRADIENT_DITHER: &str = "gradients that dither are written without dither's noise in the editing data for other apps";
 pub(in crate::ai_editing) const GRADIENT_PERCEPTUAL: &str = "Perceptual gradients are written in process colors, with the colors between their stops as stops of their own (at most 256), in the editing data for other apps";
 pub(in crate::ai_editing) const GRADIENT_HUE: &str = "gradients mixed around the hue wheel are written in process colors, with the colors between their stops as stops of their own (at most 256), in the editing data for other apps";
+pub(in crate::ai_editing) const GRADIENT_MIDPOINTS: &str = "Straight midpoints between a spot color and another ink, and those that would take a gradient past 256 stops, are written as midpoints, which the editing data for other apps mixes along a smooth curve";
 pub(in crate::ai_editing) const CONIC: &str =
     "conic gradients are written as linear gradients along their vector, with the same stops, in the editing data for other apps";
 pub(in crate::ai_editing) const STOP_LINKS: &str =
@@ -268,12 +270,17 @@ pub(super) fn writable_gradient(g: &Gradient) -> bool {
 /// `g` as the data holds its colors: one mixed by the Perceptual method or around the hue wheel
 /// (the data's gradients mix their stops' colors directly) as a classic gradient of the stops on
 /// its curve in process colors ([`Gradient::as_classic_curve`]), no more than the `.ai` reader
-/// reads when it pads ([`GRADIENT_PERCEPTUAL`], [`GRADIENT_HUE`]); a classic one, and one the
-/// data can't hold as a gradient ([`writable_gradient`]), as it is.
-pub(super) fn curve_as_stops(g: &Gradient) -> std::borrow::Cow<'_, Gradient> {
+/// reads when it pads ([`GRADIENT_PERCEPTUAL`], [`GRADIENT_HUE`]); a classic one with the
+/// midpoints the data draws alike ([`written_midpoints`]; one that repeats or reflects gets them
+/// once its runs are written out, [`written_runs`]), and one the data can't hold as a
+/// gradient ([`writable_gradient`]) as it is. `doc` has the swatches its stops link to.
+pub(super) fn curve_as_stops<'a>(g: &'a Gradient, doc: &Document) -> std::borrow::Cow<'a, Gradient> {
     use std::borrow::Cow;
-    if g.method.is_classic() || !writable_gradient(g) {
+    if !writable_gradient(g) {
         return Cow::Borrowed(g);
+    }
+    if g.method.is_classic() {
+        return written_midpoints(g, doc);
     }
     let curve = g.as_classic_curve();
     Cow::Owned(if curve.is_spread() { curve } else { curve.fitted(crate::import::MAX_GRADIENT_STOPS).into_owned() })
@@ -323,8 +330,8 @@ impl Writer<'_> {
             // wheel as the stops on its curve, and the stops of one that repeats or reflects
             // repeated.
             if let Paint::Gradient(g) = &sw.paint
-                && let stops = curve_as_stops(&g.gradient)
-                && let gradient = stops.unrolled_within(crate::import::MAX_GRADIENT_STOPS)
+                && let stops = curve_as_stops(&g.gradient, doc)
+                && let gradient = written_runs(&stops, doc)
                 && writable_gradient(&gradient)
                 && !self.gradients.has_name(&sw.name)
             {
@@ -337,7 +344,11 @@ impl Writer<'_> {
     /// of the same gradient, else a definition of the same gradient that no swatch names, else a
     /// new one ([`free_gradient_name`]: `Gradient`, numbered when taken by another definition, a
     /// swatch, a pattern or the name a pattern definition is written under).
+    /// Warns of one the data draws with other colors ([`rounds_midpoints`]).
     fn define_gradient(&mut self, g: &Gradient, swatch: Option<&str>) -> String {
+        if rounds_midpoints(g) {
+            self.warn(GRADIENT_MIDPOINTS);
+        }
         let used = !self.in_palette;
         let found = self.gradients.find(g, swatch);
         if let Some(name) = found.and_then(|i| self.gradients.name_at(i, used)) {
@@ -379,9 +390,11 @@ impl Writer<'_> {
         let mut g: GradientPaint = (**g).clone();
         // A gradient written as its average color (a freeform one, or one without stops or with
         // more than the reader reads) keeps its own stops.
-        if !g.gradient.method.is_classic() && writable_gradient(&g.gradient) {
-            self.warn_curve(&g.gradient);
-            g.gradient = curve_as_stops(&g.gradient).into_owned();
+        if writable_gradient(&g.gradient) {
+            if !g.gradient.method.is_classic() {
+                self.warn_curve(&g.gradient);
+            }
+            g.gradient = curve_as_stops(&g.gradient, self.doc).into_owned();
         }
         if g.gradient.is_spread() {
             self.warn(SPREAD);
@@ -392,6 +405,7 @@ impl Writer<'_> {
                 }
                 None => g.gradient = g.gradient.unrolled_within(crate::import::MAX_GRADIENT_STOPS).into_owned(),
             }
+            g.gradient = written_midpoints(&g.gradient, self.doc).into_owned();
         }
         let finite = [geom.start.x, geom.start.y, geom.end.x, geom.end.y, geom.aspect].iter().all(|v| v.is_finite());
         let radial = written_radial(g.gradient.kind);
@@ -940,10 +954,10 @@ impl Writer<'_> {
         // its vector, and one mixed by the Perceptual method or around the hue wheel the stops on
         // its curve.
         let stops = match &sw.paint {
-            Paint::Gradient(g) => Some(curve_as_stops(&g.gradient)),
+            Paint::Gradient(g) => Some(curve_as_stops(&g.gradient, self.doc)),
             _ => None,
         };
-        let unrolled = stops.as_deref().map(|g| g.unrolled_within(crate::import::MAX_GRADIENT_STOPS));
+        let unrolled = stops.as_deref().map(|g| written_runs(g, self.doc));
         match &sw.paint {
             Paint::Gradient(g) if unrolled.as_deref().is_some_and(writable_gradient) => {
                 if !g.gradient.method.is_classic() {

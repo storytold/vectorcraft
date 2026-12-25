@@ -30,6 +30,34 @@ fn fill_gradient(s: &Session, id: NodeId) -> GradientPaint {
     }
 }
 
+/// `midpoints` picks the curve midpoints are drawn with, keeps the midpoints themselves, and is one
+/// undo step, or none when it changes nothing. A name that is no curve is an error.
+#[test]
+fn commands_set_the_curve_of_midpoints() {
+    use vectorcraft_color::MidpointCurve;
+    let mut s = session();
+    let id = rect(&mut s, 60.0, 60.0, 90.0, 90.0);
+    let stops = json!([{"offset": 0, "color": "#000000", "midpoint": 0.8}, {"offset": 1, "color": "#ffffff"}]);
+    s.execute("paint.setFill", &json!({"gradient": {"stops": stops}})).unwrap();
+    let straight = fill_gradient(&s, id).gradient;
+    assert_eq!(straight.midpoints, MidpointCurve::Straight, "the default");
+    let undo = |s: &Session| s.doc().unwrap().history.undo.len();
+    let before = undo(&s);
+    s.execute("paint.editGradient", &json!({"midpoints": "smooth"})).unwrap();
+    let smooth = fill_gradient(&s, id).gradient;
+    assert_eq!((smooth.midpoints, &smooth.stops, undo(&s)), (MidpointCurve::Smooth, &straight.stops, before + 1));
+    s.execute("paint.editGradient", &json!({"midpoints": "smooth"})).unwrap();
+    assert_eq!(undo(&s), before + 1, "nothing changed");
+    for bad in [json!("curved"), json!(true)] {
+        let e = s.execute("paint.editGradient", &json!({"midpoints": bad})).unwrap_err().to_string();
+        assert!(e.contains("`midpoints` must be straight or smooth"), "{bad}: {e}");
+        assert!(s.execute("paint.setFill", &json!({"gradient": {"midpoints": bad}})).is_err(), "{bad}");
+    }
+    assert_eq!(fill_gradient(&s, id).gradient, smooth);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(fill_gradient(&s, id).gradient, straight);
+}
+
 #[test]
 fn commands_take_contour_gradients_while_the_panels_do_not_offer_them() {
     let mut s = session();

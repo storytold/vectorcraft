@@ -212,6 +212,10 @@ fn unknown_keys_inside_a_paint_are_refused_by_field() {
                    "freeform": {"points": [{"at": point, "color": gray, "glow": 1}]}}),
             "objects[0].fills[0].freeform.points[0].glow",
         ),
+        (
+            json!({"type": "gradient", "gradient": {"kind": "Linear", "midpoints": "Stepped", "stops": [{"offset": 0, "color": gray}]}}),
+            "objects[0].fills[0].gradient",
+        ),
     ] {
         let e = decode(&out(json!([{"path": square(), "fills": [fill]}])), Scope::Object, FillRule::NonZero).unwrap_err().to_string();
         assert!(e.contains(&format!("{at}:")), "{at}: {e}");
@@ -226,7 +230,7 @@ fn unknown_keys_inside_a_paint_are_refused_by_field() {
     assert!(e.contains("objects[0].strokes[0].paint.opacity:"), "{e}");
     // Every key a paint does have is still taken.
     let full = json!({"type": "gradient", "angle": 30, "swatch": "Ramp",
-        "gradient": {"kind": "Freeform", "dither": true, "method": "Perceptual",
+        "gradient": {"kind": "Freeform", "dither": true, "method": "Perceptual", "midpoints": "Smooth",
                      "stops": [{"offset": 0, "color": gray, "opacity": 1, "midpoint": 0.5, "swatch": "Ink", "tint": 0.5, "plates": [0, 0, 0, 0]}]},
         "geom": {"start": point, "end": {"x": 1, "y": 0}, "aspect": 1, "focal": point},
         "freeform": {"points": [{"at": point, "color": gray, "opacity": 1, "spread": 0.5}], "lines": [[0]], "mode": "lines"}});

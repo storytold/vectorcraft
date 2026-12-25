@@ -1515,6 +1515,8 @@ fn the_mesh_option_makes_a_mesh_that_paints_the_gradient() {
     for gradient in [
         json!({"kind": "linear", "angle": 30, "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 0.4, "color": "#00ff00", "midpoint": 0.3}, {"offset": 1, "color": "#0000ff"}]}),
         json!({"kind": "radial", "stops": [{"offset": 0, "color": "#ffff00"}, {"offset": 0.5, "color": "#ff00ff"}, {"offset": 1, "color": "#004080"}]}),
+        // Smooth: columns along the curve through the midpoint.
+        json!({"kind": "linear", "midpoints": "smooth", "stops": [{"offset": 0, "color": "#000000", "midpoint": 0.8}, {"offset": 1, "color": "#ffffff"}]}),
         // Perceptual: the mesh follows the OKLab curve between the stops, not a straight RGB mix.
         json!({"kind": "linear", "method": "perceptual", "stops": [{"offset": 0, "color": "#2050f0"}, {"offset": 1, "color": "#f5d020"}]}),
     ] {

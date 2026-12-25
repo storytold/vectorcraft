@@ -373,12 +373,17 @@ fn gold_gradient_pdf(stops: Vec<GradientStop>, perceptual: bool) -> String {
 /// A CMYK document whose rectangle is filled with gradient `stops` (Perceptual when `perceptual`),
 /// with spot swatch "Gold" (C0 M20 Y80 K10).
 fn gold_gradient_doc(stops: Vec<GradientStop>, perceptual: bool) -> Document {
-    let mut d = doc(ColorMode::Cmyk, &[]);
-    d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)), global: true, spot: true });
     let mut g = Gradient::new(GradientKind::Linear, stops);
     if perceptual {
         g.method = GradientMethod::Perceptual;
     }
+    gold_doc(g)
+}
+
+/// [`gold_gradient_doc`] with gradient `g`.
+fn gold_doc(g: Gradient) -> Document {
+    let mut d = doc(ColorMode::Cmyk, &[]);
+    d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)), global: true, spot: true });
     let paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
     let l = d.layers[0].id;
     let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 30.0)), Appearance::basic(paint, Paint::None, 0.0));
@@ -404,6 +409,24 @@ fn spot_gradients_write_a_midpoint_out_of_range_where_it_is_drawn() {
         assert!(one.contains("[/Separation/Gold/") && one.contains(bounds), "midpoint {midpoint}, one ink: {one}");
         let two = gold_gradient_pdf(vec![gold, GradientStop::new(1.0, Color::cmyk(0.5, 0.0, 0.0, 0.0))], false);
         assert!(two.contains("[/DeviceN[/Cyan/Gold]") && two.contains(bounds), "midpoint {midpoint}, two inks: {two}");
+    }
+}
+
+/// The tints of one ink, and the inks of two, run on the curve of a Smooth midpoint: in more parts
+/// than the two of a Straight one.
+#[test]
+fn spot_inks_follow_a_smooth_midpoint() {
+    let gold = GradientStop { midpoint: 0.8, ..gold_stop(0.0, 0.8) };
+    let cyan = GradientStop::new(1.0, Color::cmyk(0.5, 0.0, 0.0, 0.0));
+    for (space, last) in [("[/Separation/Gold/", gold_stop(1.0, 0.4)), ("[/DeviceN[/Cyan/Gold]", cyan)] {
+        let straight = Gradient::new(GradientKind::Linear, vec![gold.clone(), last]);
+        let smooth = Gradient { midpoints: vectorcraft_color::MidpointCurve::Smooth, ..straight.clone() };
+        let [two, many] = [straight, smooth].map(|g| {
+            let text = String::from_utf8_lossy(&export(&gold_doc(g), &PdfOptions::uncompressed()).unwrap()).into_owned();
+            assert!(text.contains(space), "{text}");
+            text.split("/Bounds[").nth(1).and_then(|b| b.split(']').next()).map_or(0, |b| b.split_whitespace().count() + 1)
+        });
+        assert!(two == 2 && many > 6, "{space}: {two} and {many} parts");
     }
 }
 

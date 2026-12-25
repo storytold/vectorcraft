@@ -10,9 +10,11 @@ use super::{
     TYPE_ATTRIBUTES, TextKind, TextObject, UNDECODED, Vec2, Write, ai_ops, japanese_code, latin, ps, stroke, with_selectors,
 };
 use super::{
-    CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SERIES_PAINT, SPREAD, SPREAD_CAPPED, TYPE_STROKES,
+    CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, MIDPOINTS, PERCEPTUAL_STOPS, SERIES_PAINT, SPREAD, SPREAD_CAPPED,
+    TYPE_STROKES,
 };
 use crate::gradient_key::gradient_key;
+use crate::gradient_midpoints::{rounds_midpoints, written_midpoints};
 use crate::scene::{PATTERN_TILES, colorized_coverage};
 use vectorcraft_doc::PatternDef;
 
@@ -1027,6 +1029,10 @@ impl<'a> Writer<'a> {
             let p = GradientPaint { gradient, swatch: None, ..g.clone() };
             return self.gradient(&p, bounds);
         }
+        // Midpoints off center drawn with straight mixes: stops of their own.
+        if let std::borrow::Cow::Owned(gradient) = written_midpoints(&g.gradient, self.doc) {
+            return self.gradient(&GradientPaint { gradient, ..g.clone() }, bounds);
+        }
         // A gradient that repeats or reflects (the format's gradients pad past their ends): its
         // stops repeated as many times as `bounds` needs, in a definition of its own, no more
         // stops than the reader reads.
@@ -1042,6 +1048,9 @@ impl<'a> Writer<'a> {
             self.warn(SPREAD_CAPPED);
             let p = GradientPaint { gradient: g.gradient.unrolled_within(crate::import::MAX_GRADIENT_STOPS).into_owned(), swatch: None, ..g.clone() };
             return self.gradient(&p, bounds);
+        }
+        if rounds_midpoints(&g.gradient) {
+            self.warn(MIDPOINTS);
         }
         let name = self.define(&g.gradient, g.swatch.as_deref());
         for stop in &g.gradient.stops {

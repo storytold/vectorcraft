@@ -749,6 +749,7 @@ pub(crate) fn feature_label(feature: &Feature) -> String {
             Some(Requirement::DiamondGradient) => tl_later!("Diamond gradients"),
             Some(Requirement::GradientSpread) => tl_later!("Gradient spread"),
             Some(Requirement::GradientMethod) => tl_later!("Gradient interpolation"),
+            Some(Requirement::GradientMidpoints) => tl_later!("Smooth gradient midpoints"),
             Some(Requirement::StrokeGradient) => tl_later!("Gradients on strokes"),
             Some(Requirement::Brush) => tl_later!("Brushes"),
             Some(Requirement::WidthProfile) => tl_later!("Width profiles"),

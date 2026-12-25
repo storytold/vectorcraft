@@ -1272,6 +1272,22 @@ fn spot_gradients_write_a_midpoint_out_of_range_where_it_is_drawn() {
     }
 }
 
+/// The two inks of a gradient run on the curve of a Smooth midpoint, in more parts than the two of a
+/// Straight one, halfway at the midpoint.
+#[test]
+fn spot_inks_follow_a_smooth_midpoint() {
+    let gold = GradientStop { midpoint: 0.8, ..spot_stop(0.0, "Gold Ink", GOLD, 1.0) };
+    let straight = Gradient::new(GradientKind::Linear, vec![gold, spot_stop(1.0, "Leaf Ink", LEAF, 1.0)]);
+    let smooth = Gradient { midpoints: vectorcraft_color::MidpointCurve::Smooth, ..straight.clone() };
+    let [two, many] = [straight, smooth].map(|g| {
+        let d = spot_gradient_doc_of(g);
+        let page = checked_page(&text(&export(&d, &opts(&d), None, None).unwrap()));
+        assert!(page.contains("/ColorSpace VCdn0") && page.contains("/C1 [0.5 0.5]"), "{page}");
+        page.matches("/FunctionType 2").count()
+    });
+    assert!(two == 2 && many > 6, "{two} and {many} parts");
+}
+
 #[test]
 fn gradients_mixing_spot_inks_with_other_inks_are_device_n_shadings() {
     // Gold Ink, with its midpoint at 30%, to Leaf Ink at 50%.

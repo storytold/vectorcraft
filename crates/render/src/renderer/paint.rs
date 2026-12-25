@@ -840,7 +840,7 @@ impl Renderer {
 fn stops_key(g: &vectorcraft_color::Gradient, in_inks: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    in_inks.hash(&mut h);
+    (in_inks, g.painted_midpoints()).hash(&mut h);
     for s in &g.stops {
         (s.offset.to_bits(), s.opacity.to_bits(), s.midpoint.to_bits(), s.color.key()).hash(&mut h);
     }

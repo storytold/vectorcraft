@@ -56,7 +56,9 @@ use std::sync::Arc;
 use craft_geom::kurbo::{CubicBez, Line, ParamCurve, ParamCurveArclen, ParamCurveDeriv, ParamCurveNearest, PathSeg};
 use craft_geom::shapes::CornerKind;
 use craft_geom::{Affine, Anchor, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
-use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
+use vectorcraft_color::{
+    Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, MidpointCurve, Paint,
+};
 
 use crate::appearance::{
     AngleProfile, Appearance, AppearanceItem, Dash, LineCap, LineJoin, PressureProfile, StrokeAlign, StrokeGradientMode, StrokeLayer, WidthProfile,
@@ -122,11 +124,11 @@ fn solid_gradient(c: Color, swatch: Option<&str>, tint: f32, like: &Gradient) ->
 /// of the two stops around `t` at the tint and plates between theirs (unlinked when they differ),
 /// as [`Gradient::sample_with`] walks.
 fn link_at(g: &Gradient, t: f32) -> (Option<String>, f32, Option<[f32; 4]>) {
-    link_in(&g.stops, t)
+    link_in(&g.stops, g.painted_midpoints(), t)
 }
 
-/// [`link_at`] of a gradient's `stops`.
-fn link_in(stops: &[GradientStop], t: f32) -> (Option<String>, f32, Option<[f32; 4]>) {
+/// [`link_at`] of a gradient's `stops`, with their midpoints on `curve`.
+fn link_in(stops: &[GradientStop], curve: MidpointCurve, t: f32) -> (Option<String>, f32, Option<[f32; 4]>) {
     let link = |s: &GradientStop| (s.swatch.clone(), s.tint, s.plates);
     let Some(first) = stops.first() else { return (None, 1.0, None) };
     if t <= first.offset {
@@ -135,10 +137,7 @@ fn link_in(stops: &[GradientStop], t: f32) -> (Option<String>, f32, Option<[f32;
     for w in stops.windows(2) {
         let (a, b) = (&w[0], &w[1]);
         if t <= b.offset {
-            let span = (b.offset - a.offset).max(1e-6);
-            let u = (t - a.offset) / span;
-            let m = a.half_mix();
-            let v = if u < m { 0.5 * u / m } else { 0.5 + 0.5 * (u - m) / (1.0 - m) };
+            let v = curve.mix_at(a, b, t);
             return match (&a.swatch, &b.swatch) {
                 _ if v <= 0.0 => link(a),
                 _ if v >= 1.0 => link(b),
@@ -181,14 +180,14 @@ fn resample_stops(g: &Gradient, offsets: &[f32]) -> Gradient {
     out
 }
 
-/// Where a gradient changes: its stop offsets and its off-centre midpoints.
+/// Where a gradient changes: its stop offsets and those its off-centre midpoints add
+/// ([`MidpointCurve::stops_between`]).
 fn gradient_breaks(g: &Gradient, out: &mut Vec<f32>) {
+    let curve = g.painted_midpoints();
     for (i, s) in g.stops.iter().enumerate() {
         out.push(s.offset);
-        if let Some(n) = g.stops.get(i + 1)
-            && (s.midpoint - 0.5).abs() > 1e-3
-        {
-            out.push(s.half_mix_offset(n));
+        if let Some(n) = g.stops.get(i + 1) {
+            out.extend(curve.stops_between(s, n).into_iter().map(|(t, _)| t));
         }
     }
 }
@@ -428,6 +427,13 @@ fn lerp_placed_gradient(a: &GradientPaint, b: &GradientPaint, t: f32, place: f64
             }
         })
         .collect();
+    // The midpoints keep the curve of the one gradient that moves any off center; two that both do
+    // switch halfway.
+    match (ga.moves_midpoints(), gb.moves_midpoints()) {
+        (true, false) => out.gradient.midpoints = ga.midpoints,
+        (false, true) => out.gradient.midpoints = gb.midpoints,
+        _ => {}
+    }
     // Two gradients that repeat (or reflect) step their count from one to the other; a spread
     // that differs switches halfway, as the method does.
     if a.gradient.is_spread() && a.gradient.spread == b.gradient.spread {
@@ -2501,7 +2507,8 @@ fn gradient_from(g: &Gradient, s: f32) -> Gradient {
     let hue_reflect = g.is_spread() && g.spread == GradientSpread::Reflect && g.method.is_hue();
     let classic = hue_reflect.then(|| Gradient { method: GradientMethod::Classic, ..g.clone() });
     let g = g.unrolled();
-    let mut own = classic.as_ref().map_or_else(|| g.stops.clone(), |c| c.unrolled().stops.clone());
+    let links = classic.as_ref().map_or_else(|| g.clone(), |c| c.unrolled());
+    let (mut own, curve) = (links.stops.clone(), links.painted_midpoints());
     own.sort_by(|a, b| a.offset.total_cmp(&b.offset));
     let mut stops = Vec::new();
     // The part from `s` to the end runs first, then the part up to `s`.
@@ -2529,7 +2536,7 @@ fn gradient_from(g: &Gradient, s: f32) -> Gradient {
                     j = i + 1;
                     (o.swatch.clone(), o.tint, o.plates)
                 }
-                None => link_in(own.get(j.saturating_sub(1)..(j + 1).min(own.len())).unwrap_or_default(), p),
+                None => link_in(own.get(j.saturating_sub(1)..(j + 1).min(own.len())).unwrap_or_default(), curve, p),
             };
             stops.push(GradientStop { offset: at + (to - from) * st.offset, swatch, tint, plates, ..st });
         }
@@ -13722,6 +13729,25 @@ mod tests {
         let pad = spread(GradientSpread::Pad, 1);
         assert_eq!(at(&pad, &twenty, 0.25), (GradientSpread::Pad, 1));
         assert_eq!(at(&pad, &twenty, 0.75), (GradientSpread::Repeat, 20));
+    }
+
+    /// Every step between a gradient with a Smooth midpoint and a plain one keeps the curve, and
+    /// resampled to the stops of a third its tints stay on it.
+    #[test]
+    fn blend_steps_keep_a_smooth_midpoint() {
+        let first = GradientStop { midpoint: 0.8, ..spot_stop(0.0, 0.0, None) };
+        let smooth = Gradient { stops: vec![first, spot_stop(1.0, 1.0, None)], midpoints: MidpointCurve::Smooth, ..Gradient::default() };
+        // The last stop's midpoint draws nothing.
+        let plain = gradient_paint(vec![spot_stop(0.0, 1.0, None), GradientStop { midpoint: 0.7, ..spot_stop(1.0, 1.0, None) }]);
+        for t in [0.25, 0.75] {
+            let Paint::Gradient(m) = lerp_paint(&Paint::Gradient(Box::new(GradientPaint::new(smooth.clone()))), &plain, t) else { panic!() };
+            assert_eq!(m.gradient.painted_midpoints(), MidpointCurve::Smooth, "the step at {t}");
+        }
+        let three = Gradient { stops: [0.0, 0.5, 1.0].map(|o| spot_stop(o, 1.0, None)).to_vec(), ..Gradient::default() };
+        let Some((resampled, _)) = common_stops(&smooth, &three) else { panic!() };
+        let middle = resampled.stops.iter().find(|s| s.offset == 0.5).unwrap();
+        assert!((middle.tint - 0.1161).abs() < 1e-3, "{}", middle.tint);
+        assert!(resampled.stops.len() > 4, "{} stops", resampled.stops.len());
     }
 
     #[test]

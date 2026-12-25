@@ -1789,8 +1789,8 @@ impl<'a> Scene<'a> {
     /// them. Paper white adds no ink, a gray stop is black ink, and a spot stop's process plates
     /// print with its ink. A stop whose color is otherwise written in RGB is separated into the
     /// process inks, with a warning, except where such mixes are written in process colors
-    /// ([`Self::process_rgb_mixes`]). An off-center midpoint is a stop
-    /// with the inks halfway between its two stops. Stop opacity is left out, so the stops that
+    /// ([`Self::process_rgb_mixes`]). An off-center midpoint adds stops
+    /// with the inks mixed between its two stops ([`vectorcraft_color::MidpointCurve::stops_between`]). Stop opacity is left out, so the stops that
     /// color a stretch ([`vectorcraft_color::Gradient::reached_stops`]) name the inks, a spot ink
     /// only above a tint of 0 or with process plates; the others are written with no ink. `None` for a gradient without a
     /// spot ink, and, with a warning, for one whose inks can't be kept or that is mixed by the
@@ -1902,14 +1902,14 @@ impl<'a> Scene<'a> {
             self.warn(SPOT_GRADIENTS_CMYK);
         }
         let pick = |v: &[f32]| -> Vec<f32> { process.iter().map(|&i| v[i]).chain(v[4..].iter().copied()).collect() };
+        let curve = g.painted_midpoints();
         let mut out = vec![];
         for (i, s) in g.stops.iter().enumerate() {
             out.push((s.offset, pick(&inks[i])));
-            if let (Some(n), Some(next)) = (g.stops.get(i + 1), inks.get(i + 1))
-                && (s.midpoint - 0.5).abs() > 1e-3
-            {
-                let half: Vec<f32> = inks[i].iter().zip(next).map(|(a, b)| (a + b) / 2.0).collect();
-                out.push((s.half_mix_offset(n), pick(&half)));
+            let (Some(n), Some(next)) = (g.stops.get(i + 1), inks.get(i + 1)) else { continue };
+            for (t, v) in curve.stops_between(s, n) {
+                let mixed: Vec<f32> = inks[i].iter().zip(next).map(|(a, b)| a + (b - a) * v).collect();
+                out.push((t, pick(&mixed)));
             }
         }
         Some((space, out))

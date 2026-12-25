@@ -468,7 +468,8 @@ impl Writer<'_> {
 
     /// The id of a `<linearGradient>`/`<radialGradient>` def for `g` resolved against `bounds`.
     /// Identical gradients share one def; a gradient from a swatch takes the swatch's name as its
-    /// id. A midpoint other than halfway is written as an extra stop marked `data-vc-midpoint`
+    /// id. A midpoint other than halfway is written as an extra stop marked `data-vc-midpoint`, or
+    /// for a Smooth one as the stops along its curve, each marked with the midpoint and `smooth`
     /// (what import turns back into a midpoint).
     fn gradient_def(&mut self, g: &GradientPaint, bounds: Rect) -> String {
         if g.gradient.kind == GradientKind::Freeform {
@@ -529,13 +530,20 @@ impl Writer<'_> {
             _ => format!("{attrs} spreadMethod=\"repeat\""),
         };
         self.note_gradient_colors(&g.gradient);
-        let stops: Vec<String> = g
-            .gradient
-            .expanded()
-            .map(|(offset, c, o, mid)| {
+        let curve = if g.gradient.painted_midpoints().is_straight() { "" } else { " smooth" };
+        // Of three stops at one written offset, viewers and our import drop the middle one, so a
+        // stop along a Smooth curve is left out where another is written.
+        let mut written = g.gradient.expanded_with_midpoints().map(|(offset, c, o, mid)| (fmt_num(offset as f64, 4), c, o, mid)).peekable();
+        let mut last = String::new();
+        let stops: Vec<String> = std::iter::from_fn(|| written.next().map(|s| (written.peek().is_some_and(|n| n.0 == s.0), s)))
+            .filter_map(|(followed, (offset, c, o, mid))| {
+                if mid.is_some() && !curve.is_empty() && (followed || offset == last) {
+                    return None;
+                }
+                last.clone_from(&offset);
                 let op = if o < 1.0 { format!(" stop-opacity=\"{}\"", fmt_num(o as f64, 3)) } else { String::new() };
-                let mid = mid.map(|m| format!(" data-vc-midpoint=\"{}\"", fmt_num(m as f64, 4))).unwrap_or_default();
-                format!("<stop offset=\"{}\" stop-color=\"{}\"{op}{mid}/>", fmt_num(offset as f64, 4), c.to_hex())
+                let mid = mid.map(|m| format!(" data-vc-midpoint=\"{}{curve}\"", fmt_num(m as f64, 4))).unwrap_or_default();
+                Some(format!("<stop offset=\"{offset}\" stop-color=\"{}\"{op}{mid}/>", c.to_hex()))
             })
             .collect();
         let key = format!("{tag}{attrs}{}", stops.concat());

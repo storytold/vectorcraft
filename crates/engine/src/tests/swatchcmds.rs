@@ -455,6 +455,23 @@ fn unused_matches_links_tints_colors_gradients_and_patterns_exactly() {
     }
 }
 
+/// Art painted with a gradient swatch's stops uses the swatch only when its midpoints are drawn with
+/// the swatch's curve.
+#[test]
+fn unused_tells_midpoint_curves_apart() {
+    let gradient = |curve: &str| {
+        let stops = json!([{"offset": 0, "color": "#112233", "midpoint": 0.3}, {"offset": 1, "color": "#ddeeff"}]);
+        json!({"kind": "linear", "midpoints": curve, "stops": stops})
+    };
+    for (art, unused) in [("smooth", false), ("straight", true)] {
+        let mut s = session();
+        run(&mut s, "swatch.new", json!({"name": "Fade", "gradient": gradient("smooth")}));
+        rect_filled(&mut s, json!({"gradient": gradient(art)}));
+        let names = run(&mut s, "swatch.unused", json!({}))["names"].clone();
+        assert_eq!(names.as_array().unwrap().contains(&json!("Fade")), unused, "{art}: {names}");
+    }
+}
+
 #[test]
 fn new_swatches_from_colors_are_numbered_after_names_already_taken() {
     let mut s = session();

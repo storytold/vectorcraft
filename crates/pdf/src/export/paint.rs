@@ -374,8 +374,8 @@ impl Exporter<'_> {
     }
 
     /// The stops of a gradient whose every stop is a tint of one spot ink (or paper white, 0% of
-    /// it) as tints of that ink — a Separation shading — with midpoints as explicit stops (the
-    /// tint and opacity there are halfway). A gradient that mixes a spot ink with other colors
+    /// it) as tints of that ink — a Separation shading — with midpoints as explicit stops
+    /// ([`vectorcraft_color::MidpointCurve::stops_between`]). A gradient that mixes a spot ink with other colors
     /// gets [`Self::device_n_stops`]. `None` for gradients without a spot ink that prints
     /// ([`Self::printed_spot`]).
     fn spot_stops(&mut self, g: &vectorcraft_color::Gradient) -> Option<Vec<(f32, krilla::color::Color, f32)>> {
@@ -398,14 +398,14 @@ impl Exporter<'_> {
         };
         let space = self.separation(ink)?;
         let tint = |t: f32| -> krilla::color::Color { SepColor::new_f32(t, space.clone()).into() };
+        let curve = g.painted_midpoints();
         let mut out = vec![];
         for (i, s) in g.stops.iter().enumerate() {
             out.push((s.offset, tint(tints[i]), s.opacity));
-            if let Some(n) = g.stops.get(i + 1)
-                && (s.midpoint - 0.5).abs() > 1e-3
-            {
-                let at = s.half_mix_offset(n);
-                out.push((at, tint((tints[i] + tints[i + 1]) / 2.0), (s.opacity + n.opacity) / 2.0));
+            if let Some(n) = g.stops.get(i + 1) {
+                for (at, v) in curve.stops_between(s, n) {
+                    out.push((at, tint(tints[i] + (tints[i + 1] - tints[i]) * v), s.opacity + (n.opacity - s.opacity) * v));
+                }
             }
         }
         Some(out)
@@ -413,8 +413,8 @@ impl Exporter<'_> {
 
     /// The stops of a gradient that mixes spot inks with process colors or with each other, in
     /// a DeviceN space of the process inks the stops use (in CMYK order) and the spot inks (in
-    /// the order the stops name them), with midpoints as explicit stops (the tints and opacity
-    /// there are halfway), or for a Perceptual gradient the stops on its curve
+    /// the order the stops name them), with midpoints as explicit stops
+    /// ([`vectorcraft_color::MidpointCurve::stops_between`]), or for a Perceptual gradient the stops on its curve
     /// ([`vectorcraft_color::Gradient::ink_mixes`]). Paper white adds no ink; a spot stop with
     /// process plates ([`vectorcraft_color::GradientStop::plates`]) prints them too. Only the stops
     /// that color something that draws ([`vectorcraft_color::Gradient::drawn_stops`]) name inks:
@@ -496,15 +496,14 @@ impl Exporter<'_> {
                 })
                 .collect();
         }
+        let curve = g.painted_midpoints();
         let mut out = vec![];
         for (i, s) in g.stops.iter().enumerate() {
             out.push((s.offset, color(coverage(i))?, s.opacity));
-            if let Some(n) = g.stops.get(i + 1)
-                && (s.midpoint - 0.5).abs() > 1e-3
-            {
-                let at = s.half_mix_offset(n);
-                let half = coverage(i).into_iter().zip(coverage(i + 1)).map(|(a, b)| (a + b) / 2.0).collect();
-                out.push((at, color(half)?, (s.opacity + n.opacity) / 2.0));
+            let Some(n) = g.stops.get(i + 1) else { continue };
+            for (at, v) in curve.stops_between(s, n) {
+                let mixed = coverage(i).into_iter().zip(coverage(i + 1)).map(|(a, b)| a + (b - a) * v).collect();
+                out.push((at, color(mixed)?, s.opacity + (n.opacity - s.opacity) * v));
             }
         }
         Some(out)

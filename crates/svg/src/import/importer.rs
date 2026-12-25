@@ -3,8 +3,8 @@ use super::layers::{Background, filter_names};
 use super::prepass::{Label, UNCLIPPED, link};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, Color, Dash, FillLayer, FillRule, Gradient, GradientGeom, GradientKind, GradientPaint,
-    GradientStop, ImageBlob, ImageObject, Importer, Knockout, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, PathData, PatternDef, Point, Rect,
-    Reuse, StrokeLayer, Vec2, fnv1a, fx, shapes, text, uneven_stroke, vector_effect,
+    ImageBlob, ImageObject, Importer, Knockout, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, PathData, PatternDef, Point, Rect, Reuse,
+    StrokeLayer, Vec2, fnv1a, fx, shapes, text, uneven_stroke, vector_effect,
 };
 use crate::SvgError;
 use crate::export::KnockoutMark;
@@ -226,10 +226,12 @@ impl Importer {
         }
     }
 
-    /// A gradient's stops, midpoints restored, and mixed in linear light when it asks for that.
-    fn stops(&self, g: &usvg::BaseGradient) -> Vec<GradientStop> {
-        let stops = gradient_stops(g, self.midpoints.get(g.id()).map(Vec::as_slice));
-        if self.linear_rgb.contains(g.id()) { super::linear_rgb::bake(stops) } else { stops }
+    /// A gradient of `kind` with the stops of `g`, midpoints restored, and mixed in linear light
+    /// when it asks for that.
+    fn gradient(&self, kind: GradientKind, g: &usvg::BaseGradient) -> Gradient {
+        let (stops, midpoints) = gradient_stops(g, self.midpoints.get(g.id()).map(Vec::as_slice));
+        let stops = if self.linear_rgb.contains(g.id()) { super::linear_rgb::bake(stops) } else { stops };
+        Gradient { midpoints, ..Gradient::new(kind, stops) }
     }
 
     /// The object name for an element id: its label (see [`labels`]), else the id itself.
@@ -1031,7 +1033,7 @@ impl Importer {
             }
         };
         geom.transform(m * aff(base.transform()), kind);
-        let mut gradient = Gradient::new(kind, self.stops(base));
+        let mut gradient = self.gradient(kind, base);
         // `spreadMethod` is the gradient's spread; its stops run once along the vector.
         gradient.spread = match base.spread_method() {
             usvg::SpreadMethod::Pad => GradientSpread::Pad,

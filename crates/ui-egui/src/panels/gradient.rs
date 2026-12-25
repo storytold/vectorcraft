@@ -56,7 +56,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::gradient::{MAX_REPEATS, MIDPOINT_RANGE, MIN_STOPS, insert_stop, move_stop, remove_stop, set_midpoint};
 use vectorcraft_color::{
     Color, ContourDirection, ContourGradient, Freeform, FreeformMode, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread,
-    GradientStop, Paint,
+    GradientStop, MidpointCurve, Paint,
 };
 use vectorcraft_doc::inks::SpotInks;
 use vectorcraft_doc::{Document, Selection, StrokeGradientMode};
@@ -1271,6 +1271,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     }
     method_select(app, ui, &g, is_grad);
+    midpoints_select(app, ui, &g, is_grad);
     if let Some(contour) = contour {
         contour_fields(app, ui, contour);
     } else {
@@ -1409,6 +1410,20 @@ fn method_select(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gr
         let pick = Select::new(tl!("Method"), Bind::given(current), &methods).enabled(is_grad).show(ui);
         if let Some(m) = pick.events.committed().filter(|m| **m != current) {
             edit(app, json!({"method": m.id()}), Live::Released);
+        }
+    });
+}
+
+/// The Midpoints menu: whether the colors on each side of a moved midpoint mix evenly (Straight) or
+/// along one curve through it (Smooth). It is saved with the gradient.
+fn midpoints_select(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_grad: bool) {
+    let curves = [(MidpointCurve::Straight, tl!("Straight")), (MidpointCurve::Smooth, tl!("Smooth"))].map(|(c, label)| Entry::new(c, label));
+    let current = g.gradient.midpoints;
+    Row::new().wrap(true).show(ui, |ui, _| {
+        Text::new(tl!("Midpoints:")).shade(Shade::Muted).show(ui);
+        let pick = Select::new(tl!("Midpoints"), Bind::given(current), &curves).enabled(is_grad).show(ui);
+        if let Some(c) = pick.events.committed().filter(|c| **c != current) {
+            edit(app, json!({"midpoints": c.id()}), Live::Released);
         }
     });
 }

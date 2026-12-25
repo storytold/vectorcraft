@@ -3430,7 +3430,9 @@ fn gradients() {
     let Paint::Gradient(g) = fill(&a[0]) else { panic!("{:?}", fill(&a[0])) };
     assert_eq!(g.gradient.kind, GradientKind::Radial);
     assert_eq!(g.gradient.stops.len(), 2);
+    // The midpoint stays one that can be edited, on the smooth curve the format draws.
     assert!((g.gradient.stops[0].midpoint - 0.4).abs() < 1e-6);
+    assert_eq!(g.gradient.midpoints, vectorcraft_color::MidpointCurve::Smooth);
     assert_eq!(g.gradient.stops[1].opacity, 0.5);
     let geom = g.geom.unwrap();
     assert_eq!((geom.start, geom.end), (Point::new(100.0, 50.0), Point::new(150.0, 50.0)));
@@ -3458,6 +3460,7 @@ fn gradients() {
     let a = art(&doc);
     let Paint::Gradient(g) = fill(&a[0]) else { panic!("{:?}", fill(&a[0])) };
     assert_eq!(g.gradient.stops.len(), 3);
+    assert_eq!(g.gradient.midpoints, vectorcraft_color::MidpointCurve::Straight, "no midpoint is off center");
     // Art space has y up from the crop marks' bottom.
     let geom = g.geom.unwrap();
     assert!(geom.start.distance(Point::new(150.0, 0.0)) < 1e-9 && geom.end.distance(Point::new(150.0, 100.0)) < 1e-9, "{geom:?}");

@@ -21,6 +21,7 @@ use super::meshes::patch_objects;
 use super::paints::{SPREAD, curve_as_stops, writable_gradient};
 use super::{MAX_NEST, Writer, Xy};
 use crate::ai_editing::AiVersion;
+use crate::gradient_midpoints::written_runs;
 
 pub(in crate::ai_editing) const GRADIENT_ART: &str = "freeform gradients are written as gradient meshes, and gradients along or across strokes as pieces of the stroke filled with linear gradients, in the editing data for other apps";
 
@@ -126,8 +127,8 @@ impl Writer<'_> {
         // The whole ramp, as a linear gradient that pads.
         let linear = Gradient { kind: GradientKind::Linear, ..g.gradient.clone() };
         let spread = linear.is_spread();
-        let stops = curve_as_stops(&linear);
-        let ramp = stops.unrolled_within(crate::import::MAX_GRADIENT_STOPS);
+        let stops = curve_as_stops(&linear, self.doc);
+        let ramp = written_runs(&stops, self.doc);
         if !writable_gradient(&ramp) {
             return false;
         }

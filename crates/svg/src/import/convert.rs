@@ -2,6 +2,7 @@ use super::{Affine, Arc, BezPath, BlendMode, Color, FillRule, GradientStop, Hash
 use craft_geom::path::{Anchor, AnchorKind, SubPath};
 use craft_geom::shapes::KAPPA;
 use craft_svg::tree::usvg;
+use vectorcraft_color::MidpointCurve;
 
 use super::budget::svg_name;
 use super::prepass::UNCLIPPED;
@@ -38,38 +39,51 @@ pub(super) fn unique_name(base: &str, next: &mut HashMap<String, usize>, taken: 
     }
 }
 
+/// A midpoint and the curve it is drawn with, as a stop's `data-vc-midpoint` gives them.
+pub(super) type MidpointMark = (f32, MidpointCurve);
+
+/// The mark `v`: a midpoint, then its curve unless that is Straight. `None` when the midpoint is not
+/// a number (`NaN` parses as one) or the curve is not one of ours.
+fn midpoint_mark(v: &str) -> Option<MidpointMark> {
+    let mut words = v.split_whitespace();
+    let midpoint = words.next()?.parse().ok().filter(|m: &f32| !m.is_nan())?;
+    let curve = words.next().map_or(Some(MidpointCurve::Straight), MidpointCurve::parse)?;
+    Some((midpoint, curve))
+}
+
 /// The stops our export added for midpoints (`data-vc-midpoint`), by gradient id: for each stop,
-/// the midpoint it stands for. A stop whose mark is not a number (`NaN` parses as one) is an
-/// ordinary stop.
-pub(super) fn midpoint_stops(xml: &roxmltree::Document) -> HashMap<String, Vec<Option<f32>>> {
+/// the mark of the midpoint it stands for ([`midpoint_mark`]). A stop without one is an ordinary
+/// stop.
+pub(super) fn midpoint_stops(xml: &roxmltree::Document) -> HashMap<String, Vec<Option<MidpointMark>>> {
     xml.descendants()
         .filter(|n| matches!(n.tag_name().name(), "linearGradient" | "radialGradient"))
         .filter_map(|g| {
             let id = g.attribute("id")?;
-            let marks: Vec<Option<f32>> = g
-                .children()
-                .filter(|c| c.tag_name().name() == "stop")
-                .map(|c| c.attribute("data-vc-midpoint").and_then(|v| v.parse().ok()).filter(|m: &f32| !m.is_nan()))
-                .collect();
+            let marks: Vec<Option<MidpointMark>> =
+                g.children().filter(|c| c.tag_name().name() == "stop").map(|c| c.attribute("data-vc-midpoint").and_then(midpoint_mark)).collect();
             marks.iter().any(Option::is_some).then(|| (id.to_string(), marks))
         })
         .collect()
 }
 
 /// A gradient's stops, with the midpoint stops `marks` names folded back into the midpoints of
-/// the stops before them.
-pub(super) fn gradient_stops(g: &usvg::BaseGradient, marks: Option<&[Option<f32>]>) -> Vec<GradientStop> {
+/// the stops before them, and the curve of those midpoints.
+pub(super) fn gradient_stops(g: &usvg::BaseGradient, marks: Option<&[Option<MidpointMark>]>) -> (Vec<GradientStop>, MidpointCurve) {
     let marks = marks.filter(|m| m.len() == g.stops().len());
     let mut out: Vec<GradientStop> = Vec::with_capacity(g.stops().len());
+    let mut midpoints = MidpointCurve::Straight;
     for (i, s) in g.stops().iter().enumerate() {
-        if let (Some(mid), Some(prev)) = (marks.and_then(|m| m.get(i).copied().flatten()), out.last_mut()) {
+        if let (Some((mid, curve)), Some(prev)) = (marks.and_then(|m| m.get(i).copied().flatten()), out.last_mut()) {
             prev.midpoint = mid.clamp(0.0, 1.0);
+            if !curve.is_straight() {
+                midpoints = curve;
+            }
             continue;
         }
         let c = s.color();
         out.push(GradientStop { opacity: s.opacity().get(), ..GradientStop::new(s.offset().get(), Color::rgb8(c.red, c.green, c.blue)) });
     }
-    out
+    (out, midpoints)
 }
 
 /// What [`crate::export::MASK_FLAGS`] records on an exported `<mask>`.

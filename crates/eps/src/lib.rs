@@ -34,6 +34,7 @@
 //! - `ai_ops`: the path and line style operators those two write.
 //! - `ai_graph`: the records of a live graph those two write around its group.
 //! - `gradient_key`: the key those two find gradient definitions by.
+//! - `gradient_midpoints`: the midpoints of the gradients those two write.
 //! - [`dcs`]: DCS files, an EPS file with one program per printing plate, read for placing.
 #![doc(test(attr(deny(unsafe_code))))]
 
@@ -42,6 +43,7 @@ mod ai_graph;
 mod ai_ops;
 pub mod dcs;
 mod gradient_key;
+mod gradient_midpoints;
 mod import;
 mod latin;
 mod legacy_ai;
