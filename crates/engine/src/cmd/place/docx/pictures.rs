@@ -27,7 +27,8 @@
 //!   text boxes are the DrawingML text of its shapes (`a:txSp`) and its tables (`a:tbl`). A table that
 //!   another drawing holds is a text box too.
 //! - A picture bullet (`w:numPicBullet`, §17.9.20) is the first picture of its drawing that can be
-//!   placed, at the size it has there ([`Drawings::bullet`]).
+//!   placed, at the size it has there ([`Drawings::bullet`]). The text in its drawing isn't placed, and
+//!   a form of it with only text is passed over.
 //! - `mc:AlternateContent` holds one drawing in several forms (ECMA-376 Part 3): the first form with
 //!   a text box or a picture that can be read is the one placed, and a form with something hidden, or
 //!   shown in a way that isn't placed, is not replaced by another. When its only pictures fill
@@ -570,7 +571,8 @@ impl<'a> Drawings<'a> {
     /// the shapes of the next form that has one that is placed, and when it has no text box, the text
     /// boxes are those of the next form that has one. A picture that isn't a fill can show the whole
     /// drawing, its text included, so it doesn't join the text boxes of another form. When no picture
-    /// is placed, those left out are those of the first form that has any.
+    /// is placed, those left out are those of the first form that has any. The text boxes of a picture
+    /// bullet aren't placed, so a form of one with only text doesn't keep the next one from being read.
     fn first<'e, T>(&mut self, forms: impl Iterator<Item = T>, mut read: impl FnMut(&mut Self, T, &mut Found<'e>), found: &mut Found<'e>) {
         let reads = self.reads;
         let any = |counts: LeftOutCounts| counts.iter().any(|n| *n > 0);
@@ -590,7 +592,7 @@ impl<'a> Drawings<'a> {
             read(self, form, &mut held);
             self.reads = reads;
             let settles_pictures = if boxes { !held.pictures.is_empty() } else { held.settles_pictures() };
-            if !boxes && held.settles_boxes() {
+            if !boxes && !self.only_first && held.settles_boxes() {
                 used.boxes = std::mem::take(&mut held.boxes);
                 boxes = true;
             }

@@ -64,7 +64,8 @@
 //! warning. The main part, the footnotes, the endnotes, the settings, the headers and footers, and the
 //! relationships of the theme and the numbering part that name their pictures share [`MAX_PART`] bytes
 //! unpacked ([`Room`]), in that order, and a part that doesn't fit in what the ones before it leave
-//! can't be read. A document whose package lacks the numbering, styles or theme part that a
+//! can't be read. Settings that only the page background asks for come after the headers and footers,
+//! whose text is placed. A document whose package lacks the numbering, styles or theme part that a
 //! relationship names is placed without what that part holds, with a warning. Tables, content controls
 //! and other containers nested more than [`MAX_DEPTH`] deep are skipped, and so are fields nested
 //! deeper.
