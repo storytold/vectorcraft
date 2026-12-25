@@ -61,7 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert to CMYK",
             ["Edit", "Edit Colors"],
             None,
-            "{fill?, stroke?, includeImages?, includePatterns?, ids?} (as edit.colors.invert; an RGB image with transparent pixels, or with pixels a Color Mask hides, can't be stored as CMYK, stays as it is and is counted in the warning) → {changed, notChanged, warning?: set when notChanged counts any object or an image stayed as it is, warningDetails? (with images that stayed: the same warnings as separate strings)}",
+            "{fill?, stroke?, includeImages?, includePatterns?, ids?} (as edit.colors.invert) store each color as a CMYK color: an RGB color takes the inks file.documentColorMode gives it, through the document's CMYK profile, or the working CMYK space, with the rendering intent of the color settings, so an RGB black takes the inks of that space; a CMYK color keeps its inks, a Lab color is separated the same way and a gray becomes black ink alone (file.documentColorMode leaves Lab and gray colors as they are); pixels are read from a table of the same separations, so theirs can differ slightly (an RGB image with transparent pixels, or with pixels a Color Mask hides, can't be stored as CMYK, stays as it is and is counted in the warning) → {changed, notChanged, warning?: set when notChanged counts any object or an image stayed as it is, warningDetails? (with images that stayed: the same warnings as separate strings)}",
             has_selection,
             |s, p| recolor_to_cmyk(s, p, "edit.colors.toCMYK", "Convert to CMYK", &to_cmyk)
         ),
@@ -106,7 +106,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Adjust Color Balance…",
             ["Edit", "Edit Colors"],
             None,
-            "{mode?: \"rgb\"|\"cmyk\"|\"gray\"|\"global\" (default: from the channels given), r?, g?, b? | c?, m?, y?, k? | gray? | tint?: -100..100 (% added per channel, default 0; `tint` is global mode: it shifts the tints of colours and gradient stops linked to global and spot swatches, which stay linked, and leaves other colours and images alone), convert?: false (true: the results stay in the adjusted model; false: each colour keeps its own), fill?, stroke?, includeImages?, includePatterns?, ids?} reaching what edit.colors.invert does → {changed, notChanged, warning?} (as edit.colors.invert; with mode \"cmyk\", convert true and no ink moved, images are converted and the reply is as for edit.colors.toCMYK)",
+            "{mode?: \"rgb\"|\"cmyk\"|\"gray\"|\"global\" (default: from the channels given), r?, g?, b? | c?, m?, y?, k? | gray? | tint?: -100..100 (% added per channel, default 0; `tint` is global mode: it shifts the tints of colours and gradient stops linked to global and spot swatches, which stay linked, and leaves other colours and images alone), convert?: false (true: the results stay in the adjusted model; false: each colour keeps its own), fill?, stroke?, includeImages?, includePatterns?, ids?} reaching what edit.colors.invert does; with mode \"cmyk\" the inks a color starts from are those edit.colors.toCMYK gives it, and without convert a color of another model goes the same share of the way to black or white as those inks' look, so it stays as it is when none of them move → {changed, notChanged, warning?} (as edit.colors.invert; with mode \"cmyk\", convert true and no ink moved, images are converted and the reply is as for edit.colors.toCMYK)",
             has_selection,
             adjust_balance
         ),
@@ -221,8 +221,9 @@ pub(crate) fn invert(c: Color) -> Color {
     c.invert_keep_model()
 }
 
+/// Edit › Edit Colors › Convert to CMYK: each color separated through the active color settings.
 pub(crate) fn to_cmyk(c: Color) -> Color {
-    c.in_model(Model::Cmyk)
+    c.separated()
 }
 
 /// Edit › Edit Colors › Convert to CMY: [`recolor`] into CMYK colors with no black
@@ -569,7 +570,7 @@ impl<'a> Recolor<'a> {
             } else if let Some(images) = self.ink_images {
                 images.convert(blob, use_embedded_profile)
             } else if self.to_cmyk.is_some() {
-                blob.try_convert_to_cmyk(use_embedded_profile, self.f)
+                cms::with_ink_table(|| blob.try_convert_to_cmyk(use_embedded_profile, self.f))
             } else {
                 self.recoloured(blob, use_embedded_profile, masked).map(Ok)
             };
@@ -608,10 +609,11 @@ impl<'a> Recolor<'a> {
             // The pass makes grays, so it takes each pixel as the gray of the display color it is.
             Ok(blob.map_gray(|rgb| f(Color::from_display_rgb_in(rgb.map(|v| f32::from(v) / 255.0), Model::Gray)).to_rgba8(1.0)[0]))
         } else {
-            blob.try_map_colors(use_embedded_profile, |c| match f(c) {
+            let f = |c| match f(c) {
                 ink @ Color::Cmyk { .. } if masked => ink.in_model(Model::Rgb),
                 new => new,
-            })
+            };
+            cms::with_ink_table(|| blob.try_map_colors(use_embedded_profile, f))
         }
     }
 
@@ -632,6 +634,10 @@ impl<'a> Recolor<'a> {
             return;
         }
         let Some(source) = d.images.get(own) else { return };
+        // The pass reads the colors as numbers of the image's own pixels.
+        if let Some(colors) = super::mask_colors_in_numbers_of(d, source, mask) {
+            mask.colors = colors;
+        }
         let recolor = |colors: &[[u8; 3]], icc: Option<&[u8]>, gray: bool| self.mask_colors(colors, icc, gray);
         let made = if mask.key == own {
             None
@@ -650,8 +656,10 @@ impl<'a> Recolor<'a> {
                 mask.colors = self.mask_colors(&mask.colors, icc.as_deref(), gray);
             }
             if mask.key == own && !source.is_cmyk() {
-                (mask.key, mask.from) = (new.to_owned(), new.to_owned());
+                mask.from = new.to_owned();
             }
+            // The colors are numbers of the new image already: the mask made for it takes them as they are.
+            mask.key = new.to_owned();
         }
         self.masks.insert(at, mask.clone());
     }
@@ -1194,8 +1202,24 @@ fn adjust_balance(s: &mut Session, p: &Value) -> Result<Value> {
         "cmyk" => {
             let (dc, dm, dy, dk) = (g("c"), g("m"), g("y"), g("k"));
             Box::new(move |c| {
-                let [cc, m, y, k] = c.to_cmyk();
-                Color::cmyk(cl(cc + dc), cl(m + dm), cl(y + dy), cl(k + dk))
+                let [cc, m, y, k] = c.inks().map(cl);
+                let to = Color::cmyk(cl(cc + dc), cl(m + dm), cl(y + dy), cl(k + dk));
+                if convert || c.model() == Model::Cmyk {
+                    return to;
+                }
+                // A gray is black ink, which moves by the amount asked for.
+                if let (Color::Gray { k }, true) = (c, [dc, dm, dy] == [0.0; 3]) {
+                    return Color::gray(cl(k + dk));
+                }
+                // A color that keeps another model goes the same share of the way to black or white as
+                // the look of its inks, which may not print the color itself.
+                let (was, now, shown) = (Color::cmyk(cc, m, y, k).to_rgb(), to.to_rgb(), c.to_rgb());
+                let toward = |i: usize| match (was[i], now[i], shown[i]) {
+                    (was, now, shown) if now < was => shown * now / was,
+                    (was, now, shown) if now > was => shown + (1.0 - shown) * (now - was) / (1.0 - was),
+                    (.., shown) => shown,
+                };
+                if was == now { c } else { c.showing([0, 1, 2].map(|i| cl(toward(i)))) }
             })
         }
         "gray" => {

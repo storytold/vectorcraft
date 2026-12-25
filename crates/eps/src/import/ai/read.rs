@@ -105,7 +105,9 @@
 //! - Graphs (version 7 specification §17): `%_Gs`, the graph's data and settings on `%_` lines,
 //!   its drawn art as ordinary groups, paths and type (each object followed by `%_… Go`), `%_GS`.
 //!   The drawn art is read as it is. Its group keeps the data and settings when they read whole
-//!   ([`graph`]); otherwise they are left out, with a note.
+//!   ([`graph`]); otherwise they are left out, with a note. A pattern a graph names as a column or
+//!   mark design becomes a graph design, and a pattern swatch only when something paints with it or
+//!   the swatches list it.
 //!
 //! - Swatches: the palette (`%AI5_BeginPalette`), read by [`super::palette`], replaces the
 //!   default swatches.
@@ -125,8 +127,9 @@
 //!   `/ForeignObject`'s `/RTransform` maps onto in the canvas's space turned y up about art space's
 //!   origin there, an envelope's contents in its dictionary in the canvas's space, y down), a
 //!   dictionary whose `AI13PatternRegistrationType` is the registration point (1 to 9, from the top
-//!   left, row by row), `%AI10_EndSymbol`; each is read by a reader of its own into the document's
-//!   symbols. `%AI24_BeginSymbolList` (or `%AI10_`) lists their names in the Symbols
+//!   left, row by row) and which holds its export type and 9-slice guides
+//!   ([`crate::symbol_guides`]), `%AI10_EndSymbol`; each is read by a reader of its own into the
+//!   document's symbols. `%AI24_BeginSymbolList` (or `%AI10_`) lists their names in the Symbols
 //!   panel's order. An instance: `/SymbolInstance : (name) /SymbolRef , a b c d tx ty
 //!   /RTransformMatrix ;`, the matrix taking the symbol's art to art space; in a symbol's art,
 //!   it takes it to art space about the canvas point of art space's origin, as a pattern's
@@ -182,24 +185,29 @@ mod types;
 
 pub(crate) use art::join_and;
 use art::{included_document, preview_png};
+pub(crate) use containers::with_parts;
 pub use document::{
     BindingRef, Brushes, GraphicStyles, PaletteSwatches, Symbols, VariableRead, active_artboard, artboards, bindings_note, brushes, graphic_styles,
     palette, symbols, variables,
 };
 pub(crate) use document::{slot_frame, slot_of};
 use graph::Graph;
+pub(crate) use graph::{GraphLabels, settle_label_styles};
 #[cfg(test)]
 pub(crate) use legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT_LEFT_OUT, legacy_data_lines};
 #[cfg(test)]
 pub(crate) use on_path::on_path_measured;
 #[cfg(test)]
 pub(crate) use ops::array_slots;
+pub(crate) use ops::show_look_members;
 pub(crate) use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_parsed_style, read_style_list};
 pub(crate) use perspective::{scale_perspective, take_plane};
 #[cfg(test)]
 pub(crate) use raster::with_image_limits;
 pub(crate) use types::BLEND_BUDGET;
 pub(crate) use types::MAX_NODES;
+pub(crate) use types::MAX_PATTERNS;
+pub(crate) use types::default_black;
 use types::{
     BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope, Place, PlacedTail, Raster,
     SymbolHead, UnreadMarks,
@@ -295,6 +303,9 @@ pub struct Structure {
     /// The data's symbols are at their own size, whatever its scale: VectorCraft wrote it (its
     /// `%%Creator` is [`crate::ai_editing::CREATOR_TEXT`]).
     pub symbols_own_size: bool,
+    /// The symbols whose 9-slice guides are on, by name, with their grids: the importer gives them
+    /// their guides once the type in their art is made ([`crate::symbol_guides::settle`]).
+    pub symbol_guides: Vec<(String, Option<crate::symbol_guides::Grid>)>,
     /// The header has [`crate::ai_editing::TEMPLATE_LAYERS_FLAGGED`].
     pub template_layers_flagged: bool,
     /// The objects and layers by their XML id (`AI10_ArtUID`), a text object by its slot's id, and
@@ -318,9 +329,15 @@ pub struct Structure {
     /// ink (their stops are unlinked), or a placed file that shows only its preview, which may lack
     /// mixed inks. Only the notes of the file's own page report them.
     pub mixed_inks: bool,
+    /// The live graphs with labels of the text document whose styles the records customize: once the slots
+    /// hold their type, the importer gives the graphs those styles ([`settle_label_styles`]).
+    pub(crate) graph_labels: GraphLabels,
     /// The strokes of the outlines of lines on the file's page (`graphics::Out::line_strokes`): none
     /// until the importer sets them.
     pub line_strokes: HashMap<NodeId, Arc<Node>>,
+    /// The data compares otherwise once its color mode is known: the header gives none, and some paint
+    /// waited for its black until everything was read ([`with_known_black`]).
+    pub unset_black: bool,
     pub warnings: Vec<String>,
 }
 
@@ -366,57 +383,172 @@ pub(crate) fn read_over_page(data: &[u8], large_canvas: bool, names: NameEncodin
     read_with(data, large_canvas, true, names)
 }
 
+/// [`read_over_page`] for the names and locks of the objects alone, which are put on the page's art:
+/// it checks no object against its drawn look, so each one the import would check keeps that look,
+/// the art the page draws too, and spends no checks a second time.
+pub(crate) fn read_locks(data: &[u8], names: NameEncoding) -> Result<Box<Structure>, String> {
+    with_known_black(|mode| {
+        Reader::read_as(false, true, || {
+            let mut r = Reader::boxed(data, names, &[], mode);
+            r.make_no_checks();
+            r
+        })
+    })
+}
+
 /// [`read_in`] (or [`read_over_page`] when `page_art`) for the program of a `.ai` in the legacy
 /// format: one of versions 3 and 4 that has a template box but no art size has a US Letter
 /// artboard ([`Reader::sized_board`]).
 pub(crate) fn read_program(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
-    let mut r = Reader::boxed(data, names, &[]);
-    r.legacy_ai = true;
-    r.read_as(large_canvas, page_art)
+    with_known_black(|mode| {
+        Reader::read_as(large_canvas, page_art, || {
+            let mut r = Reader::boxed(data, names, &[], mode);
+            r.legacy_ai = true;
+            r
+        })
+    })
 }
 
 fn read_with(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
-    Reader::boxed(data, names, &[]).read_as(large_canvas, page_art)
+    with_known_black(|mode| Reader::read_as(large_canvas, page_art, || Reader::boxed(data, names, &[], mode)))
+}
+
+/// What `read` reads, given the color mode to take for a header that doesn't give one. Without
+/// either, the mode is known only once all the colors are read, and the reader has by then compared
+/// paints that wait for its black with those the data sets (the marks of a graph's series, the
+/// strokes of clipping paths, runs of legacy type). Data with such paints that also sets that black
+/// is read again in the mode found, so that they compare as they end up.
+///
+/// Clipping paths too many to nest that share a fill in one mode only are read as one on the layers,
+/// and the data is refused at the end of the reading when it is in the other mode: an error at the
+/// paths would come before the mode is known. A definition with such paths is left out of the first
+/// reading, so that its colors don't count toward a mode in which it can't be read, and the data is
+/// read again when it is in the mode the definition needs, also when the first reading failed at its
+/// end, as it does for art that uses that definition.
+///
+/// An EPS file included in another included one is read once, so that files inside one another don't
+/// double the readings at each level.
+fn with_known_black(read: impl Fn(Option<ColorMode>) -> Result<Box<Structure>, Unread>) -> Result<Box<Structure>, String> {
+    let once = art::included_depth() > 1;
+    let mode = match read(None) {
+        Ok(structure) if once || !structure.unset_black => return Ok(structure),
+        Ok(structure) => structure.doc.color_mode,
+        Err(Unread { again: Some(mode), .. }) if !once => mode,
+        Err(unread) => return Err(unread.error),
+    };
+    // A definition that only the second reading keeps can make it fail: the first one's result then
+    // stands. It isn't held meanwhile, so that two aren't in memory at once.
+    read(Some(mode)).or_else(|_| read(None)).map_err(|unread| unread.error)
+}
+
+/// Why data wasn't read.
+struct Unread {
+    error: String,
+    /// The color mode to read it again in ([`with_known_black`]).
+    again: Option<ColorMode>,
+}
+
+impl From<String> for Unread {
+    fn from(error: String) -> Self {
+        Self { error, again: None }
+    }
 }
 
 impl<'a> Reader<'a> {
-    /// [`Self::with_program_header`] on the heap. An included EPS file is read while the reader of the file
-    /// around it waits, one inside another, so a reader isn't kept on the stack.
+    /// [`Self::with_program_header`] on the heap, taking `mode` as the color mode when it is given
+    /// ([`with_known_black`]). An included EPS file is read while the reader of the file around it
+    /// waits, one inside another, so a reader isn't kept on the stack.
     #[inline(never)]
-    fn boxed(data: &'a [u8], encoding: NameEncoding, program_colors: &[Named]) -> Box<Self> {
-        Box::new(Self::with_program_header(data, encoding, program_colors))
+    fn boxed(data: &'a [u8], encoding: NameEncoding, program_colors: &[Named], mode: Option<ColorMode>) -> Box<Self> {
+        let mut r = Box::new(Self::with_program_header(data, encoding, program_colors));
+        r.set_color_model(mode.map(|m| m == ColorMode::Cmyk));
+        r
     }
 
-    /// The structure read, the declared large canvas scale applied when `large_canvas`, the page's
-    /// art replacing the objects not read when `page_art` ([`read_over_page`]).
-    fn read_as(mut self: Box<Self>, large_canvas: bool, page_art: bool) -> Result<Box<Structure>, String> {
-        self.large_canvas = large_canvas.then_some(1.0);
-        self.page_art = page_art;
-        self.run()?;
-        self.finish_boxed()
+    /// Check no more objects against their drawn looks: each one that would be checked keeps its look.
+    fn make_no_checks(&mut self) {
+        (self.envelope_checks, self.dash_checks, self.copy_checks) = Default::default();
+        (self.look_comparisons, self.member_looks.left) = (0, 0);
+    }
+
+    /// The structure the reader `new` gives reads, the declared large canvas scale applied when
+    /// `large_canvas`, the page's art replacing the objects not read when `page_art`
+    /// ([`read_over_page`]).
+    fn read_as(large_canvas: bool, page_art: bool, new: impl Fn() -> Box<Self>) -> Result<Box<Structure>, Unread> {
+        let r = Self::read_whole(|| {
+            let mut r = new();
+            r.large_canvas = large_canvas.then_some(1.0);
+            r.page_art = page_art;
+            r
+        })?;
+        r.finish_boxed()
+    }
+
+    /// Whether the graph designs made took the room of other art: the data has more than [`MAX_NODES`]
+    /// objects with them, or art was left out for that limit that has room without them.
+    fn designs_cut_art(&self) -> bool {
+        self.design_objects > 0 && (self.nodes > MAX_NODES || self.refused_nodes <= MAX_NODES)
+    }
+
+    /// The reader `new` gives, run over its data. When the graph designs it made took the room of other art
+    /// ([`Self::designs_cut_art`]), the data is read again without making any: the graphs that
+    /// use designs come in as their art, and the designs take no room from the rest.
+    fn read_whole(new: impl Fn() -> Box<Self>) -> Result<Box<Self>, String> {
+        let mut r = new();
+        let read = r.run();
+        if !r.designs_cut_art() {
+            return read.map(|()| r);
+        }
+        drop(r);
+        let mut r = new();
+        r.designs_plain = true;
+        r.run()?;
+        Ok(r)
     }
 
     /// [`Self::finish`], apart so that its stack isn't taken while [`Self::run`] reads.
     #[inline(never)]
-    fn finish_boxed(self: Box<Self>) -> Result<Box<Structure>, String> {
+    fn finish_boxed(self: Box<Self>) -> Result<Box<Structure>, Unread> {
         (*self).finish().map(Box::new)
     }
+}
+
+/// Whether the legacy program `data` reads whole ([`read_program`]) with at most `max_objects` objects,
+/// the graph designs it makes among them.
+pub(crate) fn designs_read_within(data: &[u8], max_objects: usize) -> bool {
+    let mut r = Reader::boxed(data, NameEncoding::default(), &[], None);
+    r.legacy_ai = true;
+    r.run().is_ok() && r.nodes <= max_objects && !r.design_past_limit && !r.designs_cut_art()
 }
 
 /// How many objects [`read`] counts against [`MAX_NODES`] in the editing data `data`.
 #[cfg(test)]
 pub(crate) fn objects_read(data: &[u8]) -> Result<usize, String> {
-    let mut r = Reader::with_names(data, NameEncoding::default());
+    let mut r = Reader::with_program_header(data, NameEncoding::default(), &[]);
     r.run()?;
     Ok(r.nodes)
+}
+
+/// [`read`], with `objects` counted against [`MAX_NODES`] before the first of the data's.
+#[cfg(test)]
+pub(crate) fn read_after(data: &[u8], objects: usize) -> Result<Structure, String> {
+    let read = Reader::read_as(false, false, || {
+        let mut r = Reader::boxed(data, NameEncoding::default(), &[], None);
+        r.nodes = objects;
+        r
+    });
+    read.map(|structure| *structure).map_err(|unread| unread.error)
 }
 
 /// [`read`] with room for `left` bytes of the styles of legacy type.
 #[cfg(test)]
 pub(super) fn read_with_styles_left(data: &[u8], left: usize) -> Result<Box<Structure>, String> {
-    let mut r = Reader::boxed(data, NameEncoding::default(), &[]);
-    r.type_state.totals = legacy_text::TypeTotals::with_styles_left(left);
-    r.read_as(true, false)
+    let read = Reader::read_as(true, false, || {
+        let mut r = Reader::boxed(data, NameEncoding::default(), &[], None);
+        r.type_state.totals = legacy_text::TypeTotals::with_styles_left(left);
+        r
+    });
+    read.map_err(|unread| unread.error)
 }
 
 /// [`read`] for editing data kept apart from the program `ps` it came with (an EPS's private
@@ -425,19 +557,23 @@ pub(super) fn read_with_styles_left(data: &[u8], left: usize) -> Result<Box<Stru
 /// no creator line. `page_art`: as [`read_over_page`] reads a file. `names`: the encoding of names
 /// that aren't UTF-8.
 pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
-    let header = Reader::header_of(ps, names);
-    let mut r = Reader::boxed(data, names, &header.custom_colors);
-    r.large_canvas = large_canvas.then_some(1.0);
-    r.page_art = page_art;
-    // A creator line of the editing data's own replaces this as it is read.
-    r.crops_are_artboards = header.crops_are_artboards;
-    // The program's custom colors have swatches of their names, which no gradient or pattern takes.
-    for n in &header.custom_colors {
-        r.global_names.reserve(&n.name);
-    }
-    r.run()?;
-    r.program_header(header);
-    r.finish_boxed()
+    with_known_black(|mode| {
+        let header = Reader::header_of(ps, names);
+        let mut read = Reader::read_whole(|| {
+            let mut r = Reader::boxed(data, names, &header.custom_colors, mode);
+            r.large_canvas = large_canvas.then_some(1.0);
+            r.page_art = page_art;
+            // A creator line of the editing data's own replaces this as it is read.
+            r.crops_are_artboards = header.crops_are_artboards;
+            // The program's custom colors have swatches of their names, which no gradient or pattern takes.
+            for n in &header.custom_colors {
+                r.global_names.reserve(&n.name);
+            }
+            r
+        })?;
+        read.program_header(header);
+        read.finish_boxed()
+    })
 }
 
 /// Whether the marker `m` ends what began with `begin` and ends with `end`, `depth` of its kind open
@@ -539,7 +675,7 @@ type SwatchNames<'a> = (ShownNames, Option<&'a [u8]>, Option<f64>, obj::Names);
 /// first art styles section and the raster effects resolution, when the data has them, and the
 /// [`obj::Names`] to read the data with, which hold the document's color model and, in a CMYK
 /// document, the colors of its named colors, those only symbols' art has too
-/// ([`Reader::with_names`] adds the header and style colors).
+/// ([`Reader::with_program_header`] adds the header and style colors).
 fn swatch_names(data: &[u8], encoding: NameEncoding) -> SwatchNames<'_> {
     let (found, complete) = scan_swatch_names(data, encoding, None);
     if complete { found } else { scan_swatch_names(data, encoding, Some(true)).0 }
@@ -648,7 +784,7 @@ fn scan_swatch_names(data: &[u8], encoding: NameEncoding, cmyk: Option<bool>) ->
             // A palette's names are those of the palette kept, as the palette reads them.
             _ if skip.is_some() || palette_at.is_some() || section.is_some_and(|s| !s.3 && s.0 != "BeginSymbol") => continue,
             Tok::Str(s) | Tok::Hex(s) if std::mem::take(&mut head) => {
-                let text = decoder.bytes(s);
+                let text = decoder.paint_bytes(s);
                 if !text.contains('\n') {
                     names.reserve(&text);
                 }
@@ -887,12 +1023,20 @@ struct Reader<'a> {
     member_looks: member_looks::MemberLooks,
     /// What the placed PDFs in symbols may still take in this read.
     symbol_pdfs: art::SymbolPdfs,
+    /// How many more objects with a Transform that makes copies this import may draw to check, and
+    /// how much those may hold ([`super::CopyChecks`]).
+    copy_checks: super::CopyChecks,
     /// Whether this reader reads only what comes before the first layer (swatches, brushes, styles,
     /// symbols) for a file whose layers another reader reads: it makes no more checks once it
     /// reaches the layers, so it spends none of theirs.
     defs_only: bool,
+    /// The color mode is that of another document, until the header gives one: reading stops at a
+    /// header that gives the other mode ([`document::read_definitions`]).
+    mode_assumed: bool,
     /// The text objects read with a Warp ([`super::envelope::WarpedType`]).
     warped_type: Vec<super::envelope::WarpedLook>,
+    /// The place of each of `warped_type`, by its slot's id.
+    warped_slots: HashMap<NodeId, usize>,
     /// The text objects whose style has dashes aligned to corners, no more than there were checks
     /// left for ([`super::envelope::WarpedType::settle_dashed`]).
     dashed_type: Vec<super::envelope::DashedLook>,
@@ -933,11 +1077,11 @@ struct Reader<'a> {
     ruler_guides: HashMap<NodeId, (Point, Point)>,
     /// Legacy compound member groups, even when followed by the generic `9 () XW` marker.
     compound_groups: HashSet<NodeId>,
-    /// Groups of a text object and its look (see [`Self::style_marker`]), which aren't a look, each
-    /// with the text object's slot id.
+    /// Groups of a text object and its look (see [`Self::style_marker`] and, for the art of an opacity
+    /// mask, [`Self::end_mask`]), which aren't a look, each with the text object's slot id.
     text_looks: HashMap<NodeId, NodeId>,
-    /// [`Structure::type_left_plain`].
-    type_left_plain: Vec<TypeLeftPlain>,
+    /// [`Structure::type_left_plain`]: the [`TypeLeftPlain::beside`] list of each slot.
+    type_left_plain: HashMap<NodeId, Vec<NodeId>>,
     /// How many more slots the [`TypeLeftPlain::beside`] lists of `type_left_plain` may hold in all.
     type_beside: usize,
     /// The text slots in [`Self::hidden_ids`] that came in with an object that replaced or joined its
@@ -956,6 +1100,18 @@ struct Reader<'a> {
     mesh: Option<(super::mesh::MeshReader, bool)>,
     /// [`Structure::mixed_inks`].
     mixed_inks: bool,
+    /// A paint that waited for the black of the color mode ([`types::UNSET_BLACK`]) was left out of
+    /// the art read because it differed from another ([`Self::clip_union`]).
+    unset_black_dropped: bool,
+    /// The modes of the layers' clipping paths read as one ([`Self::clip_intersection`]) before the
+    /// color mode was known.
+    clips_shared: types::SharedIn,
+    /// The modes in which definitions left out for such clipping paths can be read.
+    left_out_shared: types::SharedIn,
+    /// The data sets a fill or stroke to the black of a CMYK document ([`types::default_black`]).
+    cmyk_black_set: bool,
+    /// The data sets a fill or stroke to the black of an RGB document.
+    rgb_black_set: bool,
     /// The art styles (`%AI9_BeginArtStyles`), by name.
     styles: HashMap<String, super::style::ArtStyle>,
     /// The raster effects resolution the art styles' blurs are read at, found before the
@@ -1059,6 +1215,8 @@ struct Reader<'a> {
     canvas_scale: f64,
     /// [`Structure::symbols_own_size`], from the header's `%%Creator`.
     symbols_own_size: bool,
+    /// [`Structure::symbol_guides`].
+    symbol_guides: Vec<(String, Option<crate::symbol_guides::Grid>)>,
     /// The header's `%%Creator` names Illustrator.
     illustrator_creator: bool,
     /// The header's `%%Creator` names a version whose crop areas are its artboards.
@@ -1079,6 +1237,32 @@ struct Reader<'a> {
     /// The patterns read from a definition in the version 7 form, whose fills apply their other
     /// operands before the matrix (see [`Reader::pattern_paint`]).
     v7_patterns: HashSet<String>,
+    /// The art and the tile (y down) of each pattern read, by its name in the file, not cut to the
+    /// tile: a graph names its designs so.
+    design_art: HashMap<String, (Vec<Arc<Node>>, Rect)>,
+    /// The design art made of those a graph has named, with how many objects it holds; `None` for a
+    /// pattern that makes none.
+    built_designs: HashMap<String, Option<(Arc<Node>, usize)>>,
+    /// Whether a graph's design was not made because the file's objects would be past [`MAX_NODES`].
+    design_past_limit: bool,
+    /// The objects counted for the graph designs made.
+    design_objects: usize,
+    /// How many objects there would have been with art that was left out because they are past
+    /// [`MAX_NODES`], less those of the graph designs made before it, the fewest of all such art;
+    /// `usize::MAX` when there was none.
+    refused_nodes: usize,
+    /// Graph designs aren't made: the graphs that use them come in as their art ([`Self::read_whole`]).
+    designs_plain: bool,
+    /// The graph designs made from patterns, by the pattern's name in the file: the name each has in
+    /// the document, and how many objects its art holds, the art of its opacity masks included.
+    graph_designs: HashMap<String, (String, usize)>,
+    /// The objects the graphs may still draw as copies of their designs.
+    design_copies: crate::ai_graph::Copies,
+    /// [`Structure::graph_labels`].
+    graph_labels: GraphLabels,
+    /// The patterns art paints with, by their names in the file: a pattern only graphs name, as a
+    /// design, makes no swatch.
+    painted_patterns: HashSet<String>,
     /// The legacy text object being read (`To` … `TO`), and the modal type attributes.
     text: Option<legacy_text::LegacyText>,
     type_state: legacy_text::TypeState,
@@ -1166,13 +1350,9 @@ impl<'a> Reader<'a> {
     /// get in the document and its art styles found first ([`swatch_names`]): the symbols defined
     /// before the art styles section use them too. The document's color model and the CMYK colors its
     /// named colors have are found first as well: an image or a mesh can use an ink before the art
-    /// that gives its CMYK values. Names that aren't UTF-8 are read in `encoding`.
-    fn with_names(data: &'a [u8], encoding: NameEncoding) -> Self {
-        Self::with_program_header(data, encoding, &[])
-    }
-
-    /// [`Self::with_names`] for editing data kept apart from its program, whose header gives the custom
-    /// colors `program_colors`: they count after those of the data's own header.
+    /// that gives its CMYK values. Names that aren't UTF-8 are read in `encoding`. For editing data kept
+    /// apart from its program, `program_colors` are the custom colors of the program's header: they
+    /// count after those of the data's own header.
     fn with_program_header(data: &'a [u8], encoding: NameEncoding, program_colors: &[Named]) -> Self {
         let mut r = Self::new(data);
         let (names, styles, ppi, colors) = swatch_names(data, encoding);
@@ -1295,8 +1475,11 @@ impl<'a> Reader<'a> {
             look_comparisons: super::brush::MAX_LOOK_COMPARISONS,
             member_looks: member_looks::MemberLooks::new(member_looks::MAX_WORK),
             symbol_pdfs: art::SymbolPdfs::default(),
+            copy_checks: super::CopyChecks::ALL,
             defs_only: false,
+            mode_assumed: false,
             warped_type: Vec::new(),
+            warped_slots: HashMap::new(),
             dashed_type: Vec::new(),
             typed_envelopes: Vec::new(),
             envelopes_drawn: Vec::new(),
@@ -1305,7 +1488,7 @@ impl<'a> Reader<'a> {
             ruler_guides: HashMap::new(),
             compound_groups: HashSet::new(),
             text_looks: HashMap::new(),
-            type_left_plain: Vec::new(),
+            type_left_plain: HashMap::new(),
             type_beside: types::MAX_NODES,
             kept_type: HashSet::new(),
             pen_samples: HashSet::new(),
@@ -1332,6 +1515,11 @@ impl<'a> Reader<'a> {
             unread_elsewhere: vec![],
             mesh: None,
             mixed_inks: false,
+            unset_black_dropped: false,
+            clips_shared: types::SharedIn::default(),
+            left_out_shared: types::SharedIn::default(),
+            cmyk_black_set: false,
+            rgb_black_set: false,
             cmyk_cache: HashMap::new(),
             done: false,
             obj_hidden: false,
@@ -1363,6 +1551,7 @@ impl<'a> Reader<'a> {
             page_art: false,
             canvas_scale: 1.0,
             symbols_own_size: false,
+            symbol_guides: vec![],
             illustrator_creator: false,
             crops_are_artboards: false,
             pattern_raster_canvas: false,
@@ -1372,6 +1561,16 @@ impl<'a> Reader<'a> {
             pattern: None,
             pattern_tiles: HashMap::new(),
             v7_patterns: HashSet::new(),
+            design_art: HashMap::new(),
+            built_designs: HashMap::new(),
+            design_past_limit: false,
+            design_objects: 0,
+            refused_nodes: usize::MAX,
+            designs_plain: false,
+            graph_designs: HashMap::new(),
+            design_copies: crate::ai_graph::Copies::default(),
+            graph_labels: GraphLabels::default(),
+            painted_patterns: HashSet::new(),
             text: None,
             type_state: legacy_text::TypeState::default(),
             names: obj::Names::default(),

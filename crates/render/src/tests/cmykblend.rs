@@ -863,6 +863,29 @@ fn darkness_shadow_uses_the_finished_transparent_bitmap_coverage() {
     }
 }
 
+/// A midpoint moved between two amounts of black draws as a stop of half the black there does.
+#[test]
+fn a_moved_midpoint_between_blacks_draws_black_ink_alone() {
+    let k = |k| Color::cmyk(0.0, 0.0, 0.0, k);
+    let draw = |kind, dither, stops: Vec<GradientStop>| {
+        let mut d = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+        let mut g = Gradient::new(kind, stops);
+        g.dither = dither;
+        let mut n = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), Color::WHITE);
+        n.appearance = vectorcraft_doc::Shared::new(Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None, 0.0));
+        add(&mut d, n);
+        Renderer::new().render_region(&d, d.artboards[0].rect, 1.0, true).pixels
+    };
+    for (kind, dither) in [(GradientKind::Linear, false), (GradientKind::Linear, true), (GradientKind::Diamond, false)] {
+        for (a, b) in [(k(0.0), k(1.0)), (Color::gray(0.0), Color::gray(1.0))] {
+            let ends = |midpoint| [GradientStop { midpoint, ..GradientStop::new(0.0, a) }, GradientStop::new(1.0, b)];
+            let [first, last] = ends(0.5);
+            let want = draw(kind, dither, vec![first, GradientStop::new(0.25, k(0.5)), last]);
+            assert!(draw(kind, dither, ends(0.25).to_vec()) == want, "{kind:?}, dither {dither}, {a:?} to {b:?}");
+        }
+    }
+}
+
 #[test]
 fn opacity_mixes_inks() {
     let got = centre(&doc(ColorMode::Cmyk, None, CYAN, Blend::Normal, 0.5));

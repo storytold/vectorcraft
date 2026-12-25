@@ -212,7 +212,7 @@
 	All Categories	Alle kategorier
 	All Layers	Alle lag
 	All Rasterized Regions	Alle rasteriserte områder
-	All Scripts	Alle skript
+	All Scripts	Alle skriftsystemer
 	All Slices	Alle oppdelinger
 	All Text Objects	Alle tekstobjekter
 	All Tools	Alle verktøy
@@ -1834,6 +1834,19 @@
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	En skrift som er installert utenfor skriftlageret, har dette navnet. Fjern den med systemets skriftverktøy for å installere denne.
 	Sample Text	Prøvetekst
 @id	fontsBrowse.script	Skriftsystem
+	Browse	Bla gjennom
+	Category	Kategori
+	Install	Installer
+	Installed	Installert
+@id	fontsBrowse.tabInstalled	Installerte
+	Source	Kilde
+	Sample	Prøve
+	System	System
+	Text	Tekst
+	Font Details	Skriftdetaljer
+@id	fontsPanel.display	Displayskrift
+@id	fontPicker.scriptFilter	Skriftsystem
+@id	fontPicker.classScript	Skriveskrift
 	Search fonts	Søk etter skrifter
 	Search installed fonts	Søk i installerte skrifter
 	Selected text	Merket tekst

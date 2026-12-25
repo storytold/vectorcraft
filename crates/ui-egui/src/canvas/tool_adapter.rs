@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell, RefMut};
 
 use craft::behavior::{CancelReason, CanvasView, Cursor, PointerKind as Device, PressPhase};
 use craft::color_ui::ui::DropperTool;
+use craft::host::target::Caps;
 use craft::keymap::{Chord, Key};
 use craft::ui::canvas::ToolPath;
 use craft::ui::canvas::{
@@ -54,6 +55,18 @@ const BRACKETS_C: &[Chord] = &[Chord::plain(Key::OpenBracket), Chord::plain(Key:
 const CLOSE_BRACKET: &[Chord] = &[Chord::plain(Key::CloseBracket)];
 const PLANES: &[Chord] =
     &[Chord::plain(Key::Num1), Chord::plain(Key::Num2), Chord::plain(Key::Num3), Chord::plain(Key::Num4), Chord::plain(Key::Num5)];
+const DIGITS: &[Chord] = &[
+    Chord::plain(Key::Num0),
+    Chord::plain(Key::Num1),
+    Chord::plain(Key::Num2),
+    Chord::plain(Key::Num3),
+    Chord::plain(Key::Num4),
+    Chord::plain(Key::Num5),
+    Chord::plain(Key::Num6),
+    Chord::plain(Key::Num7),
+    Chord::plain(Key::Num8),
+    Chord::plain(Key::Num9),
+];
 const TAB: &[Chord] = &[Chord::plain(Key::Tab)];
 const HOME_END: &[Chord] = &[Chord::plain(Key::Home), Chord::plain(Key::End)];
 const LETTER_E: &[Chord] = &[Chord::plain(Key::E)];
@@ -688,6 +701,10 @@ impl CanvasTool for SessionTool<'_> {
             (true, true, false, true) => BRACKETS_C,
             (true, true, false, false) => BRACKETS,
             (false, true, ..) => CLOSE_BRACKET,
+            // Presentation Mode only shows the document: its number keys edit nothing.
+            _ if app.ui.screen_mode == 3 && claim(&mut app, EngineKey::Digit(1)) => &[],
+            // The Paintbrush's number keys set a Bristle brush's paint opacity; no plane has the 0.
+            _ if claim(&mut app, EngineKey::Digit(0)) => DIGITS,
             _ if claim(&mut app, EngineKey::Digit(1)) => PLANES,
             _ if claim(&mut app, EngineKey::Tab) => TAB,
             _ if claim(&mut app, EngineKey::Home) => HOME_END,
@@ -781,7 +798,13 @@ impl CanvasTool for SessionTool<'_> {
                 {
                     return true;
                 }
-                engine_key(*chord).is_some_and(|(k, shift)| self.send_key(k, Mods { shift, ..held }) || self.busy_key(k)) || self.again(*chord)
+                engine_key(*chord).is_some_and(|(k, shift)| {
+                    // The canvas keeps a number key only plain, or for a gesture. With no gesture to constrain, or none
+                    // left, it goes plain: Cmd pressed later in the frame does not take it from the tool.
+                    let plain = matches!(k, EngineKey::Digit(_)) && !busy_tool(&self.app());
+                    let mods = if plain { Mods::default() } else { Mods { shift, ..held } };
+                    self.send_key(k, mods) || self.busy_key(k)
+                }) || self.again(*chord)
             }
             ToolKey::AltTap => self.send_key(EngineKey::AltTap, held),
             _ => false,
@@ -823,6 +846,13 @@ impl CanvasTool for SessionTool<'_> {
         // Once the view has been still long enough, the next pass asks the tool again.
         if let Some(secs) = wait {
             self.ctx.request_repaint_after_secs(secs as f32);
+        }
+        // A tool with a brush tip shows the tip round the pointer, one cursor with its center marked.
+        if crate::cursors::takes_tip(c, cx.precise())
+            && pointer_shows_tip(&app, &self.ctx)
+            && let Some(ring) = app.session.tool_pointer_ring(self.view)
+        {
+            return crate::cursors::tip_cursor(c, ring, cx, &space.view);
         }
         // PLAN: assumed the engine's own precise step is dropped (canvas-w25); the canvas's Caps Lock/preference state arrives as `cx.precise()`.
         tool_cursor(if cx.precise() { c.precise() } else { c })
@@ -1464,6 +1494,17 @@ pub(super) fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, space: &super
             extra.extend(super::marks::curvature_comb_overlays(app, space.view.zoom));
         }
     }
+    // A press that began on the canvas keeps `hover_doc` while it is dragged off it, so the pointer must also be over the
+    // canvas.
+    if !revolve
+        && app.hover_doc.is_some()
+        && !view_tool_held(app)
+        && !pointer_shows_tip(app, ui.ctx())
+        && let Some(at) = ui.input(|i| i.pointer.hover_pos())
+        && space.view.rect.contains(at)
+    {
+        extra.extend(tip_on_canvas(app, view_info, space.view.to_doc(at)));
+    }
     super::value_box::announce(app, ui.ctx(), &craft::ui::runtime::env::Env::of(ui).units(), &list);
     super::overlays::show(app, ui, space, &list, &extra, text_inversion);
     // The loaded place cursor shows its current file and the files left beside the pointer, while the canvas has the
@@ -1478,6 +1519,25 @@ pub(super) fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, space: &super
     {
         crate::place::cursor_overlay(app, ui, at, space.view.rect, super::overlays::BADGE_OFFSET);
     }
+}
+
+/// Whether the pointer shows the tool's brush tip. Where it does not, [`tip_on_canvas`] does and the tool's cursor leaves
+/// the tip out: a finger on the screen, and a shell with no painted cursors (Wayland with no cursor theme), which keeps
+/// the system's.
+fn pointer_shows_tip(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
+    let pen = app.services.pen.as_ref().is_some_and(|pen| pen.current().is_some());
+    craft::ui::runtime::env::Env::of_root(ctx).view().shell().caps.contains(Caps::SYSTEM_CURSOR)
+        && !crate::touch::without_cursor(ctx.input(|i| i.any_touches()), pen)
+}
+
+/// The tool's brush tip as canvas feedback about the pointer `at`, for a pointer that does not show it
+/// ([`pointer_shows_tip`]).
+fn tip_on_canvas(app: &mut VectorcraftApp, view: ViewInfo, at: Point) -> Vec<vectorcraft_tools::Overlay> {
+    let precise = app.precise_cursors();
+    if !app.canvas.hover_cursor.is_some_and(|(.., c)| crate::cursors::takes_tip(c, precise)) {
+        return vec![];
+    }
+    app.session.tool_pointer_ring(view).map_or_else(Vec::new, |ring| ring.overlays(at))
 }
 
 /// Whether the canvas has a tool gesture in progress. Only the current window's body is live: panes and the other

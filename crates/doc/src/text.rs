@@ -39,6 +39,7 @@ pub use fragment::{TypeFragment, round_drawn_length};
 pub(crate) use kinsoku_set::read_sets as read_kinsoku_sets;
 pub use kinsoku_set::{KINSOKU_BUILT_IN, KINSOKU_CATEGORY_MAX, KINSOKU_NAME_MAX, KINSOKU_SEQUENCE, KINSOKU_SETS_MAX, KinsokuSet};
 pub use mojikumi_set::{MojikumiClass, MojikumiSet, MojikumiSpacing};
+pub(crate) use object::is_similarity;
 pub use para_style::{
     Burasagari, Composer, FirstBaseline, HyphenationOptions, JustificationOptions, Justify, Kashida, Kinsoku, KinsokuShoriType, LeadingModel,
     Mojikumi, ParaDirection, ParaStyle, SingleWordJustify,

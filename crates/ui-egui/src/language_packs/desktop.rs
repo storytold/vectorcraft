@@ -15,6 +15,7 @@ use craft::ui::patterns::language_packs::{
 use craft::ui::runtime::env::Env;
 use egui::Ui;
 use serde_json::json;
+use vectorcraft_engine::FONT_REFLOW_SELECTION_WARNING;
 use vectorcraft_engine::packs::{self, Missing, Pack};
 
 use crate::VectorcraftApp;
@@ -96,9 +97,9 @@ pub(crate) fn language_name(tag: &str, own: Option<&str>) -> String {
     }
 }
 
-/// What a pack provides, as the list says it.
+/// What a pack gives the documents, as the list says it: hyphenation only where they read its patterns.
 fn provides(p: &Pack) -> String {
-    match (p.spelling, p.hyphenation) {
+    match (p.spelling, p.hyphenates()) {
         (true, true) => tl!("Spelling and hyphenation").to_string(),
         (true, false) => tl!("Spelling").to_string(),
         (false, true) => tl!("Hyphenation").to_string(),
@@ -122,7 +123,7 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if !ended.is_empty() {
         for locale in ended {
             // The status bar is a live region: the end is announced wherever focus is.
-            announce_end(app, &locale, status.errors.get(&locale).map(String::as_str));
+            announce_end(app, &locale, status.errors.get(&locale).map(String::as_str), None);
         }
         app.language_packs.missing = None;
     }
@@ -166,20 +167,30 @@ fn consent(app: &mut VectorcraftApp, ui: &Ui, injected: bool, key: &str) -> bool
 fn install(app: &mut VectorcraftApp, locale: &str) {
     app.language_packs.clear(locale);
     match app.run("proof.installPack", json!({ "locale": locale })) {
-        Ok(r) if r["installed"] == true => announce_end(app, locale, None),
+        Ok(r) if r["installed"] == true => announce_end(app, locale, None, r["warning"].as_str()),
         Ok(_) => {
             app.language_packs.running.insert(locale.to_string());
         }
         Err(e) => {
             app.language_packs.fail(locale.to_string(), shown_error(&e));
-            announce_end(app, locale, Some(&e));
+            announce_end(app, locale, Some(&e), None);
         }
     }
     app.language_packs.missing = None;
 }
 
+/// Shows `message` about a pack in the status bar with the `warning` of the command's reply. An install in the
+/// background has no such reply: a warning that the bar shows about type its pack laid out again stays beside `message`.
+fn announce(app: &mut VectorcraftApp, message: &str, warning: Option<&str>) {
+    let shown = app.ui.status.ends_with(FONT_REFLOW_SELECTION_WARNING).then_some(FONT_REFLOW_SELECTION_WARNING);
+    match warning.or(shown) {
+        Some(warning) => app.status_with_command_warnings(&[message, warning]),
+        None => app.status(message),
+    }
+}
+
 /// Says in the status bar, a live region, that the install of `locale` ended: installed, or its `error`.
-fn announce_end(app: &mut VectorcraftApp, locale: &str, error: Option<&str>) {
+fn announce_end(app: &mut VectorcraftApp, locale: &str, error: Option<&str>, warning: Option<&str>) {
     let own = packs::installed().into_iter().find(|i| i.locale == locale).map(|i| i.name);
     let name = language_name(locale, own.as_deref());
     let message = match error {
@@ -188,7 +199,7 @@ fn announce_end(app: &mut VectorcraftApp, locale: &str, error: Option<&str>) {
         }
         None => crate::i18n::fmt(tl!("The {language} Language pack is installed."), &[("language", &name)]),
     };
-    app.status(message);
+    announce(app, &message, warning);
 }
 
 /// Removes through `proof.removePack`; a failure is kept for its row and announced.
@@ -196,15 +207,16 @@ fn remove(app: &mut VectorcraftApp, locale: &str) {
     app.language_packs.clear(locale);
     let own = packs::installed().into_iter().find(|p| p.locale == locale).map(|p| p.name);
     let name = language_name(locale, own.as_deref());
-    let message = match app.run("proof.removePack", json!({ "locale": locale })) {
+    let removed = app.run("proof.removePack", json!({ "locale": locale }));
+    let message = match &removed {
         Ok(_) => crate::i18n::fmt(tl!("The {language} Language pack is removed."), &[("language", &name)]),
         Err(e) => {
-            let error = shown_error(&e);
+            let error = shown_error(e);
             app.language_packs.fail(locale.to_string(), error.clone());
             crate::i18n::fmt(tl!("Couldn't remove the {language} Language pack: {error}"), &[("language", &name), ("error", &error)])
         }
     };
-    app.status(message);
+    announce(app, &message, removed.as_ref().ok().and_then(|r| r["warning"].as_str()));
     app.language_packs.missing = None;
 }
 
@@ -384,15 +396,21 @@ fn shown_offer(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<Missing>
     })
 }
 
-/// The missing-pack bar at the foot of the canvas `area`: "<Language> spelling and hyphenation need a Language
-/// pack.", with Install (and the size) when the list has the pack, else Get Language Pack, which fetches the list
-/// and then installs it. Closing it hides it for that language in this document.
+/// The missing-pack bar at the foot of the canvas `area`: "<Language> spelling needs a Language pack.", or
+/// "<Language> spelling and hyphenation need a Language pack." where hyphenation needs it too, with Install (and the
+/// size) when the list has the pack, else Get Language Pack, which fetches the list and then installs it. Closing it
+/// hides it for that language in this document.
 pub(crate) fn bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
     let Some(offer) = shown_offer(app, &ui.ctx().clone()) else { return };
     let Some(document) = app.session.active().map(|st| st.uid) else { return };
     let status = packs::status();
     let name = language_name(&offer.tag, offer.pack.as_ref().map(|p| p.name.as_str()));
-    let message = crate::i18n::fmt(tl!("{language} spelling and hyphenation need a Language pack."), &[("language", &name)]);
+    let needs = if offer.hyphenation {
+        tl!("{language} spelling and hyphenation need a Language pack.")
+    } else {
+        tl!("{language} spelling needs a Language pack.")
+    };
+    let message = crate::i18n::fmt(needs, &[("language", &name)]);
     let key = offer_key(&offer);
     let running = status.installing.iter().find(|(l, _, _)| *l == key).map(|(_, d, t)| (*d, *t));
     let fetching = offer.pack.is_none() && (status.refreshing || app.language_packs.wanted.is_some());

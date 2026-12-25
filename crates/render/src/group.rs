@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, Rect};
 use vectorcraft_color::{BlendMode as Blend, Paint};
-use vectorcraft_doc::Node;
+use vectorcraft_doc::{Knockout, Node, NodeKind};
 use vello_cpu::peniko::{self, BlendMode, Compose, Mix};
 use vello_cpu::{Pixmap, RenderContext};
 
@@ -385,6 +385,8 @@ impl Renderer {
     /// Render what `ctx` holds so far, and start it again from that picture (so later drawing sees
     /// it unchanged). Returns the pixels of `r`.
     fn flatten(&mut self, ctx: &mut RenderContext, r: Region) -> Arc<Pixmap> {
+        #[cfg(test)]
+        BACKDROPS_COPIED.with(|n| n.set(n.get() + 1));
         let all = self.finish(ctx, self.raster);
         ctx.reset();
         let crop = if (r.x, r.y, r.w, r.h) == (0, 0, all.width(), all.height()) { None } else { Some(Arc::new(cropped(&all, r))) };
@@ -464,6 +466,30 @@ impl Renderer {
         Node::children_blend(children, &mut |c| self.blends_of(c))
     }
 
+    /// Whether an object inside knockout element `c` is a group of its own (by its opacity, blend
+    /// mode, opacity mask or knockout setting) whose content blends with what is below it in `c`.
+    /// Not when `c` is isolated or has an opacity mask, which draws its content offscreen anyway, or
+    /// is a knockout group, whose elements don't blend with each other.
+    fn copies_inside(&mut self, c: &Node) -> bool {
+        let masked = c.extras().mask.as_deref().is_some_and(|m| !m.disabled);
+        !masked && !c.isolate && !c.knocks_out(self.knockout) && self.member_copies(c)
+    }
+
+    /// [`Self::copies_inside`] for the members of `n`, at any depth.
+    fn member_copies(&mut self, n: &Node) -> bool {
+        let Some(members) = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. })) else { return false };
+        members.iter().any(|m| {
+            m.visible
+                && !m.isolate
+                && self.blends_of(m)
+                && (m.opacity < 1.0
+                    || m.blend != Blend::Normal
+                    || m.knockout == Knockout::On
+                    || m.extras().mask.as_deref().is_some_and(|mask| !mask.disabled)
+                    || self.member_copies(m))
+        })
+    }
+
     /// Drop the answers of [`Self::blends_of`] unused for a few frames, however few they are: each
     /// keeps its container alive. Called once a frame, never for each new answer: a frame can ask
     /// about thousands of new containers (the copies of a Repeater that moved), and walking the
@@ -524,9 +550,10 @@ impl Renderer {
     /// (`backdrop`, in `ctx`'s pixels), once its `DestOut` pass has erased what the elements below
     /// it drew: `c` composited with the backdrop at a shape of 1, times its knockout shape
     /// (ISO 32000-1 §11.4.6). That is `c` drawn over the backdrop, less (1 − shape) × backdrop.
-    /// `c` over the backdrop and its shape are drawn offscreen over `c`'s bounds, and `c` is drawn
-    /// as in the other knockout passes (groups in it can't copy their backdrop).
-    pub(crate) fn knockout_over(&mut self, ctx: &mut RenderContext, f: &Frame, c: &Arc<Node>, backdrop: &Arc<Pixmap>) {
+    /// `c` over the backdrop and its shape are drawn offscreen over `c`'s bounds. Over the backdrop
+    /// no layer is open around `c`, so a group at any depth in it whose content blends copies its
+    /// backdrop as it does outside a knockout group ([`Self::group`]).
+    fn knockout_over(&mut self, ctx: &mut RenderContext, f: &Frame, c: &Arc<Node>, backdrop: &Arc<Pixmap>) {
         let bounds = self.offscreen_bounds_of(f, c);
         if f.patch_rejected() {
             return;
@@ -537,7 +564,7 @@ impl Renderer {
         let sub = Frame { mt: false, exact_pans: true, view, visible, ..*f };
         let whole = (r.x, r.y, r.w, r.h) == (0, 0, backdrop.width(), backdrop.height());
         let below = if whole { backdrop.clone() } else { Arc::new(cropped(backdrop, r)) };
-        let over = self.offscreen(r, &sub, Some(below.clone()), &mut |s, cx, fr| s.inside_layer(|s| s.draw_arc(cx, fr, c)));
+        let over = self.offscreen(r, &sub, Some(below.clone()), &mut |s, cx, fr| s.draw_arc(cx, fr, c));
         let shape = self.offscreen(r, &sub, None, &mut |s, cx, fr| s.knockout_pass(cx, fr, c, Compose::SrcOver));
         ctx.set_transform(Affine::IDENTITY);
         ctx.push_layer(None, Some(BlendMode::new(Mix::Normal, Compose::Plus)), None, None, None);
@@ -545,28 +572,66 @@ impl Renderer {
         ctx.pop_layer();
     }
 
-    /// Draw knockout element `c` as [`Self::knockout_pass`] and [`Self::knockout_over`] do
+    /// Add knockout element `c` of a knockout group without a backdrop, once its `DestOut` pass has
+    /// erased what the elements below it drew. In a layer ([`Self::knockout_pass`]) the groups in
+    /// `c` could not copy what is below them in `c`, so `c` is drawn offscreen over its bounds. Like
+    /// those of [`Self::knockout_over`], its pixels aren't charged: at most
+    /// [`MAX_KNOCKOUT_PASSES`] such drawings are nested in each other.
+    fn knockout_apart(&mut self, ctx: &mut RenderContext, f: &Frame, c: &Arc<Node>) {
+        let bounds = self.offscreen_bounds_of(f, c);
+        if f.patch_rejected() {
+            return;
+        }
+        let Some((r, sub)) = area(ctx, f, bounds) else { return };
+        let own = self.offscreen(r, &sub, None, &mut |s, cx, fr| s.draw_apart(cx, fr, c));
+        ctx.set_transform(Affine::IDENTITY);
+        ctx.push_layer(None, Some(BlendMode::new(Mix::Normal, Compose::Plus)), None, None, None);
+        draw_pixmap(ctx, Arc::new(own), (r.x as f64, r.y as f64));
+        ctx.pop_layer();
+    }
+
+    /// Draw knockout element `c` into an empty context with no layer around it.
+    fn draw_apart(&mut self, ctx: &mut RenderContext, f: &Frame, c: &Arc<Node>) {
+        let outer = std::mem::replace(&mut self.apart_of, Arc::as_ptr(c) as usize);
+        self.draw_arc(ctx, f, c);
+        self.apart_of = outer;
+    }
+
+    /// Add knockout element `c` over `backdrop`, once its `DestOut` pass has erased what the elements
+    /// below it drew: [`Self::knockout_over`], or without a backdrop [`Self::knockout_apart`] when a
+    /// group in `c` copies its backdrop and [`Self::knockout_pass`] when none does.
+    pub(crate) fn knockout_add(&mut self, ctx: &mut RenderContext, f: &Frame, c: &Arc<Node>, backdrop: Option<&Arc<Pixmap>>) {
+        match backdrop {
+            Some(b) => self.knockout_over(ctx, f, c, b),
+            None if !f.opts.outline && self.copies_inside(c) => self.knockout_apart(ctx, f, c),
+            None => self.knockout_pass(ctx, f, c, Compose::Plus),
+        }
+    }
+
+    /// Draw knockout element `c` as [`Self::knockout_pass`] and [`Self::knockout_add`] do
     /// together, drawing its content once. Each of those draws the content again, and so everything
     /// in it, so knockout groups nested in each other cost 2ⁿ or more.
     ///
     /// Without a `backdrop`, an element that shows as its knockout shape replaces what is below it
-    /// by that shape's alpha, which is source-over. For the others the shape is drawn offscreen,
-    /// and the element is that picture at its own opacity, mask and blend mode. What blends inside
-    /// `c` (a fill, a stroke, an effect, the art of a symbol, a member of a plain group) blends with
-    /// the art of `c` alone and doesn't reach `backdrop`.
+    /// by that shape's alpha, which is source-over. For the others, and where a group in `c` copies
+    /// its backdrop, the shape is drawn offscreen, and the element is that picture at its own
+    /// opacity, mask and blend mode. What blends inside `c`, masked or not (a fill, a stroke, an
+    /// effect, the art of a symbol, a member of a group), blends with the art of `c` alone and
+    /// doesn't reach `backdrop`: that takes a second drawing of `c`, over `backdrop`, because the
+    /// knockout shape can't be read from a picture drawn over an opaque backdrop.
     #[inline(never)]
     pub(crate) fn knockout_once(&mut self, ctx: &mut RenderContext, f: &Frame, c: &Arc<Node>, backdrop: Option<&Arc<Pixmap>>) {
         let (opacity, blend) = if self.outline_for(f, c) { (1.0, Blend::Normal) } else { self.object_composite(f, c) };
         let mask = c.extras().mask.as_deref().filter(|m| !m.disabled && !f.opts.outline);
-        // Inside a layer a masked object is an isolated group in Normal mode ([`Self::group`]).
-        // Editor visibility probes also composite elements that can hold editor marks in Normal mode.
-        let blend = if mask.is_some() || f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, c) {
+        // Editor visibility probes composite elements that can hold editor marks in Normal mode.
+        let blend = if f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, c) {
             Blend::Normal
         } else {
             blend
         };
         let as_shape = c.knockout_shape || opacity >= 1.0 && mask.is_none();
-        if as_shape && backdrop.is_none() {
+        let copies = !f.opts.outline && self.copies_inside(c);
+        if as_shape && backdrop.is_none() && !copies {
             return self.knockout_pass(ctx, f, c, Compose::SrcOver);
         }
         let bounds = self.offscreen_bounds_of(f, c);
@@ -576,12 +641,12 @@ impl Renderer {
         let Some((r, sub)) = area(ctx, f, bounds) else { return };
         let cost = self.begin_offscreen(ctx, r, if backdrop.is_none() { 1 } else { 3 });
         let shape = Arc::new(self.offscreen(r, &sub, None, &mut |s, cx, fr| {
-            if as_shape || mask.is_none() {
+            if !copies && (as_shape || mask.is_none()) {
                 return s.knockout_pass(cx, fr, c, Compose::SrcOver);
             }
-            // A masked object has no layer around its content: groups in it can copy their backdrop.
-            s.shape_of = Arc::as_ptr(c) as usize;
-            s.draw_arc(cx, fr, c);
+            // With no layer around the content of `c`, groups in it can copy their backdrop.
+            s.shape_of = if c.knockout_shape { 0 } else { Arc::as_ptr(c) as usize };
+            s.draw_apart(cx, fr, c);
             s.shape_of = 0;
         }));
         // `c` itself, still to be composited with `opacity` and its blend mode; `None` draws nothing.
@@ -652,6 +717,8 @@ pub(crate) fn bytes_of<T: bytemuck::Pod>(pixels: Vec<T>) -> Vec<u8> {
 thread_local! {
     /// The pixels [`draw_pixmap`] has drawn on this thread.
     pub(crate) static PIXELS_DRAWN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The backdrops [`Renderer::flatten`] has copied on this thread.
+    pub(crate) static BACKDROPS_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The address of the pixel buffer [`Renderer::finish`] last returned on this thread.
     pub(crate) static FINISHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The addresses of the pixmap the last Effect › Rasterize image on this thread was rendered

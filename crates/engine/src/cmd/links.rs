@@ -31,6 +31,7 @@ use craft_docpath::PathKind;
 use craft_geom::{Affine, FillRule, Homography, PathData, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_brush::stored_art::StoredArt;
+use vectorcraft_doc::color_mask::ColorMask;
 use vectorcraft_doc::links::{Align, LinkGiven, Preserve, ShownFile, hash_bytes, path_separators};
 use vectorcraft_doc::separated::PlateFile;
 use vectorcraft_doc::{
@@ -1775,6 +1776,16 @@ pub(crate) fn readable_and_kept(blob: ImageBlob, unread: bool, linked: bool) -> 
         vectorcraft_render::keep_decoded_image(&blob, pixels);
     }
     Ok(blob)
+}
+
+/// Keeps the pixels of `blob`, an image Color Settings' policies wrote again, in the renderers'
+/// image store as [`readable_and_kept`] does. The store takes no CMYK image, so one is not decoded.
+pub(crate) fn keep_pixels(blob: &ImageBlob) {
+    if !blob.is_cmyk()
+        && let Some((_, Some(pixels))) = blob.clone().checked_with_pixels(false)
+    {
+        vectorcraft_render::keep_decoded_image(blob, pixels);
+    }
 }
 
 /// The linked image file `bytes` (read from `path`, when there is one), read with its preview: a
@@ -3847,6 +3858,9 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             None
         } else {
             Some(linked_image(&bytes, Some(&path)).map_err(|e| {
+                if matches!(e, EngineError::Cancelled) {
+                    return e;
+                }
                 // A file in no image format; a damaged image keeps its own error.
                 if s.image_only.get().is_some() && !fileio::is_raster_image(&bytes) && !super::place::dcs::is_dcs(&bytes) {
                     s.image_only.set(Some(false));
@@ -4436,15 +4450,38 @@ pub struct EmbedJob {
     /// The linked ones, with the files they link to.
     links: EmbedLinks,
     name: String,
+    shown: EmbedShown,
+    policies: fileio::ImagePolicies,
+}
+
+/// What the linked images of an embed show in their document ([`EmbedRead::shown_in`]).
+pub struct EmbedShown {
     /// The images the document shows with their own pixels, also those the policies leave as they
     /// are: they can change before the images are embedded.
-    shown: Vec<RasterImage>,
+    images: Vec<RasterImage>,
     /// The links of the images that show their preview.
     files: Vec<Group>,
     /// The files of the document its links are looked for from ([`LinkBase::of_files`]).
     path: Option<String>,
     links_from: Option<String>,
-    policies: fileio::ImagePolicies,
+}
+
+impl EmbedShown {
+    /// What the objects of `groups` show in the document of `st`, whose art is `doc`
+    /// ([`with_brush_art`]).
+    fn of(st: &crate::DocState, doc: &Document, groups: Vec<Group>) -> Self {
+        let (mut images, mut files) = (BTreeMap::new(), vec![]);
+        for g in groups {
+            if previewing(&st.doc, &g.key) {
+                files.push(g);
+            } else if !images.contains_key(&g.key)
+                && let Some(img) = shown_image(&st.doc, doc, &g)
+            {
+                images.insert(g.key, img);
+            }
+        }
+        Self { images: images.into_values().collect(), files, path: st.path.clone(), links_from: st.links_from.clone() }
+    }
 }
 
 /// The file that `n` links to and what it shows of it.
@@ -4559,17 +4596,24 @@ impl EmbedLinks {
 
 /// What an [`EmbedJob`] read, for the `links.embed` that follows ([`Session::hand_in_embed`]).
 pub struct EmbedRead {
+    /// [`EmbedJob::links`].
     links: EmbedLinks,
     policies: fileio::ImagePolicies,
     files: FileReads,
-    /// The files looked for, also those that could not be read.
-    tried: BTreeSet<(String, String)>,
-    /// Each image, by its key, and as the policies take it into the document.
-    made: BTreeMap<String, (RasterImage, EmbeddedImage)>,
+    /// The files the links were looked for from ([`EmbedShown::path`] and [`EmbedShown::links_from`]).
+    looked_from: (Option<String>, Option<String>),
+    /// Each image, by its key, and as the policies take it into the document. An image read from its
+    /// file and the same one stored in the document can differ in resolution or clipping path, and only
+    /// one of two files with the same pixels can have had a profile left out.
+    made: MadeImages,
 }
 
-/// The files read for images that show their preview, by the path and the content key of their link.
-type FileReads = BTreeMap<(String, String), FileRead>;
+/// [`EmbedRead::made`].
+type MadeImages = BTreeMap<String, Vec<(RasterImage, EmbeddedImage)>>;
+
+/// The files read for images that show their preview, by the path and the content key of their link;
+/// for one that can't be read, the relative path of the link it was looked for by.
+type FileReads = BTreeMap<(String, String), std::result::Result<FileRead, Option<String>>>;
 
 /// An image as Color Settings' policies take it into a document, with what they warn of
 /// ([`fileio::ImagePolicies::embedded`]).
@@ -4594,74 +4638,74 @@ impl EmbedJob {
     /// Read the files and convert the images. A file that can't be read is left for the command to
     /// report.
     pub fn read(self) -> Result<EmbedRead> {
-        let (mut files, mut tried, mut reads) = (FileReads::new(), BTreeSet::new(), ImageReads::new());
-        let mut images = self.shown;
-        let base = LinkBase::of_files(self.path.as_deref(), self.links_from.as_deref());
-        for g in self.files {
-            crate::cancel::check()?;
-            tried.insert((g.link.path.clone(), g.key.clone()));
-            if let (Status::Ok | Status::Modified, Some(mut f)) = probe(&g, base)
-                && let Ok(read) = read_image(&mut f, &g.link, &mut reads)
-            {
-                if !read.1.blob.is_separated() {
-                    images.push(read.1.clone());
-                }
-                files.insert((g.link.path, g.key), read);
-            }
-        }
-        Ok(EmbedRead { made: made_by(&self.policies, images)?, links: self.links, policies: self.policies, files, tried })
+        EmbedRead::make(self.links, self.policies, self.shown, FileReads::new(), MadeImages::new())
     }
-}
-
-/// Each of `images`, by its key, and as `policies` take it into a document.
-fn made_by(
-    policies: &fileio::ImagePolicies,
-    images: impl IntoIterator<Item = RasterImage>,
-) -> Result<BTreeMap<String, (RasterImage, EmbeddedImage)>> {
-    let mut made = BTreeMap::new();
-    for img in images {
-        if !made.contains_key(&img.key) {
-            let embedded = policies.embedded(img.clone())?;
-            made.insert(img.key.clone(), (img, embedded));
-        }
-    }
-    Ok(made)
 }
 
 impl EmbedRead {
-    /// What reads and converts, on any thread, the images that the objects still linked show in the
-    /// document of `st` now and that this has not made: those of files that Update Link or a data set
-    /// read again. `None` when there are none. The policies are those this was made for
-    /// ([`Self::follows`]).
-    pub fn left_to_make(&self, st: &crate::DocState) -> Option<EmbedJob> {
-        let doc = with_brush_art(&st.doc);
-        let ids = self.links.left(&doc);
-        let (mut shown, mut files) = (BTreeMap::new(), vec![]);
-        for g in groups(&st.doc, Some(&ids)).into_iter().filter(|g| g.document.is_none()) {
-            if previewing(&st.doc, &g.key) {
-                if !self.tried.contains(&(g.link.path.clone(), g.key.clone())) {
-                    files.push(g);
-                }
-            } else if st.doc.images.get(&g.key).is_some_and(|blob| self.policies.rewrites(blob))
-                && let Some(img) = shown_image(&st.doc, &doc, &g).filter(|img| self.made(img).is_none())
-            {
-                shown.insert(g.key, img);
+    /// Reads and converts what `shown` holds, each image as `policies` take it into a document, with
+    /// the converted pixels kept for the first frame that draws them ([`keep_pixels`]). A file read among `earlier_files` is not read again, and an image among `earlier`, made for the same
+    /// policies, is not converted again. Whatever else those two hold is dropped.
+    fn make(
+        links: EmbedLinks,
+        policies: fileio::ImagePolicies,
+        shown: EmbedShown,
+        mut earlier_files: FileReads,
+        earlier: MadeImages,
+    ) -> Result<Self> {
+        let (mut files, mut reads) = (FileReads::new(), ImageReads::new());
+        let mut images = shown.images;
+        let base = LinkBase::of_files(shown.path.as_deref(), shown.links_from.as_deref());
+        for g in shown.files {
+            crate::cancel::check()?;
+            let of = (g.link.path.clone(), g.key.clone());
+            let read = earlier_files.remove(&of).and_then(|read| read.ok()).or_else(|| match probe(&g, base) {
+                (Status::Ok | Status::Modified, Some(mut f)) => read_image(&mut f, &g.link, &mut reads).ok(),
+                _ => None,
+            });
+            images.extend(read.iter().filter(|(_, img)| !img.blob.is_separated()).map(|(_, img)| img.clone()));
+            files.insert(of, read.ok_or(g.link.relative));
+        }
+        crate::cancel::check()?;
+        let mut made = MadeImages::new();
+        for img in images {
+            if made_of(&made, &img).is_none() {
+                let embedded = match made_of(&earlier, &img) {
+                    Some(embedded) => embedded,
+                    None => {
+                        let (converted, note) = policies.embedded(img.clone())?;
+                        if converted.key != img.key {
+                            keep_pixels(&converted.blob);
+                        }
+                        (converted, note)
+                    }
+                };
+                made.entry(img.key.clone()).or_default().push((img, embedded));
             }
         }
-        if shown.is_empty() && files.is_empty() {
-            return None;
-        }
-        let (path, links_from) = (st.path.clone(), st.links_from.clone());
-        let (links, policies) = (self.links.clone(), fileio::ImagePolicies::of(&st.doc));
-        Some(EmbedJob { ids, links, name: String::new(), shown: shown.into_values().collect(), files, path, links_from, policies })
+        Ok(Self { links, policies, files, looked_from: (shown.path, shown.links_from), made })
     }
 
-    /// This with what a job [`Self::left_to_make`] gave read as well.
-    pub fn with(mut self, more: Self) -> Self {
-        self.files.extend(more.files);
-        self.tried.extend(more.tried);
-        self.made.extend(more.made);
-        self
+    /// What the objects show in the document of `st` as it is now: Update Links reads a changed file
+    /// again, and undoing it can show a preview again. An object that was given another link since is
+    /// left out ([`Session::still_linked`]).
+    pub fn shown_in(&self, st: &crate::DocState) -> EmbedShown {
+        let doc = with_brush_art(&st.doc);
+        let ids = self.links.left(&doc);
+        EmbedShown::of(st, &doc, groups(&st.doc, Some(&ids)).into_iter().filter(|g| g.document.is_none()).collect())
+    }
+
+    /// Whether every image and file `shown` holds was read. A file that couldn't be read counts while
+    /// it would be looked for in the same places, not once the document is saved elsewhere: the command
+    /// reports it.
+    pub fn covers(&self, shown: &EmbedShown) -> bool {
+        let same_base = self.looked_from.0 == shown.path && self.looked_from.1 == shown.links_from;
+        let read = |g: &Group| match self.files.get(&(g.link.path.clone(), g.key.clone())) {
+            Some(Ok(_)) => true,
+            Some(Err(relative)) => same_base && *relative == g.link.relative,
+            None => false,
+        };
+        shown.images.iter().all(|img| self.made(img).is_some()) && shown.files.iter().all(read)
     }
 
     /// Whether the images are as `policies` take them into a document.
@@ -4669,15 +4713,28 @@ impl EmbedRead {
         !self.policies.differ_from(policies)
     }
 
-    /// The same images as `policies` take them into a document, on any thread.
-    pub fn with_policies(self, policies: fileio::ImagePolicies) -> Result<Self> {
-        Ok(Self { made: made_by(&policies, self.made.into_values().map(|(img, _)| img))?, policies, ..self })
+    /// The images and files `shown` holds and no others, as `policies` take them into a document, on
+    /// any thread. Those read earlier are not read again; a file that couldn't be read is tried again.
+    pub fn with_shown(self, policies: fileio::ImagePolicies, shown: EmbedShown) -> Result<Self> {
+        let follows = self.follows(&policies);
+        let mut earlier = self.made;
+        if !follows {
+            earlier.clear();
+        }
+        Self::make(self.links, policies, shown, self.files, earlier)
     }
 
     /// `img` as it was made, when it is one of the images.
     fn made(&self, img: &RasterImage) -> Option<EmbeddedImage> {
-        self.made.get(&img.key).filter(|(own, _)| own.ppi == img.ppi && own.clip == img.clip).map(|(_, made)| made.clone())
+        made_of(&self.made, img)
     }
+}
+
+/// `img` as it is among `made`.
+fn made_of(made: &MadeImages, img: &RasterImage) -> Option<EmbeddedImage> {
+    let same = |own: &RasterImage| own.ppi == img.ppi && own.clip == img.clip && own.icc_left_out == img.icc_left_out;
+    let own = made.get(&img.key)?.iter().find(|(own, _)| same(own));
+    own.map(|(_, made)| made.clone())
 }
 
 /// The objects `links.embed` with `p` embeds in the document of `st`, whose art is `doc`
@@ -4714,7 +4771,7 @@ fn shown_image(d: &Document, doc: &Document, g: &Group) -> Option<RasterImage> {
     let NodeKind::Image(im) = &stored(doc, *g.ids.first()?)?.kind else { return None };
     let clip = fileio::image_clip(blob).map(|path| (path, FillRule::EvenOdd));
     let ppi = fileio::ppi::resolution(&blob.bytes);
-    Some(RasterImage { key: g.key.clone(), blob: blob.clone(), width: im.width, height: im.height, ppi, clip, note: None })
+    Some(RasterImage { key: g.key.clone(), blob: blob.clone(), width: im.width, height: im.height, ppi, clip, note: None, icc_left_out: false })
 }
 
 fn embed(s: &mut Session, p: &Value) -> Result<Value> {
@@ -4748,7 +4805,12 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     let mut hidden = vec![];
     let hides = |ids: &[NodeId], blob: &ImageBlob| -> Vec<(NodeId, Vec<[u8; 3]>)> {
         let mask = |id: &NodeId| stored(&doc, *id).and_then(Document::color_mask_of).filter(|m| !m.colors.is_empty());
-        ids.iter().filter_map(|id| Some((*id, policies.picked_colors(blob, &mask(id)?.colors)?))).collect()
+        // The policies read the colors as numbers of the pixels they change.
+        let new = |m: &ColorMask| {
+            let colors = super::mask_colors_in_numbers_of(&st.doc, blob, m).unwrap_or_else(|| m.colors.clone());
+            policies.picked_colors(blob, &colors).unwrap_or(colors)
+        };
+        ids.iter().filter_map(|id| Some((*id, new(mask(id)?)))).collect()
     };
     for g in groups(&st.doc, Some(&ids)) {
         if !previewing(&st.doc, &g.key) {
@@ -4768,12 +4830,18 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
             done.extend(g.ids);
             continue;
         }
-        // What was read ahead of the command is not read again.
-        let read = files.remove(&(g.link.path.clone(), g.key.clone())).or_else(|| match probe(&g, LinkBase::of(st)) {
-            (Status::Ok | Status::Modified, Some(mut f)) => read_image(&mut f, &g.link, &mut image_reads).ok(),
-            _ => None,
-        });
+        // What was read ahead of the command is not read again, nor is a file that couldn't be read
+        // then: it is reported missing even when it can be read by now.
+        let read = match files.remove(&(g.link.path.clone(), g.key.clone())) {
+            Some(read) => read.ok(),
+            None => match probe(&g, LinkBase::of(st)) {
+                (Status::Ok | Status::Modified, Some(mut f)) => read_image(&mut f, &g.link, &mut image_reads).ok(),
+                _ => None,
+            },
+        };
         let Some((link, img)) = read else {
+            // A file whose reading was canceled is not missing.
+            vectorcraft_doc::cancel::check()?;
             missing.extend(g.ids);
             continue;
         };
@@ -4806,10 +4874,8 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
                 for (id, colors) in hidden {
-                    if let Some(n) = d.stored_node_mut(id)
-                        && let Some(mask) = &mut n.extras_mut().color_mask
-                    {
-                        mask.colors = colors;
+                    if let Some(n) = d.stored_node_mut(id) {
+                        super::set_hidden_colors(n, colors);
                     }
                 }
                 for (old, img) in recolored {
@@ -4833,8 +4899,13 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
 /// The raster formats Unembed writes, by extension.
 const UNEMBED_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp"];
 
-/// Encoded image `bytes` re-encoded in the format of extension `ext` (JPEG without alpha).
-fn convert_image(bytes: &[u8], ext: &str) -> std::result::Result<Vec<u8>, String> {
+/// Encoded image `bytes` re-encoded in the format of extension `ext` (JPEG without alpha). The file
+/// carries the ICC profile the image embeds. GIF and BMP have no place for one, so an image with a
+/// profile is converted from it to sRGB there, and so is a gray one in JPEG, which is written in RGB.
+/// A `colorized` image keeps its numbers in every format: they are the tints of its paint.
+fn convert_image(bytes: &[u8], ext: &str, colorized: bool) -> std::result::Result<Vec<u8>, String> {
+    use craft_image_codecs::{ChannelLayout, Format, Image, SampleType};
+
     let format = match ext.to_ascii_lowercase().as_str() {
         "png" => craft_image_codecs::Format::Png,
         "jpg" | "jpeg" => craft_image_codecs::Format::Jpeg,
@@ -4849,20 +4920,62 @@ fn convert_image(bytes: &[u8], ext: &str) -> std::result::Result<Vec<u8>, String
     opts.limits.max_width = u32::MAX;
     opts.limits.max_height = u32::MAX;
     let img = vectorcraft_doc::decode::decode_stored(bytes, &opts).map_err(|e| e.to_string())?;
-    let raw = if format == craft_image_codecs::Format::Jpeg {
-        let rgb: Vec<u8> = img.to_rgba8().as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-        craft_image_codecs::Image::from_raw(
-            img.width(),
-            img.height(),
-            craft_image_codecs::ChannelLayout::Rgb,
-            craft_image_codecs::SampleType::U8,
-            rgb,
-        )
-        .map_err(|e| e.to_string())?
-    } else {
-        img
+    let (width, height) = img.dimensions();
+    let own = matches!(img.layout(), ChannelLayout::Rgb | ChannelLayout::Rgba);
+    let converts = || !colorized && vectorcraft_doc::source_icc::source_profile(img.icc.as_deref(), own).is_some();
+    let raw = match format {
+        Format::Jpeg => {
+            let icc = img.icc.clone().filter(|icc| own && vectorcraft_doc::cmyk::valid_icc(icc, *b"RGB "));
+            let rgba = if icc.is_some() || colorized { img.to_rgba8() } else { vectorcraft_doc::source_icc::shown_rgba8(&img) };
+            let rgb: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+            Image::from_raw(width, height, ChannelLayout::Rgb, SampleType::U8, rgb).map_err(|e| e.to_string())?.with_icc(icc)
+        }
+        Format::Gif | Format::Bmp if converts() => {
+            let rgba = vectorcraft_doc::source_icc::shown_rgba8(&img);
+            let px = rgba.as_chunks::<4>().0.iter();
+            let (layout, samples) = match img.layout() {
+                ChannelLayout::Gray => (ChannelLayout::Gray, px.map(|p| p[0]).collect()),
+                ChannelLayout::GrayA => (ChannelLayout::GrayA, px.flat_map(|p| [p[0], p[3]]).collect()),
+                ChannelLayout::Rgb => (ChannelLayout::Rgb, px.flat_map(|p| [p[0], p[1], p[2]]).collect()),
+                _ => (ChannelLayout::Rgba, rgba),
+            };
+            Image::from_raw(width, height, layout, SampleType::U8, samples).map_err(|e| e.to_string())?
+        }
+        _ => img,
     };
     craft_image_codecs::encode(&raw, format, &craft_image_codecs::EncodeOptions::default()).map_err(|e| e.to_string())
+}
+
+/// The colors `colors` picked from the pixels of `blob`, in sRGB, for an image whose file `written`
+/// ([`convert_image`]) holds those pixels converted from the profile `blob` embeds. `None` when the
+/// pixels keep their numbers.
+fn converted_colors(blob: &vectorcraft_doc::ImageBlob, written: &vectorcraft_doc::ImageBlob, colors: &[[u8; 3]]) -> Option<Vec<[u8; 3]>> {
+    use vectorcraft_doc::source_icc::{Scratch, rgba_in_srgb, source_profile};
+
+    if blob.is_cmyk() || blob.bytes == written.bytes {
+        return None;
+    }
+    let read = |blob: &vectorcraft_doc::ImageBlob| {
+        let (img, icc) = vectorcraft_doc::decode::decode_within(&blob.bytes, vectorcraft_doc::MAX_RASTER_ALLOC).ok().flatten()?;
+        Some((img.color().has_color(), icc))
+    };
+    let (color, icc) = read(blob)?;
+    let profile = source_profile(icc.as_deref(), color)?;
+    if read(written)?.1.is_some() {
+        return None;
+    }
+    let mut scratch = Scratch::default();
+    let shown = colors.iter().map(|&[r, g, b]| {
+        // A gray profile converts only grays.
+        if !color && (r != g || g != b) {
+            return Some([r, g, b]);
+        }
+        let mut px = [[r, g, b, 255]];
+        rgba_in_srgb(&mut px, &profile, !color, &mut scratch)?;
+        let [[r, g, b, _]] = px;
+        Some([r, g, b])
+    });
+    shown.collect()
 }
 
 /// The extension of the format embedded image `blob` is stored in (PNG for one Unembed doesn't
@@ -4872,10 +4985,10 @@ fn stored_extension(blob: &vectorcraft_doc::ImageBlob) -> &'static str {
 }
 
 /// The bytes of embedded image `blob` in the format of extension `ext`: its own bytes when it is
-/// stored in that format, else converted.
-fn unembed_bytes(blob: &vectorcraft_doc::ImageBlob, ext: &str) -> std::result::Result<Vec<u8>, String> {
+/// stored in that format, else converted ([`convert_image`]).
+fn unembed_bytes(blob: &vectorcraft_doc::ImageBlob, ext: &str, colorized: bool) -> std::result::Result<Vec<u8>, String> {
     let same = fileio::format(ext).is_some_and(|f| f.mime == blob.mime);
-    if same { Ok(blob.bytes.to_vec()) } else { convert_image(&blob.bytes, ext) }
+    if same { Ok(blob.bytes.to_vec()) } else { convert_image(&blob.bytes, ext, colorized) }
 }
 
 /// `path` with `.ext` added when it has no extension: the file Unembed writes for a `path` given.
@@ -4924,7 +5037,8 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
         Some(e) if !e.is_empty() => return Err(bad(C, format!("can't write .{e} images: use .png, .jpg, .gif, .webp, .tif or .bmp"))),
         _ => stored.to_string(),
     };
-    let bytes = unembed_bytes(blob, &ext).map_err(|e| bad(C, e))?;
+    let colorized = n.extras().colorize.is_some();
+    let bytes = unembed_bytes(blob, &ext, colorized).map_err(|e| bad(C, e))?;
     let Some(path) = path else {
         let name = n.display_name();
         let stem = Path::new(&name).file_stem().map_or_else(|| name.clone(), |s| s.to_string_lossy().into_owned());
@@ -4935,8 +5049,25 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
     let img = linked_image(&bytes, Some(&path))?;
     write_file(&path, &bytes)?;
     let link = link_info(&path, &bytes);
+    // The colors the image's mask hides, in the numbers of the file's pixels. A colorized image
+    // keeps its numbers.
+    let hidden = Document::color_mask_of(n).filter(|m| !m.colors.is_empty()).map(|m| {
+        let colors = super::mask_colors_in_numbers_of(&st.doc, blob, m).unwrap_or_else(|| m.colors.clone());
+        let converted = if colorized { None } else { converted_colors(blob, &img.blob, &colors) };
+        converted.unwrap_or(colors)
+    });
     drop(doc);
-    s.edit("Unembed", |d, _| editing_brush_art(d, |d| unembed_as(d, id, &link, img)))?;
+    s.edit("Unembed", |d, _| {
+        editing_brush_art(d, |d| {
+            unembed_as(d, id, &link, img)?;
+            if let Some(colors) = hidden
+                && let Some(n) = d.stored_node_mut(id)
+            {
+                super::set_hidden_colors(n, colors);
+            }
+            Ok(())
+        })
+    })?;
     Ok(json!({ "id": id.0, "path": path }))
 }
 
@@ -4990,7 +5121,8 @@ fn unembed_to_folder(s: &mut Session, p: &Value, ids: Option<Vec<NodeId>>) -> Re
     let wrote = embedded.iter().try_for_each(|(id, name, blob)| {
         vectorcraft_doc::cancel::check()?;
         let ext = stored_extension(blob);
-        let bytes = unembed_bytes(blob, ext).map_err(|e| bad(C, e))?;
+        // Its own format, or PNG: both keep the numbers and the profile.
+        let bytes = unembed_bytes(blob, ext, true).map_err(|e| bad(C, e))?;
         let name = format!("{}.{ext}", unembed_stem(name));
         let img = linked_image(&bytes, Some(Path::new(&dir).join(&name).to_string_lossy().as_ref()))?;
         let path = write_numbered(&dir, &name, &bytes)?;
@@ -5232,25 +5364,15 @@ impl Session {
             return None;
         }
         // `names`: the names of the files, by path.
-        let (mut shown, mut files, mut names) = (BTreeMap::new(), vec![], BTreeMap::new());
-        for g in images {
-            let (path, name) = (g.link.path.clone(), g.link.name().to_owned());
-            if previewing(&st.doc, &g.key) {
-                files.push(g);
-            } else {
-                let Some(img) = shown_image(&st.doc, &doc, &g) else { continue };
-                shown.insert(g.key, img);
-            }
-            names.insert(path, name);
-        }
+        let mut names: BTreeMap<String, String> = images.iter().map(|g| (g.link.path.clone(), g.link.name().to_owned())).collect();
         let name = match names.len() {
             0 => return None,
             1 => names.pop_first()?.1,
             n => format!("{n} images"),
         };
         let links = EmbedLinks(ids.iter().filter_map(|id| Some((*id, link_given(&doc, *id)?))).collect());
-        let (path, links_from) = (st.path.clone(), st.links_from.clone());
-        Some(EmbedJob { ids, links, name, shown: shown.into_values().collect(), files, path, links_from, policies })
+        let shown = EmbedShown::of(st, &doc, images);
+        Some(EmbedJob { ids, links, name, shown, policies })
     }
 
     /// The objects `links.embed` with `p` embeds in the active document as it is now. `None` when the
@@ -5270,8 +5392,9 @@ impl Session {
     }
 
     /// Give the next `links.embed` the images an [`EmbedJob`] read, which it then neither reads nor
-    /// converts again while the color settings are those they were made for. `None` drops what was
-    /// given and not used.
+    /// converts again while the color settings are those they were made for. It reports the files the
+    /// job couldn't read missing, without looking for them again. `None` drops what was given and not
+    /// used.
     pub fn hand_in_embed(&mut self, read: Option<EmbedRead>) {
         self.embed_hand_off = read;
     }
@@ -5418,6 +5541,51 @@ mod tests {
 
     use super::*;
     use crate::tests::links::{Folder, RED, png, write};
+
+    /// Unembed keeps an image's RGB profile in the formats that hold one, and writes the colors the
+    /// image shows, in sRGB, in the ones that don't.
+    #[test]
+    fn unembed_keeps_the_profile_or_the_colors_it_shows() {
+        use craft_image_codecs::{ChannelLayout, Format, Image, encode};
+        use vectorcraft_color::cms;
+        let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        let numbers = [200u8, 40, 90, 255].repeat(64);
+        let img = Image::from_u8(8, 8, ChannelLayout::Rgba, numbers.clone()).unwrap().with_icc(Some(icc.clone()));
+        let shown = vectorcraft_doc::source_icc::shown_rgba8(&img);
+        assert!(shown[0].abs_diff(numbers[0]) > 8 || shown[1].abs_diff(numbers[1]) > 8 || shown[2].abs_diff(numbers[2]) > 8, "{:?}", &shown[..4]);
+        let source = encode(&img, Format::Png, &Default::default()).unwrap();
+        let written = |ext: &str| craft_image_codecs::decode(&convert_image(&source, ext, false).unwrap()).unwrap();
+        for ext in ["png", "tif", "webp", "jpg"] {
+            let out = written(ext);
+            assert_eq!(out.icc.as_deref(), Some(&icc[..]), "{ext}");
+            for (got, want) in out.to_rgba8().iter().zip(&numbers) {
+                assert!(got.abs_diff(*want) <= 4, "{ext}: {got} != {want}");
+            }
+        }
+        for ext in ["gif", "bmp"] {
+            let out = written(ext);
+            assert_eq!(out.icc, None, "{ext}");
+            for (got, want) in out.to_rgba8().iter().zip(&shown) {
+                assert!(got.abs_diff(*want) <= 4, "{ext}: {got} != {want}");
+            }
+        }
+    }
+
+    /// Unembed to BMP keeps the channels of the image it converts, and a colorized image keeps its
+    /// numbers, the tints of its paint.
+    #[test]
+    fn unembed_keeps_the_layout_and_a_colorized_images_numbers() {
+        use craft_image_codecs::{ChannelLayout, Format, Image, encode};
+        use vectorcraft_color::cms;
+        let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        let img = Image::from_u8(8, 8, ChannelLayout::Rgb, [200u8, 40, 90].repeat(64)).unwrap().with_icc(Some(icc));
+        let source = encode(&img, Format::Png, &Default::default()).unwrap();
+        let [converted, kept] =
+            [false, true].map(|colorized| craft_image_codecs::decode(&convert_image(&source, "bmp", colorized).unwrap()).unwrap());
+        assert_eq!(converted.layout(), ChannelLayout::Rgb);
+        assert!(converted.to_rgba8()[0].abs_diff(200) > 4, "{:?}", &converted.to_rgba8()[..4]);
+        assert_eq!(kept.to_rgba8()[..4], [200, 40, 90, 255]);
+    }
 
     #[test]
     fn link_times_are_trusted_only_after_the_settle_interval() {

@@ -245,9 +245,10 @@ pub(crate) struct Saves {
     /// another document: [`after_ui`] asks for a frame once it no longer has to.
     #[cfg(not(target_arch = "wasm32"))]
     held: bool,
-    /// Tests: when set, the next save in place whose start returned an answer waits in `ready`
-    /// for the next pass, so the test sees the save pending even when it answers synchronously.
-    /// Each save in place clears it.
+    /// Tests: when set, the next save in place whose start returned an answer, or the next save
+    /// whose pick names the document's own file and returned one, waits in `ready` for the next
+    /// pass, so the test sees the save pending even when it answers synchronously. Each such save
+    /// clears it.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) hold_answers: bool,
     /// Tests: with `hold_answers`, require the next in-place comparison to answer on a worker.
@@ -385,6 +386,25 @@ impl Saves {
         };
         self.answers += u64::from(woke);
         woke
+    }
+
+    /// The first `step` of a save over document `uid`'s own file, from its start or from the pick that named the file. With
+    /// `hold_answers`, an answer that came with it waits in `ready` as one that comes later does, and the step is
+    /// [`SaveStep::Picking`].
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn hold_answer(&mut self, uid: u64, step: SaveStep<SaveKey>) -> SaveStep<SaveKey> {
+        let hold = std::mem::take(&mut self.hold_answers);
+        let claimed = std::mem::take(&mut self.held_from_thread);
+        if matches!(step, SaveStep::Picking) {
+            return step;
+        }
+        let woke = self.take_comparison_wake(&step);
+        assert!(!hold || !claimed || woke, "held_from_thread is set, but the save answered without a comparison thread's wake");
+        if !hold {
+            return step;
+        }
+        self.ready.insert(uid, step);
+        SaveStep::Picking
     }
 
     /// Document `uid`'s flow compares its file at `path` before it writes or asks, since `started`.
@@ -884,14 +904,25 @@ fn next_step(app: &mut VectorcraftApp, uid: u64) -> Option<SaveStep<SaveKey>> {
             }
         };
     }
-    let Saves { flows, watch, checks, done, .. } = &mut app.saves;
+    let Saves { flows, watch, .. } = &mut app.saves;
     let step = flows.get_mut(&uid)?.take_pick(app.host.files(), watch)?;
+    let own = app.session.documents().iter().find(|d| d.uid == uid).and_then(|d| d.path.as_deref());
+    #[cfg(test)]
+    let step = {
+        // A pick of another file compares nothing.
+        let names_own = match &step {
+            SaveStep::Picking | SaveStep::AskChangedOnDisk { .. } => true,
+            SaveStep::Write { path, .. } => own.map(Path::new) == Some(path.as_path()),
+            _ => false,
+        };
+        if names_own && !app.saves.checks.contains_key(&uid) { app.saves.hold_answer(uid, step) } else { step }
+    };
+    let Saves { checks, done, .. } = &mut app.saves;
     if !checks.contains_key(&uid)
         && matches!(step, SaveStep::Picking | SaveStep::AskChangedOnDisk { .. })
         && let Some(done) = done.get_mut(&uid)
     {
         // The pick named the document's own file, whose comparison starts or answers with this pick.
-        let own = app.session.documents().iter().find(|d| d.uid == uid).and_then(|d| d.path.as_deref());
         done.compared_stamp = own.and_then(|p| FileStamp::at(Path::new(p)));
     }
     if matches!(step, SaveStep::Picking) {
@@ -903,9 +934,8 @@ fn next_step(app: &mut VectorcraftApp, uid: u64) -> Option<SaveStep<SaveKey>> {
     } else {
         let checking = app.saves.checks.remove(&uid).is_some();
         #[cfg(test)]
-        {
-            let woke = app.saves.take_comparison_wake(&step);
-            assert!(!checking || woke, "the save comparison stopped without waking the window");
+        if checking {
+            assert!(app.saves.take_comparison_wake(&step), "the save comparison stopped without waking the window");
         }
         #[cfg(not(test))]
         let _ = checking;
@@ -1125,15 +1155,7 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
     }
     #[cfg(test)]
     if compares {
-        let hold = std::mem::take(&mut app.saves.hold_answers);
-        let claimed = std::mem::take(&mut app.saves.held_from_thread);
-        if !matches!(step, SaveStep::Picking) {
-            let woke = app.saves.take_comparison_wake(&step);
-            assert!(!hold || !claimed || woke, "held_from_thread is set, but the save answered without a comparison thread's wake");
-            if hold {
-                app.saves.ready.insert(uid, std::mem::replace(&mut step, SaveStep::Picking));
-            }
-        }
+        step = app.saves.hold_answer(uid, step);
     }
     let then = app.saves.done.remove(&uid).and_then(|d| d.then);
     let done = SaveDone {
@@ -1840,7 +1862,7 @@ pub(super) fn save_current_in(app: &mut VectorcraftApp, p: &Value, _folder: Opti
 
 /// File → Save, Save As…, Save a Copy…, Save as Template… and the options dialogs' OK. `p` is the
 /// engine command's `{path?, format?, options?, svg?}`. Save in a document opened from a library
-/// graphic puts the art back into the library ([`fileio::saves_library_graphic`]).
+/// graphic or text item puts it back into the library ([`fileio::saves_library_graphic`]).
 ///
 /// When no path is known, desktop asks with a save panel (one file type per save format, or one
 /// per template format for Save as Template) and the web opens the Save As dialog (file name and
@@ -1856,8 +1878,8 @@ pub fn save(app: &mut VectorcraftApp, mode: SaveMode, p: &Value, ask_options: bo
     save_suggesting(app, mode, p, ask_options, None)
 }
 
-/// Puts the active document's art back into the library graphic it was opened from, without a file
-/// or a dialog.
+/// Puts the active document's art or text back into the library item it was opened from, without a
+/// file or a dialog.
 fn save_library_graphic(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let r = app.run("document.save", p.clone())?;
     let name = r["name"].as_str().unwrap_or_default();

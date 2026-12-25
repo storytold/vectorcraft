@@ -288,7 +288,8 @@ fn read(name: &str, bytes: &[u8], path: Option<&str>, plugin: &Plugin, p: &Value
     })?;
     let mut doc = Document::new(1.0, 1.0);
     let layer = doc.layers.first().map(|l| l.id);
-    let admit = |fx: &[vectorcraft_doc::Effect], n: &vectorcraft_doc::Node| crate::cmd::plugin::admit_effects_for(cmd, fx, n);
+    let art = crate::cmd::plugin::MappedArt::default();
+    let admit = |d: &Document, fx: &[vectorcraft_doc::Effect], n: &vectorcraft_doc::Node| crate::cmd::plugin::admit_effects(cmd, &art, d, fx, n);
     let mut warnings = Vec::new();
     let (ids, artboards) = if imported.paths_only() {
         let paths = imported.objects.into_iter().filter_map(|o| if let ImportObject::Path(o) = o { Some(o) } else { None }).collect();
@@ -337,6 +338,7 @@ pub(super) fn load(name: &str, bytes: &[u8], path: Option<&str>, plugin: &Plugin
         restored: false,
         converted: false,
         preview_only: false,
+        eps_preview: false,
         editing_data: false,
         editor_copy: false,
         text_as: vectorcraft_pdf::TextAs::default(),
@@ -344,6 +346,7 @@ pub(super) fn load(name: &str, bytes: &[u8], path: Option<&str>, plugin: &Plugin
         native_has_preview: false,
         svg_physical_size: false,
         native_editable_eps: false,
+        icc_left_out: false,
         svg_placeholders: vec![],
     })
 }

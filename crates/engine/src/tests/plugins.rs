@@ -408,6 +408,39 @@ fn a_plugin_command_returns_its_run_s_notice() {
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
+/// A batch step that runs a command of a plug-in an earlier step installs is refused with params that
+/// are not an object before the plug-in is installed, and so is a batch's preview that names such a
+/// command. While the plug-in is not installed, the command with an object or null params is unknown,
+/// and so is a command id that is not a plug-in's, whatever its params are.
+#[test]
+fn a_batch_checks_the_params_of_a_command_whose_plugin_it_installs() {
+    let mut s = session();
+    let id = "test.engine.batch.params";
+    let commands = r#"[{"id":"count","label":"Count"}]"#;
+    let wasm = wat::parse_str(tpl::returning(&with_commands(id, "filter", commands), r#"{"objects":[]}"#)).unwrap();
+    let install = json!({"command": "plugin.install", "params": {"dataBase64": vectorcraft_format::base64_encode(&wasm)}});
+    let count = crate::cmd::plugin::command_id(id, "count");
+    let step = |params: &Value| json!({"command": count, "params": params});
+    for (params, got) in [(json!([]), "an array"), (json!("all"), "a string"), (json!(1), "a number"), (json!(true), "true or false")] {
+        let refused = format!("invalid parameters for `{count}`: the params must be an object, not {got}");
+        for batch in [
+            json!({"commands": [install, step(&params)]}),
+            json!({"commands": [install], "discard": true, "preview": step(&params)}),
+            json!({"commands": [install], "discard": true, "preview": {"command": "command.batch", "params": {"commands": [install, step(&params)]}}}),
+        ] {
+            assert_eq!(s.execute("command.batch", &batch).unwrap_err().to_string(), refused, "{batch}");
+            assert!(vectorcraft_plugins::registry::get(id).is_none(), "nothing is installed: {batch}");
+        }
+    }
+    for (command, params) in [(count.as_str(), json!({})), (count.as_str(), json!(null)), ("nope", json!([]))] {
+        let error = s.execute("command.batch", &json!({"commands": [{"command": command, "params": params}]})).unwrap_err().to_string();
+        assert!(error.contains(&format!("unknown command `{command}`")), "{error}");
+    }
+    let ran = run(&mut s, "command.batch", json!({"commands": [install, step(&json!({}))]}));
+    assert_eq!(ran["results"][1]["command"], "count", "{ran}");
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
 #[test]
 fn live_effect_plugins_reshape_editable_art_and_expand() {
     let mut s = session();
@@ -2070,6 +2103,114 @@ fn filters_set_effects_and_stroke_styles() {
         assert!(e.contains("objects[0].effects") && e.contains(why), "{name}: {e}");
         assert_eq!(s.doc().unwrap().doc, before, "{name}");
     }
+}
+
+/// Adds symbol `name` to the active document: a black triangle, or with `anchors` a path of that
+/// many anchors that paints nothing.
+fn add_symbol(s: &mut Session, name: &str, anchors: Option<usize>) {
+    use vectorcraft_doc::{Appearance, Symbol};
+    s.edit("Set up", |d, _| {
+        let path = match anchors {
+            Some(n) => PathData::single(SubPath::polyline(&(0..n).map(|i| Point::new((i % 100) as f64, (i % 7) as f64)).collect::<Vec<_>>(), false)),
+            None => triangle(),
+        };
+        let mut art = vectorcraft_doc::Node::path(d.alloc_id(), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0));
+        if anchors.is_some() {
+            art.appearance.items.clear();
+        }
+        d.symbols.push(Symbol { name: name.into(), art: std::sync::Arc::new(art), dynamic: false });
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// The symbols that the graphics and Map Art of a filter's 3D effect name are looked up in the
+/// document, as `effect.apply` looks them up: one it has is taken, one it lacks is refused with the
+/// same reason and changes nothing. An object whose 3D effect already names a symbol that is gone
+/// keeps it when a filter changes the effect.
+#[test]
+fn a_filters_3d_graphics_name_symbols_of_the_document() {
+    let mut s = session();
+    let id = rect(&mut s, 10.0, "#ff0000");
+    add_symbol(&mut s, "Mark", None);
+    let filter = |s: &mut Session, name: &str, effect: Value| {
+        let out = json!({"objects": [{"id": id.0, "effects": [effect]}]}).to_string();
+        install_wat(s, &tpl::returning(&tpl::manifest(name, "filter", "{}"), &out));
+        s.execute("plugin.run", &json!({"id": name, "ids": [id.0]}))
+    };
+    let before = s.doc().unwrap().doc.clone();
+    for (i, (effect, params)) in [
+        ("threeD.extrude", json!({"graphics": [{"symbol": "Mark"}, {"symbol": "Gone"}]})),
+        ("threeD.revolve", json!({"graphics": [{"symbol": "Gone"}]})),
+        ("threeD.classicExtrude", json!({"mapArt": [{"surface": 1, "symbol": "Gone"}]})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let menu = s.execute("effect.apply", &json!({"ids": [id.0], "effect": effect, "item": null, "params": params})).unwrap_err().to_string();
+        assert!(menu.contains("no symbol named `Gone`"), "{effect}: {menu}");
+        let e = filter(&mut s, &format!("test.engine.gone3d{i}"), json!({"id": effect, "params": params})).unwrap_err().to_string();
+        assert!(e.contains("objects[0].effects") && e.contains("no symbol named `Gone`"), "{effect}: {e}");
+        assert_eq!(s.doc().unwrap().doc, before, "{effect}");
+    }
+    let maps = json!({"mapArt": [{"surface": 1, "symbol": "Mark"}]});
+    filter(&mut s, "test.engine.mapart", json!({"id": "threeD.classicExtrude", "params": maps})).unwrap();
+    assert_eq!(node(&s, id).appearance.effects[0].params["mapArt"][0]["symbol"], "Mark");
+    let graphics = json!([{"symbol": "Mark", "face": "front", "x": 0.0, "y": 0.0, "scale": 100.0, "rotation": 0.0}]);
+    filter(&mut s, "test.engine.graphics", json!({"id": "threeD.extrude", "params": {"depth": 10, "graphics": graphics}})).unwrap();
+    assert_eq!(node(&s, id).appearance.effects[0].params["graphics"], graphics);
+    // The symbol goes, and a filter makes the solid deeper.
+    s.edit("Set up", |d, _| {
+        d.symbols.clear();
+        Ok(())
+    })
+    .unwrap();
+    filter(&mut s, "test.engine.deeper", json!({"id": "threeD.extrude", "params": {"depth": 20, "graphics": graphics}})).unwrap();
+    let kept = &node(&s, id).appearance.effects[0];
+    assert_eq!((kept.params["depth"].as_f64(), &kept.params["graphics"]), (Some(20.0), &graphics));
+    // A filter given that object may copy it, and one given an object without it can't name it.
+    let plain = rect(&mut s, 50.0, "#ff0000");
+    let copying = |s: &mut Session, name: &str, given: NodeId| {
+        let copy = json!({"path": triangle(), "effects": [{"id": "threeD.extrude", "params": {"graphics": graphics}}]});
+        let out = json!({"objects": [{"id": given.0}, copy]}).to_string();
+        install_wat(s, &tpl::returning(&tpl::manifest(name, "filter", "{}"), &out));
+        s.execute("plugin.run", &json!({"id": name, "ids": [given.0]}))
+    };
+    let before = s.doc().unwrap().doc.clone();
+    let e = copying(&mut s, "test.engine.other", plain).unwrap_err().to_string();
+    assert!(e.contains("objects[1].effects") && e.contains("no symbol named `Mark`"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    let made = copying(&mut s, "test.engine.copies", id).unwrap();
+    let copy = NodeId(made["ids"][1].as_u64().unwrap());
+    assert_eq!(node(&s, copy).appearance.effects[0].params["graphics"], graphics);
+}
+
+/// The 3D effects of one output map a limited amount of symbol art together: eight objects that
+/// each map a symbol of 600,000 anchors are refused, and one alone is taken, as `effect.apply` takes
+/// it. Hidden, all are taken: a hidden effect's art is not read.
+#[test]
+fn a_filters_3d_effects_map_a_limited_amount_of_symbol_art() {
+    let mut s = session();
+    let ids: Vec<NodeId> = (0..8).map(|i| rect(&mut s, 10.0 + 40.0 * f64::from(i), "#ff0000")).collect();
+    add_symbol(&mut s, "Long", Some(600_000));
+    let filter = |s: &mut Session, name: &str, ids: &[NodeId], visible: bool| {
+        let effects = json!([{"id": "threeD.extrude", "params": {"graphics": [{"symbol": "Long"}]}, "visible": visible}]);
+        let objects: Vec<Value> = ids.iter().map(|id| json!({"id": id.0, "effects": effects})).collect();
+        install_wat(s, &tpl::returning(&tpl::manifest(name, "filter", "{}"), &json!({"objects": objects}).to_string()));
+        s.execute("plugin.run", &json!({"id": name, "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()}))
+    };
+    let before = s.doc().unwrap().doc.clone();
+    let e = filter(&mut s, "test.engine.longall", &ids, true).unwrap_err().to_string();
+    assert!(e.contains("].effects") && e.contains("too much symbol art"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    filter(&mut s, "test.engine.longhidden", &ids, false).unwrap();
+    assert_eq!(ids.iter().filter(|id| !node(&s, **id).appearance.effects[0].visible).count(), ids.len());
+    run(&mut s, "edit.undo", json!({}));
+    filter(&mut s, "test.engine.longone", &ids[..1], true).unwrap();
+    assert_eq!(node(&s, ids[0]).appearance.effects[0].params["graphics"][0]["symbol"], "Long");
+    let params = json!({"graphics": [{"symbol": "Long"}]});
+    run(&mut s, "effect.apply", json!({"ids": [ids[1].0], "effect": "threeD.extrude", "item": null, "params": params}));
+    assert_eq!(node(&s, ids[1]).appearance.effects[0].params["graphics"][0]["symbol"], "Long");
 }
 
 /// A filter keeps data with the document: it writes it with `documentData` in the same undo step as

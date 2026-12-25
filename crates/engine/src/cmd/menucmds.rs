@@ -1045,7 +1045,7 @@ pub(crate) fn rasterize_art(
         let nearest = pixels.round();
         let error = 8.0 * f64::EPSILON * (lo.abs() + hi.abs()) * scale;
         let pixels = if (pixels - nearest).abs() <= error { nearest } else { pixels };
-        pixels.ceil().max(1.0)
+        vectorcraft_render::effects::Rasterize::whole_pixels(pixels)
     };
     let region = Rect::new(b.x0, b.y0, b.x0 + px(b.x0, b.x1) / scale, b.y0 + px(b.y0, b.y1) / scale);
     // Create Clipping Mask: the image is clipped to the art's outline with its geometry effects

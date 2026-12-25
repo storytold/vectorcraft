@@ -44,11 +44,11 @@ fn painted_stops(a: &Appearance) -> usize {
 /// of `n` holds ([`copy_weight`]), without the gradient stops in the fills and strokes of `n` and its subpaths. Those don't
 /// count where `n` itself is read either, and the writer of the editing data counts a clipping path's fill without them.
 /// The stops in the art of its opacity mask count. The object tags of `n` itself don't, for the fill doesn't take them; those
-/// of its subpaths, which the fill's subpaths keep, do.
-pub(super) fn fill_weight(n: &Node) -> usize {
+/// of its subpaths, which the fill's subpaths keep, do. `beside`: as in [`copy_weight`].
+pub(super) fn fill_weight(n: &Node, beside: &dyn Fn(NodeId) -> usize) -> usize {
     let mut own = held_extras(n);
     n.walk(&mut |p| own = own.saturating_add(painted_stops(&p.appearance)));
-    copy_weight(n, 1).saturating_sub(own)
+    copy_weight(n, 1, beside).saturating_sub(own)
 }
 
 /// What a copy of `art` holds: its objects and those of their opacity masks, what each holds of its own ([`held`]: the points
@@ -56,8 +56,9 @@ pub(super) fn fill_weight(n: &Node) -> usize {
 /// [`held`] counts, its characters, paragraph styles and tab stops. The stops of gradients in fills and strokes, type's and
 /// its frames' included, count too: a copy unlinks its paints from their swatches ([`Reader::reid`]), which copies them. The
 /// story of linked type is laid out again through its `areas` frames in every copy: its characters count once for each. So
-/// does the opacity mask that its frames share, whose art is read once.
-pub(super) fn copy_weight(art: &Node, areas: usize) -> usize {
+/// does the opacity mask that its frames share, whose art is read once. For each object, what `beside` says the reader keeps
+/// beside it and copies with it counts too.
+pub(super) fn copy_weight(art: &Node, areas: usize, beside: &dyn Fn(NodeId) -> usize) -> usize {
     let mut weight = 0usize;
     let mut masks: std::collections::HashMap<*const Node, usize> = Default::default();
     art.walk(&mut |n| {
@@ -72,8 +73,8 @@ pub(super) fn copy_weight(art: &Node, areas: usize) -> usize {
             _ => 0,
         }
         .saturating_add(painted_stops(&n.appearance));
-        let masked = n.extras().mask.as_ref().map_or(0, |m| *masks.entry(Arc::as_ptr(&m.art)).or_insert_with(|| copy_weight(&m.art, 1)));
-        weight = weight.saturating_add(1).saturating_add(held(n)).saturating_add(story).saturating_add(masked);
+        let masked = n.extras().mask.as_ref().map_or(0, |m| *masks.entry(Arc::as_ptr(&m.art)).or_insert_with(|| copy_weight(&m.art, 1, beside)));
+        weight = [1, held(n), story, beside(n.id), masked].into_iter().fold(weight, usize::saturating_add);
     });
     weight
 }
@@ -199,7 +200,7 @@ impl Reader<'_> {
             f.clips.append(&mut clips);
         }
         let areas = if linked { mask.children().map_or(1, Vec::len) } else { 1 };
-        let weight = copy_weight(&mask, areas);
+        let weight = self.copy_weight(&mask, areas);
         if let Some(m) = self.multi_mask.as_mut() {
             m.linked = linked;
             m.weight = weight;
@@ -291,10 +292,11 @@ impl Reader<'_> {
         if !kids.is_empty() {
             self.count_copies(weight.saturating_add(1))?;
             // The copy is made once its weight is known to fit.
-            let Some(mask) = self.multi_mask.as_ref().and_then(|m| m.mask.clone()) else {
+            let Some(read) = self.multi_mask.as_ref().and_then(|m| m.mask.clone()) else {
                 return Err("a multi-layer mask's operators are out of order".into());
             };
-            let mask = self.mask_copy(mask);
+            let mask = self.mask_copy(read.clone());
+            self.copy_slots(&read, &mask);
             if linked && let Some(frames) = mask.children() {
                 let thread: Vec<NodeId> = frames.iter().rev().map(|n| n.id).collect();
                 if let [first, ..] = thread.as_slice() {
@@ -346,6 +348,11 @@ mod tests {
     use vectorcraft_color::{Color, Gradient, GradientPaint};
     use vectorcraft_doc::live::{GradientMesh, MeshPoint};
     use vectorcraft_doc::{OpacityMask, TextObject};
+
+    /// [`super::copy_weight`] of art with nothing kept beside it.
+    fn copy_weight(art: &Node, areas: usize) -> usize {
+        super::copy_weight(art, areas, &|_| 0)
+    }
 
     /// A gradient mesh of six points.
     fn mesh(id: u64) -> Node {

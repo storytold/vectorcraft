@@ -9,7 +9,7 @@ use super::paint::{StrokePlan, has_raster, pixel_gradient};
 use super::text::OUTLINE_TOLERANCE;
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Document, FillRule, FilterContext, HashMap, ImageTag, KnockoutMark, Node, NodeKind, Paint, PathData,
-    Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, blend_css, css, fmt_num, stroke,
+    PatternNesting, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, blend_css, css, fmt_num, stroke,
 };
 
 #[cfg(test)]
@@ -17,14 +17,18 @@ thread_local! {
     static ART_PATH_FORMATS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Nodes inspected for strokes in nested symbol art on this thread.
     static NESTED_STROKE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Objects [`Writer::blends_in`] looked at on this thread.
+    static BLEND_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A symbol's definitions and the instance transforms that can `<use>` them.
 pub(super) struct SymbolDef {
     reuse: Reuse,
     nested_strokes: NestedStrokes,
-    /// The regular definition and, when needed, one that retains clear bounds for live filters.
-    written: [Option<WrittenSymbol>; 2],
+    /// The regular definitions and, when needed, those that retain clear bounds for live filters.
+    /// Each list has one for every nesting of the patterns around an instance that the others don't
+    /// serve ([`PatternNesting::serves`]).
+    written: [Vec<WrittenSymbol>; 2],
 }
 
 struct WrittenSymbol {
@@ -33,6 +37,7 @@ struct WrittenSymbol {
     /// The objects in the placed art of the 9-slice instances in the def (see
     /// [`Writer::symbol_nodes`]), charged again for each `<use>` of it.
     nodes: u64,
+    nesting: PatternNesting,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -167,6 +172,14 @@ fn item_paints(i: &AppearanceItem) -> bool {
         AppearanceItem::Fill(f) => f.visible && !f.paint.is_none(),
         AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.width > 0.0,
     }
+}
+
+/// Can a fill or stroke of `n`, or inline art of its type, blend with the art below it? Brush art
+/// and inline art count as if they had a blend mode.
+fn blends_inside(n: &Node) -> bool {
+    let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
+    matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
+        || node_appearances(n).any(|ap| ap.items.iter().any(|i| item_paints(i) && (i.blend() != BlendMode::Normal || brushed(i))))
 }
 
 #[derive(Default)]
@@ -495,6 +508,117 @@ const MAX_KNOCKOUT_FILTERS: usize = 8;
 const KNOCKOUT_LEVELS: &str =
     "knockout groups whose elements have many different opacities hide too much of the art under their partly transparent elements";
 
+/// What SVG loses of a knockout group with blend modes that it isolates.
+const KNOCKOUT_BLENDS: &str = "blend modes inside some knockout groups do not blend with the art below the group";
+
+/// What SVG loses of an object with an opacity mask and more than one paint or member, some of which
+/// blend: SVG isolates it.
+const MASK_BLENDS: &str = "blend modes inside some objects with an opacity mask do not blend with the art below the object";
+
+/// The blend modes in an object that reach the art below it ([`Writer::blends_in`]).
+#[derive(Clone, Copy)]
+pub(super) struct BlendsInside {
+    /// Whether there are any ([`Node::blends_through`]).
+    any: bool,
+    /// Whether the file has any, those on paths that paint nothing too: import looks for blend modes
+    /// in the file, painted or not. `any` is never set without it.
+    written: bool,
+    /// The one that all the paint in the object blends with: drawing the object with it, and
+    /// without it inside, looks the same.
+    sole: Option<BlendMode>,
+    /// Whether one of them is in a knockout group in the object.
+    knockout: bool,
+    /// Whether one of them is in an object with an opacity mask in the object.
+    masked: bool,
+}
+
+/// An object to write in a group that SVG isolates, such as a `<g mask>` ([`Writer::lifted`]).
+struct Lifted {
+    node: Node,
+    /// The blend mode the group takes over from the object.
+    blend: BlendMode,
+    /// Whether a blend mode left inside `node` reaches the art below it on the canvas.
+    lost: bool,
+    /// Whether the group gets the [`MIXES`] attribute: the file has a blend mode inside `node`, and
+    /// `node` isn't set to isolate it.
+    mixes: bool,
+}
+
+/// Whether `n` is written as a knockout group, inside a knockout group when `enclosing`: it is one,
+/// or it is a live object whose expanded art is.
+fn written_as_knockout(n: &Node, enclosing: bool) -> bool {
+    n.knocks_out(enclosing) || (vectorcraft_doc::live::is_live(n) && n.knockout.resolve(enclosing))
+}
+
+/// Whether SVG isolates `n` for its opacity, blend mode, clipping path or raster effects.
+fn svg_isolates(n: &Node) -> bool {
+    let clips = matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. });
+    clips || n.opacity < 1.0 || n.blend != BlendMode::Normal || has_raster(&n.appearance.effects)
+}
+
+/// Whether `n` paints nothing in the file whatever is around it: it is hidden, a guide or a template
+/// layer, or a path or compound path without a visible effect whose fills and strokes paint nothing,
+/// such as a stroke of zero width.
+pub(super) fn paints_nothing(n: &Node) -> bool {
+    !n.visible
+        || n.is_guide()
+        || match n.kind {
+            NodeKind::Layer { template, .. } => template,
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+                !n.appearance.items.iter().any(item_paints) && !n.appearance.effects.iter().any(|e| e.visible)
+            }
+            _ => false,
+        }
+}
+
+/// The one member that group or layer `n` paints, when it paints nothing else.
+fn sole_member(n: &Node) -> Option<usize> {
+    let (children, clip) = match &n.kind {
+        NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, template: false, .. } => (children, *clip),
+        _ => return None,
+    };
+    if n.appearance.items.iter().any(item_paints) || n.appearance.effects.iter().any(|e| e.visible) {
+        return None;
+    }
+    let mut shown = children.iter().enumerate().skip(usize::from(clip)).filter(|(_, c)| !paints_nothing(c));
+    let (sole, _) = shown.next()?;
+    if shown.next().is_some() {
+        return None;
+    }
+    if clip {
+        let paint = children.first()?.clip_paint();
+        if paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() {
+            return None;
+        }
+    }
+    Some(sole)
+}
+
+/// Whether group or layer `n` paints one member ([`sole_member`]) that has nothing below it: `n` has
+/// nothing below it (`isolated`), or is itself set to isolate blending.
+fn member_over_nothing(n: &Node, isolated: bool) -> bool {
+    (isolated || n.isolate) && sole_member(n).is_some()
+}
+
+/// Takes the blend mode [`BlendsInside::sole`] out of `n`.
+fn take_sole_blend(n: &mut Node) {
+    if let Some(i) = sole_member(n) {
+        let Some(c) = n.children_mut().and_then(|children| children.get_mut(i)) else { return };
+        let c = Arc::make_mut(c);
+        if c.blend == BlendMode::Normal {
+            return take_sole_blend(c);
+        }
+        c.blend = BlendMode::Normal;
+        return;
+    }
+    for i in n.appearance.items.iter_mut().filter(|i| item_paints(i)) {
+        match i {
+            AppearanceItem::Fill(f) => f.blend = BlendMode::Normal,
+            AppearanceItem::Stroke(s) => s.blend = BlendMode::Normal,
+        }
+    }
+}
+
 /// The steps of the table that maps a knockout shape's alpha to what its mask hides
 /// ([`Writer::knockout_filter`]), a divisor of the 255 steps of 8-bit alpha.
 const KNOCKOUT_TABLE_STEPS: u32 = 51;
@@ -514,6 +638,15 @@ struct KnockoutPlan {
     below: Vec<(usize, KnockoutMask)>,
 }
 
+/// How a knockout group whose elements blend with the art below it is written
+/// ([`Writer::blending_knockout`]).
+struct BlendingKnockout {
+    plan: KnockoutPlan,
+    /// How each element that blends is written when SVG isolates it: in its own mask's group, or with
+    /// the blend mode on the element itself when it is in none.
+    lifted: Vec<Option<Lifted>>,
+}
+
 pub(super) const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
 
 /// The least region of a mask or filter over art whose painted box can't be told.
@@ -527,9 +660,10 @@ const MAX_REACH_DEPTH: u32 = 64;
 pub(super) const MASK: &str = "maskUnits=\"userSpaceOnUse\" color-interpolation=\"sRGB\"";
 
 /// Attribute of an exported mask listing the options of an opacity mask that differ from the
-/// defaults (clipping, not inverted): `noclip`, `invert`. `knockout` marks a mask that hides one or
-/// more elements of a knockout group below the elements above them. Import leaves it out of a group
-/// marked with [`super::KNOCKOUT`], unless another app changed the file
+/// defaults (clipping, not inverted): `noclip`, `invert`. `isolated` says that the art is in a group
+/// that keeps it from blending with the rectangle that stands for those options. `knockout` marks a
+/// mask that hides one or more elements of a knockout group below the elements above them. Import
+/// leaves it out of a group marked with [`super::KNOCKOUT`], unless another app changed the file
 /// ([`super::knockouts_intact`]).
 pub(crate) const MASK_FLAGS: &str = "data-vectorcraft-mask";
 
@@ -988,9 +1122,9 @@ impl Writer<'_> {
                         }
                         (WrittenShape::Fill(outlines), _) => {
                             self.note_sources(&s.paint, &s.source_inks);
-                            let paint = self.paint(&paint_stroke.paint, paint_box);
+                            let (paint, opacity) = self.paint_at_opacity(&paint_stroke.paint, paint_box, s.opacity);
                             let ds: Vec<String> = outlines.iter().map(|o| self.path_d(&PathData::from_bezpath(o), xf)).collect();
-                            let opacity = (s.opacity < 1.0).then(|| fmt_num(s.opacity as f64, 3));
+                            let opacity = (opacity < 1.0).then(|| fmt_num(f64::from(opacity), 3));
                             if let [one] = &ds[..] {
                                 p.push(("fill", paint));
                                 p.extend(opacity.map(|o| ("fill-opacity", o)));
@@ -1051,18 +1185,21 @@ impl Writer<'_> {
 
     /// An object with an opacity mask: `<g mask="url(#…)">` around the unmasked object. The mask
     /// art goes in `<defs>`; no-clip adds a white backdrop and invert a colour-inverting filter.
-    fn masked(&mut self, n: &Node, m: &OpacityMask) {
+    /// `isolated`: `n` has nothing below it ([`Writer::wrapped`]).
+    fn masked(&mut self, n: &Node, m: &OpacityMask, isolated: bool) {
         if self.tiny() {
             self.warn(TINY_MASKS);
             let mut bare = n.clone();
             bare.extras_mut().mask = None;
             return self.node_body(&bare);
         }
-        let mut bare = n.clone();
+        // A `<g mask>` isolates what is in it from the art below: the blend mode of the object, or the
+        // one that all its paint has, goes on it.
+        let Lifted { node: mut bare, blend, lost, mixes } = self.lifted(n);
+        if lost && !isolated && !self.over_nothing() {
+            self.warn_blends(MASK_BLENDS);
+        }
         bare.extras_mut().mask = None;
-        // A `<g mask>` isolates what is in it from the art below: the object's blend mode goes on it.
-        bare.blend = BlendMode::Normal;
-        let blend: Props = css::transparency(n).into_iter().filter(|(k, _)| *k == "mix-blend-mode").collect();
         // The region covers what the object and the mask art paint: readers draw the mask into an
         // image of the region's size.
         let shared = self.shared_masks.get(&m.id()).filter(|s| s.xf == self.xf).map(|s| s.region.clone());
@@ -1071,14 +1208,195 @@ impl Writer<'_> {
         let of = Masked::Opacity { art: m.art.id, clip: m.clip, invert: m.invert, region: region.clone() };
         let masks = MaskLog::masks(self, of, |w| vec![Some(if is_shared { w.shared_mask_def(m, &region) } else { w.mask_def(m, &region) })]);
         let mid = masks.ids.first().and_then(Option::as_deref).unwrap_or_default();
-        let blend = self.attrs(&blend);
-        let mixes = self.wrapper_mixes(n);
-        self.line(&format!("<g mask=\"url(#{mid})\"{mixes}{blend}>"));
+        let blend = self.lifted_attrs(blend, mixes);
+        self.line(&format!("<g mask=\"url(#{mid})\"{blend}>"));
         self.depth += 1;
         self.spanning_rect(&bare, &region);
+        self.wrapped = true;
         self.node_body(&bare);
         self.depth -= 1;
         self.line("</g>");
+    }
+
+    /// `n` for a group that SVG isolates: its blend mode goes on that group. When `n` has none, the
+    /// one that all the paint in it has does ([`BlendsInside::sole`]): the group's mask scales how much
+    /// of the blended color shows, wherever in the group the blend mode is
+    /// (<https://www.w3.org/TR/compositing-1/#generalformula>).
+    fn lifted(&self, n: &Node) -> Lifted {
+        let mut node = n.clone();
+        let mut blend = std::mem::replace(&mut node.blend, BlendMode::Normal);
+        if blend == BlendMode::Normal
+            && !n.isolate
+            && let Some(sole) = self.blends_in(n).sole
+        {
+            take_sole_blend(&mut node);
+            blend = sole;
+        }
+        let inside = self.blends_in(&node);
+        let (lost, mixes) = (!n.isolate && inside.any, !n.isolate && inside.written);
+        Lifted { node, blend, lost, mixes }
+    }
+
+    /// The [`MIXES`] attribute and the blend mode of the group that isolates an object, with the
+    /// `blend` and `mixes` of its [`Lifted`].
+    fn lifted_attrs(&mut self, blend: BlendMode, mixes: bool) -> String {
+        let mixes = if mixes { MIXES_ATTR } else { "" };
+        let blend = (blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(blend).to_string()));
+        format!("{mixes}{}", self.attrs(&blend.into_iter().collect::<Props>()))
+    }
+
+    /// The blend modes in `n` that reach the art below it. Each container in it is looked at once in
+    /// an export ([`Self::blends_of`]).
+    fn blends_in(&self, n: &Node) -> BlendsInside {
+        #[cfg(test)]
+        BLEND_VISITS.with(|count| count.set(count.get() + 1));
+        let children = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. }));
+        let Some(children) = children else {
+            // Its own paint and that of a type path.
+            let any = node_appearances(n).any(|ap| ap.items.iter().any(|i| item_paints(i) && i.blend() != BlendMode::Normal));
+            return BlendsInside { any, written: any, sole: if any { self.sole_blend(n) } else { None }, knockout: false, masked: false };
+        };
+        let (clips, live) = (n.clips(), !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }));
+        // The guides in it are not written. A clipping path can be one, and stays the first member.
+        let in_file: Vec<Arc<Node>> =
+            children.iter().enumerate().filter(|(i, c)| !c.is_guide() || (clips && *i == 0)).map(|(_, c)| c.clone()).collect();
+        let written = Node::children_blend(&in_file, &mut |c| self.blends_of(c).written);
+        let mut found = BlendsInside { any: false, written, sole: None, knockout: false, masked: false };
+        if !written {
+            return found;
+        }
+        // Those that paint in the file, as the clipping path does with what it paints of its own
+        // ([`Node::clip_paint`]). What is in a live object counts for the art made of it: a step of a
+        // blend can paint where its keys don't.
+        let mut blends = |c: &Arc<Node>| {
+            let inner = self.blends_of(c);
+            if live { inner.written } else { inner.any }
+        };
+        let paints = |(i, c): &(usize, &Arc<Node>)| {
+            if clips && *i == 0 {
+                let paint = c.clip_paint();
+                return paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some();
+            }
+            live || !paints_nothing(c)
+        };
+        let members: Vec<Arc<Node>> = in_file.iter().enumerate().filter(paints).map(|(_, c)| c.clone()).collect();
+        found.any = Node::children_blend(&members, &mut blends);
+        if !found.any {
+            return found;
+        }
+        found.sole = self.sole_blend(n);
+        for c in members.iter().filter(|c| c.visible && !c.isolate) {
+            let masked = c.extras().mask.as_deref().is_some_and(|m| !m.disabled);
+            if masked || c.is_container() {
+                let (inner, blends) = (self.blends_of(c), blends(c));
+                found.knockout |= inner.knockout || (blends && written_as_knockout(c, false));
+                found.masked |= inner.masked || (blends && masked);
+            }
+        }
+        found
+    }
+
+    /// [`Self::blends_in`] of `a`, kept for a container.
+    fn blends_of(&self, a: &Arc<Node>) -> BlendsInside {
+        if !a.is_container() {
+            return self.blends_in(a);
+        }
+        let key = Arc::as_ptr(a) as usize;
+        let known = self.blends_inside.borrow().get(&key).map(|(_, found)| *found);
+        known.unwrap_or_else(|| {
+            let found = self.blends_in(a);
+            self.blends_inside.borrow_mut().insert(key, (a.clone(), found));
+            found
+        })
+    }
+
+    /// The blend mode of the one fill or stroke that path `n` paints, or of the one member that
+    /// group `n` paints or that one's own: [`BlendsInside::sole`]. `None` for other objects, and
+    /// where an effect works on more than the blended paint.
+    fn sole_blend(&self, n: &Node) -> Option<BlendMode> {
+        if matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) {
+            let mut painted = n.appearance.items.iter().filter(|i| item_paints(i));
+            let item = painted.next().filter(|_| painted.next().is_none())?;
+            let mut effects = n.appearance.effects.iter().chain(item.effects());
+            return (item.blend() != BlendMode::Normal && !effects.any(|e| e.visible)).then(|| item.blend());
+        }
+        let member = n.children()?.get(sole_member(n)?)?;
+        match member.blend {
+            BlendMode::Normal if member.isolate => None,
+            BlendMode::Normal => self.blends_of(member).sole,
+            blend => Some(blend),
+        }
+    }
+
+    /// Whether the art being written is an element of a knockout group that SVG isolates: nothing
+    /// is below it to blend with.
+    fn over_nothing(&self) -> bool {
+        self.knockout && !self.knockout_through
+    }
+
+    /// Warns when SVG isolates `n` and the canvas doesn't, and something blends in it that is a
+    /// knockout group, or in a knockout group or an object with an opacity mask in it. An `isolated`
+    /// one has nothing below it ([`Writer::wrapped`]).
+    pub(super) fn warn_lost_blends(&mut self, n: &Node, isolated: bool) {
+        // SVG Tiny has no blend modes.
+        if isolated || n.isolate || self.hidden || self.tiny() || self.over_nothing() {
+            return;
+        }
+        let (found, isolates) = (self.blends_in(n), svg_isolates(n));
+        if (found.any && written_as_knockout(n, self.knockout)) || (found.knockout && isolates) {
+            self.warn_blends(KNOCKOUT_BLENDS);
+        }
+        if found.masked && isolates {
+            self.warn_blends(MASK_BLENDS);
+        }
+    }
+
+    /// Gives warning `w` about the blend modes of the art being written, unless that is hidden. In a
+    /// shared definition, the objects that show it give it ([`Self::shared_art`]).
+    fn warn_blends(&mut self, w: &'static str) {
+        self.warn_blends_of(w, self.lowest);
+    }
+
+    /// [`Self::warn_blends`] for art that is the lowest in the shared definition being written, or not
+    /// ([`Writer::lowest`]).
+    fn warn_blends_of(&mut self, w: &'static str, lowest: bool) {
+        if self.hidden {
+            return;
+        }
+        match &mut self.definition_blends {
+            Some(found) if found.contains(&(w, lowest)) => {}
+            Some(found) => found.push((w, lowest)),
+            None => self.warn(w),
+        }
+    }
+
+    /// Writes the art of shared definition `id`, a symbol or a pattern, for the object being written.
+    /// The art is written once, for a hidden object or a visible one, so the warnings about its blend
+    /// modes are kept for every object that shows it ([`Self::warn_shared_blends`], which takes
+    /// `isolated`).
+    pub(super) fn shared_art<T>(&mut self, id: &str, isolated: bool, write: impl FnOnce(&mut Self) -> T) -> T {
+        let hidden = std::mem::take(&mut self.hidden);
+        let lowest = std::mem::replace(&mut self.lowest, true);
+        let enclosing = self.definition_blends.replace(vec![]);
+        let art = write(self);
+        (self.hidden, self.lowest) = (hidden, lowest);
+        let found = std::mem::replace(&mut self.definition_blends, enclosing).unwrap_or_default();
+        if !found.is_empty() {
+            self.shared_blends.insert(id.to_string(), found);
+            self.warn_shared_blends(id, isolated);
+        }
+        art
+    }
+
+    /// Gives the warnings about the blend modes in shared definition `id` for the object being
+    /// written, which shows it. With nothing below it there (`isolated`), those of the lowest art are
+    /// left out.
+    pub(super) fn warn_shared_blends(&mut self, id: &str, isolated: bool) {
+        for (w, lowest) in self.shared_blends.get(id).cloned().unwrap_or_default() {
+            if !(lowest && isolated) {
+                self.warn_blends_of(w, lowest && self.lowest);
+            }
+        }
     }
 
     /// Writes `part` of what a clipping path paints, whose parts share the masks in `shared`.
@@ -1122,14 +1440,22 @@ impl Writer<'_> {
     }
 
     /// The `<mask>` of opacity mask `m` over `region` ([`Self::region_attrs`]). Returns its id.
+    /// A rectangle behind the art stands for no clip and for invert. Art that would blend with it goes
+    /// in an isolated group (<https://www.w3.org/TR/compositing-1/#isolation>): on the canvas the art
+    /// is a picture of its own. The mask's flags name that group, so import leaves it out.
     fn mask_def(&mut self, m: &OpacityMask, region: &str) -> String {
+        let backdrop = !m.clip || m.invert;
+        let isolated = backdrop && self.blends_with_backdrop(&m.art);
         let mid = self.fresh_id("mask");
         // Mask art is a picture of its own: it takes no part in a knockout group around the object,
         // nor shares masks with the object.
         let knockout = std::mem::take(&mut self.knockout);
         let saved_levels = std::mem::take(&mut self.knockout_levels);
         let shared_masks = std::mem::take(&mut self.shared_masks);
-        let art = self.detached_picture(2, |w| w.node(&m.art));
+        // Nothing is below the art on the canvas.
+        self.wrapped = true;
+        let art = self.detached_picture(2 + usize::from(isolated), |w| w.node(&m.art));
+        self.wrapped = false;
         self.shared_masks = shared_masks;
         self.knockout = knockout;
         self.knockout_levels = saved_levels;
@@ -1140,18 +1466,27 @@ impl Writer<'_> {
             self.def(1, "</filter>");
             fid
         });
-        // The mask's options, so import restores them (and its art without backdrop and filter).
-        let flags: Vec<&str> = [(!m.clip).then_some("noclip"), m.invert.then_some("invert")].into_iter().flatten().collect();
+        // The mask's options, so import restores them (and its art without backdrop, filter and
+        // isolated group).
+        let flags = [(!m.clip).then_some("noclip"), m.invert.then_some("invert"), isolated.then_some("isolated")];
+        let flags: Vec<&str> = flags.into_iter().flatten().collect();
         let data = if flags.is_empty() { String::new() } else { format!(" {MASK_FLAGS}=\"{}\"", flags.join(" ")) };
         self.def(1, &format!("<mask id=\"{mid}\" {MASK} {region}{data}>"));
         if let Some(fid) = &inv {
             self.def(1, &format!("<g filter=\"url(#{fid})\">"));
         }
-        if !m.clip || m.invert {
+        if backdrop {
             let c = if m.clip { "black" } else { "white" };
             self.def(1, &format!("<rect {region} fill=\"{c}\"/>"));
         }
+        if isolated {
+            let a = self.attrs(&vec![("isolation", "isolate".into())]);
+            self.def(2, &format!("<g{a}>"));
+        }
         self.defs.push_str(&art);
+        if isolated {
+            self.def(2, "</g>");
+        }
         if inv.is_some() {
             self.def(1, "</g>");
         }
@@ -1183,21 +1518,33 @@ impl Writer<'_> {
     /// Can something in `nodes` blend with the art below them: an object, fill or stroke with a
     /// blend mode? Brush art and the inline art of type count as if they had one.
     fn holds_blend(&self, nodes: &[&Node]) -> bool {
-        self.holds(nodes, self.opts.hidden_layers, |n| {
-            let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
-            n.blend != BlendMode::Normal
-                || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
-                || node_appearances(n).any(|ap| ap.items.iter().any(|i| item_paints(i) && (i.blend() != BlendMode::Normal || brushed(i))))
-        })
+        self.holds(nodes, self.opts.hidden_layers, |n| n.blend != BlendMode::Normal || blends_inside(n))
+    }
+
+    /// [`Self::holds_blend`] of `art`, but for what blends only inside something written as an
+    /// isolated group ([`css::transparency`], [`Self::group_props`]), which doesn't reach the art
+    /// below `art`. A knockout group is one when it is `art` itself, with nothing below it, and has no
+    /// opacity mask, whose group can take its blend mode ([`Self::lifted`]). The blend modes in
+    /// another one can reach the art below ([`Self::blending_knockout`]).
+    fn blends_with_backdrop(&self, art: &Node) -> bool {
+        let knocks_out = art.knocks_out(false) && art.extras().mask.as_deref().is_none_or(|m| m.disabled);
+        let isolates = |n: &Node| n.isolate || knocks_out && std::ptr::eq(n, art);
+        let found = |n: &Node| n.blend != BlendMode::Normal || !isolates(n) && blends_inside(n);
+        self.holds_in(&[art], self.opts.hidden_layers, found, |n| !isolates(n))
     }
 
     /// Is `found` true of one of `nodes`, their members at any depth, their symbols' art or the
     /// art their live objects are written as?
+    fn holds(&self, nodes: &[&Node], hidden: bool, found: impl Fn(&Node) -> bool) -> bool {
+        self.holds_in(nodes, hidden, found, |_| true)
+    }
+
+    /// [`Self::holds`], looking at the members and the symbol art of the objects `enters` takes.
     /// Hidden objects, with the art in them, are looked at only with `hidden`.
     /// An instance with overrides is looked at in the art it is written as
     /// ([`vectorcraft_brush::instance_art`]). The walk keeps its own stack, and looks at each
     /// shared symbol appearance at its shallowest visited depth.
-    fn holds(&self, nodes: &[&Node], hidden: bool, found: impl Fn(&Node) -> bool) -> bool {
+    fn holds_in(&self, nodes: &[&Node], hidden: bool, found: impl Fn(&Node) -> bool, enters: impl Fn(&Node) -> bool) -> bool {
         let mut stack: Vec<(std::sync::Arc<Node>, u32)> = vec![];
         let mut symbols = HashMap::new();
         // Whether `n` itself is one; else its members, symbol art or expanded art go on the stack.
@@ -1216,6 +1563,9 @@ impl Writer<'_> {
                     stack.push((std::sync::Arc::new(g), nesting));
                     return false;
                 }
+            }
+            if !enters(n) {
+                return false;
             }
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
                 && nesting <= MAX_SYMBOL_NEST
@@ -1425,14 +1775,13 @@ impl Writer<'_> {
         if n.knocks_out(self.knockout) { "" } else { self.wrapper_mixes(n) }
     }
 
-    /// The [`MIXES`] attribute of the groups around the element of `n` that hold its mask and its
-    /// effects, when SVG isolates them and the canvas doesn't.
+    /// The [`MIXES`] attribute of the groups around the element of `n` that hold its effects, when SVG
+    /// isolates them and the canvas doesn't.
     pub(super) fn wrapper_mixes(&self, n: &Node) -> &'static str {
-        let clips = matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. });
         let masked = n.extras().mask.as_deref().is_some_and(|m| !m.disabled);
-        let is_isolated = clips || masked || n.opacity < 1.0 || n.blend != BlendMode::Normal || has_raster(&n.appearance.effects);
+        let is_isolated = masked || svg_isolates(n);
         // SVG Tiny has no blend modes.
-        if is_isolated && !n.isolate && !self.tiny() && n.blends_through() { MIXES_ATTR } else { "" }
+        if is_isolated && !n.isolate && !self.tiny() && self.blends_in(n).written { MIXES_ATTR } else { "" }
     }
 
     /// Props of a group (or layer): a knockout group is isolated, a hidden one not displayed.
@@ -1444,8 +1793,9 @@ impl Writer<'_> {
         p
     }
 
-    /// The children of group `n`, as the elements of a knockout group when it is one.
-    fn group_children(&mut self, n: &Node, children: &[std::sync::Arc<Node>]) {
+    /// The children of group `n`, as the elements of a knockout group when it is one: as `blending`
+    /// says when they blend with the art below it.
+    fn group_children(&mut self, n: &Node, children: &[std::sync::Arc<Node>], blending: Option<&BlendingKnockout>) {
         let knockout = n.knocks_out(self.knockout);
         // A filled clipping path paints first in the clipped group, where import would take its
         // fill for one more element.
@@ -1454,8 +1804,83 @@ impl Writer<'_> {
         let unrestored = n.knockout == Knockout::Neutral && !self.knockout_restores;
         let enclosing = (self.knockout, self.knockout_restores, self.knockout_unrestored, self.knockout_isolates);
         (self.knockout, self.knockout_restores, self.knockout_unrestored, self.knockout_isolates) = (knockout, restores, unrestored, n.isolate);
-        self.children(children);
+        let through = std::mem::replace(&mut self.knockout_through, blending.is_some());
+        match blending {
+            Some(plan) => self.blending_children(children, plan),
+            None => self.children(children),
+        }
+        self.knockout_through = through;
         (self.knockout, self.knockout_restores, self.knockout_unrestored, self.knockout_isolates) = enclosing;
+    }
+
+    /// How the `children` of group `n` are written when it is a knockout group that isn't isolated
+    /// and something in it blends: the blend modes of its elements then reach the art below the group
+    /// (<https://www.w3.org/TR/compositing-1/#mixblendmode>), and masks hide the elements under each
+    /// one that blends. Those in a mask of their own put their blend mode on its group. `None` for
+    /// other groups, for one that SVG isolates (in a group around it when `wrapped`), and where that
+    /// would look different: an element that blends over others and is partly transparent, or one that
+    /// blends under an element that hides it, when its blend mode can't go on its mask's group or it
+    /// shares a mask with others.
+    fn blending_knockout(&mut self, n: &Node, children: &[Arc<Node>], wrapped: bool) -> Option<BlendingKnockout> {
+        let isolated = wrapped || n.isolate || n.opacity < 1.0 || n.blend != BlendMode::Normal || self.over_nothing();
+        if isolated || !n.knocks_out(self.knockout) || self.tiny() || !self.blends_in(n).written {
+            return None;
+        }
+        let elements = Node::knockout_elements(children);
+        if elements.iter().any(|c| c.knockout_outline().is_some()) {
+            return None;
+        }
+        // What `blends_of` finds needs no other search, and an element without any holds no other
+        // group that blends: the art of each is searched for symbols, brushes and inline art once.
+        // Blend modes on art that paints nothing count: import would find them in a mask's group
+        // around several elements, which has no mark.
+        let inside = |c: &Arc<Node>| !c.isolate && (self.blends_of(c).written || self.holds_blend(&[c]));
+        let blends: Vec<bool> = elements.iter().map(|c| !c.is_guide() && (c.blend != BlendMode::Normal || inside(c))).collect();
+        let all: Vec<&Node> = elements.iter().map(|c| &***c).collect();
+        let plan = self.knockout_plan(&all, &blends)?;
+        let enclosing = std::mem::replace(&mut self.knockout, true);
+        let mut lifted: Vec<Option<Lifted>> = Vec::with_capacity(all.len());
+        let mut fits = true;
+        for ((c, own), blends) in all.iter().zip(&plan.own).zip(&blends) {
+            // An element with an opacity mask puts its blend mode on that mask's group.
+            let masked = c.extras().mask.as_deref().is_some_and(|m| !m.disabled);
+            let isolated = *blends && (own.is_some() || (svg_isolates(c) && !masked));
+            lifted.push(isolated.then(|| {
+                let mut l = self.lifted(c);
+                fits &= l.blend != BlendMode::Normal || own.is_none();
+                if own.is_none() {
+                    l.node.blend = l.blend;
+                }
+                l
+            }));
+        }
+        self.knockout = enclosing;
+        fits.then_some(BlendingKnockout { plan, lifted })
+    }
+
+    /// The `children` of the knockout group being written, as `plan` says.
+    fn blending_children(&mut self, children: &[Arc<Node>], plan: &BlendingKnockout) {
+        let elements = Node::knockout_elements(children);
+        let hidden = self.kept_hidden(children);
+        if plan.lifted.iter().flatten().any(|l| l.lost) {
+            self.warn_blends(KNOCKOUT_BLENDS);
+        }
+        let all: Vec<&Node> = elements.iter().map(|c| &***c).collect();
+        let masked = !plan.plan.below.is_empty() || plan.plan.own.iter().any(Option::is_some);
+        self.knockout_restores = self.restores_elements(&all);
+        self.knockout_restores &= masked || !self.knockout_unrestored || all.get(1..).is_some_and(|above| self.holds_blend(above));
+        self.mark_knockout();
+        if masked || plan.lifted.iter().any(Option::is_some) {
+            self.masked_elements(&all, hidden, &plan.plan, &plan.lifted, false);
+        } else {
+            self.plain_elements(&elements, hidden, false);
+        }
+    }
+
+    /// Whether import can make the elements `all` of a knockout group again.
+    fn restores_elements(&self, all: &[&Node]) -> bool {
+        let min_extent = 2.0 * 10_f64.powi(-i32::from(self.decimals));
+        !all.is_empty() && all.iter().all(|c| knockout_import(self, c, min_extent).0)
     }
 
     /// Children of the group being written. SVG has no knockout groups: in one, the elements below
@@ -1476,7 +1901,7 @@ impl Writer<'_> {
             return;
         }
         let elements = Node::knockout_elements(children);
-        let mut hidden = self.kept_hidden(children);
+        let hidden = self.kept_hidden(children);
         if !elements.is_empty() && elements.iter().all(|c| c.knockout_outline().is_some()) {
             self.knockout_restores = false;
             let pieces: Vec<&Node> = elements.iter().map(|c| &***c).collect();
@@ -1489,8 +1914,7 @@ impl Writer<'_> {
         // Blending in an element doesn't reach the elements below it: one drawn over them without
         // a mask is a group of its own when something in it can blend.
         let blends = all.get(1..).is_some_and(|above| self.holds_blend(above));
-        let min_extent = 2.0 * 10_f64.powi(-i32::from(self.decimals));
-        self.knockout_restores = self.knockout_restores && !all.is_empty() && all.iter().all(|c| knockout_import(self, c, min_extent).0);
+        self.knockout_restores = self.knockout_restores && self.restores_elements(&all);
         // Import puts what a marked page group holds in one layer. Without masks or isolated groups
         // around them, the layers of an unmarked one come back as they are.
         let page_layers = self.layer_nest == 0 && all.iter().any(|c| c.is_layer());
@@ -1503,13 +1927,24 @@ impl Writer<'_> {
             self.mark_knockout();
             return self.plain_elements(&elements, hidden, blends);
         }
-        let Some(plan) = self.knockout_plan(&all) else {
+        let Some(plan) = self.knockout_plan(&all, &[]) else {
             self.warn(KNOCKOUT_SIZE);
             self.knockout_restores = false;
             return self.plain_elements(&elements, hidden, false);
         };
         self.knockout_restores &= !plain || !plan.below.is_empty() || plan.own.iter().any(Option::is_some);
         self.mark_knockout();
+        self.masked_elements(&all, hidden, &plan, &[], blends);
+    }
+
+    /// The elements `all` of a knockout group and its `hidden` members, through the masks of `plan`.
+    /// `lifted` holds, by element, what is written in its place ([`BlendingKnockout::lifted`]).
+    /// `blends`: whether an element over another without a mask can blend and is to be written in an
+    /// isolated group ([`Self::knockout_element`]).
+    fn masked_elements(&mut self, all: &[&Node], mut hidden: VecDeque<(usize, &Node)>, plan: &KnockoutPlan, lifted: &[Option<Lifted>], blends: bool) {
+        let lifted = |i: usize| lifted.get(i).and_then(Option::as_ref);
+        // Is element `i` in a group of its own that isolates it?
+        let wrapped = |i: usize| plan.own[i].is_some() && lifted(i).is_some();
         // The elements are written first, in paint order, so that each shape copies an element
         // with the symbol art count the element itself was written with
         // (`Self::symbol_nodes`): an instance left out of an element is left out of its shape.
@@ -1520,12 +1955,14 @@ impl Writer<'_> {
             let (before, masks) = (self.symbol_nodes, self.masks.written.len());
             self.knockout_levels = outer + levels(i);
             let depth = self.depth + levels(i) + usize::from(own.is_some());
+            let c = lifted(i).map_or(*c, |l| &l.node);
+            self.wrapped = wrapped(i);
             let body = self.detached(depth, |w| w.knockout_element(c, i > 0 && own.is_none() && blends));
             written.push((before, body, masks..self.masks.written.len()));
         }
         self.knockout_levels = outer;
         // Each mask covers what the group's elements paint.
-        let region = self.region_attrs(&all);
+        let region = self.region_attrs(all);
         // The masks of the elements, then those around the elements below a run.
         let planned = || plan.own.iter().map(Option::as_ref).chain(plan.below.iter().map(|(_, m)| Some(m)));
         let masks = MaskLog::masks(self, Masked::Knockout { elements: all.len(), region: region.clone() }, |w| {
@@ -1536,7 +1973,7 @@ impl Writer<'_> {
                     let (before, _, masks) = &written[j];
                     (w.symbol_nodes, w.knockout_levels) = (*before, outer + levels(j));
                     let masks = w.masks.written.get(masks.clone()).unwrap_or_default().iter().cloned().collect();
-                    shapes[j] = Some(w.knockout_shape(all[j], masks));
+                    shapes[j] = Some(w.knockout_shape(all[j], wrapped(j), masks));
                 }
             }
             (w.symbol_nodes, w.knockout_levels) = (after, outer);
@@ -1566,7 +2003,8 @@ impl Writer<'_> {
                 self.body.push_str(&body);
                 continue;
             };
-            self.line(&format!("<g mask=\"url(#{mid})\">"));
+            let blend = lifted(i).map(|l| self.lifted_attrs(l.blend, l.mixes)).unwrap_or_default();
+            self.line(&format!("<g mask=\"url(#{mid})\"{blend}>"));
             // An element that paints past its shapes starts its mask group with a spanning
             // rectangle (`Self::spanning_rect`).
             self.depth += 1;
@@ -1575,7 +2013,7 @@ impl Writer<'_> {
             self.body.push_str(&body);
             self.line("</g>");
         }
-        self.hidden_up_to(&mut hidden, elements.len());
+        self.hidden_up_to(&mut hidden, all.len());
     }
 
     /// Marks the group being written with [`super::KNOCKOUT`] when import can restore its knockout
@@ -1654,7 +2092,12 @@ impl Writer<'_> {
     /// holds the shapes of the elements whose painted boxes overlap what it covers (all of them
     /// when a box can't be told). `None` when there are more than [`MAX_MASKED_ELEMENTS`] elements
     /// or the masks would hold more than [`MAX_KNOCKOUT_MASK_SHAPES`] shapes.
-    fn knockout_plan(&mut self, elements: &[&Node]) -> Option<KnockoutPlan> {
+    ///
+    /// `blends` tells which elements blend with the art below the group, or is empty when none is
+    /// written so. Such an element hides all the art under it, so its shape must be opaque where it
+    /// overlaps lower elements, and it takes no mask around several elements, which would isolate it.
+    /// `None` when the group can't be written that way.
+    fn knockout_plan(&mut self, elements: &[&Node], blends: &[bool]) -> Option<KnockoutPlan> {
         if elements.len() > MAX_MASKED_ELEMENTS {
             return None;
         }
@@ -1664,9 +2107,15 @@ impl Writer<'_> {
             (Some(Some(a)), Some(Some(b))) => a.x0 <= b.x1 + 2.0 && b.x0 <= a.x1 + 2.0 && a.y0 <= b.y1 + 2.0 && b.y0 <= a.y1 + 2.0,
             _ => true,
         };
-        let opacities: Vec<Option<f32>> = elements.iter().map(|c| knockout_opacity(c)).collect();
+        let mut opacities: Vec<Option<f32>> = elements.iter().map(|c| knockout_opacity(c)).collect();
+        for (i, o) in opacities.iter_mut().enumerate().filter(|(i, _)| blends.get(*i) == Some(&true)) {
+            *o = (0..i).any(|j| overlap(i, j)).then_some(0.0);
+        }
         let images = std::cell::RefCell::default();
         let partial: Vec<bool> = elements.iter().zip(&opacities).map(|(c, o)| o.is_some() && !self.opaque_shape(c, &images)).collect();
+        if partial.iter().zip(blends).any(|(partial, blends)| *partial && *blends) {
+            return None;
+        }
         let mut held = 0usize;
         // The mask over `below` of the elements `above` in its run, or of `all` of them merged. The
         // shapes are grouped by opacity. Past the filter limit, the partly transparent shapes
@@ -1729,11 +2178,14 @@ impl Writer<'_> {
             let full = self.knockout_levels + plan.below.len() >= MAX_KNOCKOUT_LEVELS;
             let nests = |start: usize| (start..end).any(|j| opacities[j].is_some() && (0..start).any(|i| overlap(i, j)));
             // Elements at the bottom of the run that need no masks of their own share the one
-            // around the lower elements, unless that would be a level too many.
-            let (start, all) = if !full || !nests(masked) {
+            // around the lower elements, unless that would be a level too many or one of them blends.
+            let apart = blends.get(start..masked).is_some_and(|b| b.contains(&true));
+            let (start, all) = if !apart && (!full || !nests(masked)) {
                 (masked, false)
-            } else if !nests(start) {
+            } else if apart && !full || !nests(start) {
                 (start, false)
+            } else if !blends.is_empty() {
+                return None;
             } else {
                 merged = true;
                 (0, true)
@@ -1742,6 +2194,9 @@ impl Writer<'_> {
                 *own = mask(i..i + 1, i + 1..end, all)?;
             }
             if let Some(m) = mask(0..start, start..end, all)? {
+                if blends.iter().take(start).any(|b| *b) {
+                    return None;
+                }
                 plan.below.push((start, m));
             }
             end = start;
@@ -1801,8 +2256,9 @@ impl Writer<'_> {
 
     /// One copy of the knockout shape of `c` in the definitions: `c` at full object opacity
     /// without its own mask, unless those define its shape. `masks` are the ones `c` itself was
-    /// written with, which the shape uses again ([`MaskLog`]). Returns its id.
-    fn knockout_shape(&mut self, c: &Node, mut masks: VecDeque<std::sync::Arc<WrittenMasks>>) -> String {
+    /// written with, which the shape uses again ([`MaskLog`]), and `wrapped` whether it was written
+    /// so ([`Writer::wrapped`]). Returns its id.
+    fn knockout_shape(&mut self, c: &Node, wrapped: bool, mut masks: VecDeque<std::sync::Arc<WrittenMasks>>) -> String {
         if !c.knockout_shape && c.extras().mask.as_deref().is_some_and(|m| !m.disabled) {
             // The object's own mask comes before those of the art in it and still counts toward the symbol budget.
             if let Some(mask) = masks.pop_front() {
@@ -1810,9 +2266,13 @@ impl Writer<'_> {
             }
         }
         let shape = shape_art(c);
+        // `c` may be a knockout group that its own opacity or mask isolates. Its shape, without them,
+        // is written as if it had them, so that the art in it uses the same masks.
+        let isolated = !c.knockout_shape && (c.opacity < 1.0 || c.extras().mask.as_deref().is_some_and(|m| !m.disabled));
         let anonymous = std::mem::replace(&mut self.anonymous, true);
         let art = self.detached_picture(2, |w| {
             w.masks.again = masks;
+            w.wrapped = wrapped || isolated;
             w.node(&shape);
         });
         self.anonymous = anonymous;
@@ -1928,6 +2388,11 @@ impl Writer<'_> {
         if n.is_ruler_guide() {
             return;
         }
+        // What paints nothing beside the one member a group paints leaves `wrapped` to that one
+        // ([`sole_member`]).
+        let kept = paints_nothing(n).then_some(self.wrapped);
+        let (hidden, lowest) = (self.hidden, self.lowest);
+        self.hidden |= !n.visible || n.is_guide();
         let layer = usize::from(n.is_layer());
         self.layer_nest += layer;
         match n.url().filter(|_| n.visible && !self.anonymous) {
@@ -1944,9 +2409,36 @@ impl Writer<'_> {
             None => self.node_body(n),
         }
         self.layer_nest -= layer;
+        (self.hidden, self.lowest) = (hidden, lowest);
+        if let Some(kept) = kept {
+            self.wrapped = kept;
+        }
+    }
+
+    /// Group or layer `n` of `children`, which doesn't clip them. `isolated`: it has nothing below it
+    /// ([`Writer::wrapped`]).
+    fn unclipped_group(&mut self, n: &Node, children: &[Arc<Node>], isolated: bool) {
+        let blending = self.blending_knockout(n, children, isolated);
+        if blending.is_none() {
+            self.warn_lost_blends(n, isolated);
+        }
+        let id = self.id_attr(n);
+        // Isolation would keep its elements from blending with the art below the group.
+        let props = if blending.is_some() { css::transparency(n) } else { self.group_props(n) };
+        let a = self.attrs(&props);
+        self.line(&format!("<g{id}{a}>"));
+        self.depth += 1;
+        self.wrapped = member_over_nothing(n, isolated);
+        // The elements of a knockout group don't blend with each other.
+        self.lowest &= blending.is_some() || sole_member(n).is_some();
+        self.group_children(n, children, blending.as_ref());
+        self.wrapped = false;
+        self.depth -= 1;
+        self.line("</g>");
     }
 
     pub(super) fn node_body(&mut self, n: &Node) {
+        let isolated = std::mem::take(&mut self.wrapped);
         // Hidden layers and objects are left out, unless the options keep them (hidden). Template
         // layers never print.
         if !(n.visible || self.opts.hidden_layers) {
@@ -1957,21 +2449,17 @@ impl Writer<'_> {
         if let Some(m) = n.extras().mask.as_deref()
             && !m.disabled
         {
-            return self.masked(n, m);
+            return self.masked(n, m, isolated);
         }
         if has_raster(&n.appearance.effects) {
-            return self.filtered(n);
+            return self.filtered(n, isolated);
         }
+        // Brush art and inline graphics can be over the object's other paint.
+        self.lowest &= !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
         match &n.kind {
             NodeKind::Layer { template: true, .. } => {}
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
-                let id = self.id_attr(n);
-                let a = self.attrs(&self.group_props(n));
-                self.line(&format!("<g{id}{a}>"));
-                self.depth += 1;
-                self.group_children(n, children);
-                self.depth -= 1;
-                self.line("</g>");
+                self.unclipped_group(n, children, isolated);
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 let Some((clip, rest)) = children.split_first() else { return };
@@ -1987,6 +2475,8 @@ impl Writer<'_> {
                 self.def(1, "</clipPath>");
                 let id = self.id_attr(n);
                 let a = self.attrs(&self.group_props(n));
+                self.warn_lost_blends(n, isolated);
+                self.lowest &= sole_member(n).is_some();
                 // The clipping path's fill paints behind the clipped art and its stroke over it,
                 // outside the clip (the group then wraps both).
                 let paint = clip.clip_paint();
@@ -2016,7 +2506,7 @@ impl Writer<'_> {
                         }
                     }
                     // The group around it is what isolates: the art still blends with the paint in there.
-                    let mixes = if n.blends_through() && !self.tiny() { MIXES_ATTR } else { "" };
+                    let mixes = if self.blends_in(n).written && !self.tiny() { MIXES_ATTR } else { "" };
                     self.line(&format!("<g clip-path=\"url(#{cid})\"{mixes}>"));
                 } else {
                     self.line(&format!("<g{id} clip-path=\"url(#{cid})\"{a}>"));
@@ -2026,7 +2516,9 @@ impl Writer<'_> {
                     self.clip_part(fill, &mut shared);
                 }
                 let start = self.body.trim_end().len().saturating_sub(1);
-                self.group_children(n, rest);
+                self.wrapped = member_over_nothing(n, isolated);
+                self.group_children(n, rest, None);
+                self.wrapped = false;
                 // The wrapper carries the isolation of the knockout group: mark that it is export's.
                 if let Some(at) = wrapper
                     && self.body.get(start..).is_some_and(|art| art.starts_with(&KnockoutMark::Group { isolate: false }.attr()))
@@ -2120,6 +2612,9 @@ impl Writer<'_> {
                 if self.symbol_nest > MAX_SYMBOL_NEST {
                     return;
                 }
+                // Whether the symbol's art has nothing below it. The canvas looks for no blend modes in
+                // the art of an instance, so it isolates the instances that SVG isolates.
+                let isolated = isolated || n.isolate || svg_isolates(n) || self.over_nothing();
                 'instance_art: {
                     let id = self.id_attr(n);
                     let a = self.attrs(&css::transparency(n));
@@ -2145,7 +2640,9 @@ impl Writer<'_> {
                         self.depth += 1;
                         let knockout = std::mem::take(&mut self.knockout);
                         self.symbol_nest += 1;
+                        self.wrapped = isolated;
                         self.node(&art);
+                        self.wrapped = false;
                         self.symbol_nest -= 1;
                         self.knockout = knockout;
                         self.depth -= 1;
@@ -2157,7 +2654,7 @@ impl Writer<'_> {
                     let stroke_xf = self.stroke_instance_xf * *xf;
                     // The type inside the instances around it is sized by them too.
                     let inline = inline.map(|scale| scale * self.stroke_instance_xf.determinant().abs().sqrt());
-                    if let Some(def) = self.symbol_use(sym, n, m, stroke_xf, inline) {
+                    if let Some(def) = self.symbol_use(sym, n, m, stroke_xf, inline, isolated) {
                         let tr = if m == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(m)) };
                         self.line(&format!("<use{id} xlink:href=\"#{def}\"{tr}{a}/>"));
                         break 'instance_art;
@@ -2200,7 +2697,9 @@ impl Writer<'_> {
                     // The symbol's art is the instance's own picture, outside any knockout around it.
                     let knockout = std::mem::take(&mut self.knockout);
                     self.symbol_nest += 1;
+                    self.wrapped = isolated;
                     self.node(&art);
+                    self.wrapped = false;
                     self.symbol_nest -= 1;
                     self.knockout = knockout;
                     self.depth -= 1;
@@ -2221,19 +2720,8 @@ impl Writer<'_> {
                 if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
                     self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                 }
-                let mut g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
-                // A distorted image inside instances that scale it is cut as finely on the page as
-                // one placed directly.
-                let stretch = vectorcraft_doc::image_quad::max_stretch(self.instance_xf);
-                if n.is_distorted_image()
-                    && (stretch - 1.0).abs() > 1e-9
-                    && let Some(art) = vectorcraft_doc::image_quad::distorted_art_at(n, vectorcraft_doc::image_quad::Density::page_at(stretch))
-                    && let NodeKind::Group { children, .. } = &mut g.kind
-                    && let [only] = &mut children[..]
-                    && only.id == n.id
-                {
-                    *only = std::sync::Arc::new(art);
-                }
+                let g = vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.instance_xf);
+                self.wrapped = isolated;
                 self.node_body(&g);
             }
         }
@@ -2245,8 +2733,17 @@ impl Writer<'_> {
     /// appearance ([`SymbolAppearance::of`]) or transform ([`Reuse`]) prevents reuse get their own
     /// art. When trimming, check stroke placement even when writing into a transformed definition.
     /// `inline` is what the strokes in the art of an inline graphic scale by: art with strokes of its
-    /// own is shared only where the `<use>` scales them by as much.
-    fn symbol_use(&mut self, sym: &vectorcraft_doc::Symbol, inst: &Node, xf: Affine, stroke_xf: Affine, inline: Option<f64>) -> Option<String> {
+    /// own is shared only where the `<use>` scales them by as much. `isolated`: the instance's art has
+    /// nothing below it.
+    fn symbol_use(
+        &mut self,
+        sym: &vectorcraft_doc::Symbol,
+        inst: &Node,
+        xf: Affine,
+        stroke_xf: Affine,
+        inline: Option<f64>,
+        isolated: bool,
+    ) -> Option<String> {
         // SVG Tiny has no `<symbol>`.
         if self.tiny() {
             return None;
@@ -2266,7 +2763,7 @@ impl Writer<'_> {
             let art = painted.as_ref().unwrap_or(&sym.art);
             let reuse = Reuse::of(self.doc, &find, art);
             let nested_strokes = if trim { nested_strokes(self.doc, &find, art) } else { NestedStrokes::default() };
-            self.symbols.insert(key.clone(), SymbolDef { reuse, nested_strokes, written: [None, None] });
+            self.symbols.insert(key.clone(), SymbolDef { reuse, nested_strokes, written: Default::default() });
         }
         let def = self.symbols.get(&key)?;
         if !def.reuse.allows(xf) {
@@ -2291,9 +2788,13 @@ impl Writer<'_> {
         }
         let active = self.filter_context.active;
         let variant = usize::from(active);
+        // A definition serves where the patterns in it nest as they would in the instance's own art.
+        let nest = self.pattern_nest;
+        let serves = |w: &&WrittenSymbol| w.nesting.serves(nest);
+        let own = def.written[variant].iter().find(serves);
         // A `<use>` that would take the placed 9-slice art past `MAX_SYMBOL_NODES` gives way to
         // the instance's own art, which leaves out the instances that don't fit.
-        if let Some(written) = def.written[variant].as_ref().or_else(|| def.written[1 - variant].as_ref().filter(|w| !w.filter_dependent)) {
+        if let Some(written) = own.or_else(|| def.written[1 - variant].iter().filter(|w| !w.filter_dependent).find(serves)) {
             let nodes = written.nodes;
             if nodes > 0 && vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, nodes, || ((), nodes)).is_none() {
                 return None;
@@ -2301,7 +2802,10 @@ impl Writer<'_> {
             if written.filter_dependent {
                 self.filter_context.note_filter_dependent_art();
             }
-            return Some(written.id.clone());
+            self.pattern_reach = self.pattern_reach.max(self.pattern_nest + written.nesting.levels);
+            let id = written.id.clone();
+            self.warn_shared_blends(&id, isolated);
+            return Some(id);
         }
         // The art in symbol space, as its own picture: no knockout or knockout masks around it,
         // and no object ids (every instance shows it).
@@ -2323,7 +2827,10 @@ impl Writer<'_> {
         let enclosing_filter = std::mem::replace(&mut self.filter_context, FilterContext { active, symbol_depends_on_filter: Some(false) });
         let masks = std::mem::take(&mut self.masks);
         let base = vectorcraft_doc::symbol_overrides::root_shown(&sym.art);
-        let art = self.detached(3, |w| w.node(painted.as_ref().unwrap_or(&base)));
+        let reach = std::mem::replace(&mut self.pattern_reach, self.pattern_nest);
+        let art = self.shared_art(&id, isolated, |w| w.detached(3, |w| w.node(painted.as_ref().unwrap_or(&base))));
+        let nesting = PatternNesting { at: self.pattern_nest, levels: self.pattern_reach - self.pattern_nest };
+        self.pattern_reach = self.pattern_reach.max(reach);
         self.masks = masks;
         let filter_dependent = self.filter_context.symbol_depends_on_filter == Some(true);
         self.filter_context = enclosing_filter;
@@ -2349,7 +2856,7 @@ impl Writer<'_> {
         self.defs.push_str(&art);
         self.def(1, "</symbol>");
         if let Some(def) = self.symbols.get_mut(&key) {
-            def.written[variant] = Some(WrittenSymbol { id: id.clone(), filter_dependent, nodes });
+            def.written[variant].push(WrittenSymbol { id: id.clone(), filter_dependent, nodes, nesting });
         }
         Some(id)
     }
@@ -2679,6 +3186,35 @@ mod path_format_tests {
         assert!(svg.contains("<path ") && svg.contains("<mask "));
         assert!(svg.contains("M100 10 L180 10 L180 60 L100 60 Z"), "The mask needs the rectangle's full path");
         assert_eq!(formats, 2);
+        Ok(())
+    }
+
+    /// The objects looked at for blend modes in an export of masked groups `depth` deep, each holding
+    /// a square and the next one.
+    fn blend_visits(depth: usize) -> Result<usize, String> {
+        let mut doc = Document::new(100., 100.);
+        let layer = Some(doc.layers[0].id);
+        let square = |doc: &mut Document| Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10., 10., 50., 50.)), Appearance::default_art());
+        let mut art = square(&mut doc);
+        art.blend = BlendMode::Multiply;
+        for _ in 0..depth {
+            let (beside, mask) = (square(&mut doc), square(&mut doc));
+            let group = Node::group(doc.alloc_id(), vec![beside.into(), art.into()]);
+            art = group.with_mask(Some(Box::new(OpacityMask::new(mask, false))));
+        }
+        doc.insert(layer, usize::MAX, art).map_err(|error| error.to_string())?;
+        BLEND_VISITS.with(|count| count.set(0));
+        let svg = crate::export(&doc, &crate::ExportOptions::default());
+        assert_eq!(svg.matches("<g mask=").count(), depth, "{svg}");
+        Ok(BLEND_VISITS.with(std::cell::Cell::get))
+    }
+
+    /// The search for blend modes looks at each group once, not again for each group around it.
+    #[test]
+    fn nested_masked_groups_are_searched_for_blend_modes_once() -> Result<(), String> {
+        let [few, more, most] = [blend_visits(6)?, blend_visits(12)?, blend_visits(18)?];
+        assert!(few > 0 && more > few);
+        assert_eq!(most - more, more - few, "six more groups take as many visits at any depth");
         Ok(())
     }
 }

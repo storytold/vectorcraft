@@ -111,7 +111,8 @@ fn create_outlines_of_struck_cff_type_keeps_letters_and_fills_the_crossing() {
     let ([whole], [letter, bar]) = (&whole[..], &single[..]) else { panic!("one whole path, a letter and a bar: {}", single.len()) };
     let [whole, letter, bar] = [whole, letter, bar].map(|p| p.to_bezpath());
     assert!(letter.area() < 0.0, "the font's own direction: {}", letter.area());
-    let crossing = kurbo::Point::new(letter.bounding_box().center().x, bar.bounding_box().center().y);
+    // The letter is wider than its advance, which the bar ends at.
+    let crossing = letter.bounding_box().intersect(bar.bounding_box()).center();
     assert!(letter.winding(crossing) != 0 && bar.winding(crossing) != 0, "the bar crosses the letter");
     assert_ne!(whole.winding(crossing), 0, "no hole where they cross");
 }

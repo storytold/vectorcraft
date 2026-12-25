@@ -425,8 +425,10 @@ fn shift_drag_keeps_its_displacement_after_a_plane_key() {
     let start = bounds_of(&before).center();
     let (from, to) = (h.apply(start).unwrap(), h.apply(start + Vec2::new(80.0, 20.0)).unwrap());
     let shift = Mods { shift: true, ..Default::default() };
+    assert!(!s.tool_claims_key_with(ToolKey::Digit(2), shift, v), "no drag: Shift+2 is free for a shortcut");
     s.pointer(&PointerEvent::new(PointerKind::Down, from.x, from.y), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Drag, to.x, to.y), v).unwrap();
+    assert!(s.tool_claims_key_with(ToolKey::Digit(2), shift, v), "the drag gets the key with its Shift");
     s.tool_key(ToolKey::Digit(2), shift, v).unwrap();
     assert_eq!(grid(&s).plane, Plane::Ground);
     s.pointer(&PointerEvent::new(PointerKind::Up, to.x, to.y).with_mods(shift), v).unwrap();

@@ -2,7 +2,7 @@
 
 use serde_json::json;
 
-use crate::cmd::params::{UNCHECKED, check_effect_params, check_keys, check_params, doc_keys};
+use crate::cmd::params::{UNCHECKED, accepted_keys, check_effect_params, check_keys, check_params, doc_keys};
 use crate::{EngineError, Session, command_specs, find_command};
 
 fn keys(doc: &str) -> Vec<&str> {
@@ -72,6 +72,50 @@ fn an_unknown_key_is_named_with_the_nearest_accepted_one() {
     }
     assert!(check_keys("x", "{a, …as file.new}", &json!({"a": 1, "width": 2})).is_ok());
     assert!(check_keys("x", "{a, …as file.new}", &json!({"b": 1})).is_err());
+}
+
+/// Params that are neither an object nor null are refused with the kind of value they are, also for a command
+/// whose keys aren't checked and one whose switch is checked first.
+#[test]
+fn params_that_are_not_an_object_are_refused() {
+    assert!(UNCHECKED.contains(&"artboard.rearrange"));
+    for (id, params, got) in [
+        ("prefs.reset", json!("General"), "a string"),
+        ("prefs.reset", json!(["General"]), "an array"),
+        ("select.none", json!(5), "a number"),
+        ("artboard.rearrange", json!(true), "true or false"),
+        ("object.ungroup", json!([]), "an array"),
+    ] {
+        assert_eq!(refusal(id, params), format!("the params must be an object, not {got}"), "{id}");
+    }
+    assert!(check_keys("x", "{a}", &json!([])).is_err());
+    assert!(check_keys("x", "{a}", &json!(null)).is_ok());
+}
+
+/// A command given a string as its params, on its own, as a step of a `command.batch` or as the
+/// preview of one, does not run with its defaults, and the batch's other steps do not run.
+#[test]
+fn a_command_does_not_run_with_params_that_are_not_an_object() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let before = (s.active().unwrap().doc.clone(), s.active().unwrap().history.undo.len());
+    let rectangle = json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}});
+    let reset = json!({"command": "prefs.reset", "params": "General"});
+    for (id, params) in [
+        ("prefs.reset", json!("General")),
+        ("command.batch", json!({"commands": [rectangle, reset]})),
+        ("command.batch", json!({"commands": [rectangle], "discard": true, "preview": reset})),
+    ] {
+        let error = s.execute(id, &params).unwrap_err().to_string();
+        assert!(error.contains("`prefs.reset`: the params must be an object, not a string"), "{id} {params}: {error}");
+        assert_eq!(s.execute("prefs.get", &json!({"key": "usePreviewBounds"})).unwrap(), json!(true), "{id} {params}: nothing is reset");
+        let st = s.active().unwrap();
+        assert_eq!((&st.doc, st.history.undo.len()), (&before.0, before.1), "{id} {params}: no step ran");
+    }
+    // Null params are none given: every category is reset.
+    s.execute("command.batch", &json!({"commands": [{"command": "prefs.reset", "params": null}]})).unwrap();
+    assert_eq!(s.execute("prefs.get", &json!({"key": "usePreviewBounds"})).unwrap(), json!(false));
 }
 
 /// An export's options: a key no format reads is refused, at the top level and in the PDF objects,
@@ -439,6 +483,101 @@ fn set_live_shape_refuses_an_unknown_key() {
     }
 }
 
+/// The keys of `transparency.set` and `object.setProps`, sorted.
+const TRANSPARENCY_KEYS: [(&str, &[&str]); 2] = [
+    ("transparency.set", &["aligned", "blend", "id", "ids", "isolate", "item", "knockout", "knockoutShape", "opacity", "target"]),
+    ("object.setProps", &["blend", "data", "id", "ids", "isolate", "knockout", "knockoutShape", "locked", "name", "opacity", "visible"]),
+];
+
+/// `transparency.set` and `object.setProps` name every key they read. Each refuses any other key, a
+/// key that only the other one takes included, as a step of a batch too.
+#[test]
+fn transparency_set_and_set_props_refuse_an_unknown_key() {
+    let value = |key: &str| match key {
+        "aligned" | "isolate" | "knockoutShape" | "locked" | "visible" => json!(true),
+        "blend" => json!("Multiply"),
+        "data" => json!({"pivot": "1,2"}),
+        "id" => json!(7),
+        "ids" => json!([7]),
+        "item" => json!(0),
+        "knockout" => json!("on"),
+        "name" => json!("A"),
+        "opacity" => json!(50),
+        "target" => json!("contents"),
+        _ => json!("multiply"),
+    };
+    let step = |id: &str, params| json!({"commands": [{"command": "select.all", "params": {}}, {"command": id, "params": params}]});
+    for (id, takes) in TRANSPARENCY_KEYS {
+        assert!(!UNCHECKED.contains(&id), "{id}");
+        let mut named = accepted_keys(find_command(id).unwrap().params).unwrap();
+        named.sort_unstable();
+        assert_eq!(named, takes, "{id}");
+        let others = TRANSPARENCY_KEYS.iter().flat_map(|(_, keys)| keys.iter().copied());
+        for key in others.chain(["blendMode", "opacityPct"]) {
+            let params = json!({key: value(key)});
+            if takes.contains(&key) {
+                assert!(check_params(id, &params).is_ok(), "{id} {key}");
+                assert!(check_params("command.batch", &step(id, params)).is_ok(), "{id} {key}");
+                continue;
+            }
+            let e = refusal(id, params.clone());
+            assert!(e.starts_with(&format!("unknown parameter `{key}`")), "{id}: {e}");
+            match check_params("command.batch", &step(id, params)) {
+                Err(EngineError::BadParams { cmd, msg }) => assert_eq!((cmd.as_str(), msg), (id, e)),
+                other => panic!("{id} {key}: {other:?}"),
+            }
+        }
+    }
+}
+
+/// An unknown key beside valid ones changes nothing and records no undo step or journal entry. A
+/// saved step with that key still plays, and so does a saved `transparency.set` with a key that only
+/// `object.setProps` takes.
+#[test]
+fn an_unknown_transparency_key_changes_nothing_and_a_saved_step_plays() {
+    use vectorcraft_color::BlendMode;
+    for (id, _) in TRANSPARENCY_KEYS {
+        let (mut s, object) = square();
+        let state = |s: &Session| (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len(), s.journal.len());
+        let node = |s: &Session| s.doc().unwrap().doc.node(crate::NodeId(object)).unwrap().clone();
+        let before = state(&s);
+        let params = json!({"ids": [object], "opacity": 50, "blendMode": "Multiply"});
+        let e = s.execute(id, &params).unwrap_err().to_string();
+        assert!(e.contains("unknown parameter `blendMode`"), "{id}: {e}");
+        assert!(state(&s) == before, "{id}");
+        s.replay(id, &params).unwrap();
+        assert_eq!((node(&s).opacity, node(&s).blend), (0.5, BlendMode::Normal), "{id}");
+        let old = json!({"ids": [object], "opacity": 60, "name": "Old", "aligned": true, "target": "object"});
+        assert!(s.execute(id, &old).is_err(), "{id}");
+        assert_eq!(node(&s).name, None, "{id}");
+        s.replay(id, &old).unwrap();
+        assert_eq!((node(&s).opacity, node(&s).name.as_deref()), (0.6, Some("Old")), "{id}");
+    }
+}
+
+/// `transparency.set` gives `object.setProps` its object-level values without the keys that pick a
+/// row (`item`, `target`, `aligned`), which `object.setProps` refuses.
+#[test]
+fn transparency_set_keeps_its_row_keys_from_object_set_props() {
+    use vectorcraft_doc::Knockout;
+    for row in [
+        json!({"item": null, "target": "object", "aligned": false}),
+        json!({"item": null, "target": "contents", "aligned": true}),
+        json!({"item": 0, "target": "object", "aligned": true}),
+        json!({"item": 0, "target": "contents", "aligned": false}),
+    ] {
+        let (mut s, object) = square();
+        let node = |s: &Session| s.doc().unwrap().doc.node(crate::NodeId(object)).unwrap().clone();
+        let mut params = json!({"id": object, "opacity": 40, "isolate": true, "knockout": "on", "knockoutShape": true});
+        params.as_object_mut().unwrap().extend(row.as_object().unwrap().clone());
+        s.execute("transparency.set", &params).unwrap();
+        let n = node(&s);
+        assert_eq!((n.isolate, n.knockout, n.knockout_shape), (true, Knockout::On, true), "{row}");
+        let given = if row["item"].is_null() { (0.4, 1.0) } else { (1.0, 0.4) };
+        assert_eq!((n.opacity, n.appearance.items[0].opacity()), given, "{row}");
+    }
+}
+
 /// An object id given as something other than a whole number (`"5"`, `-1`) is refused as such,
 /// naming its key, not as a missing id; an id left out is still a missing one.
 #[test]
@@ -487,6 +626,7 @@ fn a_malformed_object_id_is_not_reported_as_missing() {
             ("text.reshapePath", id(), "id"),
             ("text.setPathHandle", id(), "id"),
             ("text.editRange", id(), "id"),
+            ("text.paste", id(), "id"),
             ("text.startList", id(), "id"),
             ("text.getRange", id(), "id"),
             ("text.setGlyphAlternate", id(), "id"),
@@ -1083,6 +1223,252 @@ fn a_null_on_layer_draws_normally_outside_an_isolated_group() {
     let d = s.doc().unwrap();
     assert_ne!(d.doc.parent_of(crate::NodeId(made)), Some(crate::NodeId(g)), "drawn outside the isolated group");
     assert_eq!(d.isolation, Some(crate::NodeId(g)), "isolation mode stays on");
+}
+
+/// The ids of the objects directly in group or layer `id`, bottom first.
+fn members(s: &Session, id: u64) -> Vec<u64> {
+    let d = &s.doc().unwrap().doc;
+    d.node(crate::NodeId(id)).and_then(|n| n.children()).unwrap().iter().map(|n| n.id.0).collect()
+}
+
+/// A shape command's `parent` puts the shape on top of that group's contents in one undo step,
+/// while another group is isolated and the drawing mode is Draw Behind, and keeps both.
+#[test]
+fn a_shape_with_a_parent_goes_in_that_group_past_isolation_and_draw_behind() {
+    let (mut s, inside) = square();
+    let isolated = s.execute("object.group", &json!({"ids": [inside]})).unwrap()["id"].as_u64().unwrap();
+    let path = json!({"d": "M200 0 L300 0 L300 100 Z"});
+    let other = s.execute("path.create", &path).unwrap()["id"].as_u64().unwrap();
+    let group = s.execute("object.group", &json!({"ids": [other]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.isolate", &json!({"id": isolated})).unwrap();
+    s.execute("view.drawMode", &json!({"mode": "behind"})).unwrap();
+    let mut expected = vec![other];
+    for (cmd, params) in [
+        ("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": group})),
+        ("shape.ellipse", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": group})),
+        ("shape.polygon", json!({"cx": 30, "cy": 30, "radius": 10, "parent": group})),
+        ("shape.star", json!({"cx": 30, "cy": 30, "radius1": 10, "parent": group})),
+        ("path.create", json!({"d": "M0 0 L9 0 L9 9 Z", "parent": group})),
+    ] {
+        s.execute("select.set", &json!({"ids": [inside]})).unwrap();
+        let undo = s.doc().unwrap().history.undo.len();
+        expected.push(s.execute(cmd, &params).unwrap()["id"].as_u64().unwrap());
+        assert_eq!(members(&s, group), expected, "{cmd}");
+        assert_eq!(members(&s, isolated), [inside], "{cmd}");
+        let st = s.doc().unwrap();
+        assert_eq!(st.isolation, Some(crate::NodeId(isolated)), "{cmd}");
+        assert_eq!(st.history.undo.len(), undo + 1, "{cmd}");
+        assert_eq!(s.draw_mode, crate::DrawMode::Behind, "{cmd}");
+    }
+}
+
+/// A `parent` that is not a shown, unlocked layer or group, and `parent` given with `onLayer`, null
+/// included, are errors, and the document stays as it was.
+#[test]
+fn a_bad_parent_of_new_art_is_refused() {
+    let (mut s, id) = square();
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    let locked = s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("layer.setProps", &json!({"id": locked, "locked": true})).unwrap();
+    let (before, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let commands = [
+        ("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})),
+        ("shape.ellipse", json!({"x": 10, "y": 10, "width": 20, "height": 20})),
+        ("shape.polygon", json!({"cx": 30, "cy": 30, "radius": 10})),
+        ("shape.star", json!({"cx": 30, "cy": 30, "radius1": 10})),
+        ("path.create", json!({"d": "M0 0 L9 0 L9 9 Z"})),
+        ("text.createInPath", json!({"path": id, "mode": "area"})),
+    ];
+    for (cmd, params) in &commands {
+        for (parent, says) in [
+            (json!(null), "`parent` must be a whole number"),
+            (json!(layer.to_string()), "`parent` must be a whole number"),
+            (json!(99999), "no layer or group 99999"),
+            (json!(id), "is not a layer or group"),
+            (json!(locked), "the layer or group is hidden or locked"),
+        ] {
+            let mut p = params.clone();
+            p["parent"] = parent;
+            let e = s.execute(cmd, &p).unwrap_err().to_string();
+            assert!(e.contains(says), "{cmd} {p}: {e}");
+            assert_eq!(s.doc().unwrap().doc, before, "{cmd} {p}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{cmd} {p}");
+        }
+    }
+    for (cmd, params) in commands.iter().filter(|(cmd, _)| *cmd != "text.createInPath") {
+        for on_layer in [json!(null), json!(layer)] {
+            let mut p = params.clone();
+            p["parent"] = json!(layer);
+            p["onLayer"] = on_layer;
+            let e = s.execute(cmd, &p).unwrap_err().to_string();
+            assert!(e.contains("give `parent` or `onLayer`, not both"), "{cmd} {p}: {e}");
+            assert_eq!(s.doc().unwrap().doc, before, "{cmd} {p}");
+        }
+    }
+}
+
+/// The five commands that take `memberOf`, with their other params.
+fn member_commands() -> [(&'static str, serde_json::Value); 5] {
+    [
+        ("shape.rectangle", json!({"x": 200.3, "y": 10.4, "width": 20.2, "height": 20.6})),
+        ("shape.ellipse", json!({"x": 200.3, "y": 10.4, "width": 20.2, "height": 20.6})),
+        ("shape.polygon", json!({"cx": 230.3, "cy": 30.4, "radius": 10.2})),
+        ("shape.star", json!({"cx": 230.3, "cy": 30.4, "radius1": 10.2})),
+        ("path.create", json!({"d": "M200.3 0.4 L209.3 0.4 L209.3 9.2 Z"})),
+    ]
+}
+
+/// `memberOf` puts a path on top of a compound path's contents in one undo step. The path has the
+/// outline, the paint and the pixel alignment that the shape command, `path.reverse` and
+/// `node.move` one after another give it, with a compound path that is empty, one that has a path,
+/// one that is pixel-aligned, and an empty one in a document that aligns new objects.
+#[test]
+fn a_member_of_a_compound_path_is_as_one_moved_in() {
+    for compound_is in ["empty", "filled", "aligned", "empty, new art aligned"] {
+        for reversed in [false, true] {
+            for (cmd, params) in member_commands() {
+                let case = format!("{compound_is} {reversed} {cmd}");
+                let setup = || {
+                    let (mut s, id) = square();
+                    s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": compound_is.ends_with("new art aligned")})).unwrap();
+                    let compound = if compound_is.starts_with("empty") {
+                        s.execute("object.newGroup", &json!({"compound": true})).unwrap()["id"].as_u64().unwrap()
+                    } else {
+                        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+                        s.execute("object.compoundPath.make", &json!({})).unwrap();
+                        s.doc().unwrap().doc.parent_of(crate::NodeId(id)).unwrap().0
+                    };
+                    if compound_is == "aligned" {
+                        s.execute("object.setPixelAligned", &json!({"ids": [compound], "on": true})).unwrap();
+                    }
+                    s.execute("select.none", &json!({})).unwrap();
+                    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+                    (s, compound)
+                };
+                let (mut one, compound) = setup();
+                let undo = one.doc().unwrap().history.undo.len();
+                let mut p = params.clone();
+                p["memberOf"] = json!(compound);
+                p["reversed"] = json!(reversed);
+                let made = one.execute(cmd, &p).unwrap()["id"].as_u64().unwrap();
+                assert_eq!(one.doc().unwrap().history.undo.len(), undo + 1, "{case}");
+                assert_eq!(members(&one, compound).last(), Some(&made), "{case}");
+
+                let (mut steps, _) = setup();
+                let moved = steps.execute(cmd, &params).unwrap()["id"].as_u64().unwrap();
+                if reversed {
+                    steps.execute("path.reverse", &json!({"ids": [moved]})).unwrap();
+                }
+                steps.execute("node.move", &json!({"id": moved, "parent": compound})).unwrap();
+                assert_eq!(members(&one, compound).len(), members(&steps, compound).len(), "{case}");
+                let (a, b) = (anchors(&one, made), anchors(&steps, moved));
+                assert_eq!(a.len(), b.len(), "{case}");
+                for (a, b) in a.iter().zip(&b) {
+                    assert!((a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9, "{case}: {a:?} {b:?}");
+                }
+                let node = |s: &Session, id: u64| s.doc().unwrap().doc.node(crate::NodeId(id)).unwrap().clone();
+                for (a, b) in [(node(&one, made), node(&steps, moved)), (node(&one, compound), node(&steps, compound))] {
+                    assert_eq!(a.appearance, b.appearance, "{case}");
+                    assert_eq!(a.extras().pixel_aligned, b.extras().pixel_aligned, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// `memberOf` that names a path, a layer, a hidden or locked compound path or group, or a compound
+/// path on a locked artboard, and `memberOf` with `parent` or `onLayer`, are errors, and the
+/// document stays as it was. `parent` refuses a compound path that `memberOf` takes.
+#[test]
+fn a_bad_member_of_is_refused() {
+    let (mut s, id) = square();
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let compound = s.doc().unwrap().doc.parent_of(crate::NodeId(id)).unwrap().0;
+    let locked = s.execute("object.newGroup", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.setProps", &json!({"ids": [locked], "locked": true})).unwrap();
+    let hidden = s.execute("object.newGroup", &json!({"compound": true})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.setProps", &json!({"ids": [hidden], "visible": false})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let refused = |s: &mut Session, extra: &serde_json::Value, says: &str| {
+        let before = s.doc().unwrap().doc.clone();
+        for (cmd, mut p) in member_commands() {
+            for (k, v) in extra.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            let e = s.execute(cmd, &p).unwrap_err().to_string();
+            assert!(e.contains(says), "{cmd} {p}: {e}");
+            assert_eq!(s.doc().unwrap().doc, before, "{cmd} {p}");
+        }
+    };
+    for (extra, says) in [
+        (json!({"memberOf": id}), "is not a compound path or group"),
+        (json!({"memberOf": layer}), "is not a compound path or group"),
+        (json!({"memberOf": 99999}), "no compound path or group 99999"),
+        (json!({"memberOf": locked}), "the group is hidden or locked"),
+        (json!({"memberOf": hidden}), "the compound path is hidden or locked"),
+        (json!({"memberOf": compound, "parent": layer}), "give `memberOf` without `parent` and `onLayer`"),
+        (json!({"memberOf": compound, "onLayer": null}), "give `memberOf` without `parent` and `onLayer`"),
+        (json!({"parent": compound}), "is not a layer or group"),
+        (json!({"reversed": 1}), "`reversed` must be true or false"),
+    ] {
+        refused(&mut s, &extra, says);
+    }
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    refused(&mut s, &json!({"memberOf": compound}), "the compound path is hidden or locked");
+}
+
+/// `path.create` strokes an open path in black while new art has no fill and no stroke, and
+/// `keepUnpainted` leaves it with neither.
+#[test]
+fn an_open_path_stays_unpainted_when_asked() {
+    let (mut s, _) = square();
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    for (keep, unpainted) in [(true, true), (false, false)] {
+        let id = s.execute("path.create", &json!({"d": "M0 0 L9 0", "keepUnpainted": keep})).unwrap()["id"].as_u64().unwrap();
+        let look = s.doc().unwrap().doc.node(crate::NodeId(id)).unwrap().appearance.clone();
+        assert!(look.fill_paint().is_none(), "{keep}");
+        assert_eq!(look.stroke_paint().is_none(), unpainted, "{keep}");
+        s.execute("select.none", &json!({})).unwrap();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    }
+}
+
+/// `text.createInPath` with `parent` takes the path out of its place and puts the type on top of
+/// the group's contents in one undo step. A locked path and a clip group's clipping path are
+/// refused, and the document stays as it was.
+#[test]
+fn type_made_in_a_path_goes_on_top_of_the_parent_it_names() {
+    let (mut s, a) = square();
+    let group = s.execute("object.group", &json!({"ids": [a]})).unwrap()["id"].as_u64().unwrap();
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    let mut made = vec![a];
+    for mode in ["area", "onPath"] {
+        let path = s.execute("path.create", &json!({"d": "M200 0 L300 0 L300 100 L200 100 Z"})).unwrap()["id"].as_u64().unwrap();
+        assert_eq!(members(&s, layer), [group, path], "{mode}");
+        let undo = s.doc().unwrap().history.undo.len();
+        let params = json!({"path": path, "mode": mode, "text": "a", "parent": group});
+        made.push(s.execute("text.createInPath", &params).unwrap()["id"].as_u64().unwrap());
+        assert_eq!(members(&s, group), made, "{mode}");
+        assert_eq!(members(&s, layer), [group], "{mode}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "{mode}");
+    }
+    let square = json!({"d": "M0 200 L100 200 L100 300 L0 300 Z"});
+    let below = s.execute("path.create", &square).unwrap()["id"].as_u64().unwrap();
+    let mask = s.execute("path.create", &square).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [below, mask]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let locked = s.execute("path.create", &square).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.setProps", &json!({"ids": [locked], "locked": true})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    for (path, says) in [(mask, "release the clipping mask first"), (locked, "the path is hidden or locked")] {
+        let params = json!({"path": path, "mode": "area", "text": "a", "parent": group});
+        let e = s.execute("text.createInPath", &params).unwrap_err().to_string();
+        assert!(e.contains(says), "{e}");
+        assert_eq!(s.doc().unwrap().doc, before, "{says}");
+    }
 }
 
 /// A null `parent` moves a nested layer to the top level.

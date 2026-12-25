@@ -709,15 +709,23 @@ impl Node {
                     }
                 });
                 let shown = symbols.and_then(|s| s.shown_by_paint(self, symbol, *xf, Affine::IDENTITY, false));
+                let bounds = match symbols {
+                    Some(symbols) if symbols.measures_drawn_envelopes() => symbols.with_shrunk_grids(symbol, *xf, bounds),
+                    _ => bounds,
+                };
                 self.projected(craft_geom::union_opt(Some(bounds), shown))
             }
             NodeKind::Blend { children, spec } => craft_geom::union_opt(union(children), spec.spine.as_ref().and_then(|s| s.bounds())),
-            NodeKind::Envelope { content, kind, frame, options, .. } => crate::live::envelope_bounds(content, kind, **frame, *options),
+            NodeKind::Envelope { content, kind, frame, options, .. } => match symbols {
+                Some(symbols) if symbols.measures_drawn_envelopes() => crate::live::envelope_drawn_bounds(content, kind, **frame, *options, symbols),
+                _ => crate::live::envelope_bounds(content, kind, **frame, *options),
+            },
             NodeKind::Mesh(m) => m.bounds(),
             // Measure copies where the repeat draws them. Template also uses these symbol
             // boxes to fit each named source by its own artwork.
             NodeKind::Repeat(r) => match symbols {
                 None => r.bounds(None),
+                Some(symbols) if symbols.measures_drawn_envelopes() => r.drawn_copies_bounds(symbols),
                 Some(symbols) if symbols.measures_exact_geometry() => r.bounds_in_frame(symbols, Affine::IDENTITY, false),
                 Some(symbols) if r.template_layout() => r.template_bounds(symbols, Affine::IDENTITY, 0.0),
                 Some(symbols) => r.copies_bounds(|| union(r.repeated()), symbols),
@@ -932,7 +940,11 @@ impl Node {
             NodeKind::Repeat(r) if symbols.is_some_and(SymbolBoxes::measures_exact_geometry) => r.bounds_in_frame(symbols?, Affine::IDENTITY, true),
             NodeKind::Repeat(r) => {
                 let o = crate::live::max_outset_turned(r.repeated(), symbols, r.turns_copies());
-                self.geometric(symbols).map(|b| b.inflate(o, o))
+                let b = match symbols {
+                    Some(symbols) => crate::live::geometric_with_drawn_envelopes(self, symbols),
+                    None => self.geometric(None),
+                };
+                b.map(|b| b.inflate(o, o))
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.stroked_by(&self.appearance, symbols),
             NodeKind::SymbolInstance { symbol, xf } => {
@@ -1022,7 +1034,7 @@ impl Node {
         if let Some(generated) = &mut e.generated {
             generated.transform(a, sc);
         }
-        for b in [&mut e.slicing_box, &mut e.layout_box].into_iter().flatten() {
+        for b in [&mut e.slicing_box, &mut e.layout_box, &mut e.gradient_box].into_iter().flatten() {
             *b = a.transform_rect_bbox(*b);
         }
     }
@@ -1700,8 +1712,7 @@ impl Node {
 
     /// The object's own transparency, as [`Self::shows_transparency_with`] counts it.
     fn own_transparency(&self, colorize: &dyn Fn(&Node) -> bool) -> bool {
-        use vectorcraft_color::Paint;
-        let see_through = |p: &Paint| matches!(p, Paint::Gradient(g) if g.gradient.stops.iter().any(|s| s.opacity < 1.0));
+        let see_through = crate::coverage::paint_shows_below;
         let effects = |fx: &[crate::Effect]| fx.iter().any(|e| e.visible);
         self.opacity < 1.0
             || self.type_path_shape().is_some_and(|shape| shape.shows_transparency_with(colorize))

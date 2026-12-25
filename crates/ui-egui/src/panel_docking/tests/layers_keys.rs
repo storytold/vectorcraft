@@ -478,7 +478,8 @@ fn tab_into_the_rows(h: &mut Harness) {
 }
 
 /// After a click on a selection square, Delete and Backspace delete the selected art until Tab gives the rows the
-/// keys: then they delete the highlighted row and leave the art selected elsewhere.
+/// keys: then they delete the highlighted row and leave the art selected elsewhere. The art is on the highlighted row's
+/// layer, as selecting art on another layer makes that layer current and ends the highlight.
 #[test]
 fn tab_into_the_rows_gives_them_delete_after_a_click_that_selected_art() {
     for on in [false, true] {
@@ -487,16 +488,16 @@ fn tab_into_the_rows_gives_them_delete_after_a_click_that_selected_art() {
                 let (mut h, art) = scene(on);
                 click_name(&mut h, "B", Modifiers::NONE);
                 click_cell(&mut h, "Select art of B", Modifiers::NONE);
-                select(&mut h, &[art.c]);
+                select(&mut h, &[art.a]);
                 assert_eq!(h.app.ui.layers_ui.handed(), Some(false), "on: {on}, the click leaves {key:?} to the selected art");
                 if tab {
                     tab_into_the_rows(&mut h);
                     assert_eq!(h.app.ui.layers_ui.handed(), None, "on: {on}, Tab ends what the click decided");
                 }
-                assert_eq!((highlighted(&h), selected(&h)), (vec![art.b], vec![art.c]), "on: {on}, tab: {tab}, the highlight and the art stay");
+                assert_eq!((highlighted(&h), selected(&h)), (vec![art.b], vec![art.a]), "on: {on}, tab: {tab}, the highlight and the art stay");
                 h.press(key, Modifiers::NONE);
                 h.frames(2);
-                assert_eq!([art.a, art.b, art.c].map(|id| there(&h, id)), [true, !tab, tab], "on: {on}, tab: {tab}, {key:?}");
+                assert_eq!([art.a, art.b, art.c].map(|id| there(&h, id)), [tab, !tab, true], "on: {on}, tab: {tab}, {key:?}");
             }
         }
     }
