@@ -429,8 +429,9 @@ pub(crate) struct Settled {
 
 /// Settles `doc` after `edit`: Global Edit passes it on to the other members, checking each outline
 /// with `check_outline`, and what follows other art follows it ([`refresh_after_edit`]). Refuses a
-/// result too deep or off the canvas. For [`Session::edit`], and for `document.patch` beneath an
-/// interaction, which edits the interaction's documents itself.
+/// result too deep or off the canvas, or a pattern being edited whose tile art comes to paint the
+/// pattern itself. For [`Session::edit`], and for `document.patch` beneath an interaction, which
+/// edits the interaction's documents itself.
 pub(crate) fn settle(
     doc: &mut Arc<Document>,
     selection: &mut Selection,
@@ -462,6 +463,7 @@ pub(crate) fn settle(
         // Deeper trees overflow the stack of what walks them.
         return Err(EngineError::Other(TOO_DEEP.into()));
     }
+    cmd::patterncmds::check_edited_tile(before, doc)?;
     spread.created_meshes = select_created_meshes(before, doc, selection, mesh_effect);
     if !doc_sane(doc, selection)
         || !objects_in_range(doc, &spread.edited)
@@ -1918,6 +1920,7 @@ impl Session {
             active_appearance_item: None,
             appearance_item_baseline,
             appearance_rows_changed: false,
+            kept_rollbacks: Arc::new(Interaction::NOT_KEPT.into()),
             revision: st.revision,
             preview: None,
             preview_warn_on_snap: false,
@@ -2105,14 +2108,15 @@ impl Session {
             // step. The refusal fails the preview as any other error does.
             (None, Some(cmd::bad(cmd, "`prefs.import` runs on its own, not as a preview")))
         } else if let Some((c, p)) = cmd::distortcmds::perspective_rewrite(self, cmd, params) {
-            (Some((c, p, false)), None)
+            (Some((c, p, false, None)), None)
         } else {
             match cmd::bounds_rewrite(self, cmd, params) {
                 Ok(rw) => (rw, None),
                 Err(error) => (None, Some(error)),
             }
         };
-        let (cmd, params, warn_on_snap) = rw.as_ref().map_or((cmd, params, stored_snap_warning), |(c, p, warn)| (c.as_str(), p, *warn));
+        let (cmd, params, warn_on_snap, flat_warning) =
+            rw.as_ref().map_or((cmd, params, stored_snap_warning, None), |(c, p, warn, flat)| (c.as_str(), p, *warn, *flat));
         // A selected object's converted appearance must not replace the current paints while
         // this tentative color-mode preview is still cancellable.
         let color_mode_paint = matches!(cmd, "file.documentColorMode" | "object.convertDocumentColorMode").then(|| self.paint.clone());
@@ -2125,6 +2129,10 @@ impl Session {
         } else {
             self.execute(cmd, params)
         };
+        let r = r.map(|mut reply| {
+            cmd::add_flat_warning(&mut reply, flat_warning);
+            reply
+        });
         self.previewing = outer;
         // A step inside a batch that changed only the defaults counts as well.
         let ran_defaults_only = !rewrite_failed && self.defaults_only_ran.is_some();

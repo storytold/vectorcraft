@@ -1469,7 +1469,7 @@ impl<'a> Scene<'a> {
     fn text(&mut self, n: &Node, t: &TextObject) {
         let outline = self.o.preserve == Preserve::Appearance || self.o.outline_text || matches!(t.kind, TextKind::OnPath { .. });
         if outline {
-            if let Some(o) = vectorcraft_effects::outline_text(n) {
+            if let Some(o) = vectorcraft_effects::outline_text_with_graphics(self.doc, n) {
                 self.node(&o, true);
             }
             return;

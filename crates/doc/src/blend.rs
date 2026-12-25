@@ -1052,6 +1052,15 @@ fn lerp_stroke(
         o.profile = prepare_stroke_profile(x, y, closure).map(|p| p.at(t));
         o.profile_start = 0.0;
     }
+    // A brushed key without a width profile counts as an even one beside a key whose brush follows
+    // its profile, so the brush widens gradually over the steps. One with pen samples doesn't, as its
+    // brush can take its size from them.
+    let keys = [x, y];
+    let sampled = |s: &StrokeLayer| s.pressure.is_some() || s.tilt.is_some() || s.bearing.is_some() || s.rotation.is_some() || s.wheel.is_some();
+    let even = |s: &StrokeLayer| s.profile.is_none() && !sampled(s);
+    if keys.iter().all(|s| s.brush.is_some() && (s.brush_uses_width_profile || even(s))) {
+        o.brush_uses_width_profile = o.profile.is_some() && keys.iter().any(|s| s.brush_uses_width_profile);
+    }
     o.pressure = lerp_pressure(x.pressure.as_ref(), y.pressure.as_ref(), t, fractions);
     o.tilt = lerp_pressure(x.tilt.as_ref(), y.tilt.as_ref(), t, fractions);
     o.bearing = lerp_angle(x.bearing.as_ref(), y.bearing.as_ref(), t, fractions);
@@ -10615,6 +10624,32 @@ mod tests {
         assert!((rotation.unwrapped_at(step_turn) - degrees * key_turn).abs() < 1.2, "{rotation:?}");
     }
 
+    /// Every step between a brushed stroke that follows its width profile and one without a profile
+    /// follows the profile it is given; beside a profile the brush leaves unused, or a stroke with pen
+    /// samples, each step does as the nearer key.
+    #[test]
+    fn a_brushs_width_profile_fades_over_the_steps() {
+        let mut wide = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        wide.brush = Some("3 pt. Round".into());
+        let even = wide.clone();
+        wide.set_width_profile(Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 3.0, 3.0), (1.0, 1.0, 1.0)] }));
+        let unused = StrokeLayer { brush_uses_width_profile: false, ..wide.clone() };
+        let pressed = StrokeLayer { pressure: Some(PressureProfile { points: vec![(0.0, 0.0), (1.0, 1.0)] }), ..even.clone() };
+        let step = |x: &StrokeLayer, y: &StrokeLayer, t: f64| {
+            let mut o = if t < 0.5 { x } else { y }.clone();
+            lerp_stroke(&mut o, x, y, t, (StrokeClosure::Open, StrokeClosure::Open), (None, None), None);
+            o
+        };
+        for (t, widest) in [(0.25, 2.5), (0.75, 1.5)] {
+            let o = step(&wide, &even, t);
+            assert!(o.brush_uses_width_profile, "the step at {t}");
+            assert!((o.profile.as_ref().unwrap().at(0.5).0 - widest).abs() < 1e-9, "{:?}", o.profile);
+            for (what, other) in [("an unused profile", &unused), ("pen samples", &pressed)] {
+                assert_eq!(step(&wide, other, t).brush_uses_width_profile, t < 0.5, "beside {what} at {t}");
+            }
+        }
+    }
+
     /// A sample on a straight recording in the folded contour can be needed in the step.
     #[test]
     fn pen_samples_are_simplified_in_step_coordinates() {
@@ -12759,6 +12794,7 @@ mod tests {
         for (b, t) in [(&flipped, 0.5), (&mirror, 0.5), (&mirror, 0.45)] {
             let got = Lerp::new(&a, b, (None, None)).at(t).image_corners().unwrap();
             let near = (if t < 0.5 { &a } else { b }).image_corners().unwrap();
+            // test-lint: allow all-unguarded image_corners gives [Point; 4]
             assert!(got.iter().zip(near).all(|(g, w)| g.distance(w) < 1e-9), "{t}: {got:?} against {near:?}");
         }
         // Toward an image whose transform has no height, neither the step's corners nor the
@@ -13381,6 +13417,7 @@ mod tests {
                 let mut path = spine.clone();
                 assert_eq!(spread_anchors(&mut path, k), None, "closed {closed}, {k} keys");
                 assert_eq!(path, spine);
+                assert_eq!(path.subpaths[0].anchors.len(), 3);
                 assert!(path.subpaths[0].anchors.iter().all(|a| a.p.x.is_finite() && a.h_in.x.is_finite() && a.h_out.x.is_finite()));
             }
         }
@@ -13411,6 +13448,7 @@ mod tests {
                 let e = BlendEase { kind, ramp };
                 assert_eq!((e.apply(0.0), e.apply(1.0)), (0.0, 1.0));
                 let ys: Vec<f64> = (0..=100).map(|i| e.apply(i as f64 / 100.0)).collect();
+                // test-lint: allow all-unguarded ys holds the 101 values of the range above
                 assert!(ys.windows(2).all(|w| w[0] <= w[1]));
                 assert_eq!(e.apply(f64::NAN), 0.0);
                 if ramp == 0.0 {

@@ -539,29 +539,10 @@ fn read_for(s: &mut Session, parent: &Value) -> crate::cmd::place::PlaceRead {
 
 /// A file read apart from the session for a `parent` goes into that group, or into the layer of the
 /// symbol being edited, after an ordinary drag: its second preview takes back what the first one
-/// drew, and the parent stays.
+/// drew, and the parent stays. So does a group that only a preview had made when the file was read,
+/// once that preview is kept.
 #[test]
 fn a_file_read_for_a_parent_goes_into_it_after_a_drag() {
-    for symbol in [false, true] {
-        let mut s = session();
-        let parent = if symbol { symbol_layer(&mut s) } else { s.execute("object.newGroup", &json!({})).unwrap()["id"].clone() };
-        let read = read_for(&mut s, &parent);
-        let rollbacks = s.doc().unwrap().rollbacks;
-        s.begin_interaction("Rectangle").unwrap();
-        for width in [10, 20] {
-            s.preview("shape.rectangle", &json!({"x": 50, "y": 50, "width": width, "height": 10})).unwrap();
-        }
-        s.commit_interaction().unwrap();
-        assert!(s.doc().unwrap().rollbacks > rollbacks, "symbol {symbol}");
-        let placed = s.place_read(read).unwrap()["ids"][0].clone();
-        assert_eq!(node(&s, &parent).children().unwrap().last().map(|n| json!(n.id.0)), Some(placed), "symbol {symbol}");
-    }
-}
-
-/// An undo, a canceled preview and symbol editing left with no change take back the group or layer
-/// they made: a file read for it goes nowhere, even when a new group has its id.
-#[test]
-fn a_file_read_for_a_parent_that_was_taken_back_is_not_placed() {
     for made_by in ["a step", "a preview", "symbol editing"] {
         let mut s = session();
         let parent = match made_by {
@@ -573,12 +554,50 @@ fn a_file_read_for_a_parent_that_was_taken_back_is_not_placed() {
             _ => symbol_layer(&mut s),
         };
         let read = read_for(&mut s, &parent);
+        if made_by == "a preview" {
+            s.commit_interaction().unwrap();
+        }
+        let rollbacks = s.doc().unwrap().rollbacks;
+        s.begin_interaction("Rectangle").unwrap();
+        for width in [10, 20] {
+            s.preview("shape.rectangle", &json!({"x": 50, "y": 50, "width": width, "height": 10})).unwrap();
+        }
+        s.commit_interaction().unwrap();
+        assert!(s.doc().unwrap().rollbacks > rollbacks, "{made_by}");
+        let placed = s.place_read(read).unwrap()["ids"][0].clone();
+        assert_eq!(node(&s, &parent).children().unwrap().last().map(|n| json!(n.id.0)), Some(placed), "{made_by}");
+    }
+}
+
+/// An undo, a canceled or replaced preview and symbol editing left with no change take back the group
+/// or layer they made: a file read for it goes nowhere, even when a new group has its id.
+#[test]
+fn a_file_read_for_a_parent_that_was_taken_back_is_not_placed() {
+    for made_by in ["a step", "a preview", "a replaced preview", "symbol editing"] {
+        let mut s = session();
+        let parent = match made_by {
+            "a step" => s.execute("object.newGroup", &json!({})).unwrap()["id"].clone(),
+            "a preview" | "a replaced preview" => {
+                s.begin_interaction("Group").unwrap();
+                s.preview("object.newGroup", &json!({})).unwrap()["id"].clone()
+            }
+            _ => symbol_layer(&mut s),
+        };
+        let read = read_for(&mut s, &parent);
         match made_by {
             "a step" => drop(s.execute("edit.undo", &json!({})).unwrap()),
             "a preview" => s.cancel_interaction().unwrap(),
+            "a replaced preview" => {}
             _ => drop(s.execute("symbol.exitEditing", &json!({})).unwrap()),
         }
-        assert_eq!(s.execute("object.newGroup", &json!({})).unwrap()["id"], parent, "{made_by}: the next group takes the id");
+        let next = if made_by == "a replaced preview" {
+            let group = s.preview("object.newGroup", &json!({})).unwrap()["id"].clone();
+            s.commit_interaction().unwrap();
+            group
+        } else {
+            s.execute("object.newGroup", &json!({})).unwrap()["id"].clone()
+        };
+        assert_eq!(next, parent, "{made_by}: the next group takes the id");
         let before = snapshot(&s);
         let err = s.place_read(read).unwrap_err();
         assert!(err.to_string().contains("the id may name another layer or group"), "{made_by}: {err}");
