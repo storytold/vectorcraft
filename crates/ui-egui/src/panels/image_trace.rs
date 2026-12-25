@@ -1124,12 +1124,17 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
     let (main, advanced) = rows::settings_group(ui, |ui| {
         let data = RowsData::of_selection(app, &st.params);
         let main = rows::main_rows(ui, &mut st.params, &data, RowsHost::Panel);
-        let advanced = Section::new(tl!("Advanced"))
-            .open(Bind::bound(&mut app.ui.image_trace_advanced))
-            .show(ui, |ui, _| rows::advanced_rows(ui, &mut st.params, &data, RowsHost::Panel, Some(sampler)))
-            .inner
-            .unwrap_or_default();
-        (main, advanced)
+        // Where the Advanced heading ends: at the top of the open section's rows, else at the end of the closed section.
+        let mut rows_top = None;
+        let section = Section::new(tl!("Advanced")).open(Bind::bound(&mut app.ui.image_trace_advanced)).show(ui, |ui, _| {
+            if !ui.is_sizing_pass() {
+                rows_top = Some(ui.max_rect().top());
+            }
+            rows::advanced_rows(ui, &mut st.params, &data, RowsHost::Panel, Some(sampler))
+        });
+        let heading_end = rows_top.unwrap_or(section.output.response.rect.bottom());
+        crate::panel_docking::ask_float_room(app, ui, "imageTrace", heading_end);
+        (main, section.inner.unwrap_or_default())
     });
     // A setting is settled when its pick, check or drag ends. Switching to Custom while a slider
     // still drags would remove the preset's Enhanced row from under it.

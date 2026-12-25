@@ -2128,16 +2128,25 @@ fn every_tab_hides_or_shows_the_panels_after_a_flyout_or_a_floating_panel() {
 /// and Fold Lines, every Image Trace control down to the top of its Advanced section, and every
 /// control 3D and Materials shows for an extruded object, lies between the body's top and bottom,
 /// none scrolled or clipped away. The label of the last of them, the Advanced heading in Image Trace,
-/// is painted whole.
+/// is painted whole. Image Trace does so in German as well, whose buttons take two lines, and with the
+/// settings of Color mode, which has a Palette row.
 #[test]
 fn window_menu_floats_open_tall_enough_for_their_content() {
-    for (panel, title, until, last) in [
-        ("assetExport", "Asset Export", None, "Export"),
-        ("foldLines", "Fold Lines", None, "Fold Preview"),
-        ("imageTrace", "Image Trace", Some("Advanced"), "Advanced"),
-        ("threeD", "3D and Materials", None, "Export 3D Object"),
+    let german = |s: &'static str| crate::i18n::tr(crate::i18n::Lang::from_code("de").unwrap(), s);
+    for (panel, title, until, last, language, color) in [
+        ("assetExport", "Asset Export", None, "Export", "en", false),
+        ("foldLines", "Fold Lines", None, "Fold Preview", "en", false),
+        ("imageTrace", "Image Trace", Some("Advanced"), "Advanced", "en", false),
+        ("imageTrace", "Image Trace", Some("Advanced"), "Advanced", "en", true),
+        ("imageTrace", german("Image Trace"), Some(german("Advanced")), german("Advanced"), "de", false),
+        ("imageTrace", german("Image Trace"), Some(german("Advanced")), german("Advanced"), "de", true),
+        ("threeD", "3D and Materials", None, "Export 3D Object", "en", false),
     ] {
         let mut h = Harness::new();
+        h.app.session.prefs.interface_language = language.into();
+        if color {
+            trace_in_color(&mut h);
+        }
         if panel == "threeD" {
             // A window with room for the whole panel, and an extruded object for it to show.
             h.screen = Rect::from_min_max(Pos2::ZERO, pos2(1600.0, 1200.0));
@@ -2182,6 +2191,129 @@ fn window_menu_floats_open_tall_enough_for_their_content() {
         let (text, clip) = painted_text(&h, |text| text == last).unwrap_or_else(|| panic!("{panel}: {last} is painted"));
         assert!(clip.expand(0.5).contains_rect(text), "{panel}: {last} at {text:?} is cut off at {clip:?}");
     }
+}
+
+/// Places a small image, half red and half white, and traces it with a preset of Color mode: the traced object stays
+/// selected, so the Image Trace panel shows its settings.
+fn trace_in_color(h: &mut Harness) {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType};
+    let pixels: Vec<u8> = (0..20 * 20).flat_map(|i| if i % 20 < 10 { [200, 30, 30, 255] } else { [255; 4] }).collect();
+    let image = Image::from_raw(20, 20, ChannelLayout::Rgba, SampleType::U8, pixels).unwrap();
+    let png = craft_image_codecs::encode(&image, Format::Png, &EncodeOptions::default()).unwrap();
+    h.app.run("file.place", json!({"name": "half.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+    h.app.run("imageTrace.make", json!({"preset": "Auto Color"})).unwrap();
+}
+
+/// A window in German with an object traced in Color mode selected: the Image Trace panel needs more height than
+/// [`floating_size`] gives it to show its Advanced heading.
+fn tall_trace_harness() -> Harness {
+    let mut h = Harness::new();
+    h.app.session.prefs.interface_language = "de".into();
+    trace_in_color(&mut h);
+    h.frames(2);
+    h
+}
+
+/// The new window of Image Trace grows only as far as the float area is tall, and stays inside it.
+#[test]
+fn a_new_float_grows_no_taller_than_the_float_area() {
+    let mut h = tall_trace_harness();
+    h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+    h.frames(4);
+    let start = floating_size("imageTrace").y;
+    let needed = float_rect(&h, "imageTrace").height();
+    assert!(needed > start, "the window grew from {start} to {needed}");
+    let bars = h.screen.height() - float_area(&h.app).height();
+
+    let mut h = tall_trace_harness();
+    h.screen = Rect::from_min_size(Pos2::ZERO, vec2(SCREEN.width(), bars + (start + needed) / 2.0));
+    h.frames(3);
+    h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+    h.frames(4);
+    let (window, area) = (float_rect(&h, "imageTrace"), float_area(&h.app));
+    assert!(window.height() > start && window.height() < needed, "{window:?} grew part of the way to {needed}");
+    assert!(area.expand(0.5).contains_rect(window), "{window:?} is inside {area:?}");
+}
+
+/// A window keeps the height a command gives it, and the height the user left it at when it opens again.
+#[test]
+fn a_float_with_a_height_of_its_own_does_not_grow() {
+    let mut h = tall_trace_harness();
+    let given = json!({"panel": "imageTrace", "x": 200, "y": 100, "width": 260, "height": 300});
+    h.app.run("window.panel.float", given.clone()).unwrap();
+    h.frames(4);
+    let window = float_rect(&h, "imageTrace");
+    assert_eq!(window.height(), 300.0);
+    h.app.run("window.panel.close", json!({"panel": "imageTrace"})).unwrap();
+    h.frames(2);
+    h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+    h.frames(4);
+    assert_eq!(float_rect(&h, "imageTrace"), window, "it opens again as it was");
+    // Opened at the default size and given a height before it is drawn.
+    let mut h = tall_trace_harness();
+    h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+    h.app.run("window.panel.float", given).unwrap();
+    h.frames(4);
+    assert_eq!(float_rect(&h, "imageTrace"), window);
+    // The same by a layout action, which may give the default height too.
+    for height in [300.0, floating_size("imageTrace").y] {
+        let window = Rect::from_min_size(pos2(200.0, 100.0), vec2(260.0, height));
+        let mut h = tall_trace_harness();
+        h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+        h.app.run("window.panel.layout", json!({"action": Action::move_floating("imageTrace".to_owned(), window)})).unwrap();
+        h.frames(4);
+        assert_eq!(float_rect(&h, "imageTrace"), window);
+    }
+}
+
+/// A new window keeps the top a command gives it, whether before or after it opens: it grows down to the bottom of the
+/// float area at most, and not at all where it already passes it.
+#[test]
+fn a_new_float_grows_down_from_the_top_it_is_given() {
+    let mut h = tall_trace_harness();
+    let (start, bottom) = (floating_size("imageTrace").y, float_area(&h.app).bottom());
+    let top = bottom - start - 10.0;
+    h.app.run("window.panel.float", json!({"panel": "imageTrace", "x": 200, "y": top})).unwrap();
+    h.frames(4);
+    let low = float_rect(&h, "imageTrace");
+    assert!((low.top() - top).abs() < 0.5, "{low:?} keeps its top at {top}");
+    assert!(low.height() > start && low.bottom() <= bottom + 0.5, "{low:?} grew within {bottom}");
+
+    let mut h = tall_trace_harness();
+    h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+    h.app.run("window.panel.float", json!({"panel": "imageTrace", "x": 200, "y": top})).unwrap();
+    h.frames(4);
+    assert!((float_rect(&h, "imageTrace").top() - top).abs() < 0.5);
+
+    let mut h = tall_trace_harness();
+    h.app.run("window.panel.float", json!({"panel": "imageTrace", "x": 200, "y": bottom - start / 2.0})).unwrap();
+    h.frames(4);
+    assert_eq!(float_rect(&h, "imageTrace").height(), start, "a window past the bottom keeps its height");
+}
+
+/// The window grows once, as it opens: settings that need more room later leave the height alone.
+#[test]
+fn a_float_that_has_opened_keeps_its_height_as_its_settings_change() {
+    let mut h = Harness::new();
+    h.app.session.prefs.interface_language = "de".into();
+    h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+    h.frames(4);
+    let opened = float_rect(&h, "imageTrace");
+    trace_in_color(&mut h);
+    h.frames(4);
+    assert_eq!(float_rect(&h, "imageTrace"), opened);
+}
+
+/// With the Advanced section closed, the window grows to the heading as well.
+#[test]
+fn a_new_float_shows_the_heading_of_a_closed_section() {
+    let mut h = tall_trace_harness();
+    h.app.ui.image_trace_advanced = false;
+    h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+    h.frames(4);
+    let heading = crate::i18n::tr(crate::i18n::Lang::from_code("de").unwrap(), "Advanced");
+    let (text, clip) = painted_text(&h, |text| text == heading).expect("the heading is painted");
+    assert!(clip.expand(0.5).contains_rect(text), "{text:?} is cut off at {clip:?}");
 }
 
 /// At the size 3D and Materials floats at, the Lighting page of an extruded object shows whole, down to the last button,

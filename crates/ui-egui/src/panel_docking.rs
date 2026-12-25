@@ -117,6 +117,72 @@ pub(crate) struct Runtime {
     panel_layers: Vec<egui::Id>,
     /// The layers panel bodies show in during this pass, which become `panel_layers` once the dock area is drawn.
     drawing_layers: Vec<egui::Id>,
+    /// A [`MEASURED_FLOATS`] panel a command floated at its default height, until its window has grown to its content.
+    float_growth: Option<FloatGrowth>,
+}
+
+/// The panels whose new floating window grows once from its [`floating_size`] to the room their content asks for
+/// ([`ask_float_room`]): how much they show above the part to scroll to depends on the language and the settings.
+const MEASURED_FLOATS: &[&str] = &["imageTrace"];
+
+/// A floating panel whose window grows once to the room its content asks for.
+struct FloatGrowth {
+    panel: String,
+    /// The command gave the window's top, which stays where it is.
+    keeps_top: bool,
+    /// How much taller the content asked the window to be when it was last drawn (0 or less: it fits). `None` until the
+    /// panel has been drawn.
+    more: Option<f32>,
+}
+
+/// Asks that the new floating window of `panel` show its content down to `bottom`, a y in `ui`, which is in the panel's
+/// scrolling part. The window grows after the pass ([`grow_new_float`]). A window that is not new keeps its height.
+pub(crate) fn ask_float_room(app: &mut VectorcraftApp, ui: &egui::Ui, panel: &str, bottom: f32) {
+    if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+        return;
+    }
+    if let Some(growth) = app.dock_rt.float_growth.as_mut().filter(|growth| growth.panel == panel) {
+        growth.more = Some(bottom - ui.clip_rect().bottom());
+    }
+}
+
+/// Makes the window of a [`MEASURED_FLOATS`] panel that was just floated as much taller as its content asked for, inside
+/// the float area: at most as tall as the area, and moved up where it would pass the bottom, unless the command gave its
+/// top. A window outside the area, or one that was given another height since, stays as it is.
+fn grow_new_float(app: &mut VectorcraftApp) {
+    /// Less than this is rounding.
+    const SETTLED: f32 = 0.5;
+    let Some(growth) = &app.dock_rt.float_growth else { return };
+    let panel = growth.panel.clone();
+    let Some(window) = floating_window(layout_of(&app.ui), &panel).filter(|window| window.panels().count() == 1) else {
+        // It was closed, docked or stacked first.
+        app.dock_rt.float_growth = None;
+        return;
+    };
+    let Some(more) = growth.more else { return };
+    // An OS window takes a new size once its place is recorded, which is after its first pass.
+    if more > SETTLED && float_host(app) && window.native.is_none() {
+        return;
+    }
+    let ctx = app.ui_ctx.clone();
+    let rect = shown_rect(ctx.as_ref(), window);
+    let area = float_area(app);
+    let new = (window.rect.height() - floating_size(&panel).y.min(area.height())).abs() <= SETTLED && area.expand(SETTLED).contains_rect(rect);
+    let room = if growth.keeps_top { area.bottom() - rect.top() } else { area.height() };
+    let height = (rect.height() + more).min(room);
+    let actions = (new && more > SETTLED && height > rect.height() + SETTLED).then(|| {
+        let top = rect.top().min(area.bottom() - height);
+        let to = egui::Rect::from_min_size(egui::pos2(rect.left(), top), egui::vec2(rect.width(), height));
+        std::iter::once(Action::move_floating(panel, to)).chain(native_moved(ctx.as_ref(), window, to)).collect()
+    });
+    app.dock_rt.float_growth = None;
+    let Some(actions) = actions else { return };
+    if let Err(error) = apply(app, None, actions) {
+        app.status(error);
+    }
+    if let Some(ctx) = ctx {
+        ctx.request_repaint();
+    }
 }
 
 /// The overlay layers that panel bodies showed in during the last pass (an icon column's flyout).
@@ -1318,7 +1384,16 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
             Action::OpenAt { panel, .. } => Some(panel.clone()),
             _ => None,
         };
-        return run(app, vec![action], reveal);
+        // A whole rect is a height and a place of the window's own.
+        let placed = match &action {
+            Action::Float { panel, .. } | Action::MoveFloating { panel, .. } => Some(panel.clone()),
+            _ => None,
+        };
+        let value = run(app, vec![action], reveal)?;
+        if placed.is_some() && app.dock_rt.float_growth.as_ref().map(|growth| &growth.panel) == placed.as_ref() {
+            app.dock_rt.float_growth = None;
+        }
+        return Ok(value);
     }
     let panel = p.panel.clone().ok_or("panel is required")?;
     if id == "window.panel.activate" {
@@ -1338,6 +1413,15 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
     };
     let native = remembered.and_then(|_| remembered_native(&app.ui, &panel, os_windows));
     let shown = ws.layout().contains(&panel);
+    // A panel this floats at its default height: no height is given or remembered, and it does not float alone already. A
+    // panel that was closed comes back at the height it had.
+    let reopens = id == "window.panel.activate" && ws.hidden().iter().any(|(hidden, _)| hidden == &panel);
+    let grows = MEASURED_FLOATS.contains(&panel.as_str())
+        && matches!(id, "window.panel.float" | "window.panel.activate")
+        && !reopens
+        && p.height.is_none()
+        && remembered.is_none()
+        && floating_window(ws.layout(), &panel).is_none_or(|window| window.panels().count() > 1);
     let mut actions = match id {
         _ if shown => Vec::new(),
         "window.panel.close" | "window.panel.minimize" => Vec::new(),
@@ -1420,8 +1504,19 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
         more.push(Action::set_minimized(panel.clone(), minimized));
     }
     actions.extend(more);
+    let growth = grows.then(|| FloatGrowth { panel: panel.clone(), keeps_top: p.y.is_some(), more: None });
+    let growing = app.dock_rt.float_growth.as_ref().is_some_and(|growth| growth.panel == panel);
     let reveal = (!matches!(id, "window.panel.close" | "window.panel.minimize")).then_some(panel);
-    run(app, actions, reveal)
+    let value = run(app, actions, reveal)?;
+    if grows || (growing && p.height.is_some()) {
+        app.dock_rt.float_growth = growth;
+    } else if growing
+        && p.y.is_some()
+        && let Some(growth) = &mut app.dock_rt.float_growth
+    {
+        growth.keeps_top = true;
+    }
+    Ok(value)
 }
 
 /// The actions that show `panel`, which is not in the layout: back where it was when it is hidden,
@@ -1655,7 +1750,8 @@ pub(crate) fn floating_size(panel: &str) -> egui::Vec2 {
         // Tall enough to show its Corners and Shared Edges sections, last in it, which the Corner
         // Tool's and Shared Edge Merge Tool's menu items open.
         crate::addons::pathtools::ID => egui::vec2(260.0, 660.0),
-        // Tall enough to show every control above its Advanced section, and that section's heading.
+        // Tall enough to show every control above its Advanced section, and that section's heading, in English. Its window
+        // grows where they need more ([`MEASURED_FLOATS`]).
         "imageTrace" => egui::vec2(260.0, 460.0),
         // Tall enough to show the CMYK sliders and the room of a full list of Recent Colors.
         "color" => egui::vec2(260.0, 440.0),
@@ -2319,6 +2415,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     }
     app.dock_rt.columns = output.columns;
     app.dock_rt.windows = output.windows;
+    grow_new_float(app);
     settle(app);
 }
 

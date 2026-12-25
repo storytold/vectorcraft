@@ -1408,6 +1408,26 @@ fn delete_after_a_row_click_in_a_native_appearance_window_removes_the_row() {
 /// The text of the selected label.
 const LABEL: &str = "234 pt";
 
+/// Image Trace's OS window opens at its default height and grows once, down from the same corner, where the heading of
+/// its Advanced section needs more: in German, with the settings of Color mode. A later pass leaves it there.
+#[test]
+fn a_new_image_trace_window_grows_to_its_advanced_heading() {
+    let mut h = Harness::new();
+    h.app.session.prefs.interface_language = "de".into();
+    place_and_trace(&mut h);
+    h.app.run("imageTrace.make", json!({"preset": "Auto Color"})).unwrap();
+    let viewport = h.float("imageTrace");
+    h.frames(3);
+    let shown = h.host.borrow().windows[&viewport].rect;
+    let start = floating_size("imageTrace");
+    assert_eq!((shown.min, shown.width()), (ORIGIN + vec2(200.0, 200.0), start.x));
+    assert!(shown.height() > start.y, "{shown:?} is taller than {start:?}");
+    h.frames(3);
+    assert_eq!(h.host.borrow().windows[&viewport].rect, shown);
+    let window = floating_window(layout_of(&h.app.ui), "imageTrace").unwrap();
+    assert!((window.rect.height() - shown.height()).abs() < 1.0, "the layout records the new height: {:?}", window.rect);
+}
+
 /// Image Trace's eye button pressed and held in a floating panel's OS window: the canvas in the
 /// main window renders with the selected traced object listed for its source image (its frame
 /// key's `trace_source`) until the button is released in that window, while the main window's
