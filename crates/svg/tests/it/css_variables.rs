@@ -283,6 +283,12 @@ fn shorthands_with_a_variable_and_longhands_override_each_other_in_order() {
     // A keyword too. In a `style` attribute, `revert-layer` leaves what a rule sets.
     assert_eq!(size("", r#"style="font-size:20px;font:initial;fill:var(--c,red)""#), 12.0);
     assert_eq!(size("text{font-size:20px}", r#"style="font:revert-layer""#), 20.0);
+    assert_eq!(size("text{font-size:20px}", r#"style="font-size:9px;font:revert-layer;fill:var(--c,red)""#), 20.0);
+    assert_eq!(size("text{font-size:var(--s,20px)}", r#"style="font-size:9px;font-size:revert-layer!important""#), 20.0);
+    assert_eq!(size(&format!("{sheet}text{{font-size:20px}}"), r#"style="font:var(--f);font-size:revert-layer""#), 20.0);
+    // Where the rules are written in the `style` of what they match.
+    let written = "text[style]{stroke:none}text{font-size:20px}";
+    assert_eq!(size(written, r#"style="font-size:9px;font-size:revert-layer;fill:var(--c,red)""#), 20.0);
     // An `inherit` that is overridden doesn't bring the importance of the size above to a length in `em`.
     let group = r#"<g style="font-size:1px!important"><rect width="2em" height="2em" style="font:inherit;font-size:20px;fill:var(--c,red)"/></g>"#;
     assert_eq!(drawn("", group).0, "red");
@@ -307,6 +313,12 @@ fn shorthands_with_a_variable_and_longhands_override_each_other_in_order() {
         };
         assert_eq!((square(-10), square(-30).0), (("red", vec![]), "nothing"), "{size}");
     }
+    // So it does where another part of the `font` goes back to the rules.
+    let square = |at: i32| {
+        let rect = format!(r#"<rect x="{at}" y="{at}" width="2em" height="2em" fill="red" style="font:inherit;font-weight:revert-layer"/>"#);
+        drawn("", &format!(r#"<g style="font-size:10px"><g style="font-size:2em">{rect}</g></g>"#)).0
+    };
+    assert_eq!((square(-10), square(-30)), ("red", "nothing"));
     // It leaves a size from a rule that only usvg matches, and an important one that overrides it.
     for rules in ["*{font:inherit}rect:first-child{font-size:20px}", "rect{font:initial!important}rect{font-size:20px!important}"] {
         let square = |at: i32| drawn(rules, &format!(r#"<g><rect x="{at}" y="{at}" width="2em" height="2em" fill="red"/></g>"#)).0;

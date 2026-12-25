@@ -13,6 +13,9 @@
 //! [`variables`](super::variables) reads the color it gives ([`Given`]). So does an attribute whose
 //! change a style sheet would tell (`[fill="currentcolor"]`).
 //!
+//! `revert-layer` in a `style` attribute, for any property, is taken out here with the declarations it
+//! rolls back ([`css::without_rolled_back`]), so that what the style sheets set applies.
+//!
 //! usvg passes over a `font` that is a keyword (`font:initial`) too. The font size it gives is written
 //! after it: lengths in `em` depend on it.
 
@@ -661,13 +664,24 @@ impl Pass<'_> {
         }
     }
 
+    /// `style`, the text of a `style` attribute, with the values that `revert-layer` brings back left to
+    /// the rules and the attributes ([`css::without_rolled_back`]), for every cascade after this one.
+    /// `None` when it has no `revert-layer`.
+    fn reverted(&self, style: &str) -> Option<String> {
+        css::without_rolled_back(style, |prop, value| {
+            css::may_be_value(prop, value) && (!is_color(prop) || read_in(&self.servers, prop, value) != Reading::Unread)
+        })
+    }
+
     /// Edit the `style` attribute `a` of element `n`.
     fn style(&mut self, n: XNode, a: roxmltree::Attribute, is_root: bool) {
+        let reverted = self.reverted(a.value());
+        let text = reverted.as_deref().unwrap_or(a.value());
         // The properties that have a color that can be read here or in an attribute.
         let others = OnceCell::new();
         let has_other = |prop: &str| {
             let props: &HashSet<String> = others.get_or_init(|| {
-                let decls = parse_decls(a.value()).into_iter().map(|(k, v, _)| (k, v));
+                let decls = parse_decls(text).into_iter().map(|(k, v, _)| (k, v));
                 let attributes = n.attributes().filter(|a| a.namespace().is_none()).map(|a| (a.name().to_string(), a.value().to_string()));
                 decls.chain(attributes).filter(|(k, v)| COLORS.contains(&k.as_str()) && read(k, v) != Reading::Unread).map(|(k, _)| k).collect()
             });
@@ -687,7 +701,7 @@ impl Pass<'_> {
             }
             reading => reading,
         };
-        let Some(css) = readable_css(a.value(), None, reading) else { return };
+        let Some(css) = readable_css(text, None, reading).or_else(|| reverted.clone()) else { return };
         if !self.tells("style", Some(a.value()), Some(&css)) {
             self.edits.set_value(a, &crate::xml_escape(&css));
             self.inherits_color |= css.contains("color:inherit");
@@ -698,7 +712,8 @@ impl Pass<'_> {
     /// Does the `style` of element `n`, or a rule, give `prop` a color that can be read?
     fn is_overridden(&self, n: XNode, prop: &str) -> bool {
         let reads = |v: &str| read_in(&self.servers, prop, v) != Reading::Unread;
-        let in_style = css::style(n).is_some_and(|css| parse_decls(css).iter().any(|(k, v, _)| k == prop && reads(v)));
+        let sets = |css: &str| parse_decls(css).iter().any(|(k, v, _)| k == prop && reads(v));
+        let in_style = css::style(n).is_some_and(|css| sets(self.reverted(css).as_deref().unwrap_or(css)));
         in_style || self.in_sheets(n, prop)
     }
 

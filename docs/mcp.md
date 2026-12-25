@@ -2844,6 +2844,8 @@ characters that Character Alignment takes off the baseline. All but `dy` are CSS
 characters that are all capitals. It ignores a `font-feature-settings` or `font-variation-settings` declaration that is not
 valid CSS or is longer than 4,096 bytes, and an earlier valid one applies. A declaration with a `var()` that turns out
 not to be valid once the variable is known still overrides the earlier ones, and the type has the settings it inherits.
+A type property or a color that a `style` attribute sets to `revert-layer` keeps the value that the style sheets or its
+presentation attribute give it.
 `font: inherit`, `unset` or `revert` gives the type the family, size, weight, slant and settings it inherits, and
 `font: initial` gives it size 12, normal weight and slant, no settings and the inherited family.
 Shapes sized in `em` follow it too. An `opsz` setting beside `font-optical-sizing: none` is left out when the installed

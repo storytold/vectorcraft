@@ -13,6 +13,7 @@ use std::rc::Rc;
 
 use craft_svg::tree::usvg::roxmltree;
 
+use super::colors::is_color;
 use super::scan::find_any;
 use super::{DEFAULT_FONT_SIZE, text, variables};
 
@@ -44,6 +45,7 @@ pub(super) fn parse_decls(s: &str) -> Vec<(String, String, bool)> {
             // Its longhands are known once the variable is: each keeps the place of the shorthand.
             "font" if variables::has_var(&v) => FONT.map(|k| (k.to_string(), format!("{UNSPLIT_FONT}{v}"), important)).to_vec(),
             "marker" => ["marker-start", "marker-mid", "marker-end"].map(|k| (k.to_string(), v.clone(), important)).to_vec(),
+            "font" if reverts_layer(&v) => FONT.map(|k| (k.to_string(), v.clone(), important)).to_vec(),
             "font" => font_longhands(&v).into_iter().map(|(k, v)| (k.to_string(), v, important)).collect(),
             _ => vec![(k, v, important)],
         })
@@ -116,6 +118,71 @@ pub(super) const INHERITED_FONT_SIZE: &str = "1em";
 /// attribute it brings back what the style sheets set.
 pub(super) fn is_font_keyword(v: &str) -> bool {
     ["initial", "inherit", "unset", "revert"].iter().any(|k| v.trim().eq_ignore_ascii_case(k))
+}
+
+/// Whether `v` is the keyword `revert-layer`.
+fn reverts_layer(v: &str) -> bool {
+    v.trim().eq_ignore_ascii_case("revert-layer")
+}
+
+/// The properties that `decls`, the declarations of a `style` attribute, set to `revert-layer` in the
+/// end: none of `decls` sets them then, important or not
+/// (<https://www.w3.org/TR/css-cascade-5/#revert-layer>). `counts` says whether a value of a property
+/// is one.
+fn rolled_back(decls: &[(String, String, bool)], counts: impl Fn(&str, &str) -> bool) -> HashSet<&str> {
+    let mut last: HashMap<&str, (bool, bool)> = HashMap::new();
+    if decls.iter().any(|(_, v, _)| reverts_layer(v)) {
+        for (k, v, important) in decls.iter().filter(|(k, v, _)| reverts_layer(v) || counts(k, v)) {
+            if last.get(k.as_str()).is_none_or(|(was, _)| important >= was) {
+                last.insert(k, (*important, reverts_layer(v)));
+            }
+        }
+    }
+    last.into_iter().filter(|(_, (_, reverts))| *reverts).map(|(k, _)| k).collect()
+}
+
+/// `style`, the text of a `style` attribute, without its `revert-layer`s and the declarations they roll
+/// back ([`rolled_back`]): what is left means the same to a cascade that doesn't know the keyword. None
+/// when it has none. A `font` with a `var()` stays whole unless each of its longhands is rolled back, and
+/// a `revert-layer` that rolls back some of them stays beside it.
+pub(super) fn without_rolled_back(style: &str, counts: impl Fn(&str, &str) -> bool) -> Option<String> {
+    if !style.to_ascii_lowercase().contains("revert-layer") {
+        return None;
+    }
+    let decls = parse_decls(style);
+    if !decls.iter().any(|(_, v, _)| reverts_layer(v)) {
+        return None;
+    }
+    let rolled = rolled_back(&decls, counts);
+    let goes = |(k, v, _): &(String, String, bool)| reverts_layer(v) || rolled.contains(k.as_str());
+    let unsplit = decls.iter().any(|d| d.1.starts_with(UNSPLIT_FONT) && !goes(d));
+    let mut kept: Vec<String> = vec![];
+    let text = strip_comments(style);
+    for decl in split_decls(&text).into_iter().filter(|d| !d.trim().is_empty()) {
+        let own = parse_decls(decl);
+        if !own.is_empty() && own.iter().all(goes) {
+            // The cascade that splits the `font` rolls back its part.
+            if unsplit && own.iter().all(|(k, v, _)| reverts_layer(v) && FONT.contains(&k.as_str())) {
+                kept.push(decl.to_string());
+            }
+            continue;
+        }
+        if !own.iter().any(goes) || own.iter().any(|(_, v, _)| v.starts_with(UNSPLIT_FONT)) {
+            kept.push(decl.to_string());
+            continue;
+        }
+        for (k, v, important) in own.iter().filter(|d| !goes(d)) {
+            let v = if k == "font-size" && v == "inherit" { INHERITED_FONT_SIZE } else { v.as_str() };
+            kept.push(format!("{k}:{v}{}", if *important { "!important" } else { "" }));
+        }
+    }
+    Some(kept.join(";"))
+}
+
+/// Whether CSS may take `value` for a value of property `name`: whether one with a `var()` is one is
+/// known once the variable is.
+pub(super) fn may_be_value(name: &str, value: &str) -> bool {
+    value.starts_with(UNSPLIT_FONT) || text::is_value(name, value) || variables::has_reference(value)
 }
 
 /// The longhands of a `font` shorthand: those it leaves out back to their initial values, among them
@@ -647,7 +714,9 @@ impl Styles {
     }
 
     /// Properties set on `n` by rules and its `style` attribute, after the cascade. A value that CSS
-    /// ignores ([`text::is_value`]) overrides none.
+    /// ignores ([`text::is_value`]) overrides none. `revert-layer` ([`rolled_back`]) in the `style`
+    /// leaves what the rules set, and in a rule what the presentation attribute does, as cascade layers
+    /// aren't read. A color that a rule reverts keeps the keyword, which [`super::colors`] reads as `unset`.
     pub(super) fn declared(&self, n: XNode) -> Rc<HashMap<String, String>> {
         if let Some(m) = self.cache.borrow().get(&n.id()) {
             return m.clone();
@@ -655,13 +724,9 @@ impl Styles {
         // (important, inline, specificity, order) → highest wins.
         type Key = (bool, bool, (u32, u32, u32), usize);
         let mut best: HashMap<String, (Key, String)> = HashMap::new();
+        let counts = |name: &str, value: &str| (self.unsplit_fonts || !value.starts_with(UNSPLIT_FONT)) && may_be_value(name, value);
         let mut put = |name: &str, value: &str, key: Key| {
-            if !self.unsplit_fonts && value.starts_with(UNSPLIT_FONT) {
-                return;
-            }
-            // Whether one with a `var()` is a value is known once the variable is, and a longhand of a
-            // whole `font` once that is split.
-            if !text::is_value(name, value) && !value.starts_with(UNSPLIT_FONT) && !variables::has_reference(value) {
+            if !counts(name, value) {
                 return;
             }
             if best.get(name).is_none_or(|(k, _)| key >= *k) {
@@ -684,12 +749,15 @@ impl Styles {
             }
         }
         if let Some(st) = style(n) {
-            for (k, v, imp) in parse_decls(st) {
+            let decls = parse_decls(st);
+            let rolled = rolled_back(&decls, counts);
+            for (k, v, imp) in decls.iter().filter(|(k, ..)| !rolled.contains(k.as_str())) {
                 order += 1;
-                put(&k, &v, (imp, true, (0, 0, 0), order));
+                put(k, v, (*imp, true, (0, 0, 0), order));
             }
         }
-        let m: Rc<HashMap<String, String>> = Rc::new(best.into_iter().map(|(k, (_, v))| (k, v)).collect());
+        let set = best.into_iter().filter(|(k, (_, v))| !reverts_layer(v) || is_color(k));
+        let m: Rc<HashMap<String, String>> = Rc::new(set.map(|(k, (_, v))| (k, v)).collect());
         self.cache.borrow_mut().insert(n.id(), m.clone());
         m
     }

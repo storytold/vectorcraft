@@ -1552,6 +1552,32 @@ fn ignored_font_settings_leave_the_ones_they_follow() {
     }
 }
 
+/// `revert-layer` in a `style` attribute leaves what the rules set, over the attribute's other
+/// declarations of the property, and in a rule what the presentation attribute sets. A later or an
+/// important value overrides it.
+#[test]
+fn revert_layer_leaves_the_settings_of_the_layer_below() {
+    let d = open(
+        r#"<style>.r { font-feature-settings: 'dlig'; font-size: 20px } .i { font-feature-settings: 'dlig' !important } .l { font-feature-settings: revert-layer } .m { font-feature-settings: revert-layer !important }</style>
+        <text y="20" style="font-feature-settings: 'liga' 0; font-size: 30px">a<tspan class="r" style="font-feature-settings: revert-layer; font-size: revert-layer">b</tspan><tspan class="r" style="font-feature-settings: 'smcp' !important; font-feature-settings: Revert-Layer !important; font-size: 9px; font-size: revert-layer">c</tspan><tspan class="r" style="font-feature-settings: revert-layer; font-feature-settings: 'smcp'; font-size: 9px !important; font-size: revert-layer">d</tspan><tspan class="r" style="font-feature-settings: revert-layer; font-feature-settings: 'smcp' nope">e</tspan><tspan class="i r" style="font-feature-settings: revert-layer !important">f</tspan><tspan style="font-feature-settings: revert-layer">g</tspan><tspan class="r l" font-feature-settings="'smcp'">h</tspan><tspan class="r m" style="font-feature-settings: 'smcp'">i</tspan></text>"#,
+    );
+    let t = only_text(&d);
+    for (c, features, size) in [
+        ('a', "-liga", 30.0),
+        ('b', "dlig", 20.0),
+        ('c', "dlig", 20.0),
+        ('d', "smcp", 9.0),
+        ('e', "dlig", 20.0),
+        ('f', "dlig", 20.0),
+        ('g', "-liga", 30.0),
+        ('h', "smcp", 20.0),
+        ('i', "-liga", 20.0),
+    ] {
+        let st = &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
+        assert_eq!((st.features.join(" ").as_str(), st.size), (features, size), "{c}");
+    }
+}
+
 /// The `font` shorthand sets the font features and variation settings back to none, with a variable
 /// in it too, and settings after it are kept.
 #[test]

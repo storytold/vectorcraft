@@ -132,8 +132,12 @@ fn has_feature(face: &vectorcraft_text::FontFace, tag: &str) -> bool {
 /// (<https://www.w3.org/TR/css-fonts-4/#font-family-casing>).
 pub(crate) fn same_family(a: &str, b: &str) -> bool {
     // Letters with several lowercase forms (`σ`, `ς`) and those written as two (`ß`) have one each this way.
+    // That is Unicode's default case folding but for `ı`, a letter other than `i` whose capital is `I`.
     fn folded(name: &str) -> impl Iterator<Item = char> {
-        name.chars().flat_map(char::to_lowercase).flat_map(char::to_uppercase).flat_map(char::to_lowercase)
+        name.split_inclusive('ı').flat_map(|part| {
+            let (rest, dotless) = part.strip_suffix('ı').map_or((part, None), |rest| (rest, Some('ı')));
+            rest.chars().flat_map(char::to_lowercase).flat_map(char::to_uppercase).flat_map(char::to_lowercase).chain(dotless)
+        })
     }
     folded(a).eq(folded(b))
 }
@@ -1131,6 +1135,9 @@ mod tests {
             assert!(same_family(a, b), "{a}, {b}");
         }
         assert!(!same_family("Uppertest Sans", "Uppertest Sans 2") && !same_family("Cafe", "Café"));
+        // A dotless `ı` is a letter of its own.
+        assert!(!same_family("IFont", "ıFont") && !same_family("iFont", "ıFont") && !same_family("Fontı", "FontI"));
+        assert!(same_family("ıFONT ı", "ıfont ı") && same_family("IFont", "ifont"));
     }
 
     /// An embedded copy's own name goes before the names an installed copy of the face is found by.
