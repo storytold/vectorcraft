@@ -34,6 +34,7 @@ pub(super) mod clip;
 mod clipboard;
 mod clipflavours;
 mod clippaint;
+mod closed_documents;
 mod cmdsplit;
 mod cmykflatten;
 mod colorcontrast;

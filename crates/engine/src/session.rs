@@ -10,6 +10,7 @@ use super::{
     ViewInfo, cmd, command_specs, file_access, find_command, guard,
 };
 
+pub(crate) mod closed;
 mod documents;
 mod edit;
 mod execute;

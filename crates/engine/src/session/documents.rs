@@ -203,6 +203,7 @@ impl Session {
             defaults_only_ran: None,
             explicit_undo_group: None,
             batch_stash: None,
+            closed: Default::default(),
             batch_step_prefix: None,
             restoring_selection: false,
             batch_steps: None,
@@ -373,7 +374,7 @@ impl Session {
     /// at 1 in every document, so the same id names an unrelated object in the next one. Draw
     /// Inside goes back to Draw Normal, and the document being left keeps its object for
     /// [`Self::resume_draw_inside`]; Draw Behind, which names no object, stays.
-    fn reset_tool_for_doc_switch(&mut self) {
+    pub(super) fn reset_tool_for_doc_switch(&mut self) {
         if self.active.is_none() {
             return;
         }
@@ -457,7 +458,7 @@ impl Session {
 
     /// Marks the document in tab `index` as the one current most recently ([`Session::front_order`]), and counts
     /// the switch to it ([`Session::activations`]).
-    fn stamp_activated(&mut self, index: usize) {
+    pub(super) fn stamp_activated(&mut self, index: usize) {
         self.activations = self.activations.wrapping_add(1);
         let next = self.docs.iter().map(|d| d.activated).max().unwrap_or(0) + 1;
         if let Some(st) = self.docs.get_mut(index) {
@@ -772,7 +773,7 @@ impl Session {
     /// type not measured yet and its type set in a font of a name that a composite font of an open
     /// document or of the font database has, or had before: that type may have been laid out in
     /// another document's composite fonts (those registered while its file was read for opening).
-    fn sync_opened_composite_fonts(&mut self, index: usize) {
+    pub(super) fn sync_opened_composite_fonts(&mut self, index: usize) {
         let mut names = cmd::compositefonts::names_in_use(self);
         names.extend(cmd::compositefonts::sync(self));
         self.refresh_document_text_bounds(index, |t| t.cached_bounds.is_none() || sets_in_any(t, &names));
@@ -947,6 +948,7 @@ impl Session {
     /// keeps the current document current, and its tool keeps its state: no document is switched
     /// to. Closing the current document makes the tab now at `index` current, or the last tab when
     /// it was the last one. False, changing nothing, when `index` is past the last document.
+    /// Inside [`Session::keep_closed`] the document can be reopened.
     pub fn close_document(&mut self, index: usize) -> bool {
         if index >= self.docs.len() {
             return false;
@@ -967,9 +969,12 @@ impl Session {
         }
         // Fonts from the document's own files that another open document is drawn in stay with that one.
         cmd::documentfonts::hand_over(&mut self.docs, index);
+        let tabs = self.docs.iter().map(|d| d.uid).collect();
         let old = self.docs.remove(index);
         if let Some(stash) = &mut self.batch_stash {
             stash.docs.push(old);
+        } else if self.keeps_closed() {
+            self.list_closed(old, tabs);
         }
         if let Some(uid) = front {
             self.active = self.docs.iter().position(|d| d.uid == uid);

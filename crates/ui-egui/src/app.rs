@@ -317,6 +317,7 @@ impl VectorcraftApp {
             recovery: Default::default(),
             closing: None,
             close_waits: Default::default(),
+            closed_docs: Default::default(),
             prefs: None,
             applied_prefs: None,
             menus: Default::default(),

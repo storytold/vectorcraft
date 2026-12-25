@@ -432,6 +432,8 @@ pub struct Session {
     /// While `command.batch` runs: the documents its steps closed or replaced (Revert) and the
     /// journal before they canceled an undo group, which an error brings back; `None` otherwise.
     pub(crate) batch_stash: Option<interaction::BatchStash>,
+    /// The documents closed last ([`Session::closed_documents`]).
+    pub(crate) closed: session::closed::Closed,
     /// Selection commands to replay before a batch step switches documents. Present only
     /// while running that step. The optional document UID identifies the departing undo group.
     pub(crate) batch_step_prefix: Option<Vec<(Option<u64>, journal::JournalEntry)>>,
@@ -773,6 +775,7 @@ pub use prefs::{
 };
 pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
+pub use session::closed::{ClosedDocument, ClosingAll, MAX_CLOSED};
 pub(crate) use vectorcraft_doc::canvas::coord_limit;
 #[cfg(test)]
 mod tests;

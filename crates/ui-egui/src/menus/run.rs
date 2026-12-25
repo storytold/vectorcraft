@@ -264,6 +264,7 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Some(path) => io::open_reporting(app, &path),
             None => Err("no such recent file".into()),
         },
+        id if id == crate::closed_docs::LAST || crate::closed_docs::is_slot(id) => crate::closed_docs::run(app, id, p),
         "type.createFont" => {
             if !p.is_null() && !p.as_object().is_some_and(|params| params.is_empty()) {
                 return Some(Err("Create Font takes no parameters.".into()));
@@ -301,6 +302,7 @@ fn run_ui_part2(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "file.clearRecent" => {
             app.ui.recent_files.clear();
             app.ui.recent_keys.clear();
+            crate::closed_docs::clear(app);
             Ok(Value::Null)
         }
         "file.recentFiles" => Ok(json!(io::recent_files(app).iter().filter(|path| recent_readable(path)).collect::<Vec<_>>())),

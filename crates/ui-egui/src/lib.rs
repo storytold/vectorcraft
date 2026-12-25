@@ -42,6 +42,7 @@ mod brand;
 pub mod canvas;
 mod caught;
 pub mod chrome;
+mod closed_docs;
 pub mod community;
 pub mod control;
 pub mod credits;
@@ -321,6 +322,8 @@ pub struct VectorcraftApp {
     pub(crate) closing: Option<unsaved::Closing>,
     /// The closes put off until files being written in the background are done.
     pub(crate) close_waits: unsaved::Waiting,
+    /// What File › Reopen Closed Document needs beside the documents the session keeps.
+    pub(crate) closed_docs: closed_docs::ClosedDocs,
     /// The Preferences window, while it is open.
     pub(crate) prefs: Option<Box<prefs_dialog::PrefsWindow>>,
     /// The preferences the interface last applied, to apply only what changed.

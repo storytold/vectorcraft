@@ -22,6 +22,7 @@ use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::fileio::SaveMode;
 use vectorcraft_engine::file_access::ScopeHandle;
 
+use crate::closed_docs::{self, By};
 use crate::{VectorcraftApp, background, export_progress, io};
 
 /// The `pending` value of the reply to a close that asks first (`{"pending": "saveChanges"}`); it
@@ -75,6 +76,8 @@ pub(crate) struct Waiting {
     docs: Vec<u64>,
     /// Close All or Quit, once every file it waits for is written.
     all: Option<Then>,
+    /// Those of them that no person asked for ([`By::Other`]).
+    by_others: Vec<Subject>,
     /// What the open prompt is about.
     prompt: Option<Subject>,
     /// The open prompt is about a font being installed or removed, and no file.
@@ -96,6 +99,13 @@ impl Waiting {
     /// Is a close put off?
     pub(crate) fn any(&self) -> bool {
         self.all.is_some() || !self.docs.is_empty()
+    }
+
+    /// Who asked for the waiting close of document `doc`, or of all of them, which goes on now.
+    fn take_by(&mut self, doc: Option<u64>) -> By {
+        let waiting = self.by_others.len();
+        self.by_others.retain(|other| other.1 != doc);
+        if self.by_others.len() < waiting { By::Other } else { By::Person(None) }
     }
 
     /// Does the window close without asking?
@@ -123,6 +133,8 @@ pub(crate) struct Closing {
     /// still open.
     front: Option<u64>,
     then: Then,
+    /// Who asked for the operation, whoever answers its questions.
+    by: By,
     /// The document whose save ends in a later frame (its Save As, a replace question or its write).
     saving: Option<u64>,
     /// That save has written its file ([`save_written`]).
@@ -185,7 +197,7 @@ fn covered(app: &VectorcraftApp, subject: Subject, doc: Option<u64>) -> bool {
 /// Puts the close `subject` off while the files it follows, or the Save answer of a close before it,
 /// are still being written → its reply. A control client waits for the files first, and the close
 /// before it goes on. When that one then asks about unsaved changes, this one follows the answer.
-fn put_off(app: &mut VectorcraftApp, subject: Subject) -> Option<Value> {
+fn put_off(app: &mut VectorcraftApp, subject: Subject, by: &By) -> Option<Value> {
     let mut asked = None;
     if background::answers_client(app) {
         let answered = answer_writing(app);
@@ -211,6 +223,13 @@ fn put_off(app: &mut VectorcraftApp, subject: Subject) -> Option<Value> {
     let doc = asked.or_else(|| app.closing.as_ref().and_then(|closing| closing.saving));
     let covered = covered(app, subject, doc);
     let waiting = &mut app.close_waits;
+    let waits_already = subject.1.map_or(waiting.all.is_some(), |uid| waiting.docs.contains(&uid));
+    match by {
+        // A person's close of the same documents counts, whoever asked first.
+        By::Person(_) => waiting.by_others.retain(|other| other.1 != subject.1),
+        By::Other if !covered && !waits_already => waiting.by_others.push(subject),
+        By::Other => {}
+    }
     match subject {
         _ if covered => {}
         (_, Some(uid)) if waiting.docs.contains(&uid) => {}
@@ -229,7 +248,8 @@ fn put_off(app: &mut VectorcraftApp, subject: Subject) -> Option<Value> {
 
 /// Whether the window's close waits for files still being written: Quit goes on once they are.
 pub(crate) fn quit_waits(app: &mut VectorcraftApp) -> bool {
-    put_off(app, (Then::Quit, None)).is_some()
+    let by = By::now(app);
+    put_off(app, (Then::Quit, None), &by).is_some()
 }
 
 /// What the prompt is about now: a close whose Save answer is being written, else Close All or
@@ -299,10 +319,12 @@ fn go_on(app: &mut VectorcraftApp) -> bool {
     let at = app.close_waits.docs.iter().position(|uid| ready(app, (Then::Close, Some(*uid))));
     let r = if let Some(at) = at {
         let uid = app.close_waits.docs.remove(at);
-        position(app, uid).map_or(Ok(Value::Null), |i| close(app, i))
+        let by = app.close_waits.take_by(Some(uid));
+        position(app, uid).map_or(Ok(Value::Null), |i| close_by(app, i, by))
     } else if let Some(then) = app.close_waits.all.filter(|then| ready(app, (*then, None))) {
         app.close_waits.all = None;
-        close_all_then(app, then)
+        let by = app.close_waits.take_by(None);
+        close_all_then(app, then, by)
     } else {
         return false;
     };
@@ -383,7 +405,8 @@ fn read_prompt(app: &mut VectorcraftApp) {
         DialogResult::Ok(answer) if answer.choice == PromptChoice::Alternate => {
             app.closing = None;
             app.close_waits = Waiting::default();
-            if let Err(e) = close_all_then(app, Then::QuitNow) {
+            let by = By::now(app);
+            if let Err(e) = close_all_then(app, Then::QuitNow, by) {
                 app.status(e);
             }
         }
@@ -437,24 +460,31 @@ pub(crate) fn has_unsaved_changes(app: &VectorcraftApp, doc: &DocState) -> bool 
 }
 
 /// File → Close (or a tab's ×) for document `i`. While its file is being written the document stays
-/// and closes in a later frame: the reply is `{pending: "saving"}`.
+/// and closes in a later frame: the reply is `{pending: "saving"}`. A document a person closes can be
+/// reopened ([`closed_docs`]).
 pub fn close(app: &mut VectorcraftApp, i: usize) -> Result<Value, String> {
+    let by = By::now(app);
+    close_by(app, i, by)
+}
+
+fn close_by(app: &mut VectorcraftApp, i: usize, by: By) -> Result<Value, String> {
     refuse_while_picking(app)?;
     let uid = app.session.documents().get(i).ok_or("no such document")?.uid;
-    if let Some(waits) = put_off(app, (Then::Close, Some(uid))) {
+    if let Some(waits) = put_off(app, (Then::Close, Some(uid)), &by) {
         return Ok(waits);
     }
     finish_tool_edit(app);
     let i = position(app, uid).ok_or("no such document")?;
     let doc = app.session.documents().get(i).ok_or("no such document")?;
-    if has_unsaved_changes(app, doc) { ask(app, i, Then::Close) } else { close_now(app, i, None) }
+    if has_unsaved_changes(app, doc) { ask(app, i, Then::Close, by) } else { close_now(app, i, None, &by) }
 }
 
 /// File → Close All (`then` = `closeAll`) or Quit (`quit`): ask about documents with unsaved edits, or
 /// finish once none is left. While files are being written it goes on in a later frame: the reply is
 /// `{pending: "saving"}`.
 pub fn close_all(app: &mut VectorcraftApp, then: &str) -> Result<Value, String> {
-    close_all_then(app, if then == "quit" { Then::Quit } else { Then::CloseAll })
+    let by = By::now(app);
+    close_all_then(app, if then == "quit" { Then::Quit } else { Then::CloseAll }, by)
 }
 
 /// Must document `d` be asked about before `then`? Quit Without Waiting asks about every modified
@@ -468,18 +498,19 @@ fn must_ask(app: &VectorcraftApp, d: &DocState, then: Then) -> bool {
     has_unsaved_changes(app, d) && !(then == Then::QuitNow && kept())
 }
 
-fn close_all_then(app: &mut VectorcraftApp, then: Then) -> Result<Value, String> {
+fn close_all_then(app: &mut VectorcraftApp, then: Then, by: By) -> Result<Value, String> {
     refuse_while_picking(app)?;
-    if let Some(waits) = put_off(app, (then, None)) {
+    if let Some(waits) = put_off(app, (then, None), &by) {
         return Ok(waits);
     }
     finish_tool_edit(app);
+    let by = by.begin_all(app);
     // The save that is not waited for may never end.
     if then == Then::QuitNow {
         copy_changes(app);
     }
     if let Some(i) = app.session.documents().iter().position(|d| must_ask(app, d, then)) {
-        return ask(app, i, then);
+        return ask(app, i, then, by);
     }
     if then == Then::QuitNow {
         background::wait_awaited_within(app, COPY_WAIT);
@@ -499,7 +530,7 @@ fn close_all_then(app: &mut VectorcraftApp, then: Then) -> Result<Value, String>
     if app.session.documents().is_empty() {
         return Ok(json!({ "closed": 0 }));
     }
-    let r = app.session.execute("file.closeAll", &json!({})).map_err(|e| e.to_string());
+    let r = closed_docs::closing(app, &by, None, |session| session.execute("file.closeAll", &json!({}))).map_err(|e| e.to_string());
     app.sync_views();
     r
 }
@@ -516,14 +547,14 @@ fn position(app: &VectorcraftApp, uid: u64) -> Option<usize> {
 
 /// Starts the operation at document `i` and asks about it. A single close asks only about `i`;
 /// Close All and Quit ask about every document with unsaved edits from `i` on.
-fn ask(app: &mut VectorcraftApp, i: usize, then: Then) -> Result<Value, String> {
+fn ask(app: &mut VectorcraftApp, i: usize, then: Then, by: By) -> Result<Value, String> {
     let docs = app.session.documents();
     let uid = docs.get(i).ok_or("no such document")?.uid;
     let uids = if then == Then::Close { vec![uid] } else { docs.iter().skip(i).filter(|d| must_ask(app, d, then)).map(|d| d.uid).collect() };
     let front = app.session.active().map(|d| d.uid).filter(|f| then == Then::Close && *f != uid);
     let guard = CloseGuard::new(then.scope(), uids);
     show_question(app, &guard, uid)?;
-    app.closing = Some(Closing { guard, front, then, saving: None, written: false, answered: access(app) });
+    app.closing = Some(Closing { guard, front, then, by, saving: None, written: false, answered: access(app) });
     Ok(json!({ "pending": KIND }))
 }
 
@@ -543,8 +574,8 @@ fn show_question(app: &mut VectorcraftApp, guard: &CloseGuard<u64>, uid: u64) ->
 
 /// Close document `i` through the engine command; [`VectorcraftApp::sync_views`] drops its view.
 /// When `front` names a document that is still open, that document is in front afterwards.
-fn close_now(app: &mut VectorcraftApp, i: usize, front: Option<u64>) -> Result<Value, String> {
-    let r = app.session.execute("file.close", &json!({ "index": i })).map_err(|e| e.to_string())?;
+fn close_now(app: &mut VectorcraftApp, i: usize, front: Option<u64>, by: &By) -> Result<Value, String> {
+    let r = closed_docs::closing(app, by, Some(i), |session| session.execute("file.close", &json!({ "index": i }))).map_err(|e| e.to_string())?;
     if let Some(j) = front.and_then(|uid| position(app, uid)) {
         app.session.set_active(j);
     }
@@ -562,23 +593,23 @@ fn close_now(app: &mut VectorcraftApp, i: usize, front: Option<u64>) -> Result<V
 /// Saves document `i` and closes it. `false` when the save asked first (replacing a file that
 /// would lose what opening it left out) or is still being written: the document stays open and the
 /// guard waits.
-fn save_then_close(app: &mut VectorcraftApp, i: usize, front: Option<u64>) -> Result<bool, String> {
+fn save_then_close(app: &mut VectorcraftApp, i: usize, front: Option<u64>, by: &By) -> Result<bool, String> {
     app.session.set_active(i);
     let r = io::save(app, SaveMode::Save, &json!({}), false)?;
-    close_if_saved(app, i, front, &r)
+    close_if_saved(app, i, front, by, &r)
 }
 
 /// Closes document `i` after the save that replied `r`, once its file is written. `false` while the
 /// save waits on a dialog or is written in the background. If drawing edits or a source draft remain
 /// unsaved, the document stays open and this returns an error.
-fn close_if_saved(app: &mut VectorcraftApp, i: usize, front: Option<u64>, r: &Value) -> Result<bool, String> {
+fn close_if_saved(app: &mut VectorcraftApp, i: usize, front: Option<u64>, by: &By, r: &Value) -> Result<bool, String> {
     if r.get("pending").is_some() || r["background"] == true {
         return Ok(false);
     }
     if let Some(doc) = app.session.documents().get(i).filter(|d| has_unsaved_changes(app, d)) {
         return Err(unsaved_close_status(app, doc));
     }
-    close_now(app, i, front)?;
+    close_now(app, i, front, by)?;
     Ok(true)
 }
 
@@ -635,8 +666,8 @@ pub(crate) fn save_written(app: &mut VectorcraftApp, uid: u64) {
 /// Asks about document `uid` again: it was edited while the file of its Save answer was written.
 fn ask_again(app: &mut VectorcraftApp, uid: u64, closing: &Closing) {
     let r = match (closing.then, position(app, uid)) {
-        (Then::Close, Some(i)) => ask(app, i, Then::Close),
-        (then, _) => close_all_then(app, then),
+        (Then::Close, Some(i)) => ask(app, i, Then::Close, closing.by.clone()),
+        (then, _) => close_all_then(app, then, closing.by.clone()),
     };
     match r {
         Ok(_) if closing.then == Then::Close => {
@@ -680,7 +711,7 @@ fn finish_save(app: &mut VectorcraftApp, uid: u64) {
 /// Closes document `uid`, whose save ended with `failure` or none, and carries the operation on.
 fn after_save(app: &mut VectorcraftApp, uid: u64, mut closing: Closing, failure: Option<String>) {
     let step = match (position(app, uid), failure) {
-        (Some(i), None) => match close_now(app, i, closing.front) {
+        (Some(i), None) => match close_now(app, i, closing.front, &closing.by) {
             Ok(_) => closing.guard.saved(),
             Err(e) => {
                 app.status(e);
@@ -712,7 +743,7 @@ fn carry_on(app: &mut VectorcraftApp, mut closing: Closing, mut step: GuardStep<
             GuardStep::Cancelled => return false,
             GuardStep::Finished => {
                 if closing.then != Then::Close
-                    && let Err(e) = close_all_then(app, closing.then)
+                    && let Err(e) = close_all_then(app, closing.then, closing.by)
                 {
                     app.status(e);
                     return false;
@@ -733,7 +764,7 @@ fn carry_on(app: &mut VectorcraftApp, mut closing: Closing, mut step: GuardStep<
             },
             GuardStep::Discard(uid) => {
                 if let Some(i) = position(app, uid)
-                    && let Err(e) = close_now(app, i, closing.front)
+                    && let Err(e) = close_now(app, i, closing.front, &closing.by)
                 {
                     app.status(e);
                     return false;
@@ -742,7 +773,7 @@ fn carry_on(app: &mut VectorcraftApp, mut closing: Closing, mut step: GuardStep<
             }
             GuardStep::Save(uid) => match position(app, uid) {
                 None => closing.guard.saved(),
-                Some(i) => match save_then_close(app, i, closing.front) {
+                Some(i) => match save_then_close(app, i, closing.front, &closing.by) {
                     Ok(true) => closing.guard.saved(),
                     // Save As or the replace-file question is open, or the file is being written: the
                     // guard stays in `saving`.
@@ -776,7 +807,8 @@ pub(crate) fn ready_for_test(app: &mut VectorcraftApp) -> egui::Context {
 pub(crate) fn saving_for_test(app: &mut VectorcraftApp, uid: u64) {
     let mut guard = CloseGuard::new(Then::Close.scope(), vec![uid]);
     let _ = guard.answer(CloseAnswer::Save);
-    app.closing = Some(Closing { guard, front: None, then: Then::Close, saving: Some(uid), written: false, answered: access(app) });
+    let by = By::Person(None);
+    app.closing = Some(Closing { guard, front: None, then: Then::Close, by, saving: Some(uid), written: false, answered: access(app) });
 }
 
 #[cfg(test)]
@@ -898,7 +930,7 @@ mod tests {
         new_doc(&mut app, false);
         let third = front_uid(&app).unwrap();
         stage_draft_for_test(&mut app, |source| format!("{source}<third"));
-        assert!(close_now(&mut app, 3, None).is_err());
+        assert!(close_now(&mut app, 3, None, &By::Person(None)).is_err());
         assert!(app.ui.svg_source_editor.dirty_for(first));
         assert!(app.ui.svg_source_editor.dirty_for(second));
         assert!(app.ui.svg_source_editor.dirty_for(third));
@@ -1295,13 +1327,13 @@ mod tests {
         let copies = |store: &MemoryStore| store.list().unwrap().iter().filter(|n| n.ends_with(".vectorcraft")).count();
         assert_eq!(copies(&store), 1);
         let written = json!({ "path": "/docs/a.vectorcraft", "format": "vectorcraft" });
-        let e = close_if_saved(&mut app, 0, None, &written).unwrap_err();
+        let e = close_if_saved(&mut app, 0, None, &By::Person(None), &written).unwrap_err();
         assert_eq!(e, "Untitled-1: not saved, so not closed");
         assert_eq!((docs(&app), copies(&store)), (1, 1));
         // Once the file is written, the same reply closes it.
         app.run("file.save", json!({ "path": "/docs/a.vectorcraft" })).unwrap();
         crate::background::wait_all(&mut app);
-        assert_eq!(close_if_saved(&mut app, 0, None, &written), Ok(true));
+        assert_eq!(close_if_saved(&mut app, 0, None, &By::Person(None), &written), Ok(true));
         assert_eq!(docs(&app), 0);
     }
 

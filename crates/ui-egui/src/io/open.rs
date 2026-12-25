@@ -256,6 +256,10 @@ pub(crate) fn opened(app: &mut VectorcraftApp, r: &Value) {
     }
     let notes = open_notes(app, r);
     crate::dialogs::missing_links::after_open(app, r, notes);
+    // Last: a closed document read again moves from the tab `r` names to its old place.
+    if let Some(index) = index {
+        crate::closed_docs::opened(app, index);
+    }
 }
 
 /// Show what an open says in the status bar: `notice`, a line about the document's linked files,
@@ -924,7 +928,7 @@ fn try_activate_open_document(app: &mut VectorcraftApp, path: &str, canonical: O
 
 /// The tab of the document opened from the file `path` (`canonical`: its resolved form, made once
 /// by the caller); of several, the active one if it is among them.
-fn document_index_for_path(app: &VectorcraftApp, path: &str, canonical: Option<&Path>) -> Option<usize> {
+pub(crate) fn document_index_for_path(app: &VectorcraftApp, path: &str, canonical: Option<&Path>) -> Option<usize> {
     app.session.index_of_file(|open| same_file(Path::new(open), Path::new(path), canonical))
 }
 
@@ -993,6 +997,16 @@ pub(crate) fn open_file(app: &mut VectorcraftApp, path: &str, background: bool) 
     open_file_with(app, path, background, &Value::Null)
 }
 
+/// Whether the file at `path` is being read to open. A file that waits for its profile question,
+/// asked or queued, is being read too.
+pub(crate) fn being_opened(app: &VectorcraftApp, path: &str) -> bool {
+    let canonical = std::fs::canonicalize(path).ok();
+    let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical.as_deref());
+    app.opening.pending.iter().any(|p| same(&p.path))
+        || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(same))
+        || dialogs::profile_mismatch::waits_for(app, same)
+}
+
 /// [`open_file`], a document opening with `document.open`'s params `p`.
 fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Value) -> Result<Value, String> {
     // Automation confined to some folders reaches no file outside them, open in a tab or not.
@@ -1028,12 +1042,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     if let Some(r) = try_activate_open_document(app, path, canonical.as_deref())? {
         return Ok(r);
     }
-    let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical.as_deref());
-    // A file that waits for its profile question, asked or queued, is being read too.
-    if app.opening.pending.iter().any(|p| same(&p.path))
-        || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(same))
-        || dialogs::profile_mismatch::waits_for(app, same)
-    {
+    if being_opened(app, path) {
         return Ok(Value::Null);
     }
     // A shortcut set is read by Import Shortcut Set, up to its reader's cap.

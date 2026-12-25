@@ -1084,6 +1084,19 @@ the suite) keep the agent to the folders you give it:
   their ids; `ui.menu.list` gives the current ids, which can change before one is run. To open a specific file, pass
   its path to `open_file`. In the app, choosing Recent Files from a custom toolbar or the Command Palette opens the
   Home screen's Recent Files list.
+- `file.reopenClosed {position?}` (File › Reopen Closed Document › Last Closed) opens the document closed last again, in
+  its old tab place with its view, its undo steps and the changes it had when it closed, saved or not, and takes it off
+  the list. `position` (1 to 5, 1 the newest) picks another document of the list, as `file.reopenClosed1` to
+  `file.reopenClosed5`, the submenu's other rows, do. It returns `{index, title}`. The list holds the 5 documents a person
+  closed last. Close All lists the front document first, and a document closed by a control request, a script, an action
+  or a plug-in is not listed. When the document's file is open in a tab already, that tab comes to the front and the
+  reply is `document.activate`'s; the closed one stays on the list when it had unsaved changes or the file has changed.
+  While the file is still being opened the reply is `null`. When the file has changed on disk since, a dialog asks which version to open and the
+  reply is `{pending: "reopenClosed"}`. The kept documents share the undo history's memory limit
+  with the open ones and give way first: their undo steps go, then an unchanged document is read from its file again
+  (the reply is `document.open`'s), and past the limit an older one with unsaved changes can leave the list.
+  `file.clearRecent` empties the list, and quitting drops it. Under a read root, a closed document without a file or with
+  one outside the root is left out of `ui.menu.list`, and its row ends with `no such closed document`, as an empty one does.
 - `ui.menu.list` lists Type › Recent Fonts with one `type.recentFontN` row for each font in the recent list, at most
   Preferences › Type › Number of Recent Fonts (`recentFontsCount`), and no rows for the unused slots. While the list is
   empty, the submenu holds one disabled `No Recent Fonts` row that runs no command. A font given to `text.setStyle`,

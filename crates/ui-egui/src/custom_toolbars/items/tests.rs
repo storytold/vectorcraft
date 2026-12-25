@@ -608,6 +608,7 @@ fn rows_that_list_the_users_own_things_are_left_out() {
     }
     let families = [
         "file.openRecent",
+        "file.reopenClosed",
         "type.recentFont",
         "select.recall",
         "view.goto",

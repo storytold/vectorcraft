@@ -307,6 +307,12 @@ impl Saves {
         self.watch.known_now(save_key(uid), path);
     }
 
+    /// Whether the file at `path` is not the version document `uid` last read or wrote there. A
+    /// missing file, or one never read or written, is not a difference.
+    pub(crate) fn changed_on_disk(&self, uid: u64, path: &Path) -> bool {
+        self.watch.check_disk(&save_key(uid), path, None).wait()
+    }
+
     /// Stops tracking document `uid`'s file (the document closed).
     #[cfg(not(target_arch = "wasm32"))]
     fn forget(&mut self, uid: u64) {
