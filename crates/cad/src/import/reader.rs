@@ -1,7 +1,7 @@
 //! What the import uses of a drawing, from `craft_dxf::model`: header variables; the layer,
 //! linetype and text style tables; the blocks; the entities; the layouts; the image files.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use craft_dxf::model::{self, EntityRecord};
@@ -225,6 +225,11 @@ impl<'a> Drawing<'a> {
     /// The layer named `name` (any case).
     pub fn layer(&self, name: &str) -> Option<&LayerDef> {
         self.layer_index.get(&name.to_uppercase()).and_then(|i| self.layers.get(*i))
+    }
+
+    /// The upper-case names of the layers that are off or frozen, as [`Self::layer`] finds them.
+    pub fn hidden_layers(&self) -> HashSet<String> {
+        self.layer_index.keys().filter(|name| self.layer(name).is_some_and(|l| l.hidden)).cloned().collect()
     }
 
     /// Make external reference `key` (a block's upper-case name) show `child`, the drawing it

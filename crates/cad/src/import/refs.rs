@@ -12,7 +12,7 @@ use craft_dxf::model::{self, EntityRecord, Groups};
 use craft_geom::Point;
 
 use super::build::{family_of, text_width};
-use super::entity::{Props, TextItem, attribute_definition, mtext};
+use super::entity::{Props, TextItem, attribute_definition, constant_attribute, mtext, text_in_range};
 use super::reader::point;
 
 /// The longest name a lookup keeps, in bytes: every entity using it copies it. CAD apps allow 255
@@ -38,8 +38,12 @@ pub(crate) struct Refs {
     pub styles: HashMap<u64, String>,
     /// The upper-case names of the linetypes, by handle.
     pub linetypes: HashMap<u64, String>,
-    /// The attribute definitions of the blocks, by handle: `None` for the ones that show nothing.
-    pub attributes: HashMap<u64, Option<AttributeDef>>,
+    /// The attribute definitions of the blocks, by handle.
+    pub attributes: HashMap<u64, Attribute>,
+    /// The layers of the constant attributes of each block, by the block's name, then the
+    /// attribute's tag and text (the names in upper case). A tag that another attribute, not
+    /// constant, has too is left out: an insert's value for it can be that one's.
+    pub constants: HashMap<String, HashMap<(String, String), String>>,
     /// The dimension styles by upper-case name.
     dims: HashMap<String, Dim>,
     mlines: Vec<MLineStyle>,
@@ -134,6 +138,24 @@ impl PointStyle {
     pub fn fixed(self) -> Option<f64> {
         self.size.filter(|_| !self.relative)
     }
+}
+
+/// What an attribute definition gives the inserts of its block.
+#[derive(Clone, Debug)]
+pub(crate) enum Attribute {
+    /// It shows nothing.
+    Hidden,
+    /// It is constant: the block (upper case) shows its text.
+    Constant(Rc<str>, Constant),
+    /// Each insert has its own text.
+    Value(Box<AttributeDef>),
+}
+
+/// The text a block shows for a constant attribute, and the layer it is on.
+#[derive(Clone, Debug)]
+pub(crate) struct Constant {
+    pub layer: String,
+    pub text: String,
 }
 
 /// An attribute definition of a block.
@@ -248,14 +270,32 @@ impl Refs {
             refs.mlines.push(style);
         }
         for b in &doc.blocks {
-            let Some(name) = upper(b.name).map(Rc::<str>::from) else { continue };
+            let name = upper(b.name).map(Rc::<str>::from);
+            let mut constants = HashMap::new();
+            let mut valued = HashSet::new();
             for e in b.entities.iter().filter(|e| e.kind == "ATTDEF") {
-                let Some(handle) = e.record().handle() else { continue };
+                let tag = model::Attrib::read("ATTDEF", e.tags).tag.to_uppercase();
+                let place = e.record().handle().zip(name.clone());
+                if let Some(t) = constant_attribute(e).filter(text_in_range) {
+                    let constant = Constant { layer: model::Common::read(e.tags).layer, text: t.text };
+                    if let Some((handle, block)) = place {
+                        refs.attributes.insert(handle, Attribute::Constant(block, constant.clone()));
+                    }
+                    constants.insert((tag, constant.text), constant.layer);
+                    continue;
+                }
+                valued.insert(tag);
+                let Some((handle, block)) = place else { continue };
                 let def = attribute_definition(e)
                     .filter(|(props, text)| [&props.layer, &props.linetype, &text.style].iter().all(|s| s.len() <= MAX_NAME))
-                    .map(|(props, text)| AttributeDef { block: name.clone(), base: point(b.base()), props, text });
+                    .map_or(Attribute::Hidden, |(props, text)| {
+                        Attribute::Value(Box::new(AttributeDef { block, base: point(b.base()), props, text }))
+                    });
                 refs.attributes.insert(handle, def);
             }
+            constants.retain(|(tag, _), _| !valued.contains(tag));
+            // Of two blocks with one name the import keeps the last.
+            refs.constants.insert(b.name.to_uppercase(), constants);
         }
         refs
     }

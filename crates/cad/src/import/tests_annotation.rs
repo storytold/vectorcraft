@@ -758,6 +758,112 @@ fn a_multileaders_block_comes_in_with_the_text_of_its_attributes() {
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
 }
 
+/// The first attribute definition of `blocks` (of [`tag_block`]) with `flags`.
+fn with_flags(blocks: &[(i32, String)], flags: &str) -> OwnedTags {
+    let mut out = blocks.to_vec();
+    out.iter_mut().find(|t| t.0 == 70 && t.1 == "0").unwrap().1 = flags.to_string();
+    out
+}
+
+/// An insert of block `Tag` with an attribute `NO`, its value `value`.
+fn tag_insert(value: &str) -> OwnedTags {
+    let mut e = vec![(0, "INSERT"), (8, "0"), (66, "1"), (2, "Tag"), (10, "60"), (20, "50")];
+    e.extend([(0, "ATTRIB"), (8, "0"), (10, "62"), (20, "50"), (40, "2"), (1, value), (2, "no"), (70, "0"), (0, "SEQEND")]);
+    e.into_iter().map(|(c, v)| (c, v.to_string())).collect()
+}
+
+/// What the texts among `nodes` say.
+fn words<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> Vec<String> {
+    nodes.into_iter().filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some(t.plain_text()) } else { None }).collect()
+}
+
+/// The texts in the art of the only symbol of `r`.
+fn symbol_words(r: &Imported) -> Vec<String> {
+    let [symbol] = &r.document.symbols[..] else { panic!("{} symbols", r.document.symbols.len()) };
+    words(symbol.art.children().into_iter().flatten().map(|n| &**n))
+}
+
+#[test]
+fn a_block_shows_its_constant_attributes_once() {
+    // The text is in the block's art, whether or not what places the block repeats it.
+    let (tables, blocks) = tag_block(1);
+    let constant = with_flags(&blocks, "2");
+    let bare = tag_insert("").into_iter().take_while(|t| t.1 != "ATTRIB").filter(|t| t.0 != 66).collect();
+    let mut repeated = block_note(1);
+    repeated.last_mut().unwrap().1 = "default".to_string();
+    for entities in [bare, tag_insert("default"), block_note(0), repeated] {
+        let r = owned_drawing(&tables, &constant, &entities);
+        assert_eq!(symbol_words(&r), ["default"]);
+        assert!(texts(&r.document).is_empty(), "a copy with {entities:?}");
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    }
+    // Two constant attributes with one tag: neither text repeats.
+    let mut two = tag_block(2).1;
+    for t in two.iter_mut().filter(|t| t.0 == 70 && t.1 == "0") {
+        t.1 = "2".to_string();
+    }
+    two.iter_mut().rfind(|t| t.1 == "default").unwrap().1 = "second".to_string();
+    for value in ["default", "second"] {
+        let r = owned_drawing(&tables, &two, &tag_insert(value));
+        assert_eq!(symbol_words(&r), ["default", "second"]);
+        assert!(texts(&r.document).is_empty(), "a copy of {value}");
+    }
+    // Another text of an insert comes in; a multileader's is left out with a warning.
+    let r = owned_drawing(&tables, &constant, &tag_insert("copy"));
+    assert_eq!((symbol_words(&r), words(&texts(&r.document))), (vec!["default".to_string()], vec!["copy".to_string()]));
+    let r = owned_drawing(&tables, &constant, &block_note(1));
+    assert!(texts(&r.document).is_empty());
+    assert!(warned(&r, "the constant attributes of their block"), "{:?}", r.warnings);
+}
+
+#[test]
+fn attributes_the_block_does_not_show_stay_the_inserts() {
+    let (tables, blocks) = tag_block(1);
+    let off = [(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Off"), (70, "0"), (62, "-1"), (6, "CONTINUOUS"), (0, "ENDTAB")];
+    let tables: OwnedTags = tables.into_iter().chain(off.map(|(c, v)| (c, v.to_string()))).collect();
+    // The definition is not constant, is invisible, or is constant on a layer that is off.
+    let mut on_off = with_flags(&blocks, "2");
+    let at = on_off.iter().position(|t| t.1 == "ATTDEF").unwrap();
+    on_off[at + 1].1 = "Off".to_string();
+    for blocks in [blocks.clone(), with_flags(&blocks, "3"), on_off] {
+        let r = owned_drawing(&tables, &blocks, &tag_insert("default"));
+        assert!(symbol_words(&r).is_empty());
+        assert_eq!(words(&texts(&r.document)), ["default"]);
+    }
+    // A second attribute has the constant one's tag: the insert's value can be either's.
+    let r = owned_drawing(&tables, &with_flags(&tag_block(2).1, "2"), &tag_insert("default"));
+    assert_eq!((symbol_words(&r).len(), texts(&r.document).len()), (1, 1));
+}
+
+#[test]
+fn multiline_attributes_keep_their_lines() {
+    let embedded = [(101, "Embedded Object"), (10, "3"), (20, "1"), (40, "2"), (71, "1"), (1, "LINE A\\PLINE B")];
+    let embedded = embedded.map(|(c, v)| (c, v.to_string()));
+    // Of a constant definition, in the block's art.
+    let (tables, blocks) = tag_block(1);
+    let mut constant = with_flags(&blocks, "2");
+    constant.splice(constant.len() - 1..constant.len() - 1, embedded.clone());
+    // An insert that repeats it with its codes on one line adds nothing.
+    let r = owned_drawing(&tables, &constant, &tag_insert("LINE A\\PLINE B"));
+    assert_eq!(symbol_words(&r), ["LINE A\nLINE B"]);
+    assert!(texts(&r.document).is_empty());
+    // Codes without text show nothing.
+    let mut blank = constant.clone();
+    blank.iter_mut().filter(|t| t.0 == 1).for_each(|t| t.1 = "{\\fArial|b0|i0;}".to_string());
+    assert!(symbol_words(&owned_drawing(&tables, &blank, &tag_insert(""))).is_empty());
+    // Of an insert, in the attribute's own style: its lines name none.
+    let style = [(0, "TABLE"), (2, "STYLE"), (0, "STYLE"), (2, "Notes"), (3, "DejaVuSans.ttf"), (0, "ENDTAB")];
+    let tables: OwnedTags = tables.into_iter().chain(style.map(|(c, v)| (c, v.to_string()))).collect();
+    let mut insert = tag_insert("LINE A\\PLINE B");
+    let end = insert.len() - 1;
+    insert.splice(end..end, std::iter::once((7, "Notes".to_string())).chain(embedded));
+    let r = owned_drawing(&tables, &blocks, &insert);
+    let texts = texts(&r.document);
+    assert_eq!(words(&texts), ["LINE A\nLINE B"]);
+    let NodeKind::Text(t) = &texts[0].kind else { panic!() };
+    assert_eq!(t.first_style().font_family, "DejaVuSans");
+}
+
 #[test]
 fn missing_multileader_blocks_and_attributes_are_reported() {
     // The value of a definition the block does not have.
@@ -766,9 +872,7 @@ fn missing_multileader_blocks_and_attributes_are_reported() {
     assert_eq!(texts(&r.document).len(), 1);
     assert!(warned(&r, "attributes of multileaders"), "{:?}", r.warnings);
     // An invisible attribute is left out as the drawing asks, without a word.
-    let hidden: Vec<(i32, String)> =
-        blocks.iter().map(|(c, v)| if (*c, v.as_str()) == (70, "0") { (70, "1".to_string()) } else { (*c, v.clone()) }).collect();
-    let r = owned_drawing(&tables, &hidden, &block_note(1));
+    let r = owned_drawing(&tables, &with_flags(&blocks, "1"), &block_note(1));
     assert!(texts(&r.document).is_empty());
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
     // A block record the drawing does not define.
@@ -966,6 +1070,61 @@ fn the_names_multilines_copy_are_limited() {
 }
 
 // ---------- the rest ----------
+
+#[test]
+fn the_path_points_of_annotations_are_limited() {
+    // A plus is 4 path elements: 1,000 of them are the 4,000 that tests allow.
+    for (points, over) in [(1_000, false), (1_001, true)] {
+        let mut p = Parts::entities(&[(0, "POINT"), (8, "0"), (10, "50"), (20, "60")].repeat(points));
+        p.header = vec![(9, "$PDMODE"), (70, "2"), (9, "$PDSIZE"), (40, "4")];
+        let r = p.open();
+        assert_eq!((art_len(&r.document), warned(&r, "path points in all")), (1_000, over));
+    }
+}
+
+#[test]
+fn a_blocks_hidden_annotations_do_not_count() {
+    // 1,000 pluses on a layer that is off, which the block does not draw, then one in another block.
+    let mut p = Parts::entities(&[(0, "INSERT"), (8, "0"), (2, "Survey"), (10, "0"), (20, "0")]);
+    p.entities.extend([(0, "INSERT"), (8, "0"), (2, "Mark"), (10, "0"), (20, "0")]);
+    p.header = vec![(9, "$PDMODE"), (70, "2"), (9, "$PDSIZE"), (40, "4")];
+    p.tables = vec![(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Off"), (70, "0"), (62, "-1"), (6, "CONTINUOUS"), (0, "ENDTAB")];
+    p.blocks = vec![(0, "BLOCK"), (8, "0"), (2, "Survey"), (70, "0"), (10, "0"), (20, "0")];
+    p.blocks.extend([(0, "POINT"), (8, "Off"), (10, "50"), (20, "60")].repeat(1_000));
+    p.blocks.extend([(0, "ENDBLK"), (0, "BLOCK"), (8, "0"), (2, "Mark"), (70, "0"), (10, "0"), (20, "0")]);
+    p.blocks.extend([(0, "POINT"), (8, "0"), (10, "50"), (20, "60"), (0, "ENDBLK")]);
+    let r = p.open();
+    assert_eq!(r.document.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Mark"]);
+    assert!(!warned(&r, "path points in all"), "{:?}", r.warnings);
+}
+
+#[test]
+fn the_first_layer_of_a_name_says_whether_a_blocks_points_show() {
+    let mut p = Parts::entities(&[(0, "INSERT"), (8, "0"), (2, "Mark"), (10, "0"), (20, "0")]);
+    p.tables = vec![(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Walls"), (70, "0"), (62, "1"), (6, "CONTINUOUS")];
+    p.tables.extend([(0, "LAYER"), (2, "WALLS"), (70, "0"), (62, "-1"), (6, "CONTINUOUS"), (0, "ENDTAB")]);
+    p.blocks = vec![(0, "BLOCK"), (8, "0"), (2, "Mark"), (70, "0"), (10, "0"), (20, "0")];
+    p.blocks.extend([(0, "POINT"), (8, "Walls"), (10, "50"), (20, "60"), (0, "ENDBLK")]);
+    p.header = vec![(9, "$PDMODE"), (70, "2"), (9, "$PDSIZE"), (40, "4")];
+    assert_eq!(p.open().document.symbols.len(), 1);
+}
+
+#[test]
+fn parts_left_ungrouped_at_the_object_limit_are_reported() {
+    // A leader's line and arrowhead, then arrays of 110,000 lines, past the 100,000 objects that
+    // tests allow: none is left for the leader's group.
+    let mut p = Parts::entities(LEADER);
+    p.entities.extend(overrides(&[("41", (1040, "12"))]));
+    p.blocks = vec![(0, "BLOCK"), (8, "0"), (2, "*U1"), (70, "1"), (10, "0"), (20, "0")];
+    p.blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "1"), (21, "0"), (0, "ENDBLK")]);
+    let array = [(0, "INSERT"), (8, "0"), (2, "*U1"), (10, "0"), (20, "0"), (70, "100"), (71, "100"), (44, "2"), (45, "2")];
+    p.entities.extend(array.repeat(11));
+    let r = p.open();
+    let art = art(&r.document);
+    let kinds: Vec<bool> = art.iter().take(2).map(|n| matches!(n.kind, NodeKind::Path { .. })).collect();
+    assert_eq!(kinds, [true, true], "the line, then the arrowhead");
+    assert!(warned(&r, "are not grouped"), "{:?}", r.warnings);
+}
 
 #[test]
 fn a_helix_is_its_spline_seen_from_above() {

@@ -52,8 +52,8 @@ impl Converter {
         let refs = self.refs.clone();
         let style = refs.mline(m);
         // Its fill, lines, joints and caps are at most twice the lines and one more.
-        let linetypes = style.into_iter().flat_map(|s| s.elements.iter().take(count)).map(|e| e.linetype.len());
-        let names = own.layer.len().saturating_add(linetypes.fold(own.linetype.len(), usize::max));
+        let linetypes = style.into_iter().flat_map(|s| s.elements.iter().take(count)).map(|e| e.linetype.trim()).filter(|t| !t.is_empty());
+        let names = linetypes.fold(self.name_bytes(&own.layer, &own.linetype), |n, t| n.max(self.name_bytes(&own.layer, t)));
         let names = self.mline_names.saturating_add(names.saturating_mul(2 * count + 1));
         if names > MAX_NAME_BYTES {
             self.warn(LONG_NAMES);

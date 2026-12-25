@@ -14,7 +14,7 @@ use kurbo::BezPath;
 use super::curve;
 use super::entity::{Converter, Geom, InsertItem, Item, Lines, Lw, Props, Shade, TextItem, line, multiline, polygon};
 use super::reader::point;
-use super::refs::{NO_ARROW, Refs, stored_width};
+use super::refs::{Attribute, NO_ARROW, Refs, stored_width};
 
 const SHORT_LEADERS: &str = "leaders without two different points are left out";
 const NO_TEXT_WIDTH: &str = "leaders whose text gives no width come in without the line along it";
@@ -22,6 +22,7 @@ const LEADER_BREAKS: &str = "breaks in multileader lines are drawn through";
 const LINE_LOOKS: &str = "multileader lines with a look of their own take their multileader's";
 const LEADER_BLOCKS: &str = "multileaders whose block is missing come in without it";
 const LEADER_ATTRIBS: &str = "attributes of multileaders that their block doesn't define are left out";
+const CONSTANT_ATTRIBS: &str = "values that multileaders give the constant attributes of their block are left out: the block's own text shows";
 const LEADER_TOLERANCES: &str = "the tolerances of multileaders are left out";
 const TEXT_FRAMES: &str = "frames around multileader text are left out";
 const TEXT_UNDERLINES: &str = "lines under multileader text are left out";
@@ -269,9 +270,15 @@ impl Converter {
         let mut seen = HashSet::new();
         for (handle, value) in &m.attribs {
             let def = match refs.attributes.get(handle) {
-                Some(Some(def)) if *def.block == **block => def,
-                // An invisible attribute.
-                Some(None) => continue,
+                Some(Attribute::Value(def)) if *def.block == **block => def,
+                Some(Attribute::Hidden) => continue,
+                Some(Attribute::Constant(owner, constant)) if **owner == **block => {
+                    let own = [super::text::plain(value), super::text::mtext(value).0];
+                    if !value.trim().is_empty() && !own.contains(&constant.text) && self.shows_in_block(&constant.layer) {
+                        self.warn(CONSTANT_ATTRIBS);
+                    }
+                    continue;
+                }
                 _ => {
                     self.warn(LEADER_ATTRIBS);
                     continue;

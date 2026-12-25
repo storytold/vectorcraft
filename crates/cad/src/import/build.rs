@@ -59,6 +59,7 @@ const MAX_SYMBOL_EXTENT: f64 = MAX_EXTENT * 1e12;
 
 const NESTED: &str = "blocks nested more than 8 deep, or inside themselves, are left out";
 const TOO_MANY: &str = "the drawing has more than 2,000,000 objects: the rest are left out";
+const UNGROUPED: &str = "the drawing has 2,000,000 objects: the parts of some leaders and multilines are not grouped";
 const TOO_MANY_POINTS: &str = "the drawing has more than 4,000,000 path points: the rest are left out";
 const TOO_MUCH_BLOCK_WORK: &str = "the drawing's blocks take too much work to place: the rest are left out";
 const TOO_MANY_DASHES: &str = "the drawing has more dashed lines than can be kept: the rest are drawn solid";
@@ -287,7 +288,7 @@ impl<'d, 'a> Build<'d, 'a> {
         Self {
             d,
             o,
-            conv: Converter::new(d.refs.clone()),
+            conv: Converter::new(d.refs.clone(), d.hidden_layers()),
             doc: Document::new(1.0, 1.0),
             blocks: HashMap::new(),
             bounds: HashMap::new(),
@@ -504,7 +505,7 @@ impl<'d, 'a> Build<'d, 'a> {
         if def.xref {
             return None;
         }
-        let mut items = self.conv.block_items(name, &def.records, def.refs.clone());
+        let mut items = self.conv.block_items(name, def.prefix.as_deref(), &def.records, def.refs.clone());
         if let Some(prefix) = &def.prefix {
             rename(&mut items, prefix);
         }
@@ -964,7 +965,7 @@ impl<'d, 'a> Build<'d, 'a> {
     }
 
     /// `nodes` with the parts of each entity in a group. At the object limit the parts stay as they
-    /// are.
+    /// are, with a warning.
     fn gathered(&mut self, nodes: Vec<Part>) -> Vec<Node> {
         let mut out = Vec::with_capacity(nodes.len());
         let mut rest = nodes.into_iter().peekable();
@@ -976,6 +977,9 @@ impl<'d, 'a> Build<'d, 'a> {
                 parts.push(n);
             }
             if parts.is_empty() || self.nodes >= MAX_NODES {
+                if !parts.is_empty() {
+                    self.warn(UNGROUPED);
+                }
                 out.push(node);
                 out.append(&mut parts);
                 continue;
