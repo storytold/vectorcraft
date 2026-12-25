@@ -11589,7 +11589,7 @@ fn a_symbol_library_without_layers_gives_its_symbols() {
     let read = super::symbols(data.as_bytes(), &doc, &mut Names::default()).expect("the library's symbols");
     let names: Vec<&str> = read.symbols.iter().map(|(s, _)| s.name.as_str()).collect();
     assert_eq!(names, ["Tile", "Pair", "Dot", "Pic"]);
-    let registrations: Vec<u8> = read.symbols.iter().map(|(_, r)| r.0).collect();
+    let registrations: Vec<u8> = read.symbols.iter().map(|(_, options)| options.registration.0).collect();
     let center = vectorcraft_doc::SymbolRegistration::CENTER.0;
     assert_eq!(registrations, [center, center, 0, center]);
     let Some(((tile, _), (pair, _))) = read.symbols.first().zip(read.symbols.get(1)) else { panic!("two symbols") };

@@ -81,7 +81,7 @@ pub(super) use styles::EARLIER_WARPS;
 pub(super) use symbols::redrawn;
 pub(crate) use symbols::{DYNAMIC_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_decode};
 #[cfg(test)]
-pub(super) use symbols::{MISSING_SYMBOL, OVERRIDE_SERIALIZATIONS, SYMBOL_ART, SYMBOL_CHANGES, SYMBOL_COUNT, SYMBOL_OPTIONS};
+pub(super) use symbols::{MISSING_SYMBOL, OVERRIDE_SERIALIZATIONS, SYMBOL_ART, SYMBOL_CHANGES, SYMBOL_COUNT, SYMBOL_GUIDES};
 #[cfg(test)]
 pub(super) use texts::{FONT_RESOLVES, MAX_DOC_TABS, RESOLVE_EACH_RUN, TYPE_ATTRIBUTES};
 #[cfg(test)]
@@ -466,9 +466,11 @@ pub(super) struct Writer<'a> {
     /// brush's art, type as its outlines, a live object or a symbol instance as its art, or a shape
     /// with rounded live corners.
     wrote_fixed: bool,
-    /// The symbols whose definitions hold such art, nested symbols' included
-    /// ([`Self::keeps_scale`]).
+    /// The symbols whose definitions hold such art, nested symbols' included, or are without the
+    /// 9-slice guides the canvas cuts their instances by ([`Self::keeps_scale`]).
     fixed_symbols: HashSet<String>,
+    /// The 9-slice guides of the symbols that have them, as their definitions hold them.
+    pub(super) symbol_grids: crate::symbol_guides::Grids,
     /// The largest scale a live instance in the art being written applies, nested symbols' scales
     /// included, and that of each symbol's definition.
     inner_scale: f64,
@@ -680,6 +682,7 @@ impl<'a> Writer<'a> {
             pattern_written: HashSet::new(),
             wrote_fixed: false,
             fixed_symbols: HashSet::new(),
+            symbol_grids: HashMap::new(),
             inner_scale: 1.0,
             symbol_scales: HashMap::new(),
             root_entries: None,

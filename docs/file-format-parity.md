@@ -187,23 +187,26 @@ private editing data. VectorCraft:
   relative to the document's and a preview; images that can't be decoded or have more than 33,554,432 pixels are
   written as their outlines filled mid gray, images of 16 bits a channel at 8 bits, and linked images in opacity
   masks, pattern tiles and symbols as embedded images, each with a warning. Every symbol is written as a symbol
-  definition (its art, its registration point and its place in the Symbols panel's order, nested symbols included)
+  definition (its art, its registration point, its export type, its 9-slice guides, with the art at its natural
+  size, and its place in the Symbols panel's order, nested symbols included)
   and its instances as symbol instances with their matrix, name, hide, lock, opacity, blending mode and opacity
   mask; instances with a fill, appearance changes (a dynamic symbol's instance only when its changes take more than
   1 MiB, or omitting paths or compound paths without anchors removes a changed part, shifts its index or leaves a
   root group with one kept child, regardless of its state or the override path), isolation, knockout or knockout
-  shape of their own, instances of symbols with 9-slice guides or pattern paint, instances in pattern tiles or in art cut to a clipping object,
-  instances scaled almost flat, instances that turn, mirror or scale symbols holding type, live objects,
+  shape of their own, instances of symbols with pattern paint, instances in pattern tiles or in art cut to a clipping object,
+  instances scaled almost flat, instances that turn, mirror or scale symbols whose 9-slice guides are left out,
+  that have such guides and freeform gradients, or that hold type, live objects,
   instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art,
-  instances that scale their symbol more than 100 times, instances that stretch symbols painted with freeform gradients
-  or turn them by other than quarter turns, and instances on the layers of a large canvas are written as their art. Pattern fills in
+  instances that scale their symbol or the part between its 9-slice guides more than 100 times, instances that stretch
+  symbols painted with freeform gradients or turn them by other than quarter turns, and instances on the layers of a
+  large canvas are written as their art. Pattern fills in
   large-canvas symbol art are written as their tiles cut to the shape. On normal canvases, supported pattern
   fills in symbol definitions retain the shared pattern resource and their affine; VectorCraft declares that
   coordinate convention in its own dictionary entry, while unmarked foreign symbol patterns keep the reader's
   conservative fallback. Tile fallback transforms stroke outlines with the full pattern affine, including
   strokes in opacity masks. Symbols past 4,096 are written only as their
-  instances' art, and symbols' 9-slice guides and export types are left out, each with a
-  warning. A dynamic symbol instance whose only changes of its own are its parts' changes is not written as its
+  instances' art, and the 9-slice guides of symbols whose art has no width, no height, brushed strokes or live
+  effects that change its shape are left out, each with a warning. A dynamic symbol instance whose only changes of its own are its parts' changes is not written as its
   art when it otherwise qualifies: it stays a live instance. The symbol's dynamic type and the instance's changes
   are written in VectorCraft's own entries, which VectorCraft reads back and other apps leave out; writing the
   changes gives a warning, and writing the dynamic type alone does not. The changes name the symbol's parts by

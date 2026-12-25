@@ -524,6 +524,7 @@ pub(super) fn build_weighing(
         page_widths,
         canvas_scale,
         symbols_own_size,
+        symbol_guides,
         template_layers_flagged: _,
         xml_ids,
         mut text_looks,
@@ -702,6 +703,7 @@ pub(super) fn build_weighing(
         &mut page_fonts,
         &mut warnings,
     )?;
+    warnings.extend(crate::symbol_guides::settle(&mut doc, &symbol_guides));
     // The page's type inside an unread object's box comes in with the page's art that replaces the
     // object (see [`replace_unread`]), not in a text object.
     let unread_type = take_unread_type(&doc, frame.as_ref(), &unread, &unread_elsewhere, &mut shown);
