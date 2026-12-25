@@ -3182,7 +3182,8 @@ fn kerning_after_select_all_sets_an_empty_story() {
 }
 
 /// After Select All in an empty threaded story, the fields read every frame, also while a font from the picker shows,
-/// and a value they set reaches every frame. At a caret they read the edited frame.
+/// and a value they set reaches every frame. At a caret they read the edited frame. The font field always does: it
+/// shows the font that typed text takes.
 #[test]
 fn fields_after_select_all_read_every_frame_of_an_empty_story() {
     let (mut app, frames) = empty_story_selected();
@@ -3191,9 +3192,13 @@ fn fields_after_select_all_read_every_frame_of_an_empty_story() {
     let NodeKind::Text(text) = &mut doc.node_mut(NodeId(b)).unwrap().kind else { panic!("not text") };
     for run in &mut text.runs {
         run.style.size = 24.0;
+        run.style.font_family = "Source Serif 4".into();
     }
     assert_eq!(frame_values(&app, &frames, |s| s.size), [12.0, 24.0, 12.0]);
     assert_eq!(shared_effective(&app, |s| s.size), None, "the second frame's size differs");
+    let edited = story_frame(&app, a).runs[0].style.font_family.clone();
+    assert_ne!(edited, "Source Serif 4", "the second frame's font differs");
+    assert_eq!(values(&mut app).family, Some(edited), "the font field shows the edited frame's font");
     assert_eq!(shared(&app, |s| s.tracking), Some(0.0), "the frames share their tracking");
 
     let owner = egui::Id::unique("font hover");
