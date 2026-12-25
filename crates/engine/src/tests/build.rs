@@ -1952,6 +1952,8 @@ fn fill_area_fills_away_from_a_limited_gap_search_after_hovering_an_empty_place(
     let maps = maps_built();
     assert!(finder.find(empty).is_none() && finder.gaps_limited());
     assert_eq!(maps_built(), maps, "the map of every path is not made again");
+    let outside = Point::new(5000.0, 5000.0);
+    assert!(finder.find(outside).is_none() && !finder.gaps_limited(), "no path is near, whatever the last search met");
 
     s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"gapDetection": true, "gapLength": 0.05}})).unwrap();
     s.select_tool("fillArea", v).unwrap();
@@ -1964,6 +1966,18 @@ fn fill_area_fills_away_from_a_limited_gap_search_after_hovering_an_empty_place(
     asks.extend(s.pointer(&PointerEvent::new(PointerKind::Up, inside.x, inside.y), v).unwrap());
     assert!(!asks.contains(&UiRequest::Status(GAPS_LIMITED.into())), "{asks:?}");
     assert_eq!(s.journal.last().unwrap().0, "shapeBuilder.copyRegion");
+
+    // A click where the limited search finds no area gives the command's reason, and one away from
+    // every path clears it.
+    let before = snapshot(&s);
+    for (at, limited, ask) in [(empty, true, UiRequest::Status(GAPS_LIMITED.into())), (outside, false, UiRequest::ClearStatus(GAPS_LIMITED.into()))] {
+        let refused = s.execute("shapeBuilder.copyRegion", &json!({"point": [at.x, at.y], "gap": 0.05})).unwrap_err().to_string();
+        assert_eq!(refused.contains(GAPS_LIMITED), limited, "{refused}");
+        let mut asks = s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        asks.extend(s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap());
+        assert_eq!(asks, vec![ask], "{at:?}");
+        assert!(*s.doc().unwrap().doc == before.0, "{at:?}: a refused click changes nothing");
+    }
 }
 
 /// Searches from an empty place whose larger and larger windows each reach one more square map each

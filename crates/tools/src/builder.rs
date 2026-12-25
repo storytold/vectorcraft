@@ -681,6 +681,8 @@ impl Tool for ShapeBuilderTool {
             }
             PointerKind::Up if self.dragging => {
                 self.dragging = false;
+                // The release may be past the last drag event.
+                self.at = self.at.map(|_| p);
                 if let Some(d) = &mut self.deferred {
                     d.events.push(*ev);
                     d.released = true;

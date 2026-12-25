@@ -1470,12 +1470,15 @@ fn shape_builder_refusal_goes_with_what_the_pointer_is_over() {
     t.pointer(&cx, &ev(PointerKind::Move, region.x, region.y));
     limit_gaps(&mut t);
     for (from, to, over) in [(region, away, false), (away, region, true)] {
-        t.pointer(&cx, &ev(PointerKind::Move, from.x, from.y));
-        t.pointer(&cx, &ev(PointerKind::Down, from.x, from.y));
-        t.pointer(&cx, &ev(PointerKind::Drag, to.x, to.y));
-        assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, to.x, to.y)), status(GAPS_LIMITED));
-        assert_eq!(t.overlays(&cx).contains(&gaps_limited_tip(&cx, to)), over, "released at {to:?}");
-        assert_eq!(t.cursor(&cx, to, Mods::default()) == Cursor::NotAllowed, over, "released at {to:?}");
+        // The last drag event is at the release, or still where the drag started.
+        for dragged in [to, from] {
+            t.pointer(&cx, &ev(PointerKind::Move, from.x, from.y));
+            t.pointer(&cx, &ev(PointerKind::Down, from.x, from.y));
+            t.pointer(&cx, &ev(PointerKind::Drag, dragged.x, dragged.y));
+            assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, to.x, to.y)), status(GAPS_LIMITED));
+            assert_eq!(t.overlays(&cx).contains(&gaps_limited_tip(&cx, to)), over, "released at {to:?}, dragged to {dragged:?}");
+            assert_eq!(t.cursor(&cx, to, Mods::default()) == Cursor::NotAllowed, over, "released at {to:?}, dragged to {dragged:?}");
+        }
     }
     t.pointer(&cx, &ev(PointerKind::Move, stroke.x, stroke.y));
     t.pointer(&cx, &ev(PointerKind::Down, stroke.x, stroke.y));
@@ -1498,24 +1501,35 @@ fn shape_builder_refusal_goes_with_what_the_pointer_is_over() {
 }
 
 /// A gesture made while the map was being built, over one whose gap search passes its work limit,
-/// gives the reason once the map is there; the tooltip is for where the pointer has moved since.
+/// gives the reason once the map is there; the tooltip is for where the pointer has moved since, or
+/// for where the gesture was released.
 #[test]
 fn shape_builder_refuses_a_gesture_made_while_a_limited_map_was_built() {
     let (d, s) = square_row(200);
     let p = paint();
     let cx1 = ToolContext { revision: (1, 1), ..cx(&d, &s, &p) };
-    let mut t = ShapeBuilderTool::default();
-    t.pointer(&cx1, &ev(PointerKind::Move, 15.0, 10.0));
-    for e in [ev(PointerKind::Down, 15.0, 10.0), ev(PointerKind::Drag, 35.0, 10.0), ev(PointerKind::Up, 35.0, 10.0)] {
-        assert!(t.pointer(&cx1, &e).is_empty());
-    }
     let away = Point::new(35.0, 300.0);
-    t.pointer(&cx1, &ev(PointerKind::Move, away.x, away.y));
-    t.cache.get(&cx1, t.opts.open_filled_as_closed);
-    limit_gaps(&mut t);
-    assert_eq!(t.poll(&cx1, false), status(GAPS_LIMITED));
-    assert!(t.overlays(&cx1).is_empty(), "the pointer has left the squares");
-    assert_eq!(t.cursor(&cx1, away, Mods::default()), Cursor::ShapeBuilder);
+    for release in [Point::new(35.0, 10.0), away] {
+        let mut t = ShapeBuilderTool::default();
+        t.pointer(&cx1, &ev(PointerKind::Move, 15.0, 10.0));
+        // The map arrives only when the test sends it, however soon the thread has built it.
+        let (send, done) = std::sync::mpsc::channel();
+        let pending = t.cache.pending.as_mut().expect("the map is built on another thread");
+        let built = std::mem::replace(&mut pending.done, done);
+        for e in [ev(PointerKind::Down, 15.0, 10.0), ev(PointerKind::Drag, 30.0, 10.0), ev(PointerKind::Up, release.x, release.y)] {
+            assert!(t.pointer(&cx1, &e).is_empty());
+        }
+        assert!(t.deferred_released(), "the gesture waits for the map");
+        if release != away {
+            t.pointer(&cx1, &ev(PointerKind::Move, away.x, away.y));
+        }
+        let mut map = built.recv().unwrap();
+        map.gaps_limited = std::sync::OnceLock::from(true);
+        assert!(send.send(map).is_ok());
+        assert_eq!(t.poll(&cx1, false), status(GAPS_LIMITED), "released at {release:?}");
+        assert!(t.overlays(&cx1).is_empty(), "released at {release:?}: the pointer is off the squares");
+        assert_eq!(t.cursor(&cx1, away, Mods::default()), Cursor::ShapeBuilder, "released at {release:?}");
+    }
 }
 
 /// A finder that has found an area gives another point of it the same area, and a point of the next
@@ -4374,11 +4388,10 @@ fn live_paint_selection_options_set_the_highlight() {
     assert_eq!(t.options()["width"], json!(LP_SELECT_WIDTH_RANGE.0));
 }
 
-/// A press while a Fill Area hover search runs on another thread waits for that search only: no
-/// search starts for where the pointer moved meanwhile, and the press finds its own area.
+/// A document with a closed path of 200 segments around (300, 300), 100 pt from it: enough for Fill
+/// Area to search it on another thread.
 #[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn fill_area_press_does_not_search_a_hover_position_it_passed() {
+fn polygon_doc() -> Document {
     let mut d = Document::new(800.0, 600.0);
     let l = d.layers[0].id;
     let pts: Vec<Point> = (0..200)
@@ -4389,6 +4402,68 @@ fn fill_area_press_does_not_search_a_hover_position_it_passed() {
         .collect();
     let poly = d.alloc_id();
     d.insert(Some(l), 0, Node::path(poly, PathData::single(SubPath::polyline(&pts, true)), Appearance::default_art())).unwrap();
+    d
+}
+
+/// With Gap Detection on, an area answers only for the point it was searched at. The outline stays
+/// while the pointer moves where the maps made before answer. At a point of the area that needs
+/// another map, the outline and its pointer go while the search for that point runs on another
+/// thread. With Gap Detection off the outline stays there too.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn fill_area_shows_no_answer_of_another_point_while_it_searches() {
+    let mut d = polygon_doc();
+    let l = d.layers[0].id;
+    // Near the line that enters the polygon, the search maps the square at its other end too.
+    let line = PathData::single(SubPath::polyline(&[Point::new(350.0, 310.3), Point::new(600.0, 310.3)], false));
+    for (k, path) in [(1, line), (2, shapes::rectangle(Rect::new(590.0, 300.0, 610.0, 320.0)))] {
+        let id = d.alloc_id();
+        d.insert(Some(l), k, Node::path(id, path, Appearance::default_art())).unwrap();
+    }
+    let s = Selection::default();
+    let p = paint();
+    let cx = ToolContext { revision: (1, 1), ..cx(&d, &s, &p) };
+    let (first, beside, by_line) = (Point::new(300.0, 330.0), Point::new(310.0, 330.0), Point::new(370.0, 310.8));
+    let (area, none) = ((1, Cursor::LivePaintBucketFace), (0, Cursor::LivePaintBucket));
+    for detect in [true, false] {
+        let tool = || {
+            let mut t = FillAreaTool::new();
+            t.set_option("gapDetection", &json!(detect));
+            t.set_option("gapLength", &json!(0.05));
+            t.set_option("openFilledAsClosed", &json!(false));
+            t
+        };
+        let mut t = tool();
+        let shown = |t: &FillAreaTool, at: Point| (t.overlays(&cx).len(), t.cursor(&cx, at, Mods::default()));
+        t.pointer(&cx, &ev(PointerKind::Move, first.x, first.y));
+        t.poll(&cx, true);
+        assert_eq!(shown(&t, first), area, "Gap Detection: {detect}");
+        // The pointer is by the line when the first search is done: a second one follows.
+        let mut moved = tool();
+        moved.pointer(&cx, &ev(PointerKind::Move, first.x, first.y));
+        moved.pointer(&cx, &ev(PointerKind::Move, by_line.x, by_line.y));
+        moved.settle(&cx, true, true);
+        assert_eq!((moved.waiting(), shown(&moved, by_line)), if detect { (true, none) } else { (false, area) }, "Gap Detection: {detect}");
+        moved.poll(&cx, true);
+        assert_eq!((moved.waiting(), shown(&moved, by_line)), (false, area), "Gap Detection: {detect}");
+        t.pointer(&cx, &ev(PointerKind::Move, beside.x, beside.y));
+        assert_eq!((t.waiting(), shown(&t, beside)), (false, area), "Gap Detection: {detect}: the same maps answer");
+        t.pointer(&cx, &ev(PointerKind::Move, by_line.x, by_line.y));
+        assert_eq!((t.waiting(), shown(&t, by_line)), if detect { (true, none) } else { (false, area) }, "Gap Detection: {detect}");
+        // The pointer moves back while that search runs, and its map answers there too.
+        t.pointer(&cx, &ev(PointerKind::Move, first.x, first.y));
+        assert_eq!((t.waiting(), shown(&t, first)), if detect { (true, none) } else { (false, area) }, "Gap Detection: {detect}");
+        t.poll(&cx, true);
+        assert_eq!((t.waiting(), shown(&t, first)), (false, area), "Gap Detection: {detect}");
+    }
+}
+
+/// A press while a Fill Area hover search runs on another thread waits for that search only: no
+/// search starts for where the pointer moved meanwhile, and the press finds its own area.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn fill_area_press_does_not_search_a_hover_position_it_passed() {
+    let d = polygon_doc();
     let s = Selection::default();
     let p = paint();
     let cx = ToolContext { revision: (1, 1), ..cx(&d, &s, &p) };

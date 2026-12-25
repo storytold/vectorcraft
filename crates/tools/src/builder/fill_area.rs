@@ -73,6 +73,10 @@ pub struct AreaFinder {
     last: std::cell::RefCell<Option<LastArea>>,
     /// Whether the last map's gap search passed a work limit.
     gaps_limited: bool,
+    /// The search takes only the maps and the area made before ([`Self::find_made`]).
+    only_made: bool,
+    /// That search needed a map or an area that was not made.
+    missing: std::cell::Cell<bool>,
     /// The subpaths of clipped paths that a clipping mask could not cut ([`unmasked`]). They are in
     /// no map, and an area one of them can cut where its masks show it is not filled.
     unresolved: Vec<Unresolved>,
@@ -471,6 +475,8 @@ impl AreaFinder {
             last: std::cell::RefCell::default(),
             unresolved,
             gaps_limited: false,
+            only_made: false,
+            missing: std::cell::Cell::default(),
         }
     }
 
@@ -481,6 +487,20 @@ impl AreaFinder {
     pub fn find(&mut self, p: Point) -> Option<EnclosedArea> {
         let area = self.find_mapped(p)?;
         (!self.unresolved_cuts(&area.path, p)).then_some(area)
+    }
+
+    /// What [`Self::find`] gives for `p`, when the maps made for earlier searches and the last area
+    /// found answer it. `None` when the search has more to do: a map or the outline of another area
+    /// to make, or paths that may cut the area to check.
+    fn find_made(&mut self, p: Point) -> Option<Option<EnclosedArea>> {
+        if !self.unresolved.is_empty() {
+            return None;
+        }
+        self.missing.set(false);
+        self.only_made = true;
+        let area = self.find_mapped(p);
+        self.only_made = false;
+        (!self.missing.get()).then_some(area)
     }
 
     /// Did the last map's gap search pass its work limit? The area it found, or missed,
@@ -529,6 +549,8 @@ impl AreaFinder {
             self.gaps_limited = false;
             return self.area_in(map, picked, &[], p);
         }
+        // A point away from every path has no map, so the last search's answer does not stay.
+        self.gaps_limited = false;
         let total = self.total?;
         // A gap bridge reaches at most `gap` past a path, so a window takes in every path within
         // that of it.
@@ -569,6 +591,10 @@ impl AreaFinder {
                 picked.retain(|&i| !left_out.get(i).is_some_and(|o| *o));
             }
             let every = picked.len() == self.inputs.len();
+            if self.only_made && (any_left_out || !self.made(&picked, every)) {
+                self.missing.set(true);
+                return None;
+            }
             if every {
                 if self.full.is_none() {
                     self.full = Some((self.map_of(&picked), picked));
@@ -630,6 +656,12 @@ impl AreaFinder {
         None
     }
 
+    /// Is the map of the inputs `picked` kept from an earlier search? With `every`, they are all the
+    /// inputs.
+    fn made(&self, picked: &[usize], every: bool) -> bool {
+        if every { self.full.is_some() } else { self.windows.iter().any(|(_, of)| of == picked) }
+    }
+
     /// The map of the inputs `picked`.
     fn map_of(&self, picked: &[usize]) -> BuilderMap {
         let shapes: Vec<po::Shape> = picked.iter().filter_map(|&i| self.inputs.get(i).map(|(s, ..)| s.clone())).collect();
@@ -661,6 +693,10 @@ impl AreaFinder {
     fn area_in(&self, map: &BuilderMap, picked: &[usize], left_out: &[bool], p: Point) -> Option<EnclosedArea> {
         let region = map.region_at(p)?;
         let same = |l: &LastArea| l.region == region && l.picked == picked && l.left_out == left_out;
+        if self.only_made && !self.last.borrow().as_ref().is_some_and(same) {
+            self.missing.set(true);
+            return None;
+        }
         let last = match self.last.take().filter(same) {
             Some(last) => last,
             None => {
@@ -716,8 +752,9 @@ pub fn every_layer(doc: &Document) -> Vec<NodeId> {
 /// (`shapeBuilder.copyRegion`), directly above the front-most object along it. The paths stay as
 /// they are and nothing needs to be selected. The area under the pointer is outlined while it
 /// hovers. An area the command would refuse ([`EnclosedArea::gaps_limited`]) is not outlined: a
-/// tooltip gives the reason, and so does the status bar after a click. Gap Detection and Consider
-/// Open Filled Paths as Closed are the Shape Builder's options.
+/// tooltip gives the reason, and so does the status bar after a click, also after one at a point
+/// where the command refuses a search that finds no area. Gap Detection and Consider Open Filled
+/// Paths as Closed are the Shape Builder's options.
 #[derive(Default)]
 pub struct FillAreaTool {
     gap_detection: bool,
@@ -840,43 +877,54 @@ impl FillAreaTool {
         self.hover_holding(cx, p).filter(|_| self.gap() <= 0.0 || self.searched == Some(p))
     }
 
-    /// The area under `p`, found here and now (a click). A search running on another thread is
-    /// waited for first, so its finder is not made again; no search starts for where the pointer
-    /// moved meanwhile.
-    fn area_at(&mut self, cx: &ToolContext, p: Point) -> Option<EnclosedArea> {
+    /// The area under `p`, found here and now (a click), and whether the command refuses the point
+    /// ([`AreaFinder::gaps_limited`]), which it does also when no area is found. A search running on
+    /// another thread is waited for first, so its finder is not made again; no search starts for
+    /// where the pointer moved meanwhile.
+    fn area_at(&mut self, cx: &ToolContext, p: Point) -> (Option<EnclosedArea>, bool) {
         if let Some(a) = self.hover_answering(cx, p) {
-            return Some(a.clone());
+            return (Some(a.clone()), a.gaps_limited);
         }
         self.settle(cx, true, false);
         let key = self.finder_key(cx);
         let mut finder = self.take_finder(cx);
         let area = finder.find(p);
+        let limited = finder.gaps_limited();
         self.finder = Some((key, finder));
-        area
+        (area, limited)
     }
 
     /// Looks for the area under `p` for the hover. A search of more than [`BACKGROUND_SEGMENTS`]
     /// segments runs on another thread, and [`Tool::poll`] takes its result; while one runs, a new
-    /// position waits for it.
+    /// position waits for it. With Gap Detection on, a position that the maps of the last searches
+    /// answer ([`AreaFinder::find_made`]) needs no thread.
     fn hover_at(&mut self, cx: &ToolContext, p: Point) {
         self.at = Some(p);
         if self.hover_answering(cx, p).is_some() {
             return;
         }
-        // The outline of an area the pointer left goes at once, while the next search runs.
-        if self.hover_holding(cx, p).is_none() {
-            self.hover = None;
-        }
+        // The outline of an area the pointer left, or the answer for another point of it, goes at
+        // once, while the next search runs.
+        self.hover = None;
         if self.job.is_some() {
             return;
         }
         let key = self.finder_key(cx);
         if self.failed == Some(key) {
-            self.hover = None;
             return;
         }
         let mut finder = self.take_finder(cx);
         if finder.workload() > BACKGROUND_SEGMENTS {
+            // Each point has its own answer then, and the outline stays while the pointer moves in
+            // the area.
+            if self.gap() > 0.0
+                && let Some(area) = finder.find_made(p)
+            {
+                self.hover = area.map(|a| (key, a));
+                self.searched = Some(p);
+                self.finder = Some((key, finder));
+                return;
+            }
             match spawn_find(finder, p) {
                 Ok(done) => {
                     self.job = Some(HoverJob { key, p, done });
@@ -892,7 +940,7 @@ impl FillAreaTool {
 
     /// Takes the result of the hover search on another thread when it is done (`wait`: waits for
     /// it), and with `follow` starts the search for where the pointer moved meanwhile.
-    fn settle(&mut self, cx: &ToolContext, wait: bool, follow: bool) {
+    pub(super) fn settle(&mut self, cx: &ToolContext, wait: bool, follow: bool) {
         let Some(job) = self.job.take() else { return };
         let got = if wait {
             job.done.recv().ok()
@@ -917,7 +965,8 @@ impl FillAreaTool {
         if current {
             self.finder = Some((job.key, finder));
         }
-        // The area found shows wherever the pointer moved meanwhile, as long as it holds it.
+        // The area found shows wherever the pointer moved meanwhile, as long as it holds it. With Gap
+        // Detection on, the search that follows for that point takes it away.
         let at = self.at;
         self.hover = area.filter(|a| current && at.is_some_and(|p| path_contains(&a.path, FillRule::NonZero, p))).map(|a| (job.key, a));
         self.searched = Some(job.p);
@@ -943,20 +992,23 @@ impl Tool for FillAreaTool {
                 vec![]
             }
             PointerKind::Down => {
-                // A click in no enclosed area does nothing.
-                let Some(area) = self.area_at(cx, ev.pos) else {
-                    self.hover = None;
-                    return vec![];
-                };
-                if area.gaps_limited {
+                let (area, limited) = self.area_at(cx, ev.pos);
+                if limited {
                     self.refused = true;
-                    // The pointer shows the refusal, whatever a search at another point found.
-                    self.hover = Some((self.finder_key(cx), area));
+                    // The pointer shows the refusal of an area, whatever a search at another point
+                    // found.
+                    self.hover = area.map(|a| (self.finder_key(cx), a));
                     self.searched = Some(ev.pos);
                     self.at = self.at.map(|_| ev.pos);
                     return vec![Action::Status(GAPS_LIMITED.into())];
                 }
                 self.hover = None;
+                // The reason an earlier click was refused does not stay for this one.
+                let clear = std::mem::take(&mut self.refused).then(|| Action::ClearStatus(GAPS_LIMITED.into()));
+                // A click in no enclosed area adds nothing.
+                if area.is_none() {
+                    return clear.into_iter().collect();
+                }
                 let mut params = json!({ "point": [ev.pos.x, ev.pos.y], "gap": self.gap() });
                 if !self.open_filled_as_closed() {
                     params["openFilledAsClosed"] = json!(false);
@@ -965,7 +1017,6 @@ impl Tool for FillAreaTool {
                 // long or canceled touch, a second finger) or Escape before the release takes it
                 // back.
                 self.pressing = true;
-                let clear = std::mem::take(&mut self.refused).then(|| Action::ClearStatus(GAPS_LIMITED.into()));
                 clear.into_iter().chain([Action::Begin("Fill Area".into()), Action::Preview("shapeBuilder.copyRegion".into(), params)]).collect()
             }
             PointerKind::Up if std::mem::take(&mut self.pressing) => vec![Action::Commit],

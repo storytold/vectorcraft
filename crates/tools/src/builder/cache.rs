@@ -16,7 +16,7 @@ pub(super) struct Pending {
     pub(super) key: CacheKey,
     pub(super) shapes: Vec<po::Shape>,
     outlines: Vec<PathData>,
-    done: Receiver<BuilderMap>,
+    pub(super) done: Receiver<BuilderMap>,
 }
 
 /// The planar map of the current selection, cached by document identity, revision, selection and
