@@ -3235,7 +3235,7 @@ fn copied_raster_art(
             for (k, c) in children.iter_mut().rev().enumerate() {
                 if k > 0 {
                     a *= step;
-                    follow_art(Arc::make_mut(c), a, &none, Some(&none), None, 0);
+                    follow_art(Arc::make_mut(c), a, Some(&none), None, 0);
                 }
                 // Each copy is the piece in a group of its own: the piece takes its place.
                 if let Some([one]) = c.children().map(Vec::as_slice) {
@@ -3548,16 +3548,10 @@ fn holds_uncut_image(n: &Node) -> bool {
 
 /// Put each of `images` that has a path whose place is in `kept`, or is clipped by one, back in `art`
 /// as it was, and with `uncut` also each that a Warp effect would still cut ([`holds_uncut_image`]).
-/// Add its paths to `kept` and its id to `ids`, and count what it costs in `used` as it was. Returns
-/// how many images and symbol instances they hold.
-fn put_back_kept_images(
-    art: &mut Node,
-    images: Vec<DrawnImage>,
-    uncut: bool,
-    kept: &mut HashSet<usize>,
-    ids: &mut HashSet<NodeId>,
-    used: &mut Budget,
-) -> usize {
+/// Add its paths to `kept`, mark it as left as it was ([`vectorcraft_doc::NodeExtras::kept_shape`]), and
+/// count what it costs in `used` as it was. Returns how many images and symbol instances they hold,
+/// one or more for each put back.
+fn put_back_kept_images(art: &mut Node, images: Vec<DrawnImage>, uncut: bool, kept: &mut HashSet<usize>, used: &mut Budget) -> usize {
     fn at<'a>(n: &'a mut Node, path: &[usize]) -> Option<&'a mut Node> {
         let Some((i, rest)) = path.split_first() else { return Some(n) };
         at(Arc::make_mut(n.children_mut()?.get_mut(*i)?), rest)
@@ -3570,33 +3564,54 @@ fn put_back_kept_images(
         {
             *used = used.minus(art_cost(n)).plus(art_cost(&image.was));
             placed += placed_count(&image.was);
-            ids.insert(image.was.id);
             kept.extend(image.leaves);
             *n = image.was;
+            n.extras_mut().kept_shape = true;
         }
     }
     placed
 }
 
+/// Did the effect that runs leave `n`, or something under it, as it was
+/// ([`vectorcraft_doc::NodeExtras::kept_shape`])? The marks are on the objects themselves because two
+/// instances of a symbol have the same ids in their art.
+fn holds_kept(n: &Node) -> bool {
+    n.extras().kept_shape || n.children().into_iter().flatten().any(|c| holds_kept(c))
+}
+
+/// Take the marks that [`holds_kept`] looks for off `n` and what is under it.
+fn unmark_kept(n: &mut Node) {
+    if n.extras().kept_shape {
+        n.extras_mut().kept_shape = false;
+    }
+    for c in n.children_mut().into_iter().flatten().filter(|c| holds_kept(c)) {
+        unmark_kept(Arc::make_mut(c));
+    }
+}
+
 /// Run `f` on the appearance of each object with raster effects under `n` that [`own_effects_art`]
 /// made (and of `n` with `own`), and of the copies in it. The paths in it are left to
-/// [`transform_leaf`]. The objects whose ids are in `kept`, which kept their shape, are left out.
-fn each_drawn_object(n: &mut Node, own: bool, kept: &HashSet<NodeId>, f: &mut dyn FnMut(&mut vectorcraft_doc::Appearance)) {
-    fn walk(n: &mut Node, inside: bool, kept: &HashSet<NodeId>, f: &mut dyn FnMut(&mut vectorcraft_doc::Appearance)) {
+/// [`transform_leaf`]. An object that kept its shape, or has a path under it that did, is left out
+/// ([`holds_kept`]).
+fn each_drawn_object(n: &mut Node, own: bool, f: &mut dyn FnMut(&mut vectorcraft_doc::Appearance)) {
+    /// Returns [`holds_kept`] of `n`.
+    fn walk(n: &mut Node, inside: bool, f: &mut dyn FnMut(&mut vectorcraft_doc::Appearance)) -> bool {
         let inside = inside || n.extras().drawn_object;
-        let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &mut n.kind else { return };
+        let mut keeps = n.extras().kept_shape;
+        let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &mut n.kind else { return keeps };
         for c in children.iter_mut() {
-            walk(Arc::make_mut(c), inside, kept, f);
+            keeps |= walk(Arc::make_mut(c), inside, f);
         }
-        if inside && !n.appearance.effects.is_empty() && !kept.contains(&n.id) {
+        if inside && !n.appearance.effects.is_empty() && !keeps {
             f(&mut n.appearance);
         }
+        keeps
     }
     if own {
-        walk(n, false, kept, f);
+        walk(n, false, f);
     } else {
         for c in n.children_mut().into_iter().flatten() {
-            walk(Arc::make_mut(c), false, kept, f);
+            walk(Arc::make_mut(c), false, f);
         }
     }
 }
@@ -4638,20 +4653,19 @@ impl Step<'_> {
         }
         let mut groups = vec![];
         if follows {
-            group_marks(art, &mut vec![], &HashSet::new(), None, &mut groups);
+            group_marks(art, &mut vec![], None, &mut groups);
             // The images earlier Warps bend are measured by their pieces only when a group's
             // gradient needs the bounds.
             if !groups.is_empty()
                 && let Some(images) = warped.as_deref().and_then(|w| w.when_cut(art))
             {
                 groups.clear();
-                group_marks(art, &mut vec![], &HashSet::new(), Some(images), &mut groups);
+                group_marks(art, &mut vec![], Some(images), &mut groups);
             }
         }
-        // The ids of the paths that kept their shape (past the budget), and their places in the
-        // order [`for_each_leaf`] visits the paths; and the ids of the leaves transformed as
-        // objects, whose linked masks move with them.
-        let mut kept_ids = HashSet::new();
+        // The places of the paths that kept their shape (past the budget), in the order
+        // [`for_each_leaf`] visits the paths; each is marked too ([`holds_kept`]). And the ids of the
+        // leaves transformed as objects, whose linked masks move with them.
         let mut kept_leaves = HashSet::new();
         let mut leaf_at = 0usize;
         let mut moved_ids = HashSet::new();
@@ -4703,7 +4717,7 @@ impl Step<'_> {
             *used = rest.plus(made);
             let short = !empty && art.children().is_some_and(|c| c.iter().filter(|c| !c.is_guide()).count() <= copies);
             let none = HashSet::new();
-            let masks = self.reshape_own_mask(art, &Skip { moved: &none, kept: &none, objects: false }, max, used, depth);
+            let masks = self.reshape_own_mask(art, &Skip { moved: &none, kept: false, objects: false }, max, used, depth);
             return Ran { kept: false, took: true, masks, short, whole: None };
         }
         // A shortfall in the copies matters for the objects a linked mask above them covers, which
@@ -4782,7 +4796,7 @@ impl Step<'_> {
                         // An empty path has nothing to copy.
                         short |= copies > 0 && counts(leaf.id) && copied(leaf) <= copies && !path.is_empty();
                     } else {
-                        kept_ids.insert(leaf.id);
+                        leaf.extras_mut().kept_shape = true;
                         kept_leaves.insert(at);
                     }
                     return;
@@ -4803,7 +4817,7 @@ impl Step<'_> {
             let stage = self.effect.map(|effect| vectorcraft_plugins::deferred::Stage { object: seed, effect, item: None });
             let ctx = GeomContext { seed, stage, ..GeomContext::of(leaf) };
             let Some(out) = charging_members(|| apply_one(&e.id, params, &path, bounds, &ctx, room, self.strict)) else {
-                kept_ids.insert(leaf.id);
+                leaf.extras_mut().kept_shape = true;
                 kept_leaves.insert(at);
                 return;
             };
@@ -4839,7 +4853,7 @@ impl Step<'_> {
         {
             let k = vectorcraft_doc::Scaling::factor(map).filter(|k| options.strokes && k.is_finite() && *k > 0.0);
             let scale = if raster_map.is_some() { scale_unfollowed } else { crate::scale_effect };
-            each_drawn_object(art, own, &kept_ids, &mut |appearance| {
+            each_drawn_object(art, own, &mut |appearance| {
                 if let Some(k) = k {
                     appearance.scale_effects(k, scale);
                 }
@@ -4902,32 +4916,37 @@ impl Step<'_> {
         let uncut = warp.is_some()
             && !images_before.is_empty()
             && warped.as_deref().is_some_and(|w| !w.images.is_empty() && !w.fits(art, crate::distort::MAX_COPY_OBJECTS));
-        if uncut || !kept_leaves.is_empty() {
-            let placed = put_back_kept_images(art, images_before, uncut, &mut kept_leaves, &mut kept_ids, used);
+        let mut kept = !kept_leaves.is_empty();
+        if uncut || kept {
+            let placed = put_back_kept_images(art, images_before, uncut, &mut kept_leaves, used);
             took &= placed == 0 || kept_leaves.len() < leaf_at || placed_count(art) > placed;
+            kept |= placed > 0;
         }
         // A mask's art takes them as a group inside the art: its own raster effects follow too.
         if let Some(a) = raster_map {
-            follow_art(art, a, &kept_ids, Some(&moved_ids), own.then_some(Affine::IDENTITY), depth);
+            follow_art(art, a, Some(&moved_ids), own.then_some(Affine::IDENTITY), depth);
         }
         if outlines.iter().any(Option::is_some) {
             rebase_type_outlines(art, &mut outlines.into_iter());
         }
         // Under Transform copies, a mask takes the copies as the paths it masks do; the copies of a
         // path with a mask of its own each carry it ([`copy_leaf`], [`copy_object`]).
-        let masks = self.reshape_masks(art, own, &Skip { moved: &moved_ids, kept: &kept_ids, objects }, max, used, depth);
+        let masks = self.reshape_masks(art, own, &Skip { moved: &moved_ids, kept, objects }, max, used, depth);
         // What paints the art as a whole, and the own fills and strokes of the groups inside it,
         // follow their bounds under Free Distort and Warp (they stay when no path changed them).
         // Each stays when a path under it that its bounds measure kept its shape (past the budget).
         let mut after = vec![];
         let images = if groups.is_empty() { None } else { warped.as_deref().and_then(|w| w.when_cut(art)) };
-        let held = (!groups.is_empty() || !kept_ids.is_empty()) && group_marks(art, &mut vec![], &kept_ids, images, &mut after).1;
+        let held = (!groups.is_empty() || kept) && group_marks(art, &mut vec![], images, &mut after).1;
+        if kept {
+            unmark_kept(art);
+        }
         if !groups.is_empty() {
             carry_groups(art, groups, after, &|from, to| crate::Carry::of(&e.id, params, bounds, from, to, seed));
         }
         let drawn = warped.as_deref().map_or_else(|| clip_bounds(art), |w| w.bounds(art));
         let whole = (follows && !held).then(|| crate::Carry::of(&e.id, params, bounds, Some(bounds), drawn, seed));
-        Ran { kept: !kept_ids.is_empty(), took, masks, short, whole }
+        Ran { kept, took, masks, short, whole }
     }
 
     /// Run the effect over the art of the linked opacity mask of `n` (with `own`) and of each path,
@@ -4939,6 +4958,10 @@ impl Step<'_> {
     fn reshape_masks(&self, n: &mut Node, own: bool, skip: &Skip, max: Budget, used: &mut Budget, depth: usize) -> bool {
         if depth >= vectorcraft_doc::depth::MAX_DEPTH || !has_linked_mask(n, own) {
             return false;
+        }
+        // Everything in an object left as it was stays, its masks too.
+        if n.extras().kept_shape {
+            return true;
         }
         let mut stayed = own && self.reshape_own_mask(n, skip, max, used, depth);
         if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } = &mut n.kind {
@@ -4961,7 +4984,7 @@ impl Step<'_> {
         if depth >= vectorcraft_doc::depth::MAX_DEPTH || !reshapes_mask_of(n) || moved_as_leaf(n, skip.moved) {
             return false;
         }
-        let stays = holds_any(n, skip.kept);
+        let stays = skip.kept && holds_kept(n);
         let whole = n.extras().mask_copied_whole.or_else(|| self.wholes.get(&n.id).copied());
         let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| m.linked) else { return false };
         let before = (*used, self.room.get());
@@ -4988,13 +5011,13 @@ impl Step<'_> {
     }
 }
 
-/// The ids of leaves transformed as objects (`moved`), and of paths that keep their shape (`kept`).
-/// With `objects`, the objects drawn as several pieces that are copied whole ([`is_whole_object`])
-/// took the effect whole. [`Step::reshape_masks`] leaves the linked masks of moved leaves, of those
-/// objects and of objects holding kept paths as they are.
+/// The ids of leaves transformed as objects (`moved`), and whether an object kept its shape (`kept`),
+/// which [`holds_kept`] finds. With `objects`, the objects drawn as several pieces that are copied
+/// whole ([`is_whole_object`]) took the effect whole. [`Step::reshape_masks`] leaves the linked masks
+/// of moved leaves, of those objects and of objects holding kept paths as they are.
 struct Skip<'a> {
     moved: &'a HashSet<NodeId>,
-    kept: &'a HashSet<NodeId>,
+    kept: bool,
     objects: bool,
 }
 
@@ -5077,9 +5100,10 @@ fn is_drawn_piece(n: &Node) -> bool {
 }
 
 /// Does `n` carry its mask through a leaf's object transform? A group or layer can share an id
-/// with a transformed member, but its own mask takes the effect separately.
+/// with a transformed member, but its own mask takes the effect separately. A path that kept its
+/// shape can share an id with one that moved, in the art of another instance of its symbol.
 fn moved_as_leaf(n: &Node, moved: &HashSet<NodeId>) -> bool {
-    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && moved.contains(&n.id)
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && moved.contains(&n.id) && !n.extras().kept_shape
 }
 
 /// Is `n` an object whose linked opacity mask a geometry effect on the art it is in reshapes with
@@ -5176,16 +5200,6 @@ fn masked_ids(n: &Node, under: bool, out: &mut HashSet<NodeId>) {
 fn masked_placed(n: &Node, under: bool) -> usize {
     let members = n.children().into_iter().flatten().filter(|c| !is_whole_object(c));
     members.map(|c| usize::from(under && is_placed(c)) + masked_placed(c, under || has_own_linked_mask(c))).sum()
-}
-
-/// Is `n`, or anything under it, one of `ids`?
-fn holds_any(n: &Node, ids: &HashSet<NodeId>) -> bool {
-    if ids.is_empty() {
-        return false;
-    }
-    let mut any = false;
-    n.walk(&mut |c| any |= ids.contains(&c.id));
-    any
 }
 
 /// Do the paths under `n` that [`for_each_leaf`] visits all fill by the non-zero rule without a
@@ -5293,7 +5307,7 @@ fn scale_unfollowed(e: &mut Effect, s: f64) {
 /// Make the raster effects under `art` follow `a`, the linear part of a Transform effect that moved
 /// it ([`crate::raster::follow_contents`]): those of every object in it (its own and its fills' and
 /// strokes'), the art's own effects excepted (`up` is `None` for the art itself). A path that kept
-/// its shape (in `kept`), and a group with such a path under it, keep their own and their fills'
+/// its shape ([`holds_kept`]), and a group with such a path under it, keep their own and their fills'
 /// and strokes'. `up` is what the Transform effects of the groups between an object and the art do
 /// to the object's effects. A Transform effect of an object's own that makes copies leaves the
 /// effects it holds back as they are, so those follow `a` and the groups' maps alone. The linked
@@ -5301,11 +5315,14 @@ fn scale_unfollowed(e: &mut Effect, s: f64) {
 /// symbol instance, moves with it, so the raster effects in the mask's art follow `a` as those of a
 /// mask that takes the effect as art do ([`Step::reshape_masks`]); `moved` is `None` inside such a
 /// mask's art, where every linked mask moved. The walk reaches the groups and
-/// layers that [`for_each_leaf`] made the art's own, so it copies nothing. Returns whether a path in
-/// `kept` is under `n`.
-fn follow_art(n: &mut Node, a: Affine, kept: &HashSet<NodeId>, moved: Option<&HashSet<NodeId>>, up: Option<Affine>, depth: usize) -> bool {
+/// layers that [`for_each_leaf`] made the art's own, so it copies nothing. An object that the effect
+/// left as it was stays, with all in it. Returns [`holds_kept`] of `n`.
+fn follow_art(n: &mut Node, a: Affine, moved: Option<&HashSet<NodeId>>, up: Option<Affine>, depth: usize) -> bool {
     if n.is_guide() {
         return false;
+    }
+    if n.extras().kept_shape {
+        return true;
     }
     if moved.is_none_or(|moved| moved_as_leaf(n, moved)) || is_placed(n) {
         follow_moved_mask(n, a, depth);
@@ -5315,17 +5332,12 @@ fn follow_art(n: &mut Node, a: Affine, kept: &HashSet<NodeId>, moved: Option<&Ha
     // members' (nothing when one of them holds those back); the art's own effects are the ones
     // being applied.
     let below = up.map_or(Affine::IDENTITY, |up| crate::raster::contents_step(&n.appearance.effects, seed).map_or(up, |s| up * s));
-    let keeps = match &mut n.kind {
-        NodeKind::Path { .. } | NodeKind::Compound { .. } => kept.contains(&n.id),
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-            let mut keeps = false;
-            for c in children.iter_mut() {
-                keeps |= follow_art(Arc::make_mut(c), a, kept, moved, Some(below), depth);
-            }
-            keeps
+    let mut keeps = false;
+    if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } = &mut n.kind {
+        for c in children.iter_mut() {
+            keeps |= follow_art(Arc::make_mut(c), a, moved, Some(below), depth);
         }
-        _ => false,
-    };
+    }
     if !keeps {
         if let Some(up) = up
             && contents_raster(&n.appearance.effects)
@@ -5349,7 +5361,7 @@ fn follow_moved_mask(n: &mut Node, a: Affine, depth: usize) {
         return;
     }
     let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| m.linked) else { return };
-    follow_art(Arc::make_mut(&mut m.art), a, &HashSet::new(), None, Some(Affine::IDENTITY), depth + 1);
+    follow_art(Arc::make_mut(&mut m.art), a, None, Some(Affine::IDENTITY), depth + 1);
 }
 
 /// Does any of `effects` follow a Transform effect as a raster effect ([`crate::raster::follows`])?
@@ -6887,19 +6899,25 @@ fn is_member_group(n: &Node) -> bool {
 /// whether a path below it that its bounds measure kept its shape.
 type GroupMark = (Vec<usize>, Option<Rect>, bool);
 
-/// The geometric bounds of `n` (as [`Node::geometric_bounds`] gives them) and whether a path or
-/// compound path below it that those bounds measure is in `kept`, measured in one walk. Each group below `n` that
-/// [`GroupMark`] describes goes into `out`, reached from `n` through `at`. An image that `images`
-/// lists is measured by the pieces it will be cut into ([`WarpedImages::image_bounds`]).
-fn group_marks(
-    n: &Node,
-    at: &mut Vec<usize>,
-    kept: &HashSet<NodeId>,
-    images: Option<&WarpedImages>,
-    out: &mut Vec<GroupMark>,
-) -> (Option<Rect>, bool) {
+/// The geometric bounds of `n` (as [`Node::geometric_bounds`] gives them) and whether an object below
+/// it that those bounds measure kept its shape ([`vectorcraft_doc::NodeExtras::kept_shape`]), measured
+/// in one walk. Each group below `n` that [`GroupMark`] describes goes into `out`, reached from `n`
+/// through `at`; all those in an object left as it was count as kept. An image that `images` lists is
+/// measured by the pieces it will be cut into ([`WarpedImages::image_bounds`]).
+fn group_marks(n: &Node, at: &mut Vec<usize>, images: Option<&WarpedImages>, out: &mut Vec<GroupMark>) -> (Option<Rect>, bool) {
+    let first = out.len();
+    let (bounds, held) = group_marks_within(n, at, images, out);
+    if n.extras().kept_shape {
+        for (_, _, held) in &mut out[first..] {
+            *held = true;
+        }
+    }
+    (bounds, held || n.extras().kept_shape)
+}
+
+/// [`group_marks`] without the mark of `n` itself.
+fn group_marks_within(n: &Node, at: &mut Vec<usize>, images: Option<&WarpedImages>, out: &mut Vec<GroupMark>) -> (Option<Rect>, bool) {
     match &n.kind {
-        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => (n.geometric_bounds(), kept.contains(&n.id)),
         NodeKind::Image(_) => (images.map_or_else(|| n.geometric_bounds(), |w| w.image_bounds(n)), false),
         NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } if !n.extras().type_outlines => {
             let layer = matches!(n.kind, NodeKind::Layer { .. });
@@ -6912,7 +6930,7 @@ fn group_marks(
             let (mut bounds, mut held) = (None, false);
             for (i, c) in children.iter().enumerate() {
                 at.push(i);
-                let (b, h) = group_marks(c, at, kept, images, out);
+                let (b, h) = group_marks(c, at, images, out);
                 if is_member_group(c) && (c.appearance.has_positioned_gradient() || c.appearance.has_unplaced_gradient()) {
                     out.push((at.clone(), b, h));
                 }
@@ -6932,31 +6950,23 @@ fn group_marks(
         }
         // Type's outlines: measured as a whole, with each outline that kept its shape counted.
         NodeKind::Group { .. } | NodeKind::Layer { .. } => {
-            inline_marks(n, at, kept, images, out);
-            (n.geometric_bounds(), !kept.is_empty() && holds_kept(n, kept))
+            inline_marks(n, at, images, out);
+            (n.geometric_bounds(), holds_kept(n))
         }
         _ => (n.geometric_bounds(), false),
     }
 }
 
 /// [`group_marks`] of the groups in the art of each inline graphic in `n`, type's outlines.
-fn inline_marks(n: &Node, at: &mut Vec<usize>, kept: &HashSet<NodeId>, images: Option<&WarpedImages>, out: &mut Vec<GroupMark>) {
+fn inline_marks(n: &Node, at: &mut Vec<usize>, images: Option<&WarpedImages>, out: &mut Vec<GroupMark>) {
     for (i, c) in n.children().into_iter().flatten().enumerate() {
         at.push(i);
         if c.extras().inline_art {
-            group_marks(c, at, kept, images, out);
+            group_marks(c, at, images, out);
         } else {
-            inline_marks(c, at, kept, images, out);
+            inline_marks(c, at, images, out);
         }
         at.pop();
-    }
-}
-
-/// Is a path or compound path below `n` (`n` included) in `kept`?
-fn holds_kept(n: &Node, kept: &HashSet<NodeId>) -> bool {
-    match &n.kind {
-        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => kept.contains(&n.id),
-        _ => n.children().into_iter().flatten().any(|c| holds_kept(c, kept)),
     }
 }
 
@@ -7600,6 +7610,64 @@ mod review11_marks {
         }
     }
 
+    /// The art of an instance: a square with a 7 pt Drop Shadow and, with `masked`, a square in its
+    /// linked mask, a curve with `curved`, and an image with `image`, under an SVG Filter. The ids are
+    /// the same each time, as in the art of two instances of one symbol.
+    fn instance_drawn_with(curved: bool, image: bool, masked: bool) -> Node {
+        let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::default());
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let mut shadowed = square(2);
+        shadowed.appearance.effects = vec![effect("stylize.dropShadow", serde_json::json!({"x": 7, "y": 7}))];
+        shadowed.extras_mut().mask = masked.then(|| Box::new(vectorcraft_doc::OpacityMask::new(square(9), true)));
+        let curve = || Node::path(NodeId(5), shapes::ellipse(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::default());
+        let pixels =
+            ImageObject { key: "k".into(), width: 40, height: 40, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let image = image.then(|| Node::new(NodeId(4), NodeKind::Image(Box::new(pixels))));
+        let mut drawn = Node::group(NodeId(6), [shadowed].into_iter().chain(curved.then(curve)).chain(image).map(Arc::new).collect());
+        drawn.appearance.effects = vec![effect(crate::SVG_FILTER, serde_json::json!({"scale": 1.0, "origin": [10.0, 10.0]}))];
+        (drawn.extras_mut().drawn_object, drawn.extras_mut().drawn_instance) = (true, true);
+        drawn
+    }
+
+    /// When a Transform effect cannot scale a curve in the art of an instance with an image, all of the
+    /// art stays as it was, with the shadow of the square beside the curve. Another instance, whose
+    /// objects have the same ids, still takes the effect with its shadow. When the square has a linked
+    /// mask, which has to stay with it, nothing in the group takes the effect.
+    #[test]
+    fn an_instance_put_back_keeps_the_shadow_and_the_mask_beside_its_curve() {
+        let grow = Effect { id: "distort.transform".into(), params: serde_json::json!({"scaleH": 1000, "scaleV": 1000}), visible: true };
+        for (masked, second) in [(false, (400.0, 70.0)), (true, (40.0, 7.0))] {
+            let mut art = Node::group(NodeId(3), [true, false].map(|curved| Arc::new(instance_drawn_with(curved, true, masked))).to_vec());
+            reshape_leaves_checked(&mut art, &[&grow], &[], Budget { anchors: 0, lines: 0 }, (false, false, false), None, None);
+            let width = |n: &Node| n.geometric_bounds().unwrap().width().round();
+            let mut found = vec![];
+            for instance in art.children().unwrap() {
+                let square = &instance.children().unwrap()[0];
+                found.push((width(square), square.appearance.effects[0].params["x"].as_f64().unwrap().round()));
+                if let Some(mask) = &square.extras().mask {
+                    assert_eq!(width(&mask.art), width(square), "the mask and its square");
+                }
+            }
+            assert_eq!(found, [(40.0, 7.0), second], "masked: {masked}: each square and its shadow");
+            assert!(!holds_kept(&art), "masked: {masked}: the marks of the run are off");
+        }
+    }
+
+    /// The SVG Filter of an instance without an image stays when a curve in its art cannot take a
+    /// Transform effect that scales strokes, and moves for another instance whose art takes it whole.
+    #[test]
+    fn an_instance_with_a_path_that_stays_keeps_its_svg_filter() {
+        let params = serde_json::json!({"scaleH": 1000, "scaleV": 1000, "moveH": 300, "strokes": true});
+        let grow = Effect { id: "distort.transform".into(), params, visible: true };
+        let mut art = Node::group(NodeId(3), [true, false].map(|curved| Arc::new(instance_drawn_with(curved, false, false))).to_vec());
+        reshape_leaves_checked(&mut art, &[&grow], &[], Budget { anchors: 0, lines: 0 }, (false, false, false), None, None);
+        let stays = art.children().unwrap().iter().map(|instance| {
+            let filter = &instance.appearance.effects[0].params;
+            (filter["origin"] == serde_json::json!([10.0, 10.0]), filter["scale"] == serde_json::json!(1.0))
+        });
+        assert_eq!(stays.collect::<Vec<_>>(), [(true, true), (false, false)], "the origin and the scale of each filter");
+    }
+
     /// An image in a clip group whose clipping path a Warp effect cannot bend within the budget stays
     /// whole: its own frame, which the effect can bend, stays with its pixels. With room, all bend.
     #[test]
@@ -7676,10 +7744,13 @@ mod review11_marks {
         });
         let mut used = art_cost(&art);
         assert!(used.lines > before.lines);
-        let (mut kept, mut ids) = (HashSet::from([1]), HashSet::new());
-        assert_eq!(put_back_kept_images(&mut art, images, false, &mut kept, &mut ids, &mut used), 1);
+        let mut kept = HashSet::from([1]);
+        assert_eq!(put_back_kept_images(&mut art, images, false, &mut kept, &mut used), 1);
         assert_eq!((used, art_cost(&art)), (before, before));
-        assert_eq!((kept, ids), (HashSet::from([0, 1]), HashSet::from([NodeId(1)])));
+        assert_eq!(kept, HashSet::from([0, 1]));
+        assert!(art.children().unwrap()[0].extras().kept_shape && !art.extras().kept_shape);
+        unmark_kept(&mut art);
+        assert!(!holds_kept(&art));
     }
 
     /// An image whose fill paints a shape that a Warp effect cannot bend within the budget is not cut
@@ -8089,11 +8160,11 @@ mod review11_marks {
         inner.set_clips(true);
         let wrapper = Node::group(NodeId(2), vec![frame, Arc::new(inner)]);
         let ancestor = Node::group(NodeId(3), vec![Arc::new(wrapper)]);
-        let actual = group_marks(&ancestor, &mut vec![], &HashSet::new(), None, &mut vec![]).0;
+        let actual = group_marks(&ancestor, &mut vec![], None, &mut vec![]).0;
         assert_eq!(actual, clip_bounds(&ancestor));
         assert!(actual.unwrap().width() < 200.0);
         let empty = Node::group(NodeId(4), vec![]);
-        assert!(group_marks(&empty, &mut vec![], &HashSet::new(), None, &mut vec![]).0.is_none());
+        assert!(group_marks(&empty, &mut vec![], None, &mut vec![]).0.is_none());
 
         let mut frame = Node::group(NodeId(5), vec![shape(10, Rect::new(0.0, 0.0, 200.0, 100.0))]);
         frame.set_clips(true);
@@ -8110,7 +8181,7 @@ mod review11_marks {
         wrapper.children_mut().unwrap()[0] = frame;
         wrapper.extras_mut().clip_paint_bounds.as_mut().unwrap().paint[0] = NodeId(5);
         assert_eq!(clip_bounds(&wrapper), expected);
-        assert_eq!(group_marks(&wrapper, &mut vec![], &HashSet::new(), None, &mut vec![]).0, expected);
+        assert_eq!(group_marks(&wrapper, &mut vec![], None, &mut vec![]).0, expected);
         let shapes = crate::group::member_shapes(None, &wrapper);
         assert_eq!(shapes.len(), 2);
         assert_eq!(shapes.iter().fold(None, |bounds, (path, _)| craft_geom::union_opt(bounds, path.bounds())), expected);
@@ -8118,12 +8189,12 @@ mod review11_marks {
         let separated = Arc::clone(&wrapper.children().unwrap()[0]);
         wrapper.children_mut().unwrap()[0] = Arc::new(Node::group(NodeId(12), vec![separated]));
         assert_eq!(clip_bounds(&wrapper), expected, "a group containing only separated paint still contributes no bounds");
-        assert_eq!(group_marks(&wrapper, &mut vec![], &HashSet::new(), None, &mut vec![]).0, expected);
+        assert_eq!(group_marks(&wrapper, &mut vec![], None, &mut vec![]).0, expected);
         let new_art = shape(13, Rect::new(250.0, 150.0, 270.0, 160.0));
         Arc::make_mut(&mut wrapper.children_mut().unwrap()[0]).children_mut().unwrap().push(new_art);
         let mixed = Some(Rect::new(0.0, 0.0, 270.0, 160.0));
         assert_eq!(clip_bounds(&wrapper), mixed, "ordinary artwork added to the group contributes to the effect bounds");
-        assert_eq!(group_marks(&wrapper, &mut vec![], &HashSet::new(), None, &mut vec![]).0, mixed);
+        assert_eq!(group_marks(&wrapper, &mut vec![], None, &mut vec![]).0, mixed);
         let shapes = crate::group::member_shapes(None, &wrapper);
         assert_eq!(shapes.iter().fold(None, |bounds, (path, _)| craft_geom::union_opt(bounds, path.bounds())), mixed);
     }

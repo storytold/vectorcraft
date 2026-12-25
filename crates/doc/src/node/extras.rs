@@ -73,6 +73,9 @@ pub struct NodeExtras {
     /// With [`Self::drawn_object`]: the object is a symbol instance, whose pieces have the ids of its
     /// symbol's art. Copies keep it. Documents do not save it.
     pub drawn_instance: bool,
+    /// While an effect runs on the art of a group: the effect left this object as it was, with all in
+    /// it, for example past the limits on the art. The run takes the mark off. Documents do not save it.
+    pub kept_shape: bool,
     /// The shared Global Edit grid token and this mesh's current linear frame.
     /// Undo snapshots keep them until the grid changes or loses its affine frame. Files omit them.
     pub mesh_grid: Option<(u64, Affine)>,
@@ -277,6 +280,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     mask_copied_whole: None,
     drawn_object: false,
     drawn_instance: false,
+    kept_shape: false,
     mesh_grid: None,
     expanded_mesh_session: None,
     mask: None,

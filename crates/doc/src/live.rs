@@ -1686,6 +1686,37 @@ mod tests {
         }
     }
 
+    /// The pieces of a distorted image reach past their triangles by a distance of their own. A bending
+    /// map takes the corners they are clipped by, so that they keep it.
+    #[test]
+    fn moved_pieces_of_a_distorted_image_keep_their_overlap() {
+        let next = |p: Point| Point::new(p.x + p.x * p.x / 900.0, p.y + p.x * p.x / 300.0);
+        let im = crate::ImageObject {
+            key: "pic".into(),
+            width: 100,
+            height: 100,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
+        n.set_image_corners([(0.0, 0.0), (400.0, 30.0), (380.0, 300.0), (20.0, 200.0)].map(Point::from)).unwrap();
+        // With 4 cells the overlap is less than 2% of a side.
+        for cells in [4_usize, 8, 32] {
+            let g = warp_image_pieces(&n, &im, &|p| p, cells, (false, false), Some(0.5), None);
+            let pieces = g.children().unwrap();
+            assert_eq!(pieces.len(), 2 * cells * cells);
+            for (at, piece) in pieces.iter().enumerate() {
+                let want = warp_piece_corners(piece).unwrap().map(next);
+                let mut piece = (**piece).clone();
+                move_warp_piece(&mut piece, &next);
+                let got = warp_piece_corners(&piece).unwrap();
+                assert!(got.iter().zip(want).all(|(p, q)| p.distance(q) < 1e-6), "{cells} cells, piece {at}: {got:?} {want:?}");
+            }
+        }
+    }
+
     /// Each piece of a mesh-warped colorized image keeps its color and whether it overprints.
     #[test]
     fn mesh_warp_image_pieces_keep_an_overprinting_color() {
