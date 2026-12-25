@@ -930,7 +930,7 @@ impl crate::Document {
                 }
             }
             // JSON holds an infinite miter limit as null, which type reads as the largest one.
-            if let Some(limit) = def.attrs.get_mut("stroke_miter_limit")
+            if let Some(limit) = attrs.get_mut("stroke_miter_limit")
                 && limit.is_null()
             {
                 *limit = (*super::CHAR_MITER_LIMIT.end()).into();
