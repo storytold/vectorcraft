@@ -1,0 +1,1 @@
+DXF and DWG import with Merge Layers keep the art of layers that are off or frozen as hidden objects and the art of locked layers as locked objects, and the merged layer does not print when none of the art's layers plot. Placing a drawing with Merge Layers leaves the hidden art out. Headline numbers unchanged.

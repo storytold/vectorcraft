@@ -20235,7 +20235,10 @@ places one as a group. Both take `dxf: {layout, unit, scale, fit, fitTo, scaleLi
 own unit; unitless metric drawings read millimetres, imperial ones inches). A ratio is 1 `unit` of the art = `scale`
 drawing units; `fit: true` instead scales the art to fit `fitTo` (a letter page when opening; when placing, the
 artboard under `at`). `center: false` puts the drawing's origin (fitted art: its bottom-left corner) on the
-artboard's bottom-left corner; `mergeLayers` puts all art on one layer. Each DXF layer holding art becomes a layer
+artboard's bottom-left corner; `mergeLayers` puts all art on one layer, with the art of off and frozen layers as hidden
+objects and that of locked ones as locked objects (`file.place` leaves out the hidden art and unlocks the rest); in an
+opened drawing that layer prints unless all its art is on non-plotting layers. A warning says when shown non-plotting
+art is merged with plotting art and loses that setting. Without `mergeLayers`, each DXF layer holding art becomes a layer
 (off and frozen layers hidden, locked ones locked, non-plotting ones non-printing). Lines, polylines (arc segments from
 bulges), circles, arcs, ellipses, splines (NURBS, within a millionth of their size), solids and hatches become paths (solid
 hatches filled; hatches follow their island style (normal, outer, ignore), except that a hatch with too many boundary

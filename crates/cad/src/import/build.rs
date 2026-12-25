@@ -64,6 +64,7 @@ const TOO_MUCH_BLOCK_WORK: &str = "the drawing's blocks take too much work to pl
 const TOO_MANY_DASHES: &str = "the drawing has more dashed lines than can be kept: the rest are drawn solid";
 const TOO_SMALL: &str = "block copies drawn too small to place are left out";
 const TOO_MUCH_TEXT: &str = "the drawing has more than 64 MB of text and block names: the rest are left out";
+const PLOT_LOST: &str = "art on layers that do not print is merged with art on layers that do, and loses that setting";
 const NO_IMAGE_FILE: &str = "images that name no image file are left out";
 const FAR_CLIPS: &str = "images whose clip boundaries reach out of range are left out";
 const IMAGE_SIZE: &str = "images with no size in pixels, or more than 1,048,576 pixels a side, are left out";
@@ -915,15 +916,28 @@ impl<'d, 'a> Build<'d, 'a> {
 
     // ---------- art ----------
 
-    /// One doc layer per DXF layer holding art (in the order art first uses them), or one for all.
+    /// One doc layer per DXF layer holding art (in the order art first uses them), or one for all:
+    /// its objects are hidden and locked as their DXF layers are, and it prints when any of those
+    /// layers plots.
     fn layers(&mut self, items: &[Item]) -> Vec<Arc<Node>> {
         let mut layers: Vec<(String, Vec<Arc<Node>>)> = vec![];
         let mut index: HashMap<String, usize> = HashMap::new();
         let top = Inherit::default();
         let map = self.map;
+        let (d, merge) = (self.d, self.o.merge_layers);
+        // Whether merged art lies on a layer that plots, and shown art on one that does not.
+        let (mut plots, mut unplotted) = (false, false);
         for it in items {
-            let Some(node) = self.item(it, map, &top, 0) else { continue };
-            let name = if self.o.merge_layers { "" } else { it.props.layer.as_str() };
+            let Some(mut node) = self.item(it, map, &top, 0) else { continue };
+            if merge {
+                let def = d.layer(&it.props.layer);
+                node.visible = def.is_none_or(|l| !l.hidden);
+                node.locked = def.is_some_and(|l| l.locked);
+                let plot = def.is_none_or(|l| l.plot);
+                plots |= plot;
+                unplotted |= !plot && node.visible;
+            }
+            let name = if merge { "" } else { it.props.layer.as_str() };
             let i = *index.entry(name.to_uppercase()).or_insert_with(|| {
                 layers.push((name.to_string(), vec![]));
                 layers.len() - 1
@@ -931,6 +945,9 @@ impl<'d, 'a> Build<'d, 'a> {
             if let Some((_, children)) = layers.get_mut(i) {
                 children.push(Arc::new(node));
             }
+        }
+        if plots && unplotted {
+            self.warn(PLOT_LOST);
         }
         layers
             .into_iter()
@@ -940,7 +957,11 @@ impl<'d, 'a> Build<'d, 'a> {
                 let color = LayerColor::Preset((i % LAYER_COLORS.len()) as u8);
                 let label = if name.is_empty() { "Layer 1" } else { &name };
                 let mut l = Node::layer(id, label, color);
-                if let Some(def) = self.d.layer(&name) {
+                if merge {
+                    if let NodeKind::Layer { printable, .. } = &mut l.kind {
+                        *printable = plots;
+                    }
+                } else if let Some(def) = d.layer(&name) {
                     l.visible = !def.hidden;
                     l.locked = def.locked;
                     if let NodeKind::Layer { printable, .. } = &mut l.kind {
