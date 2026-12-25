@@ -447,7 +447,9 @@ impl Reader {
             return;
         }
         let page = self.code_page();
-        if page != self.byte_page {
+        // A digit is no trail byte. In code page 936 the decoder would hold it with the lead byte, as
+        // the start of a four-byte GB 18030 character.
+        if page != self.byte_page || self.lead_waits && b.is_ascii_digit() {
             self.finish_bytes();
         }
         self.byte_page = page;
@@ -942,6 +944,9 @@ mod tests {
             // In Big5, A4 81 is one U+FFFD, and so is FF, which is no lead byte.
             (r"950 \'a4\b\'81 X", [("\u{FFFD}", "Regular"), (" X", "Bold")]),
             (r"950 A\b\'ff X", [("A", "Regular"), ("\u{FFFD} X", "Bold")]),
+            // In GBK, a digit after a lead byte is a character of its own.
+            (r"936 \'d6\b 0A", [("\u{FFFD}", "Regular"), ("0A", "Bold")]),
+            (r"936 \'d6\b 0", [("\u{FFFD}", "Regular"), ("0", "Bold")]),
         ] {
             let s = read(&format!(r"{{\rtf1\ansi\ansicpg{body}}}"));
             let read: Vec<_> = s.runs.iter().map(|r| (r.text.as_str(), r.style.font_style.as_str())).collect();
