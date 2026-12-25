@@ -23649,6 +23649,92 @@ fn text_wrap_offsets_on_a_large_canvas_come_back_at_their_size() {
     same_wraps(&wraps(&[read.symbols[0].art.clone()]), &symbol);
 }
 
+/// On a large canvas the offsets in an opacity mask's art are written and read back at their own size,
+/// whether the mask moves with its object or not.
+#[test]
+fn text_wrap_offsets_in_masks_on_a_large_canvas_come_back_at_their_size() {
+    for linked in [true, false] {
+        let mut doc = Document::new(20_000.0, 20_000.0);
+        let art = wrapped(square(&mut doc, Rect::new(1000.0, 1000.0, 1200.0, 1200.0), Color::gray(0.5)), -12.34, true);
+        let holder = square(&mut doc, Rect::new(1000.0, 1000.0, 1400.0, 1400.0), Color::gray(0.5));
+        let mut holder = with_mask(holder, art);
+        holder.extras_mut().mask.as_mut().unwrap().linked = linked;
+        put(&mut doc, holder);
+        let text = program(&doc);
+        assert!(text.contains(&wrap_entries("-12.34", true)), "linked {linked}: {text}");
+        // From the editing data alone, beside a page of the artboard's size in points, and from an EPS.
+        let (p, _) = private_data(&doc, &opts()).unwrap();
+        let (beside, notes, layers) = crate::layered_ai(&p.data, Document::new(20_000.0, 20_000.0), vec![], false, true, 1.389).unwrap();
+        assert!(layers, "linked {linked}: {notes:?}");
+        let region = doc.artboards[0].rect;
+        let (editing, _) = crate::eps_editing_data(&doc, &opts(), region).unwrap();
+        let origin = craft_geom::Point::new(region.x0, region.y1);
+        let eps_options = crate::EpsOptions { region, origin, preview: crate::Preview::None, editing: Some(editing), ..Default::default() };
+        let eps = crate::export(&doc, &eps_options, None, None).unwrap();
+        let eps = crate::import_trusting(&eps.bytes, true, true).unwrap().document;
+        for back in [read_back(&doc), beside, eps] {
+            let art = mask_art_in(&back.layers[0]).expect("a mask");
+            same_wraps(&wraps(&[art]), &[(None, -12.34, true)]);
+        }
+    }
+}
+
+/// The words of the area type in `n`'s own art, with the box of each of its wrap shapes in `n`'s
+/// coordinates and the shape's offset.
+fn wrapped_type_in(n: &Node) -> Option<(String, Vec<(Rect, f64)>)> {
+    let mut found = None;
+    n.walk(&mut |n| {
+        if let NodeKind::Text(t) = &n.kind {
+            let shapes = t.wrap.iter().filter_map(|s| Some((s.path.transformed(t.xf).bounds()?, s.wrap.offset))).collect();
+            found = Some((t.plain_text(), shapes));
+        }
+    });
+    found
+}
+
+/// Area type below a wrap object in a symbol's art or an opacity mask's comes in wrapped around it,
+/// with the lines it was written without (as a reader that keeps no shapes leaves it) or with, and is
+/// written as type with the wrap object's options again.
+#[test]
+fn area_type_in_symbols_and_masks_is_wrapped_when_it_is_read_and_stays_type() {
+    use vectorcraft_doc::{TextKind, TextObject, TextRun};
+    let words = "one two three four five six seven eight nine ten eleven twelve";
+    for (in_mask, resolved) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("mask {in_mask}, resolved {resolved}");
+        let mut doc = Document::new(300.0, 200.0);
+        let mut body = TextObject::point(craft_geom::Point::ZERO, "", style(8.0, Color::BLACK));
+        body.runs = vec![TextRun::new(words, style(8.0, Color::BLACK))];
+        body.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 90.0)) };
+        let body = text_node(&mut doc, body);
+        let over = wrapped(square(&mut doc, Rect::new(40.0, 10.0, 70.0, 60.0), Color::gray(0.5)), 4.0, false);
+        let mut art = Arc::new(group(&mut doc, vec![body, over], false));
+        if resolved {
+            art = vectorcraft_doc::text::resolve_symbol_wrap(&art, true, |t| t.cached_bounds = None).expect("wrapped type");
+        }
+        if in_mask {
+            let holder = masked_square(&mut doc, Arc::unwrap_or_clone(art));
+            put(&mut doc, holder);
+        } else {
+            doc.symbols.push(Symbol { dynamic: false, name: "Card".into(), art });
+            let one = instance(&mut doc, "Card", Affine::translate((20.0, 20.0)));
+            put(&mut doc, one);
+        }
+        let stored = |d: &Document| if in_mask { mask_art_in(&d.layers[0]).expect("a mask") } else { d.symbols[0].art.clone() };
+        let back = read_back(&doc);
+        let again = read_back(&back);
+        for (d, read) in [(&doc, &back), (&back, &again)] {
+            let text = program(d);
+            assert_eq!(text.matches("/AI11Text :").count(), 1, "{what}: {text}");
+            assert_eq!(text.matches("(AI11TextWrapOffset)").count(), 1, "{what}: {text}");
+            let (got, around) = wrapped_type_in(&stored(read)).expect("area type");
+            assert_eq!(got.trim_end(), words, "{what}");
+            let [(b, offset)] = around.as_slice() else { panic!("{what}: {around:?}") };
+            let apart = [b.x0 - 40.0, b.y0 - 10.0, b.x1 - 70.0, b.y1 - 60.0, offset - 4.0].iter().fold(0.0f64, |m, d| m.max(d.abs()));
+            assert!(apart < 1e-3, "{what}: {around:?}");
+        }
+    }
+}
+
 /// Type and envelopes keep their own text wrap options: point type, each frame of threaded area
 /// type (one with options, one without, in either order) and an envelope kept live.
 #[test]
@@ -24233,6 +24319,34 @@ fn area_type_wrapped_past_the_reader_limit_stays_outlines() {
     }
     assert!(vectorcraft_doc::text::wrap_work(&doc) > crate::import::MAX_WRAP_WORK);
     assert!(writer::wraps_held(&doc, &std::collections::HashMap::new(), &mut |_| false).is_empty());
+}
+
+/// Copies of a masked object, whose masks' area type has the same ids, keep that type as type only
+/// while the shapes of all the copies stay within what the reader copies.
+#[test]
+fn area_type_in_copies_of_a_mask_past_the_reader_limit_stays_outlines() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    let mut doc = Document::new(100.0, 100.0);
+    let mut t = TextObject::point(craft_geom::Point::ZERO, "Wrapped", style(10.0, Color::BLACK));
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)) };
+    let body = text_node(&mut doc, t);
+    let id = body.id;
+    let zigzag: Vec<craft_geom::Point> = (0..10_000).map(|i| craft_geom::Point::new(f64::from(i) / 100.0, f64::from(i % 2) * 50.0)).collect();
+    let over = Node::path(doc.alloc_id(), PathData::new(vec![craft_geom::SubPath::polyline(&zigzag, true)]), Appearance::default());
+    let art = Arc::new(group(&mut doc, vec![body, wrapped(over, 6.0, false)], false));
+    let art = vectorcraft_doc::text::resolve_symbol_wrap(&art, true, |t| t.cached_bounds = None).expect("wrapped type");
+    let units = 2 * vectorcraft_doc::text::symbol_wrap_copy_units(&art, true);
+    let fit = crate::import::MAX_WRAP_WORK / units;
+    assert!((2..1000).contains(&fit), "{units}");
+    for (copies, typed) in [(fit, true), (fit + 1, false)] {
+        let mut doc = doc.clone();
+        for _ in 0..copies {
+            let holder = masked_square(&mut doc, (*art).clone());
+            put(&mut doc, holder);
+        }
+        let held = writer::wraps_held(&doc, &std::collections::HashMap::new(), &mut |_| false);
+        assert_eq!(held.contains(&id), typed, "{copies} copies of {fit}");
+    }
 }
 
 /// The limit on wrap shapes counts what the reader counts in the written file: a compound path of

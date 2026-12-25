@@ -2743,7 +2743,8 @@ impl<'a> Writer<'a> {
         // word spacing too (the text document's `block_spaced`). It is laid out below, once it is known
         // that the text document can hold it but for those sizes, and that there is room for it.
         let unfitted = texts::before_fitting(t);
-        let wrap_held = self.wraps_held.contains(&n.id);
+        // Drawn art, such as an instance written as its symbol's art, has no wrap options.
+        let wrap_held = self.drawn == 0 && self.wraps_held.contains(&n.id);
         // A symbol definition is read as self-contained, single-frame stories.
         let thread = if self.in_symbol { None } else { self.thread_of(n.id) };
         let contents = self.contents_level.filter(|contents| contents.level == (self.hidden, self.nest));

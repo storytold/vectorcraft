@@ -452,7 +452,7 @@ pub(crate) fn remeasure(t: &mut TextObject) {
 }
 
 /// The art of `doc`: its layers, and the art of its symbols, graph designs and patterns.
-fn document_art(doc: &Document) -> impl Iterator<Item = &Arc<Node>> {
+pub(super) fn document_art(doc: &Document) -> impl Iterator<Item = &Arc<Node>> {
     doc.layers
         .iter()
         .chain(doc.symbols.iter().map(|s| &s.art))

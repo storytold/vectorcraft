@@ -646,14 +646,24 @@ fn shapes_of(t: &TextObject, above: &[(&Node, WrapShape)]) -> Vec<WrapShape> {
 /// [`resolve_wrap`] works them out. The copying is [`wrap_work`].
 pub fn wrap_sources<'a>(doc: &'a Document, mut f: impl FnMut(&'a Node, Vec<&'a Node>, Vec<WrapShape>)) {
     for layer in &doc.layers {
-        each_text([layer.as_ref()], |n, above| {
-            if let NodeKind::Text(t) = &n.kind
-                && !above.is_empty()
-            {
-                f(n, above.iter().rev().map(|(s, _)| *s).collect(), shapes_of(t, above));
-            }
-        });
+        stack_sources([layer.as_ref()], &mut f);
     }
+}
+
+/// [`wrap_sources`] for the art of a symbol, as [`resolve_symbol_wrap`] wraps it. The copying is
+/// [`symbol_wrap_copy_units`].
+pub fn symbol_wrap_sources<'a>(art: &'a Arc<Node>, group: bool, mut f: impl FnMut(&'a Node, Vec<&'a Node>, Vec<WrapShape>)) {
+    stack_sources(symbol_wrap_roots(art, group).iter().map(Arc::as_ref), &mut f);
+}
+
+fn stack_sources<'a>(roots: impl IntoIterator<Item = &'a Node>, f: &mut impl FnMut(&'a Node, Vec<&'a Node>, Vec<WrapShape>)) {
+    each_text(roots, |n, above| {
+        if let NodeKind::Text(t) = &n.kind
+            && !above.is_empty()
+        {
+            f(n, above.iter().rev().map(|(s, _)| *s).collect(), shapes_of(t, above));
+        }
+    });
 }
 
 /// [`wrap_sources`] without the shapes, for the layers that hold a wrap object in `ids`: each area

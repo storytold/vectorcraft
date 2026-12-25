@@ -1426,7 +1426,10 @@ impl<'a> Reader<'a> {
             }
         }
         // Text wrap: area type below the object in its layer flows around it.
-        if let Some(wrap) = text_wrap(o, self.large_canvas.unwrap_or(1.0))
+        // A symbol's art is scaled whole ([`Self::symbol_scale`]), and VectorCraft writes the offsets in
+        // opacity masks at their own size.
+        let own_size = self.symbol.is_some() || (self.symbols_own_size && self.in_mask());
+        if let Some(wrap) = text_wrap(o, self.large_canvas.filter(|_| !own_size).unwrap_or(1.0))
             && let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. }))
         {
             n.extras_mut().wrap = Some(wrap);
