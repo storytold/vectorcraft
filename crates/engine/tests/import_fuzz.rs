@@ -6181,6 +6181,24 @@ proptest! {
         survive("hostile .ai variable library values", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
     }
 
+    /// A `.ai` whose variable library holds a graph value of rows of any length, with cells that are
+    /// labels, numbers, blanks or neither, then is damaged and, half the time, cut short.
+    #[test]
+    fn ai_graph_values_never_panic(
+        cut in prop::option::of(0usize..60_000),
+        edits in prop::collection::vec((0usize..60_000, prop::sample::select(vec!['0', '1', '9', ' ', '\n', '(', ')', '\\', '/', ':', ';', ',', '%', '_', 'Z'])), 0..4),
+        header in prop::collection::vec(prop::sample::select(vec!["", "Sales", "a \"b\",\n", "2025"]), 0..6),
+        cells in prop::collection::vec(prop::collection::vec(prop::sample::select(vec!["", "1", "-2.5e300", "nan", "a \"b\",\n", " 7 "]), 0..6), 0..6),
+    ) {
+        use vectorcraft_testkit::ai;
+        let rows: Vec<&[&str]> = cells.iter().map(Vec::as_slice).collect();
+        let library = ai::sample_variable_sets("none", &[ai::xml_element("v_graph", &[], &[ai::graph_data(&header, &rows)])]);
+        let data = ai::editing_data(100.0, 100.0, &format!("{}{}", ai::variable_library_data(&library), ai::layer("L", "0 g\n10 10 m\n20 20 L\nS\n")));
+        let text = mutate_text(&data, cut.unwrap_or(usize::MAX), &edits);
+        let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&text)].concat();
+        survive("hostile .ai graph value", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
+    }
+
     /// A `.ai` whose variable library binds objects by XML ids that repeat, name nothing, are empty
     /// or are shared by several objects (a group and its path), with traits of every kind, then is
     /// damaged: every object bound is one of the opened document's.

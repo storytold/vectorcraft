@@ -19098,6 +19098,135 @@ fn a_graph_bound_to_variables_is_read_back() {
     assert_eq!(library_notes(&doc), Vec::<String>::new());
 }
 
+/// `doc` with a data set for each of `values`, named `Row 0` and up, holding the value for `chart` and
+/// its own name as the text for `name`.
+fn with_graph_values(mut doc: Document, values: &[String]) -> Document {
+    use vectorcraft_doc::{DataSet, DataValue};
+    let row = |(i, csv): (usize, &String)| {
+        let name = format!("Row {i}");
+        DataSet { values: [("name".into(), DataValue::Text(name.clone())), ("chart".into(), DataValue::Graph(csv.clone()))].into(), name }
+    };
+    doc.variables.datasets = values.iter().enumerate().map(row).collect();
+    doc.variables.active_dataset = None;
+    doc
+}
+
+/// The rows of `doc`'s data sets that have a value for `name`, by their place.
+fn rows_with(doc: &Document, name: &str) -> Vec<usize> {
+    doc.variables.datasets.iter().enumerate().filter(|(_, d)| d.values.contains_key(name)).map(|(i, _)| i).collect()
+}
+
+/// The data sets' graph values come back as they were, for a graph variable bound to a graph and one
+/// that isn't bound: labels with separators, quotes, line breaks, markup and accents, labels that are
+/// blank or read as numbers, blanks, no categories, no rows, more columns in one data set than in
+/// another, and the largest and smallest numbers. The document read back is written the same way.
+#[test]
+fn graph_values_are_read_back() {
+    use crate::ai_graph::sample;
+    use vectorcraft_doc::{DataValue, Variable, VariableKind};
+    let values = [
+        ",Sales,Costs\nNorth,1,2.5\nSouth,,-3\n".to_string(),
+        ",\"A \"\"b\"\", c\",\"x\ty\"\n\"line\nbreak\r\n(one) \\\",1,2\n<&> é 日本,3,4\n".to_string(),
+        ",2024,2025,2026,2027\n\"1\",1,2,3,4\n\"\",5,,,\n\" two \",,,,8\n".to_string(),
+        ",\n\"\",1\n\"\",2\n".to_string(),
+        ",,\n1,2\n3,4\n".to_string(),
+        ",\n5\n-6\n".to_string(),
+        ",Sales,Costs\n".to_string(),
+        format!(",Limits\nMost,{}\nLeast,{}\n", f64::MAX, f64::MIN_POSITIVE),
+    ];
+    let mut bound = bound_graph(sample::document(sample::spec(vectorcraft_doc::GraphKind::Column)));
+    bound.variables.variables.push(Variable { name: "name".into(), kind: VariableKind::Text });
+    for doc in [variables_doc(), bound] {
+        let mut doc = with_graph_values(doc, &values);
+        // A data set without a value for the graph keeps none.
+        doc.variables.datasets[4].values.remove("name");
+        doc.variables.datasets.push(vectorcraft_doc::DataSet { name: "Without".into(), values: Default::default() });
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::VALUES || w == writer::LIMITS), "{:?}", out.warnings);
+        assert_eq!(library_notes(&doc), Vec::<String>::new());
+        let back = read_back(&doc);
+        assert_eq!(back.variables.datasets, doc.variables.datasets);
+        assert_eq!(rows_with(&back, "chart"), (0..values.len()).collect::<Vec<_>>());
+        // From the data sets' element to the end of the library.
+        let data_sets = |p: String| p[p.find("(v:sampleDataSets)").unwrap()..p.rfind("(#document)").unwrap()].to_string();
+        let written = data_sets(program_shown(&doc));
+        assert!(written.contains("(data) /String (xmlnode-nodename)"), "{written}");
+        assert_eq!(data_sets(program_shown(&back)), written);
+    }
+    // A value typed another way comes back as the CSV a graph with that data gives, without the blank
+    // series names at the end and the blank rows, which a graph doesn't keep.
+    let doc = with_graph_values(variables_doc(), &["a;,b\r\n1,2".to_string(), ",A,,\nX,1\n\"\",\nY,\n".to_string()]);
+    let back = read_back(&doc);
+    for (row, csv) in back.variables.datasets.iter().zip([",b,\n1,2\n", ",A\nX,1\nY,\n"]) {
+        assert_eq!(row.values.get("chart"), Some(&DataValue::Graph(csv.into())), "{}", row.name);
+    }
+    assert_eq!(back.variables.datasets.len(), 2);
+}
+
+/// A graph value is the `data` element of a saved variable library, as nodes: its number of columns,
+/// a `propertyRow` with a blank corner cell and the series names, and a `row` with its name and its
+/// numbers. Labels that aren't numbers are marked as text.
+#[test]
+fn a_graph_value_is_written_as_the_librarys_data_element() {
+    let mut doc = with_graph_values(variables_doc(), &[",Sales,2025\nNorth,1,\n".to_string()]);
+    doc.variables.datasets[0].values.remove("name");
+    let program = program_shown(&doc);
+    let (_, written) = program.split_once("(chart) /String (xmlnode-nodename)").unwrap();
+    let written = written.split("(#document)").next().unwrap();
+    let names = |name: &str| written.matches(&format!("%_({name}) /String (xmlnode-nodename)")).count();
+    assert_eq!([names("data"), names("propertyRow"), names("values"), names("row"), names("value")], [1, 1, 1, 1, 6]);
+    let attribute = |value: &str| written.matches(&format!("%_({value}) /String (xmlnode-nodevalue)")).count();
+    // Three columns of labels and numbers; the names of the header row and of the row; two labels.
+    assert_eq!([attribute("3"), attribute("name"), attribute("string")], [1, 2, 2]);
+    let label = |value: &str| written.matches(&format!("%_({value}) /UnicodeString (xmlnode-nodevalue)")).count();
+    assert_eq!([label("Sales"), label("2025"), label("North"), label("1")], [1; 4]);
+}
+
+/// A graph value with more rows, series or bytes than a graph value holds is left out with the
+/// warning, and one with as many of each is read back. What is read has no note.
+#[test]
+fn graph_values_past_what_a_graph_holds_are_left_out() {
+    let label = |len: usize| format!(",\n{},1\n", "x".repeat(len));
+    let row = |cells: usize| format!("{}\n{}\n", ",".repeat(cells), vec!["1"; cells].join(","));
+    let values = [
+        format!(",\n{}", "1\n".repeat(10_000)),
+        format!(",\n{}", "1\n".repeat(10_001)),
+        row(256),
+        row(257),
+        // 262,144 bytes, and one more.
+        label(262_139),
+        label(262_140),
+        // A few bytes a number, and more than that when they are written out.
+        format!(",\n{}", "1e308\n".repeat(900)),
+    ];
+    let doc = with_graph_values(variables_doc(), &values);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::LIMITS), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::VALUES), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!(rows_with(&back, "chart"), [0, 2, 4]);
+    assert_eq!(rows_with(&back, "name").len(), values.len());
+    for i in [0, 2, 4] {
+        assert_eq!(back.variables.datasets[i], doc.variables.datasets[i], "{i}");
+    }
+    assert_eq!(library_notes(&doc), Vec::<String>::new());
+}
+
+/// The graph values of all data sets have a byte cap of their own: the one past it is left out with
+/// the warning, and every text value stays.
+#[test]
+fn graph_values_take_no_room_from_the_other_values() {
+    // 32 values of 262,144 bytes are 8,388,608.
+    let values = vec![format!(",\n{},1\n", "x".repeat(262_139)); 33];
+    let doc = with_graph_values(variables_doc(), &values);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::LIMITS), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!(rows_with(&back, "chart"), (0..32).collect::<Vec<_>>());
+    assert_eq!(rows_with(&back, "name").len(), 33);
+    assert_eq!(library_notes(&doc), Vec::<String>::new());
+}
+
 /// Type, with and without an effect, a linked image and a graph at the top level, hidden and locked,
 /// are each written in a layer of their own: the layer keeps the visibility variable, the hidden
 /// state and the lock, and the object in it the text, image or graph variable.
@@ -19285,7 +19414,7 @@ fn bindings_and_values_the_reader_cant_take_are_left_out() {
     doc.variables.bind(text_id, "name");
     doc.variables.variables.push(vectorcraft_doc::Variable { name: "a:b".into(), kind: VariableKind::Text });
     let first = &mut doc.variables.datasets[0].values;
-    first.insert("chart".into(), DataValue::Graph("a,b\n1,2".into()));
+    first.insert("chart".into(), DataValue::Graph(",\n".into()));
     first.insert("a:b".into(), DataValue::Text("lost".into()));
     first.insert("picture".into(), DataValue::Image("/a:b/pic.png".into()));
     let second = &mut doc.variables.datasets[1].values;

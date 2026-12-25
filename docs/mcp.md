@@ -3347,7 +3347,7 @@ an EPS as its page, a `.ai` file from its PDF content (a `.ai` saved without PDF
 ```
 
 Names in the editing data that aren't UTF-8 (layers, objects, artboards, colors, gradients, patterns, graphic styles,
-swatches, brushes, symbols, variables and data sets, and the text values of data sets) are read as Windows-1252 unless
+swatches, brushes, symbols, variables and data sets, and the text values and graph labels of data sets) are read as Windows-1252 unless
 `document.open` or `file.place` takes `legacyNameEncoding`: `macintosh`, `windows-949` (also `euc-kr`), `shift_jis`, `gbk` or `big5`. An
 unknown label is refused. The `warnings` of the result name the first three such names as read and count the rest.
 `vectorcraft-cli convert --legacy-name-encoding ENC` passes it on.
