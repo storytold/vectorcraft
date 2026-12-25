@@ -134,6 +134,39 @@ fn a_floating_strip_with_another_panel_keeps_the_wider_minimum() {
     }
 }
 
+/// Gives all the room of the split above the strip to what lies above it. True once that split is found.
+fn give_room_to_the_canvas(node: &mut Node<String>) -> bool {
+    match node {
+        Node::Split { axis: Axis::Y, size, second, .. } if matches!(&**second, Node::Tabs { panels, .. } if panels.iter().any(|p| p == ID)) => {
+            *size = SplitSize::Ratio(1.0);
+            true
+        }
+        Node::Split { first, second, .. } => give_room_to_the_canvas(first) || give_room_to_the_canvas(second),
+        _ => false,
+    }
+}
+
+/// Along the bottom of the window the strip keeps the height of one whole chip with its padding.
+#[test]
+fn a_strip_along_the_bottom_keeps_the_height_of_one_chip() {
+    let mut h = Harness::new();
+    h.app.run("window.panel.dock", json!({"panel": ID, "anchor": CANVAS, "placement": {"Edge": "Bottom"}})).unwrap();
+    let mut layout = h.layout();
+    assert!(layout.root.as_mut().is_some_and(give_room_to_the_canvas), "the strip lies in a split under the canvas");
+    h.set_layout(layout);
+    h.frames(3);
+    // The tab panel is the whole group; its body starts under the tab.
+    let group = nodes_in(&h, Role::TabPanel, Rect::EVERYTHING).into_iter().find(|(name, _)| name == TITLE).expect("the strip's group is drawn").1;
+    let tab = h.named(ID, Role::Tab).expect("the strip's tab is drawn");
+    let body = Rect::from_min_max(pos2(group.left(), tab.bottom()), group.max);
+    let (_, chip) = nodes_in(&h, Role::ColorWell, body).into_iter().find(|(name, _)| name == "None").expect("the None chip is drawn");
+    let (above, below) = (chip.top() - body.top(), body.bottom() - chip.bottom());
+    // A chip's bounds end where the panel cuts it off, so a cut chip is not square.
+    assert!((chip.width() - chip.height()).abs() < 1.0, "the chip shows its whole height: {chip:?}");
+    assert!(above > 0.0 && below > 0.0, "the chip has padding over and under it: {above} over it, {below} under it");
+    assert!(body.height() < 3.0 * chip.height(), "the strip is one row high: {body:?} around {chip:?}");
+}
+
 /// At its least width the strip's group keeps its panel menu, which closes the panel, and a drag of its header moves the
 /// strip out of the dock.
 #[test]
