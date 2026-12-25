@@ -220,6 +220,7 @@ impl Session {
             place_queue_roots: None,
             place_queue_loads: 0,
             image_hand_off: None,
+            art_hand_off: None,
             embed_hand_off: None,
             trace_hand_off: None,
             trace_enlarger: None,

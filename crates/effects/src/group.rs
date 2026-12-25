@@ -2182,11 +2182,14 @@ fn faces_bounds(source: &Node, piece: &Node) -> Option<Rect> {
 /// `n` left out of it ([`crate::Carry::hide_skipped`]).
 fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&AppearanceItem) -> bool) -> (Node, crate::Carry) {
     let (mut m, guides, source) = copied_container_source(doc, n, t, keep);
+    // An Outline Stroke effect after the Transform effect is not among the effects of the source.
+    let outlined = crate::reshape::OutlinedMembers::enter(&n.appearance.effects);
     let (mut piece, mut left) = evaluate_container_carrying(doc, &source, keep).unwrap_or_else(|| {
         let mut p = source.clone();
         p.appearance.effects = crate::raster::without_geometry(&p.appearance.effects, n.id.0);
         (p, crate::Carry::default())
     });
+    drop(outlined);
     piece.appearance.effects.retain(|e| !is_pathfinder(&e.id));
     // The piece is one copy: the transparency, opacity mask and guides stay on the art.
     piece.name = None;
@@ -2502,15 +2505,19 @@ pub(crate) fn in_symbol_of<T>(n: &Node, f: impl FnOnce() -> T) -> T {
     }
 }
 
-/// [`members_as_drawn`] of `art`, the art that symbol instance `n` places, before the effects of
-/// `n`'s active fill and stroke are added to it ([`crate::reshape::add_instance_row_effects`]). When
+/// [`members_as_drawn`] of `art`, the art that symbol instance `n` places, its Intertwine groups
+/// then being plain groups ([`crate::reshape::group_intertwines`]), before the effects of `n`'s
+/// active fill and stroke are added to it ([`crate::reshape::add_instance_row_effects`]). When
 /// those of its fill give the fills of images a shape to paint, an image with a fill that has none of
 /// its own stays as it is: its drawn art would leave that fill out. The same goes for strokes.
 pub(crate) fn instance_members_as_drawn(doc: Option<&Document>, n: &Node, art: &mut Node) {
     let (made, outer) = DrawnPlaced::state();
     let (fills, strokes) = crate::reshape::instance_shapes_images(n);
     DRAWN_PLACED.set((made, (outer.0 || fills, outer.1 || strokes)));
-    in_symbol_of(n, || members_as_drawn(doc, art));
+    in_symbol_of(n, || {
+        crate::reshape::group_intertwines(doc, art);
+        members_as_drawn(doc, art);
+    });
     DRAWN_PLACED.set((DrawnPlaced::state().0, outer));
 }
 

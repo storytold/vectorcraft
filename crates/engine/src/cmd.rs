@@ -1044,7 +1044,9 @@ pub(crate) use effectcmd::effect_lists_matched;
 
 /// A centerline traced off the UI thread for the dialog's preview, and what it traced.
 pub use addons::{CenterlineFound, CenterlineRun};
-pub(crate) use addons::{DecodedImages, MaskPixels, hides_its_colors, recolored_color_mask, refresh_color_masks};
+pub(crate) use addons::{
+    DecodedImages, MaskPixels, hides_its_colors, mask_colors_in_numbers_of, recolored_color_mask, refresh_color_masks, set_hidden_colors,
+};
 /// Packaging Tools' blanks and the objects their print leaves out, for the Fold Preview window.
 pub use addons::{FoldAngles, fold_source, print_hidden, selection_fold_angles, selection_fold_lines};
 pub use addons::{selection_has_corner_target, selection_has_edit_points_target, selection_has_releasable_container};

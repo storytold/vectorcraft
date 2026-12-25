@@ -22,6 +22,7 @@ mod font_import;
 pub use font_import::{FontOutlineBrowse, FontOutlineCoverage};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod font_install;
+pub mod font_letters;
 mod font_metadata;
 mod font_opentype;
 pub mod font_sample;
@@ -488,6 +489,10 @@ pub struct Session {
     /// While [`Session::import_image_read`] runs `clipboard.importImage`: the image read for it,
     /// which the command loads instead of reading `dataBase64`; `None` otherwise.
     pub(crate) image_hand_off: Option<cmd::clipboard::ImageRead>,
+    /// While [`Session::import_art_read`] runs the command that loads vector art another app
+    /// copied: the art read for it, which the command loads instead of reading `dataBase64`;
+    /// `None` otherwise.
+    pub(crate) art_hand_off: Option<cmd::clipboard::ArtRead>,
     /// The images read and converted for the next `links.embed` ([`Session::hand_in_embed`]).
     pub(crate) embed_hand_off: Option<cmd::links::EmbedRead>,
     /// What a [`cmd::TraceRun`] traced, until the next `imageTrace.make` or
