@@ -37,8 +37,8 @@ use super::types::{GRAPH_OPS, GRAPH_PLAIN, GRAPH_UNENDED, Kind, MAX_NODES};
 use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
 use crate::ai_graph::{
     Edges, Line, UNCLIPPED, axis_edges, axis_rows, axis_stroke, band_outline, columns_per_series, default_strokes, drawn_line_style, draws_any,
-    draws_design, draws_lines, edges_drawn, edges_without_axis, flat, framed_by, members, one_stroke, pie_layout, series_overprint, square,
-    stroke_shows,
+    draws_design, draws_lines, edges_drawn, edges_without_axis, flat, framed_by, masked, members, one_stroke, pie_layout, series_overprint,
+    square, stroke_shows,
 };
 
 /// Most cells of a graph's table, its label row and column included.
@@ -769,8 +769,9 @@ fn draws_axes(art: &Node, plot: Rect, needed: Edges) -> bool {
     let mut drawn = Edges::default();
     let mut stack = vec![(art, UNCLIPPED)];
     while let Some((n, window)) = stack.pop() {
-        // Only shown objects draw the axes, and a path only with a stroke that a clip group doesn't hide.
-        if !n.visible || n.opacity <= 0.0 || drawn.cover(needed) {
+        // Only shown objects draw the axes, those that an opacity mask may hide aside, and a path only with a
+        // stroke that a clip group doesn't hide. The whole graph's mask stays with it.
+        if !n.visible || n.opacity <= 0.0 || (masked(n) && !std::ptr::eq(n, art)) || drawn.cover(needed) {
             continue;
         }
         if stroke_shows(n) {
