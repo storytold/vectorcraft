@@ -4,13 +4,15 @@
 use vectorcraft_doc::Justify;
 
 use super::super::docx_pictures;
-use super::doc_pictures::place;
+use super::super::links::png;
+use super::doc_pictures::{PIB, floating, place, png_blip, shape};
 use super::{HEADERS_PLACED, Word97, prls, prm0, session, with_headers};
 
 const TABLES: &str = "the Word document's tables were placed as paragraphs with their cells separated by tabs";
 const FIELDS: &str = "the Word document's fields were placed as the text of their results";
 const BOXES: &str = "the Word document's text boxes were placed after its text";
 const PICTURE: &str = "1 picture in the Word document was left out: missing from the document or damaged";
+const UNREAD: &str = "the Word document's floating pictures and shapes that can't be read were left out";
 
 /// The TCGRF of the first cell of a set merged across, and of the cells after it.
 const ACROSS: u16 = 2;
@@ -153,15 +155,51 @@ fn a_cell_that_continues_no_set_keeps_its_text() {
     assert_places(&[row(&[(BELOW, "a"), (0, "b")]), row(&[(BELOW, "x"), (0, "c")])], "a\tb\n\tc");
     // Below a row without a set there.
     assert_places(&[row(&[(DOWN, "a"), (0, "b")]), row(&[(0, "c"), (0, "d")]), row(&[(BELOW, "e"), (0, "f")])], "a\tb\nc\td\ne\tf");
-    // After a cell that isn't merged, and as the first of its row.
-    assert_places(&[row(&[(0, "a"), (AFTER, "b"), (AFTER, "x"), (0, "c")])], "a\tb\tc");
-    assert_places(&[row(&[(AFTER, "a"), (AFTER, "x"), (0, "b")])], "a\tb");
+    // After the only one before it is removed (sprmTDelete), and after one that is split (sprmTSplit).
+    let changed = |sprm: u16, cells: &str| {
+        let mut changed = row(&[(0, ""), (ACROSS, ""), (AFTER, ""), (AFTER, ""), (0, "")]);
+        changed.properties.extend(prls(&[(sprm, &[1, 2])]));
+        Row { cells: cells.chars().map(String::from).collect(), ..changed }
+    };
+    assert_places(&[changed(0x5622, "abxc")], "a\tb\tc");
+    assert_places(&[changed(0x5625, "asbxc")], "a\ts\tb\tc");
     // In the first row of a table after another one.
     let mut story = Story::default();
     story.rows(&[row(&[(DOWN, "a"), (0, "b")])]);
     story.paragraph("between", '\r', vec![]);
     story.rows(&[row(&[(BELOW, "c"), (0, "d")])]);
     assert_document(&story.document(), "a\tb\nbetween\nc\td");
+}
+
+/// The value that starts a row's sets of cells merged across is the one of their first cells, and a row
+/// with sets that start with either merges none.
+#[test]
+fn the_first_cell_of_a_set_merged_across_says_which_value_the_others_have() {
+    let placed = |merges: [u16; 5]| {
+        let cells: Vec<(u16, &str)> = merges.into_iter().zip(["a", "b", "c", "d", "e"]).collect();
+        place(&mut session(), &document(&[row(&cells)])).0.plain_text()
+    };
+    for (merges, text) in [
+        // One set, sets next to each other, and sets apart, each in both orders.
+        ([0, 2, 1, 1, 0], "a\tb\te"),
+        ([0, 1, 2, 2, 0], "a\tb\te"),
+        ([2, 1, 2, 1, 0], "a\tc\te"),
+        ([1, 2, 1, 2, 0], "a\tc\te"),
+        ([2, 1, 0, 2, 1], "a\tc\td"),
+        ([1, 2, 0, 1, 2], "a\tc\td"),
+        ([3, 1, 0, 3, 1], "a\tc\td"),
+        // The row is one of two sets only with the first cell's value 1.
+        ([1, 1, 2, 0, 0], "a\tb\td\te"),
+        // Each cell starts a set of its own.
+        ([1, 1, 1, 0, 1], "a\tb\tc\td\te"),
+        ([2, 2, 2, 0, 2], "a\tb\tc\td\te"),
+        // The sets start with either.
+        ([2, 1, 0, 1, 2], "a\tb\tc\td\te"),
+        ([1, 2, 0, 2, 1], "a\tb\tc\td\te"),
+        ([3, 1, 0, 1, 2], "a\tb\tc\td\te"),
+    ] {
+        assert_eq!(placed(merges), format!("{text}\nAfter"), "{merges:?}");
+    }
 }
 
 /// The cell above is the one with the same edges, however many cells are before each.
@@ -378,6 +416,27 @@ fn the_contents_of_a_covered_cell_are_left_out() {
     assert_eq!(warnings, [TABLES, BOXES, PICTURE]);
 }
 
+/// A covered cell's floating pictures are left out with its text, and no warning names one whose shape
+/// the document doesn't have.
+#[test]
+fn the_floating_pictures_of_a_covered_cell_are_left_out() {
+    let of = |below: u16| {
+        let table = document(&[row(&[(DOWN, "a"), (0, "b")]), row(&[(below, "x\u{8}\u{8}"), (0, "c")])]);
+        // The drawing has the shape of the first anchor only.
+        let store = [png_blip(&png(20, 10, [220, 30, 30]))];
+        Word97 { papx: table.papx, ..floating(table.pieces[0].0, &store, &[shape(1025, 0, &[PIB], &[])]) }
+    };
+    let mut s = session();
+    let (t, warnings) = place(&mut s, &of(BELOW));
+    assert_eq!(t.plain_text(), "a\tb\n\tc\nAfter");
+    assert_eq!(warnings, [TABLES]);
+    assert_eq!(docx_pictures::picture_symbols(&s), 0);
+    let (t, warnings) = place(&mut s, &of(0));
+    assert_eq!(t.plain_text(), format!("a\tb\nx{}\tc\nAfter", docx_pictures::ART));
+    assert_eq!(warnings, [UNREAD, TABLES]);
+    assert_eq!(docx_pictures::shown(&t), ["Picture"]);
+}
+
 /// A note referred to in a covered cell is left out and not counted, also one whose reference is the
 /// start of a field there, and no warning says that its reference was hidden.
 #[test]
@@ -459,11 +518,10 @@ fn a_covered_cell_does_not_format_its_row() {
 /// The same table places the same text from a `.docx` document.
 #[test]
 fn a_table_places_the_same_text_as_in_a_docx_document() {
-    let tables: [[[u16; 3]; 2]; 7] = [
+    let tables: [[[u16; 3]; 2]; 6] = [
         [[ACROSS | DOWN, AFTER | DOWN, 0], [ACROSS | BELOW, AFTER | BELOW, 0]],
         [[ACROSS | DOWN, AFTER | DOWN, 0], [BELOW, 0, 0]],
         [[0, DOWN, DOWN], [BELOW, BELOW, BELOW]],
-        [[AFTER, AFTER, ACROSS], [AFTER, ACROSS, AFTER]],
         [[DOWN, ACROSS, AFTER], [ACROSS | BELOW, AFTER, AFTER]],
         [[ACROSS | DOWN, AFTER, AFTER], [ACROSS | BELOW, AFTER, AFTER]],
         [[BELOW, ACROSS | BELOW, AFTER], [BELOW, ACROSS | BELOW, AFTER]],

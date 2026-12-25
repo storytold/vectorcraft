@@ -6,10 +6,14 @@
 //!   each cell's edges and, in its TC80, whether it is merged with the cell before it (`horzMerge`) or
 //!   above it (`vertMerge`). `sprmTInsert`, `sprmTDelete` and `sprmTDxaCol` change the cells, and
 //!   `sprmTMerge`, `sprmTSplit` and `sprmTVertMerge` how they are merged.
-//! - A covered cell's own contents are not rendered (§2.9.317, §2.9.342), so its text, its pictures and
-//!   the rows of the tables in it are left out. The fields that begin or end in it still do. A cell
-//!   merged into the one before it is no cell of its own and adds no tab, and one merged into the cell
-//!   above it is blank.
+//! - The first cell of a set merged across has a `horzMerge` of 2 or 3 and the others 1 (§2.9.317), or 1 and
+//!   2 in the older specification of the format, whose names for the bits are `fFirstMerged` and `fMerged`.
+//!   The value that starts a row's sets says which. A row with sets that start with either has no cells
+//!   merged across by its `sprmTDefTable`.
+//! - A covered cell's own contents are not rendered (§2.9.317, §2.9.342), so its text, its inline
+//!   pictures and the rows of the tables in it are left out. The fields that begin or end in it still
+//!   do. A cell merged into the one before it is no cell of its own and adds no tab, and one merged into
+//!   the cell above it is blank.
 //! - The cell above is the one with the same edges. A cell that continues no set keeps its contents, and
 //!   the cells after it can continue the set that it starts.
 //! - A nested table's cells and rows end with paragraph marks that say so, and `sprmPItap` is how deep
@@ -27,14 +31,17 @@
 //!
 //! That the rows of tables nested deeper than [`MAX_NESTED`], and those after [`MAX_READ`] bytes of
 //! properties, keep the text of all their cells is VectorCraft's own rule. So are that the cell above is
-//! the one with the same edges, that tables without a paragraph between them are one, and that a text box
-//! anchored in a covered cell, and a note referred to in one, are left out with it.
+//! the one with the same edges, that the value that starts a row's sets says which specification its
+//! `horzMerge` values follow, that tables without a paragraph between them are one, and that a floating
+//! picture or a text box anchored in a covered cell, and a note referred to in one, are left out with it.
 //!
 //! - <https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/5b45f0e7-7760-4fdb-af88-0146de2feb4c>
 //! - <https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/b39a6648-501c-4361-8366-4f042f579469>
 //! - <https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/de06ec41-a0ac-4046-9096-cdfaa0091ad9>
 //! - <https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/11bf5b1c-943f-421d-bbf3-39088cd1b8dd>
 //! - <https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/1af35534-516e-4b58-986e-f2084bd6d56f>
+//! - The older specification:
+//!   <https://download.microsoft.com/download/0/b/e/0be8bdd7-e5e8-422a-abfd-4342ed7ad886/word97-2007binaryfileformat(doc)specification.pdf>
 
 use std::cmp::Reverse;
 use std::ops::Range;
@@ -91,12 +98,14 @@ impl Row {
             return None;
         }
         let edge = |i: usize| u16_at(op, 3 + 2 * i).map(|v| i32::from(v as i16));
+        let tcgrf = |i: usize| bytes_at(op, 3 + 2 * (count + 1) + TC80 * i, TC80).and_then(|tc| u16_at(tc, 0)).unwrap_or_default();
+        let next = next_across((0..count).map(|i| tcgrf(i) & 3));
         let mut cells = Vec::with_capacity(count);
         for i in 0..count {
-            let tcgrf = bytes_at(op, 3 + 2 * (count + 1) + TC80 * i, TC80).and_then(|tc| u16_at(tc, 0)).unwrap_or_default();
-            let across = match tcgrf & 3 {
-                0 => Merge::No,
-                1 => Merge::Next,
+            let tcgrf = tcgrf(i);
+            let across = match (tcgrf & 3, next) {
+                (0, _) | (_, None) => Merge::No,
+                (merge, Some(next)) if merge == next => Merge::Next,
                 _ => Merge::First,
             };
             cells.push(Cell { width: (edge(i + 1)? - edge(i)?).max(0), across, down: vertical((tcgrf >> 5) & 3) });
@@ -152,6 +161,24 @@ impl Row {
         for (i, cell) in self.cells.iter_mut().skip(range.start).take(range.len()).enumerate() {
             f(i, cell);
         }
+    }
+}
+
+/// The `horzMerge` that a cell merged into the one before it has, by the values `merges` of the row's
+/// cells: 1 when 2 or 3 starts the sets, and 2 when 1 does. None: some sets start with 1 and some don't.
+fn next_across(merges: impl Iterator<Item = u16>) -> Option<u16> {
+    let (mut before, mut ones, mut others) = (0, false, false);
+    for merge in merges {
+        if before == 0 {
+            ones |= merge == 1;
+            others |= merge > 1;
+        }
+        before = merge;
+    }
+    match (ones, others) {
+        (true, true) => None,
+        (true, false) => Some(2),
+        _ => Some(1),
     }
 }
 

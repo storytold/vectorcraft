@@ -174,7 +174,7 @@ fn drawings(store: &[Vec<u8>], headers: &[Vec<u8>], shapes: &[Vec<u8>]) -> Vec<u
 
 /// A document whose main text is `text`, each U+0008 of it the anchor of a shape 72 by 36 points, whose
 /// identifiers go from 1025 on, with the drawing of `store` and `shapes`.
-fn floating(text: &'static str, store: &[Vec<u8>], shapes: &[Vec<u8>]) -> Word97 {
+pub(super) fn floating(text: &'static str, store: &[Vec<u8>], shapes: &[Vec<u8>]) -> Word97 {
     let places = text.chars().enumerate().filter(|(_, c)| *c == '\u{8}').map(|(at, _)| at as u32);
     let anchors: Vec<_> = places.zip(1025..).collect();
     Word97 {
