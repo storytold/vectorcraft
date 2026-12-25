@@ -1844,6 +1844,12 @@ fn holds_repeat(node: &Node) -> bool {
     matches!(node.kind, NodeKind::Repeat(_)) || node.children().into_iter().flatten().any(|child| holds_repeat(child))
 }
 
+/// Whether `node` holds Repeats, or symbol instances, whose art can hold them.
+fn may_hold_repeat(node: &Node) -> bool {
+    matches!(node.kind, NodeKind::Repeat(_) | NodeKind::SymbolInstance { .. })
+        || node.children().into_iter().flatten().any(|child| may_hold_repeat(child))
+}
+
 /// The factor by which the linear part `linear` of a placement scales art that it neither turns nor
 /// flips, up to rounding. None for any other linear part.
 fn even_scale([a, b, c, d]: [f64; 4]) -> Option<f64> {
@@ -2440,7 +2446,10 @@ impl RepeatSpec {
             }
             kind => {
                 let total = kind.count();
-                let _ = count.charge(total.min(kept) as u64);
+                // A walk that follows the copies falls back to the layout's box when its work runs out.
+                if count.charge(total.min(kept) as u64).is_none() && count.follows_copies {
+                    return None;
+                }
                 let copies = repeat_transform_prefix(kind, bounds, kept);
                 #[cfg(test)]
                 GENERATED_PLACEMENTS.with(|n| n.set(n.get() + copies.len()));
@@ -3263,7 +3272,8 @@ impl RepeatSpec {
     /// copy by its turned art, and a flipped or turned copy of a nested Grid Repeat as that Grid lays
     /// its tiles out again. A Repeat that takes more than [`MAX_DRAWN_COPIES_WORK`] to measure this way,
     /// or whose work has no such limit ([`NestedCount::charge_placed_art`]), has the box of its layout
-    /// instead, so every walk that finishes gives a Repeat the same box. The work is charged to `count`, and `interrupted` is set when that stopped the measurement.
+    /// instead, so every walk that finishes gives a Repeat the same box. The work is charged to `count`,
+    /// and `interrupted` is set when that stopped the measurement.
     fn drawn_bounds_in(&self, m: Affine, count: &NestedCount, interrupted: &Cell<bool>) -> Option<Rect> {
         let key = (self as *const Self as usize, m.as_coeffs().map(f64::to_bits));
         let known = count.drawn_bounds.borrow().get(&key).copied();
@@ -3329,10 +3339,15 @@ impl RepeatSpec {
             }
         }
         // Copies that only move and evenly scale a source share the box of the source, and the other
-        // copies share one box for each linear part.
+        // copies share one box for each linear part. A scaled copy of a Grid is laid out again with its
+        // tiles at least [`MIN_GRID_PITCH`] apart, so sources with Repeats share by scale too.
+        let laid_out_again = self.repeated().iter().any(|node| may_hold_repeat(node));
         let placed_by = |instance: &RepeatInstance| {
             let [a, b, c, d, ..] = instance.transform.as_coeffs();
-            even_scale([a, b, c, d]).map_or(([a, b, c, d], 1.0), |scale| ([1.0, 0.0, 0.0, 1.0], scale))
+            match even_scale([a, b, c, d]) {
+                Some(scale) if !laid_out_again || (scale - 1.0).abs() <= 1e-12 => ([1.0, 0.0, 0.0, 1.0], scale),
+                _ => ([a, b, c, d], 1.0),
+            }
         };
         // All of the copies to measure are charged before the first one is.
         let shapes: HashSet<_> = instances.iter().map(|instance| (instance.source, placed_by(instance).0.map(f64::to_bits))).collect();
@@ -4815,6 +4830,41 @@ mod tests {
                 assert_box(fitted_source(&doc, &node, angle, true), drawn, &format!("{case} at {angle} degrees"));
             }
         }
+    }
+
+    #[test]
+    fn a_hex_grid_measures_a_nested_grid_scaled_below_the_minimum_pitch_where_it_draws() {
+        let doc = Document::new(200.0, 200.0);
+        // Fitted to its area, the 200 point row has a pitch of 0.0005, and its copy draws at MIN_GRID_PITCH.
+        let row = repeat_node(row_of(sq(0.0, 0.0, 10.0), 20, false));
+        let mut template = template_of(&row, 0.01, 0.01);
+        *template.source.last_mut().unwrap() = sq(-0.004, -0.004, 0.008);
+        let copies = template.expand(Some(&doc));
+        assert_eq!(copies.len(), 1);
+        let node = repeat_node(template);
+        for angle in [0.0, 45.0] {
+            let exact = doc.symbol_boxes().with_exact_geometry();
+            let drawn = copies[0].bounds_in_frame(&exact, Affine::rotate(-f64::to_radians(angle)), false).unwrap();
+            assert_box(fitted_source(&doc, &node, angle, true), drawn, &format!("{angle} degrees"));
+        }
+        let width = fitted_source(&doc, &node, 0.0, true).width();
+        assert!(width > 0.019, "{width} is the width of the area, not of the 19 steps between the tiles");
+    }
+
+    #[test]
+    fn a_nested_grid_past_the_work_limit_is_laid_out_once() {
+        let mut grid = RepeatSpec::grid(vec![sq(0.0, 0.0, 10.0)], 0.0, 0.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("expected a grid") };
+        (*rows, *cols) = (500, 500);
+        let m = Affine::rotate(-0.5);
+        GENERATED_PLACEMENTS.with(|n| n.set(0));
+        let boxes = grid.drawn_layout(&NestedCount::new(None)).bounds_in(m);
+        let once = GENERATED_PLACEMENTS.with(|n| n.replace(0));
+        assert!(once as u64 > MAX_DRAWN_COPIES_WORK, "{once} placements");
+        let interrupted = Cell::new(false);
+        assert_eq!(grid.drawn_bounds_in(m, &NestedCount::new(None), &interrupted), boxes);
+        assert!(!interrupted.get());
+        assert_eq!(GENERATED_PLACEMENTS.with(Cell::get), once);
     }
 
     #[test]
