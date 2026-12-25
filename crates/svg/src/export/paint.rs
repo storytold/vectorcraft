@@ -1105,16 +1105,6 @@ impl Writer<'_> {
         (opened, live_filter_written)
     }
 
-    /// Whether a fill, stroke or member of `n` that is drawn has a Gaussian Blur of its own.
-    fn holds_blur(&self, n: &Node) -> bool {
-        let blurred = |fx: &[vectorcraft_doc::Effect]| vectorcraft_effects::raster_effects(fx).iter().any(blurs);
-        let mut art = n.clone();
-        art.appearance.effects.clear();
-        self.holds(&[&art], false, |c| {
-            node_appearances(c).any(|ap| blurred(&ap.effects) || ap.items.iter().any(|i| item_paints(i) && blurred(i.effects())))
-        })
-    }
-
     /// Open the group of filter `fid` on `n`. `fade` is the opacity and blend mode of `n` when this
     /// group holds them; SVG Source finds the object's opacity by the marker on it.
     fn open_filter(&mut self, n: &Node, fid: &str, fade: Option<Props>, mixes: &str) {
@@ -1134,6 +1124,16 @@ impl Writer<'_> {
             self.depth -= 1;
             self.line("</g>");
         }
+    }
+
+    /// Whether a fill, stroke or member of `n` that is drawn has a Gaussian Blur of its own.
+    fn holds_blur(&self, n: &Node) -> bool {
+        let blurred = |fx: &[vectorcraft_doc::Effect]| vectorcraft_effects::raster_effects(fx).iter().any(blurs);
+        let mut art = n.clone();
+        art.appearance.effects.clear();
+        self.holds(&[&art], false, false, |c| {
+            node_appearances(c).any(|ap| blurred(&ap.effects) || ap.items.iter().any(|i| item_paints(i) && blurred(i.effects())))
+        })
     }
 }
 

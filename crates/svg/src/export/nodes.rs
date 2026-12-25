@@ -1172,7 +1172,7 @@ impl Writer<'_> {
     /// Fills and strokes that [`Self::shape`] doesn't write (hidden, unpainted or zero-width) are
     /// skipped.
     fn holds_raster(&self, n: &Node) -> bool {
-        self.holds(&[n], self.opts.hidden_layers, |n| {
+        self.holds(&[n], self.opts.hidden_layers, true, |n| {
             node_appearances(n).any(|ap| has_raster(&ap.effects) || ap.items.iter().any(|i| item_paints(i) && has_raster(i.effects())))
         })
     }
@@ -1180,7 +1180,7 @@ impl Writer<'_> {
     /// Can something in `nodes` blend with the art below them: an object, fill or stroke with a
     /// blend mode? Brush art and the inline art of type count as if they had one.
     fn holds_blend(&self, nodes: &[&Node]) -> bool {
-        self.holds(nodes, self.opts.hidden_layers, |n| {
+        self.holds(nodes, self.opts.hidden_layers, true, |n| {
             let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
             n.blend != BlendMode::Normal
                 || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
@@ -1190,11 +1190,12 @@ impl Writer<'_> {
 
     /// Is `found` true of one of `nodes`, their members at any depth, their symbols' art or the
     /// art their live objects are written as?
-    /// Hidden objects, with the art in them, are looked at only with `hidden`.
+    /// Hidden objects, with the art in them, are looked at only with `hidden`, and the members of
+    /// compound paths, which only give them their shape, only with `compound_members`.
     /// An instance with overrides is looked at in the art it is written as
     /// ([`vectorcraft_brush::instance_art`]). The walk keeps its own stack, and looks at each
     /// shared symbol appearance at its shallowest visited depth.
-    pub(super) fn holds(&self, nodes: &[&Node], hidden: bool, found: impl Fn(&Node) -> bool) -> bool {
+    pub(super) fn holds(&self, nodes: &[&Node], hidden: bool, compound_members: bool, found: impl Fn(&Node) -> bool) -> bool {
         let mut stack: Vec<(std::sync::Arc<Node>, u32)> = vec![];
         let mut symbols = HashMap::new();
         // Whether `n` itself is one; else its members, symbol art or expanded art go on the stack.
@@ -1237,7 +1238,9 @@ impl Writer<'_> {
                     stack.push((art, nesting + 1));
                 }
             }
-            stack.extend(n.children().into_iter().flatten().map(|child| (child.clone(), nesting)));
+            if compound_members || !matches!(n.kind, NodeKind::Compound { .. }) {
+                stack.extend(n.children().into_iter().flatten().map(|child| (child.clone(), nesting)));
+            }
             false
         };
         for n in nodes {
@@ -1755,7 +1758,7 @@ impl Writer<'_> {
                         })
                 })
         };
-        c.knockout_outline().is_none() && !self.holds(&[&shape_art(c)], false, translucent)
+        c.knockout_outline().is_none() && !self.holds(&[&shape_art(c)], false, true, translucent)
     }
 
     /// One copy of the knockout shape of `c` in the definitions: `c` at full object opacity

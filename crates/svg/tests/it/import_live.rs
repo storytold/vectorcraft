@@ -937,9 +937,9 @@ fn a_feather_filter_that_blurs_linear_values_stays_a_filter() {
     }
 }
 
-/// A blur on a fill or member that isn't drawn changes nothing of the Feather around it.
+/// A blur on a fill or member whose look isn't drawn changes nothing of the Feather around it.
 #[test]
-fn a_hidden_blur_leaves_the_feather_around_it_alone() {
+fn a_blur_that_is_not_drawn_leaves_the_feather_around_it_alone() {
     let blurred = |mut n: Node| {
         let blur = Effect { id: "blur.gaussian".into(), params: json!({"radius": 8.0}), visible: true };
         n.appearance.fill_mut().unwrap().effects.push(blur);
@@ -960,6 +960,19 @@ fn a_hidden_blur_leaves_the_feather_around_it_alone() {
         let members = members.into_iter().zip(100..).map(|(n, id)| Arc::new(Node { id: vectorcraft_doc::NodeId(id), ..n })).collect();
         Node::group(vectorcraft_doc::NodeId(0), members)
     };
+    // A compound path draws its own fill along its members' shapes, and nothing of the members' look.
+    let compound = |member: Node| {
+        let member = Arc::new(Node { id: vectorcraft_doc::NodeId(200), ..member });
+        let kind = NodeKind::Compound { children: vec![member], rule: craft_geom::FillRule::NonZero };
+        let mut n = Node::new(vectorcraft_doc::NodeId(0), kind);
+        n.appearance = square().appearance;
+        n
+    };
+    let member_blurred = || {
+        let mut n = blurred(square());
+        n.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 8.0}), visible: true });
+        n
+    };
     let mut two_fills = square();
     let mut hidden = blurred(square()).appearance.items.remove(0);
     if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut hidden {
@@ -968,11 +981,18 @@ fn a_hidden_blur_leaves_the_feather_around_it_alone() {
     two_fills.appearance.items.push(hidden);
     let mut hidden = blurred(square());
     hidden.visible = false;
-    for (what, plain, with) in [("fill", square(), two_fills), ("member", group(vec![square()]), group(vec![square(), hidden]))] {
+    for (what, plain, with) in [
+        ("a hidden fill", square(), two_fills),
+        ("a hidden member", group(vec![square()]), group(vec![square(), hidden])),
+        ("a member of a compound path", compound(square()), compound(member_blurred())),
+        ("a compound path in a group", group(vec![compound(square())]), group(vec![compound(member_blurred())])),
+    ] {
         let (plain, with) = (drawn(plain), drawn(with));
         assert!(plain.ink() > 100);
-        assert_eq!(vectorcraft_testkit::raster::perceptual_diff(&plain, &with, 2.0).bad_pixels, 0, "a hidden blurred {what}");
+        assert_eq!(vectorcraft_testkit::raster::perceptual_diff(&plain, &with, 2.0).bad_pixels, 0, "a blur on {what}");
     }
+    let differ = vectorcraft_testkit::raster::perceptual_diff(&drawn(compound(square())), &drawn(blurred(compound(square()))), 2.0).bad_pixels;
+    assert!(differ > 0, "the compound path's own blur is drawn");
 }
 
 /// A Feather fades to nothing at the object's outline and an Inner Glow from the edge is strongest
