@@ -1,18 +1,22 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
+use vectorcraft_doc::Selection;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
+use super::analysis::painted;
 use super::apply::{
-    Plan, group_clip_layers, needs_selected_repeat_placement, opaque, place_selected_repeat_sources, plan, plan_placed_sources,
-    see_through_clip_layers, stroked,
+    Plan, apply_with_repeat_placement, group_clip_layers, group_flattened_layers, needs_selected_repeat_placement, opaque,
+    place_selected_repeat_sources, plan, plan_placed_sources, see_through_clip_layers, stroked,
 };
 use super::files::Files;
 use super::options::FlattenOptions;
 use super::{
-    Appearance, Color, Deserialize, Document, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Serialize, Session, Value, bad, isolated_doc,
-    json, roots_of, shape_node, str_param, targets,
+    Appearance, Color, Deserialize, Document, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Serialize, Session, Value, bad, effects,
+    isolated_doc, json, roots_of, shape_node, str_param, targets,
 };
+use crate::cmd::edit::outermost;
+use crate::cmd::patterncmds::RepeatExpansion;
 use crate::cmd::{named_ids, switch_or};
 
 /// What a flattening is asked to change.
@@ -24,44 +28,125 @@ pub(super) struct Targets {
     pub(super) clip_layers: Vec<NodeId>,
 }
 
-/// The top-level objects among `ids` (or the selection), in paint order: layers stand for their
-/// contents, those of their sublayers included; hidden and locked objects and clipping paths are
-/// left alone.
+/// The top-level objects among `ids` (or the selection), in paint order: a layer with transparency
+/// of its own is one object ([`flattens_whole`]), other layers stand for their contents, those of
+/// their sublayers included; hidden and locked objects and clipping paths are left alone. A layer
+/// with transparency of its own that is targeted in the Layers panel counts with the selection while
+/// all of its art is selected.
 pub(super) fn target_roots(s: &Session, p: &Value) -> Result<Targets> {
     // Ruler guides are not art: they stay where they are.
-    fn objects(n: &Node, layers: &mut HashSet<NodeId>, out: &mut Vec<NodeId>) {
-        if n.is_layer() {
-            if layers.insert(n.id) {
-                n.children().into_iter().flatten().for_each(|c| objects(c, layers, out));
+    fn objects(d: &Document, n: &Node, layers: &mut HashSet<NodeId>, whole: &mut Vec<NodeId>, out: &mut Vec<NodeId>) {
+        if !n.is_layer() {
+            if !n.is_ruler_guide() {
+                out.push(n.id);
             }
-        } else if !n.is_ruler_guide() {
-            out.push(n.id);
+            return;
+        }
+        if !layers.insert(n.id) {
+            return;
+        }
+        if flattens_whole(d, n) {
+            whole.push(n.id);
+        } else {
+            n.children().into_iter().flatten().for_each(|c| objects(d, c, layers, whole, out));
         }
     }
-    let d = &s.doc()?.doc;
-    let (mut layers, mut ids) = (HashSet::new(), vec![]);
-    for id in targets(s, p)? {
+    let st = s.doc()?;
+    let d = &st.doc;
+    let mut named = targets(s, p)?;
+    if named_ids(p)?.is_none()
+        && let Some(layer) = st.selection.target.and_then(|id| d.node(id)).filter(|n| n.is_layer() && flattens_whole(d, n))
+    {
+        let selected: HashSet<NodeId> = named.iter().copied().collect();
+        // Paths made into guides leave the selection while guides are locked.
+        if layer.layer_art(true).iter().all(|id| selected.contains(id) || d.node(*id).is_some_and(Node::is_guide)) {
+            named.push(layer.id);
+        }
+    }
+    let (mut layers, mut whole, mut ids) = (HashSet::new(), vec![], vec![]);
+    for id in named {
         if let Some(n) = d.node(id) {
-            objects(n, &mut layers, &mut ids);
+            objects(d, n, &mut layers, &mut whole, &mut ids);
         }
     }
     let mut keyed: Vec<(Vec<usize>, NodeId)> = ids.into_iter().filter_map(|id| d.index_path(id).map(|p| (p, id))).collect();
     keyed.sort();
     keyed.dedup();
-    Ok(flattenable(d, roots_of(d, keyed.into_iter().map(|(_, id)| id).collect())))
+    let mut roots = roots_of(d, keyed.into_iter().map(|(_, id)| id).collect());
+    if !whole.is_empty() {
+        roots.append(&mut whole);
+        roots = outermost(d, roots);
+        roots.sort_by_key(|id| d.index_path(*id));
+    }
+    Ok(flattenable(d, roots))
+}
+
+/// Whether layer `n` of `d` flattens as one object, with its own opacity, blend mode, opacity mask
+/// and raster effects: it has such transparency, it paints, it is not a template, and its visible
+/// art and that of its sublayers and groups is unlocked and in sublayers that print as it does, are
+/// not templates and are above 0% opacity. Guides don't count. The art of a layer or sublayer at 0%
+/// opacity stays: flattened with the layer, nothing of it would be left.
+fn flattens_whole(d: &Document, n: &Node) -> bool {
+    fn art(n: &Node) -> impl Iterator<Item = &Node> {
+        n.children().into_iter().flatten().map(|c| &**c).filter(|c| c.visible && !c.is_guide())
+    }
+    fn unlocked(n: &Node, editable: &dyn Fn(NodeId) -> bool) -> bool {
+        let kept = |c: &Node| if c.is_layer() { c.opacity <= 0.0 || output(c) != output(n) || !unlocked(c, editable) } else { holds_locked(c) };
+        art(n).all(|c| editable(c.id) && !kept(c))
+    }
+    // Whether a group or other object holds visible locked art, at any depth.
+    fn holds_locked(n: &Node) -> bool {
+        art(n).any(|c| c.locked || holds_locked(c))
+    }
+    // Whether a layer prints and is a template.
+    fn output(n: &Node) -> Option<(bool, bool)> {
+        match &n.kind {
+            NodeKind::Layer { printable, template, .. } => Some((*printable, *template)),
+            _ => None,
+        }
+    }
+    let editable = d.editable();
+    n.opacity > 0.0 && !n.is_template() && composites(n) && d.is_visible(n.id) && editable(n.id) && paints(d, n) && unlocked(n, &editable)
+}
+
+/// Whether layer `n` has transparency of its own. Effects that only reshape its art are not
+/// transparency.
+fn composites(n: &Node) -> bool {
+    if !n.shows_own_transparency() {
+        return false;
+    }
+    let mut own = n.clone();
+    own.appearance.effects.retain(|e| effects::is_raster(&e.id));
+    for item in &mut own.appearance.items {
+        item.effects_mut().retain(|e| effects::is_raster(&e.id));
+    }
+    own.shows_own_transparency()
+}
+
+/// Whether layer `n` of `d` holds visible art.
+fn paints(d: &Document, n: &Node) -> bool {
+    painted(n).is_some() && d.symbol_boxes().holds_art(n, &mut std::collections::HashMap::new())
 }
 
 /// What a report on the whole of `d` flattens, in paint order: the objects and sublayers directly
-/// in its layers, each sublayer one object, as an export flattens them. Hidden and locked ones and
-/// clipping paths are left out.
+/// in its layers, each sublayer one object, and each layer with transparency of its own as one
+/// object, as a PDF file without transparency flattens them. Hidden and locked ones and clipping
+/// paths are left out.
 fn document_targets(d: &Document) -> Targets {
-    let held = d.layers.iter().flat_map(|l| l.children().into_iter().flatten());
-    flattenable(d, held.filter(|c| !c.is_ruler_guide()).map(|c| c.id).collect())
+    let mut roots = vec![];
+    for l in &d.layers {
+        if !l.is_template() && composites(l) && paints(d, l) {
+            roots.push(l.id);
+        } else {
+            roots.extend(l.children().into_iter().flatten().filter(|c| !c.is_ruler_guide()).map(|c| c.id));
+        }
+    }
+    flattenable(d, roots)
 }
 
 /// `roots` of `d` without the hidden and locked ones, and without clipping paths, which stay where
 /// they clip, unless what one paints is flattened with all of its layer.
-fn flattenable(d: &Document, roots: Vec<NodeId>) -> Targets {
+pub(super) fn flattenable(d: &Document, roots: Vec<NodeId>) -> Targets {
     let editable = d.editable();
     let targets: HashSet<NodeId> = roots.iter().copied().filter(|id| d.is_visible(*id) && editable(*id)).collect();
     let clipped_by = |id: NodeId| {
@@ -235,7 +320,7 @@ pub struct FlattenReport {
     pub rasterized: Vec<PathData>,
     /// Flat-colour regions made.
     pub vector: usize,
-    /// Warning when the plan used an outline that kept its inner lobes.
+    /// Warning when flattening uses an outline that kept its inner lobes.
     pub warning: Option<&'static str>,
 }
 
@@ -324,21 +409,26 @@ impl FlattenReport {
     }
 }
 
-/// What flattening `roots` of `doc` with `o` would do.
+/// What flattening `roots` of `doc` with `o` would do. With [`FlattenOptions::in_layers`], a layer of
+/// `roots` that paints nothing counts as the objects in it ([`Plan::with_art_of_kept_layers`]).
+/// Fails where flattening them would fail to outline art, also art without transparency that the
+/// outline options change.
 pub fn report(doc: &Document, roots: &[NodeId], o: &FlattenOptions) -> Result<FlattenReport> {
+    let changed = |plan: Plan, d: &Document| if o.in_layers { plan.with_art_of_kept_layers(d, o) } else { plan };
+    let mut placed = HashSet::new();
+    let mut expansion = RepeatExpansion::new(&mut placed);
     if needs_selected_repeat_placement(doc, roots, o) {
         let mut prepared = doc.clone();
-        let mut placed = std::collections::HashSet::new();
-        let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(&mut placed);
         let roots = place_selected_repeat_sources(&mut prepared, roots.to_vec(), o, &mut expansion)?;
-        let mut result = report_with_plan(&prepared, || plan_placed_sources(&prepared, &roots, o, false))?;
+        let mut result =
+            report_with_plan(&prepared, o, &mut expansion, || Ok(changed(plan_placed_sources(&prepared, &roots, o, false)?, &prepared)))?;
         result.prepared = Some(prepared);
         return Ok(result);
     }
-    report_with_plan(doc, || plan(doc, roots, o, false, None))
+    report_with_plan(doc, o, &mut expansion, || Ok(changed(plan(doc, roots, o, false, None)?, doc)))
 }
 
-/// What flattening `targets` of `doc` with `o` would do.
+/// What flattening `targets` of `doc` with `o` would do. Fails as [`report`] does.
 fn report_targets(doc: &Document, targets: Targets, o: &FlattenOptions) -> Result<FlattenReport> {
     let layers = see_through_clip_layers(doc, &targets.clip_layers, o)?;
     if layers.is_empty() {
@@ -353,11 +443,35 @@ fn report_targets(doc: &Document, targets: Targets, o: &FlattenOptions) -> Resul
     Ok(r)
 }
 
-/// Build the preview plan, collecting any stroke outline fallback for the report.
-fn report_with_plan(doc: &Document, make_plan: impl FnOnce() -> Result<Plan>) -> Result<FlattenReport> {
-    let (plan, fallback) = with_lobe_fallback(make_plan);
-    let plan = plan?;
-    let mut r = FlattenReport { transparent: plan.transparent, ..Default::default() };
+/// Report the plan `make_plan` makes for `doc` with `o`, with a warning for any stroke outline
+/// fallback. When the plan outlines kept objects, it is applied to a copy of `doc` with what is
+/// left of `expansion`: only outlining them tells whether flattening refuses one.
+fn report_with_plan(
+    doc: &Document,
+    o: &FlattenOptions,
+    expansion: &mut RepeatExpansion<'_>,
+    make_plan: impl FnOnce() -> Result<Plan>,
+) -> Result<FlattenReport> {
+    let (r, fallback) = with_lobe_fallback(|| -> Result<FlattenReport> {
+        let mut plan = make_plan()?;
+        let r = report_plan(doc, &plan);
+        if (o.text_to_outlines || o.strokes_to_outlines) && plan.work.iter().any(|k| k.changes) {
+            let mut d = doc.clone();
+            if o.in_layers {
+                group_flattened_layers(&mut d, &mut plan, o)?;
+            }
+            apply_with_repeat_placement(&mut d, &mut Selection::default(), plan, o, expansion, &mut 0)?;
+        }
+        Ok(r)
+    });
+    let mut r = r?;
+    r.warning = (fallback && !r.affected.is_empty()).then_some(STROKE_OUTLINE_LOBES);
+    Ok(r)
+}
+
+/// What `plan` does to `doc`.
+fn report_plan(doc: &Document, plan: &Plan) -> FlattenReport {
+    let mut r = FlattenReport { transparent: plan.transparent.clone(), ..Default::default() };
     // Every object under `id` (but a compound path's own pieces), visible ones only.
     fn visit(n: &Node, f: &mut dyn FnMut(&Node)) {
         if !n.visible {
@@ -414,9 +528,8 @@ fn report_with_plan(doc: &Document, make_plan: impl FnOnce() -> Result<Plan>) ->
         r.text.extend(&k.shown_text);
         r.strokes.extend(&k.shown_strokes);
     }
-    r.warning = (fallback && !r.affected.is_empty()).then_some(STROKE_OUTLINE_LOBES);
     r.affected.sort_by_key(|id| doc.index_path(*id));
-    Ok(r)
+    r
 }
 
 impl Session {
@@ -433,7 +546,8 @@ impl Session {
         let doc = &*self.doc()?.doc;
         // Objects given by id flatten as Object › Flatten Transparency flattens them. The whole
         // document flattens as an export flattens it, without its template layers.
-        let (targets, art) = if named_ids(p)?.is_some() {
+        o.in_layers = named_ids(p)?.is_some();
+        let (targets, art) = if o.in_layers {
             (target_roots(self, p)?, Cow::Borrowed(doc))
         } else {
             let art = doc.without_template_layers();
@@ -483,9 +597,10 @@ fn preview_reports_stroke_outline_fallbacks() {
     doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
     with_trim_inner_lobes(true, || {
         let preview = |strokes_to_outlines| {
-            report_with_plan(&doc, || {
+            let options = FlattenOptions { strokes_to_outlines, ..Default::default() };
+            let mut placed = HashSet::new();
+            report_with_plan(&doc, &options, &mut RepeatExpansion::new(&mut placed), || {
                 note_lobe_fallback();
-                let options = FlattenOptions { strokes_to_outlines, ..Default::default() };
                 plan(&doc, &[id], &options, false, None)
             })
             .unwrap()

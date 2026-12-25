@@ -320,13 +320,16 @@ struct OverlapOptions {
 /// Pattern `name` with `art`, `tile` and `options`, for callers that keep their own copy of the
 /// patterns (`document.patch`): a new one with its swatch, the tile the art's bounds unless given;
 /// an existing one with what's given replaced, its other options kept. A tile given is the
-/// caller's, so Size Tile to Art turns off; without one, a tile sized to the art refits.
+/// caller's, so Size Tile to Art turns off; without one, a tile sized to the art refits. The ruler
+/// guides in `art` are left out. `sized`: the document whose symbols give the inline graphics in
+/// `art` their sizes, when not `d` ([`super::inline::symbols_sized`]).
 pub(crate) fn set_pattern(
     d: &mut Document,
     name: &str,
     tile: Option<Rect>,
     art: Option<&[Node]>,
     options: &PatternOptions,
+    sized: Option<&Document>,
 ) -> std::result::Result<(), String> {
     if d.pattern_edit.as_ref().is_some_and(|e| e.pattern == name) {
         return Err(format!("pattern `{name}` is being edited"));
@@ -334,7 +337,12 @@ pub(crate) fn set_pattern(
     if [options.h_spacing, options.v_spacing].into_iter().flatten().any(|v| !v.is_finite()) {
         return Err("spacings must be finite".into());
     }
-    let art: Option<Vec<Arc<Node>>> = art.map(|art| art.iter().map(|n| Arc::new(d.reid(n))).collect());
+    let mut art: Option<Vec<Arc<Node>>> = art.map(|art| art.iter().filter(|n| !n.is_ruler_guide()).map(|n| Arc::new(d.reid(n))).collect());
+    for n in art.iter_mut().flatten() {
+        Document::drop_ruler_guides(n);
+        // Art from a client holds type without its layout, which the tile's size below needs.
+        super::typecmd::refresh_bounds_in(sized.unwrap_or(d), n);
+    }
     let set = |def: &mut PatternDef| {
         def.tile_type = options.tile_type.unwrap_or(def.tile_type);
         if let Some(overlap) = &options.overlap {
@@ -621,6 +629,7 @@ fn pattern_place_art(s: &mut Session, p: &Value) -> Result<Value> {
         let art = d.reid(&art);
         let id = art.id;
         d.insert(parent, usize::MAX, art)?;
+        super::intertwine::check_placed(d, &[id], C)?;
         sel.set([id]);
         Ok(id)
     })?;
@@ -1104,11 +1113,16 @@ fn pattern_transform(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- Repeat ----------
 
-/// A compound assembles paths from direct members and cannot draw a Repeat. Wrapping uses
-/// the last root's parent, which must be checked before removing any members.
+/// A compound assembles paths from direct members and cannot draw a Repeat, and an Intertwine group
+/// can't hold one. Wrapping uses the last root's parent, which must be checked before removing any
+/// members.
 pub(super) fn check_repeat_parent(doc: &Document, roots: &[NodeId], command: &str) -> Result<()> {
-    if roots.last().and_then(|id| doc.parent_of(*id)).and_then(|id| doc.node(id)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })) {
+    let parent = roots.last().and_then(|id| doc.parent_of(*id));
+    if parent.and_then(|id| doc.node(id)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })) {
         return Err(bad(command, "a Repeat cannot be placed inside a compound path"));
+    }
+    if parent.is_some_and(|id| vectorcraft_tools::intertwine::in_intertwine(doc, id)) {
+        return Err(bad(command, "a Repeat can't be intertwined"));
     }
     Ok(())
 }

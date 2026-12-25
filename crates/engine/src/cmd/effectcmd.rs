@@ -632,6 +632,7 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(loose) = if legacy_alias { None } else { loose_for_pathfinder(s, p, id)? } {
         let gid = s.edit_effect(id, |s| {
             s.edit(&label, |d, sel| {
+                super::intertwine::check_joining(d, &loose, C)?;
                 let gid = super::object::group_nodes(d, &loose)?;
                 d.node_mut(gid).ok_or(EngineError::NoNode(gid))?.appearance.effects.push(effect.clone());
                 sel.set([gid]);
@@ -2306,7 +2307,7 @@ fn expand_crop_marks(
 
 /// Does the canvas draw solids for `n`, from the 3D effects it has? The shaded faces are tried first,
 /// since the image that Render Settings › Rendered draws in their place takes longer to make.
-fn draws_solids(d: &Document, n: &Node) -> bool {
+pub(super) fn draws_solids(d: &Document, n: &Node) -> bool {
     (effects::has_revolve(n) && (effects::revolve_art_in(Some(d), n).is_some() || effects::revolve_art_drawn_in(Some(d), n).is_some()))
         || (effects::has_solid(n) && (effects::solid_art_in(Some(d), n).is_some() || effects::solid_art_drawn_in(Some(d), n).is_some()))
 }

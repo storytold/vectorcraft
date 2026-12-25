@@ -1,0 +1,1 @@
+SVG export writes the scale and skew of a `matrix(…)` with four more decimals than its coordinates. They were rounded like coordinates, so a 3000-pixel photo scaled down to 100 pt came out 99 pt wide at 3 decimals, and with no size at all at 1. Test: `a_scaled_down_photo_keeps_its_size_with_few_decimals` in `crates/svg/tests/it/options.rs`. Headline numbers unchanged.

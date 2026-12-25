@@ -40,6 +40,10 @@
 //! other art samples the color under the cursor into those points alone (`paint.sampleColor
 //! {stroke: false, ids}` with those meshes, which recolors the points through `paint.setFill`).
 //!
+//! A press let go outside the app's window samples the color on the screen there
+//! ([`Tool::samples_screen`]): it goes where a Shift-click's sample goes, and nothing else of the
+//! art under the press is copied. An armed pick acts on the press and samples the document only.
+//!
 //! Brush Options' Key Color eyedropper sets `brushKeyColor` and `stop`: the next click samples into
 //! the open dialog (`brushKeyColor` UI request) and switches back.
 //!
@@ -110,6 +114,15 @@ fn picked_meshes(cx: &ToolContext, points: &MeshPointSelection) -> Vec<NodeId> {
         }
     }
     ids
+}
+
+/// Where `paint.sampleColor` puts a color: on the picked points of `meshes`, or with none on the active fill or stroke.
+fn sample_target(meshes: &[NodeId]) -> Value {
+    if meshes.is_empty() {
+        return json!({});
+    }
+    let ids: Vec<u64> = meshes.iter().map(|id| id.0).collect();
+    json!({ "stroke": false, "ids": ids })
 }
 
 /// The colour of `paint` at `p` (gradients are sampled along their vector, radial ones honouring
@@ -1127,6 +1140,10 @@ impl Tool for EyedropperTool {
         self.text_selection.deactivate(cx)
     }
 
+    fn press_shown(&mut self, shown: &ToolContext, _now: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        self.pointer(shown, ev)
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         if ev.kind != PointerKind::Down {
             return vec![];
@@ -1167,16 +1184,25 @@ impl Tool for EyedropperTool {
                 vec![Action::Exec("appearance.copyFrom".into(), params)]
             }
             Click::Sample { color, meshes, stop, .. } => {
-                let color = color_json(&color);
-                if !meshes.is_empty() {
-                    let ids: Vec<u64> = meshes.iter().map(|id| id.0).collect();
-                    return vec![Action::Exec("paint.sampleColor".into(), json!({ "color": color, "stroke": false, "ids": ids }))];
-                }
-                let Some((back, i)) = stop else { return vec![Action::Exec("paint.sampleColor".into(), json!({ "color": color }))] };
+                let mut params = sample_target(&meshes);
+                params["color"] = color_json(&color);
+                let Some((back, i)) = stop.filter(|_| meshes.is_empty()) else {
+                    return vec![Action::Exec("paint.sampleColor".into(), params)];
+                };
                 self.stop = None;
-                vec![Action::Exec("paint.sampleColor".into(), json!({ "color": color, "stop": i })), Action::SwitchTool(back)]
+                params["stop"] = json!(i);
+                vec![Action::Exec("paint.sampleColor".into(), params), Action::SwitchTool(back)]
             }
         }
+    }
+
+    /// An armed pick samples the document only, on the press.
+    fn samples_screen(&self) -> bool {
+        !self.picking()
+    }
+
+    fn screen_sample(&self, cx: &ToolContext) -> Value {
+        sample_target(&picked_meshes(cx, &self.mesh_points))
     }
 
     /// The object a click there samples, recolors or copies attributes to, as [`Self::click`]
@@ -1682,6 +1708,9 @@ mod tests {
         let mut both = Selection::default();
         both.set([mesh, red]);
         assert_eq!(click(&mut t, &both, Mods::default()), sample, "only the picked mesh");
+        // A color from the screen goes to the same points, and with nothing picked to the active fill or stroke.
+        assert_eq!(t.screen_sample(&cx(&d, &both, &p)), json!({"stroke": false, "ids": [mesh.0]}));
+        assert_eq!(t.screen_sample(&cx(&d, &Selection::default(), &p)), json!({}));
         let alt = click(&mut t, &s, Mods { alt: true, ..Default::default() });
         assert_eq!(alt, vec![Action::Exec("appearance.copyFrom".into(), json!({"source": red.0, "reverse": true}))]);
         // The mesh deselected, the picks stand for nothing.
@@ -1721,6 +1750,24 @@ mod tests {
         assert_eq!(click(&mut t, &s, Mods::default()), copy);
         t.keep_mesh_points(Arc::new([(mesh, 1), (mesh, 3)].into()));
         assert_eq!(t.options()["meshPoints"], json!([{"id": mesh.0, "index": 1}, {"id": mesh.0, "index": 3}]));
+    }
+
+    /// An armed pick takes a color from the document on the press, so the press does not wait for the screen.
+    #[test]
+    fn an_armed_pick_does_not_sample_the_screen() {
+        let mut t = EyedropperTool::default();
+        assert!(t.samples_screen());
+        for (key, armed, off) in [
+            ("stop", json!("gradient"), Value::Null),
+            ("freeformPoint", json!("gradient"), Value::Null),
+            ("brushKeyColor", json!(true), json!(false)),
+            ("imageTraceIgnoreColor", json!({}), Value::Null),
+        ] {
+            t.set_option(key, &armed);
+            assert!(!t.samples_screen(), "{key}");
+            t.set_option(key, &off);
+            assert!(t.samples_screen(), "{key} disarmed");
+        }
     }
 
     #[test]

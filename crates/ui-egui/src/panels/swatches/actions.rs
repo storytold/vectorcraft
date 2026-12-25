@@ -7,7 +7,7 @@ use super::dnd::group_of;
 use super::index::SwatchIndex;
 use super::libraries::SwatchLibraries;
 use super::library_panel;
-use super::{View, active_paint, index_of, selected};
+use super::{View, active_paint, index_of, select_swatches, selected};
 use crate::VectorcraftApp;
 use crate::panels::popup_view;
 
@@ -122,7 +122,7 @@ pub(super) fn duplicate(app: &mut VectorcraftApp, names: &[String]) {
             .map(|r| r["results"].as_array().cloned().unwrap_or_default())
     };
     match made {
-        Ok(made) => app.ui.swatches_panel.set_swatches(made.iter().filter_map(|r| r["name"].as_str().map(str::to_string)).collect()),
+        Ok(made) => select_swatches(app, made.iter().filter_map(|r| r["name"].as_str().map(str::to_string)).collect()),
         Err(e) => app.status(e),
     }
 }
@@ -333,7 +333,7 @@ fn run_row(app: &mut VectorcraftApp, row: &str, params: &Value) -> Option<Result
         }
         "selectUnused" => app.run("swatch.unused", json!({})).map(|r| {
             let names = r["names"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
-            app.ui.swatches_panel.set_swatches(names);
+            select_swatches(app, names);
             r
         }),
         "addUsedColors" => app.run("swatch.addUsedColors", json!({})),

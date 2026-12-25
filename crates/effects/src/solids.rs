@@ -7,7 +7,7 @@ use craft_geom::{BezPath, FillRule, PathData, Point, Rect, Vec2};
 use craft_pathops::BoolOp;
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, OpacityMask};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, OpacityMask, cancel};
 use vectorcraft_three_d::{
     Bevel, BevelProfile, BevelShape, DepthPlane, Extrude, Facet, Inflate, MAX_OBJECT_FACES, Mesh, MeshPart, MeshedSolid, PlanarFace, SolidFaces,
     SolidSurface, View,
@@ -30,7 +30,7 @@ pub use graphics::map_art::{
     MAP_ART, MAP_ART_NOT_TAKEN, MAP_INVISIBLE, MAP_SHADE, MAX_MAP_SURFACE, MAX_MAPS, MeshMap, SurfaceMap, surface_maps, takes_map_art,
     with_surface_map,
 };
-use graphics::map_art::{MapArt, MapBudget, MeshMaps, SolidLayout};
+use graphics::map_art::{MapArt, MapBudget, MapSource, MeshMaps, SolidLayout};
 pub use graphics::{
     GRAPHICS, GraphicFrame, MAX_GRAPHICS, MappedGraphic, MeshGraphics, SymbolArt, graphic_symbols, mapped_graphics, mesh_graphics_art,
     mesh_graphics_read, missing_symbol, takes_graphics, with_graphic, with_symbol_renamed,
@@ -60,6 +60,8 @@ mod mesh_paint;
 pub use mesh_paint::MeshPaint;
 mod reach;
 pub use reach::{MAX_REACH_STEPS, paths_reach};
+
+pub(crate) mod environment;
 
 pub const EXTRUDE: &str = "threeD.extrude";
 pub const INFLATE: &str = "threeD.inflate";
@@ -154,6 +156,29 @@ pub fn exports_three_d(n: &Node) -> bool {
     }
 }
 
+/// Does `n` carry a 3D effect ([`exports_three_d`]) that takes the art `n` shows: nothing in it
+/// that can't become a solid, such as an image or a missing symbol, and no more objects than
+/// [`MAX_THREE_D_MEMBERS`], the pieces of its gradient meshes counted? `n` draws flat with the
+/// effect otherwise, and also when a solid of the art it takes is past the limits, which this does
+/// not find out: it builds no solids. The symbols come from `doc`.
+pub fn takes_three_d_art(doc: Option<&Document>, n: &Node) -> bool {
+    if !exports_three_d(n) {
+        return false;
+    }
+    // Revolve, which draws in place of the other 3D effects, takes the top fill.
+    let effects = &n.appearance.effects;
+    let revolves = effects.iter().any(|e| e.visible && crate::is_revolve(&e.id));
+    let resolved = if revolves { resolve_for(doc, n, "", false) } else { resolve(doc, n, "") };
+    resolved.is_ok_and(|shown| {
+        if is_container(&shown) {
+            // Art drawn as a group builds from an effect on the object itself, not on a fill or stroke.
+            (revolves || solid(effects).is_some()) && members(&shown, "").is_ok()
+        } else {
+            profile(&shown).is_some()
+        }
+    })
+}
+
 /// The Position presets: (id, [rotation X, Y, Z]). Front, Back, Left, Right, Top and Bottom face
 /// the art that way; Off-Axis tilts each 20° down and 25° aside (showing the top and right);
 /// Isometric lays the art on the left, right, top or bottom plane of an isometric view (the
@@ -198,6 +223,7 @@ pub fn view_options(p: &Value) -> View {
         ambient: num(p, "ambient", 25.0) / 100.0,
         shade: flag(p, "shade", true),
         material: material::read(p),
+        environment: environment::read(p),
     }
 }
 
@@ -434,6 +460,7 @@ fn validate_solid_params(id: &str, p: &Value) -> Result<(), String> {
     }
     crate::lighting::validate(p)?;
     shadow::validate(p)?;
+    environment::validate(p)?;
     graphics::validate(id, p)?;
     wireframe::validate_render(id, p)?;
     material::validate(id, p)?;
@@ -456,8 +483,8 @@ pub fn validate_solid(n: &Node, id: &str, p: &Value) -> Result<(), String> {
     validate_solid_in(None, n, id, p)
 }
 
-/// [`validate_solid`] with the symbols of `doc`: a symbol instance, a blend, an envelope, a repeat
-/// and a clipping group build from the art they show ([`resolve`]).
+/// [`validate_solid`] with the symbols of `doc`: a symbol instance, a live object other than a placed
+/// document and a clipping group build from the art they show ([`resolve`]).
 pub fn validate_solid_in(doc: Option<&Document>, n: &Node, id: &str, p: &Value) -> Result<(), String> {
     validate_solid_for(doc, n, id, p, (None, None))
 }
@@ -643,8 +670,9 @@ pub(crate) fn object_profile(n: &Node, label: &str) -> Result<(PathData, FillRul
     profile(n).ok_or_else(|| match n.kind {
         NodeKind::Text(_) => format!("{label} requires a shape with at least two anchors"),
         NodeKind::Image(_) => source::image_refusal(label),
+        NodeKind::PlacedDocument(_) => format!("{label} can't build a solid from a placed document: expand it first with Object › Expand."),
         _ => format!(
-            "{label} currently requires a path, compound path, type, group, blend, envelope, repeat or symbol instance. Expand other objects first."
+            "{label} currently requires a path, compound path, type, group, blend, envelope, repeat, gradient mesh, Intertwine or symbol instance. Expand other objects first."
         ),
     })
 }
@@ -747,8 +775,9 @@ pub(crate) fn union_bounds(shapes: &[Profile]) -> Option<Rect> {
     shapes.iter().filter_map(|s| s.path.bounds()).reduce(|a, c| a.union(c))
 }
 
-/// The most members a 3D effect on a group builds solids from.
-const MAX_MEMBERS: usize = 4096;
+/// The most members a 3D effect on a group, or on an object whose art it resolves, builds solids from.
+pub const MAX_THREE_D_MEMBERS: usize = 4096;
+const MAX_MEMBERS: usize = MAX_THREE_D_MEMBERS;
 
 /// The most triangles the meshes of one 3D effect hold together (about 290 MB of corners and
 /// normals): past it the object is too complex to export.
@@ -761,8 +790,8 @@ pub(crate) const MAX_MESH_TRIANGLES: usize = 2_000_000;
 const MAX_FACE_COMPOSITES: usize = 30_720;
 
 /// The shapes a 3D effect on group or layer `n` builds its solids from: every visible path,
-/// compound path and type in it (after [`resolve`] gives it the art of its symbol instances, blends,
-/// envelopes, repeats and clipping groups), at any depth of its groups, each through its own geometry
+/// compound path and type in it (after [`resolve`] gives it the art of its symbol instances, live
+/// objects and clipping groups), at any depth of its groups, each through its own geometry
 /// effects, then those of each group it is in (on that group's members together), and painted
 /// with its own fills and strokes. Like the effect on a group in the
 /// reference app, they turn about one shared axis (the centre of their bounds together) rather
@@ -800,10 +829,11 @@ pub(crate) fn members(n: &Node, label: &str) -> Result<Vec<Profile>, String> {
                 let what = match &c.kind {
                     NodeKind::Image(_) => return Err(source::image_refusal(label)),
                     NodeKind::Path { clipping: true, .. } => "clipping paths",
+                    NodeKind::PlacedDocument(_) => "placed documents",
                     _ => "other objects",
                 };
                 return Err(format!(
-                    "{label} on a group needs paths, compound paths, type, groups, clipping groups, blends, envelopes, repeats and symbol instances: release or expand its {what} first."
+                    "{label} on a group needs paths, compound paths, type, groups, clipping groups, blends, envelopes, repeats, gradient meshes, Intertwine groups and symbol instances: release or expand its {what} first."
                 ));
             };
             if w.out.len() >= MAX_MEMBERS {
@@ -846,8 +876,7 @@ pub fn validate_three_d_at(n: &Node, id: &str, p: &Value, at: (Option<usize>, us
 }
 
 /// [`validate_three_d_at`] with the symbols of `doc` ([`validate_solid_in`]). A symbol instance, a
-/// blend, an envelope, a repeat and a clipping group take a 3D effect as groups do: on the object
-/// itself.
+/// live object and a clipping group take a 3D effect as groups do: on the object itself.
 pub fn validate_three_d_at_in(doc: Option<&Document>, n: &Node, id: &str, p: &Value, at: (Option<usize>, usize)) -> Result<(), String> {
     graphics::validate(id, p)?;
     match at {
@@ -2941,9 +2970,9 @@ pub fn solid_art(n: &Node) -> Option<Node> {
     solid_art_in(None, n)
 }
 
-/// [`solid_art`] with the symbols of `doc`: a symbol instance, a blend, an envelope, a repeat and a
-/// clipping group, alone or in a group, build from the art they show ([`resolve`]). `None` too when
-/// that art can't be resolved.
+/// [`solid_art`] with the symbols of `doc`: a symbol instance, a live object other than a placed
+/// document and a clipping group, alone or in a group, build from the art they show ([`resolve`]).
+/// `None` too when that art can't be resolved.
 pub fn solid_art_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
     solid_art_reporting(doc, n, Build::Vector, &mut None)
 }
@@ -3685,10 +3714,11 @@ pub(crate) fn keep_mesh(out: &mut Vec<SolidMesh>, total: &mut usize, mesh: Solid
 /// from the outline of each stroke. A stroke whose solid is past the limits is left out. Each mesh
 /// is counted against `limit` ([`keep_mesh`]) before the next is built. With `rendered`,
 /// zero-opacity solids add no meshes or triangles to the budget; the shared bounds stay the same.
-/// With `doc`, each surface of Extrude & Bevel (Classic) that Map Art maps a symbol of `doc` onto is
-/// a mesh of its own ([`split_mapped`]).
+/// Without it, a canceled export ([`cancel`]) stops with an error before the next solid.
+/// With `source`, each surface of Extrude & Bevel (Classic) that Map Art maps a symbol of its document
+/// onto is a mesh of its own ([`split_mapped`]).
 fn meshes_for(
-    doc: Option<&Document>,
+    source: Option<&MapSource>,
     fx: &Effect,
     shapes: &[Profile],
     total: &mut usize,
@@ -3703,7 +3733,7 @@ fn meshes_for(
     let surface = material::surface(&fx.id, &p).map(Arc::new);
     let extrude = if fx.id == CLASSIC_EXTRUDE { classic_extrude_options(&p) } else { extrude_options(&p) };
     let parts = (!is_plane(&fx.id)).then(|| solid_parts(shapes, b));
-    let maps = MeshMaps::of(doc, &fx.id, &p).filter(|_| fx.id == CLASSIC_EXTRUDE);
+    let maps = MeshMaps::of(source.map(|s| s.doc), &fx.id, &p).filter(|_| fx.id == CLASSIC_EXTRUDE);
     // The numbered surfaces are counted through the parts in order, those of a part whose solid is
     // left out too, as the canvas counts them.
     let mut numbered: Vec<Vec<SolidSurface>> = match &parts {
@@ -3713,9 +3743,9 @@ fn meshes_for(
             .collect(),
         _ => vec![],
     };
-    let maps = maps.filter(|maps| {
+    let maps = maps.zip(source).and_then(|(maps, source)| {
         let surfaces: Vec<(SurfaceKind, Point)> = numbered.iter().flatten().map(|s| (s.kind, graphics::map_art::flat_center(s))).collect();
-        maps.fits(|surface| surface.checked_sub(1).and_then(|k| surfaces.get(k).copied()))
+        maps.within(source, |surface| surface.checked_sub(1).and_then(|k| surfaces.get(k).copied()))
     });
     // The point of the art each corner of a solid built about `bounds` shows.
     let art_of = |mesh: &Mesh, bounds: Rect| {
@@ -3732,6 +3762,9 @@ fn meshes_for(
     // or mapped art count together against the limit.
     type Built = (LaidMesh, Option<vectorcraft_three_d::MeshProjection>);
     let mut keep = |out: &mut Vec<SolidMesh>, (mesh, projection): Built, (item, shape): (&AppearanceItem, &Profile), bounds: Rect| {
+        if !rendered {
+            cancel::check().map_err(|e| e.to_string())?;
+        }
         let (paint, opacity, blend) = paint_of(item, shape.opacity);
         if rendered && !shadow::casts(opacity) {
             return Ok(());
@@ -3827,11 +3860,11 @@ pub fn three_d_meshes(n: &Node) -> Result<Vec<SolidMesh>, String> {
     three_d_meshes_in(None, n)
 }
 
-/// [`three_d_meshes`] with the symbols of `doc`: a symbol instance, a blend, an envelope, a repeat
-/// and a clipping group build from the art they show ([`resolve`]), and each surface that Map Art
-/// maps a symbol onto is a mesh of its own ([`MeshGraphics::map`]).
+/// [`three_d_meshes`] with the symbols of `doc`: a symbol instance, a live object other than a placed
+/// document and a clipping group build from the art they show ([`resolve`]), and each surface that
+/// Map Art maps a symbol onto is a mesh of its own ([`MeshGraphics::map`]).
 pub fn three_d_meshes_in(doc: Option<&Document>, n: &Node) -> Result<Vec<SolidMesh>, String> {
-    meshes_within(doc, n, &mut 0, MAX_MESH_TRIANGLES)
+    meshes_within(doc.map(MapSource::new).as_ref(), n, &mut 0, MAX_MESH_TRIANGLES)
 }
 
 /// The meshes of every object in `nodes` ([`three_d_meshes`]), in order, as one 3D asset exports
@@ -3842,29 +3875,43 @@ pub fn three_d_meshes_of<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> Resul
 
 /// [`three_d_meshes_of`] with the symbols of `doc` ([`three_d_meshes_in`]).
 pub fn three_d_meshes_of_in<'a>(doc: Option<&Document>, nodes: impl IntoIterator<Item = &'a Node>) -> Result<Vec<SolidMesh>, String> {
-    meshes_of_within(doc, nodes, MAX_MESH_TRIANGLES)
+    meshes_of_within(doc.map(MapSource::new).as_ref(), nodes, MAX_MESH_TRIANGLES)
 }
 
-/// [`three_d_meshes_of_in`] with a budget of `limit` triangles.
-fn meshes_of_within<'a>(doc: Option<&Document>, nodes: impl IntoIterator<Item = &'a Node>, limit: usize) -> Result<Vec<SolidMesh>, String> {
+/// [`three_d_meshes_of_in`] with the symbols of `doc`, and whether the meshes leave out art that Map
+/// Art maps onto an object because it is past the drawing limits, which every surface of the object
+/// counts toward, those turned away from the viewer included.
+pub fn three_d_meshes_to_export<'a>(doc: &Document, nodes: impl IntoIterator<Item = &'a Node>) -> Result<(Vec<SolidMesh>, bool), String> {
+    let symbols = MapSource::new(doc);
+    let meshes = meshes_of_within(Some(&symbols), nodes, MAX_MESH_TRIANGLES)?;
+    Ok((meshes, symbols.left_out.get()))
+}
+
+/// [`three_d_meshes_of_in`] with the document of `symbols` and a budget of `limit` triangles.
+fn meshes_of_within<'a>(symbols: Option<&MapSource>, nodes: impl IntoIterator<Item = &'a Node>, limit: usize) -> Result<Vec<SolidMesh>, String> {
     let mut total = 0usize;
     let mut out = vec![];
     for n in nodes {
-        out.extend(meshes_within(doc, n, &mut total, limit)?);
+        cancel::check().map_err(|e| e.to_string())?;
+        out.extend(meshes_within(symbols, n, &mut total, limit)?);
     }
     Ok(out)
 }
 
-/// [`three_d_meshes_in`], with the triangles of every solid added to `total` as it is built and an
-/// error as soon as `total` passes `limit`.
-fn meshes_within(doc: Option<&Document>, n: &Node, total: &mut usize, limit: usize) -> Result<Vec<SolidMesh>, String> {
+/// [`three_d_meshes_in`] with the document of `symbols`, with the triangles of every solid added to
+/// `total` as it is built and an error as soon as `total` passes `limit`. With Invisible Geometry, an
+/// object whose mapped art is all left out has no mesh, and is an error.
+fn meshes_within(symbols: Option<&MapSource>, n: &Node, total: &mut usize, limit: usize) -> Result<Vec<SolidMesh>, String> {
+    let doc = symbols.map(|s| s.doc);
+    // Whether an earlier object left art out: the error below names the reason of this one.
+    let earlier = symbols.is_some_and(|s| s.left_out.replace(false));
     if !crate::has_revolve(n) && !has_solid(n) {
         return Err("the object has no 3D effect (Extrude & Bevel, Revolve, Inflate or Rotate)".into());
     }
     let label = n.appearance.effects.iter().find(|e| e.visible && is_three_d(&e.id)).map_or("This effect", |e| label_of(&e.id));
     let n = &*source::resolve_placed(doc, n, label)?;
     let meshes = if crate::has_revolve(n) {
-        crate::revolve::revolve_meshes(doc, n, total, limit)?
+        crate::revolve::revolve_meshes(symbols, n, total, limit)?
     } else if !has_solid(n) {
         return Err("the object has no 3D effect (Extrude & Bevel, Revolve, Inflate or Rotate)".into());
     } else if is_container(n) {
@@ -3872,14 +3919,14 @@ fn meshes_within(doc: Option<&Document>, n: &Node, total: &mut usize, limit: usi
         let label = crate::effect_info(&fx.id).map_or("This effect", |e| e.label.trim_end_matches('…'));
         let mut shapes = members(n, label)?;
         reshape_members(n, n.appearance.effects.get(..index).unwrap_or_default(), &mut shapes);
-        meshes_for(doc, fx, &shapes, total, limit, false)?
+        meshes_for(symbols, fx, &shapes, total, limit, false)?
     } else {
         let (path, rule) = object_profile(n, label)?;
         let ctx = GeomContext::of(n);
         let (sources, paints) = solid_paint_sources(n);
         if let Some((index, fx)) = solid(&n.appearance.effects) {
             let path = geometry(&path, n.appearance.effects.get(..index).unwrap_or_default(), &ctx);
-            meshes_for(doc, fx, &[Profile { path, rule, items: paints, opacity: 1.0, scopes: vec![] }], total, limit, false)?
+            meshes_for(symbols, fx, &[Profile { path, rule, items: paints, opacity: 1.0, scopes: vec![] }], total, limit, false)?
         } else {
             let (path, ctx, _) = own_geometry(&path, &n.appearance.effects, ctx);
             let mut out = vec![];
@@ -3887,7 +3934,7 @@ fn meshes_within(doc: Option<&Document>, n: &Node, total: &mut usize, limit: usi
                 if let Some((index, fx)) = solid(item.effects()) {
                     let p = geometry(&path, item.effects().get(..index).unwrap_or_default(), &ctx.item(source.unwrap_or(item)));
                     out.extend(meshes_for(
-                        doc,
+                        symbols,
                         fx,
                         &[Profile { path: p, rule, items: vec![item.clone()], opacity: 1.0, scopes: vec![] }],
                         total,
@@ -3916,8 +3963,15 @@ fn meshes_within(doc: Option<&Document>, n: &Node, total: &mut usize, limit: usi
     if meshes.is_empty() {
         let effects = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(AppearanceItem::effects));
         let hidden = effects.filter(|e| e.visible).any(|e| MeshMaps::of(doc, &e.id, &crate::merged_params(&e.id, &e.params)).is_some_and(|m| m.bare));
-        let why = if hidden { "Invisible Geometry hides its faces, and no mapped art draws on them" } else { "its 3D effect builds no solid" };
+        let why = match (hidden, symbols.is_some_and(|s| s.left_out.get())) {
+            (true, true) => "Invisible Geometry hides its faces, and its mapped art is past the drawing limits: simplify the symbols' art",
+            (true, false) => "Invisible Geometry hides its faces, and no mapped art draws on them",
+            (false, _) => "its 3D effect builds no solid",
+        };
         return Err(why.into());
+    }
+    if let Some(symbols) = symbols.filter(|_| earlier) {
+        symbols.left_out.set(true);
     }
     Ok(meshes)
 }
