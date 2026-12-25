@@ -22390,8 +22390,9 @@ is set, and vertical type follows the same rules down the column. Punctuation th
 tate-chu-yoko and warichu keep their width. Documents from before the setting and imported text without a set keep
 `none`, which isn't saved; paragraph styles carry the set, and Reset Panel sets Line-end Punctuation Half Width. Any
 other value is refused and the type is left as it was. One undo step. Type in an `.ai` file whose editing data names one
-of the predefined sets opens with that set. An `.ai` save writes no Mojikumi set, so every paragraph reads back with
-None. The save reports the sets it leaves out, except Line-end Punctuation Half Width.
+of the predefined sets opens with that set. An `.ai` save keeps every set in the native document
+it carries, which VectorCraft opens again. The editing copy for other apps (`editingData`) has no Mojikumi set, and the
+save reports the sets missing there, except Line-end Punctuation Half Width.
 
 With East Asian options shown, **Before Latin Text** and **After Latin Text** independently set the gap at a
 Japanese–Latin boundary. The values are percentages of the adjacent Japanese character's em, from 0 to 100.
