@@ -836,6 +836,10 @@ fn an_object_painted_with_a_pattern_has_the_blend_mode_of_all_of_the_cell() {
     let whole = "/Multiply gs 0 1 1 rg 0 0 20 20 re f";
     let fill = "/Pattern cs /P0 scn 40 40 20 20 re f";
     let stroke = "/Pattern CS /P0 SCN 20 w 40 50 m 60 50 l S";
+    // From (40, 40) to (60, 60), under a matrix that stretches: no stroke of one weight draws it.
+    let uneven = "/Pattern CS /P0 SCN 20 w q 2 0 0 1 0 0 cm 20 40 m 30 60 l S Q";
+    let stencil = "/Pattern cs /P0 scn q 20 0 0 20 40 40 cm BI /W 1 /H 1 /IM true /F /AHx ID 00> EI Q";
+    let blended_stencil = format!("/Multiply gs {stencil}");
     // Cyan (0, 1, 1) multiplied with the yellow (1, 1, 0) of the page is (0, 1, 0).
     let green = Some([0, 255, 0]);
     // Objects 1 pt wide, apart from each other.
@@ -851,9 +855,11 @@ fn an_object_painted_with_a_pattern_has_the_blend_mode_of_all_of_the_cell() {
         ("overlapping", fill, 20, "/Multiply gs 0 1 1 rg 0 0 12 20 re f 8 0 12 20 re f", Normal, vec![Multiply; 2], None),
         ("mixed", fill, 20, MIXED_CELL, Normal, vec![Normal, Multiply], None),
         ("past its tile", fill, 30, "/Multiply gs 0 1 1 rg 0 0 30 20 re f", Normal, vec![Multiply], None),
+        ("a stroke that comes in as its outline", uneven, 20, whole, Multiply, vec![Normal], green),
+        ("a stencil", stencil, 20, whole, Multiply, vec![Normal], green),
         (
             "a stencil with a blend mode of its own",
-            "/Multiply gs /Pattern cs /P0 scn q 20 0 0 20 40 40 cm BI /W 1 /H 1 /IM true /F /AHx ID 00> EI Q",
+            blended_stencil.as_str(),
             20,
             "/Difference gs 0 1 1 rg 0 0 20 20 re f",
             Multiply,
@@ -872,6 +878,9 @@ fn an_object_painted_with_a_pattern_has_the_blend_mode_of_all_of_the_cell() {
             vectorcraft_testkit::raster::assert_rgb(&vectorcraft_testkit::raster::render_artboard(&d), 50, 50, want, 4);
         }
     }
+    let outlined = open(&pattern_page(uneven, 20, &[whole]));
+    let strokes = all(&outlined).iter().filter(|n| n.appearance.stroke().is_some()).count();
+    assert_eq!((strokes, patterned(&outlined).len()), (0, 1), "the outline of the stroke, filled");
     // Read often, the pattern has one swatch for the objects that take its blend mode and one for the rest.
     let often = format!("{}/Multiply gs {fill}", format!("{fill} ").repeat(20));
     let mut want = vec![(Multiply, vec![Normal]); 20];
@@ -893,6 +902,8 @@ fn a_stroke_over_the_fill_of_its_path_blends_with_it_only_as_the_file_says() {
     let (red, green, black, cyan) = ([255, 0, 0], [0, 255, 0], [0, 0, 0], [0, 255, 255]);
     let (pale, teal) = ([128, 255, 128], [0, 128, 128]);
     let (normal, multiply) = (BlendMode::Normal, BlendMode::Multiply);
+    // Lines in the pattern, each an object, drawn before the square.
+    let before = |lines: usize| "/Pattern CS /P0 SCN 2 w 70 10 m 90 10 l S ".repeat(lines);
     for (cell, ops, blends, outside, inside) in [
         // Cyan multiplied with the yellow page is green, also where the stroke covers the black fill.
         (blending, format!("0 g /Pattern CS /P0 SCN 10 w {square} B"), vec![normal, multiply], green, green),
@@ -908,8 +919,7 @@ fn a_stroke_over_the_fill_of_its_path_blends_with_it_only_as_the_file_says() {
         (plain, format!("0 g {square} f /Pattern CS /P0 SCN 10 w {square} S"), vec![normal], cyan, cyan),
     ] {
         for lines in [0, 20] {
-            let before = "/Pattern CS /P0 SCN 2 w 70 10 m 90 10 l S ".repeat(lines);
-            let d = open(&pattern_page(&format!("1 1 0 rg 0 0 100 100 re f {before}{ops}"), 20, &[cell]));
+            let d = open(&pattern_page(&format!("1 1 0 rg 0 0 100 100 re f {}{ops}", before(lines)), 20, &[cell]));
             let objects: Vec<Node> = all(&d).into_iter().filter(|n| !n.appearance.items.is_empty()).collect();
             let found: Vec<BlendMode> = objects.iter().skip(1 + lines).map(|n| n.blend).collect();
             assert_eq!(found, blends, "{ops} after {lines} lines");
@@ -918,6 +928,28 @@ fn a_stroke_over_the_fill_of_its_path_blends_with_it_only_as_the_file_says() {
                 vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
             }
         }
+    }
+    // A stroke of its own in a cell that keeps its blend modes is not one object with the fill either.
+    let overlapping = "/Multiply gs 0 1 1 rg 0 0 12 20 re f 8 0 12 20 re f";
+    for cell in [MIXED_CELL, overlapping] {
+        for lines in [0, 20] {
+            let d = open(&pattern_page(&format!("{}0 g {square} f /Pattern CS /P0 SCN 10 w {square} S", before(lines)), 20, &[cell]));
+            assert_eq!(painted_blends(&d.layers)[lines..], [normal; 2], "{cell} after {lines} lines");
+        }
+    }
+    // A soft mask of the graphics state applies to the fill and to a stroke of its own one after the other.
+    // At 50%, the fill shows through a stroke in an opaque pattern: black on the yellow is (128, 128, 0),
+    // and cyan on that is (64, 191, 128).
+    let first = first_extra(1);
+    let soft = format!("/ExtGState << /Soft << /SMask << /Type /Mask /S /Luminosity /G {} 0 R >> >> ", first + 1);
+    let resources = pattern_resources(first, 1).replacen("/ExtGState << ", &soft, 1);
+    let group = stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>", "0.5 g 0 0 100 100 re f");
+    let ops = format!("1 1 0 rg 0 0 100 100 re f /Soft gs 0 g {square} f /Pattern CS /P0 SCN 10 w {square} S");
+    let d = open(&one_page(&ops, &resources, &[&tilings(first, 20, &[plain])[0], &group]));
+    assert_eq!(all(&d).iter().filter(|n| n.extras().mask.is_some()).count(), 2);
+    let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+    for (at, want) in [(37, pale), (43, [64, 191, 128])] {
+        vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
     }
     // A stroke whose cell shows what is below it knocks out the fill, so the two stay a knockout group. A
     // stroke of its own is one object with the fill.

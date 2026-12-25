@@ -1785,7 +1785,8 @@ impl<'p> Builder<'p> {
 
     /// Read a soft mask, pattern cell or type 3 glyph (`read`) on its own: its art, in the
     /// coordinates `page` has. `None` when nested too deeply. The open type and the glyphs kept as
-    /// outlines go on after it: a cell is read for the paint of each glyph drawn in its pattern.
+    /// outlines go on after it: a cell is read for the paint of each glyph drawn in its pattern. The
+    /// art drawn through the soft mask of the graphics state before it becomes one masked object.
     pub(super) fn nested(
         &mut self,
         page: Rect,
@@ -1823,7 +1824,8 @@ impl<'p> Builder<'p> {
         (self.stack, self.root_groups, self.blend, self.mask, self.page, self.type3_run, self.clip_pair) =
             (saved.stack, saved.root_groups, saved.blend, saved.mask, saved.page, saved.type3_run, saved.clip_pair);
         self.open_groups = saved.open_groups;
-        // A stroke in a pattern still joins the fill drawn before its cell was read.
+        // A stroke in a pattern still joins the fill drawn before its cell was read. In a soft mask of
+        // the graphics state, the fill is a masked object of its own by now, which the stroke does not join.
         if !glyph {
             self.last_fill = saved.last_fill;
         }
@@ -3153,6 +3155,7 @@ fn children_overprint(children: &[Arc<Node>]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::entry::TEST_MAX_KEPT_LENGTH;
+    use super::super::state::rgba_png;
     use super::*;
     use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
 
@@ -3671,6 +3674,35 @@ mod tests {
                 assert_eq!((group.opacity, group.blend, group.knockout), (0.5, blend, Knockout::Off));
                 let area = &group.children().unwrap()[0];
                 assert_eq!((area.opacity, area.blend), (1.0, inside));
+            }
+        });
+    }
+
+    /// An image hides what is below it when it has no alpha. One that a color colorizes does only when it
+    /// is opaque, as its white is clear otherwise, and when it does not overprint.
+    #[test]
+    fn an_image_in_a_cell_is_opaque_when_all_of_it_hides_what_is_below() {
+        with_builder(usize::MAX, usize::MAX, |b| {
+            let mut image = |key: u128, png: Option<Vec<u8>>| {
+                b.image_node(key, || png.map(|png| (ImageBlob::new("image/png", png), 1, 1)), Affine::IDENTITY).unwrap()
+            };
+            let plain = image(1, gray_png(vec![128], 1, 1));
+            let clear = image(2, rgba_png(vec![0, 0, 0, 128], 1, 1));
+            let colorized = |opaque: bool, overprint: bool| {
+                let mut n = plain.clone();
+                n.extras_mut().colorize = Some(Box::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+                n.extras_mut().colorize_opaque = opaque;
+                n.extras_mut().colorize_overprint = overprint;
+                n
+            };
+            for (case, n, want) in [
+                ("no alpha", plain.clone(), true),
+                ("alpha", clear, false),
+                ("a clear white", colorized(false, false), false),
+                ("an opaque white", colorized(true, false), true),
+                ("an overprinted color", colorized(true, true), false),
+            ] {
+                assert_eq!(b.opaque_art(&[Arc::new(n)]), want, "{case}");
             }
         });
     }
