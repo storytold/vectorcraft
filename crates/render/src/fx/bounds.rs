@@ -221,7 +221,7 @@ pub(crate) fn visual_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     // Copies that each carry the raster effects listed before their Transform effect reach as far
     // as each copy's raster effects paint, and the raster effects after it spread them all,
     // as do copies whose fills and strokes each carry their own raster effects.
-    if (effects::outer_effects(n).len() < n.appearance.effects.len() || effects::has_copied_row_raster(n))
+    if (effects::copies_carry_raster(n) || effects::has_copied_row_raster(n))
         && let Some(art) = effects::reshape(Some(symbols.document()), n, None)
     {
         return cull_bounds(symbols, &art);
@@ -1170,7 +1170,7 @@ fn object_cull_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, pain
     // as far as each copy's raster effects paint, and the raster effects after it spread
     // them all: the art and each copy in it are groups with those raster effects, measured
     // with their reach ([`effects::has_container_appearance`]).
-    if effects::outer_effects(n).len() < n.appearance.effects.len()
+    if effects::copies_carry_raster(n)
         && let Some(r) = &reshaped
     {
         let a = live_content_reach(symbols, n, true);
@@ -1308,13 +1308,22 @@ pub(crate) fn plain_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect>
 /// `b`, the visual bounds of `n`, grown to the region a clip group's or clipping layer's clipping
 /// path clips to when geometry effects in it move or grow that region ([`effects::clip_outline`])
 /// past its plain shape, and to where its stroke and unclipped frame background paint, with room for
-/// the glyphs of clipping type and their strokes ([`type_reach_past`]). Other objects keep `b`.
+/// the glyphs of clipping type and their strokes ([`type_reach_past`]) and its underline and
+/// strikethrough bars that a stroke paints ([`effects::clipping_type`]). Other objects keep `b`.
 fn with_clip_region(symbols: &SymbolBoxes, n: &Node, b: Rect) -> Rect {
     match &n.kind {
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
             let Some(c) = children.first() else { return b };
-            let past = type_reach_past(symbols, c);
+            let past = type_reach_past(symbols, &effects::without_bars(c));
             let b = b.inflate(past, past);
+            // A bar outside the type's lines stands on one side of them.
+            let clip = effects::clipping_type(c);
+            let bars = match &clip.kind {
+                NodeKind::Text(t) if effects::has_bars(t) && clip.projection().is_some() => cull_bounds(symbols, &clip),
+                NodeKind::Text(t) if effects::has_bars(t) => glyphs_box(symbols, t, clip.appearance.outset()),
+                _ => None,
+            };
+            let b = craft_geom::union_opt(Some(b), bars).unwrap_or(b);
             let background = matches!(c.kind, NodeKind::Text(_))
                 .then(|| c.clip_paint().background)
                 .flatten()

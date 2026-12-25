@@ -3071,7 +3071,8 @@ mod tests {
         panel.app().run(&command.id, command.params).unwrap();
         panel.frame();
         assert_eq!(stops(&panel.app()), before, "the pick edits nothing");
-        let inks = feed(&panel.app(), &selected(&panel.app()).unwrap(), None).values;
+        let target = selected(&panel.app()).unwrap();
+        let inks = feed(&panel.app(), &target, None).values;
         assert_eq!(inks.model, "cmyk");
         drag_black_up(&mut panel);
         let Color::Cmyk { c, m, y, k } = stops(&panel.app())[1].color else { panic!("the edit stores inks") };
