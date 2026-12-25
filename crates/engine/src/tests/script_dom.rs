@@ -6003,7 +6003,7 @@ fn every_page_item_has_its_layer_and_members_check_this() {
 /// `later`, which a path, a group and type do not have available yet, are read only when
 /// `hasOwnProperty` reports them, so they are never read.
 const NAME_PICKED: &str = "\
-    var picked = app.selection, k = picked.length, named = 0, later = ['resolution','symbolItems', 'textPath'];\
+    var picked = app.selection, k = picked.length, named = 0, later = ['resolution', 'meshItems', 'textPath'];\
     if (!k) alert('Select something first.');\
     while (k--) {\
         var obj = picked[k];\

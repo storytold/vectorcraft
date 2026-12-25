@@ -544,7 +544,6 @@ pub(super) fn printed_art(
     d: &Document,
     layers: &[Arc<Node>],
     areas: &[Rect],
-    bitmap: bool,
     skip_overprints: Option<&dyn Fn(&Node) -> bool>,
     separations: bool,
 ) -> PrintedArt {
@@ -553,7 +552,6 @@ pub(super) fn printed_art(
     walk.images = Some(BTreeMap::new());
     walk.skip_overprints = skip_overprints;
     walk.separations = separations;
-    walk.force_pattern_roots = !bitmap;
     walk.children(layers, Some(&PrintAreas::Sheet(areas)));
     PrintedArt {
         fonts: walk.fonts,
@@ -736,9 +734,6 @@ struct Printed<'a> {
     in_effect: bool,
     /// [`PrintedArt::objects`], while the images are collected.
     objects: HashSet<NodeId>,
-    /// Whether hidden objects of pattern tiles print: the PDF and PostScript writers draw them. A tile
-    /// that a flattener expands loses them, which is known only once the flattener has run, so they count.
-    force_pattern_roots: bool,
     /// Which images in the art being walked draw their pixels, for [`Printed::images`].
     pixels: ImagePixels,
     painting: bool,
@@ -923,7 +918,6 @@ impl<'a> Printed<'a> {
             missing_image: false,
             in_effect: false,
             objects: HashSet::new(),
-            force_pattern_roots: false,
             pixels: ImagePixels::All,
             painting: true,
             knockout: d.page_knockout,
@@ -1376,7 +1370,7 @@ impl<'a> Printed<'a> {
             {
                 let own = std::mem::replace(&mut self.own, false);
                 for art in &p.art {
-                    self.node_contents(art, None, self.force_pattern_roots && !self.in_effect);
+                    self.node_contents(art, None, false);
                 }
                 self.own = own;
             }
@@ -3298,7 +3292,7 @@ mod tests {
         s.execute("paint.setFill", &json!({"swatch": "Dots", "ids": [painted]})).unwrap();
         let printed = |s: &Session| {
             let d = &s.doc().unwrap().doc;
-            printed_art(d, &d.layers, &[Rect::new(-1000.0, -1000.0, 1000.0, 1000.0)], false, None, false)
+            printed_art(d, &d.layers, &[Rect::new(-1000.0, -1000.0, 1000.0, 1000.0)], None, false)
                 .fonts
                 .into_iter()
                 .map(|(family, ..)| family)
@@ -3348,7 +3342,7 @@ mod tests {
             })
             .unwrap();
             let d = &s.doc().unwrap().doc;
-            let report = printed_art(d, &d.layers, &[Rect::new(0.0, 0.0, 200.0, 200.0)], false, None, false);
+            let report = printed_art(d, &d.layers, &[Rect::new(0.0, 0.0, 200.0, 200.0)], None, false);
             assert_eq!(report.fonts.iter().any(|(family, ..)| family == "Source Serif 4"), fill || stroke);
         }
     }
@@ -3468,7 +3462,7 @@ mod tests {
         let found = |s: &mut Session| s.execute("select.font", &json!({"family": "Source Serif 4"})).unwrap()["count"].as_u64();
         let printed = |s: &Session| {
             let d = &s.doc().unwrap().doc;
-            printed_art(d, &d.layers, &[Rect::new(-1000.0, -1000.0, 1000.0, 1000.0)], false, None, false)
+            printed_art(d, &d.layers, &[Rect::new(-1000.0, -1000.0, 1000.0, 1000.0)], None, false)
                 .fonts
                 .into_iter()
                 .map(|(family, ..)| family)
@@ -3871,7 +3865,7 @@ mod dirty_tests {
             d.insert(Some(l), usize::MAX, n).unwrap();
         }
         let before = vectorcraft_doc::symbols_read();
-        printed_art(&d, &d.layers, &[Rect::new(0.0, 0.0, 100.0, 100.0)], false, None, false);
+        printed_art(&d, &d.layers, &[Rect::new(0.0, 0.0, 100.0, 100.0)], None, false);
         let read = vectorcraft_doc::symbols_read() - before;
         assert!(read <= d.symbols.len(), "{read} symbols read, {} in the document", d.symbols.len());
     }
