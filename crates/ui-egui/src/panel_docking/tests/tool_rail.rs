@@ -606,6 +606,50 @@ fn in_one_column(window: Rect, buttons: &[Rect]) -> bool {
         && buttons.iter().all(|b| window.contains_rect(*b))
 }
 
+/// The floating window of the toolbar called Mine, floated `width` wide, and the rects of its buttons `names`.
+fn mine_at(h: &mut Harness, width: f32, names: &[&str]) -> (Rect, Vec<Rect>) {
+    let panel = crate::custom_toolbars::panel_id(crate::custom_toolbars::find(&h.app.ui, "Mine").expect("the toolbar is made").id);
+    run(h, "window.panel.float", json!({"panel": panel, "x": 300, "y": 200, "width": width, "height": 300}));
+    h.frames(15);
+    let window = crate::panel_docking::layout_of(&h.app.ui).location(&panel).ok().and_then(|l| l.floating).expect("the toolbar floats");
+    let rect_of = |name: &str| {
+        let shown = h.nodes.iter().find_map(|(_, node)| {
+            let b = node.bounds()?;
+            let rect = Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32));
+            (node.label() == Some(name) && node.role() == egui::accesskit::Role::Button && window.contains(rect.center())).then_some(rect)
+        });
+        shown.unwrap_or_else(|| panic!("{name} shows in {window:?}"))
+    };
+    (window, names.iter().map(|name| rect_of(name)).collect())
+}
+
+/// A toolbar made with New Toolbar that holds icon buttons widens until its tools, the Edit Toolbar button, its command
+/// buttons and the + button are one row, with tools and without; narrow, the command buttons and the + button stand
+/// under the rail's own. A command button that shows a label keeps a line of its own at every width.
+#[test]
+fn a_toolbar_of_commands_widens_to_one_row() {
+    let mut h = settled();
+    run(&mut h, "window.toolbar.new", json!({"name": "Mine"}));
+    for command in ["object.group", "object.ungroup"] {
+        run(&mut h, "toolbar.addCommand", json!({"command": command, "toolbar": "Mine"}));
+    }
+    let commands = ["Edit Toolbar", "Group", "Ungroup", "Add Tool…"];
+    let (window, row) = mine_at(&mut h, 900.0, &commands);
+    assert!(in_one_row(window, &row), "commands alone are one row: {window:?} {row:?}");
+    let (window, column) = mine_at(&mut h, 1.0, &commands);
+    assert!(in_one_column(window, &column), "narrow, they are one column: {window:?} {column:?}");
+
+    run(&mut h, "toolbar.addTool", json!({"tool": "zoom", "toolbar": "Mine"}));
+    let all = ["Zoom Tool", "Edit Toolbar", "Group", "Ungroup", "Add Tool…"];
+    let (window, row) = mine_at(&mut h, 900.0, &all);
+    assert!(in_one_row(window, &row), "the commands follow the tool in one row: {window:?} {row:?}");
+
+    run(&mut h, "toolbar.renameCommand", json!({"command": "object.group", "toolbar": "Mine", "label": "Group"}));
+    let (_, labeled) = mine_at(&mut h, 900.0, &all);
+    assert!(labeled[2].top() >= labeled[1].bottom(), "a button with a label stands under the tools: {labeled:?}");
+    assert!((labeled[3].top() - labeled[4].top()).abs() < 0.5, "the + button shares the line of the icon before it: {labeled:?}");
+}
+
 /// With User Interface › Torn-Off Tool Groups in a Row on, a group torn off the Tools panel opens as one row of its
 /// tools in a window wider than it is tall; off, as one column. A strip already open keeps its layout when the
 /// preference changes, and the next tear-off follows the preference.

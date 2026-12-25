@@ -364,13 +364,13 @@ fn strip_tools(app: &VectorcraftApp, parent: &Owner, first: &str) -> Vec<&'stati
     groups_of(app, parent).into_iter().find(|g| g.first().is_some_and(|f| *f == first)).unwrap_or_default()
 }
 
-/// The dock grid of the rail panel `owner`: a cell for each tool slot, command button and a custom toolbar's Edit Toolbar button.
-/// The Tools panel keeps its actions in the host footer. The rail draws at the chrome's density.
+/// The dock grid of the rail panel `owner`: a cell for each tool slot and command button, and for a custom toolbar's
+/// Edit Toolbar and + buttons, so the widest toolbar of icons holds all of them in one row. The Tools panel keeps its actions in the host footer. The rail draws at the chrome's density.
 pub(crate) fn dock_grid(app: &VectorcraftApp, owner: &Owner) -> DockGrid {
     let cells = match owner {
         Owner::Strip(parent, first) => strip_tools(app, parent, first).len(),
         Owner::Tools => groups_of(app, owner).len(),
-        Owner::Toolbar(id) => groups_of(app, owner).len() + 1 + bar_of(&app.ui, *id).map_or(0, |bar| bar.commands.len()),
+        Owner::Toolbar(id) => groups_of(app, owner).len() + 2 + bar_of(&app.ui, *id).map_or(0, |bar| bar.commands.len()),
     };
     DockGrid::rail(cells).density(rail_density(app, owner))
 }
@@ -726,6 +726,11 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     let current = current.to_string();
     let tools_panel = owner == Owner::Tools;
     let own_bar = !matches!(owner, Owner::Strip(..));
+    let bar = match &owner {
+        Owner::Toolbar(id) => Some(*id),
+        _ => None,
+    };
+    let looks = bar.map(|id| crate::custom_toolbars::command_looks(app, ui, id)).unwrap_or_default();
     // A Learn link's tool on this rail wears the mark; the pass that shows the rail scrolls its slot into view and opens
     // its flyout, once.
     let home = Home::Rail(&owner);
@@ -764,10 +769,14 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     if edited {
         rail = rail.editing();
     }
-    let bar = match &owner {
-        Owner::Toolbar(id) => Some(*id),
-        _ => None,
-    };
+    // The buttons under a custom toolbar's tools count for its columns, and stand in its row where that holds them all.
+    if bar.is_some() {
+        let (cells, only_cells) = crate::custom_toolbars::footer_cells(&looks);
+        rail = rail.footer_cells(cells);
+        if only_cells {
+            rail = rail.footer_in_row();
+        }
+    }
     let measured = matches!(at, GroupAt::Measure(_));
     // Where the dock shows the toolbar, for an Add Tool… menu that opens beside it.
     let placed = match at {
@@ -781,7 +790,7 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
                 bottom_controls(app, ui, footer);
                 tools_edit = search_and_edit_buttons(app, ui, footer);
             } else if let Some(id) = bar {
-                crate::custom_toolbars::add_menu(app, ui, id, footer.columns, measured, placed);
+                crate::custom_toolbars::add_menu(app, ui, id, &looks, footer.columns, measured, placed);
             }
         });
     };
