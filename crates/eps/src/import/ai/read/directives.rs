@@ -10,7 +10,7 @@ use super::types::{
     PatternHead, Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
 };
 use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj, paint};
-use vectorcraft_doc::{NodeId, Symbol, SymbolRegistration, cancel};
+use vectorcraft_doc::{NodeId, Symbol, SymbolExportType, SymbolRegistration, cancel};
 use vectorcraft_effects::preview::{Measure, bounds_in_with};
 
 /// Maximum tolerance in points for pattern art extending past its tile, further limited to 1e-4
@@ -466,7 +466,7 @@ impl<'a> Reader<'a> {
         let mut sub = Reader::new(b"");
         sub.names = self.names.part();
         sub.subreader_depth = self.subreader_depth + 1;
-        sub.pattern = Some(PatternHead { taken: true, name: self.names.bytes(&def.name), tile: Some(def.tile) });
+        sub.pattern = Some(PatternHead { taken: true, name: self.names.paint_bytes(&def.name), tile: Some(def.tile) });
         sub.gradients = std::mem::take(&mut self.gradients);
         sub.global_names = std::mem::take(&mut self.global_names);
         sub.styles = std::mem::take(&mut self.styles);
@@ -596,13 +596,7 @@ impl<'a> Reader<'a> {
             for (read, kept) in frame.children.iter().zip(&art) {
                 pair_ids(read, kept, &mut ids, 0);
             }
-            for (id, style) in &sub.style_links {
-                if let Some(new) = ids.get(id)
-                    && self.style_links.len() < MAX_NODES
-                {
-                    self.style_links.push((*new, style.clone()));
-                }
-            }
+            self.link_copies(&ids, std::mem::take(&mut sub.style_links));
         }
         // Fills and the tables look the pattern up by its name in the file; the document has it by
         // the name it shows.
@@ -792,6 +786,12 @@ impl<'a> Reader<'a> {
         if let Some(reg) = registration.and_then(symbol_registration) {
             self.doc.set_symbol_registration(&named, reg);
         }
+        if head.graphic {
+            self.doc.set_symbol_export_type(&named, SymbolExportType::Graphic);
+        }
+        if let Some(grid) = head.guides {
+            self.symbol_guides.push((named.clone(), grid));
+        }
         self.symbol_variants.extend(variant.map(|v| (named.clone(), v)));
         self.symbol_names.entry(name).or_insert(named);
         for (key, blob) in sub.doc.images {
@@ -823,6 +823,7 @@ impl<'a> Reader<'a> {
         self.doc.symbols.retain(|s| !left.contains_key(&s.name));
         for named in left.keys() {
             self.doc.set_symbol_registration(named, SymbolRegistration::CENTER);
+            self.doc.clear_symbol_export_type(named);
         }
         let gone = self.symbol_names.extract_if(|_, named| left.contains_key(named));
         self.symbol_bounds.extend(gone.filter_map(|(file, named)| Some((file, (*left.get(&named)?)?))));
@@ -846,17 +847,24 @@ impl<'a> Reader<'a> {
         }
         let mut ids = HashMap::new();
         pair_ids(read_art, art, &mut ids, 0);
+        // A symbol with type in its opacity masks is left out ([`Self::define_symbol`]), so a slot has
+        // one place in the art.
+        let slot = |id: &NodeId| ids.get(id).and_then(|copies| copies.first()).copied();
         // Type that isn't in the art any more doesn't come in, nor does a slot beside it that isn't.
-        self.type_left_plain.extend(
-            sub.type_left_plain
-                .drain()
-                .filter_map(|(slot, beside)| Some((*ids.get(&slot)?, beside.iter().filter_map(|id| ids.get(id).copied()).collect()))),
-        );
-        self.slot_names.extend(sub.slot_names.drain().filter_map(|(id, name)| Some((*ids.get(&id)?, name))));
-        self.slot_frames.extend(sub.slot_frames.drain().filter_map(|(id, path)| Some((*ids.get(&id)?, path))));
-        self.symbol_frames.extend(sub.symbol_frames.drain().filter_map(|(id, text)| Some((*ids.get(&id)?, text))));
+        self.type_left_plain
+            .extend(sub.type_left_plain.drain().filter_map(|(id, beside)| Some((slot(&id)?, beside.iter().filter_map(slot).collect()))));
+        self.slot_names.extend(sub.slot_names.drain().filter_map(|(id, name)| Some((slot(&id)?, name))));
+        self.slot_frames.extend(sub.slot_frames.drain().filter_map(|(id, path)| Some((slot(&id)?, path))));
+        self.symbol_frames.extend(sub.symbol_frames.drain().filter_map(|(id, text)| Some((slot(&id)?, text))));
+        self.link_copies(&ids, std::mem::take(&mut sub.style_links));
+    }
+
+    /// Keeps the graphic style links `links` of art read apart for each of its copies in the document
+    /// (`ids`: [`pair_ids`]).
+    fn link_copies(&mut self, ids: &HashMap<NodeId, Vec<NodeId>>, links: Vec<(NodeId, String)>) {
         let room = MAX_NODES.saturating_sub(self.style_links.len());
-        self.style_links.extend(sub.style_links.drain(..).filter_map(|(id, style)| Some((*ids.get(&id)?, style))).take(room));
+        let copies = links.iter().flat_map(|(id, style)| ids.get(id).into_iter().flatten().map(move |copy| (*copy, style.clone())));
+        self.style_links.extend(copies.take(room));
     }
 
     /// `base`, or the first free "`base` N" (N from 2) when a symbol read has that name, as
@@ -1085,7 +1093,7 @@ impl<'a> Reader<'a> {
         let Some(head) = self.pattern.as_mut().filter(|h| !h.taken) else { return vals };
         head.taken = true;
         let Some((at, [x0, y0, x1, y1])) = paint::pattern_head(&vals) else { return vals };
-        let Some(name) = vals.get(at).and_then(|v| self.names.text(v)) else { return vals };
+        let Some(name) = vals.get(at).and_then(|v| self.names.paint(v)) else { return vals };
         head.name = name;
         head.tile = Some(Rect::new(x0, y0, x1, y1));
         vals.split_off(at + 5)
@@ -1321,10 +1329,13 @@ pub(super) fn masks_with_text_slot(n: &Node, depth: usize) -> bool {
         || n.children().into_iter().flatten().any(|c| masks_with_text_slot(c, depth + 1))
 }
 
-/// Each id of `old` and its descendants → the id of the object in its place in `new`, a copy of
-/// `old` with new ids ([`vectorcraft_doc::Document::reid`]).
-pub(super) fn pair_ids(old: &Node, new: &Node, ids: &mut HashMap<NodeId, NodeId>, depth: usize) {
-    ids.insert(old.id, new.id);
+/// Each id of `old` and its descendants → the ids of the objects in its places in `new`, a copy of
+/// `old` with new ids ([`vectorcraft_doc::Document::reid`]), in the order the places come. An object
+/// has one place, but the art of an opacity mask that several objects share has one on each of them.
+/// So an object and one inside it that isn't in its masks have the same number of places, and the
+/// ids at one index are of the same copy.
+pub(super) fn pair_ids(old: &Node, new: &Node, ids: &mut HashMap<NodeId, Vec<NodeId>>, depth: usize) {
+    ids.entry(old.id).or_default().push(new.id);
     if depth > MAX_DEPTH {
         return;
     }
@@ -1432,6 +1443,29 @@ mod tests {
             assert_eq!(kept, Some(items), "own space: {own_space}");
             assert_eq!(reader.warnings.len(), usize::from(!own_space), "{:?}", reader.warnings);
         }
+    }
+
+    /// An object linked to a graphic style in opacity mask art that two objects of a symbol share stays
+    /// linked to it in the mask of each.
+    #[test]
+    fn copies_of_mask_art_that_objects_share_each_keep_their_graphic_style() {
+        let (mut reader, mut sub) = (Reader::new(b""), Reader::new(b""));
+        let art = Arc::new(Node::group(NodeId(1), vec![]));
+        let masked = |id| {
+            let mut n = Node::group(NodeId(id), vec![]);
+            let mask = vectorcraft_doc::OpacityMask { art: art.clone(), clip: true, invert: false, disabled: false, linked: true };
+            n.extras_mut().mask = Some(Box::new(mask));
+            Arc::new(n)
+        };
+        let read = Node::group(NodeId(4), vec![masked(2), masked(3)]);
+        sub.style_links.push((art.id, "Glow".into()));
+        let mut kept = reader.doc.reid(&read);
+        reader.reid_masks(&mut kept, 0);
+        reader.remap_symbol_slots_and_styles(&read, &kept, &mut sub);
+        let in_masks: Vec<NodeId> = kept.children().unwrap().iter().map(|c| c.extras().mask.as_ref().unwrap().art.id).collect();
+        assert_ne!(in_masks[0], in_masks[1]);
+        // GUARDS: only the last copy was linked.
+        assert_eq!(reader.style_links, in_masks.iter().map(|id| (*id, "Glow".to_string())).collect::<Vec<_>>());
     }
 
     /// The registration points 1 to 9 run from the top left, row by row; other numbers give none.
