@@ -2,6 +2,7 @@ use super::{
     Appearance, Arc, Document, EngineError, FillRule, Node, NodeId, NodeKind, Paint, PathData, Result, Session, Value, json, ok, selected_roots,
 };
 use craft_geom::SubPath;
+use vectorcraft_doc::TextWrap;
 
 pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = selected_roots(s)?;
@@ -19,7 +20,7 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
                 return Err(EngineError::Other("compound paths can only contain paths".into()));
             }
             n.walk(&mut |c| aligned |= c.extras().pixel_aligned);
-            compound_members(n, &mut backmost, &mut units);
+            compound_members(n, None, &mut backmost, &mut units);
         }
         let cid = d.alloc_id();
         // Under the even-odd rule the paths cut holes where they overlap whichever way they run.
@@ -73,6 +74,7 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
             c.extras_mut().pixel_aligned = true;
             super::pixelgrid::snap_if_aligned(&mut c);
         }
+        c.gather_text_wrap();
         d.wrap(&ids, |_| c)?;
         sel.set([cid]);
         Ok(cid)
@@ -91,14 +93,19 @@ struct Unit {
 /// path or compound path found so far, whose appearance and transparency are what painted it. A
 /// group has no paint of its own to give: a group of outlined type made a compound path that drew
 /// nothing. A group's transparency applies to all of its members, so the backmost found in it
-/// takes that transparency too (see [`take_group_transparency`]).
-fn compound_members(n: &Node, backmost: &mut Option<Node>, out: &mut Vec<Unit>) {
+/// takes that transparency too (see [`take_group_transparency`]). A shown path has the text wrap
+/// options of the outermost object it is in that has some: `wrap`, those of the groups around `n`,
+/// else its own.
+fn compound_members(n: &Node, wrap: Option<TextWrap>, backmost: &mut Option<Node>, out: &mut Vec<Unit>) {
+    let wrap = wrap.or(n.extras().wrap);
     match (&n.kind, n.children()) {
-        (NodeKind::Path { rule, .. }, _) => out.push(Unit { paths: vec![Arc::new(n.clone())], rule: *rule }),
-        (NodeKind::Compound { rule, .. }, Some(paths)) if !paths.is_empty() => out.push(Unit { paths: paths.clone(), rule: *rule }),
+        (NodeKind::Path { rule, .. }, _) => out.push(Unit { paths: vec![Node::with_text_wrap(&Arc::new(n.clone()), wrap)], rule: *rule }),
+        (NodeKind::Compound { rule, .. }, Some(paths)) if !paths.is_empty() => {
+            out.push(Unit { paths: paths.iter().map(|p| Node::with_text_wrap(p, wrap)).collect(), rule: *rule });
+        }
         (_, children) => {
             let found = backmost.is_some();
-            children.into_iter().flatten().for_each(|c| compound_members(c, backmost, out));
+            children.into_iter().flatten().for_each(|c| compound_members(c, wrap, backmost, out));
             if !found && let Some(b) = backmost {
                 take_group_transparency(b, n);
             }
@@ -185,6 +192,7 @@ pub(super) fn compound_release(s: &mut Session, _: &Value) -> Result<Value> {
                         out.push(c.id);
                         parts.push(c);
                     }
+                    n.give_text_wrap(&mut parts);
                 }
                 // Each subpath becomes a path of its own with the path's paint, in the same
                 // stacking order; the first keeps the path's id.

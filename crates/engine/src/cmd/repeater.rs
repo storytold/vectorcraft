@@ -1273,7 +1273,7 @@ pub fn can_make_repeater(s: &Session) -> std::result::Result<(), String> {
 }
 
 /// Wraps `roots` in the new Repeater `id` laid out by `grid`, its shapes first and `boundary` last, as Make Repeater
-/// does ([`Document::wrap`]).
+/// does ([`Document::wrap`]). It has the text wrap options its shapes share ([`Node::gather_text_wrap`]).
 fn wrap_repeater(
     d: &mut Document,
     id: NodeId,
@@ -1284,7 +1284,9 @@ fn wrap_repeater(
     d.wrap(roots, |nodes| {
         let (mut source, last): (Vec<Arc<Node>>, Vec<Arc<Node>>) = nodes.into_iter().partition(|n| n.id != boundary);
         source.extend(last);
-        Node::new(id, NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(Box::new(grid)), source }))
+        let mut repeater = Node::new(id, NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(Box::new(grid)), source }));
+        repeater.gather_text_wrap();
+        repeater
     })
 }
 

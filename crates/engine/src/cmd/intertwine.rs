@@ -136,7 +136,11 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let id = s.edit("Make Intertwine", |d, sel| {
         let id = d.alloc_id();
-        d.wrap(&roots, |children| Node::new(id, NodeKind::Intertwine { children }))?;
+        d.wrap(&roots, |children| {
+            let mut group = Node::new(id, NodeKind::Intertwine { children });
+            group.gather_text_wrap();
+            group
+        })?;
         sel.set([id]);
         Ok(id)
     })?;
@@ -167,7 +171,7 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
         let mut released = Beside::replacing(d, &groups);
         for g in &groups {
             let Some(n) = d.node(*g).cloned() else { continue };
-            let members: Vec<Node> = n
+            let mut members: Vec<Node> = n
                 .children()
                 .into_iter()
                 .flatten()
@@ -177,6 +181,7 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
                     c
                 })
                 .collect();
+            n.give_text_wrap(&mut members);
             out.extend(members.iter().map(|c| c.id));
             released.put(d, *g, members)?;
         }
@@ -423,29 +428,39 @@ fn without_areas(n: &mut Node) {
 
 /// Whether Intertwine group `g` has nothing of its own that changes how its members are drawn:
 /// it is visible and unlocked, with full opacity, normal blending, no appearance and no extras
-/// (an opacity mask among them).
+/// (an opacity mask among them) but text wrap options, which its members can take.
 fn bare(g: &Node) -> bool {
     let plain = Node::new(g.id, NodeKind::Intertwine { children: vec![] });
+    let mut extras = g.extras().clone();
+    extras.wrap = None;
     (g.visible, g.locked, g.opacity, g.blend, g.isolate, g.knockout, g.knockout_shape)
         == (plain.visible, plain.locked, plain.opacity, plain.blend, plain.isolate, plain.knockout, plain.knockout_shape)
         && g.appearance == plain.appearance
-        && *g.extras() == *plain.extras()
+        && extras == *plain.extras()
 }
 
 /// After objects moved in the Layers panel: each of `placed` (the objects now in place, each with
 /// the container it came from, None for a copy) that is not in the container it came from loses
 /// the areas it was drawn over other members in, so it joins an Intertwine group at no tier and
-/// leaves one as ordinary art. Then each of `left` (the Intertwine groups objects came from) that
-/// has fewer than two members is taken apart: its one member goes in its place without areas, and
-/// an empty one is removed. A group with one member and something of its own ([`bare`]) becomes a
-/// plain group of that member instead, keeping its id and all it has but its visible Pathfinder
-/// effects, which do nothing on an Intertwine group. The other members keep their areas.
+/// leaves one as ordinary art. One that left a live object or compound path has its text wrap options
+/// ([`super::textwrap::wrap_to_take_along`]). Then each of `left` (the Intertwine groups objects came
+/// from) that has fewer than two members is taken apart: its one member goes in its place without
+/// areas and with the group's text wrap options, and an empty one is removed. A group with one member
+/// and something of its own ([`bare`]) becomes a plain group of that member instead, keeping its id
+/// and all it has but its visible Pathfinder effects, which do nothing on an Intertwine group. The
+/// other members keep their areas.
 pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>)], left: &[NodeId]) -> Result<()> {
     for (id, from) in placed {
         if d.node(*id).is_some_and(|n| n.extras().intertwine.is_some() || !n.extras().intertwine_tiers.is_empty())
             && from.is_none_or(|f| d.parent_of(*id) != Some(f))
         {
             without_areas(d.node_mut(*id).ok_or(EngineError::NoNode(*id))?);
+        }
+        if let Some(from) = *from
+            && d.parent_of(*id) != Some(from)
+            && let Some(wrap) = super::textwrap::wrap_to_take_along(d, *id, from)
+        {
+            d.node_mut(*id).ok_or(EngineError::NoNode(*id))?.extras_mut().wrap = Some(wrap);
         }
     }
     let lone: Vec<NodeId> =
@@ -470,7 +485,7 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>
     let mut apart = Beside::replacing(d, &lone);
     for g in &lone {
         let Some(n) = d.node(*g) else { continue };
-        let members: Vec<Node> = n
+        let mut members: Vec<Node> = n
             .children()
             .into_iter()
             .flatten()
@@ -480,6 +495,7 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>
                 c
             })
             .collect();
+        n.give_text_wrap(&mut members);
         apart.put(d, *g, members)?;
     }
     apart.finish(d)

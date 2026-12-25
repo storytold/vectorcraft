@@ -50,10 +50,22 @@ fn make_live(d: &mut Document, sel: &mut Selection, roots: &[NodeId]) -> Result<
     let gid = d.alloc_id();
     let mut g = Node::group(gid, children);
     g.name = Some(LIVE_PAINT_NAME.into());
+    gather_text_wrap(&mut g);
     d.keep_template_sources(roots, |d| replace_roots(d, roots, vec![g]))?;
     crate::cmd::intertwine::check_placed(d, &[gid], "livePaint.make")?;
     sel.set([gid]);
     Ok((gid, nf, ne))
+}
+
+/// Move the text wrap options that the paths in the sources group of new Live Paint group `g` all have
+/// to `g` ([`Node::move_text_wrap`]): the sources group is hidden, so area type does not wrap around
+/// what it holds.
+fn gather_text_wrap(g: &mut Node) {
+    let units = vectorcraft_doc::text::wrap_outline_units(g);
+    let Some(id) = b::sources(g).map(|s| s.id) else { return };
+    let sources = g.children_mut().into_iter().flatten().find(|c| c.id == id).and_then(|c| Arc::make_mut(c).children_mut());
+    let wrap = sources.and_then(|paths| Node::move_text_wrap(units, paths));
+    g.extras_mut().wrap = wrap;
 }
 
 /// The children of Live Paint group `g` besides its sources group ([`b::sources`]) and its faces and
@@ -65,6 +77,15 @@ fn others_in(g: &Node) -> impl Iterator<Item = &Arc<Node>> {
         .into_iter()
         .flatten()
         .filter(move |c| Some(c.id) != src && !(c.path_data().is_some() && matches!(c.name.as_deref(), Some(FACE_NAME | EDGE_NAME))))
+}
+
+/// The source paths of Live Paint group `g` and the objects drawn in it besides its parts
+/// ([`others_in`]), with the group's text wrap options ([`Node::text_wrap_to_give`]).
+fn released_parts(g: &Node) -> (Vec<Arc<Node>>, Vec<Arc<Node>>) {
+    let paths = source_nodes(g);
+    let wrap = g.text_wrap_to_give(paths.iter().chain(others_in(g)).map(Arc::as_ref));
+    let take = |c: &Arc<Node>| Node::with_text_wrap(c, wrap);
+    (paths.iter().map(take).collect(), others_in(g).map(take).collect())
 }
 
 /// Make `parts` (a sources group, faces and edges made again) the children of Live Paint group `g`,
@@ -216,9 +237,12 @@ fn merge_live(d: &mut Document, sel: &mut Selection, roots: &[NodeId], keep_empt
     for r in roots {
         if *r != target {
             let n = d.node(*r).ok_or(EngineError::NoNode(*r))?;
-            sources.extend(source_nodes(n));
             if is_live_paint(n) {
-                others.extend(others_in(n).cloned());
+                let (paths, drawn) = released_parts(n);
+                sources.extend(paths);
+                others.extend(drawn);
+            } else {
+                sources.extend(source_nodes(n));
             }
         }
     }
@@ -562,7 +586,8 @@ pub(super) fn lp_release(s: &mut Session, p: &Value) -> Result<Value> {
         for g in &targets {
             let n = d.node(*g).cloned().ok_or(EngineError::NoNode(*g))?;
             // The objects drawn in the group besides its parts are released in front of its paths.
-            let srcs: Vec<Node> = source_nodes(&n).iter().chain(others_in(&n)).map(|c| (**c).clone()).collect();
+            let (paths, drawn) = released_parts(&n);
+            let srcs: Vec<Node> = paths.into_iter().chain(drawn).map(Arc::unwrap_or_clone).collect();
             out.extend(srcs.iter().map(|c| c.id));
             released.put(d, *g, srcs)?;
         }

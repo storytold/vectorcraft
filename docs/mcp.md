@@ -22541,12 +22541,33 @@ The text wrap of an object stays on the art that Create Outlines, Outline Stroke
 to Symbol, Rasterize, Image Trace and its Release make of it, and on the type and strokes that Flatten Transparency
 outlines. The outermost object made has the options once. The image that Rasterize makes of several objects has no text
 wrap, and neither has the image of a group that has none itself, even with a wrap object in it. The art of a symbol
-instance with wrap objects of its own inside keeps those in place of the instance's options. Art whose outline has more
-than 20,000 anchors and subpaths, and more than the object had, does not have the object's options; a symbol's art that
+instance with wrap objects inside that do not share options keeps those in place of the instance's. Art whose outline
+has more than 20,000 anchors and subpaths, and more than the object had, does not have the object's options; a symbol's art that
 large keeps the options it has in the symbol. An Image Trace object that large leaves them on its hidden image, so
 Release gives them back, tracing again gives them to a smaller result, and Expand drops them. `object.textWrap.make`,
 `object.textWrap.options` and `object.textWrap.release` on an Image Trace object take them off that image. These rules
 are VectorCraft's own.
+
+An envelope, blend, Repeat, Repeater, Intertwine group, Live Paint group or compound path made of wrap objects takes
+their text wrap options when every shown object it is made of has the same ones, and area type wraps around it instead
+of them. When the options differ, or one of the objects has none, the new object has no text wrap and the objects in it
+keep theirs. Release gives the object's options to every shown object it gives back, with any change made to them since;
+when it has none, those objects have the ones they kept. `object.textWrap.release` on an object that has a text wrap
+takes the options off the objects in it too. An object moved out of it in the Layers panel, or copied out of it, has its
+options. The path on top in Make with Top Object, the boundary of a Repeater, the envelope's own shape and a blend's
+spine do not take part. A blend or Live Paint group that takes more objects keeps its own options. Release Compound
+Shape, and Release All Containers on a compound path, give the options to the members in the same way.
+
+The result of a Pathfinder command or Expand Compound Shape, and the instance that replaces the art of a new, duplicated
+or redefined symbol, have the options that all the objects they are made of have, or else none. The symbol's art keeps
+its options. Break Link to Symbol gives objects of the art that share options the instance's, and leaves them theirs
+when the instance has none. These commands and Make Compound Path also look in groups that have no text wrap of their
+own.
+
+The limit of 20,000 anchors and subpaths applies here too. When the outline of the new live object or compound path, or
+those of the objects in it together, is over the limit and larger than the other, the options stay on the objects in it.
+Release gives none to objects that large, and a Pathfinder result, expanded compound shape or instance that large has
+none. These rules are VectorCraft's own.
 
 ### Vertical alignment
 

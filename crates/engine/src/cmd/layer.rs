@@ -1140,7 +1140,15 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
                 for id in &ids {
                     let n = d.node(*id).cloned().ok_or(EngineError::NoNode(*id))?;
                     // A copied layer's ruler guides are copied with it.
-                    nodes.push(Arc::new(d.reid(&n)));
+                    let mut n = d.reid(&n);
+                    // A copy outside the live object or compound path the row is in has its text wrap.
+                    let from = d.parent_of(*id);
+                    if from != parent
+                        && let Some(wrap) = from.and_then(|from| super::textwrap::wrap_to_take_along(d, *id, from))
+                    {
+                        n.extras_mut().wrap = Some(wrap);
+                    }
+                    nodes.push(Arc::new(n));
                 }
                 nodes
             } else {

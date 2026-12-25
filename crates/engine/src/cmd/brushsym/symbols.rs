@@ -385,16 +385,19 @@ pub(crate) fn set_symbol(d: &mut Document, name: &str, art: &Node) -> std::resul
     Ok(())
 }
 
-/// Replace the root nodes `ids` with one instance of `name` (art already stored). Returns the id.
+/// Replace the root nodes `ids` with one instance of `name` (art already stored), which has the text
+/// wrap options they share ([`Node::take_shared_text_wrap`]). Returns the id.
 fn replace_with_instance(d: &mut Document, ids: &[NodeId], name: &str, xf: Affine) -> Result<NodeId> {
     let top = *ids.last().ok_or_else(|| EngineError::Other("nothing selected".into()))?;
+    let id = d.alloc_id();
+    let mut instance = Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf });
+    let replaced: Vec<&Node> = ids.iter().filter_map(|id| d.node(*id)).collect();
+    instance.take_shared_text_wrap(&replaced);
     if separate(d, ids) {
-        let id = d.alloc_id();
-        return Ok(d.wrap(ids, |_| Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf }))?);
+        return Ok(d.wrap(ids, |_| instance)?);
     }
     let (par, idx, _) = d.position(top).ok_or(EngineError::NoNode(top))?;
-    let id = d.alloc_id();
-    d.insert(par, idx + 1, Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf }))?;
+    d.insert(par, idx + 1, instance)?;
     for r in ids {
         d.remove(*r)?;
     }
@@ -677,8 +680,15 @@ fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
 }
 
 /// Give `art`, which [`expanded_instance`] made of `inst`, the text wrap options of `inst`
-/// ([`Node::take_text_wrap`]). Art too large for them keeps the options the symbol's art has.
+/// ([`Node::take_text_wrap`]). Art too large for them keeps the options the symbol's art has. When the
+/// art is a group whose objects share text wrap options, these objects take the instance's instead
+/// ([`Node::replace_shared_text_wrap`]).
 fn take_instance_wrap(art: &mut Node, inst: &Node) {
+    if let Some(wrap) = inst.extras().wrap
+        && art.replace_shared_text_wrap(wrap)
+    {
+        return;
+    }
     let own = art.extras().wrap;
     art.take_text_wrap(inst);
     if own.is_some() && art.extras().wrap.is_none() {

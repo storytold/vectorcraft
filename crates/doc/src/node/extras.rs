@@ -4,6 +4,7 @@ use super::live_shape::LiveShape;
 use super::opacity::OpacityMask;
 use super::{Node, NodeId, PathData};
 use craft_geom::{Affine, Point, Rect};
+use std::sync::Arc;
 
 /// The clipping child and separated paint excluded from its parent's geometry effects.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -480,6 +481,122 @@ impl Node {
         self.extras_mut().wrap = from.extras().wrap.filter(|_| !too_large);
     }
 
+    /// Move the text wrap options that the shown objects in this live object or compound path all
+    /// have to the object itself, so area type wraps around it and they are in the document once
+    /// ([`Self::move_text_wrap`]). The boundary of a Repeater does not count. Nothing changes when
+    /// the object has options already.
+    pub fn gather_text_wrap(&mut self) {
+        if self.extras().wrap.is_some() {
+            return;
+        }
+        let units = crate::text::wrap_outline_units(self);
+        let boundary = usize::from(self.repeater_boundary().is_some());
+        let Some(children) = self.children_mut() else { return };
+        let sources = children.len().saturating_sub(boundary);
+        let wrap = Self::move_text_wrap(units, &mut children[..sources]);
+        self.extras_mut().wrap = wrap;
+    }
+
+    /// Take the text wrap options that the shown objects of `sources` all have off them, for the
+    /// object made of them, whose outline is `units` large ([`crate::text::wrap_outline_units`]).
+    /// `None`, with `sources` as they are, when the options differ, when one has none, or when either
+    /// the new object or the sources together have an outline that is over
+    /// [`crate::text::MAX_TAKEN_WRAP`] and larger than the other's. The options of what a group
+    /// holds do not count as the group's.
+    pub fn move_text_wrap(units: usize, sources: &mut [Arc<Node>]) -> Option<crate::TextWrap> {
+        let wrap = same_text_wrap(sources.iter().filter(|n| n.visible).map(|n| n.extras().wrap))?;
+        let all = shown_outline_units(sources.iter().map(Arc::as_ref));
+        if !wrap_fits(units, all) || !wrap_fits(all, units) {
+            return None;
+        }
+        for n in sources.iter_mut().filter(|n| n.visible) {
+            Arc::make_mut(n).extras_mut().wrap = None;
+        }
+        Some(wrap)
+    }
+
+    /// The text wrap options this object gives each shown object of `objects`, which take its place:
+    /// its own, unless their outlines together are over [`crate::text::MAX_TAKEN_WRAP`] and larger
+    /// than its own.
+    pub fn text_wrap_to_give<'a>(&self, objects: impl IntoIterator<Item = &'a Node>) -> Option<crate::TextWrap> {
+        let wrap = self.extras().wrap?;
+        wrap_fits(shown_outline_units(objects), crate::text::wrap_outline_units(self)).then_some(wrap)
+    }
+
+    /// `n` with the text wrap options `wrap` when there are some and it is shown, else as it is.
+    pub fn with_text_wrap(n: &Arc<Node>, wrap: Option<crate::TextWrap>) -> Arc<Node> {
+        let mut n = Arc::clone(n);
+        if wrap.is_some() && n.visible {
+            Arc::make_mut(&mut n).extras_mut().wrap = wrap;
+        }
+        n
+    }
+
+    /// Give the shown objects of `objects`, which take the place of this live object, compound path
+    /// or compound shape, its text wrap options ([`Self::text_wrap_to_give`]). They keep their own
+    /// when it has none to give. The boundary of a Repeater gets none.
+    pub fn give_text_wrap(&self, objects: &mut [Node]) {
+        let boundary = self.repeater_boundary();
+        let takes = |n: &Node| n.visible && Some(n.id) != boundary;
+        if let Some(wrap) = self.text_wrap_to_give(objects.iter().filter(|n| takes(n))) {
+            for n in objects.iter_mut().filter(|n| takes(n)) {
+                n.extras_mut().wrap = Some(wrap);
+            }
+        }
+    }
+
+    /// Give this object, the one result of combining `sources`, the text wrap options they share. A
+    /// source without options of its own that is a group counts with those its shown members share.
+    /// Nothing changes when the options differ, when a shown source has none, or when the outline
+    /// of this object is over [`crate::text::MAX_TAKEN_WRAP`] and larger than those of the sources
+    /// together.
+    pub fn take_shared_text_wrap(&mut self, sources: &[&Node]) {
+        let shared = same_text_wrap(sources.iter().filter(|n| n.visible).map(|n| n.found_text_wrap()));
+        if shared.is_some() && wrap_fits(crate::text::wrap_outline_units(self), shown_outline_units(sources.iter().copied())) {
+            self.extras_mut().wrap = shared;
+        }
+    }
+
+    /// The text wrap options of this object, else those that the shown members of a group share. The
+    /// clipping path of a clip group does not count.
+    fn found_text_wrap(&self) -> Option<crate::TextWrap> {
+        self.extras().wrap.or_else(|| match &self.kind {
+            NodeKind::Group { children, .. } => {
+                same_text_wrap(children.iter().filter(|c| c.visible && !c.is_clipping_path()).map(|c| c.found_text_wrap()))
+            }
+            _ => None,
+        })
+    }
+
+    /// Replace the text wrap options that the shown members of this group, which has none itself, share
+    /// ([`Self::take_shared_text_wrap`]) by `wrap`. Returns whether they share some.
+    pub fn replace_shared_text_wrap(&mut self, wrap: crate::TextWrap) -> bool {
+        let shared = self.extras().wrap.is_none() && self.found_text_wrap().is_some();
+        if shared {
+            self.set_found_text_wrap(wrap);
+        }
+        shared
+    }
+
+    /// Set the options that [`Self::found_text_wrap`] finds to `wrap`.
+    fn set_found_text_wrap(&mut self, wrap: crate::TextWrap) {
+        if self.extras().wrap.is_some() {
+            self.extras_mut().wrap = Some(wrap);
+        } else if let NodeKind::Group { children, .. } = &mut self.kind {
+            for c in children.iter_mut().filter(|c| c.visible && !c.is_clipping_path()) {
+                Arc::make_mut(c).set_found_text_wrap(wrap);
+            }
+        }
+    }
+
+    /// The id of a Repeater's boundary.
+    pub fn repeater_boundary(&self) -> Option<NodeId> {
+        match &self.kind {
+            NodeKind::Repeat(spec) => spec.boundary().map(|b| b.id),
+            _ => None,
+        }
+    }
+
     /// Does this object or anything in it have text wrap options?
     fn holds_text_wrap(&self) -> bool {
         self.extras().wrap.is_some() || self.children().into_iter().flatten().any(|c| c.holds_text_wrap())
@@ -491,7 +608,7 @@ impl Node {
             self.extras_mut().wrap = None;
         }
         for c in self.children_mut().into_iter().flatten() {
-            std::sync::Arc::make_mut(c).clear_text_wrap();
+            Arc::make_mut(c).clear_text_wrap();
         }
     }
 
@@ -545,6 +662,24 @@ impl Node {
     pub(crate) fn extras_box(&self) -> Option<&NodeExtras> {
         self.extras.0.as_deref()
     }
+}
+
+/// The text wrap options that all of `wraps` are, when there is one and none is missing.
+fn same_text_wrap(mut wraps: impl Iterator<Item = Option<crate::TextWrap>>) -> Option<crate::TextWrap> {
+    let first = wraps.next().flatten()?;
+    wraps.all(|w| w == Some(first)).then_some(first)
+}
+
+/// The anchors and subpaths of the outlines type would wrap around with each shown object of
+/// `objects` a wrap object ([`crate::text::wrap_outline_units`]).
+fn shown_outline_units<'a>(objects: impl IntoIterator<Item = &'a Node>) -> usize {
+    objects.into_iter().filter(|n| n.visible).fold(0, |all, n| all.saturating_add(crate::text::wrap_outline_units(n)))
+}
+
+/// May an outline of `units` take the text wrap of one of `from`: it is within
+/// [`crate::text::MAX_TAKEN_WRAP`], or no larger than that one.
+fn wrap_fits(units: usize, from: usize) -> bool {
+    units <= crate::text::MAX_TAKEN_WRAP || units <= from
 }
 
 /// [`Node::extras_mut`]: the node's extras while they change.
