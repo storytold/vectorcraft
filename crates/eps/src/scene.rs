@@ -2013,9 +2013,10 @@ impl<'a> Scene<'a> {
     }
 
     /// The process color space a gradient's stops are written in, and its stops in it (midpoints
-    /// as stops of their own).
+    /// as stops of their own, black ink alone between two amounts of it).
     fn process_stops(&mut self, g: &vectorcraft_color::Gradient) -> (Space, RawStops) {
-        let stops = g.expanded_stops();
+        let black = g.with_black_midpoints();
+        let stops = black.as_ref().unwrap_or(g).expanded_stops();
         let space = if self.cmyk || stops.iter().any(|(_, c, _)| matches!(c, Color::Cmyk { .. })) {
             Space::Cmyk
         } else if stops.iter().all(|(_, c, _)| matches!(c, Color::Gray { .. })) {

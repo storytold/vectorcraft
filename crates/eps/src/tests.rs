@@ -1242,6 +1242,24 @@ fn a_pdf_gradient_between_two_spot_inks_is_a_device_n_shading() {
     assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{:?}", out.warnings);
 }
 
+/// The middle of a gradient between two amounts of black ink stays black ink alone when its
+/// midpoint is moved.
+#[test]
+fn a_moved_midpoint_between_blacks_uses_black_ink_alone() {
+    let k = |k| Color::cmyk(0.0, 0.0, 0.0, k);
+    for (a, b, ramps) in [
+        (Color::gray(0.0), Color::gray(1.0), ["/C0 [1] /C1 [0.5]", "/C0 [0.5] /C1 [0]"]),
+        (k(0.0), k(1.0), ["/C0 [0 0 0 0] /C1 [0 0 0 0.5]", "/C0 [0 0 0 0.5] /C1 [0 0 0 1]"]),
+    ] {
+        let d = spot_gradient_doc(vec![GradientStop { midpoint: 0.25, ..GradientStop::new(0.0, a) }, GradientStop::new(1.0, b)]);
+        let page = checked_page(&text(&export(&d, &opts(&d), None, None).unwrap()));
+        assert!(page.contains("/Bounds [0.25 ]"), "{a:?}: {page}");
+        for ramp in ramps {
+            assert!(page.contains(ramp), "{a:?}: no {ramp} in {page}");
+        }
+    }
+}
+
 /// A midpoint stored outside 0.01..=0.99 is written where the gradient draws it.
 #[test]
 fn spot_gradients_write_a_midpoint_out_of_range_where_it_is_drawn() {

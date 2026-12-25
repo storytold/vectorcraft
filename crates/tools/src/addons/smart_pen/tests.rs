@@ -1,5 +1,5 @@
 use super::*;
-use crate::testutil::{cx, paint};
+use crate::testutil::{cx, drawn_smart_guides, paint};
 use craft_geom::{PathData, SubPath};
 use vectorcraft_doc::{Appearance, Document, Node, Selection};
 
@@ -53,8 +53,11 @@ fn a_hover_on_an_anchor_labels_it_with_snap_to_pixel() {
     let mut t = SmartPenTool::default();
     for kind in [PointerKind::Move, PointerKind::Down] {
         t.pointer(&c, &ev(kind, 201.6, 100.1, NO));
-        let guides = t.snap.guides();
-        assert!(matches!(guides, [Overlay::Label { p, text, .. }] if *p == Point::new(200.0, 100.0) && text == "anchor"), "{kind:?}: {guides:?}");
+        let guides = drawn_smart_guides(&t, &c);
+        assert!(
+            matches!(&guides[..], [Overlay::Label { p, text, .. }] if *p == Point::new(200.0, 100.0) && text == "anchor"),
+            "{kind:?}: {guides:?}"
+        );
     }
 }
 
