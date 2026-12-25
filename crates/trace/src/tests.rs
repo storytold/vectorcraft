@@ -1554,10 +1554,18 @@ fn a_line_of_one_width_traces_the_same_with_variable_width() {
     // At a corner, a row or column of pixels runs along the other side.
     let square = soft(120, 120, |x, y| (35.3..=40.3).contains(&(x - 60.0).abs().max((y - 60.0).abs())));
     let bend = soft(110, 120, |x, y| (20.0..=80.0).contains(&x) && ((y - 60.0).abs() - (80.0 - x) * 2.0 / 3.0).abs() <= 3.0);
-    for img in [even, ring, square, bend] {
-        let res = trace(&img, &varying(12.0));
-        assert!(res.paths.iter().any(|p| p.stroke.is_some()) && res.paths.iter().all(|p| p.widths.is_empty()), "{:?}", res.paths);
-        assert_eq!(res, trace(&img, &TraceParams { variable_width: false, ..varying(12.0) }));
+    // A wide line cut at a slant, whose corners lie far from its middle, and a tight curl with round ends.
+    let wide = soft(300, 220, |x, y| (30.0..=270.0).contains(&x) && (y - 50.0 - (x - 30.0) * 0.5).abs() <= 20.0);
+    let curl = soft(100, 100, |x, y| {
+        let angle = (y - 50.0).atan2(x - 50.0).clamp(-2.4, 2.4);
+        (x - 50.0 - 14.0 * angle.cos()).hypot(y - 50.0 - 14.0 * angle.sin()) <= 2.5
+    });
+    for (what, img, most) in
+        [("even", even, 12.0), ("ring", ring, 12.0), ("square", square, 12.0), ("bend", bend, 12.0), ("wide", wide, 60.0), ("curl", curl, 12.0)]
+    {
+        let res = trace(&img, &varying(most));
+        assert!(res.paths.iter().any(|p| p.stroke.is_some()) && res.paths.iter().all(|p| p.widths.is_empty()), "{what}: {:?}", res.paths);
+        assert_eq!(res, trace(&img, &TraceParams { variable_width: false, ..varying(most) }), "{what}");
     }
 }
 

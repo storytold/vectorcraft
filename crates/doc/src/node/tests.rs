@@ -1753,6 +1753,48 @@ fn review6_clip_frame_paint_splits_once() {
     assert!(n.clip_paint().stroke.is_none());
 }
 
+/// The fills of a clipping path or of clipping type hold its strokes as hidden strokes only when an
+/// Outline Stroke effect takes its settings from them.
+#[test]
+fn the_fills_of_a_clipping_object_keep_the_strokes_that_outline_stroke_takes() {
+    let outline = || crate::Effect { id: "path.outlineStroke".into(), params: serde_json::json!({}), visible: true };
+    let look = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 8.0);
+    let plain = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
+    assert!(plain.clip_paint().fill.unwrap().appearance.stroke().is_none(), "no effect takes the stroke");
+    let mut on_path = plain.clone();
+    on_path.appearance.effects.push(outline());
+    let mut on_fill = plain;
+    on_fill.appearance.items[0].effects_mut().push(outline());
+    for (what, path) in [("the path", on_path), ("the fill", on_fill)] {
+        let fill = path.clip_paint().fill.unwrap();
+        let stroke = fill.appearance.stroke().unwrap();
+        assert_eq!((stroke.visible, stroke.width), (false, 8.0), "{what}");
+        let again = fill.clip_paint();
+        assert!(again.stroke.is_none(), "{what}: the hidden stroke paints nothing");
+        assert_eq!(again.fill.unwrap(), fill, "{what}: the fills of the fills");
+    }
+
+    let mut t = crate::TextObject::point(Point::ZERO, "H", crate::CharStyle::default());
+    t.runs[0].style.stroke_width = 4.0;
+    t.runs.push(t.runs[0].clone());
+    t.runs[0].style.stroke = Paint::solid(Color::BLACK);
+    let weights = |n: &Node| {
+        let NodeKind::Text(t) = &n.kind else { panic!("expected text") };
+        assert!(t.runs.iter().all(|r| r.style.stroke.is_none()), "the fills paint no stroke");
+        t.runs.iter().map(|r| r.style.stroke_width).collect::<Vec<_>>()
+    };
+    let mut text = Node::new(NodeId(2), NodeKind::Text(Box::new(t)));
+    assert!(!text.clip_paint().fill.unwrap().extras().hidden_text_strokes);
+    text.appearance.effects.push(outline());
+    let fill = text.clip_paint().fill.unwrap();
+    assert!(fill.extras().hidden_text_strokes);
+    assert_eq!(weights(&fill), [4.0, 0.0], "only the first run has a stroke");
+    assert_eq!(fill.clip_paint().fill.unwrap(), fill, "the fills of the fills");
+    let NodeKind::Text(t) = &mut text.kind else { panic!("expected text") };
+    t.xf = Affine::scale_non_uniform(1.0, 2.0);
+    assert!(!text.clip_paint().fill.unwrap().extras().hidden_text_strokes, "type placed unevenly");
+}
+
 /// The groups made of type's frame, as a clipping path's background and apart from the characters,
 /// carry the type's effects but for its visible Pathfinder effects, which do nothing on type without
 /// 3D faces.
