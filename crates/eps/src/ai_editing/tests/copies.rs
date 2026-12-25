@@ -378,6 +378,32 @@ fn an_instance_too_deep_to_draw_is_left_out_with_a_warning() {
     assert_eq!(written(99), (0, true));
 }
 
+/// An instance with rounded corners linked to a graphic style whose long name doesn't fit is written as
+/// its rounded art without the style, with the limit's warning.
+#[test]
+fn an_instance_whose_styles_name_does_not_fit_is_written_without_the_style() {
+    // GUARDS: the instance was left out, though its art fits.
+    let mut doc = Document::new(400.0, 100.0);
+    let leaf = polygon(&mut doc, 4);
+    add_symbol(&mut doc, "Leaf", leaf);
+    let rounded = fx("stylize.roundCorners", serde_json::json!({"radius": 3.0}));
+    let mut n = with_effects(instance(&mut doc, "Leaf", Affine::translate((50.0, 0.0))), &[rounded]);
+    let mut style = vectorcraft_doc::GraphicStyle::new("S".repeat(writer::SHORT_TEXT + 100), (*n.appearance).clone());
+    style.id = 40;
+    doc.graphic_styles.push(style);
+    n.extras_mut().graphic_style = Some(40);
+    put(&mut doc, n);
+    // The instances and the paths written, and whether the limit's warning is given.
+    let written = |limit: usize| {
+        let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+        let found = leaves(&out);
+        let live = found.iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count();
+        (live, found.iter().filter(|n| n.path_data().is_some()).count(), out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
+    };
+    assert_eq!(written(writer::MAX_COPIED_ANCHORS), (1, 0, false));
+    assert_eq!(written(99), (0, 1, true));
+}
+
 /// The limit holds 400 copies of a path of 10,000 anchors and 40 of one of 100,000, and 300 copies of
 /// a path of 500 anchors are all written.
 #[test]

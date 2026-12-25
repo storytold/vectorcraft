@@ -1180,7 +1180,7 @@ impl WarpedType {
             }
             let group = grouped.get(&one.slot).copied().filter(|g| doc.parent_of(id) == Some(*g));
             let Ok(look) = doc.remove(one.look) else { continue };
-            if shown.contains(&one.look) && shown.contains(&id) {
+            if look.opacity > 0.0 && shown.contains(&one.look) && shown.contains(&id) {
                 restyled.extend(shown_bounds(&look, None).and_then(|b| ClipBoxes::new(doc).cut(&doc.index_path(id)?, b)));
             }
             let Some(text) = doc.node_mut(id) else { continue };
@@ -1400,10 +1400,11 @@ fn put_type(n: &mut Node, texts: &HashMap<NodeId, Node>) {
 }
 
 /// The visual box of what `n` draws when it shows, symbol instances measured by their art in `symbols`
-/// ([`Node::visual_bounds_with`]): the hidden members of groups, at any depth, add nothing to it.
+/// ([`Node::visual_bounds_with`]): the members of groups that are hidden or at 0% opacity, at any depth,
+/// add nothing to it.
 pub(crate) fn shown_bounds(n: &Node, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
     if let NodeKind::Group { clip: false, .. } = n.kind {
-        let shown = n.editing_children().iter().filter(|c| c.visible);
+        let shown = n.editing_children().iter().filter(|c| c.visible && c.opacity > 0.0);
         return n.visual_of_measured_members(shown.map(|c| (c.as_ref(), shown_bounds(c, symbols))), symbols);
     }
     match symbols {
@@ -1527,7 +1528,8 @@ impl<'a> ClipBoxes<'a> {
     }
 
     /// What the clipping objects round the object at `path` ([`Document::index_path`]) leave of
-    /// `bounds`: `None` when they leave nothing, or when a layer or group round it is hidden. One whose
+    /// `bounds`: `None` when they leave nothing, or when a layer or group round it is hidden or at 0%
+    /// opacity. One whose
     /// shape its box may not hold leaves all of it: one with live effects, type on a path, whose box is
     /// the path's, point type that isn't laid out, whose box is a guess, and anything but paths,
     /// compound paths, other type and groups of these.
@@ -1549,7 +1551,7 @@ impl<'a> ClipBoxes<'a> {
         let (mut members, mut left) = (self.doc.layers.as_slice(), bounds);
         for step in path.windows(2) {
             let &[outer, at] = step else { return None };
-            let outer = members.get(outer).filter(|n| n.visible)?;
+            let outer = members.get(outer).filter(|n| n.visible && n.opacity > 0.0)?;
             members = outer.children()?;
             let Some(clip) = members.first().filter(|_| at > 0 && outer.clips()) else { continue };
             let measured = self.clips.entry(Arc::as_ptr(clip)).or_insert_with(|| clip.clip_box(None).filter(|_| plain(clip)));

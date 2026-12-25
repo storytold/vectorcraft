@@ -12165,7 +12165,8 @@ fn a_styled_group_showing_an_instance_is_left_out_of_the_page_check() {
 }
 
 /// The box of a styled group's drawn look is left out of the comparison with the page only where the
-/// clipping group round it shows it, and not at all when the layer is hidden.
+/// clipping group round it shows it, and not at all when the layer is hidden or the group round it is
+/// at 0% opacity.
 #[test]
 fn the_box_of_a_drawn_look_is_what_shows_of_it() {
     let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
@@ -12183,6 +12184,31 @@ fn the_box_of_a_drawn_look_is_what_shows_of_it() {
     let r = on(&layer(&group).replacen("1 1 1 1", "0 1 1 1", 1));
     assert!(!r.doc.layers[0].visible);
     assert!(r.restyled.is_empty(), "{:?}", r.restyled);
+    // GUARDS: a look in a group at 0% opacity hid a difference of other art from the page check.
+    let r = on(&layer(&format!("0 Ae\nu\n{group}U\n1 0 0 2 0 Xy\n0 0 Xd\n6 () XW\n")));
+    let a = art(&r.doc);
+    assert_eq!(a.iter().map(|n| n.opacity).collect::<Vec<_>>(), [0.0], "{a:#?}");
+    assert!(r.restyled.is_empty(), "{:?}", r.restyled);
+}
+
+/// An object whose drawn look is at 0% opacity shows nothing: neither the box of its look nor, for a
+/// symbol instance, its symbol's art is left out of the comparison with the page.
+#[test]
+fn a_look_at_no_opacity_is_not_left_out_of_the_page_check() {
+    // GUARDS: a difference of other art in the box went unseen.
+    let head = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]) + &symbols(&symbol("Dot", &dot(), 5));
+    let square = |opacity: &str| styled_square("Shadow").replacen("U\n", &format!("U\n1 {opacity} 0 2 0 Xy\n6 () XW\n%_0 1 0 0 0 Xy\n"), 1);
+    let placed = |opacity: &str| styled_instance("Shadow", true).replacen("1 0.6 0", &format!("1 {opacity} 0"), 1);
+    let makes: [(&str, &dyn Fn(&str) -> String); 2] = [("square", &square), ("instance", &placed)];
+    for (what, make) in makes {
+        for (opacity, shows) in [("0.6", true), ("0", false)] {
+            let r = read_ok(&(head.clone() + &layer(&make(opacity))));
+            let a = art(&r.doc);
+            let [n] = a.as_slice() else { panic!("{what} at {opacity}: {a:#?}") };
+            assert_eq!((n.appearance.effects.len(), n.opacity > 0.0), (1, shows), "{what} at {opacity}: {n:#?}");
+            assert_eq!(!r.restyled.is_empty() || !r.restyled_instances.is_empty(), shows, "{what} at {opacity}");
+        }
+    }
 }
 
 /// A drawn look that stays, for want of its style, keeps the keys of a live blend in it, which the file
