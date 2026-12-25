@@ -6092,23 +6092,19 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
         AppearanceItem::Fill(_) => None,
     };
     let copied = crate::offset::offsets(item.effects().get(at.j + 1..).unwrap_or_default()) && crate::geometry_makes_copies(std::slice::from_ref(e));
-    let path = if copied { crate::offset::to_copy(path, rule) } else { path };
-    let ctx = GeomContext {
-        stroke,
-        rule,
-        seed: at.seed,
-        appearance: Some(appearance),
-        item: Some(index),
-        doc: at.doc,
-        stage: Some(at.stage),
-        clipping: false,
-        ran: None,
-    };
+    let outline = copied.then(|| crate::offset::to_copy(path.clone(), rule));
+    let source = outline.as_ref().unwrap_or(&path);
+    let ctx =
+        GeomContext { stroke, rule, seed: at.seed, appearance: Some(appearance), item: Some(index), doc: at.doc, stage: Some(at.stage), ran: None };
     let mut carry = crate::Carry::default();
     let out = charging_members(|| {
-        Some(crate::geometry::apply_geometry_carrying_within(std::slice::from_ref(e), &path, at.bounds, &ctx, room, Some(&mut carry)))
+        Some(crate::geometry::apply_geometry_carrying_within(std::slice::from_ref(e), source, at.bounds, &ctx, room, Some(&mut carry)))
     })?;
-    let out = if copied { crate::offset::united(out, rule) } else { out };
+    let out = match copied {
+        true if carry.skipped() => path,
+        true => crate::offset::united(out, rule),
+        false => out,
+    };
     let made = Budget::of(&out);
     // The fill's or stroke's gradient follows the effect as the object's does.
     if carry.moves(&leaf.appearance) {

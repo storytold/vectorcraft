@@ -295,10 +295,14 @@ fn a_clip_group_with_a_fill_or_stroke_of_its_own_clips_as_the_canvas_does() {
         }
     }
     // The middle of the ring, which its copy 60 pt to the right doesn't reach, stays outside the clip,
-    // also when the ring has a stroke.
+    // also when the ring has a stroke, with an Offset Path of its own or without.
     let mut painted = ring(vec![], vec![copies()]);
     painted.appearance.items.push(items[1].clone());
-    for clip in [&clips[2].1, &painted] {
+    let mut grown = painted.clone();
+    grown.appearance.items[0].effects_mut().push(fx("path.offsetPath", json!({"offset": 2})));
+    let mut marked = grown.clone();
+    marked.set_clipping_path(true);
+    for clip in [&clips[2].1, &painted, &grown, &marked] {
         let mut d = Document::new(400.0, 400.0);
         let layer = d.layers[0].id;
         d.insert(Some(layer), 0, clip_group(1, clip.clone())).unwrap();

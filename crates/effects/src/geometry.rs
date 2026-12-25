@@ -40,8 +40,6 @@ pub struct GeomContext<'a> {
     /// ([`vectorcraft_plugins::deferred`]). When `None`, it is the object `seed` names, `item` and
     /// the effect's index in the list being applied.
     pub stage: Option<vectorcraft_plugins::deferred::Stage>,
-    /// Whether the object is a clipping path: its own effects then make the region it clips to.
-    pub clipping: bool,
     /// For the effects of a fill or stroke, what the object's own Transform effects that ran do to
     /// its raster effects, once the pass left one of them out ([`Self::after`]). `None`: they all ran.
     pub ran: Option<craft_geom::Affine>,
@@ -61,9 +59,7 @@ impl<'a> GeomContext<'a> {
             _ => FillRule::NonZero,
         };
         let stroke = n.appearance.stroke().filter(|s| !s.paint.is_none() && s.width > 0.0);
-        let clipping =
-            n.is_clipping_path() || matches!(&n.kind, NodeKind::Compound { children, .. } if children.iter().any(|c| c.is_clipping_path()));
-        Self { stroke, rule, seed: n.id.0, appearance: Some(&n.appearance), item: None, doc: None, stage: None, clipping, ran: None }
+        Self { stroke, rule, seed: n.id.0, appearance: Some(&n.appearance), item: None, doc: None, stage: None, ran: None }
     }
 
     /// The context of the effects on the object's fills and strokes, once `carry`'s pass applied
@@ -526,14 +522,14 @@ pub(crate) fn chain(
     // `effects` with the Transform effects left out so far hidden: a later one's reference point
     // counts the raster effects as they are then drawn.
     let mut ran = Cow::Borrowed(effects);
-    // Whether the object's path is a region that something takes: then its own effects make that region,
-    // whatever effects its fills and strokes have.
-    let region = ctx.clipping || crate::reshape::PathShapes::on();
+    // Whether a clip, a compound shape or a Pathfinder operation takes the object's path: then its own
+    // effects make that path, whatever effects its fills and strokes have.
+    let region = crate::reshape::PathShapes::on();
     // Whether an Offset Path comes after all of these: on a fill or stroke, when they are the object's
     // effects, or on a group around the object.
     let on_item = |a: &Appearance| a.items.iter().any(|i| crate::paints(i) && crate::offset::offsets(crate::bake::item_effects(i)));
     let offset_later = crate::raster::LaterGroups::offsets() || (ctx.item.is_none() && !region && ctx.appearance.is_some_and(on_item));
-    // The copies in such a region are then not put together: the non-zero rule covers them all.
+    // Its copies are then not put together, and the non-zero rule covers them all.
     let copies = region && ctx.item.and(ctx.appearance).is_some_and(|a| crate::geometry_makes_copies(&a.effects));
     let last_offset = fx.iter().rposition(|e| e.id == "path.offsetPath");
     for (at, e) in fx.into_iter().enumerate() {
@@ -551,13 +547,12 @@ pub(crate) fn chain(
         let copied = (offset_later || last_offset.is_some_and(|offset| at < offset))
             && e.id == "distort.transform"
             && distort::transform_map(b, &p, ctx.seed).1 > 0;
-        if copied {
-            cur = crate::offset::to_copy(cur, ctx.rule);
-        }
+        let outline = copied.then(|| crate::offset::to_copy(cur.clone(), ctx.rule));
+        let source = outline.as_ref().unwrap_or(&cur);
         let ctx = GeomContext { rule: if copies && e.id == "path.offsetPath" { FillRule::NonZero } else { ctx.rule }, ..*ctx };
         let next = match (showing.as_mut(), vectorcraft_plugins::effect::plugin_id(&e.id)) {
             (Some((out, _)), Some(plugin)) => {
-                let ran = vectorcraft_plugins::effect::cached(plugin, &p, &cur, b, ctx.rule, ctx.paints())?;
+                let ran = vectorcraft_plugins::effect::cached(plugin, &p, source, b, ctx.rule, ctx.paints())?;
                 // Kept as `apply_one` keeps a plug-in's geometry: only when it fits. The overlay goes
                 // with it, so that the canvas shows nothing for geometry drawing left out.
                 if limit.fits(Budget::of(&ran.path)) {
@@ -568,9 +563,9 @@ pub(crate) fn chain(
                 }
             }
             (Some((_, steps)), None) => {
-                steps.made((ctx.item, at), (&cur, ctx.rule, b, limit), || apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit, false))
+                steps.made((ctx.item, at), (source, ctx.rule, b, limit), || apply_one(&e.id, &p, source, b, &ctx.at(effects, e), limit, false))
             }
-            (None, _) => apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit, false),
+            (None, _) => apply_one(&e.id, &p, source, b, &ctx.at(effects, e), limit, false),
         };
         if let Some(next) = next {
             let next = if copied { crate::offset::united(next, ctx.rule) } else { next };

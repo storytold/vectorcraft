@@ -7,7 +7,7 @@ use craft_pathops::Join;
 use kurbo::{BezPath, Point, Shape};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Effect, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeId, NodeKind, StrokeLayer};
 
 use super::{close, fx};
 use crate::{GeomContext, apply_geometry_with, offset_filled};
@@ -111,7 +111,8 @@ fn a_path_whose_outline_is_too_complex_to_offset_is_offset_as_it_is() {
 
 /// `d` filled by the even-odd rule, with a stroke of its own alone.
 fn stroked(d: &str) -> Node {
-    let mut n = Node::path(NodeId(2), path(d), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 1.0));
+    let mut n = Node::path(NodeId(2), path(d), Appearance { items: vec![stroke], ..Appearance::default() });
     let NodeKind::Path { rule, .. } = &mut n.kind else { panic!("a path") };
     *rule = FillRule::EvenOdd;
     n
@@ -129,9 +130,9 @@ fn overlapping_transform_copies_are_offset_together() {
             "the object" => n.appearance.effects = vec![copy, offset.clone()],
             "the object and its stroke" => {
                 n.appearance.effects = vec![copy];
-                n.appearance.items[1].effects_mut().push(offset.clone());
+                n.appearance.items[0].effects_mut().push(offset.clone());
             }
-            "its stroke" => *n.appearance.items[1].effects_mut() = vec![copy, offset.clone()],
+            "its stroke" => *n.appearance.items[0].effects_mut() = vec![copy, offset.clone()],
             "the object and its group" => {
                 n.appearance.effects = vec![copy];
                 group.appearance.effects = vec![offset.clone()];
