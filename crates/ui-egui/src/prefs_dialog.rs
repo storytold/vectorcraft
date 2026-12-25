@@ -490,6 +490,15 @@ pub(crate) fn cancel(app: &mut VectorcraftApp) {
     }
 }
 
+/// Shows `value`, which a command just saved as the preference `key`, in the row of the open window. A row the user
+/// has edited there keeps the edit.
+pub(crate) fn show_saved(app: &mut VectorcraftApp, key: &str, value: &Value) {
+    if let Some(w) = app.prefs.as_mut() {
+        w.read_external(key, value);
+        w.sync_strings();
+    }
+}
+
 /// Whether the window is open.
 pub(crate) fn is_open(app: &VectorcraftApp) -> bool {
     app.prefs.is_some()

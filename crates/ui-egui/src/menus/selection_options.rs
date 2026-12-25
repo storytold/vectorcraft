@@ -134,11 +134,13 @@ pub(super) fn run(app: &mut VectorcraftApp, option: &SelectionOption, params: &V
     }
     let prefs = &app.session.prefs;
     let (key, value) = match option.setting {
-        Setting::Rule { value, .. } if prefs.marquee_selection == value => return Ok(json!(value)),
         Setting::Rule { value, .. } => (BOX_RULE, json!(value)),
         Setting::Switch { key, on } => (key, json!(!on(prefs))),
     };
-    app.run("prefs.set", json!({ "key": key, "value": value }))?;
-    crate::prefs_dialog::snapshot(app);
+    if key != BOX_RULE || value != prefs.marquee_selection.as_str() {
+        app.run("prefs.set", json!({ "key": key, "value": value }))?;
+        crate::prefs_dialog::snapshot(app);
+    }
+    crate::prefs_dialog::show_saved(app, key, &value);
     Ok(value)
 }

@@ -402,6 +402,28 @@ mod slot_tests {
         }
     }
 
+    /// The interface language changes the Control slot's version, with a document open and with none, so the bar's
+    /// labels are drawn again.
+    #[test]
+    fn the_control_slot_reads_the_interface_language() {
+        use crate::i18n::{Lang, LangExt as _, in_language};
+
+        let german = Lang::from_code("de").expect("German is bundled");
+        for document in [false, true] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            if document {
+                app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            }
+            app.select_tool("selection");
+            let mut panel = Panel::new(app, draw);
+            panel.frame();
+            let version = |lang| in_language(lang, || control_version(&panel.app(), panel.ctx()).expect("the bar has a version"));
+            let english = version(Lang::EN);
+            assert_eq!(version(Lang::EN), english, "document open: {document}, nothing changed");
+            assert_ne!(version(german), english, "document open: {document}");
+        }
+    }
+
     /// Unchanged shell slots replay, and their actual pixels match fresh callbacks in the same scope.
     #[test]
     fn versioned_shell_slots_preserve_pixels_and_refresh_visible_settings() {

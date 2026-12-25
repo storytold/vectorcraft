@@ -766,7 +766,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
     let placement = control_bar_placement(&app.ui);
     let groups = &app.ui.control_bar_hidden_groups;
     let Some(st) = app.session.active() else {
-        return Some(inputs::generation(ctx, "control-empty-slot", (placement, groups.clone())));
+        return Some(inputs::generation(ctx, "control-empty-slot", (placement, groups.clone(), crate::i18n::current())));
     };
     let session = &app.session;
     let tool = session.tool_id();
@@ -811,7 +811,12 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
             inputs::editing(app, ctx),
             inputs::alignment(app),
             inputs::transform(app),
-            (SnapChecks::of(app), crate::menus::selection_options::states(&session.prefs), crate::icons::ToolIcons::of(&session.prefs)),
+            (
+                SnapChecks::of(app),
+                crate::menus::selection_options::states(&session.prefs),
+                crate::icons::ToolIcons::of(&session.prefs),
+                crate::i18n::current(),
+            ),
             inputs::selection(app, ctx),
             (inputs::stroke_profiles(app, ctx), session.fill_active),
             (crate::panels::color_key(), vectorcraft_text::layout_inputs(), vectorcraft_plugins::registry::revision()),
