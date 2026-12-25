@@ -385,7 +385,8 @@ pub(crate) fn set_pattern(
             let art = art.ok_or_else(|| format!("new pattern `{name}` needs its art"))?;
             let def = {
                 let measured = sized.unwrap_or(d);
-                let mut def = PatternDef::sized_to_art(name, art, measured);
+                // `set` puts in a tile that is given, so the art is not measured for it.
+                let mut def = if tile.is_some() { PatternDef::new(name, art) } else { PatternDef::sized_to_art(name, art, measured) };
                 set(&mut def, measured);
                 def
             };
