@@ -2349,7 +2349,8 @@ fn set_outline_id(art: &mut Node, id: NodeId) {
 /// a symbol instance as `symbol_art` (the symbol's art, stained as the caller draws it) placed by
 /// the instance's transform (through the symbol's 9-slice guides in `doc`, when it has them), as
 /// the art its members draw when the instance has geometry effects of its own
-/// ([`crate::group::members_as_drawn`]), its fills and strokes carrying the geometry and raster
+/// ([`crate::group::members_as_drawn`]), its Intertwine groups then being plain groups of their
+/// art, and its fills and strokes carrying the geometry and raster
 /// effects of the instance's active fill and stroke ([`add_instance_row_effects`]).
 /// `None` for other kinds (images, paths, containers), and for an instance whose art placed
 /// through the guides could hold more than [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects. A Repeat counts the Repeats in the art of
@@ -2361,6 +2362,51 @@ pub fn outline_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) 
 /// [`outline_art`], returning `None` if a limit left inline artwork out ([`placed_inline`]).
 pub fn outline_art_with_complete_inlines(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
     with_complete_inlines(|| outline_art(doc, n, symbol_art))
+}
+
+/// `n` with each visible Intertwine group in it, at any depth of its groups and layers, as the plain
+/// group of the art it draws with its own effects ([`art_with_own_effects`]). One in a clipping path
+/// stays, and so does one in a compound shape or a group with a Pathfinder effect, whose operation
+/// it is no operand of, and one whose art does not fit in `left` objects, from which the art of the
+/// others is taken. `None` when none is replaced.
+fn intertwines_as_groups(doc: Option<&Document>, n: &Node, left: &mut usize) -> Option<Node> {
+    if matches!(n.kind, NodeKind::Intertwine { .. }) {
+        let Some(art) = crate::live::expand_live_charged(doc, n, left) else {
+            note_inline_art_left(|| true);
+            return None;
+        };
+        let mut group = vectorcraft_doc::live::expanded_group_with_children(n, art);
+        let later = later_effects_of(n);
+        if let Some(grouped) = intertwines_as_groups(doc, &group, left) {
+            group = grouped;
+        }
+        drop(later);
+        let art = art_with_own_effects(doc, doc, n, Some(&group), &outline_text, (&SymbolNodes::default(), &[], None))?;
+        return Some(with_attributes(art, n));
+    }
+    let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &n.kind else { return None };
+    if crate::group::has_pathfinder(n) {
+        return None;
+    }
+    let _later = later_effects_of(n);
+    let mut out: Option<Node> = None;
+    for (i, c) in children.iter().enumerate().skip(usize::from(n.clips())).filter(|(_, c)| c.visible) {
+        let Some(group) = intertwines_as_groups(doc, c, left) else { continue };
+        if let Some(slot) = out.get_or_insert_with(|| n.clone()).children_mut().and_then(|ch| ch.get_mut(i)) {
+            *slot = Arc::new(group);
+        }
+    }
+    out
+}
+
+/// Make the Intertwine groups in `art`, the art of a symbol instance whose own geometry effects
+/// reshape it, plain groups ([`intertwines_as_groups`]), so that those effects reach their raised
+/// parts as well as their objects. They hold at most [`SYMBOL_ART_MAX_NODES`] objects in all.
+pub(crate) fn group_intertwines(doc: Option<&Document>, art: &mut Node) {
+    let mut left = usize::try_from(SYMBOL_ART_MAX_NODES).unwrap_or(usize::MAX);
+    if let Some(grouped) = intertwines_as_groups(doc, art, &mut left) {
+        *art = grouped;
+    }
 }
 
 /// [`outline_art`] with live objects evaluated through `outline` inside the art of the symbols
@@ -3445,11 +3491,17 @@ pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping
             NodeKind::Text(_) => as_art(doc, c, None),
             _ => None,
         };
+        let (raised, tiers) = (c.extras().intertwine.clone(), c.extras().intertwine_tiers.clone());
         if let Some(o) = art {
             *c = Arc::new(o);
         } else if c.children().is_some() {
             let _later = later_effects_of(c);
             outline_nested_text(doc, Arc::make_mut(c), clipping);
+        }
+        // The art of an object in an Intertwine group is raised where the object is.
+        if raised.is_some() || !tiers.is_empty() {
+            let mut extras = Arc::make_mut(c).extras_mut();
+            (extras.intertwine, extras.intertwine_tiers) = (raised, tiers);
         }
     }
 }
@@ -3997,7 +4049,10 @@ fn copied_raster_art(
             let (mut art, carry) = outlined(&source)?;
             if matches!(source.kind, NodeKind::SymbolInstance { .. }) && geometry_effects(&source).is_empty() {
                 // The copying Transform effect reshapes what the symbol's members draw.
-                crate::group::in_symbol_of(&source, || crate::group::members_as_drawn(doc, &mut art));
+                crate::group::in_symbol_of(&source, || {
+                    group_intertwines(doc, &mut art);
+                    crate::group::members_as_drawn(doc, &mut art);
+                });
             }
             art.name = None;
             (art.visible, art.locked) = (true, false);
