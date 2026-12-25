@@ -4,6 +4,7 @@
 //! [`Archive`] reads the files of a ZIP archive, stored or deflated, as PKWARE's APPNOTE.TXT
 //! describes the format (<https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT>).
 
+use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 
 use flate2::Crc;
@@ -190,6 +191,8 @@ struct Entry {
 pub struct Archive<'a> {
     zip: &'a [u8],
     entries: Vec<Entry>,
+    /// The number in `entries` of the first file of each name, in ASCII lowercase.
+    names: HashMap<String, usize>,
 }
 
 impl<'a> Archive<'a> {
@@ -235,12 +238,16 @@ impl<'a> Archive<'a> {
             });
             at = name_at.checked_add(name_len + extra + comment).ok_or_else(damaged)?;
         }
-        Ok(Self { zip, entries })
+        let mut names = HashMap::with_capacity(count);
+        for (i, e) in entries.iter().enumerate() {
+            names.entry(e.name.to_ascii_lowercase()).or_insert(i);
+        }
+        Ok(Self { zip, entries, names })
     }
 
     /// The file `name`, matched in any ASCII case.
     fn entry(&self, name: &str) -> Option<&Entry> {
-        self.entries.iter().find(|e| e.name.eq_ignore_ascii_case(name))
+        self.entries.get(*self.names.get(&name.to_ascii_lowercase())?)
     }
 
     /// Does the archive hold the file `name` (in any ASCII case)?
@@ -251,6 +258,12 @@ impl<'a> Archive<'a> {
     /// The size the file `name` (in any ASCII case) unpacks to, as the archive gives it.
     pub fn size(&self, name: &str) -> Option<usize> {
         self.entry(name).map(|e| e.size)
+    }
+
+    /// The most bytes that reading the file `name` (in any ASCII case) goes through, packed or
+    /// unpacked, when it unpacks to the size the archive gives it.
+    pub fn work(&self, name: &str) -> Option<usize> {
+        self.entry(name).map(|e| e.size.max(e.packed))
     }
 
     /// The bytes of the file `name` (matched in any ASCII case; None: the archive has no such
@@ -354,5 +367,17 @@ mod limit_tests {
         let over: Vec<(String, &[u8])> = (0..65535).map(|i| (format!("{i}"), &[][..])).collect();
         assert!(store(&over).is_err());
         assert!(deflate(&over, FIXED_TIME, || false).is_err());
+    }
+
+    /// Names match in any ASCII case, and the first of two files with one name is read.
+    #[test]
+    fn the_first_file_of_a_name_is_read_in_any_ascii_case() {
+        let zip = store(&[("a/File.xml", "first"), ("A/file.XML", "second"), ("a/Ü.xml", "third")]).unwrap();
+        let archive = Archive::open(&zip, 8).unwrap();
+        for name in ["a/File.xml", "A/FILE.XML", "a/file.xml"] {
+            assert_eq!(archive.read(name, 8), Ok(Some(b"first".to_vec())), "{name}");
+        }
+        assert_eq!(archive.size("A/Ü.XML"), Some(5));
+        assert!(!archive.contains("a/ü.xml"));
     }
 }

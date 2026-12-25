@@ -10,11 +10,11 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2, shapes}
 use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Dash, Document, FillLayer, ForeignAttribute, ImageBlob, ImageObject, LayerColor, LineCap, LineJoin, MAX_SVG_SCRIPTS,
-    Node, NodeId, NodeKind, PatternDef, SVG_EVENTS, StrokeLayer, Unit,
+    Appearance, AppearanceItem, Dash, Document, FillLayer, ForeignAttribute, ImageBlob, ImageObject, Knockout, LayerColor, LineCap, LineJoin,
+    MAX_SVG_SCRIPTS, Node, NodeId, NodeKind, PatternDef, SVG_EVENTS, StrokeLayer, Unit,
 };
 
-use crate::export::Reuse;
+use crate::export::{KnockoutMark, Reuse};
 use crate::{ImportOptions, ImportSizing, Imported, LinkPlaceholder, SvgError, fnv1a};
 use css::XNode;
 use text::TextSlots;
@@ -43,14 +43,14 @@ mod prepass;
 pub(crate) use colors::{has_word, is_color, sheet_edits};
 pub(crate) use convert::MADE_UP_ID;
 pub(super) use convert::href;
-use convert::{aff, clip_path_ids, made_up, mask_flags, midpoint_stops, only_clips};
+use convert::{MaskFlags, aff, clip_path_ids, made_up, mask_flags, midpoint_stops, only_clips};
 pub(super) use importer::PT_PER_IN;
 use importer::SymbolMade;
 pub(super) use layers::DEFAULT_FONT_SIZE;
 pub(crate) use layers::SUBLAYER;
 use layers::{RootUnits, apply_settings, inkscape_pages, promote_sublayers, root_layer_name, root_title, saved_settings};
 pub(super) use prepass::Edits;
-use prepass::{Extras, Label, labels, prepass};
+use prepass::{Extras, Label, MAX_STYLES, labels, prepass};
 pub use prepass::{MAX_FOREIGN, MAX_FOREIGN_VALUE};
 
 mod budget;
@@ -138,8 +138,9 @@ impl<'t> Source<'t> {
                 }
             }
         }
-        *resolved = variables::resolve(source.svg, &source.scan.markers, &source.xml);
-        let Some(variables::Resolved { svg, warnings, unread }) = resolved else { return Ok(source) };
+        let mut room = MAX_STYLES;
+        *resolved = variables::resolve(source.svg, &source.scan.markers, &source.xml, &mut room);
+        let Some(variables::Resolved { svg, warnings, unread, .. }) = resolved else { return Ok(source) };
         Ok(match Source::of(svg) {
             Ok(resolved) => {
                 source.unread.extend(unread);
@@ -245,7 +246,11 @@ pub(crate) fn import_finding(
     let Some(height) = depth::height(&xml, depth::MAX_ELEMENT_DEPTH) else {
         return Err(too_deep());
     };
-    let (svg, found) = prepass(svg, &scan.markers, &xml, opts)?;
+    // The hash leaves the metadata out, but a style sheet in it, which export never writes, applies.
+    let styled = |m: roxmltree::Node| m.tag_name().name() == "metadata" && m.descendants().any(|n| n.tag_name().name() == "style");
+    let original = written.as_ref().unwrap_or(&xml);
+    let intact = crate::export::knockouts_intact(original) && !original.descendants().any(styled);
+    let (svg, found) = prepass(svg, &scan.markers, &xml, opts, intact)?;
     // In the XML as written: the prepass's edits show the undisplayed objects, and HTML may be painted
     // with a custom property.
     let foreign = foreign_object::note(written.as_ref().unwrap_or(&xml));
@@ -303,7 +308,7 @@ pub(crate) fn import_finding(
     let mut im = Importer {
         doc,
         warnings,
-        mask_flags: mask_flags(&xml),
+        mask_flags: mask_flags(&xml, intact),
         links: found.links,
         slots,
         patterns: HashMap::new(),
@@ -330,6 +335,7 @@ pub(crate) fn import_finding(
         sublayer_groups: HashSet::new(),
         guide_layers: HashSet::new(),
         filter_clips: HashSet::new(),
+        knockouts: found.knockouts,
         ellipses: found.ellipses,
         mixing: found.mixing,
         clip_paths: clip_path_ids(&xml),
@@ -452,7 +458,8 @@ pub(crate) fn import_finding(
             let preset = (im.doc.layers.len() % vectorcraft_doc::LAYER_COLORS.len()) as u8;
             let mut l = Node::layer(id, &name, LayerColor::Preset(preset));
             l.set_clips(clip);
-            l.isolate = g.isolate() || im.limits_blending(g);
+            l.knockout = im.knockout_of(g);
+            l.isolate = im.is_set_to_isolate(g) || im.limits_blending(g);
             if let Some(ch) = l.children_mut() {
                 *ch = art;
             }
@@ -469,7 +476,8 @@ pub(crate) fn import_finding(
         }
     } else {
         // An export of a one-layer document names the layer on the root element, its art (groups
-        // among it) loose inside: the one layer takes that name.
+        // among it) loose inside: the one layer takes that name. The elements of a page knockout
+        // group are in a group of their own, never loose.
         let children = im.children(top, base);
         if let Some(err) = im.error.clone() {
             return Err(err);
@@ -541,8 +549,8 @@ fn placeholders(doc: &Document, made: Vec<(String, String)>) -> Vec<LinkPlacehol
 struct Importer {
     doc: Document,
     warnings: Vec<String>,
-    /// Opacity-mask options our export wrote, by mask id (see [`mask_flags`]).
-    mask_flags: HashMap<String, (bool, bool)>,
+    /// What our export recorded on its masks, by mask id (see [`mask_flags`]).
+    mask_flags: HashMap<String, MaskFlags>,
     /// The URL of each `<a href>`'s group, by its id ([`prepass`]).
     links: HashMap<String, String>,
     /// Texts read from the XML, by placeholder ([`text`]).
@@ -597,6 +605,9 @@ struct Importer {
     guide_layers: HashSet<String>,
     /// Groups whose live filter adds an unmarked clip wrapper, by address in the usvg tree.
     filter_clips: HashSet<usize>,
+    /// The marks on the `<g>` elements of knockout groups, by the id of the element or of the mask
+    /// that stands for the mark ([`prepass`]).
+    knockouts: HashMap<String, KnockoutMark>,
     /// Ids of the `<circle>` and `<ellipse>` elements ([`prepass`]).
     ellipses: HashSet<String>,
     /// Ids of the clip paths of the groups our export marked as not isolated ([`prepass`]).

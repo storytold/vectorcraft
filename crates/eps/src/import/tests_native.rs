@@ -270,6 +270,12 @@ fn stretched_strokes_of_type_stay_with_it() {
     // A line that a strong stretch makes reach 16 pt past the letters, and one of its mean weight
     // less than 6 pt.
     let (show, path) = ("2 50 moveto (H) show", "2 50 moveto (H) false charpath");
+    let letter = super::tests::read(&format!("8 1 scale /Helvetica findfont 8 scalefont setfont {path} fill")).document;
+    let letter = super::tests::objects(&letter);
+    // The outline, without the point that `moveto` leaves before it.
+    let outline = letter[0].path_data().unwrap().subpaths.iter().filter(|s| s.anchors.len() > 1).flat_map(|s| &s.anchors);
+    let (left, right) = outline.fold((f64::MAX, f64::MIN), |(l, r), a| (l.min(a.p.x), r.max(a.p.x)));
+    let letter = right - left;
     for (body, want) in [
         (format!("{show} {path} 4 setlinewidth stroke"), &["text", "path"][..]),
         (format!("{path} gsave fill grestore 4 setlinewidth stroke {show}"), &["path", "path", "text"]),
@@ -281,7 +287,8 @@ fn stretched_strokes_of_type_stay_with_it() {
         // It comes in as the page draws it, not as the even stroke it is matched by.
         let words = r.document.layers[1].children().unwrap();
         let widest = words.iter().filter(|n| n.appearance.stroke().is_none()).filter_map(|n| n.geometric_bounds()).map(|b| b.width());
-        assert!(widest.fold(0.0, f64::max) > 70.0, "{body}: {words:?}");
+        let past = widest.fold(0.0, f64::max) - letter;
+        assert!((past - 2.0 * 16.0).abs() < 0.05, "{body}: {past} pt wider than the letter: {words:?}");
     }
 }
 
@@ -2410,6 +2417,171 @@ fn symbols_that_repeat_a_story_past_the_limit_leave_the_layers_unread() {
     assert!(r.warnings.iter().any(|w| w.contains("layers weren't read") && w.contains("too much text")), "{:?}", r.warnings);
 }
 
+/// A square with an opacity mask of `art`.
+pub(super) fn masked_by(art: &str) -> String {
+    let art: String = art.lines().map(|l| format!("%_{l}\n")).collect();
+    let end = "%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n";
+    format!("{}\n%_/ArtDictionary :\n%_/Mask :\n%_X=\n{art}{end}", square(20, 20))
+}
+
+/// The type in the opacity masks of `d`'s layers, in order.
+fn mask_texts(d: &Document) -> Vec<vectorcraft_doc::TextObject> {
+    let mut out = vec![];
+    for l in &d.layers {
+        vectorcraft_doc::swatches::walk_with_masks(l, &mut |n| {
+            if let Some(m) = n.extras().mask.as_deref() {
+                symbol_texts(&m.art, &mut out);
+            }
+        });
+    }
+    out
+}
+
+/// Type in opacity masks comes in as type, made from the text document in the layers' space: point
+/// type where its story puts it, area type in its frame. Its story is decoded once for all the
+/// objects that name it.
+#[test]
+fn type_in_opacity_masks_comes_in_in_the_masks() {
+    let frames = [point_frame(30.0, 40.0), area_frame(10.0, 20.0, 60.0, 40.0)];
+    let stories = [story("Point\\r", &[0], "/0 0", "/1 8.0"), story("Area type\\r", &[1], "/0 0", "/1 8.0")];
+    let doc = document_of(&frames, &stories);
+    let spare = [masked_by(&text_object(0)), masked_by(&(text_object(1) + &text_object(0))), text_object(0)].concat();
+    let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &spare)), &doc);
+    crate::import::ate::STORIES_DECODED.set(0);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    assert_eq!(names(&r.document), ["Back", "Spare"], "{:?}", r.warnings);
+    assert_eq!(crate::import::ate::STORIES_DECODED.get(), 2);
+    let texts = mask_texts(&r.document);
+    assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Point", "Area type", "Point"], "{:?}", r.warnings);
+    let [.., x, y] = texts[0].xf.as_coeffs();
+    // The art has y up on a page 100 high.
+    assert!((x - 30.0).abs() < 1e-6 && (y - 60.0).abs() < 1e-6, "{:?}", texts[0].xf);
+    let vectorcraft_doc::TextKind::Area { frame } = &texts[1].kind else { panic!("area type: {:?}", texts[1].kind) };
+    let b = texts[1].xf.transform_rect_bbox(frame.bounds().unwrap());
+    assert!((b.x0 - 10.0).abs() < 1e-6 && (b.y0 - 60.0).abs() < 1e-6 && (b.x1 - 60.0).abs() < 1e-6 && (b.y1 - 80.0).abs() < 1e-6, "{b:?}");
+    // Without a page, the type is made the same way.
+    let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+    assert_eq!(mask_texts(&d).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Point", "Area type", "Point"], "{notes:?}");
+}
+
+/// With type asked for as outlines, type in the opacity mask of an object that shows leaves the layers
+/// unread, as only the page draws it. In the mask of a hidden object, or in a disabled mask, it doesn't.
+#[test]
+fn type_in_opacity_masks_asked_for_as_outlines_is_the_pages_where_it_shows() {
+    let doc = document_of(&[point_frame(30.0, 40.0)], &[story("Point\\r", &[0], "/0 0", "/1 8.0")]);
+    let masked = masked_by(&text_object(0));
+    let disabled = masked.replace("(Clipping) ,\n", "(Clipping) ,\n%_1 /Bool (Disabled) ,\n");
+    for (what, layers, unread) in [
+        ("a shown object", layer("Art", true, &masked), true),
+        ("a hidden object", layer("Back", true, &square(10, 10)) + &layer("Spare", false, &masked), false),
+        ("a disabled mask", layer("Art", true, &disabled), false),
+    ] {
+        let art = native_with_text(&layers, &doc);
+        let page = if what == "a hidden object" { pdf_part(10.0, 86.0) } else { pdf_part(20.0, 76.0) };
+        let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], true, false, 1.0).unwrap();
+        assert_eq!(w.iter().any(|w| w.contains("come in as outlines")), unread, "{what}: {w:?}");
+        assert_eq!(read, !unread, "{what}: {w:?}");
+        assert_eq!(mask_texts(&d).len(), usize::from(!unread), "{what}: {w:?}");
+    }
+}
+
+/// Type in opacity masks that the text document doesn't make (of a story it doesn't have, or a frame
+/// of a threaded one) is left out with a note that counts it, the rest of the mask kept.
+#[test]
+fn type_in_opacity_masks_that_is_not_made_is_noted() {
+    let frames = [area_frame(10.0, 20.0, 60.0, 40.0), area_frame(10.0, 50.0, 60.0, 80.0)];
+    let doc = document_of(&frames, &[story("In two frames\\r", &[0, 1], "/0 0", "/1 8.0")]);
+    let spare = masked_by(&(text_object(7) + &frame_object(0, 0) + &frame_object(0, 1) + "1 g\n" + &square_path(20, 20)));
+    let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &spare)), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    assert_eq!(names(&r.document), ["Back", "Spare"], "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.starts_with("3 text objects")), "{:?}", r.warnings);
+    assert!(mask_texts(&r.document).is_empty());
+    let masked = &r.document.layers[1].children().unwrap()[0];
+    let mut paths = 0;
+    masked.extras().mask.as_ref().unwrap().art.walk(&mut |n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+    assert_eq!(paths, 1);
+}
+
+/// The painted frame of area type in an opacity mask masks with its type: as the type's own path, and
+/// where the type gets a taller frame to show in, as a path of the file's size behind it.
+#[test]
+fn the_painted_frame_of_type_in_an_opacity_mask_masks_with_it() {
+    for (at, own) in [([30.0, 50.0, 80.0, 70.0], true), ([30.0, 50.0, 80.0, 53.0], false)] {
+        let masked = masked_by(&framed_object(0, 0, at, RED_FILL, "f"));
+        let art = native_with_text(&layer("Art", true, &masked), &area_document("Framed", at));
+        let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+        assert_eq!(mask_texts(&d).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Framed"], "{at:?}: {notes:?}");
+        let mask = d.layers[0].children().unwrap()[0].extras().mask.clone().expect("the mask");
+        assert_eq!(matches!(mask.art.kind, NodeKind::Text(_)), own, "{at:?}: {:?}", mask.art);
+        let mut painted = vec![];
+        mask.art.walk(&mut |n| match n.kind {
+            NodeKind::Path { .. } => painted.push(n.clone()),
+            _ => painted.extend(n.type_path_shape()),
+        });
+        let [frame] = painted.as_slice() else { panic!("{at:?}: {painted:?}") };
+        assert!(is_at(frame, at), "{at:?}: {frame:?}");
+        assert_eq!(frame.appearance.fill_paint().color(), Some(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)), "{at:?}");
+    }
+}
+
+/// Type in an opacity mask whose look drew only the type, in a style that isn't read, comes in with a
+/// note that its other fills, strokes and effects are left out. With no such look there is no note.
+#[test]
+fn type_in_an_opacity_mask_that_lost_its_style_is_noted() {
+    let at = [30.0, 50.0, 80.0, 70.0];
+    let object = framed_object(0, 0, at, RED_FILL, "n");
+    let look = "u\n/AI11Text :\n1 /FreeUndo ,\n;\nU\n";
+    for (art, noted) in [(format!("{look}{object}1 (Unlisted) XW\n"), true), (object, false)] {
+        let file = native_with_text(&layer("Art", true, &masked_by(&art)), &area_document("Plain", at));
+        let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+        assert_eq!(mask_texts(&d).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Plain"], "{noted}: {notes:?}");
+        assert_eq!(notes.iter().any(|n| n == crate::import::ai::TYPE_STYLE_UNREAD), noted, "{notes:?}");
+    }
+}
+
+/// At the depth limit a group round type in an opacity mask and its frame would take the mask with it:
+/// the type stays in the mask, and a note says that the frame's paint is left out.
+#[test]
+fn a_painted_frame_too_deep_in_an_opacity_mask_leaves_the_mask() {
+    let short = [30.0, 50.0, 80.0, 53.0];
+    // In `groups` groups the masked object is `groups + 2` deep, and the mask's art one deeper.
+    for (groups, painted) in [(vectorcraft_doc::MAX_DEPTH - 4, true), (vectorcraft_doc::MAX_DEPTH - 3, false)] {
+        let masked = masked_by(&framed_object(0, 0, short, RED_FILL, "f"));
+        let body = format!("{}{masked}\n{}", "u\n".repeat(groups), "U\n".repeat(groups));
+        let (d, notes) = crate::ai_alone(&private(&native_with_text(&layer("Art", true, &body), &area_document("Deep", short)))).unwrap();
+        assert_eq!(mask_texts(&d).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Deep"], "{groups}: {notes:?}");
+        let mut paths = 0;
+        d.walk(|n| {
+            if let Some(m) = n.extras().mask.as_deref() {
+                m.art.walk(&mut |n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. }) || n.type_path_shape().is_some()));
+            }
+        });
+        assert_eq!(paths, usize::from(painted), "{groups}: {notes:?}");
+        assert_eq!(notes.iter().any(|n| n.contains("nested too deep to go behind its type")), !painted, "{groups}: {notes:?}");
+    }
+}
+
+/// The type of all the file's opacity masks counts towards one text limit, by its story's size and its
+/// frame's path, before any story is decoded: in one mask, one text object in each of many masks, and
+/// one mask before layers whose own type is past the limit.
+#[test]
+fn type_in_opacity_masks_past_the_limit_is_turned_down_before_its_story_is_decoded() {
+    let doc = document_of(&[many_segment_frame(1 << 14)], &[story("Hi\\r", &[0], "/0 0", "/1 8.0")]);
+    for (what, spare) in [
+        ("one mask", masked_by(&text_object(0).repeat(1025))),
+        ("many masks", masked_by(&text_object(0)).repeat(1025)),
+        ("the layers' type", masked_by(&text_object(0)) + "\n" + &text_object(0).repeat(1025)),
+    ] {
+        let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &spare)), &doc);
+        let file = eps(&page_square(10, 10), &art);
+        crate::import::ate::STORIES_DECODED.set(0);
+        let r = import(&file).unwrap();
+        assert!(r.warnings.iter().any(|w| w.contains("layers weren't read") && w.contains("too much text")), "{what}: {:?}", r.warnings);
+        assert_eq!(crate::import::ate::STORIES_DECODED.get(), 0, "{what}");
+    }
+}
+
 /// A frame of area type whose path has `segments` segments.
 fn many_segment_frame(segments: usize) -> String {
     format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {}] >> /2 << /0 1 >> >> >>", "0 0 0 0 9 9 9 9 ".repeat(segments))
@@ -4511,6 +4683,12 @@ fn type_comes_from_a_text_document_whose_end_is_split_across_two_lines() {
     assert_eq!(texts[0].plain_text(), "Hi there");
 }
 
+/// The attributes that the paragraph style Heading of these tests sets, its left indent alone, where
+/// that is `left_indent`.
+fn set_by_heading(left_indent: f64) -> serde_json::Map<String, serde_json::Value> {
+    serde_json::Map::from_iter([("left_indent".to_string(), serde_json::json!(left_indent))])
+}
+
 #[test]
 fn editing_data_keeps_named_paragraph_styles_and_local_overrides() {
     let stories = [("Styled\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Plain\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0)];
@@ -4532,9 +4710,9 @@ fn editing_data_keeps_named_paragraph_styles_and_local_overrides() {
     assert_eq!(names(&result.document), ["Back", "Spare"], "{:?}", result.warnings);
     let catalog = &result.document.para_styles;
     let heading = catalog.iter().find(|style| style.name == "Heading").expect("the named sheet is in the document catalog");
-    assert_eq!(heading.attrs["left_indent"], serde_json::json!(8.0));
-    assert_eq!(heading.attrs["space_before"], serde_json::json!(3.0));
-    assert_eq!(heading.attrs["hyphenate"], serde_json::json!(false));
+    assert_eq!(heading.attrs, set_by_heading(8.0), "Normal's attributes aren't the style's own");
+    let normal = catalog.iter().find(|style| style.name == "[Normal Paragraph Style]").expect("Normal is in the document catalog");
+    assert_eq!((&normal.attrs["space_before"], &normal.attrs["hyphenate"]), (&serde_json::json!(3.0), &serde_json::json!(false)));
     let texts = text_of(&result.document.layers[1]);
     assert_eq!(texts.len(), 2);
     assert_eq!(texts[0].para.style_name.as_deref(), Some("Heading"));
@@ -4560,7 +4738,8 @@ fn editing_data_keeps_named_character_styles_and_local_overrides() {
     let catalog = &result.document.char_styles;
     assert_eq!(catalog.iter().map(|style| style.name.as_str()).collect::<Vec<_>>(), ["[Normal Character Style]", "Title"]);
     assert_eq!(catalog[1].attrs["size"], serde_json::json!(18.0));
-    assert_eq!(catalog[1].attrs["tracking"], serde_json::json!(21.0));
+    assert_eq!(catalog[0].attrs["tracking"], serde_json::json!(21.0));
+    assert!(!catalog[1].attrs.contains_key("tracking"), "Normal's attributes aren't those of the style based on it");
     assert_eq!(catalog[1].attrs["fontAxes"], serde_json::json!({}));
     let text = text_of(&result.document.layers[1]);
     assert_eq!(text.len(), 2);
@@ -4712,7 +4891,7 @@ fn paragraph_styles_follow_the_scale_of_a_symbols_type() {
         let para = &texts[0].para;
         assert_eq!((para.left_indent, para.space_before), space, "{what}");
         let heading = d.para_styles.iter().find(|s| s.name == "Heading").expect("Heading is in the catalog");
-        assert_eq!(heading.attrs, para.style_attrs(), "{what}");
+        assert_eq!(heading.attrs, set_by_heading(para.left_indent), "{what}");
     };
     let art = native_with_text(&format!("{defs}{layers}"), &heading_document(&[(2.0, "Styled\r")]));
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
@@ -4722,6 +4901,19 @@ fn paragraph_styles_follow_the_scale_of_a_symbols_type() {
     let (d, notes) = crate::ai_alone(&private(&large)).unwrap();
     assert!(d.artboards[0].rect.width() > 900.0, "the art is at the large canvas scale: {notes:?}");
     check(&d, (16.0, 6.0), "a large canvas file");
+}
+
+/// A paragraph style that only type in an opacity mask links is defined at that type's scale, so the
+/// linked paragraph has no overrides.
+#[test]
+fn paragraph_styles_follow_the_scale_of_a_masks_type() {
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &masked_by(&text_object(0)));
+    let art = native_with_text(&layers, &heading_document(&[(2.0, "Styled\r")]));
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let texts = mask_texts(&r.document);
+    assert_eq!(texts.len(), 1, "{:?}", r.warnings);
+    let heading = r.document.para_styles.iter().find(|s| s.name == "Heading").expect("Heading is in the catalog");
+    assert_eq!((texts[0].para.left_indent, heading.attrs == texts[0].para.style_attrs()), (16.0, true));
 }
 
 /// Type stored with a frame matrix that scales it takes that scale on its paragraphs' indents and
@@ -4738,25 +4930,23 @@ fn paragraph_styles_are_defined_at_the_scale_of_the_type_that_links_them() {
     let para = &texts[0].para;
     assert_eq!(para.style_name.as_deref(), Some("Heading"));
     assert_eq!((para.left_indent, para.space_before), (16.0, 6.0));
-    assert_eq!(heading(&catalog), para.style_attrs(), "the linked paragraph has no overrides");
+    assert_eq!(heading(&catalog), set_by_heading(16.0), "the linked paragraph has no overrides");
 
     let (catalog, texts) = heading_type_at_scales(&[(1.0, styled)]);
     assert_eq!((texts[0].para.left_indent, texts[0].para.space_before), (8.0, 3.0));
-    assert_eq!(heading(&catalog), texts[0].para.style_attrs());
+    assert_eq!(heading(&catalog), set_by_heading(8.0));
 
     // Type at several scales: the style takes the scale most of it has; a tie goes to scale 1.
     let (catalog, texts) = heading_type_at_scales(&[(1.0, styled), (0.5, styled), (0.5, styled)]);
     assert_eq!(texts.len(), 3);
-    assert_eq!(heading(&catalog), texts[1].para.style_attrs());
-    assert_eq!(heading(&catalog)["left_indent"], serde_json::json!(4.0));
+    assert_eq!((texts[1].para.left_indent, heading(&catalog)), (4.0, set_by_heading(4.0)));
     let (catalog, texts) = heading_type_at_scales(&[(0.5, styled), (1.0, styled)]);
-    assert_eq!(heading(&catalog), texts[1].para.style_attrs());
-    assert_eq!(heading(&catalog)["left_indent"], serde_json::json!(8.0));
+    assert_eq!((texts[1].para.left_indent, heading(&catalog)), (8.0, set_by_heading(8.0)));
 
     // Blank point type makes no text object, so its scale doesn't count.
     let (catalog, texts) = heading_type_at_scales(&[(1.0, styled), (2.0, "  \r"), (2.0, "  \r")]);
     assert_eq!(texts.len(), 1);
-    assert_eq!(heading(&catalog), texts[0].para.style_attrs());
+    assert_eq!((texts[0].para.left_indent, heading(&catalog)), (8.0, set_by_heading(8.0)));
 }
 
 /// Threaded area type holds its story's paragraphs in its first frame: the frames after it, empty,
@@ -4792,7 +4982,7 @@ fn empty_threaded_frames_do_not_set_the_scale_of_the_styles_they_do_not_hold() {
     let heading_para = texts[0].para_at(1);
     assert_eq!(heading_para.style_name.as_deref(), Some("Heading"));
     let heading = r.document.para_styles.iter().find(|s| s.name == "Heading").expect("Heading is in the catalog");
-    assert_eq!(heading.attrs, heading_para.style_attrs(), "the linked paragraph has no overrides");
+    assert_eq!((heading_para.left_indent, &heading.attrs), (8.0, &set_by_heading(8.0)), "the linked paragraph has no overrides");
 }
 
 /// The type a live envelope holds counts for the scale of the paragraph style it links, as the text
@@ -6839,7 +7029,7 @@ fn document_of(frames: &[String], stories: &[String]) -> String {
 }
 
 /// A text object of frame `frame` of story `story`.
-fn frame_object(story: u32, frame: u32) -> String {
+pub(super) fn frame_object(story: u32, frame: u32) -> String {
     format!("/AI11Text :\n0 /FreeUndo ,\n{frame} /FrameIndex ,\n{story} /StoryIndex ,\n;\n")
 }
 

@@ -944,9 +944,23 @@ impl Rasterized {
     }
 }
 
+/// The bounds of what each of `nodes` draws in the image Object › Rasterize makes of them, which
+/// leaves out guides and template layers ([`vectorcraft_render::rasterize_bounds`]), and whether they
+/// draw anything. When the nodes hold nothing else, the guides and template layers are measured, and
+/// the image is blank.
+fn rasterize_bounds(doc: &vectorcraft_doc::Document, nodes: &[Node]) -> (Vec<Rect>, bool) {
+    let doc = doc.with_open_fills_hidden();
+    let symbols = doc.symbol_boxes();
+    let measured = |measure: fn(&vectorcraft_doc::SymbolBoxes, &Node) -> Option<Rect>| -> Vec<Rect> {
+        nodes.iter().filter_map(|n| measure(&symbols, &doc.with_open_fills_hidden_in(n))).collect()
+    };
+    let drawn = measured(vectorcraft_render::rasterize_bounds_with);
+    if drawn.is_empty() { (measured(vectorcraft_render::drawn_bounds_with), false) } else { (drawn, true) }
+}
+
 /// Object › Rasterize's image of `nodes` (drawn also where hidden) with the params `p` of command
 /// `cmd`, each defaulting to `doc`'s raster effects settings: over the bounds of what the art draws
-/// ([`vectorcraft_render::drawn_bounds`]) and the room around them, in whole pixels. With `inks`,
+/// ([`rasterize_bounds`]) and the room around them, in whole pixels. With `inks`,
 /// a CMYK document's colour model makes a CMYK image ([`cmyk_raster`]); otherwise images are PNGs,
 /// greyscale for the Grayscale and Bitmap colour models (an opaque Bitmap image is a 1-bit TIFF).
 /// `fine_images` draws it as finely as its images need ([`RenderOptions::fine_images`]).
@@ -997,11 +1011,8 @@ pub(crate) fn rasterize_art(
             n
         })
         .collect();
-    // What the art draws, its geometry effects applied.
-    let each: Vec<Rect> = vectorcraft_render::effects::stroke::without_lobe_fallback(|| {
-        let symbols = doc.symbol_boxes();
-        nodes.iter().filter_map(|n| vectorcraft_render::drawn_bounds_with(&symbols, n)).collect()
-    });
+    // What the art draws, its geometry effects and brushes applied.
+    let (each, draws) = vectorcraft_render::effects::stroke::without_lobe_fallback(|| rasterize_bounds(doc, &nodes));
     let b = each.iter().fold(None, |acc, r| craft_geom::union_opt(acc, Some(*r)));
     let drawn = b.ok_or_else(|| bad(cmd, "selection has no bounds"))?;
     let mut b = drawn.inflate(pad, pad);
@@ -1013,12 +1024,15 @@ pub(crate) fn rasterize_art(
         }
         let clip_rect = Rect::new(x0, y0, x1, y1);
         // The rectangle must reach the art itself, not only the padding around it or the gap
-        // between two of the selected objects.
+        // between two of the selected objects or between the members of a group.
         let reaches = |r: &Rect| {
             let on = r.intersect(clip_rect);
             on.width() > 0.0 && on.height() > 0.0
         };
-        if !each.iter().any(reaches) {
+        let art_in = || {
+            vectorcraft_render::effects::stroke::without_lobe_fallback(|| nodes.iter().any(|n| vectorcraft_render::rasterizes_in(doc, n, clip_rect)))
+        };
+        if !each.iter().any(reaches) || draws && !art_in() {
             return Err(bad(cmd, "clipBounds does not overlap the art"));
         }
         clip_bounds = Some(clip_rect);

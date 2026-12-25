@@ -3118,9 +3118,9 @@ digits	Malayalam	Malajálamské
 	Auto-Rotate (turn the paper to each artboard)	Automaticky otočit (natočit papír ke každé pracovní ploše)
 	Automatic flatness	Automatická plochost
 	Can't print these settings: see the Summary	S tímto nastavením nelze tisknout: viz Souhrn
-	CMYK colours print with their own values; off, they go through the colour settings too.	Barvy CMYK se tisknou s vlastními hodnotami; při vypnutí projdou také nastavením barev.
+	CMYK colors print with their own values; off, they go through the color settings too.	Barvy CMYK se tisknou s vlastními hodnotami; při vypnutí projdou také nastavením barev.
 	Collate	Kompletovat
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Kompozitní barvy se na něj převádějí; separace podle něj separují, pokud je to profil CMYK.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Kompozitní barvy se na něj převádějí; separace podle něj separují, pokud je to profil CMYK.
 	Convert All Spot Colors to Process	Převést všechny přímé barvy na procesní
 	Convert {name} to process	Převést {name} na procesní
 	Keep {name} as spot	Ponechat {name} jako přímou barvu
@@ -3135,7 +3135,7 @@ digits	Malayalam	Malajálamské
 	Flatness:	Plochost:
 	Frequencies and angles are the output device's to apply.	Frekvence a úhly použije výstupní zařízení.
 	General › Placement › X	Obecné › Umístění › X
-	How colours outside the press's gamut are separated.	Jak se separují barvy mimo gamut tiskového stroje.
+	How colors outside the press's gamut are separated.	Jak se separují barvy mimo gamut tiskového stroje.
 	Ignore Artboards (all the art as one page)	Ignorovat pracovní plochy (veškerá kresba jako jedna stránka)
 	Image:	Obraz:
 	Marks and Bleed	Značky a spadávka
@@ -4604,6 +4604,176 @@ effect	Points	Body
 	Difference	Rozdíl
 	Flatten Transparency	Sloučit průhlednost
 	Fonts	Písma
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	Použít {style}
+	Available to all apps	K dispozici všem aplikacím
+	Cancel the download	Zrušit stahování
+	Cancel the download of {style}	Zrušit stahování stylu {style}
+	Couldn't save where this family should be available: {error}	Nepodařilo se uložit, kde má být tato rodina k dispozici: {error}
+	Left in your system's fonts folder because the copies changed: {files}	Ponecháno v systémové složce písem, protože se kopie změnily: {files}
+	Couldn't copy to your system's fonts folder: {error}	Kopírování do systémové složky písem se nezdařilo: {error}
+	Not copied to your system's fonts folder: {file} is in the way	Nezkopírováno do systémové složky písem: překáží soubor {file}
+	Not copied to your system's fonts folder: {file} already has the font name {name}	Nezkopírováno do systémové složky písem: soubor {file} už obsahuje písmo s názvem {name}
+	Couldn't download	Stažení se nezdařilo
+	Couldn't install	Instalace se nezdařila
+	Couldn't remove	Odebrání se nezdařilo
+	Couldn't update system fonts	Aktualizace systémových písem se nezdařila
+	Designed by {designer}	Návrh: {designer}
+	Downloading	Stahuje se
+	Install All	Nainstalovat vše
+	Install for All Apps	Nainstalovat pro všechny aplikace
+	More Install All options	Další možnosti pro Nainstalovat vše
+	Install for Craft Apps Only	Nainstalovat jen pro aplikace Craft
+	Install {style}	Nainstalovat {style}
+	Installed on this system	Nainstalováno v tomto systému
+	Installing	Instaluje se
+	Keep in Craft apps only	Ponechat jen v aplikacích Craft
+	Kept in Craft apps only	Ponecháno jen v aplikacích Craft
+	Languages · {n}	Jazyky · {n}
+	{list} and {n} more	{list} a ještě {n}
+	License	Licence
+	License text	Text licence
+	Loading…	Načítání…
+	Make available to all apps	Zpřístupnit všem aplikacím
+	No styles	Žádné styly
+	Not curated	Neprověřeno
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	Tato rodina pochází ze zdroje, který jste přidali ({url}). Craft jeho písma ani jejich licence neprověřuje.
+	Select a font to see its styles.	Vyberte písmo a zobrazí se jeho styly.
+	Notice	Právní oznámení
+	Only in Craft apps: {reason}	Jen v aplikacích Craft: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	Náhled stáhne toto písmo ({size}) pro tuto relaci, aniž by ho nainstaloval.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	Odebrat vše
+	Remove {style}	Odebrat {style}
+	Removing	Odebírá se
+	Retry	Zkusit znovu
+	Show License Text	Zobrazit text licence
+	Show Notice	Zobrazit právní oznámení
+@plural	{n} style|{n} styles	{n} styl|{n} styly|{n} stylů
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	Nainstalován {n} styl|Nainstalovány {n} styly|Nainstalováno {n} stylů
+	Some styles haven't been copied to your system's fonts folder yet	Některé styly ještě nebyly zkopírovány do systémové složky písem
+	System fonts are removed with your system's own font tools.	Systémová písma se odebírají nástroji pro písma ve vašem systému.
+	Remove it with your system's font tools	Odeberte ho nástroji pro písma ve vašem systému
+	Updating system fonts	Aktualizují se systémová písma
+	Upstream: {url}	Původní projekt: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	Kopie se nepodařilo odebrat ze systémové složky písem: {error}
+	Preview of {family} unavailable	Náhled rodiny {family} není k dispozici
+	Unavailable	Není k dispozici
+	Add a source	Přidat zdroj
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	Zdroj, který přidáte, nikdo neprověřuje: přidávejte jen indexy, kterým důvěřujete. Každé písmo se i tak před použitím porovná se svým indexem.
+	Added. It downloads once downloads are allowed.	Přidáno. Zdroj se stáhne, jakmile bude stahování povoleno.
+	Allow downloads to update	Pro aktualizaci povolte stahování
+	Changed since added	Od přidání změněno
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	Index na této adrese není ten, který z ní byl poprvé stažen. Než z tohoto zdroje něco nainstalujete, ověřte ho.
+	The source couldn't be added: {error}	Zdroj se nepodařilo přidat: {error}
+	The source couldn't be removed: {error}	Zdroj se nepodařilo odebrat: {error}
+	Downloading the sources…	Stahování zdrojů…
+@plural	{n} family|{n} families	{n} rodina|{n} rodiny|{n} rodin
+	Index address	Adresa indexu
+	Font list from {date}	Seznam písem ze dne {date}
+	Remove {source}	Odebrat {source}
+	Font sources	Zdroje písem
+	Update sources	Aktualizovat zdroje
+	All categories	Všechny kategorie
+	All sources	Všechny zdroje
+	Allow Downloads	Povolit stahování
+	Allow font downloads	Povolit stahování písem
+	Alphabet	Abeceda
+	Answer the question about downloads first.	Nejdříve odpovězte na otázku o stahování.
+	Any language	Libovolný jazyk
+	Any script	Libovolný systém písma
+	Apply {family}	Použít {family}
+	Cancel the download of {family}	Zrušit stahování rodiny {family}
+	Families	Rodiny písem
+	Clear Filters	Vymazat filtry
+	Clear Search	Vymazat hledání
+	Keep fonts in Craft apps only	Ponechávat písma jen v aplikacích Craft
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	Vypnuto: tlačítko Nainstalovat zkopíruje písma i do systémové složky písem pro všechny aplikace. Už nainstalovaná písma si ponechají vlastní nastavení.
+	From each font's source, only when you install or preview a font.	Ze zdroje daného písma, a to jen když písmo instalujete nebo si zobrazíte jeho náhled.
+	Downloads are off	Stahování je vypnuté
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	U písem, která nejsou nainstalovaná, se ukázka objeví, až si zobrazíte jejich náhled. Dokud stahování nepovolíte, nic se nestáhne.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	Seznam zužují filtry. Chcete-li hledat ve všech písmech, vymažte je.
+@plural	Filters: {n} on|Filters: {n} on	Filtry: zapnut {n}|Filtry: zapnuty {n}|Filtry: zapnuto {n}
+	Hide installed fonts	Skrýt nainstalovaná písma
+	The font indexes can't be read: {error}	Indexy písem nelze přečíst: {error}
+	Install {family}	Nainstalovat {family}
+	Fonts you install from Browse go here, for every Craft app.	Sem se ukládají písma, která nainstalujete z karty Procházet, pro všechny aplikace Craft.
+	Installed from {source}	Nainstalováno ze zdroje {source}
+	The {source} family of this name is installed. Install offers to replace it.	Rodina tohoto názvu je nainstalovaná ze zdroje {source}. Tlačítko Nainstalovat nabídne její nahrazení.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	Písma v úložišti písem používají všechny aplikace Craft. Systémová písma se přidávají a odebírají nástroji pro písma ve vašem systému.
+	Nothing is installed until you allow downloads.	Dokud nepovolíte stahování, nic se nenainstaluje.
+	Can't open the font list	Seznam písem nelze otevřít
+	The list on this computer is damaged. Your installed fonts still work.	Seznam v tomto počítači je poškozený. Nainstalovaná písma fungují dál.
+	A newer font list couldn't be used in full, so the list in use stays.	Novější seznam písem nebylo možné použít celý, proto zůstává ten dosavadní.
+	A newer font list needs an app update.	Novější seznam písem vyžaduje aktualizaci aplikace.
+	A newer font list failed its check, so it wasn't used.	Novější seznam písem neprošel kontrolou, proto nebyl použit.
+	The font list offered is older than the one in use, so it wasn't used.	Nabízený seznam písem je starší než ten používaný, proto nebyl použit.
+	Couldn't check for a newer font list. Showing the built-in list.	Nepodařilo se ověřit, zda existuje novější seznam písem. Zobrazuje se vestavěný seznam.
+	Couldn't check for a newer font list. Showing the list from {date}.	Nepodařilo se ověřit, zda existuje novější seznam písem. Zobrazuje se seznam ze dne {date}.
+	Loading fonts…	Načítání písem…
+	Looking for installed fonts…	Hledání nainstalovaných písem…
+	More options for {family}	Další možnosti pro {family}
+	{shown} of {total} families	Rodiny: {shown} z {total}
+	No installed fonts match	Neodpovídá žádné nainstalované písmo
+	No fonts match	Neodpovídá žádné písmo
+	No fonts match “{text}”	Hledání „{text}“ neodpovídá žádné písmo
+	This family comes from a source you added. Craft doesn't review it.	Tato rodina pochází ze zdroje, který jste přidali. Craft ji neprověřuje.
+	You're offline	Jste bez připojení
+	Samples load when you reconnect.	Ukázky se načtou po obnovení připojení.
+	Font previews are unavailable	Náhledy písem nejsou k dispozici
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	Server náhledů {server} není dostupný: {error}. Zkontrolujte adresu v Nastavení → Rozšířené.
+	{what} {percent} %	{what} {percent} %
+	{what}, {percent}% of {size}	{what}, {percent} % z {size}
+	Remove…	Odebrat…
+	Try {family} again	Zkusit {family} znovu
+	Same name installed	Písmo se stejným názvem už je nainstalované
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Tento název má písmo nainstalované mimo úložiště písem. Chcete-li nainstalovat toto písmo, nejdříve ono druhé odeberte nástroji pro písma ve vašem systému.
+	Sample Text	Ukázkový text
+@id	fontsBrowse.script	Systém písma
+	Search fonts	Hledat písma
+	Search installed fonts	Hledat nainstalovaná písma
+	Selected text	Vybraný text
+	Sentence	Věta
+	Show Details	Zobrazit podrobnosti
+	Show Installed	Zobrazit nainstalovaná
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	Nepodařilo se načíst {n} zdroj písem|Nepodařilo se načíst {n} zdroje písem|Nepodařilo se načíst {n} zdrojů písem
+	Try Again	Zkusit znovu
+	Try another name.	Zkuste jiný název.
+	Your text	Váš text
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	Rodina {family} má velikost {size} a pochází ze zdroje {source}. Vaše odpověď platí pro všechny aplikace ArtCraft.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	Rodina {family} má velikost {size} a stahuje se z {host}, serveru zdroje {source}, který jste přidali. Vaše odpověď platí pro všechny aplikace ArtCraft.
+	Allow font downloads?	Povolit stahování písem?
+	Downloads stay allowed until you turn them off.	Stahování zůstane povolené, dokud ho nevypnete.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager stáhne rodinu {family} ({size}) ze zdroje {source} a každý soubor před použitím zkontroluje.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager stáhne rodinu {family} ({size}) z {host}, serveru zdroje {source}, který jste přidali, a každý soubor před použitím zkontroluje.
+	Download from {source}?	Stáhnout ze zdroje {source}?
+	The Craft apps only setting couldn't be applied: {error}	Nastavení „jen v aplikacích Craft“ se nepodařilo použít: {error}
+	Download canceled.	Stahování zrušeno.
+	{family} is installed.	Rodina {family} je nainstalovaná.
+	Font store	Úložiště písem
+	Handwriting	Rukopisná
+	Monospace	Neproporcionální
+	There are no font files to remove.	Nejsou tu žádné soubory písem k odebrání.
+	Not Now	Teď ne
+	Only you can make this change, with your own click or key press. An automation client can't.	Tuto změnu můžete provést jen vy sami, kliknutím nebo stiskem klávesy. Automatizační klient ji provést nemůže.
+	{family} couldn't be removed: {error}	Rodinu {family} se nepodařilo odebrat: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Aplikace Craft přestanou toto písmo používat. V dokumentech, které ho používají, se místo něj zobrazí jiné písmo.
+	Remove {family}?	Odebrat {family}?
+	{family} is already installed from {installed}. Replace it with the {source} version?	Rodina {family} už je nainstalovaná ze zdroje {installed}. Nahradit ji verzí ze zdroje {source}?
+	Replace {family}?	Nahradit {family}?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	Rodina {family} ze zdroje {installed} se právě instaluje. Až se instalace dokončí, můžete ji nahradit verzí ze zdroje {source}.
+	A font from {installed} is being removed. Try again when that finishes.	Právě se odebírá písmo ze zdroje {installed}. Až se odebrání dokončí, zkuste to znovu.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	Písmo nainstalované mimo úložiště písem už má název rodiny {family} nebo některého z jejích stylů a úložiště písem ho nemůže nahradit. Chcete-li nainstalovat verzi ze zdroje {source}, nejdříve ono písmo odeberte nástroji pro písma ve vašem systému.
+	{family} can't be installed	Rodinu {family} nelze nainstalovat
+	Sans serif	Bezpatková
+	Serif	Patková
+	The download setting couldn't be saved: {error}	Nastavení stahování se nepodařilo uložit: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	Písma pro {families} se v systémové složce písem nepodařilo aktualizovat. Důvod zjistíte po otevření rodiny.
+	Your system's fonts folder couldn't be updated: {error}	Systémovou složku písem se nepodařilo aktualizovat: {error}
 	Off	Vypnuto
 	above	nad
 	Square	Čtverec

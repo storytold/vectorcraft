@@ -610,7 +610,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Missing, type core:** character settings chosen with nothing selected do not become the settings of new type (font,
   leading, scale, baseline shift, OpenType; the open pull request [#2057](https://github.com/storytold/vectorcraft/pull/2057) gives new type the font, style and size
   last set on a selection, and `main` starts it from `[Normal Character Style]`);
-  automatic hyphenation for many languages (French, Spanish, Dutch, Czech and Croatian among them); CPAL palette
+  automatic hyphenation for some languages (Catalan, Swedish, Norwegian, Czech, Croatian and Serbian among them); CPAL palette
   variables, some bitmap glyph types and color glyphs in ruby; the split caret on paths and at warichu boundaries, and
   the composer choice and diacritic positions in `.ai`, EPS and PDF files.
 - **Missing, advanced type:** the Mojikumi Settings dialog (custom mojikumi sets are done through commands and the
@@ -692,9 +692,10 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   afterwards opens in a floating window of its own (G7's Float in Window); documents already open stay where they
   are. Estimate unchanged.
 - **Done:** Hyphenation › Default Language is the language of new type, unless Document Setup chose one, and each
-  run hyphenates in its own language (Character panel). English, eleven Indian languages, Bulgarian, Turkish
-  and Russian have break points, and German, Polish, Portuguese and Italian have them in builds that embed
-  their patterns; other languages stay whole apart from the Exceptions list (#394, #4947).
+  run hyphenates in its own language (Character panel). English, eleven Indian languages, French, Spanish,
+  Dutch, Danish, Finnish, Bulgarian, Turkish and Russian have break points, and German, Polish, Portuguese and
+  Italian have them in builds that embed their patterns; other languages stay whole apart from the Exceptions
+  list (#394, #4947).
 - **Done (2026-11-20):** Properties panel Quick Actions include contextual text actions when live type is selected: Create Outlines (`type.createOutlines`), Retype (`ui.retype`), and Find and Replace… (`ui.findAndReplace`), while retaining standard actions (Arrange: Bring to Front, Lock) and suppressing path-only actions (Offset Path, Simplify) for type-only selections. Tests in `crates/ui-egui/src/panels/properties/tests.rs`.
 - **Done (2026-11-19):** Links panel row context menu: right-clicking a link row presents an item context menu offering Relink…, Go To Link, Update Link, Edit Original, Show in Folder, and Embed Image / Unembed…; right-clicking an unselected row selects it first, preserving selection if already part of a multi-selection. Tests in `crates/ui-egui/src/panels/tests_links.rs`.
 - **Done (2026-11-18, #8592):** Layers panel guide and blend spine row context menus: right-clicking a ruler guide row shows Hide / Show, Lock / Unlock, Release Guides, Delete and Locate Object / Locate Layer (selecting an unselected editable guide or preserving a multi-guide selection); right-clicking a blend spine row selects the blend and shows Select, Blend Options…, Reverse Spine, Reverse Front to Back, Expand, Release and Locate Object / Locate Layer. Tests in `crates/ui-egui/src/panels/layers/tests.rs`.
@@ -801,7 +802,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Not compared:** 30.0's floating Snapping panel
   (the Control bar's Snapping quick access and View › Snapping submenu are done, see [ui-parity.md](ui-parity.md)). The Smart Guides snapping tolerance and 30.0's Snap to
   Tangent and Snap to Perpendicular are done, and so is snapping to the endpoints, midpoints and centers of rotated
-  objects. Not yet checked: the reworked Snap to Pixel feedback. Artboard colors in exports and print are done (#4991).
+  objects. With Snap to Pixel on, Smart Guides show only what lines up on whole pixels. Artboard colors in exports and print are done (#4991).
 - **Done:** The Artboard tool's canvas context menu includes Cut, Copy, Paste, Undo, Redo, New Artboard, Duplicate Artboards,
   Rename, Delete Artboards, Delete Empty Artboards, Select All Artboards, Lock and Unlock Artboards, Rearrange,
   Fit to Artwork Bounds, Switch Orientation, Artboard Options and Export, with selection and document state controlling
@@ -901,7 +902,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   painted with the texture effects, and Paper Cutouts with six original layered-paper styles, two colored cut edges
   and crisp cast shadows; User Defined; Other Library…; `graphicStyle.libraries`,
   `graphicStyle.addFromLibrary`).
-- **Missing:** on-canvas editing of dynamic symbols beyond fill, stroke, opacity and blend, and reading other apps' changes to dynamic symbol instances from `.ai` files beyond the solid fill and stroke paints, opacity and blend of paths and compound paths and the opacity and blend of groups (another change, and any change to type or to an object after type in the symbol's art, is left out with a note; VectorCraft writes and reads its own entries, #8747); brush interpolation in blends, which switch brushes halfway; the Bristle brush warning above 30 strokes and number keys for its paint opacity; and in the Libraries panel Place Linked, editing text items and dropping them into type, Copy To and Move To another library, editing and renaming graphics, and Add To My Library in New Swatch.
+- **Missing:** on-canvas editing of dynamic symbols beyond fill, stroke, opacity and blend, and reading other apps' changes to dynamic symbol instances from `.ai` files beyond the solid fill and stroke paints, opacity and blend of paths and compound paths and the opacity and blend of groups (another change, and any change to type or to an object after type in the symbol's art, is left out with a note; VectorCraft writes and reads its own entries, #8747); brush interpolation in blends, which switch brushes halfway; the Bristle brush warning above 30 strokes and number keys for its paint opacity; and in the Libraries panel Place Linked, editing text items and dropping them into type, Copy To and Move To another library, and renaming graphics.
 - **Not counted as gaps:** more built-in libraries beyond the twenty-one brush, thirteen graphic-style and twenty-two symbol libraries (original, generated in code, never Adobe's).
 - **Estimate:** 2–12 h (estimated).
 
@@ -948,10 +949,11 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 ## G6 Automation and scripting
 
 - **Missing:** the members of the document object model that still report "not available yet" (`Document.patterns`,
-  `loadAction` and members of the page item, text and layer classes among them); AppleScript and
-  VBScript hosts; the steps with values that no published source explains, of action sets loaded from `.aia` files;
+  `loadAction` and members of the page item, text and layer classes among them); AppleScript
+  beyond documents and running scripts (making objects, setting properties, and the art inside a document), and
+  a VBScript host; the steps with values that no published source explains, of action sets loaded from `.aia` files;
   and Batch's Place Object in Same Document and Log Errors To File. The
-  `#engine` script directive (#1183) is not counted as a gap. Scripts have `app`, the open documents, new documents, each document's
+  `export` and `import` statements between script engines are not counted as a gap. Scripts have `app`, the open documents, new documents, each document's
   selection, its page items, layers, groups, compound paths and artboards, its text frames with their text ranges and
   character and paragraph attributes, their links to each other and the stories they form, its character and
   paragraph styles, the installed fonts, and each document's variables, data sets and variable libraries.
