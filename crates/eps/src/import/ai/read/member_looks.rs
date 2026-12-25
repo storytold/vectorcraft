@@ -15,8 +15,14 @@ use crate::import::ai::envelope::WeighedStroke;
 /// look.
 pub(crate) const MAX_WORK: usize = 1 << 18;
 
-/// What drawing one group to check it against its drawn look takes from [`MAX_WORK`], apart from the
-/// objects, subpaths and points of both.
+/// The most work one reading of a file's editing data does to check groups whose own fills and
+/// strokes paint live blends, live envelopes or objects with opacity masks against their drawn looks
+/// ([`MemberLooks::can_compare`]): [`CHECK_WORK`] for each group, and what [`work`] counts. A group
+/// that takes more than what is left keeps its drawn look.
+pub(crate) const MAX_PAINT_WORK: usize = 1 << 18;
+
+/// What drawing one group to check it against its drawn look takes from [`MAX_WORK`] or
+/// [`MAX_PAINT_WORK`], apart from the objects, subpaths and points of both.
 const CHECK_WORK: usize = 1 << 10;
 
 /// See the [module](self).
@@ -28,6 +34,8 @@ pub(super) struct MemberLooks {
     put: HashSet<NodeId>,
     /// How much of [`MAX_WORK`] is left.
     pub(super) left: usize,
+    /// How much of [`MAX_PAINT_WORK`] is left.
+    pub(super) paint_left: usize,
 }
 
 /// What a group's effects, which move its outline, are read over.
@@ -85,7 +93,7 @@ struct Found {
 
 impl MemberLooks {
     pub(super) fn new(left: usize) -> Self {
-        Self { looks: HashMap::new(), put: HashSet::new(), left }
+        Self { looks: HashMap::new(), put: HashSet::new(), left, paint_left: MAX_PAINT_WORK }
     }
 
     /// `object` came in in place of `look`: keep the look when `object` has a stroke, gradient,
@@ -139,6 +147,17 @@ impl MemberLooks {
     /// has outlines and strokes in solid colors only?
     pub(super) fn can_check(&mut self, look: &Node) -> bool {
         self.spend(CHECK_WORK) && self.measure(look, 0) && moves_alike(look, 0)
+    }
+
+    /// Take from [`MAX_PAINT_WORK`] what drawing `group`, whose own fills and strokes paint blends,
+    /// envelopes or objects with opacity masks, against `look`, its drawn look, takes. False, with
+    /// nothing taken, when less is left.
+    pub(super) fn can_compare(&mut self, group: &Node, look: &Node) -> bool {
+        let most = self.paint_left;
+        let work = work(group, 0, most).saturating_add(work(look, 0, most)).saturating_add(CHECK_WORK);
+        let left = most.checked_sub(work);
+        self.paint_left = left.unwrap_or(most);
+        left.is_some()
     }
 
     /// Group `n` with looks put back in it, and the same with nothing in them painted. `shown`: do
@@ -223,6 +242,36 @@ impl MemberLooks {
         left.is_some()
     }
 }
+
+/// The work of drawing `n` and everything in it, `depth` deep already: one for each object, subpath
+/// and point, the art of opacity masks included; for a live blend, its key objects once more for each
+/// step it makes, and for a live envelope its contents [`BENT`] times. It stops counting past `most`,
+/// and is `usize::MAX` for one nested past [`MAX_DEPTH`].
+fn work(n: &Node, depth: usize, most: usize) -> usize {
+    if depth > MAX_DEPTH {
+        return usize::MAX;
+    }
+    let mut total: usize = match &n.kind {
+        NodeKind::Path { path, .. } => path.subpaths.iter().map(|s| s.anchors.len().saturating_add(1)).sum::<usize>().saturating_add(1),
+        _ => 1,
+    };
+    let mask = n.extras().mask.as_ref().map(|m| &m.art);
+    for c in n.children().into_iter().flatten().chain(mask) {
+        if total > most {
+            return total;
+        }
+        total = total.saturating_add(work(c, depth + 1, most));
+    }
+    match n.kind {
+        NodeKind::Blend { .. } if total <= most => total.saturating_mul(vectorcraft_doc::blend::blend_steps_made(n).saturating_add(1)),
+        NodeKind::Envelope { .. } => total.saturating_mul(BENT),
+        _ => total,
+    }
+}
+
+/// How many times as much work as its contents a live envelope takes to draw, about: VectorCraft's
+/// own number.
+const BENT: usize = 16;
 
 /// Does `n` or anything in it have a stroke that paints and isn't turned off, so that its drawn look
 /// can hold the stroke's outlines?

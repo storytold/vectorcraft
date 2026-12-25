@@ -1049,10 +1049,11 @@ impl<'a> Reader<'a> {
     }
 
     /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends,
-    /// checking envelopes, aligned dashes, the colors of drawn looks and groups with drawn looks put
-    /// back in them, listing the type beside type that lost its look, keeping placed PDFs in
-    /// symbols, cutting type into horizontal blocks and the styles of its runs
-    /// ([`Reader::take_back_budgets`] takes back what is left).
+    /// checking envelopes, aligned dashes, the colors of drawn looks, groups with drawn looks put back
+    /// in them and groups whose own paint goes over live blends, envelopes or masked objects, listing
+    /// the type beside type that lost its look, keeping placed PDFs in symbols, cutting type into
+    /// horizontal blocks and the styles of its runs ([`Reader::take_back_budgets`] takes back what is
+    /// left).
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
         sub.type_state.totals = self.type_state.totals;
         sub.type_beside = self.type_beside;
@@ -1061,7 +1062,7 @@ impl<'a> Reader<'a> {
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);
         sub.dash_checks = self.dash_checks;
         sub.look_comparisons = self.look_comparisons;
-        sub.member_looks.left = self.member_looks.left;
+        (sub.member_looks.left, sub.member_looks.paint_left) = (self.member_looks.left, self.member_looks.paint_left);
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
     }
 
@@ -1074,7 +1075,7 @@ impl<'a> Reader<'a> {
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);
         self.dash_checks = sub.dash_checks;
         self.look_comparisons = sub.look_comparisons;
-        self.member_looks.left = sub.member_looks.left;
+        (self.member_looks.left, self.member_looks.paint_left) = (sub.member_looks.left, sub.member_looks.paint_left);
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
     }
 

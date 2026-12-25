@@ -480,6 +480,8 @@ pub(super) struct PendingEnvelope {
     /// had: its drawn art is the one child after them.
     pub(super) depth: usize,
     pub(super) siblings: usize,
+    /// Where the innermost of them starts in the data ([`Frame::start`]): a later one can be as deep.
+    pub(super) start: usize,
     /// Its contents hold type: it is settled once the type is laid out
     /// ([`super::super::envelope::TypedEnvelope`]).
     pub(super) typed: bool,

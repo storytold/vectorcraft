@@ -930,10 +930,12 @@ struct Reader<'a> {
     /// Groups closed as an object's drawn look (`9 () XW`).
     looks: HashSet<NodeId>,
     /// How many times, so far, the art had something that didn't come in with its own outline:
-    /// something that isn't read, an object that kept its drawn look, a placed file, a blend, an
-    /// envelope or another plug-in's group. A hidden one, one in a hidden group and one in a disabled
-    /// opacity mask don't count, except an envelope and an operator the reader doesn't know beside a
-    /// hidden object. One that a clipping path clips does: it is missing where it shows.
+    /// something that isn't read, an object that kept its drawn look, a placed file, a blend or an
+    /// envelope that didn't come in live (or did in a compound path), or another plug-in's group. A
+    /// hidden one, one in a hidden group and one in a disabled opacity mask don't count, except such an
+    /// envelope and an operator the reader doesn't know beside a hidden object. One that a clipping
+    /// path clips does: it is missing where it shows. [`Frame::unread`] has only what isn't read, by
+    /// the object on the layer that holds it, for the page's art to take that object's place.
     skipped: usize,
     /// The groups (compound paths, clipping groups and text that was never updated too) with
     /// something [`Self::skipped`] in them, at any depth, and those that are such a thing

@@ -12051,6 +12051,71 @@ fn a_group_with_its_own_fill_keeps_its_look_over_a_member_without_its_own_outlin
     assert_eq!(fill(&a[0]).color(), Some(Color::rgb(0.0, 0.0, 1.0)), "{a:#?}");
 }
 
+/// Over a live blend, a live envelope or an object with an opacity mask, a group takes its own fill
+/// where that draws as the group's drawn look, and otherwise keeps that look. Type in an opacity
+/// mask that is on can't be drawn before the file is read, so the look stays whatever it draws.
+#[test]
+fn a_group_with_its_own_fill_over_live_art_comes_in_with_it_where_it_draws_as_its_look() {
+    // GUARDS: a group with any of these in it kept its drawn look whatever that drew.
+    const BLACK: &str = "0 0 0 1 0 0 0 Xa\n";
+    const WHITE: &str = "0 0 0 0 1 1 1 Xa\n";
+    let blue = "0 0 0 0 0 0 1 Xa\n";
+    let square = |x: f64| format!("{RED}{}f\n", rect_path(x, 0.0, x + 10.0, 10.0));
+    let boxes = |at: &[[f64; 4]]| at.iter().map(|[a, b, c, d]| format!("{}f\n", rect_path(*a, *b, *c, *d))).collect::<String>();
+    let mask = |disabled: u8, art: &str| {
+        format!("/ArtDictionary :\n/Mask :\n1 /Bool (Linked) ,\n{disabled} /Bool (Disabled) ,\nX=\n{art}X+\n (Art) ,\n; (AI9_Mask) ,\n;\n")
+    };
+    let halves = format!("{BLACK}{}f\n{WHITE}{}f\n", rect_path(20.0, 0.0, 25.0, 10.0), rect_path(25.0, 0.0, 30.0, 10.0));
+    let half = |disabled| square(20.0) + &mask(disabled, &halves);
+    let type_mask = |disabled| square(20.0) + &mask(disabled, &slot_object(4));
+    let hidden = |art: &str| format!("1 Xw\n{art}0 Xw\n");
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let envelope = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &envelope_content(), 2, &envelope_content());
+    let clipped = format!("q\n{}W\nn\n{blend}Q\n", rect_path(0.0, 40.0, 50.0, 60.0));
+    let steps = [0.0, 25.0, 50.0, 75.0, 100.0].map(|x| [x, 40.0, x + 20.0, 60.0]);
+    let first = [0.0, 0.0, 10.0, 10.0];
+    let second = [20.0, 0.0, 30.0, 10.0];
+    let with = |more: &[[f64; 4]]| [&[first][..], more].concat();
+    for (what, member, look, live) in [
+        ("a blend", blend.clone(), with(&steps), true),
+        ("a blend painted only on its first step", blend.clone(), with(&steps[..1]), false),
+        ("a blend painted as one band", blend.clone(), with(&[[0.0, 40.0, 120.0, 60.0]]), false),
+        ("a blend in a group", format!("u\n{blend}U\n"), with(&steps), true),
+        ("a blend in a clipping group", clipped.clone(), with(&[[0.0, 40.0, 50.0, 60.0]]), true),
+        ("such a blend painted along its steps", clipped, with(&[steps[0], [25.0, 40.0, 45.0, 60.0]]), false),
+        ("a hidden blend", square(20.0) + &hidden(&blend), with(&[second]), true),
+        ("an envelope", envelope.clone(), with(&[[40.0, 20.0, 160.0, 80.0]]), true),
+        ("an envelope painted on its left half", envelope, with(&[[40.0, 20.0, 100.0, 80.0]]), false),
+        ("an opacity mask", half(0), with(&[second]), true),
+        ("an opacity mask that masks the paint too", half(0), with(&[[25.0, 0.0, 30.0, 10.0]]), false),
+        ("a disabled opacity mask", half(1), with(&[second]), true),
+        ("type in an opacity mask", type_mask(0), with(&[second]), false),
+        ("type in a disabled opacity mask", type_mask(1), with(&[second]), true),
+        ("type in a hidden object's opacity mask", square(20.0) + &hidden(&(square(40.0) + &mask(0, &slot_object(4)))), with(&[second]), true),
+    ] {
+        let own = hidden_once(&format!("0 Ae\nu\n{}{member}U\n", square(0.0)));
+        let styles = format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", fill_style("Blue", blue));
+        let r = read_ok(&(styles + &layer(&format!("0 Ae\nu\n{blue}{}U\n{own}1 (Blue) XW\n", boxes(&look)))));
+        assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), !live, "{what}: {:?}", r.warnings);
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{what}: {a:#?}");
+        if live {
+            assert_eq!(fill(&a[0]).color(), Some(Color::rgb(0.0, 0.0, 1.0)), "{what}: the group's own fill");
+            assert_eq!(fill(&a[0].children().unwrap()[0]).color(), Some(Color::rgb(1.0, 0.0, 0.0)), "{what}: a member's own fill");
+        } else {
+            assert!(a[0].appearance.items.is_empty(), "{what}: {a:#?}");
+            assert_eq!(a[0].children().map(|c| c.len()), Some(look.len()), "{what}: {a:#?}");
+        }
+        let mut kinds = (0, 0);
+        a[0].walk(&mut |n| {
+            kinds.0 += usize::from(matches!(n.kind, NodeKind::Blend { .. }));
+            kinds.1 += usize::from(matches!(n.kind, NodeKind::Envelope { .. }));
+        });
+        let want = (usize::from(live && what.contains("blend")), usize::from(live && what.contains("envelope")));
+        assert_eq!(kinds, want, "{what}: live blends and envelopes: {a:#?}");
+    }
+}
+
 /// What isn't read keeps a group's drawn look only where it may show: not when it is hidden, in a
 /// hidden object or in a disabled opacity mask. Under a clipping path it shows.
 #[test]

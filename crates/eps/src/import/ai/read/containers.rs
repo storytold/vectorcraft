@@ -41,7 +41,8 @@ impl<'a> Reader<'a> {
             self.ensure_space();
             self.check_symbols();
             if self.defs_only {
-                (self.envelope_checks, self.dash_checks, self.look_comparisons, self.member_looks.left) = (0, 0, 0, 0);
+                (self.envelope_checks, self.dash_checks, self.look_comparisons) = (0, 0, 0);
+                (self.member_looks.left, self.member_looks.paint_left) = (0, 0);
             }
         }
         let base = if matches!(kind, Kind::Obj(_)) { self.stack.len() } else { self.frames.last().map_or(0, |f| f.base) };
@@ -1255,8 +1256,8 @@ impl<'a> Reader<'a> {
                 self.art_dictionary(&o)?;
                 let before = self.envelope_art.take();
                 if envelope {
-                    // Live, waiting for its type or left as its drawn art, which comes later and says
-                    // whether it is hidden.
+                    // It counts whether it is hidden or not, which its drawn art, later, says. One that
+                    // comes in live doesn't count ([`Self::end_envelope`]).
                     self.skipped += 1;
                     let mut slots = vec![];
                     for child in &children {
@@ -1278,9 +1279,9 @@ impl<'a> Reader<'a> {
                     if !waits || self.envelopes.len() >= crate::import::ai::envelope::MAX_PENDING {
                         self.warn(crate::import::ai::envelope::drawn_note(typed));
                     } else {
-                        let siblings = self.frames.last().map_or(0, |f| f.children.len());
+                        let (siblings, start) = self.frames.last().map_or((0, 0), |f| (f.children.len(), f.start));
                         let depth = self.frames.len();
-                        self.envelopes.push(PendingEnvelope { obj: *o, before, inner: children, depth, siblings, typed });
+                        self.envelopes.push(PendingEnvelope { obj: *o, before, inner: children, depth, siblings, start, typed });
                     }
                 }
             }
@@ -1662,7 +1663,8 @@ impl<'a> Reader<'a> {
         let in_compound = self.in_compound();
         if self.wait_for_key_type(&mut record) {
             // Whether it is live is known once its type is laid out, after the groups around it end.
-            let waits = self.frames.last().and_then(|f| f.children.last()).map(|n| (n.id, n.visible));
+            let steps = |f: &Frame| f.children.get(last_kept(&f.children, &self.legacy_left_out)?).map(|n| (n.id, n.visible));
+            let waits = self.frames.last().and_then(steps);
             if let Some((id, visible)) = waits {
                 self.skip_if(visible);
                 self.partly_read.insert(id);
@@ -1683,11 +1685,13 @@ impl<'a> Reader<'a> {
         if !self.blend_art.holds_parts(edit, roles) {
             return;
         }
-        // Live or left as its drawn steps. As in [`Self::skip_if`].
-        self.skipped += usize::from(steps.visible || in_compound);
+        // Left as its drawn steps, it counts as in [`Self::skip_if`]; live, only in a compound path,
+        // which has no live members.
+        let left = usize::from(steps.visible || in_compound);
         if !matches!(steps.kind, NodeKind::Group { clip: false, .. }) {
             // The steps aren't a group of drawn steps: the blend's own art goes all the same, so
             // its keys and spine aren't drawn over what the file draws.
+            self.skipped += left;
             f.children.remove(at);
             self.warn(crate::import::ai::blend::DRAWN);
             return;
@@ -1722,9 +1726,11 @@ impl<'a> Reader<'a> {
                     self.own_states.insert(blend.id, own);
                 }
                 super::perspective::take_plane(&mut blend, &steps);
+                self.skipped += usize::from(in_compound);
                 f.children.push(blend);
             }
             None => {
+                self.skipped += left;
                 self.partly_read.insert(steps.id);
                 f.children.push(steps);
                 self.warn(crate::import::ai::blend::DRAWN);
@@ -1971,6 +1977,11 @@ impl<'a> Reader<'a> {
             // Should the drawn art take its place again, its blends of type are as drawn.
             drop_waiting_blends(&mut drawn, &mut self.typed_blends, &mut self.blend_art);
             self.envelopes_drawn.push((id, drawn));
+            // It was counted when its dictionary was read, in this container unless the data is
+            // malformed. In a compound path it stays counted, as a live blend does.
+            if !self.in_compound() && self.frames.last().is_some_and(|f| f.start == p.start) {
+                self.skipped = self.skipped.saturating_sub(1);
+            }
         }
     }
 }
