@@ -13836,6 +13836,17 @@ fn a_symbol_whose_root_is_hidden_still_draws() {
     assert!(back.symbols[0].art.visible && shown > 0, "{:?}", back.symbols[0].art);
 }
 
+/// The symbols of the instances in `n` and its subtree, the art of opacity masks included.
+fn instance_symbols(n: &Node) -> Vec<String> {
+    let mut symbols = vec![];
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
+        if let NodeKind::SymbolInstance { symbol, .. } = &m.kind {
+            symbols.push(symbol.clone());
+        }
+    });
+    symbols
+}
+
 /// The number of symbol instances in `n` and its subtree.
 fn instances(n: &Node) -> usize {
     let mut count = 0;
@@ -18799,8 +18810,10 @@ fn a_transformed_image_written_again_with_its_mask_leaves_the_others_their_trans
             let mask = art[1].extras().mask.as_ref().expect("the opacity mask");
             let inside: Vec<usize> = images_under(&mask.art).iter().map(|n| n.appearance.effects.len()).collect();
             assert_eq!(inside, [effects], "{what}, {limit}: {:?}", mask.art);
-            assert_eq!(instances(&mask.art), usize::from(symbol), "{what}, {limit}: {:?}", mask.art);
-            assert_eq!(back.symbols.len(), usize::from(symbol), "{what}, {limit}: {:?}", back.symbols);
+            let want = if symbol { vec!["Dot"] } else { vec![] };
+            assert_eq!(instance_symbols(&mask.art), want, "{what}, {limit}: {:?}", mask.art);
+            let defined: Vec<String> = back.symbols.iter().map(|s| s.name.clone()).collect();
+            assert_eq!(defined, want, "{what}, {limit}: {:?}", back.symbols);
         }
     }
 }
@@ -18829,7 +18842,7 @@ fn a_symbol_in_a_transformed_images_mask_takes_its_check_first() {
         assert!(!notes.iter().any(|n| n.contains("drawn look") || n == crate::import::ENVELOPE_DRAWN), "{left} left: {notes:?}");
         let photo = back.layers[0].children().unwrap().last().unwrap();
         assert_eq!(photo.appearance.effects.len(), usize::from(live), "{left} left: {photo:?} {notes:?}");
-        assert_eq!(instances(photo), 1, "{left} left: {photo:?}");
+        assert_eq!(instance_symbols(photo), ["Bent"], "{left} left: {photo:?}");
         let symbol = back.symbols.iter().find(|s| s.name == "Bent").expect("the symbol in the mask");
         let mut envelopes = 0;
         symbol.art.walk(&mut |n| envelopes += usize::from(matches!(n.kind, NodeKind::Envelope { .. })));
