@@ -31,6 +31,7 @@ use craft_docpath::PathKind;
 use craft_geom::{Affine, FillRule, Homography, PathData, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_brush::stored_art::StoredArt;
+use vectorcraft_doc::color_mask::ColorMask;
 use vectorcraft_doc::links::{Align, LinkGiven, Preserve, ShownFile, hash_bytes, path_separators};
 use vectorcraft_doc::separated::PlateFile;
 use vectorcraft_doc::{
@@ -4727,8 +4728,12 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     let mut hidden = vec![];
     let hides = |ids: &[NodeId], blob: &ImageBlob| -> Vec<(NodeId, Vec<[u8; 3]>)> {
         let mask = |id: &NodeId| stored(&doc, *id).and_then(Document::color_mask_of).filter(|m| !m.colors.is_empty());
-        let new = |colors: &[[u8; 3]]| policies.picked_colors(blob, colors).unwrap_or_else(|| colors.to_vec());
-        ids.iter().filter_map(|id| Some((*id, new(&mask(id)?.colors)))).collect()
+        // The policies read the colors as numbers of the pixels they change.
+        let new = |m: &ColorMask| {
+            let colors = super::mask_colors_in_numbers_of(&st.doc, blob, m).unwrap_or_else(|| m.colors.clone());
+            policies.picked_colors(blob, &colors).unwrap_or(colors)
+        };
+        ids.iter().filter_map(|id| Some((*id, new(mask(id)?)))).collect()
     };
     for g in groups(&st.doc, Some(&ids)) {
         if !previewing(&st.doc, &g.key) {
@@ -4963,8 +4968,9 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
     // The colors the image's mask hides, in the numbers of the file's pixels. A colorized image
     // keeps its numbers.
     let hidden = Document::color_mask_of(n).filter(|m| !m.colors.is_empty()).map(|m| {
-        let converted = if colorized { None } else { converted_colors(blob, &img.blob, &m.colors) };
-        converted.unwrap_or_else(|| m.colors.clone())
+        let colors = super::mask_colors_in_numbers_of(&st.doc, blob, m).unwrap_or_else(|| m.colors.clone());
+        let converted = if colorized { None } else { converted_colors(blob, &img.blob, &colors) };
+        converted.unwrap_or(colors)
     });
     drop(doc);
     s.edit("Unembed", |d, _| {

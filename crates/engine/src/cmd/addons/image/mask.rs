@@ -206,12 +206,16 @@ fn refused_colorize(doc: &Document, n: &Node, shown: Option<&ImageBlob>) -> bool
     shown.and_then(ImageBlob::gray_source).is_some_and(|g| g.alpha) && colorized_with_process(doc, n)
 }
 
-/// Color Mask without settings: the first image's mask settings, or the defaults. It reads them
-/// for images a change would refuse too (CMYK, a linked image at its preview), so the dialog opens.
+/// Color Mask without settings: the first image's mask settings, or the defaults, with the colors in
+/// the numbers of the image's own pixels, which a new mask compares them with. It reads them for
+/// images a change would refuse too (CMYK, a linked image at its preview), so the dialog opens.
 fn report(s: &Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
-    let first = targets(s, p, COLOR_MASK)?.first().and_then(|id| st.doc.node(*id)).and_then(Document::color_mask_of).cloned();
-    let m = first.as_ref();
+    let first = targets(s, p, COLOR_MASK)?.first().and_then(|id| st.doc.node(*id)).and_then(|n| match &n.kind {
+        NodeKind::Image(im) => Document::color_mask_of(n).map(|m| in_own_numbers(&st.doc, im, m)),
+        _ => None,
+    });
+    let m = first.as_deref();
     let hex = |c: &[u8; 3]| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
     let colors =
         m.filter(|m| !m.colors.is_empty()).map_or_else(|| "#ffffff".to_string(), |m| m.colors.iter().map(hex).collect::<Vec<_>>().join(", "));
@@ -348,33 +352,39 @@ pub(crate) fn set_hidden_colors(n: &mut Node, colors: Vec<[u8; 3]>) {
     }
 }
 
-/// Mask `m` of image `im` with the colors it lists in the numbers of the image's own pixels. When
-/// one of those pixels and the ones the mask was made from has an RGB profile other than sRGB, and
-/// the other is in sRGB (tagged so, or without an RGB profile), the colors are converted between
-/// the two: the mask hides the color it was given, as the image shows it. Reads only the images'
-/// headers.
+/// Mask `m` of image `im` with the colors it lists in the numbers of the image's own pixels
+/// ([`colors_in_numbers_of`]).
 fn in_own_numbers<'a>(doc: &Document, im: &ImageObject, m: &'a ColorMask) -> Cow<'a, ColorMask> {
-    const INTENT: Intent = Intent::RelativeColorimetric;
-    let numbers = || -> Option<Vec<[u8; 3]>> {
-        // The masked pixels carry the profile of the pixels they were made from. A linked image's
-        // preview does not.
-        let (masked, own) = (doc.images.get(&m.key).filter(|b| !b.is_proxy())?, doc.images.get(&im.key)?);
-        if m.key == im.key {
-            return None;
-        }
-        let profile = |blob: &ImageBlob| source_profile(rgb_icc(&blob.bytes).as_deref(), true);
-        let convert: Box<dyn Fn([f32; 3]) -> Option<[f32; 3]>> = match (profile(masked), profile(own)) {
-            (None, Some(own)) => Box::new(move |c| own.from_srgb(c, INTENT)?.try_into().ok()),
-            (Some(old), None) => Box::new(move |c| old.to_srgb(&c, INTENT)),
-            _ => return None,
-        };
-        let number = |c: &[u8; 3]| convert(c.map(|v| f32::from(v) / 255.0)).map(|c| c.map(|v| (v * 255.0).round() as u8));
-        m.colors.iter().map(number).collect()
-    };
-    match hides_its_colors(m).then(numbers).flatten() {
+    match doc.images.get(&im.key).and_then(|own| colors_in_numbers_of(doc, own, m)) {
         Some(colors) => Cow::Owned(ColorMask { colors, ..m.clone() }),
         None => Cow::Borrowed(m),
     }
+}
+
+/// The colors mask `m` in `doc` lists, in the numbers of the pixels of `own`. When one of those
+/// pixels and the ones the mask was made from has an RGB profile other than sRGB, and the other is
+/// in sRGB (tagged so, or without an RGB profile), the colors are converted between the two: the
+/// mask hides the color it was given, as the image shows it. `None` when the numbers stay the same.
+/// Reads only the images' headers.
+pub(crate) fn colors_in_numbers_of(doc: &Document, own: &ImageBlob, m: &ColorMask) -> Option<Vec<[u8; 3]>> {
+    const INTENT: Intent = Intent::RelativeColorimetric;
+    if !hides_its_colors(m) {
+        return None;
+    }
+    // The masked pixels carry the profile of the pixels they were made from. A linked image's
+    // preview does not.
+    let masked = doc.images.get(&m.key)?;
+    if masked.is_proxy() || own.is_proxy() || Arc::ptr_eq(&masked.bytes, &own.bytes) {
+        return None;
+    }
+    let profile = |blob: &ImageBlob| source_profile(rgb_icc(&blob.bytes).as_deref(), true);
+    let convert: Box<dyn Fn([f32; 3]) -> Option<[f32; 3]>> = match (profile(masked), profile(own)) {
+        (None, Some(own)) => Box::new(move |c| own.from_srgb(c, INTENT)?.try_into().ok()),
+        (Some(old), None) => Box::new(move |c| old.to_srgb(&c, INTENT)),
+        _ => return None,
+    };
+    let number = |c: &[u8; 3]| convert(c.map(|v| f32::from(v) / 255.0)).map(|c| c.map(|v| (v * 255.0).round() as u8));
+    m.colors.iter().map(number).collect()
 }
 
 /// Recolors a mask's colors as pixels of an image with this ICC profile, gray or not.

@@ -817,6 +817,79 @@ fn new_pixels_with_a_profile_take_the_key_color_in_its_numbers() {
     }
 }
 
+/// A document can hold an image with a wide-gamut profile beside masked pixels and a key color in
+/// sRGB. Color Mask gives that color in the image's own numbers, so running it again hides the
+/// same pixels. A recolor, Unembed to BMP and Unembed to TIFF keep them hidden too, with the color in
+/// the numbers of the new pixels.
+#[test]
+fn a_key_color_in_srgb_is_read_in_the_numbers_of_a_tagged_image() {
+    use vectorcraft_color::cms::{Intent, WIDE_GAMUT_RGB, icc_bytes};
+    const SHOWN: [u8; 3] = [20, 200, 60];
+    let icc = icc_bytes(WIDE_GAMUT_RGB).unwrap();
+    let profile = vectorcraft_doc::source_icc::source_profile(Some(&icc), true).unwrap();
+    let own = profile.from_srgb(SHOWN.map(|v| f32::from(v) / 255.0), Intent::RelativeColorimetric).unwrap();
+    let own = <[f32; 3]>::try_from(own).unwrap().map(|v| (v * 255.0).round() as u8);
+    assert!(own[0].abs_diff(SHOWN[0]) > 20, "the numbers differ by far more than the mask's tolerance: {own:?}");
+    let mut img = craft_image_codecs::decode(&png(on_color(own))).unwrap();
+    img.icc = Some(icc.to_vec());
+    let tagged = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let opened = || {
+        let (mut s, id) = open(&tagged);
+        let mut masked = on_color(SHOWN).into_rgba8();
+        for px in masked.pixels_mut().filter(|px| px.0[..3] == SHOWN) {
+            px.0[3] = 0;
+        }
+        let masked = ImageBlob::png(png(DynamicImage::ImageRgba8(masked)));
+        s.edit("Older mask", |d, _| {
+            let (key, from) = (masked.content_key(), image_of(d, id).key);
+            d.images.insert(key.clone(), masked);
+            d.node_mut(id).unwrap().extras_mut().color_mask = Some(Box::new(ColorMask {
+                key,
+                from,
+                background: MaskBackground::Colors,
+                colors: vec![SHOWN],
+                contiguous: true,
+                measure: Default::default(),
+                tolerance: 1.0,
+                softness: 0.0,
+            }));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(mask_of(doc(&s), id).unwrap().colors, [SHOWN], "the mask is up to date");
+        (s, id)
+    };
+    // The key color is the background's number, and the mask hides the background alone.
+    let check = |s: &Session, id: NodeId, what: &str| {
+        let d = doc(s);
+        let bytes = &d.images[&image_of(d, id).key].bytes;
+        let (numbers, _) = vectorcraft_doc::decode::decode_within(bytes, vectorcraft_doc::MAX_RASTER_ALLOC).unwrap().unwrap();
+        let [r, g, b, _] = numbers.to_rgba8().get_pixel(1, 1).0;
+        let colors = mask_of(d, id).unwrap().colors;
+        assert_eq!(colors.len(), 1, "{what}");
+        assert!(colors[0].iter().zip([r, g, b]).all(|(c, v)| c.abs_diff(v) <= 1), "{what}: {colors:?}, not {:?}", [r, g, b]);
+        assert_eq!((drawn(d, id, 1, 1)[3], drawn(d, id, 4, 4)[3]), (0, 255), "{what}");
+    };
+
+    let (mut s, id) = opened();
+    let mut settings = s.execute(COLOR_MASK, &json!({})).unwrap();
+    assert_eq!(settings["colors"], format!("#{:02x}{:02x}{:02x}", own[0], own[1], own[2]));
+    settings.as_object_mut().unwrap().remove("masked");
+    assert_eq!(s.execute(COLOR_MASK, &settings).unwrap()["changed"], 1);
+    check(&s, id, "Color Mask again");
+
+    let (mut s, id) = opened();
+    s.execute("edit.colors.invert", &json!({})).unwrap();
+    check(&s, id, "inverted");
+
+    let dir = crate::tests::links::Folder::new("unembed-older-mask");
+    for name in ["green.bmp", "green.tif"] {
+        let (mut s, id) = opened();
+        s.execute("links.unembed", &json!({"id": id.0, "path": dir.file(name)})).unwrap();
+        check(&s, id, name);
+    }
+}
+
 /// The mask of a CMYK image hides nothing. Once a recolor or Crop Image makes the image RGB, it
 /// hides its colors again.
 #[test]

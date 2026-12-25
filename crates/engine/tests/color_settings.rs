@@ -3477,6 +3477,75 @@ fn a_color_mask_hides_the_same_pixels_after_embed_image_converts_them() {
     assert_eq!([shown.get_pixel(0, 0).0[3], shown.get_pixel(15, 15).0[3]], [0, 255]);
 }
 
+/// A document can hold a linked image with a profile beside masked pixels and a key color in sRGB.
+/// Embed Image reads that color in the image's own numbers before the policy acts on them, whether
+/// the document has the image's pixels or its preview, so the same pixels stay hidden.
+#[test]
+fn embed_image_reads_a_key_color_in_srgb_in_the_numbers_of_the_image() {
+    use vectorcraft_doc::color_mask::{ColorMask, MaskBackground};
+    use vectorcraft_doc::{Document, ImageBlob, NodeKind};
+
+    let _g = settings();
+    let dir = fresh_dir("older-mask-policy");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    let profile = cms::IccProfile::from_bytes(None, &icc).unwrap();
+    let own = profile.from_srgb(GREEN.map(|v| f32::from(v) / 255.0), cms::Intent::RelativeColorimetric).unwrap();
+    let own = <[f32; 3]>::try_from(own).unwrap().map(|v| (v * 255.0).round() as u8);
+    assert!(!near_rgb(own.map(i32::from), GREEN.map(i32::from)), "the numbers differ by more than the mask's tolerance: {own:?}");
+    let path = dir.join("backdrop.png");
+    let bars = image::RgbImage::from_fn(16, 16, |x, _| image::Rgb(if x < 8 { own } else { [255; 3] }));
+    std::fs::write(&path, tagged_png(&bars.into(), &icc)).unwrap();
+    let mut masked = std::io::Cursor::new(vec![]);
+    let clear = image::RgbaImage::from_fn(16, 16, |x, _| {
+        let ([r, g, b], a) = if x < 8 { (GREEN, 0) } else { ([255; 3], 255) };
+        image::Rgba([r, g, b, a])
+    });
+    clear.write_to(&mut masked, image::ImageFormat::Png).unwrap();
+    let masked = ImageBlob::png(masked.into_inner());
+    for (policy, preview) in [("off", false), ("off", true), ("convert", false), ("convert", true)] {
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": policy}));
+        exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+        let node = image_nodes(&s)[0].clone();
+        let NodeKind::Image(im) = &node.kind else { panic!("an image") };
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        if preview {
+            let blob = d.images.get_mut(&im.key).unwrap();
+            blob.bytes = std::sync::Arc::new(tagless_png());
+            blob.proxy = Some(blob.bytes.clone());
+        }
+        d.images.insert(masked.content_key(), masked.clone());
+        d.node_mut(node.id).unwrap().extras_mut().color_mask = Some(Box::new(ColorMask {
+            key: masked.content_key(),
+            from: im.key.clone(),
+            background: MaskBackground::Colors,
+            colors: vec![GREEN],
+            contiguous: true,
+            measure: Default::default(),
+            tolerance: 0.5,
+            softness: 0.0,
+        }));
+        let r = exec(&mut s, "links.embed", json!({"ids": [node.id.0]}));
+        assert_eq!(r["embedded"], json!([node.id.0]), "{policy}, {preview}");
+        let (_, pixels, kept) = only_image(&s);
+        assert_eq!(kept, None, "{policy}, {preview}: the policy acted on the image");
+        let doc = &s.doc().unwrap().doc;
+        let mask = Document::color_mask_of(doc.node(node.id).unwrap()).unwrap();
+        assert_eq!(mask.colors, [pixels.to_rgb8().get_pixel(0, 0).0], "{policy}, {preview}");
+        let shown = image::load_from_memory(&doc.images[&mask.key].bytes).unwrap().to_rgba8();
+        assert_eq!([shown.get_pixel(0, 0).0[3], shown.get_pixel(15, 15).0[3]], [0, 255], "{policy}, {preview}");
+    }
+}
+
+/// A 2 × 2 white PNG without a profile.
+#[allow(clippy::unwrap_used, reason = "a test helper: an image that can't be written fails the test")]
+fn tagless_png() -> Vec<u8> {
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbImage::from_pixel(2, 2, image::Rgb([255; 3])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    png.into_inner()
+}
+
 /// A pasted bitmap and the pixels Replace Image embeds follow the policy as a placed image does,
 /// and a converted image keeps the clipping path of the PSD file it was made from.
 #[test]
