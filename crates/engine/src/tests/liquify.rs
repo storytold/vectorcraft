@@ -1,8 +1,12 @@
 //! The Liquify tools: their options (Brush Affects, Simplify, Use Pressure Pen, Show Brush Size),
 //! Alt-drag brush sizing, holding still, what they leave alone and incremental strokes.
 
-use craft_geom::{PathData, Point};
+use std::sync::Arc;
+
+use craft_geom::{Affine, PathData, Point, Rect, shapes};
 use serde_json::{Value, json};
+use vectorcraft_doc::live::EnvelopeOptions;
+use vectorcraft_doc::{Appearance, EnvelopeKind, Node, NodeKind, RepeatSpec, Symbol};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;
@@ -324,6 +328,118 @@ fn type_symbols_graphs_and_live_contents_are_left_alone_and_reported() {
     assert_eq!(node_json(&s, blend), before[3]);
     let inside = s.execute("object.liquify", &json!({"tool": "pucker", "ids": [a.0], "points": [[130, 330]]})).unwrap();
     assert_eq!((&inside["ids"], &inside["skipped"]), (&json!([]), &json!([blend])));
+}
+
+/// Adds a symbol whose art is a group of `members`.
+fn add_symbol(s: &mut Session, name: &str, members: Vec<Node>) {
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let art = Node::group(d.alloc_id(), members.into_iter().map(Arc::new).collect());
+    d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+}
+
+/// An object of `kind` that is not in the document yet.
+fn object(s: &mut Session, kind: NodeKind) -> Node {
+    Node::new(Arc::make_mut(&mut s.doc_mut().unwrap().doc).alloc_id(), kind)
+}
+
+/// An instance of the symbol named `symbol` with the symbol's origin at (200, 150) moved down by `dy`.
+fn instance(s: &mut Session, symbol: &str, dy: f64) -> Node {
+    object(s, NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::translate((200.0, 150.0 + dy)) })
+}
+
+/// Puts `n` on the first layer.
+fn place(s: &mut Session, n: Node) -> u64 {
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), usize::MAX, n).unwrap().0
+}
+
+/// A session with the symbol "Away", a 40 pt square with its left edge 100 pt to the right of the
+/// symbol's origin: an instance at (200, 150) draws it at (300, 150)–(340, 190).
+fn session_with_away() -> Session {
+    let mut s = session();
+    let id = Arc::make_mut(&mut s.doc_mut().unwrap().doc).alloc_id();
+    let square = Node::path(id, shapes::rectangle(Rect::new(100.0, 0.0, 140.0, 40.0)), Appearance::default_art());
+    add_symbol(&mut s, "Away", vec![square]);
+    s
+}
+
+/// One dab of a 20 pt Bloat brush at (x, y).
+fn dab(s: &mut Session, x: f64, y: f64) -> Value {
+    s.execute("object.liquify", &json!({"tool": "bloat", "points": [[x, y]], "width": 20, "height": 20, "intensity": 1})).unwrap()
+}
+
+/// A symbol instance, and a repeat, blend or envelope of instances, is reported when the brush
+/// passes over the symbol's art, and not when it passes only over the symbol's origin.
+#[test]
+fn symbol_instances_left_alone_are_reported_where_their_art_is() {
+    for what in ["symbols", "repeats", "blends", "envelopes"] {
+        let mut s = session_with_away();
+        let inst = instance(&mut s, "Away", 0.0);
+        let n = match what {
+            "symbols" => inst,
+            "repeats" => object(&mut s, NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(inst)], 10.0, 10.0))),
+            "blends" => {
+                let lower = instance(&mut s, "Away", 100.0);
+                object(&mut s, NodeKind::Blend { children: vec![Arc::new(inst), Arc::new(lower)], spec: Box::default() })
+            }
+            _ => {
+                // The mesh lies on the 20 pt square the envelope maps an instance from: it moves nothing.
+                let points = [(190.0, 140.0), (210.0, 140.0), (190.0, 160.0), (210.0, 160.0)].map(|(x, y)| Point::new(x, y)).to_vec();
+                let kind = Box::new(EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] });
+                let (content, options, frame) = (vec![Arc::new(inst)], EnvelopeOptions::NEW, Box::new(Affine::IDENTITY));
+                object(&mut s, NodeKind::Envelope { content, kind, fidelity: 50.0, editing: false, options, frame })
+            }
+        };
+        let id = place(&mut s, n);
+        let art = dab(&mut s, 320.0, 170.0);
+        assert_eq!(art["skipped"], json!([id]), "{what}: over the art");
+        assert_eq!(art["warning"], format!("Bloat left 1 object under the brush as it was ({what}): it reshapes paths only"));
+        let origin = dab(&mut s, 200.0, 150.0);
+        assert_eq!((&origin["skipped"], origin.get("warning")), (&json!([]), None), "{what}: over the origin");
+    }
+}
+
+/// A path under the same brush is still reshaped, and an instance of a symbol that holds an instance
+/// is reported by the inner symbol's art.
+#[test]
+fn a_path_under_the_brush_is_reshaped_next_to_a_reported_instance() {
+    let mut s = session_with_away();
+    let inner = object(&mut s, NodeKind::SymbolInstance { symbol: "Away".into(), xf: Affine::IDENTITY });
+    add_symbol(&mut s, "Outer", vec![inner]);
+    let outer = instance(&mut s, "Outer", 0.0);
+    let outer = place(&mut s, outer);
+    let plain = rect(&mut s, 320.0, 100.0, 100.0, 140.0);
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    let before = path(&s, plain);
+    let out = dab(&mut s, 315.0, 170.0);
+    assert_eq!((&out["ids"], &out["skipped"]), (&json!([plain.0]), &json!([outer])));
+    assert_ne!(path(&s, plain), before);
+}
+
+/// Instances of a missing symbol, of a symbol without art or with hidden art, and of a symbol that
+/// holds only such instances draw nothing, and neither does a repeat of one: none is reported.
+#[test]
+fn instances_that_draw_nothing_are_not_reported() {
+    for symbol in ["Missing", "Empty", "Hidden", "Holder"] {
+        for repeated in [false, true] {
+            let mut s = session();
+            add_symbol(&mut s, "Empty", vec![]);
+            let id = Arc::make_mut(&mut s.doc_mut().unwrap().doc).alloc_id();
+            let mut square = Node::path(id, shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)), Appearance::default_art());
+            square.visible = false;
+            add_symbol(&mut s, "Hidden", vec![square]);
+            let inner = object(&mut s, NodeKind::SymbolInstance { symbol: "Missing".into(), xf: Affine::IDENTITY });
+            add_symbol(&mut s, "Holder", vec![inner]);
+            let mut n = instance(&mut s, symbol, 0.0);
+            if repeated {
+                n = object(&mut s, NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(n)], 10.0, 10.0)));
+            }
+            place(&mut s, n);
+            let out = dab(&mut s, 200.0, 150.0);
+            assert_eq!((&out["skipped"], out.get("warning")), (&json!([]), None), "{symbol}, repeated: {repeated}");
+        }
+    }
 }
 
 #[test]

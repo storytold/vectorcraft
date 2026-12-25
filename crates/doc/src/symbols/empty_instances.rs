@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use craft_geom::Rect;
 use vectorcraft_color::Paint;
 
 use super::{SymbolBoxes, without_hidden_members};
@@ -42,7 +43,7 @@ impl<'a> EmptyInstances<'a> {
     /// For `objects`, whose instances show the symbols of `doc`. No symbol made for an instance gets
     /// the name of a missing symbol that an instance in them shows.
     pub fn new(doc: &'a Document, objects: &'a [Node]) -> Self {
-        Self { boxes: doc.symbol_boxes(), objects, arts: HashMap::new(), shows: HashMap::new(), own: HashMap::new(), named: 0, taken: None }
+        Self { boxes: doc.symbol_boxes().quick(), objects, arts: HashMap::new(), shows: HashMap::new(), own: HashMap::new(), named: 0, taken: None }
     }
 
     /// `n` hidden when it is an empty instance, a template layer, or a blend, envelope or repeat of
@@ -52,6 +53,25 @@ impl<'a> EmptyInstances<'a> {
     /// sources of blends, envelopes and repeats stay as they are.
     pub fn hidden_in<'n>(&mut self, n: &'n Node) -> Cow<'n, Node> {
         if self.is_empty(n) { Cow::Owned(hidden(n)) } else { self.with_hidden_members(n).map_or(Cow::Borrowed(n), Cow::Owned) }
+    }
+
+    /// The geometric box of `n` with each symbol instance in it measured by the box of its symbol's
+    /// art, as [`Node::geometric_bounds_with`] measures it in quick boxes ([`SymbolBoxes::quick`]):
+    /// the art of a symbol is measured once for all calls, and a turned instance has the box around
+    /// that turned box, which can be larger than the box of the turned art. The box of a symbol that
+    /// draws something holds the guides and empty instances in its art too. An envelope of instances
+    /// is measured where it draws their art, which can be past its surface. `None` for an empty
+    /// instance, and for a blend, envelope or repeat of those only.
+    pub fn drawn_box(&mut self, n: &Node) -> Option<Rect> {
+        if self.is_empty(n) {
+            return None;
+        }
+        match &n.kind {
+            NodeKind::Envelope { content, kind, frame, options, .. } => {
+                crate::live::envelope_drawn_bounds(content, kind, **frame, *options, &self.boxes)
+            }
+            _ => n.geometric_bounds_with(&self.boxes),
+        }
     }
 
     /// The symbols of the document as they are, and after them the symbols made for instances, with
