@@ -215,8 +215,8 @@ private editing data. VectorCraft:
   [Pathfinder effect](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/combine-objects-using-pathfinder-effects.html)
   other than Trap that has the default Pathfinder Options, Soft Mix with its Mixing Rate; a group whose Pathfinder effect has
   other options is written with the operation applied, and so is one whose Divide or Outline has a shown member with a
-  stroke and no fill, whose Trim, Merge or Crop has a shown member with a stroke, or where one of these five follows an
-  Outline. Groups keep them when their members are paths, compound paths or such groups, without effects of their own; when the
+  stroke and no fill, or where one of these two follows an Outline.
+  Groups keep them when their members are paths, compound paths or such groups, without effects of their own; when the
   group's effects change its members' outlines, a member's strokes are plain lines, and its fills are not pattern
   fills written as tiles or gradients that fit their object. The look holds the object's vector art, without the shadow, glow or feather.
   This holds for objects on the layers and in opacity masks' art, the masks' art in a symbol's art and in a pattern's tile
