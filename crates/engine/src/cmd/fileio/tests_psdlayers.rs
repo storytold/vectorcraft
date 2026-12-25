@@ -2389,6 +2389,10 @@ fn rgb_layers_carry_the_embedded_profile() {
 #[test]
 fn an_assigned_profile_leaves_the_layer_masks_alone() {
     use super::tests_psdread::tagged_png;
+    // The open puts the assigned profile in use for the whole process.
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdlayers::an_assigned_profile_leaves_the_layer_masks_alone") {
+        return;
+    }
     let mut masked = layer("Masked", [0, 0, 2, 2], [200, 40, 90, 255]);
     masked.mask = Some(([0, 0, 1, 1], 0, 0, vec![128]));
     let wide = vectorcraft_color::cms::WIDE_GAMUT_RGB;
@@ -2410,6 +2414,10 @@ fn an_assigned_profile_leaves_the_layer_masks_alone() {
 #[test]
 fn an_assigned_profile_leaves_a_mask_with_the_pixels_of_its_layer_alone() {
     use super::tests_psdread::tagged_png;
+    // The open puts the assigned profile in use for the whole process.
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdlayers::an_assigned_profile_leaves_a_mask_with_the_pixels_of_its_layer_alone") {
+        return;
+    }
     let mut masked = layer("Masked", [0, 0, 1, 1], [128, 128, 128, 255]);
     masked.mask = Some(([0, 0, 1, 1], 0, 0, vec![128]));
     let wide = vectorcraft_color::cms::WIDE_GAMUT_RGB;
