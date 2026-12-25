@@ -231,6 +231,14 @@ pub trait Tool: Send {
     fn replace_text_reselection(&mut self, _before: Option<DrawingSelection>) -> Option<DrawingSelection> {
         None
     }
+    /// Whether the text being edited is point type the tool made, which is discarded when it is
+    /// empty at the end of the edit.
+    fn edits_new_type(&self) -> bool {
+        false
+    }
+    /// Take the point type being edited as type the tool made ([`Self::edits_new_type`]), or as type
+    /// that stays when it is empty.
+    fn set_new_type(&mut self, _new_type: bool) {}
 
     fn set_option(&mut self, _key: &str, _value: &Value) {}
     /// Whether [`Self::set_option`] takes `value` for option `key` as it is: an error names an
@@ -644,6 +652,23 @@ pub(crate) mod testutil {
         }
         d.insert(Some(l), usize::MAX, n).unwrap();
         id
+    }
+
+    /// What `t` draws in the color of the Smart Guides, in order.
+    pub fn drawn_smart_guides(t: &dyn Tool, cx: &ToolContext) -> Vec<Overlay> {
+        let guide = |o: &Overlay| match o {
+            Overlay::Path { color, .. }
+            | Overlay::SharedPath { color, .. }
+            | Overlay::Line { color, .. }
+            | Overlay::Anchor { color, .. }
+            | Overlay::CurvePoint { color, .. }
+            | Overlay::Handle { color, .. }
+            | Overlay::Label { color, .. }
+            | Overlay::Distance { color, .. }
+            | Overlay::GridSnapGuide { color, .. } => *color == cx.smart_guide_color,
+            _ => false,
+        };
+        t.overlays(cx).into_iter().filter(guide).collect()
     }
 
     /// `c` with the guides hidden (View → Hide Guides).

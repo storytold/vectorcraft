@@ -27,7 +27,7 @@ use vectorcraft_doc::{
 use super::copies::{MAX_TRIES, long_text};
 use super::folds::TileForm;
 use super::paints::{StylePatterns, writable_gradient};
-use super::{Writer, Xy, blend_code, compound_path, hide, texts};
+use super::{LiveGraph, Writer, Xy, blend_code, compound_path, hide, texts};
 use crate::ai_ops;
 use crate::import::MAX_PATH_WARPS;
 use crate::ps;
@@ -1882,8 +1882,9 @@ impl Writer<'_> {
     /// Add to `out` the objects in `n`, art of the layers, whose paths are written without an art style
     /// ([`Self::with_style`]): those of a graph written as a graph and those in art cut to a clipping
     /// object that isn't a path. `within`: `n` is in such art. A path that baking made a group keeps its
-    /// id. Art of opacity masks is not looked at.
-    fn drawn_without_style(&self, n: &Node, within: bool, out: &mut HashSet<NodeId>) {
+    /// id. Art of opacity masks is not looked at. `graph` gets the first such graph, whose records say
+    /// what the graphs had taken before it.
+    fn drawn_without_style(&mut self, n: &Node, within: bool, (out, graph): (&mut HashSet<NodeId>, &mut Option<LiveGraph>)) {
         if within {
             out.insert(n.id);
         }
@@ -1893,8 +1894,34 @@ impl Writer<'_> {
             }
             _ => false,
         };
-        let within = within || cut || (n.extras().graph.is_some() && self.graph_records(n).is_some());
-        n.children().into_iter().flatten().for_each(|c| self.drawn_without_style(c, within, out));
+        let mut within = within || cut;
+        if !within
+            && n.extras().graph.is_some()
+            && let Some(live) = self.graph_records(n)
+        {
+            within = true;
+            graph.get_or_insert(live);
+        }
+        for c in n.children().into_iter().flatten() {
+            self.drawn_without_style(c, within, (&mut *out, &mut *graph));
+        }
+    }
+
+    /// The objects [`Self::drawn_without_style`] finds on the layers. No symbol is defined and no copy
+    /// of a graph design taken for it: a graph with symbol instances that the reader could take for its
+    /// axis lines counts as written as its art.
+    fn layers_without_style(&mut self) -> HashSet<NodeId> {
+        let doc = self.doc;
+        let (mut found, mut graph) = (HashSet::new(), None);
+        let ahead = std::mem::replace(&mut self.symbols_ahead, false);
+        for l in &doc.layers {
+            self.drawn_without_style(l, false, (&mut found, &mut graph));
+        }
+        self.symbols_ahead = ahead;
+        if let Some(first) = graph {
+            self.designs.give_back(&first.records);
+        }
+        found
     }
 
     /// The comparisons of paths and type under a Warp for this file: with its artboards and the box of
@@ -1931,32 +1958,33 @@ impl Writer<'_> {
                 }
             });
         }
+        // A path on the layers of a graph written as a graph or in art cut to a clipping object takes no
+        // check.
+        let mut drawn_alone = HashSet::new();
+        // The objects outside opacity masks. One in a mask or hidden takes a check, but the reader
+        // compares it with no page: its box is on none.
+        let mut outside = HashSet::new();
+        if self.styled.values().any(|n| compared_path(n) && warped_path(n)) {
+            drawn_alone = self.layers_without_style();
+            doc.layers.iter().for_each(|l| {
+                l.walk(&mut |n| {
+                    outside.insert(n.id);
+                });
+            });
+        }
         // The art of a pattern written as its tiles or as one period of its tiling is copied without
         // art styles, its opacity masks' too.
         let kept =
             self.pattern_styled.iter().filter(|(name, objects)| !objects.is_empty() && matches!(self.tile_form(name), Some((TileForm::Tile, _))));
         let defined = self.symbol_styled.iter().filter(|(name, _)| !unshown.contains(name.as_str()));
         let definitions = defined.chain(kept).flat_map(|(_, objects)| objects.values());
-        // A path whose gradient an effect moves is written as its drawn look and takes no check.
+        // Nor does a path whose gradient an effect moves: it is written as its drawn look.
         let paths = |n: &&Arc<Node>| {
             compared_path(n)
                 && warped_path(n)
                 && (!super::visible_items(n).iter().any(|i| matches!(i.paint(), Paint::Gradient(_)))
                     || vectorcraft_effects::bake_type_appearance(None, n).is_none_or(|look| gradient_stays(&look, n)))
         };
-        // On the layers, nor does one of a graph written as a graph or in art cut to a clipping object.
-        let mut drawn_alone = HashSet::new();
-        // The objects outside opacity masks. One in a mask or hidden takes a check, but the reader
-        // compares it with no page: its box is on none.
-        let mut outside = HashSet::new();
-        if self.styled.values().any(|n| compared_path(n)) {
-            doc.layers.iter().for_each(|l| {
-                self.drawn_without_style(l, false, &mut drawn_alone);
-                l.walk(&mut |n| {
-                    outside.insert(n.id);
-                });
-            });
-        }
         let no_page = Some(Rect::new(f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::INFINITY));
         let place = |n: &Arc<Node>| if n.visible && outside.contains(&n.id) { reach(n) } else { no_page };
         let mut warped: Vec<Option<Rect>> = self.styled.values().filter(|n| !drawn_alone.contains(&n.id)).filter(paths).map(place).collect();

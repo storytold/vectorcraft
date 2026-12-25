@@ -110,6 +110,8 @@ pub(super) const LIVE: &str =
     "repeats, placed documents, intertwines and distorted images are written as their art in the editing data for other apps";
 pub(super) const DEEP_DISTORTED: &str = "images changed by Perspective Distort or Free Distort nested 8 deep in opacity masks, symbols, live objects and pattern tiles are written as the nearest parallelogram in the editing data for other apps";
 pub(super) const GRAPHS: &str = "graphs are written as their art, without their data or settings, in the editing data for other apps";
+pub(super) const SERIES_PAINT: &str =
+    "the fill and stroke kept for graph series that are drawn with a graph design are left out of the editing data for other apps";
 pub(super) const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, dots, dashes fitted to corners, gradients, patterns, arrowheads) are written as filled outlines, and brushed strokes as their brush's art, in the editing data for other apps";
 pub(super) const LAYER_MASKS: &str = "opacity masks on layers are left out of the editing data for other apps";
 pub(super) const DEEP_MASKS: &str =
@@ -194,6 +196,18 @@ fn blend_code(b: BlendMode) -> u8 {
         BlendMode::Color => 14,
         BlendMode::Luminosity => 15,
     }
+}
+
+/// A graph to write live when its art and the definitions of its graph designs have room
+/// ([`Writer::graph_end`]).
+struct LiveGraph {
+    records: crate::ai_graph::Records,
+    /// The definitions its designs still need, each with its design's name, and the objects they count as.
+    definitions: Vec<(String, String)>,
+    objects: usize,
+    /// When its records style its labels, which the reader takes from its type: how many type objects had
+    /// been written as their outlines before it.
+    outlined: Option<usize>,
 }
 
 /// What the writer had charged when a part of the art started ([`Writer::charges`]).
@@ -641,6 +655,17 @@ pub(super) struct Writer<'a> {
     series_tag: Option<String>,
     /// Where the `Go` lines of the graph being written start in [`Self::body`].
     graph_tags: Vec<usize>,
+    /// The document's graph designs, and by name the definitions of those the graphs written with
+    /// their records so far use.
+    designs: crate::ai_graph::Designs<'a>,
+    design_definitions: BTreeMap<String, String>,
+    /// Graphs with graph designs may be written live; false on a large canvas, where a definition would
+    /// hold the design's art at another scale than its copies.
+    pub(super) designs_live: bool,
+    /// The symbols of the instances beside a graph's painted axis lines may be defined before the graph's art
+    /// ([`Self::kept_instances`]), and whether one was.
+    pub(super) symbols_ahead: bool,
+    symbol_ahead: bool,
     /// Blends may be written live; false on a large canvas, where they are written as their steps.
     pub(super) blends_live: bool,
     /// How many more objects the reader's blends may lay out ([`crate::import::BLEND_BUDGET`]).
@@ -838,6 +863,11 @@ impl<'a> Writer<'a> {
             in_graph: false,
             series_tag: None,
             graph_tags: vec![],
+            designs: crate::ai_graph::Designs::new(doc),
+            design_definitions: BTreeMap::new(),
+            designs_live: true,
+            symbols_ahead: true,
+            symbol_ahead: false,
             blends_live: true,
             blend_budget: crate::import::BLEND_BUDGET,
             typed_blends: (0, 0),
@@ -858,6 +888,12 @@ impl<'a> Writer<'a> {
     /// anchors of copies never leaves out.
     pub(super) fn wrapped_type_cut(&self) -> bool {
         self.wrapped_typed && self.left_out_objects() > 0
+    }
+
+    /// Was a graph's design defined, or a symbol before the art of the graph it is in, and art left out at the
+    /// object limit ([`Self::take_objects`])? Without those definitions there may be room for that art.
+    pub(super) fn designs_cut_art(&self) -> bool {
+        (self.symbol_ahead || !self.design_definitions.is_empty()) && self.left_out_objects() > 0
     }
 
     /// Whether `count` more objects stay within [`Self::max_objects`]. It counts nothing
@@ -1410,7 +1446,7 @@ impl<'a> Writer<'a> {
             }
             NodeKind::Group { children, clip: false } => {
                 if self.open_group("u") {
-                    self.members(n, children, graph.as_ref());
+                    self.members(n, children, graph.as_ref().map(|g| &g.records));
                     self.end_group("U", xy);
                 }
             }
@@ -1579,7 +1615,8 @@ impl<'a> Writer<'a> {
     /// graph, and without an art style anywhere in it but on type and on objects whose style only
     /// holds their fills and strokes, with the effects on them ([`styles::only_stacked`]): both are
     /// written without one there ([`Self::with_style`]). `None` when it is written as its art.
-    fn graph_records(&self, n: &Node) -> Option<crate::ai_graph::Records> {
+    /// They come with the definitions of its graph designs ([`Self::design_texts`]).
+    fn graph_records(&mut self, n: &Node) -> Option<LiveGraph> {
         fn has_style(n: &Node, styled: &HashMap<NodeId, Arc<Node>>) -> bool {
             styled.get(&n.id).is_some_and(|orig| !matches!(orig.kind, NodeKind::Text(_)) && !styles::only_stacked(orig))
                 || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled)))
@@ -1588,20 +1625,111 @@ impl<'a> Writer<'a> {
         if !placed || has_style(n, &self.styled) {
             return None;
         }
-        crate::ai_graph::records(n, self.to_art)
+        let mut kept = HashSet::new();
+        if self.symbols_ahead && n.extras().graph.as_ref().is_some_and(|g| g.label_styles.axis_rows.is_some()) {
+            let defined = self.symbol_defs.len();
+            self.kept_instances(n, &mut kept);
+            self.symbol_ahead |= self.symbol_defs.len() > defined;
+        }
+        let mut records = crate::ai_graph::records(n, self.to_art, &mut self.designs, Some(&kept))?;
+        if !records.labels_as_text(n, &|label, t| texts::holds(label, t, false)) {
+            self.designs.give_back(&records);
+            return None;
+        }
+        let outlined = records.styles_labels().then_some(self.outlined);
+        records.paint_axes(|p| {
+            let body = std::mem::take(&mut self.body);
+            self.color(p, true);
+            std::mem::replace(&mut self.body, body)
+        });
+        records.style_labels(|st| {
+            let body = std::mem::take(&mut self.body);
+            self.color(&st.fill, false);
+            (std::mem::replace(&mut self.body, body), crate::legacy_ai::font_line(st))
+        });
+        let Some((definitions, objects)) = self.design_texts(&records.designs) else {
+            self.designs.give_back(&records);
+            return None;
+        };
+        Some(LiveGraph { records, definitions, objects, outlined })
+    }
+
+    /// Add to `kept` the symbol instances in the groups of graph `n`, outside series' groups, that are
+    /// written as instances ([`Self::live_instance`]), whose symbols are defined for them here. One with
+    /// changes of its own to its symbol's art is left out.
+    fn kept_instances(&mut self, n: &Node, kept: &mut HashSet<NodeId>) {
+        let NodeKind::Group { children, clip } = &n.kind else { return };
+        // Members cut to a clipping object of another kind are written as their art ([`Self::clip_group`]).
+        if *clip && children.first().is_none_or(|c| clip_path(c).is_none()) {
+            return;
+        }
+        for c in children.iter().filter(|c| c.extras().series_index.is_none()) {
+            match &c.kind {
+                NodeKind::SymbolInstance { symbol, xf } if c.extras().symbol_overrides.is_empty() => {
+                    if self.live_instance(c, symbol, *xf) {
+                        kept.insert(c.id);
+                    }
+                }
+                _ => self.kept_instances(c, kept),
+            }
+        }
+    }
+
+    /// The definitions ([`crate::ai_graph::definition`]) of the graph designs `names` that have none yet,
+    /// each with its name, and the objects they count as: the reader counts the objects of a definition,
+    /// and those of the design it makes of them, up to two more. `None` on a large canvas, when a
+    /// pattern of the document has the name of one, when they and the document's patterns are more than the
+    /// reader reads, or when a design can't be defined.
+    fn design_texts(&mut self, names: &[String]) -> Option<(Vec<(String, String)>, usize)> {
+        (names.is_empty() || self.designs_live).then_some(())?;
+        // The reader reads no pattern definition past its limit. Every pattern of the document counts, as
+        // which of them the file defines isn't known until its art and swatches are written.
+        let new = names.iter().filter(|name| !self.design_definitions.contains_key(*name)).count();
+        let defined = self.doc.patterns.len().saturating_add(self.design_definitions.len());
+        (new == 0 || defined.saturating_add(new) <= crate::import::MAX_PATTERNS).then_some(())?;
+        let mut made = vec![];
+        let mut objects = 0usize;
+        for name in names {
+            if self.design_definitions.contains_key(name) {
+                continue;
+            }
+            self.doc.pattern(name).is_none().then_some(())?;
+            let art = self.designs.art(name)?;
+            let text = crate::ai_graph::definition(name, &art, true, |p, stroke| {
+                let body = std::mem::take(&mut self.body);
+                self.color(p, stroke);
+                std::mem::replace(&mut self.body, body)
+            })?;
+            objects = objects.saturating_add((art.objects() + 1) * 2);
+            made.push((name.clone(), text));
+        }
+        Some((made, objects))
     }
 
     /// The graph bound by `id` ([`Self::bound_id`]), whose art was written from `start` on, charged
-    /// from `charged`, ends: its records go before the art and `%_GS` after it, or, when art in it
-    /// was left out ([`Self::take_objects`]), its `Go` lines are taken out and it stays its art,
-    /// with a warning, bound to no graph variable.
-    fn graph_end(&mut self, id: NodeId, records: crate::ai_graph::Records, start: usize, charged: Charges) {
+    /// from `charged`, ends: its records go before the art and `%_GS` after it, and its designs are
+    /// defined. When art in it was left out ([`Self::take_objects`]), type in it was outlined while the
+    /// records give the style of its labels, or the definitions have no room beside the art, its `Go`
+    /// lines are taken out and it stays its art, with a warning, bound to no graph variable. The
+    /// definitions are charged after the art, so none of it is left out to make room for them.
+    fn graph_end(&mut self, id: NodeId, graph: LiveGraph, start: usize, charged: Charges) {
+        let LiveGraph { records, definitions, objects, outlined } = graph;
         let tags = std::mem::take(&mut self.graph_tags);
-        if self.body.len() > start && !self.left_out_since(charged) {
+        let room = self.objects.saturating_add(objects) <= self.max_objects;
+        let labeled = outlined.is_none_or(|before| self.outlined == before);
+        if self.body.len() > start && !self.left_out_since(charged) && room && labeled {
+            let before = self.charges();
+            self.objects += objects;
+            self.keep_since(before);
+            self.design_definitions.extend(definitions);
             self.body.insert_str(start, &records.head);
             self.line(crate::ai_graph::END);
+            if records.paint_left_out {
+                self.warn(SERIES_PAINT);
+            }
             return;
         }
+        self.designs.give_back(&records);
         for at in tags.into_iter().rev() {
             if let Some(len) = self.body.get(at..).and_then(|rest| rest.find('\n')) {
                 self.body.replace_range(at..=at + len, "");

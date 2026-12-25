@@ -1037,7 +1037,11 @@ impl Writer<'_> {
         // A long name is cut, and numbered when another pattern, a swatch or a gradient definition
         // has the cut name; a name the document gives another pattern stays that pattern's.
         let (patterns, gradients) = (&self.patterns, &self.gradients);
-        let written = written_name(name, |w| patterns.has_written(w) || gradients.has_name(w) || doc.pattern(w).is_some() || doc.swatch(w).is_some());
+        // A graph design's definition is a pattern's too.
+        let design = |w: &str| doc.graph_designs.iter().any(|d| d.name == w);
+        let written = written_name(name, |w| {
+            patterns.has_written(w) || gradients.has_name(w) || doc.pattern(w).is_some() || doc.swatch(w).is_some() || design(w)
+        });
         let quoted = ps::bytes(written.as_bytes());
         let mut text = format!("%AI3_BeginPattern: {quoted}\n{quoted} ");
         ps::push_nums(&mut text, &[tile.x0, tile.y0, tile.x1, tile.y1]);
@@ -1130,7 +1134,7 @@ impl Writer<'_> {
     /// The definitions, in the setup before the palette: the gradients the art uses (`n Bn`, then
     /// each), those only the palette uses between `%AI5_Begin_NonPrinting`, `Np` and
     /// `%AI5_End_NonPrinting--`, then the patterns in the same way (a pattern after those its art
-    /// uses).
+    /// uses). The graph designs graphs use come after the patterns the art uses.
     pub(in crate::ai_editing) fn definitions(&mut self, s: &mut String) {
         let defs = std::mem::take(&mut self.gradients);
         let (used, unused) = defs.written();
@@ -1148,6 +1152,9 @@ impl Writer<'_> {
         self.gradients = defs;
         for p in self.patterns.list.iter().filter(|p| p.used) {
             s.push_str(&p.text);
+        }
+        for text in self.design_definitions.values() {
+            s.push_str(text);
         }
         if self.patterns.list.iter().any(|p| !p.used) {
             s.push_str("%AI5_Begin_NonPrinting\nNp\n");

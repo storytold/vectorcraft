@@ -104,10 +104,11 @@ fn sweep(pts: &[Point], c: Point) -> Option<(f64, f64)> {
     for p in pts.iter().skip(1) {
         let a = ang(p);
         let mut d = a - prev;
-        while d > std::f64::consts::PI {
+        // Both angles are from -π to π, so one turn is enough.
+        if d > std::f64::consts::PI {
             d -= std::f64::consts::TAU;
         }
-        while d < -std::f64::consts::PI {
+        if d < -std::f64::consts::PI {
             d += std::f64::consts::TAU;
         }
         total += d;
