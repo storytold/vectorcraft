@@ -623,6 +623,7 @@ fn control_render_draws_the_trace_view_with_trace_views() {
     let result = pixels(&request(&mut app, &tx, "ui.render", json!({}))["result"]["pngBase64"]);
     let (beside, middle) = (view.get_pixel(10, 10).0, view.get_pixel(50, 50).0);
     assert!(beside[0] < 200 && beside[2] > 245, "the source image beside the disc: {beside:?}");
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(middle[..3].iter().all(|&c| c < 60), "the disc: {middle:?}");
     assert_eq!(result.get_pixel(10, 10).0, [255; 4], "the tracing result on white");
     let _ = std::fs::remove_dir_all(base);

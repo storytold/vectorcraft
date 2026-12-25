@@ -579,6 +579,7 @@ fn scaled_down_pictures_keep_the_color_beside_clear_pixels() {
         let decoded = craft_image_codecs::decode(&vectorcraft_format::base64_decode(data).unwrap()).unwrap();
         let img = image::RgbaImage::from_raw(decoded.width(), decoded.height(), decoded.to_rgba8()).unwrap();
         assert_eq!(img.dimensions(), (16, 1), "{tool}");
+        // test-lint: allow all-unguarded the image has the 16 by 1 pixels asserted above
         assert!(img.pixels().all(|p| p.0 == [200, 30, 30, 128]), "{tool}: {:?}", img.get_pixel(0, 0));
     }
 }
@@ -1248,7 +1249,10 @@ fn headless_file_tools_take_relative_paths() {
     let dir = TempFolder::new("relative-paths");
     let mut s = server();
     let file = dir.file("relative.vectorcraft");
-    let Some(rel) = relative_to_cwd(&file) else { return };
+    let Some(rel) = relative_to_cwd(&file) else {
+        eprintln!("skipped: the temporary folder and the working directory are on different drives");
+        return;
+    };
     let rel = rel.to_str().unwrap();
     assert!(std::path::Path::new(rel).is_relative());
     let r = call(&mut s, 1, "save_file", json!({"path": rel}));

@@ -2595,6 +2595,7 @@ fn create_outlines_keeps_the_objects_own_effects_on_the_group() {
     let g = node(&s, r[0]);
     assert_eq!(g.appearance.effects, own.effects, "the group holds the object's effects as they were");
     let ch = g.children().unwrap();
+    assert_eq!(ch.len(), 3, "the path of the whole outline and the two glyphs");
     assert!(ch.iter().all(|c| c.appearance.effects.is_empty()), "no piece takes the object's effects");
     let rows: Vec<_> = ch.iter().filter(|c| c.appearance.items == own.items).collect();
     assert_eq!(rows.len(), 1, "one path of the whole outline paints the object's fill");
