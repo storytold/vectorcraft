@@ -2585,7 +2585,8 @@ fn copies_from_before_images_were_kept_apart_still_restore() {
     let mut s = relaunch(&store);
     assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
     assert_eq!(images_of(&s), images);
-    assert_eq!(s.doc().unwrap().title(), "Untitled-1 [Recovered]");
+    // Named as the recovery prompt names it, from the details, not the document's own title.
+    assert_eq!(s.doc().unwrap().title(), "Old [Recovered]");
 }
 
 /// A store whose app dies right after writing a copy's document entry: later writes fail, so the
@@ -3344,4 +3345,44 @@ fn shared_root_unlistable_sibling_does_not_hide_unrelated_drafts() {
     assert_eq!(r["warnings"].as_array().unwrap().len(), 1);
     assert_eq!(restored(r), 1);
     assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+/// A copy that opens without its file is named as the recovery prompt names it (the document's
+/// tab when the copy was written), not by a title stored inside the document, such as the name
+/// of the file it was imported from. A copy of such a recovered document keeps that name once.
+#[test]
+fn a_copy_opened_without_its_file_is_named_as_the_prompt_names_it() {
+    let scratch = crate::tests_links::Folder::new("recovery-copy-title");
+    let root = &scratch.0;
+    let mut first = other_app(root);
+    first.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+    Arc::make_mut(&mut first.doc_mut().unwrap().doc).title = "input".into();
+    first.execute("file.saveAs", &json!({"path": root.join("sample.vectorcraft")})).unwrap();
+    first.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+    first.execute("file.recovery.save", &json!({})).unwrap();
+    let area = root.join(first.recovery.own_area().unwrap());
+    drop(first);
+    // An older version's folder: no marker, lock or records, so the draft opens only as a copy.
+    for entry in std::fs::read_dir(&area).unwrap().flatten() {
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    let mut next = other_app(root);
+    let list = next.execute("file.recovery.list", &json!({})).unwrap();
+    assert_eq!((list["copies"][0]["title"].clone(), list["copies"][0]["copyOnly"].clone()), (json!("sample.vectorcraft"), json!(true)));
+    let r = next.execute("file.recovery.restore", &json!({})).unwrap();
+    assert_eq!(r["restored"][0]["title"], "sample [Recovered]");
+    assert_eq!(next.doc().unwrap().title(), "sample [Recovered]");
+    // That document's own copy, after another crash, restores under the same name.
+    next.execute("shape.ellipse", &json!({"x": 12, "y": 12, "width": 4, "height": 4})).unwrap();
+    next.execute("file.recovery.save", &json!({})).unwrap();
+    drop(next);
+    let mut third = other_app(root);
+    third.execute("file.recovery.restore", &json!({})).unwrap();
+    assert!(
+        third.documents().iter().all(|d| d.title() == "sample [Recovered]"),
+        "{:?}",
+        third.documents().iter().map(|d| d.title()).collect::<Vec<_>>()
+    );
 }

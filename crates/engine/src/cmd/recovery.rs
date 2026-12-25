@@ -2259,8 +2259,13 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
         let result = require_mutable(store.as_ref(), from, hold.first().map(|h| h.as_ref())).and_then(|()| remove_copy_files(store.as_ref(), file));
         cleanup(result, &mut warnings);
     }
-    if doc.title.is_empty() {
-        doc.title = if meta.title.is_empty() { stem.to_string() } else { meta.title.clone() };
+    // A copy that opens without its file (a copy-only draft, or one never saved) is named as the
+    // recovery prompt named it: the document's tab when the copy was written, not a title stored
+    // inside it, such as the name of the file it was imported from. The tab adds "[Recovered]"
+    // again, so the mark a recovered or converted document's tab had is dropped.
+    if meta.path.is_none() || doc.title.is_empty() {
+        let shown = if meta.title.is_empty() { stem } else { meta.title.as_str() };
+        doc.title = [" [Recovered]", " [Converted]"].iter().find_map(|mark| shown.strip_suffix(mark)).unwrap_or(shown).to_string();
     }
     // Bind only after the copy's external resources and linked files have been restored.
     warnings.extend(Session::refresh_text_bounds_after_font_load(&mut doc, fonts.is_some()));
