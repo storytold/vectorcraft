@@ -231,11 +231,11 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
   language's at once and the others the first time text needs them.
 - Document tab titles: desktop builds also embed the Noto Sans Condensed SemiBold row of the
   checkout's opt-in `fonts/latin-manifest.txt` (`Embed::tab_face` in `crates/text/build.rs`).
-  By default, standard-size document tab titles use this face, scaled to the x-height of the
+  By default, document tab titles use this face, scaled to the x-height of the
   semibold face. The document font list omits the condensed face. Without `CRAFT_FONTS_DIR`, on the web, or
   with a checkout that lacks the row (a build warning), these titles use the semibold face.
   Preferences › User Interface › Document Tabs › Regular-Width Tab Titles (`regularWidthTabTitles`, off by default)
-  draws standard-size tab titles in the semibold face instead. Builds without the condensed face hide the row.
+  draws document tab titles in the semibold face instead. Builds without the condensed face hide the row.
   `prefs.set` still stores the value without changing tab titles.
 - Tests that need Japanese or Georgian glyphs skip with a message when built without craft-fonts. The FreeBSD
   CI job and every release job (`release.yml`) check craft-fonts out at a pinned commit; release
