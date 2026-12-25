@@ -1615,6 +1615,9 @@ fn a_value_from_a_variable_keeps_its_importance() {
         assert_eq!((st.features.join(" ").as_str(), st.font_style.as_str()), (features, weight), "{c}");
         assert_eq!(st.fill, Paint::solid(vectorcraft_color::Color::rgb8(fill.0, fill.1, fill.2)), "{c}");
     }
+    // An object it hides opens hidden.
+    let d = open(r#"<rect width="9" height="9" style="--d: none; display: var(--d) !important"/>"#);
+    assert_eq!(art(&d).iter().map(|n| n.visible).collect::<Vec<_>>(), [false]);
 }
 
 /// A `font` that is a keyword sets the size and the settings too: `initial` to the ones type starts

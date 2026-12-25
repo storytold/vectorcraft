@@ -637,8 +637,9 @@ pub(super) struct Styles {
     unsplit_fonts: bool,
     /// Declared properties of each element queried so far.
     cache: RefCell<HashMap<roxmltree::NodeId, Rc<HashMap<String, String>>>>,
-    /// Those of them an `!important` declaration sets, for [`variables`], of the elements that have any.
-    important: RefCell<HashMap<roxmltree::NodeId, HashSet<String>>>,
+    /// Those of them whose `!important` overrides another of a rule, for [`variables`], of the elements
+    /// that have any.
+    over_important: RefCell<HashMap<roxmltree::NodeId, HashSet<String>>>,
 }
 
 impl Styles {
@@ -654,7 +655,7 @@ impl Styles {
         }
         let index = Index::new(&rules);
         let sizes = per_block(rules.iter().map(|r| &r.decls), Size::of);
-        Self { rules, sizes, index, unsupported, unsplit_fonts: false, cache: RefCell::default(), important: RefCell::default() }
+        Self { rules, sizes, index, unsupported, unsplit_fonts: false, cache: RefCell::default(), over_important: RefCell::default() }
     }
 
     /// The cascade with [`UNSPLIT_FONT`] values, for [`variables`] to work out.
@@ -697,9 +698,13 @@ impl Styles {
                 _ => blocks.push((&r.decls, r.selector.specificity)),
             }
         }
-        let mut order = 0;
+        let (mut order, mut important) = (0, HashSet::new());
         for (block, specificity) in blocks {
             for (k, v, imp) in counted(block.iter()) {
+                // One with a `var()` is taken out of its rule.
+                if self.unsplit_fonts && *imp && !variables::has_reference(v) && !v.starts_with(UNSPLIT_FONT) {
+                    important.insert(k.clone());
+                }
                 order += 1;
                 put(k, v, (*imp, false, specificity, order));
             }
@@ -710,22 +715,20 @@ impl Styles {
                 put(&k, &v, (imp, true, (0, 0, 0), order));
             }
         }
-        if self.unsplit_fonts {
-            let important: HashSet<String> = best.iter().filter(|(_, (key, _))| key.0).map(|(k, _)| k.clone()).collect();
-            if !important.is_empty() {
-                self.important.borrow_mut().insert(n.id(), important);
-            }
+        important.retain(|k| best.get(k).is_some_and(|(key, _)| key.0));
+        if !important.is_empty() {
+            self.over_important.borrow_mut().insert(n.id(), important);
         }
         let m: Rc<HashMap<String, String>> = Rc::new(best.into_iter().map(|(k, (_, v))| (k, v)).collect());
         self.cache.borrow_mut().insert(n.id(), m.clone());
         m
     }
 
-    /// The properties [`Self::declared`] gives for `n` whose declaration is `!important`. Only the cascade
-    /// of [`Self::with_unsplit_fonts`] keeps them.
-    pub(super) fn important(&self, n: XNode) -> HashSet<String> {
+    /// The properties [`Self::declared`] gives for `n` that a rule also gives with `!important` and without
+    /// a `var()`, so that they only win with it. Only the cascade of [`Self::with_unsplit_fonts`] keeps them.
+    pub(super) fn over_important(&self, n: XNode) -> HashSet<String> {
         self.declared(n);
-        self.important.borrow().get(&n.id()).cloned().unwrap_or_default()
+        self.over_important.borrow().get(&n.id()).cloned().unwrap_or_default()
     }
 
     /// What `of` makes of the declarations of each rule, in the order [`Styles::matches_any`] numbers the

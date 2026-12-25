@@ -634,7 +634,8 @@ impl<'a, 'i> Walk<'a, 'i> {
     }
 
     /// Set the properties of element `n` that `declared`, or its attributes, give with a `var()`. Those of
-    /// `declared` in `important` keep that priority, over the important declarations they override.
+    /// `declared` in `important` keep that priority, over those of the style sheets. Others don't need it, and
+    /// usvg would pass it on with `inherit`.
     fn write(&mut self, svg: &str, n: XNode, declared: &HashMap<String, String>, important: &HashSet<String>, edits: &mut Edits) {
         let (mut style, mut resolved) = (vec![], HashSet::new());
         let paint_order = self.open.iter().rev().nth(1).map(|o| o.paint_order.clone());
@@ -818,7 +819,7 @@ pub(super) fn resolve(svg: &str, markers: &str, xml: &roxmltree::Document, room:
         let declared = css.declared(n);
         walk.enter(n, &declared);
         if matches!(n.tag_name().namespace(), None | Some(SVG_NS)) {
-            walk.write(into, to, &declared, &css.important(n), &mut edits);
+            walk.write(into, to, &declared, &css.over_important(n), &mut edits);
         }
     }
     let (root, written) = (xml.root_element(), target.root_element());
