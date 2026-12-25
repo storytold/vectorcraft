@@ -122,6 +122,7 @@ pub use load::{
     Loaded, RasterImage, ReadFile, TemplatePrefs, detect, file_name, load, load_with, open_bytes, open_bytes_with, open_read, open_template,
     raster_image, read_for_open, read_for_open_asking, read_for_template, texture_image,
 };
+pub(crate) use load::{InkColors, kept_bytes, with_ink_colors};
 pub use load::{losses_summary, lossy_source, overwrite_losses, source_overwrite_losses};
 #[cfg(test)]
 pub(crate) use mesh3d::MAX_TEXTURE_PIXELS;

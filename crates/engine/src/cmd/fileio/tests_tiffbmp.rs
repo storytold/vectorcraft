@@ -395,32 +395,49 @@ fn targa_layouts_and_alpha_read() {
     assert!(raster_image(b"nothing an image reader knows").is_err());
 }
 
+/// A 4 × 4 TIFF of 50% magenta and 78% black, with a transparency channel when `alpha`, that embeds the
+/// profile `icc`.
+fn inks_tiff(alpha: bool, icc: Option<&[u8]>) -> Vec<u8> {
+    use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
+    let samples = if alpha { 5 } else { 4 };
+    let data = [0u8, 128, 0, 200, 128][..usize::from(samples)].repeat(16);
+    let image = Image { width: 4, height: 4, data: &data, photometric: Photometric::Separated, samples, bits: 8, alpha };
+    write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc, xmp: None }).unwrap()
+}
+
+/// The default color settings with the CMYK space `cmyk` and black-point compensation as `bpc` has it.
+fn cmyk_settings(cmyk: &str, bpc: bool) -> std::sync::Arc<vectorcraft_color::cms::Cms> {
+    use vectorcraft_color::cms;
+    std::sync::Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), bpc, ..Default::default() }).unwrap())
+}
+
+/// Makes the settings of [`cmyk_settings`] the working ones of the process.
+fn use_cmyk(cmyk: &str, bpc: bool) {
+    vectorcraft_color::cms::set_active(cmyk_settings(cmyk, bpc).settings()).unwrap();
+}
+
+/// Files with how many times each was decoded once it was read under the generic CMYK space, then
+/// under the device one, then under another without black-point compensation, and under that again.
+fn files_and_decodes() -> [(&'static str, Vec<u8>, [usize; 4]); 4] {
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbImage::from_pixel(4, 4, image::Rgb([90, 20, 200])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let own = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::FOGRA52_CMYK).unwrap();
+    [
+        ("plain.png", png.into_inner(), [1, 1, 1, 1]),
+        ("inks.tif", inks_tiff(false, None), [1, 1, 1, 1]),
+        ("see-through.tif", inks_tiff(true, None), [1, 2, 3, 3]),
+        ("own-profile.tif", inks_tiff(true, Some(&own)), [1, 1, 2, 2]),
+    ]
+}
+
 /// A file that has no inks, or keeps them, is decoded once, whatever the working CMYK space becomes
 /// before it opens. One whose inks become RGB is decoded once more for each change, or, when it embeds
 /// a CMYK profile, for a change of black-point compensation only.
 #[test]
 fn only_a_file_whose_inks_became_rgb_is_decoded_again() {
     use vectorcraft_color::cms;
-    use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
-    let inks = |alpha: bool, icc: Option<&[u8]>| {
-        let samples = if alpha { 5 } else { 4 };
-        let data = [0u8, 128, 0, 200, 128][..usize::from(samples)].repeat(16);
-        let image = Image { width: 4, height: 4, data: &data, photometric: Photometric::Separated, samples, bits: 8, alpha };
-        write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc, xmp: None }).unwrap()
-    };
-    let mut png = std::io::Cursor::new(vec![]);
-    image::RgbImage::from_pixel(4, 4, image::Rgb([90, 20, 200])).write_to(&mut png, image::ImageFormat::Png).unwrap();
-    let own = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
-    let under = |cmyk: &str, bpc: bool| {
-        let settings = cms::ColorSettings { cmyk: cmyk.into(), bpc, ..Default::default() };
-        std::sync::Arc::new(cms::Cms::new(&settings).unwrap())
-    };
-    for (name, file, decodes) in [
-        ("plain.png", png.into_inner(), [1, 1, 1, 1]),
-        ("inks.tif", inks(false, None), [1, 1, 1, 1]),
-        ("see-through.tif", inks(true, None), [1, 2, 3, 3]),
-        ("own-profile.tif", inks(true, Some(&own)), [1, 1, 2, 2]),
-    ] {
+    let under = cmyk_settings;
+    for (name, file, decodes) in files_and_decodes() {
         load::DECODES.set(0);
         let mut read = cms::with_active(under(cms::GENERIC_CMYK, true), || read_for_open(name, &file, None, &json!({}), false, false)).unwrap();
         let mut counts = vec![load::DECODES.get()];
@@ -432,16 +449,110 @@ fn only_a_file_whose_inks_became_rgb_is_decoded_again() {
     }
 }
 
+/// Placing a file read apart from the session, and pasting a bitmap another app copied, decode it again
+/// for a change of the color settings only when its inks became RGB in colors the change gives others,
+/// as opening it does.
+#[test]
+fn only_a_placed_or_pasted_image_whose_inks_became_rgb_is_decoded_again() {
+    use vectorcraft_color::cms;
+    if !crate::tests::in_own_process("cmd::fileio::tests_tiffbmp::only_a_placed_or_pasted_image_whose_inks_became_rgb_is_decoded_again") {
+        return;
+    }
+    let changes = [(cms::DEVICE_CMYK, true), (cms::FOGRA51_CMYK, false), (cms::FOGRA51_CMYK, false)];
+    for (name, file, decodes) in files_and_decodes() {
+        let data = json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&file)});
+        let mut s = session();
+        use_cmyk(cms::GENERIC_CMYK, true);
+        load::DECODES.set(0);
+        let mut read = s.prepare_place(&data).unwrap().read().unwrap();
+        let mut counts = vec![load::DECODES.get()];
+        for (cmyk, bpc) in changes {
+            use_cmyk(cmyk, bpc);
+            let now = ImagePolicies::of(&s.doc().unwrap().doc);
+            if !read.follows(&now) {
+                read = read.with_policies(now).unwrap();
+            }
+            counts.push(load::DECODES.get());
+        }
+        assert_eq!(counts, decodes, "{name}: placed");
+
+        use_cmyk(cms::GENERIC_CMYK, true);
+        load::DECODES.set(0);
+        s.execute("clipboard.importImage", &json!({"dataBase64": data["dataBase64"]})).unwrap();
+        let mut counts = vec![load::DECODES.get()];
+        for (cmyk, bpc) in changes {
+            use_cmyk(cmyk, bpc);
+            s.execute("edit.paste", &json!({})).unwrap();
+            counts.push(load::DECODES.get());
+        }
+        assert_eq!(counts, decodes, "{name}: pasted");
+    }
+}
+
+/// An image whose inks became RGB and that can't be decoded again is placed and pasted in the colors it
+/// was read with, and each reply says so once. Under the color settings it was read with, it has the
+/// right colors, and the reply doesn't say so.
+#[test]
+fn a_placed_or_pasted_image_that_cannot_be_decoded_again_keeps_its_colors_with_a_note() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use vectorcraft_color::cms;
+    if !crate::tests::in_own_process(
+        "cmd::fileio::tests_tiffbmp::a_placed_or_pasted_image_that_cannot_be_decoded_again_keeps_its_colors_with_a_note",
+    ) {
+        return;
+    }
+    /// A file whose bytes can be read once.
+    struct ReadOnce(Vec<u8>, AtomicBool);
+    impl AsRef<[u8]> for ReadOnce {
+        fn as_ref(&self) -> &[u8] {
+            if self.1.swap(true, Ordering::Relaxed) { &[] } else { &self.0 }
+        }
+    }
+    let file = inks_tiff(true, None);
+    let pixels = |s: &Session| s.doc().unwrap().doc.images.values().map(|blob| blob.bytes.to_vec()).collect::<Vec<_>>();
+    let notes = |r: &Value| r["warnings"].as_array().map_or(0, |w| w.iter().filter(|w| *w == load::OLD_INK_COLORS).count());
+    use_cmyk(cms::GENERIC_CMYK, true);
+    let first = raster_image(&file).unwrap().blob.bytes.to_vec();
+
+    for (cmyk, said) in [(cms::DEVICE_CMYK, 1), (cms::FOGRA51_CMYK, 1), (cms::GENERIC_CMYK, 0)] {
+        let mut s = session();
+        use_cmyk(cms::GENERIC_CMYK, true);
+        let job = s.prepare_place(&json!({"path": "see-through.tif", "link": false})).unwrap();
+        let read = job.with_bytes(std::sync::Arc::new(ReadOnce(file.clone(), AtomicBool::new(false)))).read().unwrap();
+        use_cmyk(cms::DEVICE_CMYK, true);
+        let now = ImagePolicies::of(&s.doc().unwrap().doc);
+        assert!(!read.follows(&now), "to decode again");
+        let read = read.with_policies(now).unwrap();
+        assert!(read.follows(&ImagePolicies::of(&s.doc().unwrap().doc)), "it isn't tried again");
+        use_cmyk(cmyk, true);
+        let r = s.place_read(read).unwrap();
+        assert_eq!(notes(&r), said, "{cmyk}: {r}");
+        assert!(pixels(&s) == [first.clone()], "{cmyk}: placed in the colors of the first read");
+    }
+
+    // The bitmap can't be read any more, or there wasn't the memory to keep it.
+    for kept in [Some(vec![]), None] {
+        let mut s = session();
+        use_cmyk(cms::GENERIC_CMYK, true);
+        let mut read = crate::cmd::clipboard::read_image(&file).unwrap();
+        read.keep_bytes(kept);
+        s.import_image_read(read, &json!({})).unwrap();
+        for (cmyk, said) in [(cms::DEVICE_CMYK, 1), (cms::DEVICE_CMYK, 1), (cms::GENERIC_CMYK, 0)] {
+            use_cmyk(cmyk, true);
+            let r = s.execute("edit.paste", &json!({})).unwrap();
+            assert_eq!(notes(&r), said, "{cmyk}: {r}");
+            assert!(pixels(&s) == [first.clone()], "{cmyk}: pasted in the colors of the first read");
+        }
+    }
+}
+
 /// A file whose inks became RGB and that can't be decoded again opens in the colors it was read with,
 /// and says so once.
 #[test]
 fn a_file_that_cannot_be_decoded_again_keeps_its_colors_with_a_note() {
     use vectorcraft_color::cms;
-    use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
-    let data = [0u8, 128, 0, 200, 128].repeat(16);
-    let image = Image { width: 4, height: 4, data: &data, photometric: Photometric::Separated, samples: 5, bits: 8, alpha: true };
-    let file = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None }).unwrap();
-    let under = |cmyk: &str| std::sync::Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap());
+    let file = inks_tiff(true, None);
+    let under = |cmyk: &str| cmyk_settings(cmyk, cms::ColorSettings::default().bpc);
     let pixels = |read: &load::ReadFile| read.document().images.values().map(|blob| blob.bytes.to_vec()).collect::<Vec<_>>();
     // The file can't be read any more, or there wasn't the memory to keep it.
     for kept in [Some(vec![]), None] {

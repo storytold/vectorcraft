@@ -4692,13 +4692,7 @@ fn a_cmyk_tiff_read_before_the_policy_changes_stops_showing_through_its_profile(
 
 /// A 4 × 4 TIFF and a 2 × 2 PSD file of 50% magenta and 78% black, both with a transparency channel,
 /// with their names: their inks become RGB as they are decoded.
-#[allow(clippy::unwrap_used, reason = "a test helper: a TIFF that can't be written fails the test")]
 fn see_through_cmyk_files() -> [(&'static str, Vec<u8>); 2] {
-    use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
-    let data = [0u8, 128, 0, 200, 128].repeat(16);
-    let image = Image { width: 4, height: 4, data: &data, photometric: Photometric::Separated, samples: 5, bits: 8, alpha: true };
-    let tiff = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None }).unwrap();
-
     let mut psd = b"8BPS\0\x01\0\0\0\0\0\0".to_vec();
     psd.extend([0, 5]);
     psd.extend([0u8, 0, 0, 2].repeat(2));
@@ -4712,7 +4706,122 @@ fn see_through_cmyk_files() -> [(&'static str, Vec<u8>); 2] {
     for channel in [255, 127, 255, 55, 255] {
         psd.extend([channel; 4]);
     }
-    [("see-through.tif", tiff), ("see-through.psd", psd)]
+    [("see-through.tif", see_through_cmyk_tiff(4, 4)), ("see-through.psd", psd)]
+}
+
+/// A `width` × `height` TIFF of 50% magenta and 78% black with a transparency channel.
+#[allow(clippy::unwrap_used, reason = "a test helper: a TIFF that can't be written fails the test")]
+fn see_through_cmyk_tiff(width: u32, height: u32) -> Vec<u8> {
+    use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
+    let data = [0u8, 128, 0, 200, 128].repeat((width * height) as usize);
+    let image = Image { width, height, data: &data, photometric: Photometric::Separated, samples: 5, bits: 8, alpha: true };
+    write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None }).unwrap()
+}
+
+/// A CMYK image with transparency, whose inks become RGB as it is decoded, is placed and pasted with the
+/// pixels of a place under the document's CMYK space and black-point compensation at that time, also
+/// when it was read under others: the working ones changed, or the document was assigned a profile. One
+/// undo takes it out again.
+#[test]
+fn a_placed_or_pasted_image_whose_inks_became_rgb_takes_the_cmyk_space_of_the_document() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let start = || {
+        cms::set_active(&cms::ColorSettings { cmyk: cms::GENERIC_CMYK.into(), bpc: true, ..Default::default() }).unwrap();
+        session()
+    };
+    for (name, file) in see_through_cmyk_files() {
+        let data = json!({"name": name, "dataBase64": b64(&file)});
+        for (command, change) in [
+            ("edit.colorSettings", json!({"cmyk": cms::DEVICE_CMYK})),
+            ("edit.colorSettings", json!({"bpc": false})),
+            ("edit.assignProfile", json!({"cmyk": cms::DEVICE_CMYK})),
+        ] {
+            let mut s = start();
+            exec(&mut s, "file.place", data.clone());
+            let old = only_image(&s).0.bytes;
+            let mut s = start();
+            exec(&mut s, command, change.clone());
+            exec(&mut s, "file.place", data.clone());
+            let want = only_image(&s).0.bytes;
+            assert!(want != old, "{name}, {command} {change}: other colors");
+            for paste in [false, true] {
+                let case = format!("{name}, {command} {change}, paste: {paste}");
+                let mut s = start();
+                let read = if paste {
+                    exec(&mut s, "clipboard.importImage", json!({"dataBase64": data["dataBase64"]}));
+                    None
+                } else {
+                    Some(s.prepare_place(&data).unwrap().read().unwrap())
+                };
+                exec(&mut s, command, change.clone());
+                let r = match read {
+                    Some(read) => s.place_read(read).unwrap(),
+                    None => exec(&mut s, "edit.paste", json!({})),
+                };
+                assert!(only_image(&s).0.bytes == want, "{case}: the pixels of a place under the new settings");
+                assert!(!r.to_string().contains("keeps the colors it was read with"), "{case}: {r}");
+                exec(&mut s, "edit.undo", json!({}));
+                assert_eq!(image_nodes(&s).len(), 0, "{case}: undone in one step");
+            }
+        }
+    }
+}
+
+/// An image that shows its saved preview and whose file's inks become RGB is embedded with the pixels of
+/// a read of its file under the CMYK space in force when it is embedded, also when the file was read
+/// ahead under another. When the file is gone by then, the image keeps the colors it was read with, and
+/// the reply says so once.
+#[test]
+fn an_embedded_image_whose_inks_became_rgb_takes_the_cmyk_space_in_force() {
+    let _g = settings();
+    let dir = fresh_dir("policy-embed-inks");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let (path, document) = (dir.join("see-through.tif"), dir.join("linked.vectorcraft"));
+    // Larger than a preview, so that the document saves one.
+    let tiff = see_through_cmyk_tiff(300, 20);
+    std::fs::write(&path, &tiff).unwrap();
+    let mut s = session();
+    exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+    exec(&mut s, "file.saveAs", json!({"path": document.to_str().unwrap()}));
+    let pixels = |s: &Session| only_image(s).1.to_rgba8().into_raw();
+    let placed_under = |cmyk: &str| {
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert", "cmyk": cmyk}));
+        exec(&mut s, "file.place", json!({"path": path.to_str().unwrap(), "link": false}));
+        pixels(&s)
+    };
+    let (generic, device) = (placed_under(cms::GENERIC_CMYK), placed_under(cms::DEVICE_CMYK));
+    assert!(generic != device, "the spaces give the inks other colors");
+
+    for gone in [false, true] {
+        std::fs::remove_file(&path).unwrap();
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert", "cmyk": cms::GENERIC_CMYK}));
+        exec(&mut s, "document.open", json!({"path": document.to_str().unwrap()}));
+        assert!(only_image(&s).0.is_proxy(), "the file is missing");
+        let id = image_nodes(&s)[0].id.0;
+        std::fs::write(&path, &tiff).unwrap();
+        let read = s.prepare_embed(&json!({"ids": [id]})).unwrap().read().unwrap();
+        exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::DEVICE_CMYK}));
+        if gone {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let now = || vectorcraft_engine::cmd::fileio::ImagePolicies::of(&s.doc().unwrap().doc);
+        assert!(!read.follows(&now()), "to read again");
+        let shown = read.shown_in(s.doc().unwrap());
+        let read = read.with_shown(now(), shown).unwrap();
+        assert!(read.follows(&now()), "gone: {gone}: not tried again");
+        s.hand_in_embed(Some(read));
+        let r = exec(&mut s, "links.embed", json!({"ids": [id]}));
+        assert_eq!(r["embedded"], json!([id]), "gone: {gone}");
+        let want = if gone { &generic } else { &device };
+        assert!(pixels(&s) == *want, "gone: {gone}");
+        let notes = r["warnings"].as_array().map_or(&[][..], Vec::as_slice);
+        let kept = notes.iter().filter(|w| w.as_str().is_some_and(|w| w.contains("keeps the colors it was read with"))).count();
+        assert_eq!(kept, usize::from(gone), "gone: {gone}: {r}");
+        std::fs::write(&path, &tiff).unwrap();
+    }
 }
 
 /// A CMYK image with transparency, whose inks become RGB as it is decoded, opens with the pixels of a

@@ -3528,6 +3528,42 @@ fn place(f: &[u8], p: Value) -> (Session, crate::cmd::Result<Value>) {
     (s, r)
 }
 
+/// The layers of a CMYK file whose inks became RGB, placed as objects, have the pixels of a place under
+/// the CMYK space in force when they are placed, also when the file was read under another. An opaque
+/// layer keeps its inks.
+#[test]
+fn placed_layers_whose_inks_became_rgb_take_the_cmyk_space_in_force() {
+    use vectorcraft_color::cms;
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdlayers::placed_layers_whose_inks_became_rgb_take_the_cmyk_space_in_force") {
+        return;
+    }
+    let ink = |name, alpha| L { inks: Some([255, 127, 255, 55]), ..layer(name, [0, 0, 2, 2], [0, 0, 0, alpha]) };
+    let f = cmyk_file(2, 2, &[ink("Opaque", 255), ink("Faded", 128)], 8, &[]);
+    let use_cmyk = |cmyk: &str| cms::set_active(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap();
+    let images = |s: &Session, r: &Value| {
+        let group = placed(s, r);
+        let layers: Vec<_> = group.children().unwrap().iter().map(|l| cmyk_blob(&s.doc().unwrap().doc, l).clone()).collect();
+        assert_eq!(layers.iter().map(vectorcraft_doc::ImageBlob::is_cmyk).collect::<Vec<_>>(), [true, false], "{r}");
+        layers.into_iter().map(|blob| blob.bytes.to_vec()).collect::<Vec<_>>()
+    };
+    let at_once = |cmyk: &str| {
+        use_cmyk(cmyk);
+        let (s, r) = place(&f, json!({"layers": true}));
+        images(&s, &r.unwrap())
+    };
+    let (generic, device) = (at_once(cms::GENERIC_CMYK), at_once(cms::DEVICE_CMYK));
+    assert!(generic[0] == device[0] && generic[1] != device[1], "the spaces give the faded layer other colors");
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let p = json!({"name": "layers.psd", "dataBase64": vectorcraft_format::base64_encode(&f), "at": [50, 50], "layers": true});
+    use_cmyk(cms::GENERIC_CMYK);
+    let read = s.prepare_place(&p).unwrap().read().unwrap();
+    use_cmyk(cms::DEVICE_CMYK);
+    let r = s.place_read(read).unwrap();
+    assert!(images(&s, &r) == device, "decoded again");
+}
+
 /// The one object `file.place` placed.
 fn placed(s: &Session, r: &Value) -> Node {
     let id = vectorcraft_doc::NodeId(r["ids"][0].as_u64().unwrap());

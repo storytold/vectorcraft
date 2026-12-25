@@ -4613,7 +4613,58 @@ type MadeImages = BTreeMap<String, Vec<(RasterImage, EmbeddedImage)>>;
 
 /// The files read for images that show their preview, by the path and the content key of their link;
 /// for one that can't be read, the relative path of the link it was looked for by.
-type FileReads = BTreeMap<(String, String), std::result::Result<FileRead, Option<String>>>;
+type FileReads = BTreeMap<(String, String), std::result::Result<ReadAhead, Option<String>>>;
+
+/// A file read ahead of the command that embeds its image.
+struct ReadAhead {
+    read: FileRead,
+    /// The colors inks of its image have. `None` when none became RGB.
+    inks: Option<fileio::InkColors>,
+}
+
+impl ReadAhead {
+    /// Whether the image has the colors that a document with the color settings of `policies` takes it
+    /// in with.
+    fn follows(&self, policies: &fileio::ImagePolicies) -> bool {
+        self.inks.as_ref().is_none_or(|inks| inks.follows(policies.color_settings()))
+    }
+
+    /// The file as [`read_ahead`] (`again`) reads it now, when inks of its image become other colors in
+    /// the color settings of `policies`. One that can't be read again keeps the colors it has
+    /// ([`fileio::InkColors::kept`]).
+    fn for_policies(self, policies: &fileio::ImagePolicies, again: impl FnOnce() -> Option<Self>) -> Self {
+        if self.follows(policies) {
+            return self;
+        }
+        let now = policies.color_settings();
+        let changed = self.inks.as_ref().is_some_and(|inks| inks.changed(now));
+        let read = if changed { again() } else { None };
+        read.unwrap_or_else(|| Self { inks: self.inks.map(|inks| inks.kept(now)), read: self.read })
+    }
+}
+
+/// The images [`read_ahead`] read in one operation, and the colors of the inks that became RGB in
+/// them, by the path of their file.
+#[derive(Default)]
+struct AheadReads {
+    images: ImageReads,
+    inks: BTreeMap<String, fileio::InkColors>,
+}
+
+/// The file of group `g`, looked for from `base`, read ahead of an embed whose images `policies` take
+/// in: inks that can't be kept become RGB in the document's color settings. `None` when it can't be
+/// read, or its reading was canceled.
+fn read_ahead(g: &Group, base: LinkBase, policies: &fileio::ImagePolicies, reads: &mut AheadReads) -> Option<ReadAhead> {
+    let (Status::Ok | Status::Modified, Some(mut f)) = probe(g, base) else { return None };
+    let (read, inks) = fileio::with_ink_colors(policies.color_settings(), || read_image(&mut f, &g.link, &mut reads.images));
+    let read = read.ok()?;
+    // A file that several groups show is decoded for the first of them only.
+    if let Some(inks) = inks {
+        reads.inks.insert(f.path.clone(), inks);
+    }
+    let inks = reads.inks.get(&f.path).cloned();
+    Some(ReadAhead { read, inks })
+}
 
 /// An image as Color Settings' policies take it into a document, with what they warn of
 /// ([`fileio::ImagePolicies::embedded`]).
@@ -4644,8 +4695,11 @@ impl EmbedJob {
 
 impl EmbedRead {
     /// Reads and converts what `shown` holds, each image as `policies` take it into a document, with
-    /// the converted pixels kept for the first frame that draws them ([`keep_pixels`]). A file read among `earlier_files` is not read again, and an image among `earlier`, made for the same
-    /// policies, is not converted again. Whatever else those two hold is dropped.
+    /// the converted pixels kept for the first frame that draws them ([`keep_pixels`]). A file read among
+    /// `earlier_files` is read again only when inks of its image became RGB in color settings that give
+    /// them other colors than the document's; it keeps the colors it has when it can't be read again. An
+    /// image among `earlier`, made for the same policies, is not converted again. Whatever else those two
+    /// hold is dropped.
     fn make(
         links: EmbedLinks,
         policies: fileio::ImagePolicies,
@@ -4653,17 +4707,18 @@ impl EmbedRead {
         mut earlier_files: FileReads,
         earlier: MadeImages,
     ) -> Result<Self> {
-        let (mut files, mut reads) = (FileReads::new(), ImageReads::new());
+        let (mut files, mut reads) = (FileReads::new(), AheadReads::default());
         let mut images = shown.images;
         let base = LinkBase::of_files(shown.path.as_deref(), shown.links_from.as_deref());
         for g in shown.files {
             crate::cancel::check()?;
             let of = (g.link.path.clone(), g.key.clone());
-            let read = earlier_files.remove(&of).and_then(|read| read.ok()).or_else(|| match probe(&g, base) {
-                (Status::Ok | Status::Modified, Some(mut f)) => read_image(&mut f, &g.link, &mut reads).ok(),
-                _ => None,
-            });
-            images.extend(read.iter().filter(|(_, img)| !img.blob.is_separated()).map(|(_, img)| img.clone()));
+            let mut read_now = || read_ahead(&g, base, &policies, &mut reads);
+            let read = match earlier_files.remove(&of).and_then(std::result::Result::ok) {
+                Some(earlier) => Some(earlier.for_policies(&policies, read_now)),
+                None => read_now(),
+            };
+            images.extend(read.iter().map(|ahead| &ahead.read.1).filter(|img| !img.blob.is_separated()).cloned());
             files.insert(of, read.ok_or(g.link.relative));
         }
         crate::cancel::check()?;
@@ -4710,15 +4765,16 @@ impl EmbedRead {
 
     /// Whether the images are as `policies` take them into a document.
     pub fn follows(&self, policies: &fileio::ImagePolicies) -> bool {
-        !self.policies.differ_from(policies)
+        !self.policies.differ_from(policies) && !self.files.values().flatten().any(|read| !read.follows(policies))
     }
 
     /// The images and files `shown` holds and no others, as `policies` take them into a document, on
-    /// any thread. Those read earlier are not read again; a file that couldn't be read is tried again.
+    /// any thread. Those read earlier are read again only for inks that become other colors; a file that
+    /// couldn't be read is tried again.
     pub fn with_shown(self, policies: fileio::ImagePolicies, shown: EmbedShown) -> Result<Self> {
-        let follows = self.follows(&policies);
+        let differ = self.policies.differ_from(&policies);
         let mut earlier = self.made;
-        if !follows {
+        if differ {
             earlier.clear();
         }
         Self::make(self.links, policies, shown, self.files, earlier)
@@ -4833,7 +4889,11 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
         // What was read ahead of the command is not read again, nor is a file that couldn't be read
         // then: it is reported missing even when it can be read by now.
         let read = match files.remove(&(g.link.path.clone(), g.key.clone())) {
-            Some(read) => read.ok(),
+            Some(read) => read.ok().map(|ahead| {
+                let note = ahead.inks.as_ref().and_then(fileio::InkColors::note);
+                warnings.extend(note.filter(|note| !warnings.contains(note)));
+                ahead.read
+            }),
             None => match probe(&g, LinkBase::of(st)) {
                 (Status::Ok | Status::Modified, Some(mut f)) => read_image(&mut f, &g.link, &mut image_reads).ok(),
                 _ => None,
