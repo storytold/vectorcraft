@@ -826,7 +826,10 @@ fn artwork_of(st: &DocState) -> Vec<NodeId> {
 /// measures for what it draws for them, their effects included ([`vectorcraft_render::effect_bounds`];
 /// symbol instances are measured by their art), with what the layers and groups that hold them
 /// apply (a clipping group or layer is measured by its clip) and without the template sublayers in
-/// them ([`Document::without_template_sublayers`]), `None` when they have none.
+/// them ([`Document::without_template_sublayers`]), `None` when they have none. An instance of a symbol
+/// whose only art is in template layers has none in any format: like an object on a template layer
+/// ([`selected_artwork`]), it is a guide, also for a legacy version 7 `.ai` file. A clipping path in
+/// `ids` has the box of the region it clips to.
 pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::Rect> {
     isolated_art(doc, ids).1
 }
@@ -841,10 +844,41 @@ fn isolated_art(doc: &Document, ids: &[NodeId]) -> (Vec<Arc<Node>>, Option<craft
     let apart = doc.with_read_symbols_apart();
     let mut drawn = if matches!(apart, Cow::Owned(_)) { enclosed(&apart, &keep, true) } else { layers.clone() };
     Document::empty_template_sublayers(&mut drawn);
+    let held = drawn.clone();
+    apart.without_template_layers().empty_artless_objects(&mut drawn);
+    for (l, held) in drawn.iter_mut().zip(&held) {
+        restore_picked_clips(l, held, &keep);
+    }
     let filtered = apart.without_template_sublayers();
     let symbols = filtered.symbol_boxes();
     let bounds = drawn.iter().filter_map(|l| vectorcraft_render::effect_bounds(&symbols, l)).reduce(|a, b| a.union(b));
     (layers, bounds)
+}
+
+/// Puts back into `n`, which is `held` with its artless objects emptied, the clipping groups and layers
+/// whose clipping path, or an object in it, is in `keep`: a clipping path picked itself is measured by
+/// the region it clips to, also when nothing in that region is exported with it.
+fn restore_picked_clips(n: &mut Arc<Node>, held: &Arc<Node>, keep: &HashSet<NodeId>) {
+    if Arc::ptr_eq(n, held) {
+        return;
+    }
+    let count = |n: &Node| n.children().map_or(0, Vec::len);
+    if count(n) == count(held) {
+        let children = Arc::make_mut(n).children_mut().into_iter().flatten();
+        for (c, held) in children.zip(held.children().into_iter().flatten()) {
+            restore_picked_clips(c, held, keep);
+        }
+        return;
+    }
+    let mut picked = false;
+    held.walk(&mut |h| {
+        if let Some(clip) = h.children().filter(|_| h.clips()).and_then(|c| c.first()) {
+            clip.walk(&mut |c| picked |= keep.contains(&c.id));
+        }
+    });
+    if picked {
+        n.clone_from(held);
+    }
 }
 
 /// Objects `ids` of `doc` alone, each in the layers and groups that hold it ([`enclosed`], made

@@ -156,15 +156,6 @@ fn rgb_of(c: &vectorcraft_color::Color) -> [u8; 3] {
     [r, g, b]
 }
 
-/// The first visible solid fill colour in `n` (a pattern tile's art).
-fn first_solid(n: &Node) -> Option<vectorcraft_color::Color> {
-    let own = n.appearance.items.iter().find_map(|i| match i {
-        AppearanceItem::Fill(f) if f.visible => f.paint.color(),
-        _ => None,
-    });
-    own.or_else(|| n.children().into_iter().flatten().find_map(|c| first_solid(c)))
-}
-
 /// `p` when it is a solid paint.
 fn solid(p: &Paint) -> Option<Paint> {
     matches!(p, Paint::Solid { .. }).then(|| p.clone())
@@ -680,7 +671,7 @@ impl<'a> Scene<'a> {
             }
             Paint::Pattern { pattern, .. } => {
                 self.warn(FLAT_PATTERNS);
-                let first = self.doc.pattern(pattern).and_then(|def| def.art.iter().find_map(|a| first_solid(a)));
+                let first = self.doc.pattern(pattern).and_then(|def| def.first_solid());
                 Some(first.map_or([128; 3], |c| rgb_of(&c)))
             }
         }

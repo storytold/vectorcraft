@@ -1473,6 +1473,59 @@ fn art_bounds_without_template_layers_keep_placing_art_out_of_other_instances() 
     }
 }
 
+/// The measuring document places the copies of a repeat by the box with the template art, and
+/// measures an instance alone by the other art, where the symbol's 9-slice guides, which cut the box
+/// with the template art, place it.
+#[test]
+fn measuring_without_template_layers_places_art_as_the_page_does() {
+    for sliced in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut square = |at: f64| {
+            let path = shapes::rectangle(Rect::new(at, at, at + 10.0, at + 10.0));
+            Arc::new(Node::path(d.alloc_id(), path, Appearance::default()))
+        };
+        let (near, far) = (square(0.0), square(500.0));
+        let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+        if let NodeKind::Layer { template, children, .. } = &mut notes.kind {
+            *template = true;
+            children.push(far);
+        }
+        let mut art = Node::layer(d.alloc_id(), "Art", LayerColor::Preset(0));
+        art.children_mut().unwrap().extend([near, Arc::new(notes)]);
+        d.symbols.push(Symbol { name: "Square".into(), art: Arc::new(art), dynamic: false });
+        d.set_symbol_nine_slice("Square", sliced.then(SymbolNineSlice::default));
+        let mut instance = || {
+            let xf = Affine::scale_non_uniform(2.0, 1.0);
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf })
+        };
+        let (alone, source) = (instance(), instance());
+        let kind = RepeatKind::Radial {
+            instances: 3,
+            radius: 40.0,
+            center: Point::new(100.0, 100.0),
+            reverse_overlap: false,
+            start_angle: 0.0,
+            end_angle: 360.0,
+        };
+        let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source: vec![Arc::new(source)] }));
+        let layer = d.layers[0].id;
+        for n in [repeat, alone] {
+            d.insert(Some(layer), 0, n).unwrap();
+        }
+        let boxes = |d: &Document| {
+            let symbols = d.symbol_boxes();
+            d.layers[0].children().unwrap().iter().map(|n| n.geometric_bounds_with(&symbols).unwrap()).collect::<Vec<_>>()
+        };
+        let (measured, page) = (boxes(&d.measuring_without_template_layers()), boxes(&d));
+        let (alone, width) = (measured[0], if sliced { 10.0 } else { 20.0 });
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        assert!(near(alone.x0, 0.0) && near(alone.y0, 0.0), "an instance alone, with guides: {sliced}: {alone:?}");
+        assert!(near(alone.x1, width) && near(alone.y1, 10.0), "an instance alone, with guides: {sliced}: {alone:?}");
+        assert_eq!(page[0], Rect::new(0.0, 0.0, 1020.0, 510.0), "all of the art, with guides: {sliced}");
+        assert_eq!(measured[1], page[1], "a repeat, with guides: {sliced}");
+    }
+}
+
 /// A clipping group whose content is template art draws nothing, so those bounds leave it out, also in
 /// a symbol. A clipping path that paints, also with the paint a symbol instance gives it, other
 /// content, and a fill of the layer around it keep it; a fill of no paint does not.

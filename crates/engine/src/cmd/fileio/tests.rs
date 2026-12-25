@@ -825,7 +825,7 @@ fn template_sublayers_are_left_out_too() {
 }
 
 /// What the sublayer of [`dressed_layer`] is.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Sublayer {
     /// An ordinary layer that holds a blue square.
     Art,
@@ -872,32 +872,126 @@ fn dressed_layer(look: &str, sublayer: Sublayer) -> (vectorcraft_doc::Document, 
 /// effect, which measures them.
 const LOOKS: [&str; 2] = ["fill", "distort.transform"];
 
+/// The formats [`drawn_file`] is compared in: those that only draw the art, and EPS and SVG.
+const DRAWN_FORMATS: [&str; 12] = ["png", "jpg", "tiff", "psd", "svg", "eps", "emf", "wmf", "pict", "dxf", "hpgl", "cmx"];
+
+/// The bytes of `doc` as a `format` file that draw the page. In an EPS those are the preview and the
+/// PostScript without its comments, which hold the dates and the document. A plot is HP-GL/2, which
+/// holds the pens' colors; HP-GL holds only their numbers.
+fn drawn_file(doc: &vectorcraft_doc::Document, format: &str) -> Vec<u8> {
+    let params = if format == "hpgl" { json!({"hpglVersion": "hpgl2"}) } else { json!({}) };
+    let bytes = super::encode::encode(doc, format, &params).unwrap_or_else(|e| panic!("{format}: {e}"));
+    if format != "eps" {
+        return bytes;
+    }
+    let (ps, preview) = vectorcraft_eps::sections(&bytes).unwrap();
+    let mut drawn: Vec<u8> = ps.split_inclusive(|b| *b == b'\n').filter(|l| !l.starts_with(b"%")).flatten().copied().collect();
+    drawn.extend_from_slice(preview.expect("a preview"));
+    drawn
+}
+
 /// A layer's own fill and geometry effect draw the same file whether or not a template sublayer
 /// holds art, in every format that only draws the art and on the page of an EPS and SVG.
 #[test]
 fn a_layers_appearance_leaves_out_its_template_sublayers() {
-    // The bytes that draw the page. In an EPS those are the preview and the PostScript without its
-    // comments, which hold the dates and the document.
-    let file = |doc: &vectorcraft_doc::Document, format: &str| -> Vec<u8> {
-        let bytes = super::encode::encode(doc, format, &json!({})).unwrap_or_else(|e| panic!("{format}: {e}"));
-        if format != "eps" {
-            return bytes;
-        }
-        let (ps, preview) = vectorcraft_eps::sections(&bytes).unwrap();
-        let mut drawn: Vec<u8> = ps.split_inclusive(|b| *b == b'\n').filter(|l| !l.starts_with(b"%")).flatten().copied().collect();
-        drawn.extend_from_slice(preview.expect("a preview"));
-        drawn
-    };
     let mut wrong = vec![];
     for look in LOOKS {
         let [art, template, empty] = [Sublayer::Art, Sublayer::Template, Sublayer::EmptyTemplate].map(|s| dressed_layer(look, s).0);
-        for format in ["png", "jpg", "tiff", "psd", "svg", "eps", "emf", "wmf", "pict", "dxf", "hpgl", "cmx"] {
-            let without = file(&empty, format);
-            if file(&template, format) != without {
+        for format in DRAWN_FORMATS {
+            let without = drawn_file(&empty, format);
+            if drawn_file(&template, format) != without {
                 wrong.push((look, format, "draws the template"));
             }
-            if file(&art, format) == without {
+            if drawn_file(&art, format) == without {
                 wrong.push((look, format, "leaves out an ordinary sublayer"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// A 100×80 pt page with a rectangle filled with a pattern. The tile's one object is a layer that
+/// holds a sublayer, with a blue square in the middle of the tile, below two green squares in
+/// opposite corners, so the tile's art has the same bounds with and without the blue one.
+fn patterned_doc(sublayer: Sublayer) -> vectorcraft_doc::Document {
+    use craft_geom::{Rect, shapes};
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, LayerColor, Node, PatternDef, pattern::pattern_paint};
+
+    let mut doc = Document::new(100.0, 80.0);
+    let square = |doc: &mut Document, at: f64, c: Color| {
+        let path = shapes::rectangle(Rect::new(at, at, at + 5.0, at + 5.0));
+        Arc::new(Node::path(doc.alloc_id(), path, Appearance::basic(Paint::solid(c), Paint::None, 0.0)))
+    };
+    let mut notes = Node::layer(doc.alloc_id(), "Notes", LayerColor::Preset(1));
+    let blue = square(&mut doc, 8.0, Color::rgb(0.0, 0.0, 1.0));
+    if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+        *template = sublayer != Sublayer::Art;
+        if sublayer != Sublayer::EmptyTemplate {
+            children.push(blue);
+        }
+    }
+    let mut art = Node::layer(doc.alloc_id(), "Art", LayerColor::Preset(0));
+    let greens = [0.0, 15.0].map(|at| square(&mut doc, at, Color::rgb(0.0, 1.0, 0.0)));
+    *art.children_mut().unwrap() = std::iter::once(Arc::new(notes)).chain(greens).collect();
+    let tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+    doc.patterns.push(PatternDef { tile, ..PatternDef::new("Tile", vec![Arc::new(art)]) });
+    let page = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 80.0));
+    let filled = Node::path(doc.alloc_id(), page, Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0));
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, filled).unwrap();
+    doc
+}
+
+/// A pattern draws the same file whether or not a template layer in its art holds anything: in its
+/// tiles, and in the one color that stands for it in the formats without tiles.
+#[test]
+fn pattern_tiles_leave_out_their_template_layers() {
+    let [art, template, empty] = [Sublayer::Art, Sublayer::Template, Sublayer::EmptyTemplate].map(patterned_doc);
+    let mut wrong = vec![];
+    for format in DRAWN_FORMATS {
+        let without = drawn_file(&empty, format);
+        if drawn_file(&template, format) != without {
+            wrong.push((format, "draws the template"));
+        }
+        if drawn_file(&art, format) == without {
+            wrong.push((format, "leaves out an ordinary sublayer"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// The one color that stands for a pattern in a format without tiles is one its art paints: a fill
+/// that is hidden or at 0% opacity, or that a guide holds, is passed over.
+#[test]
+fn the_one_color_of_a_pattern_is_a_fill_its_art_paints() {
+    use std::sync::Arc;
+    use vectorcraft_doc::Node;
+
+    /// Changes the tile's blue square so that it paints nothing.
+    type Unpaint = fn(&mut Node);
+    let unpainted: [(&str, Unpaint); 5] = [
+        ("a hidden object", |n| n.visible = false),
+        ("an object at 0% opacity", |n| n.opacity = 0.0),
+        ("a hidden fill", |n| n.appearance.fill_mut().unwrap().visible = false),
+        ("a fill at 0% opacity", |n| n.appearance.fill_mut().unwrap().opacity = 0.0),
+        ("a guide", |n| {
+            if let NodeKind::Path { guide, .. } = &mut n.kind {
+                *guide = true;
+            }
+        }),
+    ];
+    let green = patterned_doc(Sublayer::EmptyTemplate);
+    let mut wrong = vec![];
+    for (what, change) in unpainted {
+        let mut doc = patterned_doc(Sublayer::Art);
+        let art = Arc::make_mut(&mut doc.patterns[0].art[0]);
+        let notes = Arc::make_mut(&mut art.children_mut().unwrap()[0]);
+        change(Arc::make_mut(&mut notes.children_mut().unwrap()[0]));
+        for format in ["wmf", "pict", "dxf", "hpgl", "cmx"] {
+            if drawn_file(&doc, format) != drawn_file(&green, format) {
+                wrong.push((format, what));
             }
         }
     }
@@ -2005,6 +2099,144 @@ fn symbol_instance_crops_leave_template_sublayers_out_of_symbol_art() {
         let [art, template, empty] = [Sublayer::Art, Sublayer::Template, Sublayer::EmptyTemplate].map(crop);
         assert_eq!(template, empty, "{look}: template art leaves the crop unchanged");
         assert_ne!(art, empty, "{look}: an ordinary sublayer counts");
+    }
+}
+
+/// An instance of a symbol whose only art is in a template sublayer has no crop, with and without an
+/// appearance that reads the sublayer, so it can't be exported alone, also from a clipping group.
+#[test]
+fn an_instance_of_template_art_alone_has_no_crop() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Node};
+
+    for (dressed, clipped) in [(true, false), (false, false), (true, true), (false, true)] {
+        for (sublayer, exported) in [(Sublayer::Art, true), (Sublayer::Template, false), (Sublayer::EmptyTemplate, false)] {
+            let (mut doc, id, _) = dressed_instance("fill", sublayer);
+            let art = Arc::make_mut(&mut doc.symbols[0].art);
+            art.children_mut().unwrap().remove(0);
+            if !dressed {
+                art.appearance = Default::default();
+            }
+            if clipped {
+                let region = craft_geom::shapes::rectangle(craft_geom::Rect::new(50.0, 30.0, 90.0, 70.0));
+                let path = Arc::new(Node::path(doc.alloc_id(), region, Appearance::default()));
+                let (group, clip) = (doc.alloc_id(), path.id);
+                let members = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+                let instance = members.remove(0);
+                members.push(Arc::new(Node::new(group, NodeKind::Group { children: vec![path, instance], clip: true })));
+                // The clipping path itself has the box of its region, also when it is one of a group.
+                let box_of_clip = Some(craft_geom::Rect::new(50.0, 30.0, 90.0, 70.0));
+                assert_eq!(super::export::export_crop(&doc, &[clip]), box_of_clip, "{sublayer:?}: the clipping path");
+                assert_eq!(super::export::export_crop(&doc, &[clip, id]), box_of_clip, "{sublayer:?}: the clipping path and the instance");
+                let mut grouped = doc.clone();
+                let mask = grouped.alloc_id();
+                let first = grouped.node_mut(group).unwrap().children_mut().unwrap().first_mut().unwrap();
+                *first = Arc::new(Node::group(mask, vec![first.clone()]));
+                assert_eq!(super::export::export_crop(&grouped, &[clip]), box_of_clip, "{sublayer:?}: a path of the clipping group");
+            }
+            let what = format!("{sublayer:?}, with a fill: {dressed}, in a clipping group: {clipped}");
+            assert_eq!(super::isolated(&doc, &[id], "Part").is_some(), exported, "{what}");
+
+            // CSS has a rule for the instance only when it draws. Alone and without one, it is an error.
+            let mut s = session_of(&doc);
+            let square = s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+            let picked = json!({"ids": [id.0, square], "rasterize": true, "unnamed": true});
+            for p in [json!({"scope": "all", "rasterize": true, "unnamed": true}), picked] {
+                let css = s.execute("css.export", &p).unwrap();
+                assert_eq!(css["rules"], 1 + usize::from(exported), "{what}: css.export {p}");
+            }
+            let alone = s.execute("css.export", &json!({"ids": [id.0], "rasterize": true, "unnamed": true}));
+            assert_eq!(alone.is_ok(), exported, "{what}: css.export of the instance alone");
+        }
+    }
+}
+
+/// The bleed check measures symbol art without its template sublayers: art that ends at the trim edge
+/// is short of the bleed although template art reaches past it, and symbol art that is all template
+/// art draws nothing.
+#[test]
+fn the_bleed_check_measures_symbol_art_as_the_page_draws_it() {
+    let short = |doc: &vectorcraft_doc::Document| super::pdf::short_of_bleed(doc, [9.0; 4], None, false);
+    for (sublayer, count) in [(Sublayer::Art, 0), (Sublayer::Template, 1), (Sublayer::EmptyTemplate, 1)] {
+        let mut doc = dressed_instance("fill", sublayer).0;
+        // The green square ends at the right edge, and the blue one is past the bleed.
+        doc.artboards[0].rect = craft_geom::Rect::new(0.0, 0.0, 30.0, 80.0);
+        assert_eq!(short(&doc), count, "{sublayer:?}");
+    }
+    let mut doc = dressed_instance("fill", Sublayer::Template).0;
+    std::sync::Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap().remove(0);
+    // The right edge is at the side of the square that measures an instance without art.
+    doc.artboards[0].rect = craft_geom::Rect::new(-100.0, -100.0, vectorcraft_doc::SYMBOL_HALF, 100.0);
+    assert_eq!(short(&doc), 0, "symbol art that is all template art");
+}
+
+/// 9-slice guides cut the box of all of a symbol's art, template art included. The bleed check
+/// measures an instance where those guides place it, without the template art, which can also lie in
+/// a symbol that the art shows.
+#[test]
+fn the_bleed_check_places_9_slice_art_by_the_box_with_the_template_art() {
+    use craft_geom::{Affine, Point, Rect};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Node, Symbol, SymbolNineSlice};
+
+    // The green square lies in the top left cell, which keeps its size.
+    let guides = SymbolNineSlice::new(0.3, 0.45, 0.1, 0.1).unwrap();
+    for nested in [false, true] {
+        for (sublayer, count) in [(Sublayer::Art, 0), (Sublayer::Template, 1)] {
+            let (mut doc, id, _) = dressed_instance("fill", sublayer);
+            let art = Arc::make_mut(&mut doc.symbols[0].art);
+            art.appearance = Default::default();
+            if nested {
+                let notes = art.children_mut().unwrap().remove(1);
+                let (group, inner) = (doc.alloc_id(), doc.alloc_id());
+                doc.symbols.push(Symbol { name: "Notes".into(), art: Arc::new(Node::group(group, vec![notes])), dynamic: false });
+                let shown = Node::new(inner, NodeKind::SymbolInstance { symbol: "Notes".into(), xf: Affine::IDENTITY });
+                Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap().push(Arc::new(shown));
+            }
+            doc.set_symbol_nine_slice("S", Some(guides));
+            let wide = Affine::scale_non_uniform(3.0, 1.0);
+            if let NodeKind::SymbolInstance { xf, .. } = &mut doc.node_mut(id).unwrap().kind {
+                *xf = wide;
+            }
+            // The right edge of the page is where the page draws that of the green square.
+            let edge = doc.symbol_slice_map("S", wide).unwrap().map_point(Point::new(30.0, 20.0)).x;
+            assert!((edge - 50.0).abs() < 1e-6, "{sublayer:?}, nested: {nested}: {edge}");
+            doc.artboards[0].rect = Rect::new(0.0, 0.0, edge, 80.0);
+            assert_eq!(super::pdf::short_of_bleed(&doc, [9.0; 4], None, false), count, "{sublayer:?}, nested: {nested}");
+        }
+    }
+}
+
+/// Type in a missing font on a template sublayer, which no page draws, gives no substitution warning.
+#[test]
+fn template_type_in_a_missing_font_gives_no_substitution_warning() {
+    use vectorcraft_doc::{CharStyle, Node, RepeatKind, RepeatSpec, TextObject};
+
+    for look in ["none", "fill", "repeat"] {
+        for (sublayer, warned) in [(Sublayer::Art, true), (Sublayer::Template, false)] {
+            let (mut doc, layer, blue) = dressed_layer("fill", sublayer);
+            if look != "fill" {
+                doc.node_mut(layer).unwrap().appearance = Default::default();
+            }
+            let style = CharStyle { font_family: "No Such Font Family".into(), ..Default::default() };
+            let text = TextObject::point(craft_geom::Point::new(40.0, 40.0), "x", style);
+            *doc.node_mut(blue).unwrap() = Node::new(blue, NodeKind::Text(Box::new(text)));
+            if look == "repeat" {
+                // Its box places the copies of the square, so the repeat keeps the template layer.
+                let source = std::mem::take(doc.node_mut(layer).unwrap().children_mut().unwrap());
+                let center = craft_geom::Point::new(50.0, 40.0);
+                let kind = RepeatKind::Radial { instances: 3, radius: 20.0, center, reverse_overlap: false, start_angle: 0.0, end_angle: 360.0 };
+                let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source }));
+                doc.insert(Some(layer), 0, repeat).unwrap();
+            }
+            let named = |warnings: &[String]| warnings.iter().any(|w| w.contains("No Such Font Family"));
+            for (format, params) in [("png", json!({})), ("pdf", json!({"preserveEditing": false})), ("eps", json!({}))] {
+                let (_, warnings) = super::encode::encode_with_warnings(&doc, format, &params).unwrap();
+                assert_eq!(named(&warnings), warned, "{format}, {sublayer:?}, look {look}: {warnings:?}");
+            }
+            let (_, warnings) = crate::cmd::rasterfx::with_png_export_warnings(&doc, 0, |_| ());
+            assert_eq!(named(&warnings), warned, "a picture, {sublayer:?}, look {look}: {warnings:?}");
+        }
     }
 }
 

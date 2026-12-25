@@ -252,6 +252,22 @@ impl PatternDef {
     pub fn art_bounds(&self) -> Option<Rect> {
         self.art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.visual_bounds()))
     }
+    /// The color that stands for the pattern in formats without tiles: the first solid fill its art
+    /// paints. Template layers, guides, hidden objects and fills, and objects and fills at 0%
+    /// opacity are left out.
+    pub fn first_solid(&self) -> Option<Color> {
+        fn first(n: &Node) -> Option<Color> {
+            if !n.visible || n.opacity <= 0.0 || n.is_template() || n.is_guide() {
+                return None;
+            }
+            let own = n.appearance.items.iter().find_map(|i| match i {
+                AppearanceItem::Fill(f) if f.visible && f.opacity > 0.0 => f.paint.color(),
+                _ => None,
+            });
+            own.or_else(|| n.children().into_iter().flatten().find_map(|c| first(c)))
+        }
+        self.art.iter().find_map(|n| first(n))
+    }
     /// Re-derive the tile from the art (Size Tile to Art).
     pub fn fit_tile_to_art(&mut self) {
         if let Some(b) = crate::live::nodes_bounds(&self.art) {
