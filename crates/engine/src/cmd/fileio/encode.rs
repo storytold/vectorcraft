@@ -1775,12 +1775,12 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
         return encode_files(&art, f, &q, base);
     }
     let bytes = match f.id {
-        "vectorcraft" => super::native::encode(C, f, doc, p)?,
+        "vectorcraft" => return super::native::encode(C, f, doc, p),
         // A native file flagged so opening it starts a new untitled document.
         "template" => {
             let mut d = doc.clone();
             d.template = true;
-            super::native::encode(C, f, &d, p)?
+            return super::native::encode(C, f, &d, p);
         }
         "txt" => super::text::encode(doc, p)?,
         "svg" | "svgz" => return super::svg::encode(doc, p, f.id == "svgz", base).map_err(|e| bad(C, e)),
