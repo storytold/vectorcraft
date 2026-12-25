@@ -34,7 +34,7 @@ mod variables;
 
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
-pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse};
+pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
 use nodes::{MaskLog, SharedMasks, SymbolDef, SymbolKey};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
@@ -97,7 +97,7 @@ fn export_scoped(
     // always are. `native` (Preserve Editing) is the document as it is, with its live effects.
     let hidden = opts.hidden_layers;
     let layers = vectorcraft_effects::WrittenLayers { hidden, non_printing: true, hidden_objects: hidden };
-    let baked = vectorcraft_effects::bake_document_placing_symbols(doc, true, layers);
+    let baked = vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), true, layers);
     let doc = baked.as_ref().unwrap_or(doc);
     if opts.object_ids != ObjectIds::Unique {
         return write(doc, opts, native, "", observe);
@@ -186,7 +186,7 @@ fn write(
         gradients: HashMap::new(),
         pattern_nest: 0,
         filter_context: FilterContext::default(),
-        brushes: None,
+        brushes: Default::default(),
         knockout: doc.page_knockout,
         knockout_levels: 0,
         anonymous: false,
@@ -447,8 +447,8 @@ struct Writer<'a> {
     region_boxes: Option<vectorcraft_doc::SymbolBoxes<'a>>,
     /// How far each symbol's art paints past its box, by name, once measured for a region.
     art_reach: HashMap<String, f64>,
-    /// The brush library, parsed when the first brushed stroke is written.
-    brushes: Option<Vec<vectorcraft_brush::Brush>>,
+    /// The brushes of the document and of its placed files, each looked up when a stroke names it.
+    brushes: vectorcraft_brush::BrushLookup,
     /// Features written approximately (once each).
     warnings: Vec<String>,
     /// Notes on how the options were applied (once each).

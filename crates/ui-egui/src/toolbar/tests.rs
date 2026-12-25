@@ -169,7 +169,7 @@ fn shift_tab_hides_the_panels_and_keeps_the_tools() {
 /// command that needs a blend. A tool without options, or whose options are a panel or need a selection, is left out.
 #[test]
 fn tools_with_an_options_dialog_open_it_with_nothing_selected() {
-    for tool in ["scallop", "paintbrush", vectorcraft_tools::circle::ID, "blend", "shapeBuilder", "eyedropper"] {
+    for tool in ["scallop", "paintbrush", vectorcraft_tools::circle::ID, "blend", "shapeBuilder", "eyedropper", "measureInspect"] {
         assert!(has_options_dialog(tool), "{tool}");
         let mut app = windowed(app_with(300, 200));
         open_options(&mut app, tool).unwrap_or_else(|e| panic!("{tool}: {e}"));

@@ -95,6 +95,29 @@ fn image_maps_list_the_objects_with_a_url() {
     assert!(s.execute("document.exportForScreens", &json!({"formats": [{"format": "jpg", "imageMap": "client"}]})).is_err());
 }
 
+/// The area of a symbol instance covers its symbol's art, the strokes in it included, as the area of
+/// the same art outside a symbol does. So does the area of a group that holds the instance.
+#[test]
+fn an_image_map_area_covers_the_art_of_a_symbol_instance() {
+    let mut s = session();
+    // The box of 10 × 10 pt with a 4 pt stroke paints from 2 pt outside its path.
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 15, "width": 10, "height": 10})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+    let area = |s: &mut Session, url: &str| {
+        s.execute("attributes.set", &json!({"url": url, "imageMap": "rectangle"})).unwrap();
+        let r = s.execute("document.export", &json!({"format": "jpg", "imageMap": "server"})).unwrap();
+        let map = String::from_utf8(b64(&r["linked"][0])).unwrap();
+        let start = format!("rect {url} ");
+        map.lines().find_map(|l| l.strip_prefix(start.as_str())).unwrap_or_else(|| panic!("no area for {url}: {map}")).to_owned()
+    };
+    let plain = area(&mut s, "https://example.com/path");
+    assert_eq!(plain, "18,13 32,27");
+    s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+    assert_eq!(area(&mut s, "https://example.com/instance"), plain, "the instance");
+    s.execute("object.group", &json!({})).unwrap();
+    assert_eq!(area(&mut s, "https://example.com/group"), plain, "a group of the instance");
+}
+
 /// JPEG files named `.jpe`, `.jfif`, `.jfi` or `.jif` open and place as JPEG, in any case; the
 /// dialogs and a drop on the window take them by their extension, the desktop packaging doesn't
 /// associate them, and an export picks JPEG by extension only for `.jpg` and `.jpeg` (an explicit

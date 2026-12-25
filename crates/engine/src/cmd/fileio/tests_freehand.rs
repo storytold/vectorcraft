@@ -95,6 +95,114 @@ fn freehand_paragraphs_stay_in_one_editable_text_box() {
     assert_eq!(boxes, 1);
 }
 
+/// With the text's own transform applied, the file's path runs from (50, 110) to (150, 110) on
+/// the page.
+#[test]
+fn freehand_text_on_a_path_opens_as_type_on_that_path() {
+    use vectorcraft_doc::{NodeKind, TextKind};
+
+    let bytes = vectorcraft_freehand::synth::text_on_path("Curved", 9);
+    let mut s = Session::new();
+    let result = open_bytes(&mut s, "badge.fh9", &bytes, None).unwrap();
+    assert!(result["warnings"].to_string().contains("text on a path was laid out again"), "{result}");
+    let mut texts = Vec::new();
+    walk(&s.doc().unwrap().doc.layers[0], &mut |n| {
+        if let NodeKind::Text(text) = &n.kind {
+            texts.push((**text).clone());
+        }
+    });
+    let [text] = texts.as_slice() else { panic!("one text, got {}", texts.len()) };
+    assert!(matches!(text.kind, TextKind::OnPath { start: 0.0, end: None, .. }), "{:?}", text.kind);
+    let line = text.type_path().unwrap().bounds().unwrap();
+    for (got, want) in [(line.x0, 50.0), (line.y0, 110.0), (line.x1, 150.0), (line.y1, 110.0)] {
+        assert!((got - want).abs() < 1e-3, "{line:?}");
+    }
+    let ink = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text)
+        .glyphs
+        .iter()
+        .filter(|g| !g.outline.elements().is_empty())
+        .map(|g| text.xf.transform_rect_bbox(kurbo::Shape::bounding_box(&g.outline)))
+        .reduce(|a, b| a.union(b))
+        .expect("letters");
+    assert!(ink.center().y < line.y0, "the letters stand on the path: {ink:?}");
+    assert!(ink.center().x > line.x0 && ink.center().x < line.x1, "{ink:?}");
+}
+
+/// A 24-bit BMP of 3 by 2 pixels: red in the top-left corner, white elsewhere.
+fn small_bmp() -> Vec<u8> {
+    let mut bmp = b"BM".to_vec();
+    bmp.extend(78u32.to_le_bytes());
+    bmp.extend([0; 4]);
+    bmp.extend(54u32.to_le_bytes());
+    bmp.extend(40u32.to_le_bytes());
+    bmp.extend(3i32.to_le_bytes());
+    bmp.extend(2i32.to_le_bytes());
+    bmp.extend([1, 0, 24, 0]);
+    bmp.extend([0; 4]);
+    bmp.extend(24u32.to_le_bytes());
+    bmp.extend([0; 16]);
+    // Rows run from the bottom up, in blue, green, red order, each padded to 12 bytes.
+    bmp.extend([255; 9]);
+    bmp.extend([0; 3]);
+    bmp.extend([0, 0, 255]);
+    bmp.extend([255; 6]);
+    bmp.extend([0; 3]);
+    bmp
+}
+
+fn images(doc: &vectorcraft_doc::Document) -> Vec<vectorcraft_doc::ImageObject> {
+    let mut found = Vec::new();
+    for layer in &doc.layers {
+        walk(layer, &mut |n| {
+            if let vectorcraft_doc::NodeKind::Image(image) = &n.kind {
+                found.push((**image).clone());
+            }
+        });
+    }
+    found
+}
+
+#[test]
+fn a_placed_image_opens_embedded_where_the_file_puts_it() {
+    use kurbo::Point;
+
+    for version in 8..=11 {
+        let bytes = vectorcraft_freehand::synth::placed_image(&small_bmp(), version);
+        let before = vectorcraft_doc::decode::decodes();
+        let (doc, warnings) = freehand::import(&bytes).unwrap();
+        assert_eq!(vectorcraft_doc::decode::decodes() - before, 1, "v{version}: both instances use one decoded file");
+        assert!(warnings.is_empty(), "v{version}: {warnings:?}");
+        let images = images(&doc);
+        let [first, second] = images.as_slice() else { panic!("v{version}: {} images", images.len()) };
+        assert_eq!((first.width, first.height), (3, 2), "v{version}");
+        assert_eq!(first.key, second.key, "v{version}");
+        assert_eq!(doc.images.len(), 1, "v{version}");
+        // The picture is turned a quarter to the left, so its top edge runs up the page.
+        for (image, x) in [(first, 50.0), (second, 110.0)] {
+            for (pixel, page) in [((0.0, 0.0), (x, 170.0)), ((3.0, 0.0), (x, 130.0)), ((0.0, 2.0), (x + 30.0, 170.0))] {
+                let at = image.xf * Point::from(pixel);
+                assert!((at - Point::from(page)).hypot() < 1e-3, "v{version}: {pixel:?} at {at:?}");
+            }
+        }
+        let blob = doc.image_blob(first).expect("an embedded image");
+        let (pixels, _) = vectorcraft_doc::decode::decode_within(&blob.bytes, 1 << 20).unwrap().expect("small");
+        let pixels = pixels.into_rgba8();
+        assert_eq!(pixels.get_pixel(0, 0).0, [255, 0, 0, 255], "v{version}: the top-left pixel");
+        assert_eq!(pixels.get_pixel(0, 1).0, [255; 4], "v{version}: the pixel below it");
+    }
+}
+
+#[test]
+fn a_placed_image_that_cannot_be_decoded_leaves_the_rest_of_the_drawing() {
+    let bytes = vectorcraft_freehand::synth::placed_image(b"not an image file", 9);
+    let (doc, warnings) = freehand::import(&bytes).unwrap();
+    assert_eq!(warnings, ["FreeHand: a placed image that is damaged or in a format that could not be read was left out."]);
+    assert!(images(&doc).is_empty() && doc.images.is_empty());
+    let mut paths = 0;
+    walk(&doc.layers[0], &mut |n| paths += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. })));
+    assert_eq!(paths, 1);
+}
+
 fn walk(n: &vectorcraft_doc::Node, f: &mut impl FnMut(&vectorcraft_doc::Node)) {
     f(n);
     if let Some(kids) = n.children() {
@@ -157,7 +265,7 @@ fn incomplete_freehand_tails_stop_at_the_probe_even_with_a_pict_frame() {
 #[test]
 fn renamed_cdr_package_can_finish_reading_its_directory_past_the_freehand_limit() {
     use craft_cdr::synth::{Member, sample, zip};
-    let limit = freehand_input_limit();
+    let limit = 1 << 16;
     let package = zip(
         &[
             Member { name: "content/riffData.cdr".into(), data: sample(1400, true), deflate: false },
