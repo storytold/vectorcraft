@@ -925,12 +925,27 @@ impl<'a> Writer<'a> {
     }
 
     /// Whether data that holds an image with effects twice left an image out for the limit on image
-    /// data, or went past it with the first copies of other images, or left art out for the object
-    /// limit with nothing else written in its place ([`Self::replaced`]): without those effects the
-    /// limits may have room for more of the art.
+    /// data, or went past it with the first copies of other images: without those effects the limit
+    /// may have room for every image.
     pub(super) fn image_effects_cut(&self) -> bool {
-        let objects = self.left_out_objects() > 0 && self.left_out > self.replaced;
-        self.image_effects_written && (objects || self.image_left_out || self.payload_bytes > images::max_image_data())
+        self.image_effects_written && (self.image_left_out || self.payload_bytes > images::max_image_data())
+    }
+
+    /// Whether data that holds an image with effects, which take two more objects, left art out for the
+    /// object limit with nothing else written in its place ([`Self::replaced`]): there is room for more
+    /// of it without those effects. Art left out for the anchors of copies alone
+    /// ([`Self::missing_anchors`]) doesn't count.
+    pub(super) fn image_effects_crowd(&self) -> bool {
+        self.image_effects_written && self.left_out.saturating_sub(self.replaced) > self.missing_anchors
+    }
+
+    /// [`Self::image_effects_crowd`] for the definitions, once all of them are written: whether a
+    /// symbol, pattern or brush is missing from its panel for the object limit. Art that uses it is
+    /// written another way, but nothing stands in the panel for it.
+    pub(super) fn image_effects_crowd_panels(&self) -> bool {
+        let symbols = self.short_symbols.iter().any(|(name, short)| short.lacked_objects() && !self.defined_symbols.contains(name));
+        let patterns = self.short_patterns.iter().any(|(name, short)| short.lacked_objects() && self.patterns.written_name(name).is_none());
+        self.image_effects_written && (symbols || patterns || self.brush_set.lacked_objects)
     }
 
     /// Whether art was left out for a limit ([`Self::left_out`]) since `c`.

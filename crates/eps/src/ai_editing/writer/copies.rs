@@ -137,6 +137,13 @@ pub(super) struct Shortfall {
     tries: u32,
 }
 
+impl Shortfall {
+    /// Whether the definition's art held more objects than there was room for.
+    pub(super) fn lacked_objects(&self) -> bool {
+        self.objects.is_some()
+    }
+}
+
 /// How many times the art of a definition is written, in all, for others written since it fell short.
 const MAX_TRIES: u32 = 8;
 

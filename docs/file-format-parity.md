@@ -252,8 +252,8 @@ private editing data. VectorCraft:
   shadow or a glow, or listed before a Feather, is left out with the image's other effects, and so is a Gaussian Blur in
   linear light. So are the effects of an image in a graph that stays live, of one written in CMYK or an ink with
   transparent pixels, of one that the object limit has room for only without them, its opacity mask included, and of one
-  whose pixels don't fit twice within the 512 MB limit; where other images, or other art at the object limit, would be
-  left out for those second copies, all images are written without these effects. Other objects with
+  whose pixels don't fit twice within the 512 MB limit; where other images don't fit within that limit, or other art, a
+  symbol, a pattern or a brush doesn't fit within the object limit, all images are written without these effects. Other objects with
   live effects are written as their vector art with their geometry effects applied, and their other effects, such as
   Drop Shadow, the glows and Feather, are left out with a warning. A path, compound path, group or type object linked to a graphic style names it when it has the style's
   appearance and the style is written; other links to graphic styles, those on a styled group's members and those of

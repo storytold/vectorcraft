@@ -511,7 +511,8 @@ fn export_held(
 
 /// Bake and write the editing data, retrying with type outlined if needed, and without the shadows,
 /// glows, feathers and blurs of images (`image_effects`) where an image was left out for the limit on
-/// image data or other art for the object limit ([`Writer::image_effects_cut`]).
+/// image data ([`Writer::image_effects_cut`]), or other art or a panel's symbol, pattern or brush for
+/// the object limit ([`Writer::image_effects_crowd`], [`Writer::image_effects_crowd_panels`]).
 fn export_held_inner(
     source: &Document,
     o: &AiEditingOptions,
@@ -636,7 +637,7 @@ fn export_held_inner(
         w.layer(layer);
     }
     w.mask_canvas_scale = 1.0;
-    if w.image_effects_cut() {
+    if w.image_effects_cut() || w.image_effects_crowd() {
         return export_held_inner(source, o, max_objects, (keep_wraps, false), eps_page);
     }
     if w.wrapped_type_cut() {
@@ -649,7 +650,7 @@ fn export_held_inner(
     // The palette first: its gradient and pattern swatches add definitions.
     let mut palette = String::new();
     w.palette(&mut palette);
-    if w.image_effects_cut() {
+    if w.image_effects_cut() || w.image_effects_crowd() || w.image_effects_crowd_panels() {
         return export_held_inner(source, o, max_objects, (keep_wraps, false), eps_page);
     }
     // Once every definition is written: their opacity masks' art keeps links too.
