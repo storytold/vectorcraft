@@ -145,10 +145,12 @@ impl PathfinderEffectOptions {
 
 /// Does `n` (a group or layer) carry a visible Pathfinder effect, or is it a compound shape? Those
 /// of a clip group itself do not count: no Pathfinder operation runs over its clipping path and the
-/// art it clips.
+/// art it clips. Nor do those of one object's flat pieces, which wait for the faces its 3D effect
+/// builds ([`Node::awaits_faces`]).
 pub fn has_pathfinder(n: &Node) -> bool {
     n.is_compound_shape()
         || (matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. })
+            && !n.awaits_faces()
             && n.appearance.effects.iter().any(|e| e.visible && is_pathfinder(&e.id)))
 }
 
@@ -1592,6 +1594,49 @@ pub(crate) fn has_own_paint(n: &Node) -> bool {
 /// paints, or a visible effect other than Pathfinder (evaluated by [`pathfinder_children`])?
 pub fn has_container_appearance(n: &Node) -> bool {
     is_container(n) && (has_own_paint(n) || n.appearance.effects.iter().any(|e| e.visible && !is_pathfinder(&e.id)))
+}
+
+/// Does `n`, a group, have fills or strokes of its own that paint ([`paints`]), and no geometry or
+/// Pathfinder effects, which change the art they paint?
+pub fn has_plain_group_paint(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. }) && has_own_paint(n) && !crate::has_geometry(&n.appearance.effects) && !has_pathfinder(n)
+}
+
+/// `art`, a live object expanded for a writer, with the fills and strokes that the groups in it have
+/// of their own ([`has_plain_group_paint`]) as art among their members ([`evaluate_container`]). A
+/// step of a blend can have such paint when none of the blend's keys does, so baking the document
+/// first ([`crate::bake_document`]) leaves none in the keys and does not reach the steps'.
+///
+/// Before the art is made, each fill and stroke of a group is charged the most objects it can make
+/// ([`vectorcraft_doc::live::charge_generated`]): one for each shape it paints, and their group when
+/// there are several. `false` when that is refused: such a group keeps its paint as it is.
+pub fn paint_groups(doc: Option<&Document>, art: &mut Node) -> bool {
+    fn holds(n: &Node) -> bool {
+        has_plain_group_paint(n) || n.children().is_some_and(|c| c.iter().any(|c| holds(c)))
+    }
+    /// The most shapes of `n` that [`member_shapes`] gives: a clip group is one, its region.
+    fn most_shapes(n: &Node) -> usize {
+        match &n.kind {
+            NodeKind::Group { children, clip: false } => children.iter().map(|c| most_shapes(c)).sum(),
+            _ => 1,
+        }
+    }
+    let mut painted = true;
+    if has_plain_group_paint(art) {
+        let rows = art.appearance.items.iter().filter(|i| paints(i)).count();
+        let shapes = most_shapes(art);
+        if vectorcraft_doc::live::charge_generated(rows.saturating_mul(shapes + usize::from(shapes > 1))) {
+            if let Some(evaluated) = evaluate_container(doc, art) {
+                *art = evaluated;
+            }
+        } else {
+            painted = false;
+        }
+    }
+    for c in art.children_mut().into_iter().flatten().filter(|c| holds(c)) {
+        painted &= paint_groups(doc, Arc::make_mut(c));
+    }
+    painted
 }
 
 /// [`crate::outline_object`] for a member of a compound shape or a Pathfinder operation. `None` for a

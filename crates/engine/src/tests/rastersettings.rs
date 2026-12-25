@@ -335,6 +335,38 @@ fn the_rasterize_effect_keeps_the_path_and_expands_to_the_image_object_rasterize
     }
 }
 
+/// Art a rounding error wider and taller than whole pixels gets no pixel more for it, in the image
+/// that the canvas draws, in the one Expand Appearance makes, in that of Object › Rasterize and in the
+/// size counted for it.
+#[test]
+fn every_image_of_the_rasterize_effect_leaves_out_a_rounding_error() {
+    for (past, size) in [(1e-8, (40, 30)), (0.01, (41, 31))] {
+        let art = || {
+            let mut s = session();
+            let r = id(&s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 40.0 + past, "height": 30.0 + past})).unwrap());
+            s.execute("paint.setStroke", &json!({"none": true, "ids": [r.0]})).unwrap();
+            (s, r)
+        };
+        let (mut s, r) = art();
+        let made = id(&s.execute("object.rasterize", &json!({"ids": [r.0], "ppi": 72})).unwrap());
+        let d = &s.doc().unwrap().doc;
+        let (w, h, ..) = rasterized(d, d.node(made).unwrap());
+        assert_eq!((w, h), size, "{past} past: Object › Rasterize");
+        let (mut s, r) = art();
+        let params = json!({"useDocumentResolution": false, "resolution": 72, "background": "white"});
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": params, "ids": [r.0]})).unwrap();
+        let d = s.doc().unwrap().doc.clone();
+        let n = d.node(r).unwrap();
+        assert_eq!(crate::cmd::rasterfx::raster_pixels(&d, n, false, true), u64::from(size.0 * size.1), "{past} past: the size counted");
+        let shown = vectorcraft_render::drawn_bounds(&d, n).unwrap();
+        assert!((shown.width() - f64::from(size.0)).abs() < 1e-6 && (shown.height() - f64::from(size.1)).abs() < 1e-6, "{past} past: {shown:?}");
+        s.execute("effect.expandAppearance", &json!({"ids": [r.0]})).unwrap();
+        let expanded = &s.doc().unwrap().doc;
+        let (w, h, ..) = rasterized(expanded, expanded.node(r).unwrap());
+        assert_eq!((w, h), size, "{past} past: Expand Appearance");
+    }
+}
+
 #[test]
 fn the_rasterize_effect_follows_edits_to_the_path() {
     let mut s = session();
