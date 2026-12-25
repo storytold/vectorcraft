@@ -76,7 +76,10 @@ use vectorcraft_plugins::permissions::{self, Grant, GrantToken, Permission};
 use vectorcraft_plugins::picked::PickedFiles;
 
 mod context;
+mod mapped_art;
 pub use context::{CONTEXT_FUEL_PER_ITEM, MAX_CONTEXT_BYTES, MAX_CONTEXT_ITEMS};
+use mapped_art::GivenSymbols;
+pub(crate) use mapped_art::MappedArt;
 
 /// What a plug-in error looks like to the user. A run the caller cancelled changed nothing.
 fn err(e: vectorcraft_plugins::Error) -> EngineError {
@@ -238,6 +241,9 @@ pub struct FilterRun {
     params: Vec<u8>,
     /// The objects the plug-in is given, and the container new objects go in.
     inputs: Vec<NodeId>,
+    /// The symbols that the 3D effects of those objects name as the plug-in is given them: a command
+    /// it calls may rename one before its output is applied.
+    given_symbols: GivenSymbols,
     /// Objects whose editability depends on retaining newly drawn art on locked artboards.
     locked_new_art: Vec<NodeId>,
     /// The type, images and symbol instances among them (a filter that asks for them): its output
@@ -475,12 +481,14 @@ impl FilterRun {
             crate::PluginBudget::Large => plugin.large_limits(),
         };
         limits.fuel_base = limits.fuel_base.saturating_sub(charged);
+        let given_symbols = GivenSymbols::of(&st.doc, inputs.iter().filter_map(|id| st.doc.node(*id)));
         Ok(FilterRun {
             plugin,
             command,
             input,
             params,
             inputs,
+            given_symbols,
             locked_new_art,
             read_only,
             parent,
@@ -601,17 +609,18 @@ impl FilterRun {
     }
 
     /// Runs the plug-in in `s`, making the command calls it asks for on the active document
-    /// ([`super::plugin_call::call`]) → its output.
-    fn run_calling(&self, s: &mut Session) -> Result<Vec<u8>> {
+    /// ([`GivenSymbols::call`]) → its output.
+    fn run_calling(&mut self, s: &mut Session) -> Result<Vec<u8>> {
         let may = self.plugin.manifest().permissions();
         let calls = super::plugin_call::Calls::of(s, may.contains(&Permission::DocRead), may.contains(&Permission::DocWrite));
-        let mut bridge = |id: &str, args: &Value| super::plugin_call::call(s, &calls, id, args);
+        let given = &mut self.given_symbols;
+        let mut bridge = |id: &str, args: &Value| given.call(s, &calls, id, args);
         self.plugin.run_picked(&self.input, &self.params, &self.limits, self.files.as_ref(), Some(&mut bridge)).0.map_err(err)
     }
 
     /// Runs a plug-in that calls commands and applies its output: the calls and the output are one
     /// undo step, and a run that fails changes nothing ([`super::plugin_call::transaction`]).
-    fn run_with_calls(self, s: &mut Session) -> Result<Value> {
+    fn run_with_calls(mut self, s: &mut Session) -> Result<Value> {
         let label = self.label();
         super::plugin_call::transaction(s, &label, |s| {
             let output = self.run_calling(s)?;
@@ -674,10 +683,13 @@ impl FilterRun {
         }
         let data = out.document_data;
         // The output applied to `now`, with the checks that refuse it.
-        let build = |now: &Document, objects: Vec<objects::OutObject>| -> Result<(Document, Vec<NodeId>)> {
+        let build = |now: &Document, mut objects: Vec<objects::OutObject>| -> Result<(Document, Vec<NodeId>)> {
+            self.given_symbols.follow_renames(now, &mut objects);
             let mut d = now.clone();
             let before = (!may_write).then(|| d.layers.clone());
-            let ids = objects::apply_output(&mut d, &inputs, objects, parent, &admit_effects).map_err(err)?;
+            let art = self.given_symbols.mapped_art();
+            let admit = |d: &Document, fx: &[Effect], n: &Node| admit_effects("plugin.run", &art, d, fx, n);
+            let ids = objects::apply_output(&mut d, &inputs, objects, parent, &admit).map_err(err)?;
             if before.is_some_and(|b| b != d.layers) {
                 return Err(not_granted(&m.name, Permission::DocWrite));
             }
@@ -1460,13 +1472,12 @@ fn run_plugin_command(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
 /// counted), which must fit it, and the `textureImage` of an effect with Load Texture (Glass,
 /// Texturizer, Rough Pastels) comes as the effect stores it, never as a file to read: a plug-in
 /// can't have the host read one.
-fn admit_effects(fx: &[Effect], n: &Node) -> std::result::Result<Vec<Effect>, String> {
-    admit_effects_for("plugin.run", fx, n)
-}
-
-/// [`admit_effects`] for command `cmd`, which bad parameters name: `plugin.run`, or `document.open`
-/// for the objects an importer plug-in returns.
-pub(crate) fn admit_effects_for(cmd: &str, fx: &[Effect], n: &Node) -> std::result::Result<Vec<Effect>, String> {
+///
+/// The symbols a 3D effect's graphics and Map Art name are those of `doc`, the document the object
+/// goes into: each has to be there, unless the art `art` was made from already names it
+/// ([`MappedArt::missing`]), and the art of a visible effect's symbols has to fit the limits, those
+/// of `art` over the whole output included. Bad parameters name command `cmd`.
+pub(crate) fn admit_effects(cmd: &str, art: &MappedArt, doc: &Document, fx: &[Effect], n: &Node) -> std::result::Result<Vec<Effect>, String> {
     use vectorcraft_render::effects;
     let mut out = Vec::with_capacity(fx.len());
     for (j, e) in fx.iter().enumerate() {
@@ -1490,7 +1501,15 @@ pub(crate) fn admit_effects_for(cmd: &str, fx: &[Effect], n: &Node) -> std::resu
         }
         let mut admitted = effects::new_effect(&e.id, &params).ok_or_else(|| refuse("no such effect".into()))?;
         if effects::is_three_d(&e.id) {
-            effects::validate_three_d(n, &e.id, &admitted.params).map_err(refuse)?;
+            // A hidden effect draws nothing: its symbols' art is not read, only looked up.
+            let named = mapped_art::names(&admitted.params);
+            let reads = e.visible && !named.is_empty();
+            let before = effects::graphics_work();
+            effects::validate_three_d_in(reads.then_some(doc), n, &e.id, &admitted.params).map_err(refuse)?;
+            art.charge(effects::graphics_work().saturating_sub(before)).map_err(refuse)?;
+            if let Some(name) = art.missing(doc, &named) {
+                return Err(refuse(format!("no symbol named `{name}`")));
+            }
         }
         admitted.visible = e.visible;
         out.push(admitted);
@@ -1669,7 +1688,7 @@ impl Session {
     /// for, as a call of that run on the page makes it → its result, or why it didn't run. With no
     /// such run, nothing runs.
     pub fn plugin_call(&mut self, id: &str, args: &Value) -> std::result::Result<Value, vectorcraft_plugins::host::CallFailure> {
-        let Some(c) = self.plugin_calling.take() else {
+        let Some(mut c) = self.plugin_calling.take() else {
             return Err(vectorcraft_plugins::host::CallFailure {
                 code: vectorcraft_plugins::host::CALL_NO_CONTEXT,
                 why: EngineError::Cancelled.to_string(),
@@ -1678,7 +1697,7 @@ impl Session {
         // As a step of `plugin.run`: not journaled on its own, and a panic fails the call.
         let depth = self.depth;
         self.depth += 1;
-        let r = crate::guard::catch_panic(|| super::plugin_call::call(self, &c.calls, id, args));
+        let r = crate::guard::catch_panic(|| c.run.given_symbols.call(self, &c.calls, id, args));
         self.depth = depth;
         self.plugin_calling = Some(c);
         r.unwrap_or_else(|msg| {
