@@ -1211,7 +1211,7 @@ fn a_long_gradient_name_in_a_librarys_art_leaves_the_warning() {
         let mut names = obj::Names::default();
         let section = format!("%AI8_BeginBrushPattern\n(Dot art)\n0 A\n{shaded}%AI8_EndBrushPattern\n");
         let data = stream(&format!("{defs}{section}{}", plugin_object(SCATTER, "Spray", SPRAY)));
-        let read = super::brushes(data.as_bytes(), &[], &mut names).expect("the brush");
+        let read = super::brushes(data.as_bytes(), &[], ColorMode::Rgb, &mut names).expect("the brush");
         assert_eq!(read.brushes.iter().flat_map(|b| b.art()).flat_map(links).collect::<Vec<_>>(), [kept], "brush");
         assert_eq!(names.notes(), notes, "brush");
     }
