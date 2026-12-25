@@ -622,7 +622,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         // The web saves by downloading: it makes no automatic saves.
         "file.saveToFileAutomatically" => !crate::io::is_web(app),
         "type.addSessionFonts" => crate::io::is_web(app),
-        "file.exportSelection" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
+        "file.exportSelection" | "file.exportSelectionMultiple" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
         "ui.collectForExport" => document_shown(),
         // On with no document open, as they were; off while the Home screen covers one.
         "ui.symbolOptions" | "ui.newLayer" => document_shown() || app.session.active().is_none(),
