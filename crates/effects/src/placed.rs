@@ -841,10 +841,7 @@ fn members_as_art(
         let art = within(nodes, || {
             let art = crate::reshape::reshape(Some(doc), n, None).unwrap_or_else(|| {
                 let mut expanded = crate::live::expanded_live_group(Some(doc), n);
-                // A distorted Repeater's boundary effects run before its own effects.
-                let first = std::mem::take(&mut expanded.appearance.effects);
-                crate::take_group_effects(doc, &mut expanded, n, || false);
-                expanded.appearance.effects.splice(0..0, first);
+                crate::take_live_effects(doc, &mut expanded, n, false);
                 expanded
             });
             let made = art.count_with_masks();

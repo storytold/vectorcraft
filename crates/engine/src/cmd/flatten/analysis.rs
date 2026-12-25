@@ -495,7 +495,10 @@ impl Scratch {
                 let mut left = sc.symbol_nodes_left;
                 let masks_fit = sc.draw_mask_art(&mut art, &mut left, false, output, &|art| {
                     place(art);
-                    art.appearance.effects.extend(placed.effects_as_group());
+                    // A distorted Repeater's boundary effects run before its own effects.
+                    let first = std::mem::take(&mut art.appearance.effects);
+                    art.take_effects_as_group(placed);
+                    art.appearance.effects.splice(0..0, first);
                 });
                 sc.symbol_nodes_left = left;
                 if !masks_fit {
@@ -831,8 +834,8 @@ impl Scratch {
                 let distortion = expanded.appearance.effects.clone();
                 let mut carried = carry(&self.doc, n, expanded, self.clipping);
                 if !distortion.is_empty() {
-                    let own = std::mem::replace(&mut carried.appearance.effects, distortion);
-                    carried.appearance.effects.extend(own);
+                    carried.appearance.effects = distortion;
+                    effects::take_live_effects(&self.doc, &mut carried, n, self.clipping || n.is_clipping_path());
                 }
                 Some(carried)
             }

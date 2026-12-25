@@ -170,7 +170,7 @@ impl Node {
 
     /// Does a visible 3D effect build faces from this object, which is no group or layer? That is
     /// one on a path, a compound path or type, or on a visible fill or stroke of it, and one on a
-    /// blend itself. Other objects, envelopes and repeats among them, have no faces. Those of a symbol
+    /// blend, an envelope or a repeat itself. Other objects have no faces. Those of a symbol
     /// instance are not counted: its Pathfinder effects do nothing, on its 3D art either
     /// ([`crate::symbol_overrides::drop_instance_pathfinder`]).
     fn has_faces(&self) -> bool {
@@ -179,7 +179,7 @@ impl Node {
             NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {
                 on_object || self.appearance.items.iter().any(|i| i.visible() && three_d(i.effects()))
             }
-            NodeKind::Blend { .. } => on_object,
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => on_object,
             _ => false,
         }
     }

@@ -849,8 +849,17 @@ fn settling_an_expanded_blend_takes_nothing_from_the_budget() {
     };
     let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
     let inner = Arc::new(blend(110, vec![bar(111, 0.0, red), bar(112, 200.0, blue)]));
-    // An envelope is no art to build a solid from, so with one the 3D effect builds nothing.
-    for (member, faces) in [(bar(113, 300.0, blue), true), (Arc::new(squeezed(stroked(), EnvelopeOptions::default())), false)] {
+    let picture = vectorcraft_doc::ImageObject {
+        key: "picture".into(),
+        width: 40,
+        height: 40,
+        xf: Affine::translate((300.0, 0.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    // A 3D effect builds nothing from art that holds an image.
+    for (member, faces) in [(bar(113, 300.0, blue), true), (Arc::new(Node::new(NodeId(113), NodeKind::Image(Box::new(picture)))), false)] {
         let outer = with_effects(&blend(120, vec![inner.clone(), member]), &[extrude(), fx("pathfinder.add", json!({}))]);
         let NodeKind::Blend { children, .. } = &outer.kind else { panic!("a blend") };
         let mut group = Node::group(NodeId(121), children.clone());

@@ -10,6 +10,7 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::pattern::RepeatKind;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, SymbolRegistration};
+use vectorcraft_render::effects::settle_object_pieces;
 
 use super::super::brushsym::{DEFAULT_SPRAY_DENSITY, SYMBOL_SET, normalize, place_xf, record_set_density, store_symbol};
 use super::super::pathops::Beside;
@@ -58,7 +59,9 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         let mut boundaries: Vec<(NodeId, Vec<Node>)> = vec![];
         let mut converted = Beside::replacing(d, &ids);
         for id in &ids {
-            let (set, node, boundary) = symbol_set(d, *id, &mut work, &mut symbols)?;
+            let (set, mut node, boundary) = symbol_set(d, *id, &mut work, &mut symbols)?;
+            // A Repeater in a clipping path is refused above.
+            settle_object_pieces(d, &mut node, false);
             sets.push(set);
             converted.put(d, *id, vec![node])?;
             let Some(boundary) = boundary else { continue };

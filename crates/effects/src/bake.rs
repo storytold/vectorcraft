@@ -521,16 +521,16 @@ pub fn with_repeater_allowance<T>(limit: usize, f: impl FnOnce() -> T) -> T {
 }
 
 /// Distorted Repeater `n` as Expand makes it, baked: its copies in the group that carries the
-/// boundary's effects, followed by the Repeater's own ([`Node::effects_as_group`]),
-/// with its attributes, and the knockout between the copies off, as the canvas draws them. Writers
-/// expand a Repeater without the boundary's effects. `None` for other objects and inside an object the
-/// export leaves out ([`UNWRITTEN`]).
+/// boundary's effects, followed by the Repeater's own ([`take_live_effects`]), with its attributes,
+/// and the knockout between the copies off, as the canvas draws them. Writers expand a Repeater
+/// without the boundary's effects. `None` for other objects and inside an object the export leaves
+/// out ([`UNWRITTEN`]).
 fn bake_distorted_repeater(d: &mut Document, n: &Node) -> Option<Node> {
     if !is_distorted_repeater(n) || UNWRITTEN.with(std::cell::Cell::get) {
         return None;
     }
     let mut m = crate::expanded_live_group(Some(d), n);
-    m.appearance.effects.extend(n.effects_as_group());
+    take_live_effects(d, &mut m, n, baking_clipping_path());
     m.extras_mut().attrs = n.extras().attrs.clone();
     m.knockout = Knockout::Off;
     Some(bake_node(d, &m).unwrap_or(m))
@@ -845,6 +845,17 @@ pub fn take_group_effects(doc: &Document, art: &mut Node, from: &Node, clipping:
     if combines && !art.awaits_faces() && (clipping || !builds_faces(doc, from)) {
         art.appearance.effects.retain(Effect::goes_on_art);
     }
+    settle_object_pieces(doc, art, clipping);
+}
+
+/// Give `art`, the art that live object `from` (a blend, an envelope or a repeat) expands to, the
+/// effects of `from` as [`take_group_effects`] does. The effects `art` already has, those of a
+/// distorted Repeater's boundary, run before them, and the 3D effect builds its faces from what
+/// those leave.
+pub fn take_live_effects(doc: &Document, art: &mut Node, from: &Node, clipping: bool) {
+    let first = std::mem::take(&mut art.appearance.effects);
+    art.take_effects_as_group(from);
+    art.appearance.effects.splice(0..0, first);
     settle_object_pieces(doc, art, clipping);
 }
 

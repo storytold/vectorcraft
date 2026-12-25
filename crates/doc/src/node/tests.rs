@@ -1792,9 +1792,9 @@ fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
 }
 
 /// The group that takes the place of one object leaves out its visible Pathfinder effects, unless a
-/// visible 3D effect builds faces for them to combine: from a path, a compound path, type or a
-/// blend, but not from the other live objects. On a visible fill or stroke it does so only for the
-/// first three. The Pathfinder effects of a symbol instance do nothing on its faces either.
+/// visible 3D effect builds faces for them to combine: from a path, a compound path, type, a blend,
+/// an envelope or a repeat, but not from the other live objects. On a visible fill or stroke it does
+/// so only for the first three. The Pathfinder effects of a symbol instance do nothing on its faces either.
 #[test]
 fn effects_as_group_leave_out_pathfinder_effects_without_faces() {
     let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
@@ -1802,6 +1802,15 @@ fn effects_as_group_leave_out_pathfinder_effects_without_faces() {
     let (extrude, flat, shadow) = (effect("threeD.extrude", true), effect("threeD.extrude", false), effect("stylize.dropShadow", true));
     let square = || Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
     let text = crate::TextObject::point(Point::ZERO, "H", crate::CharStyle::default());
+    let warp = crate::EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+    let envelope = NodeKind::Envelope {
+        content: vec![square()],
+        kind: Box::new(warp),
+        fidelity: 100.0,
+        editing: false,
+        options: Default::default(),
+        frame: Box::new(Affine::IDENTITY),
+    };
     // Whether a 3D effect on the object, and one on its fill, build faces.
     let kinds = [
         ("path", square().kind.clone(), true, true),
@@ -1809,7 +1818,8 @@ fn effects_as_group_leave_out_pathfinder_effects_without_faces() {
         ("type", NodeKind::Text(Box::new(text)), true, true),
         ("instance", NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY }, false, false),
         ("blend", NodeKind::Blend { children: vec![square(), square()], spec: Box::default() }, true, false),
-        ("repeat", NodeKind::Repeat(RepeatSpec::grid(vec![square()], 2.0, 2.0)), false, false),
+        ("envelope", envelope, true, false),
+        ("repeat", NodeKind::Repeat(RepeatSpec::grid(vec![square()], 2.0, 2.0)), true, false),
         ("Intertwine group", NodeKind::Intertwine { children: vec![square(), square()] }, false, false),
     ];
     for (what, kind, on_object, on_fill) in kinds {

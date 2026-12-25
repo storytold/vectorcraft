@@ -125,9 +125,9 @@ pub(super) fn replace_with(d: &mut Document, id: NodeId, nodes: Vec<Node>) -> Re
 /// object effects, object attributes (text wrap and perspective plane included) and bounding box
 /// angle of `n`. Effects that `g` has already apply before those of `n`. A visible Pathfinder effect
 /// of `n`, which does nothing on a live object, is left off, as it would combine the art in the
-/// group. That of a blend with a 3D effect stays on for its faces, with the group marked, so the
-/// caller settles it ([`Node::take_effects_as_group`]). A live object draws no fills or strokes
-/// of its own, so the group gets none.
+/// group. That of a blend, an envelope or a repeat with a 3D effect stays on for its faces, with the
+/// group marked, so the caller settles it ([`Node::take_effects_as_group`]). A live object draws no
+/// fills or strokes of its own, so the group gets none.
 pub(in super::super) fn keep_own_look(n: &Node, g: &mut Node) {
     g.extras = n.extras.clone();
     g.bbox_angle = n.bbox_angle;

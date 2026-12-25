@@ -744,20 +744,24 @@ mod tests {
         vec![Arc::new(path(11, &[true], filled())), Arc::new(path(12, &[false], filled()))]
     }
 
-    #[test]
-    fn a_pathfinder_effect_on_a_live_object_or_clip_group_joins_no_members() {
+    /// An envelope of a closed path and an open one.
+    fn envelope() -> NodeKind {
         let warp = crate::EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
-        let envelope = NodeKind::Envelope {
+        NodeKind::Envelope {
             content: closed_and_open(),
             kind: Box::new(warp),
             fidelity: 100.0,
             editing: false,
             options: Default::default(),
             frame: Box::new(Affine::IDENTITY),
-        };
+        }
+    }
+
+    #[test]
+    fn a_pathfinder_effect_on_a_live_object_or_clip_group_joins_no_members() {
         let kinds = [
             ("blend", NodeKind::Blend { children: closed_and_open(), spec: Default::default() }),
-            ("envelope", envelope),
+            ("envelope", envelope()),
             ("repeat", NodeKind::Repeat(crate::RepeatSpec::grid(closed_and_open(), 2.0, 2.0))),
             ("Intertwine group", NodeKind::Intertwine { children: closed_and_open() }),
             ("clip group", NodeKind::Group { children: closed_and_open(), clip: true }),
@@ -769,8 +773,8 @@ mod tests {
             for id in ["pathfinder.add", "pathfinder.divide"] {
                 assert_eq!(drawn_members(&kind, &[effect(id, true)]), plain, "{what} with {id}");
             }
-            // An envelope, a repeat and an Intertwine group have no faces for a 3D effect to build.
-            if !matches!(kind, NodeKind::Blend { .. } | NodeKind::Group { .. }) {
+            // A 3D effect builds no faces from an Intertwine group.
+            if matches!(kind, NodeKind::Intertwine { .. }) {
                 let solid = [effect("threeD.extrude", true), effect("pathfinder.add", true)];
                 assert_eq!(drawn_members(&kind, &solid), plain, "{what} with a 3D effect too");
             }
@@ -791,7 +795,15 @@ mod tests {
         let group = |clip: bool| NodeKind::Group { children: closed_and_open(), clip };
         let blend = NodeKind::Blend { children: closed_and_open(), spec: Default::default() };
         // Whether the Pathfinder effect joins something only when a 3D effect gives the object faces.
-        let kinds = [("group", group(false), false), ("layer", layer.kind, false), ("blend", blend, true), ("clip group", group(true), true)];
+        let repeat = NodeKind::Repeat(crate::RepeatSpec::grid(closed_and_open(), 2.0, 2.0));
+        let kinds = [
+            ("group", group(false), false),
+            ("layer", layer.kind, false),
+            ("blend", blend, true),
+            ("envelope", envelope(), true),
+            ("repeat", repeat, true),
+            ("clip group", group(true), true),
+        ];
         for (what, kind, solid) in kinds {
             let open_keeps = |effects: &[Effect]| {
                 let members = drawn_members(&kind, effects);

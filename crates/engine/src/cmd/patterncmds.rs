@@ -1370,6 +1370,7 @@ impl<'a> RepeatExpansion<'a> {
         for id in tracked.values_mut().flatten() {
             *id = final_ids[id];
         }
+        vectorcraft_render::effects::settle_object_pieces(d, &mut art, super::flatten::in_clipping_path(d, id));
         let (parent, index, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
         d.remove(id)?;
         d.insert(parent, index, art)?;
@@ -1381,7 +1382,8 @@ impl<'a> RepeatExpansion<'a> {
     }
 
     /// Repeat `n` as a group of its copies that draws as `n` did, with `n`'s object effects and
-    /// attributes ([`super::live::keep_own_look`]).
+    /// attributes ([`super::live::keep_own_look`]), for the caller to settle
+    /// ([`vectorcraft_render::effects::settle_object_pieces`]).
     fn copies(&mut self, d: &mut Document, n: &Node, tracked: &mut HashMap<NodeId, Vec<NodeId>>) -> Result<Node> {
         let expanded = vectorcraft_doc::live::expanded_repeat_group_charged(n, d, &mut self.copies_left);
         self.placed_group(d, n, expanded, "Expand Repeat", tracked)
@@ -1414,8 +1416,8 @@ impl<'a> RepeatExpansion<'a> {
     /// draws other steps between groups than between Repeats, and an envelope maps from the box of
     /// its content, which for a turned Repeat is larger than the box of the copies. So a blend with
     /// a Repeat in its keys becomes its steps first, and an envelope with one in its content becomes
-    /// the art it draws. The Pathfinder effects of such a blend stay on its group only for the faces
-    /// that its 3D effect builds. `label` starts the error of an expansion past the limit.
+    /// the art it draws. The Pathfinder effects of each of these objects stay on its group only for the
+    /// faces that its 3D effect builds. `label` starts the error of an expansion past the limit.
     pub(super) fn expand_nested(&mut self, d: &mut Document, art: &mut Node, label: &str) -> Result<()> {
         self.expand_nested_at(d, art, false, label)?;
         vectorcraft_render::effects::settle_object_pieces(d, art, false);

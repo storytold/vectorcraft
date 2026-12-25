@@ -622,11 +622,10 @@ fn taking_an_object_apart_does_not_combine_its_art_by_the_objects_effect() {
     }
 }
 
-/// An envelope or a repeat draws flat with a 3D effect, which gives a Pathfinder effect no faces to
-/// combine, so the group that takes its place carries the 3D effect alone. The faces of a blend are
-/// combined, and its group carries both.
+/// The faces that a 3D effect builds from an envelope, a blend or a repeat are combined by its
+/// Pathfinder effect, and the group that takes the object's place carries both effects.
 #[test]
-fn taking_an_object_with_a_3d_effect_apart_combines_only_the_faces_of_a_blend() {
+fn taking_an_object_with_a_3d_effect_apart_combines_its_faces() {
     for (command, make, _) in TAKEN_APART {
         let mut s = session();
         let id = make(&mut s);
@@ -634,12 +633,8 @@ fn taking_an_object_with_a_3d_effect_apart_combines_only_the_faces_of_a_blend() 
         add_effect(&mut s, id, "pathfinder.add", true);
         select(&mut s, &[id]);
         s.execute(command, &json!({})).unwrap();
-        let mut listed = vec![];
-        s.doc().unwrap().doc.walk(|n| listed.extend(n.appearance.effects.iter().map(|e| e.id.clone())));
-        let blend = command.starts_with("object.blend.");
-        let kept: &[&str] = if blend { &["threeD.extrude", "pathfinder.add"] } else { &["threeD.extrude"] };
-        assert_eq!(listed, kept, "{command}");
-        assert_eq!(combining(&s), usize::from(blend), "{command}");
+        assert_eq!(listed(&s), ["threeD.extrude", "pathfinder.add"], "{command}");
+        assert_eq!(combining(&s), 1, "{command}");
     }
 }
 
@@ -650,9 +645,10 @@ fn listed(s: &Session) -> Vec<String> {
     ids
 }
 
-/// A blend of two bars, red from 0 to 100 and blue from 50 to 150, with an Extrude and an Add effect.
-/// With `image`, the red bar is in a group with an image, which Extrude builds nothing from.
-fn extruded_blend(s: &mut Session, image: bool) -> NodeId {
+/// The object that `command` makes of two bars, red from 0 to 100 and blue from 50 to 150, with an
+/// Extrude and an Add effect. With `image`, the red bar is in a group with an image, which Extrude
+/// builds nothing from.
+fn extruded(s: &mut Session, (command, params): (&str, Value), image: bool) -> NodeId {
     let mut red_key = bar(s, 0.0, 100.0, red());
     if image {
         let data = vectorcraft_format::base64_encode(&crate::tests_links::png(30, 30, [0, 255, 0]));
@@ -665,11 +661,148 @@ fn extruded_blend(s: &mut Session, image: bool) -> NodeId {
     }
     let blue_key = bar(s, 50.0, 150.0, blue());
     select(s, &[red_key, blue_key]);
-    let r = s.execute("object.blend.make", &json!({"steps": 1})).unwrap();
+    let r = s.execute(command, &params).unwrap();
     let id = NodeId(r["id"].as_u64().unwrap());
     add_effect(s, id, "threeD.extrude", true);
     add_effect(s, id, "pathfinder.add", true);
     id
+}
+
+fn extruded_blend(s: &mut Session, image: bool) -> NodeId {
+    extruded(s, ("object.blend.make", json!({"steps": 1})), image)
+}
+
+/// What makes an envelope and a repeat, with the commands that release and expand each.
+fn envelope_and_repeat() -> [((&'static str, Value), &'static str, &'static str); 2] {
+    [
+        (("object.envelope.makeWithMesh", json!({"rows": 1, "cols": 1})), "object.envelope.release", "object.envelope.expand"),
+        (("object.repeat.grid", json!({"rows": 1, "cols": 2, "hSpacing": 20, "vSpacing": 20})), "object.repeat.release", "object.repeat.expand"),
+    ]
+}
+
+/// The clip group of object `id` as the clipping path and a bar over it.
+fn clip_by(s: &mut Session, id: NodeId) {
+    let shown = bar(s, 0.0, 150.0, yellow());
+    select(s, &[id, shown]);
+    s.execute("object.group", &json!({})).unwrap();
+    let g = s.doc().unwrap().selection.objects[0];
+    edit(s, g, |n| {
+        let NodeKind::Group { clip, .. } = &mut n.kind else { panic!("a group") };
+        *clip = true;
+    });
+    assert_eq!(node(s, g).children().unwrap()[0].id, id, "the object clips");
+}
+
+/// The drawing of the area around the bars and their copies.
+fn drawing(s: &Session) -> Vec<u8> {
+    let area = Rect::new(-100.0, -100.0, 450.0, 200.0);
+    vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, area, 1.0, true).pixels
+}
+
+/// The largest difference between two drawings in one channel of one pixel.
+fn apart(a: &[u8], b: &[u8]) -> u8 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+}
+
+/// An envelope or a repeat whose 3D effect builds nothing, as it holds an image, draws its flat art
+/// apart. The group that Release and Expand leave does not carry the object's Pathfinder effect,
+/// which would unite that art, and Expand leaves the drawing as it was.
+#[test]
+fn an_envelope_or_a_repeat_without_3d_faces_stays_apart_when_it_is_taken_apart() {
+    for (make, release, expand) in envelope_and_repeat() {
+        for command in [release, expand] {
+            let mut s = session();
+            let id = extruded(&mut s, make.clone(), true);
+            let shown = ends(&s);
+            assert_ne!(shown[0], shown[1], "{command}: both bars are drawn flat");
+            let before = drawing(&s);
+            run_in_one_step(&mut s, id, command);
+            assert_eq!(listed(&s), ["threeD.extrude"], "{command}");
+            assert_eq!(combining(&s), 0, "{command}");
+            if command == expand {
+                let off = apart(&before, &drawing(&s));
+                assert!(off <= 1, "{command} changes the drawing by {off}");
+            }
+        }
+    }
+}
+
+/// Expanding an envelope or a repeat whose Pathfinder effect combines the faces of its solids draws
+/// what the object did.
+#[test]
+fn an_expanded_envelope_or_repeat_with_3d_faces_draws_as_the_object() {
+    for (make, _, expand) in envelope_and_repeat() {
+        let mut s = session();
+        let id = extruded(&mut s, make, false);
+        let combined = drawing(&s);
+        edit(&mut s, id, |n| n.appearance.effects.retain(|e| e.id != "pathfinder.add"));
+        assert!(apart(&combined, &drawing(&s)) > 20, "{expand}: the effect combines the faces");
+        add_effect(&mut s, id, "pathfinder.add", true);
+        run_in_one_step(&mut s, id, expand);
+        assert_eq!(listed(&s), ["threeD.extrude", "pathfinder.add"], "{expand}");
+        let off = apart(&combined, &drawing(&s));
+        assert!(off <= 1, "{expand} changes the drawing by {off}");
+    }
+}
+
+/// An envelope or a repeat that is the clipping path of a group clips by its flat art, so the group
+/// that takes its place carries no Pathfinder effect.
+#[test]
+fn an_envelope_or_a_repeat_taken_apart_in_a_clipping_path_carries_no_pathfinder_effect() {
+    for (make, release, expand) in envelope_and_repeat() {
+        for command in [release, expand] {
+            let mut s = session();
+            let id = extruded(&mut s, make.clone(), false);
+            clip_by(&mut s, id);
+            run_in_one_step(&mut s, id, command);
+            assert_eq!(listed(&s), ["threeD.extrude"], "{command}");
+        }
+    }
+}
+
+/// A Repeater of the two bars in a group, in a boundary of 400 by 250 pt, with an Extrude and an Add
+/// effect. With `image`, the group holds an image too.
+fn extruded_repeater(s: &mut Session, image: bool) -> NodeId {
+    let shape = extruded(s, ("object.group", json!({})), image);
+    edit(s, shape, |n| n.appearance.effects.clear());
+    let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 400, "height": 250})).unwrap();
+    let boundary = NodeId(r["id"].as_u64().unwrap());
+    select(s, &[shape, boundary]);
+    let r = s.execute("object.repeater.make", &json!({"clipped": false})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    add_effect(s, id, "threeD.extrude", true);
+    add_effect(s, id, "pathfinder.add", true);
+    id
+}
+
+/// The art that a Repeater releases holds its boundary, which the Repeater does not draw, so its
+/// Pathfinder effect, which would unite the shapes with the boundary, is left off. Expand makes a
+/// group of the copies alone and keeps it.
+#[test]
+fn a_released_repeater_is_not_combined_with_its_boundary() {
+    for (command, kept) in
+        [("object.repeat.release", &["threeD.extrude"] as &[&str]), ("object.repeat.expand", &["threeD.extrude", "pathfinder.add"])]
+    {
+        let mut s = session();
+        let id = extruded_repeater(&mut s, false);
+        run_in_one_step(&mut s, id, command);
+        assert_eq!(listed(&s), kept, "{command}");
+    }
+}
+
+/// The symbol set that a Repeater becomes carries the Repeater's Pathfinder effect only when its 3D
+/// effect builds faces from the instances: not when the symbol holds an image.
+#[test]
+fn a_symbol_set_carries_the_repeaters_pathfinder_effect_only_for_3d_faces() {
+    for image in [false, true] {
+        let mut s = session();
+        let id = extruded_repeater(&mut s, image);
+        select(&mut s, &[id]);
+        s.execute("object.repeater.toSymbolSet", &json!({})).unwrap();
+        let kept: &[&str] = if image { &["threeD.extrude"] } else { &["threeD.extrude", "pathfinder.add"] };
+        assert_eq!(listed(&s), kept, "image: {image}");
+    }
 }
 
 /// Runs `command` on `id` and checks that it is one undo step, which gives back the document before.
@@ -733,15 +866,7 @@ fn a_blend_taken_apart_in_a_clipping_path_carries_no_pathfinder_effect() {
     for command in ["object.blend.release", "object.blend.expand"] {
         let mut s = session();
         let id = extruded_blend(&mut s, false);
-        let shown = bar(&mut s, 0.0, 150.0, yellow());
-        select(&mut s, &[id, shown]);
-        s.execute("object.group", &json!({})).unwrap();
-        let g = s.doc().unwrap().selection.objects[0];
-        edit(&mut s, g, |n| {
-            let NodeKind::Group { clip, .. } = &mut n.kind else { panic!("a group") };
-            *clip = true;
-        });
-        assert_eq!(node(&s, g).children().unwrap()[0].id, id, "the blend clips");
+        clip_by(&mut s, id);
         run_in_one_step(&mut s, id, command);
         assert_eq!(listed(&s), ["threeD.extrude"], "{command}");
     }
