@@ -760,7 +760,7 @@ impl<'a> Reader<'a> {
             Some(p) if i.stroke => self.pending_stroke = Some(p),
             Some(p) => self.pending_fill = Some(p),
             None => {
-                let name = i.name.clone().unwrap_or_default();
+                let name = i.name.as_deref().map(super::obj::paint_text).unwrap_or_default();
                 self.warn(&format!("gradient “{name}” isn't defined in the file: a plain colour stands in for it"));
             }
         }

@@ -2346,6 +2346,25 @@ fn missing_style_tile_uses_the_display_name_in_its_warning() {
     assert!(warning.contains(&format!("Tile `{short}` could not be restored.")), "{warning}");
 }
 
+/// The warning on a gradient the file doesn't define names it by its shortened name, without the
+/// reader's own mark, before and after a newline in the name.
+#[test]
+fn a_missing_gradients_warning_uses_its_display_name() {
+    let long = "g".repeat(1025);
+    let short = short_swatch_name(&long).unwrap();
+    for (name, shown) in [
+        ("Missing cut".to_string(), "Missing cut".to_string()),
+        (long.clone(), short.clone()),
+        (format!("{long}\\n1"), format!("{short}\n1")),
+        (format!("Sky\\n{long}"), format!("Sky\n{short}")),
+    ] {
+        let art = format!("{}Bb\n1 ({name}) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\nf\n", rect_path(10.0, 10.0, 30.0, 30.0));
+        let warnings = read_ok(&layer(&art)).warnings;
+        let want = format!("gradient “{shown}” isn't defined in the file: a plain colour stands in for it");
+        assert!(warnings.contains(&want), "{warnings:?}");
+    }
+}
+
 #[test]
 fn recovered_pattern_review_keeps_style_only_ink_definitions() {
     let stroke = stroke_filter(2.0).replace("0 0 0 1 0 0 0 XA", "0 0 1 0 (Only Stroke) 0.75 0 XX");
