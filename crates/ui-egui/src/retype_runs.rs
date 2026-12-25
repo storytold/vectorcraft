@@ -62,16 +62,19 @@ pub fn available(app: &VectorcraftApp) -> bool {
     app.retype_runs.off_the_ui_thread || crate::opening::available()
 }
 
-/// Runs `command` (`type.retype`, or `type.retypeFonts` for the Retype panel when `from_panel`)
+/// Runs `command` (`type.retype`, or `type.retypeScan` for the Retype panel when `from_panel`)
 /// with params `p`, tracing images and searching installed fonts on a thread of its own → `{background: true,
 /// status}`. Where no thread can run it, or no image needs tracing and no installed font needs
-/// reading, at once (what the command, or for the panel `retype.find`, returns). Unless its params are bad, it stops the
+/// reading, at once (what the command, or for the panel `retype.find`, or `retype.pick` with an `area`, returns). Unless its params are bad, it stops the
 /// search before it.
 pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool) -> Result<Value, String> {
     let at_once = |app: &mut VectorcraftApp, p: Value| {
         if from_panel {
             let installed = p.get("installed").cloned().unwrap_or(Value::Null);
-            app.run("retype.find", json!({ "installed": installed }))
+            match p.get("area").filter(|a| !a.is_null()) {
+                Some(area) => app.run("retype.pick", json!({ "area": area, "installed": installed })),
+                None => app.run("retype.find", json!({ "installed": installed })),
+            }
         } else {
             app.run(command, p)
         }
@@ -158,6 +161,16 @@ pub(crate) fn wait(app: &mut VectorcraftApp) {
     finish(app, r, done);
 }
 
+/// Waits until the search running is done, and leaves its result for [`poll`].
+#[cfg(test)]
+pub(crate) fn wait_until_done(app: &mut VectorcraftApp) {
+    let running = app.retype_runs.running.as_mut().expect("a search runs");
+    let result = running.done.recv().expect("its thread hands the result over");
+    let (tx, done) = channel();
+    tx.send(result).expect("the receiver is here");
+    running.done = done;
+}
+
 /// Runs search `r`'s command with the fonts it loaded, while its document and selection are as
 /// they were; else why not, in the status bar.
 fn finish(app: &mut VectorcraftApp, r: Running, done: Option<Result<RetypeFound, String>>) {
@@ -213,6 +226,13 @@ pub fn drop_panel_search(app: &mut VectorcraftApp) {
         if app.ui.status == format!("{}…", crate::i18n::msg(LABEL)) {
             app.ui.status.clear();
         }
+    }
+}
+
+/// Stops the search running, without a word, when it is for a marquee of the Retype panel's scan mode.
+pub fn drop_marquee_search(app: &mut VectorcraftApp) {
+    if app.retype_runs.running.as_ref().is_some_and(|r| r.run.params().get("area").is_some_and(|a| !a.is_null())) {
+        drop_panel_search(app);
     }
 }
 

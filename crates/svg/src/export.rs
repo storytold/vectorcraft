@@ -214,6 +214,7 @@ fn write(
         .artboard
         .and_then(|i| doc.artboards.get(i))
         .map(|a| a.rect)
+        .or(opts.art_bounds)
         .or_else(|| doc.art_bounds())
         .or_else(|| doc.artboards.first().map(|a| a.rect))
         .unwrap_or(Rect::new(0.0, 0.0, 1.0, 1.0));

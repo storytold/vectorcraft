@@ -2232,11 +2232,11 @@ fn sections(lists: &Lists, units: LengthUnits, unit: Unit) -> Vec<PrintSection> 
         .collect();
     let color = vec![
         Param::new("color.profile", tl!("Printer profile:"), ParamKind::choice(profiles, None)),
-        note("profileNote", tl!("Composite colours are converted to it; separations separate with it when it is a CMYK profile.")),
+        note("profileNote", tl!("Composite colors are converted to it; separations separate with it when it is a CMYK profile.")),
         Param::new("color.intent", tl!("Rendering intent:"), ParamKind::choice(intents, None)),
-        note("intentNote", tl!("How colours outside the press's gamut are separated.")),
+        note("intentNote", tl!("How colors outside the press's gamut are separated.")),
         flag("color.preserveNumbers", tl!("Preserve CMYK Numbers")),
-        note("preserveNote", tl!("CMYK colours print with their own values; off, they go through the colour settings too.")),
+        note("preserveNote", tl!("CMYK colors print with their own values; off, they go through the color settings too.")),
     ];
     let flatteners: Vec<(String, _)> = std::iter::once((String::new(), tl!(KEEP_TRANSPARENCY).into()))
         .chain(lists.flatteners.iter().map(|p| (p.clone(), p.clone().into())))

@@ -586,6 +586,17 @@ fn outlined_glyphs_filled_and_stroked_in_a_knockout_group_replace_the_art_below_
         assert_eq!(knockout_groups(&d), [(BlendMode::Normal, false, 3)], "{clip}: the box, the fills and the strokes");
         assert!(blue_on_white(&d, 191) > 0, "{clip}: the strokes on white, not on red or green");
     }
+    // A clip that cuts the bottom of the glyphs off goes round the fills and the strokes apart.
+    let d = knockout_form(state, "0 105 300 90 re W n", ops);
+    assert_eq!((outlines(&d), knockout_groups(&d)), (2, vec![(BlendMode::Normal, false, 3)]));
+    let mut clipped = vec![];
+    d.walk(|n| {
+        if matches!(n.kind, NodeKind::Group { clip: true, .. }) {
+            clipped.push(((n.opacity * 100.0).round(), n.children().map_or(0, |c| c.len())));
+        }
+    });
+    assert_eq!(clipped, [(50.0, 2), (25.0, 2)], "the clipping path and the fills, and it and the strokes");
+    assert!(blue_on_white(&d, 191) > 0, "the strokes on white, not on red or green");
     let mask = format!("{state} /SMask << /S /Luminosity /G {} 0 R >>", first_extra(1) + 5);
     let d = knockout_form(&mask, "", ops);
     assert_eq!((outlines(&d), masked_outlines(&d)), (2, 2));

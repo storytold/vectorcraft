@@ -61,7 +61,10 @@ use crate::corners::{self, CornerDrag, over_widget};
 use crate::drawn::{shown_selection, transform_on_canvas};
 use crate::guides::level::LevelSnap;
 use crate::guides::ticks::{TickSnap, rotation_ticks};
-use crate::guides::{ArtWithoutGuides, Landing, MovedArt, PointSnap, RotationEdges, Search, ShownTargets, Targets, distance_guides, hold_on_path};
+use crate::guides::{
+    ArtWithoutGuides, Landing, MovedArt, PIXEL_ALIGNED, PointSnap, RotationEdges, Search, ShownTargets, Targets, distance_guides, hold_on_path,
+    is_whole,
+};
 use crate::objects_on_path::{MemberDrag, MoveAllDrag, RotateAllDrag, SpaceDrag, WidgetDrag, WidgetKind, member_hover, widget_at};
 use crate::pathtype::{self, BracketDrag, over_bracket};
 use crate::pie::{self, PieDrag};
@@ -353,14 +356,18 @@ fn distance_overlays(cx: &ToolContext, to: DistanceTo) -> Vec<Overlay> {
 /// Snap to Grid lands its edges on the grid (#740), taking over from the rest; otherwise Smart
 /// Guides line its bounds up with the other art, and with them off, View → Snap to Point lands the
 /// point it was grabbed by (an anchor pressed near, else the pressed point) on an anchor or a ruler
-/// guide. Snap to Pixel puts its top-left on whole pixels while its While Moving option is on. A
-/// copy (Alt, which can go down or up at any time during the drag) leaves the original behind, so
-/// it snaps to the original too.
+/// guide. Snap to Pixel puts its top-left on whole pixels while its While Moving option is on, and
+/// Smart Guides then show what its bounds line up with there. A copy (Alt, which can go down or up
+/// at any time during the drag) leaves the original behind, so it snaps to the original too.
 pub(crate) struct MoveSnap {
     bounds: Option<Rect>,
     /// The selection's geometric bounds, which Smart Guides line up with the other art's geometric
     /// bounds and space evenly between them, whether Use Preview Bounds is on or off (#6436).
     edges: Option<Rect>,
+    /// The geometric bounds whose guides show once Snap to Pixel has put the move on whole pixels
+    /// ([`pixel_guides`]): as `edges`, but with Measure Type by Glyph Bounds on, point type by its ink,
+    /// which is what goes to whole pixels ([`ToolContext::edges_measure`]). They pull nothing.
+    pixel_edges: Option<Rect>,
     targets: Option<ShownTargets>,
     points: Option<ShownTargets>,
     /// The targets and points for a copy, gathered with the others before the previews move the
@@ -452,7 +459,7 @@ impl MoveSnap {
             targets: guides.then(|| ShownTargets::new(Targets::for_move(cx, ids).with_slices(cx, ids))),
             points: if cx.grid_overrides_snap_targets() { None } else { Targets::snap_to_point(cx, ids).map(ShownTargets::new) },
             rulers: (guides && cx.snap_to_point).then(|| Targets::rulers(cx)),
-            ..Self::grid_only(bounds)
+            ..Self::grid_only(bounds, bounds.filter(|_| guides))
         }
     }
 
@@ -462,9 +469,12 @@ impl MoveSnap {
         let for_move = if grip == Grip::Point && !lands { Targets::for_move } else { Targets::for_move_by_anchor };
         let points =
             |exclude: &[NodeId]| if cx.grid_overrides_snap_targets() { None } else { Targets::snap_to_point(cx, exclude).map(ShownTargets::new) };
+        let measured = |by: Measure| guides.then(|| bounds_of_with(&shown_selection(cx.doc, cx.selection), &cx.selection.objects, by)).flatten();
+        let edges = measured(Measure::default());
         Self {
             bounds: selection_bounds(cx),
-            edges: guides.then(|| bounds_of_with(&shown_selection(cx.doc, cx.selection), &cx.selection.objects, Measure::default())).flatten(),
+            edges,
+            pixel_edges: if cx.glyph_bounds && cx.snaps_to_pixel(PixelOp::Moving) { measured(cx.edges_measure()) } else { edges },
             targets: guides.then(|| ShownTargets::new(for_move(cx, &cx.selection.objects).with_slices(cx, &[]))),
             points: points(&cx.selection.objects),
             copy_targets: guides.then(|| ShownTargets::new(for_move(cx, &[]).with_slices(cx, &[]))),
@@ -489,12 +499,14 @@ impl MoveSnap {
         }
     }
 
-    /// Snap to Grid and Snap to Pixel alone, for a move whose box is `bounds`: the grid lands an
-    /// edge of the box on a gridline, and pixels put its top-left on whole pixels.
-    pub(crate) fn grid_only(bounds: Option<Rect>) -> Self {
+    /// Snap to Grid and Snap to Pixel alone, for a move whose box is `bounds` and whose geometric
+    /// box is `edges`: the grid lands an edge of the box on a gridline, and pixels put its top-left
+    /// on whole pixels.
+    pub(crate) fn grid_only(bounds: Option<Rect>, edges: Option<Rect>) -> Self {
         Self {
             bounds,
             edges: None,
+            pixel_edges: edges,
             targets: None,
             points: None,
             copy_targets: None,
@@ -503,6 +515,20 @@ impl MoveSnap {
             grip: Grip::Point,
             moved: None,
             gathered_from: None,
+        }
+    }
+
+    /// A [`Self::grid_only`] move by `d` held at `start`, snapped (with `shift` along its line), and
+    /// its guides: on whole pixels, those of the targets and ruler guides `points` gathered
+    /// ([`pixel_guides`]).
+    pub(crate) fn snap_grid_only(&mut self, cx: &ToolContext, points: &PointSnap, start: Point, d: Vec2, shift: bool) -> (Vec2, Vec<Overlay>) {
+        let (d, guides) = if shift { self.snap_along(cx, start, d, false) } else { self.snap(cx, start, d, false) };
+        match self.bounds.filter(|_| cx.snaps_to_pixel(PixelOp::Moving)) {
+            Some(b) => {
+                let targets = points.pixel_targets(cx);
+                (d, pixel_guides(targets.zip(self.pixel_edges.map(|e| e + d)), targets, b + d, start + d))
+            }
+            None => (d, guides),
         }
     }
 
@@ -693,7 +719,7 @@ impl MoveSnap {
             && let Some(b) = self.bounds
         {
             d = Vec2::new((b.x0 + d.x).round() - b.x0, (b.y0 + d.y).round() - b.y0);
-            guides.clear();
+            guides = pixel_guides(targets.zip(self.pixel_edges.map(|e| e + d)), rulers, b + d, start + d);
         } else if let Some(b) = self.bounds.filter(|_| cx.snap_to_grid && guides.is_empty()) {
             guides.extend(crate::guides::grid_move_guides(cx, b + d, start + d));
         }
@@ -811,12 +837,37 @@ impl MoveSnap {
         {
             let at = Point::new(b.x0, b.y0) + d;
             d += u * along(Vec2::new(at.x.round() - at.x, at.y.round() - at.y));
-            guides.clear();
+            guides = pixel_guides(targets.zip(self.pixel_edges.map(|e| e + d)), rulers, b + d, start + d);
         } else if let Some(b) = self.bounds.filter(|_| cx.snap_to_grid && guides.is_empty()) {
             guides.extend(crate::guides::grid_move_guides(cx, b + d, start + d));
         }
         (d, guides)
     }
+}
+
+/// The Smart Guides of a selection that Snap to Pixel has put on whole pixels: the label of the anchor,
+/// corner or center among `targets` that the point `at` it was grabbed by lies on. Without one, or
+/// with those labels off, the lines on whole pixels that its geometric bounds line up with among
+/// `targets`, and those its `bounds`, or `at`, line up with among the ruler guides. A geometric edge
+/// between pixels lines up as well where the edge of `bounds` beside it (Use Preview Bounds) is on
+/// one. They move nothing.
+fn pixel_guides(targets: Option<(&Targets, Rect)>, rulers: Option<&Targets>, bounds: Rect, at: Point) -> Vec<Overlay> {
+    let (mut guides, mut taken) = (vec![], [false; 2]);
+    if let Some((t, g)) = targets {
+        let beside = |v: f64, sides: [(f64, f64); 2]| sides.iter().any(|(g, b)| (g - v).abs() <= PIXEL_ALIGNED && is_whole(*b));
+        let t = t.on_pixels_or(|v| beside(v, [(g.x0, bounds.x0), (g.x1, bounds.x1)]), |v| beside(v, [(g.y0, bounds.y0), (g.y1, bounds.y1)]));
+        if t.has_point_near(at, PIXEL_ALIGNED) {
+            let label = t.snap_point(at, PIXEL_ALIGNED).1;
+            if !label.is_empty() {
+                return label;
+            }
+        }
+        (_, guides, taken) = t.snap_rects_axes(&[g], PIXEL_ALIGNED);
+    }
+    if let Some(t) = rulers {
+        guides.extend(t.on_pixels().snap_moved_to_rulers(at, Some(bounds), PIXEL_ALIGNED, taken).1);
+    }
+    guides
 }
 
 /// The shift that lands `r` on the grid (a gridline every `step`), on each axis by whichever of its
