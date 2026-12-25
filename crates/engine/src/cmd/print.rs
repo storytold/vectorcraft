@@ -707,7 +707,7 @@ fn art_warnings(doc: &Document, set: &PrintSettings, areas: &[Rect], bitmap: boo
                     && n.extras().colorize.as_deref().is_some_and(|p| w.paper_white(p))
             })
     };
-    let printed = super::fonts::printed_art(&doc, &layers, areas, bitmap, omits.then_some(&omitted), plates);
+    let printed = super::fonts::printed_art(&doc, &layers, areas, omits.then_some(&omitted), plates);
     let mut fallbacks = fallback_warnings(&printed.fallbacks);
     fallbacks.extend(incomplete.map(str::to_owned));
     let overflow: Vec<_> = printed.overflow.into_iter().collect();

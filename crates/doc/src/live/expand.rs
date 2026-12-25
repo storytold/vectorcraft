@@ -1947,6 +1947,21 @@ pub fn reserve_placement_work(count: impl FnOnce() -> usize) -> bool {
     !PlacementBudget::active() || (!PlacementBudget::refused() && PlacementBudget::reserve(count()))
 }
 
+/// Run `attempt`, whose result is dropped when it is `Err`: the placement work, the generated objects and
+/// the work of distorted Repeaters ([`with_distorted_repeater_work`]) it used, and the refusals it met,
+/// are then taken back, so another evaluation has what it had.
+pub fn undoing_failed_work<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let before = (PLACEMENT_BUDGET.get(), GENERATED_LEFT.get(), GENERATION_REFUSALS.get(), REPEATER_WORK.get());
+    let out = attempt();
+    if out.is_err() {
+        PLACEMENT_BUDGET.set(before.0);
+        GENERATED_LEFT.set(before.1);
+        GENERATION_REFUSALS.set(before.2);
+        REPEATER_WORK.set(before.3);
+    }
+    out
+}
+
 /// Can the placement running here still reserve `count` nodes ([`reserve_placement_work`])? Nothing is
 /// reserved while it can; asking for more than it has left refuses the placement.
 pub fn fits_placement_work(count: usize) -> bool {
@@ -1992,7 +2007,13 @@ pub fn without_second_charge<T>(refusals: u64, f: impl FnOnce() -> T) -> T {
 /// that effects make on the way, those that a later effect takes away again included? The others
 /// take the objects of the result.
 pub fn counts_work() -> bool {
-    PLACEMENT_BUDGET.get().is_some_and(|limit| limit.work)
+    work_left().is_some()
+}
+
+/// How many objects the placement limit running here has left, when it limits the work
+/// ([`counts_work`]).
+pub fn work_left() -> Option<usize> {
+    PLACEMENT_BUDGET.get().filter(|limit| limit.work).map(|limit| limit.left)
 }
 
 /// Reserve `subpaths` for one more copy that an effect makes of a path in the path itself, when the
@@ -2374,6 +2395,21 @@ mod tests {
         let color = |_, col, _| (if col == 2 { Color::WHITE } else { Color::BLACK }, 1.0);
         let mesh = GradientMesh::from_grid(&[0.0, 0.5, 1.0], &[0.0, 1.0], &|u, v| Point::new(10.0 * u, 10.0 * v), &color);
         Node::new(NodeId(1), NodeKind::Mesh(mesh))
+    }
+
+    /// An attempt that ends in `Err` gives back the objects it charged and its refusals; one that ends in
+    /// `Ok` does not.
+    #[test]
+    fn failed_work_gives_back_what_it_charged() {
+        let refusals = generation_refusals();
+        with_generation_budget(10, || {
+            let failed = undoing_failed_work(|| if charge_generated(8) && !charge_generated(8) { Err(()) } else { Ok(()) });
+            assert_eq!(failed, Err(()));
+            assert_eq!(generation_refusals(), refusals);
+            assert_eq!(undoing_failed_work(|| if charge_generated(8) { Ok(()) } else { Err(()) }), Ok(()), "all ten were given back");
+            assert!(!charge_generated(8), "two are left");
+        });
+        assert_eq!(generation_refusals(), refusals.wrapping_add(1));
     }
 
     /// The live member hook gets the visible live objects below the evaluated object: not that

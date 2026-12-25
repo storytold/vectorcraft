@@ -44,8 +44,38 @@ pub(crate) fn reshapes_paths_only(effects: &[vectorcraft_doc::Effect]) -> bool {
 /// Why a visible 3D effect in rendered mode on `n` draws shaded faces instead of an image.
 /// Messages are English, to be translated when displayed. `None` when no rendered effect falls back.
 pub fn rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<String> {
+    // A hidden object, or one in a hidden group or layer, draws no faces for the effects around it.
+    let faces = || renders(n) && doc.is_visible(n.id) && crate::group::has_paths_only_effects_around(doc, n);
+    own_rendered_warning(doc, n).or_else(|| faces().then(|| PATHS_ONLY.into()))
+}
+
+/// Why a member of `n`, a group or layer in `doc`, with a visible 3D effect in rendered mode draws shaded
+/// faces for the effects of `n` or of the groups and layers around it ([`rendered_warning`]). `None` when
+/// none does. A hidden member, and one in a hidden group or layer, draws nothing and does not count. An
+/// object in the linked opacity mask of a member counts as well: every geometry effect of a group or layer
+/// around the member has the mask show its faces.
+pub fn members_rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<String> {
+    fn draws_faces(doc: &vectorcraft_doc::Document, n: &Node) -> bool {
+        let mut shown = n.children().into_iter().flatten().filter(|c| c.visible);
+        shown.any(|c| {
+            renders(c) && crate::group::has_paths_only_effects_around(doc, c)
+                || crate::group::mask_shows_faces(doc, c, renders)
+                || draws_faces(doc, c)
+        })
+    }
+    let holds_members = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+    (holds_members && doc.is_visible(n.id) && draws_faces(doc, n)).then(|| PATHS_ONLY.into())
+}
+
+/// Does `n` or a visible fill or stroke of it have a visible 3D effect in rendered mode?
+fn renders(n: &Node) -> bool {
     let rendered = |fx: &vectorcraft_doc::Effect| fx.visible && crate::renders_image(fx);
-    if !n.appearance.effects.iter().any(rendered) && !n.appearance.items.iter().any(|i| i.effects().iter().any(rendered)) {
+    n.appearance.effects.iter().any(rendered) || n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(rendered))
+}
+
+/// [`rendered_warning`] for `n` by itself, without the effects of the groups and layers around it.
+pub fn own_rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<String> {
+    if !renders(n) {
         return None;
     }
     let mut warning = None;
@@ -61,13 +91,18 @@ pub fn rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<Str
 /// rectangles without pixels. Shaded fallback art and later effects keep their normal bounds.
 /// This art is for measurement only; selection and snapping use the vector art instead.
 pub fn three_d_bounds_art_in(doc: Option<&vectorcraft_doc::Document>, n: &Node) -> Option<Node> {
-    crate::revolve::art_reporting(doc, n, false, super::Build::Bounds, &mut None)
-        .or_else(|| super::solid_art_reporting(doc, n, super::Build::Bounds, &mut None))
+    three_d_art(doc, n, super::Build::Bounds)
 }
 
-/// The image rectangle for painted measurements, with the same eligibility and scene limits as
-/// the rendered image, using `apart` to separate an item effect's plane in every build, without
-/// rasterizing or adding an image to the cache.
+/// The art of `n`'s 3D effect built for `build`, as the canvas picks it: Revolve's, else that of its
+/// Extrude & Bevel, Inflate or Rotate.
+pub(crate) fn three_d_art(doc: Option<&vectorcraft_doc::Document>, n: &Node, build: super::Build) -> Option<Node> {
+    crate::revolve::art_reporting(doc, n, false, build, &mut None).or_else(|| super::solid_art_reporting(doc, n, build, &mut None))
+}
+
+/// [`art`] for painted measurements: the same objects, their images as page rectangles without
+/// pixels, so that art counted against a limit has the same count as when it is drawn. It has the
+/// same eligibility and scene limits, without rasterizing or adding an image to the cache.
 pub(crate) fn bounds_art(
     doc: Option<&vectorcraft_doc::Document>,
     id: NodeId,
@@ -75,13 +110,43 @@ pub(crate) fn bounds_art(
     meshes: &[SolidMesh],
     settings: RenderSettings,
     apart: bool,
-) -> Result<Option<Arc<Node>>, String> {
-    art(doc, id, lighting, meshes, settings, apart, true)?;
+) -> Result<Arc<Node>, String> {
+    Ok(bounds_parts(doc, id, lighting, meshes, settings, apart)?.whole(id))
+}
+
+/// [`art_apart`] for painted measurements, as [`bounds_art`] is for [`art`].
+pub(crate) fn bounds_art_apart(
+    doc: Option<&vectorcraft_doc::Document>,
+    id: NodeId,
+    lighting: &Lighting,
+    meshes: &[SolidMesh],
+    settings: RenderSettings,
+    apart: bool,
+) -> Result<(Vec<Arc<Node>>, Arc<Node>), String> {
+    Ok(bounds_parts(doc, id, lighting, meshes, settings, apart)?.split(id))
+}
+
+/// The [`parts`] of the drawn art with each image as its page rectangle without pixels.
+fn bounds_parts(
+    doc: Option<&vectorcraft_doc::Document>,
+    id: NodeId,
+    lighting: &Lighting,
+    meshes: &[SolidMesh],
+    settings: RenderSettings,
+    apart: bool,
+) -> Result<Parts, String> {
+    parts(doc, id, lighting, meshes, settings, apart, true)?;
+    let layers = layers(meshes, lighting, apart);
+    let mut out = Parts::default();
     // Without drawn solids there is no image or white background to measure.
-    if layers(meshes, lighting, apart).is_empty() {
-        return Ok(Some(Arc::new(Node::group(id, vec![]))));
+    if layers.is_empty() {
+        return Ok(out);
     }
+    // Every layer's image has the same rectangle, and the white background has it too.
     let m = measure(meshes, lighting, settings, doc.map_or(72.0, |d| d.raster_ppi()), false, &Limits::default())?;
+    if settings.white && !draws_one_image(&layers) {
+        out.add_white(id, m.rect);
+    }
     let object = ImageObject {
         key: String::new(),
         width: m.cols,
@@ -91,7 +156,10 @@ pub(crate) fn bounds_art(
         placement: Default::default(),
         pixels: None,
     };
-    Ok(Some(Arc::new(Node::new(id, NodeKind::Image(Box::new(object))))))
+    for (layer, ink) in &layers {
+        out.add_image(id, object.clone(), *layer, *ink, apart && !settings.white);
+    }
+    Ok(out)
 }
 
 /// The rendered image of `result`, or `None` after a successful check. An error keeps its message
@@ -720,11 +788,7 @@ pub(crate) fn art(
     apart: bool,
     check_only: bool,
 ) -> Result<Option<Arc<Node>>, String> {
-    let Some(Parts { behind, front }) = parts(doc, id, lighting, meshes, settings, apart, check_only)? else { return Ok(None) };
-    if behind.is_empty() && front.len() == 1 && front.iter().all(|n| matches!(n.kind, NodeKind::Image(_)) && n.opacity == 1.0) {
-        return Ok(front.into_iter().next());
-    }
-    Ok(Some(Arc::new(Node::group(id, behind.into_iter().chain(front).collect()))))
+    Ok(parts(doc, id, lighting, meshes, settings, apart, check_only)?.map(|parts| parts.whole(id)))
 }
 
 /// [`art`] in two parts: the shadow plane's images behind every other fill and stroke when `apart`
@@ -739,9 +803,7 @@ pub(crate) fn art_apart(
     settings: RenderSettings,
     apart: bool,
 ) -> Result<(Vec<Arc<Node>>, Arc<Node>), String> {
-    let Parts { behind, mut front } = parts(doc, id, lighting, meshes, settings, apart, false)?.unwrap_or_default();
-    let front = if front.len() == 1 { front.remove(0) } else { Arc::new(Node::group(id, front)) };
-    Ok((behind, front))
+    Ok(parts(doc, id, lighting, meshes, settings, apart, false)?.unwrap_or_default().split(id))
 }
 
 /// The art behind the object's other paints and the art at the affected paint's position.
@@ -750,6 +812,45 @@ pub(crate) fn art_apart(
 struct Parts {
     behind: Vec<Arc<Node>>,
     front: Vec<Arc<Node>>,
+}
+
+impl Parts {
+    /// Add the white background that several images go over.
+    fn add_white(&mut self, id: NodeId, rect: Rect) {
+        let white = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+        self.front.push(Arc::new(Node::path(id, craft_geom::shapes::rectangle(rect), white)));
+    }
+
+    /// Add the image `object` of `layer` in `ink`. With `plane_behind`, a shadow plane goes behind the
+    /// object's other paints.
+    fn add_image(&mut self, id: NodeId, object: ImageObject, layer: Layer, ink: Ink, plane_behind: bool) {
+        let mut node = Node::new(id, NodeKind::Image(Box::new(object)));
+        node.opacity = ink.0;
+        node.blend = ink.1;
+        let into = if plane_behind && matches!(layer, Layer::Plane(..)) { &mut self.behind } else { &mut self.front };
+        into.push(Arc::new(node));
+    }
+
+    /// Both parts as one object of [`art`].
+    fn whole(self, id: NodeId) -> Arc<Node> {
+        let Self { behind, mut front } = self;
+        if behind.is_empty() && front.len() == 1 && front.iter().all(|n| matches!(n.kind, NodeKind::Image(_)) && n.opacity == 1.0) {
+            return front.remove(0);
+        }
+        Arc::new(Node::group(id, behind.into_iter().chain(front).collect()))
+    }
+
+    /// The two parts of [`art_apart`].
+    fn split(self, id: NodeId) -> (Vec<Arc<Node>>, Arc<Node>) {
+        let Self { behind, mut front } = self;
+        let front = if front.len() == 1 { front.remove(0) } else { Arc::new(Node::group(id, front)) };
+        (behind, front)
+    }
+}
+
+/// Do `layers` draw every solid and the shadow plane in one image?
+fn draws_one_image(layers: &[(Layer, Ink)]) -> bool {
+    layers.first().is_some_and(|(layer, _)| *layer == Layer::All)
 }
 
 /// The images [`art`] draws, in two parts ([`art_apart`]); `None` with `check_only` once the colors
@@ -779,7 +880,7 @@ fn parts(
         return Err(TOO_LARGE.into());
     }
     let limits = shared_limits(&Limits::default(), layers.len());
-    let one = layers.first().is_some_and(|(layer, _)| *layer == Layer::All);
+    let one = draws_one_image(&layers);
     // The white background behind several images is measured as the images are.
     let white = if settings.white && !one { Some(measure(meshes, lighting, settings, ppi, false, &Limits::default())?) } else { None };
     if check_only {
@@ -794,8 +895,7 @@ fn parts(
     let each = RenderSettings { white: settings.white && one, ..settings };
     let mut out = Parts::default();
     if let Some(m) = white {
-        let white = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
-        out.front.push(Arc::new(Node::path(id, craft_geom::shapes::rectangle(m.rect), white)));
+        out.add_white(id, m.rect);
     }
     let sources = material_textures::source_handles(doc, meshes);
     let mut textures = None;
@@ -815,11 +915,7 @@ fn parts(
                 made
             }
         };
-        let mut node = Node::new(id, NodeKind::Image(Box::new(made?)));
-        node.opacity = ink.0;
-        node.blend = ink.1;
-        let into = if apart && !settings.white && matches!(layer, Layer::Plane(..)) { &mut out.behind } else { &mut out.front };
-        into.push(Arc::new(node));
+        out.add_image(id, made?, *layer, *ink, apart && !settings.white);
     }
     Ok(Some(out))
 }
