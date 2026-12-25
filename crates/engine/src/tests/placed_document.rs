@@ -9569,7 +9569,8 @@ fn expanding_copied_solids_of_a_placed_document_keeps_the_patterns_of_its_file()
 /// The Transform effect of a group reshapes the solids of a placed document in it, and Expand
 /// Appearance of the group brings the pattern and the brush that their faces use into the document
 /// under the names they have in the file, in one undo step. A shadow of the group before the
-/// Transform, which each copy carries, does not change that.
+/// Transform, which each copy carries, does not change that. Another object in the group stays on its
+/// perspective plane.
 #[test]
 fn expanding_a_group_keeps_the_patterns_of_a_placed_documents_solids_in_it() {
     let dir = Folder::new("placed-3d-in-a-group");
@@ -9585,7 +9586,13 @@ fn expanding_a_group_keeps_the_patterns_of_a_placed_documents_solids_in_it() {
         let id = place(&mut s, &src);
         let solid = json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0});
         s.execute("effect.apply", &json!({"ids": [id.0], "effect": "threeD.extrude", "params": solid, "item": null})).unwrap();
-        let group = s.execute("object.group", &json!({"ids": [id.0]})).unwrap()["id"].as_u64().unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let (flat, layer) = (doc.alloc_id(), doc.layers[0].id);
+        let mut beside = Node::path(flat, shapes::rectangle(Rect::new(0.0, 100.0, 40.0, 140.0)), look(BLUE));
+        let plane = vectorcraft_doc::PerspectiveAttachment { plane: "right".into(), ..Default::default() };
+        beside.extras_mut().perspective = Some(Box::new(plane.clone()));
+        doc.insert(Some(layer), 0, beside).unwrap();
+        let group = s.execute("object.group", &json!({"ids": [id.0, flat.0]})).unwrap()["id"].as_u64().unwrap();
         if shadow {
             let params = json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
             s.execute("effect.apply", &json!({"ids": [group], "effect": "stylize.dropShadow", "params": params, "item": null})).unwrap();
@@ -9599,14 +9606,17 @@ fn expanding_a_group_keeps_the_patterns_of_a_placed_documents_solids_in_it() {
         let d = &s.doc().unwrap().doc;
         let mut tiled = vec![];
         let mut effects = 0;
+        let mut on_plane = 0;
         d.node(NodeId(group)).unwrap().walk(&mut |n| {
             effects += n.appearance.effects.len();
+            on_plane += usize::from(n.extras().perspective.as_deref() == Some(&plane));
             tiled.extend(n.appearance.items.iter().filter_map(|item| match item.paint() {
                 Paint::Pattern { pattern, .. } => Some(pattern.clone()),
                 _ => None,
             }));
         });
         assert!(tiled.len() >= 2 && tiled.iter().all(|name| name == "Tile"), "a face of each copy has the tile, shadow {shadow}: {tiled:?}");
+        assert!(on_plane > 0, "the other object stays on its plane, shadow {shadow}");
         assert_eq!(effects, 0, "no effects are left, shadow {shadow}");
         assert_eq!(d.pattern("Tile").unwrap().tile.width(), 10.0, "the pattern of the file, shadow {shadow}");
         assert!(vectorcraft_brush::find(d, "Nib").is_some(), "the brush of the tile joined the document, shadow {shadow}");

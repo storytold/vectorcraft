@@ -296,7 +296,7 @@ fn refresh_deferred(s: &mut Session, p: &Value) -> Result<Value> {
 fn with_render_warning(s: &Session, ids: &[NodeId], mut out: Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let nodes = || ids.iter().filter_map(|id| d.node(*id));
-    let within = effects::three_d_document(d, nodes().filter(|n| holds_solids(n)));
+    let within = effects::three_d_document(d, nodes().filter(|n| holds_solids(d, n)));
     let warning = |n: &Node| effects::rendered_warning(&within, n).or_else(|| effects::members_rendered_warning(&within, n));
     if let Some(message) = nodes().find_map(warning) {
         out["warning"] = json!(message);
@@ -2091,7 +2091,7 @@ fn copies_carrying_raster(
     (out, listed): (&mut Vec<Listed>, &mut bool),
     raster: &mut RasterBudget,
 ) -> std::result::Result<bool, OverBudget> {
-    let mut within = if holds_solids(n) { solids_document(d, n) } else { None };
+    let mut within = if holds_solids(d, n) { solids_document(d, n) } else { None };
     let art = effects::drawing_three_d_members(false, || {
         let d = within.as_mut().unwrap_or(d);
         if carries_copies(n) { effects::evaluate_container(Some(&*d), n) } else { effects::expand_carrying_solids(d, n) }
@@ -2347,12 +2347,28 @@ pub(super) fn draws_solids(d: &Document, n: &Node) -> bool {
         || (effects::has_solid(n) && (effects::solid_art_in(Some(d), n).is_some() || effects::solid_art_drawn_in(Some(d), n).is_some()))
 }
 
-/// Does `n`, or an object in it or in their opacity masks, have a 3D effect? The geometry effects of a
-/// group or layer reshape the 3D art of its members ([`effects::drawing_three_d_members`]).
-fn holds_solids(n: &Node) -> bool {
+/// Does `n`, or an object in it, in their opacity masks or in the art of the symbols they show, have a
+/// 3D effect? The geometry effects of a group or layer reshape the 3D art of its members
+/// ([`effects::drawing_three_d_members`]).
+fn holds_solids(d: &Document, n: &Node) -> bool {
     let mut holds = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| holds |= effects::has_solid(c) || effects::has_revolve(c));
-    holds
+    let mut seen = HashSet::new();
+    let mut left = vec![n];
+    while let Some(n) = left.pop() {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+            holds |= effects::has_solid(c) || effects::has_revolve(c);
+            if let NodeKind::SymbolInstance { symbol, .. } = &c.kind
+                && seen.insert(symbol)
+                && let Some(s) = d.symbols.iter().find(|s| s.name == *symbol)
+            {
+                left.push(&s.art);
+            }
+        });
+        if holds {
+            return true;
+        }
+    }
+    false
 }
 
 /// The copy of `d` that the solids of `n` are built in when `n` shows a placed document: it has the
@@ -2365,14 +2381,32 @@ fn solids_document(d: &Document, n: &Node) -> Option<Document> {
 }
 
 /// Bring the images, patterns, symbols, brushes and swatches that the members of `art`, solids built
-/// in `within` ([`solids_document`]), use into `d`. `false` when they can't join; `d` may have some of
-/// them then.
+/// in `within` ([`solids_document`]), use into `d`. The objects of `d` among those members stay on their
+/// perspective planes. `false` when the resources can't join; `d` may have some of them then.
 fn join_file_resources(d: &mut Document, within: &mut Document, art: &mut Node) -> bool {
     let Some(faces) = art.children_mut() else { return true };
     d.raise_next_id(within.peek_next_id());
     let mut nodes: Vec<Node> = faces.drain(..).map(Arc::unwrap_or_clone).collect();
+    let mut planes = HashMap::new();
+    for n in &nodes {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+            let plane = &n.extras().perspective;
+            if plane.is_some() && d.node(n.id).is_some_and(|own| own.extras().perspective == *plane) {
+                planes.insert(n.id, plane.clone());
+            }
+        });
+    }
     super::place::adopt::take_file_names(d, within, &mut nodes);
     let joined = super::place::adopt::adopt(d, within, &mut nodes, "Expand Appearance").is_ok();
+    if !planes.is_empty() {
+        for n in &mut nodes {
+            super::place::adopt::each_mut(n, &mut |n| {
+                if let Some(plane) = planes.get(&n.id) {
+                    n.extras_mut().perspective.clone_from(plane);
+                }
+            });
+        }
+    }
     faces.extend(nodes.into_iter().map(Arc::new));
     joined
 }
@@ -2382,7 +2416,7 @@ fn join_file_resources(d: &mut Document, within: &mut Document, art: &mut Node) 
 /// a placed document?
 fn joins_resources(d: &Document, n: &Node) -> bool {
     let inside = effects::has_crop_marks(n) || is_container(n) && effects::has_geometry(&n.appearance.effects);
-    let solids = effects::has_solid(n) || effects::has_revolve(n) || inside && holds_solids(n);
+    let solids = effects::has_solid(n) || effects::has_revolve(n) || inside && holds_solids(d, n);
     solids && effects::shows_placed_document(&d.symbol_boxes(), n)
 }
 
@@ -2529,7 +2563,7 @@ fn expanded_art(
             // has the resources of its file, and so is the 3D art of members that the effects of a group
             // or layer reshape.
             let in_3d = !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && (effects::has_solid(&v) || effects::has_revolve(&v));
-            let reshaped = container && effects::has_geometry(&v.appearance.effects) && holds_solids(&v);
+            let reshaped = container && effects::has_geometry(&v.appearance.effects) && holds_solids(d, &v);
             let mut within = if in_3d || reshaped { solids_document(d, &v) } else { None };
             // Found outside `try_complete`, so that art which draws no solids counts no failure.
             let solids = in_3d && draws_solids(within.as_ref().unwrap_or(d), &v);
