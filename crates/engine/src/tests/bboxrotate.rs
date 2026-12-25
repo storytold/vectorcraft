@@ -264,6 +264,34 @@ fn shear_tool_drag_keeps_the_page_aligned_box() {
     assert!(near(b.rect.height(), 100.0), "{b:?}");
 }
 
+/// A second Shear tool drag acts along the same turned box as the first, so dragging back takes the
+/// art back to where it was.
+#[test]
+fn a_shear_tool_drag_back_along_a_turned_box_undoes_the_first() {
+    let mut s = session();
+    let a = turned_rect(&mut s);
+    let b = selection_box(&s);
+    let [tl, tr, br, bl] = b.corners();
+    let v = ViewInfo { smart_guides: false, snap_to_point: false, ..ViewInfo::default() };
+    s.select_tool("shear", v).unwrap();
+    // The middle of the box's right side, slid 20 along that side and back.
+    let side = b.to_doc() * Handle::Right.pos(b.rect);
+    let to = b.to_doc() * (Handle::Right.pos(b.rect) + craft_geom::Vec2::new(0.0, 20.0));
+    let shift = to - side;
+    for (from, to, corners) in [(side, to, [tl - shift, tr + shift, br + shift, bl - shift]), (to, side, [tl, tr, br, bl])] {
+        let n = undo_len(&s);
+        for (kind, p) in [(PointerKind::Down, from), (PointerKind::Drag, to), (PointerKind::Up, to)] {
+            s.pointer(&PointerEvent::new(kind, p.x, p.y), v).unwrap();
+        }
+        assert_eq!(undo_len(&s), n + 1);
+        assert!(near(angle(&s, a), 45.0), "{}", angle(&s, a));
+        let pts = anchors(&s, a);
+        for p in corners {
+            assert!(has_point(&pts, p), "{p:?} not in {pts:?}");
+        }
+    }
+}
+
 /// A saved `object.shear` without `keepBoxAngle` was recorded before shears kept the boxes'
 /// angles, so replaying it tracks the sheared x-axis as it did then: a later absolute rotation
 /// in the same recording turns as far as when it was recorded. A step recorded now notes the
@@ -1559,7 +1587,7 @@ fn a_tiny_width_with_scaled_strokes_can_be_sized_back_far_from_the_origin() {
 /// width there, and its box the angle to scale it back at.
 #[test]
 fn a_tiny_width_with_a_huge_height_can_be_sized_back_on_turned_art() {
-    for turn in [45.0, 30.0] {
+    for turn in [45.0, 30.0, 89.9] {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 400, "height": 300, "canvas": "infinite"})).unwrap();
         let id = rect(&mut s, 100.0, 100.0, 10.0, 50.0);
@@ -1575,7 +1603,7 @@ fn a_tiny_width_with_a_huge_height_can_be_sized_back_on_turned_art() {
             a[0].distance(a[1]).min(a[1].distance(a[2]))
         };
         s.execute("object.setBounds", &json!({"width": 0.0001, "height": 1e8, "strokes": true, "basis": "box"})).unwrap();
-        // Neighboring coordinates are up to 7.5e-9 pt apart at the ends of the art.
+        // Neighboring coordinates are up to 1.5e-8 pt apart at the ends of the art.
         assert!(width(&s) > 1e-7, "turned {turn}: {:?}", anchors(&s, id));
         assert_eq!(angle(&s, id), turned);
         s.execute("object.setBounds", &json!({"width": 20, "height": 60, "strokes": true, "basis": "box"})).unwrap();

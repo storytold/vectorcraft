@@ -1,0 +1,1 @@
+A graph in a CMYK document draws its default colors (series, axis lines, rings, labels, band outlines, drop shadows and the white lines and labels) in black ink alone. A graph from before keeps its colors until it is drawn again. Headline numbers unchanged.
