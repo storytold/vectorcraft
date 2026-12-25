@@ -6,6 +6,9 @@
 //!   (`g`, `k`, `Xa`: a process colour; `x`, `Xx`: a spot colour; `Xk`: a global process colour), a
 //!   gradient (`Bb` … `flag (gradient) … Bg` … `BB`) or a pattern (`(pattern) … p`). `Xs` and `Xz`
 //!   paint with Registration, which every document has.
+//! - In data VectorCraft wrote, a pattern's matrix is where the swatch places the pattern: it moves,
+//!   turns and scales the tile, in the pattern's space (y up, the tile's lower left corner its
+//!   origin). In other data a pattern swatch is unplaced, whatever its matrix.
 //! - A swatch without a name (version 7 files write none) is named by its spot colour, gradient or
 //!   pattern, or by its values as [`color_name`] gives them. `Pn` (the None swatch) and a `Pc` with
 //!   no paint before it add nothing: the document has `[None]` already.
@@ -22,6 +25,7 @@
 //! https://www.nationalarchives.gov.uk/PRONOM/fmt/423; §11 documents the palette operators, and its
 //! example writes the swatches without names.
 
+use craft_geom::Affine;
 use vectorcraft_color::Color;
 use vectorcraft_doc::swatches::color_name;
 
@@ -41,8 +45,9 @@ pub(super) enum Cell {
     Color { color: Color, global: bool, spot: bool },
     /// The gradient defined under this name (`%AI5_BeginGradient`).
     Gradient(String),
-    /// The pattern defined under this name (`%AI3_BeginPattern`).
-    Pattern(String),
+    /// The pattern defined under this name (`%AI3_BeginPattern`), and the matrix of its `p`
+    /// ([`pattern_matrix`]).
+    Pattern(String, Affine),
 }
 
 /// A swatch of the palette: its name and paint.
@@ -75,7 +80,7 @@ impl Palette {
     /// The names the palette gives its color groups and swatches, except the name a swatch takes
     /// from its gradient or pattern.
     pub fn own_names(&self) -> impl Iterator<Item = &str> {
-        let named = |e: &Entry| !matches!(&e.cell, Cell::Gradient(n) | Cell::Pattern(n) if *n == e.name);
+        let named = |e: &Entry| !matches!(&e.cell, Cell::Gradient(n) | Cell::Pattern(n, _) if *n == e.name);
         let swatches = self.swatches.iter().chain(self.groups.iter().flat_map(|(_, s)| s)).filter(move |e| named(e));
         self.groups.iter().map(|(name, _)| name.as_str()).chain(swatches.map(|e| e.name.as_str()))
     }
@@ -129,7 +134,7 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
             _ => continue,
         };
         match w {
-            // Array brackets: their numbers are a pattern's matrix, which the swatch doesn't need.
+            // Array brackets: their numbers are a pattern's matrix, the last six of its operands.
             "[" | "]" => continue,
             "Bb" => {
                 in_gradient = true;
@@ -141,7 +146,10 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
                 }
             }
             "BB" => in_gradient = false,
-            "p" => cell = first_string(&vals).and_then(|v| names.paint(v)).map(|name| Entry { cell: Cell::Pattern(name.clone()), name }),
+            "p" => {
+                let matrix = pattern_matrix(&vals);
+                cell = first_string(&vals).and_then(|v| names.paint(v)).map(|name| Entry { cell: Cell::Pattern(name.clone(), matrix), name });
+            }
             "Xs" | "Xz" | "XS" | "XZ" => cell = None,
             "g" | "k" | "x" | "Xa" | "Xx" | "Xk" => {
                 cell = paint::color_op_in(w, &vals, names).and_then(|(p, named)| match named {
@@ -195,6 +203,14 @@ fn push(vals: &mut Vec<V>, v: V) {
     }
 }
 
+/// The matrix of `(name) px py sx sy angle rf r k ka [a b c d tx ty] p` (AI7 spec, §5.4.1): the six
+/// numbers after the nine that follow the name. The identity when there are not six, or one isn't
+/// finite.
+fn pattern_matrix(vals: &[V]) -> Affine {
+    let n: Vec<f64> = vals.iter().skip_while(|v| !matches!(v, V::Str(_))).filter_map(V::num).collect();
+    n.get(9..).and_then(paint::affine).unwrap_or(Affine::IDENTITY)
+}
+
 fn first_string(vals: &[V]) -> Option<&V> {
     vals.iter().find(|v| matches!(v, V::Str(_)))
 }
@@ -242,11 +258,11 @@ mod tests {
         let mut names = Names::default();
         let p = super::palette(format!("0 0 Pb\n{shade}{dots}PB\n").as_bytes(), &mut names);
         let entry = |cell: Cell| Entry { name: short.clone(), cell };
-        assert_eq!(p.swatches, [entry(Cell::Gradient(short.clone())), entry(Cell::Pattern(short.clone()))]);
+        assert_eq!(p.swatches, [entry(Cell::Gradient(short.clone())), entry(Cell::Pattern(short.clone(), Affine::IDENTITY))]);
         assert_eq!(p.own_names().count(), 0);
         let own = format!("0 0 Pb\n(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n({long})\nPc\nPB\n");
         let p = super::palette(own.as_bytes(), &mut names);
-        assert_eq!(p.swatches, [Entry { name: short.clone(), cell: Cell::Pattern("Dots".into()) }]);
+        assert_eq!(p.swatches, [Entry { name: short.clone(), cell: Cell::Pattern("Dots".into(), Affine::IDENTITY) }]);
         assert_eq!(names.notes(), [SWATCH_NAMES_SHORTENED]);
     }
 
@@ -304,9 +320,26 @@ mod tests {
                 color("Brand", Color::rgb(1.0, 0.5, 0.0), true, false),
                 color("Lab ink", Color::lab(50.0, 40.0, -20.0), true, true),
                 Entry { name: "Sky".into(), cell: Cell::Gradient("Sky".into()) },
-                Entry { name: "Dots".into(), cell: Cell::Pattern("Dots".into()) },
+                Entry { name: "Dots".into(), cell: Cell::Pattern("Dots".into(), Affine::IDENTITY) },
             ]
         );
+    }
+
+    /// A pattern's matrix is the six numbers after its other nine operands; with fewer, with more or
+    /// with none, it is the identity.
+    #[test]
+    fn a_patterns_matrix_is_read_whole_or_not_at_all() {
+        let matrices: Vec<Cell> = palette(
+            b"0 0 Pb\n(Dots) 0 0 1 1 0 0 0 0 0 [2 0 0 -3 4 5.5] p\n(A)\nPc\n(Dots) 0 0 1 1 0 0 0 0 0 [2 0 0 3 4] p\n(B)\nPc\n\
+              (Dots) 0 0 1 1 0 0 0 0 0 [2 0 0 3 4 5 6] p\n(C)\nPc\n(Dots) 0 0 1 1 0 0 0 0 0 p\n(D)\nPc\n(Dots) p\n(E)\nPc\nPB\n",
+        )
+        .swatches
+        .into_iter()
+        .map(|e| e.cell)
+        .collect();
+        let read = Cell::Pattern("Dots".into(), Affine::new([2.0, 0.0, 0.0, -3.0, 4.0, 5.5]));
+        let none = Cell::Pattern("Dots".into(), Affine::IDENTITY);
+        assert_eq!(matrices, [read, none.clone(), none.clone(), none.clone(), none]);
     }
 
     #[test]
@@ -378,7 +411,7 @@ mod tests {
                 color("C=25 M=0 Y=0 K=0", Color::cmyk(0.25, 0.0, 0.0, 0.0), false, false),
                 color("Spot A", Color::cmyk(0.0, 1.0, 1.0, 0.0), true, true),
                 color("Gray K=25", Color::gray(0.25), false, false),
-                Entry { name: "Dots".into(), cell: Cell::Pattern("Dots".into()) },
+                Entry { name: "Dots".into(), cell: Cell::Pattern("Dots".into(), Affine::IDENTITY) },
             ]
         );
         // RGB and global process colours too.

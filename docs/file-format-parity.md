@@ -401,7 +401,7 @@ private editing data. VectorCraft:
   gradients mixed around the hue wheel as classic gradients of the stops on their curve in process colors (at most
   256), and gradient stops linked to global process colors as their colors, each with a warning. Opacity masks on
   layers, the placement of pattern swatches that
-  move, turn or scale their pattern, and the effects of objects written without an art style, other than geometry
+  flatten their pattern to a line or a point, and the effects of objects written without an art style, other than geometry
   effects, are left out. A path or compound path keeps several fills or strokes, opaque or not, and the opacity and
   blending mode of each of its fills and strokes, in
   an art style when they are solid colors, or solid colors and one gradient fill that is shown, without brushes or

@@ -26,7 +26,8 @@
 //!   (§14: `%AI5_Begin_NonPrinting`, `Np`, `%AI5_End_NonPrinting--`); the patterns the same way
 //!   (§3.4: `%AI3_BeginPattern: (name)`, `(name) llx lly urx ury`, the tile's art on `%_` lines, `E`,
 //!   `%AI3_EndPattern`); the swatches (`%AI5_BeginPalette`, `0 0 Pb`, the Registration swatch, each
-//!   swatch's color operator, gradient instance or pattern operator and `(name) Pc`, a color group as
+//!   swatch's color operator, gradient instance or pattern operator (its matrix is where the swatch
+//!   itself places the pattern, in the tile's space) and `(name) Pc`, a color group as
 //!   `0 (name) count Pg` before its swatches, `PB`), then in the `/Document` dictionary's `/Recorded`
 //!   part, on `%_` lines, Document Raster Effects Settings (`AI Auto Rasterize`), the artboards as the
 //!   `ArtboardArray` and the canvas size as `AIDocumentCanvasSize`.
@@ -276,7 +277,7 @@
 //! as their filled outlines, several fills or strokes, and a fill or stroke with an opacity or a
 //! blending mode of its own beside another, as a group of a path for each with its transparency, freeform
 //! gradient swatches, gradient swatches of more than 256 stops, swatches of patterns written as
-//! tiles and the placement of pattern swatches that move, turn or scale their pattern, opacity masks on
+//! tiles and the placement of pattern swatches that flatten their pattern, opacity masks on
 //! layers and opacity masks nested too deep, and, on objects written without an art style, live
 //! effects other than geometry effects left out; graphic styles the reader wouldn't read, links to
 //! graphic styles on objects not written with them, brushes the reader wouldn't read back, and every

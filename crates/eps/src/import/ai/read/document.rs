@@ -1654,7 +1654,8 @@ impl<'a> Reader<'a> {
 
     /// The swatches of the palette, `[None]` first, in its order, and its color groups; a gradient
     /// swatch only when its gradient was read, and a pattern swatch only for a pattern in
-    /// `patterns`. `None` when the palette is empty.
+    /// `patterns`, placed as the palette has it in data VectorCraft wrote
+    /// ([`swatch_xf`](super::ops::swatch_xf)). `None` when the palette is empty.
     fn palette_swatches(&mut self, patterns: &[PatternDef]) -> Option<(Vec<Swatch>, Vec<vectorcraft_color::swatch::SwatchGroup>)> {
         if self.palette.is_empty() {
             return None;
@@ -1674,13 +1675,17 @@ impl<'a> Reader<'a> {
                     }
                     (Paint::Gradient(Box::new(gp)), false, false)
                 }
-                Cell::Pattern(p) => {
+                Cell::Pattern(p, matrix) => {
                     let pattern = self.global_names.get(Global::Pattern, &p).to_string();
-                    patterns.iter().find(|d| d.name == pattern)?;
+                    let def = patterns.iter().find(|d| d.name == pattern)?;
                     if e.name == p {
                         e.name.clone_from(&pattern);
                     }
-                    (Paint::Pattern { pattern, xf: Affine::IDENTITY }, false, false)
+                    // The matrix goes by the tile of the file's own definition: `patterns` can have
+                    // another pattern of that name before it.
+                    let tile = self.pattern_tiles.get(&p).copied().unwrap_or(def.tile);
+                    let xf = if self.symbols_own_size { super::ops::swatch_xf(matrix, tile) } else { Affine::IDENTITY };
+                    (Paint::Pattern { pattern, xf }, false, false)
                 }
             };
             Some(Swatch { name: e.name, paint, global, spot })
@@ -1699,7 +1704,7 @@ impl<'a> Reader<'a> {
     /// file names it.
     fn paints_with(&self, name: &str) -> bool {
         use crate::import::ai::palette::Cell;
-        let swatch = |e: &crate::import::ai::palette::Entry| matches!(&e.cell, Cell::Pattern(p) if p == name);
+        let swatch = |e: &crate::import::ai::palette::Entry| matches!(&e.cell, Cell::Pattern(p, _) if p == name);
         self.painted_patterns.contains(name)
             || self.palette.swatches.iter().chain(self.palette.groups.iter().flat_map(|(_, s)| s)).any(swatch)
             || self.style_patterns().any(|p| p == name)
