@@ -189,7 +189,13 @@ impl Reader<'_> {
         // What follows is looked for by these ids ([`Self::transparency`], [`Self::art_dictionary`]).
         self.legacy_clip = match art.as_slice() {
             // One with a transparency of its own keeps it. A path's knockout group setting draws nothing.
-            [n] if !clips.is_empty() && matches!(n.kind, NodeKind::Path { .. }) && n.opacity == 1.0 && n.blend == BlendMode::Normal => Some(n.id),
+            [n] if !clips.is_empty()
+                && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Text(_))
+                && n.opacity == 1.0
+                && n.blend == BlendMode::Normal =>
+            {
+                Some(n.id)
+            }
             _ => None,
         };
         self.legacy_apart = art.last().filter(|_| art.len() > 1).map(|n| (n.id, art.iter().any(|n| shows(n, &self.hidden_ids))));
