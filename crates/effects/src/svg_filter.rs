@@ -848,23 +848,21 @@ fn read_unsized<'a>(xml: &str, wrapped: &'a str) -> Result<roxmltree::Document<'
     roxmltree::Document::parse(wrapped).map_err(|e| format!("the SVG filter isn't valid XML: {e}"))
 }
 
-/// Do the elements of `xml` nest deeper than [`MAX_DEPTH`]? Read from the text: comments, CDATA
-/// sections, declarations and processing instructions are skipped, and a `>` inside a quoted
-/// attribute value doesn't end a tag. Text that ends inside markup is left to the parser.
+/// Do the elements of `xml` nest deeper than [`MAX_DEPTH`]? Read from the text as the parser reads
+/// it: comments, CDATA sections, processing instructions and declarations are skipped, each to the
+/// first end mark of its own kind after its start mark, and a `>` inside a quoted attribute value
+/// doesn't end a tag. Text that ends inside markup is left to the parser.
 fn nests_too_deep(xml: &str) -> bool {
+    const UNREAD: [(&str, &str); 4] = [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>"), ("<!", ">")];
     let (mut i, mut depth) = (0usize, 0usize);
     while let Some(rest) = xml.get(i..).and_then(|r| r.find('<').and_then(|at| r.get(at..))) {
         let start = xml.len() - rest.len();
-        let past = |end: &str| rest.find(end).map(|e| e + end.len());
-        let step = if rest.starts_with("<!--") {
-            past("-->")
-        } else if rest.starts_with("<![CDATA[") {
-            past("]]>")
-        } else if rest.starts_with("<!") || rest.starts_with("<?") {
-            past(">")
+        let past = |open: &str, end: &str| rest.get(open.len()..)?.find(end).map(|e| open.len() + e + end.len());
+        let step = if let Some((open, end)) = UNREAD.iter().find(|(open, _)| rest.starts_with(open)) {
+            past(open, end)
         } else if rest.starts_with("</") {
             depth = depth.saturating_sub(1);
-            past(">")
+            past("</", ">")
         } else {
             let mut quote = None;
             let end = rest.char_indices().skip(1).find_map(|(k, c)| match (quote, c) {
@@ -911,30 +909,31 @@ pub struct Styles {
 impl Styles {
     /// The style sheets (`<style>` elements) of `doc`.
     pub fn of(doc: &roxmltree::Document) -> Self {
-        let sheets: String = doc
+        // Each sheet is read on its own: a comment, string or block it leaves open ends with it.
+        let sheets: Vec<String> = doc
             .descendants()
             .filter(|e| e.is_element() && e.tag_name().name() == "style")
-            .flat_map(|e| e.descendants().filter_map(|t| t.text()))
+            .map(|e| e.descendants().filter(|t| t.is_text()).filter_map(|t| t.text()).collect())
             .collect();
-        let selectors = selectors_of(&sheets);
+        let selectors: Vec<String> = sheets.iter().map(|sheet| selectors_of(sheet)).collect();
         let ids = selectors
-            .split('#')
-            .skip(1)
+            .iter()
+            .flat_map(|sheet| sheet.split('#').skip(1))
             .filter_map(|t| t.split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_'))).next())
             .filter(|t| !t.is_empty())
             .map(str::to_string)
             .collect();
         // A filter inherits `color-interpolation-filters` from whatever a sheet sets it on.
-        let inherited = sheets.contains("color-interpolation-filters");
+        let inherited = sheets.iter().any(|sheet| sheet.contains("color-interpolation-filters"));
         let attrs = selectors
-            .split('[')
-            .skip(1)
+            .iter()
+            .flat_map(|sheet| sheet.split('[').skip(1))
             .filter_map(|t| t.split(|c: char| matches!(c, ']' | '=' | '~' | '^' | '$' | '*') || c.is_whitespace()).next())
             .map(|name| name.rsplit('|').next().unwrap_or(name).trim())
             .filter(|t| !t.is_empty())
             .map(str::to_string)
             .collect();
-        Self { reach_filters: inherited || selects_filter_elements(&selectors), ids, attrs }
+        Self { reach_filters: inherited || selectors.iter().any(|sheet| selects_filter_elements(sheet)), ids, attrs }
     }
 }
 
@@ -980,8 +979,9 @@ fn selects_filter_elements(selectors: &str) -> bool {
 fn selectors_of(sheet: &str) -> String {
     let (mut out, mut prelude, mut rest) = (String::new(), String::new(), sheet);
     while let Some(c) = rest.chars().next() {
-        if rest.starts_with("/*") {
-            rest = rest.find("*/").and_then(|e| rest.get(e + 2..)).unwrap_or_default();
+        // A comment ends at the first `*/` after its `/*`.
+        if let Some(comment) = rest.strip_prefix("/*") {
+            rest = comment.split_once("*/").map_or("", |(_, after)| after);
             continue;
         }
         rest = rest.get(c.len_utf8()..).unwrap_or_default();

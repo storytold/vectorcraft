@@ -752,8 +752,10 @@ impl Writer<'_> {
     }
 
     /// The art written since `c` was taken out, and something else is written in its place: what was
-    /// left out of it isn't missing from the copy it is in ([`Writer::missing_anchors`]).
+    /// left out of it isn't missing from the art it is in ([`Writer::replaced`]) or from the copy
+    /// ([`Writer::missing_anchors`]).
     pub(super) fn replaced_since(&mut self, c: Charges) {
+        self.replaced = c.replaced + (self.left_out - c.left_out);
         self.missing_anchors = c.missing_anchors;
     }
 

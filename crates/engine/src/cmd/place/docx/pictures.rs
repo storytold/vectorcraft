@@ -499,6 +499,13 @@ impl<'a> Drawings<'a> {
         self.targets.get(id)?.part.as_deref().map(|target| resolve(&self.folder, target))
     }
 
+    /// The pictures of the same part, whose text is `doc`, within the same limits, with none read yet.
+    /// Those of the theme and the picture bullets aren't in it.
+    pub(super) fn unread(&self, doc: &El) -> Self {
+        let targets = self.targets.iter().map(|(id, target)| (id.clone(), Target { part: target.part.clone(), art: None })).collect();
+        Self { package: self.package, folder: self.folder.clone(), targets, filled: filled_types(doc), limits: self.limits, ..Self::default() }
+    }
+
     /// The number of the picture `found`, counted as placed, or None for one that is left out, which
     /// is counted for its reason.
     pub(in crate::cmd::place) fn counted(&mut self, found: Option<std::result::Result<usize, LeftOut>>) -> Option<usize> {
@@ -549,11 +556,10 @@ impl<'a> Drawings<'a> {
                 self.first(forms, |d, form, held| form.into_iter().for_each(|c| d.shape(c, Space::VML, held)), found);
             }
             "w:drawing" => {
-                // Of several frames, Word shows the last one ([MS-OI29500] §2.1, on Part 1 §17.3.3.9).
-                let Some(frame) = n.elements().filter(|c| matches!(c.name.as_str(), "wp:inline" | "wp:anchor")).last() else { return };
+                let Some(frame) = shown_frame(n) else { return };
                 if hidden(frame) {
                     found.unseen = true;
-                } else if let Some(data) = get(frame, "a:graphic").and_then(|g| get(g, "a:graphicData")) {
+                } else if let Some(data) = graphic(frame) {
                     self.shapes(data, Space { extent: get(frame, "wp:extent").and_then(extent), ..Space::DRAWING }, found);
                 }
             }
@@ -1015,6 +1021,56 @@ impl<'a> Drawings<'a> {
         });
         bullets.into_iter().chain(left_out).chain(self.notes.clone())
     }
+}
+
+/// The frame of a `w:drawing` that is shown: of several, Word shows the last one ([MS-OI29500] §2.1, on
+/// Part 1 §17.3.3.9).
+fn shown_frame(drawing: &El) -> Option<&El> {
+    drawing.elements().filter(|c| matches!(c.name.as_str(), "wp:inline" | "wp:anchor")).last()
+}
+
+/// What the frame of a `w:drawing` holds.
+fn graphic(frame: &El) -> Option<&El> {
+    get(frame, "a:graphic").and_then(|g| get(g, "a:graphicData"))
+}
+
+/// Does the theme or the numbering part `doc` hold pictures that the text of other parts shows: those
+/// that fill shapes, or picture bullets?
+pub(super) fn shown_in_other_parts(doc: &El) -> bool {
+    doc.descendants().any(|n| n.name == "a:blipFill" || local(n) == Some("numPicBullet"))
+}
+
+/// Can a picture in `body` decide whether a text box is read ([`Drawings::first`])? One in a form of a
+/// drawing can when the text box is in a later form and no form up to the picture's has one: the text
+/// boxes of the first form that has any are placed whatever its pictures are. A picture that fills a
+/// shape doesn't decide ([`Found::settles_boxes`]). What a text box holds is in drawings of its own.
+pub(super) fn decide_text_boxes(body: &El) -> bool {
+    /// Whether `n` holds a picture that isn't a fill, and a text box with WordprocessingML text; None: a
+    /// picture in it decides on such a text box.
+    fn held(n: &El) -> Option<(bool, bool)> {
+        // Only what [`Drawings::shape`] reads of a drawing counts.
+        let read = match n.name.as_str() {
+            "v:shapetype" => return Some((false, false)),
+            "w:drawing" => shown_frame(n).and_then(graphic),
+            _ => Some(n),
+        };
+        let mut all = (matches!(n.name.as_str(), "pic:pic" | "a:pic" | "v:imagedata"), false);
+        for c in read.into_iter().flat_map(El::elements) {
+            let (picture, text_box) = held(c)?;
+            // The forms are the children, in their order.
+            if n.name == "mc:AlternateContent" && all == (true, false) && text_box {
+                return None;
+            }
+            all = (all.0 | picture, all.1 | text_box);
+        }
+        match n.name.as_str() {
+            "w:txbxContent" => Some((false, true)),
+            // Its forms aren't in the order of its children.
+            "w:object" if all == (true, true) => None,
+            _ => Some(all),
+        }
+    }
+    held(body).is_none()
 }
 
 /// The images of `fill` (`a:blipFill`) that name a file. They can be in alternate content too.

@@ -87,7 +87,7 @@ impl Node {
     /// Separate drawable type-path artwork from the characters for export preparation.
     /// The enclosing group owns the source identity, transparency and effects, but for a visible
     /// Pathfinder effect with no 3D faces to combine, which does nothing on type
-    /// ([`Node::effects_on_pieces`]). Frame effects enclose only the path.
+    /// ([`Self::take_effects_on_pieces`]). Frame effects enclose only the path.
     pub fn separate_type_path(&self) -> Option<Node> {
         let frame = self.type_path_shape()?;
         let mut text = self.clone();
@@ -104,7 +104,8 @@ impl Node {
         group.kind = NodeKind::Group { children: vec![Arc::new(frame), Arc::new(text)], clip: false };
         // The frame and characters still composite as one element inside a knockout group.
         group.knockout = Knockout::Off;
-        group.appearance = Appearance { effects: self.effects_on_pieces(), ..Default::default() }.into();
+        group.appearance = Appearance::default().into();
+        group.take_effects_on_pieces(self);
         Some(group)
     }
 
@@ -115,15 +116,52 @@ impl Node {
         if self.has_faces() { self.appearance.effects.clone() } else { self.appearance.effects_on_art() }
     }
 
-    /// [`Node::effects_as_group`] for a group of flat pieces of this object's art: the characters of
-    /// type, pattern tiles or a type path's frame. A Pathfinder effect goes on it only after a visible
-    /// 3D effect of the object itself, which then builds the faces of the group. A 3D effect on a fill
-    /// or stroke gives the group no faces, and the Pathfinder effect would combine the flat pieces.
-    pub fn effects_on_pieces(&self) -> Vec<crate::Effect> {
-        let effects = &self.appearance.effects;
-        let solid = effects.iter().position(|e| e.visible && e.id.starts_with("threeD.")).filter(|_| self.has_faces());
-        let goes = |(i, e): &(usize, &crate::Effect)| e.goes_on_art() || solid.is_some_and(|at| *i > at);
-        effects.iter().enumerate().filter(goes).map(|(_, e)| e.clone()).collect()
+    /// Give this group, which takes the place of `from`, the effects of `from` in place of its own
+    /// ([`Self::effects_as_group`]). With a 3D effect on `from` itself the group is marked so that a
+    /// Pathfinder effect among them combines only faces ([`crate::NodeExtras::object_pieces`]). A
+    /// document does not save the mark: a group stored in one is settled first
+    /// (`settle_object_pieces` of the effects crate).
+    pub fn take_effects_as_group(&mut self, from: &Node) {
+        self.appearance.effects = from.effects_as_group();
+        let combines = !self.appearance.effects.iter().all(crate::Effect::goes_on_art);
+        let marked = combines && three_d(&self.appearance.effects);
+        if self.extras().object_pieces != marked {
+            self.extras_mut().object_pieces = marked;
+        }
+    }
+
+    /// The effects that a group of flat pieces of this object, which is no group or layer, carries:
+    /// type as its outlines, a symbol instance as its art, pattern tiles or a type path's frame. A
+    /// visible 3D effect on the object itself builds faces from the pieces, and the Pathfinder effects
+    /// of any object but a symbol instance then combine those, listed before or after it, so the group
+    /// carries all of the object's effects. Otherwise it carries the ones that go on its art
+    /// ([`Appearance::effects_on_art`]): with a 3D effect only on a fill or stroke, the group would
+    /// combine the flat pieces before their faces are built.
+    pub(crate) fn effects_on_pieces(&self) -> Vec<crate::Effect> {
+        if three_d(&self.appearance.effects) { self.effects_as_group() } else { self.appearance.effects_on_art() }
+    }
+
+    /// Give this group of flat pieces the effects of `from`, the object they are pieces of
+    /// ([`Self::effects_on_pieces`]), marked so that a Pathfinder effect among them combines only
+    /// faces ([`crate::NodeExtras::object_pieces`]).
+    pub(crate) fn take_effects_on_pieces(&mut self, from: &Node) {
+        self.appearance.effects.clear();
+        self.add_effects_on_pieces(from);
+    }
+
+    /// [`Self::take_effects_on_pieces`] after the effects that this group has already.
+    pub(crate) fn add_effects_on_pieces(&mut self, from: &Node) {
+        let effects = from.effects_on_pieces();
+        if !effects.iter().all(crate::Effect::goes_on_art) {
+            self.extras_mut().object_pieces = true;
+        }
+        self.appearance.effects.extend(effects);
+    }
+
+    /// Does this group hold the flat pieces of one object, with a visible 3D effect still to build
+    /// faces from them ([`crate::NodeExtras::object_pieces`])?
+    pub fn awaits_faces(&self) -> bool {
+        self.extras().object_pieces && three_d(&self.appearance.effects)
     }
 
     /// Would a visible Pathfinder effect on this object combine anything? On a group or layer that
@@ -139,15 +177,16 @@ impl Node {
 
     /// Does a visible 3D effect build faces from this object, which is no group or layer? That is
     /// one on a path, a compound path or type, or on a visible fill or stroke of it, and one on a
-    /// symbol instance or a blend itself. Other objects, envelopes and repeats among them, have no
-    /// faces.
+    /// blend, an envelope or a repeat itself. Other objects have no faces. Those of a symbol
+    /// instance are not counted: its Pathfinder effects do nothing, on its 3D art either
+    /// ([`crate::symbol_overrides::drop_instance_pathfinder`]).
     fn has_faces(&self) -> bool {
         let on_object = three_d(&self.appearance.effects);
         match self.kind {
             NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {
                 on_object || self.appearance.items.iter().any(|i| i.visible() && three_d(i.effects()))
             }
-            NodeKind::SymbolInstance { .. } | NodeKind::Blend { .. } => on_object,
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => on_object,
             _ => false,
         }
     }
@@ -1661,8 +1700,7 @@ impl Node {
 
     /// The object's own transparency, as [`Self::shows_transparency_with`] counts it.
     fn own_transparency(&self, colorize: &dyn Fn(&Node) -> bool) -> bool {
-        use vectorcraft_color::Paint;
-        let see_through = |p: &Paint| matches!(p, Paint::Gradient(g) if g.gradient.stops.iter().any(|s| s.opacity < 1.0));
+        let see_through = crate::coverage::paint_shows_below;
         let effects = |fx: &[crate::Effect]| fx.iter().any(|e| e.visible);
         self.opacity < 1.0
             || self.type_path_shape().is_some_and(|shape| shape.shows_transparency_with(colorize))

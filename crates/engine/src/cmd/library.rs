@@ -1300,7 +1300,8 @@ fn put_item(lib: &mut Library, item: Item, given: Option<&str>, place: &Placemen
             let list = if para { &mut lib.para_styles } else { &mut lib.char_styles };
             let chars = if para { &style.chars } else { &style.attrs };
             let same = |o: &&mut LibraryStyle| {
-                let attrs = o.def.attrs == style.attrs && o.def.char_attrs == style.chars;
+                let same_style = super::textstyles::same_style;
+                let attrs = same_style(para, &o.def.attrs, &style.attrs) && same_style(false, &o.def.char_attrs, &style.chars);
                 attrs && (o.data.is_empty() || same_style_patterns(chars, &o.data, &data))
             };
             if let Some(old) = list.iter_mut().find(same) {
