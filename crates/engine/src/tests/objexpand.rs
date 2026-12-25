@@ -507,8 +507,8 @@ fn each_copys_shadow_on_a_shaper_group_expands_as_the_canvas_draws_it() {
 
 /// A member's random Transform effect takes its seed from the member's id, and the canvas draws
 /// every copy of the group with that id: Expand Appearance of a group with a stroke of its own, a
-/// shadow and a copying Transform effect gives each copy's symbol instance the same random move, so
-/// the copies, 60 pt apart, still draw alike.
+/// shadow and a copying Transform effect gives each copy's symbol instance, whose effect stays live for
+/// its mask, the same random move, so the copies, 60 pt apart, still draw alike.
 #[test]
 fn each_copys_random_member_expands_as_the_canvas_draws_it() {
     let mut s = session();
@@ -520,6 +520,7 @@ fn each_copys_random_member_expands_as_the_canvas_draws_it() {
     }
     run(&mut s, "select.set", json!({"ids": [ids[0]]}));
     ids[0] = run(&mut s, "symbol.new", json!({"name": "Box"}))["id"].as_u64().unwrap();
+    crate::cmd::effectcmd::tests::mask_with_an_instance(&mut s, NodeId(ids[0]));
     run(&mut s, "select.set", json!({"ids": [ids[0]]}));
     run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveH": 16, "moveV": 16, "random": true}}));
     run(&mut s, "select.set", json!({"ids": ids}));
@@ -663,6 +664,34 @@ fn a_groups_effects_after_its_images_own_expand_as_the_canvas_draws_them() {
     let doc = &s.doc().unwrap().doc;
     let w = doc.node(doc.layers[0].id).and_then(|l| l.geometric_bounds()).unwrap().width();
     assert!((w - 40.0).abs() < 1e-6, "{w}");
+}
+
+/// A group's Transform effect runs after the own Offset Path of a symbol instance in it in Expand
+/// Appearance as on the canvas: the 100 pt square offset to 120 pt and scaled by half is 60 pt wide.
+/// The symbol keeps its art.
+#[test]
+fn a_groups_effects_after_its_symbol_instances_own_expand_as_the_canvas_draws_them() {
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100}));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    run(&mut s, "symbol.new", json!({"name": "Square"}));
+    run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": 10}}));
+    run(&mut s, "object.group", json!({}));
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 50, "scaleV": 50}}));
+    let before = render(&s);
+    // The square shows from 70 to 130 pt.
+    let shown: Vec<bool> = [66, 73, 100, 127, 134].map(|x| before.pixel(x, 100) == [255, 0, 0, 255]).to_vec();
+    assert_eq!(shown, [false, true, true, true, false]);
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let after = render(&s);
+    let diff = differing(&before, &after, 64);
+    assert_eq!(diff, 0, "{diff} pixels differ");
+    let doc = &s.doc().unwrap().doc;
+    let w = doc.node(doc.layers[0].id).and_then(|l| l.geometric_bounds()).unwrap().width();
+    assert!((w - 60.0).abs() < 1e-6, "{w}");
+    let symbol = doc.symbols.iter().find(|s| s.name == "Square").unwrap();
+    assert!((symbol.art.geometric_bounds().unwrap().width() - 100.0).abs() < 1e-6);
 }
 
 /// A group's Transform effect runs after the own Offset Path of a member with a linked opacity mask

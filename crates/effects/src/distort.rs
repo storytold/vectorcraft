@@ -379,11 +379,11 @@ pub(crate) fn reference(p: &Value) -> usize {
     num(p, "reference", 4.0).clamp(0.0, 8.0) as usize
 }
 
-/// The [`REFERENCE_MAP`] of params `p`, at its own scale: a raster effect whose distance does not
-/// scale adds to the bounds what it adds in the file. One with extreme coefficients is scaled so that
-/// the largest is 1, to have a finite inverse. `None` when there is none, or it has no inverse: its
-/// determinant is no more than the rounding of the two products it is the difference of. A turn after
-/// a long stretch has a small determinant too, but its products do not cancel.
+/// The [`REFERENCE_MAP`] of params `p`, at its own scale: a raster effect whose distance is at the
+/// end of its range adds to the bounds what it adds in the file. One with extreme coefficients is
+/// scaled so that the largest is 1, to have a finite inverse. `None` when there is none, or it has no
+/// inverse: its determinant is no more than the rounding of the two products it is the difference of.
+/// A turn after a long stretch has a small determinant too, but its products do not cancel.
 pub(crate) fn reference_map(p: &Value) -> Option<Affine> {
     const ROUNDING: f64 = 1.0e-12;
     let m: [f64; 4] = numbers(p.get(REFERENCE_MAP)?)?;

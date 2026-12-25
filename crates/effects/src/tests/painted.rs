@@ -37,31 +37,6 @@ fn a_painted_effect_without_a_document_is_incomplete_only_when_it_fails() {
     }
 }
 
-/// The shape of a piece that a plug-in on a group's own fill returns is given at the piece's opacity
-/// times the fill's and in the piece's blending mode, as it is drawn.
-#[test]
-fn a_piece_of_a_groups_own_fill_is_given_with_its_own_look() {
-    let id = "test.effects.look.groupfill";
-    let piece = json!({"path": shapes::rectangle(Rect::new(120.0, 40.0, 140.0, 60.0)), "opacity": 0.5, "blend": "Multiply"});
-    let manifest = format!(
-        r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"effect","api":3,"paintOutput":true,"appearanceOutput":true,"params":{{}}}}"#
-    );
-    let module = wat::parse_str(tpl::returning(&manifest, &json!({ "objects": [piece] }).to_string())).unwrap();
-    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
-    let member = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
-    let mut group = Node::group(NodeId(9), vec![std::sync::Arc::new(member)]);
-    let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
-    fill.opacity = 0.8;
-    fill.effects.push(Effect { id: format!("plugin.{id}"), params: json!({}), visible: true });
-    group.appearance.items = vec![vectorcraft_doc::AppearanceItem::Fill(fill)];
-    let painted = crate::image_paint(None, &group);
-    vectorcraft_plugins::registry::remove(id);
-    let [(path, _, item)] = painted.as_slice() else { panic!("one piece: {painted:?}") };
-    assert_eq!(craft_geom::Shape::bounding_box(path), Rect::new(120.0, 40.0, 140.0, 60.0));
-    assert!((item.opacity() - 0.4).abs() < 1e-6, "{}", item.opacity());
-    assert_eq!(item.blend(), vectorcraft_color::BlendMode::Multiply);
-}
-
 /// A group's painting plug-in leaves an image with an effect of its own, the frame it is drawn in and
 /// the shape its fill paints as they are, and paints the paths beside it.
 #[test]
@@ -105,6 +80,65 @@ fn a_groups_painted_effect_leaves_the_frame_of_an_image_with_its_own_effect() {
         assert_eq!(paths, [drawn, (20.0, false)]);
     }
     vectorcraft_plugins::registry::remove(id);
+}
+
+/// A group's painting plug-in paints the paths of a symbol instance with an effect of its own. It
+/// leaves an instance with a linked mask as its own effect draws it, 25 pt wide, and still paints the
+/// path beside it.
+#[test]
+fn a_groups_painted_effect_leaves_a_masked_symbol_instance_with_its_own_effect() {
+    let id = "test.effects.instancemask";
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let ink = serde_json::to_value(Paint::solid(Color::BLACK)).unwrap();
+    install_painting(id, &json!({"objects": [{"path": square, "fills": [ink]}]}));
+    let path = Node::path(NodeId(2), shapes::rectangle(Rect::new(30.0, 0.0, 35.0, 5.0)), Appearance::default());
+    let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+    doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "s".into(), art: path.clone().into() });
+    let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
+    instance.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 10}), visible: true });
+    let mut masked = instance.clone();
+    masked.extras_mut().mask =
+        Some(Box::new(vectorcraft_doc::OpacityMask { art: path.clone().into(), clip: true, invert: false, linked: true, disabled: false }));
+    // The path of the symbol has no paint of its own.
+    for (member, own) in [(instance, (20.0, true)), (masked, (25.0, false))] {
+        let mut g = Node::group(NodeId(10), vec![member.into(), path.clone().into()]);
+        g.appearance.effects.push(Effect { id: format!("plugin.{id}"), params: json!({}), visible: true });
+        let art = crate::group::evaluate_container(Some(&doc), &g).unwrap();
+        // The width of every path, with whether it is painted.
+        let mut paths = vec![];
+        art.walk(&mut |c| {
+            if let NodeKind::Path { path, .. } = &c.kind {
+                paths.push((path.bounds().unwrap().width().round(), c.appearance.has_drawn_fill()));
+            }
+        });
+        assert_eq!(paths, [own, (20.0, true)]);
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
+/// The shape of a piece that a plug-in on a group's own fill returns is given at the piece's opacity
+/// times the fill's and in the piece's blending mode, as it is drawn.
+#[test]
+fn a_piece_of_a_groups_own_fill_is_given_with_its_own_look() {
+    let id = "test.effects.look.groupfill";
+    let piece = json!({"path": shapes::rectangle(Rect::new(120.0, 40.0, 140.0, 60.0)), "opacity": 0.5, "blend": "Multiply"});
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"effect","api":3,"paintOutput":true,"appearanceOutput":true,"params":{{}}}}"#
+    );
+    let module = wat::parse_str(tpl::returning(&manifest, &json!({ "objects": [piece] }).to_string())).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+    let member = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+    let mut group = Node::group(NodeId(9), vec![std::sync::Arc::new(member)]);
+    let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+    fill.opacity = 0.8;
+    fill.effects.push(Effect { id: format!("plugin.{id}"), params: json!({}), visible: true });
+    group.appearance.items = vec![vectorcraft_doc::AppearanceItem::Fill(fill)];
+    let painted = crate::image_paint(None, &group);
+    vectorcraft_plugins::registry::remove(id);
+    let [(path, _, item)] = painted.as_slice() else { panic!("one piece: {painted:?}") };
+    assert_eq!(craft_geom::Shape::bounding_box(path), Rect::new(120.0, 40.0, 140.0, 60.0));
+    assert!((item.opacity() - 0.4).abs() < 1e-6, "{}", item.opacity());
+    assert_eq!(item.blend(), vectorcraft_color::BlendMode::Multiply);
 }
 
 /// An open path of `curves` tall curves, each drawn with about 5,200 lines.

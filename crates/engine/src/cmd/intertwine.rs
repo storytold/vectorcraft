@@ -504,12 +504,16 @@ fn expand_group(d: &mut Document, id: NodeId) -> Result<()> {
 
 /// Object › Expand: every Intertwine group in the subtrees of `roots` becomes a group of the art
 /// it draws ([`expand_group`]), inner ones first so an outer one copies plain art. Returns how
-/// many. A live Intertwine is expanded before it can be ungrouped:
+/// many. Copies of groups in `expanded_blends` take their object counts from `left`.
+/// A live Intertwine is expanded before it can be ungrouped:
 /// <https://community.adobe.com/questions-652/expand-ungroup-800281>.
-pub(crate) fn expand_intertwines(d: &mut Document, roots: &[NodeId]) -> Result<usize> {
+pub(crate) fn expand_intertwines(d: &mut Document, roots: &[NodeId], expanded_blends: &HashSet<NodeId>, left: &mut usize) -> Result<usize> {
     let mut groups = vec![];
     for r in roots {
         if let Some(n) = d.node(*r) {
+            if !expanded_blends.is_empty() {
+                charge_blend_copies(n, expanded_blends, 1, left)?;
+            }
             n.walk(&mut |c| {
                 if is_intertwine(c) {
                     groups.push(c.id);
@@ -521,6 +525,37 @@ pub(crate) fn expand_intertwines(d: &mut Document, roots: &[NodeId]) -> Result<u
         expand_group(d, *g)?;
     }
     Ok(groups.len())
+}
+
+/// Reserve the additional copies of expanded blend groups before generating Intertwine art.
+fn charge_blend_copies(n: &Node, blends: &HashSet<NodeId>, copies: usize, left: &mut usize) -> Result<()> {
+    if blends.contains(&n.id) {
+        let made = expanded_count(n).saturating_mul(copies).saturating_sub(n.count_with_masks());
+        *left = left.checked_sub(made).ok_or_else(|| EngineError::Other(super::live::TOO_MANY_BLEND_OBJECTS.into()))?;
+        return Ok(());
+    }
+    for child in n.children().into_iter().flatten() {
+        let count = raised_copies(n, child).saturating_add(1);
+        charge_blend_copies(child, blends, copies.saturating_mul(count), left)?;
+    }
+    Ok(())
+}
+
+/// The number of raised copies of a member that expansion makes.
+fn raised_copies(parent: &Node, child: &Node) -> usize {
+    if is_intertwine(parent) && child.visible { vectorcraft_doc::intertwine::tier_areas(child).count() } else { 0 }
+}
+
+/// The objects in a subtree after its Intertwine groups expand, including masks and raised clips.
+fn expanded_count(n: &Node) -> usize {
+    let mask = n.extras().mask.as_ref().map_or(0, |m| m.art.count_with_masks());
+    let mut total = usize::from(!n.is_ruler_guide()).saturating_add(mask);
+    for child in n.children().into_iter().flatten() {
+        let count = expanded_count(child);
+        let raised = raised_copies(n, child).saturating_mul(count.saturating_add(2));
+        total = total.saturating_add(count).saturating_add(raised);
+    }
+    total
 }
 
 // ---------- Arrange ----------
