@@ -599,8 +599,7 @@ impl Tree {
                 if !fits(items) {
                     return Err(XmpError::TooLarge);
                 }
-                let texts: usize = items.iter().map(|i| i.text.len() + i.lang.as_ref().map_or(0, String::len)).sum();
-                Ok(Cost { room: (2 * items.len() + 1) * 2 * size_of::<Field>() + 2 * texts, lookups: 0 })
+                Ok(Cost { room: items_room(items), lookups: 0 })
             }
             Value::Other { xml, decls, .. } => {
                 let parts = parts(xml);
@@ -611,6 +610,18 @@ impl Tree {
                 let lookups = ((6 * parts.elements + parts.attributes) as u64).saturating_mul(BINDING_BYTES * (*decls as u64 + 1));
                 Ok(Cost { room: parts.room() + 4 * xml.len(), lookups })
             }
+        }
+    }
+
+    /// What [`Tree::part`] takes for `value` and `steps`: an item of an array of simple items is read
+    /// without the others.
+    pub(crate) fn part_cost(value: &Value, steps: &[Step]) -> Result<Cost, XmpError> {
+        match (value, steps.first()) {
+            (Value::Array { .. }, Some(step)) => {
+                let room = Tree::simple_item(value, step).map_or(0, |item| items_room(std::slice::from_ref(item)));
+                Ok(Cost { room, lookups: 0 })
+            }
+            _ => Tree::cost(value),
         }
     }
 
@@ -728,6 +739,12 @@ impl Tree {
             decls: found.list.len(),
         })
     }
+}
+
+/// The most bytes `items` take in a tree, with one more copy of their text.
+fn items_room(items: &[Item]) -> usize {
+    let texts: usize = items.iter().map(|i| i.text.len() + i.lang.as_ref().map_or(0, String::len)).sum();
+    (2 * items.len() + 1) * 2 * size_of::<Field>() + 2 * texts
 }
 
 /// Is an array of `items` a tree of at most [`MAX_TREE_NODES`] nodes?
