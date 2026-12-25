@@ -404,6 +404,10 @@ impl Drop for KeptBoxes<'_> {
                         kept.inline_drawn.entry(placing).or_insert(drawn);
                     }
                 }
+                // A full map takes no new measurements, so the next boxes start without it.
+                if kept.inline_drawn.len() >= MAX_MEASURED_PLACEMENTS {
+                    kept.inline_drawn = HashMap::new();
+                }
                 k.insert(0, kept);
                 k.truncate(KEPT_SETS);
             }
@@ -4238,7 +4242,15 @@ mod tests {
         let next = d.kept_symbol_boxes();
         assert_eq!(next.inline_drawn.borrow().len(), 1, "the next boxes start with the measurement");
         assert_eq!(next.inline_outset(&t), outset);
+        // Full boxes would take no other size, so the next ones start empty.
+        for i in 0..MAX_MEASURED_PLACEMENTS {
+            next.inline_drawn.borrow_mut().insert((format!("Other {i}"), [0; 4]), None);
+        }
         drop(next);
+        let after_full = d.kept_symbol_boxes();
+        assert!(after_full.inline_drawn.borrow().is_empty(), "a full map is not kept");
+        assert_eq!(after_full.inline_outset(&t), outset);
+        drop(after_full);
         // Without its stroke, the art stays in its room.
         d.symbols[0].art = Arc::new(rect(&mut d, Rect::new(-1.0, -1.0, 1.0, 1.0), 0.0));
         assert_eq!(d.kept_symbol_boxes().inline_outset(&t), 0.0);
