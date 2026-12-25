@@ -1491,6 +1491,30 @@ fn rasterize_replaces_selection_with_image() {
     assert_eq!(selected(&s), vec![img]);
 }
 
+/// The image Object › Rasterize makes of type holds the miter spikes of the characters' strokes, which
+/// draw past the type's visual bounds, and ends less than a pixel past them.
+#[test]
+fn rasterize_holds_the_miter_spikes_of_type() {
+    let mut s = session();
+    let t = id_of(&s.execute("text.create", &json!({"x": 100, "y": 200, "text": "V", "size": 100})).unwrap());
+    s.edit("Fixture", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(t).unwrap().kind else { panic!("type") };
+        for r in &mut t.runs {
+            (r.style.stroke, r.style.stroke_width, r.style.stroke_miter_limit) = (Paint::solid(Color::BLACK), 16.0, 10.0);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let visual = s.doc().unwrap().doc.bounds_of(&[t], true).unwrap();
+    let letters = vectorcraft_render::effects::outline_text(&node(&s, t)).unwrap().visual_bounds().unwrap();
+    assert!(letters.x0 < visual.x0 - 2.0, "the spikes {letters:?} pass {visual:?}");
+    sel(&mut s, &[t]);
+    let img = id_of(&s.execute("object.rasterize", &json!({"ppi": 72, "padding": 0})).unwrap());
+    let (image, want) = (node(&s, img).geometric_bounds().unwrap(), visual.union(letters));
+    assert!(image.inflate(1e-6, 1e-6).contains_rect(want), "{image:?} holds {want:?}");
+    assert!(want.inflate(1.0, 1.0).contains_rect(image), "{image:?} is no larger than {want:?} in whole pixels");
+}
+
 /// Object › Rasterize draws no guides, so the image of a group ends at the group's other art.
 #[test]
 fn rasterize_leaves_the_guides_of_a_group_out_of_its_image() {
