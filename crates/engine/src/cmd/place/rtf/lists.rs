@@ -16,10 +16,11 @@
 //!   the numbers in a table, which go down the columns. A text that isn't a number in the format
 //!   of `\pn` is placed as it is, and so is that of a bullet that `\pn` gives no character.
 //! - Else the text in `\listtext` or `\pntext` is placed as it is, also for a level of the list table
-//!   without a `\leveltext`.
+//!   without a `\leveltext`. It is not cut to [`MAX_MARKER`] bytes.
 //!
-//! The markers are counted, written and placed as those of a Word document are
-//! ([`Lists`](docx::Lists)), and the same limits hold.
+//! The markers of lists are counted, written and placed as those of a Word document are
+//! ([`Lists`](docx::Lists)), and the same limits hold. A file with more than [`text::MAX_TEXT`]
+//! bytes of markers is refused.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -1082,6 +1083,10 @@ impl Reader {
         let indented = para.first.map(|v| v.max(0));
         let Some((List { kind, .. }, m)) = marker else {
             let marked = !drawn.is_empty();
+            let bytes: usize = drawn.iter().map(|(s, _)| s.len()).sum();
+            if !self.count_marker(bytes.saturating_sub(level_bytes)) {
+                return (para, marked);
+            }
             if marked && !table && (self.line.unmarked || rtl) {
                 para.first = indented;
             }
@@ -1326,6 +1331,9 @@ mod tests {
 
     #[test]
     fn listtext_is_placed_only_without_the_tables() {
+        let long = "9".repeat(4 * MAX_MARKER);
+        let (story, _) = read(&file(&[], "", &format!(r"\pard{{\listtext {long}\tab}}text\par ")));
+        assert_eq!(shown(&story), [format!("- {long}\ttext")], "the text in the file is placed whole");
         let numbered = r"\pard\fi-360\li720{\listtext\pard\plain\b 9)\tab}\ls1 text\par ";
         let (story, _) = read(&file(&[nested()], "", numbered));
         assert_eq!(shown(&story), ["1. text"], "the tables give the marker, once");
@@ -1656,9 +1664,17 @@ mod tests {
         refused(cells(too_many));
         // Hidden and blank markers, which place nothing, count too.
         let hidden = level(r"\levelnfcn0", r"\v", &format!(r"\'ff{}", "x".repeat(255)));
-        let hidden = |n: usize| file(std::slice::from_ref(&hidden), "", &format!(r"\pard\intbl\ls1{}\row", r"\cell".repeat(n)));
-        assert_eq!(read(&hidden(too_many - 1)).0.plain_text().trim(), "");
-        refused(hidden(too_many));
+        let hidden = |n: usize, after: &str| file(std::slice::from_ref(&hidden), "", &format!(r"\pard\intbl\ls1{}\row{after}", r"\cell".repeat(n)));
+        assert_eq!(read(&hidden(too_many - 1, "")).0.plain_text().trim(), "");
+        refused(hidden(too_many, ""));
+        // So does the text that the file has for a marker, without a list and with one whose number
+        // it stands for.
+        let left = text::MAX_TEXT - 255 * (too_many - 1);
+        for pn in ["", r"{\*\pn\pnlvlbody\pncard}"] {
+            let drawn = |n: usize| hidden(too_many - 1, &format!(r"\pard\plain{{\pntext {}}}{pn}text\par", "y".repeat(n)));
+            assert_eq!(read(&drawn(left)).0.plain_text().trim(), format!("{}text", "y".repeat(left)), "{pn}");
+            refused(drawn(left + 1));
+        }
         let blank = format!(r"{{\*\pn\pnlvlblt\pnf1{{\pntxtb{}}}}}", r"\'20".repeat(255));
         let blank = |n: usize| file(&[], "", &format!(r"\pard\intbl{blank}{}\row", r"\cell".repeat(n)));
         assert_eq!(read(&blank(too_many - 1)).0.plain_text().trim(), "");
