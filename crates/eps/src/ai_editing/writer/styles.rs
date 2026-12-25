@@ -1481,9 +1481,8 @@ impl Writer<'_> {
     /// drawn look because its last copy doesn't show ([`crate::import::last_copy_shows`]; so too once
     /// drawing objects to see that has taken [`Self::copy_draws`]): it is written as its drawn look,
     /// and its link to a graphic style counts as left out ([`STYLE_LINKS`]). An image takes none of
-    /// them: the reader compares it, copies included, within [`Self::checks_left`] alone
-    /// ([`Self::shape_check_left`]), and the writer has compared it as the reader does
-    /// ([`draws_as_look`]).
+    /// them: the reader counts it with the envelopes ([`Self::shape_check_left`]), and its copies are
+    /// compared with its drawn look before ([`draws_as_look`]).
     fn copies_after(&mut self, orig: &Node) -> Option<crate::import::CopyChecks> {
         if matches!(orig.kind, NodeKind::Image(_)) || crate::import::transform_copies(&orig.appearance) == 0 {
             return Some(self.copies_left);
@@ -1495,7 +1494,9 @@ impl Writer<'_> {
 
     /// Writes object `n` (as baking left it; `orig` before baking) with an art style, when there is
     /// one that the reader reads as its appearance ([`Self::object_style`]) with its copies
-    /// ([`Self::copies_after`]). False, writing nothing, when there isn't, or the type's look or stub is
+    /// ([`Self::copies_after`]). False, writing nothing, when there isn't, or the definitions of the
+    /// symbols in an image's opacity mask leave none of the reader's checks for its Transforms, with a
+    /// warning ([`Self::check_left`]), or the type's look or stub is
     /// cut short at the object limit ([`Styling::Cut`]); another object cut short so is written here
     /// as its drawn look, and a frame of a thread is left out. The look of a group with Pathfinder
     /// effects is its [`pieces`]. Type is written with a style on the layers only, outside symbols'
@@ -1516,7 +1517,13 @@ impl Writer<'_> {
             // is taken out again; the stories of type in those masks go with it. They take their checks
             // before the object does.
             self.define_mask_symbols(orig);
-            let Some(copies_left) = self.copies_after(orig) else {
+            // An image with Transforms, checked before them, needs one that they left.
+            let unchecked = self.checks_left == 0 && shaped_image(orig);
+            if unchecked {
+                self.drawn_warps += 1;
+                self.warn(WARPED_IMAGES);
+            }
+            let Some(copies_left) = self.copies_after(orig).filter(|_| !unchecked) else {
                 self.compare_back(charges);
                 return false;
             };
@@ -1728,11 +1735,12 @@ impl Writer<'_> {
     /// nor as written with a brush on its stroke. So too when some of the look's art, of the object or
     /// of its opacity mask's art is left out for a limit after that, or the images in the mask of an
     /// image with effects ([`live_effects_image`]) go past the limit on image data
-    /// ([`Styling::Cut`]): what was written is taken out again, with what it counted. An image with a
-    /// Warp or Transforms written as an image takes one of the reader's checks ([`Self::check_left`]),
-    /// and another object written leaves `copies_left` of those of Transform's copies
-    /// ([`Self::copies_after`]). A linked image with other effects than a Warp alone is itself bound to
-    /// its image variables, as a placed file ([`Self::image`]).
+    /// ([`Styling::Cut`]): what was written
+    /// is taken out again, with what it counted. An image with a Warp or Transforms written as an image
+    /// takes one of the reader's checks ([`Self::check_left`]), and an object written leaves
+    /// `copies_left` of those of Transform's copies ([`Self::copies_after`]). A linked image with other
+    /// effects than a Warp alone is itself bound to its image variables, as a placed file
+    /// ([`Self::image`]).
     fn styled_object(&mut self, n: &Node, orig: &Node, name: &str, typed: Option<&StyledType>, copies_left: crate::import::CopyChecks) -> Styling {
         let own = match &orig.kind {
             NodeKind::Path { path, .. } => super::object_count(path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
@@ -1755,7 +1763,7 @@ impl Writer<'_> {
         self.image_effects_written |= raster_effects_image(orig);
         self.image_shapes_written |= shaped;
         let mut own_bytes = 0;
-        let (image_left_out, shortfalls) = (self.image_left_out, self.shortfalls);
+        let (images, shortfalls) = ((self.image_left_out, self.image_effects_short), self.shortfalls);
         self.copies_left = copies_left;
         let start = self.body.len();
         let (state, gs, block_start, block_end) = (self.state, self.gs, self.block_start, self.block_end);
@@ -1863,8 +1871,8 @@ impl Writer<'_> {
             // Its opacity mask is left out when its art has no room.
             cut = self.art_left_out_since(charges);
         }
-        // The look and the image with effects itself had room ([`Self::check_left`]): what its opacity
-        // mask holds went past the limit, and there may be room for the mask without them.
+        // An image with effects had room beside its drawn look ([`Self::check_left`]): what its opacity
+        // mask holds went past the limit, and there may be room for the mask without the effects.
         let past = self.payload_bytes > super::images::max_image_data();
         cut |= past && live_effects_image(orig);
         self.bound_type = None;
@@ -1902,8 +1910,8 @@ impl Writer<'_> {
         if cut {
             // What has no room when it is written without its style is counted then.
             self.replaced_since(charges);
+            self.image_effects_back(orig, charges, images, shortfalls);
             self.image_effects_short |= crowded;
-            self.image_effects_back(orig, charges, image_left_out, shortfalls);
             return Styling::Cut;
         }
         self.forget_left_out(charges);
@@ -1916,13 +1924,18 @@ impl Writer<'_> {
     /// `orig`, cut short since `c` ([`Styling::Cut`]), is written again without its style. An image
     /// without its effects needs less room, so nothing is missing yet: art and images left out since
     /// then no longer count, and the warning about images goes. A definition written since stays, and has
-    /// all of its art. Not when one fell short, which may not be tried again. At `c`, `image_left_out` was
-    /// whether an image was left out, and `shortfalls` how often definitions fell short.
-    fn image_effects_back(&mut self, orig: &Node, c: super::Charges, image_left_out: bool, shortfalls: usize) {
+    /// all of its art, but an image in one may have had no room for its shadow. Not when one fell short,
+    /// which may not be tried again. At `c`, `image_left_out` was whether an image was left out,
+    /// `effects_short` whether Transforms and Warps took the room of another image's effects
+    /// ([`Self::image_effects_short`]), and `shortfalls` how often definitions fell short.
+    fn image_effects_back(&mut self, orig: &Node, c: super::Charges, (image_left_out, effects_short): (bool, bool), shortfalls: usize) {
         if !live_effects_image(orig) || self.shortfalls != shortfalls {
             return;
         }
         self.forget_left_out(c);
+        if self.definition_objects == c.kept_objects {
+            self.image_effects_short = effects_short;
+        }
         if !image_left_out {
             self.image_left_out = false;
             self.warnings.retain(|w| w != super::images::IMAGE_DATA);

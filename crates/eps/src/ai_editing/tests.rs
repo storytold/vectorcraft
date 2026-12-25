@@ -18905,87 +18905,79 @@ fn a_transformed_image_with_room_for_its_drawn_images_alone_is_those_images() {
     }
 }
 
-/// Paths above an image with a shadow are not left out for the two more objects the shadow takes: at
-/// an object limit that has no room for all of them, the image is written without its shadow.
+/// An image with a Transform keeps it when a second one, above it, is written moved for the image in
+/// its opacity mask: written once, the second one has room for its mask, and no image is missing. A
+/// small shadowed image in the mask then has room for its shadow too.
 #[test]
-fn a_shadowed_image_leaves_room_for_the_paths_above_it() {
-    let mut doc = photo_doc(|d| warped_photo(d, vec![drop_shadow()]));
-    for x in [10.0, 40.0] {
-        let n = square(&mut doc, Rect::new(x, 10.0, x + 20.0, 30.0), SKY);
-        put(&mut doc, n);
-    }
-    let all = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
-    for (fewer, styled) in [(0, true), (1, false), (2, false)] {
-        let out = export_within(&doc, &opts(), all - fewer).unwrap();
-        assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{fewer} fewer: {:?}", out.warnings);
-        assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), !styled, "{fewer} fewer: {:?}", out.warnings);
-        let (back, _) = crate::ai_alone(&out.program).unwrap();
-        let [photo, a, b] = back.layers[0].children().unwrap().as_slice() else { panic!("{fewer} fewer: {:#?}", lines(&back)) };
-        assert!(matches!(photo.kind, NodeKind::Image(_)), "{fewer} fewer: {photo:?}");
-        assert_eq!(photo.appearance.effects.len(), usize::from(styled), "{fewer} fewer: {photo:?}");
-        assert!(matches!((&a.kind, &b.kind), (NodeKind::Path { .. }, NodeKind::Path { .. })), "{fewer} fewer: {a:?} {b:?}");
+fn a_transformed_image_written_again_with_its_mask_leaves_the_others_their_transforms() {
+    let copy = SPECKLED_WHOLE - 2;
+    let moved = |d: &mut Document| {
+        let mut n = speckled_photo(d);
+        n.appearance.effects = vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))];
+        n
+    };
+    // The image in the mask, `None` for the image below, by its seed and its size, and its effects;
+    // then a limit with no room for the second image's mask beside its Transform.
+    for (what, inside, effects, short) in [
+        ("a copy", None, 0, 5 * copy - 1),
+        ("another image", Some((3, 64)), 0, 5 * copy - 1),
+        ("a small image with a shadow", Some((3, 16)), 1, 4 * copy),
+    ] {
+        let mut doc = photo_doc(moved);
+        let n = moved(&mut doc);
+        let mut art = match inside {
+            Some((seed, side)) => {
+                let blob = ImageBlob::png(seeded_png(seed, (side, side)));
+                image_node(&mut doc, blob, (side, side), Affine::new([2.0, 0.0, 0.0, 2.0, 20.0, 10.0]), None)
+            }
+            None => speckled_photo(&mut doc),
+        };
+        art.appearance.effects = vec![drop_shadow(); effects];
+        put(&mut doc, with_mask(n, art));
+        for (limit, fits) in [(5 * copy, true), (short, false)] {
+            let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
+            let (out, back) = (export_ai_editing(&doc, &opts()), read_back(&doc));
+            writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+            let warnings = out.unwrap().warnings;
+            assert!(!warnings.iter().any(|w| w == writer::EFFECTS || w == writer::IMAGE_DATA), "{what}, {limit}: {warnings:?}");
+            let art = back.layers[0].children().unwrap();
+            let kept: Vec<usize> = art.iter().map(|n| n.appearance.effects.len()).collect();
+            assert_eq!(kept, [1, usize::from(fits)], "{what}, {limit}: {:#?}", lines(&back));
+            let mask = art[1].extras().mask.as_ref().expect("the opacity mask");
+            let inside: Vec<usize> = images_under(&mask.art).iter().map(|n| n.appearance.effects.len()).collect();
+            assert_eq!(inside, [effects], "{what}, {limit}: {:?}", mask.art);
+        }
     }
 }
 
-/// Paths above an image with a Transform are not left out for the two more objects the live Transform
-/// takes: at an object limit that has no room for all of them, the image is written moved.
+/// The definition of a symbol in an image's opacity mask, which is written before the image where a
+/// symbol has type, takes its checks first: without one left for the image's Transform, the image is
+/// written moved, with a warning, and the envelope in the symbol opens live.
 #[test]
-fn a_transformed_image_leaves_room_for_the_paths_above_it() {
-    let mut doc = photo_doc(|d| warped_photo(d, vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))]));
-    for x in [10.0, 40.0] {
-        let n = square(&mut doc, Rect::new(x, 10.0, x + 20.0, 30.0), SKY);
-        put(&mut doc, n);
-    }
-    let all = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
-    for (fewer, styled) in [(0, true), (1, false), (2, false)] {
-        let out = export_within(&doc, &opts(), all - fewer).unwrap();
-        assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{fewer} fewer: {:?}", out.warnings);
-        assert_eq!(shown(&out.program).contains("1 (Anon 1) XW"), styled, "{fewer} fewer");
-        let (back, _) = crate::ai_alone(&out.program).unwrap();
-        let [photo, a, b] = back.layers[0].children().unwrap().as_slice() else { panic!("{fewer} fewer: {:#?}", lines(&back)) };
-        assert_eq!(images_under(photo).len(), 1, "{fewer} fewer: {photo:?}");
-        assert_eq!(photo.appearance.effects.len(), usize::from(styled), "{fewer} fewer: {photo:?}");
-        assert!(matches!((&a.kind, &b.kind), (NodeKind::Path { .. }, NodeKind::Path { .. })), "{fewer} fewer: {a:?} {b:?}");
-    }
-}
-
-/// Nor are a symbol no instance uses, a pattern only the Swatches panel holds and a brush, which are
-/// written after the layers.
-#[test]
-fn a_shadowed_image_leaves_room_for_the_panels() {
-    let ribbon = brush_library().remove(2);
-    for kind in ["symbol", "pattern", "brush"] {
-        let mut doc = photo_doc(|d| warped_photo(d, vec![drop_shadow()]));
-        let a = square(&mut doc, Rect::new(5.0, 5.0, 15.0, 15.0), SKY);
-        let b = square(&mut doc, Rect::new(20.0, 5.0, 30.0, 15.0), SKY);
-        match kind {
-            "symbol" => {
-                let art = group(&mut doc, vec![a, b], false);
-                doc.symbols.push(Symbol { dynamic: false, name: "Unused".into(), art: Arc::new(art) });
-            }
-            "pattern" => {
-                let tile = Rect::new(0.0, 0.0, 40.0, 20.0);
-                let def = vectorcraft_doc::PatternDef::new("Unused", vec![Arc::new(a), Arc::new(b)]);
-                doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..def });
-                let paint = Paint::Pattern { pattern: "Unused".into(), xf: Affine::IDENTITY };
-                swatches_plus(&mut doc, vec![Swatch { name: "Unused".into(), paint, global: false, spot: false }]);
-            }
-            _ => vectorcraft_brush::store(&mut doc, std::slice::from_ref(&ribbon)),
-        }
-        let all = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
-        for (fewer, styled) in [(0, true), (1, false), (2, false)] {
-            let out = export_within(&doc, &opts(), all - fewer).unwrap();
-            let what = format!("{kind}, {fewer} fewer: {:?}", out.warnings);
-            assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{what}");
-            assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), !styled, "{what}");
-            let (back, _) = crate::ai_alone(&out.program).unwrap();
-            let kept = match kind {
-                "symbol" => back.symbols.iter().any(|s| s.name == "Unused"),
-                "pattern" => back.pattern("Unused").is_some(),
-                _ => vectorcraft_brush::library(&back).iter().any(|b| b.name == ribbon.name),
-            };
-            assert!(kept, "{what}");
-        }
+fn a_symbol_in_a_transformed_images_mask_takes_its_check_first() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    for (left, live) in [(2, true), (1, false)] {
+        let mut doc = document_with_checks_left(left);
+        let words = label(&mut doc, 10.0, 40.0, "Words");
+        doc.symbols.push(Symbol { name: "Words".into(), art: Arc::new(words), dynamic: false });
+        let points = [(30.0, 10.0), (170.0, 0.0), (30.0, 90.0), (170.0, 90.0)].map(kurbo::Point::from).to_vec();
+        let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+        let bent = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
+        doc.symbols.push(Symbol { name: "Bent".into(), art: Arc::new(bent), dynamic: false });
+        let photo = warped_photo(&mut doc, vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))]);
+        let art = instance(&mut doc, "Bent", Affine::IDENTITY);
+        put(&mut doc, with_mask(photo, art));
+        let (p, warnings) = private_data(&doc, &opts()).unwrap();
+        assert_eq!(warnings.iter().any(|w| w == writer::WARPED_IMAGES), !live, "{left} left: {warnings:?}");
+        assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{left} left: {warnings:?}");
+        let (back, notes) = crate::ai_alone(&p.data).unwrap();
+        assert!(!notes.iter().any(|n| n.contains("drawn look") || n == crate::import::ENVELOPE_DRAWN), "{left} left: {notes:?}");
+        let photo = back.layers[0].children().unwrap().last().unwrap();
+        assert_eq!(photo.appearance.effects.len(), usize::from(live), "{left} left: {photo:?} {notes:?}");
+        let symbol = back.symbols.iter().find(|s| s.name == "Bent").expect("the symbol in the mask");
+        let mut envelopes = 0;
+        symbol.art.walk(&mut |n| envelopes += usize::from(matches!(n.kind, NodeKind::Envelope { .. })));
+        assert_eq!(envelopes, 1, "{left} left: {:?} {notes:?}", symbol.art);
     }
 }
 
@@ -19282,6 +19274,90 @@ fn transformed_images_past_the_readers_checks_are_written_as_their_drawn_look() 
     let live = art.iter().filter(|n| matches!(n.kind, NodeKind::Image(_)) && n.appearance.effects.len() == 1).count();
     assert_eq!(live, 1, "{notes:?}");
     assert!(!notes.iter().any(|n| n.contains("drawn look") || n == crate::import::ENVELOPE_DRAWN), "{notes:?}");
+}
+
+/// Paths above an image with a Transform are not left out for the two more objects the live Transform
+/// takes: at an object limit that has no room for all of them, the image is written moved.
+#[test]
+fn a_transformed_image_leaves_room_for_the_paths_above_it() {
+    let mut doc = photo_doc(|d| warped_photo(d, vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))]));
+    for x in [10.0, 40.0] {
+        let n = square(&mut doc, Rect::new(x, 10.0, x + 20.0, 30.0), SKY);
+        put(&mut doc, n);
+    }
+    let all = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    for (fewer, styled) in [(0, true), (1, false), (2, false)] {
+        let out = export_within(&doc, &opts(), all - fewer).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{fewer} fewer: {:?}", out.warnings);
+        assert_eq!(shown(&out.program).contains("1 (Anon 1) XW"), styled, "{fewer} fewer");
+        let (back, _) = crate::ai_alone(&out.program).unwrap();
+        let [photo, a, b] = back.layers[0].children().unwrap().as_slice() else { panic!("{fewer} fewer: {:#?}", lines(&back)) };
+        assert_eq!(images_under(photo).len(), 1, "{fewer} fewer: {photo:?}");
+        assert_eq!(photo.appearance.effects.len(), usize::from(styled), "{fewer} fewer: {photo:?}");
+        assert!(matches!((&a.kind, &b.kind), (NodeKind::Path { .. }, NodeKind::Path { .. })), "{fewer} fewer: {a:?} {b:?}");
+    }
+}
+
+/// Paths above an image with a shadow are not left out for the two more objects the shadow takes: at
+/// an object limit that has no room for all of them, the image is written without its shadow.
+#[test]
+fn a_shadowed_image_leaves_room_for_the_paths_above_it() {
+    let mut doc = photo_doc(|d| warped_photo(d, vec![drop_shadow()]));
+    for x in [10.0, 40.0] {
+        let n = square(&mut doc, Rect::new(x, 10.0, x + 20.0, 30.0), SKY);
+        put(&mut doc, n);
+    }
+    let all = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    for (fewer, styled) in [(0, true), (1, false), (2, false)] {
+        let out = export_within(&doc, &opts(), all - fewer).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{fewer} fewer: {:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), !styled, "{fewer} fewer: {:?}", out.warnings);
+        let (back, _) = crate::ai_alone(&out.program).unwrap();
+        let [photo, a, b] = back.layers[0].children().unwrap().as_slice() else { panic!("{fewer} fewer: {:#?}", lines(&back)) };
+        assert!(matches!(photo.kind, NodeKind::Image(_)), "{fewer} fewer: {photo:?}");
+        assert_eq!(photo.appearance.effects.len(), usize::from(styled), "{fewer} fewer: {photo:?}");
+        assert!(matches!((&a.kind, &b.kind), (NodeKind::Path { .. }, NodeKind::Path { .. })), "{fewer} fewer: {a:?} {b:?}");
+    }
+}
+
+/// Nor are a symbol no instance uses, a pattern only the Swatches panel holds and a brush, which are
+/// written after the layers.
+#[test]
+fn a_shadowed_image_leaves_room_for_the_panels() {
+    let ribbon = brush_library().remove(2);
+    for kind in ["symbol", "pattern", "brush"] {
+        let mut doc = photo_doc(|d| warped_photo(d, vec![drop_shadow()]));
+        let a = square(&mut doc, Rect::new(5.0, 5.0, 15.0, 15.0), SKY);
+        let b = square(&mut doc, Rect::new(20.0, 5.0, 30.0, 15.0), SKY);
+        match kind {
+            "symbol" => {
+                let art = group(&mut doc, vec![a, b], false);
+                doc.symbols.push(Symbol { dynamic: false, name: "Unused".into(), art: Arc::new(art) });
+            }
+            "pattern" => {
+                let tile = Rect::new(0.0, 0.0, 40.0, 20.0);
+                let def = vectorcraft_doc::PatternDef::new("Unused", vec![Arc::new(a), Arc::new(b)]);
+                doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..def });
+                let paint = Paint::Pattern { pattern: "Unused".into(), xf: Affine::IDENTITY };
+                swatches_plus(&mut doc, vec![Swatch { name: "Unused".into(), paint, global: false, spot: false }]);
+            }
+            _ => vectorcraft_brush::store(&mut doc, std::slice::from_ref(&ribbon)),
+        }
+        let all = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+        for (fewer, styled) in [(0, true), (1, false), (2, false)] {
+            let out = export_within(&doc, &opts(), all - fewer).unwrap();
+            let what = format!("{kind}, {fewer} fewer: {:?}", out.warnings);
+            assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{what}");
+            assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), !styled, "{what}");
+            let (back, _) = crate::ai_alone(&out.program).unwrap();
+            let kept = match kind {
+                "symbol" => back.symbols.iter().any(|s| s.name == "Unused"),
+                "pattern" => back.pattern("Unused").is_some(),
+                _ => vectorcraft_brush::library(&back).iter().any(|b| b.name == ribbon.name),
+            };
+            assert!(kept, "{what}");
+        }
+    }
 }
 
 /// An image with a shadow and an opacity mask keeps all of the mask, and loses the shadow, at an

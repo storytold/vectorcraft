@@ -256,11 +256,11 @@ private editing data. VectorCraft:
   before Transforms that scale the width and the height by the same percentage or have Transform Objects off. A Gaussian
   Blur together with a shadow or a glow, or listed before a Feather, a Warp, any other Transform, one that makes copies
   of an image with a linked opacity mask, or Transforms that scale it past the largest radius (1000 pt), is left out with
-  the image's other effects, and so is a Gaussian Blur in linear light. So are the effects of an image in a graph that
-  stays live, of one written in CMYK or an ink with transparent pixels, of one that the object limit has room for only
-  without them, its opacity mask included, and of one whose pixels don't fit within the 512 MB limit in its drawn look and
-  once more; where other images don't fit within that limit, or other art, a symbol, a pattern or a brush doesn't fit
-  within the object limit, all images are written without these effects, those with Transforms or a Warp first. Other objects with
+  the image's other effects, and so is a Gaussian Blur in linear light. So are the effects of an image in a graph that stays live, of one written in CMYK or an
+  ink with transparent pixels, of one that the object limit has room for only without them, its opacity mask included, and of
+  one whose pixels don't fit within the 512 MB limit in its drawn look and once more; where other images don't fit within that
+  limit, or other art, a symbol, a pattern or a brush doesn't fit within the object limit, all images are written without
+  these effects, those with Transforms or a Warp first. Other objects with
   live effects are written as their vector art with their geometry effects applied, and their other effects, such as
   Drop Shadow, the glows and Feather, are left out with a warning. A path, compound path, group or type object linked to a graphic style names it when it has the style's
   appearance and the style is written; other links to graphic styles, those on a styled group's members and those of

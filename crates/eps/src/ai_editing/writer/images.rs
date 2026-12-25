@@ -450,10 +450,14 @@ impl Writer<'_> {
         doc.image_blob(im).and_then(|b| self.samples(b)).is_some()
     }
 
-    /// Whether linked image `im` is written as a placed file where the art is now, outside a styled
-    /// object's copy ([`Self::image`]).
+    /// Whether a linked image is written as a placed file where the art is being written ([`Self::image`]).
+    pub(super) fn places_links(&self) -> bool {
+        self.version.number().is_none() && (self.hidden == 0 || self.styled_copy) && !self.in_symbol
+    }
+
+    /// Whether image `im` is linked and written as a placed file where the art is being written.
     pub(super) fn image_placed(&self, im: &ImageObject) -> bool {
-        im.link.is_some() && self.version.number().is_none() && self.hidden == 0 && !self.in_symbol
+        im.link.is_some() && self.places_links()
     }
 
     /// The bytes of one copy of image `im` of node `n`, as [`Self::image`] writes it, when the image
@@ -472,11 +476,6 @@ impl Writer<'_> {
             return None;
         }
         Some(if placed { preview_bytes(samples) } else { samples.raster_bytes(samples.width, samples.height) })
-    }
-
-    /// Whether a linked image is written as a placed file where the art is being written ([`Self::image`]).
-    pub(super) fn places_links(&self) -> bool {
-        self.version.number().is_none() && (self.hidden == 0 || self.styled_copy) && !self.in_symbol
     }
 
     /// Image object `im` of node `n`, of transparency `xy`: embedded, a raster ([`Self::raster`]); linked, a

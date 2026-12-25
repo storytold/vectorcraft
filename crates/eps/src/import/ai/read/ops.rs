@@ -1041,21 +1041,22 @@ impl<'a> Reader<'a> {
         });
         // An image with a Warp or Transforms is the object only where it draws with them as its
         // drawn look, with the last copy of a Transform showing, and while the import has a check
-        // left for it; otherwise its drawn look stays. Neither side of the comparison has the image's
-        // opacity mask or its shadows, glows, feathers and blurs, which the look doesn't hold;
-        // `image_look`'s `blurs_follow` tells whether a blur before a Transform draws in the file's
-        // order. Transforms don't move an opacity mask, so an image whose own alpha channel became
-        // one keeps its look with them. A stroke with dashes aligned to corners and path ends, whose
-        // fitting is VectorCraft's own, is compared with its drawn look too, within checks of its own
+        // left for it; otherwise its drawn look stays. Neither side of the comparison has the
+        // image's opacity mask or its shadows, glows, feathers and blurs, which the look doesn't
+        // hold; `image_look`'s `blurs_follow` tells whether a blur before a Transform draws in the
+        // file's order. Transforms don't move an opacity mask, so an image whose own alpha channel
+        // became one keeps its look with them. A stroke with
+        // dashes aligned to corners and path ends, whose fitting is VectorCraft's own, is compared
+        // with its drawn look too, within checks of its own
         // ([`crate::import::ai::MAX_DASH_CHECKS`]) and without weighing the page: the envelopes'
-        // checks and share of the page check stay theirs alone. Type with such dashes waits over its
-        // drawn look until it is laid out
+        // checks and share of the page check stay theirs alone. Type with such dashes waits over
+        // its drawn look until it is laid out
         // ([`crate::import::ai::envelope::WarpedType::settle_dashed`]). A stroke with one centered
         // width array, whose widths between its points are VectorCraft's own, takes one of the same
         // checks, where the comparison is fine enough to show its widths ([`varied_stroke`]). An
-        // object other than type or an image whose Transform makes copies is checked the same way,
-        // within [`crate::import::ai::CopyChecks`]; with such a stroke, it takes a check of each kind
-        // for its one comparison.
+        // object other than type or an image whose Transform makes copies is checked the same way, within
+        // [`crate::import::ai::CopyChecks`]; with such a stroke, it takes a check of each kind for its
+        // one comparison.
         let mut dashed = None;
         let appearance = match appearance {
             Some(ap) if aligns_dashes(&ap) && slot_of(object.name.as_deref()).is_some() => {
@@ -1821,8 +1822,8 @@ fn image_shapes(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool 
 }
 
 /// Does `object` with `appearance` (an image's Warp or Transforms, a stroke with dashes aligned to
-/// corners or one centered width array, a Transform that makes copies, or the effects of a group with
-/// drawn looks put back in it) draw as `look`, its drawn look, compared over all that it draws,
+/// corners or one centered width array, a Transform that makes copies, or the effects of a group
+/// with drawn looks put back in it) draw as `look`, its drawn look, compared over all that it draws,
 /// effects included ([`crate::import::ai::envelope::warped_alike`], or for copies
 /// [`crate::import::ai::envelope::copied_alike`], which compares with no page), on `layer`, a layer
 /// id no other node has? Both are drawn shown, opaque and in the Normal mode; a hidden look and its

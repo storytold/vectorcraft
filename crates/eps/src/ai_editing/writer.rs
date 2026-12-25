@@ -1003,31 +1003,31 @@ impl<'a> Writer<'a> {
     }
 
     /// The images that may keep their effects when the data is written again, fewer than now
-    /// ([`Self::image_effects`]): data that holds images with effects twice or more left an image
-    /// out for the limit on image data, went past it with the first copies of other images or left art
-    /// out for the object limit ([`Self::objects_crowded`]), and without those effects the limits may
-    /// have room for more. Transforms and Warps are given up first, also where they left no room for
-    /// the shadows, glows, feathers and blurs of another image. `None` when nothing was cut, or no
-    /// image has effects to give up.
-    pub(super) fn image_effects_cut(&self) -> Option<ImageEffects> {
-        let cut = self.image_left_out || self.payload_bytes > images::max_image_data() || self.objects_crowded();
-        if self.image_shapes_written && self.image_effects_short {
+    /// ([`Self::image_effects`]): Transforms and Warps are given up before the shadows, glows, feathers
+    /// and blurs of images without them. `None` when no image was written with effects.
+    fn fewer_image_effects(&self) -> Option<ImageEffects> {
+        if self.image_shapes_written {
             return Some(ImageEffects::Raster);
         }
-        self.fewer_image_effects(cut)
+        self.image_effects_written.then_some(ImageEffects::None)
     }
 
-    /// [`Self::image_effects_cut`] once all the definitions are written, also where one of them is
-    /// missing from its panel ([`Self::panels_crowded`]).
-    pub(super) fn image_effects_cut_panels(&self) -> Option<ImageEffects> {
-        self.image_effects_cut().or_else(|| self.fewer_image_effects(self.panels_crowded()))
+    /// [`Self::fewer_image_effects`] when data that holds images with effects twice or more left an
+    /// image out for the limit on image data, or went past it with the first copies of other images:
+    /// without those effects the limit may have room for every image. So too where Transforms and Warps
+    /// left no room for the shadows, glows, feathers and blurs of another image.
+    pub(super) fn image_effects_cut(&self) -> Option<ImageEffects> {
+        let cut = self.image_left_out || self.payload_bytes > images::max_image_data();
+        let short = self.image_shapes_written && self.image_effects_short;
+        self.fewer_image_effects().filter(|_| cut || short)
     }
 
-    /// The images that may keep their effects when something was `cut` and there are effects to give
-    /// up: without the Transforms and Warps written now, else without any.
-    fn fewer_image_effects(&self, cut: bool) -> Option<ImageEffects> {
-        let written = self.image_shapes_written || self.image_effects_written;
-        (cut && written).then_some(if self.image_shapes_written { ImageEffects::Raster } else { ImageEffects::None })
+    /// [`Self::fewer_image_effects`] when data that holds images with effects, which take two more
+    /// objects each, left art out for the object limit with nothing else written in its place
+    /// ([`Self::replaced`]): there is room for more of it without those effects. Art left out for the
+    /// anchors of copies alone ([`Self::missing_anchors`]) doesn't count.
+    pub(super) fn image_effects_crowd(&self) -> Option<ImageEffects> {
+        self.fewer_image_effects().filter(|_| self.left_out.saturating_sub(self.replaced) > self.missing_anchors)
     }
 
     /// Whether `more` would fit within the limits if the images with Transforms or a Warp written so far
@@ -1044,21 +1044,13 @@ impl<'a> Writer<'a> {
         ImageRoom { objects, bytes: self.image_bytes_left_out - c.image_bytes_left_out }
     }
 
-    /// Whether art was left out for the object limit with nothing else written in its place
-    /// ([`Self::replaced`]): there is room for more of it without the effects of images, which take
-    /// two more objects each. Art left out for the anchors of copies alone ([`Self::missing_anchors`])
-    /// doesn't count.
-    fn objects_crowded(&self) -> bool {
-        self.left_out.saturating_sub(self.replaced) > self.missing_anchors
-    }
-
-    /// [`Self::objects_crowded`] for the definitions, once all of them are written: whether a
+    /// [`Self::image_effects_crowd`] for the definitions, once all of them are written: whether a
     /// symbol, pattern or brush is missing from its panel for the object limit. Art that uses it is
     /// written another way, but nothing stands in the panel for it.
-    fn panels_crowded(&self) -> bool {
+    pub(super) fn image_effects_crowd_panels(&self) -> Option<ImageEffects> {
         let symbols = self.short_symbols.iter().any(|(name, short)| short.lacked_objects() && !self.defined_symbols.contains(name));
         let patterns = self.short_patterns.iter().any(|(name, short)| short.lacked_objects() && self.patterns.written_name(name).is_none());
-        symbols || patterns || self.brush_set.lacked_objects
+        self.fewer_image_effects().filter(|_| symbols || patterns || self.brush_set.lacked_objects)
     }
 
     /// Whether art was left out for a limit ([`Self::left_out`]) since `c`.

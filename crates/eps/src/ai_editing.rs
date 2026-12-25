@@ -513,9 +513,9 @@ fn export_held(
 }
 
 /// Bake and write the editing data, retrying with type outlined if needed, and with the effects of
-/// fewer images (`image_effects`) where an image was left out for the limit on image data or other
-/// art for the object limit ([`Writer::image_effects_cut`]), or a panel's symbol, pattern or brush
-/// ([`Writer::image_effects_cut_panels`]).
+/// fewer images (`image_effects`) where an image was left out for the limit on image data
+/// ([`Writer::image_effects_cut`]), or other art or a panel's symbol, pattern or brush for the object
+/// limit ([`Writer::image_effects_crowd`], [`Writer::image_effects_crowd_panels`]).
 fn export_held_inner(
     source: &Document,
     o: &AiEditingOptions,
@@ -641,7 +641,7 @@ fn export_held_inner(
     }
     w.mask_canvas_scale = 1.0;
     // Each retry lets go of this pass's image data before it writes its own.
-    if let Some(fewer) = w.image_effects_cut() {
+    if let Some(fewer) = w.image_effects_cut().or_else(|| w.image_effects_crowd()) {
         drop(w);
         return export_held_inner(source, o, max_objects, (keep_wraps, fewer), eps_page);
     }
@@ -656,7 +656,7 @@ fn export_held_inner(
     // The palette first: its gradient and pattern swatches add definitions.
     let mut palette = String::new();
     w.palette(&mut palette);
-    if let Some(fewer) = w.image_effects_cut_panels() {
+    if let Some(fewer) = w.image_effects_cut().or_else(|| w.image_effects_crowd()).or_else(|| w.image_effects_crowd_panels()) {
         drop(w);
         return export_held_inner(source, o, max_objects, (keep_wraps, fewer), eps_page);
     }
