@@ -11803,6 +11803,28 @@ fn styled_objects_in_a_hidden_group_leave_no_area_out() {
     }
 }
 
+/// A group's opacity follows its end, after the objects in it are read with their art style: at 0% the
+/// areas they leave out of the comparison with the page, each by its object's id in the document, are
+/// those of objects that draw nothing, and so is a linked image's placeholder there.
+#[test]
+fn objects_in_a_group_at_0_percent_opacity_draw_nothing() {
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let grouped = format!("0 Ae\nu\n{square}U\n{}1 (Shadow) XW\n", on_hidden_lines(&format!("0 Ae\nu\n{square}U\n")));
+    let image = raster7("(a.tif) 0 XG\n", "[ 1 0 0 1 0 0 ]", (2, 2), "XF", "");
+    let art_of = styled_instance("Shadow", true) + &styled_square("Shadow") + &grouped + &image;
+    for (opacity, drawn) in [("0", 0), ("0.5", 5)] {
+        let body = layer(&format!("0 Ae\nu\n{art_of}U\n0 {opacity} 0 2 0 Xy\n0 0 Xd\n6 () XW\n"));
+        let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &body));
+        let areas = r.restyled.iter().chain(&r.placeholders).map(|(id, _)| *id);
+        let ids: Vec<_> = areas.chain(r.restyled_instances.iter().copied()).collect();
+        assert_eq!((r.restyled.len(), r.placeholders.len(), r.restyled_instances.len()), (3, 1, 1), "{opacity}");
+        assert!(ids.iter().all(|id| r.doc.node(*id).is_some()), "{opacity}: {ids:?}");
+        let undrawn = undrawn(&r.doc);
+        assert_eq!(ids.iter().filter(|id| !undrawn.contains(id)).count(), drawn, "{opacity}");
+    }
+}
+
 /// The filter of a Gaussian Blur of `radius` points in a file of 72 pixels per inch.
 fn gaussian_blur(radius: f64) -> String {
     format!(
@@ -14472,6 +14494,23 @@ fn warped_type_doc(n: usize) -> (Document, Vec<super::envelope::WarpedLook>) {
     }
     doc.layers = vec![Arc::new(layer)];
     (doc, looks)
+}
+
+/// Warped type at 0% opacity left no box out of the comparison with the page: when its look takes its
+/// place, an equal box of an object that draws stays left out.
+#[test]
+fn transparent_warped_type_keeps_the_box_of_another_object() {
+    let left_out = Rect::new(1.0, 2.0, 3.0, 4.0);
+    for (opacity, boxes) in [(1.0, 0), (0.0, 1)] {
+        let (mut doc, mut looks) = warped_type_doc(2);
+        looks.remove(0);
+        looks[0].left_out = Some(left_out);
+        doc.node_mut(looks[0].slot).unwrap().opacity = opacity;
+        let warped = super::envelope::WarpedType { looks, checks: 0, ..Default::default() };
+        let mut restyled = vec![left_out];
+        assert_eq!(warped.settle(&mut doc, Some, &Default::default(), &mut restyled), 1, "{opacity}");
+        assert_eq!(restyled.len(), boxes, "{opacity}");
+    }
 }
 
 /// Warped text objects share the import's budget of checks. One past it keeps its drawn art with its

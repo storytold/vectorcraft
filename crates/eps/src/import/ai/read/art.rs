@@ -1075,7 +1075,8 @@ impl<'a> Reader<'a> {
         // A PostScript page doesn't draw the placeholder: there its pixels are left out of the
         // comparisons with the page.
         if !hidden && !self.gs.hidden && self.shown() {
-            self.placeholders.push(xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(w), f64::from(h))));
+            let image = NodeId(self.doc.peek_next_id());
+            self.placeholders.push((image, xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(w), f64::from(h)))));
         }
         let im = ImageObject { key, width: w, height: h, xf, link: Some(LinkInfo::new(path)), placement: Default::default(), pixels: None };
         // A 1-bit image mask (ImageMask 1) keeps the color that colorizes it once its file is relinked.

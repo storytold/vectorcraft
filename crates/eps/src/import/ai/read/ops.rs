@@ -1076,7 +1076,7 @@ impl<'a> Reader<'a> {
             let look_shows = containers_show && !hidden && look.visible;
             let left_out = look.visual_bounds().filter(|_| look_shows && object.visible);
             if let Some(b) = left_out {
-                self.restyled.push(b);
+                self.restyled.push((object.id, b));
             }
             note_instance(&mut self.restyled_instances, &object, look_shows);
             // Warped type is checked against its look once it is laid out. The look stands in for

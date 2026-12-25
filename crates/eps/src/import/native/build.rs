@@ -343,19 +343,27 @@ fn page_scale_alone(structure: &Structure, pages: &[(f64, f64)], unit: f64) -> O
 
 /// The areas left out of the comparisons with `page`: the `restyled` looks', and on a PostScript
 /// page, which draws nothing for them, the linked images' `placeholders`. A PDF part draws those
-/// images' pixels, which the placeholders don't match.
-fn left_out_of_comparisons(page: Page, mut restyled: Vec<Rect>, placeholders: Vec<Rect>) -> Vec<Rect> {
+/// images' pixels, which the placeholders don't match. Each area goes with its object in `doc`: one
+/// that draws nothing on the page ([`ai::undrawn`]) leaves no area out.
+fn left_out_of_comparisons(page: Page, doc: &Document, mut restyled: Vec<(NodeId, Rect)>, placeholders: Vec<(NodeId, Rect)>) -> Vec<Rect> {
     if page.of_art() {
         restyled.extend(placeholders);
     }
-    restyled
+    if restyled.is_empty() {
+        return vec![];
+    }
+    let undrawn = ai::undrawn(doc);
+    restyled.into_iter().filter(|(id, _)| !undrawn.contains(id)).map(|(_, area)| area).collect()
 }
 
-/// The boxes of `doc`'s symbol instances `ids` that show, measured by their symbols' art. An instance
-/// in a hidden layer or group draws nothing on the page, and has none.
+/// The boxes of `doc`'s symbol instances `ids`, measured by their symbols' art. An instance that draws
+/// nothing on the page ([`ai::undrawn`]) has none.
 fn instance_boxes(doc: &Document, ids: &[NodeId]) -> Vec<Rect> {
-    let symbols = doc.symbol_boxes();
-    ids.iter().filter(|id| doc.is_visible(**id)).filter_map(|id| doc.node(*id)?.visual_bounds_with(&symbols)).collect()
+    if ids.is_empty() {
+        return vec![];
+    }
+    let (symbols, undrawn) = (doc.symbol_boxes(), ai::undrawn(doc));
+    ids.iter().filter(|id| !undrawn.contains(id)).filter_map(|id| doc.node(*id)?.visual_bounds_with(&symbols)).collect()
 }
 
 /// A single PDF page capped at the format's 14,400-unit limit, without user-space scaling.
@@ -546,7 +554,7 @@ pub(super) fn build_weighing(
         mut warnings,
     } = *structure;
     *page_inks |= mixed_inks;
-    let mut restyled = left_out_of_comparisons(page, restyled, placeholders);
+    let mut restyled = left_out_of_comparisons(page, &doc, restyled, placeholders);
     // Editing data in the units of the page's user space ([`in_units`]), or at its declared large
     // canvas scale ([`page_scale`]), is compared with the page scaled down to those units, and the
     // document read from it is scaled up by `unit`.
@@ -4137,7 +4145,9 @@ mod candidate_tests {
 
     /// The boxes left out of the comparison for symbol instances read with their art style are those
     /// of the art their symbols draw where they place it; an id the document lost has none, and
-    /// neither has an instance in a hidden group or layer.
+    /// neither has an instance in a hidden group or layer, or in one at 0% opacity. In a knockout group,
+    /// art at 0% opacity still hides what is below it, and keeps its box. The looks of other objects and
+    /// linked images' placeholders are left out as instances are.
     #[test]
     fn an_instances_box_is_its_symbols_art_placed() {
         let mut doc = Document::new(100.0, 100.0);
@@ -4156,11 +4166,25 @@ mod candidate_tests {
         let (layer, inner, group) = (doc.layers[0].id, doc.alloc_id(), doc.alloc_id());
         let instance = Node::new(inner, NodeKind::SymbolInstance { symbol: "Box".into(), xf });
         doc.insert(Some(layer), 0, Node::group(group, vec![Arc::new(instance)])).unwrap();
-        assert_eq!(super::instance_boxes(&doc, &[id, inner]).len(), 2);
+        // How many boxes the instances have, and how many areas as many looks and placeholders leave out
+        // on the art's page and on an artboard, whose page has the images' pixels.
+        let left_out = |doc: &Document| {
+            let areas = || vec![(id, b), (inner, b)];
+            let on = |page| super::left_out_of_comparisons(page, doc, areas(), areas()).len();
+            (super::instance_boxes(doc, &[id, inner]).len(), on(Page::Art), on(Page::Artboard))
+        };
+        assert_eq!(left_out(&doc), (2, 4, 2));
         doc.node_mut(group).unwrap().visible = false;
-        assert_eq!(super::instance_boxes(&doc, &[id, inner]).len(), 1);
-        doc.node_mut(layer).unwrap().visible = false;
-        assert!(super::instance_boxes(&doc, &[id, inner]).is_empty());
+        assert_eq!(left_out(&doc), (1, 2, 1));
+        // GUARDS: a group at 0% opacity left the boxes of what is in it out of the comparison.
+        (doc.node_mut(group).unwrap().visible, doc.node_mut(group).unwrap().opacity) = (true, 0.0);
+        assert_eq!(left_out(&doc), (1, 2, 1));
+        doc.node_mut(layer).unwrap().knockout = vectorcraft_doc::Knockout::On;
+        assert_eq!(left_out(&doc), (2, 4, 2));
+        doc.node_mut(layer).unwrap().opacity = 0.0;
+        assert_eq!(left_out(&doc), (0, 0, 0));
+        (doc.node_mut(layer).unwrap().opacity, doc.node_mut(layer).unwrap().visible) = (1.0, false);
+        assert_eq!(left_out(&doc), (0, 0, 0));
     }
 
     /// Symbols drawn ten times as large keep every instance where and as large as it was (on a layer,

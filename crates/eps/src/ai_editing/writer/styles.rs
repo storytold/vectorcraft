@@ -1370,7 +1370,11 @@ impl Writer<'_> {
         // would leave its art less room.
         let baked = !matches!(n.kind, NodeKind::SymbolInstance { .. });
         if baked && kept < STYLED_INSTANCE {
-            self.warn(super::OBJECT_LIMIT);
+            // The warning is for the style that the limit costs it: none is lost where it is written as
+            // its art with any room.
+            if self.instance_with_room(orig, symbol, xf) {
+                self.warn(super::OBJECT_LIMIT);
+            }
             return None;
         }
         let mut live = self.live_instance_beside(kept, orig, symbol, xf);
