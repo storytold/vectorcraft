@@ -332,6 +332,13 @@ fn defaults_of(id: &str) -> Map<String, Value> {
     vectorcraft_effects::default_params(id).and_then(|v| v.as_object().cloned()).unwrap_or_default()
 }
 
+/// The values that applying effect `id` with `recorded` params uses, as its dialog's rows show them: `recorded` over the
+/// effect's defaults.
+pub(super) fn step_values(app: &VectorcraftApp, id: &str, recorded: Map<String, Value>) -> Map<String, Value> {
+    let values = vectorcraft_effects::merged_params(id, &Value::Object(recorded));
+    normalized(app, id, values.as_object().cloned().unwrap_or_default(), true)
+}
+
 /// `values` as the dialog's rows show them: in the effect's current form, a Pathfinder effect's
 /// options filled in, Duotone's tones padded, Radial Blur's centre within its bounds and Rasterize's
 /// resolution as its preset.

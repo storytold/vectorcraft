@@ -55,10 +55,10 @@ use crate::group::has_own_paint;
 use crate::reshape::{geometry_effects, leaf_geometry};
 use crate::stroke;
 use crate::{
-    GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_with, crop_marks_art, evaluate_container, expanded_live_group,
-    has_adjustment, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry, has_pathfinder, has_revolve,
-    has_solid, has_transform_art, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints, raster_effects_of, rasterize_stage,
-    reshape, revolve_art_in, solid_art_in, stage_maps, staged_effects,
+    GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_carrying, apply_geometry_with, crop_marks_art, evaluate_container,
+    expanded_live_group, has_adjustment, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry,
+    has_pathfinder, has_revolve, has_solid, has_transform_art, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints,
+    raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, stage_maps, staged_effects,
 };
 
 /// Most symbol instances in one object whose art [`Drawn`] measures with geometry or 3D effects
@@ -282,6 +282,33 @@ pub fn laid_out_ink(layout: &vectorcraft_text::TextLayout, t: &vectorcraft_doc::
     vectorcraft_text::decorations(layout, vectorcraft_text::FontDb::global(), t)
         .into_iter()
         .fold(layout.ink_bounds(), |acc, (_, bar)| union_opt(acc, Some(bar.bounding_box())))
+}
+
+/// What [`laid_out_ink`] measures for type `t` as smaller boxes with blank canvas between them
+/// ([`vectorcraft_text::TextLayout::ink_boxes`], and one for each bar), each letter and bar grown by
+/// the stroke or the outward contour fill of its characters, for clicks and marquees on the letters
+/// outside its frame or off its path. The boxes of the last type asked for on this thread are kept:
+/// the pointer asks for the same type at each move over its letters.
+pub fn letter_boxes(t: &vectorcraft_doc::TextObject) -> Vec<Rect> {
+    thread_local! {
+        static LAST: RefCell<Option<(u64, vectorcraft_doc::TextObject, Vec<Rect>)>> = const { RefCell::new(None) };
+    }
+    let inputs = vectorcraft_text::layout_inputs();
+    let kept = LAST.with_borrow(|last| last.as_ref().filter(|(i, text, _)| *i == inputs && text == t).map(|(_, _, boxes)| boxes.clone()));
+    if let Some(boxes) = kept {
+        return boxes;
+    }
+    let db = vectorcraft_text::FontDb::global();
+    let layout = vectorcraft_text::shared_layout(t).unwrap_or_else(|| Arc::new(vectorcraft_text::layout(db, t)));
+    let paint = |run: usize| t.runs.get(run).map_or(0.0, |r| r.style.stroke_outset().max(r.style.fill.contour_outset()));
+    let mut boxes = layout.ink_boxes(paint);
+    let bars = vectorcraft_text::decorations(&layout, db, t);
+    boxes.extend(bars.into_iter().map(|(run, bar)| bar.bounding_box().inflate(paint(run), paint(run))));
+    // Boxes measured while the fonts changed, as when the layout loads one, are not kept.
+    if vectorcraft_text::layout_inputs() == inputs {
+        LAST.set(Some((inputs, t.clone(), boxes.clone())));
+    }
+    boxes
 }
 
 /// The visual bounds of `n` as drawn after geometry effects, 3D projection and stroke trimming.
@@ -857,6 +884,9 @@ struct Drawn<'s, 'd> {
     /// What the art of a symbol paints, with the instance and the frame at the origin
     /// ([`Self::measure_symbol_art`]).
     symbol_paint: RefCell<HashMap<SymbolPaintKey, SymbolPaint>>,
+    /// The [`Self::member_extent`] of each instance in the symbol art being measured, by all of its
+    /// values: art with hidden members is measured twice ([`Self::symbol_art_extent`]).
+    nested_extents: RefCell<HashMap<String, Option<Rect>>>,
     instances: Cell<InstanceCount>,
     /// Whether an instance was refused because none were left.
     ran_out: Cell<bool>,
@@ -873,6 +903,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             symbols,
             symbol_checks: RefCell::default(),
             symbol_paint: RefCell::default(),
+            nested_extents: RefCell::default(),
             instances: Cell::new(InstanceCount::FULL),
             ran_out: Cell::new(false),
             in_symbol_art: Cell::new(false),
@@ -1090,6 +1121,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 let outer = self.in_symbol_art.replace(true);
                 let bounds = self.symbol_art_extent(n, &art);
                 self.in_symbol_art.set(outer);
+                if !outer {
+                    self.nested_extents.borrow_mut().clear();
+                }
                 return Some(Painted { bounds, raster: true });
             }
             let measure = |c: &Node| self.bounds_in(c, a);
@@ -1172,11 +1206,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// [`Self::raster_extent`] of symbol instance `n`, which places `art` ([`Self::raster_art`]).
     /// The renderer grows the box of the art on every side by the farthest reach of the effects in
     /// it. The box of art stretched through 9-slice guides can be larger than the art. Without
-    /// geometry effects on the instance it finds that reach in the symbol's art, scaled and turned
-    /// whole without 9-slice guides or the instance's paint overrides, and it multiplies the reach
-    /// by the instance's art stroke scale when that is above 1. Art that takes the effects of the
-    /// instance's fill or stroke is grown from the box with those effects, and then by the raster
-    /// effects of that fill or stroke again.
+    /// geometry effects on the instance it finds that reach in the symbol's art with the instance's
+    /// paint overrides, scaled and turned whole without 9-slice guides, past the box of the art as the
+    /// symbol has it and of the art with the overrides, with and without the hidden members of the art
+    /// ([`vectorcraft_doc::symbol_overrides::reach_past_art`]), and it multiplies the reach by the
+    /// instance's art stroke scale when that is above 1. Art that takes the effects of the instance's
+    /// fill or stroke is grown from the box with those effects, and then by the raster effects of that
+    /// fill or stroke again.
     fn symbol_art_extent(&self, n: &Node, art: &Node) -> Option<Rect> {
         let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
         if self.projects(n) {
@@ -1184,9 +1220,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let rows = has_item_geometry(n) || has_instance_row_raster(n);
         if !rows && geometry_effects(n).is_empty() && n.projection().is_none() {
-            let mut source = self.symbols.measure_art(symbol, |art| Node::clone(art))?;
-            source.transform(*xf, false);
-            let reach = self.member_extent(&source).zip(source.visual_bounds_with(self.symbols)).map_or(0.0, |(e, b)| farthest_side(e, b));
+            let source = self.symbols.measure_art(symbol, Arc::clone)?;
+            let past = |shown: &Node, boxes: &[&Node]| {
+                let Some(extent) = self.member_extent(shown) else { return 0.0 };
+                boxes.iter().filter_map(|n| n.visual_bounds_with(self.symbols)).map(|b| farthest_side(extent, b)).fold(0.0, f64::max)
+            };
+            let reach = vectorcraft_doc::symbol_overrides::reach_past_art(&source, &n.extras().symbol_overrides, *xf, past);
             let reach = reach * n.art_stroke_scale().max(1.0);
             return n.visual_bounds_with(self.symbols).map(|b| b.inflate(reach, reach));
         }
@@ -1239,8 +1278,28 @@ impl<'s, 'd> Drawn<'s, 'd> {
     }
 
     /// The area `n` takes in the [`Self::raster_extent`] of a group around it: its own, with its own
-    /// raster effects.
+    /// raster effects. An instance in symbol art is measured once while that art is measured, unless
+    /// no instances were left to measure in it.
     fn member_extent(&self, n: &Node) -> Option<Rect> {
+        if !self.in_symbol_art.get() || !matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+            return self.fresh_member_extent(n);
+        }
+        let key = format!("{n:?}");
+        if let Some(extent) = self.nested_extents.borrow().get(&key) {
+            return *extent;
+        }
+        let outer = self.ran_out.replace(false);
+        let extent = self.fresh_member_extent(n);
+        let complete = !self.ran_out.get();
+        self.ran_out.set(outer || !complete);
+        if complete {
+            self.nested_extents.borrow_mut().insert(key, extent);
+        }
+        extent
+    }
+
+    /// [`Self::member_extent`], measured whether or not it is kept.
+    fn fresh_member_extent(&self, n: &Node) -> Option<Rect> {
         if let Some(art) = crop_marks_art(n) {
             return self.raster_extent(&art);
         }
@@ -1253,7 +1312,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
         {
             return Some(b);
         }
-        Some(self.grown_extent(self.raster_extent(n)?, &raster_effects_of(&n.appearance.effects, n.id.0)))
+        // The copies of a group or layer that carry its raster effects are measured with them.
+        let own = if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) { outer_effects(n) } else { &n.appearance.effects };
+        Some(self.grown_extent(self.raster_extent(n)?, &raster_effects_of(own, n.id.0)))
     }
 
     /// The area the renderer takes for path or compound path `n` with effects in symbol art: the box
@@ -1280,15 +1341,20 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return self.member_extent(&art);
         }
         let ctx = GeomContext { doc, ..GeomContext::of(n) };
-        let g = apply_geometry_with(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+        let (g, carry) = apply_geometry_carrying(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+        let ctx = ctx.after(&carry);
         let rows = n.appearance.items.iter().filter(|i| has_geometry(i.effects()));
         let b =
             rows.fold(g.bounds(), |b, i| union_opt(b, apply_geometry_with(i.effects(), &g, g.bounds().unwrap_or_default(), &ctx.item(i)).bounds()))?;
         let outset = n.appearance.outset();
         let b = b.inflate(outset, outset);
+        // The raster effects follow only the Transform effects that ran.
+        let mut owner = n.appearance.effects.clone();
+        carry.hide_skipped(&mut owner);
+        let row_raster = |i: &AppearanceItem| raster_effects_of(&item_effects_in(&owner, i.effects(), n.id.0), n.id.0);
         let rows = n.appearance.items.iter().filter(|i| paints(i));
-        let b = rows.fold(b, |acc, i| acc.union(self.grown_extent(b, &item_raster(n, i))));
-        let reach = farthest_side(self.grown_extent(b, &raster_effects_of(&n.appearance.effects, n.id.0)), b);
+        let b = rows.fold(b, |acc, i| acc.union(self.grown_extent(b, &row_raster(i))));
+        let reach = farthest_side(self.grown_extent(b, &raster_effects_of(&owner, n.id.0)), b);
         Some(b.inflate(reach, reach))
     }
 
@@ -1308,7 +1374,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
             && let Some((path, _)) = leaf_geometry(n)
         {
             let ctx = GeomContext { doc: Some(self.symbols.document()), ..GeomContext::of(n) };
-            let g = apply_geometry_with(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+            let (g, carry) = apply_geometry_carrying(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+            let ctx = ctx.after(&carry);
             let g = if let Some(item) = item { apply_geometry_with(item.effects(), &g, g.bounds().unwrap_or_default(), &ctx.item(item)) } else { g };
             return Some(g.to_bezpath());
         }
@@ -1344,8 +1411,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let (path, _) = leaf_geometry(&stage)?;
         let ctx = GeomContext { doc: Some(self.symbols.document()), ..GeomContext::of(&stage) };
-        let g = apply_geometry_with(&stage.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
-        let mut maps = stage_maps(&n.appearance.effects, &at, &g, n.id.0)?;
+        let (g, carry) = apply_geometry_carrying(&stage.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+        let mut ran = n.appearance.effects.clone();
+        carry.hide_skipped(&mut ran);
+        let mut maps = stage_maps(&ran, &at, &g, n.id.0)?;
         maps.retain(|m| m.determinant().is_finite() && m.determinant().abs() > 1e-12);
         Some((stage, maps))
     }
@@ -1767,7 +1836,8 @@ fn reshapes(n: &Node) -> bool {
 fn path_art(n: &Node) -> Option<Node> {
     let (path, rule) = leaf_geometry(n)?;
     let ctx = GeomContext::of(n);
-    let g = apply_geometry_with(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+    let (g, carry) = apply_geometry_carrying(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+    let ctx = ctx.after(&carry);
     let piece = |geometry: PathData, items: Vec<AppearanceItem>| {
         let mut ap: Appearance = (*n.appearance).clone();
         ap.items = items;

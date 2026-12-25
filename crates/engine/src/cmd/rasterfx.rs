@@ -444,16 +444,20 @@ pub(crate) fn raster_fx_below(n: &Node, row: usize) -> Vec<RasterFx> {
     std::iter::once(&n.appearance.effects).chain(rows).flat_map(|e| effects::raster_effects_of(e, n.id.0)).collect()
 }
 
-/// Remove the raster effects that [`raster_fx_below`] lists.
+/// Remove the raster effects that [`raster_fx_below`] lists. Its Transform effects keep their
+/// reference points ([`effects::pin_transforms`]).
 pub(crate) fn strip_raster_below(n: &mut Node, row: usize) {
+    effects::pin_transforms(n);
     n.appearance.effects.retain(|e| !effects::is_raster(&e.id));
     for it in n.appearance.items.iter_mut().take(row) {
         it.effects_mut().retain(|e| !effects::is_raster(&e.id));
     }
 }
 
-/// Remove the raster effects of the fills and strokes of `n` from `row` up.
+/// Remove the raster effects of the fills and strokes of `n` from `row` up. Its Transform effects
+/// keep their reference points ([`effects::pin_transforms`]).
 pub(crate) fn strip_raster_rows(n: &mut Node, row: usize) {
+    effects::pin_transforms(n);
     for it in n.appearance.items.iter_mut().skip(row) {
         it.effects_mut().retain(|e| !effects::is_raster(&e.id));
     }
@@ -466,8 +470,10 @@ pub(crate) fn strip_raster(n: &mut Node, members: bool) {
 }
 
 /// Keep the effects of `n` (its own and its fills' and strokes') that `keep` accepts and, with
-/// `members`, of everything inside it.
+/// `members`, of everything inside it. The Transform effects among them keep their reference points
+/// ([`effects::pin_transforms`]).
 fn retain_effects(n: &mut Node, members: bool, keep: &dyn Fn(&Effect) -> bool) {
+    effects::pin_transforms(n);
     n.appearance.effects.retain(keep);
     for it in &mut n.appearance.items {
         it.effects_mut().retain(keep);
@@ -842,7 +848,7 @@ pub(crate) fn put_below(d: &mut Document, m: &mut Node, image: Node) {
         NodeKind::Layer { children, clip, .. } => children.insert(usize::from(*clip).min(children.len()), Arc::new(image)),
         _ => {
             let mut inner = m.clone();
-            inner.id = d.alloc_id();
+            d.set_fresh_id(&mut inner);
             (inner.name, inner.opacity, inner.blend, inner.isolate) = (None, 1.0, Default::default(), false);
             (inner.visible, inner.locked) = (true, false);
             inner.extras_mut().mask = None;
@@ -939,6 +945,7 @@ fn placed_symbol(d: &Document, n: &Node) -> Option<Node> {
     let mut art = vectorcraft_render::instance_art(&d.symbols.iter().find(|s| s.name == *symbol)?.art, n);
     art.transform(*xf, false);
     let mut g = n.clone();
+    g.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(n);
     g.kind = NodeKind::Group { children: vec![Arc::new(art)], clip: false };
     Some(g)
 }
@@ -1827,6 +1834,27 @@ mod tests {
             s.execute("layer.target", &json!({"id": id.0})).unwrap();
             s.execute("effect.expandAppearance", &json!({})).unwrap();
             assert_type_clip_art(&doc, &s.doc().unwrap().doc);
+        }
+    }
+
+    /// The groups that stand in for a symbol instance while its raster effects become images and
+    /// while transparency is flattened take its effects without its Pathfinder effect.
+    #[test]
+    fn placed_symbols_leave_out_an_instances_pathfinder_effect() {
+        use vectorcraft_doc::{Document, Effect, Node, NodeId, Symbol};
+
+        let mut d = Document::new(100.0, 100.0);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 30.0, 30.0));
+        let art = Node::path(NodeId(800), square, vectorcraft_doc::Appearance::default_art());
+        d.symbols.push(Symbol { dynamic: false, name: "S".into(), art: std::sync::Arc::new(art) });
+        let mut n = Node::new(NodeId(900), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+        for id in ["pathfinder.add", "stylize.dropShadow"] {
+            n.appearance.effects.push(Effect { id: id.into(), params: json!({}), visible: true });
+        }
+        for group in [super::placed_symbol(&d, &n), crate::cmd::flatten::instance_group(&d, &n)] {
+            let group = group.unwrap();
+            assert!(matches!(group.kind, NodeKind::Group { .. }));
+            assert_eq!(group.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);
         }
     }
 

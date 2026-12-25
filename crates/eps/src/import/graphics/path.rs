@@ -1,9 +1,10 @@
-use super::paint::{polygon, shading_extent};
-use super::state::{ccw_turn, turn};
+use super::paint::{EXTENT_ARRAYS, polygon, shading_extent};
+use super::state::{GState, ccw_turn, turn};
 use super::{
     Affine, Appearance, AppearanceItem, BezPath, Dash, FillLayer, FillRule, HAIRLINE, Interp, Key, MAX_GSAVE, MAX_NEST, MAX_PATH, Node, NodeId, Obj,
     Op, OpacityMask, Paint, PathData, PathEl, Point, PsError, Rect, Res, Shape, StrokeLayer, Vec2, deep_clips, ps_err,
 };
+use vectorcraft_doc::miter_limit_in_range;
 
 impl Interp<'_> {
     /// User space → document space.
@@ -31,14 +32,58 @@ impl Interp<'_> {
         if self.saved.len() >= MAX_GSAVE {
             return Err(PsError::Limit("too many saved graphics states"));
         }
+        // The copy saved counts what its paint takes for as long as it is there (`GState::live`).
+        self.spend_bytes(super::paint_bytes(&self.g.paint))?;
         self.alloc(std::mem::size_of_val(self.g.path.elements()))?;
-        self.saved.push(self.g.clone());
+        self.saved.push(GState { save: None, ..self.g.clone() });
         Ok(())
     }
 
     pub fn grestore(&mut self) {
         if let Some(g) = self.saved.pop() {
             self.g = g;
+        }
+    }
+
+    /// `grestore`: back to the graphics state last saved, which stays saved when an open `save`
+    /// saved it: only `restore` takes that one away (PLRM 3rd ed., `grestore` in chapter 8).
+    pub(super) fn grestore_to_save(&mut self) -> Res {
+        match self.saved.last() {
+            Some(g) if self.saved_by_open_save(g) => self.back_to(self.saved.len() - 1),
+            _ => {
+                self.grestore();
+                Ok(())
+            }
+        }
+    }
+
+    /// `grestoreall`: back to the graphics state the innermost open `save` saved, which stays saved,
+    /// or without one to the first one saved.
+    pub(super) fn grestore_all(&mut self) -> Res {
+        if let Some(i) = self.saved.iter().rposition(|g| self.saved_by_open_save(g)) {
+            return self.back_to(i);
+        }
+        self.saved.truncate(1);
+        self.grestore();
+        Ok(())
+    }
+
+    /// Back to the `i`th graphics state saved, which stays saved.
+    fn back_to(&mut self, i: usize) -> Res {
+        self.saved.truncate(i + 1);
+        let Some(g) = self.saved.last().cloned() else { return Ok(()) };
+        self.spend_elements(g.path.elements().len())?;
+        self.g = g;
+        Ok(())
+    }
+
+    /// End the `gsave` an operator made for a procedure it ran, with what the procedure left saved
+    /// (`depth`: how many graphics states were saved after it). A procedure that restored too many
+    /// has ended it already.
+    pub(in super::super) fn end_gsave(&mut self, depth: usize) {
+        self.saved.truncate(depth);
+        if self.saved.len() == depth {
+            self.grestore();
         }
     }
 
@@ -209,8 +254,15 @@ impl Interp<'_> {
         if self.g.paint.is_none() {
             return Ok(());
         }
+        // Each object drawn has a copy of its paint: a gradient's stops can take far more than its path.
+        let bytes = super::paint_bytes(&self.g.paint);
+        self.spend_bytes(bytes)?;
+        self.keep(bytes)?;
         let (paint, overprint) = (self.g.paint.clone(), self.g.overprint);
-        self.out.fill(bp, rule, paint, overprint, &self.g.clips);
+        if !self.out.fill(bp, rule, paint, overprint, &self.g.clips) {
+            // The object left out took its copy with it.
+            self.unalloc(bytes);
+        }
         Ok(())
     }
 
@@ -228,18 +280,25 @@ impl Interp<'_> {
             self.out.push(node.with_mask(mask.map(Box::new)), &inside);
             return Ok(());
         }
-        // Not extended, a gradient paints only between its ends.
+        // Not extended, a gradient paints only between its ends, which each mask reads again.
+        if let Some((sh, _)) = self.g.shading.clone() {
+            self.spend_numbers(&sh, &EXTENT_ARRAYS)?;
+        }
         let extent = self.g.shading.as_ref().and_then(|(sh, m)| shading_extent(sh, *m, area.bounding_box()));
         if extent.as_ref().is_some_and(|pts| pts.len() < 3) {
             return Ok(());
         }
+        let bytes = super::paint_bytes(&paint);
+        self.keep(bytes)?;
         if let Some(pts) = extent {
             self.clip_with(polygon(&pts), FillRule::NonZero);
         }
         let item = AppearanceItem::Fill(FillLayer { overprint: self.g.overprint, ..FillLayer::new(paint) });
         let node = Node::path(NodeId(0), PathData::from_bezpath(&area), Appearance { items: vec![item], ..Appearance::default() });
         let inside = std::mem::replace(&mut self.g.clips, clips);
-        self.out.push(node.with_mask(mask.map(Box::new)), &inside);
+        if self.out.push(node.with_mask(mask.map(Box::new)), &inside).is_none() {
+            self.unalloc(bytes);
+        }
         Ok(())
     }
 
@@ -247,21 +306,29 @@ impl Interp<'_> {
         if bp.elements().is_empty() || self.g.paint.is_none() || self.g.null {
             return Ok(());
         }
-        let st = self.stroke_layer()?;
-        self.out.stroke(bp, st, &self.g.clips);
+        let mut st = self.stroke_layer()?;
+        st.keep_in_range();
+        let bytes = super::paint_bytes(&st.paint);
+        self.keep(bytes)?;
+        if !self.out.stroke(bp, st, &self.g.clips) {
+            self.unalloc(bytes);
+        }
         Ok(())
     }
 
     /// The stroke the graphics state draws, in document space. Each entry of the dash pattern it
-    /// copies counts as an operation.
+    /// copies counts as an operation, and its paint by the bytes copied. The weight and dashes are
+    /// the program's, also past the ranges a document takes: `strokepath` makes an outline of them,
+    /// and [`Self::stroke_path`] keeps those of the strokes it draws in range.
     pub(super) fn stroke_layer(&mut self) -> Res<StrokeLayer> {
         self.spend(self.g.dash.len() as u64)?;
+        self.spend_bytes(super::paint_bytes(&self.g.paint))?;
         let k = self.scale();
         let w = self.g.width * k;
         let mut st = StrokeLayer::new(self.g.paint.clone(), if w > 0.0 && w.is_finite() { w } else { HAIRLINE });
         st.cap = self.g.cap;
         st.join = self.g.join;
-        st.miter_limit = self.g.miter.clamp(1.0, 500.0);
+        st.miter_limit = miter_limit_in_range(self.g.miter);
         st.overprint = self.g.overprint;
         let pattern: Vec<f64> = self.g.dash.iter().map(|d| d * k).collect();
         let dash = Dash { pattern, offset: self.g.dash_offset * k, align_corners: false };
@@ -323,7 +390,7 @@ impl Interp<'_> {
     pub(super) fn user_path(&mut self, up: Obj) -> Res {
         let items = up.items().cloned().ok_or(PsError::Ps("typecheck", "a user path".into()))?;
         let encoded = match (items.get(0), items.get(1), items.len()) {
-            (Some(nums @ (Obj::Array { .. } | Obj::Str(_))), Some(Obj::Str(ops)), 2) => Some((nums, ops.to_vec())),
+            (Some(nums @ (Obj::Array { .. } | Obj::Str(_))), Some(Obj::Str(ops)), 2) => Some((nums, ops)),
             _ => None,
         };
         let Some((nums, ops)) = encoded else { return self.call(Obj::Array { items, exec: true }) };
@@ -353,7 +420,7 @@ impl Interp<'_> {
         };
         let mut next = nums.into_iter();
         let mut repeat = 1usize;
-        for code in ops {
+        for code in ops.to_vec() {
             if code >= 32 {
                 repeat = usize::from(code - 32);
                 continue;
@@ -393,8 +460,7 @@ impl Interp<'_> {
                 _ => self.fill_path(bp, if op == Op::UEoFill { FillRule::EvenOdd } else { FillRule::NonZero }),
             }
         });
-        self.saved.truncate(depth);
-        self.grestore();
+        self.end_gsave(depth);
         r
     }
 
@@ -416,6 +482,7 @@ impl Interp<'_> {
     /// `execform`: the form's `PaintProc` run with its matrix, clipped to its box.
     pub(super) fn exec_form(&mut self) -> Res {
         let d = self.pop_dict()?;
+        self.spend_numbers(&d, &["BBox"])?;
         let get = |k: &str| d.borrow().get(&Key::name(k)).cloned();
         let m = get("Matrix").and_then(|o| o.items().and_then(|i| crate::import::interp::matrix_of(&i.borrow()))).unwrap_or(Affine::IDENTITY);
         let bbox: Vec<f64> = get("BBox").and_then(|o| o.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default();
@@ -430,8 +497,7 @@ impl Interp<'_> {
         }
         self.push(Obj::Dict(d))?;
         let r = self.call(paint);
-        self.saved.truncate(depth);
-        self.grestore();
+        self.end_gsave(depth);
         r
     }
 
