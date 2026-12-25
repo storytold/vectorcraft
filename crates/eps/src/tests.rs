@@ -756,6 +756,39 @@ fn a_pattern_stroke_is_written_as_its_filled_outline() {
     assert_eq!(line_at(&page, |l| l == "S" || l.contains("strokepath") || l.contains(" w ")), None, "{page}");
 }
 
+/// The 9-slice guides of a symbol in a pattern's tile cut its instance at the size it has in the
+/// pattern, whatever the scale the pattern is painted at: the corner scales with the pattern.
+#[test]
+fn nine_slice_symbols_in_tiles_are_cut_at_the_size_of_the_pattern() {
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    for (in_tile, scale, corner) in [(1.0, 2.0, 20.0), (2.0, 0.5, 5.0)] {
+        let d = doc_with(|d| {
+            let mut square = |side: f64, color: Color| {
+                Arc::new(path(d, shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Paint::solid(color), Paint::None, 0.0))
+            };
+            let squares = vec![square(100.0, blue), square(10.0, red)];
+            let art = Node::group(d.alloc_id(), squares);
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+            d.set_symbol_nine_slice("Panel", Some(Default::default()));
+            let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::scale(in_tile) });
+            let mut def = vectorcraft_doc::PatternDef::new("panels", vec![Arc::new(instance)]);
+            def.tile = Rect::new(0.0, 0.0, 100.0 * in_tile, 100.0 * in_tile);
+            d.patterns.push(def);
+            let paint = Paint::Pattern { pattern: "panels".into(), xf: Affine::scale(scale) };
+            // Only the first tile reaches the shape.
+            vec![path(d, shapes::rectangle(Rect::new(1.0, 1.0, 60.0, 60.0)), paint, Paint::None, 0.0)]
+        });
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        let read = import_with(&out.bytes, false).unwrap().document;
+        let mut widths = vec![];
+        read.walk(|n| {
+            let painted = n.appearance.fill().is_some_and(|f| f.paint == Paint::solid(red));
+            widths.extend(n.path_data().filter(|_| painted).and_then(|p| p.bounds()).map(|b| b.width()));
+        });
+        assert!(widths.len() == 1 && (widths[0] - corner).abs() < 0.01, "{in_tile} in the tile, painted at {scale}: {widths:?}");
+    }
+}
+
 #[test]
 fn transparency_is_written_opaque_with_a_warning() {
     let d = doc_with(|d| {

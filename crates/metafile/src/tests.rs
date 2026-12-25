@@ -1401,6 +1401,28 @@ fn pattern_tiles_that_stay_apart_are_one_shape_for_each_part() {
     assert_eq!((count(&k, 62), count(&k, 33)), (2, 2), "FILLPATH and SAVEDC records");
 }
 
+/// The 9-slice guides of a symbol in a pattern's tile cut its instance at the size it has in the
+/// pattern, whatever the scale the pattern is painted at: the corner scales with the pattern.
+#[test]
+fn nine_slice_symbols_in_tiles_are_cut_at_the_size_of_the_pattern() {
+    for (in_tile, scale, corner) in [(1.0, 2.0, 20.0), (2.0, 0.5, 5.0)] {
+        let paint = Paint::Pattern { pattern: "panels".into(), xf: Affine::scale(scale) };
+        // Only the first tile reaches the shape.
+        let mut d = doc_with(100.0, 100.0, vec![path(shapes::rectangle(Rect::new(1.0, 1.0, 60.0, 60.0)), paint, Paint::None, 0.0)]);
+        let square = |side: f64, fill| Arc::new(path(shapes::rectangle(Rect::new(0.0, 0.0, side, side)), fill, Paint::None, 0.0));
+        let art = Node::group(NodeId(0), vec![square(100.0, blue()), square(10.0, red())]);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+        d.set_symbol_nine_slice("Panel", Some(Default::default()));
+        let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::scale(in_tile) });
+        let mut def = PatternDef::new("panels", vec![Arc::new(instance)]);
+        def.tile = Rect::new(0.0, 0.0, 100.0 * in_tile, 100.0 * in_tile);
+        d.patterns.push(def);
+        let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+        let boxes: Vec<_> = fills(&ops).into_iter().filter(|(_, rgb)| *rgb == [255, 0, 0]).map(|(path, _)| path.control_box()).collect();
+        assert!(boxes.len() == 1 && (boxes[0].x1 - corner).abs() < 1e-6, "{in_tile} in the tile, painted at {scale}: {boxes:?}");
+    }
+}
+
 /// Art reaching past its tile overlaps the next tile's, so the tiles keep their own shapes and
 /// clips, in paint order.
 #[test]

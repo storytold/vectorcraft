@@ -1040,8 +1040,11 @@ impl<'a> Scene<'a> {
             Paint::Gradient(g) => self.gradient(g, bounds, area),
             Paint::Pattern { pattern, xf } => match doc.pattern(pattern) {
                 Some(def) => {
+                    let slices = vectorcraft_effects::TileSlices::new(doc, def, *xf, Vec2::ZERO);
                     for inst in def.instances_in(*xf, area) {
-                        self.node(&inst, true);
+                        // A full page takes no more tiles, so their symbols are not cut either.
+                        let cut = if self.size() < self.max_body { slices.cut(&inst) } else { None };
+                        self.node(cut.as_ref().unwrap_or(&inst), true);
                     }
                 }
                 None if self.plate => self.warn(MISSING_PATTERN_OFF_PLATE),

@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape};
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape, Vec2};
 use kurbo::PathEl;
 use vectorcraft_color::freeform::{painted_box, spread_scale};
 use vectorcraft_color::{BlendMode, GradientKind, GradientPaint, Paint};
@@ -16,7 +16,7 @@ use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::{
     AppearanceItem, Dash, Document, ImageBlob, ImageObject, Knockout, LineCap, LineJoin, Node, NodeKind, StrokeLayer, SymbolBoxes,
 };
-use vectorcraft_effects::stroke;
+use vectorcraft_effects::{TileSlices, stroke};
 
 use craft_metafile::write::Image;
 
@@ -587,9 +587,14 @@ impl<'a> Scene<'a> {
                     self.flat_fill(bp, rule, paint, opacity);
                 }
             }
-            Paint::Pattern { pattern, xf } if self.clips && self.nest < MAX_NEST && self.tiles_left > 0 && self.doc.pattern(pattern).is_some() => {
+            Paint::Pattern { pattern, xf }
+                if self.clips
+                    && self.nest < MAX_NEST
+                    && self.tiles_left > 0
+                    && let Some(def) = self.doc.pattern(pattern) =>
+            {
                 let area = bp.bounding_box().intersect(self.region);
-                let tiles = self.doc.pattern(pattern).map(|def| def.instances_in(*xf, area)).unwrap_or_default();
+                let tiles = def.instances_in(*xf, area);
                 if tiles.len() > self.tiles_left {
                     self.tiles_left = 0;
                     self.warn(TOO_MANY_TILES);
@@ -599,16 +604,17 @@ impl<'a> Scene<'a> {
                 self.tiles_left -= tiles.len();
                 // Tiles that can't overlap one another (grid and brick tilings whose art stays in
                 // its tile) may be merged: see `merge_tiles`.
-                let per_tile = self.doc.pattern(pattern).filter(|def| tiles_apart(def)).map(|def| def.art.len());
+                let per_tile = tiles_apart(def).then_some(def.art.len());
+                let slices = TileSlices::new(self.doc, def, *xf, Vec2::ZERO);
                 let (first, outer, painted) = (self.ops.len(), self.opacity, self.painted);
                 self.opacity *= opacity.clamp(0.0, 1.0);
                 self.ops.push(Op::Clip { path: bp.clone(), rule });
                 self.nest += 1;
                 let merged = if let Some(per_tile) = per_tile {
-                    self.try_merge_tiles(&tiles, per_tile)
+                    self.try_merge_tiles(&tiles, per_tile, &slices)
                 } else {
                     let whole = std::mem::replace(&mut self.whole_tiles, false);
-                    tiles.iter().for_each(|t| self.node(t, true));
+                    tiles.iter().for_each(|t| self.tile(t, &slices));
                     self.whole_tiles = whole;
                     false
                 };
@@ -624,9 +630,14 @@ impl<'a> Scene<'a> {
         }
     }
 
+    /// Write art `n` of a pattern's placed tile.
+    fn tile(&mut self, n: &Node, slices: &TileSlices) {
+        self.node(slices.cut(n).as_ref().unwrap_or(n), true);
+    }
+
     /// Try whole tiles first. If they cannot merge, replay the visible parts with the
     /// original budgets and diagnostics.
-    fn try_merge_tiles(&mut self, tiles: &[Node], per_tile: usize) -> bool {
+    fn try_merge_tiles(&mut self, tiles: &[Node], per_tile: usize, slices: &TileSlices) -> bool {
         let (first, whole, left, gradient_px, warned, painted) =
             (self.ops.len(), self.whole_tiles, self.tiles_left, self.gradient_px_left, self.warnings.len(), self.painted);
         self.whole_tiles = true;
@@ -637,7 +648,7 @@ impl<'a> Scene<'a> {
                     if i.is_multiple_of(per_tile) {
                         chunks.push(self.ops.len());
                     }
-                    self.node(tile, true);
+                    self.tile(tile, slices);
                 }
             })
         });
@@ -653,7 +664,7 @@ impl<'a> Scene<'a> {
         self.gradient_px_left = gradient_px;
         self.warnings.truncate(warned);
         self.painted = painted;
-        tiles.iter().for_each(|t| self.node(t, true));
+        tiles.iter().for_each(|t| self.tile(t, slices));
         false
     }
 

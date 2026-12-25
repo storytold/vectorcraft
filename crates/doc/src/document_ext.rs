@@ -1421,8 +1421,12 @@ impl Document {
         self.set_symbol_export_type(to, kind);
     }
 
-    /// Symbol Options › 9-slice guides for `name`: `None` when 9-slice scaling is off (default).
+    /// Symbol Options › 9-slice guides for `name`: `None` when 9-slice scaling is off (default). A
+    /// symbol of a placed document has the guides its file gives it.
     pub fn symbol_nine_slice(&self, name: &str) -> Option<SymbolNineSlice> {
+        if let Some(guides) = self.placed_reads.symbol_guides.get(name) {
+            return Some(*guides);
+        }
         self.unknown.get(SYMBOL_NINE_SLICE).and_then(|m| m.get(name)).and_then(SymbolNineSlice::from_value)
     }
 

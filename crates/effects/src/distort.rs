@@ -442,6 +442,44 @@ pub fn has_reference_maps(look: &Appearance) -> bool {
     look.effects.iter().chain(items).any(|e| e.id == "distort.transform" && e.params.get(REFERENCE_MAP).is_some())
 }
 
+/// Whether the Transform effects of `a` and `b`, in order, have the same reference point with maps of
+/// a placement ([`REFERENCE_MAP`]) that place it alike on any art, or none.
+pub fn same_reference_maps(a: &Appearance, b: &Appearance) -> bool {
+    fn transforms(look: &Appearance) -> impl Iterator<Item = &Value> {
+        let items = look.items.iter().flat_map(|i| i.effects());
+        look.effects.iter().chain(items).filter(|e| e.id == "distort.transform").map(|e| &e.params)
+    }
+    // The bounds are taken along the axes that the map gives, so a stretch along these changes nothing,
+    // and neither does a flip of one that the point is in the middle of. Swapped axes give the same
+    // center, and the same corner when the point is as far along each as it was along the other.
+    let side = |at: usize| if at == 0 { -1.0 } else { 1.0 };
+    let alike = |u: Vec2, v: Vec2, middle: bool| u.cross(v).abs() <= 1e-9 * u.hypot() * v.hypot() && (middle || u.dot(v) > 0.0);
+    let same = |a: &Value, b: &Value| {
+        let at = reference(a);
+        if at != reference(b) {
+            return false;
+        }
+        let axes = |p| reference_map(p).map(|m| m.as_coeffs()).map(|[a, b, c, d, _, _]| (Vec2::new(a, b), Vec2::new(c, d)));
+        let (column, row) = (at % 3, at / 3);
+        let (x, y, x_middle, y_middle) = (side(column), side(row), column == 1, row == 1);
+        match (axes(a), axes(b)) {
+            (Some((ax, ay)), Some((bx, by))) => {
+                let swapped = x_middle == y_middle && alike(ax * x, by * y, x_middle) && alike(ay * y, bx * x, x_middle);
+                alike(ax, bx, x_middle) && alike(ay, by, y_middle) || swapped
+            }
+            (a, b) => a.is_none() && b.is_none(),
+        }
+    };
+    let (mut a, mut b) = (transforms(a), transforms(b));
+    loop {
+        match (a.next(), b.next()) {
+            (Some(a), Some(b)) if same(a, b) => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
 /// Gives the Transform effects of `look`, which an object takes in place of `was`, the maps that a
 /// placement gave the object's own ([`REFERENCE_MAP`]), those of the fills and strokes apart. An
 /// effect that `was` has with the same params keeps its own map, wherever it is in `look` now; when

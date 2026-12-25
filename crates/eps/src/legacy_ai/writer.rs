@@ -645,6 +645,7 @@ impl<'a> Writer<'a> {
             return self.path_object(path, rule, Some(&flat), None);
         };
         let area = path.to_bezpath().bounding_box();
+        let slices = vectorcraft_effects::TileSlices::new(doc, def, *xf, Vec2::ZERO);
         let tiles = def.instances_in(*xf, area);
         self.line("q");
         self.fill_rule(rule);
@@ -660,7 +661,7 @@ impl<'a> Writer<'a> {
         }
         let locked = self.locked;
         for t in &tiles {
-            self.node(t, locked);
+            self.node(slices.cut(t).as_ref().unwrap_or(t), locked);
         }
         self.lock(locked);
         self.line("Q");
