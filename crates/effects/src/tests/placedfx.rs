@@ -350,18 +350,19 @@ fn a_transform_effect_keeps_its_reference_point_on_groups_and_fills() {
     }
 }
 
-/// A raster effect whose distance does not scale adds as much to the box of a Transform effect after
-/// it in turned art as in the file, through a second placement too.
+/// A raster effect whose distance is at the end of its range, and so does not scale up, adds as much
+/// to the box of a Transform effect after it in turned art as in the file, through a second placement
+/// too.
 #[test]
-fn a_reference_point_after_a_distance_without_a_scale_keeps_the_box_of_the_file() {
+fn a_reference_point_after_a_distance_at_its_limit_keeps_the_box_of_the_file() {
     let file = triangle(10.0);
     let draw = |effects: &[Effect], path: &PathData| crate::apply_geometry(effects, path, path.bounds().unwrap());
     let outer = Affine::rotate(0.3) * Affine::scale(2.0);
     for a in turned_placements(false) {
         for reference in 0..9 {
             let turn = json!({"rotate": 30, "reference": reference});
-            let effects = [fx("distort.glass", json!({"distortion": 5})), transform(turn.clone())];
-            // The effect has some room in the file.
+            let effects = [fx("blur.smart", json!({"radius": 100})), transform(turn.clone())];
+            // The effect adds room in the file.
             if reference == 0 {
                 assert_ne!(draw(&effects, &file), draw(&[transform(turn)], &file));
             }
