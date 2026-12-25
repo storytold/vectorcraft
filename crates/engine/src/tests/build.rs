@@ -4911,6 +4911,7 @@ fn live_paint_group_fill_goes_to_faces_and_stroke_to_edges() {
     let sources0 = sources_looks(&s, g);
     assert_eq!(s.execute("paint.setFill", &json!({"color": "#ff00ff"})).unwrap()["objects"], faces0.len());
     let (faces1, edges1) = part_looks(&s, g);
+    assert_eq!(faces1.len(), 3);
     assert!(faces1.iter().all(|f| f.fill_paint() == magenta));
     assert_eq!(edges1, edges0, "edges take no fill");
     let p = s.execute("paint.proxies", &json!({})).unwrap();
@@ -4920,6 +4921,7 @@ fn live_paint_group_fill_goes_to_faces_and_stroke_to_edges() {
     assert_eq!(s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap()["objects"], edges0.len());
     assert_eq!(sources_looks(&s, g), sources0, "the hidden source paths keep their paint");
     let (faces2, edges2) = part_looks(&s, g);
+    assert!(edges2.len() >= 4, "{}", edges2.len());
     assert!(edges2.iter().all(|e| e.stroke_paint() == blue));
     assert_eq!(faces2, faces1, "faces take no stroke");
     let p = s.execute("paint.proxies", &json!({})).unwrap();
@@ -4930,16 +4932,19 @@ fn live_paint_group_fill_goes_to_faces_and_stroke_to_edges() {
     let (faces3, edges3) = part_looks(&s, g);
     assert_eq!(edges3, edges2, "edges take no fill given by id");
     let green = Paint::solid(Color::from_hex("#00ff00").unwrap());
+    assert_eq!(faces3.len(), 3);
     assert!(faces3.iter().all(|f| f.fill_paint() == green));
     s.execute("object.group", &json!({"ids": [g.0]})).unwrap();
     s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
     let (faces4, edges4) = part_looks(&s, g);
     assert_eq!(faces4, faces3, "faces of a grouped Live Paint group take no stroke");
+    assert_eq!(edges4.len(), edges2.len());
     assert!(edges4.iter().all(|e| e.stroke_paint() == Paint::solid(Color::from_hex("#ff0000").unwrap())));
     // The bucket then paints one face, and nothing in the group draws a fill over it.
     let r = s.execute("livePaint.fill", &json!({"group": g.0, "point": [75, 50], "color": "#ffff00"})).unwrap();
     let face = NodeId(r["face"].as_u64().unwrap());
     assert_eq!(node(&s, face).appearance.fill_paint(), Paint::solid(Color::from_hex("#ffff00").unwrap()));
+    assert_eq!(part_looks(&s, g).1.len(), edges2.len());
     assert!(part_looks(&s, g).1.iter().all(|e| e.fill_paint().is_none()));
 }
 
@@ -5273,6 +5278,7 @@ fn live_paint_group_stroke_panel_edits_change_its_edges() {
     assert_eq!(s.execute("stroke.set", &json!({"weight": 5})).unwrap()["objects"], edges0.len());
     let (faces1, edges1) = part_looks(&s, g);
     assert_eq!(faces1, faces0, "faces take no stroke weight");
+    assert!(edges1.len() >= 4, "{}", edges1.len());
     assert!(edges1.iter().all(|e| e.stroke().is_some_and(|st| st.width == 5.0)));
     assert_eq!(s.shown_stroke().map(|st| st.width), Some(5.0));
     assert!(!s.doc().unwrap().stroke_mixed().weight);
@@ -5280,6 +5286,7 @@ fn live_paint_group_stroke_panel_edits_change_its_edges() {
     s.execute("stroke.set", &json!({"cap": "round"})).unwrap();
     let (faces2, edges2) = part_looks(&s, g);
     assert_eq!(faces2, faces0, "faces take no stroke step or cap");
+    assert_eq!(edges2.len(), edges1.len());
     assert!(edges2.iter().all(|e| e.stroke().is_some_and(|st| st.width == 6.0 && st.cap == LineCap::Round)));
     // A stroke on the faces (from a file, say) leaves the panel showing the edges' stroke.
     let face_ids: Vec<NodeId> = vectorcraft_tools::builder::faces(&node(&s, g)).iter().map(|f| f.id).collect();
@@ -5305,6 +5312,7 @@ fn live_paint_group_stroke_panel_edits_change_its_edges() {
     })
     .unwrap();
     s.execute("stroke.set", &json!({"weight": 3})).unwrap();
+    assert_eq!(part_looks(&s, g).1.len(), edges1.len());
     assert!(part_looks(&s, g).1.iter().all(|e| e.stroke_width() == 3.0));
     assert_eq!(node(&s, g).appearance.stroke().map(|st| st.width), Some(1.0));
 }
@@ -5687,6 +5695,7 @@ fn live_paint_group_contents_take_a_graphic_style_by_kind() {
         assert!(faces.iter().all(|a| a.items.iter().any(|it| *it.paint() == red)), "add {add}: each face takes the style's fill");
         assert!(edges.iter().all(|a| a.items.iter().any(|it| *it.paint() == blue)), "add {add}: each edge takes the style's stroke");
         let n = node(&s, g);
+        assert_eq!(vectorcraft_tools::builder::faces(&n).len(), 3, "add {add}");
         let mut parts = vectorcraft_tools::builder::faces(&n).into_iter().chain(vectorcraft_tools::builder::edges(&n));
         assert!(parts.all(|p| p.extras().graphic_style.is_none()), "add {add}: no face or edge is linked");
     }
@@ -6561,6 +6570,7 @@ fn live_paint_bucket_double_and_triple_click_paint_joined_and_same_stroke_edges(
     let r =
         s.execute("livePaint.strokeEdge", &json!({"group": g.0, "point": [25, 0], "color": "#00ff00", "width": 3, "scope": "connected"})).unwrap();
     assert_eq!(r["count"], outer.len());
+    assert!(stroke(&s, &outer).len() >= 2, "an outline on each side of the middle edge");
     assert!(stroke(&s, &outer).iter().all(|p| *p == green));
     assert!(outer.iter().all(|e| node(&s, *e).appearance.stroke_width() == 3.0));
     assert!(stroke(&s, &middle).iter().all(|p| *p == red), "another stroke is left");
@@ -7691,6 +7701,78 @@ fn layers_drag_out_of_a_live_paint_group_makes_its_faces_again() {
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(faces(&node(&s, g)).len(), 1);
+}
+
+/// Collect in New Layer makes a Live Paint group's faces again when one of its paths leaves, and
+/// refuses the group that holds those paths, as a row drag does.
+#[test]
+fn collecting_a_live_paint_path_in_a_new_layer_makes_the_faces_again() {
+    use vectorcraft_tools::builder::{faces, sources};
+    let mut s = session();
+    let g = live(&mut s);
+    let held = sources(&node(&s, g)).unwrap().clone();
+    let paths: Vec<NodeId> = held.children().unwrap().iter().map(|c| c.id).collect();
+    assert_eq!(faces(&node(&s, g)).len(), 3);
+    let before = s.doc().unwrap().doc.clone();
+    assert!(!crate::cmd::can_collect_in_new(s.doc().unwrap(), &[held.id]));
+    assert!(s.execute("layer.collectInNew", &json!({"ids": [held.id.0]})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
+    let r = s.execute("layer.collectInNew", &json!({"ids": [paths[1].0]})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(paths[1]).map(|p| json!(p.0)), Some(r["id"].clone()));
+    assert_eq!(faces(&node(&s, g)).len(), 1, "one path bounds one face");
+}
+
+/// Collect in New Layer refuses a Live Paint path when the path left has no size or only lone
+/// anchors, as the group has nothing to make its faces and edges from. The Layers panel does not
+/// offer it there.
+#[test]
+fn collect_in_new_layer_is_not_offered_when_live_paint_keeps_only_a_point() {
+    use craft_geom::{Anchor, SubPath};
+    use vectorcraft_tools::builder::sources;
+    let mut s = session();
+    let g = live(&mut s);
+    let paths: Vec<NodeId> = sources(&node(&s, g)).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+    assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
+    let sizeless = vec![SubPath::polyline(&[Point::ZERO, Point::ZERO], false)];
+    let lone = [0.0, 10.0].map(|x| SubPath::new(vec![Anchor::corner(Point::new(x, 0.0))], false)).to_vec();
+    for left in [sizeless, lone] {
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        *doc.node_mut(paths[0]).unwrap().path_data_mut().unwrap() = PathData::new(left);
+        let before = s.doc().unwrap().doc.clone();
+        assert!(!crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
+        assert!(s.execute("layer.collectInNew", &json!({"ids": [paths[1].0]})).is_err());
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+}
+
+/// Collect in New Layer takes a Live Paint group's last shown path while a hidden one stays. The group
+/// keeps the hidden path and has no faces or edges, as after a row drag, and Undo brings them back.
+#[test]
+fn collecting_live_paints_last_shown_path_leaves_no_faces() {
+    use vectorcraft_tools::builder::{edges, faces, is_live_paint, sources};
+    for (command, params) in [("layer.collectInNew", json!({})), ("layer.move", json!({"place": "above"}))] {
+        let mut s = session();
+        let g = live(&mut s);
+        let paths: Vec<NodeId> = sources(&node(&s, g)).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+        s.execute("layer.setProps", &json!({"ids": [paths[0].0], "visible": false})).unwrap();
+        let before = faces(&node(&s, g)).len();
+        assert!(before > 0);
+        assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
+        let mut params = params;
+        params["ids"] = json!([paths[1].0]);
+        if command == "layer.move" {
+            params["target"] = json!(g.0);
+        }
+        s.execute(command, &params).unwrap();
+        let n = node(&s, g);
+        assert!(is_live_paint(&n), "{command}");
+        assert_eq!(sources(&n).unwrap().children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), [paths[0]], "{command}");
+        assert!(faces(&n).is_empty() && edges(&n).is_empty(), "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(faces(&node(&s, g)).len(), before, "{command}");
+    }
 }
 
 /// A path dragged from a Live Paint group's sources into the group itself stays among its paths,
@@ -9206,6 +9288,7 @@ fn image_trace_keep_colors_traces_only_the_colors_listed() {
     let (colors, fills) = traced(json!(["#000000", "#c8283c"])).unwrap();
     assert_eq!(colors, 2);
     assert!(has(&fills, black) && has(&fills, red), "{fills:?}");
+    assert!(fills.len() >= 2, "{fills:?}");
     assert!(fills.iter().all(|f| *f == Paint::solid(black) || *f == Paint::solid(red)), "{fills:?}");
     // A color that is none is refused.
     let e = traced(json!(["#000000", "black"])).unwrap_err().to_string();
@@ -9451,6 +9534,44 @@ fn image_trace_ignore_background_keeps_the_color_inside_the_art() {
     assert!((bb.x0 - 57.0).abs() < 1.5 && (bb.x1 - 143.0).abs() < 1.5 && (bb.y0 - 32.0).abs() < 1.5 && (bb.y1 - 118.0).abs() < 1.5, "{bb:?}");
     // The params doc tells agents about the option.
     assert!(find_command("imageTrace.make").unwrap().params.contains("ignoreBackground: false"));
+}
+
+#[test]
+fn image_trace_variable_width_gives_strokes_width_profiles() {
+    // A bar that tapers from 10 px wide to 2 along 160 px, with soft edges.
+    let art = vectorcraft_trace::Raster::from_fn(200, 80, |x, y| {
+        let (x, y) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+        let inside = (5.0 - 4.0 * (x - 20.0) / 160.0 - (y - 40.0).abs()).min(x - 20.0).min(180.0 - x);
+        let v = (255.0 * (0.5 - inside).clamp(0.0, 1.0)).round() as u8;
+        [v, v, v, 255]
+    });
+    let stroke = |settings: serde_json::Value| {
+        let mut s = session();
+        // Two points for each pixel.
+        add_image(&mut s, &art, Affine::scale(2.0));
+        let r = s.execute("imageTrace.makeAndExpand", &json!({"params": settings})).unwrap();
+        let paths = traced_paths(&node(&s, NodeId(r["id"].as_u64().unwrap())));
+        let strokes: Vec<_> = paths.iter().filter_map(|n| n.appearance.stroke().cloned()).collect();
+        assert_eq!((paths.len(), strokes.len()), (1, 1), "{paths:?}");
+        strokes[0].clone()
+    };
+    let one = stroke(json!({"ignoreWhite": true, "strokes": true, "strokeWidth": 12}));
+    assert!(one.profile.is_none() && (10.0..=14.0).contains(&one.width), "{one:?}");
+
+    let varies = stroke(json!({"ignoreWhite": true, "strokes": true, "strokeWidth": 12, "variableWidth": true}));
+    assert!((17.6..=20.4).contains(&varies.width), "{varies:?}");
+    let profile = varies.profile.unwrap();
+    assert!(profile.points.len() <= 12, "few enough points to edit: {}", profile.points.len());
+    let ends = [profile.at(0.0), profile.at(1.0)].map(|(left, right)| {
+        assert_eq!(left, right, "the path runs along the middle");
+        varies.width * left
+    });
+    assert!(ends[0].max(ends[1]) > 17.6 && ends[0].min(ends[1]) < 5.6, "{ends:?}");
+
+    let mut s = session();
+    add_image(&mut s, &art, Affine::IDENTITY);
+    assert!(s.execute("imageTrace.make", &json!({"params": {"strokes": true, "variableWidth": "yes"}})).is_err());
+    assert!(find_command("imageTrace.make").unwrap().params.contains("variableWidth: false"));
 }
 
 /// A Document Library trace made away from its command no longer applies once the library's
@@ -10538,6 +10659,7 @@ fn image_trace_document_library_same_color_is_unlinked_in_both_swatch_orders() {
     let process_first = trace_fill(false);
     let global_first = trace_fill(true);
     assert_eq!(process_first, global_first);
+    assert!(!process_first.is_empty());
     assert!(process_first.iter().all(|p| p.color() == Some(Color::rgb8(200, 40, 40))));
 }
 

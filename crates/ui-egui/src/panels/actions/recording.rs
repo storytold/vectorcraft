@@ -1,11 +1,13 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use craft::automation::actions::{Action, ActionList, ActionListError, ActionStep};
 use craft::automation::ui::actions::ActionSelection;
 use serde_json::{Value, json};
+use vectorcraft_doc::Document;
 
 use super::model::{self, recorded_steps_fit, recording_room, steps_that_fit};
-use super::playback::close_stop_message;
+use super::playback::{close_step_dialog, close_stop_message};
 use crate::VectorcraftApp;
 
 /// The command that begins a plain recording ([`record`]).
@@ -96,15 +98,18 @@ fn record_into(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
 /// `ui.action.stop {}`: ends the recording in progress and keeps its steps, in the action New
 /// Action or [`record`] made for it, or the action [`record`] named, at the place it named, as the
 /// bottom bar's Stop Playing/Recording does. It also ends a playback at Step by Step or Pause For, or one that
-/// waits at a stop, whose message box closes: the steps already played stay, and the rest do not
-/// run. With nothing recording or playing it changes nothing. Recorded steps past the limits of an
-/// action set file are left out ([`stop_recording`]). → {stopped}
+/// waits at a stop or a step's dialog, whose message box or dialog closes: the steps already played
+/// stay, and the rest do not run. With nothing recording or playing it changes nothing. Recorded
+/// steps past the limits of an action set file are left out ([`stop_recording`]). → {stopped}
 pub fn stop(app: &mut VectorcraftApp, _: &Value) -> Result<Value, String> {
-    let playing = app.ui.action_playing.take().is_some();
+    let playing = app.ui.action_playing.take();
+    if let Some(playing) = &playing {
+        close_step_dialog(app, playing);
+    }
     close_stop_message(app);
     let recording = app.ui.recording.is_some();
     stop_recording(app);
-    Ok(json!({ "stopped": recording || playing }))
+    Ok(json!({ "stopped": recording || playing.is_some() }))
 }
 
 /// The journal entry the recording in progress records from.
@@ -160,19 +165,105 @@ pub(crate) fn after_recorded_command(app: &mut VectorcraftApp, r: Result<Value, 
     r
 }
 
+/// The journaled steps of the files the app wrote itself ([`WrittenStep::journal`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WrittenSteps {
+    /// How many there are.
+    count: usize,
+    /// The document the last file was made from.
+    document: Option<u64>,
+    /// How many there were before the last ones in a row for that document.
+    before: usize,
+    /// How many there were after the last Export for Screens.
+    screens: usize,
+    /// The place of that Export for Screens among those prepared for its document ([`WriteSnapshot`]).
+    screens_order: u64,
+    /// How many there were after the last save that gave its document a file.
+    named: usize,
+}
+
+impl WrittenSteps {
+    /// Counts `step`, whose file is written.
+    fn add(&mut self, step: &WrittenStep) {
+        if self.document != step.document {
+            self.before = self.count;
+            self.document = step.document;
+        }
+        self.count += 1;
+        match step.id.as_str() {
+            "document.exportForScreens" => (self.screens, self.screens_order) = (self.count, step.screens_order),
+            // The step of an in-place Save holds no params.
+            "document.save" | "file.saveAs" if step.params != json!({}) => self.named = self.count,
+            _ => {}
+        }
+    }
+
+    /// Whether step `id` with `params`, prepared at `made_at`, can play after the steps added since then.
+    /// A step for another document changes which document is in front. A save that gives the document a
+    /// file changes its name, which Export for Screens, the asset exports and `file.package` can name
+    /// files by, and which the page information mark of a PDF export shows. The mark of `file.print` shows
+    /// the document's own title, which a save does not change. An Export for Screens changes the settings
+    /// kept in the document, which `assets.export` starts from and `file.package` writes. One that was
+    /// prepared earlier would leave its older settings there. The other exports write the same artwork to
+    /// the path in their step, although the title and the kept export settings in the file can differ.
+    fn keep(&self, made_at: WriteSnapshot, id: &str, params: &Value) -> bool {
+        let (_, _, then) = made_at.journal;
+        if self.count == then {
+            return true;
+        }
+        let (same_name, same_settings) = (self.named <= then, self.screens <= then);
+        self.document == made_at.document
+            && self.before <= then
+            && match id {
+                "document.exportForScreens" => same_name && (same_settings || self.screens_order <= made_at.screens_order),
+                "assets.export3D" => same_name,
+                "assets.export" | "file.package" => same_name && same_settings,
+                "file.print" => true,
+                _ => same_name || !marks_page_info(params),
+            }
+    }
+}
+
+/// Whether the `params` of an export turn on the page information mark.
+fn marks_page_info(params: &Value) -> bool {
+    match params {
+        Value::Object(m) => m.get("pageInfo").and_then(Value::as_bool) == Some(true) || m.values().any(marks_page_info),
+        Value::Array(items) => items.iter().any(marks_page_info),
+        _ => false,
+    }
+}
+
 /// The recording and journal when the artwork or bytes for an export were prepared.
 #[derive(Clone, Copy)]
 pub(crate) struct WriteSnapshot {
     /// The recording in progress when the export was prepared, if any.
     recording: Option<u64>,
-    /// The journal's rewrite count and length when the export was prepared.
-    journal: (u64, usize),
+    /// The journal's rewrite count and length when the export was prepared, and how many steps of
+    /// written files had been journaled then ([`WrittenSteps`]).
+    journal: (u64, usize, usize),
+    /// The document the export was prepared from.
+    document: Option<u64>,
+    /// How many Export for Screens settings had been prepared for that document.
+    screens_order: u64,
 }
 
 impl WriteSnapshot {
     /// Captures the current recording and journal before a destination picker or confirmation can open.
     pub(crate) fn capture(app: &VectorcraftApp) -> Self {
-        Self { recording: recording_id(app), journal: (app.session.journal.rewrites(), app.session.journal.len()) }
+        let (journal, active) = (&app.session.journal, app.session.active());
+        Self {
+            recording: recording_id(app),
+            journal: (journal.rewrites(), journal.len(), app.ui.written_steps.count),
+            document: active.map(|st| st.uid),
+            screens_order: active.map_or(0, |st| st.screen_exports_started()),
+        }
+    }
+
+    /// The snapshot of an export of `doc` that waited for earlier files: the steps those journaled
+    /// meanwhile do not keep the export from being journaled, while an edit of the document does.
+    pub(crate) fn after_waiting(self, app: &VectorcraftApp, doc: Option<&Arc<Document>>) -> Self {
+        let same = doc.zip(app.session.active()).is_some_and(|(doc, now)| now.same_content(doc));
+        if same { Self { journal: Self::capture(app).journal, ..self } } else { self }
     }
 
     /// Whether the recording that prepared the export is still in progress.
@@ -180,9 +271,15 @@ impl WriteSnapshot {
         self.recording.is_some() && self.recording == recording_id(app)
     }
 
-    /// Whether entries have been added to or rewritten in the journal since the export was prepared.
-    fn changed(self, app: &VectorcraftApp) -> bool {
-        self.journal != (app.session.journal.rewrites(), app.session.journal.len())
+    /// Whether entries have been added to or rewritten in the journal since the export with step `id`
+    /// and its `params` was prepared. The steps that other saves and exports of its document journaled
+    /// once their files were written are not counted when the export can play after them
+    /// ([`WrittenSteps::keep`]).
+    fn changed(self, app: &VectorcraftApp, id: &str, params: &Value) -> bool {
+        let (rewrites, len, then) = self.journal;
+        let steps = &app.ui.written_steps;
+        let written = steps.count.saturating_sub(then);
+        (rewrites, len.saturating_add(written)) != (app.session.journal.rewrites(), app.session.journal.len()) || !steps.keep(self, id, params)
     }
 }
 
@@ -202,6 +299,10 @@ pub(crate) struct WrittenStep {
     recording: Option<u64>,
     /// The snapshot of the journal when the export was prepared.
     made_at: Option<WriteSnapshot>,
+    /// The document the file is made from.
+    document: Option<u64>,
+    /// How many Export for Screens settings had been prepared for that document.
+    screens_order: u64,
     /// Whether the write was given a PDF password, which an action does not keep.
     has_password: bool,
 }
@@ -247,48 +348,66 @@ impl WrittenStep {
     /// Err, and the file is not to be written, when the recording in progress would keep a step
     /// that does not fit in its action ([`recording_room`]).
     pub(crate) fn new(app: &mut VectorcraftApp, id: &str, params: Value, made_at: WriteSnapshot) -> Result<Self, String> {
-        Self::prepare(app, id, params, Some(made_at), false)
+        let changed = made_at.changed(app, id, &params);
+        Self::prepare(app, id, params, Some(made_at), changed, false)
     }
 
-    /// Prepares a group of file writes, checking the recording's combined step and byte limits.
+    /// Prepares a group of file writes, checking the recording's combined step and byte limits unless
+    /// the journal changed for one of them, which leaves out every step ([`Self::journal_together`]).
     pub(crate) fn together<const N: usize>(
         app: &mut VectorcraftApp,
         commands: [(&str, Value); N],
         made_at: WriteSnapshot,
     ) -> Result<Vec<Self>, String> {
-        let steps = commands.into_iter().map(|(id, params)| Self::new(app, id, params, made_at)).collect::<Result<Vec<_>, _>>()?;
+        let changed = commands.iter().any(|(id, params)| made_at.changed(app, id, params));
+        let steps =
+            commands.into_iter().map(|(id, params)| Self::prepare(app, id, params, Some(made_at), changed, false)).collect::<Result<Vec<_>, _>>()?;
         let proposed: Vec<_> = steps.iter().filter(|step| step.will_record(app)).map(|step| (step.id.as_str(), &step.params)).collect();
-        if !proposed.is_empty() {
+        if !changed && !proposed.is_empty() {
             super::model::recording_room_for(app, &proposed)?;
         }
         Ok(steps)
     }
 
-    fn will_record(&self, app: &VectorcraftApp) -> bool {
-        self.recording.is_some()
-            && self.recording == recording_id(app)
-            && !self.has_password
-            && !self.made_at.is_some_and(|snapshot| snapshot.changed(app))
+    /// The step of an export of `doc` that waited for earlier files ([`WriteSnapshot::after_waiting`]).
+    pub(crate) fn after_waiting(mut self, app: &VectorcraftApp, doc: Option<&Arc<Document>>) -> Self {
+        self.made_at = self.made_at.map(|snapshot| snapshot.after_waiting(app, doc));
+        self
     }
 
-    /// Journals a validated group without treating its own preceding steps as intervening edits.
+    fn will_record(&self, app: &VectorcraftApp) -> bool {
+        self.recording.is_some() && self.recording == recording_id(app) && !self.has_password && !self.changed(app)
+    }
+
+    /// Whether the journal changed since the export was prepared ([`WriteSnapshot::changed`]).
+    fn changed(&self, app: &VectorcraftApp) -> bool {
+        self.made_at.is_some_and(|snapshot| snapshot.changed(app, &self.id, &self.params))
+    }
+
+    /// Journals the steps of a validated group in order, or none when one of them is left out because
+    /// the journal changed.
     pub(crate) fn journal_together(app: &mut VectorcraftApp, steps: Vec<Self>) {
-        let unchanged: Vec<_> = steps.iter().map(|step| !step.made_at.is_some_and(|snapshot| snapshot.changed(app))).collect();
-        for (mut step, unchanged) in steps.into_iter().zip(unchanged) {
-            if unchanged && step.made_at.is_some() {
-                step.made_at = Some(WriteSnapshot::capture(app));
-            }
-            step.journal(app);
+        let changed = steps.iter().any(|step| step.changed(app));
+        for step in steps {
+            step.journal_unless(app, changed);
         }
     }
 
     /// Prepares a save step from its effective options. An in-place save plays as a plain Save.
     pub(crate) fn save(app: &mut VectorcraftApp, id: &str, params: Value, in_place: bool) -> Result<Self, String> {
-        Self::prepare(app, id, params, None, in_place)
+        Self::prepare(app, id, params, None, false, in_place)
     }
 
-    /// Removes passwords before preparing the params for playback and checking the action's space.
-    fn prepare(app: &mut VectorcraftApp, id: &str, mut params: Value, made_at: Option<WriteSnapshot>, in_place: bool) -> Result<Self, String> {
+    /// Removes passwords before preparing the params for playback and checking the action's space,
+    /// which a step left out because the journal `changed` does not take.
+    fn prepare(
+        app: &mut VectorcraftApp,
+        id: &str,
+        mut params: Value,
+        made_at: Option<WriteSnapshot>,
+        changed: bool,
+        in_place: bool,
+    ) -> Result<Self, String> {
         if !params.is_object() {
             params = json!({});
         }
@@ -299,12 +418,11 @@ impl WrittenStep {
         if in_place {
             params = json!({});
         }
-        let recording = made_at.map_or_else(|| recording_id(app), |snapshot| snapshot.recording);
-        let changed = made_at.is_some_and(|snapshot| snapshot.changed(app));
+        let WriteSnapshot { recording, document, screens_order, .. } = made_at.unwrap_or_else(|| WriteSnapshot::capture(app));
         if recording.is_some() && recording == recording_id(app) && !has_password && !changed {
             recording_room(app, id, &params)?;
         }
-        Ok(Self { id: id.to_string(), params, recording, made_at, has_password })
+        Ok(Self { id: id.to_string(), params, recording, made_at, document, screens_order, has_password })
     }
 
     /// Once the file is written: journals the step, so an action recording it writes the file again
@@ -313,13 +431,20 @@ impl WrittenStep {
     /// refused or failed writes nothing and is not journaled. A write that a recording did not see
     /// start, or that started in another recording, is not journaled either. A write given a PDF
     /// password, or of bytes made before the journal changed (`made_at` in [`WrittenStep::new`]), is not
-    /// journaled, and while an action records the status bar says why. The recording's limits are
-    /// checked as for a dialog's commit ([`after_journaled_edit`]).
+    /// journaled, and while an action records the status bar says why. The steps of the document's other
+    /// files written meanwhile do not count as a change ([`WriteSnapshot::changed`]), so each file's step
+    /// is journaled in the order the files were finished. The recording's limits are checked as for a
+    /// dialog's commit ([`after_journaled_edit`]).
     pub(crate) fn journal(self, app: &mut VectorcraftApp) {
+        let changed = self.changed(app);
+        self.journal_unless(app, changed);
+    }
+
+    /// Journals the step of a written file ([`Self::journal`]), unless the journal `changed`.
+    fn journal_unless(self, app: &mut VectorcraftApp, changed: bool) {
         if recording_id(app) != self.recording || app.background.unrecorded {
             return;
         }
-        let changed = self.made_at.is_some_and(|snapshot| snapshot.changed(app));
         if self.has_password || changed {
             if self.recording.is_some() {
                 app.status(if self.has_password { PASSWORD_NOT_RECORDED } else { CHANGED_NOT_RECORDED });
@@ -327,6 +452,7 @@ impl WrittenStep {
             return;
         }
         if app.session.journal_written(&self.id, &self.params) {
+            app.ui.written_steps.add(&self);
             after_journaled_edit(app);
         }
     }

@@ -426,7 +426,7 @@ mod tests {
         let (r, step) = resample_closed(&circle_pts(37, 20.0), 0.5).expect("resample");
         assert!((step - 0.5).abs() < 0.01);
         let gaps: Vec<f64> = (0..r.len()).map(|i| r[i].distance(r[(i + 1) % r.len()])).collect();
-        assert!(gaps.iter().all(|g| (g - step).abs() < 0.02), "{gaps:?}");
+        assert!(!gaps.is_empty() && gaps.iter().all(|g| (g - step).abs() < 0.02), "{gaps:?}");
     }
 
     #[test]

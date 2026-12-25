@@ -1,3 +1,5 @@
+use craft::font_catalog::LocalizedName;
+
 use super::build::base_values;
 use super::names::{all_names, localized, name, norm};
 use super::traits::{FaceKeys, FontTraits};
@@ -249,9 +251,9 @@ pub struct FontFace {
     pub(super) id: u32,
     /// Typographic family name (e.g. "Source Sans 3").
     pub family: String,
-    /// Non-English family name from the name table (`ヒラギノ角ゴシック`), when the font has one.
-    /// Used when Preferences › Type › Show Font Names in English is off.
-    pub native_family: Option<String>,
+    /// The family's names in every language of the name table (`ヒラギノ角ゴシック`), for font menus
+    /// when Preferences › Type › Show Font Names in English is off.
+    pub(super) family_names: Arc<[LocalizedName]>,
     /// Typographic style name (e.g. "Semibold", "Italic").
     pub style: String,
     /// The font's version string (name ID 5, e.g. "Version 7.200"; empty when it has none). Two
@@ -273,9 +275,12 @@ pub struct FontFace {
     /// whose file now has another stamp, or whose metadata can no longer be read, and a face
     /// without a stamp whose file's metadata can now be read ([`FontDb::load_system_fonts`]).
     pub(super) file_stamp: Option<FileStamp>,
+    /// The real path of the open file the bytes were read from ([`FontDb::read_opened_file`]), when
+    /// the system named it; `None` for a face read by its path.
+    pub(super) real_path: Option<std::path::PathBuf>,
     /// The TrueType programs of a font whose glyphs need them, read once ([`FontDb::outline`]). A face that a document
-    /// carries ([`FontDb::keep_file_font`]) has none and draws its stored points: the instructions of a hostile font can
-    /// take seconds for each glyph.
+    /// carries ([`FontDb::keep_file_font`]) or uses from a file of its own ([`FontDb::use_document_fonts`]) has none and
+    /// draws its stored points: the instructions of a hostile font can take seconds for each glyph.
     pub(super) programs: std::sync::OnceLock<craft::font_instructions::FontPrograms>,
     pub(crate) upem: f64,
     /// Ascender in font units (positive = up).
@@ -911,6 +916,11 @@ impl FontFace {
     /// The file the face was read from (cataloged system fonts).
     pub fn path(&self) -> Option<&std::path::Path> {
         self.path.as_deref()
+    }
+    /// The real path the face's file had when its bytes were read from it, as the system named the
+    /// open file ([`FontDb::read_opened_file`]). A file put at [`Self::path`] since doesn't change it.
+    pub fn real_path(&self) -> Option<&std::path::Path> {
+        self.real_path.as_deref()
     }
     /// Is the face's file unchanged since the face was read from it: the same size and
     /// modification time, as [`FontDb::load_read_face`] requires? True for a face without a file or
