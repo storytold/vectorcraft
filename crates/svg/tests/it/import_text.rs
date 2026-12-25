@@ -836,6 +836,20 @@ fn lines_that_end_in_a_space_keep_their_anchor_beside_lines_that_do_not() {
     let d = open(r#"<text x="200" y="100" xml:space="preserve" font-size="20" direction="rtl" text-anchor="end">AB&#x2028;CD   </text>"#);
     let e = line_edges(only_text(&d));
     assert!(close(e[0].0, 200.0, 1e-6), "{e:?}");
+    // The spaces before the separator are at the end of the first line, and count on it.
+    for (attributes, text, share) in [
+        (r#"direction="rtl" text-anchor="end""#, "AB   &#x2028;CD", 0.0),
+        (r#"direction="rtl" text-anchor="middle""#, "AB   &#x2028;CD", 0.5),
+        (r#"text-anchor="middle""#, "WAVE אב  &#x2028;CD", 0.5),
+        (r#"text-anchor="end""#, "WAVE אב  &#x2028;CD", 1.0),
+    ] {
+        let d = open(&format!(r#"<text x="200" y="100" xml:space="preserve" font-size="20" {attributes}>{text}</text>"#));
+        let e = line_edges(only_text(&d));
+        assert_eq!(e.len(), 2, "{attributes}: {e:?}");
+        let (left, right) = e[0];
+        let want = 200.0 - share * (right - left);
+        assert!(close(left, want, 1e-6), "{attributes}: the first line spans {left}..{right}, so it does not start at {want}");
+    }
     // A line of only spaces draws nothing: it gets no indent beside lines that move alike or not at all.
     for spacing in ["", r#"letter-spacing="4""#] {
         let d = open(&format!(

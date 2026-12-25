@@ -2588,12 +2588,12 @@ fn keep_reader_anchors(obj: &mut TextObject) {
     let plain = obj.plain_text();
     let mut styles = obj.paragraph_styles();
     // Laid out only when a line may move: a centered or right-aligned one that is tracked or ends in
-    // a space, or a right-to-left one that ends in a space.
+    // a space, or a right-to-left one that ends in a space. A line separator (U+2028) ends a line too.
     let tracked = obj.runs.iter().any(|r| r.style.tracking != 0.0);
     let space = |c: char| c.is_whitespace() || c == '\u{200B}';
-    let may_move = plain.split('\n').zip(&styles).any(|(line, style)| {
-        let spaced = line.ends_with(space);
-        (aligned(style.justify) && (tracked || spaced)) || (spaced && vectorcraft_text::paragraph_is_rtl(line, style.direction))
+    let may_move = plain.split('\n').zip(&styles).any(|(para, style)| {
+        let spaced = para.split('\u{2028}').any(|line| line.ends_with(space));
+        (aligned(style.justify) && (tracked || spaced)) || (spaced && vectorcraft_text::paragraph_is_rtl(para, style.direction))
     });
     if !may_move {
         return;
