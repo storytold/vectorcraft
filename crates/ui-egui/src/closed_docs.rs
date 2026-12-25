@@ -220,7 +220,6 @@ fn show_open(app: &mut VectorcraftApp, uid: u64, path: &str) -> Result<Option<Va
 /// Opens the closed document `uid` from what the session keeps of it, or from its file when the
 /// edit this ends in the current document left no memory for it.
 fn bring_back(app: &mut VectorcraftApp, uid: u64) -> Result<Value, String> {
-    let had_fonts = find(app, uid).is_some_and(ClosedDocument::had_fonts);
     let Some(index) = app.session.reopen_closed(uid) else {
         let path = find(app, uid).and_then(ClosedDocument::path).map(str::to_owned).ok_or(NONE)?;
         return read_again(app, uid, &path, false);
@@ -228,10 +227,8 @@ fn bring_back(app: &mut VectorcraftApp, uid: u64) -> Result<Value, String> {
     app.sync_views();
     restore_view(app, uid, index);
     app.ui.home = None;
-    // Its own fonts may not have been found again.
-    if had_fonts {
-        crate::dialogs::missing_fonts::after_open(app, &Value::Null);
-    }
+    // Fonts that are still missing are asked about, as when a file opens.
+    crate::dialogs::missing_fonts::after_open(app, &Value::Null);
     let title = app.session.documents().get(index).map(|d| d.title());
     Ok(json!({ "index": index, "title": title }))
 }

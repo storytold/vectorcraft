@@ -265,6 +265,23 @@ fn an_older_version_stays_listed_beside_the_open_file() {
     assert_eq!(listed(&app), ["a.vectorcraft"]);
 }
 
+/// A document that reopens with a font that isn't available asks about it, as one that opens does.
+#[test]
+fn a_reopened_document_asks_about_its_missing_fonts() {
+    use crate::dialogs::missing_fonts::MissingFontsDialog;
+
+    for (font, asks) in [("Source Sans 3", false), ("No Such Sans", true)] {
+        let mut app = app();
+        new_doc(&mut app, "Type");
+        run(&mut app, "text.create", json!({"x": 10, "y": 40, "text": "Type", "font": font}));
+        close(&mut app, 0);
+        run(&mut app, LAST, json!({}));
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(app.dialogs().unwrap().with(|h| h.is_open::<MissingFontsDialog>()), asks, "{font}");
+    }
+}
+
 /// Open File, canceled while the file is read, leaves the closed version on the list, also once
 /// the file is opened another way right after.
 #[test]

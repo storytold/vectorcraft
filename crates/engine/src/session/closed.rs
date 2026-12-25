@@ -65,11 +65,6 @@ impl ClosedDocument {
         self.dirty
     }
 
-    /// It was drawn in fonts from its own files, which are looked for again when it reopens.
-    pub fn had_fonts(&self) -> bool {
-        self.had_fonts
-    }
-
     /// Its content is still kept. Otherwise it is read from [`ClosedDocument::path`] again.
     pub fn is_kept(&self) -> bool {
         self.state.is_some()
