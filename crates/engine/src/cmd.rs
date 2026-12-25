@@ -34,6 +34,7 @@ pub(crate) mod distortcmds;
 mod docinfo;
 mod docmenu;
 pub(crate) mod docsetup;
+pub mod documentfonts;
 mod draw2;
 mod edit;
 pub(crate) mod effectcmd;
@@ -70,6 +71,7 @@ pub(crate) mod menucmds;
 pub mod mojikumi_sets;
 pub(crate) mod newart;
 pub mod newdoc;
+pub(crate) mod newtype;
 mod object;
 pub(crate) mod objects_on_path;
 pub(crate) mod oncanvas;
@@ -88,7 +90,7 @@ mod path;
 pub use path::can_join_selection;
 pub(crate) use path::forget_lost_points;
 pub(crate) mod pathops;
-mod patterncmds;
+pub(crate) mod patterncmds;
 pub mod patternlib;
 pub mod pdfcmds;
 pub mod perspgrid;
@@ -140,6 +142,7 @@ pub mod toast;
 pub(crate) mod typecmd;
 mod typemenu;
 pub(crate) mod typepath;
+mod unused;
 mod variablecmds;
 pub(crate) use variablecmds::csv_escape;
 pub(crate) mod views;
@@ -375,6 +378,12 @@ macro_rules! cmd {
 }
 pub(crate) use cmd;
 
+/// Whether command `id` changes the fonts available and lays the type of the open documents out
+/// again as it runs, so that a selected range of text can be lost.
+pub(crate) fn changes_fonts(id: &str) -> bool {
+    matches!(id, "text.rescanFonts" | "text.addFontFiles" | "text.useDocumentFonts")
+}
+
 pub fn command_specs() -> &'static [CommandSpec] {
     static SPECS: std::sync::OnceLock<Vec<CommandSpec>> = std::sync::OnceLock::new();
     SPECS.get_or_init(|| {
@@ -424,6 +433,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(connector::specs());
         v.extend(typemenu::specs());
         v.extend(textedit::specs());
+        v.extend(newtype::specs());
         v.extend(inline::specs());
         v.extend(textstyles::specs());
         v.extend(fonts::specs());
@@ -432,6 +442,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(kinsokusets::specs());
         v.extend(mojikumi_sets::specs());
         v.extend(fontfiles::specs());
+        v.extend(documentfonts::specs());
         v.extend(help::specs());
         v.extend(toast::specs());
         v.extend(threads::specs());
@@ -466,6 +477,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(stylelib::specs());
         v.extend(symbollib::specs());
         v.extend(brushlib::specs());
+        v.extend(unused::specs());
         v.extend(library::specs());
         v.extend(expand::specs());
         v.extend(attributes::specs());
@@ -1032,7 +1044,7 @@ pub(crate) use effectcmd::effect_lists_matched;
 
 /// A centerline traced off the UI thread for the dialog's preview, and what it traced.
 pub use addons::{CenterlineFound, CenterlineRun};
-pub(crate) use addons::{DecodedImages, refresh_color_masks};
+pub(crate) use addons::{DecodedImages, MaskPixels, hides_its_colors, recolored_color_mask, refresh_color_masks};
 /// Packaging Tools' blanks and the objects their print leaves out, for the Fold Preview window.
 pub use addons::{FoldAngles, fold_source, print_hidden, selection_fold_angles, selection_fold_lines};
 pub use addons::{selection_has_corner_target, selection_has_edit_points_target, selection_has_releasable_container};
@@ -1044,14 +1056,14 @@ pub use docmenu::guide_indexes;
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
 pub use layer::{can_toggle_layer_clip, locked_within};
-pub(crate) use object::{bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
+pub(crate) use object::{add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
 pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks};
 #[cfg(test)]
 pub(crate) use object::{lengths_measured, transform_character_tiles};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
 pub use object::{reflect_axis, scale_factors, shear_tangent};
 pub use object::{selection_has_clipping_release_target, selection_has_ungroup_target};
-pub(crate) use paint::painting_tool_of;
+pub(crate) use paint::{colorized_images, painting_tool_of};
 pub use plugin_call::{Location, ParamsPlace, key_location, location_in, location_keys};
 pub use select::SIMILAR;
 pub(crate) use vectorcraft_doc::range::parse_range;

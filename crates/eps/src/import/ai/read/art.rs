@@ -155,8 +155,9 @@ impl<'a> Reader<'a> {
         // (`fill_symbol_type`), in symbol space: the canvas's, which takes the art as it is written.
         // Type whose story isn't known, a threaded frame after the first, type in a symbol whose art
         // is moved off the canvas's space (an envelope's) or one without a template box to place it
-        // is left out.
-        if self.symbol.is_some() && (story.is_none() || frame > 0 || self.canvas_origin().is_none() || self.space() != Affine::IDENTITY) {
+        // is left out. A look's type leaves the symbol out only when its slot is still there at the
+        // end of the definition (`define_symbol`), as `style_marker` may yet take it out.
+        if self.symbol.is_some() && !look && (story.is_none() || frame > 0 || self.canvas_origin().is_none() || self.space() != Affine::IDENTITY) {
             self.left_out_of_symbol();
         }
         let gs = self.gs.clone();
@@ -272,7 +273,10 @@ impl<'a> Reader<'a> {
         let gs = self.gs.clone();
         let mut group = self.new_node(NodeKind::Group { children: art.into_iter().map(Arc::new).collect(), clip: false }, &gs);
         group.name = Some(NON_NATIVE_ART.into());
-        self.add(group, self.obj_hidden)
+        self.add(group, self.obj_hidden)?;
+        // The state block after its dictionary is its own, as a group's follows its end.
+        self.group_ended = true;
+        Ok(())
     }
 
     // ---- paths -----------------------------------------------------------------------------
@@ -450,7 +454,7 @@ impl<'a> Reader<'a> {
         let to_doc = if self.pattern.is_some() { Some(self.space()) } else { self.image_space() };
         if let Some((m, _)) = self.mesh.as_mut() {
             match to_doc {
-                Some(to_doc) => m.entry(vals, to_doc),
+                Some(to_doc) => m.entry_in(vals, to_doc, &self.names),
                 None => m.unread = true,
             }
         }
@@ -463,11 +467,16 @@ impl<'a> Reader<'a> {
             self.unreadable("gradient meshes it can't read", hidden && self.pattern.is_none());
             return Ok(());
         }
+        // One mesh where the patches join up into the grid they say they make; else each patch is
+        // a mesh of its own, in a group, up to a number of them.
+        let one = m.one_mesh();
+        if one.is_err() && m.patches.len() > crate::import::ai::mesh::MAX_SEPARATE {
+            self.unreadable("gradient meshes it can't read", hidden && self.pattern.is_none());
+            return Ok(());
+        }
         self.mixed_inks |= m.mixes_inks();
         let gs = self.gs.clone();
-        // One mesh where the patches join up into the grid they say they make; else each patch is
-        // a mesh of its own, in a group.
-        match m.one_mesh() {
+        match one {
             Ok(one) => {
                 let mut node = self.new_node(NodeKind::Mesh(one), &gs);
                 node.opacity = gs.opacity;

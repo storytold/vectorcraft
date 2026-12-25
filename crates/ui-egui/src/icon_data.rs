@@ -191,6 +191,7 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("dc-repeat-expand", include_bytes!("../../../assets/icons/dc-repeat-expand.svg")),
     ("dc-repeat-release", include_bytes!("../../../assets/icons/dc-repeat-release.svg")),
     ("dc-repeater", include_bytes!("../../../assets/icons/dc-repeater.svg")),
+    ("dc-repeater-symbol-set", include_bytes!("../../../assets/icons/dc-repeater-symbol-set.svg")),
     ("dc-reshape", include_bytes!("../../../assets/icons/dc-reshape.svg")),
     ("dc-reshape-classic", include_bytes!("../../../assets/icons/dc-reshape-classic.svg")),
     ("dc-reverse", include_bytes!("../../../assets/icons/dc-reverse.svg")),

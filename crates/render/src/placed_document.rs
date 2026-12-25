@@ -2,7 +2,9 @@
 //!
 //! Exactly: the art read from the file ([`vectorcraft_doc::placed_document::read`]) drawn with its
 //! own resources, through a view that maps its artboard into the object's box (nothing is copied
-//! into the document).
+//! into the document). Art that an effect or a live object makes of a placed document is drawn with
+//! a copy of the document that also holds the file's resources
+//! ([`Renderer::with_placed_resources`]).
 //!
 //! On screen ([`RenderOptions::progressive_placed`]): a placed document can't be edited, so what
 //! it shows is cached as a bitmap per file, color context and zoom step (a power of two, in device
@@ -34,12 +36,13 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use craft_geom::{Affine, Rect};
 use vectorcraft_doc::placed_document::MAX_DEPTH;
-use vectorcraft_doc::{ImageBlob, Node, PlacedDocument};
+use vectorcraft_doc::swatches::{node_paints, override_paints};
+use vectorcraft_doc::{Document, ImageBlob, Node, NodeKind, PlacedDocument, SymbolBoxes};
 use vello_cpu::{Pixmap, RenderContext, kurbo, peniko};
 
 use crate::effects::stroke::{trim_key, trims_inner_lobes, with_trim_inner_lobes};
 use crate::ink::Ink;
-use crate::{Frame, Renderer};
+use crate::{Frame, RenderOptions, Renderer};
 
 /// The longest side of a cached bitmap (pixels); larger steps draw exactly.
 pub const MAX_SIDE: f64 = 4096.0;
@@ -830,7 +833,149 @@ pub(crate) struct PlacedProof {
     source_art: Option<crate::proof::Prepared>,
 }
 
+/// What the art an effect or a live object makes of `a` is drawn with when `a` shows a placed
+/// document: the document of `symbols` with the resources of the files read
+/// ([`SymbolBoxes::placed_resources`]). `None` when `a` shows no placed document or the document of
+/// `symbols` holds those resources.
+pub(crate) fn shown_resources(symbols: &SymbolBoxes, a: &Node) -> Option<Arc<Document>> {
+    if symbols.document().images.is_empty() || !shows_placed_document(symbols, a) {
+        return None;
+    }
+    symbols.placed_resources()
+}
+
+/// Does `n` hold a placed document, in it, in the opacity masks of the objects in it, or in the art
+/// of the symbols they show? In an envelope whose Distort Pattern Fills makes tiles part of its art,
+/// the art of the patterns that objects paint with counts too. Patterns that the tiles paint with
+/// stay fills, so their art does not, unless another such envelope around that one makes their tiles
+/// part of its art.
+fn shows_placed_document(symbols: &SymbolBoxes, n: &Node) -> bool {
+    /// Whether `around` is the first or the largest number given for `name`.
+    fn rises<'a>(most: &mut HashMap<&'a str, usize>, name: &'a str, around: usize) -> bool {
+        let rises = most.get(name).is_none_or(|m| *m < around);
+        if rises {
+            most.insert(name, around);
+        }
+        rises
+    }
+    // The symbols and the patterns walked, with the most such envelopes around them so far: fewer
+    // make no more tiles part of the art.
+    let (mut seen, mut patterns) = (HashMap::new(), HashMap::new());
+    // The objects left, each with how many envelopes around it have still to make tiles of its fills.
+    let mut left = vec![(n, 0usize)];
+    while let Some((n, around)) = left.pop() {
+        let mut inside = around;
+        let mut symbol = |name: &str| {
+            if let Some(s) = symbols.symbol(name)
+                && rises(&mut seen, &s.name, around)
+            {
+                left.push((&s.art, around));
+            }
+        };
+        match &n.kind {
+            NodeKind::PlacedDocument(_) => return true,
+            NodeKind::SymbolInstance { symbol: name, .. } => symbol(name),
+            NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| symbol(&i.symbol)),
+            // A symbol whose art holds an instance of itself in an envelope would count without end.
+            // Envelopes in symbols nest past the depth of one symbol's art, up to the drawn depth.
+            NodeKind::Envelope { options, .. } if options.patterns() => inside = (around + 1).min(vectorcraft_doc::depth::MAX_DRAWN_DEPTH),
+            _ => {}
+        }
+        if inside > 0 {
+            for paint in node_paints(n).chain(override_paints(n)) {
+                if let vectorcraft_color::Paint::Pattern { pattern, .. } = paint
+                    && rises(&mut patterns, pattern, inside)
+                    && let Some(def) = symbols.document().pattern(pattern)
+                {
+                    left.extend(def.art.iter().map(|a| (&**a, inside - 1)));
+                }
+            }
+        }
+        if let Some(m) = &n.extras().mask {
+            // An envelope bends a linked mask with the object and leaves an unlinked one as it is.
+            left.push((&m.art, if m.linked { around } else { 0 }));
+        }
+        left.extend(n.children().into_iter().flatten().map(|c| (&**c, inside)));
+    }
+    false
+}
+
+/// Prepare only the appended symbols and patterns, with the mounted document's inks and images.
+/// The layers and preexisting resources already have the paints and blends for this frame.
+#[inline(never)]
+fn proof_mounted_resources(
+    mounted: &mut Arc<Document>,
+    base: &Document,
+    opts: &RenderOptions,
+    kept: &mut Option<crate::proof::Prepared>,
+    source_colors: bool,
+) {
+    if mounted.symbols.len() == base.symbols.len() && mounted.patterns.len() == base.patterns.len() {
+        return;
+    }
+    let mut added = (**mounted).clone();
+    added.layers.clear();
+    added.symbols = added.symbols.split_off(base.symbols.len());
+    added.patterns = added.patterns.split_off(base.patterns.len());
+    let prepared = if source_colors {
+        crate::proof::source_colors(&added, opts, kept).unwrap_or(std::borrow::Cow::Borrowed(&added))
+    } else {
+        crate::proof::prepare(&added, opts, kept)
+    };
+    let doc = Arc::make_mut(mounted);
+    for (symbol, prepared) in doc.symbols[base.symbols.len()..].iter_mut().zip(&prepared.symbols) {
+        symbol.art = prepared.art.clone();
+    }
+    for (pattern, prepared) in doc.patterns[base.patterns.len()..].iter_mut().zip(&prepared.patterns) {
+        pattern.art.clone_from(&prepared.art);
+    }
+}
+
 impl Renderer {
+    /// Calls `draw` with the frame that draws the art made of `a` by its effects or its evaluation:
+    /// `f`, with the resources of the placed files that `a` shows added to its documents
+    /// ([`shown_resources`]). Those files' images, patterns and symbols have names of their own in
+    /// that art, which `f`'s documents do not hold.
+    pub(crate) fn with_placed_resources(&mut self, f: &Frame, a: &Node, draw: impl FnOnce(&mut Self, &Frame)) {
+        match shown_resources(f.symbols, a) {
+            Some(doc) => self.with_resources_of(doc, f, draw),
+            None => draw(self, f),
+        }
+    }
+
+    /// [`Self::with_placed_resources`] with `doc`, the resources of the placed files that the object
+    /// shows. Its frame and documents take stack only while such an object is drawn: the functions
+    /// that call it are on the stack once for each file placed in another.
+    #[inline(never)]
+    fn with_resources_of(&mut self, mut doc: Arc<Document>, f: &Frame, draw: impl FnOnce(&mut Self, &Frame)) {
+        fn boxes(doc: &Option<Arc<Document>>) -> Option<SymbolBoxes<'_>> {
+            doc.as_deref().map(|d| d.symbol_boxes().quick())
+        }
+        let mut sources = [f.unseparated, f.bitmap_source, f.mask_source].map(|s| s.and_then(SymbolBoxes::placed_resources));
+        if crate::proof::overprints(f.opts) {
+            proof_mounted_resources(&mut doc, f.symbols.document(), f.opts, &mut self.mounted_proof_art, false);
+            if let (Some(bitmap), Some(base)) = (&mut sources[1], f.bitmap_source) {
+                proof_mounted_resources(bitmap, base.document(), f.opts, &mut self.mounted_proof_source_art, true);
+            }
+        }
+        let symbols = doc.symbol_boxes().quick();
+        let [unseparated, bitmap_source, mask_source] = sources.each_ref().map(boxes);
+        let frame = Frame {
+            doc: &doc,
+            symbols: &symbols,
+            unseparated: unseparated.as_ref().or(f.unseparated),
+            bitmap_source: bitmap_source.as_ref().or(f.bitmap_source),
+            mask_source: mask_source.as_ref().or(f.mask_source),
+            ..*f
+        };
+        let inputs = self.doc_inputs.take();
+        draw(self, &frame);
+        // What was found for these documents is found by their addresses, which other documents can
+        // take once these are dropped.
+        self.doc_inputs = inputs;
+        self.brushes.forget_document();
+    }
+
     /// Draw placed document `p` in frame `f`: from a cached bitmap on screen, else exactly; in
     /// Outline mode without Document Setup → Show Images in Outline Mode, its box crossed from
     /// corner to corner ([`Self::draw_crossed_box`]) and none of its art.

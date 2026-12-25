@@ -867,8 +867,11 @@ fn not_under_home(app: &VectorcraftApp, id: &str) -> Result<(), String> {
 /// tools' are Type on a Path Options for the selected type on a path. Of the add-ons' tools, the
 /// Anchor Eraser Brush, Extend Path and Tangent Circle tools' are their options dialogs; the Corner
 /// and Shared Edge Merge tools' are the Anchor Inspector, the Parametric Shape tool's the
-/// Parametric Shape panel and the Smart Pen tool's the Smart Pen panel.
+/// Parametric Shape panel and the Smart Pen tool's the Smart Pen panel; the panel shows the first
+/// of the tool's options with the keyboard focus on it ([`crate::addons::options_focus`]).
 pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::Value, String> {
+    use crate::addons::options_focus;
+    use vectorcraft_tools::addons::{corner_tool, parametric_shape, shared_edge, smart_pen};
     match tool {
         "dimension" => crate::dialogs::dimension::open(app),
         "hand" | "zoom" | "rotateView" => {
@@ -892,7 +895,7 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
         }
         vectorcraft_tools::select_by_path::ID => crate::dialogs::select_by_path_options::open(app),
         // The Gradient and Magic Wand tools: their panels.
-        "gradient" | "magicWand" => crate::panel_docking::reveal_panel(app, tool),
+        "gradient" | "magicWand" => crate::panel_docking::reveal_tool_panel(app, tool),
         "artboard" => crate::dialogs::artboard_options::open(app),
         "eyedropper" => {
             crate::dialogs::eyedropper::open(app);
@@ -973,12 +976,12 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
         _ if crate::addons::pathtools::has_options(tool) => crate::addons::pathtools::open_options(app, tool),
         // The add-on tools whose options are in a panel: the Corner and Shared Edge Merge tools' in
         // the Anchor Inspector, the Parametric Shape tool's in the Parametric Shape panel and the
-        // Smart Pen tool's in the Smart Pen panel, the panels their menu items show.
-        vectorcraft_tools::addons::corner_tool::ID | vectorcraft_tools::addons::shared_edge::ID => {
-            crate::panel_docking::reveal_panel(app, crate::addons::pathtools::ID)
-        }
-        vectorcraft_tools::addons::parametric_shape::ID => crate::panel_docking::reveal_panel(app, crate::addons::pathtools::shape::ID),
-        vectorcraft_tools::addons::smart_pen::ID => crate::panel_docking::reveal_panel(app, crate::addons::pen::ID),
+        // Smart Pen tool's in the Smart Pen panel, the panels their menu items show. The first of
+        // the tool's options takes the keyboard focus.
+        corner_tool::ID => options_focus::show(app, corner_tool::ID, crate::addons::pathtools::ID),
+        shared_edge::ID => options_focus::show(app, shared_edge::ID, crate::addons::pathtools::ID),
+        parametric_shape::ID => options_focus::show(app, parametric_shape::ID, crate::addons::pathtools::shape::ID),
+        smart_pen::ID => options_focus::show(app, smart_pen::ID, crate::addons::pen::ID),
         // A plug-in's tool: the parameters its manifest declares.
         _ if plugin_options(tool) => crate::dialogs::plugin::open_tool(app, tool),
         _ if vectorcraft_tools::tool_info(tool).is_none() => Err(format!("unknown tool `{tool}`")),
