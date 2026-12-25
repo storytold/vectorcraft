@@ -346,35 +346,33 @@ impl Panel {
         self.after();
     }
 
-    /// Clicks the item named `name` of the open menu, where a control of the panel may have the same name. A
-    /// picker's list (`ComboBox`, `Select`) shows its rows as list box options, so those are taken as menu items too.
-    pub(crate) fn click_menu_item(&mut self, name: &str) {
+    /// The item named `name` of the open menu in the latest frame, where a control of the panel may have the same name.
+    /// A row whose command has a checked state is a check box or radio item, checked or not. A picker's list
+    /// (`ComboBox`, `Select`) shows its rows as list box options, so those are taken as menu items too.
+    fn menu_item(&self, name: &str) -> Target {
         let tree = self.fixture.tree();
-        let item = [Role::MENU_ITEM, Role::LIST_BOX_OPTION]
+        let item = [Role::MENU_ITEM, Role::MENU_ITEM_CHECK_BOX, Role::MENU_ITEM_RADIO, Role::LIST_BOX_OPTION]
             .into_iter()
             .flat_map(|role| self.fixture.by_role(role))
             .find(|t| tree.name_of(t.node) == Some(name));
-        let item = item.unwrap_or_else(|| panic!("no menu item {name:?} in {:?}", self.names()));
-        let item = self.aim(name, item);
+        item.unwrap_or_else(|| panic!("no menu item {name:?} in {:?}", self.names()))
+    }
+
+    /// Clicks the item named `name` of the open menu ([`Panel::menu_item`]).
+    pub(crate) fn click_menu_item(&mut self, name: &str) {
+        let item = self.aim(name, self.menu_item(name));
         self.fixture.click(&item);
         self.after();
     }
 
-    /// The center of the item named `name` of the open menu in the latest frame, where a control of the panel may have
-    /// the same name.
+    /// The center of the item named `name` of the open menu ([`Panel::menu_item`]).
     pub(crate) fn menu_item_center(&self, name: &str) -> Pos2 {
-        let tree = self.fixture.tree();
-        let item = self.fixture.by_role(craft::ui::contract::Role::MENU_ITEM).into_iter().find(|t| tree.name_of(t.node) == Some(name));
-        let item = item.unwrap_or_else(|| panic!("no menu item {name:?} in {:?}", self.names()));
-        self.aim(name, item).center()
+        self.aim(name, self.menu_item(name)).center()
     }
 
-    /// Whether the item named `name` of the open menu takes input, where a control of the panel may have the same name.
+    /// Whether the item named `name` of the open menu ([`Panel::menu_item`]) takes input.
     pub(crate) fn menu_item_enabled(&self, name: &str) -> bool {
-        let tree = self.fixture.tree();
-        let item = self.fixture.by_role(craft::ui::contract::Role::MENU_ITEM).into_iter().find(|t| tree.name_of(t.node) == Some(name));
-        let item = item.unwrap_or_else(|| panic!("no menu item {name:?} in {:?}", self.names()));
-        !tree.is_disabled_key(item.node)
+        !self.fixture.tree().is_disabled_key(self.menu_item(name).node)
     }
 
     /// Clicks the control of `role` named `name`, where nodes of other roles share the name (a section's region,

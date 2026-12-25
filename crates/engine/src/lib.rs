@@ -24,6 +24,7 @@ pub use font_import::{FontOutlineBrowse, FontOutlineCoverage};
 pub mod font_install;
 mod font_metadata;
 mod font_opentype;
+pub mod font_sample;
 mod font_spacing;
 pub mod font_specimen;
 pub mod guard;
@@ -66,7 +67,7 @@ pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use cmd::{EyedropperOptions, PathfinderOptions};
 pub use craft_pathops::{SIMPLIFY_LEVEL, SMOOTH_AUTO_LEVEL, simplify_level_tolerance};
 pub use journal::Journal;
-pub use tooling::{TEXT_EDIT_OUTSIDE_ONE_FRAME, UiRequest, ViewInfo};
+pub use tooling::{ScreenSample, ShownDocument, TEXT_EDIT_OUTSIDE_ONE_FRAME, UiRequest, ViewInfo};
 /// DWG drawings are converted in a child process: a program calls `dwg::serve_if_asked` first in
 /// `main` and `dwg::use_own_worker` at startup.
 pub use vectorcraft_cad::dwg;
@@ -225,6 +226,10 @@ pub struct Session {
     pub(crate) hover_lent: Option<(tooling::HoverKey, Option<&'static str>)>,
     pub(crate) borrowed_handle_hover: Option<tooling::BorrowedHandleHover>,
     pub(crate) last_view: ViewInfo,
+    /// The document the next press was made on ([`Session::set_press_shown`]).
+    press_shown: Option<ShownDocument>,
+    /// The points and segments picked on the art the held press was made on ([`Session::put_back_shown_picks`]).
+    shown_picks: Option<tooling::ShownPicks>,
     /// The selection tools' measurements for the active document as it is: a pointer move or a
     /// cursor asked for again over an unchanged document and selection measures nothing again.
     pub(crate) preview_memo: vectorcraft_tools::select::PreviewMemo,
@@ -510,6 +515,12 @@ pub struct Session {
     /// `assets.export`: the export the command prepared, which it leaves here instead of writing
     /// it; `None` otherwise.
     pub(crate) screens_hand_off: Option<Option<cmd::fileio::ScreenExport>>,
+    /// While [`Session::prepare_mesh_export`] runs `assets.export3D`: the export the command
+    /// prepared, which it leaves here instead of making its files; `None` otherwise.
+    pub(crate) mesh_hand_off: Option<Option<cmd::MeshExport>>,
+    /// While [`Session::prepare_print`] runs `file.print`: the job the command prepared, which it
+    /// leaves here instead of composing it; `None` otherwise.
+    pub(crate) print_hand_off: Option<Option<cmd::print::PrintTask>>,
     /// The check the app makes of the files an export it runs is about to write: when it holds for
     /// any planned output before writing, `document.exportForWeb`, `document.exportForScreens`, `assets.export` and
     /// `assets.export3D` write nothing and reply `{replaces: [path…]}` with those, for the app to
@@ -623,6 +634,9 @@ pub struct Session {
     /// The pointer button is held: the last pointer event was a press or a drag, not a release or
     /// a move ([`Session::pointer_held`]).
     pub(crate) pointer_held: bool,
+    /// The active tool, or the tool it lends for the press, took the press the pointer holds. A tool
+    /// chosen or started afresh since the press took none ([`Session::tool_holds_press`]).
+    pub(crate) tool_pressed: bool,
     /// While [`Session::pointer_samples`] feeds a pass's samples to the tool, the tool's previews are
     /// held in [`Self::sampled_preview`] instead of being applied.
     pub(crate) holds_previews: bool,

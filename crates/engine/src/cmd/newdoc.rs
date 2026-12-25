@@ -1427,8 +1427,10 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
         let attrs = if attrs.is_empty() {
             attrs
         } else {
-            super::textstyles::stored_style_attrs(d, false, &attrs)
+            let normal = super::textstyles::StyleAttrs { attrs, chars: Default::default() };
+            super::textstyles::stored_style_attrs(d, false, &normal)
                 .ok_or_else(|| bad(C, format!("the {name} profile's [Normal Character Style] has attributes charStyle.new does not take")))?
+                .attrs
         };
         let new = GraphicStyle { appearance, ..look.clone() };
         match d.graphic_style_index(DEFAULT_GRAPHIC_STYLE) {

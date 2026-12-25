@@ -233,9 +233,20 @@ pub(crate) fn ask_in_document(app: &mut VectorcraftApp, message: &str, detail: &
 
 /// Ask about the active document. OK runs `then` only while that document is active.
 pub(crate) fn ask_in_document_then(app: &mut VectorcraftApp, message: &str, detail: &str, then: Then) {
+    ask_in_document_to(app, message, detail, tl!("OK"), then);
+}
+
+/// [`ask_in_document_then`] with a button that says what it does, `yes`, in place of OK.
+pub(crate) fn ask_in_document_to(app: &mut VectorcraftApp, message: &str, detail: &str, yes: &str, then: Then) {
     if let Some(document) = app.session.active().map(|st| DocumentOwner { uid: st.uid, reverts: None }) {
-        ask_with(app, Some(document), message, detail, String::new(), Value::Null, Some(then));
+        ask_with(app, Some(document), message, detail, yes, Default::default(), Some(then));
     }
+}
+
+/// Whether a question waits for its answer.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn asking(app: &VectorcraftApp) -> bool {
+    app.dialogs().is_some_and(|dialogs| dialogs.with(|host| host.is_open::<Question>()))
 }
 
 /// Ask about items in the active document. Reverting its contents invalidates the approval.
@@ -247,20 +258,21 @@ pub(crate) fn ask_in_document_contents(app: &mut VectorcraftApp, message: &str, 
 
 /// Ask `message` (with an optional `detail` line); OK runs `then`.
 pub(crate) fn ask_then(app: &mut VectorcraftApp, message: &str, detail: &str, then: Then) {
-    ask_with(app, None, message, detail, String::new(), Value::Null, Some(then));
+    ask_with(app, None, message, detail, tl!("OK"), Default::default(), Some(then));
 }
 
 fn ask_for(app: &mut VectorcraftApp, document: Option<DocumentOwner>, message: &str, detail: &str, command: &str, params: Value) {
-    ask_with(app, document, message, detail, command.to_string(), params, None);
+    ask_with(app, document, message, detail, tl!("OK"), (command.to_string(), params), None);
 }
 
+/// The button `yes` runs `then`, or the command with its params.
 fn ask_with(
     app: &mut VectorcraftApp,
     document: Option<DocumentOwner>,
     message: &str,
     detail: &str,
-    command: String,
-    params: Value,
+    yes: &str,
+    (command, params): (String, Value),
     then: Option<Then>,
 ) {
     let Some(dialogs) = app.dialogs() else {
@@ -272,7 +284,7 @@ fn ask_with(
         prompt = prompt.paragraph(detail.to_string());
     }
     let asked = Asked { command, params, then, document, scope: ScopeHandle::capture(), automated: app.automation_asked() };
-    let prompt = prompt.button(PromptChoice::Proceed, tl!("OK")).button(PromptChoice::Cancel, tl!("Cancel"));
+    let prompt = prompt.button(PromptChoice::Proceed, yes.to_string()).button(PromptChoice::Cancel, tl!("Cancel"));
     dialogs.with(|host| host.open(Question { prompt: QuestionPrompt::Ok(Box::new(prompt)), asked: Some(asked) }));
 }
 
@@ -374,6 +386,8 @@ pub(crate) fn ask_replace_files_noting(app: &mut VectorcraftApp, doc: u64, files
     // Asked when a Background Save or Export ends: a dialog open then stays, and this waits its turn
     // (however many messages wait: the save or export needs the answer).
     dialogs.with(|host| open_or_wait(host, ReplaceFilesPrompt(prompt)));
+    app.saves.replace_unanswered.push(doc);
+    app.saves.replace_asked = true;
 }
 
 /// Ask whether to edit type whose story is drawn in fonts that aren't available, which the Type

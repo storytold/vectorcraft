@@ -44,7 +44,7 @@ use vectorcraft_doc::{ArtboardSide, NodeId, OrientedBox};
 
 use super::{BLUE, polygon, rect_corners};
 use crate::bbox::{Handle, hit_handle, move_delta, scale_for_drag, slide_along};
-use crate::guides::{DrawSnap, Leave, PointSnap, ShownTargets, Targets};
+use crate::guides::{DrawSnap, Leave, PIXEL_ALIGNED, PointSnap, ShownTargets, Targets};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Clone, Copy, Debug)]
@@ -225,8 +225,8 @@ impl ArtboardTool {
         self.others = kept.into_iter().filter(|j| *j != self.active).collect();
     }
 
-    /// Gather Smart Guide targets before the first preview. A move or resize excludes art carried
-    /// by the artboards in `moving`. An Alt-drag copy keeps the originals as targets.
+    /// Gather Smart Guide targets before the first preview. A move or resize excludes the artboards in
+    /// `moving` and the art they carry. An Alt-drag copy keeps the originals as targets.
     fn begin_snapping(&mut self, cx: &ToolContext, index: usize, moving: &[usize], art_moves: bool, is_move: bool) {
         self.guides.clear();
         self.targets = cx.smart_guides.then(|| {
@@ -264,11 +264,11 @@ impl ArtboardTool {
                     }
                 }
             }
-            ShownTargets::new(Targets::for_artboard(cx.snap_art(), index, &art).styled(cx).with_whole_slices(cx))
+            ShownTargets::new(Targets::for_artboards(cx.snap_art(), moving, &art).styled(cx).with_whole_slices(cx))
         });
-        // Nothing to skip: no artboard has this index. A copy leaves the slices' clip box as it is.
+        // A copy leaves every artboard, and the slices' clip box, where it is.
         self.copy_targets =
-            cx.smart_guides.then(|| ShownTargets::new(Targets::for_artboard(cx.snap_art(), usize::MAX, &[]).styled(cx).with_all_slices(cx)));
+            cx.smart_guides.then(|| ShownTargets::new(Targets::for_artboards(cx.snap_art(), &[], &[]).styled(cx).with_all_slices(cx)));
     }
 
     /// Snap a dragged handle: to whole pixels (Snap to Pixel's While Scaling option), the grid, or
@@ -290,6 +290,20 @@ impl ArtboardTool {
         q
     }
 
+    /// With Smart Guides on, the guides of an artboard (or an Alt-drag `copy`) that Snap to Pixel
+    /// has moved to `moved`: the lines on whole pixels that its edges, its centre or its bleed's
+    /// line up with.
+    fn pixel_guides(&self, cx: &ToolContext, moved: Rect, copy: bool) -> Vec<Overlay> {
+        let targets = if copy { &self.copy_targets } else { &self.targets };
+        let Some(t) = targets.as_ref().filter(|_| cx.smart_guides) else { return vec![] };
+        let t = t.of(cx).on_pixels();
+        if cx.doc.setup.has_bleed() {
+            t.snap_rects(&[moved, cx.doc.setup.bleed_rect(moved)], PIXEL_ALIGNED).1
+        } else {
+            t.snap_rect(moved, PIXEL_ALIGNED).1
+        }
+    }
+
     /// Snap a move (or an Alt-drag `copy`) of `rect` by `d`: its top-left to whole pixels (Snap to
     /// Pixel's While Moving option) or the grid, or any of its edges and centre to Smart Guides.
     /// Returns the snapped delta.
@@ -297,7 +311,9 @@ impl ArtboardTool {
         self.guides.clear();
         let tl = Point::new(rect.x0, rect.y0);
         if cx.snaps_to_pixel(PixelOp::Moving) {
-            return Vec2::new((tl.x + d.x).round() - tl.x, (tl.y + d.y).round() - tl.y);
+            let d = Vec2::new((tl.x + d.x).round() - tl.x, (tl.y + d.y).round() - tl.y);
+            self.guides = self.pixel_guides(cx, rect + d, copy);
+            return d;
         }
         if cx.snap_to_grid {
             return cx.snap_grid_point(tl + d) - tl;
@@ -330,7 +346,9 @@ impl ArtboardTool {
         let u = d / len;
         let tl = Point::new(rect.x0, rect.y0) + d;
         if cx.snaps_to_pixel(PixelOp::Moving) {
-            return d + u * slide_along(Vec2::new(tl.x.round() - tl.x, tl.y.round() - tl.y), u);
+            let d = d + u * slide_along(Vec2::new(tl.x.round() - tl.x, tl.y.round() - tl.y), u);
+            self.guides = self.pixel_guides(cx, rect + d, copy);
+            return d;
         }
         if cx.snap_to_grid {
             let pull = craft_geom::snap::snap_point_to_grid(tl, cx.grid_step()) - tl;
@@ -380,6 +398,26 @@ impl ArtboardTool {
 
 /// An artboard's shortest side (as `artboard.setProps` keeps it).
 const MIN_SIDE: f64 = 1.0;
+
+/// Snap the resize `scale` of the artboard `bounds` onto the Smart Guides targets, which pull within
+/// their distance in document units: its own edges, or, with none of them in line, those of its
+/// bleed. Returns the scale and the guides.
+fn snap_resize(
+    cx: &ToolContext,
+    (targets, tol): (&Targets, f64),
+    bounds: &OrientedBox,
+    handle: Handle,
+    scale: Affine,
+    proportional: bool,
+    from_center: bool,
+) -> (Affine, Vec<Overlay>) {
+    let (snapped, guides) = targets.snap_scale(bounds, handle, scale, proportional, from_center, tol);
+    if guides.is_empty() && snapped == scale && cx.doc.setup.has_bleed() {
+        let bleed = Some((cx.doc.setup.bleed_rect(bounds.rect), true));
+        return targets.snap_scale_edges(bounds, bleed, handle, scale, proportional, from_center, tol);
+    }
+    (snapped, guides)
+}
 
 fn rect_params(r: Rect) -> Value {
     json!({ "x": r.x0, "y": r.y0, "width": r.width(), "height": r.height() })
@@ -466,6 +504,13 @@ fn keep_min_side(r: Rect, anchor: Point) -> Rect {
     }
     let k = MIN_SIDE / short;
     (Affine::translate(anchor.to_vec2()) * Affine::scale(k) * Affine::translate(-anchor.to_vec2())).transform_rect_bbox(r)
+}
+
+/// `r` with each side at least [`MIN_SIDE`], as `artboard.setProps` lengthens a shorter one: from the
+/// top left.
+fn lengthen_short_sides(r: Rect) -> Rect {
+    let end = |start: f64, end: f64| if end - start < MIN_SIDE { start + MIN_SIDE } else { end };
+    Rect::new(r.x0, r.y0, end(r.x0, r.x1), end(r.y0, r.y1))
 }
 
 /// Where the bleed edge lies beyond a handle, along the axes the handle moves.
@@ -593,18 +638,32 @@ impl ArtboardTool {
         Some(vec![Action::Exec(id.into(), v), Action::Notify("created".into())])
     }
 
-    /// Retain grid feedback only for edges that remain snapped after applying the artboard's minimum size.
-    fn keep_proportional_minimum(&mut self, cx: &ToolContext, rect: Rect, origin: Point) -> Rect {
-        let minimum = keep_min_side(rect, origin);
-        if minimum != rect {
-            let tolerance = cx.grid_step() * 1e-8;
-            self.guides.retain(|guide| {
-                let Overlay::GridSnapGuide { a, b, .. } = guide else { return true };
-                let (at, edges) = if a.x == b.x { (a.x, [minimum.x0, minimum.x1]) } else { (a.y, [minimum.y0, minimum.y1]) };
-                edges.into_iter().any(|edge| (at - edge).abs() <= tolerance)
-            });
+    /// A resize by `handle` came to `scaled`, and the artboard's smallest size makes it `landed`: keep
+    /// only the guides that hold there, the lines and gridline marks an edge of the artboard or of its
+    /// bleed lies on, with their "align" label moved along with `handle`, and the label of a point on
+    /// the edges that `handle` moves.
+    fn keep_guides_on(&mut self, cx: &ToolContext, handle: Handle, scaled: Rect, landed: Rect) {
+        if scaled == landed {
+            return;
         }
-        minimum
+        let bleed = cx.doc.setup.bleed_rect(landed);
+        let on = |edges: [f64; 4], at: f64, slack: f64| edges.into_iter().any(|edge| (at - edge).abs() <= slack);
+        let on_x = |x, slack| (scaled.x0, scaled.x1) == (landed.x0, landed.x1) || on([landed.x0, landed.x1, bleed.x0, bleed.x1], x, slack);
+        let on_y = |y, slack| (scaled.y0, scaled.y1) == (landed.y0, landed.y1) || on([landed.y0, landed.y1, bleed.y0, bleed.y1], y, slack);
+        let line = |a: &Point, b: &Point, slack| if a.x == b.x { on_x(a.x, slack) } else { on_y(a.y, slack) };
+        let (moves_x, moves_y) = handle.axes();
+        let shift = handle.pos(landed) - handle.pos(scaled);
+        let lined_up = self.guides.iter().any(|guide| matches!(guide, Overlay::Line { a, b, .. } if line(a, b, PIXEL_ALIGNED)));
+        self.guides.retain_mut(|guide| match guide {
+            Overlay::GridSnapGuide { a, b, .. } => line(a, b, cx.grid_step() * 1e-8),
+            Overlay::Line { a, b, .. } => line(a, b, PIXEL_ALIGNED),
+            Overlay::Label { p, text, .. } if text == "align" => {
+                *p += shift;
+                lined_up
+            }
+            Overlay::Label { p, .. } => (!moves_x || on_x(p.x, PIXEL_ALIGNED)) && (!moves_y || on_y(p.y, PIXEL_ALIGNED)),
+            _ => false,
+        });
     }
 }
 
@@ -733,15 +792,7 @@ impl Tool for ArtboardTool {
                     } else if cx.smart_guides
                         && let Some(t) = &self.targets
                     {
-                        let t = t.of(cx);
-                        let tol = cx.snap_tol();
-                        let (snapped, guides) = t.snap_scale(&bounds, handle, scale, proportional, m.alt, tol);
-                        let (snapped, guides) = if guides.is_empty() && snapped == scale && cx.doc.setup.has_bleed() {
-                            let bleed = Some((cx.doc.setup.bleed_rect(rect), true));
-                            t.snap_scale_edges(&bounds, bleed, handle, scale, proportional, m.alt, tol)
-                        } else {
-                            (snapped, guides)
-                        };
+                        let (snapped, guides) = snap_resize(cx, (t.of(cx), cx.snap_tol()), &bounds, handle, scale, proportional, m.alt);
                         self.guides = guides;
                         snapped
                     } else {
@@ -751,11 +802,22 @@ impl Tool for ArtboardTool {
                     let h = self.snap_handle(cx, p + grab, bleed_offset(cx, rect, handle));
                     scale_for_drag(rect, handle, h, proportional, m.alt)
                 };
-                let mut nr = scale.transform_rect_bbox(rect);
+                let scaled = scale.transform_rect_bbox(rect);
+                let mut nr = scaled;
                 if proportional {
                     let origin = if m.alt { rect.center() } else { handle.opposite().pos(rect) };
-                    nr = self.keep_proportional_minimum(cx, nr, origin);
+                    nr = keep_min_side(nr, origin);
                 }
+                nr = lengthen_short_sides(nr);
+                // The guides of a size on whole pixels.
+                if cx.snaps_to_pixel(PixelOp::Scaling) {
+                    let guides = self.targets.as_ref().filter(|_| cx.smart_guides).map(|t| {
+                        let bounds = OrientedBox { rect, angle: 0.0 };
+                        snap_resize(cx, (&t.of(cx).on_pixels(), PIXEL_ALIGNED), &bounds, handle, scale, proportional, m.alt).1
+                    });
+                    self.guides = guides.unwrap_or_default();
+                }
+                self.keep_guides_on(cx, handle, scaled, nr);
                 self.preview = Some(nr);
                 let mut v = rect_json(index, nr);
                 if self.scale_art {

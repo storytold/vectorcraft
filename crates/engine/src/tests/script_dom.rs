@@ -875,6 +875,67 @@ fn assigning_an_automatic_layer_name_makes_it_authored() {
     assert_eq!(undo_steps(&s), before);
 }
 
+/// A layer's `blendingMode` and `artworkKnockout` read and set the layer's own blend mode and
+/// Knockout Group state, and the value the layer already has adds no undo step.
+#[test]
+fn a_layers_blending_mode_and_artwork_knockout_are_the_layers_own() {
+    let (mut s, a, _) = doc();
+    let lid = s.active().unwrap().doc.layer_containing(a).unwrap();
+    let state = |s: &Session, id: NodeId| {
+        let d = &s.active().unwrap().doc;
+        let n = d.node(id).unwrap();
+        (n.blend.label().to_string(), n.knockout.label().to_string())
+    };
+    let pair = |blend: &str, knockout: &str| (blend.to_string(), knockout.to_string());
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var l = app.activeDocument.layers[0]; vc.log([l.blendingMode, l.artworkKnockout]);\
+         l.blendingMode = BlendModes.MULTIPLY; l.artworkKnockout = KnockoutState.ENABLED; vc.log([l.blendingMode, l.artworkKnockout]);",
+    );
+    assert_eq!(out, [json!(["BlendModes.NORMAL", "KnockoutState.INHERITED"]), json!(["BlendModes.MULTIPLY", "KnockoutState.ENABLED"])]);
+    assert_eq!(state(&s, lid), pair("Multiply", "on"));
+    assert_eq!(state(&s, a), pair("Normal", "neutral"), "the art in the layer keeps its own");
+    assert_eq!(undo_steps(&s), steps + 1, "one undo step for the run");
+    log(&mut s, "var l = app.activeDocument.layers[0]; l.blendingMode = BlendModes.MULTIPLY; l.artworkKnockout = l.artworkKnockout;");
+    assert_eq!(undo_steps(&s), steps + 1, "the values the layer has add no step");
+    for (value, stored) in [("DISABLED", "off"), ("INHERITED", "neutral")] {
+        let out =
+            log(&mut s, &format!("var l = app.activeDocument.layers[0]; l.artworkKnockout = KnockoutState.{value}; vc.log(l.artworkKnockout);"));
+        assert_eq!(out, [json!(format!("KnockoutState.{value}"))]);
+        assert_eq!(state(&s, lid), pair("Multiply", stored), "{value}");
+    }
+}
+
+/// A value that names no blend mode or no Knockout Group state throws and leaves the layer as it
+/// was, `KnockoutState.Unknown` included.
+#[test]
+fn a_layer_refuses_other_blending_modes_and_knockout_states() {
+    let (mut s, ..) = doc();
+    log(&mut s, "var l = app.activeDocument.layers[0]; l.blendingMode = BlendModes.SCREEN; l.artworkKnockout = KnockoutState.DISABLED;");
+    let steps = undo_steps(&s);
+    for (assign, says) in [
+        ("l.artworkKnockout = KnockoutState.Unknown", "artworkKnockout needs KnockoutState.ENABLED, DISABLED or INHERITED"),
+        ("l.artworkKnockout = 'ENABLED'", "artworkKnockout needs KnockoutState.ENABLED, DISABLED or INHERITED"),
+        ("l.artworkKnockout = true", "artworkKnockout needs KnockoutState.ENABLED, DISABLED or INHERITED"),
+        ("l.blendingMode = 'BlendModes.NOPE'", "blendingMode needs a BlendModes value"),
+        ("l.blendingMode = 5", "blendingMode needs a BlendModes value"),
+    ] {
+        // The error is caught in the script, so the run does not roll back and the values read
+        // after it are the ones the setter left.
+        let out = log(
+            &mut s,
+            &format!(
+                "var l = app.activeDocument.layers[0], e = ''; try {{ {assign}; }} catch (x) {{ e = String(x); }}\
+                 vc.log(e); vc.log([l.blendingMode, l.artworkKnockout]);"
+            ),
+        );
+        assert!(out[0].as_str().is_some_and(|e| e.contains(says)), "{assign}: {out:?}");
+        assert_eq!(out[1], json!(["BlendModes.SCREEN", "KnockoutState.DISABLED"]), "{assign}");
+        assert_eq!(undo_steps(&s), steps, "{assign}");
+    }
+}
+
 /// A layer opacity near the one the layer has, but not the one it reports, is set.
 #[test]
 fn a_layer_opacity_close_to_the_current_one_is_set() {
@@ -1889,16 +1950,14 @@ fn a_film_and_video_startup_preset_shows_the_transparency_grid() {
 #[test]
 fn page_item_members_not_built_yet_throw_on_read_and_assignment() {
     let (mut s, _, _) = doc();
-    for source in [
-        "app.activeDocument.pageItems[0].isIsolated;",
-        "app.activeDocument.pageItems[0].uuid = 'x';",
-        "app.activeDocument.pageItems[0].bringInPerspective(0, 0);",
-    ] {
-        assert!(failure(&mut s, source).contains("is not available yet"), "{source}");
+    for source in ["app.activeDocument.pageItems[0].polarity;", "app.activeDocument.pageItems[0].polarity = PolarityValues.POSITIVE;"] {
+        assert!(failure(&mut s, source).contains("PathItem.polarity is not available yet"), "{source}");
     }
     assert!(failure(&mut s, "app.activeDocument.patterns = 1;").contains("Document.patterns is not available yet"));
     // A deleted item or an earlier run's document is stale first.
-    let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.isIsolated;");
+    let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.polarity;");
+    assert!(e.contains("Stale page item"), "{e}");
+    let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.sliced;");
     assert!(e.contains("Stale page item"), "{e}");
     run(&mut s, "#targetengine keep\nvar d = app.activeDocument;").unwrap();
     let e = failure(&mut s, "#targetengine keep\nd.layers;");
@@ -5874,16 +5933,17 @@ fn every_page_item_has_its_layer_and_members_check_this() {
 }
 
 /// A script that names each visible selected object after its place in `app.selection`, testing
-/// the members it uses with `hasOwnProperty` and `propertyIsEnumerable` first. A member that is not
-/// available yet, such as `isIsolated`, is read only when `hasOwnProperty` reports it, so it is
-/// never read.
+/// the members it uses with `hasOwnProperty` and `propertyIsEnumerable` first. The members of
+/// `later`, which a path, a group and type do not have available yet, are read only when
+/// `hasOwnProperty` reports them, so they are never read.
 const NAME_PICKED: &str = "\
-    var picked = app.selection, k = picked.length, named = 0;\
+    var picked = app.selection, k = picked.length, named = 0, later = ['polarity', 'symbolItems', 'textPath'];\
     if (!k) alert('Select something first.');\
     while (k--) {\
         var obj = picked[k];\
         var usable = obj.propertyIsEnumerable('name') && obj.hasOwnProperty('hidden') && !obj.hidden;\
-        if (obj.hasOwnProperty('isIsolated') && obj.isIsolated) usable = false;\
+        if (obj.hasOwnProperty('sliced') && obj.sliced) usable = false;\
+        for (var m = 0; m < later.length; m++) if (obj.hasOwnProperty(later[m]) && obj[later[m]]) usable = false;\
         if (usable) { obj.name = 'picked ' + k; named += 1; }\
     }\
     if (picked.length && named < picked.length) alert('Some objects were skipped.');";
@@ -5962,9 +6022,9 @@ fn page_items_report_their_available_members_as_their_own() {
          vc.log([p.hasOwnProperty('opacity'), p.hasOwnProperty('typename'), p.hasOwnProperty('duplicate'),\
            Object.prototype.hasOwnProperty.call(p, 'name'), p.propertyIsEnumerable('opacity'), d.hasOwnProperty('selection'),\
            app.hasOwnProperty('activeDocument')]);\
-         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('bringInPerspective'), d.hasOwnProperty('patterns'),\
+         vc.log([p.hasOwnProperty('polarity'), p.propertyIsEnumerable('polarity'), d.hasOwnProperty('patterns'),\
            p.hasOwnProperty('nosuch'), p.hasOwnProperty('hasOwnProperty'), p.hasOwnProperty('constructor')]);\
-         vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('isIsolated')]);",
+         vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('polarity')]);",
     );
     assert_eq!(out[0], json!([true, true, true, true, true, true, true]));
     // Members that are not available yet, unknown names and inherited ones are not the object's own.
