@@ -1,6 +1,7 @@
 //! Exports whose page or crop is the size of their art hold the brush art of brushed strokes: EPS,
-//! PNG, PDF and SVG of the art's bounds, Export for Screens of the full document, Save for Web and
-//! Export Selection. HP-GL, DXF and DWG measure their pages by plain paths and strokes.
+//! PNG, PDF and SVG of the art's bounds, Export for Screens of the full document, Save for Web,
+//! Export Selection and the pictures of copied objects. HP-GL, DXF and DWG measure their pages by
+//! plain paths and strokes.
 
 use std::sync::Arc;
 
@@ -151,6 +152,113 @@ fn an_svg_of_the_art_holds_its_brush_art() {
     assert!(w > 48.0 && h > 39.0, "with a shadow 30 pt to the right: {w} × {h}");
     let size = export(&mut s, &json!({"format": "svg", "useArtboards": false, "profile": "tiny12"}));
     assert!(is_nib(size), "SVG Tiny without the shadow: {size:?}");
+}
+
+/// The PNG, PDF and EMF of copied objects are the size of the brush art and effects. A paste still
+/// centers the objects by their visual bounds, which hold neither.
+#[test]
+fn the_pictures_of_copied_objects_hold_their_brush_art() {
+    use crate::cmd::clipboard::{EMF, PDF, PNG};
+    let (mut s, id, _) = nib_session();
+    let is_nib = |(w, h): (f64, f64)| (w - 20.0).abs() <= 1.0 && (h - 40.0).abs() <= 1.0;
+    s.execute("edit.copy", &json!({})).unwrap();
+
+    let flavours = s.clipboard.flavours(false, true, true);
+    let data = |mime: &str| &flavours.iter().find(|f| f.mime == mime).unwrap_or_else(|| panic!("no {mime}")).data;
+    let page = |d: &Document| (d.artboards[0].rect.width(), d.artboards[0].rect.height());
+    for (mime, size) in [
+        (PNG, png_size(data(PNG))),
+        (PDF, page(&vectorcraft_pdf::import(data(PDF)).unwrap())),
+        (EMF, page(&vectorcraft_metafile::import(data(EMF)).unwrap().document)),
+    ] {
+        assert!(is_nib(size), "{mime}: {size:?}");
+    }
+    let png = s.execute("clipboard.exportPng", &json!({"scale": 2})).unwrap();
+    let (w, h) = png_size(&b64(&png));
+    assert!((w - 40.0).abs() <= 2.0 && (h - 80.0).abs() <= 2.0, "at two pixels a point: {w} × {h}");
+
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 30, "y": 0, "blur": 0}), visible: true };
+    doc.node_mut(id).unwrap().appearance.effects.push(shadow);
+    s.execute("edit.copy", &json!({})).unwrap();
+    let (w, h) = png_size(&b64(&s.execute("clipboard.exportPng", &json!({})).unwrap()));
+    assert!(w > 48.0 && h > 39.0, "with a shadow 30 pt to the right: {w} × {h}");
+
+    let visual = s.clipboard.bounds().unwrap();
+    assert!(visual.width() < 2.0, "{visual:?}");
+    let pasted = s.execute("edit.paste", &json!({"center": [300, 200]})).unwrap();
+    let pasted = NodeId(pasted["ids"][0].as_u64().unwrap());
+    let c = s.doc().unwrap().doc.node(pasted).unwrap().geometric_bounds().unwrap().center();
+    assert!((c.x - 300.0).abs() < 1e-6 && (c.y - 200.0).abs() < 1e-6, "{c:?}");
+}
+
+/// Copied objects whose brush art reaches past the largest canvas get a picture of their visual
+/// bounds, and a note, once for a Copy of several formats.
+#[test]
+fn the_picture_of_copied_brush_art_past_the_largest_canvas_is_its_visual_bounds() {
+    let (mut s, id, _) = nib_session();
+    let cut = |notes: &[String]| notes.iter().filter(|n| n.contains("cut to the objects' visual bounds")).count();
+    s.execute("edit.copy", &json!({})).unwrap();
+    assert_eq!(cut(&s.clipboard.flavours_with_warnings(false, true, false).1), 0, "within the canvas");
+
+    let limit = vectorcraft_doc::CanvasKind::Infinite.coord_limit();
+    // The 20 pt nib reaches 5 pt past the canvas, the 1 pt stroke does not.
+    let line = shapes::line(Point::new(limit - 5.0, 40.0), Point::new(limit - 5.0, 60.0));
+    let node = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+    node.kind = Node::path(id, line, Appearance::default()).kind;
+    s.execute("edit.copy", &json!({})).unwrap();
+
+    let drawn = svg_art_page_bounds(&s.clipboard.to_document(), false).unwrap();
+    assert!(drawn.x1 > limit + 4.0, "the brush art is past the canvas: {drawn:?}");
+    let (w, h) = png_size(&b64(&s.execute("clipboard.exportPng", &json!({})).unwrap()));
+    assert!(w <= 2.0 && h <= 21.0, "{w} × {h}");
+    let (_, notes) = s.clipboard.flavours_with_warnings(false, true, false);
+    assert_eq!(cut(&notes), 1, "{notes:?}");
+
+    // A plain 12 pt stroke reaches 1 pt past the canvas, and the picture holds all of it.
+    let stroke = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().appearance.stroke_mut().unwrap();
+    (stroke.brush, stroke.width) = (None, 12.0);
+    s.execute("edit.copy", &json!({})).unwrap();
+    assert!(s.clipboard.bounds().unwrap().x1 > limit, "the stroke is past the canvas");
+    let png = s.execute("clipboard.exportPng", &json!({})).unwrap();
+    assert!(png_size(&b64(&png)).0 >= 12.0);
+    let (_, notes) = s.clipboard.flavours_with_warnings(false, true, false);
+    assert_eq!(cut(&notes), 0, "a plain stroke is whole: {notes:?}");
+}
+
+/// The PNG that Copy offers of large brush art has at most 4096 pixels a side. Art too large for
+/// that gets no PNG and a note, once, although its stroke alone would fit.
+#[test]
+fn the_png_of_large_copied_brush_art_is_bounded() {
+    use crate::cmd::clipboard::PNG;
+    let (mut s, id, _) = nib_session();
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut lib = vectorcraft_brush::library(doc);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    // A flat nib, 1296 pt wide for each point of stroke weight.
+    (c.angle, c.roundness, c.size) = (0.0, 1.0, 1296.0);
+    vectorcraft_brush::store(doc, &lib);
+    let copy = |s: &mut Session, weight: f64| {
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(id).unwrap().appearance.stroke_mut().unwrap().width = weight;
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.clipboard.flavours_with_warnings(false, false, false)
+    };
+    let too_large = |notes: &[String]| notes.iter().filter(|n| n.contains("too large to copy as a picture")).count();
+
+    let (flavours, notes) = copy(&mut s, 10.0);
+    let (w, h) = png_size(&flavours.iter().find(|f| f.mime == PNG).expect("a PNG").data);
+    assert!((4095.0..=4096.0).contains(&w) && h < 200.0, "{w} × {h}");
+    assert_eq!(too_large(&notes), 0, "{notes:?}");
+
+    let (flavours, notes) = copy(&mut s, 400.0);
+    assert!(s.clipboard.bounds().unwrap().width() < 500.0, "the stroke alone is small");
+    assert!(!flavours.iter().any(|f| f.mime == PNG));
+    assert_eq!(too_large(&notes), 1, "{notes:?}");
+    let e = s.execute("clipboard.exportPng", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("raster exports are limited"), "{e}");
 }
 
 /// Hidden art counts toward an SVG of the art's bounds when the file keeps it, and not otherwise.
