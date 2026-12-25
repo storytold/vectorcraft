@@ -4604,6 +4604,79 @@ fn an_effect_leaves_the_template_layer_in_its_object_in_place() {
     }
 }
 
+/// An effect on a layer, group or symbol instance moves the art beside a template layer in it, and the
+/// template layer stays in place, below or above that art as before.
+#[test]
+fn an_effect_moves_the_art_beside_a_template_layer() {
+    for place in ["a layer", "a group in a symbol", "an instance", "a group with an instance"] {
+        for on_top in [false, true] {
+            let mut doc = Document::new(200.0, 100.0);
+            let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+            let square = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 50.0, 80.0)), red(), Paint::None);
+            let still = shape(&mut doc, shapes::rectangle(Rect::new(150.0, 20.0, 160.0, 80.0)), red(), Paint::None);
+            // Where the effect puts the square.
+            let crossing = shape(&mut doc, shapes::rectangle(Rect::new(70.0, 0.0, 80.0, 30.0)), blue, Paint::None);
+            let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+            if let NodeKind::Layer { template, children, .. } = &mut sketch.kind {
+                (*template, *children) = (true, vec![Arc::new(still), Arc::new(crossing)]);
+            }
+            let mut art = vec![Arc::new(sketch), Arc::new(square)];
+            if on_top {
+                art.reverse();
+            }
+            let moved = effect("distort.transform", serde_json::json!({"moveH": 40}));
+            if place == "a layer" {
+                let layer = Arc::make_mut(&mut doc.layers[0]);
+                *layer.children_mut().unwrap() = art;
+                layer.appearance.effects.push(moved);
+            } else {
+                let mut group = Node::group(doc.alloc_id(), art);
+                if place == "a group in a symbol" {
+                    group.appearance.effects.push(moved.clone());
+                }
+                doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Sketched".into(), art: Arc::new(group) });
+                let mut shown = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Sketched".into(), xf: Affine::IDENTITY });
+                if place == "a group with an instance" {
+                    shown = Node::group(doc.alloc_id(), vec![Arc::new(shown)]);
+                }
+                if place != "a group in a symbol" {
+                    shown.appearance.effects.push(moved);
+                }
+                doc.insert(doc.default_layer(), 0, shown).unwrap();
+            }
+            let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+            let back = crate::import(&out.bytes).unwrap().document;
+            assert_eq!(red_columns(&back), Some((60, 159)), "{place}, template on top: {on_top}");
+            let drawn = vectorcraft_testkit::raster::render_region(&back, Rect::new(0.0, 0.0, 200.0, 100.0), 1.0).pixel(75, 25);
+            let front = if on_top { [0, 0, 255, 255] } else { [255, 0, 0, 255] };
+            assert!(vectorcraft_testkit::raster::channel_diff(drawn, front) < 24, "{place}, template on top: {on_top}: {drawn:?}");
+        }
+    }
+}
+
+/// Art on both sides of a template layer keeps its order around it, without the effect on them, so
+/// that the art below does not cover the template layer.
+#[test]
+fn art_on_both_sides_of_a_template_layer_keeps_its_order() {
+    let mut doc = Document::new(200.0, 100.0);
+    let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    let page = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), green, Paint::None);
+    let still = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+    let over = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None);
+    let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+    if let NodeKind::Layer { template, children, .. } = &mut sketch.kind {
+        (*template, *children) = (true, vec![Arc::new(still)]);
+    }
+    let layer = Arc::make_mut(&mut doc.layers[0]);
+    *layer.children_mut().unwrap() = vec![Arc::new(page), Arc::new(sketch), Arc::new(over)];
+    layer.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 5})));
+    let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+    let back = crate::import(&out.bytes).unwrap().document;
+    assert_eq!(red_columns(&back), Some((20, 79)), "the template layer shows over the page");
+    let drawn = vectorcraft_testkit::raster::render_region(&back, Rect::new(0.0, 0.0, 200.0, 100.0), 1.0).pixel(25, 25);
+    assert!(vectorcraft_testkit::raster::channel_diff(drawn, [0, 0, 255, 255]) < 24, "the square above it: {drawn:?}");
+}
+
 /// A layer with Crop Marks is still written as a layer, which holds its art and the marks.
 #[test]
 fn a_layer_with_crop_marks_stays_a_layer() {
@@ -4638,6 +4711,33 @@ fn a_live_object_is_reported_only_when_the_file_holds_it() {
     for (hidden, reported) in [(HiddenObjects::Omit, false), (HiddenObjects::Layer, true)] {
         let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden, ..LegacyAiOptions::default() }).unwrap();
         assert_eq!(out.warnings.iter().any(|w| w == LIVE), reported, "{hidden:?}: {:?}", out.warnings);
+    }
+}
+
+/// A symbol instance that is the clipping path of a group is not written as art, and it has no outline
+/// to clip by, so the file holds none of the clipped art either. No live object is reported then.
+#[test]
+fn a_live_object_that_clips_or_is_clipped_away_is_not_reported() {
+    for (instance_clips, instance_clipped, reported) in [(true, false, false), (true, true, false), (false, true, true)] {
+        let mut doc = Document::new(200.0, 100.0);
+        // An effect beside the group, so that the document is baked.
+        let mut square = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+        let mark = square.clone();
+        square.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 40})));
+        doc.insert(doc.default_layer(), 0, square).unwrap();
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+        let members = [instance_clips, instance_clipped].map(|instance| {
+            Arc::new(if instance {
+                Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY })
+            } else {
+                shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None)
+            })
+        });
+        let clipped = Node::new(doc.alloc_id(), NodeKind::Group { children: members.to_vec(), clip: true });
+        doc.insert(doc.default_layer(), 0, clipped).unwrap();
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        let live = out.warnings.iter().any(|w| w == LIVE);
+        assert_eq!(live, reported, "clipping path: {instance_clips}, clipped: {instance_clipped}: {:?}", out.warnings);
     }
 }
 
