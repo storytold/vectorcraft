@@ -900,6 +900,7 @@ pub(crate) fn put_below(d: &mut Document, m: &mut Node, image: Node) {
             (inner.name, inner.opacity, inner.blend, inner.isolate) = (None, 1.0, Default::default(), false);
             (inner.visible, inner.locked) = (true, false);
             inner.extras_mut().mask = None;
+            inner.extras_mut().wrap = None;
             // Knockout is between the object's own parts (a blend's steps): it stays with them,
             // so the image doesn't knock out the art over it.
             m.knockout = Default::default();

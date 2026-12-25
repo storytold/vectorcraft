@@ -2004,6 +2004,14 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         let gid = d.alloc_id();
         let mut g = Node::group(gid, children);
         g.name = if expand { None } else { Some(TRACE_NAME.into()) };
+        g.take_text_wrap(&src);
+        // A tracing too large for the text wrap leaves it on the image, for Release to give back.
+        if !expand
+            && g.extras().wrap.is_none()
+            && let Some(image) = g.children_mut().and_then(|c| c.first_mut())
+        {
+            Arc::make_mut(image).take_text_wrap(&src);
+        }
         // Tracing again keeps the tracing's note, tags and URL, including when expanding.
         // Without expansion, it also keeps the tracing's other object settings.
         if is_trace_group(&src) {
@@ -2188,6 +2196,7 @@ pub(super) fn trace_release(s: &mut Session, p: &Value) -> Result<Value> {
             let n = d.node(*g).cloned().ok_or(EngineError::NoNode(*g))?;
             let mut img = (**n.children().and_then(|c| c.first()).ok_or(EngineError::NoNode(*g))?).clone();
             img.visible = true;
+            img.take_text_wrap(&n);
             out.push(img.id);
             released.put(d, *g, vec![img])?;
         }

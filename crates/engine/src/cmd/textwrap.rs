@@ -748,6 +748,126 @@ mod tests {
         assert!(wrap_of(&s, p).is_none(), "the point type became a wrap object");
     }
 
+    /// Adds an object above area type and gives its id.
+    type Add = fn(&mut Session) -> u64;
+
+    fn run(s: &mut Session, id: &str, p: serde_json::Value) -> serde_json::Value {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+    }
+
+    fn headline(s: &mut Session) -> u64 {
+        run(s, "text.create", json!({"x": 140, "y": 200, "text": "HH", "size": 90}))["id"].as_u64().unwrap()
+    }
+
+    /// The objects above the lowest one of the first layer, bottom to top, and the text wrap options
+    /// in them, each with its object's id.
+    fn above_type(s: &Session) -> (Vec<u64>, Vec<(u64, vectorcraft_doc::TextWrap)>) {
+        let (mut ids, mut wraps) = (vec![], vec![]);
+        for n in s.doc().unwrap().doc.layers[0].children().unwrap().iter().skip(1) {
+            ids.push(n.id.0);
+            n.walk(&mut |c| wraps.extend(c.extras().wrap.map(|w| (c.id.0, w))));
+        }
+        (ids, wraps)
+    }
+
+    /// A command that makes other art of one object leaves its text wrap on that art, once, so the
+    /// area type below still wraps. One undo restores the object and the lines around it. Without a
+    /// text wrap, the art has none.
+    #[test]
+    fn art_made_from_a_wrap_object_keeps_its_text_wrap() {
+        let shadow = json!({"effect": "stylize.dropShadow", "params": {"x": 5, "y": 5, "blur": 0, "opacity": 100}});
+        let cases: [(&str, Add, Option<serde_json::Value>, &str, serde_json::Value); 10] = [
+            ("type", headline, None, "type.createOutlines", json!({})),
+            ("type", headline, None, "object.expand", json!({})),
+            ("reshaped type", headline, Some(json!({"effect": "path.offsetPath", "params": {"offset": 2}})), "effect.expandAppearance", json!({})),
+            ("type with a shadow", headline, Some(shadow.clone()), "effect.expandAppearance", json!({})),
+            ("a path with a shadow", ellipse, Some(shadow), "effect.expandAppearance", json!({})),
+            (
+                "a group with crop marks",
+                |s| {
+                    let id = ellipse(s);
+                    run(s, "select.set", json!({"ids": [id]}));
+                    run(s, "object.group", json!({}))["id"].as_u64().unwrap()
+                },
+                Some(json!({"effect": "cropMarks", "item": null})),
+                "effect.expandAppearance",
+                json!({}),
+            ),
+            ("a stroked path", ellipse, None, "object.path.outlineStroke", json!({})),
+            (
+                "a gradient fill",
+                |s| {
+                    let id = ellipse(s);
+                    let stops = json!([{"offset": 0, "color": "#ffff00"}, {"offset": 1, "color": "#004080"}]);
+                    run(s, "select.set", json!({"ids": [id]}));
+                    run(s, "paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}}));
+                    id
+                },
+                None,
+                "object.expand",
+                json!({"object": false, "stroke": false, "steps": 8}),
+            ),
+            (
+                "an instance",
+                |s| {
+                    let id = ellipse(s);
+                    run(s, "symbol.new", json!({"ids": [id], "name": "Dot"}))["id"].as_u64().unwrap()
+                },
+                None,
+                "symbol.breakLink",
+                json!({}),
+            ),
+            ("an image of one object", ellipse, None, "object.rasterize", json!({"ppi": 72})),
+        ];
+        for (what, add, effect, command, p) in cases {
+            for wrap in [None, Some(vectorcraft_doc::TextWrap { offset: 9.0, invert: false })] {
+                let name = format!("{what}, {command}, {wrap:?}");
+                let mut s = Session::new();
+                run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+                let t = area_type(&mut s);
+                let plain = lines(&s, t);
+                let id = add(&mut s);
+                run(&mut s, "select.set", json!({"ids": [id]}));
+                if let Some(effect) = effect.clone() {
+                    run(&mut s, "effect.apply", effect);
+                }
+                if let Some(w) = wrap {
+                    run(&mut s, "object.textWrap.make", json!({"offset": w.offset, "invert": w.invert}));
+                }
+                let (art, around) = (above_type(&s), lines(&s, t));
+                assert_eq!(art, (vec![id], wrap.map(|w| (id, w)).into_iter().collect()), "{name}");
+                assert_eq!(around != plain, wrap.is_some(), "{name}: before");
+
+                run(&mut s, command, p.clone());
+                let (ids, wraps) = above_type(&s);
+                let [made] = ids.as_slice() else { panic!("{name}: one object, got {ids:?}") };
+                assert_eq!(wraps, wrap.map(|w| (*made, w)).into_iter().collect::<Vec<_>>(), "{name}");
+                assert_eq!(lines(&s, t) != plain, wrap.is_some(), "{name}: after");
+
+                run(&mut s, "edit.undo", json!({}));
+                assert_eq!((above_type(&s), lines(&s, t)), (art, around), "{name}: undone");
+            }
+        }
+    }
+
+    /// The image Rasterize makes of several objects has no text wrap: none of them is the one it
+    /// stands for.
+    #[test]
+    fn an_image_of_several_wrap_objects_has_no_text_wrap() {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+        let t = area_type(&mut s);
+        let plain = lines(&s, t);
+        let (a, b) = (ellipse(&mut s), headline(&mut s));
+        run(&mut s, "select.set", json!({"ids": [a, b]}));
+        run(&mut s, "object.textWrap.make", json!({}));
+        assert_ne!(lines(&s, t), plain);
+        run(&mut s, "object.rasterize", json!({"ppi": 72}));
+        let (ids, wraps) = above_type(&s);
+        assert_eq!((ids.len(), wraps), (1, vec![]));
+        assert_eq!(lines(&s, t), plain);
+    }
+
     #[test]
     fn text_flows_on_both_sides_of_a_centred_object() {
         let mut s = Session::new();

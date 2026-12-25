@@ -454,6 +454,46 @@ impl Node {
         self.extras.0.as_deref_mut()
     }
 
+    /// Give this object, which takes the place of `from`, the text wrap options of `from`, so area
+    /// type goes on wrapping around it. The options stay on one object: the parts made of a path,
+    /// compound path, type, image or gradient mesh lose the copies they hold. What a group or live
+    /// object holds keeps its own. Art of a symbol instance or placed document that has wrap objects
+    /// inside goes without the options, which would stop those objects from moving type. Nothing
+    /// changes when `from` has no text wrap, or when the outline of this object is over
+    /// [`crate::text::MAX_TAKEN_WRAP`] and larger than that of `from`.
+    pub fn take_text_wrap(&mut self, from: &Node) {
+        let Some(wrap) = from.extras().wrap else { return };
+        let size = crate::text::wrap_outline_units(self);
+        if size > crate::text::MAX_TAKEN_WRAP && size > crate::text::wrap_outline_units(from) {
+            return;
+        }
+        match from.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::Mesh(_) => {
+                if self.holds_text_wrap() {
+                    self.clear_text_wrap();
+                }
+            }
+            NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) if self.extras().wrap.is_none() && self.holds_text_wrap() => return,
+            _ => {}
+        }
+        self.extras_mut().wrap = Some(wrap);
+    }
+
+    /// Does this object or anything in it have text wrap options?
+    fn holds_text_wrap(&self) -> bool {
+        self.extras().wrap.is_some() || self.children().into_iter().flatten().any(|c| c.holds_text_wrap())
+    }
+
+    /// Take the text wrap options off this object and everything in it.
+    fn clear_text_wrap(&mut self) {
+        if self.extras().wrap.is_some() {
+            self.extras_mut().wrap = None;
+        }
+        for c in self.children_mut().into_iter().flatten() {
+            std::sync::Arc::make_mut(c).clear_text_wrap();
+        }
+    }
+
     /// The live shape of a path object, if it is one.
     pub fn live_shape(&self) -> Option<&LiveShape> {
         match &self.kind {

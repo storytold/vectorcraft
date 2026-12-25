@@ -700,10 +700,10 @@ fn expansion_fits(mut costs: impl Iterator<Item = u64>) -> bool {
 }
 
 /// Replace instances `ids` with their art ([`expanded_instance`]). A hidden or
-/// locked instance's art stays hidden or locked. Returns each replaced instance's id with its art's
-/// id. Fails before any edit when the instances together would make more than
-/// [`MAX_EXPAND_NODES`] objects, and when the art of one in an Intertwine group can't be
-/// intertwined, naming command `cmd`.
+/// locked instance's art stays hidden or locked, and the art keeps the instance's text wrap. Returns
+/// each replaced instance's id with its art's id. Fails before any edit when the instances together
+/// would make more than [`MAX_EXPAND_NODES`] objects, and when the art of one in an Intertwine
+/// group can't be intertwined, naming command `cmd`.
 fn break_links(d: &mut Document, ids: &[NodeId], cmd: &str) -> Result<Vec<(NodeId, NodeId)>> {
     if !expansion_fits(ids.iter().filter_map(|id| d.node(*id)).map(|n| expanded_bound(d, n))) {
         return Err(EngineError::Other("Too many pieces to make at once".into()));
@@ -713,6 +713,7 @@ fn break_links(d: &mut Document, ids: &[NodeId], cmd: &str) -> Result<Vec<(NodeI
         let Some(inst) = d.node(*id).cloned() else { continue };
         let Some(mut art) = expanded_instance(d, &inst) else { continue };
         let (par, idx, _) = d.position(*id).ok_or(EngineError::NoNode(*id))?;
+        art.take_text_wrap(&inst);
         art.visible &= inst.visible;
         art.locked |= inst.locked;
         let aid = art.id;
@@ -751,6 +752,7 @@ pub(crate) fn expand_colored_instance(d: &mut Document, art: &mut Node, left: &m
         let refusal = || EngineError::Other("Too many or unresolved sampled symbol pieces to expand".into());
         *left = left.checked_sub(expanded_bound(d, art)).ok_or_else(refusal)?;
         let mut placed = expanded_instance(d, art).ok_or_else(refusal)?;
+        placed.take_text_wrap(art);
         placed.visible &= art.visible;
         placed.locked |= art.locked;
         *art = placed;
@@ -778,12 +780,14 @@ pub(crate) fn expand_instances_under(d: &mut Document, roots: &[NodeId], kept: &
 }
 
 /// Symbol instance `id` of `d` replaced by its art ([`expanded_instance`]), which keeps the
-/// instance's id and place and stays hidden or locked as it was. → whether it was replaced.
+/// instance's id, place and text wrap and stays hidden or locked as it was. → whether it was
+/// replaced.
 fn expand_in_place(d: &mut Document, id: NodeId) -> Result<bool> {
     let Some(inst) = d.node(id).cloned() else { return Ok(false) };
     let Some(mut art) = expanded_instance(d, &inst) else { return Ok(false) };
     let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
     art.id = id;
+    art.take_text_wrap(&inst);
     art.visible &= inst.visible;
     art.locked |= inst.locked;
     d.remove(id)?;

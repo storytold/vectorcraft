@@ -344,6 +344,29 @@ fn creating_outlines_of_type_that_clips_keeps_its_region_and_paint() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Create Outlines leaves the text wrap of type that clips on the clipping path alone: the art of
+/// what the type paints has none.
+#[test]
+fn creating_outlines_of_type_that_clips_keeps_its_text_wrap_on_the_clipping_path() {
+    let _fonts = adding_fonts();
+    let wrap = vectorcraft_doc::TextWrap { offset: 9.0, invert: false };
+    let clips: Vec<_> = type_clips().into_iter().filter(|c| c.name.contains("in None")).collect();
+    assert_eq!(clips.len(), 11);
+    for TypeClip { name, session: mut s, mask } in clips {
+        let text = the_type(&s.doc().unwrap().doc);
+        s.execute("object.textWrap.make", &json!({"ids": [text.0], "offset": 9})).unwrap();
+        create_outlines(&mut s, mask, &name);
+        let (mut all, mut clipping) = (vec![], vec![]);
+        s.doc().unwrap().doc.walk(|n| {
+            all.extend(n.extras().wrap);
+            if n.clips() {
+                clipping.extend(n.children().and_then(|c| c.first()).and_then(|c| c.extras().wrap));
+            }
+        });
+        assert_eq!((all, clipping), (vec![wrap], vec![wrap]), "{name}");
+    }
+}
+
 /// Create Outlines on clipping type with an effect of its own leaves the clip group looking as it
 /// did.
 #[test]

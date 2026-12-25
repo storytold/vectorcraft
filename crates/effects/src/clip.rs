@@ -218,6 +218,7 @@ pub fn expand_clipping(n: &Node) -> Option<Node> {
     // `m` holds only what is painted outside the clip. Type without an outline strokes nothing.
     let mut empty = Node::path(first.id, PathData::default(), Appearance::default());
     (empty.name, empty.visible) = (first.name.clone(), first.visible);
+    empty.take_text_wrap(first);
     let background = usize::from(first.clip_paint().background.is_some());
     let guides = Node::guide_run_start(rest);
     let pieces = m.children_mut()?;

@@ -1495,10 +1495,11 @@ pub(crate) fn instance_group_as_drawn(d: &Document, n: &Node) -> Option<Node> {
 
 /// The art drawn for type or a symbol instance `n` of `d` on a perspective plane
 /// ([`effects::reshape`]): its geometry effects applied, then projected onto the plane, keeping
-/// its transparency, opacity mask and raster effects.
+/// its transparency, opacity mask, text wrap options and raster effects.
 fn drawn_in_perspective(d: &Document, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
     effects::reshape(Some(d), n, symbol_art).map(|mut g| {
         g.set_clipping_path(n.is_clipping_path());
+        g.take_text_wrap(n);
         g
     })
 }
@@ -2088,9 +2089,10 @@ pub(crate) fn in_clipping_path(d: &Document, id: NodeId) -> bool {
 }
 
 /// `to` (art made from `from`, which is no group or layer) with `from`'s name, transparency, opacity
-/// mask and effects, without the visible Pathfinder effects, which do nothing on `from` and would
-/// combine its art, unless its 3D effect builds faces for them ([`effects::take_group_effects`]).
-/// `clipping` tells whether `from`, an object for `doc`, is in a clipping path there.
+/// mask, text wrap options ([`Node::take_text_wrap`]) and effects, without the visible Pathfinder
+/// effects, which do nothing on `from` and would combine its art, unless its 3D effect builds faces
+/// for them ([`effects::take_group_effects`]). `clipping` tells whether `from`, an object for `doc`,
+/// is in a clipping path there.
 pub(crate) fn carry(doc: &Document, from: &Node, mut to: Node, clipping: bool) -> Node {
     to.set_clipping_path(from.is_clipping_path());
     to.name = from.name.clone();
@@ -2099,6 +2101,7 @@ pub(crate) fn carry(doc: &Document, from: &Node, mut to: Node, clipping: bool) -
     to.isolate = from.isolate;
     to.knockout_shape = from.knockout_shape;
     to.extras_mut().mask = from.extras().mask.clone();
+    to.take_text_wrap(from);
     effects::take_group_effects(doc, &mut to, from, || clipping || from.is_clipping_path());
     to
 }

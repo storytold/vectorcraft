@@ -1660,17 +1660,11 @@ fn copies_beside_clip(d: &Document, n: &Node) -> Option<Node> {
     }
     let mut clip = clip_region_path(first)?;
     clip.name = None;
-    if let Some(wrap) = first.extras().wrap {
-        clip.extras_mut().wrap = Some(wrap);
-    }
     let mut paint = first.clip_paint();
     keep_stroke_link(&mut paint.stroke, paint.fill.is_some());
     for part in [&mut paint.fill, &mut paint.stroke].into_iter().flatten() {
         part.set_clipping_path(false);
         part.name = None;
-        if part.extras().wrap.is_some() {
-            part.extras_mut().wrap = None;
-        }
     }
     let has_fill = paint.fill.is_some();
     let fill = paint.fill.map(|p| Arc::new(identified(p, first.name.clone())));

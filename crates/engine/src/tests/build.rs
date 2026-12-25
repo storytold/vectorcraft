@@ -9908,6 +9908,29 @@ fn image_trace_release_and_expand() {
     assert!(s.execute("imageTrace.release", &json!({})).is_err());
 }
 
+/// Image Trace moves the text wrap of an image to the tracing, whose hidden image has none, and
+/// Release moves it back. Expand leaves it on the group of paths.
+#[test]
+fn image_trace_keeps_the_text_wrap_of_the_image() {
+    let mut s = session();
+    let img = image_doc(&mut s);
+    s.execute("object.textWrap.make", &json!({"ids": [img.0], "offset": 9, "invert": true})).unwrap();
+    let wrap = vectorcraft_doc::TextWrap { offset: 9.0, invert: true };
+    let wraps = |s: &Session| {
+        let mut found = vec![];
+        s.doc().unwrap().doc.walk(|n| found.extend(n.extras().wrap.map(|w| (n.id, w))));
+        found
+    };
+    let trace = |s: &mut Session| NodeId(s.execute("imageTrace.make", &json!({"id": img.0})).unwrap()["id"].as_u64().unwrap());
+    let g = trace(&mut s);
+    assert_eq!(wraps(&s), [(g, wrap)]);
+    s.execute("imageTrace.release", &json!({})).unwrap();
+    assert_eq!(wraps(&s), [(img, wrap)]);
+    let g = trace(&mut s);
+    s.execute("imageTrace.expand", &json!({})).unwrap();
+    assert_eq!(wraps(&s), [(g, wrap)]);
+}
+
 /// Abutting with Fills: the strokes along the edges the paths share sit in a "Seam Fills" group
 /// under the paths, in the lower path's color, and stay under them through Expand by color.
 #[test]

@@ -1672,6 +1672,103 @@ fn the_parts_of_a_clipping_path_share_its_masks() {
     assert!(OpacityMask::shared_by(&outer.map(Arc::new)).is_empty(), "the masks in the art of two masks");
 }
 
+/// The ids of `n` and the objects in it that have text wrap options, with those options.
+fn text_wraps(n: &Node) -> Vec<(u64, crate::TextWrap)> {
+    let mut found = vec![];
+    n.walk(&mut |c| found.extend(c.extras().wrap.map(|w| (c.id.0, w))));
+    found
+}
+
+/// What replaces a path takes its text wrap once, and what replaces a group or an object without a
+/// text wrap keeps the ones it holds.
+#[test]
+fn a_replacement_takes_the_text_wrap_of_its_source() {
+    let wrap = crate::TextWrap { offset: 9.0, invert: true };
+    let own = crate::TextWrap { offset: 2.0, invert: false };
+    let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art());
+    let art = || {
+        let mut part = square(3);
+        part.extras_mut().wrap = Some(own);
+        Node::group(NodeId(1), vec![Arc::new(Node::group(NodeId(2), vec![Arc::new(part)]))])
+    };
+
+    let mut path = square(10);
+    let mut group = Node::group(NodeId(11), vec![]);
+    let mut plain = art();
+    plain.take_text_wrap(&path);
+    assert_eq!(text_wraps(&plain), [(3, own)], "the path has no text wrap");
+
+    for n in [&mut path, &mut group] {
+        n.extras_mut().wrap = Some(wrap);
+    }
+    let mut parts = art();
+    parts.take_text_wrap(&path);
+    assert_eq!(text_wraps(&parts), [(1, wrap)]);
+    let mut members = art();
+    members.take_text_wrap(&group);
+    assert_eq!(text_wraps(&members), [(1, wrap), (3, own)]);
+}
+
+/// Art of a symbol instance keeps the wrap objects inside it working, so it goes without the
+/// instance's options when it has some.
+#[test]
+fn symbol_art_with_wrap_objects_inside_keeps_them_in_place_of_the_instances() {
+    let (outer, own) = (crate::TextWrap { offset: 9.0, invert: true }, crate::TextWrap::default());
+    let mut instance = Node::new(NodeId(20), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+    instance.extras_mut().wrap = Some(outer);
+    let square = || Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art());
+    let mut wrapped = square();
+    wrapped.extras_mut().wrap = Some(own);
+    for (part, expected) in [(square(), (1, outer)), (wrapped, (2, own))] {
+        let mut art = Node::group(NodeId(1), vec![Arc::new(part)]);
+        art.take_text_wrap(&instance);
+        assert_eq!(text_wraps(&art), [expected]);
+    }
+}
+
+/// Art with an outline past the limit takes no text wrap, unless the object it replaces has as
+/// large an outline.
+#[test]
+fn art_with_a_large_outline_takes_no_text_wrap() {
+    let square = Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art()));
+    // Each square has 4 anchors and 1 subpath.
+    let most = crate::text::MAX_TAKEN_WRAP / 5;
+    let mut source = (*square).clone();
+    source.extras_mut().wrap = Some(crate::TextWrap::default());
+    let art = |count: usize| Node::group(NodeId(1), vec![square.clone(); count]);
+    let mut large = art(most + 1);
+    large.extras_mut().wrap = Some(crate::TextWrap::default());
+    for (count, from, taken) in [(most, &source, 1), (most + 1, &source, 0), (most + 1, &large, 1)] {
+        let mut n = art(count);
+        n.take_text_wrap(from);
+        assert_eq!(text_wraps(&n).len(), taken, "{count} squares");
+    }
+    // The source kept inside, such as the hidden image of a tracing, keeps its options then.
+    let mut n = art(most + 1);
+    let mut kept = source.clone();
+    (kept.id, kept.visible) = (NodeId(3), false);
+    n.children_mut().unwrap().push(Arc::new(kept));
+    n.take_text_wrap(&source);
+    assert_eq!(text_wraps(&n), [(3, crate::TextWrap::default())]);
+}
+
+/// The fills and strokes that a clipping path paints have none of its text wrap options, whether
+/// it is a path or the group of its pieces.
+#[test]
+fn the_paint_of_a_clipping_path_has_no_text_wrap() {
+    let mut path = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art());
+    let mut pieces = Node::group(NodeId(3), vec![Arc::new(path.clone())]);
+    pieces.extras_mut().clip_pieces = true;
+    for clip in [&mut path, &mut pieces] {
+        clip.extras_mut().wrap = Some(crate::TextWrap::default());
+        let paint = clip.clip_paint();
+        for part in [paint.fill.unwrap(), paint.stroke.unwrap()] {
+            assert!(text_wraps(&part).is_empty(), "object {}", clip.id.0);
+        }
+        assert_eq!(text_wraps(clip), [(clip.id.0, crate::TextWrap::default())]);
+    }
+}
+
 /// Changing clipping kind normalizes marks just as saving and reopening would.
 #[test]
 fn clipping_kind_transitions_normalize_marks() {

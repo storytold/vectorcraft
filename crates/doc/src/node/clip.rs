@@ -332,7 +332,7 @@ impl Node {
     /// type paint as clipping paths, and so does a group of the pieces a clipping path's fills and
     /// strokes draw ([`crate::NodeExtras::clip_pieces`]), even after effects around it split or copy
     /// those pieces into groups: each part is then that group keeping only the pieces of those fills
-    /// or strokes.
+    /// or strokes. No part has the object's text wrap options, which go with the region it clips to.
     pub fn clip_paint(&self) -> ClipPaint {
         self.clip_paint_on(false)
     }
@@ -351,6 +351,7 @@ impl Node {
                 let mut paints = false;
                 let mut n = pieces_of(self, fill, &|i| item(fill, i), &mut paints)?;
                 n.extras_mut().clip_pieces = false;
+                n.extras_mut().wrap = None;
                 paints.then_some(n)
             };
             return ClipPaint { background: None, fill: part(true), stroke: part(false) };
@@ -372,6 +373,9 @@ impl Node {
                 let mut n = if fill { self.only_fills() } else { self.only_strokes() };
                 if as_art {
                     n.set_clipping_path(false);
+                }
+                if n.extras().wrap.is_some() {
+                    n.extras_mut().wrap = None;
                 }
                 n
             })

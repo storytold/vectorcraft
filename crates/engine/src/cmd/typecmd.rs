@@ -1485,6 +1485,7 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
                     empty.set_clipping_path(true);
                     (empty.name, empty.visible, empty.locked) = (n.name.clone(), n.visible, n.locked);
                     empty.appearance.effects = n.appearance.effects.clone();
+                    empty.take_text_wrap(&n);
                     d.insert(par, idx, empty)?;
                     out.push(tid);
                     if selected.contains(&tid) {
@@ -1493,8 +1494,8 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
                 }
                 continue;
             }
-            // The group takes the object's name, transparency, opacity mask and effects, which
-            // apply to the type as a whole: once, not to each glyph. It is marked as type's
+            // The group takes the object's name, transparency, opacity mask, text wrap and effects,
+            // which apply to the type as a whole: once, not to each glyph. It is marked as type's
             // outlines, so geometry effects move its placed gradients with the whole outline, as
             // they do on the type.
             let mut g = Node::group(d.alloc_id(), children);
@@ -1509,6 +1510,7 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
                 super::flatten::carry(d, &n, g, clipping)
             };
             (g.visible, g.locked) = (n.visible, n.locked);
+            g.take_text_wrap(&n);
             if !clipping && pieces.contains(&tid) {
                 g.id = tid;
             }
