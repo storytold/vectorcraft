@@ -455,6 +455,23 @@ impl WidthProfile {
         let v = self.at(t);
         (v, v)
     }
+    /// The (left, right) factors just before and just after `t` that a stroke's outline has there: those
+    /// of the step at `t` ([`Self::step_clusters`]), or the exact width where there is none. Unlike
+    /// [`Self::around`] it does not count a step near `t`. Only the points of the step are looked at.
+    pub fn exactly_around(&self, t: f64) -> ((f64, f64), (f64, f64)) {
+        let p = &self.points;
+        let i = p.partition_point(|q| q.0 < t - 1e-12);
+        let near = |w: &&[(f64, f64, f64)]| (w[1].0 - w[0].0).abs() <= 1e-9;
+        let step = p.get(i).filter(|q| q.0 <= t + 1e-9).and_then(|_| {
+            let from = i - p[..=i].windows(2).rev().take_while(near).count();
+            let to = i + p[i..].windows(2).take_while(near).count();
+            Self { points: p[from..=to].to_vec() }.step_clusters().at(t)
+        });
+        step.unwrap_or_else(|| {
+            let v = self.at(t);
+            (v, v)
+        })
+    }
 }
 
 /// Pen pressure recorded along a stroke (the Paintbrush with a graphics tablet): (position 0..1
@@ -1089,6 +1106,14 @@ mod tests {
         // 0.4999999 == 0.5 - 1e-7, yet its distance from 0.5 rounds above 1e-7: it is not part of the step.
         let near = WidthProfile { points: vec![(0.4999999, 2.0, 2.0), (0.5, 1.0, 1.0), (0.5, 0.5, 0.25)] };
         assert_eq!(near.around(0.5), ((1.0, 1.0), (0.5, 0.25)));
+        // A step at the position asked for counts, however near another one is, and one just beside it does not.
+        assert_eq!(p.exactly_around(0.5), ((1.0, 1.0), (0.5, 0.25)));
+        assert_eq!(p.exactly_around(0.25), ((0.5, 0.5), (0.5, 0.5)));
+        assert_eq!(many.exactly_around(0.5), ((0.0, 0.0), (999.0, 999.0)));
+        let mut beside = WidthProfile { points: vec![(0.0, 0.0, 0.0), (0.99999995, 0.0, 0.0), (0.99999995, 1.0, 1.0), (1.0, 1.0, 1.0)] };
+        assert_eq!(beside.exactly_around(1.0), ((1.0, 1.0), (1.0, 1.0)));
+        beside.points.push((1.0, 0.5, 0.25));
+        assert_eq!(beside.exactly_around(1.0), ((1.0, 1.0), (0.5, 0.25)));
     }
 
     /// The slope of one side of `p` just before and just after `t`.

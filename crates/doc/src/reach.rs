@@ -1240,10 +1240,10 @@ impl StrokeLayer {
 
     /// The width factors (left, right) at the start (`at_start`) or the end of an open subpath whose caps
     /// clicks are tested against ([`Self::caps_by_width`]). Where the profile steps at that end, they are
-    /// those on the path's side of the step.
+    /// those on the path's side of the step. A step just before the end does not count.
     fn cap_widths(&self, at_start: bool) -> Option<(f64, f64)> {
         let profile = self.profile.as_ref().filter(|_| self.caps_by_width())?;
-        let (l, r) = if at_start { profile.around(0.0).1 } else { profile.around(1.0).0 };
+        let (l, r) = if at_start { profile.exactly_around(0.0).1 } else { profile.exactly_around(1.0).0 };
         Some((l.max(0.0), r.max(0.0)))
     }
 
@@ -1681,10 +1681,12 @@ thread_local! {
 }
 
 /// The positions on `seg` that `p` is straight across from: those where the way to `p` is square to the
-/// curve, at most five of them. They are where the distance to `p` stops falling or rising, so where
+/// curve, to within [`ACROSS`]. They are where the distance to `p` stops falling or rising, so where
 /// `c(t) - p` and the derivative `c'(t)` have a dot product of 0. That is a polynomial of degree 5, and a
 /// piece of it changes sign at most as often as its coefficients in Bernstein form do. A piece where they
-/// change sign more than once is halved, down to [`SHORTEST_PIECE`]. Each piece looked at takes one from
+/// change sign more than once is halved, down to [`SHORTEST_PIECE`]. It can also touch 0 without changing
+/// sign, at the center of the curve's bend. Then it does so where a piece is halved, or turns inside one of
+/// the shortest pieces, and positions around it can be listed too. Each piece looked at takes one from
 /// `pieces`, and none are looked at once it is used up or after [`MOST_PIECES_OF_A_CURVE`].
 fn points_across(seg: &PathSeg, p: Point, pieces: &std::cell::Cell<usize>) -> Vec<f64> {
     let c = seg.to_cubic();
@@ -1714,10 +1716,18 @@ fn points_across(seg: &PathSeg, p: Point, pieces: &std::cell::Cell<usize>) -> Ve
             let ((first, second), middle) = (halved(&piece), 0.5 * (from + to));
             open.push((second, middle, to));
             open.push((first, from, middle));
+            found.push(middle);
         } else if changes_sign(&piece) {
             found.push(sign_change(piece, from, to));
+        } else if changes > 1 {
+            found.push(turn(piece, from, to));
         }
     }
+    // Not every middle and turn is a 0. At a cusp the derivative is 0 in every direction, and `p` need not
+    // be across from it.
+    found.retain(|&t| (p - seg.eval(t)).dot(tangent(seg, t)).abs() <= ACROSS);
+    found.sort_by(f64::total_cmp);
+    found.dedup_by(|a, b| *a - *b <= 1e-9);
     found
 }
 
@@ -1752,6 +1762,21 @@ fn sign_change(mut c: [f64; 6], mut from: f64, mut to: f64) -> f64 {
     0.5 * (from + to)
 }
 
+/// Where between `from` and `to`, a piece no longer than [`SHORTEST_PIECE`], the polynomial with the
+/// Bernstein coefficients `c` there stops falling or rising.
+fn turn(mut c: [f64; 6], mut from: f64, mut to: f64) -> f64 {
+    let falls = c[1] < c[0];
+    for _ in 0..24 {
+        let ((first, second), middle) = (halved(&c), 0.5 * (from + to));
+        if (first[5] < first[4]) == falls {
+            (c, from) = (second, middle);
+        } else {
+            (c, to) = (first, middle);
+        }
+    }
+    0.5 * (from + to)
+}
+
 /// How far `p` is outside what a stroke with a width profile paints straight across from segment `i` of
 /// the subpath `segs`, or less than 0 inside it: the least over the points of the segment that `p` is
 /// straight across from ([`points_across`]), or infinity when none is within `full` and `tol`. The nearest
@@ -1775,8 +1800,7 @@ fn gap_across(
         let most = if across(segs, closed, i, at_start).is_none() { tol.max(ACROSS) } else { ACROSS };
         (past_end(seg, at_start, p).abs() <= most).then_some(t)
     });
-    // At a cusp the derivative is 0 in every direction, and `p` need not be across from it.
-    let between = points_across(seg, p, pieces).into_iter().filter(|&t| (p - seg.eval(t)).dot(tangent(seg, t)).abs() <= ACROSS);
+    let between = points_across(seg, p, pieces);
     let gap_at = |t: f64| {
         let (v, tn) = (p - seg.eval(t), tangent(seg, t));
         let d = v.hypot();
@@ -3444,6 +3468,29 @@ mod tests {
         check_click(&bp, &narrowing(0.0), (-19.5, 19.5), true, "no width at the end");
     }
 
+    /// A step in the width just before an end does not set the width of the cap there, and a step at the end
+    /// itself gives the cap the width on the path's side of it.
+    #[test]
+    fn clicks_past_a_cap_beside_a_step_in_width_follow_the_width_at_the_end() {
+        let bp = polyline(&[(0.0, 0.0), (200.0, 0.0)]);
+        let capped = |cap: LineCap, points: &[(f64, f64)]| {
+            let points = points.iter().map(|&(t, w)| (t, w, w)).collect();
+            StrokeLayer { cap, ..stroke(40.0, |s| s.profile = Some(WidthProfile { points })) }
+        };
+        let near = 0.99999995;
+        for cap in [LineCap::Round, LineCap::Square] {
+            let wide = capped(cap, &[(0.0, 0.0), (near, 0.0), (near, 1.0), (1.0, 1.0)]);
+            check_click(&bp, &wide, (210.0, 0.0), true, &format!("{cap:?}, wide after the step"));
+            check_click(&bp, &wide, (220.5, 0.0), false, &format!("{cap:?}, past the wide cap"));
+            let narrow = capped(cap, &[(0.0, 1.0), (near, 1.0), (near, 0.0), (1.0, 0.0)]);
+            check_click(&bp, &narrow, (210.0, 0.0), false, &format!("{cap:?}, narrow after the step"));
+            let at_end = capped(cap, &[(0.0, 1.0), (1.0, 1.0), (1.0, 0.0)]);
+            check_click(&bp, &at_end, (210.0, 0.0), true, &format!("{cap:?}, a step at the end"));
+            let at_start = capped(cap, &[(0.0, 0.0), (0.0, 1.0), (1.0, 1.0)]);
+            check_click(&bp, &at_start, (-10.0, 0.0), true, &format!("{cap:?}, a step at the start"));
+        }
+    }
+
     /// Around both ends of a bent path whose sides differ, clicks give the drawn outline of the stroke.
     #[test]
     fn clicks_around_capped_ends_match_the_drawn_outline() {
@@ -3632,6 +3679,27 @@ mod tests {
         for far in [1e200, f64::INFINITY, f64::NAN] {
             assert_eq!(across([(0.0, 0.0), (0.0, far), (far, far), (60.0, 0.0)], (35.0, 10.0)), (vec![], 0), "{far}");
         }
+    }
+
+    /// At the center of a curve's bend a click is straight across from the curve, though the distance to it
+    /// falls on both sides of there or rises on both. It counts, whether a halved piece ends there (0.25) or
+    /// not, and hits when the stroke is wide enough there.
+    #[test]
+    fn a_click_at_the_center_of_a_bend_is_across_from_it() {
+        // The parabola y = x² / 3, at x = 3t.
+        let bp = curve([(0.0, 0.0), (1.0, 0.0), (2.0, 1.0), (3.0, 3.0)]);
+        let seg = PathSeg::Cubic(CubicBez::new((0.0, 0.0), (1.0, 0.0), (2.0, 1.0), (3.0, 3.0)));
+        let across = |p: (f64, f64)| points_across(&seg, p.into(), &std::cell::Cell::new(MOST_PIECES));
+        for (t, p) in [(0.25, (-0.1875, 2.0625)), (0.3, (-0.324, 2.31)), (0.7, (-4.116, 5.91))] {
+            let found = across(p);
+            assert!(found.iter().any(|at| (at - t).abs() < 1e-6), "{t}: {found:?}");
+            assert_eq!(across((p.0, p.1 - 1e-3)), Vec::<f64>::new(), "{t}: beside the center");
+        }
+        // 2.1 pt from the curve at 0.25 and 2.07 pt from its start.
+        let share = segment_length(&seg.subsegment(0.0..0.25), ARCLEN_ACCURACY) / segment_length(&seg, ARCLEN_ACCURACY);
+        let widths = |at: f64| stroke(6.0, |s| s.profile = Some(WidthProfile { points: vec![(0.0, 0.1, 0.1), (share, at, at), (1.0, 0.1, 0.1)] }));
+        check_click(&bp, &widths(1.0), (-0.1875, 2.0625), true, "wide at the bend");
+        check_click(&bp, &widths(0.1), (-0.1875, 2.0625), false, "narrow at the bend");
     }
 
     /// A path that goes round 4,000 times beside a click: the click stops looking at pieces of its curves at
