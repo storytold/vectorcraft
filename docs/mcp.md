@@ -18877,10 +18877,10 @@ anchors (text boxes in a group have none of their own and come last), then its f
 from a new paragraph in the order of their references. The reference of an automatically numbered note, and the place of
 the number in the note's text, are placed as numbers counted through the document: 1, 2, 3 for footnotes and i, ii, iii
 for endnotes (in digits past 3,999, as in numbered lists), whatever number format, starting number or restarts the
-document sets. Table cells are separated by tabs and each row is
+document sets. A note whose own text is blank or hidden still counts when its reference is placed. Table cells are separated by tabs and each row is
 a paragraph, and a field places as its result. Hidden and deleted text, field instructions, floating pictures and
 shapes, shapes drawn in the text, symbols that name their own font, headers, footers and comments are left out, and so are a text box
-anchored in text that is left out, a note referred to in such text, and text boxes and notes that can't be read. A text box whose anchor can't be read is placed after the text boxes with an anchor, among
+anchored in text that is left out, a note referred to in such text, and text boxes and notes that can't be read (one damaged text box leaves out every text box, and one damaged note every note of its kind). A text box whose anchor can't be read is placed after the text boxes with an anchor, among
 the ones in a group in the order the document lists them all, even when it is anchored in hidden or deleted text, and a
 warning says that such text boxes were placed. That holds for every text box when the list of anchors has a wrong size,
 or is missing or empty though the main text has anchors, and otherwise for the text boxes whose own entry gives a position
