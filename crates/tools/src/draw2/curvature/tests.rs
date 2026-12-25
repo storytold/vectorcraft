@@ -653,8 +653,8 @@ fn a_hover_on_a_point_labels_it_with_snap_to_pixel() {
         assert_eq!(t.active(&c).is_some(), active);
         for at in points {
             t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x + 3.2, at.y + 0.1));
-            let guides = t.snap.guides();
-            assert!(matches!(guides, [Overlay::Label { p, text, .. }] if *p == at && text == "anchor"), "active {active}, {at:?}: {guides:?}");
+            let guides = drawn_smart_guides(&t, &c);
+            assert!(matches!(&guides[..], [Overlay::Label { p, text, .. }] if *p == at && text == "anchor"), "active {active}, {at:?}: {guides:?}");
         }
     }
 }
@@ -813,6 +813,32 @@ fn clicks_go_on_from_a_current_end_and_the_other_end_closes() {
     let s = selected(id, Some(0));
     let a = press(&mut t, &quiet(&d, &s, &p), -50.0, 150.0, false);
     assert!(matches!(edit_op(&a[0]), Some(("extend", v)) if v["end"] == "start" && v["from"] == "keep"), "{a:?}");
+}
+
+/// The label stays right of and below the pointer in a view turned with Rotate View, both going on
+/// from the current end of a selected path and while drawing one, also where the grid moves the next
+/// point away from the pointer.
+#[test]
+fn the_measurement_label_stays_beside_the_pointer_in_a_turned_view() {
+    let p = paint();
+    let to = pt(650.0, 60.0);
+    let hover = |mut t: CurvatureTool, c: &ToolContext| -> (Box<dyn Tool>, Point) {
+        t.pointer(c, &PointerEvent::new(PointerKind::Move, to.x, to.y));
+        (Box::new(t), to)
+    };
+    for snap_to_grid in [false, true] {
+        let (d, id) = doc_with(wave());
+        let s = selected(id, Some(4));
+        let c = ToolContext { snap_to_grid, ..quiet(&d, &s, &p) };
+        check_label_beside_point("from a selected path's end", &c, |c| hover(CurvatureTool::default(), c));
+        let (d, id) = doc_with(SubPath::polyline(&[pt(100.0, 100.0), pt(200.0, 150.0)], false));
+        let s = selected(id, None);
+        let pts = [(pt(100.0, 100.0), false), (pt(200.0, 150.0), false)];
+        let c = ToolContext { snap_to_grid, ..quiet(&d, &s, &p) };
+        check_label_beside_point("a path being drawn", &c, |c| {
+            hover(CurvatureTool { id: Some(id), pts: pts.to_vec(), ..CurvatureTool::default() }, c)
+        });
+    }
 }
 
 /// With Enable Rubber Band for the Curvature tool off, the preview curve is hidden but

@@ -297,6 +297,38 @@ fn a_gesture_keeps_the_picked_anchors() {
     }
 }
 
+/// A 3D effect in a tool's objects takes a graphic of a symbol the document has, and one that names
+/// a symbol it lacks refuses the gesture's objects.
+#[test]
+fn a_tools_3d_graphics_name_symbols_of_the_document() {
+    let mut s = session();
+    let id = square(&mut s);
+    run(&mut s, "threeD.addGraphic", json!({"name": "Mark", "ids": [id.0]}));
+    let drawn = objects(&[triangle(10.0, 10.0)]);
+    choose(&mut s, "engine.tool.graphics", &[("down", &drawn), ("up", &drawn)]);
+    let solid = |symbol: &str| {
+        let mut o = triangle(200.0, 200.0);
+        o["effects"] = json!([{"id": "threeD.extrude", "params": {"graphics": [{"symbol": symbol}]}}]);
+        json!({"id": "engine.tool.graphics", "objects": [o]})
+    };
+    let before = s.doc().unwrap().doc.clone();
+    let e = s.execute("plugin.toolEdit", &solid("Gone")).unwrap_err().to_string();
+    assert!(e.contains("objects[0].effects") && e.contains("no symbol named `Gone`"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    let made = run(&mut s, "plugin.toolEdit", solid("Mark"));
+    let n = s.doc().unwrap().doc.node(NodeId(made["ids"][0].as_u64().unwrap())).unwrap();
+    assert_eq!(n.appearance.effects[0].params["graphics"][0]["symbol"], "Mark");
+    // With the symbol gone, a tool may still copy that object.
+    s.edit("Set up", |d, _| {
+        d.symbols.clear();
+        Ok(())
+    })
+    .unwrap();
+    let copy = run(&mut s, "plugin.toolEdit", solid("Mark"));
+    let n = s.doc().unwrap().doc.node(NodeId(copy["ids"][0].as_u64().unwrap())).unwrap();
+    assert_eq!(n.appearance.effects[0].params["graphics"][0]["symbol"], "Mark");
+}
+
 /// An object locked or hidden through its layer, or one a command outside locked since the press,
 /// can't be changed by the command either.
 #[test]

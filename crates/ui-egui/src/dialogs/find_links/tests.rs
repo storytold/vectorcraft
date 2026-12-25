@@ -134,6 +134,15 @@ fn state(v: Value) -> Fields {
     }
 }
 
+/// A refused batch leaves the folder to search and the fields the dialog did not have yet as they were.
+#[test]
+fn a_refused_batch_sets_no_search_folder_and_no_copy() {
+    let mut dialog = FindLinksDialog::new(&drive::app(), state(json!({})));
+    let before = dialog.fields.clone();
+    crate::dialogs::batch::refused(&mut dialog, &[("searchFolder", json!("/elsewhere")), ("copy", json!(true)), ("copy", json!("yes"))]);
+    assert_eq!((dialog.search_folder.as_str(), &dialog.fields), ("", &before));
+}
+
 /// Find in Folder… in Linked File Not Found: each missing file's same file is chosen, and Relink
 /// relinks them.
 #[test]

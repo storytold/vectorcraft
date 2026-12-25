@@ -12,10 +12,12 @@ use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::live::{is_live, reserve_placement_work, with_placement_work};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Knockout, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
 
+use super::outline::{bare_strokes, keep_bare};
+
 /// How many times a node is replaced by the art it draws on the way down to its strokes.
-const DEEPEST: usize = 16;
+pub(super) const DEEPEST: usize = 16;
 /// The shared limit on nodes made by evaluations.
-const MOST_EVALUATED: usize = 1_000_000;
+pub(super) const MOST_EVALUATED: usize = 1_000_000;
 /// The shared limit for clipping covers and cutting strokes.
 const MOST_CUTS: usize = 4096;
 /// The limit on clip path elements copied for kept strokes.
@@ -194,7 +196,7 @@ fn uses_object_stroke(n: &Node) -> bool {
         || crate::has_plugin_effect(n)
 }
 
-fn not_drawn(n: &Node, live_member: bool) -> bool {
+pub(super) fn not_drawn(n: &Node, live_member: bool) -> bool {
     (!n.visible && !live_member) || n.is_ruler_guide() || n.hidden_by_view(true, true)
 }
 
@@ -349,13 +351,13 @@ struct Cover {
 }
 
 /// One fill or stroke of a path as it draws: `item` without its effects along its own geometry.
-struct Piece {
+pub(super) struct Piece {
     /// Its place in the path's appearance.
     index: usize,
-    item: AppearanceItem,
+    pub(super) item: AppearanceItem,
     keeps_paint: bool,
-    path: PathData,
-    rule: FillRule,
+    pub(super) path: PathData,
+    pub(super) rule: FillRule,
 }
 
 /// A stroke for above the dots.
@@ -432,15 +434,50 @@ impl Walk<'_> {
     }
 
     /// With [`Rules::fills_clips`], note the bounds of the area the dots of `n` are clipped to when it
-    /// may have parts without paint.
+    /// may have parts without paint, and of the strokes of `n` in that area ([`super::art_outline`]).
     fn fill_outline(&mut self, n: &Node) {
-        if self.rules.fills_clips
-            && has_empty_area(n)
-            && let Some((outline, _)) = crate::clip_outline(n)
-            && let Some(bounds) = PathData::from_bezpath(&outline).bounds().and_then(|b| self.clipped_bounds(b))
-        {
+        if !self.rules.fills_clips {
+            return;
+        }
+        let n = &*self.doc.with_open_fills_hidden_in(n);
+        let outline = if has_empty_area(n) { crate::clip_outline(n) } else { None };
+        let outline = outline.and_then(|(outline, _)| PathData::from_bezpath(&outline).bounds());
+        if let Some(bounds) = craft_geom::union_opt(outline, self.outlined_strokes(n)).and_then(|b| self.clipped_bounds(b)) {
             add_bounds(&mut self.filled, bounds);
         }
+    }
+
+    /// The bounds of the strokes of `n` that the outline of the dots takes in: the same ones as in
+    /// [`super::art_outline`]. Art that draws them only when it is evaluated counts with all it paints.
+    fn outlined_strokes(&self, n: &Node) -> Option<Rect> {
+        if not_drawn(n, false) || n.opacity <= 0.0 || n.clips() || crate::has_revolve(n) || crate::has_solid(n) || crate::has_plugin_effect(n) {
+            return None;
+        }
+        match &n.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } if !crate::has_transform_art(n) && !crate::has_transform_copies(n) => {
+                let strokes = bare_strokes(n).into_iter();
+                strokes.filter_map(|(piece, bare)| self.outlined_stroke(n.id, piece, &bare)).reduce(|a, b| a.union(b))
+            }
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if is_plain_container(n) => {
+                let members = children.iter().skip(usize::from(n.extras().shaper.is_some()));
+                members.filter_map(|c| self.outlined_strokes(c)).reduce(|a, b| a.union(b))
+            }
+            NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::PlacedDocument(_) | NodeKind::SymbolInstance { .. } => None,
+            _ if has_empty_area(n) => self.painted_extent(n),
+            _ => None,
+        }
+    }
+
+    /// The bounds of what the stroke `piece` paints along its `bare` subpaths, or along all of them
+    /// with a brush.
+    fn outlined_stroke(&self, id: NodeId, piece: Piece, bare: &[bool]) -> Option<Rect> {
+        let reach = self.brush_reach(&piece.item);
+        let mut path = piece.path;
+        if !matches!(&piece.item, AppearanceItem::Stroke(s) if s.brush.is_some()) {
+            keep_bare(&mut path, bare);
+        }
+        let stroke = path_node(id, path, piece.rule, Appearance { items: vec![piece.item], ..Default::default() });
+        stroke.visual_bounds().map(|b| b.inflate(reach, reach)).filter(|b| b.is_finite())
     }
 
     fn brush_reach(&self, item: &AppearanceItem) -> f64 {
@@ -963,7 +1000,7 @@ fn has_solid_fills(n: &Node) -> bool {
 }
 
 /// Does group or layer `n` draw its members as they are, with nothing of its own but a shadow?
-fn is_plain_container(n: &Node) -> bool {
+pub(super) fn is_plain_container(n: &Node) -> bool {
     !n.is_compound_shape() && !crate::group::has_own_paint(n) && !crate::has_geometry(&n.appearance.effects) && !paints_clip(n)
 }
 
@@ -993,7 +1030,7 @@ fn paints_clip(n: &Node) -> bool {
 }
 
 /// The fills and strokes of path or compound path `n` that paint, bottom to top.
-fn pieces(n: &Node) -> Vec<Piece> {
+pub(super) fn pieces(n: &Node) -> Vec<Piece> {
     let Some((path, rule, ctx, base)) = crate::bake::leaf_base(n) else { return vec![] };
     let items = n.appearance.items.iter().zip(&base.appearance.items).enumerate();
     items
@@ -1024,7 +1061,7 @@ fn clipped(n: Node, area: PathData, rule: FillRule) -> Node {
 }
 
 /// `n` as the art it draws in `doc`, when that takes evaluating ([`Walk::evaluated`]).
-fn drawn_art(doc: &Document, n: &Node) -> Option<Node> {
+pub(super) fn drawn_art(doc: &Document, n: &Node) -> Option<Node> {
     let of = Some(doc);
     match &n.kind {
         NodeKind::Group { .. } if n.is_compound_shape() => {

@@ -1384,6 +1384,8 @@ impl StackDialog for ExportForScreensDialog {
         Some(Value::Object(fields))
     }
 
+    super::batch::sets_all_or_none!(fields);
+
     /// For `ui.dialog.set`: `exportPreset` applies the preset it names as the ☰ menu does, and an
     /// unknown name leaves the dialog as it was; `subfolders` and `subfolderBy` end an applied
     /// preset's item folders.
