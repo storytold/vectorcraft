@@ -1,11 +1,11 @@
 //! Preferences › ArtCraft Account, over a stand-in for the account service and one for the shared sign-in. Nothing here
 //! asks the live service, the browser or this computer's password storage.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
 
 use craft::artcraft_account::{Account as Person, Clock};
 use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor, MemoryClipboard};
@@ -20,6 +20,8 @@ use super::*;
 use crate::Services;
 use crate::state::UiState;
 
+mod library;
+
 const SESSION: &str = "needle-session.signed_value";
 const DEVICE: &str = "needle-device-0123456789abcdefghijklmnopqrs";
 const LINK: &str = "https://app.getartcraft.com/login/desktop#approval_token=needle-approval-0123456789abcdefghijklmnopq";
@@ -33,10 +35,14 @@ const CREDITS: &str = "/v1/credits/namespace/artcraft";
 const GIVE_UP: Duration = Duration::from_secs(20);
 
 /// An answer: its status and its body. `None` cuts the connection.
-type Reply = Option<(u16, String)>;
+type Reply = Option<(u16, Vec<u8>)>;
 
 fn ok(body: Value) -> Reply {
-    Some((200, body.to_string()))
+    status(200, body)
+}
+
+fn status(status: u16, body: Value) -> Reply {
+    Some((status, body.to_string().into_bytes()))
 }
 
 fn approved() -> Reply {
@@ -48,7 +54,7 @@ fn declined() -> Reply {
 }
 
 fn broken() -> Reply {
-    Some((500, json!({"success": false}).to_string()))
+    status(500, json!({"success": false}))
 }
 
 /// The stand-in service on a free port of this computer.
@@ -60,9 +66,26 @@ struct Service {
     next: Mutex<VecDeque<(&'static str, Reply)>>,
     /// The next request for this path waits for its answer here.
     held: Mutex<Option<(&'static str, Receiver<Reply>)>>,
+    /// What it answers for other paths, every time.
+    also: Mutex<HashMap<&'static str, Reply>>,
+    /// Requests for the paths that start with this wait until it is open again.
+    shut: Mutex<Option<&'static str>>,
+    opens: Condvar,
+    /// Its address, without a path.
+    address: Mutex<String>,
 }
 
 impl Service {
+    fn always(&self, path: &'static str, reply: Reply) {
+        self.also.lock().unwrap().insert(path, reply);
+    }
+
+    /// Keeps every request for a path that starts with `paths` waiting, until the next call. `None` answers them all.
+    fn shut(&self, paths: Option<&'static str>) {
+        *self.shut.lock().unwrap() = paths;
+        self.opens.notify_all();
+    }
+
     fn then(&self, path: &'static str, reply: Reply) {
         self.next.lock().unwrap().push_back((path, reply));
     }
@@ -93,6 +116,7 @@ impl Service {
     }
 
     fn answer(&self, path: &str, session: &str) -> Reply {
+        drop(self.opens.wait_while(self.shut.lock().unwrap(), |shut| shut.is_some_and(|paths| path.starts_with(paths))).unwrap());
         let held = self.held.lock().unwrap().take_if(|(at, _)| *at == path);
         if let Some((_, held)) = held {
             return held.recv().unwrap_or(None);
@@ -102,6 +126,9 @@ impl Service {
             return next.remove(at).and_then(|(_, reply)| reply);
         }
         drop(next);
+        if let Some(reply) = self.also.lock().unwrap().get(path) {
+            return reply.clone();
+        }
         match path {
             CREATE => ok(json!({
                 "success": true, "device_token": DEVICE, "verification_url": LINK, "confirmation_code": "BCDFGHJK",
@@ -113,7 +140,7 @@ impl Service {
             CREDITS if session == SESSION => {
                 ok(json!({"success": true, "free_credits": 0, "monthly_credits": 312, "banked_credits": 200, "sum_total_credits": 512}))
             }
-            _ => Some((401, json!({"success": false, "error_code": 401, "error_code_str": null}).to_string())),
+            _ => status(401, json!({"success": false, "error_code": 401, "error_code_str": null})),
         }
     }
 
@@ -138,7 +165,8 @@ impl Service {
         self.asked.lock().unwrap().push((path.clone(), session.clone()));
         let (status, body) = self.answer(&path, &session)?;
         let head = format!("HTTP/1.1 {status} X\r\nDate: Wed, 23 Dec 2026 10:00:00 GMT\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
-        stream.write_all(format!("{head}\r\n{body}").as_bytes()).ok()
+        stream.write_all(format!("{head}\r\n").as_bytes()).ok()?;
+        stream.write_all(&body).ok()
     }
 }
 
@@ -261,7 +289,9 @@ impl Rig {
     fn with_clipboard(clipboard: Box<dyn ClipboardBackend>) -> Self {
         let service = Arc::new(Service::default());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut config = AccountConfig::new(format!("http://{}", listener.local_addr().unwrap()));
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        address.clone_into(&mut service.address.lock().unwrap());
+        let mut config = AccountConfig::new(address);
         config.clock = Arc::new(TestClock::default());
         let answers = Arc::clone(&service);
         std::thread::spawn(move || {
@@ -617,7 +647,7 @@ fn a_declined_sign_in_says_so_and_can_be_tried_again() {
 
 #[test]
 fn a_failed_request_says_why() {
-    for (reply, says) in [(broken(), "ArtCraft is not responding right now."), (Some((429, "{}".into())), "Too many sign-in attempts")] {
+    for (reply, says) in [(broken(), "ArtCraft is not responding right now."), (status(429, json!({})), "Too many sign-in attempts")] {
         let mut rig = Rig::open();
         // A server that stays busy is asked more than once.
         for _ in 0..10 {
@@ -826,7 +856,7 @@ fn an_unread_balance_is_unknown_and_never_zero() {
 fn a_session_the_service_ended_asks_for_a_new_sign_in() {
     let mut rig = Rig::new();
     rig.kept.sign_in_as("user_1", "mira");
-    rig.service.then(CREDITS, Some((401, json!({"success": false, "error_code": 401}).to_string())));
+    rig.service.then(CREDITS, status(401, json!({"success": false, "error_code": 401})));
     rig.open_page();
     assert!(rig.says("You were signed out of ArtCraft."));
     assert!(rig.says("Sign In"));

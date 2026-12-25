@@ -1388,6 +1388,19 @@ impl PlaceJob {
 }
 
 impl PlaceRead {
+    /// The art fitted into `room` when its natural size is wider or higher than that, as `rect` fits it. Art that fits
+    /// already keeps its size, and so does a place that says where or in whose place the art goes (`at`, `rect`,
+    /// `replace`).
+    pub fn shrunk_into(mut self, room: Rect) -> Self {
+        let size = self.loaded.natural.size();
+        let larger = size.width > room.width() || size.height > room.height();
+        let placed = self.job.old.is_some() || ["at", "rect"].iter().any(|key| self.job.params.get(key).is_some_and(|v| !v.is_null()));
+        if larger && !placed {
+            self.job.params["rect"] = json!([room.x0, room.y0, room.width(), room.height()]);
+        }
+        self
+    }
+
     /// Whether the art comes into a document as `policies` take it, so that
     /// [`Self::with_policies`] has nothing to change.
     pub fn follows(&self, policies: &fileio::ImagePolicies) -> bool {

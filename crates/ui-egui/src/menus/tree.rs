@@ -881,6 +881,9 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
             // The web build has no font store to install into.
             #[cfg(not(target_arch = "wasm32"))]
             panels.push(panel("Fonts", crate::panels::FONTS_ID));
+            // The web build keeps no ArtCraft sign-in.
+            #[cfg(not(target_arch = "wasm32"))]
+            panels.push(panel("ArtCraft Library", crate::panels::ARTCRAFT_LIBRARY_ID));
             sort_by_localized_label(&mut panels, lang);
             window_items.extend(panels);
             window_items.push(Sep);

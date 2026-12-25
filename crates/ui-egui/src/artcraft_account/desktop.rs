@@ -36,6 +36,10 @@ use sha2::{Digest as _, Sha256};
 use super::{DESKTOP_APP, USE_ARTCRAFT};
 use crate::{VectorcraftApp, prefs_dialog};
 
+mod library;
+
+pub(crate) use library::{hides as library_hides, names as library_names, show as show_library};
+
 /// The least time between two readings of the balance that the person did not ask for.
 const READ_AGAIN_SECS: f64 = 10.0;
 
@@ -210,6 +214,8 @@ enum News {
     Listed(Who),
     /// A reading found this session in the store.
     Held(Secret),
+    /// A reading can use this account's session: the way to its pictures and folders.
+    Opened(library::Opened),
     Read(Found),
     /// The request was made: its code and the time it has, and the link to approve it at.
     Waiting(Approval, Secret),
@@ -242,6 +248,8 @@ enum News {
         /// The sign-in it was tried on, once the store could be read. Trying again is about this one.
         tried: Option<SavedSignIn>,
     },
+    /// A job of the ArtCraft Library panel has its answer.
+    Library(library::Answer),
     /// The job ended. Always its last news, also after a panic.
     Over,
 }
@@ -381,6 +389,8 @@ pub struct Runtime {
     /// The account another Craft app signed in to, while the page says so.
     from_other_app: Option<String>,
     sign_in: Option<SignIn>,
+    /// The person pressed Sign In elsewhere in the window: the page starts the sign-in when it is next drawn.
+    sign_in_asked: bool,
     sign_out: Option<SigningOut>,
     /// Sessions ArtCraft still accepts, and whether the person was told since the last one came.
     left_open: Vec<(SignInProblem, StillOpen)>,
@@ -396,6 +406,8 @@ pub struct Runtime {
     clear_tries: u32,
     /// The viewport Preferences drew in last.
     viewport: Option<egui::ViewportId>,
+    /// The ArtCraft Library panel.
+    library: library::Shelf,
 }
 
 impl Default for Runtime {
@@ -415,6 +427,7 @@ impl Default for Runtime {
             focused: false,
             from_other_app: None,
             sign_in: None,
+            sign_in_asked: false,
             sign_out: None,
             left_open: Vec::new(),
             left_open_told: true,
@@ -424,6 +437,7 @@ impl Default for Runtime {
             copied: None,
             clear_tries: 0,
             viewport: None,
+            library: library::Shelf::default(),
         }
     }
 }
@@ -468,13 +482,22 @@ impl Runtime {
 }
 
 /// Whether the person at the keyboard is acting, and not a script, a control request or injected input.
-fn by_person(app: &VectorcraftApp) -> bool {
+pub(crate) fn by_person(app: &VectorcraftApp) -> bool {
     !app.automation_is_acting() && vectorcraft_engine::file_access::current().is_none()
 }
 
 /// The host, while the person has ArtCraft on.
 fn host(app: &VectorcraftApp) -> Option<ArtCraftHost> {
     app.services.artcraft.clone().filter(|_| app.ui.artcraft.on)
+}
+
+/// The person pressed Sign In somewhere else in the window: opens the page and starts the sign-in there. Automation
+/// starts none.
+pub(crate) fn ask_sign_in(app: &mut VectorcraftApp) {
+    if host(app).is_some() && by_person(app) {
+        prefs_dialog::open(app, Some(super::PAGE));
+        app.artcraft_account.sign_in_asked = true;
+    }
 }
 
 /// Remembers which account this app knows, so the next one another app signs in to is news.
@@ -507,7 +530,9 @@ fn read(host: &ArtCraftHost, failed_before: bool, cancel: &CancelToken, report: 
     report.send(News::Held(saved.session.clone()));
     // Another Craft app can have signed someone else in since the list was read. The balance is this session's.
     let Some(who) = Who::new(saved.account.id.clone(), &saved.account.username) else { return Found::Nobody(SignedOut::NotAccepted) };
+    let secret = saved.session.clone();
     let Ok(Some(session)) = Session::load(&FirstRead::giving(&*host.store, saved)) else { return Found::Nobody(SignedOut::NotAccepted) };
+    report.send(News::Opened(library::Opened::new(who.id.clone(), secret, host.account.library(&session))));
     if cancel.is_cancelled() {
         return Found::Unread;
     }
@@ -864,6 +889,14 @@ fn take(app: &mut VectorcraftApp, mut nested: Option<&mut DialogHost>, ctx: &Con
                 sort_displaced(&mut app.artcraft_account, Some(&held));
             }
         }
+        News::Opened(opened) => {
+            if reading.is_some() && !app.artcraft_account.library.open(opened) {
+                // The store still holds the session that the service refused.
+                app.artcraft_account.read = None;
+                show_found(app, Found::Nobody(SignedOut::Ended), false);
+            }
+        }
+        News::Library(answer) => library::take(app, ctx, job, Some(answer)),
         News::Read(found) => {
             if let Some(asked) = reading {
                 app.artcraft_account.read = None;
@@ -967,6 +1000,7 @@ fn take(app: &mut VectorcraftApp, mut nested: Option<&mut DialogHost>, ctx: &Con
             if let Some(dialog) = sign_out_dialog(app, nested.as_deref_mut(), job) {
                 dialog.not_removed();
             }
+            library::take(app, ctx, job, None);
             ended(app, nested, job);
         }
     }
@@ -1113,12 +1147,14 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &Context) {
             // The next Preferences window counts its passes from the start.
             app.artcraft_account.drawn = None;
             app.artcraft_account.focused = false;
+            app.artcraft_account.sign_in_asked = false;
         }
         while let Ok(update) = app.artcraft_account.updates.1.try_recv() {
             take(app, nested.as_deref_mut(), ctx, update);
         }
         settle(app, nested);
     });
+    library::tick(app, ctx);
     if app.artcraft_account.clear_tries > 0 {
         ctx.request_repaint_after(CLEAR_AGAIN);
     }
@@ -1260,6 +1296,13 @@ pub(super) fn page(app: &mut VectorcraftApp, nested: &mut DialogHost, ui: &mut U
     };
     Divider::horizontal().show(ui);
     read_when_due(app, ui.ctx());
+    if app.artcraft_account.sign_in_asked && app.artcraft_account.account.is_some() && by_person(app) {
+        app.artcraft_account.sign_in_asked = false;
+        // Signed in meanwhile, or signed in with a locked storage: the page says so.
+        if matches!(app.artcraft_account.account, Some(Account::SignedOut(_))) {
+            begin_sign_in(app, nested, ui.ctx(), false);
+        }
+    }
     let runtime = &mut app.artcraft_account;
     let Some(account) = &runtime.account else {
         if runtime.unread {
@@ -1298,17 +1341,7 @@ fn act(app: &mut VectorcraftApp, nested: &mut DialogHost, ctx: &Context, install
             }
         }
         AccountAction::Refresh | AccountAction::TryAgain => start_reading(app, ctx, true),
-        AccountAction::Open(page) => {
-            let address = match page {
-                WebPage::BuyCredits => Address::BuyCredits.address(),
-                WebPage::Website => Address::Account.address(),
-                WebPage::Help => Address::Help.address(),
-                WebPage::CreateAccount => Address::CreateAccount.address(),
-                WebPage::DesktopApp => DESKTOP_APP,
-                _ => return None,
-            };
-            app.open_url(address);
-        }
+        AccountAction::Open(page) => open_website(app, page),
         AccountAction::AiIntegrations => {
             if app.agents.is_some() {
                 return Some(crate::agents::PAGE_TITLE);
@@ -1318,6 +1351,19 @@ fn act(app: &mut VectorcraftApp, nested: &mut DialogHost, ctx: &Context, install
         _ => {}
     }
     None
+}
+
+/// Opens a page of ArtCraft's website in the browser.
+fn open_website(app: &mut VectorcraftApp, page: WebPage) {
+    let address = match page {
+        WebPage::BuyCredits => Address::BuyCredits.address(),
+        WebPage::Website => Address::Account.address(),
+        WebPage::Help => Address::Help.address(),
+        WebPage::CreateAccount => Address::CreateAccount.address(),
+        WebPage::DesktopApp => DESKTOP_APP,
+        _ => return,
+    };
+    app.open_url(address);
 }
 
 /// Turns ArtCraft on or off in this app, at once. Off gives up what is under way and forgets what was read; the sign-in
@@ -1335,13 +1381,13 @@ fn turn(app: &mut VectorcraftApp, on: bool) {
     runtime.unread = false;
     runtime.from_other_app = None;
     runtime.notices = AccountNotices::default();
+    runtime.library = library::Shelf::default();
 }
 
 /// Reads the sign-in when the page opens or its window comes back to the front, at most every [`READ_AGAIN_SECS`]. A
 /// pass that automation drives reads nothing.
 fn read_when_due(app: &mut VectorcraftApp, ctx: &Context) {
-    let (pass, focused, now) = (ctx.cumulative_pass_nr(), ctx.input(|input| input.focused), ctx.input(|input| input.time));
-    let person = by_person(app);
+    let (pass, focused) = (ctx.cumulative_pass_nr(), ctx.input(|input| input.focused));
     let runtime = &mut app.artcraft_account;
     let opened = runtime.drawn.replace(pass).is_none_or(|drawn| pass > drawn + 1);
     let was_focused = std::mem::replace(&mut runtime.focused, focused);
@@ -1349,13 +1395,20 @@ fn read_when_due(app: &mut VectorcraftApp, ctx: &Context) {
     if opened && !runtime.left_open.is_empty() {
         runtime.left_open_told = false;
     }
+    read_if_due(app, ctx, opened || back);
+}
+
+/// Reads the sign-in when it is not known yet, or when a part of the window that shows it `came_up` again after a rest.
+fn read_if_due(app: &mut VectorcraftApp, ctx: &Context, came_up: bool) {
+    let (person, now) = (by_person(app), ctx.input(|input| input.time));
+    let runtime = &app.artcraft_account;
     let rested = runtime.read_at.is_none_or(|at| now - at >= READ_AGAIN_SECS);
     // The confirmed sign-in being saved is read when it is there.
     let saving = runtime.sign_in.is_some();
     // Reading a locked storage can make the system ask for a password, so only the person starts that again.
     let locked = matches!(runtime.account, Some(Account::Locked(_)));
     let unknown = runtime.account.is_none() && !runtime.unread;
-    if person && !saving && !locked && (unknown || (rested && (opened || back))) {
+    if person && !saving && !locked && (unknown || (rested && came_up)) {
         start_reading(app, ctx, false);
     }
 }

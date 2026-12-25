@@ -6,8 +6,11 @@
 //! is on at first and applies at once. While it is off nothing is read or sent. While it is on, nothing is sent before
 //! the person presses Sign In with Browser.
 //!
+//! Window › ArtCraft Library shows the pictures of the signed-in account and places one in the document.
+//!
 //! Only the person at the keyboard acts here. No command, script, action, plug-in or control request signs anyone in or
-//! out, opens ArtCraft's website or changes the setting, and a press that automation injected does nothing.
+//! out, opens ArtCraft's website, changes the setting or opens the library, and a press that automation injected does
+//! nothing.
 //!
 //! The web build has no sign-in: its page leads to the desktop app.
 
@@ -25,7 +28,7 @@ mod desktop;
 #[cfg(not(target_arch = "wasm32"))]
 pub use desktop::{ArtCraftHost, OpenPage, Runtime, SharedSignIn, SharedStore};
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use desktop::{answers, tick};
+pub(crate) use desktop::{answers, by_person, library_hides, library_names, show_library, tick};
 
 /// The Preferences page's id (its English title), beside the categories of the engine's preference table.
 pub const PAGE: &str = "ArtCraft Account";
@@ -64,6 +67,12 @@ pub(crate) fn available(app: &VectorcraftApp) -> bool {
         let _ = app;
         true
     }
+}
+
+/// Whether the ArtCraft Library panel can show pictures here: the host keeps a sign-in, and the person has ArtCraft on.
+/// Never on the web.
+pub(crate) fn library_in_use(app: &VectorcraftApp) -> bool {
+    cfg!(not(target_arch = "wasm32")) && available(app) && app.ui.artcraft.on
 }
 
 /// The page's settings, in English, for the command search. The web's page has none.

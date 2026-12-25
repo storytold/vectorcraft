@@ -1,0 +1,731 @@
+//! Window › ArtCraft Library: the pictures and folders of the signed-in person's own ArtCraft account, and placing one of
+//! them in the document.
+//!
+//! The shared panel ([`LibraryPanel`]) draws the lists and reports the presses. This module asks the service
+//! ([`Library`]) on threads of their own, through [`Runtime::start`], and gives the panel what came back. An answer whose
+//! task was given up is dropped.
+//!
+//! Everything is kept in memory only, and only for the account that is signed in: another account, a sign-out, a locked
+//! password storage and turning ArtCraft off give up every request and forget the lists. Nothing is asked before the
+//! panel is shown to the person, and nothing while automation drives the window.
+//!
+//! A picture is placed as an embedded image named [`NAME`], from memory and in one undo step. No address, account name,
+//! identifier or title goes into the document, a recorded action, the status bar or the log.
+
+use std::collections::HashMap;
+
+use craft::artcraft_account::{
+    CancelToken, Error, ErrorKind, Folder, FolderId, Library, LibraryPage, LibraryView as Listed, NextPage, Picture, PictureFormat, Secret,
+    WebPage as Address,
+};
+use craft::artcraft_ui::{
+    Account, AccountAction, Balance, LibraryAction, LibraryFolder, LibraryFolderId, LibraryFolders, LibraryPanel, LibraryPicture, LibraryPictureId,
+    LibraryPlacing, LibraryShown, LibraryStage, LibraryState, LibraryTrouble, LibraryView, PlaceProblem, SignedIn, SmallPicture,
+};
+use craft::behavior::IconId;
+use craft::i18n::{DateTime, TimeZone};
+use craft::theme::variant::Tone;
+use craft::ui::contract::{Show as _, ShowContainer as _};
+use craft::ui::notices::{Notice, NoticeAction, NoticeIcon, NoticeLayout};
+use craft::ui::primitives::IconSpec;
+use craft::ui::sections::Panel;
+use egui::{ColorImage, Context, LayerId, Rect, TextureOptions, Ui};
+use serde_json::{Value, json};
+use vectorcraft_engine::cmd::fileio::ImagePolicies;
+use vectorcraft_engine::cmd::place::PlaceRead;
+
+use super::{News, Runtime, Who, ask_sign_in, by_person, host, open_website, read_anew, read_if_due, start_reading};
+use crate::artcraft_account::PAGE;
+use crate::panels::ARTCRAFT_LIBRARY_ID;
+use crate::placing::{Insertion, Placed};
+use crate::{VectorcraftApp, prefs_dialog};
+
+/// The most small pictures that are loaded at once.
+const SMALL_AT_ONCE: usize = 6;
+
+/// The longest side of a small picture in pixels. One is 256 pixels wide, and a tall strip is much longer.
+const SMALL_SIDE: usize = 2048;
+
+/// The name of a placed picture.
+const NAME: &str = "Picture";
+
+/// The way to the pictures of one signed-in account.
+pub(super) struct Opened {
+    id: String,
+    session: Secret,
+    library: Library,
+}
+
+impl Opened {
+    /// `library` reads the pictures of the account `id` with `session`.
+    pub(super) const fn new(id: String, session: Secret, library: Library) -> Self {
+        Self { id, session, library }
+    }
+}
+
+/// What a job of the panel brings.
+pub(super) enum Answer {
+    List(Box<Result<LibraryPage, Error>>),
+    Folders(Result<Vec<Folder>, Error>),
+    /// A small picture. `None` when there is none, or it could not be loaded.
+    Small(Option<ColorImage>),
+    /// The params that place the downloaded picture.
+    Fetched(Result<Value, PlaceProblem>),
+    /// The picture, decoded and ready to be placed.
+    Read(Option<Box<PlaceRead>>),
+}
+
+/// A request that runs. Dropping it gives it up, and its answer is dropped.
+struct Task {
+    job: u64,
+    cancel: CancelToken,
+}
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// How far the picture that is being placed has come.
+enum Step {
+    /// It is being downloaded or decoded.
+    Running(Task),
+    Fetched(Value),
+    Read(Box<PlaceRead>),
+}
+
+/// The picture that is being placed.
+struct Placing {
+    id: LibraryPictureId,
+    /// The document it was asked for, and where new art went in it then.
+    document: Drawing,
+    insertion: Insertion,
+    step: Step,
+}
+
+/// A document, as it is until File › Revert.
+#[derive(Clone, Copy, PartialEq)]
+struct Drawing {
+    uid: u64,
+    reverts: u64,
+}
+
+impl Drawing {
+    fn active(app: &VectorcraftApp) -> Option<Self> {
+        app.session.active().map(|st| Self { uid: st.uid, reverts: st.reverts })
+    }
+}
+
+/// What the panel knows and asks for.
+#[derive(Default)]
+pub(super) struct Shelf {
+    /// The identifier of the account the rest is about. `None` while nobody is signed in.
+    of: Option<String>,
+    opened: Option<Opened>,
+    /// The session the service refused last. It is not used again.
+    refused: Option<Secret>,
+    view: LibraryView,
+    state: LibraryState,
+    /// The pictures of the list.
+    pictures: HashMap<LibraryPictureId, Picture>,
+    /// The panel's key of each folder seen so far. A folder keeps its key when the names are read again.
+    folder_keys: HashMap<FolderId, LibraryFolderId>,
+    /// Where the list goes on.
+    next: Option<NextPage>,
+    list: Option<Task>,
+    folders: Option<Task>,
+    small: Vec<(LibraryPictureId, Task)>,
+    placing: Option<Placing>,
+    /// The pass the panel was last drawn in, and whether its window had the focus.
+    drawn: Option<u64>,
+    focused: bool,
+    /// Where the panel stands in the main window. `None` in a window of its own.
+    body: Option<(LayerId, Rect)>,
+}
+
+impl Shelf {
+    /// A reading of the sign-in found the way to the account's pictures. With another session than before, or none, the
+    /// lists are read again. `false` when it is the session that the service refused.
+    pub(super) fn open(&mut self, opened: Opened) -> bool {
+        if self.refused.as_ref() == Some(&opened.session) {
+            return false;
+        }
+        if self.opened.as_ref().is_none_or(|before| before.id != opened.id || before.session != opened.session) {
+            if self.of.as_ref() == Some(&opened.id) {
+                self.clear_lists()
+            } else {
+                self.clear()
+            }
+            self.opened = Some(opened);
+        }
+        true
+    }
+
+    /// [`Self::clear`] for another session of the same account: the picture that is being placed goes on.
+    fn clear_lists(&mut self) {
+        let (placing, shown) = (self.placing.take(), std::mem::take(&mut self.view.placing));
+        self.clear();
+        (self.placing, self.view.placing) = (placing, shown);
+    }
+
+    /// Gives up every request and forgets the lists and the small pictures.
+    fn clear(&mut self) {
+        let Self { of, opened, refused, drawn, focused, body, .. } = std::mem::take(self);
+        *self = Self { of, opened, refused, drawn, focused, body, ..Self::default() };
+    }
+
+    /// Makes the shelf about the account `signed_in`.
+    fn follow(&mut self, signed_in: Option<String>) {
+        if self.of == signed_in {
+            return;
+        }
+        self.clear();
+        self.of = signed_in;
+        self.opened.take_if(|opened| Some(&opened.id) != self.of.as_ref());
+    }
+
+    /// The way to the pictures of the account the shelf is about. A reading can have found another account's already.
+    fn library(&self) -> Option<Library> {
+        self.opened.as_ref().filter(|opened| Some(&opened.id) == self.of.as_ref()).map(|opened| opened.library.clone())
+    }
+
+    /// The shown list as the service names it. `None` for a folder it does not know.
+    fn listed(&self) -> Option<Listed> {
+        match &self.view.shown {
+            LibraryShown::AllPictures => Some(Listed::AllPictures),
+            LibraryShown::NotInFolder => Some(Listed::NotInFolder),
+            LibraryShown::Folder(key) => self.folder_keys.iter().find(|(_, known)| *known == key).map(|(id, _)| Listed::Folder(id.clone())),
+            _ => None,
+        }
+    }
+
+    /// Lists `shown` from its first page on, with nothing in it yet.
+    fn list_anew(&mut self, shown: LibraryShown) {
+        self.view.shown = shown;
+        self.view.pictures.clear();
+        self.view.unreadable = 0;
+        self.view.stage = LibraryStage::Loading;
+        self.pictures.clear();
+        self.next = None;
+        self.list = None;
+        // Their tiles are gone, and the new ones need the room.
+        for (id, _) in self.small.drain(..) {
+            self.state.forget(&id);
+        }
+    }
+
+    fn add(&mut self, page: LibraryPage, first: bool) {
+        if first {
+            self.view.pictures.clear();
+            self.view.unreadable = 0;
+            self.pictures.clear();
+        }
+        for picture in page.pictures {
+            let id = LibraryPictureId::new(&picture.id);
+            self.view.pictures.push(shown_picture(&id, &picture));
+            self.pictures.insert(id, picture);
+        }
+        self.view.unreadable += page.unreadable;
+        self.view.stage = if page.next.is_some() { LibraryStage::More } else { LibraryStage::Complete };
+        self.next = page.next;
+    }
+
+    fn name_folders(&mut self, folders: Vec<Folder>) -> LibraryFolders {
+        let named = folders.into_iter().map(|folder| {
+            let next = self.folder_keys.len();
+            let key = self.folder_keys.entry(folder.id).or_insert_with(|| LibraryFolderId::new(&next.to_string()));
+            LibraryFolder::new(key.clone(), &folder.name, folder.depth)
+        });
+        LibraryFolders::Ready(named.collect())
+    }
+}
+
+#[cfg(test)]
+impl Shelf {
+    /// Whether a downloaded picture waits to be decoded.
+    pub(super) fn placing_waits(&self) -> bool {
+        self.placing.as_ref().is_some_and(|placing| matches!(placing.step, Step::Fetched(_)))
+    }
+
+    pub(super) fn folders_are_named(&self) -> bool {
+        self.folders.is_none() && matches!(self.view.folders, LibraryFolders::Ready(_))
+    }
+
+    pub(super) fn folders_failed(&self) -> bool {
+        self.view.folders == LibraryFolders::Failed
+    }
+
+    /// The panel has no place in the window until it is drawn again.
+    pub(super) fn forget_place(&mut self) {
+        self.body = None;
+    }
+
+    /// Whether the whole list was read.
+    pub(super) fn is_listed(&self) -> bool {
+        self.view.stage == LibraryStage::Complete
+    }
+}
+
+/// `picture` as the panel shows it.
+fn shown_picture(id: &LibraryPictureId, picture: &Picture) -> LibraryPicture {
+    let mut shown = LibraryPicture::new(id.clone());
+    if let Some(title) = &picture.title {
+        shown = shown.title(title);
+    }
+    if let Some(created) = picture.created {
+        shown = shown.made(DateTime::from_system(created, TimeZone::Local));
+    }
+    if picture.format == Some(PictureFormat::WebP) { shown.webp() } else { shown }
+}
+
+impl Runtime {
+    /// Runs `work` for the panel on a thread of its own.
+    fn library_task(&mut self, ctx: &Context, work: impl FnOnce(&CancelToken) -> Answer + Send + 'static) -> Task {
+        let cancel = CancelToken::new();
+        let stop = cancel.clone();
+        let job = self.start(ctx, move |report| report.send(News::Library(work(&stop))));
+        Task { job, cancel }
+    }
+
+    /// Reads the first page of the shown list. Pictures that are there stay until it came.
+    fn first_page(&mut self, ctx: &Context) {
+        let (Some(library), Some(list)) = (self.library.library(), self.library.listed()) else { return };
+        self.library.view.stage = LibraryStage::Loading;
+        self.library.next = None;
+        self.library.list = Some(self.library_task(ctx, move |cancel| Answer::List(Box::new(library.first_page(&list, cancel)))));
+    }
+
+    fn next_page(&mut self, ctx: &Context) {
+        let (Some(library), Some(next)) = (self.library.library(), self.library.next.clone()) else { return };
+        self.library.view.stage = LibraryStage::LoadingMore;
+        self.library.list = Some(self.library_task(ctx, move |cancel| Answer::List(Box::new(library.next_page(&next, cancel)))));
+    }
+
+    /// Reads the names of the folders. The names that are there stay until the new ones came.
+    fn read_folders(&mut self, ctx: &Context) {
+        let Some(library) = self.library.library() else { return };
+        if self.library.folders.is_some() {
+            return;
+        }
+        if self.library.view.folders == LibraryFolders::Failed {
+            self.library.view.folders = LibraryFolders::Loading;
+        }
+        self.library.folders = Some(self.library_task(ctx, move |cancel| Answer::Folders(library.folders(cancel))));
+    }
+
+    /// Loads the small pictures of the tiles in view, [`SMALL_AT_ONCE`] at a time. The panel lists the others again.
+    fn load_small(&mut self, ctx: &Context) {
+        for id in self.library.state.take_wanted() {
+            let (Some(library), Some(picture)) = (self.library.library(), self.library.pictures.get(&id)) else {
+                self.library.state.forget(&id);
+                continue;
+            };
+            if !picture.has_thumbnail() {
+                self.library.state.give(id, SmallPicture::Failed);
+            } else if self.library.small.len() < SMALL_AT_ONCE {
+                let picture = picture.clone();
+                let task = self.library_task(ctx, move |cancel| Answer::Small(small_picture(&library, &picture, cancel)));
+                self.library.small.push((id, task));
+            } else {
+                self.library.state.forget(&id);
+            }
+        }
+    }
+}
+
+/// Downloads and decodes the small version of `picture`.
+fn small_picture(library: &Library, picture: &Picture, cancel: &CancelToken) -> Option<ColorImage> {
+    let file = library.thumbnail(picture, cancel).ok()??;
+    let image = craft_image_codecs::decode(&file.bytes).ok()?;
+    let size = [image.width() as usize, image.height() as usize];
+    Some(no_side_over(SMALL_SIDE, ColorImage::from_rgba_unmultiplied(size, &image.to_rgba8())))
+}
+
+/// `image`, or every second, third or further pixel of it when a side is longer than `most`: a graphics card takes no
+/// texture with a longer side than its own limit.
+pub(super) fn no_side_over(most: usize, image: ColorImage) -> ColorImage {
+    let [width, height] = image.size;
+    let step = width.max(height).div_ceil(most).max(1);
+    if step == 1 {
+        return image;
+    }
+    let rows = image.pixels.chunks_exact(width).step_by(step);
+    let pixels = rows.flat_map(|row| row.iter().step_by(step).copied()).collect();
+    ColorImage::new([width.div_ceil(step), height.div_ceil(step)], pixels)
+}
+
+/// Downloads `picture` and makes the params that place it.
+fn fetch(library: &Library, picture: &Picture, cancel: &CancelToken) -> Result<Value, PlaceProblem> {
+    match library.download(picture, cancel) {
+        Ok(file) => Ok(json!({"name": NAME, "dataBase64": vectorcraft_format::base64_encode(&file.bytes)})),
+        Err(error) => Err(match error.kind {
+            ErrorKind::Gone => PlaceProblem::Gone,
+            ErrorKind::TooLarge => PlaceProblem::TooLarge,
+            ErrorKind::NotAPicture => PlaceProblem::Unreadable,
+            _ => PlaceProblem::NotDownloaded,
+        }),
+    }
+}
+
+/// Whether the shown panel lists a picture or a folder named `text`.
+pub(crate) fn names(app: &VectorcraftApp, text: &str) -> bool {
+    let view = &app.artcraft_account.library.view;
+    let folder = matches!(&view.folders, LibraryFolders::Ready(folders) if folders.iter().any(|folder| folder.name == text));
+    !text.is_empty()
+        && crate::panel_docking::panel_body_shown(app, ARTCRAFT_LIBRARY_ID)
+        && (folder || view.pictures.iter().any(|picture| picture.title.as_deref() == Some(text)))
+}
+
+/// Whether the control that `ui.find` describes as `found` is one of the panel's, or names a picture or a folder in it
+/// or the account: the rows of the Show menu lie over other parts of the window.
+pub(crate) fn hides(app: &VectorcraftApp, ctx: &Context, found: &Value) -> bool {
+    if !crate::panel_docking::panel_body_shown(app, ARTCRAFT_LIBRARY_ID) {
+        return false;
+    }
+    let runtime = &app.artcraft_account;
+    let account = match &runtime.account {
+        Some(Account::SignedIn(signed_in)) => Some(signed_in.name.as_str()),
+        _ => None,
+    };
+    // No button or tab outside the panel names a picture or a folder: one with the same words is another control.
+    let other = matches!(found["role"].as_str(), Some("Button" | "Tab"));
+    let private = |text: &str| (!other && names(app, text)) || account.is_some_and(|account| text.contains(account));
+    let side = |at: usize| found["rect"][at].as_f64().map(|side| side as f32);
+    let center = || Some(egui::pos2(side(0)? + side(2)? * 0.5, side(1)? + side(3)? * 0.5));
+    let in_panel = |(layer, body): (LayerId, Rect)| {
+        // A dialog, a menu or another panel can lie over it.
+        center().is_some_and(|center| body.contains(center) && ctx.layer_id_at(center).is_none_or(|top| top == layer))
+    };
+    runtime.library.body.is_some_and(in_panel) || [&found["name"], &found["value"]].into_iter().filter_map(Value::as_str).any(private)
+}
+
+/// Draws the panel.
+pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let in_main_window = ui.ctx().viewport_id() == egui::ViewportId::ROOT;
+    app.artcraft_account.library.body = in_main_window.then(|| (ui.layer_id(), ui.max_rect()));
+    if host(app).is_none() {
+        return turned_off(app, ui);
+    }
+    let ctx = ui.ctx().clone();
+    follow(app);
+    let (pass, focused) = (ctx.cumulative_pass_nr(), ctx.input(|input| input.focused));
+    let shelf = &mut app.artcraft_account.library;
+    let opened = shelf.drawn.replace(pass).is_none_or(|drawn| pass > drawn + 1);
+    let back = focused && !std::mem::replace(&mut shelf.focused, focused);
+    read_if_due(app, &ctx, opened || back);
+    load_first(app, &ctx);
+    let document_open = app.session.active().is_some();
+    let runtime = &mut app.artcraft_account;
+    let Some(account) = &runtime.account else {
+        let unread = runtime.unread;
+        if not_known(ui, unread) && by_person(app) {
+            start_reading(app, &ctx, true);
+        }
+        return;
+    };
+    let shelf = &mut runtime.library;
+    shelf.view.document_open = document_open;
+    let action = LibraryPanel::new(crate::os_window::name(), account, &shelf.view, &mut shelf.state, &mut runtime.notices).show(ui);
+    if !by_person(app) {
+        return;
+    }
+    app.artcraft_account.load_small(&ctx);
+    if let Some(action) = action {
+        act(app, &ctx, action);
+        // The panel announces what the view holds in the next pass as the answer.
+        ctx.request_repaint();
+    }
+}
+
+/// One notice in the middle of the panel. Whether its button was pressed.
+fn notice(ui: &mut Ui, text: &'static str, button: Option<&'static str>) -> bool {
+    let shown = Panel::new(tl!("ArtCraft Library")).show(ui, |ui, _| {
+        crate::panels::notice_frame(ui, |ui| {
+            let mut notice =
+                Notice::new(Tone::Neutral, text).icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("image")))).layout(NoticeLayout::Centred);
+            if let Some(button) = button {
+                notice = notice.action(NoticeAction::new(button));
+            }
+            notice.show(ui).action.is_some()
+        })
+        .unwrap_or_default()
+    });
+    shown.inner.unwrap_or_default()
+}
+
+/// The panel while ArtCraft is off in this app, or the host keeps no sign-in.
+fn turned_off(app: &mut VectorcraftApp, ui: &mut Ui) {
+    if app.services.artcraft.is_none() {
+        let text = tl!("This window cannot use your ArtCraft account. Your pictures are on ArtCraft's website.");
+        if notice(ui, text, Some(tl!("Open Library on Website"))) && by_person(app) {
+            app.open_url(Address::Library.address());
+        }
+        return;
+    }
+    let text = tl!("This app does not use ArtCraft now. Turn it on in Preferences to see the pictures in your ArtCraft account.");
+    if notice(ui, text, Some(tl!("Open Preferences"))) && by_person(app) {
+        prefs_dialog::open(app, Some(PAGE));
+    }
+}
+
+/// The panel while it is not known who is signed in. Whether Try Again was pressed.
+fn not_known(ui: &mut Ui, unread: bool) -> bool {
+    if unread {
+        notice(ui, tl!("This computer's list of signed-in accounts could not be read."), Some(tl!("Try Again")))
+    } else {
+        notice(ui, tl!("Checking your ArtCraft sign-in…"), None)
+    }
+}
+
+/// Makes the shelf about the account that is signed in now.
+fn follow(app: &mut VectorcraftApp) {
+    let runtime = &mut app.artcraft_account;
+    // Until a confirmed sign-in is saved, the page names the new account while the session is still the old one's.
+    let saving = runtime.sign_in.as_ref().is_some_and(|sign_in| sign_in.dialog.is_none());
+    let signed_in = matches!(runtime.account, Some(Account::SignedIn(_))) && !saving;
+    let id = runtime.shown.clone().filter(|_| signed_in);
+    runtime.library.follow(id);
+}
+
+/// Starts the first reading of the lists, once the way to them is known.
+fn load_first(app: &mut VectorcraftApp, ctx: &Context) {
+    let runtime = &mut app.artcraft_account;
+    let shelf = &runtime.library;
+    if shelf.of.is_none() || shelf.list.is_some() || shelf.view.stage != LibraryStage::Loading {
+        return;
+    }
+    let (opened, reading) = (shelf.library().is_some(), runtime.read.is_some());
+    if opened && by_person(app) {
+        app.artcraft_account.first_page(ctx);
+        app.artcraft_account.read_folders(ctx);
+    } else if !opened && !reading {
+        app.artcraft_account.library.view.stage = LibraryStage::Failed(LibraryTrouble::Failed);
+    }
+}
+
+/// Once a frame: follows the account, forgets the lists of a closed panel and goes on with a picture that is being placed.
+pub(super) fn tick(app: &mut VectorcraftApp, ctx: &Context) {
+    follow(app);
+    let shelf = &app.artcraft_account.library;
+    let used = shelf.list.is_some() || shelf.view.stage != LibraryStage::Loading;
+    if used && shelf.placing.is_none() && !crate::panel_docking::open(&app.ui, ARTCRAFT_LIBRARY_ID) {
+        app.artcraft_account.library.clear();
+    }
+    go_on_placing(app, ctx);
+}
+
+/// Takes the answer of the job `job`, or its end without one: its thread did not start, or it panicked.
+pub(super) fn take(app: &mut VectorcraftApp, ctx: &Context, job: u64, answer: Option<Answer>) {
+    let shelf = &mut app.artcraft_account.library;
+    if shelf.list.take_if(|task| task.job == job).is_some() {
+        let page = if let Some(Answer::List(page)) = answer { Some(*page) } else { None };
+        take_list(app, ctx, page);
+    } else if shelf.folders.take_if(|task| task.job == job).is_some() {
+        match answer {
+            Some(Answer::Folders(Ok(folders))) => shelf.view.folders = shelf.name_folders(folders),
+            Some(Answer::Folders(Err(error))) if error.kind == ErrorKind::Auth => session_refused(app, ctx),
+            // The names from before are better than none.
+            _ if matches!(shelf.view.folders, LibraryFolders::Ready(_)) => {}
+            _ => shelf.view.folders = LibraryFolders::Failed,
+        }
+    } else if let Some(at) = shelf.small.iter().position(|(_, task)| task.job == job) {
+        let (id, _) = shelf.small.remove(at);
+        let small = match answer {
+            Some(Answer::Small(Some(image))) => SmallPicture::Ready(ctx.load_texture("artcraft library picture", image, TextureOptions::LINEAR)),
+            _ => SmallPicture::Failed,
+        };
+        shelf.state.give(id, small);
+    } else if let Some(placing) = shelf.placing.take_if(|placing| matches!(&placing.step, Step::Running(task) if task.job == job)) {
+        let step = match answer {
+            Some(Answer::Fetched(Ok(params))) => Step::Fetched(params),
+            Some(Answer::Read(Some(read))) => Step::Read(read),
+            Some(Answer::Fetched(Err(problem))) => return not_placed(app, placing.id, problem),
+            Some(Answer::Read(None)) => return not_placed(app, placing.id, PlaceProblem::Unreadable),
+            _ => return not_placed(app, placing.id, PlaceProblem::NotDownloaded),
+        };
+        shelf.placing = Some(Placing { step, ..placing });
+    }
+}
+
+/// Shows the page that came, or why none did.
+fn take_list(app: &mut VectorcraftApp, ctx: &Context, page: Option<Result<LibraryPage, Error>>) {
+    let runtime = &mut app.artcraft_account;
+    let shelf = &mut runtime.library;
+    let first = shelf.view.stage == LibraryStage::Loading;
+    if let Some(page) = &page {
+        // Any answer of the service shows that there is a connection.
+        shelf.view.offline = page.as_ref().is_err_and(|error| error.kind == ErrorKind::Network);
+    }
+    let trouble = match page {
+        Some(Ok(page)) => {
+            if shelf.of.as_ref() != Some(&page.account.id)
+                && let Some(who) = Who::new(page.account.id.clone(), &page.account.username)
+            {
+                // The service says whose session it is.
+                shelf.of = Some(who.id.clone());
+                if let Some(opened) = &mut shelf.opened {
+                    opened.id.clone_from(&who.id);
+                }
+                runtime.shown = Some(who.id);
+                runtime.account = Some(Account::SignedIn(SignedIn::new(who.name, Balance::Unknown(None))));
+            }
+            return shelf.add(page, first);
+        }
+        Some(Err(error)) => match error.kind {
+            ErrorKind::Auth => return session_refused(app, ctx),
+            ErrorKind::Gone if matches!(shelf.view.shown, LibraryShown::Folder(_)) => {
+                shelf.view.folder_gone = true;
+                shelf.list_anew(LibraryShown::AllPictures);
+                runtime.first_page(ctx);
+                return runtime.read_folders(ctx);
+            }
+            ErrorKind::OtherAccount if !first => {
+                shelf.view.folders = LibraryFolders::Loading;
+                shelf.folders = None;
+                shelf.list_anew(LibraryShown::AllPictures);
+                runtime.first_page(ctx);
+                return runtime.read_folders(ctx);
+            }
+            ErrorKind::RateLimited => LibraryTrouble::Busy,
+            _ => LibraryTrouble::Failed,
+        },
+        None => LibraryTrouble::Failed,
+    };
+    shelf.view.stage = if first { LibraryStage::Failed(trouble) } else { LibraryStage::MoreFailed(trouble) };
+}
+
+/// The service no longer takes the session. The person may have signed in again in another Craft app, so the sign-in is
+/// read anew: the account is signed out in the window when the store still holds this session.
+fn session_refused(app: &mut VectorcraftApp, ctx: &Context) {
+    let shelf = &mut app.artcraft_account.library;
+    if let Some(opened) = shelf.opened.take() {
+        shelf.refused = Some(opened.session);
+    }
+    shelf.clear_lists();
+    read_anew(app, ctx);
+}
+
+/// Does what the person asked for in the panel.
+fn act(app: &mut VectorcraftApp, ctx: &Context, action: LibraryAction) {
+    let runtime = &mut app.artcraft_account;
+    match action {
+        LibraryAction::Account(action) => act_on_account(app, ctx, action),
+        LibraryAction::Refresh => {
+            runtime.library.view.folder_gone = false;
+            if runtime.library.library().is_some() {
+                runtime.first_page(ctx);
+                runtime.read_folders(ctx);
+            } else {
+                runtime.library.view.stage = LibraryStage::Loading;
+                start_reading(app, ctx, true);
+            }
+        }
+        LibraryAction::Show(shown) => {
+            runtime.library.view.folder_gone = false;
+            runtime.library.list_anew(shown);
+            runtime.first_page(ctx);
+        }
+        LibraryAction::LoadMore => runtime.next_page(ctx),
+        LibraryAction::RetryFolders => runtime.read_folders(ctx),
+        LibraryAction::Place(id) => place(app, ctx, id),
+        LibraryAction::CancelPlacing => {
+            runtime.library.placing = None;
+            runtime.library.view.placing = LibraryPlacing::No;
+        }
+        LibraryAction::OpenLibrary => app.open_url(Address::Library.address()),
+        // The panel offers it only in an app that can make pictures.
+        _ => {}
+    }
+}
+
+/// Does what the person asked for about the account. The page in Preferences has the dialogs for it.
+fn act_on_account(app: &mut VectorcraftApp, ctx: &Context, action: AccountAction) {
+    match action {
+        AccountAction::SignIn => ask_sign_in(app),
+        AccountAction::Refresh | AccountAction::TryAgain if app.artcraft_account.sign_in.is_none() => start_reading(app, ctx, true),
+        AccountAction::Open(page) => open_website(app, page),
+        _ => {
+            prefs_dialog::open(app, Some(PAGE));
+        }
+    }
+}
+
+/// Starts to place the picture `id` in the active document.
+fn place(app: &mut VectorcraftApp, ctx: &Context, id: LibraryPictureId) {
+    let (Some(document), Some(insertion)) = (Drawing::active(app), Insertion::of(app)) else { return };
+    let runtime = &mut app.artcraft_account;
+    let shelf = &runtime.library;
+    let (Some(library), Some(picture), None) = (shelf.library(), shelf.pictures.get(&id).cloned(), &shelf.placing) else { return };
+    let task = runtime.library_task(ctx, move |cancel| Answer::Fetched(fetch(&library, &picture, cancel)));
+    runtime.library.view.placing = LibraryPlacing::Downloading(id.clone());
+    runtime.library.placing = Some(Placing { id, document, insertion, step: Step::Running(task) });
+}
+
+/// Goes on with a picture that was downloaded or decoded, once the person is not in the middle of something.
+fn go_on_placing(app: &mut VectorcraftApp, ctx: &Context) {
+    if app.session.script_running() || app.asking_dialog_open() || crate::canvas::edit_in_progress(app) {
+        return;
+    }
+    let arrived = |placing: &mut Placing| !matches!(placing.step, Step::Running(_));
+    let Some(Placing { id, document, insertion, step }) = app.artcraft_account.library.placing.take_if(arrived) else { return };
+    let Some(st) = app.session.active().filter(|_| Drawing::active(app) == Some(document)) else {
+        return not_placed(app, id, PlaceProblem::DocumentChanged);
+    };
+    let task = match step {
+        Step::Running(task) => task,
+        Step::Fetched(params) => match app.session.prepare_place(&params) {
+            Ok(job) => app.artcraft_account.library_task(ctx, move |_| Answer::Read(job.read().ok().map(Box::new))),
+            Err(error) => return refused(app, &error.to_string()),
+        },
+        Step::Read(read) => {
+            // Edit › Color Settings changed since it was decoded.
+            let policies = ImagePolicies::of(&st.doc);
+            if read.follows(&policies) {
+                return finish(app, id, insertion, *read);
+            }
+            app.artcraft_account.library_task(ctx, move |_| Answer::Read(read.with_policies(policies).ok().map(Box::new)))
+        }
+    };
+    app.artcraft_account.library.placing = Some(Placing { id, document, insertion, step: Step::Running(task) });
+}
+
+/// Places the decoded picture in the active document, at its own size or made smaller to fit the first artboard.
+fn finish(app: &mut VectorcraftApp, id: LibraryPictureId, insertion: Insertion, read: PlaceRead) {
+    let board = app.session.active().and_then(|st| st.doc.artboards.first()).map(|board| board.rect);
+    let read = if let Some(board) = board { read.shrunk_into(board) } else { read };
+    // A picture placed into the document the Home screen covers shows the document again.
+    let covered = crate::menus::covered_document(app);
+    // It goes where new art went when the person pressed Place, as a file does, and what they changed meanwhile is kept.
+    let current = Insertion::of(app);
+    let insertion = insertion.or_now(current.as_ref(), app, false);
+    insertion.clone().set(app);
+    let placed = app.session.place_read(read);
+    let report = placed.as_ref().ok().map(|reply| Placed::of(app, reply));
+    if let Some(current) = current {
+        current.restore_changed(&insertion, app);
+    }
+    app.sync_views();
+    crate::menus::reveal_changed(app, covered);
+    if let Err(error) = placed {
+        return refused(app, &error.to_string());
+    }
+    app.artcraft_account.library.view.placing = LibraryPlacing::Placed(id);
+    if let Some(report) = report {
+        report.report(app);
+    }
+}
+
+/// The document did not take the picture, for the reason `error`.
+fn refused(app: &mut VectorcraftApp, error: &str) {
+    app.artcraft_account.library.view.placing = LibraryPlacing::No;
+    app.status(format!("Couldn't place {NAME}: {error}"));
+}
+
+/// The picture `id` was not placed. The panel says why, and the status bar says it when the panel cannot be seen.
+fn not_placed(app: &mut VectorcraftApp, id: LibraryPictureId, problem: PlaceProblem) {
+    app.artcraft_account.library.view.placing = LibraryPlacing::Problem(id, problem);
+    if !crate::panel_docking::panel_body_shown(app, ARTCRAFT_LIBRARY_ID) {
+        app.status("The picture from your ArtCraft library was not placed.");
+    }
+}

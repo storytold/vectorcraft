@@ -489,6 +489,10 @@ fn refusal(e: WorkspaceError, name: &str) -> String {
 
 /// Switch to workspace `key` as it was left (its changes since it was saved), else as saved.
 pub fn switch(app: &mut VectorcraftApp, key: &str) -> Result<String, String> {
+    crate::panel_docking::keeping_artcraft_library_shut(app, false, |app| switch_layout(app, key))
+}
+
+fn switch_layout(app: &mut VectorcraftApp, key: &str) -> Result<String, String> {
     let ui = &mut app.ui;
     let (id, name) =
         find(ui, key).map(|w| (w.id.clone(), w.name.clone())).ok_or_else(|| format!("unknown workspace (one of {})", names(ui).join(", ")))?;
@@ -519,6 +523,10 @@ fn close_stale_flyout(ui: &mut UiState) {
 
 /// Reset the current workspace to the way it was saved, dropping its changes.
 pub fn reset(app: &mut VectorcraftApp) -> String {
+    crate::panel_docking::keeping_artcraft_library_shut(app, false, reset_layout)
+}
+
+fn reset_layout(app: &mut VectorcraftApp) -> String {
     let ui = &mut app.ui;
     let id = ui.workspaces.set.current.clone();
     // The current workspace is always one the set has (`sanitize`); an unknown one has nothing to reset.
@@ -869,7 +877,9 @@ pub(crate) fn for_script(ui: &UiState) -> Box<dyn ScriptWorkspaces> {
 /// after it, which may rest on it. The status bar and the run's report then show why. → that error.
 pub(crate) fn apply_script_changes(app: &mut VectorcraftApp) -> Option<String> {
     let changes = app.session.take_script_workspace_changes();
-    let error = changes.iter().find_map(|change| apply_script_change(app, change).err())?;
+    let error = crate::panel_docking::keeping_artcraft_library_shut(app, true, |app| {
+        changes.iter().find_map(|change| apply_script_change(app, change).err())
+    })?;
     app.session.report_script_workspace_error(&error);
     app.status(error.clone());
     Some(error)

@@ -906,8 +906,9 @@ fn heading(kind: ItemKind) -> &'static str {
 /// What the parts report comes from the input of the pass they show in, so a second pass in one
 /// frame runs nothing again.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let artcraft = crate::artcraft_account::library_in_use(app);
     let Some(lib_id) = app.session.libraries.current().map(str::to_string) else {
-        if no_library(ui) {
+        if no_library(ui, artcraft) {
             ask_name(app, None);
         }
         return;
@@ -931,6 +932,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Panel::new(tl!("Libraries")).footer(|ui, _| footer(ui, has_doc, &acts)).show(ui, |ui, _| {
             let search = (!view.empty).then_some(&mut state.library_search);
             header(ui, &session.libraries, &lib_id, &mut state.libraries_list_view, search, &acts);
+            if artcraft {
+                artcraft_line(ui);
+            }
             view.show(ui, &mut state.library_groups_closed, &acts);
         });
     }
@@ -949,11 +953,17 @@ fn dragged_type(app: &VectorcraftApp, ui: &Ui) -> Option<NodeId> {
     }
 }
 
-/// The panel with no library: what libraries are, and Create New Library. → whether it was pressed.
-fn no_library(ui: &mut Ui) -> bool {
+/// Where the pictures of the person's ArtCraft account are: they are in no library here.
+fn artcraft_line(ui: &mut Ui) {
+    Text::new(tl!("For pictures in your ArtCraft account, open ArtCraft Library.")).shade(Shade::Muted).show(ui);
+}
+
+/// The panel with no library: what libraries are, and Create New Library. → whether it was pressed. `artcraft` adds the
+/// line about the ArtCraft account.
+fn no_library(ui: &mut Ui, artcraft: bool) -> bool {
     let shown = Panel::new(tl!("Libraries")).show(ui, |ui, _| {
         super::notice_frame(ui, |ui| {
-            Notice::new(
+            let create = Notice::new(
                 Tone::Neutral,
                 tl!(
                     "Keep graphics, colors and text styles here to use them in any document. Libraries are stored on this machine — no account required."
@@ -965,7 +975,11 @@ fn no_library(ui: &mut Ui) -> bool {
             .action(NoticeAction::new(tl!("Create New Library")))
             .show(ui)
             .action
-            .is_some()
+            .is_some();
+            if artcraft {
+                artcraft_line(ui);
+            }
+            create
         })
         .unwrap_or_default()
     });

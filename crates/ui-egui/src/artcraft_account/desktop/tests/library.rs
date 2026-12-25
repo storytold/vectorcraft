@@ -1,0 +1,669 @@
+//! Window › ArtCraft Library, over the stand-in service.
+
+use craft::automation::{ControlRequest, Reply as Answered};
+use vectorcraft_doc::{Node, NodeKind};
+
+use super::super::library::no_side_over;
+use super::*;
+use crate::panels::ARTCRAFT_LIBRARY_ID;
+
+/// The first two pages of mira's pictures, her pictures in no folder, her folders and the pictures of one of them.
+const ALL: &str = "/v1/media_files/list/user/mira?filter_media_classes=image&include_user_uploads=true&page_index=0&page_size=60";
+const MORE: &str = "/v1/media_files/list/user/mira?filter_media_classes=image&include_user_uploads=true&page_index=1&page_size=60";
+const LOOSE: &str = "/v1/folders/media_files_without_folder?filter_media_class=image&limit=60";
+const FOLDERS: &str = "/v1/folders/list_all?limit=100";
+const FOXES: &str = "/v1/folders/media_files/folder_1?limit=60";
+/// The pictures of the account noor.
+const NOORS: &str = "/v1/media_files/list/user/noor?filter_media_classes=image&include_user_uploads=true&page_index=0&page_size=60";
+/// The files of the picture Lake 1, and how those of all small pictures start.
+const WHOLE: &str = "/whole/Lake%201.png";
+const SMALL: &str = "/small/";
+
+/// A blue PNG.
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let pixels = [40, 90, 200, 255].repeat((width * height) as usize);
+    let (rgba, bits) = (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8);
+    let image = craft_image_codecs::Image::from_raw(width, height, rgba, bits, pixels).unwrap();
+    craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap()
+}
+
+/// The list entry of a picture named `title`.
+fn entry(service: &Service, title: &str) -> Value {
+    let (address, file) = (service.address.lock().unwrap().clone(), title.replace(' ', "%20"));
+    json!({
+        "token": format!("needle_{file}"), "media_class": "image", "maybe_title": title, "created_at": "2026-12-12T10:42:00Z", "media_type": "png",
+        "media_links": {
+            "cdn_url": format!("{address}/whole/{file}.png"), "maybe_thumbnail_template": format!("{address}/small/{{WIDTH}}/{file}.png"),
+        },
+    })
+}
+
+fn numbered(entries: &[Value], page: usize, pages: usize) -> Reply {
+    ok(json!({"success": true, "results": entries, "pagination": {"current": page, "total_page_count": pages}}))
+}
+
+fn marked(entries: &[Value]) -> Reply {
+    ok(json!({"success": true, "media_files": entries, "maybe_cursor": null}))
+}
+
+fn folders(names: &[&str]) -> Reply {
+    let folder = |(at, name): (usize, &&str)| json!({"token": format!("folder_{}", at + 1), "name": name, "maybe_parent_folder_token": null, "is_orphaned": false});
+    ok(json!({"success": true, "folders": names.iter().enumerate().map(folder).collect::<Vec<_>>(), "maybe_cursor": null}))
+}
+
+impl Rig {
+    /// Signed in as mira, with a new document of 400×300 points. Her library has the pictures Lake 1 to Lake `count` on
+    /// one page and the folder Foxes. The panel is closed.
+    fn with_lakes(count: usize) -> Self {
+        let mut rig = Self::new();
+        rig.kept.sign_in_as("user_1", "mira");
+        let lakes: Vec<Value> = (1..=count).map(|at| entry(&rig.service, &format!("Lake {at}"))).collect();
+        rig.service.always(ALL, numbered(&lakes, 0, 1));
+        rig.service.always(FOLDERS, folders(&["Foxes"]));
+        rig.service.always(WHOLE, Some((200, png(100, 60))));
+        rig.app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        rig
+    }
+
+    fn open_library(&mut self) {
+        self.app.run("window.panel", json!({"panel": ARTCRAFT_LIBRARY_ID})).unwrap();
+    }
+
+    /// [`Self::with_lakes`] with the panel open and its pictures listed.
+    fn library(count: usize) -> Self {
+        let mut rig = Self::with_lakes(count);
+        rig.open_library();
+        rig.see("Lake 1");
+        rig
+    }
+
+    /// Picks `shown` in the Show menu.
+    #[track_caller]
+    fn list(&mut self, shown: &str) {
+        self.open_show_menu();
+        self.click(shown);
+    }
+
+    #[track_caller]
+    fn open_show_menu(&mut self) {
+        let tree = self.settle();
+        let show = |node: &egui::accesskit::Node| node.role() == egui::accesskit::Role::ComboBox && node.label().is_some_and(|label| label == "Show");
+        let bounds = tree.nodes.iter().find(|(_, node)| show(node)).and_then(|(_, node)| node.bounds()).expect("the Show menu");
+        let at = Pos2::new((bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5);
+        for pressed in [true, false] {
+            let press = Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            self.frame(0.05, true, vec![Event::PointerMoved(at), press]);
+        }
+        self.settle();
+    }
+
+    /// Selects Lake 1 and presses Place.
+    #[track_caller]
+    fn place(&mut self) {
+        self.click("Lake 1");
+        self.click("Place");
+    }
+
+    fn undo_steps(&self) -> usize {
+        self.app.session.active().unwrap().history.undo.len()
+    }
+
+    /// The object that is selected in the document.
+    fn placed(&self) -> &Node {
+        let st = self.app.session.active().unwrap();
+        st.doc.node(st.selection.objects[0]).unwrap()
+    }
+
+    /// What the control request `method` of an AI agent is answered at once.
+    #[track_caller]
+    fn agent_asks_now(&mut self, method: &str, params: Value) -> Value {
+        let ctx = self.app.ui_ctx.clone().expect("a window context");
+        let (request, _reply) = ControlRequest::new(method, params);
+        match self.app.with_control_origin(|app| crate::control::handle(app, &ctx, &request)) {
+            Ok(Answered::Done(done)) => done,
+            Ok(_) => panic!("`{method}` is answered later"),
+            Err(error) => panic!("`{method}`: {error}"),
+        }
+    }
+
+    /// [`Self::agent_asks_now`], and the frames after it.
+    #[track_caller]
+    fn agent_asks(&mut self, method: &str, params: Value) -> Value {
+        let answered = self.agent_asks_now(method, params);
+        self.settle();
+        answered
+    }
+
+    /// Runs the command `id` as an AI agent does.
+    #[track_caller]
+    fn agent_runs(&mut self, id: &str, params: Value) -> String {
+        self.agent_asks("command", json!({"command": id, "params": params})).to_string()
+    }
+
+    /// A built-in workspace that is not in use.
+    fn other_workspace(&self) -> &'static str {
+        if crate::workspaces::current_name(&self.app.ui) == "Essentials Classic" { "Essentials" } else { "Essentials Classic" }
+    }
+
+    fn library_open(&self) -> bool {
+        crate::panel_docking::open(&self.app.ui, ARTCRAFT_LIBRARY_ID)
+    }
+}
+
+#[test]
+fn a_picture_is_placed_as_one_embedded_image_that_names_nothing_of_the_account() {
+    let mut rig = Rig::library(2);
+    assert!(rig.says("@mira's pictures"));
+    let before = rig.undo_steps();
+    rig.place();
+    rig.see("Picture placed.");
+    assert_eq!(rig.undo_steps(), before + 1);
+    let node = rig.placed();
+    assert_eq!(node.name.as_deref(), Some("Picture"));
+    let NodeKind::Image(image) = &node.kind else { panic!("an image: {:?}", node.kind) };
+    assert_eq!((image.width, image.height, image.link.is_none()), (100, 60, true));
+    // At its own size, although the artboard has room for more.
+    let bounds = node.geometric_bounds().unwrap();
+    assert_eq!((bounds.width(), bounds.height()), (100.0, 60.0));
+
+    let (id, params) = rig.app.session.journal.last().cloned().unwrap();
+    let kept = String::from_utf8_lossy(&vectorcraft_format::save(&rig.app.session.active().unwrap().doc, true)).into_owned();
+    let journal = params.to_string();
+    for private in ["Lake", "needle", "mira", "user_1", "127.0.0.1", "getartcraft"] {
+        assert!(!kept.contains(private) && !journal.contains(private) && !rig.app.ui.status.contains(private), "{private}");
+    }
+    // The recorded step places the same without the account.
+    let mut again = VectorcraftApp::new(Engine::new(), Services::default());
+    again.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    again.run(&id, params).unwrap();
+    let st = again.session.active().unwrap();
+    assert_eq!(st.doc.node(st.selection.objects[0]).unwrap().geometric_bounds(), Some(bounds));
+}
+
+#[test]
+fn a_picture_larger_than_the_first_artboard_is_made_to_fit_it() {
+    let mut rig = Rig::with_lakes(1);
+    rig.service.always(WHOLE, Some((200, png(800, 200))));
+    rig.open_library();
+    rig.see("Lake 1");
+    rig.place();
+    rig.see("Picture placed.");
+    let bounds = rig.placed().geometric_bounds().unwrap();
+    assert_eq!((bounds.x0, bounds.y0, bounds.x1, bounds.y1), (0.0, 100.0, 400.0, 200.0));
+}
+
+#[test]
+fn a_picture_waits_for_the_edit_in_progress() {
+    let mut rig = Rig::library(1);
+    let file = rig.service.hold_at(WHOLE);
+    rig.place();
+    rig.see("Downloading...");
+    rig.app.session.begin_interaction("Move").unwrap();
+    let job = rig.app.artcraft_account.last_job;
+    file.send(Some((200, png(100, 60)))).unwrap();
+    rig.until(|rig| rig.app.artcraft_account.library.placing_waits());
+    assert_eq!(rig.app.artcraft_account.last_job, job, "it is not even decoded");
+    rig.app.session.cancel_interaction().unwrap();
+    rig.see("Picture placed.");
+}
+
+#[test]
+fn a_picture_is_not_placed_in_another_document() {
+    let mut rig = Rig::library(1);
+    let file = rig.service.hold_at(WHOLE);
+    rig.place();
+    rig.see("Downloading...");
+    rig.app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+    let steps = rig.app.session.journal.len();
+    file.send(Some((200, png(100, 60)))).unwrap();
+    rig.see("The document changed before the picture arrived.");
+    assert_eq!(rig.app.session.journal.len(), steps, "no command ran in either document");
+}
+
+#[test]
+fn a_canceled_picture_is_not_placed() {
+    let mut rig = Rig::library(1);
+    let file = rig.service.hold_at(WHOLE);
+    rig.place();
+    rig.see("Downloading...");
+    let before = rig.undo_steps();
+    rig.click("Cancel");
+    assert!(!rig.says("Downloading..."));
+    // The connection may be gone already.
+    let _ = file.send(Some((200, png(100, 60))));
+    rig.last_job_ends();
+    rig.settle();
+    assert_eq!(rig.undo_steps(), before);
+    rig.click("Place");
+    rig.see("Picture placed.");
+    assert_eq!(rig.undo_steps(), before + 1);
+}
+
+#[test]
+fn the_panel_says_why_a_picture_was_not_placed() {
+    let mut rig = Rig::library(1);
+    let before = rig.undo_steps();
+    rig.click("Lake 1");
+    for (reply, says) in [
+        (status(500, json!({})), "The picture could not be downloaded."),
+        (Some((200, b"no picture".to_vec())), "This picture could not be read."),
+        (status(404, json!({})), "This picture is no longer available."),
+    ] {
+        rig.service.always(WHOLE, reply);
+        let button = if rig.words().iter().any(|word| word == "Place") { "Place" } else { "Try Again" };
+        rig.click(button);
+        rig.see(says);
+    }
+    assert_eq!(rig.undo_steps(), before);
+}
+
+#[test]
+fn a_picture_that_fails_after_the_panel_closed_is_reported_in_the_status_bar() {
+    let mut rig = Rig::library(1);
+    let file = rig.service.hold_at(WHOLE);
+    rig.place();
+    rig.see("Downloading...");
+    rig.app.run("window.panel.close", json!({"panel": ARTCRAFT_LIBRARY_ID})).unwrap();
+    rig.settle();
+    file.send(status(404, json!({}))).unwrap();
+    rig.until(|rig| rig.app.ui.status.contains("was not placed"));
+    assert!(!rig.app.ui.status.contains("Lake"));
+}
+
+#[test]
+fn a_picture_that_fails_behind_another_tab_is_reported_in_the_status_bar() {
+    let mut rig = Rig::library(1);
+    let file = rig.service.hold_at(WHOLE);
+    rig.place();
+    rig.see("Downloading...");
+    rig.app.run("window.panel", json!({"panel": "layers"})).unwrap();
+    rig.app.run("window.panel.move", json!({"panel": "layers", "anchor": ARTCRAFT_LIBRARY_ID, "zone": "tab"})).unwrap();
+    rig.settle();
+    assert!(rig.library_open() && !crate::panel_docking::showing(&rig.app.ui, ARTCRAFT_LIBRARY_ID));
+    file.send(status(404, json!({}))).unwrap();
+    rig.until(|rig| rig.app.ui.status.contains("was not placed"));
+}
+
+#[test]
+fn load_more_adds_the_next_page() {
+    let mut rig = Rig::with_lakes(1);
+    let (first, second) = (entry(&rig.service, "Lake 1"), entry(&rig.service, "Lake 2"));
+    rig.service.always(ALL, numbered(&[first], 0, 2));
+    rig.service.always(MORE, broken());
+    rig.open_library();
+    rig.see("Load More");
+    rig.click("Load More");
+    rig.see("More pictures could not be loaded.");
+    assert!(rig.says("Lake 1"));
+    rig.service.always(MORE, numbered(&[second], 1, 2));
+    rig.click("Try Again");
+    rig.see("Lake 2");
+    assert!(rig.says("Lake 1") && !rig.says("Load More"));
+}
+
+#[test]
+fn a_failed_list_says_what_is_wrong_and_can_be_tried_again() {
+    for (reply, says) in
+        [(broken(), "Your pictures could not be loaded."), (status(429, json!({"success": false})), "ArtCraft is busy."), (None, "You are offline.")]
+    {
+        let mut rig = Rig::with_lakes(1);
+        rig.service.always(ALL, reply);
+        rig.open_library();
+        rig.see(says);
+        assert!(rig.says("@mira's pictures"), "she stays signed in");
+        let lake = entry(&rig.service, "Lake 1");
+        rig.service.always(ALL, numbered(&[lake], 0, 1));
+        rig.click("Try Again");
+        rig.see("Lake 1");
+        assert!(!rig.says(says));
+    }
+}
+
+#[test]
+fn an_answer_of_the_service_ends_being_offline() {
+    let mut rig = Rig::with_lakes(1);
+    rig.service.always(ALL, None);
+    rig.open_library();
+    rig.see("You are offline.");
+    rig.service.always(ALL, status(429, json!({"success": false})));
+    rig.click("Try Again");
+    rig.see("ArtCraft is busy.");
+    assert!(!rig.says("You are offline."));
+}
+
+#[test]
+fn a_folder_lists_its_own_pictures() {
+    let mut rig = Rig::with_lakes(1);
+    rig.service.always(FOXES, marked(&[entry(&rig.service, "Fox")]));
+    rig.service.always(LOOSE, marked(&[entry(&rig.service, "Stray")]));
+    rig.open_library();
+    rig.see("Lake 1");
+    rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
+    rig.list("Foxes");
+    rig.see("Fox");
+    rig.until(|rig| rig.service.count(FOXES) == 1 && rig.app.artcraft_account.library.is_listed());
+    assert!(!rig.says("Lake 1"));
+    rig.list("Not in a Folder");
+    rig.see("Stray");
+}
+
+#[test]
+fn a_deleted_folder_leads_back_to_all_pictures() {
+    let mut rig = Rig::library(1);
+    rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
+    rig.service.always(FOXES, status(404, json!({"success": false})));
+    rig.service.always(FOLDERS, folders(&[]));
+    rig.list("Foxes");
+    rig.see("This folder is no longer available.");
+    rig.see("Lake 1");
+    rig.until(|rig| rig.service.count(FOLDERS) == 2 && rig.app.artcraft_account.library.folders_are_named());
+    rig.open_show_menu();
+    assert!(!rig.says("Foxes"));
+}
+
+#[test]
+fn folder_names_that_did_not_load_can_be_tried_again() {
+    let mut rig = Rig::with_lakes(1);
+    rig.service.always(FOLDERS, broken());
+    rig.open_library();
+    rig.see("Lake 1");
+    rig.until(|rig| rig.app.artcraft_account.library.folders_failed());
+    rig.open_show_menu();
+    assert!(rig.says("Folders could not be loaded."));
+    rig.service.always(FOLDERS, folders(&["Foxes"]));
+    rig.click("Try Again");
+    rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
+    rig.open_show_menu();
+    assert!(rig.says("Foxes"));
+}
+
+#[test]
+fn small_pictures_are_loaded_six_at_a_time() {
+    let jobs = |lakes| {
+        let mut rig = Rig::with_lakes(lakes);
+        rig.service.shut(Some(SMALL));
+        rig.open_library();
+        rig.see("Lake 1");
+        rig.until(|rig| rig.app.artcraft_account.library.folders_are_named() && rig.app.artcraft_account.read.is_none());
+        rig.settle();
+        (rig.app.artcraft_account.last_job, rig)
+    };
+    let ((one, _), (many, mut rig)) = (jobs(1), jobs(9));
+    assert_eq!(many - one, 5);
+    // As these come, the others go.
+    let small = |rig: &Rig| rig.service.asked.lock().unwrap().iter().filter(|(path, _)| path.starts_with(SMALL)).count();
+    rig.service.shut(None);
+    rig.until(|rig| small(rig) == 9);
+}
+
+#[test]
+fn another_account_replaces_everything_that_was_on_its_way() {
+    let mut rig = Rig::library(1);
+    let old = rig.service.hold_at(WHOLE);
+    rig.place();
+    rig.see("Downloading...");
+    let before = rig.undo_steps();
+    rig.kept.sign_in_as("user_2", "noor");
+    rig.service.always(CHECK, ok(json!({"success": true, "logged_in": true, "user": {"user_token": "user_2", "username": "noor"}})));
+    rig.service.always(NOORS, numbered(&[entry(&rig.service, "Field")], 0, 1));
+    rig.frame(100.0, false, vec![]);
+    rig.frame(100.0, true, vec![]);
+    rig.see("@noor's pictures");
+    rig.see("Field");
+    assert!(!rig.says("Lake 1") && !rig.says("Downloading..."));
+    let _ = old.send(Some((200, png(100, 60))));
+    rig.settle();
+    assert_eq!(rig.undo_steps(), before);
+}
+
+#[test]
+fn an_ended_session_shows_no_pictures() {
+    let mut rig = Rig::library(1);
+    rig.service.always(CHECK, ok(json!({"success": true, "logged_in": false})));
+    rig.click("Refresh");
+    rig.see("Sign in to see the pictures in your ArtCraft account.");
+    assert!(!rig.says("Lake 1") && !rig.says("Foxes"));
+}
+
+#[test]
+fn a_session_that_the_list_refuses_is_not_used_again() {
+    for path in [ALL, FOLDERS] {
+        let mut rig = Rig::with_lakes(1);
+        rig.service.always(path, status(401, json!({"success": false})));
+        // The balance still answers for it.
+        rig.open_library();
+        rig.see("Sign in to see the pictures in your ArtCraft account.");
+        rig.jobs_end();
+        let asked = rig.service.count(path);
+        rig.frame(100.0, false, vec![]);
+        rig.frame(100.0, true, vec![]);
+        rig.jobs_end();
+        assert_eq!(rig.service.count(path), asked, "{path}");
+        assert!(rig.says("Sign in to see the pictures in your ArtCraft account."), "{path}");
+    }
+}
+
+#[test]
+fn a_sign_in_that_another_app_renewed_is_used_after_the_old_session_ended() {
+    let mut rig = Rig::library(1);
+    *rig.kept.saved.lock().unwrap() = Some(saved("user_1", "mira", "renewed"));
+    rig.service.always(CREDITS, ok(json!({"success": true, "free_credits": 0, "monthly_credits": 7, "banked_credits": 0, "sum_total_credits": 7})));
+    rig.service.always(CHECK, ok(json!({"success": true, "logged_in": true, "user": {"user_token": "user_1", "username": "mira"}})));
+    rig.service.always(ALL, numbered(&[entry(&rig.service, "Lake 2")], 0, 1));
+    // For the old session.
+    rig.service.then(CHECK, ok(json!({"success": true, "logged_in": false})));
+    rig.click("Refresh");
+    rig.see("Lake 2");
+    assert!(rig.says("@mira's pictures"));
+    let asked = rig.service.asked.lock().unwrap();
+    assert_eq!(asked.iter().rfind(|(path, _)| path == ALL).unwrap().1, "renewed");
+}
+
+#[test]
+fn a_renewed_sign_in_of_the_same_account_does_not_stop_a_picture_that_is_being_placed() {
+    let mut rig = Rig::library(1);
+    let file = rig.service.hold_at(WHOLE);
+    rig.place();
+    rig.see("Downloading...");
+    let before = rig.undo_steps();
+    *rig.kept.saved.lock().unwrap() = Some(saved("user_1", "mira", "renewed"));
+    rig.service.always(CREDITS, ok(json!({"success": true, "free_credits": 0, "monthly_credits": 7, "banked_credits": 0, "sum_total_credits": 7})));
+    rig.service.always(CHECK, ok(json!({"success": true, "logged_in": true, "user": {"user_token": "user_1", "username": "mira"}})));
+    rig.frame(100.0, false, vec![]);
+    rig.frame(100.0, true, vec![]);
+    rig.until(|rig| rig.service.asked.lock().unwrap().iter().any(|(path, session)| path == ALL && session == "renewed"));
+    file.send(Some((200, png(100, 60)))).unwrap();
+    rig.see("Picture placed.");
+    assert_eq!(rig.undo_steps(), before + 1);
+}
+
+#[test]
+fn a_small_picture_with_a_very_long_side_is_made_smaller() {
+    let strip = egui::ColorImage::filled([256, 16384], egui::Color32::RED);
+    let small = no_side_over(2048, strip);
+    assert_eq!((small.size, small.pixels.len()), ([32, 2048], 32 * 2048));
+    let usual = egui::ColorImage::filled([256, 171], egui::Color32::RED);
+    assert_eq!(no_side_over(2048, usual.clone()), usual);
+}
+#[test]
+fn nothing_is_asked_before_the_person_opens_the_panel_signed_in() {
+    let mut rig = Rig::with_lakes(1);
+    rig.settle();
+    assert_eq!(rig.service.total(), 0, "the panel is closed");
+
+    let mut rig = Rig::new();
+    rig.open_library();
+    rig.see("Sign in to see the pictures in your ArtCraft account.");
+    rig.jobs_end();
+    assert_eq!(rig.service.total(), 0, "nobody is signed in");
+    assert!(rig.opened.lock().unwrap().is_empty());
+}
+
+#[test]
+fn sign_in_in_the_panel_starts_it_on_the_page() {
+    let mut rig = Rig::new();
+    rig.open_library();
+    rig.see("Sign in to see the pictures in your ArtCraft account.");
+    let _approval = rig.service.hold();
+    let sign_in = rig.words().into_iter().rfind(|word| word.starts_with("Sign In")).expect("a button that signs in");
+    rig.click(&sign_in);
+    rig.see("Waiting for your approval...");
+    assert_eq!(prefs_dialog::page(&rig.app), Some(PAGE));
+    assert_eq!(*rig.opened.lock().unwrap(), [LINK]);
+}
+
+#[test]
+fn turned_off_the_panel_asks_nothing_and_shows_no_pictures() {
+    let mut rig = Rig::library(1);
+    rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
+    let asked = rig.service.total();
+    turn(&mut rig.app, false);
+    assert!(rig.says("This app does not use ArtCraft now."));
+    rig.frame(100.0, false, vec![]);
+    rig.frame(100.0, true, vec![]);
+    assert!(!rig.says("Lake 1"));
+    assert_eq!(rig.service.total(), asked);
+    rig.click("Open Preferences");
+    assert_eq!(prefs_dialog::page(&rig.app), Some(PAGE));
+}
+
+#[test]
+fn automation_neither_opens_the_panel_nor_uses_it() {
+    let mut rig = Rig::with_lakes(1);
+    let refused = "Only the person using the app can open their ArtCraft library.";
+    let panel = json!({"panel": ARTCRAFT_LIBRARY_ID});
+    for id in ["window.panel", "window.panel.activate", "window.panel.float", "window.panel.dock"] {
+        let answered = rig.agent_runs(id, panel.clone());
+        assert!(answered.contains(refused), "{id}: {answered}");
+        assert!(!rig.library_open(), "{id}");
+    }
+    let place = json!({"panel": ARTCRAFT_LIBRARY_ID, "rect": [100, 100, 300, 420]});
+    for action in [json!({"Float": place}), json!({"Open": {"panel": ARTCRAFT_LIBRARY_ID, "anchor": null}}), json!({"Reveal": panel})] {
+        let answered = rig.agent_runs("window.panel.layout", json!({"action": action}));
+        assert!(answered.contains(refused), "{action}: {answered}");
+        assert!(!rig.library_open(), "{action}");
+    }
+    assert_eq!(rig.service.total(), 0);
+
+    rig.open_library();
+    rig.see("Lake 1");
+    rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
+    let (asked, steps) = (rig.service.total(), rig.undo_steps());
+    rig.click("Lake 1");
+    for control in ["Refresh", "Place", "Open Library on Website"] {
+        rig.agent_click(control);
+    }
+    assert_eq!((rig.service.total(), rig.undo_steps()), (asked, steps));
+    assert!(rig.sites.is_empty());
+}
+
+#[test]
+fn automation_does_not_find_the_pictures_in_the_panel() {
+    let mut rig = Rig::library(1);
+    let lake = json!({"name": "Lake 1", "index": 0});
+    for index in [0, 99] {
+        let answered = rig.agent_asks("ui.find", json!({"name": "Lake 1", "index": index}));
+        assert_ne!(answered["ok"], true, "{answered}");
+        let missing = rig.agent_asks("ui.find", json!({"name": "Lake 7", "index": index}));
+        assert_eq!(answered.to_string(), missing.to_string().replace("Lake 7", "Lake 1"), "it does not tell that the picture is there");
+    }
+    assert_ne!(rig.agent_asks("ui.find", json!({"name": "Refresh"}))["ok"], true);
+
+    // Its names are kept back where they stand outside the panel, as the rows of the Show menu do.
+    rig.app.artcraft_account.library.forget_place();
+    assert_ne!(rig.agent_asks_now("ui.find", lake)["ok"], true);
+    assert_eq!(rig.agent_asks_now("ui.find", json!({"name": "Refresh"}))["ok"], true, "a word that is not the account's");
+}
+
+#[test]
+fn automation_does_not_uncover_a_library_that_is_behind_a_tab_or_minimized() {
+    let mut rig = Rig::with_lakes(1);
+    rig.open_library();
+    rig.app.run("window.panel", json!({"panel": "layers"})).unwrap();
+    rig.app.run("window.panel.move", json!({"panel": "layers", "anchor": ARTCRAFT_LIBRARY_ID, "zone": "tab"})).unwrap();
+    let showing = |rig: &Rig| crate::panel_docking::panel_body_shown(&rig.app, ARTCRAFT_LIBRARY_ID);
+    assert!(rig.library_open() && !showing(&rig));
+    let refused = "Only the person using the app can open their ArtCraft library.";
+    assert!(rig.agent_runs("window.panel.close", json!({"panel": "layers"})).contains(refused));
+    assert!(!showing(&rig));
+
+    let minimize = |minimized: bool| json!({"panel": ARTCRAFT_LIBRARY_ID, "minimized": minimized});
+    rig.app.run("window.panel.activate", json!({"panel": ARTCRAFT_LIBRARY_ID})).unwrap();
+    rig.app.run("window.panel.minimize", minimize(true)).unwrap();
+    assert!(rig.agent_runs("window.panel.minimize", minimize(false)).contains(refused));
+    assert!(!showing(&rig));
+    rig.app.run("window.panel.minimize", minimize(false)).unwrap();
+    assert!(showing(&rig));
+}
+
+#[test]
+fn a_panel_that_automation_reopens_does_not_bring_the_library_that_closed_with_it() {
+    for by_agent in [true, false] {
+        let mut rig = Rig::with_lakes(1);
+        rig.open_library();
+        rig.app.run("window.panel", json!({"panel": "layers"})).unwrap();
+        rig.app.run("window.panel.move", json!({"panel": "layers", "anchor": ARTCRAFT_LIBRARY_ID, "zone": "tab"})).unwrap();
+        crate::panel_docking::hide_group(&mut rig.app, "layers").unwrap();
+        rig.settle();
+        let layers_open = |rig: &Rig| crate::panel_docking::open(&rig.app.ui, "layers");
+        assert!(!layers_open(&rig) && !rig.library_open());
+        let show = json!({"panel": "layers"});
+        if by_agent {
+            rig.agent_runs("window.panel", show);
+        } else {
+            rig.app.run("window.panel", show).unwrap();
+        }
+        rig.settle();
+        assert!(layers_open(&rig));
+        assert_eq!(rig.library_open(), !by_agent);
+    }
+}
+
+#[test]
+fn a_workspace_change_of_a_script_does_not_bring_the_panel() {
+    let mut rig = Rig::with_lakes(1);
+    let other = rig.other_workspace();
+    rig.open_library();
+    rig.app.run("window.workspace.new", json!({"name": "Mine"})).unwrap();
+    rig.app.run("window.workspace", json!({"name": other})).unwrap();
+    assert!(!rig.library_open());
+    for source in ["app.switchWorkspace('Mine');", "app.resetWorkspace();"] {
+        crate::menus::run_ui_command(&mut rig.app, "ui.runScript", &json!({"source": source, "name": "w.js"})).unwrap().unwrap();
+        while rig.app.session.script_running() {
+            crate::script_runs::poll(&mut rig.app);
+        }
+        assert_eq!(crate::workspaces::current_name(&rig.app.ui), "Mine", "{source}");
+        assert!(!rig.library_open(), "{source}");
+    }
+    // The person's own reset does.
+    rig.app.run("window.workspace.reset", json!({})).unwrap();
+    assert!(rig.library_open());
+}
+
+#[test]
+fn a_workspace_that_automation_switches_to_does_not_bring_the_panel() {
+    let mut rig = Rig::with_lakes(1);
+    rig.open_library();
+    let (home, other) = (crate::workspaces::current_name(&rig.app.ui).to_owned(), rig.other_workspace());
+    rig.app.run("window.workspace", json!({"name": other})).unwrap();
+    assert!(!rig.library_open());
+    rig.agent_runs("window.workspace", json!({"name": home}));
+    assert_eq!(crate::workspaces::current_name(&rig.app.ui), home);
+    assert!(!rig.library_open());
+
+    // The person's own switch does.
+    rig.open_library();
+    rig.app.run("window.workspace", json!({"name": other})).unwrap();
+    rig.app.run("window.workspace", json!({"name": home})).unwrap();
+    assert!(rig.library_open());
+}
+
+#[test]
+fn the_libraries_panel_names_the_artcraft_library_while_artcraft_is_on() {
+    let line = "For pictures in your ArtCraft account, open ArtCraft Library.";
+    let mut rig = Rig::with_lakes(1);
+    rig.app.run("window.panel", json!({"panel": "libraries"})).unwrap();
+    assert!(rig.says(line));
+    turn(&mut rig.app, false);
+    assert!(!rig.says(line));
+}

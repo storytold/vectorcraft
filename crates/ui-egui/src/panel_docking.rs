@@ -60,9 +60,9 @@ pub(crate) const LIST_PANELS: &[&str] = &["swatches", "appearance", "artboards",
 /// VectorCraft's own value. A dock column whose groups need more height than it has scrolls them.
 pub(crate) const LIST_PANEL_MIN_HEIGHT: f32 = 160.0;
 /// Glyphs needs space for its font controls, recent glyphs, footer and the scrolling grid; Fonts for its tabs, search,
-/// sample controls and the scrolling list.
+/// sample controls and the scrolling list; ArtCraft Library for its folder list, footer and the scrolling pictures.
 const GLYPHS_MIN_HEIGHT: f32 = 260.0;
-/// The initial Glyphs or Fonts group and icon flyout height, before the user resizes it.
+/// The initial Glyphs, Fonts or ArtCraft Library group and icon flyout height, before the user resizes it.
 const GLYPHS_DEFAULT_HEIGHT: f32 = 360.0;
 
 // PLAN: the sheet deletes HEADLESS_AREA, but a command run before the dock first drew (headless, or before the first frame) still needs an area to float into.
@@ -244,6 +244,26 @@ pub(crate) fn reconcile(ws: &mut Arc<Workspace<String>>) {
 /// ran the command) the area takes them and applies them when its pass ends, and this returns no
 /// closed panels; otherwise they apply at once and this returns the panels they closed.
 pub(crate) fn apply(app: &mut VectorcraftApp, ctx: Option<&egui::Context>, actions: Vec<Action<String>>) -> Result<Vec<String>, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if !crate::artcraft_account::by_person(app) {
+        let id = crate::panels::ARTCRAFT_LIBRARY_ID;
+        let front = |layout: &Layout<String>| layout.panel_state(&id.to_owned()) == PanelState::Front && !group_minimized(layout, id);
+        // Many actions open a closed panel or bring one to the front, Float and closing the tab before it among them.
+        let shows = |app: &VectorcraftApp| {
+            let layout = layout_of(&app.ui);
+            let mut tried = Workspace::clone(&app.ui.dock_workspace);
+            !front(layout)
+                && tried.apply_all(actions.iter().cloned(), false, |p: &String| permissions(p)).is_ok()
+                && (front(tried.layout()) || (!open(&app.ui, id) && tried.layout().contains(&id.to_owned())))
+        };
+        if shows(app) {
+            // A panel that closed together with the ArtCraft Library panel comes back without it.
+            forget_closed_with(app, id);
+            if shows(app) {
+                return Err(ONLY_THE_PERSON.into());
+            }
+        }
+    }
     let actions = match ctx {
         Some(ctx) => match request_actions(ctx, actions) {
             Ok(()) => return Ok(Vec::new()),
@@ -659,7 +679,44 @@ fn check_panel_reveal(app: &VectorcraftApp, panel: &str) -> Result<(), String> {
     {
         return Err(reason.into());
     }
+    check_artcraft_library(app, panel)
+}
+
+/// Why automation does not open the ArtCraft Library panel.
+#[cfg(not(target_arch = "wasm32"))]
+const ONLY_THE_PERSON: &str = "Only the person using the app can open their ArtCraft library.";
+
+/// Scripts, control requests, AI agents and injected input do not open the ArtCraft Library panel.
+fn check_artcraft_library(app: &VectorcraftApp, panel: &str) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if panel == crate::panels::ARTCRAFT_LIBRARY_ID && !crate::artcraft_account::by_person(app) {
+        return Err(ONLY_THE_PERSON.into());
+    }
+    let _ = (app, panel);
     Ok(())
+}
+
+/// Runs `change`, which puts another layout in use. When a script made the change (`script`) or automation is acting, an
+/// ArtCraft Library panel that was closed before it stays closed.
+pub(crate) fn keeping_artcraft_library_shut<R>(app: &mut VectorcraftApp, script: bool, change: impl FnOnce(&mut VectorcraftApp) -> R) -> R {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let id = crate::panels::ARTCRAFT_LIBRARY_ID;
+        let shut = !open(&app.ui, id) && (script || !crate::artcraft_account::by_person(app));
+        let changed = change(app);
+        if shut
+            && open(&app.ui, id)
+            && let Err(error) = apply(app, None, vec![Action::close(id.to_owned())])
+        {
+            app.status(error);
+        }
+        changed
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = script;
+        change(app)
+    }
 }
 
 /// Whether Shift+Tab shows the docked panels over the full-screen canvas, without the bars.
@@ -886,7 +943,16 @@ pub(crate) fn hide_group(app: &mut VectorcraftApp, panel: &str) -> Result<Value,
 fn show_alone(app: &mut VectorcraftApp, panel: &str) {
     let ws = &app.ui.dock_workspace;
     let grouped = app.ui.docking_hidden_groups.iter().any(|group| group.iter().any(|p| p == panel));
-    if !grouped || !ws.hidden().iter().any(|(p, place)| p == panel && !place.closed_with.is_empty()) {
+    if grouped {
+        forget_closed_with(app, panel);
+    }
+}
+
+/// Makes the hidden `panel` one that closed alone: it reopens without the panels it closed with, and they reopen
+/// without it.
+fn forget_closed_with(app: &mut VectorcraftApp, panel: &str) {
+    let ws = &app.ui.dock_workspace;
+    if !ws.hidden().iter().any(|(p, place)| p == panel && !place.closed_with.is_empty()) {
         return;
     }
     let hidden = ws.hidden().iter().map(|(p, place)| {
@@ -930,8 +996,11 @@ fn restore_hidden_group(app: &mut VectorcraftApp, panel: &str) -> Result<Value, 
     let members =
         app.ui.docking_hidden_groups.iter().find(|group| group.iter().any(|id| id == panel)).cloned().unwrap_or_else(|| vec![panel.to_owned()]);
     let ws = &app.ui.dock_workspace;
-    let mut actions: Vec<Action<String>> =
-        members.into_iter().filter(|member| ws.hidden().iter().any(|(id, _)| id == member)).flat_map(|member| dock_actions(ws, &member)).collect();
+    let mut actions: Vec<Action<String>> = members
+        .into_iter()
+        .filter(|member| ws.hidden().iter().any(|(id, _)| id == member) && check_artcraft_library(app, member).is_ok())
+        .flat_map(|member| dock_actions(ws, &member))
+        .collect();
     actions.push(Action::activate(panel.to_owned()));
     let os_windows = float_host(app);
     let remembered = remembered_float_rect(&app.ui, panel, float_area(app), os_windows);
@@ -1315,7 +1384,14 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
                 check_panel_reveal(app, panel)?;
                 Some(panel.clone())
             }
-            Action::OpenAt { panel, .. } => Some(panel.clone()),
+            Action::OpenAt { panel, .. } => {
+                check_artcraft_library(app, panel)?;
+                Some(panel.clone())
+            }
+            Action::Reveal { panel, .. } => {
+                check_artcraft_library(app, panel)?;
+                None
+            }
             _ => None,
         };
         return run(app, vec![action], reveal);
@@ -1325,6 +1401,7 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
         check_panel_reveal(app, &panel)?;
     }
     if !matches!(id, "window.panel.close" | "window.panel.minimize") {
+        check_artcraft_library(app, &panel)?;
         show_alone(app, &panel);
     }
     let os_windows = float_host(app);
@@ -1651,7 +1728,7 @@ fn command_space_for_layout(app: &VectorcraftApp, layout: &Layout<String>, use_r
 /// The size a Window-menu panel opens at when a command floats it.
 pub(crate) fn floating_size(panel: &str) -> egui::Vec2 {
     match panel {
-        "properties" | "layers" | "libraries" => egui::vec2(300.0, 420.0),
+        "properties" | "layers" | "libraries" | crate::panels::ARTCRAFT_LIBRARY_ID => egui::vec2(300.0, 420.0),
         // Tall enough to show its Corners and Shared Edges sections, last in it, which the Corner
         // Tool's and Shared Edge Merge Tool's menu items open.
         crate::addons::pathtools::ID => egui::vec2(260.0, 660.0),
@@ -1805,7 +1882,7 @@ impl PanelSpecs<String> for Specs {
         }
         // A toolbar's column is as wide as its grid's steps; other panels use their minimum width, and a
         // list panel at least LIST_PANEL_MIN_HEIGHT tall.
-        let browser = panel == "glyphs" || panel == crate::panels::FONTS_ID;
+        let browser = ["glyphs", crate::panels::FONTS_ID, crate::panels::ARTCRAFT_LIBRARY_ID].contains(&panel.as_str());
         let height = if browser {
             GLYPHS_MIN_HEIGHT
         } else if LIST_PANELS.contains(&panel.as_str()) {

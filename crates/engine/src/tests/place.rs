@@ -460,6 +460,38 @@ fn a_file_read_apart_from_the_session_places_as_file_place_does() {
     assert_eq!(none.prepare_place_queue(&q).err().map(|e| e.to_string()), err(none.execute("file.place.queue", &q)));
 }
 
+/// A read image that is larger than the room it is given is made smaller, a smaller one keeps its size, and a place with
+/// a position of its own keeps that. A replay of the journal places the same.
+#[test]
+fn a_file_read_apart_from_the_session_is_only_ever_made_smaller() {
+    let room = Rect::new(0.0, 0.0, 400.0, 300.0);
+    let placed = |bytes: &[u8], extra: Value| {
+        let mut s = session();
+        let read = s.prepare_place(&with(file("Picture", bytes), extra)).unwrap().read().unwrap();
+        s.place_read(read.shrunk_into(room)).unwrap();
+        let (id, params) = s.journal.last().cloned().unwrap();
+        let mut again = session();
+        again.execute(&id, &params).unwrap();
+        let bounds = |s: &Session| {
+            let st = s.doc().unwrap();
+            let node = st.doc.node(st.selection.objects[0]).unwrap();
+            assert_eq!(node.name.as_deref(), Some("Picture"));
+            node.geometric_bounds().unwrap()
+        };
+        assert_eq!(bounds(&again), bounds(&s), "the replay");
+        bounds(&s)
+    };
+    // 800×100 fits at half its size, and 200×600 at half of its own; both centered.
+    assert_eq!(placed(&png(800, 100, [9, 9, 9, 255], None), json!({})), Rect::new(0.0, 125.0, 400.0, 175.0));
+    assert_eq!(placed(&png(200, 600, [9, 9, 9, 255], None), json!({})), Rect::new(150.0, 0.0, 250.0, 300.0));
+    // At 144 pixels per inch, 700 pixels are 350 points wide, which fits. The file keeps whole pixels per meter.
+    let wide = placed(&png(700, 100, [9, 9, 9, 255], Some(144.0)), json!({})).width();
+    assert!((wide - 350.0).abs() < 0.1, "{wide}");
+    assert_eq!(placed(&png(100, 60, [9, 9, 9, 255], None), json!({})), Rect::new(150.0, 120.0, 250.0, 180.0));
+    assert_eq!(placed(&png(800, 100, [9, 9, 9, 255], None), json!({"rect": [0, 0, 80, 80]})), Rect::new(0.0, 35.0, 80.0, 45.0));
+    assert_eq!(placed(&png(800, 100, [9, 9, 9, 255], None), json!({"at": [200, 100]})), Rect::new(-200.0, 50.0, 600.0, 150.0));
+}
+
 /// Replace swaps the object selected when Place started, even when another one is selected by the
 /// time the file has been read, and the journal replays the same; when that object was deleted or
 /// changed meanwhile, nothing is placed.

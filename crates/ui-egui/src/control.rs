@@ -1733,6 +1733,11 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             synthetic_input(app, ctx, method, &input_params(method, p))
         }
         "ui.find" => match craft::automation::access::access_method(method, p, &WindowHost::of(ctx), egui::ViewportId::ROOT) {
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(Ok(found)) if crate::artcraft_account::library_hides(app, ctx, &found) => err(no_control(p)),
+            // The error of several matches or of an index past them tells that there are some.
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(Err(_)) if p["name"].as_str().is_some_and(|name| crate::artcraft_account::library_names(app, name)) => err(no_control(p)),
             Some(r) => wrap(r),
             None => err(format!("unknown method `{method}`")),
         },
@@ -2290,6 +2295,21 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
 fn document_map(app: &VectorcraftApp) -> impl Fn(usize, egui::Pos2) -> Option<egui::Pos2> + use<> {
     let canvas = app.canvas_view();
     move |page, at| canvas.filter(|_| page == 0).map(|view| view.to_screen(craft_geom::Point::new(f64::from(at.x), f64::from(at.y))))
+}
+
+/// What `ui.find` answers when no control matches `target`.
+#[cfg(not(target_arch = "wasm32"))]
+fn no_control(target: &Value) -> String {
+    let mut error = craft::automation::access::NO_CONTROL.to_owned();
+    for (lead, field) in [(":", "name"), ("", "role"), ("", "within")] {
+        if let Some(text) = target[field].as_str() {
+            error.push_str(&format!("{lead} {field} `{text}`"));
+        }
+    }
+    if let Some(index) = target["index"].as_u64() {
+        error.push_str(&format!(" index {index}"));
+    }
+    error
 }
 
 /// The params of an input method in the window host's spelling: `cmd`, which agents still send, is
