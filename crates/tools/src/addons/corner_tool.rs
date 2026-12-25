@@ -126,12 +126,11 @@ fn corners_inside(cx: &ToolContext, r: Rect) -> BTreeMap<NodeId, Vec<usize>> {
 }
 
 /// The largest radius `spot` draws with the corners around it as they are, up to [`MAX_RADIUS`],
-/// the most `cornerSet` takes. A corner already larger keeps its radius as the limit, so that a drag
-/// that starts on it asks for a radius the command refuses and leaves the corner as it is.
+/// the most `cornerSet` takes.
 fn max_radius(doc: &Document, spot: &Spot) -> f64 {
     let Some(lc) = doc.node(spot.id).and_then(LiveCorners::of) else { return 0.0 };
     let radii: Vec<f64> = (0..lc.base.anchor_count()).map(|k| lc.drawn_radius(k)).collect();
-    spot.corner.max_shared_radius(&lc.corners, &radii, |k| k == spot.corner.index).min(MAX_RADIUS.max(spot.drawn))
+    spot.corner.max_shared_radius(&lc.corners, &radii, |k| k == spot.corner.index).min(MAX_RADIUS)
 }
 
 /// `select.anchors` params selecting `corners` of path `id`.
