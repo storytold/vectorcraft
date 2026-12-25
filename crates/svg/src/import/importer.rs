@@ -1035,7 +1035,9 @@ impl Importer {
     }
 
     fn path(&mut self, p: &usvg::Path, acc: Affine) -> Option<Node> {
-        if !p.is_visible() {
+        // usvg calls a path without fill and stroke invisible. Files use such paths as frames and guides,
+        // so only the ones our export marked are objects.
+        if !p.is_visible() && !(p.fill().is_none() && p.stroke().is_none() && self.unpainted.contains(p.id())) {
             return None;
         }
         let ellipse = if self.ellipses.contains(p.id()) { drawn_ellipse(p.data()) } else { None };
@@ -1153,6 +1155,7 @@ impl Importer {
             std::mem::take(&mut self.events),
             std::mem::take(&mut self.foreign),
             std::mem::take(&mut self.ellipses),
+            std::mem::take(&mut self.unpainted),
             std::mem::take(&mut self.mixing),
             std::mem::take(&mut self.clip_paths),
             std::mem::take(&mut self.filter_sources),
@@ -1170,6 +1173,7 @@ impl Importer {
             self.events,
             self.foreign,
             self.ellipses,
+            self.unpainted,
             self.mixing,
             self.clip_paths,
             self.filter_sources,
@@ -1221,6 +1225,7 @@ mod tests {
             ellipses: HashSet::new(),
             mixing: HashSet::new(),
             clip_paths: HashSet::new(),
+            unpainted: HashSet::new(),
             blending: HashMap::new(),
             screen: 1.0,
             converted_nodes: 0,

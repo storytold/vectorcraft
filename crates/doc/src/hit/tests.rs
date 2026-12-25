@@ -3495,6 +3495,56 @@ fn letters_outside_the_frame_or_away_from_the_path_are_picked() {
     }
 }
 
+/// Letters outside the frame or away from the path hide what is below them, as a click there takes
+/// the type, also in the art of a symbol. The blank canvas beside and above them hides nothing.
+#[test]
+fn letters_outside_the_frame_hide_what_is_below_them() {
+    let place = craft_geom::Affine::translate((200.0, 200.0));
+    for (on_path, in_symbol) in [(false, false), (true, false), (false, true), (true, true)] {
+        let type_ = type_with_letters_outside(on_path, place);
+        let (mut d, id) = if in_symbol {
+            let mut d = Document::new(400.0, 400.0);
+            let text = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(type_))));
+            // The instance's box reaches past the letters, up to this square.
+            let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(390.0, 150.0, 400.0, 160.0)), Appearance::default_art());
+            group_symbol(&mut d, "Type", vec![text, Arc::new(square)]);
+            let instance = instance_of(&mut d, "Type");
+            let id = instance.id;
+            d.insert(Some(d.layers[0].id), 0, (*instance).clone()).unwrap();
+            (d, id)
+        } else {
+            doc_with_grouped_type(type_)
+        };
+        let below = d.alloc_id();
+        let square = Node::path(below, shapes::rectangle(Rect::new(180.0, 160.0, 380.0, 190.0)), Appearance::default_art());
+        d.insert(Some(d.layers[0].id), 0, square).unwrap();
+        for (at, hides) in [(Point::new(30.0, -14.0), true), (Point::new(70.0, -14.0), false), (Point::new(30.0, -30.0), false)] {
+            let found = hit_test_hiding_art(&d, below, place * at, SELECTING, &|n| n == below).map(|h| h.leaf);
+            assert_eq!(found, hides.then_some(id), "on a path: {on_path}, in a symbol: {in_symbol}, at {at:?}");
+        }
+    }
+}
+
+/// The quick box of type whose lines stand above its frame holds the strokes that an inline graphic
+/// in them paints past the room the line has for it, as it does for a line in the frame.
+#[test]
+fn the_reach_of_letters_outside_the_frame_holds_the_strokes_of_inline_graphics() {
+    let mut d = Document::new(100.0, 100.0);
+    d.unknown.insert(crate::SYMBOL_SIZES.into(), serde_json::json!({ "Square": [4.0, 4.0] }));
+    let stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0);
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)), stroke);
+    group_symbol(&mut d, "Square", vec![Arc::new(square)]);
+    let bounds = d.symbol_art_bounds("Square");
+    let style = crate::CharStyle { size: bounds.unwrap().height(), ..Default::default() };
+    let mut t = type_with_letters_outside(false, craft_geom::Affine::IDENTITY);
+    t.runs = vec![crate::TextRun::inline(crate::InlineArt { bounds, ..crate::InlineArt::new("Square") }, style)];
+    let symbols = d.symbol_boxes();
+    let past = symbols.inline_outset(&t);
+    assert!(past > 2.0, "setup: the stroke paints {past} past the room");
+    let reach = Node::new(NodeId(900), NodeKind::Text(Box::new(t))).reach_bounds_with(&symbols).unwrap();
+    assert!(reach.y0 <= -20.0 - past + 1e-6, "{reach:?}");
+}
+
 /// Ink that stands out of the laid-out lines inside the frame's upright box, here above type turned
 /// by 45 degrees, is picked by a click and by a drag along a path.
 #[test]
