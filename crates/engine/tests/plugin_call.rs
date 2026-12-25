@@ -230,6 +230,44 @@ fn a_filter_that_renames_a_symbol_may_return_the_name_it_was_given() {
     run(&mut s, "plugin.remove", json!({"id": "test.call.renames"}));
 }
 
+/// A symbol that a filter's call maps onto the object it was given, and a later call deletes, may not
+/// be named by its output: only the symbols the object named before the calls may be missing.
+#[test]
+fn a_symbol_that_only_a_call_mapped_may_not_be_named_once_deleted() {
+    let mut s = document();
+    for (name, x) in [("Mark", 200), ("Extra", 220)] {
+        let art = run(&mut s, "shape.rectangle", json!({"x": x, "y": 10, "width": 10, "height": 10}));
+        run(&mut s, "threeD.addGraphic", json!({"name": name, "ids": [art["id"]]}));
+    }
+    let solid = run(&mut s, "shape.rectangle", json!({"x": 250, "y": 10, "width": 50, "height": 50}))["id"].as_u64().unwrap();
+    let params = json!({"depth": 10, "graphics": [{"symbol": "Mark"}]});
+    run(&mut s, "effect.apply", json!({"ids": [solid], "effect": "threeD.extrude", "item": null, "params": params}));
+    let before = s.doc().unwrap().doc.clone();
+    let map_extra = json!({"ids": [solid], "index": 0, "item": null, "params": {"graphics": [{"symbol": "Extra"}]}});
+    let delete = json!({"names": ["Mark", "Extra"]});
+    // The filter drops the results of its calls, so they are shown to work without it first.
+    run(&mut s, "effect.setParams", map_extra.clone());
+    run(&mut s, "symbol.delete", delete.clone());
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().doc, before);
+    let (map_extra, delete) = (map_extra.to_string(), delete.to_string());
+    let run_naming = |s: &mut Session, name: &str| {
+        let effect = json!({"id": "threeD.extrude", "params": {"depth": 20, "graphics": [{"symbol": name}]}});
+        let output = json!({"objects": [{"id": solid, "effects": [effect]}]}).to_string();
+        let calls = [("effect.setParams", map_extra.as_str()), ("symbol.delete", delete.as_str())];
+        install_calls_returning(s, "test.call.deletes", r#"["effect.setParams","symbol.delete"]"#, &calls, &output);
+        s.execute("plugin.run", &json!({"id": "test.call.deletes", "ids": [solid]})).map_err(|e| e.to_string())
+    };
+    let e = run_naming(&mut s, "Extra").unwrap_err();
+    assert!(e.contains("objects[0].effects") && e.contains("no symbol named `Extra`"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    run_naming(&mut s, "Mark").unwrap();
+    let left = &s.doc().unwrap().doc.symbols;
+    assert!(!left.iter().any(|x| x.name == "Mark" || x.name == "Extra"), "the calls ran");
+    run(&mut s, "plugin.remove", json!({"id": "test.call.deletes"}));
+}
+
 /// Arguments that carry a file or folder key at any depth, such as an effect's
 /// `textureImage.path`, are refused before the command runs, so no file is read; arguments nested
 /// without one run.

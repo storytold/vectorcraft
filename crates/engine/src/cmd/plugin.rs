@@ -686,7 +686,7 @@ impl FilterRun {
             self.given_symbols.follow_renames(now, &mut objects);
             let mut d = now.clone();
             let before = (!may_write).then(|| d.layers.clone());
-            let art = MappedArt::from_art(inputs.iter().filter_map(|id| now.node(*id)));
+            let art = self.given_symbols.mapped_art();
             let admit = |d: &Document, fx: &[Effect], n: &Node| admit_effects("plugin.run", &art, d, fx, n);
             let ids = objects::apply_output(&mut d, &inputs, objects, parent, &admit).map_err(err)?;
             if before.is_some_and(|b| b != d.layers) {

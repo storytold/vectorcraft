@@ -35,10 +35,15 @@ pub(super) fn names(params: &Value) -> Vec<String> {
     graphics.chain(effects::surface_maps(params).into_iter().map(|m| m.symbol)).collect()
 }
 
-/// The symbols that the 3D effects of the art a filter is given name, each with the id of its own
-/// art, which stays the same when the symbol is renamed (Redefine Symbol gives it another).
+/// The symbols that the 3D effects of the art a filter is given name, before its command calls.
 #[derive(Default)]
-pub(super) struct GivenSymbols(Vec<(String, NodeId)>);
+pub(super) struct GivenSymbols {
+    /// Every name, also of a symbol the document does not have.
+    named: HashSet<String>,
+    /// Those the document has, each with the id of its own art, which stays the same when the symbol
+    /// is renamed (Redefine Symbol gives it another).
+    symbols: Vec<(String, NodeId)>,
+}
 
 /// The name of the one symbol of `doc` whose art is `art`.
 fn symbol_of(doc: &Document, art: NodeId) -> Option<&str> {
@@ -53,14 +58,21 @@ impl GivenSymbols {
             return Self::default();
         }
         let given = doc.symbols.iter().filter(|s| named.contains(&s.name) && symbol_of(doc, s.art.id).is_some());
-        Self(given.map(|s| (s.name.clone(), s.art.id)).collect())
+        let symbols = given.map(|s| (s.name.clone(), s.art.id)).collect();
+        Self { named, symbols }
+    }
+
+    /// For the filter's output: a symbol that the art it was given names may be named again when the
+    /// document does not have it. One that only a call mapped onto that art may not.
+    pub(super) fn mapped_art(&self) -> MappedArt {
+        MappedArt { kept: self.named.clone(), ..MappedArt::default() }
     }
 
     /// Makes the 3D effects of the output `objects` name each symbol that a command the filter
     /// called has renamed as `doc` names it now: the filter still gives the name it was given. A
     /// name that `doc` has a symbol for is left as it is.
     pub(super) fn follow_renames(&self, doc: &Document, objects: &mut [OutObject]) {
-        for (given, art) in &self.0 {
+        for (given, art) in &self.symbols {
             if doc.symbols.iter().any(|s| s.name == *given) {
                 continue;
             }
