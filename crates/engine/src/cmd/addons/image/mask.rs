@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use craft_geom::Affine;
 use serde_json::{Value, json};
-use vectorcraft_color::cms::Intent;
+use vectorcraft_color::cms::{IccProfile, Intent, PROPHOTO_RGB, SRGB, icc};
 use vectorcraft_doc::color_mask::{ColorMask, MaskBackground, MaskMatch};
 use vectorcraft_doc::source_icc::source_profile;
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, changed_nodes};
@@ -364,10 +364,10 @@ fn in_own_numbers<'a>(doc: &Document, im: &ImageObject, m: &'a ColorMask) -> Cow
 /// The colors mask `m` in `doc` lists, in the numbers of the pixels of `own`. When one of those
 /// pixels and the ones the mask was made from has an RGB profile other than sRGB, and the other is
 /// in sRGB (tagged so, or without an RGB profile), the colors are converted between the two: the
-/// mask hides the color it was given, as the image shows it. `None` when the numbers stay the same.
-/// Reads only the images' headers.
+/// mask hides the color it was given, as the image shows it. A profile that has no conversion from
+/// sRGB gives the numbers that show nearest to the color ([`nearest_numbers`]). `None` when the
+/// numbers stay the same. Reads only the images' headers.
 pub(crate) fn colors_in_numbers_of(doc: &Document, own: &ImageBlob, m: &ColorMask) -> Option<Vec<[u8; 3]>> {
-    const INTENT: Intent = Intent::RelativeColorimetric;
     if !hides_its_colors(m) {
         return None;
     }
@@ -379,12 +379,65 @@ pub(crate) fn colors_in_numbers_of(doc: &Document, own: &ImageBlob, m: &ColorMas
     }
     let profile = |blob: &ImageBlob| source_profile(rgb_icc(&blob.bytes).as_deref(), true);
     let convert: Box<dyn Fn([f32; 3]) -> Option<[f32; 3]>> = match (profile(masked), profile(own)) {
-        (None, Some(own)) => Box::new(move |c| own.from_srgb(c, INTENT)?.try_into().ok()),
+        (None, Some(own)) => Box::new(move |c| match own.from_srgb(c, INTENT) {
+            Some(numbers) => numbers.try_into().ok(),
+            None => nearest_numbers(&own, c),
+        }),
         (Some(old), None) => Box::new(move |c| old.to_srgb(&c, INTENT)),
         _ => return None,
     };
     let number = |c: &[u8; 3]| convert(c.map(|v| f32::from(v) / 255.0)).map(|c| c.map(|v| (v * 255.0).round() as u8));
     m.colors.iter().map(number).collect()
+}
+
+/// The intent the colors of a mask are converted with, as the image's pixels are shown.
+const INTENT: Intent = Intent::RelativeColorimetric;
+
+/// The numbers of RGB profile `profile` that show nearest to the sRGB color `color`, for a profile
+/// that only converts to sRGB, as a scanner's can: the nearest of 17 levels a channel, then of the
+/// numbers around it at smaller and smaller steps, down to a quarter of an 8-bit level. `None` when
+/// the profile can't convert.
+fn nearest_numbers(profile: &IccProfile, color: [f32; 3]) -> Option<[f32; 3]> {
+    const LEVELS: u8 = 16;
+    const LEAST_STEP: f32 = 1.0 / 1024.0;
+    /// The search ends after this many moves and halvings. One that finds its place in the cell of
+    /// the nearest level takes about a dozen.
+    const ROUNDS: usize = 64;
+    // Compared in ProPhoto RGB: many numbers of a wide space show as one color at the edge of sRGB,
+    // where the search would stop away from the numbers that make that color.
+    let wide = icc::builtin_rgb(PROPHOTO_RGB)?;
+    let target = icc::builtin_rgb(SRGB)?.to_rgb_of(&wide, &color, INTENT, false)?;
+    let nearest = |numbers: &[[f32; 3]]| {
+        let mut shown = vec![[0.0f32; 3]; numbers.len()];
+        profile.to_rgb_pixels_of(&wide, numbers.as_flattened(), shown.as_flattened_mut(), INTENT, false)?;
+        let apart = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f32>();
+        // Shown colors are compared at a sixteenth of an 8-bit level, past the rounding of the
+        // conversion. Of several that show as near, as in a range the profile shows as one white, it
+        // takes the one whose own numbers are nearest to the color's.
+        let shown_as = |rgb: [f32; 3]| rgb.map(|v| (v * 4096.0).round());
+        let ranked = numbers.iter().zip(shown).map(|(n, s)| (apart(shown_as(s), shown_as(target)), apart(*n, color), *n));
+        ranked.min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))).map(|(_, _, n)| n)
+    };
+    let cube =
+        |axis: &[f32]| -> Vec<[f32; 3]> { axis.iter().flat_map(|r| axis.iter().flat_map(move |g| axis.iter().map(move |b| [*r, *g, *b]))).collect() };
+    let levels: Vec<f32> = (0..=LEVELS).map(|i| f32::from(i) / f32::from(LEVELS)).collect();
+    let mut at = nearest(&cube(&levels))?;
+    let mut step = 0.5 / f32::from(LEVELS);
+    for _ in 0..ROUNDS {
+        if step < LEAST_STEP {
+            break;
+        }
+        let [r, g, b] = at;
+        let moved = |[dr, dg, db]: [f32; 3]| [r + dr, g + dg, b + db].map(|v| v.clamp(0.0, 1.0));
+        // Where it is comes first, so it moves only to nearer numbers.
+        let around: Vec<[f32; 3]> = std::iter::once(at).chain(cube(&[-step, 0.0, step]).into_iter().map(moved)).collect();
+        let next = nearest(&around)?;
+        if next == at {
+            step /= 2.0;
+        }
+        at = next;
+    }
+    Some(at)
 }
 
 /// Recolors a mask's colors as pixels of an image with this ICC profile, gray or not.

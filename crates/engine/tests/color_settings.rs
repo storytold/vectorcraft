@@ -2491,6 +2491,41 @@ fn traced_art_shows_the_color_of_a_tagged_image() {
     }
 }
 
+/// Image Trace with a library palette compares an image in the document's own RGB profile, which
+/// keeps its numbers, with the swatches' numbers, not with the sRGB colors they show: the swatch that
+/// shows as the numbers of the image's green does not take its place.
+#[test]
+fn a_library_palette_matches_the_numbers_of_an_image_in_the_documents_profile() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let doc_cms = cms::for_document(Some(cms::DISPLAY_P3), None);
+    let [r, g, b] = doc_cms.srgb_to_rgb(GREEN.map(|v| f32::from(v) / 255.0));
+    let (green, decoy) = (Color::rgb8(GREEN[0], GREEN[1], GREEN[2]), Color::rgb(r, g, b));
+    assert!(!near_rgb(GREEN.map(i32::from), [r, g, b].map(|v| (v * 255.0).round() as i32)), "the swatches differ: {decoy:?}");
+    let white_from = GREEN_SIDE - 16;
+    let art = image::RgbImage::from_fn(GREEN_SIDE, GREEN_SIDE, |x, _| image::Rgb(if x < white_from { GREEN } else { [255; 3] }));
+    let mut s = session();
+    exec(&mut s, "edit.assignProfile", json!({"rgb": cms::DISPLAY_P3}));
+    exec(&mut s, "file.place", json!({"name": "green.png", "dataBase64": b64(&tagged_png(&art.into(), &cms::icc_bytes(cms::DISPLAY_P3).unwrap()))}));
+    {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.swatch_groups.clear();
+        d.swatches.clear();
+        for (name, color) in [("Decoy", decoy), ("Green", green), ("White", Color::rgb8(255, 255, 255))] {
+            let paint = vectorcraft_color::Paint::solid(color);
+            d.swatches.push(vectorcraft_color::Swatch { name: name.into(), paint, global: false, spot: false });
+        }
+    }
+    let id = image_nodes(&s)[0].id;
+    select(&mut s, &[id]);
+    let params = json!({"mode": "color", "palette": "documentLibrary", "library": "document", "gradients": false});
+    exec(&mut s, "imageTrace.makeAndExpand", json!({"params": params}));
+    let mut fills = vec![];
+    s.doc().unwrap().doc.walk(|n| fills.extend(n.appearance.fill().and_then(|f| f.paint.color())));
+    assert!(fills.contains(&green), "{fills:?}");
+    assert!(!fills.contains(&decoy), "{fills:?}");
+}
+
 /// Variations made in one RGB profile and inserted once the document has another, with the front
 /// settings different while they were made, keep the color the image shows.
 #[test]

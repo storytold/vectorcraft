@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use vectorcraft_color::Swatch;
-use vectorcraft_color::cms::{Cms, CmykLut, IccProfile, lab};
+use vectorcraft_color::cms::{Cms, CmykLut, IccProfile, Intent, Model, lab};
 use vectorcraft_doc::cmyk::Inks;
 use vectorcraft_doc::{ImageBlob, ImageObject, WidthProfile, source_icc};
 
@@ -879,7 +879,8 @@ struct TraceInputs {
     /// ([`tr::TraceParams::swatches`]).
     swatches: Vec<[u8; 3]>,
     /// Document Library colors, converted to display keys on the worker when CMYK inks are read or
-    /// the pixels are converted from the image's profile.
+    /// the pixels are converted from the image's profile, and to the document's RGB numbers when the
+    /// pixels hold those.
     colors: Vec<Color>,
     /// The encoded image the tracer decodes: the blob under the image's key, shared with the
     /// document. Two blobs are equal when they are the same allocation or hold the same bytes.
@@ -926,10 +927,10 @@ impl TaggedSource {
     }
 
     /// The image `bytes` decoded, converted where [`TaggedSource::converted_from`] gives a profile,
-    /// and fitted within the tracer's pixel limit; and whether its colors are display sRGB: it was
-    /// converted, or [`TaggedSource::shows_srgb`] says so. Asks `steps` before each run of pixels
-    /// whether to go on.
-    fn raster(&self, bytes: &[u8], steps: &dyn Fn(u64, u64) -> bool) -> Result<(tr::Raster, bool)> {
+    /// and fitted within the tracer's pixel limit; and what its numbers are. They are display sRGB
+    /// when it was converted, or when [`TaggedSource::shows_srgb`] says so. Asks `steps` before each
+    /// run of pixels whether to go on.
+    fn raster(&self, bytes: &[u8], steps: &dyn Fn(u64, u64) -> bool) -> Result<(tr::Raster, Numbers)> {
         const RUN: usize = 4096;
         let (mut raster, icc, layout) = tr::Raster::decode_source_with_profile(bytes).map_err(|e| EngineError::Other(e.to_string()))?;
         let gray = matches!(layout, craft_image_codecs::ChannelLayout::Gray | craft_image_codecs::ChannelLayout::GrayA);
@@ -950,8 +951,43 @@ impl TaggedSource {
         if u64::from(raster.width) * u64::from(raster.height) > tr::MAX_PIXELS {
             raster = tr::Raster::fitted(&raster, tr::MAX_PIXELS);
         }
-        Ok((raster, converted || self.shows_srgb(icc.as_deref(), gray)))
+        let numbers = if converted || self.shows_srgb(icc.as_deref(), gray) {
+            Numbers::Srgb
+        } else if !gray && self.rgb && source_icc::sample_profile(icc.as_deref(), true).is_some_and(|p| self.cms.uses_rgb_icc(&p)) {
+            Numbers::Working
+        } else {
+            Numbers::Decoded
+        };
+        Ok((raster, numbers))
     }
+
+    /// The key that library color `color` is matched by in pixels of `numbers`: the color it shows,
+    /// or the numbers it has in the document's RGB color space. `None` for pixels traced as they are
+    /// decoded, which match [`LibraryColor::decoded`].
+    fn key(&self, numbers: Numbers, color: &Color) -> Option<[u8; 3]> {
+        let key = match numbers {
+            Numbers::Decoded => return None,
+            Numbers::Srgb => self.cms.display_rgb(color),
+            // With the intent the canvas shows both the image and the swatch with.
+            Numbers::Working => {
+                let Color::Rgb { r, g, b } = self.cms.convert(color, Model::Rgb, Intent::RelativeColorimetric) else { return None };
+                [r, g, b]
+            }
+        };
+        Some(key.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8))
+    }
+}
+
+/// What the numbers of a gray or RGB image's traced pixels are ([`TaggedSource::raster`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Numbers {
+    /// As decoded: no pixel was converted, and the document's RGB is sRGB or the image has no
+    /// usable profile.
+    Decoded,
+    /// Display sRGB, which differs from the document's own RGB or was converted from a profile.
+    Srgb,
+    /// The document's own RGB color space, which is not sRGB.
+    Working,
 }
 
 impl PartialEq for TaggedSource {
@@ -1538,12 +1574,11 @@ fn trace_with_limits(
     let (raster, counts, shown, tagged_srgb) = match (shown, &inputs.tagged) {
         (Some((raster, shown)), _) => (raster.raster, raster.counts, Some(shown), false),
         (None, Some(tagged)) => {
-            let (raster, in_srgb) = tagged.raster(&inputs.bytes, steps)?;
-            if in_srgb {
-                let key = |color: &Color| tagged.cms.display_rgb(color).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-                params.to_mut().swatches = inputs.colors.iter().map(key).collect();
+            let (raster, numbers) = tagged.raster(&inputs.bytes, steps)?;
+            if let Some(keys) = inputs.colors.iter().map(|color| tagged.key(numbers, color)).collect::<Option<Vec<_>>>() {
+                params.to_mut().swatches = keys;
             }
-            (raster, HashMap::new(), None, in_srgb)
+            (raster, HashMap::new(), None, numbers == Numbers::Srgb)
         }
         (None, None) => (tr::Raster::decode_to_fit(&inputs.bytes).map_err(|e| EngineError::Other(e.to_string()))?, HashMap::new(), None, false),
     };
@@ -2642,16 +2677,31 @@ mod cmyk_tests {
         let img = halves();
         let numbers = img.to_rgba8();
         let shown = source_icc::shown_rgba8(&img);
-        for (rgb, want) in [(true, &numbers), (false, &shown)] {
-            let (raster, converted) = source(rgb).raster(&png(&img), &|_, _| true).unwrap();
-            assert_eq!((converted, &raster.rgba), (!rgb, want));
+        for (rgb, kind, want) in [(true, Numbers::Working, &numbers), (false, Numbers::Srgb, &shown)] {
+            let (raster, got) = source(rgb).raster(&png(&img), &|_, _| true).unwrap();
+            assert_eq!((got, &raster.rgba), (kind, want));
         }
         let plain = png(&img.with_icc(None));
         for rgb in [true, false] {
-            let (raster, converted) = source(rgb).raster(&plain, &|_, _| true).unwrap();
-            assert_eq!((converted, &raster.rgba), (false, &numbers));
+            let (raster, got) = source(rgb).raster(&plain, &|_, _| true).unwrap();
+            assert_eq!((got, &raster.rgba), (Numbers::Decoded, &numbers));
         }
         assert!(matches!(source(false).raster(&png(&halves()), &|_, _| false), Err(EngineError::Cancelled)));
+    }
+
+    /// A CMYK library color has the numbers it shows as in the document's RGB profile, whatever the
+    /// intent of the color settings is: absolute colorimetric would add the color of the paper.
+    #[test]
+    fn a_cmyk_library_color_has_the_numbers_it_shows_as() {
+        use vectorcraft_color::cms;
+        let settings = cms::ColorSettings { rgb: cms::WIDE_GAMUT_RGB.into(), intent: Intent::AbsoluteColorimetric, ..Default::default() };
+        let cms = Arc::new(Cms::new(&settings).unwrap());
+        let white = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+        assert_ne!(cms.cmyk_to_rgb([0.0; 4], Intent::AbsoluteColorimetric).map(|v| (v * 255.0).round()), [255.0; 3], "the paper has a color");
+        let source = TaggedSource { cms, profiles_generation: 0, rgb: true };
+        assert_eq!(source.key(Numbers::Working, &white), Some([255; 3]));
+        assert_eq!(source.key(Numbers::Working, &Color::rgb8(20, 200, 60)), Some([20, 200, 60]));
+        assert_eq!(source.key(Numbers::Decoded, &white), None);
     }
 
     /// A sampled source region is omitted with either the document or embedded CMYK profile.

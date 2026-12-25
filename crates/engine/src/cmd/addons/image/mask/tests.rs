@@ -817,6 +817,56 @@ fn new_pixels_with_a_profile_take_the_key_color_in_its_numbers() {
     }
 }
 
+/// The numbers that show nearest to a key color at the edge of sRGB are the ones that make it, not
+/// others a wide profile shows as the same clipped color.
+#[test]
+fn the_nearest_numbers_to_a_color_at_the_edge_of_srgb_make_that_color() {
+    use vectorcraft_color::cms::{Intent, WIDE_GAMUT_RGB, icc::builtin_rgb};
+    let profile = builtin_rgb(WIDE_GAMUT_RGB).unwrap();
+    for own in [[133u8, 235, 93], [150, 235, 60], [120, 200, 90]] {
+        let shown = profile.to_srgb(&own.map(|v| f32::from(v) / 255.0), Intent::RelativeColorimetric).unwrap();
+        let key = shown.map(|v| (v * 255.0).round() / 255.0);
+        let found = super::nearest_numbers(&profile, key).unwrap().map(|v| (v * 255.0).round() as u8);
+        assert!(found.iter().zip(own).all(|(f, v)| f.abs_diff(v) <= 3), "{found:?}, not {own:?}, shows {shown:?}");
+    }
+}
+
+/// New pixels whose profile has no conversion from sRGB take the key color as the numbers that show
+/// nearest to it, so the mask still hides the background it was given. White stays white in a
+/// profile that shows the lightness of its red alone, where many numbers show as white.
+#[test]
+fn a_profile_nothing_converts_into_takes_the_numbers_nearest_to_the_key_color() {
+    use crate::cmd::fileio::tests_psdread::{one_way_color_profile, one_way_rgb_profile};
+    use vectorcraft_color::cms::Intent;
+    for (icc, own, moves) in [(one_way_color_profile(), [20u8, 200, 60], true), (one_way_rgb_profile(), [255; 3], false)] {
+        let profile = vectorcraft_doc::source_icc::source_profile(Some(&icc), true).unwrap();
+        assert!(profile.from_srgb([0.5; 3], Intent::RelativeColorimetric).is_none(), "the fixture has no inverse");
+        let shown = profile.to_srgb(&own.map(|v| f32::from(v) / 255.0), Intent::RelativeColorimetric).unwrap();
+        let shown = shown.map(|v| (v * 255.0).round() as u8);
+        assert_eq!(shown[0].abs_diff(own[0]) > 40, moves, "the numbers differ by far more than the mask's tolerance: {shown:?}");
+        let (mut s, id) = open(&png(on_color(shown)));
+        let key = format!("#{:02x}{:02x}{:02x}", shown[0], shown[1], shown[2]);
+        s.execute(COLOR_MASK, &json!({"background": "colors", "colors": key, "tolerance": 3, "softness": 0})).unwrap();
+        let mut img = craft_image_codecs::decode(&png(on_color(own))).unwrap();
+        img.icc = Some(icc);
+        let tagged = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+        let blob = ImageBlob::png(tagged);
+        s.edit("Swap", |d, _| {
+            let key = blob.content_key();
+            d.images.insert(key.clone(), blob);
+            if let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind {
+                im.key = key;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let colors = mask_of(doc(&s), id).unwrap().colors;
+        assert_eq!(colors.len(), 1);
+        assert!(colors[0].iter().zip(own).all(|(c, v)| c.abs_diff(v) <= 3), "{colors:?}, not {own:?}");
+        assert_eq!((drawn(doc(&s), id, 1, 1)[3], drawn(doc(&s), id, 4, 4)[3]), (0, 255), "{own:?}");
+    }
+}
+
 /// A document can hold an image with a wide-gamut profile beside masked pixels and a key color in
 /// sRGB. Color Mask gives that color in the image's own numbers, so running it again hides the
 /// same pixels. A recolor, Unembed to BMP and Unembed to TIFF keep them hidden too, with the color in

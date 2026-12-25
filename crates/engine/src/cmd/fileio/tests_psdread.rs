@@ -1607,8 +1607,20 @@ pub(super) fn black_ink_only_profile() -> Vec<u8> {
 
 /// A scanner's RGB profile whose lightness is 100 × red, neutral, whatever green and blue are. It
 /// has no table from Lab, so nothing converts into it.
-pub(super) fn one_way_rgb_profile() -> Vec<u8> {
+pub(in crate::cmd) fn one_way_rgb_profile() -> Vec<u8> {
     let to_lab = lookup_table(3, 3, [[0, 128, 128].repeat(4), [255, 128, 128].repeat(4)].concat());
+    table_profile(b"scnrRGB Lab ", &[([b"A2B0", b"A2B1"], to_lab)])
+}
+
+/// A scanner's RGB profile whose eight corners show as sRGB numbers from 0.3 to 1.0, so each of its
+/// numbers shows a color of its own. It has no table from Lab, so nothing converts into it.
+pub(in crate::cmd) fn one_way_color_profile() -> Vec<u8> {
+    let corner = |i: u8| {
+        let rgb = [4, 2, 1].map(|bit| if i & bit == 0 { 0.3 } else { 1.0 });
+        let lab = vectorcraft_color::cms::lab::srgb_to_lab(rgb);
+        [lab.l * 2.55, lab.a + 128.0, lab.b + 128.0].map(|v| v.round() as u8)
+    };
+    let to_lab = lookup_table(3, 3, (0..8).flat_map(corner).collect());
     table_profile(b"scnrRGB Lab ", &[([b"A2B0", b"A2B1"], to_lab)])
 }
 
