@@ -43,6 +43,9 @@ pub type EnterMemberHook<'a> = &'a dyn Fn(&Node) -> Option<Box<dyn std::any::Any
 /// A value held while art that does not draw is evaluated (see [`Hooks::enter_hidden`]).
 pub type EnterHiddenHook<'a> = &'a dyn Fn() -> Box<dyn std::any::Any>;
 
+/// Whether the outline hooks draw an object on its plane already (see [`Hooks::on_plane`]).
+pub type OnPlaneHook<'a> = &'a dyn Fn(&Node, bool) -> bool;
+
 /// What live evaluation asks of the crates above this one (`vectorcraft-effects` supplies them).
 #[derive(Clone, Copy, Default)]
 pub struct Hooks<'a> {
@@ -143,7 +146,7 @@ pub struct Hooks<'a> {
     /// shows it: drawn on its plane ([`Node::projection`]) already, or of an object that draws without
     /// its perspective? The flag is set for art that supplies a clipping region. An envelope draws all
     /// other art on its plane before it bends it, and the art of every object without this hook.
-    pub on_plane: Option<&'a dyn Fn(&Node, bool) -> bool>,
+    pub on_plane: Option<OnPlaneHook<'a>>,
     /// A path or compound path in flat art with the fills and strokes that their own effects make
     /// objects of (Transform effects that move patterns or scale strokes among them) as those objects,
     /// before an envelope draws it on its plane. `None` when it stays one object.
