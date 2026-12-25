@@ -22,6 +22,8 @@ use vectorcraft_doc::Document;
 use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::fileio::progress::Progress;
 use vectorcraft_engine::file_access::ScopeHandle;
+#[cfg(not(target_arch = "wasm32"))]
+use vectorcraft_engine::font_install::Cancel;
 
 use crate::{VectorcraftApp, export_progress};
 
@@ -307,7 +309,34 @@ pub struct Background {
     /// The completing job's starting generation and pending line, and the refusal's generation.
     displaced_status: Option<(u64, String, u64)>,
     /// Lookups started with [`look_up`] that have not reported.
-    lookups: Vec<(Receiver<Lookup>, Lost)>,
+    lookups: Vec<Pending>,
+    /// Work started with [`look_up_to_the_end`] that has not reported. Quit waits for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    awaited: Vec<Pending>,
+}
+
+/// A lookup that has not reported.
+struct Pending {
+    /// Where its result arrives.
+    rx: Receiver<Lookup>,
+    lost: Lost,
+    /// [`export_progress::now`] when it started.
+    #[cfg(not(target_arch = "wasm32"))]
+    started: f64,
+    /// Stops work started with [`look_up_to_the_end`] until it begins to write ([`Cancel::begin_commit`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    stop: Cancel,
+}
+
+impl Pending {
+    /// Waits for the result and applies it.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    fn wait(self, app: &mut VectorcraftApp) {
+        match self.rx.recv() {
+            Ok(found) => found(app),
+            Err(_) => (self.lost)(app),
+        }
+    }
 }
 
 /// What a [`look_up`] found, applied to the app on the UI thread.
@@ -402,14 +431,37 @@ impl Background {
         }
     }
 
-    /// When the oldest job in progress started ([`export_progress::now`]).
+    /// When the oldest job in progress started ([`export_progress::now`]). With no job and nothing queued, when the
+    /// oldest work that Quit also waits for ([`look_up_to_the_end`]) did.
     pub(crate) fn oldest(&self) -> Option<f64> {
-        self.jobs.iter().map(|j| j.started).reduce(f64::min)
+        let oldest = self.jobs.iter().map(|j| j.started).reduce(f64::min);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.queue.is_empty() {
+            return oldest.or_else(|| self.awaited.iter().map(|lookup| lookup.started).reduce(f64::min));
+        }
+        oldest
     }
 
-    /// Is no job running and nothing queued?
+    /// Is no job running, nothing queued and no work started with [`look_up_to_the_end`] running?
     pub(crate) fn idle(&self) -> bool {
-        self.jobs.is_empty() && self.queue.is_empty()
+        self.jobs.is_empty() && self.queue.is_empty() && !self.awaits()
+    }
+
+    /// Is work started with [`look_up_to_the_end`] running?
+    #[cfg(not(target_arch = "wasm32"))]
+    fn awaits(&self) -> bool {
+        !self.awaited.is_empty()
+    }
+
+    /// The web build has no such work.
+    #[cfg(target_arch = "wasm32")]
+    fn awaits(&self) -> bool {
+        false
+    }
+
+    /// Is work started with [`look_up_to_the_end`] all that Quit still waits for?
+    pub(crate) fn only_awaits(&self) -> bool {
+        self.jobs.is_empty() && self.queue.is_empty() && self.awaits()
     }
 
     /// The labels of the saves and exports that wait in the queue.
@@ -446,7 +498,7 @@ impl Background {
 
     /// Has a [`look_up`] not reported yet?
     pub(crate) fn looking_up(&self) -> bool {
-        !self.lookups.is_empty()
+        self.awaits() || !self.lookups.is_empty()
     }
 
     /// Is a job of `kind` in progress that can still be canceled, or one queued?
@@ -813,6 +865,30 @@ fn run_queued(app: &mut VectorcraftApp, at: usize, queued: Queued) {
 /// returns is applied on the UI thread by the first [`poll`] after it ends. [`wait_all`] does not wait
 /// for it. When it panics, or the host drops its job without running it, `lost` is applied instead.
 pub(crate) fn look_up(app: &mut VectorcraftApp, name: &'static str, lost: Lost, work: impl FnOnce() -> Lookup + Send + 'static) {
+    let pending = spawn_lookup(app, name, lost, work);
+    app.background.lookups.push(pending);
+}
+
+/// [`look_up`] for work the user asked for, which quitting must not cut short: Quit waits for it, as for a file
+/// that is still being written ([`Background::idle`]). The work asks [`Cancel::begin_commit`] of `stop`, a flag from
+/// [`Cancel::with_commit_notification`], right before it writes: a Quit that no longer waits stops it until then
+/// ([`wait_awaited_within`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn look_up_to_the_end(
+    app: &mut VectorcraftApp,
+    name: &'static str,
+    lost: Lost,
+    stop: Cancel,
+    work: impl FnOnce() -> Lookup + Send + 'static,
+) {
+    let pending = Pending { stop, ..spawn_lookup(app, name, lost, work) };
+    app.background.awaited.push(pending);
+}
+
+/// Starts `work` on a job of its own.
+fn spawn_lookup(app: &VectorcraftApp, name: &'static str, lost: Lost, work: impl FnOnce() -> Lookup + Send + 'static) -> Pending {
+    #[cfg(not(target_arch = "wasm32"))]
+    let started = export_progress::now(app);
     let (tx, rx) = channel();
     let scope = ScopeHandle::capture();
     app.jobs().spawn(
@@ -824,7 +900,25 @@ pub(crate) fn look_up(app: &mut VectorcraftApp, name: &'static str, lost: Lost, 
             }
         }),
     );
-    app.background.lookups.push((rx, lost));
+    Pending {
+        rx,
+        lost,
+        #[cfg(not(target_arch = "wasm32"))]
+        started,
+        #[cfg(not(target_arch = "wasm32"))]
+        stop: Cancel::new(),
+    }
+}
+
+/// Takes the results that arrived out of `pending`.
+fn arrived(pending: &mut Vec<Pending>, ended: &mut Vec<Lost>) {
+    for lookup in std::mem::take(pending) {
+        match lookup.rx.try_recv() {
+            Ok(found) => ended.push(found),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => ended.push(lookup.lost),
+            Err(std::sync::mpsc::TryRecvError::Empty) => pending.push(lookup),
+        }
+    }
 }
 
 /// Apply the results that arrived, then start the queued work that no longer has to wait (each frame).
@@ -834,13 +928,9 @@ pub fn poll(app: &mut VectorcraftApp) {
     }
     start_queued(app);
     let mut ended: Vec<Lost> = vec![];
-    for (rx, lost) in std::mem::take(&mut app.background.lookups) {
-        match rx.try_recv() {
-            Ok(found) => ended.push(found),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => ended.push(lost),
-            Err(std::sync::mpsc::TryRecvError::Empty) => app.background.lookups.push((rx, lost)),
-        }
-    }
+    arrived(&mut app.background.lookups, &mut ended);
+    #[cfg(not(target_arch = "wasm32"))]
+    arrived(&mut app.background.awaited, &mut ended);
     for f in ended {
         f(app);
     }
@@ -849,12 +939,10 @@ pub fn poll(app: &mut VectorcraftApp) {
 /// Apply every [`look_up`]'s result, waiting for those still running.
 #[cfg(test)]
 pub(crate) fn wait_lookups(app: &mut VectorcraftApp) {
+    #[cfg(not(target_arch = "wasm32"))]
+    wait_awaited(app);
     while !app.background.lookups.is_empty() {
-        let (rx, lost) = app.background.lookups.remove(0);
-        match rx.recv() {
-            Ok(found) => found(app),
-            Err(_) => lost(app),
-        }
+        app.background.lookups.remove(0).wait(app);
     }
 }
 
@@ -882,9 +970,65 @@ fn wait_all_behind(app: &mut VectorcraftApp) {
     }
 }
 
+/// [`wait_all`], and for the work started with [`look_up_to_the_end`] too (before a control client's Quit).
+pub(crate) fn wait_before_quit(app: &mut VectorcraftApp) {
+    wait_all(app);
+    #[cfg(not(target_arch = "wasm32"))]
+    wait_awaited(app);
+}
+
+/// How long [`wait_awaited_within`] waits for work that writes already, so that a disk that does not answer can't keep the
+/// app from quitting.
+#[cfg(not(target_arch = "wasm32"))]
+const WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Gives the work started with [`look_up_to_the_end`] `limit` to end before the app quits without waiting for it. Then it
+/// stops the work that has not begun to write, which writes nothing any more, and waits for the rest up to [`WRITE_WAIT`],
+/// so that the end of the process does not cut a change to the font store short. The results of work that was not stopped
+/// are dropped: applying one scans the fonts again, which has no limit, and nothing shows it any more.
+pub(crate) fn wait_awaited_within(app: &mut VectorcraftApp, limit: std::time::Duration) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::mpsc::RecvTimeoutError;
+        let runs = |lookup: &Pending, end: std::time::Instant| {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            matches!(lookup.rx.recv_timeout(left), Err(RecvTimeoutError::Timeout))
+        };
+        let awaited = &mut app.background.awaited;
+        let end = std::time::Instant::now() + limit;
+        awaited.retain(|lookup| runs(lookup, end));
+        for lookup in awaited.iter() {
+            lookup.stop.cancel();
+        }
+        #[cfg(test)]
+        if awaited.iter().any(|lookup| !lookup.stop.is_cancelled())
+            && let Some(waiting) = ON_WAIT.with_borrow_mut(Option::take)
+        {
+            waiting();
+        }
+        let end = std::time::Instant::now() + WRITE_WAIT;
+        for lookup in awaited.iter().filter(|lookup| !lookup.stop.is_cancelled()) {
+            let _ = runs(lookup, end);
+        }
+        // Work that was stopped changed nothing, so its result scans no fonts.
+        awaited.retain(|lookup| lookup.stop.is_cancelled());
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (app, limit);
+}
+
+/// Applies the result of all work started with [`look_up_to_the_end`], waiting for what still runs.
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_awaited(app: &mut VectorcraftApp) {
+    while !app.background.awaited.is_empty() {
+        app.background.awaited.remove(0).wait(app);
+    }
+}
+
 #[cfg(test)]
 thread_local! {
-    /// Runs once with the lane locked, immediately before [`Lane::wait_for`] first blocks.
+    /// Runs once with the lane locked, immediately before [`Lane::wait_for`] first blocks, or before
+    /// [`wait_awaited_within`] waits for work that writes already.
     /// The hook can signal a held job to proceed.
     pub(crate) static ON_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }

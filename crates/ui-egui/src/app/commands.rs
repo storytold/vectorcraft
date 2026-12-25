@@ -61,7 +61,7 @@ fn command_status_warning<'a, 'b>(id: &'a str, params: &'a Value, v: &'b Value) 
                 let source_id = step["command"].as_str().unwrap_or_default();
                 match &mut first {
                     None => first = reply_warnings(source_id, result).map(|warnings| (warnings, source_id)),
-                    Some((warnings, _)) if matches!(source_id, "text.rescanFonts" | "text.addFontFiles" | "text.useDocumentFonts") => {
+                    Some((warnings, _)) if vectorcraft_engine::refreshes_fonts(source_id) => {
                         for note in reply_warnings(source_id, result).into_iter().flatten() {
                             if !warnings.contains(&note) {
                                 warnings.push(note);

@@ -485,6 +485,50 @@ If a browser save fails, the panel shows the error. Automation can set
 `format` to `web` in `document.exportFont`; the result lists the archive's
 file names in `files`.
 
+### Install the font
+
+On the desktop, click **Install** beside **Export** in **Create Font** to build the font with the checks of an
+export and install it in the font store the Craft apps share. The font is in VectorCraft's font lists at once, and
+in the other apps that read the store. It is a TTF, or an OTF when the drawing keeps CFF bearings from an import.
+**Install** then becomes **Update**, which replaces the installed font with the drawing as it is now.
+
+- **Keep installed font up to date** installs the font again one second after the last change of the settings or
+  the drawing. It is off when a drawing opens and is not saved. Updates need worker threads, and run while Create
+  Font is open and shows the drawing. They wait while a dialog previews a change. A newer change cancels an update
+  that has not written the font yet. The checkbox belongs to one family name and style: after a change of either it is
+  off. An update replaces only the build that Create Font installed for this drawing since the drawing was opened: when
+  another drawing or app has replaced or removed the font since, the checkbox turns off and the store stays as it is.
+  Click **Update** before the checkbox for a font that was replaced, or that Create Font has not installed for this
+  drawing since it was opened. Builds are compared by their contents, apart from the times in the file, so a font that
+  another drawing or app removed and installed again unchanged still counts as this drawing's.
+- The updates follow every change of the drawing, also one that a script or automation makes, with automation roots
+  too. After you turned the checkbox on, they install the font as your own click on **Update** does, the copies for
+  other programs included. Turn the checkbox off before you let automation change a drawing whose installed font must
+  stay as it is.
+- **Remove Installed Font** takes the font out of the store.
+- Quit waits for an install or a removal that you asked for. **Quit Without Waiting** gives it 2 seconds. One that has
+  not begun to change the store by then is stopped, and the store stays as it is. The app waits up to 10 more seconds
+  for one that has begun.
+- Type set in the font is laid out again after an install, an update or a removal, without an undo step and without
+  marking the document as changed.
+- A change that a dialog previews is left out until you confirm it.
+- A font that does not pass the checks is not installed, and the font installed before stays.
+- A family name that another installed font has is refused.
+- Each drawing installs one style of its family, and the family's other installed styles stay. After a change of
+  the family name or the style, **Install** adds another font, and the first one stays until you remove it.
+
+`document.installFont {family?, sequence?, baseline?, pairs?, autoSpace?, margin?, features?}` does the same for the
+active drawing and saves no settings. In a `command.batch` it installs the drawing as the earlier steps left it,
+and the font stays installed when a later step fails. In a batch with `discard: true` it installs the drawing as it
+was before the batch, and the font stays installed too. It returns `family`, `style`, `format`, `glyphs` and `changed`,
+which is false when the installed font already matches, and `families` and `faces` when it scanned the fonts again.
+`document.removeInstalledFont {family?, style?}` removes one style and returns `installed: false`. Both fail under
+automation roots, because the store is outside them, and neither runs in a script. A font that you made available to
+other programs can only be removed by your own click in Create Font, and an install by automation leaves those
+programs' copy as it was: the result then has a `warning`, and your own click on **Update** brings the copy up to
+date.
+Neither command needs a download setting: nothing is fetched or sent.
+
 ### Import font outlines
 
 Open **Type > Create Font** with or without a drawing. Under
@@ -6503,8 +6547,8 @@ change anything outside the documents: `script.*` except `script.check`, `plugin
 ([object filters in scripts](plugins.md#object-filters-in-scripts)), `prefs.*`, `actionSet.*`,
 `shortcutSet.*`, `help.*`, `print.*`, `library.*`, `importMatches.*`, `edit.undoGroup.*`, `file.recovery.*`,
 `stroke.widthProfile.*`, `proof.*` (Language packs), `history.*` (History panel bookmarks), saving, importing or deleting a preset, `text.addFontFiles`, `text.findFontFiles`,
-`text.rescanFonts`, `text.useDocumentFonts`, `links.findFiles`, `file.place.queue`, `color.loadProfile`, `color.removeProfile`, `file.print`,
-`view.proofSetup`, `view.proofSetup.save`, `view.proofSetup.load`, `view.proofColors`, `view.overprintPreview` and
+`text.rescanFonts`, `text.useDocumentFonts`, `document.installFont`, `document.removeInstalledFont`, `links.findFiles`, `file.place.queue`,
+`color.loadProfile`, `color.removeProfile`, `file.print`, `view.proofSetup`, `view.proofSetup.save`, `view.proofSetup.load`, `view.proofColors`, `view.overprintPreview` and
 `view.separationsPreview`. It also cannot run
 `edit.clearHistory`: a run keeps each document's undo steps from before it and adds one. Calling one of these throws
 an error. With Data Recovery off for complex documents, a run in the web build does not start while a complex document
