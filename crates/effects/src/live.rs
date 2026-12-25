@@ -660,7 +660,7 @@ mod tests {
         let text = on_plane(unpainted(painted_type()));
         for distort_appearance in [false, true] {
             let options = EnvelopeOptions { distort_appearance, ..Default::default() };
-            let want = bent(&doc, projected(clipping_text_runs(&text).unwrap()), options).geometric_bounds().unwrap();
+            let want = bent(&doc, projected(crate::clipping_text_runs(&text).unwrap()), options).geometric_bounds().unwrap();
             let art = bent(&doc, clipping(text.clone()), options);
             assert!(art.clips(), "{art:?}");
             let region = art.children().unwrap()[0].geometric_bounds().unwrap();
