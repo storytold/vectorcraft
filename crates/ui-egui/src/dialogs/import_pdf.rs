@@ -518,6 +518,8 @@ impl StackDialog for ImportPdfDialog {
         Some(self.s.to_json())
     }
 
+    super::batch::sets_all_or_none!(s, password_input);
+
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         self.s.set_field(field, value)?;
         if field == "password" {
@@ -991,6 +993,14 @@ mod tests {
         dialog.s.text_as_picked = true;
         assert_ne!(dialog.wanted_preview(), Some(implicit));
         assert!(dialog.wanted_preview().is_some());
+    }
+
+    /// A refused batch does not count as picking what the text becomes.
+    #[test]
+    fn a_refused_batch_picks_no_text_choice() {
+        let mut dialog = ImportPdfDialog::new(State { page_count: 1, ..Default::default() }, false);
+        super::super::batch::refused(&mut dialog, &[("textAs", json!("outlines")), ("page", json!("two"))]);
+        assert_eq!((dialog.s.text_as, dialog.s.text_as_picked), (TextAs::Text, false));
     }
 
     #[test]

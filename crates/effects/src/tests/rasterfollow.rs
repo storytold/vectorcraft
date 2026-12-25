@@ -4282,6 +4282,44 @@ fn each_copy_of_type_an_image_or_a_symbol_instance_carries_its_fills_shadow() {
     }
 }
 
+/// The copies of an object's solids carry its shadow when a Transform effect listed after both the 3D
+/// effect and the shadow makes them, and the object's effects tell what its built solids do. Crop
+/// Marks stay around the object itself, so the copies have none.
+#[test]
+fn an_objects_effects_tell_whether_its_copied_solids_carry_its_shadow() {
+    let solid = || fx("threeD.extrude", json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0}));
+    let cast = || shadow(10.0, 0.0, 0.0);
+    let copied = || transform(json!({"moveH": 50, "copies": 1}));
+    let moved = transform(json!({"moveH": 50}));
+    let image = fx("rasterize", json!({}));
+    let marks = || fx(crate::CROP_MARKS, json!({}));
+    let hue = fx("adjust.hueSaturation", json!({"hue": 120}));
+    for (what, effects, carries) in [
+        ("crop marks and the shadow after the solid", vec![solid(), marks(), cast(), copied()], true),
+        ("crop marks and the shadow before the solid", vec![marks(), cast(), solid(), copied()], true),
+        ("crop marks alone", vec![solid(), marks(), copied()], false),
+        ("a color adjustment before the copies", vec![solid(), hue, cast(), copied()], true),
+        ("the shadow after the solid", vec![solid(), cast(), copied()], true),
+        ("the shadow before the solid", vec![cast(), solid(), copied()], true),
+        ("the shadow after the copies", vec![solid(), copied(), cast()], false),
+        ("the solid after the copies", vec![cast(), copied(), solid()], false),
+        ("no copies", vec![solid(), cast(), moved], false),
+        ("an image before the copies", vec![solid(), cast(), image, copied()], false),
+        ("no solid", vec![cast(), copied()], false),
+    ] {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+        let path = Node::path(NodeId(7), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let group = Node::group(NodeId(8), vec![Arc::new(path.clone())]);
+        for (kind, mut n) in [("a path", path), ("a group", group)] {
+            n.appearance.effects = effects.clone();
+            assert_eq!(crate::solids_may_carry_raster(&n), carries, "{kind}, {what}");
+            let (art, around) = crate::finish_solids(None, crate::solid_art(&n).unwrap_or_else(|| Node::group(NodeId(9), vec![])));
+            assert_eq!(around.is_some(), carries, "{kind}, {what}: the built solids");
+            art.walk(&mut |c| assert!(!crate::is_marked_copy(c), "{kind}, {what}: crop marks on a copy"));
+        }
+    }
+}
+
 /// A symbol instance's fill with a geometry effect and a shadow reshapes the art of all the copies
 /// as one piece and gives it the same shadows, whether the fill has a paint or not.
 #[test]

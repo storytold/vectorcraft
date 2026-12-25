@@ -640,7 +640,7 @@ fn drawn_art_bounds(symbols: &SymbolBoxes, n: &Node, ran: Option<&Node>, piece: 
     }
     // A 3D effect's art holds its fills' and strokes' raster effects, measured with it.
     if let Some(b) = three_d_bounds(symbols, n) {
-        return b;
+        return b.bounds;
     }
     let b = art_bounds(symbols, n, piece)?;
     // A group's or layer's own fills and strokes are measured as art, with their effects, and so are
@@ -1327,6 +1327,13 @@ fn painted_reach_in(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> 
     if let Some(art) = marked_path_art(symbols, n) {
         return painted_reach_in(symbols, &art, piece);
     }
+    // Copies of a 3D effect's solids that carry the object's raster effects are measured with them.
+    if effects::solids_may_carry_raster(n)
+        && !effects::addons::halftone::has_halftone(n)
+        && let Some(ThreeDBounds { bounds, around: Some(around) }) = three_d_bounds(symbols, n)
+    {
+        return bounds.map(|b| spread(symbols, &effects::raster_effects_of(&around, n.id.0), b));
+    }
     let ran = ran(symbols.document(), n);
     let b = drawn_bounds_ran(symbols, n, Some(&ran), piece)?;
     // The copies of a group or layer that carry its raster effects are measured with them in `b`.
@@ -1358,6 +1365,12 @@ fn drawn_image_outline(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
         return None;
     }
     let doc = symbols.document();
+    // Copies of a 3D effect's solids that carry the object's raster effects are measured with them.
+    if effects::solids_may_carry_raster(n)
+        && let Some(ThreeDBounds { bounds, around: Some(around) }) = three_d_bounds(symbols, n)
+    {
+        return effects::white_image_outline(&around, bounds, doc_raster_ppi(doc), n.id.0);
+    }
     let outer = effects::outer_effects(n);
     let copies = outer.len() < n.appearance.effects.len();
     if copies && effects::placed_image_group(n).is_none() && rasterize_stage(doc, n).is_none() {
@@ -1755,9 +1768,10 @@ fn measured_cull_bounds_in(
         // A 3D effect's art, as the renderer draws it, and the raster effects' reach: the solid of
         // type or of a group's members reaches past the letters or members the arms below measure.
         _ if (effects::has_revolve(n) || effects::has_solid(n))
-            && let Some(b) = three_d_bounds(symbols, n) =>
+            && let Some(ThreeDBounds { bounds, around }) = three_d_bounds(symbols, n) =>
         {
-            b.map(|b| with_own_raster_reach(symbols, n, b))
+            let around = around.as_deref().unwrap_or_else(|| effects::outer_effects(n));
+            bounds.map(|b| with_reach_around(symbols, around, n.id, b))
         }
         // The evaluated art (its fills, strokes and geometry effects) and the raster effects' reach.
         _ if effects::has_container_appearance(n) => {
@@ -2310,31 +2324,52 @@ fn clip_region_box(clip: &Node) -> Option<Rect> {
     (!region.elements().is_empty()).then(|| region.bounding_box())
 }
 
+/// What [`three_d_bounds`] measures.
+struct ThreeDBounds {
+    /// The bounds of the art, `None` when it paints nothing.
+    bounds: Option<Rect>,
+    /// The effects drawn around that art when its copies carry the object's raster effects, which
+    /// `bounds` then holds ([`effects::finish_solids`]); `None` when the object's own are.
+    around: Option<Vec<Effect>>,
+}
+
 /// The bounds of the art a 3D effect of `n` draws (Revolve, Extrude & Bevel, Inflate, Rotate),
-/// built now, without `n`'s own raster effects ([`three_d_art_bounds`]): `None` when it draws no
-/// such art, `Some(None)` when that art paints nothing. The renderer measures the art it keeps
-/// instead ([`crate::Renderer::bounds_of`]).
-fn three_d_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Option<Rect>> {
+/// built now, without the raster effects drawn around that art ([`three_d_art_bounds`]): `None` when
+/// it draws no such art. The renderer measures the art it keeps instead
+/// ([`crate::Renderer::bounds_of`]).
+fn three_d_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<ThreeDBounds> {
     if !effects::has_revolve(n) && !effects::has_solid(n) {
         return None;
     }
     let doc = Some(symbols.document());
     let art = effects::three_d_bounds_art_in(doc, n)?;
-    Some(three_d_art_bounds(symbols, &art))
+    if !effects::copies_carry_raster(&art) {
+        return Some(ThreeDBounds { bounds: three_d_art_bounds(symbols, &art), around: None });
+    }
+    let (mut art, around) = effects::finish_solids(doc, art);
+    art.appearance.effects.clear();
+    Some(ThreeDBounds { bounds: three_d_art_bounds(symbols, &art), around })
 }
 
 /// The bounds of `art`, the art a 3D effect draws for an object, as the renderer draws it: with
 /// its geometry effects, without the raster effects the object paints over it (which
-/// [`with_own_raster_reach`] adds), and each object in it with the raster effects of its own fills
+/// [`with_reach_around`] adds), each copy in it with the raster effects it carries
+/// ([`effects::finish_solids`]), and each object in it with the raster effects of its own fills
 /// and strokes and the art of its brushed strokes (a stroke without a 3D effect of its own keeps
 /// its brush): the art itself, which Rasterize and exports take, not the room culling leaves.
 pub(crate) fn three_d_art_bounds(symbols: &SymbolBoxes, art: &Node) -> Option<Rect> {
+    // A group whose only appearance is raster effects, as a copy that carries them is.
+    fn only_raster(n: &Node) -> bool {
+        n.projection().is_none() && n.appearance.items.is_empty() && n.appearance.effects.iter().all(|e| !e.visible || effects::is_raster(&e.id))
+    }
     fn pieces(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         match &n.kind {
             _ if ViewItems::leave_out(n) => None,
-            NodeKind::Group { children, clip: false } if !has_object_fx(n) => {
-                children.iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, pieces(symbols, c)))
-            }
+            NodeKind::Group { children, clip: false } if !has_object_fx(n) || only_raster(n) => children
+                .iter()
+                .filter(|c| c.visible)
+                .fold(None, |acc, c| craft_geom::union_opt(acc, pieces(symbols, c)))
+                .map(|b| spread(symbols, &effects::raster_effects_of(&n.appearance.effects, n.id.0), b)),
             // The art its brushed strokes draw, not the room culling leaves for it.
             _ => craft_geom::union_opt(unspiked_bounds(symbols, n), crate::brush_fx::art_bounds(symbols, n)),
         }
@@ -2351,7 +2386,13 @@ pub(crate) fn three_d_art_bounds(symbols: &SymbolBoxes, art: &Node) -> Option<Re
 /// around its whole art ([`effects::outer_effects`]), as the copies of a Transform effect that carry
 /// the ones listed before it are measured in `b`.
 pub(crate) fn with_own_raster_reach(symbols: &SymbolBoxes, n: &Node, b: Rect) -> Rect {
-    let o = outset(symbols, &effects::raster_effects_of(effects::outer_effects(n), n.id.0), b);
+    with_reach_around(symbols, effects::outer_effects(n), n.id, b)
+}
+
+/// `b` grown on every side by how far the raster effects in `around`, drawn around the art of the
+/// object with this `id`, paint past it.
+pub(crate) fn with_reach_around(symbols: &SymbolBoxes, around: &[Effect], id: vectorcraft_doc::NodeId, b: Rect) -> Rect {
+    let o = outset(symbols, &effects::raster_effects_of(around, id.0), b);
     b.inflate(o, o)
 }
 

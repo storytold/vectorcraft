@@ -510,6 +510,53 @@ fn a_shadow_of_solids_is_measured_where_it_is_painted() {
     }
 }
 
+/// Each copy that a Transform effect makes of solids is measured with the shadow listed before that
+/// effect, turned with the copy: the box of a path, a group or an instance is that of the art written
+/// for export, on the canvas, with Use Preview Bounds and in what a change draws again.
+#[test]
+fn each_copy_of_solids_is_measured_with_its_own_shadow() {
+    let fx = [
+        effect("threeD.extrude", json!({"depth": 60, "rotationX": 0, "rotationY": 45, "rotationZ": 0})),
+        shadow(40.0, 0.0),
+        effect("distort.transform", json!({"rotate": 180, "moveV": 120, "copies": 1})),
+    ];
+    for what in ["a path", "a group", "an instance"] {
+        let mut d = doc();
+        let member = square(&mut d, 170.0, 100.0, 40.0);
+        let n = match what {
+            "a path" => member,
+            "a group" => group(&mut d, vec![member]),
+            _ => instance(&mut d, member, Affine::IDENTITY),
+        };
+        let n = with(n, &fx);
+        let mut alone = d.clone();
+        let id = insert(&mut alone, n.clone());
+        let exported = painted(&effects::bake_document(&alone).unwrap()).unwrap();
+        let reach = crate::fx::painted_reach(&alone.symbol_boxes(), alone.node(id).unwrap()).unwrap();
+        assert!(near(reach, exported, 2.5), "{what}: a change draws {reach:?} again, and the export paints {exported:?}");
+        let measured = assert_measured_as_painted(d, n, 1.5, what);
+        assert!(near(measured, exported, 1.5), "{what}: measured {measured:?}, and the export paints {exported:?}");
+    }
+}
+
+/// The outline of an image on white around copied solids holds the shadow of each copy once.
+#[test]
+fn an_image_on_white_around_copied_solids_holds_each_shadow_once() {
+    let mut d = doc();
+    let n = with(
+        square(&mut d, 100.0, 100.0, 40.0),
+        &[
+            effect("threeD.extrude", json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0})),
+            shadow(40.0, 0.0),
+            effect("distort.transform", json!({"moveV": 120, "copies": 1})),
+            rasterize(true, false, 0.0),
+        ],
+    );
+    let (outline, _) = crate::fx::drawn_outline(&d.symbol_boxes(), &n).unwrap();
+    let area = outline.bounding_box();
+    assert!(near(area, Rect::new(100.0, 100.0, 180.0, 260.0), 2.5), "{area:?}");
+}
+
 /// Crop Marks draw an Intertwine group with its shadow, and it is measured with its shadow. The marks
 /// count only in an image, as for any other object: outside one they are around the measured art.
 #[test]

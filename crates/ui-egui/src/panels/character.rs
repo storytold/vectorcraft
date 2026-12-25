@@ -1181,7 +1181,7 @@ fn lay_out_in_fonts_now(app: &mut VectorcraftApp) -> Result<(), &'static str> {
         Ok(())
     } else {
         let (_, warning) = app.session.poll_fonts_with_warning();
-        Err(warning.unwrap_or("The selected characters moved to another frame when the fonts changed. Select them again."))
+        Err(warning.unwrap_or(vectorcraft_engine::FONT_REFLOW_SELECTION_WARNING))
     }
 }
 

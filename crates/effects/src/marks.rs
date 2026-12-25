@@ -44,6 +44,16 @@ pub fn without_outer_crop_marks(n: &Node) -> Node {
     object
 }
 
+/// `solids`, the art that the 3D effect of an object builds, without its visible Crop Marks effects:
+/// an object with a 3D effect has its marks around itself ([`crop_marks_art`]), wherever they are
+/// listed, and the copies of its solids carry none.
+pub(crate) fn solids_without_marks(mut solids: Node) -> Node {
+    if has_crop_marks(&solids) {
+        solids.appearance.effects.retain(|e| !draws_marks(e));
+    }
+    solids
+}
+
 /// The last visible Crop Marks effect among the [`crate::outer_effects`] of `n`: its index in the
 /// effects of `n`, and the index the outer effects start at.
 fn outer_marks(n: &Node) -> Option<(usize, usize)> {
