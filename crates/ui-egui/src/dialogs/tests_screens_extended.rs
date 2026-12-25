@@ -130,6 +130,7 @@ fn a_closed_more_options_names_the_choices_still_in_use() {
     panel.frame();
     let shown = line(&panel).expect("a line for the closed controls");
     assert!(shown.contains("By Artboard or Item") && shown.contains("50"), "{shown}");
+    assert!(panel.take_said().iter().any(|said| said.contains(&shown)), "the choices are announced as the controls close");
     set(&panel, "name", json!("<name>"));
     panel.frame();
     let shown = line(&panel).expect("a line for the folders");

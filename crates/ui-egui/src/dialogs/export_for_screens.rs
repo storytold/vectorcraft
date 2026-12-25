@@ -40,8 +40,8 @@ use craft::theme::Srgba;
 use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::choice::{Checkbox, Radio, RadioGroup, Segmented};
 use craft::ui::contract::{
-    Bind, CollectionEvent, ColumnSpec, Entry, LeastWidth, Pad, Props as _, Show as _, ShowCollection as _, ShowContainer as _, SpaceAction,
-    SweepApply, SweepStep, ToggleColumn,
+    Bind, CollectionEvent, ColumnSpec, Entry, LeastWidth, Pad, Politeness, Props as _, Show as _, ShowCollection as _, ShowContainer as _,
+    SpaceAction, SweepApply, SweepStep, ToggleColumn, announce,
 };
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, DrawnColors, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::{Shade, Text};
@@ -284,6 +284,7 @@ pub fn open(app: &mut VectorcraftApp) {
         example_time: None,
         example_computed_at: None,
         example_changed: false,
+        in_use: None,
         #[cfg(test)]
         example_computations: 0,
     };
@@ -763,6 +764,8 @@ pub(crate) struct ExportForScreensDialog {
     example_computed_at: Option<f64>,
     /// The example changed since the last pass, for the next pass to announce.
     example_changed: bool,
+    /// The line of the closed More Options' choices that the last pass showed, announced when it changes.
+    in_use: Option<String>,
     #[cfg(test)]
     pub(super) example_computations: usize,
 }
@@ -1476,11 +1479,14 @@ impl StackDialog for ExportForScreensDialog {
                 }
                 Text::new(status.clone()).shade(Shade::Muted).show(ui);
             });
-            if !self.extended
-                && let Some(line) = screen_extended::choices_in_use(fields)
-            {
-                Text::new(line).shade(Shade::Muted).show(ui);
+            let in_use = if self.extended { None } else { screen_extended::choices_in_use(fields) };
+            if let Some(line) = &in_use {
+                if self.in_use != in_use {
+                    announce(ui.ctx(), line.clone(), Politeness::Polite);
+                }
+                Text::new(line.clone()).shade(Shade::Muted).show(ui);
             }
+            self.in_use = in_use;
             selection_params(doc.as_deref(), fields).is_ok()
         });
         self.fields = fields;
