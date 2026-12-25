@@ -155,7 +155,7 @@ proptest! {
             3 => Just(vec![]),
             1 => prop::collection::vec((any::<bool>(), any::<prop::sample::Index>(), any::<u8>()), 1..4),
         ],
-        pictures in prop_oneof![1 => Just(vec![]), 3 => arb_doc_picture()],
+        (pictures, drawing) in (prop_oneof![1 => Just(vec![]), 3 => arb_doc_picture()], prop::option::of(arb_doc_drawing())),
         name in prop::sample::select(vec!["fuzz.doc", "fuzz.bin"]),
     ) {
         vectorcraft_text::FontDb::global().set_system_fallback(false);
@@ -163,6 +163,9 @@ proptest! {
         let (mut wd, mut table) = word97((&text, compressed, prm), &prcs, &chpx, istd, &papx, &stsh, &ffn);
         if let Some(boxes) = &boxes {
             boxes.add(&mut wd, &mut table, text.encode_utf16().count());
+        }
+        if let Some(drawing) = &drawing {
+            drawing.add(&mut wd, &mut table, &text, boxes.is_none());
         }
         // Before the notes, which take their characters from what is left of the main text.
         if let Some(headers) = &headers {
@@ -939,47 +942,126 @@ fn bmp() -> Vec<u8> {
     out
 }
 
-/// A `Data` stream of one picture: a shape with properties in and out of range and files whose
-/// headers and compression say what their bytes are or not, some bytes of it changed.
-fn arb_doc_picture() -> impl Strategy<Value = Vec<u8>> {
-    let record = |instance: u16, kind: u16, body: &[u8]| {
-        [&(instance << 4).to_le_bytes()[..], &kind.to_le_bytes(), &(body.len() as u32).to_le_bytes(), body].concat()
-    };
-    let property = (
+/// A record of a Word 97-2003 document's drawings: its instance, type and body.
+fn drawing_record(instance: u16, kind: u16, body: &[u8]) -> Vec<u8> {
+    [&(instance << 4).to_le_bytes()[..], &kind.to_le_bytes(), &(body.len() as u32).to_le_bytes(), body].concat()
+}
+
+/// A property of a shape and its value, in or out of range.
+fn arb_doc_property() -> impl Strategy<Value = (u16, i32)> {
+    (
         prop::sample::select(vec![0x4104u16, 0x4104, 0x4104, 0x0004, 0x0100, 0x0101, 0x0102, 0x0103, 0x0106, 0x03BF, 0x4186, 0x410F]),
         prop::sample::select(vec![0, 1, 0x4000, 0x1_0000, 0x5A_0000, -0x8000, 0x2_0002, i32::MAX, i32::MIN]),
-    );
-    let file = (prop::sample::select(vec![0xF01Au16, 0xF01B, 0xF01C, 0xF01D, 0xF01E, 0xF01F, 0xF029]), any::<bool>(), 0u8..4).prop_map(
-        move |(kind, two, form)| {
-            let ids = vec![0; if two { 32 } else { 16 }];
-            let image = bmp();
-            let body = if kind > 0xF01C {
-                // A tag, then an image with or without its file header.
-                [&[0xFF][..], if form == 0 { &image[..] } else { &image[14..] }].concat()
-            } else {
-                let mut packed = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::fast());
-                std::io::Write::write_all(&mut packed, &image).unwrap();
-                let packed = if form == 0 { image.clone() } else { packed.finish().unwrap() };
-                let (size, compression) = [(78u32, 0xFE), (78, 0), (77, 0), (u32::MAX, 0)][usize::from(form)];
-                [&size.to_le_bytes()[..], &[0; 24], &(packed.len() as u32).to_le_bytes(), &[compression, 0xFE], &packed].concat()
-            };
-            let blip = record(u16::from(two), kind, &[ids, body].concat());
-            // Half of them inside an FBSE.
-            if form % 2 == 0 { blip } else { record(0, 0xF007, &[&[0; 36][..], &blip].concat()) }
-        },
-    );
+    )
+}
+
+/// A picture's file whose headers and compression say what its bytes are or not.
+fn arb_doc_file() -> impl Strategy<Value = Vec<u8>> {
+    let kind = prop::sample::select(vec![0xF01Au16, 0xF01B, 0xF01C, 0xF01D, 0xF01E, 0xF01F, 0xF029]);
+    (kind, any::<bool>(), 0u8..4).prop_map(|(kind, two, form)| {
+        let ids = vec![0; if two { 32 } else { 16 }];
+        let image = bmp();
+        let body = if kind > 0xF01C {
+            // A tag, then an image with or without its file header.
+            [&[0xFF][..], if form == 0 { &image[..] } else { &image[14..] }].concat()
+        } else {
+            let mut packed = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::fast());
+            std::io::Write::write_all(&mut packed, &image).unwrap();
+            let packed = if form == 0 { image.clone() } else { packed.finish().unwrap() };
+            let (size, compression) = [(78u32, 0xFE), (78, 0), (77, 0), (u32::MAX, 0)][usize::from(form)];
+            [&size.to_le_bytes()[..], &[0; 24], &(packed.len() as u32).to_le_bytes(), &[compression, 0xFE], &packed].concat()
+        };
+        let blip = drawing_record(u16::from(two), kind, &[ids, body].concat());
+        // Half of them inside an FBSE.
+        if form % 2 == 0 { blip } else { drawing_record(0, 0xF007, &[&[0; 36][..], &blip].concat()) }
+    })
+}
+
+/// The shape with the identifier `id`, the flags `flags` and `properties`, and a file it holds itself.
+fn doc_shape(id: u32, flags: u8, properties: &[(u16, i32)], held: Option<&[u8]>) -> Vec<u8> {
+    let held_property = held.map(|file| (0xC104u16, file.len() as i32));
+    let all = properties.iter().copied().chain(held_property);
+    let entries: Vec<u8> = all.flat_map(|(id, op)| [&id.to_le_bytes()[..], &op.to_le_bytes()].concat()).collect();
+    let table = [&entries[..], held.unwrap_or_default()].concat();
+    let shape = drawing_record(75, 0xF00A, &[id, u32::from(flags)].map(u32::to_le_bytes).concat());
+    drawing_record(0, 0xF004, &[shape, drawing_record((entries.len() / 6) as u16, 0xF00B, &table)].concat())
+}
+
+/// The drawing of a [`word97`] document's main text.
+#[derive(Debug)]
+struct DocDrawing {
+    /// The BLIP store's files, before one that is in the WordDocument stream.
+    store: Vec<Vec<u8>>,
+    delayed: Vec<u8>,
+    shapes: Vec<Vec<u8>>,
+    /// Bytes of it that are changed.
+    changes: Vec<(prop::sample::Index, u8)>,
+}
+
+impl DocDrawing {
+    /// Writes it into the streams of a document whose text is `text`, and a shape for each anchor of
+    /// the text if `anchors`.
+    fn add(&self, wd: &mut Vec<u8>, table: &mut Vec<u8>, text: &str, anchors: bool) {
+        let place = wd.len() as u32;
+        wd.extend(&self.delayed);
+        let delayed = drawing_record(0, 0xF007, &[&[0; 28][..], &place.to_le_bytes(), &[0; 4]].concat());
+        let store = drawing_record(0, 0xF001, &[self.store.concat(), delayed].concat());
+        let shapes = drawing_record(0, 0xF002, &drawing_record(0, 0xF003, &self.shapes.concat()));
+        // The headers and footers and the main text have the same shapes.
+        let mut content = [&drawing_record(0, 0xF000, &store)[..], &[1], &shapes, &[0], &shapes].concat();
+        for (at, byte) in &self.changes {
+            let at = at.index(content.len());
+            content[at] = *byte;
+        }
+        let mut parts = vec![(50, content)];
+        if anchors {
+            let places: Vec<u32> = (0u32..).zip(text.chars()).filter(|(_, c)| *c == '\u{8}').map(|(at, _)| at).collect();
+            let last = text.chars().count() as u32;
+            let mut spa: Vec<u8> = places.iter().copied().chain([last]).flat_map(u32::to_le_bytes).collect();
+            for (shape, _) in (0u32..4).cycle().zip(&places) {
+                spa.extend([shape, 0, 0, 1440, 720].map(u32::to_le_bytes).concat());
+                spa.extend([0; 6]);
+            }
+            parts.push((40, spa));
+        }
+        for (index, part) in parts {
+            let pair = [table.len() as u32, part.len() as u32].map(u32::to_le_bytes).concat();
+            wd[154 + 8 * index..162 + 8 * index].copy_from_slice(&pair);
+            table.extend(part);
+        }
+    }
+}
+
+/// A drawing whose shapes, in groups or not, show files of the store, of their own or none.
+fn arb_doc_drawing() -> impl Strategy<Value = DocDrawing> {
+    let properties = prop::collection::vec(arb_doc_property(), 0..5);
+    let held = prop::option::weighted(0.2, arb_doc_file());
+    let shape = (0u32..4, any::<u8>(), properties, held, prop::bool::weighted(0.2)).prop_map(|(id, flags, properties, held, group)| {
+        let shape = doc_shape(id, flags, &properties, held.as_deref());
+        if group { drawing_record(0, 0xF003, &shape) } else { shape }
+    });
+    (
+        prop::collection::vec(arb_doc_file(), 0..3),
+        arb_doc_file(),
+        prop::collection::vec(shape, 1..6),
+        prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..3),
+    )
+        .prop_map(|(store, delayed, shapes, changes)| DocDrawing { store, delayed, shapes, changes })
+}
+
+/// A `Data` stream of one picture: a shape with properties in and out of range and files of
+/// [`arb_doc_file`], some bytes of it changed.
+fn arb_doc_picture() -> impl Strategy<Value = Vec<u8>> {
     (
         prop::sample::select(vec![0x64u16, 0x64, 0x66, 8]),
         any::<[i16; 4]>(),
         any::<u8>(),
-        prop::collection::vec(property, 0..6),
-        prop::collection::vec(file, 0..3),
+        prop::collection::vec(arb_doc_property(), 0..6),
+        prop::collection::vec(arb_doc_file(), 0..3),
         prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..3),
     )
-        .prop_map(move |(mm, sizes, flags, properties, files, changes)| {
-            let entries: Vec<u8> = properties.iter().flat_map(|(id, op)| [&id.to_le_bytes()[..], &op.to_le_bytes()].concat()).collect();
-            let shape = record(75, 0xF00A, &[0, 4, 0, 0, flags, 0, 0, 0]);
-            let shape = record(0, 0xF004, &[shape, record(properties.len() as u16, 0xF00B, &entries)].concat());
+        .prop_map(|(mm, sizes, flags, properties, files, changes)| {
+            let shape = doc_shape(1024, flags, &properties, None);
             let name = if mm == 0x66 { b"\x05a.png".to_vec() } else { vec![] };
             let rest = [name, shape, files.concat()].concat();
             let mut data = (0x44 + rest.len() as u32).to_le_bytes().to_vec();

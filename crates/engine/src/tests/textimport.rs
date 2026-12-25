@@ -1258,6 +1258,13 @@ struct Word97 {
     header_box_cps: Vec<u32>,
     header_boxes: Vec<(u16, u32)>,
     header_anchors: Vec<(u32, u32)>,
+    /// The rectangle of each of `anchors` and then of `header_anchors`, in twips: its left, top, right
+    /// and bottom. Zeros past the end.
+    rects: Vec<[i32; 4]>,
+    /// The OfficeArtContent, which holds the shapes of the anchors; empty: there is none.
+    drawing: Vec<u8>,
+    /// Bytes the WordDocument stream holds from its byte 900 on.
+    delayed: Vec<u8>,
     /// Characters `ccpText` gives beyond the pieces.
     ccp_extra: u32,
     /// A Clx to write instead of the pieces'.
@@ -1323,13 +1330,15 @@ impl Word97 {
             (index, part)
         });
         let none = vec![];
-        let anchors = [(40, &self.anchors, ccp_text, &self.anchors_tail), (41, &self.header_anchors, self.stories[1], &none)];
-        let anchors = anchors.into_iter().filter(|(_, anchors, _, tail)| !anchors.is_empty() || !tail.is_empty());
-        let anchors = anchors.map(|(index, anchors, end, tail)| {
+        // The place in `rects` of the first rectangle of each list is last.
+        let anchors = [(40, &self.anchors, ccp_text, &self.anchors_tail, 0), (41, &self.header_anchors, self.stories[1], &none, self.anchors.len())];
+        let anchors = anchors.into_iter().filter(|(_, anchors, _, tail, _)| !anchors.is_empty() || !tail.is_empty());
+        let anchors = anchors.map(|(index, anchors, end, tail, rects)| {
             let last = (!anchors.is_empty()).then_some(end);
             let mut part: Vec<u8> = anchors.iter().map(|a| a.0).chain(last).flat_map(u32::to_le_bytes).collect();
-            for (_, shape) in anchors {
-                part.extend([&shape.to_le_bytes()[..], &[0; 22]].concat());
+            for (i, (_, shape)) in anchors.iter().enumerate() {
+                let rect = self.rects.get(rects + i).copied().unwrap_or_default().map(i32::to_le_bytes).concat();
+                part.extend([&shape.to_le_bytes()[..], &rect, &[0; 6]].concat());
             }
             part.extend(tail);
             (index, part)
@@ -1373,6 +1382,7 @@ impl Word97 {
 
     fn build(&self) -> Vec<u8> {
         let mut wd = vec![0u8; 900];
+        wd.extend(&self.delayed);
         let mut stored = vec![0u32; self.pieces.len()];
         for (i, (text, compressed)) in self.pieces.iter().enumerate().rev() {
             stored[i] = wd.len() as u32;
@@ -1485,6 +1495,10 @@ impl Word97 {
         for (index, part) in lists.into_iter().flatten() {
             pairs[index] = (table.len() as u32, part.len() as u32);
             table.extend(part);
+        }
+        if !self.drawing.is_empty() {
+            pairs[50] = (table.len() as u32, self.drawing.len() as u32);
+            table.extend(&self.drawing);
         }
         let mut put = |at: usize, bytes: &[u8]| wd[at..at + bytes.len()].copy_from_slice(bytes);
         let flags = self.flags | if self.zero_table { 0 } else { 0x0200 };
@@ -1984,8 +1998,8 @@ fn a_doc_text_box_takes_its_first_anchor_and_none_from_a_damaged_list_of_anchors
     let hidden = "the Word document's text boxes anchored in hidden or deleted text or in a field's instructions were left out";
     assert_eq!(place(&doc(vec![(1, 2), (3, 1)], vec![])), ("ab\nq".into(), json!([after, hidden])));
     // With a byte too many, the same list gives no anchors: both text boxes place, in the order they
-    // are listed, and the shown anchor counts as a picture.
-    let pictures = "the Word document's floating pictures and drawn shapes were left out";
+    // are listed, and the shown anchor counts as that of a shape that can't be read.
+    let pictures = "the Word document's floating pictures and shapes that can't be read were left out";
     let unread = "the Word document's text boxes whose anchors can't be read were placed, hidden or deleted ones included";
     assert_eq!(place(&doc(vec![(1, 2), (3, 1)], vec![0])), ("ab\np\nq".into(), json!([pictures, after, unread])));
     // No list at all does the same.
@@ -2179,7 +2193,7 @@ fn a_doc_text_box_whose_anchor_cant_be_read_is_warned_about_before_the_notes() {
         boxes: vec![(0, 1), (1, 0)],
         ..Word97::default()
     };
-    let pictures = "the Word document's floating pictures and drawn shapes were left out";
+    let pictures = "the Word document's floating pictures and shapes that can't be read were left out";
     let footnotes = "the Word document's footnotes were placed after its text, numbered from 1";
     let endnotes = "the Word document's endnotes were placed after its text, numbered from i";
     let warnings = json!([
@@ -2521,7 +2535,7 @@ fn text_boxes_of_doc_headers_place_after_them_in_the_order_of_their_anchors() {
     let mut s = session();
     let shown = "the Word document's text boxes were placed after its text";
     let hidden = "the Word document's text boxes anchored in hidden or deleted text or in a field's instructions were left out";
-    let pictures = "the Word document's floating pictures and drawn shapes were left out";
+    let pictures = "the Word document's floating pictures and shapes that can't be read were left out";
     let doc = || {
         // In the header document, the odd page header is 5 to 8 with an anchor at 6, the footer 9 to
         // 14 with anchors at 10 and, in hidden text, 12, and the first page's header 15 to 18 with
