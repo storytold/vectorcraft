@@ -3317,21 +3317,14 @@ mod tests {
         );
     }
 
-    /// Without the memory for its inks, a CMYK image gives no color, nor does the art below it: a
-    /// click says so, in the Eyedropper and in the Live Paint Bucket's Alt pick, and an armed pick
-    /// stays armed for the next click.
-    #[test]
-    fn a_cmyk_image_without_the_memory_for_its_inks_samples_nothing() {
-        use vectorcraft_doc::ImageObject;
-        use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    /// [`doc_with_rect`] with a CMYK image of two pixels, 100 pt each, over it: `ink`, then K100. The
+    /// rectangle's id, then the image's.
+    fn doc_with_cmyk_image(ink: [u8; 4]) -> (vectorcraft_doc::Document, vectorcraft_doc::NodeId, vectorcraft_doc::NodeId) {
         let (mut d, rect) = doc_with_rect();
-        let l = d.layers[0].id;
-        // The image lies over the rectangle, but not over the outer half of its stroke.
-        let below = Point::new(150.0, 150.0);
-        let beside = Point::new(99.75, 150.0);
-        let inks = Inks::new(2, 1, vec![26, 51, 77, 102, 0, 0, 0, 255]).unwrap();
+        let layer = Some(d.layers[0].id);
+        let inks = vectorcraft_doc::cmyk::Inks::new(2, 1, [ink, [0, 0, 0, 255]].concat()).unwrap();
         d.images.insert("ink".into(), ImageBlob::cmyk_tiff(&inks).unwrap());
-        let im = ImageObject {
+        let im = vectorcraft_doc::ImageObject {
             key: "ink".into(),
             width: 2,
             height: 1,
@@ -3341,7 +3334,22 @@ mod tests {
             pixels: None,
         };
         let id = d.alloc_id();
-        d.insert(Some(l), usize::MAX, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+        d.insert(layer, usize::MAX, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+        (d, rect, id)
+    }
+
+    /// Without the memory for its inks, a CMYK image gives no color, nor does the art below it: a
+    /// click says so, in the Eyedropper and in the Live Paint Bucket's Alt pick, and an armed pick
+    /// stays armed for the next click.
+    #[test]
+    fn a_cmyk_image_without_the_memory_for_its_inks_samples_nothing() {
+        use vectorcraft_doc::cmyk::with_image_room;
+        // The inks of the last image sampled are kept, and sampling them again takes no memory: each
+        // image is one that nothing has sampled.
+        let (d, rect, id) = doc_with_cmyk_image([26, 51, 77, 103]);
+        // The image lies over the rectangle, but not over the outer half of its stroke.
+        let below = Point::new(150.0, 150.0);
+        let beside = Point::new(99.75, 150.0);
         let (s, p) = (Selection::default(), paint());
         let cx = cx(&d, &s, &p);
         assert_eq!(sample_source(&cx, below).map(|(id, _)| id), Some(id));
@@ -3350,7 +3358,7 @@ mod tests {
         assert!(matches!(sampled, PointSample::Color(_, source) if source == rect), "the image isn't at the point: {sampled:?}");
         let click = PointerEvent::new(PointerKind::Down, below.x, below.y);
         let refused = vec![Action::Status(NO_MEMORY.into())];
-        let color = color_json(&Color::cmyk(26.0 / 255.0, 51.0 / 255.0, 77.0 / 255.0, 102.0 / 255.0));
+        let color = |k: u8| color_json(&Color::cmyk(26.0 / 255.0, 51.0 / 255.0, 77.0 / 255.0, f32::from(k) / 255.0));
 
         let mut tool = EyedropperTool::default();
         assert_eq!(with_image_room(7, || tool.pointer(&cx, &click)), refused);
@@ -3359,14 +3367,16 @@ mod tests {
         assert_eq!(with_image_room(7, || tool.pointer(&cx, &click)), refused);
         assert_eq!(tool.options()["brushKeyColor"], true, "the pick stays armed");
         let picked = with_image_room(8, || tool.pointer(&cx, &click));
-        assert_eq!(picked.first(), Some(&Action::Dialog("brushKeyColor".into(), json!({ "color": color }))));
+        assert_eq!(picked.first(), Some(&Action::Dialog("brushKeyColor".into(), json!({ "color": color(103) }))));
 
-        for shift in [false, true] {
+        for (shift, k) in [(false, 104), (true, 105)] {
+            let (d, ..) = doc_with_cmyk_image([26, 51, 77, k]);
+            let cx = self::cx(&d, &s, &p);
             let alt = click.with_mods(Mods { alt: true, shift, ..Default::default() });
             let mut bucket = crate::builder::LivePaintBucketTool::default();
             assert_eq!(with_image_room(7, || bucket.pointer(&cx, &alt)), refused, "shift: {shift}");
             let sampled = with_image_room(8, || bucket.pointer(&cx, &alt));
-            assert!(matches!(&sampled[..], [Action::Exec(cmd, params)] if cmd == "paint.sampleColor" && params["color"] == color), "{sampled:?}");
+            assert!(matches!(&sampled[..], [Action::Exec(cmd, params)] if cmd == "paint.sampleColor" && params["color"] == color(k)), "{sampled:?}");
         }
     }
 
@@ -3374,24 +3384,12 @@ mod tests {
     /// CMYK image there isn't the memory to read. Where the file paints nothing, the image refuses.
     #[test]
     fn a_placed_file_is_read_before_the_cmyk_image_below_it_refuses() {
-        use vectorcraft_doc::ImageObject;
-        use vectorcraft_doc::cmyk::{Inks, with_image_room};
+        use vectorcraft_doc::cmyk::with_image_room;
         let blue = Color::rgb8(0, 0, 255);
         for (key, art) in [("over-cmyk-page", Some(blue)), ("over-cmyk-empty-page", None)] {
-            let (mut d, _) = doc_with_rect();
+            // An image that no other test samples, so that its inks are never kept.
+            let (mut d, ..) = doc_with_cmyk_image([26, 51, 77, 106]);
             let layer = Some(d.layers[0].id);
-            d.images.insert("ink".into(), ImageBlob::cmyk_tiff(&Inks::new(2, 1, vec![26, 51, 77, 102, 0, 0, 0, 255]).unwrap()).unwrap());
-            let im = ImageObject {
-                key: "ink".into(),
-                width: 2,
-                height: 1,
-                xf: Affine::translate((100.0, 100.0)) * Affine::scale(100.0),
-                link: None,
-                placement: Default::default(),
-                pixels: None,
-            };
-            let id = d.alloc_id();
-            d.insert(layer, usize::MAX, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
             let mut page = test_page(key);
             page.xf = Affine::translate((140.0, 140.0));
             let mut blob = test_page_art(&page, art);

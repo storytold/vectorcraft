@@ -6954,14 +6954,19 @@ fn cmyk_images_without_the_memory_for_their_inks_are_written_in_rgb_with_a_warni
     let inks = Inks::new(2, 1, vec![255, 0, 0, 0, 0, 255, 0, 0]).unwrap();
     let im = image_node(&mut doc, ImageBlob::cmyk_tiff(&inks).unwrap(), (2, 1), Affine::scale(10.0), None);
     doc.insert(Some(layer), usize::MAX, im).unwrap();
+    // The warnings, the color space and the samples of one save.
     let written = |room| {
-        with_image_room(room, || {
-            let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
-            (warnings, program_shown(&doc).contains("/DeviceCMYK XN\n"))
-        })
+        let out = with_image_room(room, || export_ai_editing(&doc, &opts())).unwrap();
+        let after = |from: usize, what: &[u8]| out.program[from..].windows(what.len()).position(|w| w == what).map(|i| from + i + what.len());
+        let raster = after(0, b"() 1 XG\r\n").unwrap();
+        let space = out.program[raster..].split(|b| *b == b'\r').next().unwrap();
+        let samples = after(raster, b"\r\nXI\r\n").unwrap();
+        let end = after(samples, b"%%EndData").unwrap() - b"%%EndData".len();
+        (out.warnings, String::from_utf8(space.to_vec()).unwrap(), out.program[samples..end].to_vec())
     };
-    assert_eq!(written(7), (vec![writer::IMAGE_INKS.to_string()], false));
-    assert_eq!(written(8), (vec![], true));
+    // Cyan and magenta: each pixel lacks the red or the green light its ink takes.
+    assert_eq!(written(7), (vec![writer::IMAGE_INKS.to_string()], "/DeviceRGB XN".into(), vec![0, 255, 255, 255, 0, 255]));
+    assert_eq!(written(8), (vec![], "/DeviceCMYK XN".into(), inks.data.clone()));
 }
 
 // ---------- type ----------
