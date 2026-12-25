@@ -4406,6 +4406,25 @@ fn a_tip_reads_the_wheel_only_with_a_value_on_stylus_wheel() {
     assert!(t.reads_wheel(&cx), "the Blob Brush's size on Stylus Wheel");
 }
 
+#[test]
+fn a_tip_reads_the_pen_only_with_a_value_that_varies_with_it() {
+    assert!(GestureTool::new("paintbrush").reads_pen(), "its strokes record the pen");
+    for id in ["pencil", "blobBrush", "eraser"] {
+        assert!(!GestureTool::new(id).reads_pen(), "{id} at its defaults");
+    }
+    let mut t = GestureTool::new("eraser");
+    t.set_option("angleMode", &json!("tilt"));
+    assert!(!t.reads_pen(), "Tilt with no Variation");
+    t.set_option("angleVariation", &json!(20));
+    assert!(t.reads_pen(), "the Eraser's angle on Tilt");
+    t.set_option("angleMode", &json!("random"));
+    assert!(!t.reads_pen(), "Random takes nothing from the pen");
+    let mut t = GestureTool::new("blobBrush");
+    t.set_option("sizeMode", &json!("pressure"));
+    t.set_option("sizeVariation", &json!(4));
+    assert!(t.reads_pen(), "the Blob Brush's size on Pressure");
+}
+
 /// The pressure message a release gives, if any.
 fn pressure_message(acts: &[Action]) -> Option<&Action> {
     acts.iter().find(|a| matches!(a, Action::Status(m) | Action::ClearStatus(m) if m == crate::draw2::NO_PEN_PRESSURE))

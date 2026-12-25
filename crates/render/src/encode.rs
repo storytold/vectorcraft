@@ -71,8 +71,8 @@ pub struct RasterExportOptions {
     /// Appearance of Black › Printing / Exporting › Output All Blacks as Rich Black: pure CMYK
     /// black (K alone at 100%) becomes RGB black in RGB raster exports (document values unchanged).
     pub rich_black: bool,
-    /// JPEG, TIFF and WebP: an XMP packet to store in the file, at most [`jpeg::MAX_XMP`] bytes in a
-    /// JPEG. The other formats leave it out.
+    /// JPEG, TIFF, WebP and PSD: an XMP packet to store in the file, at most [`jpeg::MAX_XMP`] bytes
+    /// in a JPEG. The other formats leave it out.
     pub xmp: Option<String>,
 }
 
@@ -148,7 +148,7 @@ impl RasterExportOptions {
             RasterFormat::Tiff => tiff::encode(img, self.ppi, self.xmp.as_deref(), &self.tiff),
             RasterFormat::Bmp => bmp::encode(&img.to_straight(), img.width, img.height, self.ppi, &self.bmp, &self.palette),
             RasterFormat::Tga => tga::encode(&img.to_straight(), img.width, img.height, &self.tga),
-            RasterFormat::Psd => psd::encode(img, self.ppi, &self.psd),
+            RasterFormat::Psd => psd::encode(img, self.ppi, self.xmp.as_deref(), &self.psd),
         }
     }
 
@@ -337,6 +337,7 @@ impl crate::Renderer {
 }
 
 fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
+    let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
     let drawn = doc.with_open_fills_hidden();
     let doc: &Document = &drawn;
     // Art flush with an edge from outside can overlap it by a rounding error (#1295).
@@ -704,6 +705,7 @@ fn piece_bounds(c: &Node, keep: &mut dyn FnMut(Rect) -> Option<Rect>, measure: &
 /// except in a group or layer with effects of its own that keep all its members (`without_undrawn`
 /// lists them). Symbol instances are measured by their art in `symbols`.
 pub fn drawn_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
     drawn_bounds_with(symbols, n, None, None)
 }
 

@@ -90,9 +90,9 @@ pub use distort::{forget_reference_maps, has_reference_maps, keep_reference_maps
 pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};
 pub use group::{
     OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,
-    compound_shape_area, compound_shape_art, draws_effects, evaluate_container, evaluate_container_rows, has_container_appearance, has_pathfinder,
-    is_pathfinder, member_leaves, member_shapes, paints, paints_when_shown, pathfinder_children, pinned_container_appearance, shape_art, takes_part,
-    takes_pathfinder_options, within_budget as pathfinder_within_budget,
+    compound_shape_area, compound_shape_art, cuts_members, draws_effects, evaluate_container, evaluate_container_rows, has_container_appearance,
+    has_pathfinder, is_pathfinder, member_leaves, member_shapes, paints, paints_when_shown, pathfinder_children, pinned_container_appearance,
+    shape_art, takes_part, takes_pathfinder_options, within_budget as pathfinder_within_budget,
 };
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
@@ -113,13 +113,13 @@ pub use raster::{
 };
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, clip_region_path,
-    clipping_text_outline, clipping_text_runs, clipping_type_art, drawn_outer_effects, expand_outlined, follows_image_pixels, geometry_makes_copies,
-    gives_image_shape, has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry, has_painted_effects,
-    has_transform_art, has_transform_copies, has_transform_options, image_paint, instance_as_art, needs_outline, outer_effects, outline_art,
-    outline_text, outline_text_with_complete_graphics, outline_text_with_graphics, outline_text_with_inlines, outline_text_with_instances,
-    paint_type_piece, project_leaves, project_leaves_reserving, reshape, reshape_type_checked, reshape_type_with_inline_art_checked,
-    reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip, try_separate_type_clip, try_separate_type_clip_reserving,
-    unmark_inlines,
+    clipping_text_outline, clipping_text_runs, clipping_type_art, copies_carry_raster, drawn_outer_effects, expand_outlined, follows_image_pixels,
+    geometry_makes_copies, gives_image_shape, has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry,
+    has_painted_effects, has_transform_art, has_transform_copies, has_transform_options, image_paint, instance_as_art, needs_outline, outer_effects,
+    outline_art, outline_text, outline_text_with_complete_graphics, outline_text_with_graphics, outline_text_with_inlines,
+    outline_text_with_instances, paint_type_piece, project_leaves, project_leaves_reserving, reshape, reshape_type_checked,
+    reshape_type_with_inline_art_checked, reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip, try_separate_type_clip,
+    try_separate_type_clip_reserving, unmark_inlines,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,
@@ -147,11 +147,13 @@ pub use solids::{
 pub use stylize::{ScribbleSetting, scribble_setting_id, scribble_settings};
 pub use svg_filter::SVG_FILTER;
 pub use trap::TRAP;
-pub use type_reach::{ProjectedBounds, glyphs_box, past_box, placed_type_reach, type_reach_past, type_reach_within};
+pub use type_reach::{
+    ProjectedBounds, clipping_type, glyphs_box, has_bars, past_box, placed_type_reach, type_reach_past, type_reach_within, without_bars,
+};
 pub use util::flag;
 pub use vectorcraft_three_d::PlanarFace;
 pub use vectorcraft_three_d::{BevelProfile, Mesh, MeshPart};
-pub use warp::{WARP_NET, WarpNet, WarpStyle, map_version, warp_point, warp_version};
+pub use warp::{WARP_NET, WarpNet, WarpStyle, bends as warp_bends, map_version, warp_point, warp_version};
 
 mod catalog;
 mod geometry;
