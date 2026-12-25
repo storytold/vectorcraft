@@ -1271,13 +1271,14 @@ impl StagedArt {
         self.places.iter().map(|x| x.transform_rect_bbox(b)).reduce(|a, r| a.union(r))
     }
 
-    /// [`Self::bounds`] of the art moved by `m`.
+    /// [`Self::bounds`] of the art and its places moved by `m`, an invertible map.
     fn bounds_moved(&self, m: Affine) -> Option<Rect> {
+        let b = self.path.transformed(m).bounds()?;
         match &self.places[..] {
-            [_] => self.path.transformed(m).bounds(),
+            [_] => Some(b),
             places => {
-                let b = self.path.bounds()?;
-                places.iter().map(|x| (m * *x).transform_rect_bbox(b)).reduce(|a, r| a.union(r))
+                let back = m.inverse();
+                places.iter().map(|x| (m * *x * back).transform_rect_bbox(b)).reduce(|a, r| a.union(r))
             }
         }
     }

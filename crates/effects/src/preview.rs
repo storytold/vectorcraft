@@ -2137,11 +2137,18 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if let Some(art) = crop_marks_art(n) {
             return self.raster_extent(&art);
         }
+        if let Some(group) = self.placed_group(n) {
+            if !self.in_symbol_art.get() {
+                return self.member_extent(&group);
+            }
+            // As in [`Self::leaf_reach`], the raster effects count with their farthest reach on every
+            // side of the placed images.
+            let b = self.raster_extent(&group)?;
+            let reach = farthest_side(self.grown_extent(b, &raster_effects_of(outer_effects(&group), n.id.0)), b);
+            return Some(b.inflate(reach, reach));
+        }
         if leaves_out_raster(n) {
             return self.raster_extent(n);
-        }
-        if let Some(group) = self.placed_group(n) {
-            return self.member_extent(&group);
         }
         if let Some(stage) = self.raster_stage(n) {
             let b = self.member_extent(&stage.node)?;

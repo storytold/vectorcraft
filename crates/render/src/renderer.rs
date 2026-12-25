@@ -773,7 +773,7 @@ impl Renderer {
             self.fx_stages.retain(|_, e| recent(e.3));
         }
         if self.fx_reach.len() > 256 {
-            self.fx_reach.retain(|_, e| g - e.stamp <= 3);
+            self.fx_reach.retain(|_, e| recent(e.stamp));
         }
         if self.bilevel.len() > 1024 {
             self.bilevel.retain(|_, e| recent(e.1));

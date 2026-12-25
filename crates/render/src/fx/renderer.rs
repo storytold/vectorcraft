@@ -35,14 +35,6 @@ thread_local! {
 /// at `k << PLACEMENT_SLOT_SHIFT`, past those of its effects and of its fills and strokes.
 const PLACEMENT_SLOT_SHIFT: u32 = 20;
 
-/// Blend object `a` as the group of its steps, the live objects in them kept as the canvas draws
-/// them, when it can knock them out and that shows. `None` for any other object, and under a
-/// Pathfinder effect, which joins the steps.
-fn knockout_steps(doc: &vectorcraft_doc::Document, a: &Node) -> Option<Node> {
-    let may = matches!(a.kind, NodeKind::Blend { .. }) && a.knockout != vectorcraft_doc::Knockout::Off && !effects::has_pathfinder(a);
-    may.then(|| effects::expanded_live_group_for_drawing(Some(doc), a)).filter(vectorcraft_doc::blend::knockout_shows)
-}
-
 /// The outline of the images in a group of placed images ([`Renderer::placed_reach`]).
 pub(super) type PlacedOutline = Option<Arc<(BezPath, FillRule)>>;
 
@@ -58,6 +50,14 @@ struct GroupImages {
 /// Placements inside one another count through ([`Renderer::draw_staged`]), and each one has slots
 /// of its own where a `usize` has 32 bits.
 const _: () = assert!(effects::MAX_IMAGE_DRAWS <= 1 << (u32::BITS - PLACEMENT_SLOT_SHIFT));
+
+/// Blend object `a` as the group of its steps, the live objects in them kept as the canvas draws
+/// them, when it can knock them out and that shows. `None` for any other object, and under a
+/// Pathfinder effect, which joins the steps.
+fn knockout_steps(doc: &vectorcraft_doc::Document, a: &Node) -> Option<Node> {
+    let may = matches!(a.kind, NodeKind::Blend { .. }) && a.knockout != vectorcraft_doc::Knockout::Off && !effects::has_pathfinder(a);
+    may.then(|| effects::expanded_live_group_for_drawing(Some(doc), a)).filter(vectorcraft_doc::blend::knockout_shows)
+}
 
 impl FxArtWarnings {
     fn capture<T>(make: impl FnOnce() -> T) -> (T, Self) {
@@ -1186,8 +1186,12 @@ impl Renderer {
                         None => rasterize_bounds(f.symbols, a, &rfx),
                     }
                 };
-                // Rasterize's bounds hold the brush art already.
-                let reach = bounds.map_or_else(|| with_brush_art(f.symbols, art, reach), |b| reach.union(b));
+                // Rasterize's bounds hold the brush art already, and so does the reach of placed images.
+                let reach = match bounds {
+                    Some(b) => reach.union(b),
+                    None if measured.is_some() => reach,
+                    None => with_brush_art(f.symbols, art, reach),
+                };
                 let content = Content {
                     node: a,
                     owner: Some(a),

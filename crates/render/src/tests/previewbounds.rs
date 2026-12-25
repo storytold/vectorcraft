@@ -1149,6 +1149,30 @@ fn raster_effects_in_blends_repeats_and_envelopes_measure_as_they_are_painted() 
     }
 }
 
+/// An image on white around a blend, a grid or a symbol instance has the room of a shadow around the
+/// placed Rasterize image of a square in it. The image is 60 pt to the left of the square and its
+/// shadow is 40 pt to the right, which gives the image on white 100 pt of room on every side.
+#[test]
+fn an_image_holds_the_shadow_around_a_placed_image_in_a_live_object() {
+    let fx = [rasterize(false, false, 0.0), effect("distort.transform", json!({"moveH": -60})), shadow(40.0, 0.0)];
+    for kind in ["blend", "grid", "symbol"] {
+        let made = |fx: &[Effect], d: &mut Document| match kind {
+            "symbol" => {
+                let art = member_square(fx)(d, 0.0);
+                instance(d, art, Affine::IDENTITY)
+            }
+            _ => live_object(d, kind, &member_square(fx)),
+        };
+        let mut d = doc();
+        let plain = made(&[], &mut d).visual_bounds_with(&d.symbol_boxes()).unwrap();
+        let mut d = doc();
+        let n = made(&fx, &mut d);
+        let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
+        let measured = assert_measured_as_painted(d, outer, 1.5, kind);
+        assert!(near(measured, plain.inflate(100.0, 100.0), 1.5), "{kind}: {measured:?} around {plain:?}");
+    }
+}
+
 #[test]
 fn a_live_objects_own_effects_spread_from_the_effects_in_it() {
     // Each 20 pt square casts a shadow 60 pt below it, and the blend's own shadow of both is 50 pt
