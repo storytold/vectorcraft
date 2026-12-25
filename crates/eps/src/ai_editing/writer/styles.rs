@@ -366,18 +366,17 @@ fn art_size(n: &Node, depth: usize) -> Option<(usize, usize)> {
 
 /// Does the reader find that `orig`, a [`shaped_image`] with style text `text`, draws as its drawn
 /// look, `n` as baking left it, in the data of `doc` ([`crate::import::image_draws_as`])? `parsed`
-/// holds the texts already parsed. A comparison that finds it doesn't takes one of `checks_left`; one
-/// whose blur draws in another order ([`crate::import::blurs_follow`]) isn't compared.
+/// holds the texts already parsed. A comparison that finds it doesn't takes one of `checks_left`; an
+/// image that can't be compared, or whose blur draws in another order
+/// ([`crate::import::blurs_follow`]), takes none, as in the reader.
 fn draws_as_look(doc: &Document, n: &Node, orig: &Node, text: &str, parsed: &mut Parsed, checks_left: &mut usize) -> bool {
     let read = parsed.get(text).and_then(|st| crate::import::read_parsed_style(st, None));
-    if read.as_ref().is_some_and(|read| !crate::import::blurs_follow(orig, &read.appearance)) {
-        return false;
-    }
-    let alike = read.is_some_and(|read| crate::import::image_draws_as(orig, &read.appearance, n, &doc.patterns, &doc.images));
-    if !alike {
+    let read = read.filter(|read| crate::import::blurs_follow(orig, &read.appearance));
+    let alike = read.and_then(|read| crate::import::image_draws_as(orig, &read.appearance, n, &doc.patterns, &doc.images));
+    if alike == Some(false) {
         *checks_left = checks_left.saturating_sub(1);
     }
-    alike
+    alike == Some(true)
 }
 
 pub(in crate::ai_editing) const EARLIER_WARPS: &str = "images with a Warp that keeps its earlier shape (`version` 0) are written as their drawn look, without their Warp, in the editing data for other apps";
@@ -1206,6 +1205,12 @@ impl Writer<'_> {
         {
             return Some(name.clone());
         }
+        // The comparison with its graphic style took the last check.
+        if compared && self.checks_left == 0 {
+            self.drawn_warps += 1;
+            self.warn(WARPED_IMAGES);
+            return None;
+        }
         let brushed = brushed(orig);
         let styled = !orig.appearance.effects.is_empty() || brushed || paint_stack(orig) || painted_type(orig);
         // Type takes any style the reader reads ([`object_reads`]).
@@ -1254,9 +1259,14 @@ impl Writer<'_> {
             if left && self.with_style(n, &orig) {
                 return true;
             }
-            // The images its effects made of it have its id: a style isn't looked for on each.
-            if shaped_image(&orig) {
-                self.styled.remove(&orig.id);
+            // The images its effects made of it have its id: a style isn't looked for on each. It is
+            // looked for again when the art it is in is taken out and written once more. In a graph
+            // written as a graph none is looked for at all.
+            if shaped_image(&orig) && !(self.in_graph && self.hidden == 0) {
+                let entry = self.styled.remove(&orig.id);
+                self.node(n);
+                self.styled.extend(entry.map(|e| (orig.id, e)));
+                return true;
             }
             if !left {
                 return false;
@@ -2139,5 +2149,61 @@ mod tests {
             assert_eq!(parsed.bytes, parsed.kept.keys().map(String::len).sum::<usize>());
         }
         assert!(parsed.kept.len() < MAX_PARSED_BYTES / (1 << 20));
+    }
+
+    /// An image with a Transform that draws as its drawn look has a style while a check is left. With
+    /// none left it isn't compared and has none, and a comparison that fails takes the last one.
+    #[test]
+    fn an_image_is_compared_with_its_look_only_with_a_check_left() {
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+        let mut doc = Document::new(200.0, 100.0);
+        let red = Image::from_raw(1, 1, ChannelLayout::Rgb, SampleType::U8, vec![255, 0, 0]).unwrap();
+        let blob = vectorcraft_doc::ImageBlob::png(encode(&red, Format::Png, &EncodeOptions::default()).unwrap());
+        let key = blob.content_key();
+        doc.images.insert(key.clone(), blob);
+        let at = |x: f64| {
+            let xf = kurbo::Affine::new([40.0, 0.0, 0.0, 40.0, x, 10.0]);
+            let im = ImageObject { key: key.clone(), width: 1, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+            Node::new(NodeId(7), NodeKind::Image(Box::new(im)))
+        };
+        let mut orig = at(20.0);
+        let moved = vectorcraft_effects::new_effect("distort.transform", &serde_json::json!({"moveH": 50.0})).unwrap();
+        orig.appearance = Appearance { effects: vec![moved], ..Appearance::default() }.into();
+        // The checks left, the look, whether the image has a style and the checks left after.
+        for (left, x, styled, after) in [(1, 70.0, true, 1), (0, 70.0, false, 0), (1, 20.0, false, 0)] {
+            let mut w = Writer::new(&doc, kurbo::Affine::IDENTITY, (0.0, 0.0));
+            w.checks_left = left;
+            assert_eq!(w.object_style(&at(x), &orig).is_some(), styled, "{left} left, at {x}");
+            assert_eq!(w.checks_left, after, "{left} left, at {x}");
+            assert_eq!(w.warnings.iter().any(|s| s == WARPED_IMAGES), left == 0, "{left} left, at {x}: {:?}", w.warnings);
+        }
+        // The Transforms would store 20,100 glows: there is no comparison, and no check is taken.
+        let glow = vectorcraft_effects::new_effect("stylize.outerGlow", &serde_json::json!({"radius": 3.0})).unwrap();
+        let moved = vectorcraft_effects::new_effect("distort.transform", &serde_json::json!({"moveH": 1.0})).unwrap();
+        let effects = std::iter::once(glow).chain(std::iter::repeat_n(moved, 200)).collect();
+        orig.appearance = Appearance { effects, ..Appearance::default() }.into();
+        let mut w = Writer::new(&doc, kurbo::Affine::IDENTITY, (0.0, 0.0));
+        w.checks_left = 1;
+        assert!(w.object_style(&at(220.0), &orig).is_none());
+        assert_eq!(w.checks_left, 1);
+    }
+
+    /// Art taken out gives back the image data counted for the images with Transforms in it, except
+    /// those in definitions.
+    #[test]
+    fn art_taken_out_gives_back_the_data_of_its_images() {
+        let doc = Document::new(200.0, 100.0);
+        for (defined, bytes) in [(false, 5), (true, 15)] {
+            let mut w = Writer::new(&doc, kurbo::Affine::IDENTITY, (0.0, 0.0));
+            w.image_shape_bytes = 5;
+            let c = w.charges();
+            w.image_shape_bytes += 10;
+            if defined {
+                w.keep_since(c);
+            }
+            w.image_shape_bytes += 100;
+            w.give_back(c, "");
+            assert_eq!(w.image_shape_bytes, bytes, "defined: {defined}");
+        }
     }
 }

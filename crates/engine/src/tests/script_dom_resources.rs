@@ -1236,8 +1236,10 @@ fn symbol_items_of_a_layer_or_group_that_takes_no_art_make_nothing() {
         (member, "is inside a compound shape"),
         (series, "is inside a graph"),
     ];
+    // A Live Paint group stays one when a command renames it.
+    s.execute("object.setProps", &json!({"id": paint, "name": "a Live Paint group"})).unwrap();
     s.edit("Names", |d, _| {
-        for (id, says) in groups {
+        for (id, says) in groups.into_iter().filter(|(id, _)| *id != paint) {
             d.node_mut(NodeId(id)).unwrap().name = Some(says.into());
         }
         Ok(())

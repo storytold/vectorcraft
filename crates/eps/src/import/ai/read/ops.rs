@@ -1045,7 +1045,7 @@ impl<'a> Reader<'a> {
             Some(ap) if matches!(object.kind, NodeKind::Image(_)) && ap.effects.iter().any(reshapes_image) => {
                 let moved = ap.effects.iter().any(|e| e.id == "distort.transform");
                 let whole = !(moved && self.alpha_masked.contains(&object.id))
-                    && crate::import::ai::image_look::copies_fit(&ap, look)
+                    && crate::import::ai::image_look::can_compare(&ap, look)
                     && crate::import::ai::image_look::blurs_follow(object, &ap);
                 let alike = whole && self.envelope_checks > 0 && {
                     self.envelope_checks -= 1;

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::{Appearance, ImageBlob, Node, NodeId, NodeKind, PatternDef};
+use vectorcraft_doc::{Appearance, Effect, ImageBlob, Node, NodeId, NodeKind, PatternDef};
 
 use super::envelope::{Shared, Spent, warped_alike};
 
@@ -25,10 +25,37 @@ pub(super) fn without_raster_effects(object: &Node, appearance: &Appearance) -> 
     n
 }
 
-/// Does drawn look `look` hold an image for each one that the Transform effects of `appearance` make
-/// of an image, the image itself and its copies? One that holds fewer isn't what they draw, which is
-/// told here before any copy is made. Without copies, a look of any art may be what they draw.
-pub(super) fn copies_fit(appearance: &Appearance, look: &Node) -> bool {
+/// The most effects that the Transform effects of an image may store together when its shadows, glows,
+/// feathers and blurs are taken off ([`without_raster_effects`]): about 180 Transforms after one of
+/// those.
+const MAX_STORED_EFFECTS: usize = 1 << 14;
+
+/// The effects that the Transform effects of `effects` store when the raster effects are taken off
+/// ([`vectorcraft_effects::pin_transforms`]), at most: each one after a visible raster effect stores
+/// every visible raster effect and Transform before it.
+fn stored_effects(effects: &[Effect]) -> usize {
+    let (mut stored, mut before, mut raster) = (0_usize, 0_usize, false);
+    for e in effects {
+        let transform = e.id == "distort.transform";
+        let rastered = !vectorcraft_effects::is_geometry(&e.id);
+        if transform && raster {
+            stored = stored.saturating_add(before);
+        }
+        before += usize::from(e.visible && (transform || rastered));
+        raster |= e.visible && rastered;
+    }
+    stored
+}
+
+/// May the image of drawn look `look` be compared with it under `appearance`? The look holds an image
+/// for each one that the Transform effects make of an image, the image itself and its copies: one that
+/// holds fewer isn't what they draw, which is told here before any copy is made. Without copies, a
+/// look of any art may be what they draw. The Transforms also store no more than
+/// [`MAX_STORED_EFFECTS`] of the effects before them, which is told before any is stored.
+pub(super) fn can_compare(appearance: &Appearance, look: &Node) -> bool {
+    if stored_effects(&appearance.effects) > MAX_STORED_EFFECTS {
+        return false;
+    }
     let copying = appearance.effects.iter().filter(|e| e.visible && e.id == "distort.transform" && e.params["objects"].as_bool() != Some(false));
     let asked = copying.fold(1_u64, |n, e| n.saturating_mul(e.params["copies"].as_u64().unwrap_or(0).saturating_add(1)));
     asked <= 1 || asked <= images_in(look)
@@ -71,16 +98,17 @@ fn images_in(n: &Node) -> u64 {
 /// its art as baking left it? `look` is taken as a file's drawn look holds it: without its opacity
 /// mask and its shadows, glows, feathers and blurs, shown, opaque and in the Normal mode. The
 /// comparison is the reader's, apart from the pages the reader weighs it on and the order its blurs
-/// draw in ([`blurs_follow`]), which the caller checks first.
+/// draw in ([`blurs_follow`]), which the caller checks first. `None` when they can't be compared
+/// ([`can_compare`]), for which the reader keeps the look without taking a check.
 pub(crate) fn image_draws_as(
     object: &Node,
     appearance: &Appearance,
     look: &Node,
     patterns: &[PatternDef],
     images: &BTreeMap<String, ImageBlob>,
-) -> bool {
-    if !copies_fit(appearance, look) {
-        return false;
+) -> Option<bool> {
+    if !can_compare(appearance, look) {
+        return None;
     }
     let mut live = without_raster_effects(object, appearance);
     let mut drawn = look.clone();
@@ -91,7 +119,7 @@ pub(crate) fn image_draws_as(
     for n in [&mut live, &mut drawn] {
         (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
     }
-    warped_alike(&live, &drawn, None, NodeId(0), &Shared { patterns, images }, &[], &mut Spent::default())
+    Some(warped_alike(&live, &drawn, None, NodeId(0), &Shared { patterns, images }, &[], &mut Spent::default()))
 }
 
 /// Take the effects off `n` and everything in it.
@@ -108,7 +136,7 @@ fn clear_effects(n: &mut Node) {
 mod tests {
     use craft_geom::Affine;
     use serde_json::{Value, json};
-    use vectorcraft_doc::{Effect, ImageObject, OpacityMask};
+    use vectorcraft_doc::{ImageObject, OpacityMask};
 
     use super::*;
 
@@ -160,5 +188,50 @@ mod tests {
             let ap = Appearance { effects, ..Appearance::default() };
             assert_eq!((blurs_follow(&plain, &ap), blurs_follow(&linked, &ap), blurs_follow(&apart, &ap)), want, "{:?}", ap.effects);
         }
+    }
+
+    fn effect(id: &str, visible: bool) -> Effect {
+        Effect { id: id.into(), params: json!({}), visible }
+    }
+
+    /// `first`, then `transforms` Transform effects that make no copies.
+    fn then_transforms(first: Vec<Effect>, transforms: usize) -> Appearance {
+        let transforms = (0..transforms).map(|_| effect("distort.transform", true));
+        Appearance { effects: first.into_iter().chain(transforms).collect(), ..Appearance::default() }
+    }
+
+    /// The effects counted as stored are those that taking the raster effects off stores, with hidden
+    /// effects among them.
+    #[test]
+    fn stored_effects_counts_what_the_transforms_store() {
+        let (glow, moved) = ("stylize.outerGlow", "distort.transform");
+        let list = |ids: &[(&str, bool)]| ids.iter().map(|(id, visible)| effect(id, *visible)).collect::<Vec<_>>();
+        for (effects, want) in [
+            (list(&[(moved, true), (moved, true)]), 0),
+            (list(&[(glow, false), (moved, true)]), 0),
+            (list(&[(glow, true), (moved, true), (moved, false), (moved, true)]), 5),
+            (list(&[(moved, true), (glow, true), (moved, true)]), 2),
+        ] {
+            assert_eq!(stored_effects(&effects), want, "{effects:?}");
+            let mut n = Node::group(NodeId(1), vec![]);
+            n.appearance = Appearance { effects, ..Appearance::default() }.into();
+            vectorcraft_effects::pin_transforms(&mut n);
+            let stored = n.appearance.effects.iter().map(|e| e.params["_rasterEffects"].as_array().map_or(0, Vec::len));
+            assert_eq!(stored.sum::<usize>(), want, "{:?}", n.appearance.effects);
+        }
+    }
+
+    /// A long list of Transforms after a glow isn't compared, and so stores nothing: 4,000 of them would
+    /// store 8,002,000 effects. A list within the limit is compared, and so is a long one with no visible
+    /// raster effect before its Transforms.
+    #[test]
+    fn a_long_list_of_transforms_after_a_glow_is_not_compared() {
+        let look = Node::group(NodeId(1), vec![]);
+        let glow = |visible| vec![effect("stylize.outerGlow", visible)];
+        assert_eq!(stored_effects(&then_transforms(glow(true), 4_000).effects), 8_002_000);
+        assert!(!can_compare(&then_transforms(glow(true), 4_000), &look));
+        assert!(can_compare(&then_transforms(glow(true), 100), &look));
+        assert!(can_compare(&then_transforms(glow(false), 4_000), &look));
+        assert!(can_compare(&then_transforms(vec![], 4_000), &look));
     }
 }
