@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeId};
 use vectorcraft_eps::{DataFormat, Level, MAX_PPD_BYTES, Ppd, PrintFonts, PrintJob, PrintPage};
 use vectorcraft_pdf::{
-    MAX_PAPER_SIDE, MIN_PAPER_SIDE, Media, PostScriptLevel, PrintDataFormat, PrintLayers, PrintOptions, PrintPreview, PrintSettings,
+    Choice as _, DocumentColors, MAX_PAPER_SIDE, MIN_PAPER_SIDE, Media, PostScriptLevel, PrintDataFormat, PrintLayers, PrintOptions, PrintPreview,
+    PrintSettings,
 };
 use vectorcraft_render::DecodeFailures;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
@@ -55,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Print",
             [],
             Some("Cmd+P"),
-            "{preset?: name (as print.setup's: its settings instead of the document's; the saved settings stay), settings?: {…settings of print.setup} (over the document's or the preset's), includeArtboardFill?: true (each artboard's background color prints behind its art; false leaves it out), path?, format?: pdf (default: a print-ready PDF) | postscript (the default for a .ps path: a PostScript file with DSC comments, %%Pages, a page per sheet with its paper size, marks, separations with their ink and halftone screen, the fixed flatness, negatives), level?: 3|2 (the PostScript language level. It defaults to the settings' graphics.postscript. With a PPD below level 3, it defaults to 2 and refuses an explicit level 3), dataFormat?: ascii|binary (PostScript image data. Defaults to the settings' graphics.dataFormat. Binary output reports when reused Level 2 images stay in ASCII85), flattenerPreset?: \"medium\" (PostScript: the preset that flattens transparency, high, low or a saved preset from flattener.presets.list), acknowledgeLoss?: bool (with path: write over the file the document was read from although reading it left things out), maxPages?: n (a whole number: the job is composed only when it prints at most n pages, copies counted; with more, nothing is composed or written and the reply is {pages, format}), forPrinter?: bool (the PDF goes to a print queue: a page whose paper is turned to landscape is written upright, the art turned a quarter anticlockwise, as a printer driver turns a landscape job; macOS prints a landscape page as it is, cut off on upright paper; paper wide in Portrait and transverse pages stay as they are), spoolerCopies?: bool (the PDF goes to a print queue that makes the copies: it holds one copy, and the reply adds copies and collate for the queue; pages still counts every copy; an error with a path or PostScript)} print the document, one page per sheet of paper (per tile, per ink, per copy; with copiesPerSheet, a sheet holds as many copies of an artboard as fit) → {pages, format, path, bytes, warnings, printerOptions? (PDF: the settings' printer driver options, for the print queue)}; no path → {dataBase64, bytes, pages, format, warnings, printerOptions?}. A document with more than 30 bristle brush strokes prints with a warning. Raster effects print at the document's raster effects resolution; a PDF leaves halftone screens and flatness to the output device. A PDF or PostScript print job can stop while reading separated image plates or between output sheets. If the print job observes cancellation before file replacement, the existing output file stays intact.",
+            "{preset?: name (as print.setup's: its settings instead of the document's; the saved settings stay), settings?: {…settings of print.setup} (over the document's or the preset's), includeArtboardFill?: true (each artboard's background color prints behind its art; false leaves it out), path?, format?: pdf (default: a print-ready PDF) | postscript (the default for a .ps path: a PostScript file with DSC comments, %%Pages, a page per sheet with its paper size, marks, separations with their ink and halftone screen, the fixed flatness, negatives), level?: 3|2 (the PostScript language level. It defaults to the settings' graphics.postscript. With a PPD below level 3, it defaults to 2 and refuses an explicit level 3), dataFormat?: ascii|binary (PostScript image data. Defaults to the settings' graphics.dataFormat. Binary output reports when reused Level 2 images stay in ASCII85), flattenerPreset?: \"medium\" (PostScript: the preset that flattens transparency, high, low or a saved preset from flattener.presets.list), acknowledgeLoss?: bool (with path: write over the file the document was read from although reading it left things out), maxPages?: n (a whole number: the job is composed only when it prints at most n pages, copies counted; with more, nothing is composed or written and the reply is {pages, format}), forPrinter?: bool (the PDF goes to a print queue: a page whose paper is turned to landscape is written upright, the art turned a quarter anticlockwise, as a printer driver turns a landscape job; macOS prints a landscape page as it is, cut off on upright paper; paper wide in Portrait and transverse pages stay as they are), spoolerCopies?: bool (the PDF goes to a print queue that makes the copies: it holds one copy, and the reply adds copies and collate for the queue; pages still counts every copy; an error with a path or PostScript), documentColors?: profile|device|srgb (how a composite PDF of a CMYK document writes its colors when color.profile is empty; default profile: the document's ink numbers, tagged with its CMYK profile, or, when it holds overprints that advanced.overprints keeps, device CMYK with that profile as the output intent; device: the ink numbers as device CMYK, untagged; srgb: every color, spot and Registration colors and printer's marks included, converted to sRGB, with overprints knocking out; no effect on an RGB document, separations or a job with a printer profile; an error with PostScript)} print the document, one page per sheet of paper (per tile, per ink, per copy; with copiesPerSheet, a sheet holds as many copies of an artboard as fit) → {pages, format, path, bytes, warnings, printerOptions? (PDF: the settings' printer driver options, for the print queue)}; no path → {dataBase64, bytes, pages, format, warnings, printerOptions?}. A document with more than 30 bristle brush strokes prints with a warning. Raster effects print at the document's raster effects resolution; a PDF leaves halftone screens and flatness to the output device. A PDF or PostScript print job can stop while reading separated image plates or between output sheets. If the print job observes cancellation before file replacement, the existing output file stays intact.",
             has_doc,
             print
         ),
@@ -812,6 +813,14 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     if spooler_copies && (postscript || str_param(p, "path").is_some()) {
         return Err(bad(PRINT, "spoolerCopies is for a PDF that goes to a print queue: a file holds every copy"));
     }
+    let colors = match p.get("documentColors").filter(|v| !v.is_null()) {
+        None => DocumentColors::default(),
+        Some(_) if postscript => return Err(bad(PRINT, "documentColors is for a PDF: PostScript prints the document's colors")),
+        Some(v) => {
+            let colors = DocumentColors::ALL.iter().copied().find(|c| v.as_str() == Some(c.id()));
+            colors.ok_or_else(|| bad(PRINT, format!("documentColors `{}`: profile, device or srgb", super::fileio::dxf::text(v))))?
+        }
+    };
     let max_pages = match p.get("maxPages") {
         None => None,
         Some(_) => Some(u64_req(p, "maxPages", PRINT)?),
@@ -896,13 +905,14 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         postscript && !bitmap && flattener.as_ref().is_some_and(|o| has_transparent_tile_images(&vectorcraft_pdf::printed_document(doc, &set), o));
     // Print as Bitmap and the flattener preset (Advanced) render and flatten it first.
     let mut prepared_notes = super::printadvanced::PreparedNotes::default();
+    let rich_black = s.prefs.black_output == "rich";
     let prepared = super::printadvanced::prepare_noting(
         PRINT,
         doc,
         &set,
         &s.prefs.flattener_presets,
-        s.prefs.black_output == "rich",
-        postscript,
+        rich_black,
+        (!postscript).then_some(colors),
         &mut prepared_notes,
     )?;
     let super::printadvanced::PreparedNotes { notes: bitmap_notes, losses: mut prepared_losses } = prepared_notes;
@@ -928,8 +938,8 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
             // Copies per Sheet fills a geometric grid independently of the number of sheet repetitions.
             set.copies = 1;
         }
-        let r = vectorcraft_pdf::print(printed, &PrintOptions { settings: set, for_printer: bool_or(p, "forPrinter", false), ..Default::default() })
-            .map_err(|e| pdf_error(PRINT, e))?;
+        let options = PrintOptions { settings: set, for_printer: bool_or(p, "forPrinter", false), colors, rich_black, ..Default::default() };
+        let r = vectorcraft_pdf::print(printed, &options).map_err(|e| pdf_error(PRINT, e))?;
         // What the job loses comes first, then the notes on the options. Preparing the art and the
         // PDF writer can both report the same loss.
         for w in &prepared_losses {

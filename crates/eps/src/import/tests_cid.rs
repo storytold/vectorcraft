@@ -7,6 +7,7 @@
 
 use vectorcraft_doc::NodeKind;
 
+use super::obj::Op;
 use super::tests::{all, bounds, check};
 use super::tests_composite::{glyph, sfnts};
 use crate::import::import;
@@ -298,6 +299,20 @@ fn type2_cidfonts_draw_their_truetype_glyphs_through_cidmap() {
     }
 }
 
+/// A glyph counts the elements of a `CIDMap` array it goes through, one operation for each 16, up to
+/// the string its CID is in: those after that string add nothing.
+#[test]
+fn a_glyph_counts_the_cidmap_elements_before_its_own() {
+    let cost = |cid_map: &str| {
+        let set = "/T2 /Identity-H [/TestCID2] composefont 50 scalefont setfont <0001>";
+        super::tests_strings::cost(&format!("{}{set}", cid2_font(cid_map)), Op::StringWidth)
+    };
+    let map = format!("<0000{:04x}>", glyph('H').0);
+    let alone = cost(&map);
+    assert_eq!(cost(&format!("[ {map} 65536 {{ 0 }} repeat ]")), alone);
+    assert_eq!(cost(&format!("[ 65536 {{ 0 }} repeat {map} ]")), alone + 65536 / 16);
+}
+
 /// A `cshow` procedure over a Type 2 CIDFont without a `FontMatrix` sees the CIDFont current at
 /// the scale its glyphs are drawn at: an em of the composite font's size, as with the identity.
 #[test]
@@ -453,6 +468,7 @@ fn cff_fontsets_draw_their_cidfonts_glyphs() {
 
 /// Damaged FontSet data (each byte of the CFF data changed, in turn) is read as fonts or as
 /// nothing, never a crash.
+// test-lint: allow no-assertion damaged data may read as fonts or as nothing; it only must not panic
 #[test]
 fn damaged_cff_fontsets_never_panic() {
     let data = cid_cff();
@@ -629,7 +645,7 @@ fn named_cidfonts_over_predefined_cmaps_take_the_show_operators_spacing() {
     let r = super::tests::read(&format!("{set} 10 20 moveto 5 0 <93fa967b> ashow"));
     let t = texts(&r);
     assert_eq!(t.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["日本"]);
-    assert!(t[0].runs.iter().all(|run| (run.style.tracking - 250.0).abs() < 0.5), "{:?}", t[0].runs);
+    assert!(!t[0].runs.is_empty() && t[0].runs.iter().all(|run| (run.style.tracking - 250.0).abs() < 0.5), "{:?}", t[0].runs);
     // `widthshow` adds 7 to the space, code 0x20.
     measured(&format!(
         "{set} 10 20 moveto <93fa20967b> show currentpoint pop 10 20 moveto 7 0 32 <93fa20967b> widthshow currentpoint pop sub -7 sub abs 0.01 lt"
@@ -683,7 +699,7 @@ fn named_cidfonts_over_predefined_cmaps_take_the_show_operators_spacing() {
     let r = super::tests::read(&format!("{set} 10 200 moveto 0 -5 <93fa967b> ashow"));
     let t = texts(&r);
     assert_eq!(t.iter().map(|t| t.plain_text()).collect::<String>(), "日本");
-    assert!(t.iter().all(|t| t.vertical), "{t:?}");
+    assert!(!t.is_empty() && t.iter().all(|t| t.vertical), "{t:?}");
 }
 
 /// A CID-keyed font over a vertical predefined CMap (`-V`), the file defining neither, its CIDFont
@@ -734,7 +750,7 @@ fn named_cid_type_is_set_alike_by_every_show_operator() {
     for show in ["0 0 3 -1 roll ashow", "0 0 32 4 -1 roll widthshow", "0 0 32 0 0 6 -1 roll awidthshow", "[25 25] xshow", "{pop pop} exch kshow"] {
         assert_eq!(plain, features(show), "{show}");
     }
-    assert!(plain.iter().all(|f| f.iter().any(|f| f == "-liga")), "{plain:?}");
+    assert!(!plain.is_empty() && plain.iter().all(|f| f.iter().any(|f| f == "-liga")), "{plain:?}");
     check(&format!(
         "gsave nulldevice {set} <00660069> stringwidth 10 20 moveto 0 0 <00660069> ashow currentpoint grestore \
          20 sub 3 -1 roll sub abs 0.01 lt 3 1 roll 10 sub sub abs 0.01 lt and"
