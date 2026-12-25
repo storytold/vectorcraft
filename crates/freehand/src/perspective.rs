@@ -510,7 +510,7 @@ mod tests {
         let [curves @ .., side] = path.subpaths[0].cubics.as_slice() else { panic!("{path:?}") };
         assert!(notes.is_empty(), "{notes:?}");
         assert!(curves.len() > 1, "the curve was halved: {curves:?}");
-        assert!(side.iter().all(|p| *p == path.subpaths[0].start), "a straight side back to the start: {side:?}");
+        assert_eq!(*side, [path.subpaths[0].start; 3], "a straight side back to the start");
         // Every drawn point is on the projected curve.
         let exact: Vec<Point> = (0..=4000).map(|i| point(shown(&map, curve.eval(f64::from(i) / 4000.0)))).collect();
         let mut from = point(path.subpaths[0].start);

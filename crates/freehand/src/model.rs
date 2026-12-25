@@ -224,8 +224,8 @@ struct Builder<'a> {
     steps: usize,
     /// Art still allowed in those steps ([`step_size`]). Starts at `Limits::max_geometry`.
     step_art: usize,
-    /// Blends read so far, with or without their steps. A blend whose objects add to it holds
-    /// another one.
+    /// Blends read so far, with or without their steps, except in content fills that were not drawn.
+    /// A blend whose objects add to it holds another one.
     blends: usize,
     /// Objects left out so far. An envelope that loses art is fitted to the box of the rest.
     lost: usize,
@@ -233,6 +233,8 @@ struct Builder<'a> {
     envelopes: usize,
     /// Segments that envelopes may still add to their curves. Starts at `Limits::max_geometry`.
     halvings: usize,
+    /// Segments added that way so far, except in content fills that were not drawn.
+    added: usize,
     /// Objects and segments that envelopes may still project. Art that is in several envelopes
     /// counts for each one. Starts at twice what a drawing can hold.
     projected: usize,
@@ -288,6 +290,7 @@ impl<'a> Builder<'a> {
             lost: 0,
             envelopes: 0,
             halvings: limits.max_geometry,
+            added: 0,
             projected: limits.max_geometry.saturating_add(limits.max_items).saturating_mul(2),
             page_text: Vec::new(),
             notes: BTreeMap::new(),
@@ -502,7 +505,7 @@ impl<'a> Builder<'a> {
                 let objects = self.list(objects);
                 self.spend_work(objects.len())?;
                 self.blends = self.blends.saturating_add(1);
-                let (blends, halvings) = (self.blends, self.halvings);
+                let (blends, added) = (self.blends, self.added);
                 let mut ends = [Vec::new(), Vec::new()];
                 let mut between = Vec::new();
                 // Whether an end went to the page as text, out of a perspective envelope.
@@ -544,7 +547,7 @@ impl<'a> Builder<'a> {
                 // objects here, so blends inside this one are counted.
                 let nested = self.blends != blends;
                 // Envelopes in the two objects cut their curves apart, so the corners no longer pair up.
-                let uneven = self.halvings != halvings;
+                let uneven = self.added != added;
                 let whole = objects.len() == 2 && !nested && !uneven && !partial && has_art(&out);
                 let size = if whole { step_size(&out, &last) } else { None };
                 match steps.zip(size) {
@@ -575,7 +578,11 @@ impl<'a> Builder<'a> {
                 self.left_out(&format!("unsupported objects ({label}) were left out"));
                 Ok(Vec::new())
             }
-            Step::Missing => Ok(Vec::new()),
+            Step::Missing => {
+                // The file names an object it does not hold. The blend or envelope around it warns.
+                self.lost += 1;
+                Ok(Vec::new())
+            }
         }
     }
 
@@ -645,10 +652,12 @@ impl<'a> Builder<'a> {
         if !envelope.plain {
             self.note("perspective envelopes with bent sides were drawn from their four corners");
         }
+        let halvings = self.halvings;
         let mut bend = Bend::new(&map, &mut self.halvings, &mut self.step_art);
         let items = bend.items(items);
         let (notes, lost) = (bend.notes, bend.lost);
         self.lost += lost;
+        self.added += halvings - self.halvings;
         for note in notes {
             self.note(note);
         }
@@ -813,11 +822,12 @@ impl<'a> Builder<'a> {
         if self.mask_only || content == 0 {
             return Ok(plain(path));
         }
-        let lost = self.lost;
+        let before = (self.lost, self.blends, self.added);
         let art = self.one(content, matrix)?;
         if !has_drawable(&art) {
-            // Only the fill is missing. The shape itself is whole.
-            self.lost = lost;
+            // Only the fill is missing. The shape itself is whole, and what the fill held does not
+            // count. The work it took stays spent.
+            (self.lost, self.blends, self.added) = before;
             self.note("content fills were left unfilled");
             return Ok(plain(path));
         }
@@ -2202,10 +2212,16 @@ mod tests {
             blend([12, 13, 0]),
             blend([12, 4, 0]),
             Rec::Perspective(PerspectiveRec { style: 0, art: 9, corners, plain: true }),
+            // A group of a path and a record that the file does not hold (18).
+            list(&[1, 999]),
+            group(17),
+            list(&[18, 7]),
+            blend([19, 0, 0]),
         ];
         let file = RawFile { version: 10, names: vec![], block_id: 0, props_id: 0, fallback: None, recs };
         let without = "blends were drawn without their steps";
-        for (id, expected, live) in [(9, "[1] [2]", false), (11, "[2] [1]", false), (14, "3(1 2)", true), (15, "1 2", false)] {
+        let cases = [(9, "[1] [2]", false), (11, "[2] [1]", false), (14, "3(1 2)", true), (15, "1 2", false), (20, "[1] [2]", false)];
+        for (id, expected, live) in cases {
             let mut builder = Builder::new(&file, &Limits::default());
             let items = builder.one(id, IDENTITY).expect("blend");
             assert_eq!(items.iter().map(outline).collect::<Vec<_>>().join(" "), expected, "record {id}");
@@ -2223,22 +2239,36 @@ mod tests {
             let node = |a| Node3 { a, cin: a, cout: a };
             Rec::Path { style: 2, closed: false, even_odd: false, nodes: vec![node([x, 0.0]), node([x, 9.0])] }
         };
-        // The fill of both paths is a movie, which is left out.
-        let recs = vec![
-            Rec::Str("contents".into()),
-            Rec::Pairs { parent: 0, pairs: vec![(1, 3)] },
-            Rec::Movie,
-            path(1.0),
-            path(2.0),
-            Rec::List { ids: vec![4, 5] },
-            Rec::Blend { lists: [6, 0, 0], steps: Some(3) },
-        ];
-        let file = RawFile { version: 10, names: vec!["MName".into()], block_id: 0, props_id: 0, fallback: None, recs };
-        let mut builder = Builder::new(&file, &Limits::default());
-        let items = builder.one(7, IDENTITY).expect("blend");
-        assert_eq!(items.iter().map(outline).collect::<Vec<_>>().join(" "), "3(1 2)");
-        assert!(builder.notes.contains_key("placed Flash movies were left out"), "{:?}", builder.notes);
-        assert!(builder.notes.contains_key("content fills were left unfilled"), "{:?}", builder.notes);
+        let corners = Some([[0.0, 0.0], [100.0, 20.0], [100.0, 70.0], [0.0, 90.0]]);
+        let node = |a: [f64; 2], cout: [f64; 2]| Node3 { a, cin: a, cout };
+        let curve = vec![node([0.0, 0.0], [0.0, 10.0]), node([10.0, 0.0], [10.0, 0.0]), node([10.0, 10.0], [10.0, 10.0])];
+        // The fill of both paths is a movie, which is left out, or art without paint: a curve in an
+        // envelope, or a blend.
+        for (what, fill, cuts) in [
+            ("movie", Rec::Movie, false),
+            ("envelope", Rec::Perspective(PerspectiveRec { style: 0, art: 8, corners, plain: true }), true),
+            ("blend", Rec::Blend { lists: [9, 0, 0], steps: Some(3) }, false),
+        ] {
+            let recs = vec![
+                Rec::Str("contents".into()),
+                Rec::Pairs { parent: 0, pairs: vec![(1, 3)] },
+                fill,
+                path(1.0),
+                path(2.0),
+                Rec::List { ids: vec![4, 5] },
+                Rec::Blend { lists: [6, 0, 0], steps: Some(3) },
+                Rec::Path { style: 0, closed: false, even_odd: false, nodes: curve.clone() },
+                Rec::List { ids: vec![8, 8] },
+            ];
+            let file = RawFile { version: 10, names: vec!["MName".into()], block_id: 0, props_id: 0, fallback: None, recs };
+            let limits = Limits::default();
+            let mut builder = Builder::new(&file, &limits);
+            let items = builder.one(7, IDENTITY).expect("blend");
+            assert_eq!(items.iter().map(outline).collect::<Vec<_>>().join(" "), "3(1 2)", "{what}");
+            assert_eq!(builder.notes.contains_key("placed Flash movies were left out"), what == "movie", "{what}: {:?}", builder.notes);
+            assert!(builder.notes.contains_key("content fills were left unfilled"), "{what}: {:?}", builder.notes);
+            assert_eq!(builder.halvings < limits.max_geometry, cuts, "{what}: the pieces of the curve stay spent");
+        }
     }
 
     #[test]
