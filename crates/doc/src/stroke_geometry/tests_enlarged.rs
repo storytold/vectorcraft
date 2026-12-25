@@ -3,7 +3,8 @@
 use craft_geom::FillRule;
 use craft_geom::hit::fill_contains;
 use kurbo::{Affine, BezPath, Point, Rect, Shape};
-use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::gradient::Ramp;
+use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint};
 
 use super::expand::expand_lobes;
 use super::{EnlargedStroke, OUTLINE_TOL, enlarged_for_writer, line_outline, with_enlarged_lobe_cutoff, with_trim_inner_lobes};
@@ -108,6 +109,39 @@ fn a_writer_gets_the_contour_distance_enlarged() {
     assert_eq!(enlarged(Some(far), 1000.0), (1000.0, largest), "a long distance does not make the outline coarser");
 }
 
+/// The colors of a contour gradient whose enlarged distance passes the largest one keep their
+/// places: they are cut off at the largest distance, not squeezed into it.
+#[test]
+fn a_cut_contour_distance_keeps_the_place_of_each_color() {
+    let line = BezPath::from_vec(vec![kurbo::PathEl::MoveTo(Point::ZERO), kurbo::PathEl::LineTo(Point::new(1.0, 0.0))]);
+    for method in GradientMethod::ALL {
+        let color = |offset, r, g, b| GradientStop::new(offset, Color::rgb(r, g, b));
+        // A sharp step at the outline, an early stop with an off-center midpoint, and a stop past
+        // the cut at 0.8 with a swatch of its own.
+        let ink = |name: &str, stop| GradientStop { swatch: Some(name.into()), ..stop };
+        let stops = vec![
+            color(0.0, 0.0, 1.0, 0.0),
+            color(0.0, 1.0, 0.0, 0.0),
+            ink("Blue", GradientStop { midpoint: 0.25, ..color(0.0002, 0.0, 0.0, 1.0) }),
+            ink("Yellow", color(1.0, 1.0, 1.0, 0.0)),
+        ];
+        let gradient = Gradient { method, ..Gradient::new(GradientKind::Contour, stops) };
+        let mut paint = GradientPaint::new(gradient.clone());
+        paint.contour = Some(ContourGradient { distance: 5000.0, direction: ContourDirection::Inward });
+        let stroke = StrokeLayer::new(Paint::Gradient(Box::new(paint)), 1000.0);
+        let Paint::Gradient(cut) = EnlargedStroke::new(&line, &stroke, 1000.0).stroke.paint else { panic!("a gradient stays one") };
+        assert_eq!(cut.contour().unwrap().distance, ContourGradient::MAX_DISTANCE);
+        let swatches = |g: &Gradient| g.stops.iter().map(|s| s.swatch.clone()).collect::<Vec<_>>();
+        assert_eq!(swatches(&cut.gradient), swatches(&gradient), "each stop keeps its ink");
+        let (own, cut) = (Ramp::new(&gradient, &Color::to_rgb), Ramp::new(&cut.gradient, &Color::to_rgb));
+        for distance in [0.0, 0.5, 1.0, 500.0, 1200.0, 2500.0, 4000.0] {
+            let (own, cut) = (own.at((distance / 5000.0) as f32), cut.at((distance / 4000.0) as f32));
+            let same = own.iter().zip(cut).all(|(a, b)| (a - b).abs() < 1.0 / 255.0);
+            assert!(same, "{method:?} at {distance}: {own:?} and {cut:?}");
+        }
+    }
+}
+
 /// The canvas decides at a stroke's own size which inner lobes to trim, where one of a tiny arc is
 /// too short to trim.
 #[test]
@@ -125,6 +159,51 @@ fn an_enlarged_stroke_keeps_the_lobes_it_has_at_its_own_size() {
         assert!(!paints_lobe(1.0), "an arc at its size loses the lobe");
         assert!(paints_lobe(5e-6), "a tiny one keeps it");
     });
+}
+
+/// The canvas ignores a handle too short to give the path a direction at its own size. An enlarged
+/// stroke ignores the same ones, so that its caps face the same way, trimmed or not.
+#[test]
+fn an_enlarged_stroke_ignores_the_handles_ignored_at_its_own_size() {
+    // A handle straight up from the start of a curve that leaves toward the upper right. Where the
+    // handle counts, the stroke turns on the spot and paints a wedge behind the slanted cap.
+    let from_start = |handle: f64| format!("M0 0 C0 {handle} .05 .02 .1 .02");
+    let to_end = |handle: f64| format!("M.1 .02 C.05 .02 0 {handle} 0 0");
+    let short_dashes = || StrokeLayer { dash: Some(Dash { pattern: vec![0.001, 0.05], offset: 0.0, align_corners: false }), ..black(0.01) };
+    let cases = [
+        (from_start(5e-7), black(0.01), false),
+        (from_start(1.5e-6), black(0.01), true),
+        (to_end(5e-7), black(0.01), false),
+        (to_end(1.5e-6), black(0.01), true),
+        // Without the handle these are straight.
+        ("M0 0 C0 .0000005 .05 0 .1 0".into(), black(0.01), false),
+        ("M0 0 C0 .0000015 .05 0 .1 0".into(), black(0.01), true),
+        ("M.1 0 C.05 0 0 .0000005 0 0".into(), black(0.01), false),
+        // The dash cut from the start of the curve has a much shorter handle than the curve.
+        (from_start(4e-6), short_dashes(), false),
+    ];
+    let (wedge, band) = (Point::new(-0.0029, 0.00196), Point::new(0.0003, 0.00012));
+    for trim in [false, true] {
+        for (svg, st, counts) in &cases {
+            let path = BezPath::from_svg(svg).unwrap();
+            let own = with_trim_inner_lobes(trim, || line_outline(&path, st, st.width, 1e-4));
+            let enlarged = with_trim_inner_lobes(trim, || EnlargedStroke::new(&path, st, 1000.0).region(FillRule::NonZero)).unwrap().to_bezpath();
+            let paints = |p: Point| [own.winding(p) != 0, fill_contains(&enlarged, FillRule::NonZero, Point::new(1000.0 * p.x, 1000.0 * p.y))];
+            assert_eq!(paints(band), [true; 2], "{svg}, trimming {trim}: the stroke is painted");
+            assert_eq!(paints(wedge), [*counts; 2], "{svg}, trimming {trim}: the wedge at its own size and enlarged");
+        }
+    }
+}
+
+/// A closed curve too small to have directions paints the round turn it paints at its own size, also
+/// when it is enlarged past the outline's tolerance.
+#[test]
+fn an_enlarged_stroke_keeps_a_curve_too_small_to_have_directions() {
+    let path = BezPath::from_svg("M0 0 C.0000009 0 0 .0000009 0 0").unwrap();
+    let st = black(0.01);
+    assert_ne!(line_outline(&path, &st, st.width, 1e-4).winding(Point::new(0.003, 0.0005)), 0, "at its own size");
+    let region = EnlargedStroke::new(&path, &st, 20000.0).region(FillRule::NonZero).unwrap().to_bezpath();
+    assert!(fill_contains(&region, FillRule::NonZero, Point::new(60.0, 10.0)), "enlarged");
 }
 
 /// Each turn of a stroke is decided on its own: one that is trimmed does not trim the others.
