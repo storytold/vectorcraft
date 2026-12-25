@@ -4388,6 +4388,13 @@ the item last. A text `start` or `end` is past the end of the text. `object.slic
 For `object.setBounds`, `reference` accepts whole numbers of 0 or more, including floating-point representations
 such as `0.0`. Negative, fractional and null values are errors. An omitted `reference` uses the center point, 4.
 These rules apply to both whole objects and directly selected anchors.
+A level or upright line has one side to scale. With `basis` `page`, and for directly selected anchors, that is the
+`width` of a level line and the `height` of an upright one; with `basis` `box` it is a side of the line's own box, so a
+level line turned by 90 degrees still scales by its `width`. In a box that `object.rotateBoundingBox` turned to an
+angle at which no side follows the line, such as 45 degrees, the line has two sides, and a size for either one changes
+it. With Use Preview Bounds off, a size given for a side with no length leaves the line as it is, with `proportional`
+too, and adds no undo step. With `copy: true` it still makes the copy, in one undo step. This is VectorCraft's own
+rule.
 The Transform box for a selected group uses its visible members, including when it holds elements
 placed from SVG with `display:none`. Hidden members stay editable and move and scale with the group.
 An unclipped group with all art hidden can still be sized when selected through Layers, and so can a clip group whose
@@ -11842,6 +11849,9 @@ rasterization. Painted clipping groups and layers also stay in the image, unless
 brush stroke: what such a path paints is flattened as art of the group. Hard endpoint jumps with
 different padding colors and spread gradients whose runs or stops exceed the output limits also stay in the image.
 A region whose composited colors do not change along the gradient becomes a flat color.
+An object that lies wholly under one opaque solid or gradient fill of the group does not divide the art over it. That
+fill must be 100% opaque, in Normal blend mode and without overprint, as must the groups around it that do not also
+hold the object. An object that only several fills together cover still divides them.
 A region and the image extend up to 1 pt under the opaque regions painted over them, which covers the pixels along
 the edges they share in viewers that antialias. A region stops 0.25 pt inside the outer edge of those over it, and the
 image stops one of its pixels inside when that is more. Where two objects meet inside a pixel of the image, on an
@@ -15481,7 +15491,7 @@ commands are listed this way:
 - the UI commands `ui.recolorDialog` (Edit › Edit Colors › Recolor Artwork…), `ui.flattenerPresetsDialog`,
   `ui.printPresetsDialog`, `ui.pdfPresetsDialog`, `ui.tracingPresetsDialog`, `ui.perspectivePresetsDialog`, `ui.svgFilterDialog`,
   `ui.saveSwatchLibrary`, `ui.saveBrushLibrary`, `ui.saveGraphicStyleLibrary` and `ui.saveSymbolLibrary`, under Ui;
-  `file.exportAs` and `file.exportSelection`, under File; `links.editOriginal`, under Links; `type.applyBullets` and
+  `file.exportAs`, `file.exportSelection` and `file.exportSelectionMultiple`, under File; `links.editOriginal`, under Links; `type.applyBullets` and
   `type.applyNumbers`, under Type; and `window.toolbar.new`, `window.toolbarColumns`, `window.toolsBesideCanvas`,
   `window.workspace.new`, `window.arrange.floatInWindow` and `window.arrange.consolidateAllWindows`, under Window.
 
@@ -16114,6 +16124,14 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   hidden art, and art that is also on a locked artboard, with the artboard too, and `artboard.setProps {scaleArt: true}`
   scales it too; off (the default) it stays where it is. `artboard.duplicate`, `artboard.copy` and `artboard.cut` copy or
   cut locked and hidden art only with it on. A `lockedAndHidden` param on any of these commands takes its place.
+- `artboardsPanelSelectsTool` (General › Artboards › Artboards Panel Click Selects the Artboard Tool, off by default,
+  VectorCraft's own setting): on, a plain click on an unlocked artboard's row in the Artboards panel makes that artboard
+  active and chooses the Artboard tool on it. Off, the click makes the artboard active and keeps the tool in use. A
+  plain click on a locked artboard's row, a click on a row's lock or options icon, a right-click, a drag of a row (each
+  without Shift or Cmd/Ctrl), the arrow keys and a screen reader's click keep the tool either way. A Shift-click that
+  selects several artboards and a Cmd/Ctrl-click choose the Artboard tool whether it is on or off, on a locked
+  artboard's row too. They choose it when the button goes down, so a drag of a row that starts with one of them chooses
+  it too.
 - `penRubberBand`, `curvatureRubberBand` (on by default): off, the Pen and Curvature tools draw no preview segment to
   the pointer. With either off, the Pen, the Smart Pen (`penRubberBand`) and the Curvature tool (`curvatureRubberBand`)
   still show the D / Angle / dX / dY readout at the pointer while `measurementLabels` is on.
@@ -16602,8 +16620,13 @@ lands on:
   pointer after changing this setting during a drag to update the preview before releasing. If snapping
   does not resume, start a new drag.
 - `snapToSizeReference` (off by default): resizing a selection snaps its width or height to the marked size within
-  `snappingTolerance`. `select.markSizeReference` marks the selection's width and height in the current document and
-  returns them as `{width, height}`; `select.clearSizeReference` clears them. When a corner dragged without keeping
+  `snappingTolerance`. `select.markSizeReference` marks the selection's width and height in the current document, turns
+  this preference on and returns `{width, height}`, with a `warning` while `allowSnapping` is off.
+  When the preference was off, it also clears the marks of the other open documents.
+  `select.clearSizeReference` clears the current document's mark, and turns the preference off when no other open
+  document has one. The preference has no row in the Preferences window, and the window's Reset Section leaves it as it is.
+  Setting it to `false`, or `prefs.reset` of Smart Guides or of every category, suspends the snap until a size is marked
+  again or it is set back to `true`. Plug-ins cannot call the two commands, since they change a preference. When a corner dragged without keeping
   the proportions lands on only one of the two, the other side still snaps to the art while Smart Guides or Snap to
   Point is on. In a proportional resize, landing on one of the two sets both sides. The mark is not saved with the file and is not an undo step. It has no effect with `allowSnapping` off, with Pixel Preview on,
   while Snap to Pixel applies to scaling, or with Snap to Grid on and `preferSnapTargetsOverGrid` off. With both of
@@ -18029,8 +18052,8 @@ help page describes rearranging only the artboards picked with the Artboard tool
 spacing and move-artwork choices as for all artboards, and a click on the canvas that puts the arrangement in place.
 `artboard.rearrange {indices: [n…]}` lays out only those artboards (zero-based, sorted, an index given twice counts once),
 in document order, and leaves every other artboard, its art and its guides where they are; `at: [x, y]` puts the
-grid's top-left there, else at the first listed artboard's top-left. A listed locked artboard stays where it is and
-keeps its cell. With `moveArtwork`, Rearrange picks one owner for each object by its center or greatest overlap.
+grid's top-left there, else at the first listed artboard's top-left (with `order` `bottomToTop` and no `at`, the column
+goes up from that artboard, which stays where it is). A listed locked artboard stays where it is and keeps its cell. With `moveArtwork`, Rearrange picks one owner for each object by its center or greatest overlap.
 If neither finds an owner, Rearrange uses the first artboard that contains the object within its rectangle or bleed.
 An object moves only if its owner moves. `indices` that is not a list, an empty list, an entry that is not a whole number and an
 `at` that is not [x, y] are refused before anything moves, and an index past the last artboard is `no such artboard`.
@@ -18042,13 +18065,29 @@ panel's menu (Rearrange…), open the Rearrange dialog (key `artboard.rearrange`
 artboards the tool has selected, showing their count. With another tool Rearrange… is off. The panel's Rearrange
 button stays Rearrange All Artboards. Its OK changes nothing yet: the grid's outline follows the pointer, and the
 next press on the canvas runs `artboard.rearrange` with `indices` and `at` at the press, as one undo step. Enter, when
-no other control has the keyboard focus, runs it with `at` at the pointer over the canvas, else without `at` (the grid at the first selected artboard's top-left).
+no other control has the keyboard focus, runs it with `at` at the pointer over the canvas, else without `at` (the grid at the first selected artboard's top-left, or a column from bottom to top going up from that artboard).
 A press with Space held pans or zooms as usual and places nothing. Esc, another tool or another document cancels it
 without an edit. The status bar reads "Click on the canvas to place the
 artboards (Esc cancels)" meanwhile. The top-left reference point, the outline, the fallback to the first artboard's
 corner and the rules for locked artboards and art on other artboards are VectorCraft's own. Object › Artboards ›
 Rearrange All Artboards…, the Artboards panel's Rearrange All Artboards… and the Properties panel's Rearrange All still
 lay out every artboard at once.
+
+`artboard.rearrange {layout: "column"}` takes two more values of `order`: `topToBottom` puts the first artboard at the
+top, as `leftToRight` and `rightToLeft` do with one column, and `bottomToTop` puts it at the bottom. With `at`, the last
+artboard's cell is then at the grid's top-left; without `at`, the first artboard stays where it is and the column goes up
+from it. A locked artboard stays where it is and keeps its cell. From one artboard to the next, `topToBottom` goes down by
+`spacing` plus the height of the artboard it leaves, and `bottomToTop` goes up by `spacing` plus the height of the next
+artboard. The command first limits `spacing` to −100000 to 100000 pt, and the step uses the limited value: with
+`spacing: -200000` and artboards 100 pt high, a step is −99900 pt.
+A negative `spacing` is accepted, and a step whose sum is below zero goes the other way. With `spacing: -200`
+and artboards 100 pt high, `topToBottom` goes up from the first artboard and `bottomToTop` goes down from it. With
+`spacing: -200`, a first artboard 100 pt high and a second one 300 pt high, `topToBottom` and `bottomToTop` both put the
+second one 100 pt above the first. `at` is the top-left of the same cell at any `spacing` (the first artboard's with
+`topToBottom`, the last one's with `bottomToTop`), and with a reversed step other cells can be above it.
+Both values are refused with any other layout. In the dialog, Layout Order offers Top to Bottom and Bottom to Top while
+Layout is Arrange by Column (field `order`), and the other layouts keep their own Left-to-Right or Right-to-Left choice.
+The vertical order is VectorCraft's own.
 
 The Rearrange All Artboards dialog (key `artboard.rearrange` without `indices`) has a Preview checkbox, field `preview`,
 off when the dialog opens. While it is on, the artboards, and their art with `moveArtwork`, follow the fields on the
@@ -18195,11 +18234,11 @@ The title a file gave is File Info's alone: the document's name, which is what i
 what Save As and the default export names start from, stays the file's name with its extension (`box.svg`), or the
 title a native file holds. File Info's `title` is the one the file gave, else the document's name. It is saved with the
 document (a native file, and the editing data of an SVG, PDF, `.ai` or EPS that carries it), and the files an export
-writes carry it (PDF `Title`, the XMP `dc:title` of PDF, JPEG, TIFF and WebP, SVG `<title>` and Dublin Core, PNG text,
+writes carry it (PDF `Title`, the XMP `dc:title` of PDF, JPEG, TIFF, WebP and PSD, SVG `<title>` and Dublin Core, PNG text,
 EPS and `.ai` `%%Title`), where the document has one.
-JPEG, TIFF and WebP exports store File Info as an XMP packet: the title, author, author title, description, keywords,
-rating, and copyright status, notice and URL, each where it is set. The packet has no dates, and a blank or
-`Untitled-N` title is left out of it. `document.export` gives a document that has a file and only such a title the
+JPEG, TIFF, WebP and PSD exports store File Info as an XMP packet (a PSD in image resource 1060): the title,
+author, author title, description, keywords, rating, and copyright status, notice and URL, each where it is set. The
+packet has no dates, and a blank or `Untitled-N` title is left out of it. `document.export` gives a document that has a file and only such a title the
 file's name without its extension as its title, so the packet holds that name unless it is an `Untitled-N` name too. An
 export with none of these fields gives a file without a packet. A JPEG has room for a packet of 65,504 bytes: a longer
 one is left out, and the reply's `warnings` say it was.
@@ -20461,7 +20500,7 @@ nothing, and keeps the dialog open; `ui.dialogReset` does the same.
 ## Asset Export
 
 Assets are pieces of art collected for export on their own (Window › Asset Export, Object › Collect for Export, the
-Layers panel ≡ menu and row menu, File › Export Selection…).
+Layers panel ≡ menu and row menu, File › Export Selection… and Export Selection as Multiple Assets…).
 `assets.add {ids?, multiple?}` collects the selected objects (or `ids`): one asset per object, or with
 `multiple: false` one asset of them all, named after the object or `Asset 1`, `Asset 2`…; a layer id collects the art
 under it (sublayers included). An object inside another collected object is part of that object's asset and gets none
@@ -25066,7 +25105,10 @@ and editing an envelope keeps its version. `version` (0 or 1) on `object.envelop
 `warp.twist`) take the same map through the same `version` param: `effect.apply` gives a new Warp `version` 1 unless
 `params.version` is 0, the built-in graphic styles' Warps have 1, and Effect › Warp edits keep each Warp's own version.
 These commands refuse any other value with `` `version` must be 0 or 1 ``; `1.0` counts as 1. An `.ai` file holds a
-warp's settings and not its version, so a `version` 0 warp saved to `.ai` and opened again draws with `version` 1.
+warp's settings and not its version, so a graphic style's `version` 0 Warp saved to `.ai` and opened again draws with
+`version` 1. A `version` 0 warp envelope, or image with a `version` 0 Warp that bends or distorts it, is saved to the
+editing data as its drawn art, without the warp, with a warning. An image that can't be decoded or has more than
+33,554,432 pixels is written as its outline filled mid gray instead, as without a Warp, with the warning for such images.
 These patches are VectorCraft's own rules; the styles and the ranges of Bend and the distortions are those of the Warp
 options (https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/distort-and-transform-effects-in-illustrator.html).
 `object.envelope.info` reads the selected envelope's settings (`type`, the warp's or mesh's values, `fidelity` and
@@ -26240,17 +26282,18 @@ Tools:
   the pointer asks for: forward carries the path on, back along it shortens it. Option `mode`: `straight` (default),
   `bezier` or `arc`; E cycles it. Shift steps the length by the keyboard increment.
 - **Measure & Inspect tool** (`measureInspect`): a drag measures distance, angle and offsets, as the Measure tool does
-  (`tool.options` reports the last one); hovering a path reads it, as `addon.pathtools.inspect` does. Nothing goes into
+  (`ui.inspect`'s `toolOptions` reports the last one); hovering a path reads it, as `addon.pathtools.inspect` does. Nothing goes into
   the document. With Smart Guides on, both ends of either tool's drag land on the art's anchors, the midpoints of its
   path segments, and the corners and side midpoints of turned images, placed files, text objects and symbol instances.
   They do not while Snap to Pixel applies to drawing (`view.snapToPixel.options`), or with Snap to Grid on and
   `preferSnapTargetsOverGrid` off.
   With Snap to Glyph, Smart Guides and Alignment Guides on, and Snap to Grid and Snap to Pixel off, both ends
   of either tool's drag land within the snapping tolerance on the guides of live type, except Anchor Point, and the guide
-  shows during the drag. With Preferences › Smart Guides › Measure & Inspect › Show Curve Normals enabled
-  (`prefs.set` key `measureCurveNormals`), hold Shift over a curve to draw normals at equal Bézier parameter intervals,
+  shows during the drag. Hold Shift over a curve to draw normals at equal Bézier parameter intervals,
   Alt (Option) for the normal at the pointer, or both keys to see both. The lines extend to the centers of curvature
-  wherever the radius is finite. `measureCurveNormalDivisions` sets the number of Shift divisions from 2 to 1000.
+  wherever the radius is finite. A double-click on the tool (`tool.options {tool: "measureInspect"}`, dialog
+  `pathToolOptions`) sets Curve Normal Divisions, the number of Shift divisions from 2 to 1000 (20), which `prefs.set`
+  sets as `measureCurveNormalDivisions`. `measureCurveNormals` is still stored, and nothing reads it.
 - **Parametric Shape Tool** (`parametricShape`): draws shapes that stay editable as numbers. A drag from the centre runs
   `addon.pathtools.shape.create`: the drag's length is the shape's size (height 2 × the distance, width in the last
   shape's proportions), its direction the rotation (Shift: 45° steps). While dragging, ↑/↓ change the kind's count or

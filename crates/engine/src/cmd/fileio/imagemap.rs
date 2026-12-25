@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use craft_geom::Rect;
 use kurbo::{PathEl, Shape};
-use vectorcraft_doc::{Document, ImageMap, Node, NodeKind};
+use vectorcraft_doc::{Document, ImageMap, Node, NodeKind, SymbolBoxes};
 
 /// Where the image map goes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -70,8 +70,9 @@ pub fn build(doc: &Document, region: Rect, scale: f64, kind: MapKind, file: usiz
         return None;
     }
     let mut areas = vec![];
+    let symbols = doc.symbol_boxes();
     for l in &doc.layers {
-        collect(l, region, scale, &mut areas);
+        collect(l, region, scale, &symbols, &mut areas);
     }
     areas.reverse();
     let (width, height) = vectorcraft_render::region_pixels(region, scale);
@@ -82,27 +83,36 @@ pub fn build(doc: &Document, region: Rect, scale: f64, kind: MapKind, file: usiz
 /// area in an export of one of `regions`; without `regions`, anywhere in the document.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn has_areas(doc: &Document, regions: Option<&[Rect]>) -> bool {
-    doc.layers.iter().any(|l| any_area(l, regions))
+    let symbols = doc.symbol_boxes();
+    doc.layers.iter().any(|l| any_area(l, regions, &symbols))
 }
 
+/// Whether `n` or an object in it is one that [`has_areas`] looks for, measured as [`collect`]
+/// measures it.
 #[cfg(not(target_arch = "wasm32"))]
-fn any_area(n: &Node, regions: Option<&[Rect]>) -> bool {
+fn any_area(n: &Node, regions: Option<&[Rect]>, symbols: &SymbolBoxes) -> bool {
     if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
         return false;
     }
-    let shape = n.extras().attrs.as_deref().filter(|a| !a.url.is_empty()).map(|a| a.image_map).unwrap_or_default();
-    let shown = || regions.is_none_or(|regions| n.visual_bounds().is_some_and(|b| regions.iter().any(|region| b.overlaps(*region))));
-    (n.url().is_some() && shape != ImageMap::None && shown()) || n.children().into_iter().flatten().any(|c| any_area(c, regions))
+    let shown = || regions.is_none_or(|regions| n.visual_bounds_with(symbols).is_some_and(|b| regions.iter().any(|region| b.overlaps(*region))));
+    (mapped(n).is_some() && shown()) || n.children().into_iter().flatten().any(|c| any_area(c, regions, symbols))
 }
 
-fn collect(n: &Node, region: Rect, scale: f64, out: &mut Vec<Area>) {
+/// The URL and the Image Map shape of `n`, when it has both.
+fn mapped(n: &Node) -> Option<(&str, ImageMap)> {
+    let shape = n.extras().attrs.as_deref()?.image_map;
+    n.url().filter(|_| shape != ImageMap::None).map(|url| (url, shape))
+}
+
+/// Adds the areas of `n` and the objects in it to `out`, in paint order. An area covers the object's
+/// visual bounds, with symbol instances measured by their symbol's art from `symbols`.
+fn collect(n: &Node, region: Rect, scale: f64, symbols: &SymbolBoxes, out: &mut Vec<Area>) {
     if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
         return;
     }
-    let shape = n.extras().attrs.as_deref().filter(|a| !a.url.is_empty()).map(|a| a.image_map).unwrap_or_default();
     let px = |x: f64, y: f64| [((x - region.x0) * scale).round() as i64, ((y - region.y0) * scale).round() as i64];
-    if let (Some(href), Some(b)) = (n.url(), n.visual_bounds().filter(|b| b.overlaps(region)))
-        && shape != ImageMap::None
+    if let Some((href, shape)) = mapped(n)
+        && let Some(b) = n.visual_bounds_with(symbols).filter(|b| b.overlaps(region))
     {
         let outline = match (&n.kind, shape) {
             (NodeKind::Path { path, .. }, ImageMap::Polygon) => {
@@ -120,7 +130,7 @@ fn collect(n: &Node, region: Rect, scale: f64, out: &mut Vec<Area>) {
         out.push(Area { shape, href: href.to_string(), alt: n.name.clone().unwrap_or_default() });
     }
     for c in n.children().into_iter().flatten() {
-        collect(c, region, scale, out);
+        collect(c, region, scale, symbols, out);
     }
 }
 
