@@ -4083,7 +4083,8 @@ fn dressed_keeping_effects(mut art: Node, n: &Node) -> Node {
 /// it. Each copy also holds the crop marks among those effects ([`crate::marks::carried_marks`]).
 /// The art keeps `n`'s id and carries the raster effects from `t` on, without `n`'s name,
 /// visibility, lock, transparency and opacity mask, and the copies of type, an image or a symbol
-/// instance are without its attributes. The copies stop where [`copy_art`]'s do, each with
+/// instance are without its attributes. Type is copied with its type path as that path's own effects
+/// draw it ([`crate::marks::draw_type_paths`]). The copies stop where [`copy_art`]'s do, each with
 /// its raster effects. With `apart`, the Transform effects before `t` make each copy of a path an
 /// object of its own ([`copy_leaf`]). Type, an image or a symbol instance becomes its art through
 /// `outlined` ([`as_art_carrying`]) before it is copied: type as its outlines, an image in its frame
@@ -4119,6 +4120,7 @@ fn copied_raster_art(
                     crate::group::members_as_drawn(doc, &mut art);
                 });
             }
+            crate::marks::draw_type_paths(doc, &source, &mut art);
             art.name = None;
             (art.visible, art.locked) = (true, false);
             (art.opacity, art.blend, art.isolate, art.knockout_shape) = (1.0, Default::default(), false, false);

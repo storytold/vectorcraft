@@ -82,14 +82,40 @@ fn art_bounds(doc: Option<&Document>, art: &Node) -> Option<Rect> {
 /// paints, without the reach of its raster effects and the marks already in it, in the style of the
 /// last visible Crop Marks effect that an earlier copying Transform effect does not carry. Those of
 /// type, and of a group or layer holding type, whose shapes no effect changes go around the type's
-/// own box, such as its area frame, as they do when it has no copies. The marks have the id of
-/// `source`, and `piece` is left without Crop Marks effects. `None` when there are no such marks or
-/// nothing to go around.
+/// own box, such as its area frame, as they do when it has no copies. A painted type path whose own
+/// effects change its shape is in `piece` as they draw it ([`draw_type_paths`]). The marks
+/// have the id of `source`, and `piece` is left without Crop Marks effects. `None` when there are no
+/// such marks or nothing to go around.
 pub(crate) fn carried_marks(doc: Option<&Document>, source: &Node, piece: &mut Node) -> Option<Node> {
     let (at, _) = outer_marks(source)?;
     piece.appearance.effects.retain(|e| e.id != CROP_MARKS);
-    let bounds = if holds_type(source) && keeps_shape(source) { art_bounds(doc, source) } else { art_bounds(doc, &without_carried_marks(piece)) };
+    let bounds = if holds_type(source) && keeps_shape(source) {
+        art_bounds(doc, source)
+    } else {
+        // The piece as each copy draws it.
+        art_bounds(doc, &without_carried_marks(piece))
+    };
     Some(marks_around(source, at, bounds?))
+}
+
+/// Draw the painted type paths in `piece`, the art of `source` that a Transform effect is about to
+/// copy, with the effects of their own that change their shape, so that each copy turns and scales
+/// what those effects draw and its marks go around it.
+pub(crate) fn draw_type_paths(doc: Option<&Document>, source: &Node, piece: &mut Node) {
+    if holds_reshaped_type_path(source) {
+        crate::group::members_as_drawn(doc, piece);
+    }
+}
+
+/// Is `n` type whose painted type path ([`Node::type_path_shape`]) has effects of its own, or of its
+/// fills and strokes, that change the shape it draws?
+fn reshapes_type_path(n: &Node) -> bool {
+    n.type_path_shape().is_some_and(|path| path.appearance.items.iter().any(|i| crate::draws_effects(&path, i)) && !keeps_shape(&path))
+}
+
+/// Does `n` hold visible type that [`reshapes_type_path`], or is it such type?
+fn holds_reshaped_type_path(n: &Node) -> bool {
+    reshapes_type_path(n) || n.children().into_iter().flatten().any(|c| c.visible && holds_reshaped_type_path(c))
 }
 
 /// Is `n` type, or does it hold some?
@@ -97,13 +123,14 @@ fn holds_type(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Text(_)) || n.children().into_iter().flatten().any(|c| holds_type(c))
 }
 
-/// Does no geometry or Pathfinder effect of `n`, its fills and strokes or its members change a shape
-/// in it? The effects of a hidden member, and those of a fill or stroke that draws nothing
+/// Does no geometry or Pathfinder effect of `n`, its fills and strokes, its type path or its members
+/// change a shape in it? The effects of a hidden member, and those of a fill or stroke that draws nothing
 /// ([`crate::draws_effects`]), change none, except in a clipping path, which clips by them all
 /// ([`crate::clip::clip_takes_geometry`]).
 fn keeps_shape(n: &Node) -> bool {
     !crate::has_geometry(&n.appearance.effects)
         && !crate::has_pathfinder(n)
+        && !reshapes_type_path(n)
         && !n.appearance.items.iter().any(|i| crate::draws_effects(n, i) && crate::has_geometry(i.effects()))
         && !n.children().filter(|_| n.clips()).and_then(|ch| ch.first()).is_some_and(|c| crate::clip::clip_takes_geometry(c, true))
         && n.children().into_iter().flatten().all(|c| !c.visible || keeps_shape(c))

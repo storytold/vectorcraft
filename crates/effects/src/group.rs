@@ -2224,6 +2224,7 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
         (p, crate::Carry::default())
     });
     drop(outlined);
+    crate::marks::draw_type_paths(doc, &source, &mut piece);
     // The copies are recolored once, together.
     piece.appearance.effects.retain(|e| !is_pathfinder(&e.id) && !crate::is_adjustment(&e.id));
     // The piece is one copy: the transparency, opacity mask and guides stay on the art.

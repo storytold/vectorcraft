@@ -3600,6 +3600,52 @@ fn crop_marks_on_copies_of_area_type_go_around_its_frame() {
     }
 }
 
+/// The crop marks on copies of area type go around its painted frame where the frame's own Transform
+/// effect draws it, on the type alone, in a group and as the frame and the characters apart. The
+/// effect of a hidden frame does not move them.
+#[test]
+fn crop_marks_on_copies_of_area_type_go_around_its_moved_frame() {
+    if !fonts() {
+        eprintln!("skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+        return;
+    }
+    let area = |shown: bool, effects: Vec<Effect>| {
+        let mut n = type_node(387, effects);
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.kind = vectorcraft_doc::text::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 150.0)) };
+            let mut fill = square(4, vec![]).appearance.items[0].clone();
+            let AppearanceItem::Fill(f) = &mut fill else { panic!("a fill") };
+            f.visible = shown;
+            let frame = Appearance { items: vec![fill], effects: vec![transform(json!({"moveH": 300}))], ..Default::default() };
+            t.type_path_paint = Some(Box::new(frame));
+        }
+        n
+    };
+    let copied = || vec![crop_marks(), transform(json!({"moveV": 600, "copies": 1}))];
+    let marks = marks_in(&evaluated(&area(true, copied())));
+    assert_eq!(marks.len(), 2);
+    assert!(marks.iter().all(|m| m.x1 >= 500.0), "around the moved frame: {marks:?}");
+    let apart = area(true, copied()).separate_type_path().unwrap();
+    let grouped = group(388, vec![area(true, vec![])], copied());
+    for (what, n) in [("apart", apart), ("in a group", grouped)] {
+        let other = marks_in(&evaluated(&n));
+        assert!(rects_near(&other, &marks), "{what}: {other:?}, not {marks:?}");
+    }
+    // A turned and scaled copy has the frame where its marks are, as the frame and characters apart do.
+    let turned = || vec![crop_marks(), transform(json!({"rotate": 90, "scaleH": 200, "scaleV": 200, "moveV": 2000, "copies": 1}))];
+    let art = evaluated(&area(true, turned()));
+    let marks = marks_in(&art);
+    let apart = marks_in(&evaluated(&area(true, turned()).separate_type_path().unwrap()));
+    assert!(marks.len() == 2 && rects_near(&apart, &marks), "turned: {apart:?}, not {marks:?}");
+    let mut moves = 0;
+    art.walk(&mut |c| moves += usize::from(crate::has_geometry(&c.appearance.effects)));
+    assert_eq!(moves, 0, "no frame in the copies has its move still to run");
+    let still = marks_in(&crate::crop_marks_art(None, &area(false, vec![crop_marks()])).unwrap());
+    let hidden = marks_in(&evaluated(&area(false, copied())));
+    assert_eq!((still.len(), hidden.len()), (1, 2));
+    assert!(rects_near(&hidden[1..], &still), "a hidden frame: {hidden:?}, not {still:?}");
+}
+
 /// The marks on copies are drawn above all of them only when the art has every copy: one set for
 /// each copy of the Transform effects from the first that carries marks on.
 #[test]
