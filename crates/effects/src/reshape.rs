@@ -875,6 +875,31 @@ impl Drop for PathShapes {
 }
 
 thread_local! {
+    /// Does the type in evaluated art stay type ([`KeepsType`])?
+    static KEEPS_TYPE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Until it is dropped, the type that [`evaluated`] leaves in the art stays type, so copies of it
+/// hold no anchors. Otherwise it is outlined next, and a copy counts by its outlines.
+pub(crate) struct KeepsType(bool);
+
+impl KeepsType {
+    pub(crate) fn enter() -> Self {
+        Self(KEEPS_TYPE.replace(true))
+    }
+
+    fn on() -> bool {
+        KEEPS_TYPE.get()
+    }
+}
+
+impl Drop for KeepsType {
+    fn drop(&mut self) {
+        KEEPS_TYPE.set(self.0);
+    }
+}
+
+thread_local! {
     /// Does an Outline Stroke effect run on the members being drawn ([`OutlinedMembers`])?
     static OUTLINED_MEMBERS: Cell<bool> = const { Cell::new(false) };
 }
@@ -2177,6 +2202,9 @@ thread_local! {
     /// How many [`InlineFrame`]s are held, one inside another, and how many objects of inline
     /// graphics they have taken since the outermost one was entered.
     static INLINES: Cell<(u32, u64)> = const { Cell::new((0, 0)) };
+    /// How many objects of inline graphics were made only to count the anchors of copies since the
+    /// outermost [`InlineFrame`] was entered ([`resolved`]).
+    static MEASURED_INLINES: Cell<u64> = const { Cell::new(0) };
     /// Whether a limit left the art of an inline graphic, or of a symbol instance or linked opacity
     /// mask in one, out ([`placed_inline`], [`inline_member_art`], [`noting_refusals`],
     /// [`note_inlines_past_depth`], [`note_inline_instance_past_depth`], [`note_inline_art_left`]),
@@ -2246,6 +2274,9 @@ impl InlineFrame {
             return None;
         }
         INLINES.set((frames + 1, if frames == 0 { 0 } else { objects }));
+        if frames == 0 {
+            MEASURED_INLINES.set(0);
+        }
         Some(Self)
     }
 
@@ -2653,6 +2684,9 @@ pub const SYMBOL_ART_MAX_NODES: u64 = 4 * crate::group::PATHFINDER_MAX_SEGMENTS 
 #[derive(Debug, Default)]
 pub(crate) struct SymbolNodes {
     count: Cell<u64>,
+    /// The objects of art that was expanded only to count the anchors of copies
+    /// ([`Self::measuring`]), against a limit of its own.
+    measured: Cell<u64>,
     /// Is the art that is evaluated now part of a clipping path ([`Self::in_region`])?
     region: Cell<bool>,
     /// The outline hook of the art gives a symbol instance with the geometry effects of its own
@@ -2714,6 +2748,7 @@ impl SymbolNodes {
     /// Start the count again with room for at most `left` more objects, up to [`SYMBOL_ART_MAX_NODES`].
     pub(crate) fn restart_with(&self, left: u64) {
         self.count.set(SYMBOL_ART_MAX_NODES.saturating_sub(left));
+        self.measured.set(self.count.get());
     }
 
     /// The number of objects the count still takes, or zero after it refuses art.
@@ -2731,6 +2766,20 @@ impl SymbolNodes {
         if count <= SYMBOL_ART_MAX_NODES {
             self.count.set(count);
         }
+    }
+
+    /// `make` run to count the anchors of the art it gives, which is not drawn. Its objects are
+    /// counted with those of the other art made this way and take none of the room of drawn art, nor
+    /// of the art of images and nested symbol instances.
+    /// → `false` once they pass the same limit.
+    fn measuring<T>(&self, make: impl FnOnce() -> T) -> (T, bool) {
+        let drawn = self.count.replace(self.measured.get());
+        let (placed, nested) = (crate::group::PlacedTotal::placed(), crate::bake::nested_counts());
+        let out = make();
+        crate::group::PlacedTotal::restore(placed);
+        crate::bake::restore_nested(nested);
+        self.measured.set(self.count.replace(drawn));
+        (out, self.measured.get() <= SYMBOL_ART_MAX_NODES)
     }
 
     /// Count the objects of `art`, including its opacity mask art: `false` once they would pass
@@ -2970,6 +3019,47 @@ fn resolved_with(
         note_instances(&art, &mut finished.borrow_mut());
         Some(art)
     };
+    // Counting what a copy holds takes none of the objects that the art of symbols and inline graphics
+    // may still have. The art made for it has as many of its own, for all copies together, and a copy
+    // past them has no room.
+    let copy_anchors = |m: &Node| {
+        let none = HashSet::new();
+        let outlines = !KeepsType::on();
+        let mut evaluates = false;
+        m.walk(&mut |c| {
+            evaluates |= match c.kind {
+                NodeKind::Text(_) => outlines,
+                NodeKind::SymbolInstance { .. } => true,
+                _ => vectorcraft_doc::live::is_drawn_live(c),
+            };
+        });
+        if !evaluates {
+            return vectorcraft_doc::live::drawn_anchors(m, &none);
+        }
+        let (inlines, dropped) = (INLINES.get(), INLINES_DROPPED.get());
+        let in_graphic = inlines.0 > 0;
+        if in_graphic {
+            INLINES.set((inlines.0, MEASURED_INLINES.get()));
+        }
+        let copy = Node::group(NodeId(0), vec![Arc::new(m.clone())]);
+        let (art, mut fits) = nodes.measuring(|| {
+            crate::geometry::measuring_effects(|| {
+                // An instance with effects of its own is counted by its art too.
+                let mut art = resolved_with(doc, paint_doc, &copy, outline, (nodes, shown, None), mapped);
+                if outlines {
+                    outline_nested_text(paint_doc, &mut art, false);
+                }
+                art
+            })
+        });
+        let (_, objects) = INLINES.replace(inlines);
+        if in_graphic {
+            MEASURED_INLINES.set(objects);
+            fits &= objects <= SYMBOL_ART_MAX_NODES;
+        }
+        INLINES_DROPPED.set(dropped);
+        if fits { vectorcraft_doc::live::drawn_anchors(&art, &none) } else { usize::MAX }
+    };
     let _shapes = PathShapes::for_members_of(n);
     let _total = live_total(n);
     // An export also bakes the clipping path of a clip group through here. Where something takes
@@ -2978,6 +3068,7 @@ fn resolved_with(
     crate::group::in_symbols(shown, || {
         let mut art = crate::live::with_distort_hooks(paint_doc, reserve, |h| {
             let hooks = Hooks {
+                copy_anchors: Some(&copy_anchors),
                 outline_at_depth: Some(DepthOutliner::new(&inner)),
                 separate_clip: Some(&separate),
                 symbols: doc,
@@ -4209,6 +4300,7 @@ fn copied_raster_art(
         copy_art(&mut art, m, copies, scaling, max, &room);
         if let Some((_, complete)) = check.as_mut()
             && art.children().map_or(0, Vec::len) <= copies
+            && !vectorcraft_doc::live::copies_left_out()
         {
             **complete = false;
         }
@@ -5689,9 +5781,11 @@ struct Ran {
 }
 
 impl Ran {
-    /// Nothing in the art kept its shape or made fewer copies, and every linked mask in it moved.
+    /// Nothing in the art kept its shape or made fewer copies, and every linked mask in it moved. Copies
+    /// that a writer has no room for ([`vectorcraft_doc::live::copies_left_out`]) are missing from the
+    /// art and its masks alike, so they don't count.
     fn complete(&self) -> bool {
-        !self.kept && !self.masks && !self.short
+        !self.kept && !self.masks && (!self.short || vectorcraft_doc::live::copies_left_out())
     }
 }
 
@@ -6727,10 +6821,11 @@ fn without_empty_subpaths(n: &mut Node) -> usize {
 /// group, without its guides. The original and the copies are without the subpaths that have no
 /// anchors ([`without_empty_subpaths`]). The copies stop where [`copy_leaf`]'s would, before they pass
 /// `budget` or add more nodes than `room` holds, the art of opacity masks counted, and what they and
-/// the group around the original add is taken off `room` ([`copy_room`]). Fewer copies than asked of
-/// art that has bounds fail an evaluation that requires whole effects ([`crate::try_whole_effects`]).
-/// A Shaper group's original shapes are not copied, and its art is no Shaper group
-/// ([`crate::group::drop_shaper_sources`]). Returns what the art costs after.
+/// the group around the original add is taken off `room` ([`copy_room`]). They also stop where there is
+/// no room for their anchors ([`vectorcraft_doc::live::with_copy_room`]). For any other reason, fewer
+/// copies than asked of art that has bounds fail an evaluation that requires whole effects
+/// ([`crate::try_whole_effects`]). A Shaper group's original shapes are not copied, and its art is no
+/// Shaper group ([`crate::group::drop_shaper_sources`]). Returns what the art costs after.
 fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, budget: Budget, room: &Cell<isize>) -> Budget {
     copy_art_counting(art, m, copies, scaling, budget, (room, 0))
 }
@@ -6755,6 +6850,7 @@ fn copy_art_counting(
     }
     let freed = without_empty_subpaths(&mut original);
     let mut made = copy_cost(&original);
+    let mut copied = 0usize;
     if !vectorcraft_doc::live::reserve_placement_work(|| original.count_with_masks()) {
         crate::note_incomplete_effect();
         return made;
@@ -6780,14 +6876,18 @@ fn copy_art_counting(
         let mut copy = drawn.clone();
         copy.transform(xf, scaling);
         let cost = copy_cost(&copy);
-        if !budget.fits(made.plus(cost)) || !copy.geometric_bounds().is_some_and(crate::distort::within_reach) {
+        copied = copied.saturating_add(cost.anchors);
+        if !budget.fits(made.plus(cost))
+            || !copy.geometric_bounds().is_some_and(crate::distort::within_reach)
+            || !vectorcraft_doc::live::copies_fit(copied)
+        {
             break;
         }
         placements.push(Arc::new(copy));
         made = made.plus(cost);
         room.set(room.get() - room_for(one));
     }
-    if placements.len() < copies && drawn.geometric_bounds().is_some() {
+    if placements.len() < copies && drawn.geometric_bounds().is_some() && !vectorcraft_doc::live::copies_left_out() {
         crate::note_incomplete_effect();
     }
     // The last copy is the lowest.
@@ -6858,15 +6958,17 @@ fn room_for(nodes: usize) -> isize {
 /// copies an object. Each copy is an object of its own, so its gradients fit it (a placed gradient
 /// moves with it) rather than spanning every copy, and its strokes and patterns can differ from the
 /// others'. The copies stop where [`crate::distort::transform_within`]'s would, before they pass
-/// `budget` with what each copy's own geometry effects make ([`effects_cost`]), and before one's
-/// strokes would scale past [`MAX_STROKE_SCALE`]. The original and the copies are without the subpaths
+/// `budget` with what each copy's own geometry effects make ([`effects_cost`]), before one's strokes
+/// would scale past [`MAX_STROKE_SCALE`], and where they have no room for their anchors
+/// ([`vectorcraft_doc::live::with_copy_room`]). The original and the copies are without the subpaths
 /// that have no anchors ([`without_empty_subpaths`]). When a copy has more nodes than its anchors
 /// account for (`leaf` or a member of it has an opacity mask), the copies also stop before they add
 /// more nodes than `room` holds, the art of masks counted, and `leaf` stays as it is when `room` holds
 /// no copy of it. The nodes of the copies of any leaf and of the group that holds them are taken off
 /// `room` ([`copy_room`]). The effects `kept` names keep their values on each copy, before its cost is
-/// counted ([`keep_listed`]). Fewer copies than asked of a path that is not empty fail an evaluation
-/// that requires whole effects ([`crate::try_whole_effects`]). Returns what the copies cost, the original included.
+/// counted ([`keep_listed`]). Fewer copies than asked of a path that is not empty, for another reason
+/// than that there is no room for their anchors, fail an evaluation that requires whole effects
+/// ([`crate::try_whole_effects`]). Returns what the copies cost, the original included.
 fn copy_leaf(
     leaf: &mut Node,
     path: &PathData,
@@ -6898,6 +7000,7 @@ fn copy_leaf(
     room.set(room.get() + room_for(freed) - 1);
     made = made.plus(effects_cost(&drawn, &shape));
     let mut placements: Vec<Arc<Node>> = vec![Arc::new(drawn.clone())];
+    let mut copied = 0usize;
     let mut xf = Affine::IDENTITY;
     for _ in 0..copies {
         xf *= m;
@@ -6918,14 +7021,18 @@ fn copy_leaf(
         let mut cost = Budget::of(&moved).plus(effects_cost(&copy, &moved));
         // Each copy carries the art of its linked masks, moved with it.
         each_linked_mask(&copy, true, 0, &mut |_, m| cost = cost.plus(art_cost(m)));
-        if !budget.fits(made.plus(cost)) || !copy.geometric_bounds().is_some_and(crate::distort::within_reach) {
+        copied = copied.saturating_add(cost.anchors);
+        if !budget.fits(made.plus(cost))
+            || !copy.geometric_bounds().is_some_and(crate::distort::within_reach)
+            || !vectorcraft_doc::live::copies_fit(copied)
+        {
             break;
         }
         placements.push(Arc::new(copy));
         made = made.plus(cost);
         room.set(room.get() - room_for(one));
     }
-    if placements.len() <= copies && !path.is_empty() {
+    if placements.len() <= copies && !path.is_empty() && !vectorcraft_doc::live::copies_left_out() {
         crate::note_incomplete_effect();
     }
     // The copies become nodes of their own under a group with the object's id and name, the object
@@ -8726,10 +8833,12 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
         // The copies become nodes of their own, under a group with the object's id, name and place
         // in the art (as the runs an outlined text gets).
         let mut placements: Vec<Arc<Node>> = vec![Arc::new(src.clone())];
+        // The art of its opacity mask is copied with it.
+        let held = vectorcraft_doc::live::drawn_anchors(&src, &HashSet::new());
         let mut xf = Affine::IDENTITY;
         room.set(room.get() + room_for(freed) - 1);
-        for _ in 0..copies.min(usize::try_from(room.get()).unwrap_or(0) / one.max(1)) {
-            if !vectorcraft_doc::live::reserve_placement_work(|| one) {
+        for k in 1..=copies.min(usize::try_from(room.get()).unwrap_or(0) / one.max(1)) {
+            if !vectorcraft_doc::live::reserve_placement_work(|| one) || !vectorcraft_doc::live::copies_fit(held.saturating_mul(k)) {
                 break;
             }
             xf *= m;
@@ -10621,6 +10730,55 @@ mod inline_member_tests {
         let raised = letter_anchors(&mut doc, InlineArt { baseline_shift: 2000.0, ..InlineArt::new("Plain") });
         assert!(low > 0);
         assert_eq!(raised, low);
+    }
+}
+
+#[cfg(test)]
+mod copy_measure_tests {
+    use super::*;
+
+    /// The symbol art made to count the anchors of a blend's steps stays within one limit for all of
+    /// them, and blends whose steps fit are drawn as they are without a limit on copies.
+    #[test]
+    fn counting_the_copies_of_symbols_has_one_limit() {
+        // Art without anchors, so that the room for anchors never stops the steps.
+        let symbol = Node::group(NodeId(1), (2..11).map(|id| Arc::new(Node::group(NodeId(id), vec![]))).collect());
+        let objects = symbol.count_with_masks() as u64;
+        let made = Cell::new(0_u64);
+        let outline = |n: &Node| {
+            matches!(n.kind, NodeKind::SymbolInstance { .. }).then(|| {
+                made.set(made.get() + 1);
+                symbol.clone()
+            })
+        };
+        let key = |id: u64, x: f64| Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::translate((x, 0.0)) }));
+        let blend = |steps: u32| {
+            let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(steps), ..Default::default() };
+            Arc::new(Node::new(NodeId(20), NodeKind::Blend { children: vec![key(21, 0.0), key(22, 300.0)], spec: Box::new(spec) }))
+        };
+        // How many times the symbol's art is made, and whether copies are left out, with room for the
+        // art of `most` instances.
+        let drawn = |art: &Arc<Node>, most: u64| {
+            let nodes = SymbolNodes::default();
+            nodes.restart_with(most * objects);
+            made.set(0);
+            let group = Node::group(NodeId(30), vec![art.clone()]);
+            let (out, copies) = vectorcraft_doc::live::with_copy_room(1_000_000, || evaluated_with(None, None, &group, &outline, &nodes));
+            (made.get(), copies.cut, out.count())
+        };
+        // Two keys and two steps, each step made once to count it and once to draw it.
+        let (times, cut, count) = drawn(&blend(2), 1000);
+        assert_eq!((times, cut), (6, false));
+        let free = evaluated_with(None, None, &Node::group(NodeId(30), vec![blend(2)]), &outline, &SymbolNodes::default());
+        assert_eq!(count, free.count());
+        // GUARDS: the art of every step was made to count it, however many there were. In a repeat, the
+        // blends in all instances share the limit.
+        let square = Node::path(NodeId(41), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let repeat = NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![blend(200), Arc::new(square)], 0.0, 0.0));
+        for art in [blend(200), Arc::new(Node::new(NodeId(40), repeat))] {
+            let (times, cut, _) = drawn(&art, 10);
+            assert!(cut && times < 100, "the symbol's art was made {times} times");
+        }
     }
 }
 

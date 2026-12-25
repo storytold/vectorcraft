@@ -333,8 +333,21 @@ private editing data. VectorCraft:
   graphics. The pieces of a brush and the tiles of a pattern are left out object by object. A symbol instance in a copy
   whose name and changes don't fit is written as its art. The names of the objects and layers in copies hold up to
   4,000,000 bytes in all: past that, the objects are written without their names, with a warning, and the layers are
-  named Layer. The document's own paths, type, names and opacity masks don't count toward these limits, nor do the
-  copies a Transform effect, a Repeater or a blend makes.
+  named Layer.
+  The copies that a Transform effect, a repeat, a Repeater or a blend makes count toward the 4,000,000 anchors too, by
+  the paths they are written as: warped type, placed documents and meshes in a repeat included. Copies of type that is
+  written as text count only the anchors of its frame or path, and the names of the objects in these copies don't
+  count. In a copy of the art of a symbol, a brush or a pattern, the text and the names count as the rest of that art
+  does. An object whose copies don't fit is written without them: a blend as its key objects, and repeated art once.
+  In a copy of a symbol's art, it is left out with that copy. Later objects keep the room that is left.
+  Each such object counts as the room it was tried with, and each path and type object left out of a copy of the art of
+  a symbol, a brush or a pattern as its own anchors and bytes, at most the limit. Once these add up to twice the limit,
+  no more copies are tried.
+  The copies made while effects are applied, before the art is written, and those made as it is written are added up
+  apart, so copies left out in the first stage don't stop the second. What is written in both counts toward one limit.
+  The copies of a layer or group whose template sublayers don't fit with them are tried again without these sublayers,
+  whose art then stays where it is without copies. Copies that fit with these sublayers count with them.
+  The document's own paths, type, names and opacity masks don't count toward these limits.
   A mesh in art cut to a clipping object that isn't a path is written whole, in a clipping group of the region it is cut
   to. The group leaves out the parts of the region whose boxes don't meet the mesh's box grown by its own width and
   height on every side, and parts with more than 1,000 anchors in all are cut to that grown box. A mesh with no part of
