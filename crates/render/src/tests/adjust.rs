@@ -156,6 +156,41 @@ fn a_symbol_instance_recolours_its_art() {
     assert_eq!(render(&d).pixel(50, 50), [0, 255, 0, 255]);
 }
 
+/// Separations Preview shows a symbol instance (35..65 across, 10..40 down) inside its crop marks as
+/// it shows the instance without them: an adjustment recolors its own inks before the plate takes
+/// them, and its copy 45 pt below it is on the plate too.
+#[test]
+fn separations_show_an_adjusted_instance_inside_its_crop_marks_as_without_them() {
+    let invert = || fx("adjust.curves", json!({"points": [[0, 255], [255, 0]]}));
+    let copies = || fx("distort.transform", json!({"moveV": 45, "copies": 1}));
+    // Red holds magenta and no cyan, and inverted red is cyan.
+    for (plate, effects) in [("Cyan", vec![invert()]), ("Magenta", vec![copies()]), ("Cyan", vec![invert(), copies()])] {
+        let copied = effects.iter().any(|e| e.id == "distort.transform");
+        let drawn = |marked: bool| {
+            let mut d = Document::new(100.0, 100.0);
+            d.symbols.push(Symbol { dynamic: false, name: "Red".into(), art: Arc::new(red_square(-15.0, -15.0)) });
+            let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Red".into(), xf: Affine::translate((50.0, 25.0)) });
+            n.appearance.effects.clone_from(&effects);
+            if marked {
+                n.appearance.effects.push(fx("cropMarks", json!({})));
+            }
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, n).unwrap();
+            let proof = proof::ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() };
+            let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), ..Default::default() };
+            Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts)
+        };
+        let (marked, plain) = (drawn(true), drawn(false));
+        let what = format!("{plate}, copied: {copied}");
+        assert_ne!(marked.pixel(17, 10), [255; 4], "{what}: the mark beside the upper edge");
+        assert!(plain.pixel(50, 25)[0] < 160, "{what}: the instance has ink on the plate: {:?}", plain.pixel(50, 25));
+        for y in [25, 70] {
+            assert_eq!(marked.pixel(50, y), plain.pixel(50, y), "{what}, {y} down");
+            assert_eq!(plain.pixel(50, y) == plain.pixel(50, 25), y == 25 || copied, "{what}, {y} down");
+        }
+    }
+}
+
 /// An adjustment that inverts colors recolors a red object (35..65 across, 10..40 down) and its copy
 /// 45 pt below it once, and leaves the crop marks around each of them or around both as they are
 /// without it: the ones to their left are drawn 8..26 across.

@@ -814,7 +814,11 @@ impl Renderer {
             });
             let (made, warnings) = FxArtWarnings::capture(|| match source {
                 Some((symbols, source)) => {
-                    let original = self.make_fx_art(symbols, &Arc::new(source.clone()));
+                    // The instance inside its crop marks shares its id with the whole object, whose
+                    // art would hold the marks and that instance once more.
+                    let inside = effects::has_outer_crop_marks(source) && !effects::has_outer_crop_marks(a);
+                    let source = if inside { effects::without_outer_crop_marks(source) } else { source.clone() };
+                    let original = self.make_fx_art(symbols, &Arc::new(source));
                     crate::proof::generated_colors(symbols.document(), f.opts, &original)
                 }
                 None if draws_from_whole_color(&a.appearance.effects) => crate::proof::generated_colors(f.doc, f.opts, &art),

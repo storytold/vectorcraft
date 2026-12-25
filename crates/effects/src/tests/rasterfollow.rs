@@ -3073,7 +3073,8 @@ fn a_color_adjustment_keeps_the_crop_marks_on_copies_in_registration() {
     }
 }
 
-/// The crop marks on copies of area type go around its frame, as they do without copies.
+/// The crop marks on copies of area type go around its frame, as they do without copies, also when
+/// an effect that changes shapes is on a hidden fill, on one without a paint or on a hidden member.
 #[test]
 fn crop_marks_on_copies_of_area_type_go_around_its_frame() {
     if !fonts() {
@@ -3088,9 +3089,33 @@ fn crop_marks_on_copies_of_area_type_go_around_its_frame() {
         n
     };
     let copied = || vec![crop_marks(), transform(json!({"moveH": 300, "copies": 1}))];
-    for (plain, n) in
-        [(area(vec![crop_marks()]), area(copied())), (group(385, vec![area(vec![])], vec![crop_marks()]), group(385, vec![area(vec![])], copied()))]
-    {
+    let offset = || fx("path.offsetPath", json!({"offset": 5}));
+    // Area type with a fill of its own that draws nothing, whose effect changes shapes.
+    let undrawn = |hidden: bool, effects: Vec<Effect>| {
+        let mut n = area(effects);
+        let mut fill = square(4, vec![]).appearance.items[0].clone();
+        fill.effects_mut().push(offset());
+        if hidden {
+            let AppearanceItem::Fill(f) = &mut fill else { panic!("a fill") };
+            f.visible = false;
+        } else {
+            *fill.paint_mut() = Paint::None;
+        }
+        n.appearance.items.push(fill);
+        n
+    };
+    let with_hidden = |effects: Vec<Effect>| {
+        let mut hidden = square(386, vec![offset()]);
+        hidden.visible = false;
+        group(385, vec![area(vec![]), hidden], effects)
+    };
+    for (plain, n) in [
+        (area(vec![crop_marks()]), area(copied())),
+        (undrawn(true, vec![crop_marks()]), undrawn(true, copied())),
+        (undrawn(false, vec![crop_marks()]), undrawn(false, copied())),
+        (group(385, vec![area(vec![])], vec![crop_marks()]), group(385, vec![area(vec![])], copied())),
+        (with_hidden(vec![crop_marks()]), with_hidden(copied())),
+    ] {
         let without = marks_in(&crate::crop_marks_art(None, &plain).unwrap());
         let marks = marks_in(&evaluated(&n));
         assert_eq!((without.len(), marks.len()), (1, 2));

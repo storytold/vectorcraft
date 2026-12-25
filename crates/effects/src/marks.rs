@@ -85,12 +85,15 @@ fn holds_type(n: &Node) -> bool {
 }
 
 /// Does no geometry or Pathfinder effect of `n`, its fills and strokes or its members change a shape
-/// in it?
+/// in it? The effects of a hidden member, and those of a fill or stroke that draws nothing
+/// ([`crate::draws_effects`]), change none, except in a clipping path, which clips by them all
+/// ([`crate::clip::clip_takes_geometry`]).
 fn keeps_shape(n: &Node) -> bool {
     !crate::has_geometry(&n.appearance.effects)
         && !crate::has_pathfinder(n)
-        && !n.appearance.items.iter().any(|i| crate::has_geometry(i.effects()))
-        && n.children().into_iter().flatten().all(|c| keeps_shape(c))
+        && !n.appearance.items.iter().any(|i| crate::draws_effects(n, i) && crate::has_geometry(i.effects()))
+        && !n.children().filter(|_| n.clips()).and_then(|ch| ch.first()).is_some_and(|c| crate::clip::clip_takes_geometry(c, true))
+        && n.children().into_iter().flatten().all(|c| !c.visible || keeps_shape(c))
 }
 
 /// How many copies with marks of their own ([`with_marks`]) the effects before and at `t`, a
@@ -349,6 +352,39 @@ mod tests {
         n.transform(craft_geom::Affine::translate((40.0, 0.0)), false);
         let b2 = crop_marks_art(None, &n).unwrap().visual_bounds().unwrap();
         assert!((b2.x0 - b.x0 - 40.0).abs() < 1e-6);
+    }
+
+    /// An effect that changes shapes counts when it is drawn or when a clipping path has it, shown or
+    /// hidden: one on a hidden fill, on a fill without a paint or on a hidden member changes nothing.
+    #[test]
+    fn only_effects_that_are_drawn_or_clip_change_shapes() {
+        let offset = || Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true };
+        let fill = |visible: bool, paint: vectorcraft_color::Paint| {
+            AppearanceItem::Fill(vectorcraft_doc::FillLayer { effects: vec![offset()], visible, ..vectorcraft_doc::FillLayer::new(paint) })
+        };
+        let square = |items: Vec<AppearanceItem>, effects: Vec<Effect>, visible: bool| {
+            let appearance = Appearance { items, effects, ..Default::default() };
+            let mut n = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), appearance);
+            n.visible = visible;
+            n
+        };
+        let ink = || vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let none = || vectorcraft_color::Paint::None;
+        for (case, member, plain, clipping) in [
+            ("no effect", square(vec![], vec![], true), true, true),
+            ("a drawn fill", square(vec![fill(true, ink())], vec![], true), false, false),
+            ("a hidden fill", square(vec![fill(false, ink())], vec![], true), true, false),
+            ("a fill without a paint", square(vec![fill(true, none())], vec![], true), true, false),
+            ("a shown member", square(vec![], vec![offset()], true), false, false),
+            ("a hidden member", square(vec![], vec![offset()], false), true, false),
+        ] {
+            let mut group = Node::group(NodeId(2), vec![Arc::new(member)]);
+            assert_eq!(keeps_shape(&group), plain, "{case}");
+            if let NodeKind::Group { clip, .. } = &mut group.kind {
+                *clip = true;
+            }
+            assert_eq!(keeps_shape(&group), clipping, "{case} of a clipping path");
+        }
     }
 
     /// The unlinked mask of a graph's copy of a design moves with the graph when the copy has become
