@@ -4,6 +4,7 @@ use std::borrow::Cow;
 
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::color::{BlendMode, Color};
+use vectorcraft_doc::random_transform::RASTER_BEFORE;
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, RasterColorModel};
 
@@ -1364,14 +1365,10 @@ pub(crate) fn follows(id: &str) -> bool {
     crate::is_raster(id) && id != crate::SVG_FILTER && id != RASTERIZE
 }
 
-/// The Transform effect's parameter for the effects listed before it that its reference point
-/// depends on: the raster effects ([`follows`]) and the Transform effects between them. It is
-/// stored on a Transform effect whose list lost those raster effects ([`pin_transforms`]); without
-/// it the effects still listed before the Transform effect are measured.
-const RASTER_BEFORE: &str = "_rasterEffects";
-
-/// Read a stored [`RASTER_BEFORE`]: a list of raster effects and Transform effects, none of which
-/// stores a list of its own. Loaded texture images are left out, as [`without_stored`] does.
+/// Read a stored [`RASTER_BEFORE`]: a list of raster effects ([`follows`]) and Transform effects, none
+/// of which stores a list of its own. It is stored on a Transform effect whose list lost those raster
+/// effects ([`pin_transforms`]); without it the effects still listed before the Transform effect are
+/// measured. Loaded texture images are left out, as [`without_stored`] does.
 fn read_stored(value: &Value) -> Option<Vec<Effect>> {
     let list: Vec<Effect> = serde_json::from_value(value.clone()).ok()?;
     let fits = |e: &Effect| (follows(&e.id) || e.id == "distort.transform") && e.params.get(RASTER_BEFORE).is_none();
@@ -1628,8 +1625,12 @@ thread_local! {
 }
 
 /// The Transform effects of a group, layer or live object whose members are being evaluated before
-/// its own effects are applied to them, added to [`LATER_GROUPS`] until it is dropped.
-pub(crate) struct LaterGroups(Affine);
+/// its own effects are applied to them, added to [`LATER_GROUPS`] until it is dropped. An Outline
+/// Stroke effect among those effects counts until then too ([`crate::reshape::OutlinedMembers`]).
+pub(crate) struct LaterGroups {
+    was: Affine,
+    _outlined: crate::reshape::OutlinedMembers,
+}
 
 impl LaterGroups {
     /// Add the Transform effects of `owner`, such an object ([`contents_step`]), to those the
@@ -1644,19 +1645,19 @@ impl LaterGroups {
         if let Some(step) = contents_step(effects, seed) {
             LATER_GROUPS.with(|l| l.set(was * step));
         }
-        LaterGroups(was)
+        LaterGroups { was, _outlined: crate::reshape::OutlinedMembers::enter(effects) }
     }
 
     /// [`Self::enter_effects`] for `fx`, visible effects picked from that object's list, in order.
     pub(crate) fn enter_listed(fx: &[&Effect], seed: u64) -> Self {
-        let transforms: Vec<Effect> = fx.iter().copied().filter(|e| e.id == "distort.transform").cloned().collect();
-        Self::enter_effects(&transforms, seed)
+        let counted: Vec<Effect> = fx.iter().copied().filter(|e| matches!(&*e.id, "distort.transform" | "path.outlineStroke")).cloned().collect();
+        Self::enter_effects(&counted, seed)
     }
 }
 
 impl Drop for LaterGroups {
     fn drop(&mut self) {
-        LATER_GROUPS.with(|l| l.set(self.0));
+        LATER_GROUPS.with(|l| l.set(self.was));
     }
 }
 

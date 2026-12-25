@@ -458,6 +458,9 @@ impl Files {
             return None;
         }
         let Some((bytes, link)) = read(file) else { return Some(Outcome::not_read("not found")) };
+        if bytes.is_empty() && link.size.is_some_and(|size| size > 0) {
+            return Some(Outcome::not_read("is too large to read"));
+        }
         let counted = if nested { bytes.len() as u64 } else { 0 };
         reading.svg_text = reading.svg_text.saturating_add(counted);
         if nested && reading.spent() && image::guess_format(&bytes).is_ok() {
