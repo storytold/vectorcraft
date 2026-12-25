@@ -312,6 +312,9 @@ fn queue_after(app: &mut VectorcraftApp, document: u64, saving: Option<u64>, lab
     };
     let waits = if app.session.prefs.background_export { Waits::Document } else { Waits::All };
     background::queue_for(app, document, waits, background::Kind::Export, label, start);
+    // A package asked for later, which waited for the same save, comes after this one.
+    #[cfg(not(target_arch = "wasm32"))]
+    app.background.goes_first();
 }
 
 /// Write the package of the document as it is now, with the artwork of the one prepared earlier (`task`) when there

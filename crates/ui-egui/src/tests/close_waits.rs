@@ -1040,6 +1040,30 @@ fn work_queued_again_keeps_its_turn() {
     assert_eq!(*order.borrow(), ["first", "second"]);
 }
 
+/// The write of a document's save goes before the document's saves that waited for it. A copy asked for earlier, which
+/// holds an older version, and the work of another document keep their turn.
+#[test]
+fn the_write_of_a_save_goes_before_the_saves_that_waited_for_it() {
+    let gate = Gate::default();
+    let mut app = app(gate.clone()).0;
+    start_save(&mut app, A);
+    let (waits, kind) = (background::Waits::Document, background::Kind::Save);
+    let save = |app: &mut VectorcraftApp, label: &str| {
+        background::queue_once(app, waits, kind, label.into(), label.into(), |_| Ok(Value::Null)).unwrap();
+    };
+    save(&mut app, "Next save");
+    save(&mut app, "Last save");
+    background::queue(&mut app, waits, kind, "Copy".into(), |_| Ok(Value::Null)).unwrap();
+    app.background.queued_copy();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    save(&mut app, "Other document");
+    app.session.set_active(0);
+    background::queue(&mut app, waits, kind, "Write".into(), |_| Ok(Value::Null)).unwrap();
+    app.background.queued_flow();
+    assert_eq!(app.background.queued_labels().collect::<Vec<_>>(), ["Copy", "Other document", "Write", "Next save", "Last save"]);
+    gate.open();
+}
+
 /// Quit chosen while a close waits for its save offers Quit Without Waiting.
 #[test]
 fn a_quit_during_a_waiting_close_shows_its_own_choices() {
