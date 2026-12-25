@@ -41,8 +41,9 @@ jobs:
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
-      timeout-minutes: 30
-      toolchain: "1.101"
+      # A run that restores no dependency cache (the first ones after a Rust release or a lockfile
+      # change) builds everything from source. One took 29 minutes on 2026-12-24.
+      timeout-minutes: 45
       # As before: no craft-fonts, apt packages, wasm target or nextest.
       craft-fonts-ref: ""
       targets: ""

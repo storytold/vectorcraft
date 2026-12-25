@@ -104,6 +104,9 @@ pub const DEFAULT_FUEL: u64 = 1_000_000_000;
 pub const MAX_FUEL: u64 = 100_000_000_000;
 /// The instructions one slice of a run executes before the interface draws again.
 pub const SLICE_FUEL: u64 = 500_000;
+/// The instructions the getters of a run that was stopped, or that ended outside a slice, may take
+/// while its palettes are read (VectorCraft's own value, ten slices).
+const ENDED_REFRESH_FUEL: u64 = 10 * SLICE_FUEL;
 /// The heap one run may use.
 #[cfg(not(target_arch = "wasm32"))]
 pub const HEAP_BYTES: usize = 256 << 20;
@@ -1253,6 +1256,14 @@ impl Host {
         failed
     }
 
+    /// Ends the file writes of a run that failed or was stopped: the files it left open are written,
+    /// and the getters read to show its palettes write none ([`files::Disk::end_all_writes`]). The
+    /// run fails already, so a file it could not write is left out of `written`.
+    fn end_files(&self) {
+        let _ = self.flush_files();
+        self.disk.borrow_mut().end_all_writes();
+    }
+
     fn over(&self, limit: &str) -> HostError {
         HostError::Abort(limit.to_string())
     }
@@ -1337,6 +1348,8 @@ struct Job {
     scope: crate::file_access::ScopeHandle,
     /// The script has ended, and the run waits for the person's growth answer before it is kept.
     finished: bool,
+    /// The slice that ended the script gave the host its engine's palettes as the script left them.
+    palettes_shown: bool,
 }
 
 impl Job {
@@ -2802,7 +2815,18 @@ impl Session {
         }
         let scope = crate::file_access::ScopeHandle::capture();
         let (run, line_name) = (host.run, host.name.clone());
-        let job = Job { realm, host, link, engine, world: World::working(self), start_uids: open, name: name.clone(), scope, finished: false };
+        let job = Job {
+            realm,
+            host,
+            link,
+            engine,
+            world: World::working(self),
+            start_uids: open,
+            name: name.clone(),
+            scope,
+            finished: false,
+            palettes_shown: false,
+        };
         let id = NEXT_JOB.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         JOBS.with(|jobs| jobs.borrow_mut().insert(id, job));
         self.script_key = Some(JobKey { id, run, name: line_name });
@@ -2941,16 +2965,21 @@ impl Session {
         r
     }
 
-    fn script_failed(&mut self, job: Job, e: &RunError) -> Result<Value> {
+    fn script_failed(&mut self, mut job: Job, e: &RunError) -> Result<Value> {
         job.host.dialogs.stopped();
         job.host.disk.borrow_mut().picker = None;
-        // The run fails already; a file it could not write is left out of `written`.
-        let _ = job.host.flush_files();
         let fuel_left = job.realm.fuel_left();
         let (e, file) = located(&job.host, &job.realm, e);
+        job.host.end_files();
+        let internal = e.kind == RunErrorKind::Internal || !self.show_palettes_left(&mut job, &e.kind);
+        // The palettes' getters may have evaluated more code, which the grants kept with Always take
+        // after an error, and not after a stop.
+        if e.kind != RunErrorKind::Limit(LimitKind::Interrupted) {
+            job.host.disk.borrow_mut().record_code();
+        }
         let mut report = failure_report(&job.name, &e, file.as_deref(), &job.host, fuel_left, job.realm.limits().fuel.saturating_sub(fuel_left));
         close_run(self, &job.host, &mut report, ending(&e.kind));
-        self.end_job(job, e.kind == RunErrorKind::Internal);
+        self.end_job(job, internal);
         self.keep_engines_palettes();
         self.plugin_events_script_ended(false);
         raise_ids(self);
@@ -2961,6 +2990,27 @@ impl Session {
         let message = failure_text(&report);
         self.script_report = Some(report);
         Err(EngineError::Other(message))
+    }
+
+    /// Shows the palettes of the engine of a run that ended with an error of `kind` outside a slice,
+    /// or was stopped, as the script left them. The script's getters that this reads may take
+    /// [`ENDED_REFRESH_FUEL`]; past it, or when one throws, the palettes not read yet stay as they
+    /// were. The caller has ended the run's file writes ([`Host::end_files`]). → false when
+    /// the refresh panicked.
+    fn show_palettes_left(&mut self, job: &mut Job, kind: &RunErrorKind) -> bool {
+        if job.engine.is_none() || job.palettes_shown || *kind == RunErrorKind::Internal {
+            return true;
+        }
+        // The run ends where it waits, and the stop that ended it does not end the refresh.
+        job.realm.end();
+        self.script_stop.clear();
+        lend(self, job, |realm, host| {
+            *host.palette_actions.borrow_mut() = None;
+            realm.set_unbroken_fuel(ENDED_REFRESH_FUEL);
+            realm.refresh_script_ui_after_error();
+            realm.set_unbroken_fuel(vectorcraft_js::MAX_UNBROKEN_FUEL);
+        })
+        .is_ok()
     }
 
     /// Makes the working copy the session's state: one undo step for each document whose art
@@ -3335,10 +3385,10 @@ fn failure_frame(report: &Value) -> (String, String) {
     (format!("{}{at}: ", s("name")), format!(" ({}){kept}", s("kind")))
 }
 
-/// A run's slice: the working copy in, the real session lent to the host functions, one measured
-/// slice run in the file-access scope the run began in, and everything back. A panic in the
-/// interpreter is the outer `Err`.
-fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result::Result<Progress, RunError>, String> {
+/// `f` with the run's realm: the working copy in, the real session lent to the host functions, `f`
+/// measured and run in the file-access scope the run began in, and everything back. A panic in the
+/// interpreter is the `Err`.
+fn lend<R>(s: &mut Session, job: &mut Job, f: impl FnOnce(&mut Realm, &Host) -> R) -> std::result::Result<R, String> {
     let depth = std::mem::replace(&mut s.depth, 0);
     job.world.swap(s);
     // The interface's documents are the host's to read during the slice, and the job's again after.
@@ -3351,51 +3401,9 @@ fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result:
     std::mem::swap(s, &mut *cell.borrow_mut());
     let scope = job.scope.clone();
     let realm = &mut job.realm;
-    let named = job.engine.is_some();
     let host = &job.host;
     let started = clock();
-    let r = scope.run(|| {
-        guard::catch_panic(|| {
-            #[cfg(test)]
-            if PANIC_IN_SLICE.with(Cell::get) {
-                panic!("a slice failed");
-            }
-            // Point changes that still wait in the object model are written when the script ends. Between
-            // slices the run's documents are put aside, so they can wait across slices.
-            let progress = realm.advance(SLICE_FUEL).and_then(|progress| {
-                if matches!(progress, Progress::Done(_)) {
-                    dom::flush(host).map_err(end_flush_error)?;
-                }
-                Ok(progress)
-            });
-            // A limit that ends a palette's handler which `update()` took leaves the handler's
-            // actions in place of the run's: once the run ends, the refresh's getters play the
-            // run's own.
-            if !matches!(progress, Ok(Progress::Paused)) {
-                *host.palette_actions.borrow_mut() = None;
-            }
-            let progress = match progress {
-                // The palettes of a named engine show the controls as the run left them. A getter
-                // the refresh reads may change points, which are written before the run ends.
-                Ok(Progress::Done(v)) if named => realm.refresh_script_ui().and_then(|()| {
-                    dom::flush(host).map_err(end_flush_error)?;
-                    Ok(Progress::Done(v))
-                }),
-                // A failed run keeps its globals, so its palettes show what it left too; a refresh
-                // that fails as well (the fuel is spent, a stop) leaves them as they were, and the
-                // run's error keeps its place.
-                Err(e) if named && e.kind != RunErrorKind::Internal => {
-                    realm.refresh_script_ui_after_error();
-                    Err(e)
-                }
-                r => r,
-            };
-            if matches!(progress, Ok(Progress::Done(_))) {
-                dom::end_text_selection(host).map_err(end_flush_error)?;
-            }
-            progress
-        })
-    });
+    let r = scope.run(|| guard::catch_panic(|| f(realm, host)));
     if let Some(started) = started {
         job.host.run_nanos.set(job.host.run_nanos.get().saturating_add(started.elapsed().as_nanos()));
     }
@@ -3407,6 +3415,59 @@ fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result:
     job.world.swap(s);
     s.depth = depth;
     s.sync_front_profiles();
+    r
+}
+
+/// One slice of a run ([`lend`]).
+fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result::Result<Progress, RunError>, String> {
+    let named = job.engine.is_some();
+    let r = lend(s, job, |realm, host| {
+        #[cfg(test)]
+        if PANIC_IN_SLICE.with(Cell::get) {
+            panic!("a slice failed");
+        }
+        // Point changes that still wait in the object model are written when the script ends. Between
+        // slices the run's documents are put aside, so they can wait across slices.
+        let progress = realm.advance(SLICE_FUEL).and_then(|progress| {
+            if matches!(progress, Progress::Done(_)) {
+                dom::flush(host).map_err(end_flush_error)?;
+            }
+            Ok(progress)
+        });
+        // A limit that ends a palette's handler which `update()` took leaves the handler's
+        // actions in place of the run's: once the run ends, the refresh's getters play the
+        // run's own.
+        if !matches!(progress, Ok(Progress::Paused)) {
+            *host.palette_actions.borrow_mut() = None;
+        }
+        let progress = match progress {
+            // The palettes of a named engine show the controls as the run left them. A getter
+            // the refresh reads may change points, which are written before the run ends.
+            Ok(Progress::Done(v)) if named => realm.refresh_script_ui().and_then(|()| {
+                dom::flush(host).map_err(end_flush_error)?;
+                Ok(Progress::Done(v))
+            }),
+            // A failed run keeps its globals, so its palettes show what it left too; a refresh
+            // that fails as well (the fuel is spent) leaves them as they were, and the run's
+            // error keeps its place. The getters it reads write no file. A stop would end the refresh
+            // too, so [`Session::script_failed`] does it then.
+            Err(e) if named && !matches!(e.kind, RunErrorKind::Internal | RunErrorKind::Limit(LimitKind::Interrupted)) => {
+                host.end_files();
+                realm.refresh_script_ui_after_error();
+                Err(e)
+            }
+            r => r,
+        };
+        if matches!(progress, Ok(Progress::Done(_))) {
+            dom::end_text_selection(host).map_err(end_flush_error)?;
+        }
+        progress
+    });
+    job.palettes_shown = match &r {
+        Ok(Ok(Progress::Paused)) => false,
+        Ok(Err(e)) => e.kind != RunErrorKind::Limit(LimitKind::Interrupted),
+        _ => true,
+    };
     r
 }
 
