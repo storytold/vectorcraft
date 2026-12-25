@@ -22863,12 +22863,18 @@ The text wrap of an object stays on the art that Create Outlines, Outline Stroke
 to Symbol, Rasterize, Image Trace and its Release make of it, and on the type and strokes that Flatten Transparency
 outlines. The outermost object made has the options once. The image that Rasterize makes of several objects has no text
 wrap, and neither has the image of a group that has none itself, even with a wrap object in it. The art of a symbol
-instance with wrap objects inside that do not share options keeps those in place of the instance's. Art whose outline
-has more than 20,000 anchors and subpaths, and more than the object had, does not have the object's options; a symbol's art that
-large keeps the options it has in the symbol. An Image Trace object that large leaves them on its hidden image, so
-Release gives them back, tracing again gives them to a smaller result, and Expand drops them. `object.textWrap.make`,
-`object.textWrap.options` and `object.textWrap.release` on an Image Trace object take them off that image. These rules
-are VectorCraft's own.
+instance that has wrap objects with different options inside it, or one beside objects without any, but no text wrap
+itself, keeps those in place of the instance's options. When the art itself has a text wrap in the symbol, Break Link to Symbol and Expand replace it with the instance's, and wrap
+objects inside the art keep their own. When Expand Appearance turns an instance into the art of its symbol, the art keeps
+its text wrap and the instance's is dropped. When a raster effect other than a drop shadow or outer glow (a blur, feather
+or inner glow, for example), on the instance or on its active fill or stroke, makes Expand Appearance replace the instance
+with an image, that image has the instance's options, or none when the instance has none, and the art's are dropped. Art
+whose outline has more than 20,000 anchors and subpaths, and more than the object had, does not have the object's options;
+a symbol's art that large keeps the options it has in the symbol. An Image Trace object that large leaves them on its
+hidden image, so Release gives them back, tracing again gives them to a smaller result, and Expand drops them. On an
+Image Trace object, `object.textWrap.make`, `object.textWrap.release`, and `object.textWrap.options` with an `offset`
+or `invert` take them off that image. `object.textWrap.options` with neither reads the options of the Image Trace
+object and leaves those of the image. These rules are VectorCraft's own.
 
 An envelope, blend, Repeat, Repeater, Intertwine group, Live Paint group or compound path made of wrap objects takes
 their text wrap options when every shown object it is made of has the same ones, and area type wraps around it instead

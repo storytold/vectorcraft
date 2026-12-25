@@ -11,7 +11,8 @@
 //! the user did for `pump` to apply, since `show` has no app.
 //!
 //! Fields: `tab` (`color` or `swatches`). Agents can set `color` (hex), `opacity` and `location` (a
-//! point: `spread`) as percentages, and confirm; confirming reports no stop index.
+//! point: `spread`) as percentages, and confirm; confirming reports no stop index. A stop refuses
+//! `spread`, and a point refuses `location`.
 
 use std::sync::Arc;
 
@@ -489,8 +490,9 @@ impl StackDialog for GradientStopPopover {
                 self.set.color = Some(color.ok_or_else(|| format!("bad colour `{hex}` (#rrggbb)"))?);
             }
             "opacity" => self.set.opacity = Some(number()?),
-            "location" => self.set.location = Some(number()?),
-            "spread" => self.set.spread = Some(number()?),
+            // The one of the two that the target has, as `json_fields` lists it.
+            "location" if !self.target.key.point => self.set.location = Some(number()?),
+            "spread" if self.target.key.point => self.set.spread = Some(number()?),
             _ => return Err(FieldRefusal::Unknown.message(field)),
         }
         Ok(())
@@ -1907,7 +1909,8 @@ mod tests {
     ];
 
     /// The popover answered with the requests docs/control-protocol.md gives, sent through the control channel: it is
-    /// listed with the documented fields, refuses `index`, `x` and `y`, and confirm moves the selected stop.
+    /// listed with the documented fields, refuses `index`, `x`, `y` and a point's `spread`, and confirm moves the
+    /// selected stop.
     #[test]
     fn the_documented_gradient_stop_fields_are_the_ones_the_popover_lists() {
         crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &CONTROL_GRADIENT_STOP);
@@ -1918,7 +1921,7 @@ mod tests {
         let mut fields: Vec<&str> = listed["fields"].as_object().expect("the popover lists its fields").keys().map(String::as_str).collect();
         fields.sort_unstable();
         assert_eq!(fields, ["color", "location", "opacity", "tab"], "{listed}");
-        for field in ["index", "x", "y"] {
+        for field in ["index", "x", "y", "spread"] {
             let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": 0}));
             assert_eq!(r["error"], format!("unknown field `{field}`"), "{r}");
         }
@@ -2413,6 +2416,8 @@ mod tests {
         let (p, i) = point(&app);
         open_at(&mut app, i, Anchor::Chip(p.at));
         assert!(is_open(&app), "the popover opened");
+        // A point has a spread and no location.
+        assert_eq!(set(&app, "location", json!(50)), Err("unknown field `location`".to_owned()));
         // Agents set its colour, opacity and spread.
         for (field, value) in [("color", json!("#ff0000")), ("opacity", json!(40)), ("spread", json!(25))] {
             set(&app, field, value).unwrap();

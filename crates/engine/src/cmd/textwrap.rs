@@ -1018,6 +1018,57 @@ mod tests {
         }
     }
 
+    /// Expand Appearance of an instance of art with a text wrap of its own: art made of the instance
+    /// keeps the art's options and drops the instance's. An image that replaces the instance has the
+    /// instance's options, or none when the instance has none. An instance that stays, with the image
+    /// of its shadow below it, leaves its options on the group of the two.
+    #[test]
+    fn an_expanded_instance_has_the_text_wrap_of_its_art_or_of_the_instance_when_an_image_replaces_it() {
+        use craft_geom::{Affine, Rect, shapes};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, AppearanceItem, Effect, FillLayer, Node, Symbol, TextWrap};
+
+        let (outer, own) = (TextWrap { offset: 9.0, invert: true }, TextWrap::default());
+        let cases = [
+            ("path.offsetPath", json!({"offset": 2}), false, vec![own]),
+            ("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 0}), true, vec![own]),
+            ("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 0}), false, vec![outer]),
+            ("blur.gaussian", json!({"radius": 3}), true, vec![outer]),
+            ("blur.gaussian", json!({"radius": 3}), false, vec![outer]),
+        ];
+        for (effect, params, on_fill, expected) in cases {
+            for wrap in [Some(outer), None] {
+                let name = format!("{effect}, on the fill: {on_fill}, instance {wrap:?}");
+                let mut s = Session::new();
+                run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+                s.edit("Add", |d, sel| {
+                    let mut art = Node::path(d.alloc_id(), shapes::ellipse(Rect::new(150.0, 100.0, 250.0, 200.0)), Appearance::default_art());
+                    art.extras_mut().wrap = Some(own);
+                    d.symbols.push(Symbol { name: "Dot".into(), dynamic: false, art: std::sync::Arc::new(art) });
+                    let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+                    instance.extras_mut().wrap = wrap;
+                    let effects = vec![Effect { id: effect.into(), params: params.clone(), visible: true }];
+                    if on_fill {
+                        let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
+                        fill.effects = effects;
+                        instance.appearance.items.push(AppearanceItem::Fill(fill));
+                    } else {
+                        instance.appearance.effects = effects;
+                    }
+                    let layer = d.default_layer();
+                    sel.set([d.insert(layer, 0, instance)?]);
+                    Ok(())
+                })
+                .unwrap();
+                run(&mut s, "effect.expandAppearance", json!({}));
+                let mut wraps = vec![];
+                s.doc().unwrap().doc.layers[0].children().unwrap()[0].walk(&mut |n| wraps.extend(n.extras().wrap));
+                let expected: Vec<_> = expected.iter().copied().filter(|w| *w == own || wrap.is_some()).collect();
+                assert_eq!(wraps, expected, "{name}");
+            }
+        }
+    }
+
     /// Expand Appearance makes one path of each of three fills and strokes. When their outlines
     /// together are past the limit, neither the group of them nor a path in it has the text wrap.
     #[test]
