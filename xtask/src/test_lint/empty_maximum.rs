@@ -286,7 +286,7 @@ pub(super) fn plain(m: &[u8], (from, to): Span) -> Option<&str> {
 }
 
 /// The last expression of a function or a closure, after its statements.
-fn last_value(m: &[u8], own: &Callable) -> Option<Span> {
+pub(super) fn last_value(m: &[u8], own: &Callable) -> Option<Span> {
     let (open, close) = own.body;
     value_in(m, (if own.scope.is_some() { closure_body_start(m, open, close + 1) } else { open }, close + 1))
 }

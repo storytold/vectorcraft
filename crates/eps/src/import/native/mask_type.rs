@@ -87,25 +87,45 @@ impl MaskPlaces<'_> {
         (infos, length)
     }
 
-    /// Whether the text slots in all of `arts` together count no more than `budget` towards the text
-    /// limit ([`Self::slots`]).
-    fn fit(&self, arts: &[&Arc<Node>], read: &mut StoryReads<'_>, budget: usize) -> bool {
-        let mut left = Some(budget);
+    /// What the text slots in all of `arts` together count towards the text limit ([`Self::slots`]);
+    /// `None` when that is more than `budget`.
+    fn fit(&self, arts: &[&Arc<Node>], read: &mut StoryReads<'_>, budget: usize) -> Option<usize> {
+        let mut left = budget;
         for art in arts {
-            left = left.and_then(|left| left.checked_sub(self.slots(art, read).1));
+            left = left.checked_sub(self.slots(art, read).1)?;
         }
-        left.is_some()
+        Some(budget - left)
     }
 }
 
 /// The art of the opacity masks on `nodes` and the objects in them, the masks in that art included.
-/// Art that several objects share is there once.
-fn mask_arts<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> Vec<&'a Arc<Node>> {
-    let (mut arts, mut seen) = (vec![], HashSet::new());
-    for node in nodes {
-        walk_with_masks(node, &mut |n| arts.extend(n.extras().mask.as_deref().map(|m| &m.art).filter(|a| seen.insert(Arc::as_ptr(a)))));
+/// Art that several objects share is there once. The objects `without` and what is in them aren't
+/// looked at.
+fn mask_arts<'a>(nodes: impl IntoIterator<Item = &'a Node>, without: &HashSet<NodeId>) -> Vec<&'a Arc<Node>> {
+    fn add<'a>(n: &'a Node, without: &HashSet<NodeId>, seen: &mut HashSet<*const Node>, arts: &mut Vec<&'a Arc<Node>>) {
+        if without.contains(&n.id) {
+            return;
+        }
+        if let Some(mask) = n.extras().mask.as_deref()
+            && seen.insert(Arc::as_ptr(&mask.art))
+        {
+            arts.push(&mask.art);
+            add(&mask.art, without, seen, arts);
+        }
+        n.children().into_iter().flatten().for_each(|c| add(c, without, seen, arts));
     }
+    let (mut arts, mut seen) = (vec![], HashSet::new());
+    nodes.into_iter().for_each(|n| add(n, without, &mut seen, &mut arts));
     arts
+}
+
+/// The story and frame of each text slot in the art of the opacity masks on `nodes` and in them.
+pub(super) fn mask_frames<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> Vec<(u32, usize)> {
+    let mut infos = vec![];
+    for art in mask_arts(nodes, &HashSet::new()) {
+        collect_slots(std::slice::from_ref(art), true, &mut infos);
+    }
+    infos.iter().filter_map(|i| Some((i.story?, i.frame))).collect()
 }
 
 /// What the text slots of one mask's art take ([`MaskPlaces::content`]).
@@ -118,7 +138,7 @@ struct MaskContent {
 }
 
 /// Does the art of any opacity mask in `n`, or in the art of its masks, hold a text slot?
-fn masks_hold_type(n: &Node) -> bool {
+pub(super) fn masks_hold_type(n: &Node) -> bool {
     let mut found = false;
     walk_with_masks(n, &mut |n| found = found || n.extras().mask.as_ref().is_some_and(|m| holds_slot(&m.art, 0)));
     found
@@ -132,10 +152,17 @@ pub(super) fn masks_show_type(n: &Node) -> bool {
 }
 
 /// Is the type of every slot in the masks of `layers` made, with story sizes and frame path elements of
-/// no more than `budget`, as [`take_mask_type`] counts them?
-pub(super) fn mask_type_made(layers: &[Arc<Node>], read: &mut StoryReads<'_>, places: MaskPlaces<'_>, budget: usize) -> bool {
-    let arts = mask_arts(layers.iter().map(|l| &**l));
-    places.fit(&arts, read, budget)
+/// no more than `budget`, as [`take_mask_type`] counts them? The masks in the objects `own_art`, the own
+/// art of blends that wait for their type, aren't looked at: such a blend keeps its drawn steps.
+pub(super) fn mask_type_made(
+    layers: &[Arc<Node>],
+    own_art: &HashSet<NodeId>,
+    read: &mut StoryReads<'_>,
+    places: MaskPlaces<'_>,
+    budget: usize,
+) -> bool {
+    let arts = mask_arts(layers.iter().map(|l| &**l), own_art);
+    places.fit(&arts, read, budget).is_some()
         && arts.iter().all(|art| !matches!(places.content(art, read, &mut |_| false, &mut vec![]), Some(MaskContent { left_out: 1.., .. })))
 }
 
@@ -148,20 +175,22 @@ pub(super) struct MaskType {
     pub(super) left_out: usize,
     /// What each slot became.
     pub(super) filled: HashMap<NodeId, Filled>,
+    /// What the slots count towards the text limit ([`MaskPlaces::slots`]).
+    pub(super) size: usize,
 }
 
 impl MaskType {
     /// The objects of `doc`'s layers and of their opacity masks, by id, when one of `slots` is in a mask.
-    pub(super) fn objects_with(&self, slots: impl IntoIterator<Item = NodeId>, doc: &Document) -> HashSet<NodeId> {
-        let mut ids = HashSet::new();
+    pub(super) fn objects_with<'a>(&self, slots: impl IntoIterator<Item = NodeId>, doc: &'a Document) -> HashMap<NodeId, &'a Node> {
+        let mut objects = HashMap::new();
         if slots.into_iter().any(|s| self.filled.contains_key(&s)) {
             for layer in &doc.layers {
                 walk_with_masks(layer, &mut |n| {
-                    ids.insert(n.id);
+                    objects.insert(n.id, n);
                 });
             }
         }
-        ids
+        objects
     }
 
     /// The text objects made that `doc`'s layers still have in their opacity masks, each with its own
@@ -203,15 +232,14 @@ pub(super) fn take_mask_type(
     if !doc.layers.iter().any(|l| masks_hold_type(l)) && !drawn.iter().any(|(_, n)| masks_hold_type(n)) {
         return Ok(MaskType::default());
     }
-    let arts = mask_arts(doc.layers.iter().map(|l| &**l).chain(drawn.iter().map(|(_, n)| n)));
-    if !places.fit(&arts, read, budget) {
-        return Err(MASK_TYPE_TOO_LONG.into());
-    }
+    let arts = mask_arts(doc.layers.iter().map(|l| &**l).chain(drawn.iter().map(|(_, n)| n)), &HashSet::new());
+    let Some(size) = places.fit(&arts, read, budget) else { return Err(MASK_TYPE_TOO_LONG.into()) };
     // How deep each envelope is, which the drawn art can take the place of.
     let depths: HashMap<NodeId, usize> = doc.index_paths(drawn.iter().map(|(id, _)| *id)).into_iter().map(|(id, at)| (id, at.len())).collect();
     let mut layers = std::mem::take(&mut doc.layers);
     let clipping = type_clips.values().copied().collect();
-    let mut fill = Fill { doc, read, places, names, type_clips, clipping, fonts, notes, done: HashMap::new(), taken: MaskType::default() };
+    let taken = MaskType { size, ..MaskType::default() };
+    let mut fill = Fill { doc, read, places, names, type_clips, clipping, fonts, notes, done: HashMap::new(), taken };
     for l in &mut layers {
         if let Some(filled) = fill.node(l, 1)? {
             *l = filled;

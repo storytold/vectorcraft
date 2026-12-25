@@ -108,7 +108,7 @@ fn image_doc(img: image::RgbaImage, frame: Rect) -> Option<Document> {
 
 /// A document of `frame`'s size with the metafile's art stretched from its picture frame over it.
 fn metafile_doc(wmf: &[u8], frame: Rect) -> Option<Document> {
-    let mut doc = vectorcraft_metafile::import(wmf).ok()?.document;
+    let mut doc = vectorcraft_metafile::import_to_scale(wmf).ok()?.document;
     let from = doc.artboards.first()?.rect;
     if from.width() <= 0.0 || from.height() <= 0.0 {
         return None;
@@ -128,6 +128,7 @@ fn metafile_doc(wmf: &[u8], frame: Rect) -> Option<Document> {
         for n in layer.children_mut().into_iter().flatten() {
             std::sync::Arc::make_mut(n).transform(a, true);
         }
+        layer.keep_strokes_in_range();
     }
     if let Some(board) = doc.artboards.first_mut() {
         board.rect = frame;
@@ -147,7 +148,40 @@ fn epsi(ps: &[u8]) -> Option<image::RgbaImage> {
 
 #[cfg(test)]
 mod tests {
-    use super::epsi;
+    use super::{Rect, epsi, metafile_doc};
+    use crate::import::tests_generators::wmf_rectangle_with;
+
+    /// A metafile preview's strokes are kept within the range a document takes at the size of the
+    /// page the preview is stretched over: a pen of 1 inch on a picture of 1 inch, less than the
+    /// picture's diagonal, the widest a metafile's strokes come in.
+    #[test]
+    fn a_stretched_metafile_previews_strokes_are_kept_in_range() {
+        let max = vectorcraft_doc::MAX_COORD;
+        // CreatePenIndirect: a solid black pen 1,000 units wide, 1,000 to the inch.
+        let wmf = wmf_rectangle_with(1000, vec![0x02FA, 0, 1000, 0, 0, 0]);
+        for (stretch, want) in [(2.0, 144.0), (20_000.0, max)] {
+            let doc = metafile_doc(&wmf, Rect::new(0.0, 0.0, 72.0 * stretch, 72.0 * stretch)).unwrap();
+            let mut widths = vec![];
+            doc.walk(|n| widths.extend(n.appearance.stroke().map(|st| st.width)));
+            let [width] = widths[..] else { panic!("one stroke: {widths:?}") };
+            assert!((width - want).abs() < 0.01, "{stretch}: {width}");
+        }
+    }
+
+    /// Dashes past the range at the picture's own size that the preview's scale brings into it are
+    /// the picture's dashes scaled. The dashed pen is 20,000 units wide, one unit to the inch, so
+    /// its dashes, 3 times its width, are 4,320,000 points, and the page is a quarter of the
+    /// picture's size.
+    #[test]
+    fn a_shrunk_metafile_previews_dashes_are_scaled_before_they_are_kept_in_range() {
+        // CreatePenIndirect: a dashed black pen.
+        let wmf = wmf_rectangle_with(1, vec![0x02FA, 1, 20_000, 0, 0, 0]);
+        let doc = metafile_doc(&wmf, Rect::new(0.0, 0.0, 18_000.0, 18_000.0)).unwrap();
+        let mut dashes = vec![];
+        doc.walk(|n| dashes.extend(n.appearance.stroke().and_then(|st| st.dash.clone()).map(|d| d.pattern)));
+        let [dash] = &dashes[..] else { panic!("one dashed stroke: {dashes:?}") };
+        assert!(dash.len() == 2 && (dash[0] - 1_080_000.0).abs() < 1.0 && (dash[1] - 360_000.0).abs() < 1.0, "{dash:?}");
+    }
 
     #[test]
     fn shared_epsi_depths_keep_row_padding_and_opaque_grayscale() {
