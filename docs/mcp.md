@@ -11410,6 +11410,17 @@ hides pixels, because a CMYK image can't be masked. `edit.colors.toCMYK`, and `e
 `changed`. `warning`, which the app shows in the status bar, then gives the number of images left as they are, and
 `warningDetails` lists each warning on its own. A pass that also changes the colors, such as `recolor.apply`, shows the new inks in the image's RGB pixels.
 `edit.colors.toRGB`, and any other pass that gives RGB colors, stores a CMYK image as an RGB image.
+`edit.colors.toCMYK` gives an RGB color the inks `file.documentColorMode` gives it, through the document's CMYK profile (the
+working CMYK space where none is assigned) and the rendering intent of the color settings: an RGB black takes the inks of
+that space. A CMYK color keeps its inks. A Lab color is separated the same way and a gray becomes black ink alone, while
+`file.documentColorMode` leaves Lab and gray colors as they are. The inks `edit.colors.adjustBalance` moves with
+`mode: "cmyk"` are the same ones; without `convert`, a color of another model goes the same share of the way to black or
+white in each of red, green and blue as the look of those inks, and stays as it is when none of them move. Both read an
+image's pixels from a table of these separations, so a pixel's inks can differ slightly from a fill's.
+`recolor.apply` separates a new color the same way for CMYK art, and for `model: "document"` in a CMYK document. The other
+CMYK colors it works out (Hue Shift and `globalAdjust`), and those of `color.harmony` with a CMYK base, are separated
+through the same profile with the relative colorimetric intent. A color of black ink alone that stays neutral there stays
+black ink alone, and `preserve` recognizes the CMYK colors that RGB black and grays separate to.
 A recolored image, and one `edit.colors.toIndexed` converts, declares the resolution its original declares (a
 PNG rounds it to whole pixels per meter), so `file.place` with `replace: true` sizes the new art by that resolution, as
 it does in place of the original.
@@ -13614,7 +13625,8 @@ colours and leaves the rest alone.
 of each targeted gradient. Each object and text run keeps its other stops, placement, gradient kind and
 appearance rows. `stop` also accepts `swatch` with optional `tint` (%), `opacity`,
 `offset` (0 to 1), or `colorMode` (`rgb`, `cmyk`, `grayscale`, `websafe`). A mode converts each stop's
-own color and removes its color-swatch link. A color or swatch replaces that stop's color and link.
+own color, `cmyk` through the color settings as `edit.colors.toCMYK` does, and removes its
+color-swatch link. A color or swatch replaces that stop's color and link.
 Changing `offset` can reorder stops and change their indices. The command returns object IDs.
 Callers should read the stops again before another indexed edit.
 The `opacity` field takes a fraction from `0` through `1` or a percentage above `1` through `100`.
