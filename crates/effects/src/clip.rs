@@ -558,13 +558,13 @@ fn reads_strokes(e: &vectorcraft_doc::Effect) -> bool {
 }
 
 /// Leave in each clip group in `art`, the evaluated art of a live clipping path, only the member it
-/// clips by, shown, as the region of `art` takes nothing else from it. Where that is a path or a
-/// compound path, or a group of them, its topmost one takes the fills of the topmost object in the
-/// clip group that paints, and with `strokes` its strokes, unless the effects of its own fills and
-/// strokes reshape it. The area where an Intertwine raises a member is such a clip group, and is no
-/// longer marked as a copy of the member, as the region takes it in. A clip group in a compound shape
-/// or a Pathfinder operation stays whole, as the operation takes the art it draws. `hooks` evaluate the
-/// live art that is looked at for the paint.
+/// clips by, shown, as the region of `art` takes nothing else from it. Where that is a path, a
+/// compound path or a compound shape, or a group of them, its topmost one takes the fills of the
+/// topmost object in the clip group that paints ([`fills_alone`]), and with `strokes` its fills and
+/// strokes, unless the effects of its own fills and strokes reshape it. The area where an Intertwine
+/// raises a member is such a clip group, and is no longer marked as a copy of the member, as the region
+/// takes it in. A clip group in a compound shape or a Pathfinder operation stays whole, as the
+/// operation takes the art it draws. `hooks` evaluate the live art that is looked at for the paint.
 fn keep_clipping_shapes(art: &mut Node, strokes: bool, hooks: vectorcraft_doc::live::Hooks) {
     fn holds_clip_group(n: &Node) -> bool {
         !crate::group::cuts_members(n)
@@ -586,8 +586,11 @@ fn keep_clipping_shapes(art: &mut Node, strokes: bool, hooks: vectorcraft_doc::l
             let mut reshaped = false;
             clip.walk(&mut |c| reshaped |= c.appearance.items.iter().any(|i| crate::has_geometry(i.effects())));
             if let Some(mut top) = top.filter(|_| !reshaped) {
-                top.appearance.items.retain(|i| strokes || i.is_fill());
-                if paint_topmost(clip, &top.appearance.items) && !matches!(clip.kind, NodeKind::Group { .. }) {
+                if !strokes {
+                    fills_alone(&mut top.appearance.items);
+                }
+                let one_shape = !matches!(clip.kind, NodeKind::Group { .. }) || clip.is_compound_shape();
+                if paint_topmost(clip, &top.appearance.items) && one_shape {
                     (clip.opacity, clip.blend) = (top.opacity, top.blend);
                 }
             }
@@ -596,6 +599,27 @@ fn keep_clipping_shapes(art: &mut Node, strokes: bool, hooks: vectorcraft_doc::l
     for c in art.children_mut().into_iter().flatten().filter(|c| holds_clip_group(c)) {
         keep_clipping_shapes(std::sync::Arc::make_mut(c), strokes, hooks);
     }
+}
+
+/// Drop the strokes from `items`, which all paint. When there is no fill among them, the topmost
+/// stroke becomes a fill that looks as it does ([`vectorcraft_doc::color::Paint::stroke_as_fill`]), with
+/// its inks, opacity, blend mode and overprint.
+fn fills_alone(items: &mut Vec<vectorcraft_doc::AppearanceItem>) {
+    use vectorcraft_doc::{AppearanceItem, FillLayer};
+
+    if !items.iter().any(AppearanceItem::is_fill)
+        && let Some(AppearanceItem::Stroke(st)) = items.last()
+    {
+        let fill = FillLayer {
+            source_inks: st.source_inks.clone(),
+            opacity: st.opacity,
+            blend: st.blend,
+            overprint: st.overprint,
+            ..FillLayer::new(st.paint.stroke_as_fill())
+        };
+        items.push(AppearanceItem::Fill(fill));
+    }
+    items.retain(AppearanceItem::is_fill);
 }
 
 /// Give path `shape` the fills and strokes that the geometry effects among `effects` leave it, with
@@ -627,13 +651,13 @@ fn clip_group_art(n: &Node, hooks: vectorcraft_doc::live::Hooks) -> Option<Node>
     Some(art)
 }
 
-/// Give the topmost visible path or compound path in `art` the fills and strokes `items`. Returns
-/// whether there is one.
+/// Give the topmost visible path, compound path or compound shape in `art` the fills and strokes
+/// `items`. Returns whether there is one.
 fn paint_topmost(art: &mut Node, items: &[vectorcraft_doc::AppearanceItem]) -> bool {
     if !art.visible || art.extras().raised_copy {
         return false;
     }
-    if matches!(art.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) {
+    if matches!(art.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) || art.is_compound_shape() {
         art.appearance.items = items.to_vec();
         return true;
     }
@@ -664,13 +688,18 @@ fn evaluate_clip_members(art: &mut Node, hooks: vectorcraft_doc::live::Hooks) {
 
 /// The topmost visible path or compound path in `art` that paints, with its painting fills and strokes
 /// alone, their gradients where it has them, and the opacity and blend mode of the groups around it
-/// added to its own. Type counts as its outlines, and a live object as the art `hooks` evaluate it to.
-/// `None` when nothing paints or no more art may be made.
+/// added to its own. Type counts as its outlines, a live object as the art `hooks` evaluate it to, and a
+/// compound shape as the path of its area with its own fills and strokes. `None` when nothing paints or
+/// no more art may be made.
 fn topmost_paint(art: &Node, hooks: vectorcraft_doc::live::Hooks) -> Option<Node> {
     use vectorcraft_doc::live;
 
     if !art.visible || art.extras().raised_copy {
         return None;
+    }
+    if let Some(shape) = crate::group::compound_shape_art(None, art, Some(&outline_text)) {
+        // One whose members leave no area draws nothing.
+        return if shape.path_data().is_some_and(PathData::is_empty) { None } else { topmost_paint(&shape, hooks) };
     }
     let mut top = match &art.kind {
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {

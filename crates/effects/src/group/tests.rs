@@ -4513,6 +4513,87 @@ fn a_distorted_repeater_that_clips_scales_about_its_boundary() {
     }
 }
 
+/// The boundary of a clipped Distorted Repeater takes part with the fill its copies show: a compound
+/// shape's own fill, not that of its members, and, as Outline Stroke makes it, the paint of copies that
+/// only have a stroke.
+#[test]
+fn a_clipped_distorted_repeater_has_the_fill_that_its_copies_show() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let mut compound = Node::group(NodeId(3), vec![sq(1, 0.0, Color::BLACK), sq(2, 5.0, Color::BLACK)]);
+    compound.extras_mut().compound_shape = true;
+    compound.appearance = Appearance::basic(red.clone(), Paint::None, 0.0).into();
+    // The front square takes all of the back one, so only the blue square below shows.
+    let mut front = Arc::unwrap_or_clone(sq(2, 0.0, Color::BLACK));
+    front.extras_mut().shape_mode = ShapeMode::Subtract;
+    let mut emptied = compound.clone();
+    *emptied.children_mut().unwrap() = vec![sq(1, 0.0, Color::BLACK), Arc::new(front)];
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let over_blue = Node::group(NodeId(4), vec![sq(5, 0.0, blue), Arc::new(emptied)]);
+    let mut stroked = Arc::unwrap_or_clone(sq(1, 0.0, Color::BLACK));
+    stroked.appearance = Appearance::basic(Paint::None, red.clone(), 2.0).into();
+    let outline = effect("path.outlineStroke", serde_json::json!({}));
+    for (what, copied, own, want) in [
+        ("compound shape", compound, None, red.clone()),
+        ("empty compound shape", over_blue, None, Paint::solid(blue)),
+        ("stroked", stroked, Some(outline), red),
+    ] {
+        let mut clip = distorted_repeater(true);
+        let NodeKind::Repeat(spec) = &mut clip.kind else { panic!("a Repeater") };
+        spec.source[0] = Arc::new(copied);
+        let clip = own.into_iter().fold(clip, with_effect);
+        let mut leaves = member_leaves(None, &clip_group_of(clip), None);
+        leaves.pop();
+        leaves.retain(|l| l.appearance.items.iter().any(paints));
+        let [shape] = &leaves[..] else { panic!("{what}: one shape, not {}", leaves.len()) };
+        let painted: Vec<_> = shape.appearance.items.iter().filter(|i| paints(i)).map(|i| (i.is_fill(), i.paint().clone())).collect();
+        assert_eq!(painted, [(true, want)], "{what}");
+    }
+}
+
+/// The dither of a gradient stroke, which strokes ignore, does not come into the fill that a clipped
+/// Distorted Repeater with Outline Stroke has from it.
+#[test]
+fn a_clipped_distorted_repeater_leaves_the_dither_of_a_stroke_behind() {
+    let mut gradient = vectorcraft_color::GradientPaint::new(Default::default());
+    gradient.gradient.dither = true;
+    let mut stroked = Arc::unwrap_or_clone(sq(1, 0.0, Color::BLACK));
+    stroked.appearance = Appearance::basic(Paint::None, Paint::Gradient(Box::new(gradient)), 2.0).into();
+    let mut clip = distorted_repeater(true);
+    let NodeKind::Repeat(spec) = &mut clip.kind else { panic!("a Repeater") };
+    spec.source[0] = Arc::new(stroked);
+    let clip = with_effect(clip, effect("path.outlineStroke", serde_json::json!({})));
+    let leaves = member_leaves(None, &clip_group_of(clip), None);
+    let fills: Vec<_> = leaves
+        .iter()
+        .flat_map(|l| &l.appearance.items)
+        .filter(|i| i.is_fill())
+        .filter_map(|i| if let Paint::Gradient(g) = i.paint() { Some(g.gradient.dither) } else { None })
+        .collect();
+    assert_eq!(fills, [false]);
+}
+
+/// A compound shape without paint that clips a nested clip group in an Intertwine takes part, beside a
+/// Distorted Repeater, with the fill and the opacity of the art that shows in it.
+#[test]
+fn a_nested_clipping_compound_shape_has_the_fill_of_the_art_it_clips() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let square = |id, look| Node::path(NodeId(id), shapes::rectangle(Rect::new(300.0, 0.0, 400.0, 100.0)), look);
+    let mut compound = Node::group(NodeId(41), vec![Arc::new(square(43, black()))]);
+    compound.extras_mut().compound_shape = true;
+    let mut art = square(44, Appearance::basic(red.clone(), Paint::None, 0.0));
+    art.opacity = 0.5;
+    let inner = Node::new(NodeId(42), NodeKind::Group { children: vec![Arc::new(compound), Arc::new(art)], clip: true });
+    let clip = Node::new(NodeId(40), NodeKind::Intertwine { children: vec![Arc::new(distorted_repeater(true)), Arc::new(inner)] });
+    let mut leaves = member_leaves(None, &clip_group_of(clip), None);
+    leaves.pop();
+    leaves.retain(|l| l.appearance.items.iter().any(paints));
+    let [_, shape] = &leaves[..] else { panic!("two shapes, not {}", leaves.len()) };
+    assert!(near(shape.geometric_bounds().unwrap(), Rect::new(300.0, 0.0, 400.0, 100.0)));
+    let painted: Vec<_> = shape.appearance.items.iter().filter(|i| paints(i)).map(|i| i.paint().clone()).collect();
+    assert_eq!(painted, [red]);
+    assert!((shape.opacity - 0.5).abs() < 1e-6, "{}", shape.opacity);
+}
+
 /// An Intertwine that is a clipping path and holds a clipped Distorted Repeater takes part as the
 /// Repeater's boundary, its other member and the area where that one is raised, which reaches past both.
 #[test]
@@ -4572,6 +4653,25 @@ fn a_click_reaches_what_a_distorted_repeater_clips_where_it_shows() {
         doc.insert(Some(layer), 0, clip_group_of(clip)).unwrap();
         let shown = |x: f64| hit::ancestor_clips_contain(&doc, NodeId(120), Point::new(x, 50.0), Default::default());
         assert_eq!([10.0, 50.0, 110.0, 130.0].map(shown), [false, true, true, false], "{what}");
+    }
+}
+
+/// A click finds a symbol instance on the art that a clipped Distorted Repeater in the symbol shows past
+/// its plain boundary, also when the symbol is in the art of another one.
+#[test]
+fn a_click_reaches_what_a_distorted_repeater_clips_in_a_symbol() {
+    use vectorcraft_doc::hit;
+    hit::set_clip_region(crate::reshaped_clip_outline);
+    let square = Node::path(NodeId(120), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), black());
+    let children = vec![Arc::new(distorted_repeater(true)), Arc::new(square)];
+    let group = Node::new(NodeId(121), NodeKind::Group { children, clip: true });
+    for symbol in ["one", "two"] {
+        let mut doc = doc_with_nested(&group);
+        let layer = doc.layers[0].id;
+        let id = doc.alloc_id();
+        doc.insert(Some(layer), 0, Node { id, ..instance_of(6, symbol) }).unwrap();
+        let found = |x: f64| hit::hit_test(&doc, Point::new(x, 50.0), Default::default()).map(|h| h.leaf);
+        assert_eq!([60.0, 115.0, 130.0].map(found), [Some(id), Some(id), None], "{symbol}");
     }
 }
 
