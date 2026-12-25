@@ -19,6 +19,7 @@ mod artistic;
 mod blur;
 mod brushstrokes;
 mod distort;
+mod drawn;
 mod edges;
 mod loaded;
 mod paint;
@@ -113,8 +114,9 @@ pub const PIXEL_EFFECTS: [&str; 56] = [
 /// are in document units.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PixelFx {
-    /// Artistic › Colored Pencil: coloured strokes `width` (1..24) apart, as heavy as `pressure`
-    /// (0..15), on paper lifted by `paper` (0..50).
+    /// Artistic › Colored Pencil: crossed pencil lines over the object's edges, in bands that widen
+    /// with `width` (1..24), and its busy areas, hiding as much of the gray paper as `pressure`
+    /// (0..15) says; `paper` (0..50) is the paper's brightness.
     ColoredPencil { width: f64, pressure: f64, paper: f64 },
     /// Artistic › Cutout: flat pieces of colour in `levels` (2..8) steps per channel, their
     /// edges as simple as `simplicity` (0..10) and as faithful as `fidelity` (1..3) say.
@@ -139,9 +141,9 @@ pub enum PixelFx {
     /// Artistic › Watercolor: flat washes with dark borders, larger the smaller `detail` (1..14)
     /// is, the shadows deepened by `shadow` (0..10), and tide lines as strong as `texture` (1..3).
     Watercolor { detail: f64, shadow: f64, texture: u32 },
-    /// Artistic › Neon Glow: dimmed greys lit by `colour` (straight RGB, 0..1) glowing from the
-    /// light areas (`size` above 0) or the dark ones (below 0), spread by |`size`| (-24..24), as
-    /// strong as `brightness` (0..50).
+    /// Artistic › Neon Glow: the object in grays, with `colour` (straight RGB, 0..1) glowing in the
+    /// light areas around darker ones (`size` 0 or above) or in the dark areas (below 0), spread by
+    /// |`size`| (-24..24), as bright as `brightness` (0..50).
     NeonGlow { size: f64, brightness: f64, colour: [f32; 3] },
     /// Artistic › Paint Daubs: thick dabs `size` (1..50) points wide, sharpened by `sharpness`
     /// (0..40), with brush `kind`.
@@ -150,20 +152,22 @@ pub enum PixelFx {
     /// `stroke_detail` (1..3) keeps more of their outlines' detail when higher; `softness` (0..10)
     /// blurs them.
     PaletteKnife { stroke_size: f64, stroke_detail: f64, softness: f64 },
-    /// Artistic › Plastic Wrap: specular highlights as strong as `highlight` (0..20) on a relief
-    /// wrinkled by `detail` (0..15) and softened by `smoothness` (1..15).
+    /// Artistic › Plastic Wrap: highlights as strong as `highlight` (0..20) on a film that bulges
+    /// over flat areas and folds over busy ones; `detail` (0..15) lets fainter edges shape it, and
+    /// `smoothness` (1..15) widens its folds.
     PlasticWrap { highlight: f64, detail: f64, smoothness: f64 },
-    /// Artistic › Poster Edges: colours posterized to `posterization` + 2 levels (0..6) with black
-    /// lines on the edges, as thick as `thickness` (0..10) and as dark as `intensity` (0..10).
+    /// Artistic › Poster Edges: tones posterized in 2^(`posterization` + 1) steps (0..6) with black
+    /// lines on the edges, as thick as `thickness` (0..10) says and over fainter edges the higher
+    /// `intensity` (0..10) is.
     PosterEdges { thickness: f64, intensity: f64, posterization: f64 },
-    /// Artistic › Underpainting: colours softened as widely as `brush_size` (0..40), then a
-    /// `texture` surface (`scaling`, `relief`, `light`, `invert`) blended in as strongly as
-    /// `texture_coverage` (0..40) says.
+    /// Artistic › Underpainting: colors laid in with a brush as wide as `brush_size` (0..40) says,
+    /// with a `texture` surface (`scaling`, `relief`, `light`, `invert`) showing where they change,
+    /// as strongly as `texture_coverage` (0..40) says.
     Underpainting { brush_size: f64, texture_coverage: f64, texture: Texture, scaling: f64, relief: f64, light: Light, invert: bool },
-    /// Artistic › Rough Pastels: diagonal pastel strokes `length` (0..40) long, bristle detail
-    /// (1..20), then a [`Texture`] surface (a loaded one included) scaled by `scaling` (0.5..2), in
-    /// relief as strong as `relief` (0..50) and lit from `light`; `invert` turns the surface's
-    /// heights over.
+    /// Artistic › Rough Pastels: colors dragged in diagonal strokes `length` (0..40) long, contrasting
+    /// as `detail` (1..20) says, into the hollows of a [`Texture`] surface (a loaded one included)
+    /// scaled by `scaling` (0.5..2), in relief as strong as `relief` (0..50) and lit from `light`;
+    /// `invert` turns the surface's heights over.
     RoughPastels { length: f64, detail: f64, texture: Texture, scaling: f64, relief: f64, light: Light, invert: bool },
     /// Blur › Radial Blur around its Blur Center, `center` (0..1 across and down the object's
     /// bounds; (0.5, 0.5) the object's centre): along arcs (spin, an arc of `amount`°) or along
@@ -355,8 +359,8 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
     };
     Some(match id {
         "artistic.coloredPencil" => PixelFx::ColoredPencil {
-            width: num(p, "pencilWidth", 5.0).clamp(1.0, 24.0),
-            pressure: num(p, "strokePressure", 5.0).clamp(0.0, 15.0),
+            width: num(p, "pencilWidth", 4.0).clamp(1.0, 24.0),
+            pressure: num(p, "strokePressure", 8.0).clamp(0.0, 15.0),
             paper: num(p, "paperBrightness", 25.0).clamp(0.0, 50.0),
         },
         "artistic.cutout" => PixelFx::Cutout {
@@ -372,7 +376,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
         "artistic.neonGlow" => PixelFx::NeonGlow {
             size: num(p, "glowSize", 5.0).clamp(-24.0, 24.0),
             brightness: num(p, "glowBrightness", 15.0).clamp(0.0, 50.0),
-            colour: crate::raster::color_param(p, vectorcraft_doc::color::Color::rgb(0.3, 0.65, 1.0)).to_rgb(),
+            colour: crate::raster::color_param(p, vectorcraft_doc::color::Color::rgb(0.0, 0.0, 1.0)).to_rgb(),
         },
         "artistic.paletteKnife" => PixelFx::PaletteKnife {
             stroke_size: num(p, "strokeSize", 25.0).clamp(1.0, 50.0),
@@ -400,11 +404,11 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
         },
         "artistic.roughPastels" => PixelFx::RoughPastels {
             length: num(p, "strokeLength", 6.0).clamp(0.0, 40.0),
-            detail: num(p, "strokeDetail", 10.0).clamp(1.0, 20.0),
+            detail: num(p, "strokeDetail", 4.0).clamp(1.0, 20.0),
             texture: Texture::parse_with(text(p, "texture", "canvas"), p.get(TEXTURE_IMAGE).and_then(Value::as_str)),
             scaling: num(p, "scaling", 100.0).clamp(50.0, 200.0) / 100.0,
-            relief: num(p, "relief", 4.0).clamp(0.0, 50.0),
-            light: Light::parse(text(p, "lightDirection", "top")),
+            relief: num(p, "relief", 20.0).clamp(0.0, 50.0),
+            light: Light::parse(text(p, "lightDirection", "bottom")),
             invert: flag(p, "invert", false),
         },
         "artistic.fresco" => PixelFx::Fresco {
@@ -433,9 +437,9 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             kind: PaintDaubBrush::parse(text(p, "brushType", "simple")),
         },
         "artistic.plasticWrap" => PixelFx::PlasticWrap {
-            highlight: num(p, "highlightStrength", 20.0).clamp(0.0, 20.0),
-            detail: num(p, "detail", 12.0).clamp(0.0, 15.0),
-            smoothness: num(p, "smoothness", 15.0).clamp(1.0, 15.0),
+            highlight: num(p, "highlightStrength", 15.0).clamp(0.0, 20.0),
+            detail: num(p, "detail", 9.0).clamp(0.0, 15.0),
+            smoothness: num(p, "smoothness", 7.0).clamp(1.0, 15.0),
         },
         "blur.radial" => PixelFx::RadialBlur {
             amount: num(p, "amount", 10.0).clamp(1.0, 100.0),
@@ -652,8 +656,6 @@ impl PixelFx {
             | PixelFx::Spatter { .. }
             | PixelFx::SprayedStrokes { .. }
             | PixelFx::SumiE { .. } => 0.0,
-            // Strokes reach out of the object as far as they reach into it.
-            PixelFx::RoughPastels { length, .. } => brushstrokes::stroke_reach(length),
             PixelFx::DiffuseGlow { .. } => 0.0,
             // Content shifted outwards reaches past the bounds by as much as the shift.
             PixelFx::Glass { distortion, .. } => distort::glass_shift(distortion),
@@ -685,6 +687,7 @@ impl PixelFx {
             | PixelFx::NeonGlow { .. }
             | PixelFx::PlasticWrap { .. }
             | PixelFx::PosterEdges { .. }
+            | PixelFx::RoughPastels { .. }
             | PixelFx::Underpainting { .. }
             | PixelFx::ColorHalftone { .. }
             | PixelFx::Mezzotint { .. }
@@ -703,8 +706,9 @@ impl PixelFx {
     }
 
     /// How far (document units) the effect carries the colors of content that covers `bounds`:
-    /// past it ([`Self::outset`]) or, for the Brush Strokes filters and the Sketch filters that
-    /// smear or soften, within the object's shape.
+    /// past it ([`Self::outset`]) or, for the Brush Strokes filters, Colored Pencil, Neon Glow,
+    /// Plastic Wrap, Poster Edges, Rough Pastels, Underpainting and the Sketch filters that smear or
+    /// soften, within the object's shape.
     pub fn carries(&self, bounds: Rect) -> f64 {
         match *self {
             PixelFx::ChalkCharcoal { .. } => sketch::chalk_carry(),
@@ -718,11 +722,17 @@ impl PixelFx {
             PixelFx::DarkStrokes { .. } => brushstrokes::dark_carry(),
             PixelFx::InkOutlines { length, .. } => brushstrokes::ink_carry(length),
             PixelFx::SumiE { .. } => brushstrokes::sumi_carry(),
+            PixelFx::PlasticWrap { .. } => drawn::plastic_wrap_carry(),
             PixelFx::AccentedEdges { .. }
             | PixelFx::AngledStrokes { .. }
+            | PixelFx::ColoredPencil { .. }
             | PixelFx::Crosshatch { .. }
+            | PixelFx::NeonGlow { .. }
+            | PixelFx::PosterEdges { .. }
+            | PixelFx::RoughPastels { .. }
             | PixelFx::Spatter { .. }
-            | PixelFx::SprayedStrokes { .. } => self.reach(1.0).unwrap_or(0.0),
+            | PixelFx::SprayedStrokes { .. }
+            | PixelFx::Underpainting { .. } => self.reach(1.0).unwrap_or(0.0),
             _ => self.outset(bounds),
         }
     }
@@ -745,7 +755,7 @@ impl PixelFx {
             }
             // The strokes, and the softened tones that choose them.
             PixelFx::AngledStrokes { length, .. } => Some(brushstrokes::diagonal_reach(length, 1)),
-            PixelFx::RoughPastels { length, .. } => Some(artistic::rough_pastels_reach(length)),
+            PixelFx::RoughPastels { length, .. } => Some(drawn::rough_pastels_reach(length)),
             PixelFx::Crosshatch { length, strength, .. } => Some(brushstrokes::diagonal_reach(length, strength)),
             // Which tones turn black and white depends on how much of the whole object has them.
             PixelFx::DarkStrokes { .. } | PixelFx::InkOutlines { .. } | PixelFx::SumiE { .. } => None,
@@ -762,14 +772,15 @@ impl PixelFx {
                 Some(3.0 * std::f64::consts::SQRT_2 * max_radius * line).filter(|d| d.is_finite()).or(Some(0.0))
             }
             PixelFx::Crystallize { cell } => Some(1.5 * cell),
-            PixelFx::ColoredPencil { width, .. } => Some(artistic::colored_pencil_reach(width)),
+            PixelFx::ColoredPencil { width, .. } => Some(drawn::colored_pencil_reach(width)),
             PixelFx::FilmGrain { .. } | PixelFx::Mezzotint { .. } => Some(0.0),
             PixelFx::DryBrush { size, detail, .. } => Some(artistic::dry_brush_reach(size, detail)),
             PixelFx::PaintDaubs { size, kind, .. } => Some(artistic::paint_daub_reach(size, kind)),
             // Cutout's palette, the tones Fresco and Watercolor spread, and the peak-normalized edges
             // of Glowing Edges come from the whole object. The Sketch filters but Stamp measure where
-            // the object ends.
+            // the object ends, and Plastic Wrap how far from every edge a pixel lies.
             PixelFx::Cutout { .. }
+            | PixelFx::PlasticWrap { .. }
             | PixelFx::Fresco { .. }
             | PixelFx::Watercolor { .. }
             | PixelFx::GlowingEdges { .. }
@@ -787,11 +798,10 @@ impl PixelFx {
             | PixelFx::TornEdges { .. }
             | PixelFx::WaterPaper { .. } => None,
             // The softened tones around the pixel.
-            PixelFx::NeonGlow { size, .. } => Some(3.0 * artistic::glow_spread(size)),
-            PixelFx::PlasticWrap { smoothness, .. } => Some(artistic::plastic_reach(smoothness)),
-            // The edges' lines, spread round them.
-            PixelFx::PosterEdges { thickness, .. } => Some(3.0 * (0.3 + 0.25 * thickness) + 1.0),
-            PixelFx::Underpainting { brush_size, .. } => Some(3.0 * (0.1 * brush_size.max(0.25)) + 1.0),
+            PixelFx::NeonGlow { size, .. } => Some(drawn::neon_glow_reach(size)),
+            PixelFx::PosterEdges { thickness, .. } => Some(drawn::poster_edges_reach(thickness)),
+            // The brush, and the colors it leaves out.
+            PixelFx::Underpainting { brush_size, .. } => Some(drawn::underpainting_reach(brush_size)),
             // The dots' points, and the softened colour around them.
             PixelFx::Pointillize { cell } => Some(pixelate::pointillize_reach(cell)),
             // The softened tones around the pixel, and the slope of the surface there.
@@ -835,7 +845,7 @@ impl PixelFx {
         let Some(px) = pixels(data, w, h) else { return };
         let to_px = |len: f64| len / space.px.max(1e-9);
         match *self {
-            PixelFx::ColoredPencil { width, pressure, paper } => artistic::colored_pencil(px, w, h, space, width, pressure, paper),
+            PixelFx::ColoredPencil { width, pressure, paper } => drawn::colored_pencil(px, w, h, space, width, pressure, paper),
             PixelFx::Cutout { levels, simplicity, fidelity } => artistic::cutout(px, w, h, space, levels, simplicity, fidelity),
             PixelFx::DryBrush { size, detail, texture } => artistic::dry_brush(px, w, h, space, size, detail, texture),
             PixelFx::FilmGrain { grain, highlight, intensity } => artistic::film_grain(px, w, h, space, grain, highlight, intensity),
@@ -844,19 +854,17 @@ impl PixelFx {
             PixelFx::Sponge { brush, definition, smoothness } => paint::sponge(px, w, h, space, brush, definition, smoothness),
             PixelFx::Watercolor { detail, shadow, texture } => paint::watercolor(px, w, h, space, detail, shadow, texture),
             PixelFx::PaintDaubs { size, sharpness, kind } => artistic::paint_daubs(px, w, h, space, size, sharpness, kind),
-            PixelFx::PlasticWrap { highlight, detail, smoothness } => artistic::plastic_wrap(px, w, h, space, highlight, detail, smoothness),
-            PixelFx::NeonGlow { size, brightness, colour } => artistic::neon_glow(px, w, h, space, size, brightness, colour),
+            PixelFx::PlasticWrap { highlight, detail, smoothness } => drawn::plastic_wrap(px, w, h, space, highlight, detail, smoothness),
+            PixelFx::NeonGlow { size, brightness, colour } => drawn::neon_glow(px, w, h, space, size, brightness, colour),
             PixelFx::PaletteKnife { stroke_size, stroke_detail, softness } => {
                 artistic::palette_knife(px, w, h, space, stroke_size, stroke_detail, softness)
             }
-            PixelFx::PosterEdges { thickness, intensity, posterization } => {
-                artistic::poster_edges(px, w, h, space, thickness, intensity, posterization)
-            }
+            PixelFx::PosterEdges { thickness, intensity, posterization } => drawn::poster_edges(px, w, h, space, thickness, intensity, posterization),
             PixelFx::Underpainting { brush_size, texture_coverage, ref texture, scaling, relief, light, invert } => {
-                artistic::underpainting(px, w, h, space, brush_size, texture_coverage, texture, scaling, relief, light, invert)
+                drawn::underpainting(px, w, h, space, brush_size, texture_coverage, &drawn::Surface { texture, scaling, relief, light, invert })
             }
             PixelFx::RoughPastels { length, detail, ref texture, scaling, relief, light, invert } => {
-                artistic::rough_pastels(px, w, h, space, length, detail, texture, scaling, relief, light, invert)
+                drawn::rough_pastels(px, w, h, space, length, detail, &drawn::Surface { texture, scaling, relief, light, invert })
             }
             PixelFx::RadialBlur { amount, zoom, passes, center } => blur::radial(px, w, h, space, amount, zoom, passes, center),
             PixelFx::SmartBlur { radius, threshold, samples, mode: SmartBlurMode::Normal } => {
@@ -1058,8 +1066,8 @@ pub(crate) fn turned_directions(id: &str, p: &Value, a: Affine, later: Affine) -
     }
     let basis = turned_texture_basis(id, p, a);
     let kind = match id {
-        "sketch.basRelief" => Kind::Light("bottom"),
-        "artistic.underpainting" | "artistic.roughPastels" | "sketch.conteCrayon" | "sketch.plaster" | "texture.texturizer" => Kind::Light("top"),
+        "artistic.roughPastels" | "sketch.basRelief" => Kind::Light("bottom"),
+        "artistic.underpainting" | "sketch.conteCrayon" | "sketch.plaster" | "texture.texturizer" => Kind::Light("top"),
         "brushStrokes.sprayedStrokes" | "sketch.graphicPen" => Kind::Stroke,
         "pixelate.colorHalftone" => Kind::Screens,
         _ => return basis.into_iter().collect(),
@@ -1478,6 +1486,8 @@ pub fn gaussian_rgba_linear(data: &mut [u8], w: usize, h: usize, sigma: f64) {
 mod tests;
 #[cfg(test)]
 mod tests_brush;
+#[cfg(test)]
+mod tests_drawn;
 #[cfg(test)]
 mod tests_ink;
 #[cfg(test)]

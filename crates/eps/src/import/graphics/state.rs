@@ -1,7 +1,7 @@
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, CURVE_BUDGET, Clip, Color, DefaultHasher, DictRef, Document, Drawn, FAR_AWAY, FillLayer,
-    FillRule, Hash, HashMap, HashSet, Hasher, LIMIT, LineCap, LineJoin, MAX_DRAWN, MAX_NEST, MAX_NODES, Node, NodeId, NodeKind, Obj, Paint, PathData,
-    Point, Rc, Rect, Shared, Spare, StrokeLayer, TOO_MUCH,
+    FillRule, GradientStop, Hash, HashMap, HashSet, Hasher, LIMIT, LineCap, LineJoin, Live, MAX_DRAWN, MAX_NEST, MAX_NODES, Node, NodeId, NodeKind,
+    Obj, Paint, PathData, Point, Rc, Rect, Shared, Spare, StrokeLayer, TOO_MUCH,
 };
 
 /// A colour space.
@@ -77,8 +77,31 @@ pub(crate) fn process(space: &Space, c: &[f64]) -> Option<Color> {
     })
 }
 
+/// The bytes a copy of `paint` takes besides [`Paint`] itself: a gradient with its stops, and the
+/// names of swatches.
+pub(crate) fn paint_bytes(paint: &Paint) -> usize {
+    let name = |swatch: &Option<String>| swatch.as_ref().map_or(0, String::len);
+    match paint {
+        Paint::None => 0,
+        Paint::Solid { swatch, .. } => name(swatch),
+        Paint::Gradient(g) => {
+            let stops = g.gradient.stops.as_slice();
+            std::mem::size_of_val(&**g) + std::mem::size_of_val(stops) + name(&g.swatch) + stop_names(stops)
+        }
+        Paint::Pattern { pattern, .. } => pattern.len(),
+    }
+}
+
+/// The bytes the names of the inks of `stops` take.
+pub(super) fn stop_names(stops: &[GradientStop]) -> usize {
+    stops.iter().filter_map(|s| s.swatch.as_ref()).map(String::len).sum()
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct GState {
+    /// What this copy counts for: all of it when it is a graphics state object's
+    /// ([`GState::to_object`]), otherwise its paint ([`GState::set_paint`]).
+    pub live: Live,
     /// User space → PostScript's default space.
     pub ctm: Affine,
     pub space: Rc<Space>,
@@ -115,6 +138,7 @@ pub(crate) struct GState {
 impl Default for GState {
     fn default() -> Self {
         Self {
+            live: Live::default(),
             ctm: Affine::IDENTITY,
             space: Rc::new(Space::Gray),
             space_obj: Obj::name("DeviceGray"),
@@ -137,6 +161,33 @@ impl Default for GState {
             mesh: None,
             shading: None,
         }
+    }
+}
+
+impl GState {
+    /// Paint in `paint`, which counts for as long as this state or a copy of it has it.
+    pub fn set_paint(&mut self, paint: Paint) {
+        self.live = Live::new(paint_bytes(&paint));
+        self.paint = paint;
+    }
+
+    /// A copy of this state for a graphics state object, counted for as long as the object lives:
+    /// a program can keep millions of them in arrays and dictionaries.
+    pub fn to_object(&self) -> Obj {
+        let bytes = std::mem::size_of::<Self>()
+            + std::mem::size_of_val(self.comps.as_slice())
+            + paint_bytes(&self.paint)
+            + std::mem::size_of_val(self.path.elements())
+            + std::mem::size_of_val(self.clips.as_slice())
+            + std::mem::size_of_val(self.saved_clips.as_slice());
+        let mut copy = self.clone();
+        copy.live = Live::new(bytes);
+        Obj::GState(Rc::new(copy))
+    }
+
+    /// A copy of a graphics state object's state, to draw with.
+    pub fn from_object(object: &Self) -> Self {
+        Self { live: Live::new(paint_bytes(&object.paint)), ..object.clone() }
     }
 }
 
@@ -339,22 +390,26 @@ impl Out {
         }
     }
 
-    /// Fill `bp` with `paint`.
-    pub(super) fn fill(&mut self, bp: BezPath, rule: FillRule, paint: Paint, overprint: bool, clips: &[Arc<Clip>]) {
+    /// Fill `bp` with `paint`; `false` when it was left out.
+    #[must_use]
+    pub(super) fn fill(&mut self, bp: BezPath, rule: FillRule, paint: Paint, overprint: bool, clips: &[Arc<Clip>]) -> bool {
         self.count(&paint);
         let item = AppearanceItem::Fill(FillLayer { overprint, ..FillLayer::new(paint) });
         let mut n = Node::path(NodeId(0), PathData::from_bezpath(&bp), Appearance { items: vec![item], ..Appearance::default() });
         if let NodeKind::Path { rule: r, .. } = &mut n.kind {
             *r = rule;
         }
-        if self.push(n, clips).is_some() {
+        let added = self.push(n, clips).is_some();
+        if added {
             self.merge = Some(bp);
         }
+        added
     }
 
     /// Stroke `bp` with `st`: joins the object just filled with the same path, under the same
-    /// clips (`gsave fill grestore stroke`).
-    pub(super) fn stroke(&mut self, bp: BezPath, st: StrokeLayer, clips: &[Arc<Clip>]) {
+    /// clips (`gsave fill grestore stroke`). `false` when it was left out.
+    #[must_use]
+    pub(super) fn stroke(&mut self, bp: BezPath, st: StrokeLayer, clips: &[Arc<Clip>]) -> bool {
         self.count(&st.paint);
         if self.merge.as_ref() == Some(&bp) {
             let here = self.chain(clips);
@@ -363,11 +418,11 @@ impl Out {
             {
                 last.appearance.items.push(AppearanceItem::Stroke(st));
                 self.merge = None;
-                return;
+                return true;
             }
         }
         let n = Node::path(NodeId(0), PathData::from_bezpath(&bp), Appearance { items: vec![AppearanceItem::Stroke(st)], ..Appearance::default() });
-        self.push(n, clips);
+        self.push(n, clips).is_some()
     }
 
     /// Does a clip to `path` repeat the one just made, a path with an open subpath, with nothing

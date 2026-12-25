@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Swatch Options",
             ["Window", "Swatches"],
             None,
-            "{name, newName?, color? (e.g. {l, a, b} for a Lab colour; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill; the swatch's own color and a color given with mode keep their model; `paint` may hold its own, which goes before this one), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour), global?, spot? (spot colours are always global), paint?: paint.setFill params ({color}, {gradient} or {swatch}) or {pattern: name} replacing the swatch's colour (instead of `color`: `paint` next to color, colors, swatch, tint, gradient, pattern or none is an error, as in swatch.new); gradient or pattern with one of the same kind (stored as swatch.new stores it: a gradient keeps its aspect with or without start/end and holds no swatch link; a stop may give sourceStop, a zero-based index into the original ramp, to preserve the display color of an exact copied mixed-ink stop; a pattern is untransformed)} edit a swatch in any colour group, as one undo step. Fills, strokes, text, gradient stops and tint swatches linked to a global swatch take its new colour (at their own tint) and name; turning Global off unlinks them (they keep their colour). A new name must be unused by other image plates and active links. Renaming an embedded image plate also requires a non-process name and pixels owned by the embedded image. Placing the source TIFF again uses its original plate names. A fold line role the swatch carries (addon.packaging.roles) stays with it under its new name, and moves to a new swatch name when Global is turned off. Colour, mode and spot apply to solid colours only; a tint swatch only takes a new name (edit its base) → {name, relinked: paints changed}",
+            "{name, newName?, color? (e.g. {l, a, b} for a Lab colour; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill; the swatch's own color and a color given with mode keep their model; `paint` may hold its own, which goes before this one), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour), global?, spot? (spot colours are always global), paint?: paint.setFill params ({color}, {gradient} or {swatch}) or {pattern: name} replacing the swatch's colour (instead of `color`: `paint` next to color, colors, swatch, tint, gradient, pattern or none is an error, as in swatch.new); gradient or pattern with one of the same kind (stored as swatch.new stores it: a gradient keeps its aspect with or without start/end and holds no swatch link; a stop may give sourceStop, a zero-based index into the original ramp, to preserve the display color of an exact copied mixed-ink stop; a pattern is untransformed)} edit a swatch in any colour group, as one undo step (none when nothing changes). Fills, strokes, text, gradient stops and tint swatches linked to a global swatch take its new colour (at their own tint) and name; turning Global off unlinks them (they keep their colour). A new name must be unused by other image plates and active links. Renaming an embedded image plate also requires a non-process name and pixels owned by the embedded image. Placing the source TIFF again uses its original plate names. A fold line role the swatch carries (addon.packaging.roles) stays with it under its new name, and moves to a new swatch name when Global is turned off. Colour, mode and spot apply to solid colours only; a tint swatch only takes a new name (edit its base) → {name, relinked: paints changed}",
             has_doc,
             swatch_edit
         ),
@@ -771,6 +771,13 @@ impl Relink {
         renamed || recolored
     }
 
+    /// Whether a linked paint of the document or of new art changes.
+    fn changes(&self, s: &Session) -> Result<bool> {
+        let mut relink = |c: &mut Color, l: &mut Option<String>, t: &mut f32| self.apply(c, l, t);
+        let (mut d, mut paint) = (s.doc()?.doc.as_ref().clone(), s.paint.clone());
+        Ok(map_swatch_links(&mut d, &mut relink) > 0 || default_paints(&mut paint).any(|p| p.map_links(&mut relink)))
+    }
+
     fn defaults(&self, s: &mut Session) -> Result<()> {
         map_default_paints(s, &mut |c, l, t| self.apply(c, l, t))
     }
@@ -791,13 +798,8 @@ fn map_default_paints_by(s: &mut Session, f: &mut dyn FnMut(&mut Paint) -> bool)
         return Ok(());
     }
     let start = super::colormgmt::new_art_colors_before(s)?;
-    let pd = &mut s.paint;
-    let template = pd.appearance.iter_mut().flat_map(|a| a.items.iter_mut()).map(|it| match it {
-        vectorcraft_doc::AppearanceItem::Fill(f) => &mut f.paint,
-        vectorcraft_doc::AppearanceItem::Stroke(s) => &mut s.paint,
-    });
     let mut changed = false;
-    for p in [&mut pd.fill, &mut pd.stroke].into_iter().chain(template) {
+    for p in default_paints(&mut s.paint) {
         changed |= f(p);
     }
     if changed {
@@ -811,6 +813,15 @@ fn map_default_paints_by(s: &mut Session, f: &mut dyn FnMut(&mut Paint) -> bool)
         }
     }
     Ok(())
+}
+
+/// The fill and stroke new art takes and the paints of its template appearance.
+fn default_paints(pd: &mut vectorcraft_tools::PaintDefaults) -> impl Iterator<Item = &mut Paint> {
+    let template = pd.appearance.iter_mut().flat_map(|a| a.items.iter_mut()).map(|it| match it {
+        vectorcraft_doc::AppearanceItem::Fill(f) => &mut f.paint,
+        vectorcraft_doc::AppearanceItem::Stroke(s) => &mut s.paint,
+    });
+    [&mut pd.fill, &mut pd.stroke].into_iter().chain(template)
 }
 
 /// Apply a swatch-link rewrite to the document ([`Document::map_solid_paints`]) and to the art of
@@ -1180,8 +1191,14 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let spot = bool_or(p, "spot", sw.spot);
     let global = spot || bool_or(p, "global", sw.global);
     let to = name_param(p, "newName", C)?.filter(|n| *n != name).map_or_else(|| name.clone(), |n| d.free_swatch_name(&n));
-    let RasterPlateRename { keys: renamed_keys, blobs: renamed_blobs } = plan_raster_plate_rename(d, &name, &to, C)?;
     let relink = Relink { from: name.clone(), to: to.clone(), color: color.filter(|_| global).map(|c| d.linked_color(c, spot)), keep: global };
+    // Swatch Options with nothing changed records no undo step. Linked art that shows another color than the swatch gives
+    // it, as after a change of the color settings, still takes that color.
+    let same_paint = if solid.is_some() { color == solid } else { paint.as_ref().is_none_or(|new| *new == sw.paint) };
+    if to == name && spot == sw.spot && global == sw.global && same_paint && !relink.changes(s)? {
+        return Ok(json!({"name": to, "relinked": 0}));
+    }
+    let RasterPlateRename { keys: renamed_keys, blobs: renamed_blobs } = plan_raster_plate_rename(d, &name, &to, C)?;
     let colorized_ok = super::paint::check_colorized(d).is_ok();
     let relinked = s.edit_swatch_rename("Swatch Options", &name, &to, |d, _| {
         let w = d.swatch_mut(&name).ok_or_else(|| bad(C, format!("no swatch `{name}`")))?;
@@ -1711,8 +1728,10 @@ impl GroupEdit {
 /// are added as new swatches and swatches past the end are removed. With `colors_only`, a swatch
 /// that is not a color (a gradient, pattern or None swatch) keeps its place and paint and takes no
 /// entry of `colors`, which go to the group's color swatches in order. Paints linked to its global
-/// swatches follow (a removed swatch's are unlinked); `rename` renames the group. A built-in swatch
-/// (None, Registration) it would change or remove is refused.
+/// swatches follow (a removed swatch's are unlinked), except a tint swatch of the group: it shows
+/// the color `colors` gives it, without its link when its base's new color would change it.
+/// `rename` renames the group. A built-in swatch (None, Registration) it would change or remove is
+/// refused.
 pub(super) fn rewrite_group(
     d: &mut Document,
     group: &str,
@@ -1765,20 +1784,36 @@ pub(super) fn rewrite_group(
             }
         }
     }
-    let mut swatches = Vec::with_capacity(kept.len());
-    for (mut w, c) in kept {
-        if let Some(c) = c
+    // The colors that links to the changed swatches that are not global show, first of a name, where
+    // no global swatch and none outside the group has it.
+    let global: HashSet<String> = kept.iter().filter(|(w, _)| w.global).map(|(w, _)| w.name.clone()).collect();
+    let mut plain: HashMap<String, Color> = HashMap::new();
+    for (w, c) in &mut kept {
+        if let Some(c) = *c
             && w.paint.color() != Some(c)
         {
             // A tint swatch becomes a colour of its own.
             w.paint = Paint::solid(c);
+            // Art linked to a Lab spot shows it as the Spot Colors options say.
+            let shown = d.linked_color(c, w.spot);
             if w.global {
-                // Art linked to a Lab spot shows it as the Spot Colors options say.
-                relinks.push(Relink { from: w.name.clone(), to: w.name.clone(), color: Some(d.linked_color(c, w.spot)), keep: true });
+                relinks.push(Relink { from: w.name.clone(), to: w.name.clone(), color: Some(shown), keep: true });
+            } else if !global.contains(&w.name) && d.swatch(&w.name).is_none() {
+                plain.entry(w.name.clone()).or_insert(shown);
             }
         }
-        swatches.push(w);
     }
+    // A tint swatch given the color it has keeps it: it becomes a color of its own when its base
+    // takes a color that would change it.
+    for (w, c) in &mut kept {
+        if let Some(c) = *c
+            && let Some((base, tint)) = w.tint_of()
+            && relinks.iter().filter(|r| r.from == base).filter_map(|r| r.color).chain(plain.get(base).copied()).any(|n| n.tinted(tint) != c)
+        {
+            w.paint = Paint::solid(c);
+        }
+    }
+    let mut swatches: Vec<Swatch> = kept.into_iter().map(|(w, _)| w).collect();
     let mut free = d.free_swatch_names();
     free.insert(&name);
     swatches.iter().for_each(|w| free.insert(&w.name));

@@ -1,8 +1,8 @@
-use super::filters::{Filter, Predictor, Stream, decode, decode_into, encoded_len, fax_settings, io};
+use super::filters::{Cost, Filter, Predictor, Stream, decode, decode_into, encoded_len, fax_settings, io};
 use super::pixels::{Pixels, Spec, by_rows, by_samples, masked, source};
 use super::{
     Affine, Color, DictRef, HashMap, ImageBlob, ImageObject, Inks, Interp, Key, Lexer, Node, NodeId, NodeKind, Obj, Op, OpacityMask, Paint, PsError,
-    Rc, RefCell, Res, Shared, Space, find, matrix_of, process, ps_err,
+    Rc, RefCell, Res, Shared, Space, find, matrix_of, paint_bytes, process, ps_err,
 };
 use kurbo::Shape;
 
@@ -75,6 +75,9 @@ pub(crate) fn last_split() -> Option<(usize, usize)> {
 const MAX_SOURCES: usize = 32;
 /// The longest chain of filters over one pending file (real programs stack two or three).
 const MAX_FILTER_CHAIN: usize = 64;
+/// Operations one run of a filter counts as, whatever it reads: a decoder sets up its tables and
+/// its buffers before the first byte.
+const RUN_OPS: usize = 256;
 
 /// Most pixels an image may have.
 const MAX_PIXELS: usize = 1 << 26;
@@ -103,13 +106,15 @@ impl Interp<'_> {
         use Op::*;
         match op {
             CurrentFile => {
-                let stream = self.running.last().cloned().unwrap_or_else(|| Rc::new(RefCell::new(Stream::Current)));
+                let stream = self.running.last().unwrap_or(&self.own_file).clone();
                 self.push(Obj::File { stream, exec: false })?;
             }
             Filter => self.filter()?,
             ReadHexString | ReadString => {
                 let s = self.pop_str()?;
                 let Obj::File { stream: f, .. } = self.pop()? else { return ps_err("typecheck", "") };
+                // Before the file is read, so an error leaves its data where it was.
+                self.check_writable(&s)?;
                 let n = s.len();
                 let got = if op == ReadString { self.read(&f, n)? } else { self.read_hex(&f, n)? };
                 self.fill(s, &got)?;
@@ -118,6 +123,7 @@ impl Interp<'_> {
             ReadLine => {
                 let s = self.pop_str()?;
                 let Obj::File { stream: f, .. } = self.pop()? else { return ps_err("typecheck", "") };
+                self.check_writable(&s)?;
                 let (line, ended) = self.read_line(&f, s.len())?;
                 self.fill(s, &line)?;
                 self.push(Obj::Bool(ended))?;
@@ -140,6 +146,7 @@ impl Interp<'_> {
                 if !matches!(&*name, "%stdout" | "%stderr" | "%stdin" | "%lineedit" | "%statementedit") {
                     return ps_err("invalidfileaccess", "file");
                 }
+                self.alloc(std::mem::size_of::<Stream>())?;
                 self.push(Obj::File { stream: Rc::new(RefCell::new(Stream::Buf { data: vec![], pos: 0, rgb: None })), exec: false })?;
             }
             Status => match self.pop()? {
@@ -237,6 +244,10 @@ impl Interp<'_> {
                 self.push(o)?;
             }
             _ => return ps_err("typecheck", "token"),
+        }
+        // An executable name is given to the program here instead of being run.
+        if let Some(Obj::Exec(name)) = self.stack.last().cloned() {
+            self.count_name(&name)?;
         }
         self.push(Obj::Bool(true))
     }
@@ -373,9 +384,7 @@ impl Interp<'_> {
 
     /// Read bytes `got` into string `s` and push the part of `s` they fill.
     fn fill(&mut self, s: Shared<u8>, got: &[u8]) -> Res {
-        if !s.write(0, got) {
-            return ps_err("rangecheck", "");
-        }
+        self.write_str(&s, 0, got)?;
         self.push_interval(Obj::Str(s), 0, got.len())
     }
 
@@ -383,6 +392,22 @@ impl Interp<'_> {
     fn charge_decoded(&mut self, n: usize) -> Res {
         self.alloc(n)?;
         self.spend((n / 4096) as u64)
+    }
+
+    /// The result of running a filter, `decoded`, once the work it did is counted against the
+    /// operation budget: what each run costs, and one operation for each 64 bytes of `cost`. That
+    /// has all the bytes a run that failed had made by then: a program catches the error, so one
+    /// that fails in a loop has to end too. A run past a limit ends the program, or leaves out an
+    /// image whose data is then measured and charged for ([`MEASURED_PER_OP`]): one operation for
+    /// each 512 bytes it made.
+    fn charge_run<T>(&mut self, cost: Cost, decoded: Res<T>) -> Res<T> {
+        let made = match &decoded {
+            Ok(_) => 0, // `charge_decoded` counts them, against the memory budget too.
+            Err(PsError::Limit(_)) => cost.made / 512,
+            Err(_) => cost.made / 64,
+        };
+        self.spend((RUN_OPS + made + cost.searched / 64) as u64)?;
+        decoded
     }
 
     /// `filter`: a file that decodes its source. Over the program's own data it decodes when
@@ -444,7 +469,9 @@ impl Interp<'_> {
                     None => {
                         let mut b = f.borrow_mut();
                         let Stream::Buf { data, pos, .. } = &mut *b else { return io("filter") };
-                        let (out, used, rgb) = decode(&spec, data.get(*pos..).unwrap_or_default())?;
+                        let mut cost = Cost::default();
+                        let run = decode(&spec, data.get(*pos..).unwrap_or_default(), &mut cost);
+                        let (out, used, rgb) = self.charge_run(cost, run)?;
                         self.charge_decoded(out.len())?;
                         *pos = pos.saturating_add(used);
                         Stream::Buf { data: out, pos: 0, rgb }
@@ -453,18 +480,24 @@ impl Interp<'_> {
             }
             Obj::Str(s) => {
                 self.alloc(s.borrow().len())?;
-                let (data, _, rgb) = decode(&spec, &s.borrow())?;
+                let mut cost = Cost::default();
+                let run = decode(&spec, &s.borrow(), &mut cost);
+                let (data, _, rgb) = self.charge_run(cost, run)?;
                 self.charge_decoded(data.len())?;
                 Stream::Buf { data, pos: 0, rgb }
             }
             p @ Obj::Array { .. } => {
                 let raw = self.gather(&p, max_data())?;
-                let (data, _, rgb) = decode(&spec, &raw)?;
+                let mut cost = Cost::default();
+                let run = decode(&spec, &raw, &mut cost);
+                let (data, _, rgb) = self.charge_run(cost, run)?;
                 self.charge_decoded(data.len())?;
                 Stream::Buf { data, pos: 0, rgb }
             }
             _ => return ps_err("typecheck", "filter"),
         };
+        // The file object itself, and the filter it may keep.
+        self.alloc(std::mem::size_of::<Stream>() + std::mem::size_of::<Filter>())?;
         let stream = Rc::new(RefCell::new(stream));
         // A reusable stream reads its source when it is made: the data follows the operator.
         if &*spec_name == "ReusableStreamDecode" {
@@ -512,18 +545,21 @@ impl Interp<'_> {
         };
         let mut buf: Option<(Vec<u8>, Option<u8>)> = None;
         for spec in &chain {
+            let mut cost = Cost::default();
             buf = Some(match buf.take() {
                 None => {
                     let (data, rgb) = match &from {
                         Some(r) => {
                             let mut b = r.borrow_mut();
                             let Stream::Buf { data, pos, .. } = &mut *b else { return io("filter") };
-                            let (out, used, rgb) = decode(spec, data.get(*pos..).unwrap_or_default())?;
+                            let run = decode(spec, data.get(*pos..).unwrap_or_default(), &mut cost);
+                            let (out, used, rgb) = self.charge_run(cost, run)?;
                             *pos = pos.saturating_add(used);
                             (out, rgb)
                         }
                         None => {
-                            let (out, used, rgb) = decode(spec, self.lex.data())?;
+                            let run = decode(spec, self.lex.data(), &mut cost);
+                            let (out, used, rgb) = self.charge_run(cost, run)?;
                             self.lex.advance(used);
                             (out, rgb)
                         }
@@ -532,7 +568,8 @@ impl Interp<'_> {
                     (data, rgb)
                 }
                 Some((prev, was)) => {
-                    let (data, _, rgb) = decode(spec, &prev)?;
+                    let run = decode(spec, &prev, &mut cost);
+                    let (data, _, rgb) = self.charge_run(cost, run)?;
                     self.charge_decoded(data.len())?;
                     (data, rgb.or(was))
                 }
@@ -1151,7 +1188,9 @@ impl Interp<'_> {
             }
         };
         // An image mask comes in as a grayscale image of what it paints (black, the rest white).
+        // The art it becomes counts the memory of its copy of the paint, when it becomes any.
         let paint = s.stencil.map(|_| self.g.paint.clone());
+        self.spend_bytes(paint.as_ref().map_or(0, paint_bytes))?;
         let px_bytes = if paint.is_some() { 1 } else { 4 };
         self.alloc(ow * oh * px_bytes)?;
         if step > 1 {
@@ -1325,11 +1364,15 @@ impl Interp<'_> {
     /// Add grayscale image `blob` (`w` × `h` pixels, mapped into user space by `xf`) colorized by
     /// `paint`, which overprints when `overprint` is on.
     fn add_colorized_image(&mut self, blob: ImageBlob, (w, h): (u32, u32), xf: Affine, paint: Paint, overprint: bool) -> Res {
+        let bytes = paint_bytes(&paint);
+        self.keep(bytes)?;
         let mut node = self.image_node(blob, w, h, xf);
         node.extras_mut().colorize = Some(Box::new(paint));
         node.extras_mut().colorize_overprint = overprint;
         let clips = self.g.clips.clone();
-        self.out.push(node, &clips);
+        if self.out.push(node, &clips).is_none() {
+            self.unalloc(bytes);
+        }
         Ok(())
     }
 
