@@ -6361,6 +6361,30 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
     fn is_leaf(n: &Node) -> bool {
         !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Intertwine { .. })
     }
+    /// Does `probe` touch `art`, the art that `n` draws with its geometry effects ([`drawn_art`])? A
+    /// blend, an envelope, a mesh and a placed document, which are touched by their own box without
+    /// such effects, are touched by the box round that art too.
+    fn drawn_art_touches(n: &Node, art: &[Node], s: &SymbolBoxes, probe: &Probe, rules: Rules) -> bool {
+        let _off = DrawnOff::set();
+        if rules.ignore_fills
+            && matches!(n.kind, NodeKind::Mesh(_))
+            && let Probe::Path { segs, bounds } = probe
+        {
+            return crosses_painted_edge(art, segs, *bounds);
+        }
+        let boxed = match &n.kind {
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::PlacedDocument(_) => true,
+            NodeKind::Mesh(_) => !matches!(probe, Probe::Path { .. }),
+            _ => false,
+        };
+        // Under a mask, a placed document is touched where its art paints: a turned page does not
+        // fill the corners of its box.
+        let turned = matches!((&n.kind, probe), (NodeKind::PlacedDocument(_), Probe::ClippedRect { .. }));
+        let by_box = boxed && !turned && !draws_copies(n);
+        let painted = matches!(n.kind, NodeKind::Text(_)) || boxed && !by_box;
+        let rules = Rules { painted_rects: rules.painted_rects || painted, ..rules };
+        art.iter().any(|a| a.visible && (by_box && box_touches(a, s, probe) || touches(a, s, probe, None, rules, false)))
+    }
     /// Does `probe` touch `n`? It skips the children of a Shaper Group that clicks skip
     /// ([`shaper_hides`]). An Intertwine group is touched by its members, and a repeat is touched
     /// by the copies it draws, as clicks hit them. Objects of every other kind except paths,
@@ -6379,26 +6403,7 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
         // A path or compound path whose geometry effects reshape it, or a group, layer or live object
         // whose own geometry effects reshape its art, is touched where that art is drawn ([`drawn_art`]).
         if let Some(art) = drawn_art(s, n, outline || previews_off(n) || rules.type_path_only && matches!(n.kind, NodeKind::Text(_))) {
-            let _off = DrawnOff::set();
-            if rules.ignore_fills
-                && matches!(n.kind, NodeKind::Mesh(_))
-                && let Probe::Path { segs, bounds } = probe
-            {
-                return crosses_painted_edge(&art, segs, *bounds);
-            }
-            // By the box round that art too, for the kinds touched by their own box without effects.
-            // Under a mask, a placed document is touched where its art paints: a turned page does not
-            // fill the corners of its box.
-            let boxed = match &n.kind {
-                NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::PlacedDocument(_) => true,
-                NodeKind::Mesh(_) => !matches!(probe, Probe::Path { .. }),
-                _ => false,
-            };
-            let turned = matches!((&n.kind, probe), (NodeKind::PlacedDocument(_), Probe::ClippedRect { .. }));
-            let by_box = boxed && !turned && !draws_copies(n);
-            let painted = matches!(n.kind, NodeKind::Text(_)) || boxed && !by_box;
-            let rules = Rules { painted_rects: rules.painted_rects || painted, ..rules };
-            return art.iter().any(|a| a.visible && (by_box && box_touches(a, s, probe) || touches(a, s, probe, None, rules, false)));
+            return drawn_art_touches(n, &art, s, probe, rules);
         }
         if let Probe::ClippedRect { rect, parts, .. } = probe
             && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })

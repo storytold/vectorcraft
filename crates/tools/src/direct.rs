@@ -1716,15 +1716,8 @@ impl Tool for DirectSelectionTool {
                     self.state = State::Idle;
                     return out;
                 }
-                let hit = hit_test(cx.doc, p, cx.selection_hit_options());
-                let leaf = hit.as_ref().map(|h| h.leaf);
-                if let Some(id) = moved_grid_at(cx.doc, cx.selection, p, cx.selection_hit_options(), leaf, is_gradient_mesh)
-                    && let Some(out) = self.press_mesh_part(cx, ev, p, tol, id)
-                {
+                if let Some(out) = self.press_moved_grid_or_drawn(cx, ev, p, tol) {
                     return out;
-                }
-                if let Some(h) = hit {
-                    return self.press_segment_or_object(cx, ev, tol, h);
                 }
                 if let Some(out) = self.press_hidden(cx, ev, p) {
                     return out;
@@ -2661,6 +2654,20 @@ impl DirectSelectionTool {
             return vec![Action::Exec("select.remove".into(), json!({"id": id.0}))];
         }
         vec![Action::Exec("select.toggle".into(), json!({"id": id.0}))]
+    }
+    /// A press on the grid of a selected gradient mesh that its own effects draw elsewhere
+    /// ([`moved_grid_at`]) edits the grid ([`DirectSelectionTool::press_mesh_part`]). A press anywhere
+    /// else goes to the object drawn at `p`. `None` where nothing is drawn.
+    fn press_moved_grid_or_drawn(&mut self, cx: &ToolContext, ev: &PointerEvent, p: Point, tol: f64) -> Option<Vec<Action>> {
+        let opt = cx.selection_hit_options();
+        let hit = hit_test(cx.doc, p, opt);
+        let leaf = hit.as_ref().map(|h| h.leaf);
+        if let Some(id) = moved_grid_at(cx.doc, cx.selection, p, opt, leaf, is_gradient_mesh)
+            && let Some(out) = self.press_mesh_part(cx, ev, p, tol, id)
+        {
+            return Some(out);
+        }
+        Some(self.press_segment_or_object(cx, ev, tol, hit?))
     }
     /// A press on gradient mesh `id` picks the point, the mesh line's two ends or the four points
     /// around the patch under it (Shift toggles them), and selects the mesh; a drag moves the picked
