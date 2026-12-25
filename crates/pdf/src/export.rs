@@ -38,6 +38,7 @@ mod links;
 mod long_stroke;
 mod nodes;
 mod paint;
+mod parts;
 mod text;
 mod transparency;
 mod writer;

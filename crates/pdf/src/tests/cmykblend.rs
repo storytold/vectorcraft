@@ -539,10 +539,16 @@ fn page_group(d: &Document, artboard: usize) -> &'static str {
 /// [`page_group`] of the first page, without the groups that its art opens of its own. An RGB
 /// document writes those too, but no group for the page.
 fn own_page_group(d: &Document) -> &'static str {
+    own_group_in(d, |d| page_file(d, 0))
+}
+
+/// [`own_page_group`] of the file that `write` writes.
+fn own_group_in(d: &Document, write: impl Fn(&Document) -> Vec<u8>) -> &'static str {
     let mut rgb = d.clone();
     rgb.color_mode = ColorMode::Rgb;
-    let groups = |d: &Document| spaceless(&page_file(d, 0)).matches("/S/Transparency").count();
-    if groups(d) > groups(&rgb) { page_group(d, 0) } else { "none" }
+    let groups = |bytes: &[u8]| spaceless(bytes).matches("/S/Transparency").count();
+    let file = write(d);
+    if groups(&file) > groups(&write(&rgb)) { group_in(&file) } else { "none" }
 }
 
 /// [`page_group`] of a written file.
@@ -665,13 +671,18 @@ fn sheet(copies: &[craft_geom::Vec2]) -> crate::export::Sheet<'_> {
 
 /// The group of the page `sheet` of `d`, when the export may draw `limit` symbol objects.
 fn sheet_group(d: &Document, limit: u64, sheet: &crate::export::Sheet) -> &'static str {
+    group_in(&sheet_file(d, limit, sheet))
+}
+
+/// The file with the page `sheet` of `d`, when the export may draw `limit` symbol objects.
+fn sheet_file(d: &Document, limit: u64, sheet: &crate::export::Sheet) -> Vec<u8> {
     let set = PdfSettings { compression: CompressionSettings { compress_text: false, ..Default::default() }, ..Default::default() };
     let mut w = crate::export::Writer::new(d, &set, "Sheet", None, d.color_mode == ColorMode::Cmyk).unwrap();
     let mut ex = crate::export::Exporter::new(d, &set);
     ex.symbol_limit = limit;
     w.page(&mut ex, sheet).unwrap();
     w.absorb(ex);
-    group_in(&w.finish(&mut std::collections::HashSet::new(), false).unwrap().0)
+    w.finish(&mut std::collections::HashSet::new(), false).unwrap().0
 }
 
 /// The group of a page of `d` with `copies` copies, when the export may draw `limit` symbol objects.
@@ -794,11 +805,12 @@ fn brushed_line(paint: Paint) -> Node {
     Node::path(NodeId(0), shapes::line((30.0, 10.0).into(), (30.0, 90.0).into()), brushed(paint))
 }
 
-/// The group of a page whose paper shows the artboard of `d` from x = 60.
+/// The group of a page whose paper shows the artboard of `d` from x = 60, without the groups that its
+/// art opens of its own.
 fn cropped_page_group(d: &Document) -> &'static str {
     let copies = [craft_geom::Vec2::ZERO];
     let sheet = crate::export::Sheet { place: Affine::translate((-60.0, 0.0)), clip: true, ..sheet(&copies) };
-    sheet_group(d, vectorcraft_doc::MAX_SYMBOL_NODES, &sheet)
+    own_group_in(d, |d| sheet_file(d, vectorcraft_doc::MAX_SYMBOL_NODES, &sheet))
 }
 
 #[test]

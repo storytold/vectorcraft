@@ -39,6 +39,7 @@ mod marks;
 mod measuring;
 mod mesh_export;
 mod nested_patterns;
+mod object_blend;
 mod output;
 mod pdf13;
 mod pdfx;
