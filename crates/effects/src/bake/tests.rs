@@ -2065,6 +2065,48 @@ fn nested_symbol_art_beside_type_that_is_outlined_counts_once() {
     assert_eq!(counted(type_node(60)), once);
 }
 
+/// The art of an instance in the Repeat of a group that keeps its type counts as much toward an
+/// export's limit on nested symbol art when the group's copies carry crop marks as when they do not:
+/// the group's art is made once more only to find the marks.
+#[test]
+fn nested_symbol_art_beside_copies_with_crop_marks_counts_once() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let mut d = Document::new(800.0, 400.0);
+    let square = Node::path(NodeId(803), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    add_symbol(&mut d, "Inner", Node::group(NodeId(804), vec![Arc::new(square)]));
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(offset_instance(802, "Inner"))], 0.0, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+        (*rows, *cols) = (1, 1);
+    }
+    let mut repeat = Node::new(NodeId(951), NodeKind::Repeat(grid));
+    repeat.appearance.effects.push(fx("distort.transform", json!({"scaleH": 50, "scaleV": 50})));
+    let mut counted = |marked: bool| {
+        let mut group = Node::group(NodeId(950), vec![Arc::new(type_node(60)), Arc::new(repeat.clone())]);
+        if marked {
+            group.appearance.effects.push(fx(crate::CROP_MARKS, json!({})));
+        }
+        group.appearance.effects.push(fx("distort.transform", json!({"moveH": 400, "copies": 1})));
+        let (out, counted) = counting_nested(|| {
+            INSTANCE_DEPTH.set(1);
+            let out = bake_node(&mut d, &group);
+            INSTANCE_DEPTH.set(0);
+            out
+        });
+        let (mut text, mut marks) = (0, 0);
+        out.expect("the group is baked").walk(&mut |c| {
+            text += usize::from(matches!(c.kind, NodeKind::Text(_)));
+            marks += usize::from(c.name.as_deref() == Some(vectorcraft_doc::marks::TrimMarks::GROUP_NAME));
+        });
+        assert_eq!((text, marks), (2, if marked { 2 } else { 0 }), "both copies stay type");
+        counted
+    };
+    let plain = counted(false);
+    assert!(plain.0 > 0 && plain.1 == 0, "{plain:?}");
+    assert_eq!(counted(true), plain);
+}
+
 /// Clip group 704 whose clipping path is `region`, clipping instance 705 of the symbol "Drawn".
 fn clipping_to(region: Node) -> Node {
     let clipped = instance(705, "Drawn", craft_geom::Affine::IDENTITY);

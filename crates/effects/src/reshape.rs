@@ -6222,7 +6222,7 @@ fn for_each_leaf_outside(n: &mut Node, outside: Outside, f: &mut dyn FnMut(&mut 
 
 /// Is `n`, in the art of an object's own effects ([`vectorcraft_doc::NodeExtras::drawn_object`]), one
 /// of the pieces that a Warp effect of an image cut it into?
-fn is_drawn_piece(n: &Node) -> bool {
+pub(crate) fn is_drawn_piece(n: &Node) -> bool {
     vectorcraft_doc::live::warp_piece_corners(n).is_some()
 }
 

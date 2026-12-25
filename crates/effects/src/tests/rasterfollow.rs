@@ -3477,6 +3477,27 @@ fn later_effects_leave_the_crop_marks_on_copies_as_lines() {
     }
 }
 
+/// The effect of a group reshapes the path beside a warped image and leaves the crop marks that the
+/// copies of the image carry as lines where they are. The triangles that clip the pieces of the
+/// image do not take the places of the marks among the paths.
+#[test]
+fn a_groups_effect_leaves_the_crop_marks_on_a_warped_images_copies_as_lines() {
+    let d = Document::new(800.0, 800.0);
+    let warped = image(382, vec![fx("warp.arc", json!({"bend": 50})), crop_marks(), transform(json!({"moveH": 200, "copies": 1}))]);
+    let drawn = crate::reshape::own_effects_art(Some(&d), &warped).unwrap();
+    let mut pieces = 0;
+    drawn.walk(&mut |c| pieces += usize::from(vectorcraft_doc::live::warp_piece_corners(c).is_some()));
+    assert!(pieces > 0, "the Warp cuts the image into pieces");
+    let want = marks_in(&drawn);
+    assert_eq!(want.len(), 2);
+    let n = group(380, vec![warped, square(381, vec![])], vec![fx("convertToShape.rectangle", json!({}))]);
+    let art = crate::evaluate_container(Some(&d), &n).unwrap();
+    let marks = marks_in(&art);
+    assert!(rects_near(&marks, &want), "{marks:?}, not {want:?}");
+    let beside = node_in(&art, 381).geometric_bounds().unwrap();
+    assert!(beside.width() > 50.0, "the square takes the effect: {beside:?}");
+}
+
 /// A color adjustment listed before a Transform effect that makes copies recolors all the copies
 /// once: each copy carries its marks and shadow, and the adjustment is on the group of the copies.
 #[test]

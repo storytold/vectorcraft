@@ -8,8 +8,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use craft_geom::Rect;
+use vectorcraft_doc::live::RepeaterCharges;
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeId, NodeKind, SymbolBoxes};
+
+use crate::group::PlacedTotal;
 
 /// The effect id.
 pub const CROP_MARKS: &str = "cropMarks";
@@ -146,9 +149,12 @@ fn holds_marked_copy(n: &Node) -> bool {
 }
 
 /// Which paths of `art` are lines of the marks that copies carry: their places among its paths and
-/// compound paths in paint order, without guides. Only Transform effects change those lines.
+/// compound paths in paint order, without guides and the triangles that clip the pieces of a warped
+/// image ([`crate::reshape::is_drawn_piece`]), which the effects that leave those lines alone do not
+/// count either. Only Transform effects change the lines.
 pub(crate) fn mark_lines(art: &Node) -> HashSet<usize> {
-    fn find(n: &Node, in_marks: bool, at: &mut usize, out: &mut HashSet<usize>) {
+    fn find(n: &Node, in_marks: bool, drawn: bool, at: &mut usize, out: &mut HashSet<usize>) {
+        let drawn = drawn || n.extras().drawn_object;
         match &n.kind {
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
                 if in_marks {
@@ -159,14 +165,16 @@ pub(crate) fn mark_lines(art: &Node) -> HashSet<usize> {
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
                 let marked = is_marked_copy(n);
                 for (i, c) in children.iter().enumerate() {
-                    find(c, in_marks || (marked && i == 1), at, out);
+                    if !(drawn && crate::reshape::is_drawn_piece(c)) {
+                        find(c, in_marks || (marked && i == 1), drawn, at, out);
+                    }
                 }
             }
             _ => {}
         }
     }
     let mut out = HashSet::new();
-    find(art, false, &mut 0, &mut out);
+    find(art, false, false, &mut 0, &mut out);
     out
 }
 
@@ -274,11 +282,18 @@ fn paints_past_marks(symbols: &SymbolBoxes, n: &Node) -> bool {
 /// makes the copies, whose index is `t`, nothing in `n` paints past what the marks go around
 /// ([`paints_past_marks`]), the art has every copy, and the marks around each copy are as large and
 /// clear of those around the others. The symbols of instances are found in `d`. `None` otherwise.
+/// Only the marks of that art are used, and the art is made again where `n` is drawn, so the symbol
+/// art, images and Repeaters in it do not count toward the limits on them here.
 pub(crate) fn marks_apart(d: &Document, n: &Node, t: usize, art: impl FnOnce() -> Option<Node>) -> Option<Vec<Arc<Node>>> {
     if raster_before(n, t) || paints_past_marks(&d.symbol_boxes(), n) {
         return None;
     }
-    let art = art()?;
+    let (placed, nested, repeaters) = (PlacedTotal::placed(), crate::bake::nested_counts(), RepeaterCharges::now());
+    let art = art();
+    PlacedTotal::restore(placed);
+    crate::bake::restore_nested(nested);
+    repeaters.take_back();
+    let art = art?;
     let mut marks = vec![];
     art.walk(&mut |c| marks.extend(marked_copy(c).filter(|_| c.id == n.id).map(|(_, m)| m.clone())));
     let boxes: Vec<Rect> = marks.iter().filter_map(|m| m.visual_bounds()).collect();
