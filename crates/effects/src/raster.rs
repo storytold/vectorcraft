@@ -1365,6 +1365,29 @@ pub(crate) fn follows(id: &str) -> bool {
     crate::is_raster(id) && id != crate::SVG_FILTER && id != RASTERIZE
 }
 
+/// Does each copy that an object's or a group's own Transform effect makes carry raster effect `id`
+/// when it is listed before that effect? It carries the ones that follow a Transform effect
+/// ([`follows`]) and an SVG filter, whose user space each copy maps with it
+/// ([`crate::svg_filter::map_user_space`]).
+pub(crate) fn carried(id: &str) -> bool {
+    follows(id) || id == crate::SVG_FILTER
+}
+
+/// Is `e` a visible raster effect that each copy carries ([`carried`]) and that paints? An SVG filter
+/// without a filter to draw ([`crate::svg_filter::draws`]) paints nothing.
+pub(crate) fn paints_on_copies(e: &Effect) -> bool {
+    e.visible && (follows(&e.id) || (e.id == crate::SVG_FILTER && crate::svg_filter::draws(&e.params)))
+}
+
+/// Do the copies that a Transform effect makes carry the raster effects among `before`, the effects
+/// listed before it, and with `rows` those of the object's fills and strokes? They do when every
+/// visible effect in `before` is a geometry effect or one that copies carry ([`carried`]), and there
+/// is a raster effect that paints: one in `before` ([`paints_on_copies`]) or, with `rows`, one on a
+/// fill or stroke.
+pub(crate) fn carried_by_copies<'a>(before: impl Iterator<Item = &'a Effect> + Clone, rows: bool) -> bool {
+    before.clone().all(|e| !e.visible || crate::is_geometry(&e.id) || carried(&e.id)) && (rows || before.clone().any(paints_on_copies))
+}
+
 /// Read a stored [`RASTER_BEFORE`]: a list of raster effects ([`follows`]) and Transform effects, none
 /// of which stores a list of its own. It is stored on a Transform effect whose list lost those raster
 /// effects ([`pin_transforms`]); without it the effects still listed before the Transform effect are

@@ -837,6 +837,52 @@ fn type_moved_or_copied_by_a_groups_transform_effect_stays_type() {
     assert_eq!(type_origins(&d), [(20.0, 60.0), (120.0, 60.0), (20.0, 160.0), (120.0, 160.0)]);
 }
 
+/// The check before a group's 3D art is made finds the type that can stay type where it may be: in plain
+/// groups, in live objects (a 3D effect draws only a blend as a solid) and in placed documents.
+#[test]
+fn type_that_can_stay_type_is_found_before_the_group_is_evaluated() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let extruded = |mut n: Node| {
+        n.appearance.effects.push(fx(crate::solids::EXTRUDE, json!({"depth": 30})));
+        n
+    };
+    let plain = |n: Node| Node::group(NodeId(60), vec![Arc::new(n)]);
+    let blend = |n: Node| Node::new(NodeId(61), NodeKind::Blend { children: vec![Arc::new(n)], spec: Default::default() });
+    let clip = Node::new(NodeId(62), NodeKind::Group { children: vec![Arc::new(type_node(50))], clip: true });
+    let mut moved = plain(type_node(50));
+    moved.appearance.effects.push(fx("distort.transform", json!({"moveV": 5})));
+    let square = Node::path(NodeId(51), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let placed = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/type.vectorcraft"),
+        key: "type".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 100.0,
+        height: 100.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let moves = [merged_params("distort.transform", &json!({"moveH": 200}))];
+    for (what, member, found) in [
+        ("type", type_node(50), true),
+        ("type with a 3D effect", extruded(type_node(50)), false),
+        ("a plain group", plain(type_node(50)), true),
+        ("a group with a 3D effect", extruded(plain(type_node(50))), false),
+        ("a group with a geometry effect", moved, false),
+        ("a clipping path", clip, false),
+        ("a blend", blend(type_node(50)), true),
+        ("a blend with a 3D effect", extruded(blend(type_node(50))), false),
+        ("a blend of paths", blend(square), false),
+        ("a Grid Repeat", grid(type_node(50)), true),
+        ("a Grid Repeat with a 3D effect", extruded(grid(type_node(50))), true),
+        ("a placed document", Node::new(NodeId(63), NodeKind::PlacedDocument(Box::new(placed))), true),
+    ] {
+        assert_eq!(may_keep_type(&plain(member), &moves), found, "{what}");
+    }
+}
+
 #[test]
 fn hidden_type_in_a_group_that_keeps_its_type_stays_hidden() {
     if skip_without_craft_fonts() {
