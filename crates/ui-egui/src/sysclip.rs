@@ -629,6 +629,29 @@ fn cells_before_picture<E>(first: Option<Flavor>, text: impl FnOnce() -> Result<
     }
 }
 
+/// [`cells_before_picture`] for a paste that reads one captured offer with `read`, and whether the
+/// text beside `first` is as old as the app's own unwritten copy: whether `check` finds it is the text
+/// saved for that copy. With `unchecked`, the saved text couldn't be compared before, so the text is
+/// also read beside FreeHand's data and legacy paths, which take no cells in their place.
+fn cells_or_old_text(
+    first: Option<Flavor>,
+    read: &mut impl FnMut(&[&str]) -> Result<Option<Flavor>, ClipboardReadError>,
+    unchecked: bool,
+    check: &mut impl FnMut(&Flavor) -> bool,
+) -> (Option<Flavor>, bool) {
+    let mut old = false;
+    let mut text = || read(&[TEXT]).inspect(|text| old = text.as_ref().is_some_and(&mut *check));
+    let other_art = first.as_ref().is_some_and(|f| art_command(&f.mime).is_some() && !may_picture_cells(f));
+    let first = if unchecked && other_art {
+        // Text that can't be read, as beside a picture, leaves the art.
+        let _ = text();
+        first
+    } else {
+        cells_before_picture(first, text)
+    };
+    (first, old)
+}
+
 /// Whether `f` is a picture that a spreadsheet puts beside the cells it copies.
 fn may_picture_cells(f: &Flavor) -> bool {
     [PDF, EPS, EMF].contains(&&*f.mime)
@@ -1099,9 +1122,11 @@ fn defer_system_flavour(mut read: DeferredClipboardRead, held: Option<Held>, des
             let mut search = ArtSearch::new(&at_once);
             // Every read here is of one captured offer, so nothing is read again to check it.
             let first = read_first(&at_once, &mut read, &destination).map(|(got, _)| match got {
-                Got::Other(first) => Got::Other(cells_before_picture(first, || {
-                    read(&[TEXT]).inspect(|text| picture_is_old = text.as_ref().is_some_and(&mut check_recovered_text))
-                })),
+                Got::Other(first) => {
+                    let (first, old) = cells_or_old_text(first, &mut read, saved_text.is_some(), &mut check_recovered_text);
+                    picture_is_old = old;
+                    Got::Other(first)
+                }
                 got => got,
             });
             if picture_is_old {
@@ -1131,7 +1156,9 @@ fn defer_system_flavour(mut read: DeferredClipboardRead, held: Option<Held>, des
                 }
             }
             let first = read(&search.widen()).map(|first| {
-                cells_before_picture(first, || read(&[TEXT]).inspect(|text| picture_is_old = text.as_ref().is_some_and(&mut check_recovered_text)))
+                let (first, old) = cells_or_old_text(first, &mut read, saved_text.is_some(), &mut check_recovered_text);
+                picture_is_old = old;
+                first
             });
             if picture_is_old {
                 return Ok(None);
@@ -2891,6 +2918,42 @@ mod deferred_tests {
                 let (result, forget) = run(defer_system_flavour(read, Some(Some(saved.as_bytes().to_vec())), cms::working()));
                 let pasted = result.unwrap().map(|f| f.mime);
                 assert_eq!((pasted, forget), (pasted_as, pasted_as.is_some()), "{saved:?}, {text:?}, first read fails: {first_read_fails}");
+            }
+        }
+    }
+
+    /// The same beside FreeHand's data or legacy paths, whether or not they can be read: the saved
+    /// text keeps the internal copy, and FreeHand's drawing beside other text pastes.
+    #[test]
+    fn recovered_text_beside_other_art_is_checked_against_the_saved_text() {
+        let drawing = vectorcraft_freehand::synth::demo();
+        for (mime, data, text, keeps) in [
+            (FREEHAND_9, drawing.clone(), "words", true),
+            (FREEHAND_9, b"damaged".to_vec(), "words", true),
+            (AICB, b"damaged".to_vec(), "words", true),
+            (FREEHAND_9, drawing, "other words", false),
+        ] {
+            for first_read_fails in [false, true] {
+                let mut probed = false;
+                let data = data.clone();
+                let read = Box::new(move |mimes: &[&str]| {
+                    if mimes == [TEXT] {
+                        return if std::mem::replace(&mut probed, true) { Ok(Some(Flavor::text(text))) } else { Err("TEXT read failed".into()) };
+                    }
+                    if first_read_fails && mimes != PUBLIC_ORDER {
+                        return Err("the first read failed".into());
+                    }
+                    Ok(mimes.contains(&mime).then(|| Flavor::new(mime, data.clone())))
+                });
+                let (result, forget) = defer_system_flavour(read, Some(Some(b"words".to_vec())), cms::working())();
+                let at = format!("{mime}, {text:?}, first read fails: {first_read_fails}");
+                match result {
+                    Ok(None) => assert!(keeps, "{at}: the internal copy was kept"),
+                    Ok(Some(SystemPaste::Art(art))) => assert!(!keeps && art.read.is_ok(), "{at}: the art pasted"),
+                    Ok(Some(_)) => panic!("{at}: another format pasted"),
+                    Err(error) => panic!("{at}: {error}"),
+                }
+                assert_eq!(forget, !keeps, "{at}");
             }
         }
     }

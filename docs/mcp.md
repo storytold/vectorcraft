@@ -19695,7 +19695,8 @@ clipboard's text. The desktop app also loads what other apps copied itself: Copy
 Cut publish the formats to the system clipboard, and a Paste outside text editing first reads what another app
 copied (FreeHand clipboard data, then SVG, PDF, EPS, EMF, legacy `.ai` paths, text, then a bitmap; SVG markup in text
 counts as SVG; text that
-`clipboard.importText` pastes as a table of two or more rows is taken in place of the PDF, EPS or EMF beside it, and one
+`clipboard.importText` pastes as a table of two or more rows is taken in place of the PDF, EPS or EMF beside it, unless
+FreeHand clipboard data is there too, and one
 row of cells leaves the picture; when the text is such a table and another app may have copied between the reads of the
 picture and the text, Paste reads both again and takes the table only when a PDF, EPS or EMF is still beside the same
 text). Otherwise Paste keeps the picture it read first, except after a copy that can't be decoded. Then Paste asks for the

@@ -78,15 +78,16 @@ pub const OBJECTS: &str = "application/x-craft-objects-v1";
 /// ([`PRIVATE`]), the Craft apps' objects ([`OBJECTS`]), then what other apps copy: FreeHand's own
 /// data, then vector art before text, text before bitmaps (word processors offer a picture of
 /// copied text too). Two or more rows of cells copied from a spreadsheet are the exception: Paste
-/// takes their text ([`table_before_picture`]) in place of the PDF, EPS or EMF picture beside it.
-/// [`types_after`] gives what Paste asks for when one of them can't be used.
+/// takes their text ([`table_before_picture`]) in place of the PDF, EPS or EMF picture beside it,
+/// unless FreeHand's own data is there too. [`types_after`] gives what Paste asks for when one of them can't be used.
 #[cfg(feature = "craft-objects")]
 pub const PASTE_ORDER: [&str; 14] =
     [PRIVATE, OBJECTS, FREEHAND_11, FREEHAND_MX, FREEHAND_10, FREEHAND_9, FREEHAND_8, SVG, PDF, EPS, EMF, AICB, TEXT, BITMAP];
 /// What Paste reads from the system clipboard when it doesn't hold this process's own copy, best
 /// first: a copy another VectorCraft process made ([`PRIVATE`]), then what other apps copy. Two or
 /// more rows of cells copied from a spreadsheet are the exception: Paste takes their text
-/// ([`table_before_picture`]) in place of the PDF, EPS or EMF picture beside it.
+/// ([`table_before_picture`]) in place of the PDF, EPS or EMF picture beside it, unless FreeHand's
+/// own data is there too.
 #[cfg(not(feature = "craft-objects"))]
 pub const PASTE_ORDER: [&str; 13] = [PRIVATE, FREEHAND_11, FREEHAND_MX, FREEHAND_10, FREEHAND_9, FREEHAND_8, SVG, PDF, EPS, EMF, AICB, TEXT, BITMAP];
 /// How many of [`PASTE_ORDER`]'s types, from the first, are [`COPIES`].
