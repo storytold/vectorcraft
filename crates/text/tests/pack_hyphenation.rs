@@ -170,7 +170,9 @@ fn a_regions_own_pack_comes_before_the_languages() {
     packs.install("sv", Some("hui1zen1blok"));
     packs.install("sv-fi", Some("fi1ets"));
     assert_eq!(points("fiets", "sv-FI"), [2], "sv-FI: its own pack");
-    assert_eq!(points("huizenblok", "sv-FI"), [3, 6], "the pack for sv knows its letters");
+    for tag in ["sv-FI", "sv-FI-fonipa"] {
+        assert_eq!(points("huizenblok", tag), [3, 6], "{tag}: the pack for sv knows its letters");
+    }
 }
 
 /// Languages with break points bundled in VectorCraft keep them with a pack installed, and a pack's

@@ -41,16 +41,32 @@ fn family(lang: ProofLang) -> ProofLang {
 }
 
 /// The language whose pack is read after `lang`'s own: its [`family`], or `lang` without its region
-/// (`sv` for `sv-FI`, `sr-Latn` for `sr-Latn-RS`). `None` when it has neither.
+/// and what follows it (`sv` for `sv-FI` and `sv-FI-fonipa`, `sr-Latn` for `sr-Latn-RS`). `None` when
+/// it has neither.
 fn without_region(lang: ProofLang) -> Option<ProofLang> {
     let family = family(lang);
     if family != lang {
         return Some(family);
     }
     let ProofLang::Pack(locale) = lang else { return None };
-    let (rest, last) = locale.as_str().rsplit_once('-')?;
-    let is_region = |c: fn(&u8) -> bool, len: usize| last.len() == len && last.bytes().all(|b| c(&b));
-    if is_region(u8::is_ascii_alphabetic, 2) || is_region(u8::is_ascii_digit, 3) { PackLocale::new(rest).map(ProofLang::Pack) } else { None }
+    let tag = locale.as_str();
+    let is_region = |part: &str| match part.len() {
+        2 => part.bytes().all(|b| b.is_ascii_alphabetic()),
+        3 => part.bytes().all(|b| b.is_ascii_digit()),
+        _ => false,
+    };
+    let mut end = tag.find('-')?;
+    for part in tag.split('-').skip(1) {
+        if is_region(part) {
+            return PackLocale::new(tag.get(..end)?).map(ProofLang::Pack);
+        }
+        // A subtag of one letter starts an extension, which holds no region.
+        if part.len() == 1 {
+            return None;
+        }
+        end += 1 + part.len();
+    }
+    None
 }
 
 /// The pattern file of a pattern language, `None` for any other language.
