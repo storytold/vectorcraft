@@ -146,7 +146,9 @@ pub use solids::{
 pub use stylize::{ScribbleSetting, scribble_setting_id, scribble_settings};
 pub use svg_filter::SVG_FILTER;
 pub use trap::TRAP;
-pub use type_reach::{ProjectedBounds, glyphs_box, past_box, placed_type_reach, type_reach_past, type_reach_within};
+pub use type_reach::{
+    ProjectedBounds, clipping_type, glyphs_box, has_bars, past_box, placed_type_reach, type_reach_past, type_reach_within, without_bars,
+};
 pub use util::flag;
 pub use vectorcraft_three_d::PlanarFace;
 pub use vectorcraft_three_d::{BevelProfile, Mesh, MeshPart};

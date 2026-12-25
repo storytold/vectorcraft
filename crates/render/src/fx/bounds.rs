@@ -1217,13 +1217,22 @@ pub(crate) fn plain_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect>
 /// `b`, the visual bounds of `n`, grown to the region a clip group's or clipping layer's clipping
 /// path clips to when geometry effects in it move or grow that region ([`effects::clip_outline`])
 /// past its plain shape, and to where its stroke and unclipped frame background paint, with room for
-/// the glyphs of clipping type and their strokes ([`type_reach_past`]). Other objects keep `b`.
+/// the glyphs of clipping type and their strokes ([`type_reach_past`]) and its underline and
+/// strikethrough bars that a stroke paints ([`effects::clipping_type`]). Other objects keep `b`.
 fn with_clip_region(symbols: &SymbolBoxes, n: &Node, b: Rect) -> Rect {
     match &n.kind {
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
             let Some(c) = children.first() else { return b };
-            let past = type_reach_past(symbols, c);
+            let past = type_reach_past(symbols, &effects::without_bars(c));
             let b = b.inflate(past, past);
+            // A bar outside the type's lines stands on one side of them.
+            let clip = effects::clipping_type(c);
+            let bars = match &clip.kind {
+                NodeKind::Text(t) if effects::has_bars(t) && clip.projection().is_some() => cull_bounds(symbols, &clip),
+                NodeKind::Text(t) if effects::has_bars(t) => glyphs_box(symbols, t, clip.appearance.outset()),
+                _ => None,
+            };
+            let b = craft_geom::union_opt(Some(b), bars).unwrap_or(b);
             let background = matches!(c.kind, NodeKind::Text(_))
                 .then(|| c.clip_paint().background)
                 .flatten()
