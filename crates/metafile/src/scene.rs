@@ -193,7 +193,7 @@ pub(crate) struct Scene<'a> {
     warnings: Vec<String>,
     /// Decoded images by key (`None`: can't be decoded, left out).
     images: HashMap<String, Option<Arc<Image>>>,
-    brushes: Option<Vec<vectorcraft_brush::Brush>>,
+    brushes: vectorcraft_brush::BrushLookup,
     /// The opacity of the containers around the current object.
     opacity: f32,
     /// Symbols, brush art and pattern tiles being written inside one another.
@@ -230,7 +230,7 @@ impl<'a> Scene<'a> {
             ops: vec![],
             warnings: vec![],
             images: HashMap::new(),
-            brushes: None,
+            brushes: Default::default(),
             opacity: 1.0,
             nest: 0,
             tiles_left: MAX_TILES,
@@ -324,7 +324,7 @@ impl<'a> Scene<'a> {
                 Some(b) if off(b, 0.0) && off(b, vectorcraft_effects::type_reach_within(&self.symbols, n)) => {
                     if self.raster && !self.warned(RASTER_FX) && !self.is_clear(n.opacity) {
                         let (doc, mut left) = (self.doc, self.look_left);
-                        let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brush(st)?.art_along(doc, path, st, left);
+                        let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brushes.art_along(doc, path, st, left);
                         let draws = vectorcraft_effects::art_draws(doc, n, false, &mut left, &mut art);
                         self.look_left = left;
                         self.cropped += usize::from(draws);
@@ -524,7 +524,7 @@ impl<'a> Scene<'a> {
         // Asked until the first warning: it can take the art of brushes.
         if !self.warned(RASTER_FX) {
             let (doc, mut left) = (self.doc, self.look_left);
-            let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brush(st)?.art_along(doc, path, st, left);
+            let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brushes.art_along(doc, path, st, left);
             let draw = vectorcraft_effects::raster_effects_draw(doc, n, painted || cropped, &mut left, &mut art);
             self.look_left = left;
             if draw {
@@ -777,15 +777,10 @@ impl<'a> Scene<'a> {
         self.paint(Op::Stroke { path: bp.clone(), pen });
     }
 
-    /// The brush stroke `st` draws with; `None` without one, or when the document lacks it.
-    fn brush(&mut self, st: &StrokeLayer) -> Option<&vectorcraft_brush::Brush> {
-        let (doc, name) = (self.doc, st.brush.as_deref()?);
-        self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc)).iter().find(|b| b.name == name)
-    }
-
     fn brush_art(&mut self, bp: &BezPath, st: &StrokeLayer) -> Option<Vec<Node>> {
         let doc = self.doc;
-        self.brush(st).map(|b| vectorcraft_brush::stroke_pieces(doc, b, bp, st))
+        let b = self.brushes.stroke(doc, st)?;
+        Some(vectorcraft_brush::stroke_pieces(doc, &b, bp, st))
     }
 
     /// A placed image, decoded once per image.

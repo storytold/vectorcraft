@@ -683,9 +683,10 @@ fn warning_art(doc: &Document, regions: &[craft_geom::Rect], opts: &ExportOption
     art_written_as(&over, |art| crate::cmd::links::svg_written_art(art, opts.hidden_layers, tiny))
 }
 
-/// `doc` with its placed files mounted, holding only the art and resources that `written` returns.
+/// `doc` with its placed files mounted and their brushes named as the writer names them, holding only
+/// the art and resources that `written` returns.
 fn art_written_as(doc: &Document, written: impl FnOnce(&Document) -> crate::cmd::clipboard::Clipboard) -> Document {
-    let mut artwork = doc.with_placed_art().into_owned();
+    let mut artwork = vectorcraft_brush::with_placed_brushes(doc).with_placed_art().into_owned();
     let written = written(&artwork);
     artwork.layers = written.nodes.into_iter().map(std::sync::Arc::new).collect();
     artwork.symbols = written.symbols;
