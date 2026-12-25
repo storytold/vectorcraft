@@ -365,6 +365,25 @@ fn a_confined_client_reaches_only_the_files_it_may_read() {
     assert_eq!(titles(&app), ["in.vectorcraft"]);
 }
 
+/// A confined client that answers the question about a changed file it may not read brings back
+/// neither version.
+#[test]
+fn a_confined_clients_answer_reaches_only_the_files_it_may_read() {
+    let (inside, outside) = (TempDir::new("reopen-answer-inside"), TempDir::new("reopen-answer-outside"));
+    let roots = AutomationRoots::new(&[inside.as_path()], &[]).unwrap();
+    for choice in [PromptChoice::Proceed, PromptChoice::Alternate] {
+        let mut app = app();
+        let path = saved(&mut app, &outside, "out.vectorcraft");
+        close(&mut app, 0);
+        change_on_disk(&path);
+        assert_eq!(run(&mut app, LAST, json!({})), json!({"pending": "reopenClosed"}));
+        confine(roots.as_ref(), || answer_changed(&mut app, choice));
+        assert_eq!(app.ui.status, "no such closed document");
+        assert!(titles(&app).is_empty());
+        assert_eq!(listed(&app), ["out.vectorcraft"]);
+    }
+}
+
 #[test]
 fn clear_recent_files_empties_the_list() {
     let mut app = app();

@@ -309,7 +309,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     // Within the folders of the caller that asked and of the one that answered.
     let r = scope.within_current().run(|| match answer.choice {
         PromptChoice::Proceed | PromptChoice::Alternate => {
-            let path = find(app, uid).and_then(ClosedDocument::path).map(str::to_owned).ok_or(NONE)?;
+            let path = find(app, uid).filter(|c| readable(c)).and_then(ClosedDocument::path).map(str::to_owned).ok_or(NONE)?;
             // A request may have opened the file while the question was open.
             match show_open(app, uid, &path)? {
                 Some(r) => Ok(r),
