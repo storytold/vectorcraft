@@ -1368,8 +1368,11 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
 /// copies in `src` that have the names they have in their files, for [`adopt`] to bring in as
 /// Object › Expand does. Where `nodes` also use another resource of that name, a copy takes a free
 /// variant, and a color keeps its look without the link to its swatch. A copy replaces a definition
-/// of `src` that `nodes` do not use, so `src` serves only to adopt `nodes` from then on.
+/// of `src` that `nodes` do not use, so `src` serves only to adopt `nodes` from then on. The sources of
+/// Template Repeaters get the names that [`adopt`] compares the resources of `dst` with
+/// ([`super::symbols::name_changed_sources`]).
 pub(crate) fn take_file_names(dst: &Document, src: &mut Document, nodes: &mut [Node]) {
+    super::symbols::name_changed_sources(src, nodes);
     let used = collect_resources(src, nodes, false).0;
     let of_file = |name: &str, held: bool| if held { None } else { name_in_file(name).map(str::to_owned) };
     let images = file_names(&used.images, |k| of_file(k, dst.images.contains_key(k)), |a, b| src.images.get(a) == src.images.get(b));
@@ -2359,6 +2362,39 @@ mod naming_tests {
                 }
             }
         }
+    }
+
+    /// Art that uses the document's own symbol and pattern still uses them after it takes the names of
+    /// placed files, also when they hold a Template Repeater whose unnamed source draws a variant.
+    #[test]
+    fn art_with_file_names_shares_the_documents_own_resources_that_hold_a_variant() {
+        use vectorcraft_doc::repeater::RepeaterGeometry;
+        use vectorcraft_doc::{RepeatKind, RepeatSpec, SymbolVariant};
+
+        let square = |id: u64, fill: Paint| {
+            Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(fill, Paint::None, 0.0))
+        };
+        let red = || Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let mut spec = RepeatSpec::repeater(vec![Arc::new(instance("Card variant"))], Arc::new(square(2, red())));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.geometry = RepeaterGeometry::Template;
+        let repeater = Node::new(NodeId(3), NodeKind::Repeat(spec));
+        let mut d = Document::new(10.0, 10.0);
+        for (name, art) in [("Card", square(1, red())), ("Card variant", square(1, red())), ("Holder", repeater.clone())] {
+            d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        d.set_symbol_variant("Card variant", Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
+        d.patterns.push(PatternDef::new("Tiles", vec![Arc::new(repeater)]));
+
+        let mut art = [instance("Holder"), square(4, vectorcraft_doc::pattern::pattern_paint("Tiles"))];
+        let mut within = d.clone();
+        take_file_names(&d, &mut within, &mut art);
+        adopt(&mut d, &within, &mut art, "Expand Appearance").unwrap();
+
+        assert_eq!(d.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Card", "Card variant", "Holder"]);
+        assert_eq!(d.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Tiles"]);
+        assert!(matches!(&art[0].kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Holder"));
+        assert!(matches!(&art[1].appearance.fill().unwrap().paint, Paint::Pattern { pattern, .. } if pattern == "Tiles"));
     }
 
     /// The first definition with a name counts, the original goes before its variants, and those
