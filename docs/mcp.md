@@ -12122,8 +12122,8 @@ all its characters selected: the whole object, in its own shape). Text in the
 panel's + menu runs it, and so does dropping one type object on the panel's items; with Ctrl (Command on a Mac) held at
 the drop, the object is added as a graphic. Several frames of one threaded text add all of its text in the shape of its
 first frame. Anything else, and type without characters, is an error. The object's effects and its own appearance
-(opacity, blend mode, added fills and strokes, the paint of a type path) are not kept, and the reply's `warning` says
-when it had any: add it as a graphic to keep them.
+(opacity, blend mode, opacity mask, isolated blending and knockout settings, added fills and strokes, the paint of a type
+path) are not kept, and the reply's `warning` says when it had any: add it as a graphic to keep them.
 The item is named `name`; without it, after the object, else after the first line that shows something, up to 32 characters, else `Text`. A part of the object's characters is named after its own first line, also when the object has a name.
 A taken name gets a number, so give `library.use` the `name` in the reply.
 `library.get` lists them as `texts: [{name, thumbnail}]`.

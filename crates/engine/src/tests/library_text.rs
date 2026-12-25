@@ -438,6 +438,15 @@ fn text_placed_inline_replaces_the_whole_story_selected() {
 fn a_text_item_warns_of_the_look_it_does_not_keep() {
     let (mut s, id) = sale();
     assert!(run(&mut s, "library.add", json!({"kind": "text", "ids": [id.0]})).get("warning").is_none());
+    // Each of these settings alone, with none of them left on by the one before.
+    for (key, value) in [("knockout", json!("on")), ("knockoutShape", json!(true)), ("isolate", json!(true))] {
+        run(&mut s, "transparency.set", json!({"ids": [id.0], (key): value}));
+        let r = run(&mut s, "library.add", json!({"kind": "text", "ids": [id.0]}));
+        assert!(r["warning"].as_str().unwrap_or_default().contains("Add it as a graphic"), "{key}: {r}");
+        run(&mut s, "edit.undo", json!({}));
+        let r = run(&mut s, "library.add", json!({"kind": "text", "ids": [id.0]}));
+        assert!(r.get("warning").is_none(), "{key} undone: {r}");
+    }
     run(&mut s, "select.set", json!({"ids": [id.0]}));
     run(&mut s, "transparency.set", json!({"opacity": 40}));
     let r = run(&mut s, "library.add", json!({"kind": "text", "ids": [id.0], "name": "Faded"}));
@@ -790,6 +799,28 @@ fn a_failed_batch_leaves_a_text_items_document_saving_to_it() {
     let other = kept(&s)[1].clone();
     assert_eq!(run(&mut s, "document.save", json!({}))["item"], "Sale now");
     assert_eq!(kept(&s)[1], other);
+}
+
+/// A document without unsaved changes, put back by a failed `command.batch` that saved other text to
+/// its item and then renamed the item, counts as not saved: Save puts its text back under the new name.
+#[test]
+fn a_failed_batch_that_saved_and_renamed_a_text_item_leaves_its_document_not_saved() {
+    let (mut s, _) = sale();
+    let id = opened(&mut s, "Sale now");
+    assert!(!s.doc().unwrap().is_dirty());
+    let steps = json!([
+        {"command": "text.editRange", "params": {"id": id.0, "start": 0, "end": 4, "insert": "Deal"}},
+        {"command": "document.save", "params": {}},
+        {"command": "library.renameItem", "params": {"kind": "text", "item": "Sale now", "name": "Offer"}},
+        {"command": "library.removeItem", "params": {"kind": "text", "item": "Nothing"}},
+    ]);
+    assert!(s.execute("command.batch", &json!({"commands": steps})).is_err());
+    assert_eq!(obj(&s, id).plain_text(), "Sale now");
+    assert!(s.doc().unwrap().is_dirty(), "the library holds the step's text");
+    assert_eq!(run(&mut s, "document.save", json!({}))["item"], "Offer");
+    s.set_active(0);
+    let new = placed(&run(&mut s, "library.use", json!({"kind": "text", "item": "Offer"})));
+    assert_eq!(obj(&s, new).plain_text(), "Sale now");
 }
 
 /// [`sale`]'s library in a file in `dir`: a session with a document, and the file.
