@@ -144,7 +144,7 @@ fn probe_bounds(path: &BezPath) -> Rect {
 }
 
 /// Hit a filled outline along `probe`, whether the segment starts inside or reaches its boundary.
-fn segment_meets_outline(path: &BezPath, probe: Line) -> bool {
+pub(crate) fn segment_meets_outline(path: &BezPath, probe: Line) -> bool {
     fill_contains(path, FillRule::NonZero, probe.p0)
         || path.segments().any(|seg| !seg.intersect_line(probe).is_empty())
         || stroke_contains(path, 0.0, PROBE_TOL, probe.p0)
@@ -377,7 +377,7 @@ impl CornerOutline {
 }
 
 /// Is `p` in the filled `outline` or within `tol` of its edge?
-fn paints_near(outline: &BezPath, p: Point, tol: f64) -> bool {
+pub(crate) fn paints_near(outline: &BezPath, p: Point, tol: f64) -> bool {
     fill_contains(outline, FillRule::NonZero, p) || stroke_contains(outline, 0.0, tol, p)
 }
 

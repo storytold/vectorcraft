@@ -1372,6 +1372,26 @@ fn cap_points(ring: &mut Vec<(Point, bool)>, c: Point, u: Vec2, v: Vec2, r0: f64
     }
 }
 
+/// The outline of the cap that a stroke of varying width has at the open end `at` of its path, which
+/// leaves the path along the unit vector `out`. The stroke is `first` wide on the left of `out` and
+/// `last` on its right. `None` for a butt cap and where the stroke has no width.
+pub(crate) fn end_cap(at: Point, out: Vec2, (first, last): (f64, f64), cap: LineCap) -> Option<BezPath> {
+    let across = first + last;
+    if cap == LineCap::Butt || !across.is_finite() || across <= 0.0 {
+        return None;
+    }
+    let side = left(out);
+    let mut ring = vec![(at + side * first, true)];
+    cap_points(&mut ring, at, side, out, first, last, cap, OUTLINE_TOL);
+    ring.push((at - side * last, true));
+    let mut outline = BezPath::new();
+    for (i, (p, _)) in ring.into_iter().enumerate() {
+        if i == 0 { outline.move_to(p) } else { outline.line_to(p) }
+    }
+    outline.close_path();
+    Some(outline)
+}
+
 fn round_cap_offset(side: Vec2, outward: Vec2, first: f64, last: f64, angle: f64) -> Vec2 {
     let radius = first + (last - first) * (angle / PI);
     let (sin, cos) = angle.sin_cos();
