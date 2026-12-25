@@ -9,7 +9,7 @@ use super::paint::{StrokePlan, has_raster, pixel_gradient};
 use super::text::OUTLINE_TOLERANCE;
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Document, FillRule, FilterContext, HashMap, ImageTag, KnockoutMark, Node, NodeKind, Paint, PathData,
-    Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, blend_css, css, fmt_num, stroke,
+    PatternNesting, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, blend_css, css, fmt_num, stroke,
 };
 
 #[cfg(test)]
@@ -25,8 +25,10 @@ thread_local! {
 pub(super) struct SymbolDef {
     reuse: Reuse,
     nested_strokes: NestedStrokes,
-    /// The regular definition and, when needed, one that retains clear bounds for live filters.
-    written: [Option<WrittenSymbol>; 2],
+    /// The regular definitions and, when needed, those that retain clear bounds for live filters.
+    /// Each list has one for every nesting of the patterns around an instance that the others don't
+    /// serve ([`PatternNesting::serves`]).
+    written: [Vec<WrittenSymbol>; 2],
 }
 
 struct WrittenSymbol {
@@ -35,6 +37,7 @@ struct WrittenSymbol {
     /// The objects in the placed art of the 9-slice instances in the def (see
     /// [`Writer::symbol_nodes`]), charged again for each `<use>` of it.
     nodes: u64,
+    nesting: PatternNesting,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -1098,9 +1101,9 @@ impl Writer<'_> {
                         }
                         (WrittenShape::Fill(outlines), _) => {
                             self.note_sources(&s.paint, &s.source_inks);
-                            let paint = self.paint(&paint_stroke.paint, paint_box);
+                            let (paint, opacity) = self.paint_at_opacity(&paint_stroke.paint, paint_box, s.opacity);
                             let ds: Vec<String> = outlines.iter().map(|o| self.path_d(&PathData::from_bezpath(o), xf)).collect();
-                            let opacity = (s.opacity < 1.0).then(|| fmt_num(s.opacity as f64, 3));
+                            let opacity = (opacity < 1.0).then(|| fmt_num(f64::from(opacity), 3));
                             if let [one] = &ds[..] {
                                 p.push(("fill", paint));
                                 p.extend(opacity.map(|o| ("fill-opacity", o)));
@@ -2645,19 +2648,7 @@ impl Writer<'_> {
                 if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
                     self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                 }
-                let mut g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
-                // A distorted image inside instances that scale it is cut as finely on the page as
-                // one placed directly.
-                let stretch = vectorcraft_doc::image_quad::max_stretch(self.instance_xf);
-                if n.is_distorted_image()
-                    && (stretch - 1.0).abs() > 1e-9
-                    && let Some(art) = vectorcraft_doc::image_quad::distorted_art_at(n, vectorcraft_doc::image_quad::Density::page_at(stretch))
-                    && let NodeKind::Group { children, .. } = &mut g.kind
-                    && let [only] = &mut children[..]
-                    && only.id == n.id
-                {
-                    *only = std::sync::Arc::new(art);
-                }
+                let g = vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.instance_xf);
                 self.wrapped = isolated;
                 self.node_body(&g);
             }
@@ -2691,7 +2682,7 @@ impl Writer<'_> {
             let art = painted.as_ref().unwrap_or(&sym.art);
             let reuse = Reuse::of(self.doc, &find, art);
             let nested_strokes = if trim { nested_strokes(self.doc, &find, art) } else { NestedStrokes::default() };
-            self.symbols.insert(key.clone(), SymbolDef { reuse, nested_strokes, written: [None, None] });
+            self.symbols.insert(key.clone(), SymbolDef { reuse, nested_strokes, written: Default::default() });
         }
         let def = self.symbols.get(&key)?;
         if !def.reuse.allows(xf) {
@@ -2716,9 +2707,13 @@ impl Writer<'_> {
         }
         let active = self.filter_context.active;
         let variant = usize::from(active);
+        // A definition serves where the patterns in it nest as they would in the instance's own art.
+        let nest = self.pattern_nest;
+        let serves = |w: &&WrittenSymbol| w.nesting.serves(nest);
+        let own = def.written[variant].iter().find(serves);
         // A `<use>` that would take the placed 9-slice art past `MAX_SYMBOL_NODES` gives way to
         // the instance's own art, which leaves out the instances that don't fit.
-        if let Some(written) = def.written[variant].as_ref().or_else(|| def.written[1 - variant].as_ref().filter(|w| !w.filter_dependent)) {
+        if let Some(written) = own.or_else(|| def.written[1 - variant].iter().filter(|w| !w.filter_dependent).find(serves)) {
             let nodes = written.nodes;
             if nodes > 0 && vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, nodes, || ((), nodes)).is_none() {
                 return None;
@@ -2726,6 +2721,7 @@ impl Writer<'_> {
             if written.filter_dependent {
                 self.filter_context.note_filter_dependent_art();
             }
+            self.pattern_reach = self.pattern_reach.max(self.pattern_nest + written.nesting.levels);
             let id = written.id.clone();
             self.warn_shared_blends(&id);
             return Some(id);
@@ -2750,7 +2746,10 @@ impl Writer<'_> {
         let enclosing_filter = std::mem::replace(&mut self.filter_context, FilterContext { active, symbol_depends_on_filter: Some(false) });
         let masks = std::mem::take(&mut self.masks);
         let base = vectorcraft_doc::symbol_overrides::root_shown(&sym.art);
+        let reach = std::mem::replace(&mut self.pattern_reach, self.pattern_nest);
         let art = self.shared_art(&id, |w| w.detached(3, |w| w.node(painted.as_ref().unwrap_or(&base))));
+        let nesting = PatternNesting { at: self.pattern_nest, levels: self.pattern_reach - self.pattern_nest };
+        self.pattern_reach = self.pattern_reach.max(reach);
         self.masks = masks;
         let filter_dependent = self.filter_context.symbol_depends_on_filter == Some(true);
         self.filter_context = enclosing_filter;
@@ -2776,7 +2775,7 @@ impl Writer<'_> {
         self.defs.push_str(&art);
         self.def(1, "</symbol>");
         if let Some(def) = self.symbols.get_mut(&key) {
-            def.written[variant] = Some(WrittenSymbol { id: id.clone(), filter_dependent, nodes });
+            def.written[variant].push(WrittenSymbol { id: id.clone(), filter_dependent, nodes, nesting });
         }
         Some(id)
     }

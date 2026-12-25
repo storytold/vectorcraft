@@ -237,6 +237,7 @@ fn write(
         patterns: HashMap::new(),
         gradients: HashMap::new(),
         pattern_nest: 0,
+        pattern_reach: 0,
         filter_context: FilterContext::default(),
         brushes: Default::default(),
         knockout: doc.page_knockout,
@@ -508,6 +509,25 @@ impl FilterContext {
     }
 }
 
+/// How deep the patterns in a `<pattern>` or `<symbol>` definition nest.
+#[derive(Clone, Copy)]
+struct PatternNesting {
+    /// The pattern tiles the definition was written in.
+    at: u32,
+    /// How many more its content nests, with the definition's own tile.
+    levels: u32,
+}
+
+impl PatternNesting {
+    /// Does the definition show what the content written `at` pattern tiles deep would? One with
+    /// patterns written as one color at [`vectorcraft_doc::pattern::MAX_TILE_DEPTH`] does so only as
+    /// deep as it is, and another wherever all its patterns stay within that depth.
+    fn serves(self, at: u32) -> bool {
+        let fits = |at: u32| at + self.levels <= vectorcraft_doc::pattern::MAX_TILE_DEPTH;
+        if fits(self.at) { fits(at) } else { at == self.at }
+    }
+}
+
 struct Writer<'a> {
     doc: &'a Document,
     opts: &'a ExportOptions,
@@ -531,11 +551,17 @@ struct Writer<'a> {
     linked_names: HashSet<String>,
     names: HashMap<NodeId, String>,
     depth: usize,
-    /// `<pattern>` def ids by pattern name + placement.
-    patterns: HashMap<String, String>,
+    /// `<pattern>` def ids by pattern name + placement, each with how deep its content nests: one
+    /// whose patterns were cut at the depth limit serves only the depth it was written at.
+    patterns: HashMap<String, Vec<(String, PatternNesting)>>,
     /// Gradient def ids by content (everything but the id).
     gradients: HashMap<String, String>,
+    /// Pattern tiles being written inside one another.
     pattern_nest: u32,
+    /// How deep the patterns in the definition being written reach, counted as
+    /// [`Writer::pattern_nest`] is: one past [`vectorcraft_doc::pattern::MAX_TILE_DEPTH`] where one
+    /// was cut there.
+    pattern_reach: u32,
     filter_context: FilterContext,
     /// Whether the group being written is a knockout group (what its neutral children inherit).
     knockout: bool,
