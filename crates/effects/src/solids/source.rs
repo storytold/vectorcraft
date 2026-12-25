@@ -2,7 +2,8 @@
 //! it does not hold as paths: a symbol instance its symbol's art placed by the instance, a blend its
 //! key objects and steps, an envelope its bent art, a repeat its copies, a gradient mesh the
 //! flat-colored pieces Expand cuts it into, an Intertwine its members with the parts raised over
-//! others, a clipping group (or a layer with a clipping mask) its art inside the clipping path. Each
+//! others, a clipping group (or a layer with a clipping mask) its art inside the clipping path, a
+//! compound shape the area its members make, in its own paint. Each
 //! becomes a plain group of that art, keeping its transparency, so the solids build from what the
 //! object shows. Images build no solid: they are traced first.
 
@@ -13,6 +14,7 @@ use std::sync::Arc;
 use craft_geom::{FillRule, PathData, Rect, SubPath};
 use craft_pathops as po;
 use vectorcraft_doc::intertwine::tier_areas;
+use vectorcraft_doc::live::PlacementCharges;
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{Appearance, AppearanceItem, BlendSpacing, Document, FillLayer, Node, NodeKind, RepeatKind};
 use vectorcraft_three_d::{spend_boolean_work, spend_face_work, spend_geometry_work};
@@ -59,9 +61,16 @@ pub(crate) fn resolves_live(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Mesh(_) | NodeKind::Intertwine { .. })
 }
 
-/// Is `n` a symbol instance, a live object [`resolves_live`] takes or a clipping group or layer?
+/// Is `n` a symbol instance, a live object [`resolves_live`] takes, a clipping group or layer or a
+/// compound shape?
 pub(crate) fn resolves(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::SymbolInstance { .. }) || resolves_live(n) || n.clips()
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) || resolves_live(n) || n.clips() || n.is_compound_shape()
+}
+
+/// Is `n` a compound shape with paint of its own, which builds from the area of its members? One
+/// without paint builds from the members in their own paint.
+fn builds_area(n: &Node) -> bool {
+    n.is_compound_shape() && n.appearance.items.iter().any(crate::paints)
 }
 
 /// Is `n`, or a visible member of `n` at any depth of its groups and layers, one [`resolves`] takes?
@@ -81,9 +90,9 @@ fn needs(n: &Node) -> bool {
 /// The fewest objects that [`Resolver::list`] counts of `members`, `depth` levels into the contents
 /// of an envelope, once the envelope is evaluated, and whether each member leaves at least one.
 /// Counting stops past [`MAX_MEMBERS`]. Members that may leave none are not counted: hidden ones,
-/// guides, those with effects of their own or that paint nothing, type, symbol instances and
-/// clipping paths, and those deeper than [`MAX_DEPTH`]. The limit on the work bounds what these
-/// make ([`MAX_WORK`]). `placed` is whether `members` are the source of a repeat or the keys of a
+/// guides, those with effects of their own or that paint nothing, type, symbol instances, clipping
+/// paths and compound shapes with paint of their own, and those deeper than [`MAX_DEPTH`]. The limit
+/// on the work bounds what these make ([`MAX_WORK`]). `placed` is whether `members` are the source of a repeat or the keys of a
 /// blend, whose copies can be turned or scaled: only Specified Steps blends keep their steps then,
 /// and a Repeater, laid out again, isn't counted.
 pub(super) fn fewest_objects(doc: Option<&Document>, members: &[Arc<Node>], depth: usize, placed: bool) -> (usize, bool) {
@@ -122,6 +131,8 @@ fn fewest_of(doc: Option<&Document>, n: &Node, depth: usize, placed: bool) -> us
         NodeKind::Mesh(m) if m.is_valid() => (m.rows as usize).saturating_mul(m.cols as usize),
         NodeKind::Envelope { content: members, .. } | NodeKind::Intertwine { children: members } => inside(members, placed).0,
         _ if n.clips() => inside(kids(n).get(1..).unwrap_or_default(), placed).0,
+        // Its members can leave no area.
+        _ if builds_area(n) => 0,
         // A Shaper group's original shapes are not drawn.
         NodeKind::Group { .. } | NodeKind::Layer { .. } => inside(n.editing_children(), placed).0,
         _ => 0,
@@ -180,17 +191,24 @@ fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Optio
     let every_fill = fx.is_some_and(|(id, _)| super::is_plane(id));
     let resolver = |room| Resolver { doc, label, every_fill, place, room, leaves: 0, work: 0, cuts: 0, apart: false, shown: None };
     let room = Room::of(n, fx.map_or(crate::REVOLVE, |(id, _)| id));
+    let charges = PlacementCharges::now();
     let mut r = resolver(room);
     // The effect builds from the outlines of the objects, not from the faces that 3D effects in them draw.
     let mut children = crate::group::keeping_three_d_members(|| r.content(n, 0));
     // Are the solids of the pieces, after the geometry effects before the 3D effect, past the limits
-    // of one object?
+    // of one object? The shapes are only measured here, so they take nothing from a limit on the
+    // objects of the result: those the solids are built from do.
     let past = |kids: &[Arc<Node>]| {
-        let (Some(fx), Ok(mut shapes)) = (fx, members_apart(&Node::group(n.id, kids.to_vec()), label, room)) else { return false };
-        let effects = &n.appearance.effects;
-        let before = super::solid(effects).and_then(|(index, _)| effects.get(..index)).unwrap_or(effects);
-        carried::reshape(before, &mut shapes, &GeomContext::of(n), room);
-        carried::past_limits(fx, &shapes)
+        let Some(fx) = fx else { return false };
+        let measured = PlacementCharges::now();
+        let shapes = members_apart(&Node::group(n.id, kids.to_vec()), label, room).map(|mut shapes| {
+            let effects = &n.appearance.effects;
+            let before = super::solid(effects).and_then(|(index, _)| effects.get(..index)).unwrap_or(effects);
+            carried::reshape(before, &mut shapes, &GeomContext::of(n), room);
+            shapes
+        });
+        measured.take_back();
+        shapes.is_ok_and(|shapes| carried::past_limits(fx, &shapes))
     };
     let refused = match &children {
         Ok(kids) => r.apart && past(kids),
@@ -198,6 +216,7 @@ fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Optio
     };
     if refused {
         // Art past the limits with its copies apart may fit them with the copies as one outline.
+        charges.take_back();
         r = resolver(room.none());
         children = crate::group::keeping_three_d_members(|| r.content(n, 0));
     }
@@ -205,6 +224,7 @@ fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Optio
     WORK.with(|w| w.set(r.work));
     let mut out = n.clone();
     out.extras_mut().shaper = None;
+    out.extras_mut().compound_shape = false;
     out.kind = NodeKind::Group { children: children?, clip: false };
     if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         for e in out.appearance.effects.iter_mut().filter(|e| is_pathfinder(&e.id)) {
@@ -371,7 +391,7 @@ impl Resolver<'_> {
         self.spend(1)?;
         match &n.kind {
             NodeKind::SymbolInstance { symbol, xf } => {
-                let missing = || format!("{label} can't build a solid from the instance of symbol \"{symbol}\": the symbol's art isn't available");
+                let missing = || missing_symbol(label, symbol);
                 let doc = self.doc.ok_or_else(missing)?;
                 let sym = doc.symbols.iter().find(|s| s.name == *symbol).ok_or_else(missing)?;
                 // Counted before the art is placed, so a symbol past the limit is never copied:
@@ -470,6 +490,26 @@ impl Resolver<'_> {
                 }
                 Ok(out)
             }
+            // One path of the shape's area in its own paint, inside the shape's transparency, which
+            // the group around it takes.
+            _ if builds_area(n) => {
+                // Its own objects count before they are combined. The art of the symbols among them
+                // takes at most what the limit has left.
+                self.spend(n.count_with_masks())?;
+                // Combining the members leaves out an instance without art, which would build an area
+                // the shape does not have.
+                if let Some(symbol) = symbol_without_art(self.doc, n) {
+                    return Err(missing_symbol(label, symbol));
+                }
+                let room = MAX_WORK.saturating_sub(self.work);
+                let (area, made) = crate::group::compound_shape_area_within(self.doc, n, room).ok_or_else(|| self.uncombined())?;
+                self.spend(made)?;
+                if area.is_empty() {
+                    return Ok(vec![]);
+                }
+                let area = shape(n, area, FillRule::NonZero, n.appearance.items.clone());
+                Ok(self.list(&[Arc::new(area)], depth + 1)?.0)
+            }
             _ => Ok(self.list(n.editing_children(), depth + 1)?.0),
         }
     }
@@ -535,6 +575,10 @@ impl Resolver<'_> {
         format!("{}: the clipping path is too complex to cut the art with", self.label)
     }
 
+    fn uncombined(&self) -> String {
+        format!("{} can't build solids from this art: the members of a compound shape are too complex to combine", self.label)
+    }
+
     fn too_many(&self) -> String {
         format!("{} takes at most {MAX_MEMBERS} objects", self.label)
     }
@@ -567,12 +611,11 @@ impl Resolver<'_> {
                 let mut cut = vec![];
                 for mut s in shapes {
                     let one_color = if self.place { s.in_one_color() } else { Adrift::default() };
-                    if self.place
-                        && let Some(b) = s.path.bounds()
-                    {
+                    let fit = s.gradient_box().filter(|_| self.place);
+                    if let Some(b) = fit {
                         mesh_paint::before_cut(&mut s.items, b);
                     }
-                    let whole = one_color.on(shape(n, s.path, s.rule, s.items));
+                    let whole = one_color.on(mesh_paint::cut_from(shape(n, s.path, s.rule, s.items), fit));
                     if let Some(c) = self.clipped(&whole, clip, depth + 1)? {
                         cut.push((s.scopes, c));
                     }
@@ -618,12 +661,9 @@ impl Resolver<'_> {
         };
         let mut pieces = vec![];
         for mut art in shapes {
-            // The points of a freeform gradient spread by the size of the area it paints, which the
-            // cut changes.
-            let one_color = if self.place { art.in_one_color().with_freeform() } else { Adrift::default() };
-            if self.place
-                && let Some(b) = art.path.bounds()
-            {
+            let one_color = if self.place { art.in_one_color() } else { Adrift::default() };
+            let fit = art.gradient_box().filter(|_| self.place);
+            if let Some(b) = fit {
                 mesh_paint::before_cut(&mut art.items, b);
             }
             let Profile { path, rule, items, .. } = art;
@@ -639,7 +679,8 @@ impl Resolver<'_> {
                         };
                         if let Some(area) = area {
                             let painted = if self.every_fill { vec![item.clone()] } else { fills.clone() };
-                            pieces.push(Arc::new(one_color.on(shape(n, area, FillRule::NonZero, painted))));
+                            let piece = shape(n, area, FillRule::NonZero, painted);
+                            pieces.push(Arc::new(one_color.on(mesh_paint::cut_from(piece, fit))));
                         }
                     }
                     AppearanceItem::Fill(_) => {}
@@ -651,7 +692,8 @@ impl Resolver<'_> {
                             fill.blend = s.blend;
                             // The cut leaves an area to fill in place of the stroke that a gradient runs along or across.
                             let one_color = if self.place && s.path_gradient().is_some() { one_color.with_gradients() } else { one_color };
-                            pieces.push(Arc::new(one_color.on(shape(n, area, FillRule::NonZero, vec![AppearanceItem::Fill(fill)]))));
+                            let piece = shape(n, area, FillRule::NonZero, vec![AppearanceItem::Fill(fill)]);
+                            pieces.push(Arc::new(one_color.on(mesh_paint::cut_from(piece, fit.map(|b| s.paint_bounds(b))))));
                         }
                     }
                 }
@@ -672,6 +714,15 @@ fn placed_anchors(n: &Node) -> usize {
 /// and every instance shares its art.
 fn anchors_to_place(art: &Node) -> usize {
     sum_within(art, MaskScope::default(), &mut |_| false, &placed_anchors)
+}
+
+/// Count the anchors that placing the symbol art of `n` moves among the steps left for all 3D geometry
+/// before the art is placed, as [`Resolver::content`] counts those of an instance it lists. `false` when
+/// they do not fit. An object other than a symbol instance counts nothing.
+pub(crate) fn spend_symbol_anchors(doc: Option<&Document>, n: &Node) -> bool {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return true };
+    let art = doc.and_then(|d| d.symbols.iter().find(|s| s.name == *symbol)).map(|s| &s.art);
+    art.is_none_or(|art| spend_geometry_work(anchors_to_place(art).saturating_mul(ANCHOR_WORK)))
 }
 
 /// The steps of 3D geometry one object counts as when a Transform effect moves or copies it, as many
@@ -788,6 +839,24 @@ fn clip_nested_past(n: &Node, levels: usize) -> bool {
         }
     }
     false
+}
+
+fn missing_symbol(label: &str, symbol: &str) -> String {
+    format!("{label} can't build a solid from the instance of symbol \"{symbol}\": the symbol's art isn't available")
+}
+
+/// The symbol of a visible instance among the members of `n`, at any depth, that `doc` does not hold.
+fn symbol_without_art<'a>(doc: Option<&Document>, n: &'a Node) -> Option<&'a str> {
+    let mut stack = vec![n];
+    while let Some(n) = stack.pop() {
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && !doc.is_some_and(|d| d.symbols.iter().any(|s| s.name == *symbol))
+        {
+            return Some(symbol);
+        }
+        stack.extend(kids(n).iter().filter(|c| c.visible).map(|c| &**c));
+    }
+    None
 }
 
 /// The members of `n`, none for an object without members. The original shapes a Shaper group keeps
