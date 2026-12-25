@@ -1100,7 +1100,7 @@ fn type_in_perspective_that_clips_copies_flat() {
     assert!(text.projection().is_some());
     let mut flat = text.clone();
     flat.extras_mut().perspective = None;
-    let flat_box = crate::cmd::flatten::outlined_text(&flat).unwrap().geometric_bounds().unwrap();
+    let flat_box = crate::cmd::flatten::outlined_text(doc, &flat, true).unwrap().geometric_bounds().unwrap();
 
     for grouped in [false, true] {
         let mask = if grouped {

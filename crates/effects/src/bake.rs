@@ -800,14 +800,9 @@ pub fn separate_type_path(doc: &Document, n: &Node) -> Option<Node> {
 /// for art that is, or is in, a clipping path of the document; the art that a nested clip group
 /// clips is in none.
 pub fn settle_object_pieces(doc: &Document, art: &mut Node, clipping: bool) {
-    fn holds(n: &Node) -> bool {
-        n.extras().object_pieces
-            || n.extras().mask.as_ref().is_some_and(|mask| holds(&mask.art))
-            || n.children().into_iter().flatten().any(|child| holds(child))
-    }
     fn settle(doc: &Document, art: &mut Node, clipping: bool) {
         if art.extras().object_pieces {
-            if art.awaits_faces() && (clipping || crate::three_d_bounds_art_in(Some(doc), art).is_none()) {
+            if art.awaits_faces() && (clipping || !builds_faces(doc, art)) {
                 art.appearance.effects.retain(Effect::goes_on_art);
             }
             art.extras_mut().object_pieces = false;
@@ -821,9 +816,45 @@ pub fn settle_object_pieces(doc: &Document, art: &mut Node, clipping: bool) {
         }
     }
     // Most art holds none, and keeps the objects it shares.
-    if holds(art) {
+    if holds_object_pieces(art) {
         settle(doc, art, clipping);
     }
+}
+
+/// Does `n`, a member of it or one of their opacity masks hold a group that
+/// [`settle_object_pieces`] settles?
+fn holds_object_pieces(n: &Node) -> bool {
+    n.extras().object_pieces
+        || n.extras().mask.as_ref().is_some_and(|mask| holds_object_pieces(&mask.art))
+        || n.children().into_iter().flatten().any(|child| holds_object_pieces(child))
+}
+
+/// Give `art`, the group a document holds in place of `from` (no group or layer), the effects of
+/// `from` ([`Node::take_effects_as_group`]), settled ([`settle_object_pieces`]). The visible
+/// Pathfinder effects of `from` are among them only where its 3D effect builds faces for them to
+/// combine. A 3D effect on the object itself builds those from the members of `art`, one on a fill
+/// or stroke from `from`. `clipping` tells whether `art` is, or is in, a clipping path of the
+/// document. It is asked only when the answer matters.
+pub fn take_group_effects(doc: &Document, art: &mut Node, from: &Node, clipping: impl FnOnce() -> bool) {
+    art.take_effects_as_group(from);
+    let combines = !art.appearance.effects.iter().all(Effect::goes_on_art);
+    if !combines && !holds_object_pieces(art) {
+        return;
+    }
+    let clipping = clipping();
+    if combines && !art.awaits_faces() && (clipping || !builds_faces(doc, from)) {
+        art.appearance.effects.retain(Effect::goes_on_art);
+    }
+    settle_object_pieces(doc, art, clipping);
+}
+
+/// Does a visible 3D effect of `n`, or of its fills and strokes, build art? It is measured with the
+/// limits it is drawn with. An evaluation around this one is not charged for the art and does not
+/// fail for an effect or a stroke outline left incomplete in it.
+fn builds_faces(doc: &Document, n: &Node) -> bool {
+    let refusals = vectorcraft_doc::live::generation_refusals();
+    let built = || crate::three_d_bounds_art_in(Some(doc), n).is_some();
+    crate::measuring_effects(|| crate::geometry::with_drawn_outlines(|| vectorcraft_doc::live::without_second_charge(refusals, built)))
 }
 
 /// `n` with its geometry effects evaluated (`None` = unchanged); its opacity mask is left to

@@ -624,6 +624,194 @@ fn taking_an_object_with_a_3d_effect_apart_combines_only_the_faces_of_a_blend() 
     }
 }
 
+/// The ids of the effects listed in the document, outermost object first.
+fn listed(s: &Session) -> Vec<String> {
+    let mut ids = vec![];
+    s.doc().unwrap().doc.walk(|n| ids.extend(n.appearance.effects.iter().map(|e| e.id.clone())));
+    ids
+}
+
+/// A blend of two bars, red from 0 to 100 and blue from 50 to 150, with an Extrude and an Add effect.
+/// With `image`, the red bar is in a group with an image, which Extrude builds nothing from.
+fn extruded_blend(s: &mut Session, image: bool) -> NodeId {
+    let mut red_key = bar(s, 0.0, 100.0, red());
+    if image {
+        let data = vectorcraft_format::base64_encode(&crate::tests_links::png(30, 30, [0, 255, 0]));
+        s.execute("file.place", &json!({"name": "green.png", "dataBase64": data, "at": [50, 50], "link": false})).unwrap();
+        let picture = s.doc().unwrap().selection.objects[0];
+        assert!(matches!(node(s, picture).kind, NodeKind::Image(_)));
+        select(s, &[red_key, picture]);
+        s.execute("object.group", &json!({})).unwrap();
+        red_key = s.doc().unwrap().selection.objects[0];
+    }
+    let blue_key = bar(s, 50.0, 150.0, blue());
+    select(s, &[red_key, blue_key]);
+    let r = s.execute("object.blend.make", &json!({"steps": 1})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    add_effect(s, id, "threeD.extrude", true);
+    add_effect(s, id, "pathfinder.add", true);
+    id
+}
+
+/// Runs `command` on `id` and checks that it is one undo step, which gives back the document before.
+/// The document is left as `command` makes it.
+fn run_in_one_step(s: &mut Session, id: NodeId, command: &str) {
+    select(s, &[id]);
+    let before = s.doc().unwrap().doc.layers.clone();
+    let steps = s.doc().unwrap().history.undo.len();
+    s.execute(command, &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{command}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.layers == before, "{command}: undone");
+    s.execute("edit.redo", &json!({})).unwrap();
+}
+
+/// A blend whose 3D effect builds nothing, as it holds an image, draws its flat keys apart. The group
+/// that Release, the blend's Expand and Object › Expand leave draws them apart too: it does not carry
+/// the blend's Pathfinder effect, which would unite them.
+#[test]
+fn a_blend_without_3d_faces_stays_apart_when_it_is_taken_apart() {
+    for (command, kept) in
+        [("object.blend.release", Some("threeD.extrude")), ("object.blend.expand", Some("threeD.extrude")), ("object.expand", None)]
+    {
+        let mut s = session();
+        let id = extruded_blend(&mut s, true);
+        let before = ends(&s);
+        assert_ne!(before[0], before[1], "{command}: both keys are drawn flat");
+        run_in_one_step(&mut s, id, command);
+        assert_eq!(ends(&s), before, "{command}");
+        assert_eq!(combining(&s), 0, "{command}");
+        let ids = listed(&s);
+        assert!(!ids.iter().any(|id| id == "pathfinder.add"), "{command}: {ids:?}");
+        if let Some(kept) = kept {
+            assert_eq!(ids, [kept], "{command}");
+        }
+    }
+}
+
+/// Expanding a blend draws what the blend did, with a 3D effect that builds solids from it and with
+/// one that builds nothing.
+#[test]
+fn an_expanded_blend_with_a_3d_effect_draws_as_the_blend() {
+    let pixels = |s: &Session| {
+        let area = Rect::new(-100.0, -100.0, 250.0, 200.0);
+        vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, area, 1.0, true).pixels
+    };
+    for image in [false, true] {
+        let mut s = session();
+        let id = extruded_blend(&mut s, image);
+        let before = pixels(&s);
+        run_in_one_step(&mut s, id, "object.blend.expand");
+        assert!(pixels(&s) == before, "image: {image}");
+        assert_eq!(combining(&s), usize::from(!image), "image: {image}: the faces of the solids are combined");
+    }
+}
+
+/// A blend that is the clipping path of a group clips by its flat keys, so the group that takes its
+/// place carries no Pathfinder effect, whether or not its 3D effect could build solids.
+#[test]
+fn a_blend_taken_apart_in_a_clipping_path_carries_no_pathfinder_effect() {
+    for command in ["object.blend.release", "object.blend.expand"] {
+        let mut s = session();
+        let id = extruded_blend(&mut s, false);
+        let shown = bar(&mut s, 0.0, 150.0, yellow());
+        select(&mut s, &[id, shown]);
+        s.execute("object.group", &json!({})).unwrap();
+        let g = s.doc().unwrap().selection.objects[0];
+        edit(&mut s, g, |n| {
+            let NodeKind::Group { clip, .. } = &mut n.kind else { panic!("a group") };
+            *clip = true;
+        });
+        assert_eq!(node(&s, g).children().unwrap()[0].id, id, "the blend clips");
+        run_in_one_step(&mut s, id, command);
+        assert_eq!(listed(&s), ["threeD.extrude"], "{command}");
+    }
+}
+
+/// How many pixels of `area` are drawn red, and how many blue.
+fn red_and_blue(s: &Session, area: Rect) -> [usize; 2] {
+    let img = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, area, 2.0, true);
+    let count = |on: usize, off: usize| img.pixels.chunks_exact(4).filter(|p| p[on] > 200 && p[off] < 100 && p[1] < 100).count();
+    [count(0, 2), count(2, 0)]
+}
+
+/// A Revolve effect of 128 steps and an Add effect. Shaded, Revolve builds nothing from an outline of
+/// more than 640 lines at that many steps.
+fn revolved_and_united() -> [Effect; 2] {
+    let effect = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
+    [effect("threeD.revolve", json!({"segments": 128})), effect("pathfinder.add", json!({}))]
+}
+
+/// Create Outlines leaves type whose 3D effect builds nothing, for its many characters, in the colors
+/// of its runs: the group carries no Pathfinder effect to unite them. It carries that effect where
+/// the 3D effect builds solids.
+#[test]
+fn create_outlines_keeps_the_colors_of_type_without_3d_faces() {
+    for (count, faces) in [(80, false), (1, true)] {
+        let mut s = session();
+        let letters = "H".repeat(count);
+        let r = s.execute("text.create", &json!({"text": letters, "x": 10, "y": 40})).unwrap();
+        let id = NodeId(r["id"].as_u64().unwrap());
+        edit(&mut s, id, |n| {
+            let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+            t.runs[0].style.size = 20.0;
+            t.runs[0].style.fill = red();
+            let mut style = t.runs[0].style.clone();
+            style.fill = blue();
+            t.runs.push(vectorcraft_doc::TextRun::new(&letters, style));
+            n.appearance.effects.extend(revolved_and_united());
+        });
+        let area = Rect::new(0.0, 0.0, 3000.0, 60.0);
+        let before = red_and_blue(&s, area);
+        run_in_one_step(&mut s, id, "type.createOutlines");
+        if faces {
+            assert_eq!(listed(&s), ["threeD.revolve", "pathfinder.add"]);
+        } else {
+            assert!(before[0] > 0 && before[1] > 0, "both runs are drawn flat: {before:?}");
+            let after = red_and_blue(&s, area);
+            assert!(after[0] > 0 && after[1] > 0, "{after:?}, before {before:?}");
+            assert_eq!(listed(&s), ["threeD.revolve"]);
+        }
+        assert_eq!(combining(&s), usize::from(faces), "{count} letters a run");
+    }
+}
+
+/// Outline Stroke leaves the fill and the outlined stroke of a path whose 3D effect builds nothing in
+/// their own colors, and combines the faces of one whose 3D effect builds solids.
+#[test]
+fn outline_stroke_keeps_the_colors_of_a_path_without_3d_faces() {
+    for (corners, faces) in [(1400, false), (4, true)] {
+        let mut s = session();
+        let id = bar(&mut s, 0.0, 100.0, red());
+        edit(&mut s, id, |n| {
+            let mut circle = craft_geom::BezPath::new();
+            for i in 0..corners {
+                let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / f64::from(corners)).sin_cos();
+                let at = (50.0 + 40.0 * cos, 50.0 + 40.0 * sin);
+                if i == 0 { circle.move_to(at) } else { circle.line_to(at) }
+            }
+            circle.close_path();
+            let mut appearance = Appearance::basic(red(), blue(), 10.0);
+            appearance.effects.extend(revolved_and_united());
+            *n = Node::path(n.id, craft_geom::PathData::from_bezpath(&circle), appearance);
+        });
+        let colors = |s: &Session| {
+            let img = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, Rect::new(0.0, 0.0, 100.0, 100.0), 1.0, true);
+            [img.pixel(50, 50), img.pixel(10, 50)]
+        };
+        let before = colors(&s);
+        run_in_one_step(&mut s, id, "object.path.outlineStroke");
+        if faces {
+            assert_eq!(listed(&s), ["threeD.revolve", "pathfinder.add"]);
+        } else {
+            assert_ne!(before[0], before[1], "the fill and the stroke are drawn flat");
+            assert_eq!(colors(&s), before);
+            assert_eq!(listed(&s), ["threeD.revolve"]);
+        }
+        assert_eq!(combining(&s), usize::from(faces), "{corners} corners");
+    }
+}
+
 /// A hidden Pathfinder effect stays listed on the group that carries the object's effects.
 #[test]
 fn taking_an_object_apart_keeps_its_hidden_pathfinder_effect_listed() {

@@ -1404,9 +1404,12 @@ impl<'a> RepeatExpansion<'a> {
     /// draws other steps between groups than between Repeats, and an envelope maps from the box of
     /// its content, which for a turned Repeat is larger than the box of the copies. So a blend with
     /// a Repeat in its keys becomes its steps first, and an envelope with one in its content becomes
-    /// the art it draws. `label` starts the error of an expansion past the limit.
+    /// the art it draws. The Pathfinder effects of such a blend stay on its group only for the faces
+    /// that its 3D effect builds. `label` starts the error of an expansion past the limit.
     pub(super) fn expand_nested(&mut self, d: &mut Document, art: &mut Node, label: &str) -> Result<()> {
-        self.expand_nested_at(d, art, false, label)
+        self.expand_nested_at(d, art, false, label)?;
+        vectorcraft_render::effects::settle_object_pieces(d, art, false);
+        Ok(())
     }
 
     /// [`Self::expand_nested`] of `art`, which is a clipping path or in one with `clipping`. The

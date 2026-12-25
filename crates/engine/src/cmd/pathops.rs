@@ -2818,8 +2818,8 @@ pub(crate) fn styled_copy(d: &mut Document, l: &Node, items: Vec<AppearanceItem>
 /// What stands for object `l` once its appearance became `parts` (paint order): the one part (in a
 /// group when it has effects of its own) or a group of them, with `l`'s transparency, name, opacity
 /// mask, effects, and hidden, locked and knockout-shape states. A group leaves out `l`'s visible
-/// Pathfinder effects, which do nothing on `l` and would combine the parts
-/// ([`Node::effects_as_group`]). `None` without parts.
+/// Pathfinder effects, which do nothing on `l` and would combine the parts, unless its 3D effect
+/// builds faces for them ([`vectorcraft_render::effects::take_group_effects`]). `None` without parts.
 pub(crate) fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Option<Node> {
     let root = match parts.len() {
         0 => return None,
@@ -2830,8 +2830,12 @@ pub(crate) fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Opti
     (root.visible, root.locked, root.knockout_shape) = (l.visible, l.locked, l.knockout_shape);
     root.name = l.name.clone();
     root.extras_mut().mask = l.extras().mask.clone();
-    let group = matches!(root.kind, NodeKind::Group { .. });
-    root.appearance.effects = if group { l.effects_as_group() } else { l.appearance.effects.clone() };
+    if matches!(root.kind, NodeKind::Group { .. }) {
+        let clipping = || l.is_clipping_path() || super::flatten::in_clipping_path(d, l.id);
+        vectorcraft_render::effects::take_group_effects(d, &mut root, l, clipping);
+    } else {
+        root.appearance.effects = l.appearance.effects.clone();
+    }
     Some(root)
 }
 
