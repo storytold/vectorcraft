@@ -7,7 +7,7 @@
 //! copies `<use>`s show are gone through like any other element. It also reads the `filter` of the
 //! element each `feImage` shows, drawn or not.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use usvg::roxmltree;
 
@@ -69,11 +69,16 @@ pub(super) fn count<'a, 'i>(reader: &mut Reader<'a, 'i, '_>, held: &Held<'a, 'i>
 struct Names {
     /// The value of each element, by index into `values`.
     of: Vec<Option<usize>>,
+    /// What each element gives those it holds, for `inherit`: its value, or a paint around it.
+    given: Vec<Option<usize>>,
+    /// Each after those around it.
     values: Vec<Value>,
 }
 
 /// A value of the property that names elements, by index.
 struct Value {
+    /// The element that gives it.
+    of: usize,
     names: Vec<usize>,
     /// The values around it, which count too when `inherit` may stand for them: one for each element
     /// that holds the one with the value, a `<use>` that shows it included.
@@ -88,14 +93,13 @@ impl Names {
     fn new<'a, 'i>(reader: &mut Reader<'a, 'i, '_>, held: &Held<'a, 'i>, prop: usize) -> Names {
         let mut values: Vec<Value> = vec![];
         let holders = reversed(&held.to);
-        // What each element gives those it holds, for `inherit`: its value, or a paint around it.
         let mut given: Vec<Option<usize>> = vec![None; held.elements.len()];
         let mut of = given.clone();
         // Each after those that hold it.
         for at in held.order.iter().copied() {
             let Some(own) = held.elements.get(at).map(|n| reader.own(*n)[prop]) else { continue };
             let ids = own.value.map(|value| urls(prop, value)).unwrap_or_default();
-            let names: Vec<usize> = ids.into_iter().filter_map(|id| reader.ids.get(id)).filter_map(|n| held.at(*n)).collect();
+            let names: Vec<usize> = ids.into_iter().filter_map(|id| reader.ids.get(id)).filter_map(|n| held.at_its_place(*n)).collect();
             let passes = prop < PAINTS && own.value.is_none() && !own.inherits;
             let mut around: Vec<usize> = vec![];
             if own.inherits || passes {
@@ -110,7 +114,7 @@ impl Names {
                     let looks = names.iter().filter_map(|to| held.sizes.get(*to)).fold(0, |sum: u64, n| sum.saturating_add(*n));
                     let of_all = |by: fn(&Value) -> u64, own: u64| around.iter().filter_map(|at| values.get(*at)).map(by).fold(own, u64::max);
                     let (looks, most) = (of_all(|value| value.looks, looks), of_all(|value| value.most, names.len() as u64));
-                    values.push(Value { names, around, looks, most });
+                    values.push(Value { of: at, names, around, looks, most });
                     Some(values.len() - 1)
                 }
             };
@@ -118,40 +122,71 @@ impl Names {
                 (*given, *of) = (value, value.filter(|_| !passes));
             }
         }
-        Names { of, values }
+        Names { of, given, values }
     }
 
-    /// At most how many links lead back to where they are from: those between elements that lead to
-    /// each other. usvg finds only those in one of the `resources`, or in an element something names:
-    /// the other copies of an element, such as those drawn, don't count.
+    /// At most how many links lead back to where they are from. usvg finds only those in one of the
+    /// `resources`, or in an element something names: the other copies of an element, such as those
+    /// drawn, don't count.
     fn leading_back(&self, held: &Held, resources: &[usize]) -> u64 {
-        // The values follow the elements.
-        let first = held.to.len();
-        let elements = held.to.iter().zip(&self.of).map(|(to, value)| to.iter().copied().chain(value.map(|value| first + value)).collect());
-        let values = self.values.iter().map(|value| value.names.iter().copied().chain(value.around.iter().map(|value| first + value)).collect());
-        let to: Vec<Vec<usize>> = elements.chain(values).collect();
-        let mut group_of = vec![usize::MAX; to.len()];
-        for (group, all) in circles(&to, &reversed(&to)).iter().enumerate() {
-            for at in all {
-                if let Some(of) = group_of.get_mut(*at) {
-                    *of = group;
-                }
-            }
-        }
         let mut searched = vec![false; held.to.len()];
         for at in resources.iter().chain(self.values.iter().flat_map(|value| &value.names)) {
             if let Some(searched) = searched.get_mut(*at) {
                 *searched = true;
             }
         }
+        // The elements and values that lead to each other by any copy. The values follow the elements.
+        let (first, taken) = (held.to.len(), held.to.len() + self.values.len());
+        let mut to = held.to.clone();
+        for (to, value) in to.iter_mut().zip(&self.of) {
+            to.extend(value.map(|value| first + value));
+        }
+        to.extend(self.values.iter().map(|value| value.names.iter().copied().chain(value.around.iter().map(|value| first + value)).collect()));
+        let by_any = groups(&to);
+        // Of those, a copy takes a value only from what holds that copy, so a link leads back when what
+        // it names leads to the element that gives the value, or to one with the value that something
+        // names: not when it leads to another copy only. Here what each value names follows the
+        // elements, and then each value as one taken from around.
+        let mut to = held.to.clone();
+        for ((to, given), searched) in to.iter_mut().zip(&self.given).zip(&searched) {
+            to.extend(given.filter(|_| *searched).map(|value| taken + value));
+        }
+        for (at, value) in self.values.iter().enumerate() {
+            if let Some(to) = to.get_mut(value.of) {
+                to.push(first + at);
+            }
+        }
+        to.extend(self.values.iter().map(|value| value.names.clone()));
+        to.extend(self.values.iter().enumerate().map(|(at, value)| value.around.iter().map(|value| taken + value).chain([first + at]).collect()));
+        let group_of = groups(&to);
+        // Whether each value leads back, or one around it does: those come before it.
+        let mut leads: Vec<bool> = vec![];
+        for (at, value) in self.values.iter().enumerate() {
+            let group = group_of.get(first + at);
+            let own = group == group_of.get(value.of) || group == group_of.get(taken + at);
+            leads.push(own || value.around.iter().any(|at| leads.get(*at) == Some(&true)));
+        }
         let times = held.times_in(&searched);
         let links = self.of.iter().zip(&times).enumerate().filter_map(|(at, (value, times))| Some((at, (*value)?, times)));
-        let back = links.filter(|(at, value, _)| group_of.get(*at) == group_of.get(first + value));
+        let back = links.filter(|(at, value, _)| leads.get(*value) == Some(&true) && by_any.get(*at) == by_any.get(first + value));
         back.fold(0u64, |sum, (_, value, times)| {
             let names = self.values.get(value).map_or(1, |value| value.most);
             sum.saturating_add(times.saturating_mul(names))
         })
     }
+}
+
+/// The group of each in `to`, by index: those that lead to each other are in the same one.
+fn groups(to: &[Vec<usize>]) -> Vec<usize> {
+    let mut group_of = vec![usize::MAX; to.len()];
+    for (group, all) in circles(to, &reversed(to)).iter().enumerate() {
+        for at in all {
+            if let Some(of) = group_of.get_mut(*at) {
+                *of = group;
+            }
+        }
+    }
+    group_of
 }
 
 /// What leads to each in `to`, which holds what each leads to.
@@ -173,6 +208,8 @@ pub(super) struct Held<'a, 'i> {
     pub(super) elements: Vec<XNode<'a, 'i>>,
     /// By whether it is inside a text, where usvg reads only its spans.
     index: HashMap<(roxmltree::NodeId, bool), usize>,
+    /// Those inside a text where they stand.
+    in_texts: HashSet<roxmltree::NodeId>,
     /// The elements inside each, and what a `<use>` shows.
     to: Vec<Vec<usize>>,
     /// Each element before those it holds.
@@ -238,7 +275,14 @@ impl<'a, 'i> Held<'a, 'i> {
                 *size = size.saturating_add(inside);
             }
         }
-        Held { elements, index, to, order, sizes, times }
+        let mut in_texts = HashSet::new();
+        // Each after what it is in.
+        for n in root.descendants().filter(|n| n.is_element()) {
+            if n.parent().is_some_and(|p| in_texts.contains(&p.id()) || svg_name(p) == Some("text")) {
+                in_texts.insert(n.id());
+            }
+        }
+        Held { elements, index, in_texts, to, order, sizes, times }
     }
 
     /// How many times usvg makes each element as one of those `inside`, or in one of them.
@@ -258,6 +302,12 @@ impl<'a, 'i> Held<'a, 'i> {
             }
         }
         all
+    }
+
+    /// The index of `n` where it stands, in a text or not: usvg leaves out the id of the copy a `<use>`
+    /// shows.
+    fn at_its_place(&self, n: XNode) -> Option<usize> {
+        self.index.get(&(n.id(), self.in_texts.contains(&n.id()))).copied().or_else(|| self.at(n))
     }
 
     /// The index of `n`, of the one outside a text when there are two.
