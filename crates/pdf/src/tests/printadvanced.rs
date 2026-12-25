@@ -107,6 +107,59 @@ fn discarded_and_simulated_overprints_write_no_overprint() {
     assert!(overprints(&printed_document(&d, &seps)));
 }
 
+/// Separations blend the steps between two spot colors on the plate of each ink when the keys hold a
+/// Repeat of an object with a geometry effect, which stays a Repeat for the blend, and when a Repeat
+/// with such an effect in it repeats the blend. Composite output holds the steps.
+#[test]
+fn separations_blend_spot_colors_around_a_repeat_with_effects_on_each_plate() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect, NodeId, NodeKind, RepeatSpec};
+    let ink = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+    let square = |id, x: f64, name: &str| {
+        let paint = Paint::Solid { color: ink, swatch: Some(name.into()), tint: 1.0 };
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0)), Appearance::basic(paint, Paint::None, 0.0))
+    };
+    let grown = |mut n: Node| {
+        n.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 2.0}), visible: true });
+        Arc::new(n)
+    };
+    let blend = |from: Node, to: Node| {
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+        Node::new(NodeId(900), NodeKind::Blend { children: vec![Arc::new(from), Arc::new(to)], spec })
+    };
+    let grid = |id, source| Node::new(NodeId(id), NodeKind::Repeat(RepeatSpec::grid(source, 5.0, 5.0)));
+    let key = |id, x, name| {
+        let tiles = grid(id + 1, vec![grown(square(id + 2, x + 30.0, name))]);
+        Node::group(NodeId(id), vec![Arc::new(square(id + 3, x, name)), Arc::new(tiles)])
+    };
+    let keys = blend(key(920, 10.0, "Ink A"), key(930, 110.0, "Ink B"));
+    let plain = blend(square(901, 10.0, "Ink A"), square(902, 60.0, "Ink B"));
+    let inside = grid(910, vec![Arc::new(plain), grown(square(911, 90.0, "Ink B"))]);
+    for (what, n, live) in [("in the keys", keys, true), ("around the blend", inside, false)] {
+        let id = n.id;
+        let mut d = Document::new(200.0, 100.0);
+        for name in ["Ink A", "Ink B"] {
+            d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(ink), global: true, spot: true });
+        }
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let separations = settings(json!({"output": {"mode": "separations"}}));
+        let stays = |d: &Document| vectorcraft_doc::live::is_live(d.node(id).unwrap());
+        let printed = printed_document(&d, &separations);
+        assert_eq!(stays(&printed), live, "{what}");
+        assert!(!live || vectorcraft_doc::live::is_live(printed.node(NodeId(921)).unwrap()), "the Repeat in a key");
+        assert!(!stays(&printed_document(&d, &settings(json!({})))), "{what}: composite output");
+        for ink in ["Ink A", "Ink B"] {
+            let plate = plate_document(&d, &separations, ink);
+            let mut grays = std::collections::BTreeSet::new();
+            vectorcraft_effects::expand_live_deep(Some(&plate), &plate.layers[0]).walk(&mut |n| {
+                if let (true, Paint::Solid { color, .. }) = (n.path_data().is_some(), n.appearance.fill_paint()) {
+                    grays.insert((color.to_rgb()[0] * 100.0).round() as i32);
+                }
+            });
+            assert!(grays.iter().filter(|g| (5..95).contains(*g)).count() >= 3, "{what}, {ink}: the steps are tints: {grays:?}");
+        }
+    }
+}
+
 #[test]
 fn a_cmyk_printer_profile_writes_device_cmyk_with_the_intent() {
     let d = doc(&[(Color::rgb(1.0, 0.0, 0.0), false)]);

@@ -251,7 +251,10 @@ fn prepare_printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<
     keep_layers(&mut kept.layers, set.print_layers);
     vectorcraft_brush::scope_placed_brushes(&mut kept);
     let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
-    let mut d = vectorcraft_effects::bake_document_placing_symbols(&kept, true, layers).unwrap_or(kept);
+    let bake = || vectorcraft_effects::bake_document_placing_symbols(&kept, true, layers);
+    let separations = set.output.mode == OutputMode::Separations;
+    let baked = if separations { vectorcraft_effects::keeping_spot_blends(bake) } else { bake() };
+    let mut d = baked.unwrap_or(kept);
     composite_overprints(&mut d, set);
     let losses = separation_overprint_black(&mut d, set);
     (Cow::Owned(d), losses)
@@ -262,7 +265,7 @@ fn prepare_printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<
 /// The caller must render raster effects first, as for [`printed_document`], and render the
 /// returned document with character overprints enabled.
 pub fn plate_document(doc: &Document, set: &PrintSettings, ink: &str) -> Document {
-    let printed = printed_document(doc, set);
+    let printed = vectorcraft_effects::keeping_spot_blends(|| printed_document(doc, set));
     Separator::new(&printed, set, false).plate(ink)
 }
 

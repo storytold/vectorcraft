@@ -3036,6 +3036,207 @@ fn a_hidden_key_whose_repeater_does_not_fit_keeps_it_live_under_its_effect() {
     }
 }
 
+/// The copies of a Repeat are placed by its source without effects, as on the canvas and in Expand, and
+/// not by what the effects make of it.
+#[test]
+fn effects_of_a_repeated_object_do_not_move_the_copies() {
+    let square = |effect: Effect| {
+        let mut n = Node::path(NodeId(801), shapes::rectangle(Rect::new(100.0, 100.0, 140.0, 140.0)), Appearance::default_art());
+        n.appearance.effects.push(effect);
+        Arc::new(n)
+    };
+    let boxes = |d: &Document| {
+        let mut out = vec![];
+        for l in &d.layers {
+            crate::expand_live_deep(Some(d), l).walk(&mut |c| {
+                if matches!(c.kind, NodeKind::Path { .. }) && c.appearance.has_drawn_fill() {
+                    out.extend(c.geometric_bounds().map(|b| [b.x0, b.y0, b.x1, b.y1].map(|v| v.round() as i64)));
+                }
+            });
+        }
+        out
+    };
+    let grown = fx("path.offsetPath", json!({"offset": 10}));
+    let moved = fx("distort.transform", json!({"moveH": 30, "moveV": 10}));
+    let grid = |effect| vectorcraft_doc::RepeatSpec::grid(vec![square(effect)], 10.0, 10.0);
+    let row = boxes(&bake_document(&doc_with(Node::new(NodeId(800), NodeKind::Repeat(grid(grown.clone()))))).unwrap());
+    assert!([[90, 90, 150, 150], [140, 90, 200, 150]].iter().all(|b| row.contains(b)), "50 pt apart: {row:?}");
+    for effect in [grown, moved] {
+        let radial = vectorcraft_doc::RepeatSpec::radial(vec![square(effect.clone())], 5, Some(60.0));
+        let mirror = vectorcraft_doc::RepeatSpec::mirror(vec![square(effect.clone())], 90.0, 10.0);
+        let repeat = |spec| Node::new(NodeId(800), NodeKind::Repeat(spec));
+        let mut key = Node::new(NodeId(802), NodeKind::Repeat(grid(effect.clone())));
+        key.transform(Affine::translate((0.0, 200.0)), true);
+        let spec = Box::new(vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() });
+        let blend = Node::new(NodeId(800), NodeKind::Blend { children: vec![square(effect.clone()), Arc::new(key)], spec });
+        let envelope = Node { id: NodeId(800), ..envelope(Node { id: NodeId(803), ..repeat(grid(effect.clone())) }, false) };
+        let cases = [
+            ("grid", repeat(grid(effect.clone()))),
+            ("radial", repeat(radial)),
+            ("mirror", repeat(mirror)),
+            ("blend", blend),
+            ("envelope", envelope),
+        ];
+        for (what, n) in cases {
+            let live = doc_with(n);
+            let expanded = doc_with(crate::expanded_live_group(Some(&live), live.node(NodeId(800)).unwrap()));
+            let baked = bake_document(&live).unwrap();
+            // An envelope bends the effects into its art, which has nothing to bake then.
+            let expanded = bake_document(&expanded).unwrap_or(expanded);
+            assert_eq!(boxes(&baked), boxes(&expanded), "{what} {}", effect.id);
+            // The canvas doesn't let the copies knock each other out in a knockout group.
+            assert_eq!(baked.node(NodeId(800)).unwrap().knockout == Knockout::Off, what != "blend", "{what}");
+        }
+    }
+}
+
+/// The copies of an undistorted Repeater stay clipped to its boundary, and the copies of a Repeat that
+/// is a clipping path stay where the canvas puts them, when the repeated object has an effect.
+#[test]
+fn effects_of_a_repeated_object_keep_the_boundary_and_the_clipping_path() {
+    let mut square = Node::path(NodeId(801), shapes::rectangle(Rect::new(100.0, 100.0, 140.0, 140.0)), Appearance::default_art());
+    square.appearance.effects.push(fx("path.offsetPath", json!({"offset": 10})));
+    let edge = Rect::new(90.0, 90.0, 250.0, 250.0);
+    let boundary = Node::path(NodeId(802), shapes::rectangle(edge), Appearance::default_art());
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(square.clone())], Arc::new(boundary));
+    let vectorcraft_doc::RepeatKind::Repeater(tiles) = &mut spec.kind else { panic!("a Repeater") };
+    tiles.clipped = true;
+    let live = doc_with(Node::new(NodeId(800), NodeKind::Repeat(spec)));
+    let baked = bake_document(&live).unwrap();
+    let mut clips = vec![];
+    baked.node(NodeId(800)).unwrap().walk(&mut |n| {
+        if n.clips() {
+            clips.extend(n.children().unwrap()[0].geometric_bounds());
+        }
+    });
+    assert_eq!(clips, [edge]);
+
+    let copies = Node::new(NodeId(800), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(square)], 10.0, 10.0)));
+    let baked = bake_document(&doc_with(clipping_to(copies))).unwrap();
+    let mut lefts = HashSet::new();
+    baked.node(NodeId(800)).unwrap().walk(&mut |n| {
+        if n.path_data().is_some() && n.appearance.has_drawn_fill() {
+            lefts.extend(n.geometric_bounds().map(|b| b.x0.round() as i64));
+        }
+    });
+    assert_eq!(lefts, HashSet::from([90, 140, 190]), "50 pt apart");
+}
+
+/// A writer gets the copies of a repeat with ids of their own, given after the effects ran: the random
+/// effects of the copies stay as on the canvas.
+#[test]
+fn baked_copies_of_a_repeat_have_their_own_ids_and_keep_their_random_effects() {
+    let mut square = Node::path(NodeId(801), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::default_art());
+    square.appearance.effects.push(fx("distort.transform", json!({"moveH": 90, "moveV": 90, "random": true})));
+    let boxes = |d: &Document| {
+        let mut out = vec![];
+        d.walk(|n| out.extend(n.path_data().filter(|_| n.appearance.has_drawn_fill()).and_then(|_| n.geometric_bounds())));
+        out
+    };
+    let d = doc_with(grid(square));
+    let written = bake_document_placing_symbols(&d, true, ALL).unwrap();
+    let mut ids = HashSet::new();
+    written.walk(|n| assert!(ids.insert(n.id), "duplicate id {}", n.id));
+    let kept = boxes(&bake_document(&d).unwrap());
+    assert!(kept.len() > 1);
+    assert_eq!(boxes(&written), kept);
+}
+
+/// The pieces that effects make of a repeated object are counted as they are made: past the allowance,
+/// the copies after that are not baked.
+#[test]
+fn the_pieces_of_a_repeated_object_are_counted_as_they_are_made() {
+    let copies = |n: u32| fx("distort.transform", json!({"moveH": 5, "copies": n}));
+    let square = |look| Node::path(NodeId(801), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
+    let mut by_fill = square(Appearance::default_art());
+    by_fill.appearance.fill_mut().unwrap().effects.push(copies(20));
+    let mut by_object = square(Appearance::default_art());
+    by_object.appearance.effects.push(copies(20));
+    let mut unpainted = square(Appearance::default());
+    unpainted.appearance.effects.push(copies(20));
+    for (what, n) in [("a fill", by_fill), ("an object", by_object), ("an unpainted path", unpainted)] {
+        // The ids that the bake gives out tell how many pieces it made.
+        let made = |limit| {
+            let mut d = doc_with(grid(n.clone()));
+            d.fix_next_id();
+            let node = d.node(NodeId(800)).unwrap().clone();
+            let before = d.alloc_id().0;
+            let baked = with_repeater_allowance(limit, || bake_live_contents(&mut d, &node, Place::Outside));
+            (baked.map(|m| m.count_with_masks()), d.alloc_id().0 - before)
+        };
+        let (all, ids) = made(10_000);
+        let all = all.unwrap();
+        assert!(all > 9 * 20 && ids > 9 * 20, "{what}: {all} objects");
+        assert_eq!(made(all).0, Some(all), "{what}: all of them fit");
+        assert!(made(all - 1).0.is_none(), "{what}");
+        let (refused, ids) = made(60);
+        assert!(refused.is_none() && ids <= 100, "{what}: {ids} new ids for an allowance of 60");
+    }
+}
+
+/// A blend with a spot color in its keys stays live for separations unless all its paints use that one,
+/// whichever members pair. A distorted Repeater in it still becomes its copies: writers leave the
+/// distortion out of a live one.
+#[test]
+fn blends_of_several_spot_colors_are_kept_live() {
+    let ink = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+    let mut d = Document::new(400.0, 400.0);
+    for name in ["Ink A", "Ink B"] {
+        d.swatches.push(vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(ink), global: true, spot: true });
+    }
+    let layer = d.layers[0].id;
+    let square = |id, look| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look);
+    let paint = |name: &str| match name {
+        "" => Appearance::default(),
+        "black" => Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        _ => Appearance::basic(Paint::Solid { color: ink, swatch: Some(name.into()), tint: 1.0 }, Paint::None, 0.0),
+    };
+    for (from, to, live) in [
+        // The same links in the same order, but the second members pair Ink B with Ink A.
+        (["Ink A", "Ink B", ""], ["", "Ink A", "Ink B"], true),
+        (["Ink A", "black", ""], ["", "Ink A", "black"], true),
+        (["Ink A", "Ink A", ""], ["", "Ink A", "Ink A"], false),
+        (["black", "", ""], ["black", "", ""], false),
+    ] {
+        let key = |id: u64, names: [&str; 3]| {
+            let mut members: Vec<_> = (id + 1..).zip(names).map(|(id, name)| Arc::new(square(id, paint(name)))).collect();
+            let mut tile = square(id + 5, if live { paint("black") } else { paint(from[0]) });
+            tile.appearance.effects.push(fx("path.offsetPath", json!({"offset": 2})));
+            members.push(Arc::new(Node { id: NodeId(id + 4), ..grid(tile) }));
+            Node::group(NodeId(id), members)
+        };
+        let mut n = blend(key(820, from));
+        let NodeKind::Blend { children, .. } = &mut n.kind else { panic!("a blend") };
+        *children = vec![Arc::new(key(820, from)), Arc::new(key(840, to))];
+        let mut d = d.clone();
+        d.insert(Some(layer), 0, n).unwrap();
+        d.fix_next_id();
+        let out = keeping_spot_blends(|| bake_document(&d)).unwrap();
+        assert_eq!(matches!(out.node(NodeId(810)).unwrap().kind, NodeKind::Blend { .. }), live, "{from:?} to {to:?}");
+        if live {
+            d.node_mut(NodeId(820)).unwrap().children_mut().unwrap().push(Arc::new(distorted_repeater(860)));
+            d.fix_next_id();
+            let out = keeping_spot_blends(|| bake_document(&d)).unwrap();
+            assert!(!found(&out, out.node(NodeId(810)).unwrap()), "a writer would leave the distortion out");
+        }
+    }
+}
+
+/// A Repeat whose copies fit in the allowance but not with what their effects add stays live, and its
+/// source is baked.
+#[test]
+fn a_repeat_past_the_allowance_with_its_effects_stays_live() {
+    let mut square = Node::path(NodeId(801), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::default_art());
+    square.appearance.effects.push(fx("distort.transform", json!({"moveH": 5, "copies": 50})));
+    let d = doc_with(grid(square));
+    for (limit, live) in [(100, true), (10_000, false)] {
+        let out = with_repeater_allowance(limit, || bake_document(&d)).unwrap();
+        let n = out.node(NodeId(800)).unwrap();
+        assert_eq!(matches!(n.kind, NodeKind::Repeat(_)), live, "{limit}");
+        assert!(!needs_bake(n), "{limit}");
+    }
+}
+
 /// `n` in an envelope, with or without Distort Pattern Fills.
 fn envelope(n: Node, distort_pattern_fills: bool) -> Node {
     Node::new(

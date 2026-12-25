@@ -5,7 +5,8 @@ use std::collections::HashSet;
 
 use craft_geom::{Rect, shapes};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::{Appearance, Document, Node};
+use vectorcraft_doc::repeater::BoundaryDistortion;
+use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind, RepeatKind, RepeatSpec};
 use vectorcraft_svg::{ExportOptions, ObjectIds, Styling, export, import};
 
 /// A document with a named rectangle, an unnamed gradient-filled one and a second layer.
@@ -84,6 +85,35 @@ fn unique_ids_never_collide() {
     let back = import(&a).unwrap();
     assert_eq!(back.layers[0].name.as_deref(), Some("Layer 1"));
     assert!(names(&back).contains(&"Logo mark (v2)".to_string()));
+}
+
+/// The copies of a named object with an effect, in a repeat, each get an id made from the name.
+#[test]
+fn copies_of_a_repeated_object_with_effects_have_ids_of_their_own() {
+    let offset = Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 3}), visible: true };
+    let mut tile = Node::path(NodeId(100), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), Appearance::default_art());
+    tile.name = Some("Tile".into());
+    tile.appearance.effects.push(offset.clone());
+    let tile = std::sync::Arc::new(tile);
+    let boundary = Node::path(NodeId(101), shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0)), Appearance::default_art());
+    let mut distorted = RepeatSpec::repeater(vec![tile.clone()], std::sync::Arc::new(boundary));
+    let RepeatKind::Repeater(spec) = &mut distorted.kind else { panic!("a Repeater") };
+    spec.distorted = true;
+    spec.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: vec![offset] }));
+    let cases = [
+        ("grid", RepeatSpec::grid(vec![tile.clone()], 5.0, 5.0)),
+        ("radial", RepeatSpec::radial(vec![tile], 5, Some(60.0))),
+        ("Repeater", distorted),
+    ];
+    for (what, spec) in cases {
+        let mut d = Document::new(200.0, 200.0);
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, Node::new(NodeId(102), NodeKind::Repeat(spec))).unwrap();
+        let s = export(&d, &ExportOptions::default());
+        let ids = ids(&s);
+        assert_eq!(ids.len(), ids.iter().collect::<HashSet<_>>().len(), "{what}: {ids:?}");
+        assert!(ids.contains(&"Tile".to_string()) && ids.contains(&"Tile-2".to_string()), "{what}: {ids:?}");
+    }
 }
 
 /// Generated def ids count up from 1 and step over numbers an object name already took, also
