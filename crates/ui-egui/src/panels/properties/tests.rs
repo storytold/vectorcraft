@@ -627,6 +627,30 @@ fn global_edit_starting_closes_the_quick_action_options() {
     assert!(!panel.app().ui.properties_panel.global_edit_open && !panel.shows(&results), "the options stay closed once Global Edit stops");
 }
 
+/// The Quick Actions panel has a Global Edit Options popover of its own, which closes with that panel and not with
+/// Properties; closing Quick Actions leaves the popover of Properties open.
+#[test]
+fn global_edit_options_close_with_the_panel_they_are_in() {
+    let close = |app: &mut VectorcraftApp, panel: &str| {
+        app.run("window.panel.close", json!({"panel": panel})).unwrap();
+        close_hidden_popovers(app);
+        let state = &app.ui.properties_panel;
+        (state.global_edit_open, state.quick_actions_global_edit_open)
+    };
+    for (panel, left) in [("properties", (false, true)), (QUICK_ACTIONS_ID, (true, false))] {
+        let mut app = new_app();
+        app.run("window.panel", json!({"panel": QUICK_ACTIONS_ID})).unwrap();
+        app.run("window.panel.float", json!({"panel": QUICK_ACTIONS_ID})).unwrap();
+        app.run("window.panel.activate", json!({"panel": "properties"})).unwrap();
+        app.ui.properties_panel.global_edit_open = true;
+        app.ui.properties_panel.quick_actions_global_edit_open = true;
+        close_hidden_popovers(&mut app);
+        let state = &app.ui.properties_panel;
+        assert!(state.global_edit_open && state.quick_actions_global_edit_open, "both panels show");
+        assert_eq!(close(&mut app, panel), left, "{panel} closed");
+    }
+}
+
 /// The Global Edit Options are two groups, Match and On Artboards, and the Results line: the On Artboards caption is a
 /// stack gap below the Size option, and the Results line a stack gap below Include Objects On Canvas.
 #[test]

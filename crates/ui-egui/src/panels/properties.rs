@@ -139,6 +139,24 @@ pub(crate) fn cancel_inactive_focus(app: &mut VectorcraftApp) {
     }
 }
 
+/// Closes the popovers of the Properties and Quick Actions panels while their panel is out of view: closed, minimized,
+/// behind another tab or hidden with the other panels. A popover left open would open again, and take the focus, when
+/// the panel comes back. Runs after the shell's pass, which decides what shows.
+pub(crate) fn close_hidden_popovers(app: &mut VectorcraftApp) {
+    use crate::panel_docking::panel_body_shown;
+    if !panel_body_shown(app, "properties") {
+        super::close_properties_paint_popover(app);
+        let state = &mut app.ui.properties_panel;
+        state.global_edit_open = false;
+        state.more_options_open = false;
+        state.grid_options_open = false;
+        state.stroke_popover_open = false;
+    }
+    if !panel_body_shown(app, QUICK_ACTIONS_ID) {
+        app.ui.properties_panel.quick_actions_global_edit_open = false;
+    }
+}
+
 /// The key of [`PropertiesUi::edited_profiled`]: (document uid, revision, active Appearance row).
 type ProfiledKey = (u64, u64, Option<usize>);
 
