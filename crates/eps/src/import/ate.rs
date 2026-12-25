@@ -3708,7 +3708,7 @@ mod tests {
             ..patterned_texts().with_paints(HashMap::from([("Anon 1".to_string(), tiny)]))
         };
         for (scale, has_fill) in [(1.0, true), (10.0, false)] {
-            let defs = texts.character_style_defs(scale, &HashMap::new());
+            let defs = texts.character_style_defs(scale, &HashMap::new(), 1.0);
             assert_eq!(defs.len(), 1, "{scale}");
             assert_eq!(defs[0].attrs.get("size").and_then(serde_json::Value::as_f64), Some(8.0 * scale), "{scale}");
             assert_eq!(defs[0].attrs.contains_key("fill"), has_fill, "{scale}: {:?}", defs[0].attrs);

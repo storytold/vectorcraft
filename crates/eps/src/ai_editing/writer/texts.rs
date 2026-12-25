@@ -277,7 +277,7 @@ fn run_paints(t: &TextObject) -> impl Iterator<Item = Cow<'_, Paint>> {
 }
 
 /// Has a character of type `t` a pattern fill or stroke?
-fn patterned(t: &TextObject) -> bool {
+pub(super) fn patterned(t: &TextObject) -> bool {
     let pattern = |p: &Paint| matches!(p, Paint::Pattern { .. });
     t.runs.iter().any(|r| !r.text.is_empty() && (pattern(&r.style.fill) || pattern(&r.style.stroke)))
 }

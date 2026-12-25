@@ -1011,7 +1011,7 @@ impl<'a> Reader<'a> {
         });
         // A drawn look with something in it that isn't read stays, whatever the style: the page's art
         // comes in in place of the look, and without it the layers can't be used.
-        let appearance = appearance.filter(|_| !holds_unread(look, &self.unread));
+        let appearance = appearance.filter(|_| !self.unread.any_in(look));
         // A group with drawn looks put back in it is read only where it draws as its own drawn look:
         // the file can draw its effect unlike VectorCraft's on outlines. The check is paid for in
         // [`super::member_looks::MAX_WORK`].
@@ -1064,7 +1064,12 @@ impl<'a> Reader<'a> {
             // The look goes, and the blends in it that wait for their type with it.
             drop_waiting_blends_in_last(&mut f.children, &mut self.typed_blends, &mut self.blend_art);
             let Some(look) = f.children.pop() else { return };
-            let mut object = put_back.map_or(object, |p| p.group);
+            let mut object = put_back.map_or(object, |p| {
+                // What was found out about the group is about the drawn looks it held.
+                self.unread.forget(&p.group);
+                self.blend_art.forget(&p.group);
+                p.group
+            });
             let left_out = look.visual_bounds().filter(|_| !hidden && object.visible && look.visible);
             if let Some(b) = left_out {
                 self.restyled.push(b);
@@ -1792,23 +1797,6 @@ fn with_member_looks(
         return None;
     }
     looks.put_back(object, moves_of(st), !look.visible).filter(|p| moves_with(&p.group, st) && looks.can_check(look))
-}
-
-/// Is `n` or anything in it one of the objects `unread`, which the page's art comes in in place of?
-fn holds_unread(n: &Node, unread: &[(NodeId, Vec<String>)]) -> bool {
-    fn ids_in(n: &Node, ids: &mut HashSet<NodeId>) {
-        ids.insert(n.id);
-        n.children().into_iter().flatten().for_each(|c| ids_in(c, ids));
-    }
-    if unread.is_empty() {
-        return false;
-    }
-    let mut ids = HashSet::new();
-    ids_in(n, &mut ids);
-    // Ids are given out in order, so an object listed before `n` was begun has a lower one than all
-    // in `n`: the list isn't gone through again for each object.
-    let first = ids.iter().min().copied();
-    unread.iter().rev().take_while(|(id, _)| Some(*id) >= first).any(|(id, _)| ids.contains(id))
 }
 
 /// What the effects of style `st` that move the outline are read over, as [`moves_with`] says of
@@ -3190,9 +3178,14 @@ mod tests {
     #[test]
     fn an_object_that_is_not_read_is_found_at_any_depth_of_a_look() {
         let look = Node::group(NodeId(1), vec![Arc::new(Node::group(NodeId(3), vec![square(2, Paint::None)]))]);
-        let unread = |id: u64| vec![(NodeId(9), vec![]), (NodeId(id), vec!["`Zz`".to_string()])];
-        assert_eq!([1, 2, 3, 4].map(|id| holds_unread(&look, &unread(id))), [true, true, true, false]);
-        assert!(!holds_unread(&look, &[]));
+        let found = |id: u64| {
+            let mut unread = super::super::types::UnreadMarks::default();
+            unread.push(NodeId(9), vec![]);
+            unread.push(NodeId(id), vec!["`Zz`".to_string()]);
+            unread.any_in(&look)
+        };
+        assert_eq!([1, 2, 3, 4].map(found), [true, true, true, false]);
+        assert!(!super::super::types::UnreadMarks::default().any_in(&look));
     }
 
     /// A style of `effects`, each its id and params, over no fills or strokes.
