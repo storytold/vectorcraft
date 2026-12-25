@@ -302,8 +302,8 @@ pub(crate) fn drop_on_pane(app: &mut VectorcraftApp, win: Win, drop: &Dropped) {
     }
 }
 
-/// Starts carrying the art of a Selection, Direct Selection or Group Selection move that left the canvas, handing it
-/// to the drag session. Moves of anchors or segments stay reshapes. `covered`: another window is over the canvas at the
+/// Starts carrying the art of a Selection, Direct Selection, Group Selection or Shared Points move that left the
+/// canvas, handing it to the drag session. Moves of anchors or segments stay reshapes. `covered`: another window is over the canvas at the
 /// pointer. → whether a carry runs.
 pub(crate) fn carry_out(app: &mut VectorcraftApp, cx: &mut ToolContext<'_>, pointer: &ToolPointer, covered: bool) -> bool {
     let Some(reverts) = app.session.active().map(|st| st.reverts) else { return false };
@@ -313,11 +313,11 @@ pub(crate) fn carry_out(app: &mut VectorcraftApp, cx: &mut ToolContext<'_>, poin
     true
 }
 
-/// The art a Selection, Direct Selection or Group Selection move carries with the pointer at `pointer`, off the
-/// canvas or where another window (`covered`) is over it; `None` on the canvas or for any other gesture.
+/// The art a Selection, Direct Selection, Group Selection or Shared Points move carries with the pointer at
+/// `pointer`, off the canvas or where another window (`covered`) is over it; `None` on the canvas or for any other gesture.
 pub(crate) fn carried(app: &VectorcraftApp, cx: &ToolContext<'_>, pointer: &ToolPointer, covered: bool) -> Option<CarriedArt> {
     let tool = app.session.tool_id();
-    if !matches!(tool, "selection" | "directSelection" | "groupSelection") || (cx.rect.contains(pointer.pos) && !covered) {
+    if !vectorcraft_tools::catalog::is_selection_tool(tool) || (cx.rect.contains(pointer.pos) && !covered) {
         return None;
     }
     let st = app.session.active()?;

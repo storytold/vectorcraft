@@ -417,10 +417,6 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Snap to Point (screen pixels): how near an anchor or a ruler
     /// guide pulls the pointer while View → Snap to Point is on.
     pub snap_tolerance: f64,
-    /// Selection & Anchor Display → Move Shared Points and Segments Together (off by default): on,
-    /// Direct Selection picks the anchors and segments of other paths that lie on the one pressed
-    /// with it, and moves them together ([`crate::shared`]).
-    pub move_shared_points: bool,
     /// Selection & Anchor Display → Show handles when multiple anchors are selected: off, Direct
     /// Selection shows and drags handles only while a single anchor is selected.
     pub handles_multiple: bool,

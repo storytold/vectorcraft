@@ -2,11 +2,15 @@
 
 use craft::ui::primitives::{AppIcons, icon_names};
 
-use crate::icon_data::{DC_ARROW_FILL, ICONS, LUCIDE_ICONS};
+use crate::icon_data::{DC_ARROW_FILL, DC_SHARED_POINTS_FILL, ICONS, LUCIDE_ICONS};
 
-/// The fills of the Selection and Direct Selection arrows: black and white whatever the theme, as users
-/// know them, under an outline in the theme's colour.
-const FILLS: &[(&str, &[u8], [u8; 4])] = &[("dc-selection", DC_ARROW_FILL, [0, 0, 0, 255]), ("dc-direct", DC_ARROW_FILL, [255, 255, 255, 255])];
+/// The fills of the Selection arrow, black, and of the Direct Selection and Shared Points arrows, white, whatever the
+/// theme, as users know them, under an outline in the theme's colour.
+const FILLS: &[(&str, &[u8], [u8; 4])] = &[
+    ("dc-selection", DC_ARROW_FILL, [0, 0, 0, 255]),
+    ("dc-direct", DC_ARROW_FILL, [255, 255, 255, 255]),
+    ("dc-shared-points", DC_SHARED_POINTS_FILL, [255, 255, 255, 255]),
+];
 
 /// The app's own icons, for `register_app_icons`. The stroke width is the documents' own, so the framework redraws
 /// their strokes at the width it draws the catalog's.
@@ -129,6 +133,7 @@ pub fn tool_icon(name: &str) -> &'static str {
         "tool-select-by-path" => "dc-select-by-path",
         "tool-direct" => "dc-direct",
         "tool-group-select" => "dc-group-select",
+        "tool-shared-points" => "dc-shared-points",
         "tool-magic-wand" => "wand_sparkles",
         "tool-lasso" => "dc-lasso",
         "tool-lasso-enclosing" => "dc-lasso-enclosing",

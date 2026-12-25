@@ -1,7 +1,6 @@
 //! Shared points: the anchors and segments of several paths that lie on each other, as neighboring
-//! shapes of a map share corners and edges. With Selection & Anchor Display › Move Shared Points and
-//! Segments Together on ([`ToolContext::move_shared_points`]), Direct Selection picks and moves them
-//! together.
+//! shapes of a map share corners and edges. The Shared Points tool, a variant of Direct Selection
+//! ([`crate::direct::DirectSelectionTool::shared_points`]), picks and moves them together.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,6 +12,9 @@ use vectorcraft_doc::{AnchorRef, Document, Node, NodeId, NodeKind, Selection};
 
 use crate::direct::{in_selection, in_selection_all};
 use crate::{Action, ToolContext, drawn};
+
+/// The Shared Points tool's id.
+pub const ID: &str = "sharedPoints";
 
 /// Points, each with a value, sorted so that the ones near a place are found without reading them
 /// all.
@@ -34,7 +36,7 @@ impl<T> PointIndex<T> {
 /// Anchors of several paths, each path with its anchors.
 pub(crate) type SharedAnchors = BTreeMap<NodeId, BTreeSet<AnchorRef>>;
 
-/// A segment of another path that lies on a segment Direct Selection pressed.
+/// A segment of another path that lies on the pressed one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SharedSegment {
     pub id: NodeId,
@@ -58,8 +60,8 @@ fn shares(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { guide: false, .. }) && n.extras().connector.is_none()
 }
 
-/// Gives `f` each path whose points can be shared and Direct Selection may edit (visible, unlocked
-/// and, in isolation mode, inside the isolated object), as the canvas draws it.
+/// Gives `f` each path whose points can be shared and the tool may edit (visible, unlocked and, in
+/// isolation mode, inside the isolated object), as the canvas draws it.
 fn walk_sharing(cx: &ToolContext, mut f: impl FnMut(NodeId, &craft_geom::PathData)) {
     #[cfg(test)]
     SEARCHES.set(SEARCHES.get() + 1);
@@ -76,9 +78,9 @@ fn walk_sharing(cx: &ToolContext, mut f: impl FnMut(NodeId, &craft_geom::PathDat
     );
 }
 
-/// Whether the option is on and `id` is a path whose points can be shared.
+/// Whether `id` is a path whose points can be shared.
 fn applies(cx: &ToolContext, id: NodeId) -> bool {
-    cx.move_shared_points && cx.doc.node(id).is_some_and(shares) && !is_source(cx, id)
+    cx.doc.node(id).is_some_and(shares) && !is_source(cx, id)
 }
 
 /// Whether `id` is the source of an envelope that isn't being edited or of a repeat, which can draw
@@ -119,8 +121,14 @@ pub fn shows_one_point(doc: &Document, selection: &Selection) -> bool {
     all_here && at.is_some() && selection.segments.is_empty()
 }
 
+/// `cx` as the Shared Points tool reads it: the anchors at one place that are selected together count as the one point they
+/// show as, so its handles show and drag with Show handles when multiple anchors are selected off.
+pub fn tool_context<'a>(cx: &ToolContext<'a>) -> ToolContext<'a> {
+    ToolContext { handles_multiple: cx.handles_multiple || shows_one_point(cx.doc, cx.selection), ..*cx }
+}
+
 /// Whether anchors are selected and all of them are where anchor `anchor` of path `id` is, so that
-/// they show as one point. False while the option is off.
+/// they show as one point. False when no other anchor is there.
 pub(crate) fn one_point_selected(cx: &ToolContext, id: NodeId, anchor: AnchorRef) -> bool {
     let with = anchors_with(cx, id, anchor);
     let here = |other: NodeId, r: AnchorRef| (other, r) == (id, anchor) || with.get(&other).is_some_and(|set| set.contains(&r));
@@ -132,7 +140,7 @@ pub(crate) fn one_point_selected(cx: &ToolContext, id: NodeId, anchor: AnchorRef
     !with.is_empty() && cx.selection.objects.iter().all(|other| all_here(*other))
 }
 
-/// The other anchors where anchor `anchor` of path `id` is. None while the option is off.
+/// The other anchors where anchor `anchor` of path `id` is.
 pub(crate) fn anchors_with(cx: &ToolContext, id: NodeId, anchor: AnchorRef) -> SharedAnchors {
     if !applies(cx, id) {
         return SharedAnchors::new();
@@ -142,7 +150,7 @@ pub(crate) fn anchors_with(cx: &ToolContext, id: NodeId, anchor: AnchorRef) -> S
 }
 
 /// The other segments with the ends and the handles of segment `segment` of path `id`, running
-/// either way. None while the option is off.
+/// either way.
 pub(crate) fn segments_with(cx: &ToolContext, id: NodeId, (subpath, segment): (usize, usize)) -> Vec<SharedSegment> {
     let mut found = vec![];
     if !applies(cx, id) {
@@ -253,12 +261,11 @@ pub(crate) struct TakenAlong {
 }
 
 /// As a move of the direct-selected anchors begins: the anchors that share a place with one that
-/// moves and stay behind so far, such as a third shape's corner at the end of a picked edge. None
-/// join while the option is off. A shape selected whole moves as an object, without its neighbors'
-/// points.
+/// moves and stay behind so far, such as a third shape's corner at the end of a picked edge. A shape
+/// selected whole moves as an object, without its neighbors' points.
 pub(crate) fn take_along(cx: &ToolContext) -> TakenAlong {
     let mut selection = cx.selection.clone();
-    if !cx.move_shared_points || selection.anchors.is_empty() {
+    if selection.anchors.is_empty() {
         return TakenAlong { anchors: SharedAnchors::new(), selection };
     }
     let mut at = vec![];

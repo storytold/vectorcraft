@@ -123,7 +123,8 @@ fn more_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// already set the selected corners: it shows the Corners link alone, also while it is selected
 /// whole.
 pub(super) fn corner_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
-    if app.session.tool_id() != "directSelection" {
+    // The Shared Points tool selects corners as Direct Selection does.
+    if !matches!(app.session.tool_id(), "directSelection" | vectorcraft_tools::shared::ID) {
         return;
     }
     let Some(st) = app.session.active() else { return };

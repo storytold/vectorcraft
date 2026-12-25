@@ -281,11 +281,6 @@ pub struct Prefs {
     pub keep_drawing_tool_during_selection_hold: bool,
     pub zoom_to_selection: bool,
     pub move_locked_with_artboard: bool,
-    /// Selection & Anchor Display › Move Shared Points and Segments Together: on, a press with
-    /// Direct Selection on an anchor or a segment also picks the anchors or segments of other paths
-    /// that lie on it, and a drag moves or bends them together. Off (the default), it picks the one
-    /// pressed.
-    pub move_shared_points_together: bool,
     /// Selection & Anchor Display › Keep Handle Angles When Reshaping Segments: the default of the
     /// `keepAngles` param of `path.reshapeSegment` and `object.blend.spine.reshapeSegment` (a curved
     /// segment dragged with Direct Selection, the Anchor Point tool or the Pen with Alt). On, both handles keep their
@@ -1069,7 +1064,6 @@ impl Default for Prefs {
             keep_drawing_tool_during_selection_hold: false,
             zoom_to_selection: true,
             move_locked_with_artboard: false,
-            move_shared_points_together: false,
             reshape_keeps_handle_angles: false,
             cmd_drag_scales_handles: false,
             anchor_size: 3,

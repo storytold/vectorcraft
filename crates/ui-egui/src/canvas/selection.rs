@@ -382,8 +382,8 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
     let curvature = tool == "curvature";
     let drags_handles = vectorcraft_tools::catalog::edits_anchors(tool);
     let prefs = &app.session.prefs;
-    // Shared points that a press picks together count as one anchor.
-    let one_point = || prefs.move_shared_points_together && vectorcraft_tools::shared::shows_one_point(&st.doc, &st.selection);
+    // Shared points that a press of the Shared Points tool picks together count as one anchor.
+    let one_point = || tool == vectorcraft_tools::shared::ID && vectorcraft_tools::shared::shows_one_point(&st.doc, &st.selection);
     let shows_handles = prefs.show_handles_multiple_anchors || one_point();
     let mut out = Anchors {
         paths: vec![],
@@ -525,7 +525,7 @@ pub(super) fn hover(app: &VectorcraftApp, st: &DocState, tool: &str, at: Point, 
     if !still || !prefs.allow_snapping || !view.smart_guides || !prefs.object_highlighting || view.snap_to_grid || view.pixel_preview {
         return None;
     }
-    if app.session.tool_busy() || !matches!(tool, "selection" | "directSelection" | "groupSelection") {
+    if app.session.tool_busy() || !vectorcraft_tools::catalog::is_selection_tool(tool) {
         return None;
     }
     let hit = selection_hit_at(app, at, zoom)?;
@@ -1662,7 +1662,7 @@ fn view_key(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool) 
     let hides = ViewHides::of(app);
     (st.uid, hides.templates, hides.guides, hidden(app), tool, tool_points).hash(&mut h);
     let prefs = &app.session.prefs;
-    (prefs.anchor_size, prefs.show_handles_multiple_anchors, prefs.move_shared_points_together, prefs.handle_style.as_str()).hash(&mut h);
+    (prefs.anchor_size, prefs.show_handles_multiple_anchors, prefs.handle_style.as_str()).hash(&mut h);
     h.finish()
 }
 

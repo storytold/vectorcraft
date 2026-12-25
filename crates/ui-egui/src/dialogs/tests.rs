@@ -1320,7 +1320,7 @@ fn tool_options_opens_the_dialog_keys_its_params_text_names() {
         assert!(mappings.next().is_none(), "{tool}: the params text gives more than one `dialog` mapping");
         mapping
     };
-    let groups = ["rotate|scale|reflect|shear", "selection|directSelection|groupSelection", "typeOnPath|verticalTypeOnPath"];
+    let groups = ["rotate|scale|reflect|shear", "selection|directSelection|groupSelection|sharedPoints", "typeOnPath|verticalTypeOnPath"];
     let checked: Vec<&str> = groups.iter().flat_map(|g| g.split('|')).collect();
     let mut named_tools = Vec::new();
     for part in field.split(", ").map(|part| part.trim_start_matches("and ")) {

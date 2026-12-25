@@ -199,13 +199,13 @@ pub struct Session {
     /// in it are ones picked, not the Pen's last anchor, and Copy and Cut take them with the Pen or
     /// Curvature tool back too (#6123).
     pub(crate) lent_selection: Option<(u64, vectorcraft_doc::Selection)>,
-    /// The selection tool chosen last (Selection, Direct Selection or Group Selection): the one Cmd
-    /// lends the other tools. None until one is chosen.
+    /// The selection tool chosen last (Selection, Direct Selection, Group Selection or Shared
+    /// Points): the one Cmd lends the other tools. None until one is chosen.
     pub(crate) last_selection_tool: Option<&'static str>,
     /// Temporary choice for a drawing tool's current Cmd/Ctrl hold.
     pub(crate) lent_selection_override: Option<&'static str>,
-    /// Direct Selection or Group Selection, whichever was chosen last: the one Cmd lends the
-    /// Selection tool. None until one is chosen.
+    /// Direct Selection, Group Selection or Shared Points, whichever was chosen last: the one Cmd
+    /// lends the Selection tool. None until one is chosen.
     pub(crate) last_part_selection_tool: Option<&'static str>,
     /// The selection tool Cmd lent the last press, which also takes the double-click or
     /// triple-click that follows it, with the uid of the document and the id of the tool it was

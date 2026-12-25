@@ -952,7 +952,6 @@ struct BehindKey {
     type_path_only: bool,
     skip_guides: bool,
     handles_multiple: bool,
-    move_shared_points: bool,
     /// The zoom, which sets the mesh points' and the box handles' reach.
     zoom: f64,
     show_bbox: bool,
@@ -975,7 +974,6 @@ impl BehindKey {
             type_path_only: opt.type_path_only,
             skip_guides: opt.skip_guides,
             handles_multiple: cx.handles_multiple,
-            move_shared_points: cx.move_shared_points,
             zoom: cx.zoom,
             show_bbox: cx.show_bbox,
             handle_reach: bbox_handle_reach(cx),

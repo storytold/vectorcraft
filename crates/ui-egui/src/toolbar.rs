@@ -193,7 +193,11 @@ pub(crate) fn announce_closed_strips(app: &mut VectorcraftApp, count: usize) {
 pub const BASIC: &[(&str, &[&[&str]])] = &[
     (
         "Select",
-        &[&["selection"], &["directSelection", "groupSelection", "selectByPath"], &["lasso", "enclosingLasso", "polygonalLasso", "magicWand"]],
+        &[
+            &["selection"],
+            &["directSelection", "groupSelection", vectorcraft_tools::shared::ID, "selectByPath"],
+            &["lasso", "enclosingLasso", "polygonalLasso", "magicWand"],
+        ],
     ),
     (
         "Shapes",
@@ -262,7 +266,8 @@ pub(crate) fn shipped_slots(advanced: bool) -> Vec<(Option<&'static str>, Vec<&'
 /// The slot a group of tools is in the rail's last-used memory: the index of its first tool in the
 /// catalog, which stays put while the user edits the toolbar. The Circle tool's group counts as
 /// coming right after the Ellipse tool, where its tools were before they had a group of their own,
-/// so that saved slots keep their tools. A slot a plug-in's tool leads has an id made from the tool's
+/// so that saved slots keep their tools. The Shared Points tool, which joined a group in the middle
+/// of the catalog, comes last for the same reason. A slot a plug-in's tool leads has an id made from the tool's
 /// id, past the catalog's, installed or not. `None` for an id that names no tool.
 pub(crate) fn saved_slot_id(first: &str) -> Option<SlotId> {
     if vectorcraft_tools::plugin_tool::plugin_id(first).is_some() {
@@ -274,12 +279,14 @@ pub(crate) fn saved_slot_id(first: &str) -> Option<SlotId> {
     let ids = IDS.get_or_init(|| {
         let circles = vectorcraft_tools::catalog::group_of(vectorcraft_tools::circle::ID).map_or(&[][..], |g| vectorcraft_tools::TOOL_GROUPS[g]);
         let mut order = Vec::new();
-        for tool in vectorcraft_tools::catalog::all_tools().filter(|t| !circles.iter().any(|c| c.id == t.id)) {
+        let shared = vectorcraft_tools::shared::ID;
+        for tool in vectorcraft_tools::catalog::all_tools().filter(|t| t.id != shared && !circles.iter().any(|c| c.id == t.id)) {
             order.push(tool.id);
             if tool.id == "ellipse" {
                 order.extend(circles.iter().map(|t| t.id));
             }
         }
+        order.push(shared);
         let mut ids = std::collections::HashMap::new();
         for (i, id) in order.into_iter().enumerate() {
             ids.entry(id).or_insert_with(|| SlotId::try_from(i).unwrap_or(SlotId::MAX));
@@ -883,7 +890,7 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
             not_under_home(app, id)?;
             app.run(id, json!({}))
         }
-        "rotate" | "scale" | "reflect" | "shear" | "selection" | "directSelection" | "groupSelection" => {
+        "rotate" | "scale" | "reflect" | "shear" | "selection" | "directSelection" | "groupSelection" | vectorcraft_tools::shared::ID => {
             let dialog = if vectorcraft_tools::catalog::is_selection_tool(tool) { "move" } else { tool };
             let id = format!("object.{dialog}");
             not_under_home(app, &id)?;

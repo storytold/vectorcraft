@@ -259,7 +259,7 @@ fn no_stale_marks_after_a_change(tool: &str) {
 }
 
 /// With Show Handles When Multiple Anchors Are Selected off, points of two shapes at one place show
-/// their handles while Move Shared Points and Segments Together is on; points apart don't.
+/// their handles with the Shared Points tool; points apart don't.
 #[test]
 fn shared_points_show_the_handles_of_one_anchor() {
     let mut app = blank();
@@ -273,8 +273,9 @@ fn shared_points_show_the_handles_of_one_anchor() {
         anchors.insert(b, [(0, second)].into());
     };
     pick(&mut app, 1);
-    assert_eq!(marks(&app).handles, HandlesShown::OneAnchor, "the option is off");
-    app.session.prefs.move_shared_points_together = true;
+    assert_eq!(marks(&app).handles, HandlesShown::OneAnchor, "Direct Selection");
+    app.select_tool(vectorcraft_tools::shared::ID);
+    pick(&mut app, 1);
     assert_eq!(marks(&app).handles, HandlesShown::Selected);
     pick(&mut app, 0);
     assert_eq!(marks(&app).handles, HandlesShown::OneAnchor, "points apart");

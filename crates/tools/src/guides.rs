@@ -29,13 +29,12 @@ pub(crate) struct HandleHover {
     revision: (u64, u64),
     screen: Option<ScreenFrame>,
     multiple: bool,
-    move_shared: bool,
     zoom: f64,
 }
 
 impl HandleHover {
     pub(crate) fn new(cx: &ToolContext, point: Point) -> Self {
-        Self { point, revision: cx.revision, screen: cx.screen, multiple: cx.handles_multiple, move_shared: cx.move_shared_points, zoom: cx.zoom }
+        Self { point, revision: cx.revision, screen: cx.screen, multiple: cx.handles_multiple, zoom: cx.zoom }
     }
 
     pub(crate) fn label(self, cx: &ToolContext) -> Option<Overlay> {
@@ -44,7 +43,6 @@ impl HandleHover {
             && self.revision == cx.revision
             && self.screen == cx.screen
             && self.multiple == cx.handles_multiple
-            && self.move_shared == cx.move_shared_points
             && self.zoom == cx.zoom)
             .then(|| Overlay::Label { p: self.point, text: "handle".into(), color: cx.smart_guide_color })
     }

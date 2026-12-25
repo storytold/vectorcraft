@@ -48,6 +48,12 @@ pub static CURSOR_ICONS: AppIcons = AppIcons::new(
         ("cursor-scissors", include_bytes!("../../../assets/cursors/cursor-scissors.svg")),
         ("cursor-select-by-path", include_bytes!("../../../assets/cursors/cursor-select-by-path.svg")),
         ("cursor-shaper", include_bytes!("../../../assets/cursors/cursor-shaper.svg")),
+        ("cursor-shared-points", include_bytes!("../../../assets/cursors/cursor-shared-points.svg")),
+        ("cursor-shared-points-anchor", include_bytes!("../../../assets/cursors/cursor-shared-points-anchor.svg")),
+        ("cursor-shared-points-anchor-selected", include_bytes!("../../../assets/cursors/cursor-shared-points-anchor-selected.svg")),
+        ("cursor-shared-points-copy", include_bytes!("../../../assets/cursors/cursor-shared-points-copy.svg")),
+        ("cursor-shared-points-move", include_bytes!("../../../assets/cursors/cursor-shared-points-move.svg")),
+        ("cursor-shared-points-segment", include_bytes!("../../../assets/cursors/cursor-shared-points-segment.svg")),
         ("cursor-smooth", include_bytes!("../../../assets/cursors/cursor-smooth.svg")),
         ("cursor-type-vertical", include_bytes!("../../../assets/cursors/cursor-type-vertical.svg")),
         ("cursor-width", include_bytes!("../../../assets/cursors/cursor-width.svg")),
@@ -122,6 +128,12 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
         Cursor::DirectAnchorSelected => PaintedCursor::anchor_selection(true).into(),
         Cursor::ReshapeSegment => tool("cursor-reshape-segment", TIP, None),
         Cursor::GroupSelection => badged(CursorBadge::Add),
+        Cursor::SharedPoints => tool("cursor-shared-points", TIP, None),
+        Cursor::SharedPointsAnchor => tool("cursor-shared-points-anchor", TIP, None),
+        Cursor::SharedPointsAnchorSelected => tool("cursor-shared-points-anchor-selected", TIP, None),
+        Cursor::SharedPointsSegment => tool("cursor-shared-points-segment", TIP, None),
+        Cursor::SharedPointsMove => tool("cursor-shared-points-move", TIP, None),
+        Cursor::SharedPointsCopy => tool("cursor-shared-points-copy", TIP, None),
         Cursor::SelectByPath => tool("cursor-select-by-path", TIP, None),
         Cursor::SelectionMove => badged(CursorBadge::Move),
         Cursor::SelectionCopy => badged(CursorBadge::Copy),
@@ -302,7 +314,7 @@ pub(crate) fn trimmed_image(image: &egui::CustomCursorImage) -> Option<egui::Cus
 
 /// The cursors the tools show on the canvas.
 #[cfg(test)]
-const GLYPHS: [Cursor; 102] = [
+const GLYPHS: [Cursor; 108] = [
     Cursor::Hand,
     Cursor::HandGrab,
     Cursor::ZoomIn,
@@ -313,6 +325,12 @@ const GLYPHS: [Cursor; 102] = [
     Cursor::DirectAnchorSelected,
     Cursor::ReshapeSegment,
     Cursor::GroupSelection,
+    Cursor::SharedPoints,
+    Cursor::SharedPointsAnchor,
+    Cursor::SharedPointsAnchorSelected,
+    Cursor::SharedPointsSegment,
+    Cursor::SharedPointsMove,
+    Cursor::SharedPointsCopy,
     Cursor::SelectByPath,
     Cursor::SelectionCopy,
     Cursor::SelectionMove,

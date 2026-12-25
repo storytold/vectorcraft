@@ -40,12 +40,11 @@ pub(crate) struct HoverKey {
     use_preview_bounds: bool,
     type_glyph_bounds: bool,
     show_handles_multiple_anchors: bool,
-    move_shared_points_together: bool,
     /// [`Session::behind_armed`].
     behind_armed: bool,
 }
 
-/// The handle a borrowed Direct Selection tool would take from the Pen at the last hover.
+/// The handle a borrowed Direct Selection or Shared Points tool would take from the Pen at the last hover.
 #[derive(Clone, Copy)]
 pub(crate) struct BorrowedHandleHover {
     key: HoverKey,
@@ -207,7 +206,7 @@ impl Session {
         matches!(self.tool_id(), "type" | "areaType" | "typeOnPath" | "verticalType" | "verticalAreaType" | "verticalTypeOnPath" | "eyedropper")
     }
 
-    /// The selection tool chosen last (Selection, Direct Selection or Group Selection), which
+    /// The selection tool chosen last (Selection, Direct Selection, Group Selection or Shared Points), which
     /// `tool.selectLastSelection` chooses: the Selection tool until one is chosen.
     pub fn last_selection_tool(&self) -> &'static str {
         self.last_selection_tool.unwrap_or("selection")
@@ -317,10 +316,10 @@ impl Session {
     }
 
     /// Does tool `id` pick gradient mesh points (its `meshPoints` option): the Mesh tool, Direct
-    /// Selection, the Lasso, the Polygonal Lasso and the Eyedropper? Group Selection, which
-    /// selects whole objects, does not.
+    /// Selection, Shared Points, the Lasso, the Polygonal Lasso and the Eyedropper? Group Selection,
+    /// which selects whole objects, does not.
     pub fn picks_mesh_points(id: &str) -> bool {
-        matches!(id, "mesh" | "directSelection" | "lasso" | "polygonalLasso" | "eyedropper")
+        matches!(id, "mesh" | "directSelection" | vectorcraft_tools::shared::ID | "lasso" | "polygonalLasso" | "eyedropper")
     }
 
     /// Deactivate the tool and apply the actions it returns. In a batch, a Cancel is left out: the
@@ -346,11 +345,11 @@ impl Session {
         Ok(())
     }
 
-    /// The selection tools other than Direct Selection pick whole objects: with one of them chosen,
+    /// The selection tools other than Direct Selection and Shared Points pick whole objects: with one of them chosen,
     /// an object selected in a symbol instance's art gives way to the instance. The revision
     /// changes with it, so panels that cache by revision show the instance.
     fn select_whole_instance(&mut self, id: &str) {
-        if id != "directSelection"
+        if !matches!(id, "directSelection" | vectorcraft_tools::shared::ID)
             && vectorcraft_tools::catalog::is_selection_tool(id)
             && let Some(st) = self.active_mut()
             && st.selection.symbol_part.take().is_some()
@@ -361,12 +360,12 @@ impl Session {
 
     /// The selection tool Cmd lends tool `id` for a drag: the one chosen last; until one is,
     /// Direct Selection to the tools that edit anchors (the Pen) and Selection to the others.
-    /// Cmd+Alt lends Group Selection while Direct Selection is active. Cmd still lends the last
+    /// Cmd+Alt lends Group Selection while Direct Selection or Shared Points is active. Cmd still lends the last
     /// selection tool from other tools (Alt on the lent Direct Selection gesture stays copy/subtract).
-    /// Cmd alone lends Direct Selection the Selection tool, whose bounding box transforms the
+    /// Cmd alone lends Direct Selection and Shared Points the Selection tool, whose bounding box transforms the
     /// object (#3901; <https://community.adobe.com/t5/illustrator-discussions/handles-disappar-on-shape-with-direct-selection-tool/m-p/14848662>).
     /// Group Selection lends the Selection tool. The Selection tool lends Group Selection with
-    /// Cmd+Alt, or the last-used Direct or Group Selection with Cmd alone.
+    /// Cmd+Alt, or the last-used Direct Selection, Group Selection or Shared Points with Cmd alone.
     /// Perspective Selection keeps Cmd+Alt drags to copy objects on their perspective plane.
     /// None for the view tools.
     fn lent_tool(&self, id: &str, mods: &Mods) -> Option<&'static str> {
@@ -374,7 +373,7 @@ impl Session {
         if matches!(id, "hand" | "zoom" | "rotateView") {
             return None;
         }
-        if id == "directSelection" && mods.cmd {
+        if matches!(id, "directSelection" | vectorcraft_tools::shared::ID) && mods.cmd {
             return Some(if mods.alt { "groupSelection" } else { "selection" });
         }
         if id == "groupSelection" && mods.cmd {
@@ -490,7 +489,6 @@ impl Session {
             use_preview_bounds: p.use_preview_bounds,
             type_glyph_bounds: p.type_glyph_bounds,
             show_handles_multiple_anchors: p.show_handles_multiple_anchors,
-            move_shared_points_together: p.move_shared_points_together,
             behind_armed: self.behind_armed(),
         }
     }
@@ -535,8 +533,16 @@ impl Session {
     /// direction handle to mirror the opposite handle.
     fn lent_tool_at(&mut self, p: Point, mods: &Mods, view: ViewInfo) -> Option<&'static str> {
         let id = self.lent_tool(self.tool.id(), mods)?;
-        let behind =
-            self.tool.id() == "selection" && !mods.alt && self.with_tool_cx(view, |_, cx| vectorcraft_tools::select::selects_behind_at(cx, p));
+        let behind = self.tool.id() == "selection"
+            && !mods.alt
+            && self.with_tool_cx(view, |_, cx| {
+                // The handles that Shared Points, once lent, shows on points it picked together keep the press.
+                if id == vectorcraft_tools::shared::ID {
+                    vectorcraft_tools::select::selects_behind_at(&vectorcraft_tools::shared::tool_context(cx), p)
+                } else {
+                    vectorcraft_tools::select::selects_behind_at(cx, p)
+                }
+            });
         let kept = !behind && self.with_tool_cx(view, |t, cx| t.keeps_cmd_press(cx, p, *mods));
         (!behind && !kept).then_some(id)
     }
@@ -903,7 +909,6 @@ impl Session {
             highlight_anchors: self.prefs.highlight_anchors_on_hover,
             highlight_nearest_scissors_cut: self.prefs.highlight_nearest_scissors_cut,
             snap_tolerance: self.prefs.snap_to_point_tolerance,
-            move_shared_points: self.prefs.move_shared_points_together,
             handles_multiple: self.prefs.show_handles_multiple_anchors,
             cmd_drag_scales_handles: self.prefs.cmd_drag_scales_handles,
             corner_widget_max_angle: self.prefs.hide_corner_widget_above,
@@ -1223,13 +1228,15 @@ impl Session {
             || !self.prefs.allow_snapping
             || !view.smart_guides
             || view.pixel_preview
-            || self.lent_tool_at(ev.pos, &ev.mods, view) != Some("directSelection")
         {
             return;
         }
-        let point = self.with_tool_cx(view, |_, cx| {
-            vectorcraft_tools::direct::DirectSelectionTool::new(false).hovered_handle(cx, ev.pos, Mods { cmd: false, ..ev.mods })
-        });
+        let lent = match self.lent_tool_at(ev.pos, &ev.mods, view) {
+            Some("directSelection") => vectorcraft_tools::direct::DirectSelectionTool::new(false),
+            Some(vectorcraft_tools::shared::ID) => vectorcraft_tools::direct::DirectSelectionTool::shared_points(),
+            _ => return,
+        };
+        let point = self.with_tool_cx(view, |_, cx| lent.hovered_handle(cx, ev.pos, Mods { cmd: false, ..ev.mods }));
         self.borrowed_handle_hover = point.map(|point| BorrowedHandleHover {
             key: self.hover_key(&ev.mods),
             view,
