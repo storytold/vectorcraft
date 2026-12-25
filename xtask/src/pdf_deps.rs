@@ -20,6 +20,8 @@ const PACKAGES: &[(&str, &str, &str)] = &[
 ];
 /// The usvg that SVG import reads drawings with. Another dependency resolves an older usvg beside it.
 const USVG: (&str, &str, &str) = ("usvg", "0.48.1", REV);
+/// The crates that SVG import reads drawings through: its own, and the shared one that gives it the parsed tree.
+const SVG_READERS: &[&str] = &["vectorcraft-svg", "craft-svg"];
 
 /// The resolved source of a craft-libs package at `rev`.
 fn source(rev: &str) -> String {
@@ -54,14 +56,32 @@ fn validate(metadata: &Value) -> Result<(), String> {
             return Err(format!("{name}: expected {version} from {source}; got {package}"));
         }
     }
+    let nodes = metadata.pointer("/resolve/nodes").and_then(Value::as_array).ok_or("cargo metadata has no resolved dependencies")?;
     let (name, version, rev) = USVG;
     let source = source(rev);
-    let text = |p: &Value, key: &str| p.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
-    let found: Vec<_> = packages.iter().filter(|p| text(p, "name") == name && text(p, "version") == version).map(|p| text(p, "source")).collect();
-    if found != [source.as_str()] {
-        return Err(format!("{name}: expected one {version}, from {source}; got {found:?}"));
+    for reader in SVG_READERS {
+        let id = packages
+            .iter()
+            .find(|p| text(p, "name") == *reader)
+            .map(|p| text(p, "id"))
+            .ok_or_else(|| format!("{reader}: missing resolved package"))?;
+        let deps = nodes.iter().find(|n| text(n, "id") == id).and_then(|n| n.get("deps")).and_then(Value::as_array);
+        let used: Vec<_> = deps.into_iter().flatten().map(|d| text(d, "pkg")).collect();
+        let found: Vec<_> = packages
+            .iter()
+            .filter(|p| text(p, "name") == name && used.contains(&text(p, "id")))
+            .map(|p| (text(p, "version"), text(p, "source")))
+            .collect();
+        if found != [(version, source.as_str())] {
+            return Err(format!("{name}: expected {reader} to use {version} from {source}; got {found:?}"));
+        }
     }
     Ok(())
+}
+
+/// The text at `key`, or nothing when there is none.
+fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -69,10 +89,15 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The pinned packages, then the patched usvg, then the crates that read drawings with it.
     fn metadata() -> Value {
-        let packages: Vec<_> =
-            PACKAGES.iter().chain([&USVG]).map(|(name, version, rev)| json!({"name":name, "version":version, "source":source(rev)})).collect();
-        json!({"packages": packages})
+        let mut packages: Vec<_> =
+            PACKAGES.iter().map(|(name, version, rev)| json!({"name":name, "version":version, "source":source(rev)})).collect();
+        let (name, version, rev) = USVG;
+        packages.push(json!({"id":"patched usvg", "name":name, "version":version, "source":source(rev)}));
+        packages.extend(SVG_READERS.iter().map(|name| json!({"id":name, "name":name})));
+        let nodes: Vec<_> = SVG_READERS.iter().map(|name| json!({"id":name, "deps":[{"name":"usvg", "pkg":"patched usvg"}]})).collect();
+        json!({"packages": packages, "resolve": {"nodes": nodes}})
     }
 
     #[test]
@@ -103,9 +128,18 @@ mod tests {
     fn usvg_of_svg_import_is_the_patched_copy() {
         let registry = "registry+https://github.com/rust-lang/crates.io-index";
         let mut m = metadata();
-        let older = json!({"name":"usvg", "version":"0.45.1", "source":registry});
+        let older = json!({"id":"older usvg", "name":"usvg", "version":"0.45.1", "source":registry});
         m["packages"].as_array_mut().unwrap().push(older);
         assert_eq!(validate(&m), Ok(()));
+
+        // One of the crates that read drawings takes another usvg, or none, while the copy is still resolved for the other.
+        for (index, reader) in SVG_READERS.iter().enumerate() {
+            for deps in [json!([{"name":"usvg", "pkg":"older usvg"}]), json!([])] {
+                let mut m = m.clone();
+                m["resolve"]["nodes"][index]["deps"] = deps;
+                assert!(validate(&m).unwrap_err().starts_with(&format!("usvg: expected {reader} to use 0.48.1 ")));
+            }
+        }
 
         // The patch line is gone, or a newer usvg from the registry takes the place of the copy.
         for (field, value) in [("source", registry), ("version", "0.51.0")] {
