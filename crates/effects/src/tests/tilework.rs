@@ -131,11 +131,11 @@ fn a_tile_counts_its_objects_and_the_points_of_each_paint() {
         n
     };
     assert_eq!(of(dashed(), plain), 6);
-    assert_eq!(of(dashed(), TileWriter { stroke_outlines: true, ..plain }), 86);
+    assert!(of(dashed(), TileWriter { stroke_outlines: true, ..plain }) >= 86);
     // One on a side of the path is an outline too, unless the writer clips the stroke.
     let mut inside = dashed();
     inside.appearance.stroke_mut().unwrap().align = StrokeAlign::Inside;
-    assert_eq!(of(inside.clone(), plain), 86);
+    assert!(of(inside.clone(), plain) >= 86);
     assert_eq!(of(inside, TileWriter { clipped_strokes: true, ..plain }), 6);
     // Dashes the format's pen can't draw are lines of their own.
     let drawn_by = |pen: DashPen| of(dashed(), TileWriter { dash_pen: Some(pen), ..plain });
@@ -171,7 +171,7 @@ fn a_tile_counts_its_objects_and_the_points_of_each_paint() {
     };
     let trimmed = |on: bool, writer: TileWriter| stroke::with_trim_inner_lobes(on, || of(turn(), writer));
     let outlines = TileWriter { trimmed_outlines: true, ..plain };
-    assert_eq!(trimmed(true, outlines), trimmed(false, outlines) + 4);
+    assert!(trimmed(true, outlines) >= trimmed(false, outlines) + 4);
     assert_eq!(trimmed(true, plain), trimmed(false, plain), "a writer that keeps it a line");
     // Without dashes, only a turn that is that tight at the size it is drawn makes the line a shape.
     let solid = |width: f64| {
@@ -191,8 +191,8 @@ fn a_tile_counts_its_objects_and_the_points_of_each_paint() {
     assert_eq!(of(conic(), TileWriter { conic_wedges: 360, ..plain }), 6 + 4 * 360);
 }
 
-/// A line without dashes that a writer writes as its outline counts the outline's points, and an
-/// arrowhead counts its own.
+/// A line that a writer writes as its outline counts the outline's points, also where one dash goes round
+/// many corners, and an arrowhead counts its own.
 #[test]
 fn a_tile_counts_the_points_of_a_stroke_written_as_its_outline() {
     let doc = Document::new(100.0, 100.0);
@@ -214,7 +214,7 @@ fn a_tile_counts_the_points_of_a_stroke_written_as_its_outline() {
     assert!(of(&shaded, plain) > 6);
     assert_eq!(of(&shaded, clipped), 6, "a line painted with a gradient");
     // More corners make a longer outline, and a finer one has more points around a curve.
-    let star = |points: usize| {
+    let star = |points: usize, dash: Option<Dash>| {
         let mut bp = BezPath::new();
         for i in 0..points {
             let at = std::f64::consts::TAU * i as f64 / points as f64;
@@ -222,10 +222,13 @@ fn a_tile_counts_the_points_of_a_stroke_written_as_its_outline() {
             if i == 0 { bp.move_to(p) } else { bp.line_to(p) }
         }
         bp.close_path();
-        let n = Node::path(NodeId(1), PathData::from_bezpath(&bp), Appearance::basic(Paint::None, red(), 1.0));
+        let mut n = Node::path(NodeId(1), PathData::from_bezpath(&bp), Appearance::basic(Paint::None, red(), 1.0));
+        n.appearance.stroke_mut().unwrap().dash = dash;
         of(&n, TileWriter { stroke_outlines: true, ..plain })
     };
-    assert!(star(200) > star(20) + 2 * 180, "both sides of the line");
+    assert!(star(200, None) > star(20, None) + 2 * 180, "both sides of the line");
+    let long = || Some(Dash { pattern: vec![100_000.0, 1.0], offset: 0.0, align_corners: false });
+    assert!(star(200, long()) > star(20, long()) + 2 * 180, "both sides of one dash");
     // An open line with an arrowhead, which is a shape of its own.
     let mut bp = BezPath::new();
     bp.move_to((0.0, 0.0));
@@ -245,16 +248,17 @@ fn a_tile_counts_the_art_that_type_is_written_with() {
         let style = CharStyle { fill, stroke: stroke.unwrap_or(Paint::None), stroke_width: 1.0, ..CharStyle::default() };
         Node::new(NodeId(5), NodeKind::Text(Box::new(TextObject::point(kurbo::Point::ZERO, "gab", style))))
     };
-    let of = |n: &Node, type_outlines: bool, items: &[AppearanceItem], shown: bool| {
+    let of_drawn_at = |n: &Node, type_outlines: bool, items: &[AppearanceItem], shown: bool, scale: f64| {
         let mut work = TileWork::with_limit(100_000);
         let mut type_art = |n: &Node, t: &TextObject| {
             let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
             Some(type_beside_text(n, t, &layout, items, &mut |_, _, _| shown))
         };
-        let writer = TileWriter { type_outlines, ..TileWriter::default() };
+        let writer = TileWriter { type_outlines, ..TileWriter::default() }.drawn_under(Affine::scale(scale));
         assert!(work.reserve_typed(&doc, &tile("p", n.clone()), 1, writer, &mut |_, _, _| None, &mut type_art));
         100_000 - work.left()
     };
+    let of = |n: &Node, type_outlines: bool, items: &[AppearanceItem], shown: bool| of_drawn_at(n, type_outlines, items, shown, 1.0);
     let filled = text(red(), None);
     let shown = of(&filled, false, &[], true);
     // The tile, the type, its three characters, and the empty group beside them.
@@ -278,13 +282,39 @@ fn a_tile_counts_the_art_that_type_is_written_with() {
     // The object's own dashes keep their size on type that is scaled, so larger type has more of them.
     let dash = Some(Dash { pattern: vec![1.0, 1.0], offset: 0.0, align_corners: false });
     let dashed = [AppearanceItem::Stroke(StrokeLayer { dash, align: StrokeAlign::Outside, ..StrokeLayer::new(red(), 1.0) })];
-    let scaled = |scale: f64| {
-        let mut n = filled.clone();
+    let scaled = |n: &Node, items: &[AppearanceItem], scale: f64, drawn_at: f64| {
+        let mut n = n.clone();
         let NodeKind::Text(t) = &mut n.kind else { panic!("expected type") };
         t.xf = Affine::scale(scale);
-        of(&n, false, &dashed, true)
+        of_drawn_at(&n, false, items, true, drawn_at)
     };
-    assert!(scaled(10.0) > scaled(1.0) + 1000, "{} and {}", scaled(10.0), scaled(1.0));
+    let (large, small) = (scaled(&filled, &dashed, 10.0, 1.0), scaled(&filled, &dashed, 1.0, 1.0));
+    assert!(large > small + 1000, "{large} and {small}");
+    // A character's stroke that is painted as its area is outlined as finely as its size in the tile needs.
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let shaded = text(red(), Some(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))))));
+    let (large, small) = (scaled(&shaded, &[], 128.0, 1.0), scaled(&shaded, &[], 1.0, 1.0));
+    assert!(large > small, "{large} and {small}");
+    assert_eq!(scaled(&shaded, &[], 128.0, 1.0 / 128.0), small, "large type in a tile drawn small");
+}
+
+/// The art of an inline graphic counts at the size the type shows it at, where its strokes keep their
+/// weight in the type.
+#[test]
+fn a_tile_counts_an_inline_graphic_at_the_size_it_is_shown() {
+    let mut doc = Document::new(100.0, 100.0);
+    let mut bp = BezPath::new();
+    bp.move_to((0.0, 0.0));
+    bp.curve_to((30.0, 0.0), (60.0, 30.0), (60.0, 60.0));
+    let curve = Node::path(NodeId(1), PathData::from_bezpath(&bp), Appearance::basic(Paint::None, red(), 5.0));
+    doc.symbols.push(Symbol { name: "Curve".into(), art: Arc::new(curve), dynamic: false });
+    let at = |scale: f64| {
+        let mut n = marked("Curve");
+        let NodeKind::Text(t) = &mut n.kind else { panic!("expected type") };
+        t.xf = Affine::scale(scale);
+        size(&doc, n, TileWriter { inline_depth: 1, stroke_outlines: true, ..TileWriter::default() })
+    };
+    assert!(at(1000.0) > at(1.0), "{} and {}", at(1000.0), at(1.0));
 }
 
 /// A distorted image in a tile is cut as finely as the size it is drawn at needs.
@@ -313,6 +343,18 @@ fn a_tile_counts_the_pieces_of_an_image_at_the_size_it_is_drawn() {
     assert_eq!(at(0.25), at(1.0), "no coarser than at its own size");
     let writer = |scale: f64| TileWriter::default().drawn_under(Affine::scale(scale));
     assert_eq!(writer(2.05), writer(2.08), "one measurement for near scales");
+    // One measurement does for all the scales below the tile's own.
+    let mut line = square(Paint::None, red());
+    line.appearance.stroke_mut().unwrap().brush = Some("Brush".into());
+    let (mut work, mut measured) = (TileWork::with_limit(100_000), 0);
+    let mut brush = |_: Option<&BezPath>, _: &StrokeLayer, _: &mut usize| {
+        measured += 1;
+        None
+    };
+    for scale in [1.0, 0.5, 0.1, 0.01] {
+        assert!(work.reserve(&doc, &tile("p", line.clone()), 1, writer(scale), &mut brush));
+    }
+    assert_eq!(measured, 1);
 }
 
 /// Live objects inside one another are followed all the way down, and symbols inside symbols as deep

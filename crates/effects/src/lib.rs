@@ -146,7 +146,7 @@ pub use solids::{
 };
 pub use stylize::{ScribbleSetting, scribble_setting_id, scribble_settings};
 pub use svg_filter::SVG_FILTER;
-pub use tile_work::{DashPen, TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWork, TileWriter, TypeArt, type_beside_text};
+pub use tile_work::{DashPen, TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWork, TileWriter, TypeArt, TypePieces, type_beside_text};
 pub use trap::TRAP;
 pub use type_reach::{
     ProjectedBounds, clipping_type, glyphs_box, has_bars, past_box, placed_type_reach, type_reach_past, type_reach_within, without_bars,

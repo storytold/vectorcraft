@@ -496,8 +496,7 @@ impl Exporter<'_> {
             let [a, b, c, d, ..] = g.xf.as_coeffs();
             let (sx, sy) = (a.hypot(b), c.hypot(d));
             let font = if g.gid != 0 && ch.is_some() { self.font(g.font_id) } else { None };
-            let det = g.xf.determinant();
-            let Some((font, upem)) = font.filter(|(_, upem)| det.is_finite() && det.abs() > 1e-9 && (1e-3..=1e5).contains(&(upem * sy))) else {
+            let Some((font, upem)) = font.filter(|(_, upem)| has_a_text_size(g, *upem)) else {
                 rest.extend(g.outline.iter());
                 if coloured {
                     unwritten.push(gi);
@@ -658,24 +657,29 @@ impl Exporter<'_> {
     /// Whether glyph `g` (index `gi` of `layout`) is written as text by [`Self::glyph_text`],
     /// not left as an outline: its font can be embedded, it isn't missing or an SVG glyph, and it
     /// stands for characters (a kashida stands for none), as a list marker's or a line-break
-    /// hyphen's glyphs do. Glyphs that draw nothing count.
+    /// hyphen's glyphs do. Glyphs that draw nothing count, and so do those without a size that text
+    /// can be written at ([`has_a_text_size`]), whose outlines are painted beside the others' text.
     fn writes_as_text(&mut self, layout: &TextLayout, gi: usize, g: &vectorcraft_text::PositionedGlyph) -> bool {
         g.outline.elements().is_empty() || (stands_for_characters(layout, gi, g) && self.font(g.font_id).is_some())
     }
 
     /// What [`Self::text`] draws of type `n` (`t`) as paths beside the characters it writes as text,
     /// in a pattern's tile placed by `placed`, found without writing any of it.
-    pub(super) fn type_art(&self, n: &Node, t: &TextObject, placed: Affine) -> Node {
+    pub(super) fn type_art(&self, n: &Node, t: &TextObject, placed: Affine) -> vectorcraft_effects::TypePieces {
         let (resolved, layout) = super::text_layout(self.doc, t);
         let t = &*resolved;
-        let embeds = |id: u32| {
-            let face = || vectorcraft_text::FontDb::global().face_by_id(id);
-            self.fonts.get(&id).map_or_else(|| face().is_some_and(|f| matches!(f.embedding(), Embedding::Subset)), Option::is_some)
+        // The units per em of the font of a face that can be embedded.
+        let embedded = |id: u32| match self.fonts.get(&id) {
+            Some(font) => font.as_ref().map(|(_, upem)| *upem),
+            None => {
+                let face = vectorcraft_text::FontDb::global().face_by_id(id)?;
+                matches!(face.embedding(), Embedding::Subset).then(|| face.units_per_em())
+            }
         };
         let as_text = |gi: usize, g: &PositionedGlyph| {
             // A color glyph has no outline either, and its art is drawn where it isn't text.
             (g.outline.elements().is_empty() && g.colour.is_none())
-                || (g.bend.is_none() && stands_for_characters(&layout, gi, g) && embeds(g.font_id))
+                || (g.bend.is_none() && stands_for_characters(&layout, gi, g) && embedded(g.font_id).is_some_and(|upem| has_a_text_size(g, upem)))
         };
         let plain = t.ruby.is_empty() && !t.stacks_warichu();
         // A fill and stroke, or a see-through fill, of the object's own can be the characters' own.
@@ -763,6 +767,14 @@ fn is_svg_glyph(g: &vectorcraft_text::PositionedGlyph) -> bool {
 /// ([`Exporter::writes_as_text`]).
 fn stands_for_characters(layout: &TextLayout, gi: usize, g: &PositionedGlyph) -> bool {
     g.gid != 0 && !is_svg_glyph(g) && (g.len > 0 || layout.marker_of(gi).is_some() || break_hyphen(g).is_some())
+}
+
+/// Whether glyph `g`, from a font of `upem` units per em, has a size that text can be written at: its
+/// transform neither flattens it nor makes it extremely small or large.
+fn has_a_text_size(g: &PositionedGlyph, upem: f64) -> bool {
+    let [_, _, c, d, ..] = g.xf.as_coeffs();
+    let det = g.xf.determinant();
+    det.is_finite() && det.abs() > 1e-9 && (1e-3..=1e5).contains(&(upem * c.hypot(d)))
 }
 
 /// The characters a line-break hyphen can stand for, as real text: '-' and U+2010 (HYPHEN).

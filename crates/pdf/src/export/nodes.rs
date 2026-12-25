@@ -2508,7 +2508,8 @@ mod tests {
     }
 
     /// Type in a pattern's tile counts by its text, with the outlines drawn beside it: those of ruby and
-    /// the characters under it, of characters with a stroke, and of a dashed stroke of the object's own.
+    /// the characters under it, of characters with a stroke or with no size text can be written at, and of
+    /// a dashed stroke of the object's own.
     #[test]
     fn type_drawn_as_outlines_counts_toward_the_tiles_limit() {
         use vectorcraft_doc::{CharStyle, Dash, FillLayer, RubySpan, TextObject};
@@ -2522,6 +2523,8 @@ mod tests {
         ruby.ruby = vec![RubySpan::new(0, 3, "b")];
         let mut stroked = plain.clone();
         (stroked.runs[0].style.stroke, stroked.runs[0].style.stroke_width) = (red.clone(), 1.0);
+        let mut thin = plain.clone();
+        (thin.runs[0].style.size, thin.runs[0].style.h_scale) = (0.1, 1.0);
         // Without a paint of their own, the characters are filled and stroked by the object's.
         let mut bare = plain.clone();
         bare.runs[0].style.fill = Paint::None;
@@ -2557,6 +2560,7 @@ mod tests {
             ("see-through", faded(false), false),
             ("see-through and underlined", faded(true), true),
             ("plain", of(plain.clone()), false),
+            ("characters too thin to write as text", of(thin), true),
             ("ruby", of(ruby), true),
             ("stroked characters", of(stroked), true),
             ("filled and stroked", painted(None), false),

@@ -13,7 +13,7 @@ use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMA
 use crate::gradient_key::gradient_key;
 use crate::scene::PATTERN_TILES;
 use vectorcraft_doc::PatternDef;
-use vectorcraft_effects::{DashPen, TILES_TOO_DETAILED, TileWork, TileWriter};
+use vectorcraft_effects::{DashPen, TILES_TOO_DETAILED, TileWork, TileWriter, TypePieces};
 
 #[cfg(test)]
 thread_local! {
@@ -741,7 +741,7 @@ impl<'a> Writer<'a> {
         .drawn_under(placed);
         let doc = self.doc;
         self.tile_work.reserve_typed(doc, def, count, writer, &mut |_, _, _| None, &mut |n, t| {
-            if writable(doc, t) { n.type_path_shape() } else { vectorcraft_effects::outline_text(n) }
+            if writable(doc, t) { n.type_path_shape() } else { vectorcraft_effects::outline_text(n) }.map(TypePieces::from)
         })
     }
 
