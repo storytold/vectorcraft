@@ -38,11 +38,11 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, ParamCurve, PathData, Point, SubPath};
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::blend::{Spine, blend_expand, blend_steps, depends_on_start, member_pairs_of};
-use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
+use vectorcraft_doc::blend::{blend_expand, blend_steps, depends_on_start, member_pairs_of};
+use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec, GradientMesh};
 use vectorcraft_doc::{
-    AppearanceItem, AreaOptions, CharStyle, Dash, Document, Knockout, LineCap, Node, NodeId, NodeKind, ParaStyle, PathEffect, StrokeLayer, TextKind,
-    TextObject,
+    AppearanceItem, AreaOptions, CharStyle, Dash, Document, Knockout, LineCap, Node, NodeId, NodeKind, ParaStyle, PathEffect, StrokeLayer,
+    SymbolOverride, TextKind, TextObject,
 };
 use vectorcraft_effects::has_geometry;
 
@@ -75,6 +75,8 @@ thread_local! {
 thread_local! {
     /// The text objects of blends measured on this thread.
     static TYPE_MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The points of subpaths [`run_line`] made on this thread.
+    static RUN_POINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The entries of text threads and variable bindings [`forget`] looked at on this thread.
     static FORGET_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -194,6 +196,10 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
     }
     let mut drawn: Vec<Arc<Node>> = drawn.children()?.clone();
     if drawn.len() < keys.len() || drawn.len() > MAX_BLEND_OBJECTS {
+        return None;
+    }
+    // Such a blend never comes out as drawn: it takes nothing from the budget.
+    if keys.iter().any(|k| holds_type(k)) && keys.iter().any(|k| holds_uncompared(k)) {
         return None;
     }
     let cost = blend_cost(&keys, &drawn, *budget)?;
@@ -476,33 +482,69 @@ fn paragraph_work(t: &TextObject) -> usize {
     t.paras.iter().map(|p| tabs(p).saturating_add(PARAGRAPH_WORK)).fold(tabs(&t.para), usize::saturating_add)
 }
 
-/// The work of text object `t`: its characters, runs, paragraph styles and frame or path.
+/// The work of text object `t`: its characters, runs, paragraph styles and frame or path, and the names and
+/// lists of the fills and strokes of its frame or path ([`items_work`]) and of its characters ([`run_work`]).
 fn text_work(t: &TextObject) -> usize {
     let outline = match &t.kind {
         TextKind::Point => 0,
         TextKind::Area { frame: path } | TextKind::OnPath { path, .. } => path_work(path),
     };
-    let parts = [t.runs.len().saturating_mul(RUN_WORK), type_bytes(t).saturating_mul(BYTE_WORK), paragraph_work(t), outline];
-    parts.into_iter().fold(OBJECT_WORK, usize::saturating_add)
+    let frame = t.type_path_paint.as_deref().map_or(0, |look| items_work(&look.items, 1));
+    let parts = [t.runs.len().saturating_mul(RUN_WORK), type_bytes(t).saturating_mul(BYTE_WORK), paragraph_work(t), outline, frame];
+    parts.into_iter().chain(t.runs.iter().map(|r| run_work(&r.style, 1))).fold(OBJECT_WORK, usize::saturating_add)
 }
 
 /// The most points or stops that a step's stroke or fill holds for each one its two key objects' have
 /// ([`look_work`]): the steps between two width profiles or gradients take samples between their points.
 const LOOK_SAMPLES: usize = 32;
 
-/// The work of the lists that the fills and strokes of `n` hold, which each step keeps its own of: one
-/// for each point of a width profile and each stop of a gradient.
-fn look_work(n: &Node) -> usize {
-    let stops = |i: &AppearanceItem| if let Paint::Gradient(g) = i.paint() { g.gradient.stops.len() } else { 0 };
+/// The work of the names and lists that paint `p` holds: one for each byte of the name of a swatch or
+/// pattern, and `samples` for each stop of a gradient and each point, each line and each point of a line
+/// of a freeform one.
+fn paint_work(p: &Paint, samples: usize) -> usize {
+    let name = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+    let g = match p {
+        Paint::None => return 0,
+        Paint::Solid { swatch, .. } => return name(swatch),
+        Paint::Pattern { pattern, .. } => return pattern.len(),
+        Paint::Gradient(g) => g,
+    };
+    let stops = g.gradient.stops.iter().map(|s| name(&s.swatch).saturating_add(samples));
+    let free = g.freeform.iter().flat_map(|f| f.lines.iter().map(|l| l.len().saturating_add(1)).chain([f.points.len()]));
+    stops.chain(free.map(|n| n.saturating_mul(samples))).fold(name(&g.swatch), usize::saturating_add)
+}
+
+/// The work of the names and lists that the fills and strokes `items` hold: those of their paints
+/// ([`paint_work`]), and `samples` for each point of a width profile.
+fn items_work(items: &[AppearanceItem], samples: usize) -> usize {
     let points = |i: &AppearanceItem| match i {
-        AppearanceItem::Stroke(s) => s.profile.as_ref().map_or(0, |p| p.points.len()),
+        AppearanceItem::Stroke(s) => s.profile.as_ref().map_or(0, |p| p.points.len()).saturating_mul(samples),
         AppearanceItem::Fill(_) => 0,
     };
-    n.appearance.items.iter().map(|i| stops(i).saturating_add(points(i))).fold(0, usize::saturating_add)
+    items.iter().map(|i| paint_work(i.paint(), samples).saturating_add(points(i))).fold(0, usize::saturating_add)
+}
+
+/// The work of the names and lists that the fill and stroke of a run of characters in style `s` hold
+/// ([`paint_work`]).
+fn run_work(s: &CharStyle, samples: usize) -> usize {
+    paint_work(&s.fill, samples).saturating_add(paint_work(&s.stroke, samples))
+}
+
+/// The work of the names and lists that the fills and strokes of `n` hold, which each step keeps its own
+/// of ([`items_work`]).
+fn look_work(n: &Node, samples: usize) -> usize {
+    items_work(&n.appearance.items, samples)
+}
+
+/// The work of the changes that symbol instance `n` has to its symbol's art: one for each, for each
+/// step of the way to the object it changes, and the names and lists of its paints ([`paint_work`]).
+fn overrides_work(n: &Node) -> usize {
+    let paints = |o: &SymbolOverride| [&o.fill, &o.stroke].into_iter().flatten().map(|p| paint_work(p, 1)).fold(1, usize::saturating_add);
+    n.extras().symbol_overrides.iter().map(|o| paints(o).saturating_add(o.path.len())).fold(0, usize::saturating_add)
 }
 
 /// The work of `n` without its members: its anchors, its type, the lists of its fills and strokes
-/// ([`look_work`]) and its opacity mask.
+/// ([`look_work`]), its changes to a symbol's art ([`overrides_work`]) and its opacity mask.
 fn own_work(n: &Node) -> usize {
     let own = match &n.kind {
         NodeKind::Path { path, .. } => MEMBER_WORK.saturating_add(path_work(path)),
@@ -510,7 +552,8 @@ fn own_work(n: &Node) -> usize {
         NodeKind::Text(t) => text_work(t),
         _ => MEMBER_WORK,
     };
-    own.saturating_add(look_work(n)).saturating_add(n.extras().mask.as_ref().map_or(0, |m| object_work(&m.art)))
+    let mask = n.extras().mask.as_ref().map_or(0, |m| object_work(&m.art));
+    own.saturating_add(look_work(n, 1)).saturating_add(overrides_work(n)).saturating_add(mask)
 }
 
 /// The work of laying out `n` once: its own and that of everything in it.
@@ -524,14 +567,19 @@ fn object_work(n: &Node) -> usize {
 /// [`member_pairs_of`] pairs (a member paired with several is drawn once for each), a member that
 /// doesn't pair further being the heavier of its two. For each run of a step between two text
 /// objects, the runs and bytes of both are gone through too ([`READ_BYTES`]). The points and stops of
-/// the fills and strokes of both count as many times as a step can sample them ([`LOOK_SAMPLES`]).
+/// the fills and strokes of both count as many times as a step can sample them ([`LOOK_SAMPLES`]), and
+/// those of the characters of both for each run of a step, which can lie between the runs that hold the
+/// most.
 fn step_work(a: &Node, b: &Node) -> usize {
-    let looks = look_work(a).saturating_add(look_work(b)).saturating_mul(LOOK_SAMPLES);
+    let looks = look_work(a, LOOK_SAMPLES).saturating_add(look_work(b, LOOK_SAMPLES));
     let Some(pairs) = member_pairs_of(a, b) else {
         let runs = match (&a.kind, &b.kind) {
             (NodeKind::Text(a), NodeKind::Text(b)) => {
                 let [x, y] = [a, b].map(|t| t.runs.len().saturating_mul(READ_RUN_BYTES).saturating_add(type_bytes(t)));
-                a.runs.len().max(b.runs.len()).saturating_mul(x.saturating_add(y)) / READ_BYTES
+                let [p, q] = [a, b].map(|t| t.runs.iter().map(|r| run_work(&r.style, LOOK_SAMPLES)).max().unwrap_or(0));
+                let runs = a.runs.len().max(b.runs.len());
+                let sampled = runs.saturating_mul(p.saturating_add(q));
+                (runs.saturating_mul(x.saturating_add(y)) / READ_BYTES).saturating_add(sampled)
             }
             _ => 0,
         };
@@ -573,6 +621,28 @@ fn blend_cost(keys: &[Arc<Node>], drawn: &[Arc<Node>], budget: usize) -> Option<
 /// Does `n` hold type?
 pub(crate) fn holds_type(n: &Node) -> bool {
     any_node(n, &|n| matches!(n.kind, NodeKind::Text(_)))
+}
+
+/// Does `n` hold what is the same as no other in the check of a blend with type: a gradient or a pattern
+/// ([`same_fill`]) of an object, of the frame or path of type, of its characters, of a change to a
+/// symbol's art or of an image mask, an opacity mask ([`same_state`]), type that wraps around other
+/// objects ([`same_type`]), or live art ([`same_shown`])? The members of a compound path aren't looked
+/// at: the check compares their outlines alone.
+fn holds_uncompared(n: &Node) -> bool {
+    let other = |p: &Paint| matches!(paint(p), Fill::Other);
+    let any = |items: &[AppearanceItem]| items.iter().any(|i| other(i.paint()));
+    let own = match &n.kind {
+        NodeKind::Text(t) => {
+            !t.wrap.is_empty()
+                || t.type_path_appearance().is_some_and(|look| any(&look.items))
+                || t.runs.iter().filter(|r| !r.text.is_empty()).any(|r| other(&r.style.fill) || (r.style.has_stroke() && other(&r.style.stroke)))
+        }
+        NodeKind::SymbolInstance { .. } => n.extras().symbol_overrides.iter().any(|o| [&o.fill, &o.stroke].into_iter().flatten().any(other)),
+        NodeKind::Image(_) => n.extras().colorize.as_deref().is_some_and(other),
+        NodeKind::PlacedDocument(_) | NodeKind::Mesh(_) => false,
+        _ => !is_group(n) && !is_shape(n),
+    };
+    own || any(&n.appearance.items) || n.extras().mask.is_some() || (is_group(n) && n.children().into_iter().flatten().any(|c| holds_uncompared(c)))
 }
 
 /// [`measure_type_in`] for a shared object, copied only when it holds type.
@@ -1034,11 +1104,11 @@ fn parts_of(n: &Node) -> Vec<Part<'_>> {
     out
 }
 
-/// The parts ([`parts_of`]) of each of `steps`, with the work of comparing them: that of each part and
-/// of all the anchors of its paths.
+/// The parts ([`parts_of`]) of each of `steps`, with the work of comparing them: that of each part, of
+/// all the anchors of its paths, of the points of its meshes and of its changes to a symbol's art.
 fn parts_of_each<'a>(steps: &[Drawn<'a>]) -> Vec<(Vec<Part<'a>>, usize)> {
     let work = |p: &Part| match p {
-        Part::Leaf(n, ..) if is_shape(n) => object_work(n),
+        Part::Leaf(n, ..) if is_shape(n) || matches!(n.kind, NodeKind::Mesh(_) | NodeKind::SymbolInstance { .. }) => object_work(n),
         _ => MEMBER_WORK,
     };
     steps
@@ -1176,13 +1246,19 @@ fn same_shape(a: &Node, b: &Node, marks: Marks, pairs: &Cell<usize>) -> bool {
         }
         if ways && let Some(t) = t.get(j) {
             // An area under 1 square point says nothing about the way a subpath runs.
-            let (x, y) = (s.area(), t.area());
+            let (x, y) = (filled_area(s), filled_area(t));
             let known = x.abs().min(y.abs()) > 1.0;
             same_way |= known && (x < 0.0) == (y < 0.0);
             other_way |= known && (x < 0.0) != (y < 0.0);
         }
         !(same_way && other_way)
     })
+}
+
+/// The signed area that subpath `s` fills: an open one is filled as if a line closed it.
+fn filled_area(s: &SubPath) -> f64 {
+    let ends = s.anchors.last().zip(s.anchors.first()).filter(|_| !s.closed);
+    s.area() + ends.map_or(0.0, |(end, start)| 0.5 * end.p.to_vec2().cross(start.p.to_vec2()))
 }
 
 /// Take `n` from `left`; false, with `left` as it was, when it has fewer.
@@ -1228,13 +1304,19 @@ fn same_subpath(a: &SubPath, b: &SubPath, starts: bool, pairs: &Cell<usize>) -> 
 
 /// Do two subpaths, both closed or both open, start in the same place and run the same way: are they as
 /// long, and in the same place, within twice [`PLACE_TOLERANCE`], everywhere the same length along them?
-/// How many anchors a straight or curved stretch has doesn't count. Each point they are flattened to
-/// takes one from `pairs`.
+/// How many anchors a straight or curved stretch has doesn't count. Each point of the lines they are
+/// compared by ([`run_line`]) takes one from `pairs`, before any is made.
 fn same_run(a: &SubPath, b: &SubPath, pairs: &Cell<usize>) -> bool {
     let tolerance = 2.0 * PLACE_TOLERANCE;
-    let [x, y] = [a, b].map(|s| Spine::new(&PathData::single(s.clone())));
-    let (Some(x), Some(y)) = (&x, &y) else { return a.closed == b.closed && x.is_none() && y.is_none() };
-    let [along_x, along_y] = [x, y].map(|s| s.flattened().collect::<Vec<_>>());
+    if a.closed != b.closed {
+        return false;
+    }
+    let Some((x, y)) = run_line(a, pairs).and_then(|x| Some((x, run_line(b, pairs)?))) else { return false };
+    // A subpath whose points are all in one place has no way to run.
+    if x.len() < 2 || y.len() < 2 {
+        return x.len() < 2 && y.len() < 2;
+    }
+    let length = |line: &[(f64, Point)]| line.last().map_or(0.0, |(s, _)| *s);
     // Between the points of both lines how far apart they are is at most what it is at one of them.
     let follows = |line: &[(f64, Point)], other: &[(f64, Point)]| {
         let mut at = 0;
@@ -1247,30 +1329,119 @@ fn same_run(a: &SubPath, b: &SubPath, pairs: &Cell<usize>) -> bool {
             p.distance(there) <= tolerance
         })
     };
-    a.closed == b.closed
-        && (x.length() - y.length()).abs() <= tolerance
-        && spend(pairs, along_x.len().saturating_add(along_y.len()))
-        && follows(&along_x, &along_y)
-        && follows(&along_y, &along_x)
+    (length(&x) - length(&y)).abs() <= tolerance && follows(&x, &y) && follows(&y, &x)
 }
 
-/// Do two objects of one kind that show something else, images or symbol instances, show the same, turned
-/// and scaled alike? Other objects do.
+/// How far (pt) a subpath may be from the line through the points it is compared by ([`run_line`]).
+const RUN_TOLERANCE: f64 = 0.1;
+
+/// The points of a line that stays within [`RUN_TOLERANCE`] of `s`, each with the length of the line up
+/// to it. Points in one place are one. Each takes one from `pairs`, counted before any is made: `None`,
+/// making none, when fewer are left, and for a subpath with coordinates that aren't numbers.
+fn run_line(s: &SubPath, pairs: &Cell<usize>) -> Option<Vec<(f64, Point)>> {
+    // The chords of a curve cut into `n` equal parts are at most 0.75 / n² times its bend from it, where
+    // the bend is the longer second difference of its four points.
+    let parts = |i: usize| {
+        let c = s.segment(i);
+        let bend = |p: Point, q: Point, r: Point| ((p - q) + (r - q)).hypot();
+        let bend = if s.segment_is_line(i) { 0.0 } else { bend(c.p0, c.p1, c.p2).max(bend(c.p1, c.p2, c.p3)) };
+        (0.75 * bend / RUN_TOLERANCE).sqrt().ceil().max(1.0) as usize
+    };
+    if !spend(pairs, (0..s.segment_count()).map(|i| parts(i).saturating_add(1)).fold(0, usize::saturating_add)) {
+        return None;
+    }
+    let mut line: Vec<(f64, Point)> = vec![];
+    for i in 0..s.segment_count() {
+        let (c, n) = (s.segment(i), parts(i));
+        for k in 0..=n {
+            #[cfg(test)]
+            RUN_POINTS.with(|c| c.set(c.get() + 1));
+            let p = Some(c.eval(k as f64 / n as f64)).filter(|p| p.is_finite())?;
+            match line.last() {
+                None => line.push((0.0, p)),
+                Some(&(at, q)) if q.distance(p) > 1e-9 => line.push((at + q.distance(p), p)),
+                Some(_) => {}
+            }
+        }
+    }
+    Some(line)
+}
+
+/// Do two objects of one kind that aren't paths or type show the same, turned and scaled alike: one image
+/// in the same color ([`same_colorize`]), one symbol with the same changes to its art
+/// ([`same_overrides`]), one page of a placed file or one gradient mesh ([`same_mesh`])? Paths and type
+/// are compared by themselves ([`same_shape`], [`same_type`]). Any other object, whose drawing isn't
+/// compared, is the same as no other.
 fn same_shown(a: &Node, b: &Node) -> bool {
     let near = |x: Point, y: Point| (x - y).hypot() <= 2.0 * PLACE_TOLERANCE;
+    // The corners of a box this wide and high, under two matrices.
+    let corners = |(w, h): (f64, f64), x: kurbo::Affine, y: kurbo::Affine| {
+        [Point::ZERO, Point::new(w, 0.0), Point::new(0.0, h)].into_iter().all(|p| near(x * p, y * p))
+    };
     match (&a.kind, &b.kind) {
         (NodeKind::Image(x), NodeKind::Image(y)) => {
-            let (w, h) = (f64::from(x.width), f64::from(x.height));
             // An image's key names its pixels, and a linked one's its file too.
             x.key == y.key
                 && (x.width, x.height) == (y.width, y.height)
-                && [Point::ZERO, Point::new(w, 0.0), Point::new(0.0, h)].into_iter().all(|p| near(x.xf * p, y.xf * p))
+                && corners((f64::from(x.width), f64::from(x.height)), x.xf, y.xf)
+                && same_colorize(a, b)
         }
         (NodeKind::SymbolInstance { symbol: s, xf: x }, NodeKind::SymbolInstance { symbol: t, xf: y }) => {
-            s == t && x.as_coeffs().iter().zip(y.as_coeffs()).take(4).all(|(x, y)| (x - y).abs() <= TURN_TOLERANCE)
+            s == t && x.as_coeffs().iter().zip(y.as_coeffs()).take(4).all(|(x, y)| (x - y).abs() <= TURN_TOLERANCE) && same_overrides(a, b)
         }
-        _ => true,
+        (NodeKind::PlacedDocument(x), NodeKind::PlacedDocument(y)) => {
+            (&x.key, x.link.page, x.bounding, x.page_box) == (&y.key, y.link.page, y.bounding, y.page_box)
+                && near(Point::new(x.width, x.height), Point::new(y.width, y.height))
+                && corners((x.width, x.height), x.xf, y.xf)
+        }
+        (NodeKind::Mesh(x), NodeKind::Mesh(y)) => same_mesh(x, y),
+        _ => (is_shape(a) && is_shape(b)) || matches!((&a.kind, &b.kind), (NodeKind::Text(_), NodeKind::Text(_))),
     }
+}
+
+/// Are two images colorized alike: neither, or both in the same solid color ([`same_fill`]),
+/// overprinting and with clear white pixels alike?
+fn same_colorize(a: &Node, b: &Node) -> bool {
+    let color = |n: &Node| n.extras().colorize.as_deref().map_or(Fill::None, paint);
+    same_fill(color(a), color(b))
+        && a.colorize_overprints() == b.colorize_overprints()
+        && a.colorize_opaque() == b.colorize_opaque()
+        && a.colorize_clear_on_screen() == b.colorize_clear_on_screen()
+}
+
+/// Do two symbol instances change the same objects of their symbol's art alike, one after the other: to
+/// the same solid colors or no paint ([`same_fill`]), opacity and blending mode?
+fn same_overrides(a: &Node, b: &Node) -> bool {
+    let painted = |x: Option<&Paint>, y: Option<&Paint>| match (x, y) {
+        (Some(x), Some(y)) => same_fill(paint(x), paint(y)),
+        (x, y) => x.is_none() && y.is_none(),
+    };
+    let faded = |x: Option<f32>, y: Option<f32>| match (x, y) {
+        (Some(x), Some(y)) => (x - y).abs() <= OPACITY_TOLERANCE,
+        (x, y) => x.is_none() && y.is_none(),
+    };
+    let (a, b) = (&a.extras().symbol_overrides, &b.extras().symbol_overrides);
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.path == y.path
+                && painted(x.fill.as_ref(), y.fill.as_ref())
+                && painted(x.stroke.as_ref(), y.stroke.as_ref())
+                && faded(x.opacity, y.opacity)
+                && x.blend == y.blend
+        })
+}
+
+/// Are two gradient meshes the same: as many rows and columns, with each point and the ends of its
+/// handles in the same place, within twice [`PLACE_TOLERANCE`], in the same color and opacity?
+fn same_mesh(a: &GradientMesh, b: &GradientMesh) -> bool {
+    let near = |x: Point, y: Point| (x - y).hypot() <= 2.0 * PLACE_TOLERANCE;
+    (a.rows, a.cols, a.points.len()) == (b.rows, b.cols, b.points.len())
+        && a.points.iter().zip(&b.points).all(|(x, y)| {
+            near(x.p, y.p)
+                && x.handles.iter().zip(&y.handles).all(|(h, k)| near(x.p + *h, y.p + *k))
+                && same_fill(Fill::Solid(Color::to_rgb(&x.color)), Fill::Solid(Color::to_rgb(&y.color)))
+                && (x.opacity - y.opacity).abs() <= OPACITY_TOLERANCE
+        })
 }
 
 /// Do two objects change how what is in them draws alike: with the same transparency and effects and,
@@ -1297,9 +1468,8 @@ fn same_state(a: &Node, b: &Node) -> bool {
 
 /// Are the parts of two steps ([`parts_of`]) as many, each in its place in the page within twice the
 /// tolerance, with the same transparency, fills and strokes, those that aren't type of one size, paths
-/// of one outline ([`same_shape`], within `pairs`), and images and symbol instances that show the same
-/// ([`same_shown`])? What type says and how it is set is compared
-/// by [`same_type`].
+/// of one outline ([`same_shape`], within `pairs`), and other objects that show the same
+/// ([`same_shown`])? What type says and how it is set is compared by [`same_type`].
 fn same_parts(a: &[Part], b: &[Part], pairs: &Cell<usize>) -> bool {
     let near = |x: Point, y: Point| (x.x - y.x).abs() <= 2.0 * PLACE_TOLERANCE && (x.y - y.y).abs() <= 2.0 * PLACE_TOLERANCE;
     let place = |a: Option<Point>, b: Option<Point>| match (a, b) {
@@ -1710,6 +1880,8 @@ fn keeps_order(laid: &[Drawn], order: &[usize], pairs: &Cell<usize>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use vectorcraft_doc::MeshPoint;
+
     use super::*;
 
     /// Records that aren't one: too short, another magic, an unknown spacing, key counts out of
@@ -2398,6 +2570,37 @@ mod tests {
         assert!(!same_run(&loop_, &split, &Cell::new(points - 1)));
     }
 
+    /// The points that two subpaths are compared by are counted before any is made: with room for one
+    /// fewer than the first needs, or for a curve that would need more than 10^19, none is made and nothing
+    /// is taken from the pairs. With room for the first alone, none of the second is made. A straight
+    /// segment takes two points, however long.
+    #[test]
+    fn the_points_of_a_run_count_before_any_is_made() {
+        let handled = |p: Point, h_in: Point, h_out: Point| craft_geom::Anchor { h_in, h_out, ..craft_geom::Anchor::corner(p) };
+        let curve = |by: f64| {
+            let (start, end) = (Point::ZERO, Point::new(100.0, 0.0));
+            SubPath::new(vec![handled(start, start, Point::new(0.0, by)), handled(end, Point::new(100.0, by), end)], false)
+        };
+        // What is left of `room`, whether they run alike, and how many points are made.
+        let run = |a: &SubPath, b: &SubPath, room: usize| {
+            let (left, before) = (Cell::new(room), RUN_POINTS.get());
+            let alike = same_run(a, b, &left);
+            (left.get(), alike, RUN_POINTS.get() - before)
+        };
+        let low = curve(60.0);
+        let (left, alike, made) = run(&low, &low, 10_000);
+        assert!(alike);
+        assert_eq!(10_000 - left, made);
+        let one = made / 2;
+        assert!(one > 2, "{one}");
+        assert_eq!(run(&low, &low, made), (0, true, made));
+        assert_eq!(run(&low, &low, made - 1), (one - 1, false, one));
+        assert_eq!(run(&low, &low, one - 1), (one - 1, false, 0));
+        assert_eq!(run(&curve(1e40), &low, 1_000_000), (1_000_000, false, 0));
+        let line = SubPath::polyline(&[Point::ZERO, Point::new(1e9, 0.0)], false);
+        assert_eq!(run(&line, &line, 4), (0, true, 4));
+    }
+
     /// In a blend with type, a step that shows another image, or the image turned round in its place,
     /// isn't the step laid out; nor is a symbol instance of another symbol or turned round.
     #[test]
@@ -2417,6 +2620,108 @@ mod tests {
             assert_eq!(drawn_alike(&[image("a", place)], &[image(name, xf)]), alike, "an image, {what}");
             assert_eq!(same_shown(&symbol("a", place), &symbol(name, xf)), alike, "a symbol, {what}");
         }
+    }
+
+    /// In a blend with type, a symbol instance that changes its symbol's art otherwise, or an image mask in
+    /// another color, isn't the one laid out.
+    #[test]
+    fn steps_of_a_blend_with_type_show_symbols_and_image_masks_in_the_same_colors() {
+        let color = |g: f32| Paint::solid(Color::rgb(1.0, g, 0.0));
+        let change = |fill: Option<Paint>| SymbolOverride { path: vec![0], fill, ..Default::default() };
+        let symbol = |changes: &[SymbolOverride]| {
+            let mut n = Node::new(NodeId(100), NodeKind::SymbolInstance { symbol: "a".into(), xf: kurbo::Affine::IDENTITY });
+            n.extras_mut().symbol_overrides = changes.to_vec();
+            n
+        };
+        let laid = change(Some(color(0.0)));
+        for (what, alike, drawn) in [
+            ("as laid out", true, vec![laid.clone()]),
+            ("in nearly the same color", true, vec![change(Some(color(0.01)))]),
+            ("without the change", false, vec![]),
+            ("changed twice", false, vec![laid.clone(), laid.clone()]),
+            ("another object", false, vec![SymbolOverride { path: vec![1], ..laid.clone() }]),
+            ("another fill", false, vec![change(Some(color(1.0)))]),
+            ("no fill", false, vec![change(Some(Paint::None))]),
+            ("the fill of the symbol", false, vec![change(None)]),
+            ("a stroke too", false, vec![SymbolOverride { stroke: Some(color(0.0)), ..laid.clone() }]),
+            ("faded", false, vec![SymbolOverride { opacity: Some(0.5), ..laid.clone() }]),
+            ("multiplied", false, vec![SymbolOverride { blend: Some(BlendMode::Multiply), ..laid.clone() }]),
+        ] {
+            let (laid, drawn) = (symbol(std::slice::from_ref(&laid)), symbol(&drawn));
+            assert_eq!(same_shown(&laid, &drawn), alike, "a symbol, {what}");
+            assert_eq!(same_shown(&drawn, &laid), alike, "a symbol laid out {what}");
+        }
+        let image = |colorize: Option<Paint>, overprints: bool, opaque: bool| {
+            let xf = kurbo::Affine::translate((1_000.0, 50.0));
+            let shown =
+                vectorcraft_doc::ImageObject { key: "a".into(), width: 20, height: 10, xf, link: None, placement: Default::default(), pixels: None };
+            let mut n = Node::new(NodeId(100), NodeKind::Image(Box::new(shown)));
+            n.extras_mut().colorize = colorize.map(Box::new);
+            n.extras_mut().colorize_overprint = overprints;
+            n.extras_mut().colorize_opaque = opaque;
+            n
+        };
+        let laid = image(Some(color(0.0)), false, false);
+        for (what, alike, drawn) in [
+            ("as laid out", true, image(Some(color(0.0)), false, false)),
+            ("another color", false, image(Some(color(1.0)), false, false)),
+            ("its own colors", false, image(None, false, false)),
+            ("overprinting", false, image(Some(color(0.0)), true, false)),
+            ("opaque", false, image(Some(color(0.0)), false, true)),
+        ] {
+            assert_eq!(drawn_alike(std::slice::from_ref(&laid), &[drawn]), alike, "an image, {what}");
+        }
+    }
+
+    /// In a blend with type, a gradient mesh with another color, bend or opacity and another page of a
+    /// placed file aren't the ones laid out, and neither is live art, whose drawing isn't compared.
+    #[test]
+    fn steps_of_a_blend_with_type_show_the_same_meshes_and_placed_pages() {
+        type Change = fn(&mut MeshPoint);
+        let mesh = |change: Change| {
+            let point = |i: u32| {
+                let at = Point::new(1_000.0 + 20.0 * f64::from(i % 2), 50.0 + 20.0 * f64::from(i / 2));
+                MeshPoint::new(at, Color::rgb(1.0, 0.0, 0.0), 1.0, [kurbo::Vec2::ZERO; 4])
+            };
+            let mut points: Vec<MeshPoint> = (0..4).map(point).collect();
+            change(&mut points[3]);
+            Node::new(NodeId(100), NodeKind::Mesh(GradientMesh { rows: 1, cols: 1, points }))
+        };
+        let changes: [(&str, bool, Change); 5] = [
+            ("as laid out", true, |_| {}),
+            ("close by", true, |p| p.p.x += 0.2),
+            ("another color", false, |p| p.color = Color::rgb(0.0, 0.0, 1.0)),
+            ("faded", false, |p| p.opacity = 0.5),
+            ("another bend", false, |p| p.handles[0] = kurbo::Vec2::new(-8.0, -8.0)),
+        ];
+        for (what, alike, change) in changes {
+            assert_eq!(same_shown(&mesh(|_| {}), &mesh(change)), alike, "a mesh, {what}");
+        }
+        let page = |page: u32, key: &str, xf: kurbo::Affine| {
+            let placed = vectorcraft_doc::PlacedDocument {
+                link: vectorcraft_doc::LinkInfo { page: Some(page), ..vectorcraft_doc::LinkInfo::new("placed.pdf") },
+                key: key.into(),
+                bounding: false,
+                page_box: Default::default(),
+                width: 20.0,
+                height: 10.0,
+                xf,
+                placement: Default::default(),
+            };
+            Node::new(NodeId(100), NodeKind::PlacedDocument(Box::new(placed)))
+        };
+        let round = kurbo::Affine::new([-1.0, 0.0, 0.0, -1.0, 20.0, 10.0]);
+        let laid = page(1, "a", kurbo::Affine::IDENTITY);
+        for (what, alike, drawn) in [
+            ("as laid out", true, page(1, "a", kurbo::Affine::IDENTITY)),
+            ("another page", false, page(2, "a", kurbo::Affine::IDENTITY)),
+            ("another file", false, page(1, "b", kurbo::Affine::IDENTITY)),
+            ("turned round", false, page(1, "a", round)),
+        ] {
+            assert_eq!(same_shown(&laid, &drawn), alike, "a placed page, {what}");
+        }
+        let blend = Node::new(NodeId(100), NodeKind::Blend { children: vec![words(1, "A"), words(2, "B")], spec: Default::default() });
+        assert!(!same_shown(&blend, &blend), "live art");
     }
 
     /// Comparing a subpath segment by segment with one in another place of the order counts each
@@ -2577,6 +2882,209 @@ mod tests {
             assert!(live_blend(&edit, &drawn, &record, &roles, &mut budget).is_none());
             assert_eq!((budget, blend_work()), (cost - 1, before), "{points} points: nothing is laid out");
         }
+    }
+
+    /// A linear gradient of `stops` stops from one color to nearly the other, freeform with as many points
+    /// and one line through them when `free`.
+    fn many_stops(stops: usize, from: f32, free: bool) -> Paint {
+        let color = |i: usize| Color::rgb(from, i as f32 / stops as f32, 0.5);
+        let stop = |i: usize| vectorcraft_color::GradientStop::new(i as f32 / stops as f32, color(i));
+        let kind = if free { vectorcraft_color::GradientKind::Freeform } else { vectorcraft_color::GradientKind::Linear };
+        let mut paint = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::new(kind, (0..stops).map(stop).collect()));
+        paint.freeform = free.then(|| vectorcraft_color::Freeform {
+            points: (0..stops).map(|i| vectorcraft_color::FreeformPoint::new(Point::new(i as f64, 0.0), color(i))).collect(),
+            lines: vec![(0..stops).collect()],
+            ..Default::default()
+        });
+        Paint::Gradient(Box::new(paint))
+    }
+
+    /// The gradients of characters and of the frame of type, freeform ones among them, and the width
+    /// profile of the frame's stroke count in every step of a blend with type, before any is laid out, and
+    /// as at least as many as a step holds.
+    #[test]
+    fn the_gradients_of_type_count_before_it_is_laid_out() {
+        type Change = fn(&mut TextObject);
+        let key = |id: u64, text: &str, change: Change| {
+            let mut t = TextObject::point(Point::ZERO, text, CharStyle::default());
+            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 50.0)) };
+            change(&mut t);
+            Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
+        };
+        fn frame(t: &mut TextObject, fill: Paint, points: usize) {
+            let mut look = vectorcraft_doc::Appearance::basic(fill, Paint::solid(Color::BLACK), 1.0);
+            let at = |i: usize| i as f64 / points as f64;
+            let profile = vectorcraft_doc::WidthProfile { points: (0..points).map(|i| (at(i), 0.5, at(i))).collect() };
+            look.stroke_mut().expect("a stroke").profile = Some(profile).filter(|p| !p.points.is_empty());
+            t.type_path_paint = Some(Box::new(look));
+        }
+        // The letters of `t` in runs of their own, painted by turns.
+        fn letters(t: &mut TextObject, paints: &[Paint]) {
+            let run = t.runs[0].clone();
+            let letter = |(i, c): (usize, char)| {
+                let mut r = run.clone();
+                r.text = c.into();
+                r.style.fill = paints[i % paints.len()].clone();
+                r
+            };
+            t.runs = run.text.chars().enumerate().map(letter).collect();
+        }
+        let plain = key(9, "Word", |_| {});
+        let work = |n: &Arc<Node>| object_work(n) - object_work(&plain);
+        let cases: [(&str, usize, [Change; 2]); 9] = [
+            ("the fill of the characters", 1_000, [|t| t.runs[0].style.fill = many_stops(1_000, 0.0, false), |_| {}]),
+            ("their stroke", 1_000, [|t| (t.runs[0].style.stroke, t.runs[0].style.stroke_width) = (many_stops(1_000, 0.0, false), 1.0), |_| {}]),
+            (
+                "the name of the swatch of their fill",
+                1_000,
+                [|t| t.runs[0].style.fill = Paint::Solid { color: Color::BLACK, swatch: Some("s".repeat(1_000)), tint: 1.0 }, |_| {}],
+            ),
+            (
+                "the name of their pattern",
+                1_000,
+                [|t| t.runs[0].style.fill = Paint::Pattern { pattern: "p".repeat(1_000), xf: kurbo::Affine::IDENTITY }, |_| {}],
+            ),
+            ("their freeform fill", 3_001, [|t| t.runs[0].style.fill = many_stops(1_000, 0.0, true), |_| {}]),
+            (
+                "two gradients of their own stops",
+                7,
+                [|t| t.runs[0].style.fill = many_stops(7, 0.0, false), |t| t.runs[0].style.fill = many_stops(9, 1.0, false)],
+            ),
+            (
+                "one letter of four against all",
+                300 + 3 * RUN_WORK,
+                [
+                    |t| letters(t, &[many_stops(300, 0.0, false), Paint::solid(Color::BLACK), Paint::None, Paint::None]),
+                    |t| t.runs[0].style.fill = many_stops(200, 1.0, false),
+                ],
+            ),
+            ("the fill of the frame", 1_000, [|t| frame(t, many_stops(1_000, 0.0, false), 0), |t| frame(t, Paint::None, 0)]),
+            ("the stroke of the frame", 1_000, [|t| frame(t, Paint::None, 1_000), |_| {}]),
+        ];
+        for (what, own, changes) in cases {
+            let [a, b] = [(1, changes[0]), (2, changes[1])].map(|(id, change)| key(id, "Word", change));
+            assert_eq!(work(&a), own, "{what}");
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(4), ..BlendSpec::default() };
+            for (a, b) in [(&a, &b), (&b, &a)] {
+                let counted = step_work(a, b);
+                for (i, n) in blend_expand(&[a.clone(), b.clone()], &spec).iter().enumerate() {
+                    assert!(object_work(n) <= counted, "{what}, object {i}: {} of {counted}", object_work(n));
+                }
+            }
+        }
+        // The two layouts of two keys and three steps, each step as the frame's 1,000 stops and the word.
+        let steps = two_keys().1.children().cloned().unwrap_or_default();
+        let filled = [1, 2].map(|id| key(id, "Word", |t| frame(t, many_stops(1_000, 0.0, false), 0)));
+        let cost = (10 * object_work(&filled[0])).div_ceil(OBJECT_WORK);
+        assert!(cost > 20, "{cost}");
+        assert_eq!([cost, cost - 1].map(|budget| blend_cost(&filled, &steps, budget)), [Some(cost), None]);
+    }
+
+    /// A blend with type and what the check can't compare, a gradient or a pattern of its characters, of
+    /// the frame of type or of what is beside it, an opacity mask or live art, never comes out as drawn: it
+    /// lays out nothing and takes nothing from the budget, which the blends after it need. With a gradient
+    /// that isn't drawn, of a stroke without a width or of characters that aren't there, it is compared.
+    #[test]
+    fn a_blend_of_type_that_cant_be_compared_takes_nothing_from_the_budget() {
+        fn text(n: &mut Node) -> &mut TextObject {
+            let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+            t
+        }
+        fn style(n: &mut Node) -> &mut CharStyle {
+            &mut text(n).runs[0].style
+        }
+        fn pattern() -> Paint {
+            Paint::Pattern { pattern: "p".into(), xf: kurbo::Affine::IDENTITY }
+        }
+        // The type `n` in a group with `other`.
+        fn beside(n: &mut Node, other: Node) {
+            *n = Node::group(n.id, vec![Arc::new(n.clone()), Arc::new(other)]);
+        }
+        fn square(fill: Paint) -> Node {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 5.0, 5.0));
+            Node::path(NodeId(900), path, vectorcraft_doc::Appearance::basic(fill, Paint::None, 0.0))
+        }
+        fn symbol(fill: Paint) -> Node {
+            let mut n = Node::new(NodeId(900), NodeKind::SymbolInstance { symbol: "a".into(), xf: kurbo::Affine::IDENTITY });
+            n.extras_mut().symbol_overrides = vec![SymbolOverride { fill: Some(fill), ..Default::default() }];
+            n
+        }
+        type Change = fn(&mut Node);
+        let cases: [(&str, bool, Change); 14] = [
+            ("in solid colors", true, |_| {}),
+            ("a gradient fill", false, |n| style(n).fill = many_stops(2, 0.0, false)),
+            ("a pattern fill", false, |n| style(n).fill = pattern()),
+            ("a gradient stroke", false, |n| (style(n).stroke, style(n).stroke_width) = (many_stops(2, 0.0, false), 1.0)),
+            ("a gradient stroke without a width", true, |n| (style(n).stroke, style(n).stroke_width) = (many_stops(2, 0.0, false), 0.0)),
+            ("a gradient in no characters", true, |n| {
+                let mut run = text(n).runs[0].clone();
+                run.text.clear();
+                run.style.fill = many_stops(2, 0.0, false);
+                text(n).runs.push(run);
+            }),
+            ("a gradient frame", false, |n| {
+                let t = text(n);
+                t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 50.0)) };
+                t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(many_stops(2, 0.0, false), Paint::None, 0.0)));
+            }),
+            ("a gradient square beside it", false, |n| beside(n, square(many_stops(2, 0.0, false)))),
+            ("a solid square beside it", true, |n| beside(n, square(Paint::solid(Color::BLACK)))),
+            ("a symbol in a gradient beside it", false, |n| beside(n, symbol(many_stops(2, 0.0, false)))),
+            ("a symbol in a solid color beside it", true, |n| beside(n, symbol(Paint::solid(Color::BLACK)))),
+            ("an image mask in a pattern beside it", false, |n| {
+                let xf = kurbo::Affine::IDENTITY;
+                let shown = vectorcraft_doc::ImageObject {
+                    key: "a".into(),
+                    width: 20,
+                    height: 10,
+                    xf,
+                    link: None,
+                    placement: Default::default(),
+                    pixels: None,
+                };
+                let mut image = Node::new(NodeId(900), NodeKind::Image(Box::new(shown)));
+                image.extras_mut().colorize = Some(Box::new(pattern()));
+                beside(n, image);
+            }),
+            ("a masked square beside it", false, |n| {
+                let mut masked = square(Paint::solid(Color::BLACK));
+                masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(square(Paint::solid(Color::WHITE)), true)));
+                beside(n, masked);
+            }),
+            ("a blend beside it", false, |n| {
+                let keys = [Paint::solid(Color::BLACK), Paint::solid(Color::WHITE)].map(|fill| Arc::new(square(fill)));
+                beside(n, Node::new(NodeId(900), NodeKind::Blend { children: keys.to_vec(), spec: Default::default() }));
+            }),
+        ];
+        for (what, compared, change) in cases {
+            let (mut edit, drawn, roles) = two_type_keys("Word");
+            for key in edit.children_mut().into_iter().flatten().filter(|c| holds_type(c)) {
+                change(Arc::make_mut(key));
+            }
+            let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+            let (mut budget, before) = (1_000, blend_work().0);
+            let live = live_blend(&edit, &drawn, &record, &roles, &mut budget).is_some();
+            assert_eq!((budget < 1_000, blend_work().0 > before), (compared, compared), "{what}");
+            assert!(!live || compared, "{what}");
+        }
+    }
+
+    /// The changes of a symbol instance to its symbol's art count in every step: each change, the way to
+    /// what it changes, and the stops of its paints and the names of their swatches.
+    #[test]
+    fn the_changes_of_symbol_instances_count() {
+        let instance = |id: u64, changes: Vec<SymbolOverride>| {
+            let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "a".into(), xf: kurbo::Affine::IDENTITY });
+            n.extras_mut().symbol_overrides = changes;
+            n
+        };
+        let change = SymbolOverride { path: vec![0, 1], fill: Some(many_stops(10, 0.0, false)), ..Default::default() };
+        let (a, b) = (instance(1, vec![change; 100]), instance(2, vec![]));
+        assert_eq!((object_work(&a), object_work(&b)), (MEMBER_WORK + 100 * 13, MEMBER_WORK));
+        assert_eq!((step_work(&a, &b), step_work(&b, &a)), (MEMBER_WORK + 1_300, MEMBER_WORK + 1_300));
+        let named = Paint::Solid { color: Color::BLACK, swatch: Some("s".repeat(5_000)), tint: 1.0 };
+        let named = instance(3, vec![SymbolOverride { stroke: Some(named), ..Default::default() }]);
+        assert_eq!(object_work(&named), MEMBER_WORK + 1 + 5_000);
     }
 
     /// An object of a blend without type counts as one however many anchors it has, twice.

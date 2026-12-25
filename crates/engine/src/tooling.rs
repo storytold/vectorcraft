@@ -19,6 +19,17 @@ pub(crate) struct FreeformPointPick {
     index: usize,
 }
 
+/// Where a color sampled from the screen goes ([`Session::tool_screen_sample`]).
+#[derive(Clone, Debug)]
+pub struct ScreenSample {
+    /// The params of `paint.sampleColor` besides the color, with the fill or stroke named.
+    params: Value,
+    /// The picked points of the gradient meshes that `params` names ([`Session::sampled_mesh_points`]).
+    points: Vec<(NodeId, usize)>,
+    /// The selected characters ([`Session::proxy_text_selection`]).
+    characters: Option<(NodeId, usize, usize, bool)>,
+}
+
 /// What a hover's lend decision holds for ([`Session::hover_tool_at`]).
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct HoverKey {
@@ -294,6 +305,7 @@ impl Session {
         }
         self.keep_tool_settings();
         self.tool = self.make_tool(id);
+        self.tool_pressed = false;
         self.clear_lent_selection_override();
         // A pick is armed for a stop after its tool is chosen (`note_stop_pick`).
         self.stop_pick = None;
@@ -631,6 +643,8 @@ impl Session {
             .and_then(|_| self.tool.options().get("meshPoints").cloned());
         self.keep_tool_settings();
         self.tool = lender;
+        // The lent tool took the press, if one is held.
+        self.tool_pressed = false;
         // Back with the Selection or Group Selection tool, a symbol part the lent Direct
         // Selection picked gives way to its instance, as choosing the tool does.
         self.select_whole_instance(self.tool.id());
@@ -895,7 +909,6 @@ impl Session {
             double_click_isolate: self.prefs.double_click_to_isolate,
             double_click_adds_anchor: self.prefs.double_click_adds_anchor_points,
             paintbrush_click_dot: self.prefs.paintbrush_click_draws_dot,
-            corner_tool_last_radius: self.prefs.corner_tool_uses_last_radius,
             select_behind: self.prefs.ctrl_click_selects_behind,
             behind_armed: self.behind_armed(),
             highlight_anchors: self.prefs.highlight_anchors_on_hover,
@@ -916,7 +929,6 @@ impl Session {
             alignment_guides: self.prefs.alignment_guides,
             anchor_path_labels: self.prefs.anchor_path_labels,
             measurement_labels: self.prefs.measurement_labels,
-            measure_curve_normals: self.prefs.measure_curve_normals,
             measure_curve_normal_divisions: self.prefs.measure_curve_normal_divisions,
             transform_tools_guides: self.prefs.transform_tools_guides,
             spacing_guides: self.prefs.spacing_guides,
@@ -971,6 +983,7 @@ impl Session {
                     self.lender = Some(tool);
                 } else {
                     self.tool = tool;
+                    self.tool_pressed = false;
                 }
                 let _ = self.cancel_interaction();
                 self.tool_panic = Some(EngineError::Internal { cmd: format!("tool `{id}`"), msg });
@@ -1429,6 +1442,9 @@ impl Session {
             PointerKind::Up | PointerKind::Move => self.pointer_held = false,
             PointerKind::DoubleClick | PointerKind::TripleClick => {}
         }
+        if matches!(ev.kind, PointerKind::Down | PointerKind::Up | PointerKind::Move) {
+            self.tool_pressed = false;
+        }
         // A press acts on the document without a dialog's live preview, as the edit it begins will.
         if ev.kind == PointerKind::Down {
             self.press_left_dialog_preview = self.leave_dialog_preview()?;
@@ -1482,6 +1498,9 @@ impl Session {
         // Refuse an unavailable drawing target before Circle accepts its first point and values.
         if self.tool.id() == vectorcraft_tools::circle::ID && !self.tool.busy() && ev.kind == PointerKind::Down {
             self.doc()?.target_parent()?;
+        }
+        if ev.kind == PointerKind::Down {
+            self.tool_pressed = true;
         }
         let mut acts = self.with_tool_cx(view, |t, cx| t.pointer(cx, ev));
         if !keep {
@@ -1635,6 +1654,67 @@ impl Session {
         self.apply_actions(acts)
     }
 
+    /// Would the press `ev` go to a tool that samples the screen when the press is let go outside
+    /// the app's window ([`Tool::samples_screen`])? False for a press on the Plane Switching Widget,
+    /// one lent to a selection tool, and one that waits for an edit or is refused during a script.
+    pub fn press_samples_screen(&mut self, ev: &PointerEvent, view: ViewInfo) -> bool {
+        ev.kind == PointerKind::Down
+            && self.active().is_some()
+            && self.tool.samples_screen()
+            && !self.script_running()
+            && !self.tool_edit_pending()
+            && self.held_input.is_empty()
+            && self.plane_widget_hit(ev.pos, view).is_none()
+            && !self.press_lends_tool(ev, view)
+    }
+
+    /// Where a color the active tool samples from the screen now goes ([`Tool::screen_sample`]):
+    /// the active fill or stroke, the picked gradient mesh points and the selected characters.
+    pub fn tool_screen_sample(&mut self, view: ViewInfo) -> Result<ScreenSample> {
+        let mut params = self.with_tool_cx(view, |t, cx| t.screen_sample(cx));
+        self.take_tool_panic()?;
+        if params.get("stroke").is_none() {
+            params["stroke"] = Value::Bool(!self.fill_active);
+        }
+        Ok(ScreenSample { points: self.sampled_mesh_points(&params), characters: self.proxy_text_selection(), params })
+    }
+
+    /// The params of `paint.sampleColor`, besides the color, that give a color to `target`. None
+    /// when the mesh points or characters it was meant for are no longer the picked ones, since the
+    /// color would then go to other points, or to whole objects. The selection is named while the
+    /// active tool paints with the color itself ([`Self::tool_paints`]), so that the color still
+    /// goes to the selection.
+    pub fn screen_sample_params(&self, target: &ScreenSample) -> Option<Value> {
+        let ScreenSample { params, points, characters } = target;
+        if self.sampled_mesh_points(params) != *points || (characters.is_some() && self.proxy_text_selection() != *characters) {
+            return None;
+        }
+        let mut params = params.clone();
+        let selected = self.active().map(|st| st.selection.objects.as_slice()).unwrap_or_default();
+        if params.get("ids").is_none() && !selected.is_empty() && self.tool_paints(params["stroke"] == true) {
+            params["ids"] = selected.iter().map(|id| id.0).collect();
+        }
+        Some(params)
+    }
+
+    /// The active tool's picked points of the gradient meshes in the `ids` of `params`, in order.
+    /// Empty without `ids`, and when one of the meshes has no point picked, is locked or is no
+    /// longer selected: a tool keeps the picks of a mesh that was deselected.
+    fn sampled_mesh_points(&self, params: &Value) -> Vec<(NodeId, usize)> {
+        let ids: Vec<_> = params.get("ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).map(NodeId).collect();
+        let takes_color = self.active().is_some_and(|st| {
+            let editable = st.doc.editable();
+            ids.iter().all(|id| st.selection.contains(*id) && editable(*id))
+        });
+        if !takes_color {
+            return vec![];
+        }
+        let picked = crate::cmd::picked_mesh_points_of(self, &ids).unwrap_or_default();
+        let mut points: Vec<_> = picked.into_iter().flat_map(|(id, points)| points.into_iter().map(move |i| (id, i))).collect();
+        points.sort_unstable();
+        points
+    }
+
     /// Does the active tool want [`Session::tool_tick`]s now?
     pub fn tool_wants_ticks(&self) -> bool {
         self.tool.wants_ticks()
@@ -1656,6 +1736,12 @@ impl Session {
     /// ([`vectorcraft_tools::Tool::reads_wheel`])? False with no document open.
     pub fn tool_reads_wheel(&mut self, view: ViewInfo) -> bool {
         self.with_tool_cx(view, |t, cx| t.reads_wheel(cx))
+    }
+
+    /// Does a stroke the active tool draws now take a pen's pressure, tilt, bearing, rotation or
+    /// finger wheel ([`vectorcraft_tools::Tool::reads_pen`])? False with no document open.
+    pub fn tool_reads_pen(&self) -> bool {
+        self.active.is_some() && self.tool.reads_pen()
     }
 
     /// Is the active tool waiting for work it runs on another thread ([`Tool::waiting`]), is input
@@ -2030,6 +2116,23 @@ impl Session {
     /// Dimension tool after its first point).
     pub fn pointer_held(&self) -> bool {
         self.pointer_held
+    }
+
+    /// Does the active tool, or the tool it lends for the press, hold the press the pointer holds:
+    /// did it take that press, and is the press not over ([`Self::forget_tool_press`])? Some tools
+    /// take a press before they are busy: the Dimension tool until its first point is picked, and
+    /// the Rotate tool until its drag begins. A tool chosen or started afresh during the press (by a
+    /// document switch, a script or a pick) holds none, and neither does the tool a Cmd press lent
+    /// from once it is given back during the press, though it may be busy between its own clicks.
+    pub fn tool_holds_press(&self) -> bool {
+        self.pointer_held && self.tool_pressed
+    }
+
+    /// The press the active tool took is over with the button still down: the app passes on no drag
+    /// of it. A color pick acts when the button goes down, and Escape on the canvas ends a press
+    /// ([`Self::tool_holds_press`]).
+    pub fn forget_tool_press(&mut self) {
+        self.tool_pressed = false;
     }
 
     /// Whether a tool gesture is holding a dialog's preview until its edit ends.
@@ -2804,18 +2907,23 @@ impl Session {
         }
     }
 
+    /// Whether the Corner Tool is active with its option Use Last Corner Radius on.
+    pub fn corner_tool_uses_last_radius(&self) -> bool {
+        use vectorcraft_tools::addons::corner_tool::{ID, USE_LAST_RADIUS};
+        self.tool.id() == ID && self.tool.options()[USE_LAST_RADIUS] == true
+    }
+
     /// Before the press or double-click `ev`, give the tool the release that never came of the drag
     /// it has open, when it is a selection tool, which then takes `ev` on the moved art, or when it
     /// does not see `ev` because Cmd lends another tool for it. The Corner Tool gets it too with
-    /// General › Corner Tool Uses Last Corner Radius on, so that `ev` cuts with the radius that drag
-    /// left. Any other tool takes `ev` with its drag open.
+    /// its option Use Last Corner Radius on, so that `ev` cuts with the radius that drag left. Any
+    /// other tool takes `ev` with its drag open.
     fn end_lost_drag(&mut self, ev: &PointerEvent, view: ViewInfo) -> Result<Vec<UiRequest>> {
         let presses = matches!(ev.kind, PointerKind::Down | PointerKind::DoubleClick | PointerKind::TripleClick);
         if !presses || self.open_press_drag().is_none() {
             return Ok(vec![]);
         }
-        let leaves_radius = self.prefs.corner_tool_uses_last_radius && self.tool.id() == vectorcraft_tools::addons::corner_tool::ID;
-        if leaves_radius || vectorcraft_tools::catalog::is_selection_tool(self.tool.id()) || self.press_lends_tool(ev, view) {
+        if self.corner_tool_uses_last_radius() || vectorcraft_tools::catalog::is_selection_tool(self.tool.id()) || self.press_lends_tool(ev, view) {
             return self.release_lost_press(view);
         }
         Ok(vec![])

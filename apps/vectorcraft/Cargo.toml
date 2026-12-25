@@ -32,8 +32,9 @@ serde_json = { workspace = true }
 log = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# The system clipboard with every format Copy offers and Paste reads (src/clipboard.rs).
-craft = { workspace = true, features = ["platform-clipboard-system"] }
+# The system clipboard with every format Copy offers and Paste reads (src/clipboard.rs), and the ArtCraft
+# account service with the Craft apps' shared sign-in (src/host_services.rs).
+craft = { workspace = true, features = ["artcraft-account", "artcraft-ui", "platform-clipboard-system", "suite-account"] }
 image = { workspace = true }
 # The window's monitors, size and position (the same winit eframe runs on).
 winit = { version = "0.30", default-features = false }
@@ -77,13 +78,19 @@ windows = { version = "0.62", features = ["Win32_Devices_Display", "Win32_Founda
 # The renderer's worker count follows those cores (src/windows_cores.rs).
 vectorcraft-render = { workspace = true }
 
+# `tablet-wintab`: a pen's pressure, tilt, rotation, wheel and eraser end where the tablet driver has
+# Windows Ink turned off (src/windows_tablet.rs). It loads the driver's own `Wintab32.dll` at run time.
+[target.'cfg(all(windows, not(target_vendor = "win7")))'.dependencies]
+craft = { workspace = true, features = ["tablet-wintab"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 # NSPasteboard: the pasteboard's change count, checked around a paste of a picture beside its
 # address (src/clipboard.rs).
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "objc2-quartz-core", "NSApplication", "NSCursor", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSButton", "NSColor", "NSColorSpace", "NSControl", "NSEvent", "NSPasteboard", "NSPopUpButton", "NSResponder", "NSSavePanel", "NSScreen", "NSTextField", "NSView", "NSWindow"] }
-# Files opened from Finder and the Dock (src/open_documents.rs); it already comes with winit.
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSData", "NSGeometry", "NSNotification", "NSOperation", "NSProcessInfo", "NSString", "NSURL"] }
+# Files opened from Finder and the Dock (src/open_documents.rs) and Apple events (src/mac_apple_events.rs,
+# whose descriptor types come from objc2-core-services, already in the build); it already comes with winit.
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-services", "NSAppleEventDescriptor", "NSAppleEventManager", "NSArray", "NSData", "NSGeometry", "NSNotification", "NSOperation", "NSProcessInfo", "NSScriptSuiteRegistry", "NSString", "NSURL"] }
 block2 = "0.6"
 # The window's AppKit view, to centre its buttons on the app bar (src/mac_window.rs). MIT OR
 # Apache-2.0 OR Zlib, already in the build through eframe and winit.
@@ -156,7 +163,7 @@ getrandom = { version = "0.4", features = ["std", "sys_rng"] }
 krilla = { workspace = true, features = ["simple-text"] }
 toml = "1"
 vectorcraft-affinity = { workspace = true, features = ["synth"] }
-vectorcraft-doc = { workspace = true, features = ["locked-artboard-count", "spine-count", "swatch-scans", "symbol-read-count", "visual-box-count"] }
+vectorcraft-doc = { workspace = true, features = ["image-room", "locked-artboard-count", "spine-count", "swatch-scans", "symbol-read-count", "visual-box-count"] }
 # `default` is the feature Cargo turns on for a crate that is itself selected.
 vectorcraft-engine = { workspace = true, features = ["default"] }
 vectorcraft-eps = { workspace = true, features = ["work-count"] }

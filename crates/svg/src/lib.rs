@@ -67,7 +67,9 @@
 //! * `<mask>` imports as a luminance opacity mask; a mask we exported keeps its options and art
 //!   (its `data-vectorcraft-mask="noclip invert"` lists the options that differ from clipping and
 //!   not inverted). A mask's filter that only makes its art white (how cairo writes a group's opacity)
-//!   becomes white art. Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
+//!   becomes white art. A group our export marked as a knockout group is one again, without the
+//!   groups that draw its elements through masks (`knockout` in the same attribute), unless another
+//!   app changed the file. Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
 //! * Filters that are a Gaussian blur, a drop shadow (`feDropShadow` or the usual chains of offset,
 //!   blur, flood or colour matrix, composite and merge), a glow or a feather (as we export them)
 //!   become those live effects; other filters are ignored (reported as warnings).
@@ -120,7 +122,7 @@ pub mod source;
 
 const EXPLICIT_ID: &str = "data-vc-explicit-id";
 
-pub use css::{CssOptions, CssRule, CssSheet, CssUnits, css_rules};
+pub use css::{CssOptions, CssRule, CssSheet, CssUnits, css_rules, css_rules_with};
 pub use path_data::parse_svg_path;
 
 use serde::{Deserialize, Serialize};
@@ -290,6 +292,12 @@ pub struct ExportOptions {
     /// it (the engine's `artboard`/`range`/`useArtboards` params), so it is not deserialized.
     #[serde(skip)]
     pub artboard: Option<usize>,
+    /// The bounds of all art for a file without an artboard, as the caller measures what the art
+    /// draws. `None` measures the art by its paths and plain strokes ([`Document::art_bounds`]),
+    /// without brush art or effects written as filters. Callers set it with `artboard`, so it is not
+    /// deserialized either.
+    #[serde(skip)]
+    pub art_bounds: Option<craft_geom::Rect>,
     /// The file is the one artboard `artboard` names, exported on its own (Export As with Use
     /// Artboards, Export for Screens, Asset Export, an `artboard`/`range` param): its `<title>` is
     /// the artboard's name, else (unnamed) the document's title (#3544). Off, the file stands for
@@ -342,10 +350,13 @@ pub struct ExportOptions {
     /// its licence allows (whole where it forbids subsetting, left out where it forbids
     /// embedding). Not with outlined text or the Tiny profile. Type in a font only the document
     /// carries is written as outlines, with a warning, unless the font is embedded here with every
-    /// glyph the type uses.
+    /// glyph the type uses. Bidirectional type that needs the kerning, ligatures or joined, mirrored
+    /// or placed glyphs a subset leaves out, or that uses a font left out of the file, is written as
+    /// outlines, with a warning, too.
     pub embed_fonts: bool,
     /// Whether a font [`Self::embed_fonts`] can only embed whole may be: one it refuses is left out
-    /// with a warning. `None` embeds them all. Callers set it, so it is not deserialized.
+    /// with a warning, and bidirectional type, or type in a font only the document carries, that uses
+    /// it is written as outlines. `None` embeds them all. Callers set it, so it is not deserialized.
     #[serde(skip)]
     pub may_embed_whole: Option<WholeFontCheck>,
     /// Include Variable Data: write the document's text variables, its data sets and the object
@@ -359,6 +370,7 @@ impl Default for ExportOptions {
         Self {
             editor_markers: false,
             artboard: Some(0),
+            art_bounds: None,
             artboard_title: false,
             styling: Styling::PresentationAttributes,
             decimals: 3,

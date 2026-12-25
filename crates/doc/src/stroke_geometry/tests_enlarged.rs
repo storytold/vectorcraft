@@ -6,7 +6,8 @@ use kurbo::{Affine, BezPath, Point, Rect, Shape};
 use vectorcraft_color::gradient::Ramp;
 use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint};
 
-use super::{EnlargedStroke, enlarged_for_writer, line_outline, with_trim_inner_lobes};
+use super::expand::expand_lobes;
+use super::{EnlargedStroke, OUTLINE_TOL, enlarged_for_writer, line_outline, with_enlarged_lobe_cutoff, with_trim_inner_lobes};
 use crate::{Dash, StrokeLayer};
 
 fn black(width: f64) -> StrokeLayer {
@@ -217,4 +218,38 @@ fn an_enlarged_stroke_trims_only_the_turns_trimmed_at_its_own_size() {
     assert!(!paints(4.0, -4.0), "the lobe of the tight arc is trimmed");
     assert!(paints(200.6, -0.6), "that of the wide arc stays");
     assert!(paints(200.6, 0.6) && paints(199.4, 0.6), "and leaves no hole in the stroke");
+}
+
+/// The canvas outlines a stroke that is shown enlarged at its own size, at a fine tolerance. A lobe
+/// too short to trim is painted there as it is with trimming off.
+#[test]
+fn a_finely_outlined_stroke_paints_the_lobes_too_short_to_trim() {
+    // The inner side runs backward by 0.0035 along each quarter turn.
+    let (path, st) = (arc(5e-5), black(0.0075));
+    let outline = |trim: bool| with_trim_inner_lobes(trim, || line_outline(&path, &st, st.width, 1e-4));
+    let (swept, trimmed) = (outline(false), outline(true));
+    for (x, y) in [(14.0, 14.0), (30.0, 30.0), (-30.0, -30.0), (14.0, -14.0)] {
+        assert_ne!(trimmed.winding(Point::new(5e-5 * x, 5e-5 * y)), 0, "({x}, {y}) is painted");
+    }
+    assert_eq!(trimmed.elements(), swept.elements());
+}
+
+/// The tolerance a stroke is outlined at and the size it is enlarged to do not change which lobes
+/// are trimmed, also for one about as long as the cutoff.
+#[test]
+fn lobes_near_the_cutoff_are_decided_alike_at_every_tolerance_and_size() {
+    // A hairpin that turns by half a circle around a point: the inner side of a stroke with half
+    // width h runs backward by 3.14 h, or by 2.83 h when it is measured in two steps.
+    let hairpin = "M0 0 C1 0 1 .00001 0 .00001";
+    // A curve that turns by a right angle next to a handle almost on its start: 1.55 h.
+    let hook = "M0 0 C.000005 0 0 .05 0 .1";
+    for (svg, half, lobe) in [(hairpin, 0.0033, false), (hairpin, 0.004, true), (hook, 0.0067, true)] {
+        let path = BezPath::from_svg(svg).unwrap();
+        let style = |scale: f64| kurbo::Stroke::new(2.0 * half * scale);
+        for tol in [OUTLINE_TOL, 1e-4] {
+            assert_eq!(expand_lobes(&path, &style(1.0), tol, true).1, lobe, "{svg}, half width {half} at {tol}");
+        }
+        let enlarged = with_enlarged_lobe_cutoff(1000.0, || expand_lobes(&(Affine::scale(1000.0) * &path), &style(1000.0), OUTLINE_TOL, true).1);
+        assert_eq!(enlarged, lobe, "{svg}, half width {half}, enlarged");
+    }
 }

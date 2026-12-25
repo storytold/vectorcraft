@@ -23,7 +23,7 @@ use craft::behavior::placement::Placement;
 use craft::behavior::{Axis, DockSide, IconId};
 use craft::color_ui::ui::ColorPanel;
 use craft::ui::buttons::IconButton;
-use craft::ui::contract::{Bind, BodyCx, PlainData, Props as _, Show as _, SizeLimits, Tracked};
+use craft::ui::contract::{Bind, BodyCx, Pad, PlainData, Props as _, Show as _, SizeLimits, Tracked};
 use craft::ui::docking::{
     ColumnCards, DockCommands, DockConfig, DockEvent, DockGrid, DockHeights, DockPanels, DockScene, DockSizes, DockTo, DragUnit, FloatSpace, GroupAt,
     GroupDrag, HeaderPlace, HidePanels, PanelDrag, PanelKey, PanelSpec, PanelSpecs, actions as command_actions, move_actions, request_actions,
@@ -1642,9 +1642,10 @@ pub(crate) fn floating_size(panel: &str) -> egui::Vec2 {
         // Tall enough to show its asset list and, in the lower half it gives them, the export settings of a 3D asset
         // above the Export button. A shorter dock area caps the window at its height.
         crate::panels::asset_export::ID => egui::vec2(320.0, 600.0),
-        // Tall enough to show an extruded object's Object page, whose sliders sit under their labels at this width, down
-        // to the Export 3D Object button. A shorter dock area caps the window at its height, and the panel scrolls.
-        crate::panels::three_d::ID => egui::vec2(260.0, 900.0),
+        // Wide enough for the Lighting page's sliders to stand on their labels' lines, and tall enough to show an extruded
+        // object's Object page, whose longer sliders sit under their labels at this width, down to the Export 3D Object
+        // button. A shorter dock area caps the window at its height, and the panel scrolls.
+        crate::panels::three_d::ID => egui::vec2(310.0, 900.0),
         _ => egui::vec2(260.0, 360.0),
     }
 }
@@ -1798,6 +1799,8 @@ impl PanelSpecs<String> for Specs {
         };
         let spec =
             if browser { spec.heights(DockHeights::new(GLYPHS_DEFAULT_HEIGHT).compact(GLYPHS_MIN_HEIGHT).fill(GLYPHS_DEFAULT_HEIGHT)) } else { spec };
+        // The Fonts panel pads its own parts and draws its rules to the group's edges.
+        let spec = if panel == crate::panels::FONTS_ID { spec.body_pad(Pad::None) } else { spec };
         let spec = if panel == "color" { spec.flyout_growth(self.color_growth) } else { spec };
         let spec = match self.float_sizes.iter().find(|(floated, _)| floated == panel) {
             Some((_, [width, height])) => spec.float_size(egui::vec2(*width, *height)),
@@ -2017,6 +2020,7 @@ impl DockPanels<String> for Panels<'_> {
             matches!(at, GroupAt::Show(_)) && ui.ctx().viewport_id() != egui::ViewportId::ROOT && !craft::ui::runtime::measure::active(ui.ctx());
         if native {
             crate::shortcuts::leave_to_labels(self.app, ui.ctx());
+            crate::panels::layers::end_on_press(self.app, ui.ctx());
         }
         let height = crate::caught::rail_part(self.app, ui, &owner.panel(), at, |app, ui| crate::toolbar::rail_view(app, ui, owner, at, cx));
         if native {
@@ -2178,8 +2182,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
         .flyout_pointer_keeps_focus(true);
     // Beside block tabs an icon column marks its open panel with the tab's faint fill. Contrast: High marks it as it
     // does every other icon button that is on.
-    if theme::high_contrast(&app.session.prefs) {
-        config = config.rail_active_look(theme::active_look(&app.session.prefs));
+    if theme::high_contrast(&app.session.prefs, Some(&ctx)) {
+        config = config.rail_active_look(theme::active_look(&app.session.prefs, Some(&ctx)));
     }
     let output = {
         let mut panels = Panels { app: &mut *app, ctx: ctx.clone() };

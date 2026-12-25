@@ -2,14 +2,14 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use craft_geom::kurbo::PathEl;
-use vectorcraft_doc::{InlinePlacement, MaskId, OpacityMask};
+use vectorcraft_doc::{InlinePlacement, Knockout, MaskId, OpacityMask};
 
 use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
 use super::paint::{StrokePlan, has_raster, pixel_gradient};
 use super::text::OUTLINE_TOLERANCE;
 use super::{
-    Affine, AppearanceItem, BezPath, BlendMode, Document, FillRule, FilterContext, HashMap, ImageTag, Node, NodeKind, Paint, PathData, Props, Rect,
-    StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, blend_css, css, fmt_num, stroke,
+    Affine, AppearanceItem, BezPath, BlendMode, Document, FillRule, FilterContext, HashMap, ImageTag, KnockoutMark, Node, NodeKind, Paint, PathData,
+    Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, blend_css, css, fmt_num, stroke,
 };
 
 #[cfg(test)]
@@ -526,8 +526,11 @@ const MAX_REACH_DEPTH: u32 = 64;
 /// canvas and PDF take it) rather than from linearised ones.
 pub(super) const MASK: &str = "maskUnits=\"userSpaceOnUse\" color-interpolation=\"sRGB\"";
 
-/// Attribute of an exported opacity mask listing its options that differ from the defaults
-/// (clipping, not inverted): `noclip`, `invert`.
+/// Attribute of an exported mask listing the options of an opacity mask that differ from the
+/// defaults (clipping, not inverted): `noclip`, `invert`. `knockout` marks a mask that hides one or
+/// more elements of a knockout group below the elements above them. Import leaves it out of a group
+/// marked with [`super::KNOCKOUT`], unless another app changed the file
+/// ([`super::knockouts_intact`]).
 pub(crate) const MASK_FLAGS: &str = "data-vectorcraft-mask";
 
 /// Attribute of an exported group in which art blends with the art below the group, as on the
@@ -1069,7 +1072,7 @@ impl Writer<'_> {
         let masks = MaskLog::masks(self, of, |w| vec![Some(if is_shared { w.shared_mask_def(m, &region) } else { w.mask_def(m, &region) })]);
         let mid = masks.ids.first().and_then(Option::as_deref).unwrap_or_default();
         let blend = self.attrs(&blend);
-        let mixes = self.mixes(n);
+        let mixes = self.wrapper_mixes(n);
         self.line(&format!("<g mask=\"url(#{mid})\"{mixes}{blend}>"));
         self.depth += 1;
         self.spanning_rect(&bare, &region);
@@ -1416,13 +1419,20 @@ impl Writer<'_> {
         Some(own + inner)
     }
 
-    /// The [`MIXES`] attribute of the element of `n`, when SVG isolates it and the canvas doesn't.
+    /// The [`MIXES`] attribute of the element of `n`, when SVG isolates it and the canvas doesn't. A
+    /// knockout group has its own mark ([`KnockoutMark`]) or comes back isolated.
     pub(super) fn mixes(&self, n: &Node) -> &'static str {
+        if n.knocks_out(self.knockout) { "" } else { self.wrapper_mixes(n) }
+    }
+
+    /// The [`MIXES`] attribute of the groups around the element of `n` that hold its mask and its
+    /// effects, when SVG isolates them and the canvas doesn't.
+    pub(super) fn wrapper_mixes(&self, n: &Node) -> &'static str {
         let clips = matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. });
         let masked = n.extras().mask.as_deref().is_some_and(|m| !m.disabled);
         let is_isolated = clips || masked || n.opacity < 1.0 || n.blend != BlendMode::Normal || has_raster(&n.appearance.effects);
         // SVG Tiny has no blend modes.
-        if is_isolated && !n.isolate && !n.knocks_out(self.knockout) && !self.tiny() && n.blends_through() { MIXES_ATTR } else { "" }
+        if is_isolated && !n.isolate && !self.tiny() && n.blends_through() { MIXES_ATTR } else { "" }
     }
 
     /// Props of a group (or layer): a knockout group is isolated, a hidden one not displayed.
@@ -1437,9 +1447,15 @@ impl Writer<'_> {
     /// The children of group `n`, as the elements of a knockout group when it is one.
     fn group_children(&mut self, n: &Node, children: &[std::sync::Arc<Node>]) {
         let knockout = n.knocks_out(self.knockout);
-        let enclosing = std::mem::replace(&mut self.knockout, knockout);
+        // A filled clipping path paints first in the clipped group, where import would take its
+        // fill for one more element.
+        let restores = !matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. })
+            || n.children().and_then(|c| c.first()).is_none_or(|clip| clip.clip_paint().fill.is_none());
+        let unrestored = n.knockout == Knockout::Neutral && !self.knockout_restores;
+        let enclosing = (self.knockout, self.knockout_restores, self.knockout_unrestored, self.knockout_isolates);
+        (self.knockout, self.knockout_restores, self.knockout_unrestored, self.knockout_isolates) = (knockout, restores, unrestored, n.isolate);
         self.children(children);
-        self.knockout = enclosing;
+        (self.knockout, self.knockout_restores, self.knockout_unrestored, self.knockout_isolates) = enclosing;
     }
 
     /// Children of the group being written. SVG has no knockout groups: in one, the elements below
@@ -1462,6 +1478,7 @@ impl Writer<'_> {
         let elements = Node::knockout_elements(children);
         let mut hidden = self.kept_hidden(children);
         if !elements.is_empty() && elements.iter().all(|c| c.knockout_outline().is_some()) {
+            self.knockout_restores = false;
             let pieces: Vec<&Node> = elements.iter().map(|c| &***c).collect();
             if vectorcraft_effects::warp_pieces_translucent(self.doc, &pieces) {
                 return self.warp_pieces(&elements, hidden);
@@ -1472,15 +1489,27 @@ impl Writer<'_> {
         // Blending in an element doesn't reach the elements below it: one drawn over them without
         // a mask is a group of its own when something in it can blend.
         let blends = all.get(1..).is_some_and(|above| self.holds_blend(above));
+        let min_extent = 2.0 * 10_f64.powi(-i32::from(self.decimals));
+        self.knockout_restores = self.knockout_restores && !all.is_empty() && all.iter().all(|c| knockout_import(self, c, min_extent).0);
+        // Import puts what a marked page group holds in one layer. Without masks or isolated groups
+        // around them, the layers of an unmarked one come back as they are.
+        let page_layers = self.layer_nest == 0 && all.iter().any(|c| c.is_layer());
+        // So does a group that knocks out only because an unmarked group around it does.
+        let plain = (page_layers || self.knockout_unrestored) && !blends;
         // Drawing an element that paints as its knockout shape over those below knocks out as
         // much as the shape does.
         if all.iter().skip(1).all(|c| knockout_opacity(c).is_none()) {
+            self.knockout_restores &= !plain;
+            self.mark_knockout();
             return self.plain_elements(&elements, hidden, blends);
         }
         let Some(plan) = self.knockout_plan(&all) else {
             self.warn(KNOCKOUT_SIZE);
+            self.knockout_restores = false;
             return self.plain_elements(&elements, hidden, false);
         };
+        self.knockout_restores &= !plain || !plan.below.is_empty() || plan.own.iter().any(Option::is_some);
+        self.mark_knockout();
         // The elements are written first, in paint order, so that each shape copies an element
         // with the symbol art count the element itself was written with
         // (`Self::symbol_nodes`): an instance left out of an element is left out of its shape.
@@ -1549,6 +1578,17 @@ impl Writer<'_> {
         self.hidden_up_to(&mut hidden, elements.len());
     }
 
+    /// Marks the group being written with [`super::KNOCKOUT`] when import can restore its knockout
+    /// from its elements. Its start tag is the last thing written.
+    fn mark_knockout(&mut self) {
+        let tag = self.body.trim_end();
+        if self.knockout_restores && tag.ends_with('>') {
+            let at = tag.len() - 1;
+            self.body.insert_str(at, &KnockoutMark::Group { isolate: self.knockout_isolates }.attr());
+            self.marked_knockouts = true;
+        }
+    }
+
     /// The hidden members of a knockout group made of `children` that the options keep, bottom
     /// first, each with the number of the group's elements ([`Node::knockout_elements`]) below it.
     fn kept_hidden<'n>(&self, children: &'n [std::sync::Arc<Node>]) -> VecDeque<(usize, &'n Node)> {
@@ -1593,7 +1633,8 @@ impl Writer<'_> {
             return self.node(c);
         }
         let a = self.attrs(&vec![("isolation", "isolate".into())]);
-        self.line(&format!("<g{a}>"));
+        let data = if self.knockout_restores { KnockoutMark::Element.attr() } else { String::new() };
+        self.line(&format!("<g{a}{data}>"));
         self.depth += 1;
         self.node(c);
         self.depth -= 1;
@@ -1814,7 +1855,8 @@ impl Writer<'_> {
     fn knockout_mask(&mut self, mask: &KnockoutMask, shapes: &[Option<String>], region: &str) -> String {
         let filters: Vec<String> = mask.groups.iter().map(|(opacity, _)| self.knockout_filter(region, *opacity)).collect();
         let mid = self.fresh_id("knockout");
-        self.def(1, &format!("<mask id=\"{mid}\" {MASK} {region}>"));
+        let data = if self.knockout_restores { format!(" {MASK_FLAGS}=\"knockout\"") } else { String::new() };
+        self.def(1, &format!("<mask id=\"{mid}\" {MASK} {region}{data}>"));
         self.def(2, &format!("<rect {region} fill=\"white\"/>"));
         for ((_, group), filter) in mask.groups.iter().zip(filters) {
             self.def(2, &format!("<g filter=\"url(#{filter})\">"));
@@ -1951,8 +1993,10 @@ impl Writer<'_> {
                 let (background, fill, stroke) = (paint.background.map(Arc::new), paint.fill.map(Arc::new), paint.stroke.map(Arc::new));
                 let mut shared = self.shared_masks_of([&background, &fill, &stroke].into_iter().flatten());
                 let wrapped = background.is_some() || stroke.is_some();
+                let mut wrapper = None;
                 if wrapped {
                     self.line(&format!("<g{id}{a}>"));
+                    wrapper = self.body.trim_end().len().checked_sub(1);
                     self.depth += 1;
                     if let Some(background) = &background {
                         // A synthetic background can wrap several pieces with the same source
@@ -1981,7 +2025,14 @@ impl Writer<'_> {
                 if let Some(fill) = &fill {
                     self.clip_part(fill, &mut shared);
                 }
+                let start = self.body.trim_end().len().saturating_sub(1);
                 self.group_children(n, rest);
+                // The wrapper carries the isolation of the knockout group: mark that it is export's.
+                if let Some(at) = wrapper
+                    && self.body.get(start..).is_some_and(|art| art.starts_with(&KnockoutMark::Group { isolate: false }.attr()))
+                {
+                    self.body.insert_str(at, &KnockoutMark::Clip.attr());
+                }
                 self.depth -= 1;
                 self.line("</g>");
                 if let Some(stroke) = &stroke {
@@ -2056,7 +2107,9 @@ impl Writer<'_> {
                     props.push(("image-rendering", "pixelated".into()));
                 }
                 let a = self.attrs(&props);
-                let Some(ImageTag { name, size, aspect, href }) = self.placed_image_tag(im) else { return };
+                // A CMYK document draws every image's inks through its own profile.
+                let embedded = n.extras().embedded_profile && self.doc.color_mode != vectorcraft_doc::ColorMode::Cmyk;
+                let Some(ImageTag { name, size, aspect, href }) = self.placed_image_tag(im, embedded) else { return };
                 self.line(&format!("<{name}{id}{size} transform=\"{m}\"{aspect}{a} xlink:href=\"{href}\"/>"));
             }
             NodeKind::SymbolInstance { symbol, xf } => {
@@ -2309,6 +2362,107 @@ pub(super) fn doc_path(paths: &[&PathData]) -> BezPath {
         bp.extend(p.to_bezpath());
     }
     bp
+}
+
+fn painted_item(i: &AppearanceItem) -> bool {
+    i.visible() && !i.paint().is_none() && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
+}
+
+/// Paint that imports without rasterization or a generated opacity mask.
+fn knockout_item(i: &AppearanceItem) -> bool {
+    pixel_gradient(i.paint(), i.is_fill()).is_none()
+        && !matches!(i.paint(), Paint::Gradient(g) if g.contour().is_some())
+        && match i {
+            AppearanceItem::Fill(_) => true,
+            AppearanceItem::Stroke(s) => {
+                s.brush.is_none()
+                    && matches!(s.align, StrokeAlign::Center | StrokeAlign::Inside)
+                    && s.start_arrow.is_none()
+                    && s.end_arrow.is_none()
+                    && s.path_gradient().is_none()
+            }
+        }
+}
+
+/// Whether the element can recover its knockout shape, and whether it is certain to import as an
+/// object. Compute both together so that nested groups need only one walk of their art.
+fn knockout_import(w: &Writer, n: &Node, min_extent: f64) -> (bool, bool) {
+    // Paths must retain extent on both axes after coordinate rounding.
+    let has_extent = |n: &Node| {
+        let [_, b, c, ..] = w.xf.as_coeffs();
+        let bounds = if b == 0.0 && c == 0.0 {
+            n.geometric_bounds().map(|r| w.xf.transform_rect_bbox(r))
+        } else {
+            n.path_data().and_then(|p| p.transformed(w.xf).bounds())
+        };
+        bounds.is_some_and(|b| b.width() > min_extent && b.height() > min_extent)
+    };
+    // Hidden objects, template layers and guides paint nothing.
+    if !n.visible || n.is_guide() || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
+        return (true, false);
+    }
+    // Object opacity is written with three decimal places.
+    let own = n.opacity >= 0.0005 && n.extras().mask.as_ref().is_none_or(|m| m.disabled) && (n.opacity >= 1.0 || !n.knockout_shape);
+    if !own || !n.appearance.effects.is_empty() {
+        return (false, false);
+    }
+    let no_effects = n.appearance.items.iter().all(|i| i.effects().is_empty());
+    let mut painted = n.appearance.items.iter().filter(|i| painted_item(i));
+    match &n.kind {
+        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
+            // A native painted fill with extent survives import; missing patterns, raster paints
+            // and effects can leave no object.
+            let survives = matches!(n.kind, NodeKind::Path { .. })
+                && n.appearance.items.iter().any(|i| match i {
+                    AppearanceItem::Fill(f) if f.visible && f.opacity > 0.0 && f.effects.is_empty() => match &f.paint {
+                        Paint::Solid { .. } => true,
+                        Paint::Gradient(g) => pixel_gradient(&f.paint, true).is_none() && !g.has_only_transparent_stops(),
+                        _ => false,
+                    },
+                    _ => false,
+                })
+                && has_extent(n);
+            (no_effects && painted.all(knockout_item), survives)
+        }
+        NodeKind::Image(im) => {
+            let shown = w.doc.shown_image(n, im);
+            // An external file can differ from its stored pixels. SVG images can import as editable art.
+            let raster = w.doc.image_blob(&shown).is_some_and(|b| {
+                !b.bytes.is_empty()
+                    && !(shown.link.is_some() && w.opts.images == crate::ImageMode::Link)
+                    && matches!(b.mime.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/tiff")
+                    && image::guess_format(&b.bytes).is_ok()
+            });
+            (no_effects && !n.is_distorted_image() && n.extras().colorize.is_none() && raster, false)
+        }
+        NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => {
+            let mut opaque_members = true;
+            let mut survivors = 0;
+            let (clipping, members) = if *clip {
+                let Some((first, rest)) = children.split_first() else { return (false, false) };
+                (Some(first), rest)
+            } else {
+                (None, children.as_slice())
+            };
+            for c in members.iter().filter(|c| c.visible) {
+                let (safe, survives) = knockout_import(w, c, min_extent);
+                opaque_members &= c.opacity >= 1.0 && safe;
+                survivors += usize::from(survives);
+            }
+            let keeps_group = if let Some(clip) = clipping {
+                // The imported clip group always contains its clipping path. If export adds an
+                // outer wrapper for paint outside the clip, that paint must also fold safely.
+                let paint = clip.clip_paint();
+                [paint.background, paint.stroke].iter().flatten().all(|c| c.opacity >= 1.0 && knockout_import(w, c, min_extent).0)
+            } else {
+                // A group that keeps its members includes their opacity and masks in its shape.
+                survivors >= 2
+            };
+            let survives = survivors > 0 && clipping.is_none_or(|c| matches!(c.kind, NodeKind::Path { guide: false, .. }) && has_extent(c));
+            (no_effects && painted.next().is_none() && (keeps_group || clipping.is_none() && opaque_members), survives)
+        }
+        _ => (false, false),
+    }
 }
 
 /// The art of `n`'s knockout shape: `n` at full object opacity without its own mask, unless those

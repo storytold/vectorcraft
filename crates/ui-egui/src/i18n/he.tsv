@@ -2862,7 +2862,7 @@ swatch	Chocolate	שוקולד
 @msg	CMX text, images, rectangles, ellipses, clipping paths and other objects VectorCraft doesn't read yet were left out	טקסט, תמונות, מלבנים, אליפסות, נתיבי חיתוך ואובייקטים נוספים של CMX ש-VectorCraft עדיין אינו קורא הושמטו
 	CMYK	CMYK
 	CMYK Color	צבעי CMYK
-	CMYK colours print with their own values; off, they go through the colour settings too.	צבעי CMYK מודפסים עם הערכים שלהם; כשכבוי, גם הם עוברים דרך הגדרות הצבע.
+	CMYK colors print with their own values; off, they go through the color settings too.	צבעי CMYK מודפסים עם הערכים שלהם; כשכבוי, גם הם עוברים דרך הגדרות הצבע.
 	CMYK Equivalents	ערכי CMYK מקבילים
 	CMYK Images	תמונות CMYK
 @msg	CMYK images whose samples couldn't be read in CMYK were imported in RGB	תמונות CMYK שלא ניתן היה לקרוא את הדגימות שלהן ב-CMYK יובאו ב-RGB
@@ -3047,7 +3047,7 @@ swatch	Coffee	קפה
 	Complexity:	מורכבות:
 @msg	composer must be "singleLine", "everyLine", "standardSingleLine" or "standardEveryLine"	composer חייב להיות "singleLine", "everyLine", "standardSingleLine" או "standardEveryLine"
 	Composite	מורכב
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	צבעים משולבים מומרים אליו; הפרדות צבע מופרדות לפיו כאשר הוא פרופיל CMYK.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	צבעים משולבים מומרים אליו; הפרדות צבע מופרדות לפיו כאשר הוא פרופיל CMYK.
 	Composite Font	גופן מורכב
 	Composite Fonts	גופנים מורכבים
 	Composite fonts	גופנים מורכבים
@@ -5377,7 +5377,7 @@ effect	Horizontal	אופקי
 	Horizontal Stripes	פסים אופקיים
 	Horizontal:	אופקי:
 @msg	horizontalScale	horizontalScale
-	How colours outside the press's gamut are separated.	כיצד מופרדים צבעים שמחוץ לטווח הצבעים של הדפוס.
+	How colors outside the press's gamut are separated.	כיצד מופרדים צבעים שמחוץ לטווח הצבעים של הדפוס.
 	How far an arrow key moves the selection; with Shift, it moves ten times as far.	עד כמה מקש חץ מזיז את הבחירה; עם Shift, הוא מזיז פי עשרה.
 	How far right and down Paste moves the copy when it is given no position, as from a script; Paste in the app centers it in the view.	עד כמה 'הדבקה' מזיזה את העותק ימינה ולמטה כאשר לא ניתן לו מיקום, כמו מתוך סקריפט; 'הדבקה' באפליקציה ממקמת אותו במרכז התצוגה.
 	How hold shortcuts work	כיצד פועלים קיצורי החזקה

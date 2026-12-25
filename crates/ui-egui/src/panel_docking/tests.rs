@@ -13,6 +13,7 @@ use crate::tests_synthetic::key_frame;
 mod appearance_flyout;
 mod color_flyout;
 mod font_menu;
+mod layers_keys;
 mod layers_locate;
 mod stop_popover;
 mod tool_options;
@@ -2095,6 +2096,48 @@ fn window_menu_floats_open_tall_enough_for_their_content() {
         // compared as it is painted, against its clip.
         let (text, clip) = painted_text(&h, |text| text == last).unwrap_or_else(|| panic!("{panel}: {last} is painted"));
         assert!(clip.expand(0.5).contains_rect(text), "{panel}: {last} at {text:?} is cut off at {clip:?}");
+    }
+}
+
+/// At the size 3D and Materials floats at, the Lighting page of an extruded object shows whole, down to the last button,
+/// and the number field of each of its sliders stands on its label's line.
+#[test]
+fn the_three_d_panel_opens_large_enough_for_its_lighting_page() {
+    let mut h = Harness::new();
+    h.screen = Rect::from_min_max(Pos2::ZERO, pos2(1600.0, 1200.0));
+    h.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 80, "height": 80})).unwrap();
+    h.app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {}})).unwrap();
+    h.app.run("window.panel", json!({"panel": "threeD"})).unwrap();
+    h.frames(3);
+    let tab = h
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == egui::accesskit::Role::Tab && node.label() == Some("Lighting"))
+        .and_then(|(_, node)| node.bounds())
+        .expect("the Lighting tab is drawn");
+    h.click(pos2((tab.x0 + tab.x1) as f32 / 2.0, (tab.y0 + tab.y1) as f32 / 2.0));
+    h.frames(3);
+    // What is painted, against its clip: the accessibility bounds are clipped to the scroll area.
+    let text = |label: &str| {
+        let (text, clip) = painted_text(&h, |text| text == label).unwrap_or_else(|| panic!("{label} is painted"));
+        assert!(clip.expand(0.5).contains_rect(text), "{label} at {text:?} is cut off at {clip:?}");
+        text
+    };
+    for label in ["Move Light to Back", "Shadows", "Export 3D Object"] {
+        text(label);
+    }
+    for label in ["Intensity", "Rotation", "Height", "Softness", "Ambient Light"] {
+        // With its colon, as the Rotation tab has the same name.
+        let caption = text(&format!("{label}:"));
+        let field = h
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == egui::accesskit::Role::SpinButton && node.label() == Some(label))
+            .and_then(|(_, node)| node.bounds())
+            .unwrap_or_else(|| panic!("{label} has a number field"));
+        let line = field.y0 as f32..=field.y1 as f32;
+        assert!(line.contains(&caption.center().y), "{label} at {caption:?} is on the line of its field {field:?}");
+        assert!(caption.right() <= field.x0 as f32, "{label} at {caption:?} is before its field {field:?}");
     }
 }
 

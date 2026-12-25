@@ -1,7 +1,8 @@
 use super::super::brush;
-use super::art::{element_name, join_and, sane};
+use super::art::{SymbolPdfs, element_name, join_and, sane};
 use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
+use super::masks::copy_weight;
 use super::ops::appearance_from_art_style;
 use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD};
 use super::{
@@ -632,6 +633,7 @@ fn repoint(n: &mut Node, renamed: &std::collections::BTreeMap<String, String>) {
 pub fn palette(data: &[u8], patterns: &[PatternDef], names: &mut obj::Names) -> Option<PaletteSwatches> {
     let mut r = Reader::with_names(data, names.encoding);
     r.defs_only = true;
+    r.symbol_pdfs = SymbolPdfs::none();
     // The palette, the gradients and the patterns it names come before the art, so an error in the
     // art leaves them read.
     let _ = r.run();
@@ -693,6 +695,7 @@ pub fn brushes(data: &[u8], patterns: &[PatternDef], names: &mut obj::Names) -> 
     memchr::memmem::find(data, b"BeginPluginObject")?;
     let mut r = Reader::with_names(data, names.encoding);
     r.defs_only = true;
+    r.symbol_pdfs = SymbolPdfs::none();
     // The brushes come before the art, so an error in the art leaves them read.
     let _ = r.run();
     let (mut lib, notes) = r.brush_library()?;
@@ -769,6 +772,7 @@ pub fn graphic_styles(
     let mut r = Reader::with_names(data, names.encoding);
     r.defs_only = true;
     r.large_canvas = large_canvas.then_some(1.0);
+    r.symbol_pdfs = SymbolPdfs::none();
     // The styles come before the art, so an error in the art leaves them read.
     let _ = r.run();
     // No layer checks the symbols here: the heads of those defined after the styles.
@@ -993,12 +997,15 @@ impl Reader<'_> {
 }
 
 /// A reader of all of `data` for what doesn't depend on how its art draws (its artboards, its
-/// variable library): it checks no envelope and no stroke with aligned dashes or a centered width
-/// array against its drawn look, so it spends none of the import's checks ([`super::MAX_CHECKED`],
-/// [`super::MAX_DASH_CHECKS`]), which are the layers' reader's.
+/// variable library): it checks no envelope, no stroke with aligned dashes or a centered width
+/// array, no colors and no group with drawn looks put back in it against a drawn look, so it spends
+/// none of the import's checks ([`super::MAX_CHECKED`], [`super::MAX_DASH_CHECKS`],
+/// [`super::super::brush::MAX_LOOK_COMPARISONS`], [`super::member_looks::MAX_WORK`]), which are the
+/// layers' reader's. It reads no placed PDF in a symbol.
 fn reader_aside(data: &[u8]) -> Reader<'_> {
     let mut r = Reader::new(data);
-    (r.envelope_checks, r.dash_checks) = (0, 0);
+    (r.envelope_checks, r.dash_checks, r.look_comparisons, r.member_looks.left) = (0, 0, 0, 0);
+    r.symbol_pdfs = SymbolPdfs::none();
     r
 }
 
@@ -1222,8 +1229,9 @@ fn text_wrap(o: &Obj, scale: f64) -> Option<TextWrap> {
 impl<'a> Reader<'a> {
     /// An object's dictionary: its name (`AIArtName`, or the XML id `AI10_ArtUID`), the opacity
     /// mask it may carry, and in a pattern's definition the mark of the tile's box
-    /// (`AIPattern_Editor_Backing_Tile_Rect`), which leaves that box out of the art.
-    pub(super) fn art_dictionary(&mut self, o: &Obj) {
+    /// (`AIPattern_Editor_Backing_Tile_Rect`), which leaves that box out of the art. An error when
+    /// what goes on every frame of linked type passes the limit of objects.
+    pub(super) fn art_dictionary(&mut self, o: &Obj) -> Result<(), String> {
         // The unpainted box that a pattern's definition marks as its tile's box isn't art.
         if self.pattern.is_some()
             && o.nums("AIPattern_Editor_Backing_Tile_Rect").first().copied() == Some(1.0)
@@ -1232,7 +1240,7 @@ impl<'a> Reader<'a> {
             && f.children.last().is_some_and(|n| matches!(n.kind, NodeKind::Path { .. }) && n.appearance.items.iter().all(|i| i.paint().is_none()))
         {
             f.children.pop();
-            return;
+            return Ok(());
         }
         // The dictionary after a symbol's art: its registration point.
         if self.frames.len() == 1
@@ -1247,6 +1255,14 @@ impl<'a> Reader<'a> {
         {
             head.dynamic = true;
         }
+        // Read after the art's one object ([`Self::define_symbol`] leaves it out of art with another).
+        if self.frames.len() == 1
+            && self.after_object
+            && let Some(head) = self.symbol.as_mut()
+            && let Some(bytes) = o.text(crate::ai_editing::VARIANT_KEY).and_then(|text| crate::ai_editing::hex_decode(&text))
+        {
+            head.variant = serde_json::from_slice(&bytes).ok();
+        }
         if self.frames.len() == 1
             && let Some(head) = self.symbol.as_mut()
             && o.nums(crate::ai_editing::PATTERN_SPACE_KEY).first().copied() == Some(1.0)
@@ -1260,6 +1276,9 @@ impl<'a> Reader<'a> {
         {
             n.extras_mut().symbol_overrides = list.into_iter().filter(|s| !s.is_empty()).collect();
         }
+        // Another app that changes an instance VectorCraft wrote may keep that entry as it was: its
+        // own changes go over those.
+        self.instance_changes(o);
         if let Some(kind) = o.nums(crate::ai_editing::OPAQUE_INK_KEY).first().copied().filter(|v| *v == 1.0 || *v == 2.0)
             && let Some(n) = self.last_object().filter(|n| matches!(n.kind, NodeKind::Image(_)) && n.extras().colorize.is_some())
         {
@@ -1288,7 +1307,7 @@ impl<'a> Reader<'a> {
         // the distorted art the file's PDF part draws follows on plain lines. That group isn't
         // art, so it goes (#2405), kept aside for the live envelope ([`Reader::end_envelope`]).
         if (o.get("AIDeformStyle").is_some() || o.get("DeformValue").is_some()) && self.drop_envelope_art() {
-            return;
+            return Ok(());
         }
         if let Some(mask) = o.obj("AI9_Mask").or_else(|| o.obj("Mask")) {
             let enabled = mask.nums("Disabled").first().copied() != Some(1.0);
@@ -1308,6 +1327,7 @@ impl<'a> Reader<'a> {
                 {
                     Arc::make_mut(&mut value.art).extras_mut().compact_unlinked_mask = true;
                 }
+                self.count_linked_frames(|| copy_weight(&value.art, 1))?;
                 // An image's alpha channel is its opacity mask already: that mask's art takes this one,
                 // so both cover the image.
                 let alpha_masked = self.last_object().map(|n| n.id).is_some_and(|id| self.alpha_masked.contains(&id));
@@ -1342,11 +1362,12 @@ impl<'a> Reader<'a> {
             && let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. }))
         {
             n.extras_mut().wrap = Some(wrap);
+            self.count_linked_frames(|| 1)?;
             self.each_linked_frame(|n| n.extras_mut().wrap = Some(wrap));
         }
         // The object's XML id, which the variable library's bindings name it by. One of an object that
         // leaves the document names nothing, and stays free for another object.
-        if let Some(uid) = o.obj("AI10_ArtUID").and_then(Obj::content_text).filter(|u| !u.is_empty())
+        if let Some(uid) = o.xml_uid()
             && let Some(id) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. })).map(|n| n.id)
             && !self.legacy_left_out.contains(&id)
         {
@@ -1361,10 +1382,10 @@ impl<'a> Reader<'a> {
             Some(name) => name,
             None => match o.obj("AI10_ArtUID").and_then(|id| self.names.xml_id_name(id)) {
                 Some(name) => name,
-                None => return,
+                None => return Ok(()),
             },
         };
-        let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. }) && !name.is_empty()) else { return };
+        let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. }) && !name.is_empty()) else { return Ok(()) };
         if slot_of(n.name.as_deref()).is_some() {
             let id = n.id;
             self.slot_names.insert(id, name);
@@ -1375,6 +1396,7 @@ impl<'a> Reader<'a> {
         } else {
             n.name = Some(name);
         }
+        Ok(())
     }
 
     /// The `/Document` dictionary: the artboards and their display options, the active artboard
@@ -1853,10 +1875,11 @@ impl<'a> Reader<'a> {
             return Err("its large canvas scale comes after symbols that hold type".into());
         }
         self.order_symbols();
-        self.unclip_deep_linked_type();
+        self.unclip_deep_linked_type()?;
         self.name_legacy_assets();
         let keys = self.typed_blends.iter().flat_map(|b| &b.slots).copied().collect();
         drop_commented_copies(&mut self.doc.layers, &self.hidden_ids, &keys);
+        self.show_drawn_art_as_envelopes();
         self.paint_slot_frames();
         self.paint_symbol_frames();
         self.name_ungrouped_type();
@@ -2057,14 +2080,16 @@ impl<'a> Reader<'a> {
         }
         warnings.extend(self.names.notes());
         // The patterns of the styles that are one paint, which the text document's characters
-        // name for their fills and strokes: those that place in the document. With them, those
-        // styles' swatch colors.
+        // name for their fills and strokes, placed in art space: type on the layers takes them into
+        // the document and type in a symbol into the symbol's space, each as its own place goes.
+        // With them, those styles' swatch colors.
+        let art = Affine::IDENTITY;
         let text_paints = self
             .styles
             .iter()
             .filter_map(|(style, st)| {
                 let Some(crate::import::ai::style::StyleItem::Pattern { name, matrix, controls }) = &st.simple_pattern else { return None };
-                let paint = super::ops::style_pattern(name, *matrix, controls, &self.pattern_tiles, &self.v7_patterns, &self.global_names, to_doc)?;
+                let paint = super::ops::carried_pattern(name, *matrix, controls, &self.pattern_tiles, &self.v7_patterns, &self.global_names, art)?;
                 Some((style.clone(), paint))
             })
             .chain(type_colors)
@@ -2115,6 +2140,7 @@ impl<'a> Reader<'a> {
             bindings,
             bindings_skipped,
             mixed_inks: self.mixed_inks,
+            line_strokes: HashMap::new(),
             warnings,
         })
     }
