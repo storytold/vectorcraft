@@ -13,6 +13,7 @@ use vectorcraft_color::{Color, Paint, cms};
 use vectorcraft_doc::source_icc::SampleProfile;
 use vectorcraft_doc::{FillLayer, ImageBlob, ImageObject, LinkInfo, Node};
 
+use super::copies::link_text;
 use super::{Writer, Xy};
 use crate::{ai_ops, ps};
 
@@ -403,6 +404,11 @@ impl Writer<'_> {
         doc.image_blob(im).and_then(|b| self.samples(b)).is_some()
     }
 
+    /// Whether a linked image is written as a placed file where the art is being written ([`Self::image`]).
+    pub(super) fn places_links(&self) -> bool {
+        !self.v14 && (self.hidden == 0 || self.styled_copy) && !self.in_symbol
+    }
+
     /// Image object `im` of node `n`, of transparency `xy`: embedded, a raster ([`Self::raster`]); linked, a
     /// placed file with a preview ([`Self::placed_file`]), except in version 14 data, in a part of the
     /// data written on `%_` lines (other than a styled object's copy on the layers,
@@ -421,7 +427,7 @@ impl Writer<'_> {
         let doc = self.doc;
         let blob = doc.image_blob(im);
         let read = blob.and_then(|b| self.samples(b));
-        let placed = im.link.is_some() && !self.v14 && (self.hidden == 0 || self.styled_copy) && !self.in_symbol;
+        let placed = im.link.is_some() && self.places_links();
         let colorized = match (&read, blob) {
             (Some(read), Some(blob)) => self.colorized(n, blob, read, placed),
             _ => None,
@@ -463,8 +469,13 @@ impl Writer<'_> {
             return false;
         }
         // The image, and where it is cut, the clipping group and its clipping path.
-        let clipping = self.clip.as_ref().map_or(0, Self::cut_objects);
-        if !self.take_objects(1 + clipping) {
+        let (clipping, anchors) = self.clip.as_ref().map_or((0, 0), |c| (Self::cut_objects(c), super::copies::anchor_count(&c.subpaths)));
+        // The texts written with it: the file's path and folder, and the color of an ink image or a mask.
+        let file = im.link.as_ref().filter(|_| placed).map_or(0, link_text);
+        let color = n.extras().colorize.as_deref().filter(|_| !matches!(samples.form, Form::Plain)).map_or(0, |p| self.paint_text(p));
+        let text = file.saturating_add(color);
+        self.image_text_made(text);
+        if !self.take_art(1 + clipping, anchors.saturating_add(text)) {
             return false;
         }
         if *deep {
@@ -699,15 +710,11 @@ impl Writer<'_> {
         if !link.path.chars().any(char::is_control) {
             let _ = writeln!(self.body, "%%IncludeFile:{}", link.path);
         }
-        // The section holds a folder only, the file's name comes from the path: a relative path to a
-        // file of another name isn't written. On Windows and macOS, whose file names ignore letter
-        // case, names that differ only in case are the same file.
-        let same_name = |r: &&str| r.rsplit(['/', '\\']).next().is_some_and(|n| same_file_name(n, link.name()));
-        if let Some(folder) = link.relative.as_deref().filter(same_name).map(relative_folder) {
+        if let Some(folder) = placed_folder(link) {
             let _ = writeln!(
                 self.body,
                 "%AI17_Begin_Content_if_version_gt:24 12\n%AI28_BeginPlacedRelativePath\n{}\n%AI28_EndPlacedRelativePath\n%AI17_Alternate_Content\n%AI17_End_Versioned_Content",
-                ps::bytes(folder.as_bytes())
+                ps::bytes(folder.replace('\\', "/").as_bytes())
             );
         }
         let (pw, ph, rows) = preview(s);
@@ -803,12 +810,27 @@ pub(super) fn precise(v: f64) -> String {
     format!("{}", r + 0.0)
 }
 
-/// The folder of a path relative to the document's (`src/checker.png` → `src/`); empty when the file
-/// is in the document's own folder. `\` separators are read as `/`.
-fn relative_folder(relative: &str) -> String {
-    match relative.replace('\\', "/").rsplit_once('/') {
-        Some((folder, _)) if !folder.is_empty() => format!("{folder}/"),
-        _ => String::new(),
+/// The folder relative to the document's that the placed file of `link` is written with. The section
+/// it is in holds a folder only, the file's name comes from the path: a relative path to a file of
+/// another name isn't written. On Windows and macOS, whose file names ignore letter case, names that
+/// differ only in case are the same file. The folder is empty when the file is in the document's own,
+/// and ends with a separator otherwise (`src/checker.png` → `src/`), `/` or `\` as in the path.
+pub(super) fn placed_folder(link: &LinkInfo) -> Option<&str> {
+    let (name, relative) = (link.name(), link.relative.as_deref()?);
+    let (folder, file) = relative.split_at_checked(file_name_start(relative, name.len())?)?;
+    same_file_name(file, name).then_some(if folder.len() > 1 { folder } else { "" })
+}
+
+/// Where the file name of the path `relative` starts, or `None` when it is too long to be the same
+/// ([`same_file_name`]) as a name of `len` bytes. No more of the path is read than tells that, as the
+/// path of an image is read again for each copy of it.
+pub(in crate::ai_editing) fn file_name_start(relative: &str, len: usize) -> Option<usize> {
+    // A letter of up to 3 bytes becomes a lowercase letter of 1 byte, and one of 2 bytes becomes one
+    // of 3: names that differ only in case differ by less than 5 times in length.
+    let tail = relative.len().saturating_sub(len.saturating_mul(5).saturating_add(1));
+    match relative.as_bytes().get(tail..)?.iter().rposition(|b| matches!(b, b'/' | b'\\')) {
+        Some(separator) => Some(tail + separator + 1),
+        None => (tail == 0).then_some(0),
     }
 }
 

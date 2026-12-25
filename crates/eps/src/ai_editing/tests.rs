@@ -12,6 +12,7 @@ use vectorcraft_doc::{
 
 use super::*;
 
+mod copies;
 mod on_path;
 mod v14;
 

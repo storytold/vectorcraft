@@ -1064,7 +1064,12 @@ fn an_in_rip_pdf_page_converts_brush_art_with_the_other_art() {
     // Colors of the fill, the brush's own art and the brush that paints with the stroke's color.
     let painted = |preserve: bool| {
         let color = json!({"profile": vectorcraft_color::cms::FOGRA51_CMYK, "preserveNumbers": preserve});
-        let report = job(&d, json!({"color": color, "output": {"mode": "inRipSeparations"}}));
+        // On paper the size of the artboard, the art stands where the document has it.
+        let paper = json!({
+            "media": "custom", "width": 200, "height": 100, "autoRotate": false,
+            "color": color, "output": {"mode": "inRipSeparations"}
+        });
+        let report = job(&d, paper);
         let page = pages(&report.bytes).remove(0).1;
         [20.0, 50.0, 80.0].map(|y| {
             let (_, paint) = page.iter().find(|(r, _)| r.y0 <= y && y <= r.y1).unwrap_or_else(|| panic!("no art at {y}: {page:?}"));
