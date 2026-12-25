@@ -378,8 +378,8 @@ pub(super) fn choices(effect: &str, key: &str) -> Option<form::Choices> {
 /// The parameters whose dialogs list their values in their own bodies, as (label, value), each
 /// label as that dialog passes it to its dropdown or radio buttons, which translate it into the UI
 /// language: the edge of both Revolves, the bevel of both Extrude & Bevels (Rounded translated in
-/// the "3d" context first), the surface and shading color of the classic 3D effects, every Warp style's
-/// orientation, Rasterize's Color Model (its `document` value labeled
+/// the "3d" context first), the shadow position and environment of the other 3D effects, the surface
+/// and shading color of the classic ones, every Warp style's orientation, Rasterize's Color Model (its `document` value labeled
 /// CMYK when `cmyk`, for a document in CMYK, and RGB otherwise), Background and Anti-aliasing, and
 /// the channel of Levels and Curves.
 pub(super) fn own_choices(effect: &str, key: &str, cmyk: bool) -> Option<Vec<(&'static str, &'static str)>> {
@@ -391,6 +391,17 @@ pub(super) fn own_choices(effect: &str, key: &str, cmyk: bool) -> Option<Vec<(&'
             "shadowPosition",
         ) => {
             vec![(tl!("Behind Object"), "behind"), (tl!("Below Object"), "below")]
+        }
+        (vectorcraft_effects::REVOLVE | vectorcraft_effects::EXTRUDE | vectorcraft_effects::INFLATE | vectorcraft_effects::ROTATE, "environment") => {
+            vec![
+                (tl!("Studio"), "studio"),
+                (tl!("Studio Soft"), "studioSoft"),
+                (tl!("Studio Contrast"), "studioContrast"),
+                (tl!("Overcast"), "overcast"),
+                (tl!("Sunset"), "sunset"),
+                (tl!("Warehouse"), "warehouse"),
+                (tl!("Night"), "night"),
+            ]
         }
         (vectorcraft_effects::CLASSIC_EXTRUDE | vectorcraft_effects::CLASSIC_REVOLVE, "surface") => {
             vec![(tl!("Wireframe"), "wireframe"), (tl!("No Shading"), "none"), (tl!("Diffuse"), "diffuse"), (tl!("Plastic"), "plastic")]

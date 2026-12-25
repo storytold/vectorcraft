@@ -173,9 +173,9 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         Some(instance) => vec![instance],
         None => targets(s, p)?,
     };
-    let changed = edit_counted(s, "Attributes", |d| {
-        let mut changed = BTreeSet::new();
-        apply_overprint(d, &jobs, C, &mut changed)?;
+    let mut changed = BTreeSet::new();
+    edit_counted(s, "Attributes", |d| {
+        let kept = apply_overprint(d, &jobs, C, &mut changed)?;
         if !edits.is_empty() {
             for id in &ids {
                 let Some(n) = d.node(*id) else { continue };
@@ -188,14 +188,14 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        Ok(changed.len())
+        Ok(changed.len() + usize::from(kept))
     })?;
     if let Some(url) = edits.url.filter(|u| !u.is_empty() && !ids.is_empty()) {
         s.recent_urls.retain(|u| *u != url);
         s.recent_urls.insert(0, url);
         s.recent_urls.truncate(RECENT_URLS);
     }
-    Ok(json!({ "changed": changed }))
+    Ok(json!({ "changed": changed.len() }))
 }
 
 fn set_fill_rule(s: &mut Session, p: &Value) -> Result<Value> {

@@ -62,8 +62,9 @@
 //! A click on an instance of a dynamic symbol selects the object of the symbol's art under the
 //! pointer (`symbol.instance.selectPart`), outlined: the solid color Fill, Stroke, Color, Swatches
 //! and Eyedropper changes then go to that object for this instance only, and a drag moves nothing.
-//! The engine refuses any object but a path, compound path or type. Alt and Shift pick the instance
-//! whole, as for other objects.
+//! A symbol instance nested in the art is picked the same way, for `symbol.replace`. The engine
+//! refuses any object but a path, compound path, type or symbol instance. Alt and Shift pick the
+//! instance whole, as for other objects.
 //!
 //! A press on the stroke of a path that isn't selected as a whole selects that segment's two anchors
 //! (the fill, or Alt, selects the whole path); dragging the segment bends it if it's curved, else
@@ -1317,9 +1318,13 @@ fn moving_objects(cx: &ToolContext) -> Vec<NodeId> {
     cx.selection.objects.iter().chain(cx.selection.anchors.keys()).copied().collect()
 }
 
-/// The box round the selected anchors and the objects selected whole, each where it is drawn.
-fn drawn_anchor_bounds(cx: &ToolContext) -> Option<Rect> {
-    vectorcraft_effects::preview::anchor_bounds_with(cx.selection, &drawn::shown_selection(cx.doc, cx.selection), cx.bounds_measure())
+/// Snap to Grid and Snap to Pixel for the box round the selected anchors and the objects selected
+/// whole, each where it is drawn: as Use Preview Bounds says for where it goes, and their geometric
+/// bounds for its Smart Guides.
+fn partial_grid(cx: &ToolContext) -> MoveSnap {
+    let shown = drawn::shown_selection(cx.doc, cx.selection);
+    let bounds = |m| vectorcraft_effects::preview::anchor_bounds_with(cx.selection, &shown, m);
+    MoveSnap::grid_only(bounds(cx.bounds_measure()), bounds(cx.edges_measure()))
 }
 
 /// The segment of path `id` nearest to `p`, where the hit test found its stroke.
@@ -2533,7 +2538,7 @@ impl DirectSelectionTool {
             self.frame.clear();
             // The engine refuses any other object with a status message, and the selection stays,
             // so a drag from the press does not move it.
-            if symbol_overrides::part(&sym.art, &path).is_some_and(symbol_overrides::takes_part_paint) {
+            if symbol_overrides::part(&sym.art, &path).is_some_and(symbol_overrides::selectable_part) {
                 self.state = Self::move_object(cx, &h, p, None);
             }
             if cx.selection.symbol_part.as_ref().is_some_and(|sp| sp.instance == h.leaf && sp.path == path) {
@@ -2816,7 +2821,7 @@ impl DirectSelectionTool {
             // A segment held by a point along it lands its anchors on the grid (the box round
             // them, an edge on a gridline on each axis), not that point (#3835).
             let grid = segment && (cx.snap_to_grid || cx.snaps_to_pixel(PixelOp::Moving));
-            self.partial_grid = grid.then(|| MoveSnap::grid_only(drawn_anchor_bounds(cx)));
+            self.partial_grid = grid.then(|| partial_grid(cx));
         }
         let mut d = move_delta(start, p, ev.mods.shift, cx.constrain_angle);
         let unsnapped = d;
@@ -2828,14 +2833,13 @@ impl DirectSelectionTool {
         if !free
             && segment
             && let Some(grid) = &mut self.partial_grid
+            && let Some(snap) = &self.anchor_snap
         {
             let shift = ev.mods.shift.then(|| Leave::segment(cx, grab, true));
-            if let Some((q, guides)) =
-                self.anchor_snap.as_ref().and_then(|snap| snap.preferred_target(cx, grab + (p - start), shift.as_ref().or(self.line_end.as_ref())))
-            {
+            if let Some((q, guides)) = snap.preferred_target(cx, grab + (p - start), shift.as_ref().or(self.line_end.as_ref())) {
                 (d, self.guides) = (q - grab, guides);
             } else {
-                (d, self.guides) = if ev.mods.shift { grid.snap_along(cx, grab, d, false) } else { grid.snap(cx, grab, d, false) };
+                (d, self.guides) = grid.snap_grid_only(cx, snap, grab, d, ev.mods.shift);
             }
         } else if !free && let Some(snap) = &self.anchor_snap {
             let shift = ev.mods.shift.then(|| Leave::segment(cx, grab, true));
@@ -2874,7 +2878,7 @@ impl DirectSelectionTool {
             self.partial_snap =
                 (!cx.selection.anchors.is_empty()).then(|| PointSnap::moving(cx, || Targets::for_anchor_drag(cx.snap_art(), cx.selection)));
             let grid = self.partial_snap.is_some() && grab.is_none() && (cx.snap_to_grid || cx.snaps_to_pixel(PixelOp::Moving));
-            self.partial_grid = grid.then(|| MoveSnap::grid_only(drawn_anchor_bounds(cx)));
+            self.partial_grid = grid.then(|| partial_grid(cx));
             out.push(Action::Begin(if copy && self.partial_snap.is_none() { "Copy".into() } else { "Move".into() }));
             self.state = State::MoveObject { start, grab, hold, edge, began: true, deselect: None };
             if grab.is_some() {
@@ -2903,10 +2907,8 @@ impl DirectSelectionTool {
                 if let Some(grid) = &mut self.partial_grid {
                     (d, self.guides) = if let Some((q, guides)) = snap.preferred_target(cx, raw, shift.as_ref()) {
                         (q - held, guides)
-                    } else if ev.mods.shift {
-                        grid.snap_along(cx, held, d, false)
                     } else {
-                        grid.snap(cx, held, d, false)
+                        grid.snap_grid_only(cx, snap, held, d, ev.mods.shift)
                     };
                 } else {
                     let (q, guides) = snap.snap_from(cx, raw, shift.as_ref());
