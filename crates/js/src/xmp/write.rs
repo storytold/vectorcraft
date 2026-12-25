@@ -2,13 +2,17 @@
 //! (<https://extendscript.docsforadobe.dev/scripting-xmp/xmpscript-object-reference/>).
 //!
 //! VectorCraft's own rules: the indents apply to the elements and the comments of a packet and not
-//! to its wrapper or to the inside of a [`Value::Other`], padding goes between the last element and the
-//! wrapper's trailer, and a read-only packet has only the padding asked for.
+//! to its wrapper, padding goes between the last element and the wrapper's trailer, and a read-only
+//! packet has only the padding asked for. In a [`Value::Other`] an element that holds elements alone
+//! has each of them on a line. One that also holds text, or has an attribute
+//! [`RdfPrefixes::keeps_blanks`] names, is written as it is kept, with all that is inside it.
 
 use std::collections::HashSet;
 
 use super::alias::{Alias, AliasForm, Aliases};
-use super::{MAX_ATTRS, MAX_BYTES, MAX_NODES, Meta, Out, Prop, RDF, Registry, Value, WRAPPER_ID, X, XMP, XmpError};
+use super::{
+    MAX_ATTRS, MAX_BYTES, MAX_DEPTH, MAX_NODES, Meta, Out, PROPERTY_DEPTH, Prop, RDF, RdfPrefixes, Registry, Value, WRAPPER_ID, X, XMP, XmpError,
+};
 
 /// The most characters of an indent or a newline.
 pub(crate) const MAX_SPACING: usize = 64;
@@ -21,8 +25,11 @@ pub(crate) const THUMBNAIL_BYTES: usize = 10_000;
 pub(crate) const DEFAULT_PADDING: usize = 2000;
 /// The characters of a line of padding, its newline included (XMP Specification Part 1, 7.2).
 const PADDING_LINE: usize = 100;
-/// The level of the items of an array, the deepest a packet has.
+/// The level of the items of an array of simple values, the deepest outside a [`Value::Other`].
 const ITEM_LEVEL: usize = 5;
+/// The most bytes [`parents`] takes for a value, which holds at most [`MAX_NODES`] elements and has at
+/// most [`MAX_ATTRS`] declarations in scope at one of them.
+pub(crate) const PARENTS_BYTES: usize = MAX_NODES + 128 * MAX_ATTRS;
 
 /// The whitespace before a packet's trailer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,14 +88,19 @@ impl Layout {
     }
 
     /// The most bytes the indents, the newlines, the comments and the padding add to the packet of
-    /// `meta`, up to [`MAX_BYTES`], where writing stops.
+    /// `meta`, up to [`MAX_BYTES`], where writing stops. Goes through the XML of the kept values.
     pub(crate) fn bytes(&self, meta: &Meta, aliases: &Aliases) -> usize {
         let comments = if self.alias_comments { aliases.count() } else { 0 };
         let lines = meta.props.iter().fold(8 + comments, |lines, p| match &p.value {
             Value::Array { items, .. } => lines.saturating_add(4).saturating_add(items.len()),
-            Value::Simple { .. } | Value::Other { .. } => lines.saturating_add(1),
+            Value::Simple { .. } => lines.saturating_add(1),
+            Value::Other { .. } => lines,
         });
-        let line = self.newline.len() + self.indent.len() * (self.base_indent + ITEM_LEVEL);
+        let kept = meta.props.iter().fold(0usize, |bytes, p| match &p.value {
+            Value::Other { xml, .. } => bytes.saturating_add(self.kept_bytes(xml)),
+            Value::Simple { .. } | Value::Array { .. } => bytes,
+        });
+        let line = self.line_bytes(ITEM_LEVEL);
         // Four times an alias's bytes are more than its comment takes, with two prefixes of the longest
         // length and a space at every hyphen.
         let comments = if self.alias_comments { aliases.bytes().saturating_mul(4) } else { 0 };
@@ -97,8 +109,88 @@ impl Layout {
             Padding::Add(n) | Padding::Fill(n) => n,
         };
         let thumbnail = if self.thumbnail_pad { THUMBNAIL_BYTES } else { 0 };
-        lines.saturating_mul(line).saturating_add(comments).saturating_add(padding).saturating_add(thumbnail).min(MAX_BYTES)
+        [kept, comments, padding, thumbnail].into_iter().fold(lines.saturating_mul(line), usize::saturating_add).min(MAX_BYTES)
     }
+
+    /// The bytes of the indent and the newline of a line at `level` under the outermost element.
+    fn line_bytes(&self, level: usize) -> usize {
+        self.newline.len() + self.indent.len() * (self.base_indent + level)
+    }
+
+    /// The bytes of the indents and the newlines of a kept value, as if none of its elements kept its
+    /// blank text: a line for each start tag, and one for each end tag that follows another tag than its
+    /// own start tag.
+    fn kept_bytes(&self, xml: &str) -> usize {
+        let (mut bytes, mut level, mut started) = (0usize, PROPERTY_DEPTH, false);
+        for (tag, _) in tags(xml) {
+            let end = tag.starts_with('/');
+            if end {
+                level = level.saturating_sub(1);
+            }
+            if !(end && started) {
+                bytes = bytes.saturating_add(self.line_bytes(level));
+            }
+            started = !end && !tag.ends_with('/');
+            if started {
+                level += 1;
+            }
+        }
+        bytes
+    }
+}
+
+/// The tags of the XML of a [`Value::Other`] without their brackets, each with the text after it. A
+/// kept text or attribute escapes `<` and `>`.
+fn tags(xml: &str) -> impl Iterator<Item = (&str, &str)> {
+    xml.split('<').filter_map(|part| part.split_once('>'))
+}
+
+/// The names of the attributes in the start tag `tag` and their values, which stay escaped. A kept
+/// attribute is in double quotes and escapes them.
+fn attributes(tag: &str) -> impl Iterator<Item = (&str, &str)> {
+    let mut parts = tag.split('"');
+    std::iter::from_fn(move || {
+        let (name, value) = (parts.next()?, parts.next()?);
+        Some((name.rsplit(' ').next().unwrap_or(name).trim_end_matches('='), value))
+    })
+}
+
+/// For each element of `xml` that has an end tag, in the order of the start tags: does it hold
+/// elements alone, on lines of their own?
+fn parents(xml: &str) -> Vec<bool> {
+    struct Open<'a> {
+        at: usize,
+        tag: &'a str,
+        elements: bool,
+        whole: bool,
+    }
+    let mut found = Vec::with_capacity(xml.matches("</").count());
+    let mut open: Vec<Open> = Vec::new();
+    let mut rdf = RdfPrefixes::default();
+    for (tag, text) in tags(xml) {
+        if tag.starts_with('/') {
+            if let Some(closed) = open.pop() {
+                rdf.leave(attributes(closed.tag));
+                if let Some(parent) = found.get_mut(closed.at) {
+                    *parent = closed.elements && !closed.whole;
+                }
+            }
+        } else {
+            if let Some(around) = open.last_mut() {
+                around.elements = true;
+            }
+            if !tag.ends_with('/') {
+                rdf.enter(attributes(tag));
+                let whole = attributes(tag).any(|(name, value)| rdf.keeps_blanks(name, value));
+                open.push(Open { at: found.len(), tag, elements: false, whole });
+                found.push(false);
+            }
+        }
+        if let Some(around) = open.last_mut() {
+            around.whole |= !text.is_empty();
+        }
+    }
+    found
 }
 
 /// A packet being written.
@@ -171,8 +263,32 @@ impl Writer<'_> {
                 self.line(4, &format!("</{}>", form.element()))?;
                 self.line(3, &format!("</{name}>"))
             }
-            Value::Other { xml, .. } => self.line(3, xml),
+            Value::Other { xml, .. } => self.kept(xml),
         }
+    }
+
+    /// Writes the kept value `xml` with a line for each element inside an element that holds elements
+    /// alone, and for the end tag of the latter.
+    fn kept(&mut self, xml: &str) -> Result<(), XmpError> {
+        let mut parents = parents(xml).into_iter();
+        // For each open element, whether what it holds is on lines.
+        let mut open: Vec<bool> = Vec::new();
+        self.start(PROPERTY_DEPTH)?;
+        for (tag, text) in tags(xml) {
+            let lines = if tag.starts_with('/') { open.pop().unwrap_or(false) } else { open.last().copied().unwrap_or(false) };
+            if lines {
+                self.end()?;
+                self.start(PROPERTY_DEPTH + open.len())?;
+            }
+            for piece in ["<", tag, ">", text] {
+                self.out.push(piece)?;
+            }
+            if !tag.starts_with('/') && !tag.ends_with('/') {
+                let parent = parents.next().unwrap_or(false);
+                open.push(parent && open.last().copied().unwrap_or(true));
+            }
+        }
+        self.end()
     }
 
     /// Writes `count` characters of padding, in lines of [`PADDING_LINE`].
@@ -265,7 +381,7 @@ pub(crate) fn write(meta: &Meta, registry: &Registry, aliases: &Aliases, layout:
     let as_attribute = |p: &&Prop| matches!(p.value, Value::Simple { uri: false, .. });
     let mut named = layout.alias_comments.then(|| aliases_of(meta, aliases)).into_iter().flatten().peekable();
 
-    let margin = layout.indent.repeat(layout.base_indent + ITEM_LEVEL);
+    let margin = layout.indent.repeat(layout.base_indent + MAX_DEPTH);
     let mut w = Writer { out: Out(String::new()), layout, margin };
     if layout.wrapper {
         w.out.push(&format!("<?xpacket begin=\"\u{FEFF}\" id=\"{WRAPPER_ID}\"?>"))?;

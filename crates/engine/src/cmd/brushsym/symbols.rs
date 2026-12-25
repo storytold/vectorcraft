@@ -6,7 +6,8 @@ use super::{
     color_param, ids_json, json, name_param, named_ids, number_or, ok, remove_each, roots, selected_roots, separate, set_unknown, str_param,
     switch_or,
 };
-use crate::cmd::edit::roots_in_paint_order;
+use crate::cmd::{edit::roots_in_paint_order, textwrap::WrapRefreshBudget};
+use vectorcraft_doc::VariantBases;
 
 // ---------- symbols ----------
 
@@ -26,6 +27,54 @@ pub(crate) fn set_natural_size(d: &mut Document, name: &str, size: Option<(f64, 
             Some((w, h)) => o.insert(name.into(), json!([w, h])),
             None => o.remove(name),
         };
+    }
+}
+
+/// Make what shows symbol `from` show symbol `to` (its instances, the inline graphics of type and the
+/// graphics mapped onto 3D objects and type paths): in the layers, the art of symbols, patterns, graph
+/// designs and brushes, their opacity masks, and graphic styles. With `bases`, the document's before
+/// the rename, the areas of Repeater templates keep the art they take by the symbol's name.
+pub(super) fn rename_everywhere(d: &mut Document, from: &str, to: &str, bases: Option<&VariantBases>) {
+    let patterns = d.patterns.iter_mut().chain(d.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()));
+    let trees = d
+        .layers
+        .iter_mut()
+        .chain(d.symbols.iter_mut().map(|sym| &mut sym.art))
+        .chain(d.graph_designs.iter_mut().map(|g| &mut g.art))
+        .chain(patterns.flat_map(|p| p.art.iter_mut()));
+    for art in trees {
+        if let Some(renamed) = vectorcraft_render::effects::with_symbol_renamed(art, from, to, bases) {
+            *art = Arc::new(renamed);
+        }
+    }
+    let styled =
+        |g: &vectorcraft_doc::GraphicStyle| vectorcraft_render::effects::appearance_graphic_symbols(&g.appearance).iter().any(|name| name == from);
+    if d.graphic_styles.iter().any(styled) {
+        for style in d.graphic_styles.iter_mut() {
+            vectorcraft_render::effects::rename_appearance_graphic_symbol(&mut style.appearance, from, to);
+        }
+    }
+    rename_in_brushes(d, from, to, bases);
+}
+
+/// Renames symbol `from` to `to` in the art of the stored brushes (the default ones show no
+/// symbols). An entry that does not name it, or that does not parse, stays as it was read; a
+/// changed one is merged into its entry, which keeps the fields the brush definition does not read.
+fn rename_in_brushes(d: &mut Document, from: &str, to: &str, bases: Option<&VariantBases>) {
+    let Some(stored) = d.unknown.get_mut(brush::DOC_KEY).and_then(Value::as_array_mut) else { return };
+    for raw in stored {
+        let Ok(mut b) = brush::Brush::from_json(raw.clone()) else { continue };
+        let base = json!(b);
+        let mut changed = false;
+        for art in b.art_mut() {
+            if let Some(renamed) = vectorcraft_render::effects::with_symbol_renamed(art, from, to, bases) {
+                *art = renamed;
+                changed = true;
+            }
+        }
+        if changed {
+            *raw = crate::cmd::swatch::merge_stored(raw.take(), &base, json!(b));
+        }
     }
 }
 
@@ -154,6 +203,18 @@ fn instances_of(d: &Document, name: Option<&str>) -> Vec<NodeId> {
     v
 }
 
+/// The instances of symbol `name` and of its variants, which the Symbols panel counts as one symbol.
+fn family_instances(d: &Document, name: &str) -> Vec<NodeId> {
+    let names = d.symbol_family(name);
+    let mut v = vec![];
+    d.walk(|n| {
+        if matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if names.contains(symbol)) {
+            v.push(n.id);
+        }
+    });
+    v
+}
+
 /// The symbol instances in `nodes` and inside them, each once, in the order a walk of each node in
 /// turn first reaches them.
 fn instances_in<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> Vec<NodeId> {
@@ -168,15 +229,15 @@ fn instances_in<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> Vec<NodeId> {
     v
 }
 
-/// The symbols an instance or an inline graphic in `n` (its opacity masks included) places, pushed
-/// onto `out`.
-fn art_symbols(n: &Node, out: &mut Vec<String>) {
+/// The symbols that the objects of `n` (its opacity masks included) show, pushed onto `out`: as an
+/// instance, as an inline graphic of type, or as a graphic of a type path's or their own 3D effect.
+pub(super) fn art_symbols(n: &Node, out: &mut Vec<String>) {
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
         match &m.kind {
             NodeKind::SymbolInstance { symbol, .. } => out.push(symbol.clone()),
             NodeKind::Text(t) => {
                 out.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|inline| inline.symbol.clone()));
-                out.extend(t.type_path_paint.iter().flat_map(|ap| vectorcraft_render::effects::appearance_graphic_symbols(ap)));
+                out.extend(t.type_path_paint.as_deref().into_iter().flat_map(vectorcraft_render::effects::appearance_graphic_symbols));
             }
             _ => {}
         }
@@ -188,36 +249,37 @@ fn art_symbols(n: &Node, out: &mut Vec<String>) {
     });
 }
 
+/// `base`, or the first "`base` N" (N from 2), that no symbol has and nothing in the document names.
+/// A 3D object keeps the name of a graphic whose symbol was deleted, so a new symbol of that name
+/// would be drawn on it.
+pub(crate) fn unreferenced_symbol_name(d: &Document, base: &str) -> String {
+    let taken = super::variants::placed_symbols(d, d.symbols.iter().map(|symbol| symbol.name.clone()).collect());
+    std::iter::once(base.to_string()).chain((2..).map(|i| format!("{base} {i}"))).find(|name| !taken.contains(name)).unwrap_or_default()
+}
+
 /// Select All Unused (#4918): the symbols nothing places. Instances in the art (opacity masks
 /// included), graph designs, pattern tiles and the tiles that pattern editing's Cancel puts back,
 /// and the art of the document's brushes count, and so do the instances in the art of every symbol
-/// a counted instance places. A symbol placed only inside an unused symbol is unused too.
+/// a counted instance places. A symbol placed only inside an unused symbol is unused too. The base of
+/// a placed variant is used ([`super::variants::placed_symbols`]).
 pub(super) fn symbol_unused(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({ "names": unused_symbols(&s.doc()?.doc) }))
 }
 
-/// Delete the symbols nothing places ([`symbol_unused`]) → how many went. Only an unused symbol's art
-/// can place another, so nothing left in the document places a deleted one.
+/// Delete the symbols nothing places ([`symbol_unused`]), and the variants nothing places → how many
+/// symbols of the Symbols panel went. Only an unused symbol's art can place another, so nothing left
+/// in the document places a deleted one.
 pub(in crate::cmd) fn delete_unused_symbols(d: &mut Document) -> usize {
-    let names: std::collections::HashSet<String> = unused_symbols(d).into_iter().map(str::to_string).collect();
-    let before = d.symbols.len();
+    let gone = unused_symbols(d).len();
+    let used = super::variants::placed_symbols(d, vec![]);
+    let names = d.symbols.iter().map(|sym| sym.name.clone()).filter(|n| !used.contains(n)).collect();
     remove_symbols(d, &names);
-    before - d.symbols.len()
+    gone
 }
 
 /// Take the symbols `names`, and what `d` stores by their names, out of it.
 fn remove_symbols(d: &mut Document, names: &std::collections::HashSet<String>) {
-    if names.is_empty() {
-        return;
-    }
-    d.symbols.retain(|x| !names.contains(&x.name));
-    for name in names {
-        set_natural_size(d, name, None);
-        d.set_symbol_registration(name, SymbolRegistration::CENTER);
-        d.clear_symbol_export_type(name);
-        d.set_symbol_nine_slice(name, None);
-        d.set_symbol_pixel_aligned(name, false);
-    }
+    names.iter().for_each(|name| super::variants::forget_symbol(d, name));
     if d.unknown.get(CURRENT_SYMBOL).and_then(Value::as_str).is_some_and(|current| names.contains(current)) {
         d.unknown.remove(CURRENT_SYMBOL);
     }
@@ -225,21 +287,8 @@ fn remove_symbols(d: &mut Document, names: &std::collections::HashSet<String>) {
 
 /// The symbols of `d` that nothing places, in panel order ([`symbol_unused`]).
 fn unused_symbols(d: &Document) -> Vec<&str> {
-    let mut todo = vec![];
-    let lib = brush::library(d);
-    let patterns = d.patterns.iter().chain(d.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()));
-    let trees = d.layers.iter().map(|l| &**l).chain(d.graph_designs.iter().map(|g| &*g.art));
-    trees.chain(patterns.flat_map(|p| p.art.iter().map(|n| &**n))).chain(lib.iter().flat_map(|b| b.art())).for_each(|n| art_symbols(n, &mut todo));
-    // A graphic in a graphic style draws its symbol's art wherever the style is applied.
-    todo.extend(d.graphic_styles.iter().flat_map(|g| vectorcraft_render::effects::appearance_graphic_symbols(&g.appearance)));
-    let mut used = std::collections::BTreeSet::new();
-    while let Some(name) = todo.pop() {
-        if !used.contains(&name) {
-            d.symbols.iter().filter(|sym| sym.name == name).for_each(|sym| art_symbols(&sym.art, &mut todo));
-            used.insert(name);
-        }
-    }
-    d.symbols.iter().map(|sym| sym.name.as_str()).filter(|n| !used.contains(*n)).collect()
+    let used = super::variants::placed_symbols(d, vec![]);
+    d.listed_symbols().map(|sym| sym.name.as_str()).filter(|n| !used.contains(*n)).collect()
 }
 
 /// `symbol.sortByName`: the symbols in name order, ignoring case; a stable sort, so names that
@@ -249,7 +298,7 @@ fn unused_symbols(d: &Document) -> Vec<&str> {
 pub(super) fn symbol_sort(s: &mut Session, _: &Value) -> Result<Value> {
     let key = |sym: &Symbol| sym.name.to_lowercase();
     let d = &s.doc()?.doc;
-    if d.symbols.is_sorted_by_key(key) {
+    if d.listed_symbols().is_sorted_by_key(key) {
         return ok();
     }
     let current = current_symbol(d);
@@ -264,26 +313,27 @@ pub(super) fn symbol_sort(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 /// The Symbols panel's current symbol, as `symbol.list` answers it: the stored current symbol
-/// while `d` has a symbol of that name, else the first symbol; `None` when `d` has no symbols.
+/// while `d` has a symbol of that name (the base symbol of a stored variant), else the first listed
+/// symbol; `None` when `d` has no symbols.
 pub fn current_symbol(d: &Document) -> Option<String> {
     d.unknown
         .get(CURRENT_SYMBOL)
         .and_then(Value::as_str)
         .filter(|n| d.symbols.iter().any(|s| s.name == *n))
-        .or_else(|| d.symbols.first().map(|s| s.name.as_str()))
+        .map(|n| d.base_symbol(n))
+        .or_else(|| d.listed_symbols().next().map(|s| s.name.as_str()))
         .map(str::to_string)
 }
 
 pub(super) fn symbol_list(s: &mut Session, _: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let list: Vec<Value> = d
-        .symbols
-        .iter()
+        .listed_symbols()
         .map(|sym| {
             let (w, h) = natural_size(d, &sym.name);
             json!({
                 "name": sym.name,
-                "instances": instances_of(d, Some(&sym.name)).len(),
+                "instances": family_instances(d, &sym.name).len(),
                 "size": [w, h],
                 "registration": d.symbol_registration(&sym.name).0,
                 "exportType": d.symbol_export_type(&sym.name).id(),
@@ -316,14 +366,17 @@ pub(crate) fn instance_in_place(d: &mut Document, ids: &[NodeId], name: &str, xf
 }
 
 /// Symbol `name` with `art`, in the symbol's own space, for callers that keep their own copy of
-/// the symbols (`document.patch`). Unlike Redefine Symbol, the art stays as it is and so do the
-/// instances' transforms: they show the new art through them. A new symbol has its natural size
-/// unset, so Place puts its art at 100%.
+/// the symbols (`document.patch`). Unlike Redefine Symbol, the art stays as it is, without the ruler
+/// guides in it, and so do the instances' transforms: they show the new art through them. A new
+/// symbol has its natural size unset, so Place puts its art at 100%.
 pub(crate) fn set_symbol(d: &mut Document, name: &str, art: &Node) -> std::result::Result<(), String> {
     if d.symbol_edit.as_ref().is_some_and(|e| e.symbol == name) {
         return Err(format!("symbol `{name}` is being edited"));
     }
-    let art = Arc::new(d.reid_with_connectors(art));
+    let mut art = Arc::new(d.reid_with_connectors(art));
+    Document::drop_ruler_guides(&mut art);
+    // Art from a client holds type without its layout.
+    crate::cmd::typecmd::refresh_bounds_in(d, &mut art);
     match d.symbols.iter_mut().find(|s| s.name == name) {
         Some(symbol) => symbol.art = art,
         None if name.trim().is_empty() => return Err("a symbol needs a name".into()),
@@ -435,7 +488,7 @@ pub(super) fn symbol_duplicate_linked(s: &mut Session, p: &Value) -> Result<Valu
     let st = s.doc()?;
     let existing = match ids.as_slice() {
         [id] => st.doc.node(*id).and_then(|node| match &node.kind {
-            NodeKind::SymbolInstance { symbol, .. } => Some((*id, symbol.clone())),
+            NodeKind::SymbolInstance { symbol, .. } => Some((*id, st.doc.base_symbol(symbol).to_string())),
             _ => None,
         }),
         _ => None,
@@ -466,27 +519,6 @@ pub(super) fn symbol_duplicate_linked(s: &mut Session, p: &Value) -> Result<Valu
     Ok(json!({"name": name, "original": original.0, "id": id.0}))
 }
 
-/// Renames symbol `from` to `to` in the art of the stored brushes (the default ones show no
-/// symbols). An entry that does not name it, or that does not parse, stays as it was read; a
-/// changed one is merged into its entry, which keeps the fields the brush definition does not read.
-fn rename_in_brushes(d: &mut Document, from: &str, to: &str) {
-    let Some(stored) = d.unknown.get_mut(brush::DOC_KEY).and_then(Value::as_array_mut) else { return };
-    for raw in stored {
-        let Ok(mut b) = brush::Brush::from_json(raw.clone()) else { continue };
-        let base = json!(b);
-        let mut changed = false;
-        for art in b.art_mut() {
-            if let Some(renamed) = vectorcraft_render::effects::with_symbol_renamed(art, from, to) {
-                *art = renamed;
-                changed = true;
-            }
-        }
-        if changed {
-            *raw = crate::cmd::swatch::merge_stored(raw.take(), &base, json!(b));
-        }
-    }
-}
-
 pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.options";
     let name = resolve_symbol(&s.doc()?.doc, p, C)?;
@@ -511,36 +543,18 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(ref n) = new_name
             && n != &name
         {
+            let bases = d.variant_bases();
             if let Some(sym) = d.symbols.iter_mut().find(|x| x.name == name) {
                 sym.name = n.clone();
             }
-            // What shows the symbol follows the new name (its instances, the inline graphics of type
-            // and the graphics mapped onto 3D objects and type paths): in the layers, the art of
-            // symbols, patterns, graph designs and brushes, their opacity masks, and graphic styles.
-            let patterns = d.patterns.iter_mut().chain(d.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()));
-            let trees = d
-                .layers
-                .iter_mut()
-                .chain(d.symbols.iter_mut().map(|sym| &mut sym.art))
-                .chain(d.graph_designs.iter_mut().map(|g| &mut g.art))
-                .chain(patterns.flat_map(|p| p.art.iter_mut()));
-            for art in trees {
-                if let Some(renamed) = vectorcraft_render::effects::with_symbol_renamed(art, &name, n) {
-                    *art = Arc::new(renamed);
-                }
-            }
-            let styled = |g: &vectorcraft_doc::GraphicStyle| vectorcraft_render::effects::appearance_graphic_symbols(&g.appearance).contains(&name);
-            if d.graphic_styles.iter().any(styled) {
-                for style in d.graphic_styles.iter_mut() {
-                    vectorcraft_render::effects::rename_appearance_graphic_symbol(&mut style.appearance, &name, n);
-                }
-            }
-            rename_in_brushes(d, &name, n);
+            rename_everywhere(d, &name, n, Some(&bases));
             rename_natural_size(d, &name, n);
             d.rename_symbol_registration(&name, n);
             d.rename_symbol_export_type(&name, n);
             d.rename_symbol_nine_slice(&name, n);
             d.rename_symbol_pixel_aligned(&name, n);
+            d.rename_in_symbol_variants(&name, n);
+            super::variants::rename_variants(d, n);
             if d.unknown.get(CURRENT_SYMBOL).and_then(Value::as_str) == Some(name.as_str()) {
                 d.unknown.insert(CURRENT_SYMBOL.into(), json!(n));
             }
@@ -565,8 +579,9 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(dynamic) = dynamic
             && let Some(sym) = d.symbols.iter_mut().find(|x| x.name == final_name)
         {
-            // A static symbol's instances drop their own appearance changes.
+            // A static symbol's instances drop their own appearance changes and replaced nested symbols.
             sym.dynamic = dynamic;
+            super::variants::derive_variants(d, &mut WrapRefreshBudget::new())?;
             fit_overrides(d, &instances_of(d, Some(&final_name)));
         }
         // Turning it on snaps the art and the instances at actual size when the edit ends
@@ -591,9 +606,10 @@ fn options_json(d: &Document, name: &str) -> Value {
     })
 }
 
+/// The symbol `name` names, else the current symbol. A variant's name stands for its base symbol.
 fn resolve_symbol(d: &Document, p: &Value, cmd: &str) -> Result<String> {
     match str_param(p, "name") {
-        Some(n) if d.symbols.iter().any(|s| s.name == n) => Ok(n.to_string()),
+        Some(n) if d.symbols.iter().any(|s| s.name == n) => Ok(d.base_symbol(n).to_string()),
         Some(n) => Err(bad(cmd, format!("no symbol named `{n}`"))),
         None => current_symbol(d).ok_or_else(|| EngineError::Other("the document has no symbols".into())),
     }
@@ -683,8 +699,9 @@ fn expansion_fits(mut costs: impl Iterator<Item = u64>) -> bool {
 /// Replace instances `ids` with their art ([`expanded_instance`]). A hidden or
 /// locked instance's art stays hidden or locked. Returns each replaced instance's id with its art's
 /// id. Fails before any edit when the instances together would make more than
-/// [`MAX_EXPAND_NODES`] objects.
-fn break_links(d: &mut Document, ids: &[NodeId]) -> Result<Vec<(NodeId, NodeId)>> {
+/// [`MAX_EXPAND_NODES`] objects, and when the art of one in an Intertwine group can't be
+/// intertwined, naming command `cmd`.
+fn break_links(d: &mut Document, ids: &[NodeId], cmd: &str) -> Result<Vec<(NodeId, NodeId)>> {
     if !expansion_fits(ids.iter().filter_map(|id| d.node(*id)).map(|n| expanded_bound(d, n))) {
         return Err(EngineError::Other("Too many pieces to make at once".into()));
     }
@@ -700,14 +717,25 @@ fn break_links(d: &mut Document, ids: &[NodeId]) -> Result<Vec<(NodeId, NodeId)>
         d.insert(par, idx, art)?;
         out.push((*id, aid));
     }
+    let made: Vec<NodeId> = out.iter().map(|(_, art)| *art).collect();
+    crate::cmd::intertwine::check_placed(d, &made, cmd)?;
     Ok(out)
 }
 
 /// A sampled symbol stays linked when expansion would lose its projection or row effects.
 pub(crate) fn sampled_instance_stays_linked(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::SymbolInstance { .. })
-        && n.extras().repeater_color.is_some()
-        && (n.projection().is_some() || n.appearance.items.iter().any(|item| item.visible() && item.effects().iter().any(|e| e.visible)))
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.extras().repeater_color.is_some() && needs_live_instance(n)
+}
+
+/// Is `n` in perspective, or does a fill or stroke of it have effects? Its art alone loses those.
+fn needs_live_instance(n: &Node) -> bool {
+    n.projection().is_some() || n.appearance.items.iter().any(|item| item.visible() && item.effects().iter().any(|e| e.visible))
+}
+
+/// Does expanding a Repeat make art of the copies of symbol instance `n`? Those whose paints are
+/// sampled become art; `recolored` says that the Repeat samples them.
+pub(crate) fn sampling_makes_art(n: &Node, recolored: bool) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) && (recolored || n.extras().repeater_color.is_some()) && !needs_live_instance(n)
 }
 
 /// Bake sampled symbol paints into editable art at this node. Leave its children to
@@ -732,9 +760,10 @@ pub(crate) fn expand_colored_instance(d: &mut Document, art: &mut Node, left: &m
 /// by their art, as Break Link places it, each keeping the instance's id and place. The instances
 /// that art holds stay instances. A hidden or locked instance's art stays hidden or locked. When
 /// the instances together would make more than [`MAX_EXPAND_NODES`] objects, all of them stay
-/// instances. Returns whether any instance was expanded.
-pub(crate) fn expand_instances_under(d: &mut Document, roots: &[NodeId]) -> Result<bool> {
-    let ids = expandable_instances(d, roots);
+/// instances, and so do those in `kept`. Returns whether any instance was expanded.
+pub(crate) fn expand_instances_under(d: &mut Document, roots: &[NodeId], kept: &std::collections::HashSet<NodeId>) -> Result<bool> {
+    let mut ids = expandable_instances(d, roots);
+    ids.retain(|id| !kept.contains(id));
     if !expansion_fits(ids.iter().filter_map(|id| d.node(*id)).map(|n| expanded_bound(d, n))) {
         return Ok(false);
     }
@@ -883,7 +912,7 @@ pub(super) fn symbol_break_link(s: &mut Session, p: &Value) -> Result<Value> {
     let iso = s.doc()?.isolation;
     let out = s.edit("Break Link to Symbol", |d, sel| {
         let fresh = d.new_art.get();
-        let made = break_links(d, &ids)?;
+        let made = break_links(d, &ids, "symbol.breakLink")?;
         // Art that is hidden or locked, or in a hidden or locked group or layer, is left out of the
         // selection, as is art on a locked artboard unless the instance it replaces was new art.
         let locks = d.locked_artboards();
@@ -902,10 +931,8 @@ pub(super) fn symbol_break_link(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.update";
-    let name = name_param(p, C)?.to_string();
-    if !s.doc()?.doc.symbols.iter().any(|x| x.name == name) {
-        return Err(bad(C, format!("no symbol named `{name}`")));
-    }
+    name_param(p, C)?;
+    let name = resolve_symbol(&s.doc()?.doc, p, C)?;
     // Redefining the symbol being edited leaves symbol editing mode in the same step.
     let session = s.doc()?.doc.symbol_edit.clone().filter(|e| e.symbol == name);
     // `keepArt` leaves the art as ordinary art instead of replacing it with an instance.
@@ -927,7 +954,7 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut art = art_of(&s.doc()?.doc, &ids).ok_or_else(|| EngineError::Other("nothing selected".into()))?;
     // Nor can art that holds an instance of it, directly or through the symbols it nests.
-    if crate::cmd::symboledit::holds_symbol(&s.doc()?.doc, &art, &name, &mut Default::default()) {
+    if s.doc()?.doc.art_holds_symbol(&art, &name) {
         return Err(EngineError::Other("a symbol can't hold an instance of itself".into()));
     }
     crate::cmd::threads::keep_shown_text(&s.doc()?.doc, &mut art);
@@ -950,12 +977,14 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
         }
         set_natural_size(d, &name, Some(size));
         let fix = Affine::scale_non_uniform(size.0 / old.0, size.1 / old.1);
-        let instances = instances_of(d, Some(&name));
+        let instances = family_instances(d, &name);
         for i in &instances {
             if let Some(NodeKind::SymbolInstance { xf, .. }) = d.node_mut(*i).map(|n| &mut n.kind) {
                 *xf *= fix;
             }
         }
+        // A nested symbol replaced for one instance stays replaced while the new art has it.
+        super::variants::derive_variants(d, &mut WrapRefreshBudget::new())?;
         // Each instance keeps its appearance changes to the objects the new art still has.
         fit_overrides(d, &instances);
         if keep_art {
@@ -1003,6 +1032,15 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(name) = names.iter().find(|n| !d.symbols.iter().any(|x| &x.name == *n)) {
         return Err(bad(C, format!("no symbol named `{name}`")));
     }
+    // A symbol goes with its variants, and a variant's name stands for its base symbol.
+    let several = names.len() > 1;
+    let mut family: Vec<String> = Vec::with_capacity(names.len());
+    for name in names.iter().flat_map(|n| d.symbol_family(d.base_symbol(n))) {
+        if !family.contains(&name) {
+            family.push(name);
+        }
+    }
+    let names = family;
     let expand = switch_or(p, "expandInstances", true, C)?;
     // Deleting the symbol being edited leaves symbol editing mode in the same step.
     let session = s.doc()?.doc.symbol_edit.clone().filter(|e| names.contains(&e.symbol));
@@ -1011,7 +1049,7 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
         crate::cmd::settle_interaction(s)?;
         s.end_text_edit();
     }
-    let label = if names.len() == 1 { "Delete Symbol" } else { "Delete Symbols" };
+    let label = if several { "Delete Symbols" } else { "Delete Symbol" };
     crate::cmd::symboledit::edit_out(s, editing, label, |d, sel| {
         if editing {
             crate::cmd::symboledit::finish(d, sel);
@@ -1037,7 +1075,7 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
                 break;
             }
             if expand {
-                break_links(d, &inst)?;
+                break_links(d, &inst, C)?;
             } else {
                 remove_each(d, &inst)?;
             }
@@ -1056,8 +1094,8 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn symbol_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.duplicate";
-    let name = name_param(p, C)?.to_string();
     let d = &s.doc()?.doc;
+    let name = d.base_symbol(name_param(p, C)?).to_string();
     let sym = d.symbols.iter().find(|x| x.name == name).cloned().ok_or_else(|| bad(C, format!("no symbol named `{name}`")))?;
     let given = str_param(p, "newName").map(str::trim).filter(|n| !n.is_empty());
     let new = d.unique_symbol_name(&given.map_or_else(|| format!("{} copy", name.trim()), str::to_string));
@@ -1081,9 +1119,11 @@ pub(super) fn symbol_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn symbol_replace(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.replace";
-    let name = name_param(p, C)?.to_string();
-    if !s.doc()?.doc.symbols.iter().any(|x| x.name == name) {
-        return Err(bad(C, format!("no symbol named `{name}`")));
+    name_param(p, C)?;
+    let name = resolve_symbol(&s.doc()?.doc, p, C)?;
+    // A nested instance of dynamic instances' art, for those instances alone.
+    if let Some((ids, path)) = super::variants::nested_target(s, p)? {
+        return super::variants::replace_nested(s, p, &ids, path, &name, C);
     }
     let ids = selected_instances(s, p)?;
     if ids.is_empty() {
@@ -1094,6 +1134,8 @@ pub(super) fn symbol_replace(s: &mut Session, p: &Value) -> Result<Value> {
         let new = natural_size(d, &name);
         for id in &ids {
             let (old, other) = match d.node(*id).map(|n| &n.kind) {
+                // An instance of a variant already shows its base symbol, with its own changes.
+                Some(NodeKind::SymbolInstance { symbol, .. }) if d.variant_base(symbol) == Some(name.as_str()) => continue,
                 Some(NodeKind::SymbolInstance { symbol, .. }) => (natural_size(d, symbol), *symbol != name),
                 _ => continue,
             };
@@ -1177,7 +1219,7 @@ pub(super) fn symbol_set_current(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn symbol_select_instances(s: &mut Session, p: &Value) -> Result<Value> {
     let name = resolve_symbol(&s.doc()?.doc, p, "symbol.selectInstances")?;
-    let ids = instances_of(&s.doc()?.doc, Some(&name));
+    let ids = family_instances(&s.doc()?.doc, &name);
     let n = ids.len();
     s.select(|_, sel| sel.set(ids))?;
     Ok(json!({ "count": n }))
@@ -1295,13 +1337,13 @@ pub(super) fn symbol_spray(s: &mut Session, p: &Value) -> Result<Value> {
         let d = &st.doc;
         let scope: Vec<NodeId> = match set {
             Some(g) => d.node(g).and_then(|n| n.children()).map(|c| c.iter().map(|c| c.id).collect()).unwrap_or_default(),
-            None => instances_of(d, Some(&name)),
+            None => family_instances(d, &name),
         };
         let doomed: Vec<NodeId> = scope
             .into_iter()
             .filter(|id| {
                 d.node(*id).is_some_and(|n| {
-                    matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if *symbol == name)
+                    matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if d.base_symbol(symbol) == name)
                         && n.geometric_bounds().is_some_and(|b| pts.iter().any(|q| q.distance(b.center()) <= radius))
                 }) && vectorcraft_tools::in_isolation(d, st.isolation, *id)
             })

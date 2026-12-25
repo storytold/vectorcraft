@@ -287,11 +287,59 @@ fn superscript_and_small_caps_use_and_follow_the_setup_sizes() {
 fn character_styles_follow_the_setup_sizes() {
     let mut s = session();
     let attrs = json!({"position": {"kind": "subscript", "size": 58.3, "position": 33.3}, "small_caps": 70.0});
-    Arc::make_mut(&mut s.doc_mut().unwrap().doc).char_styles.push(TextStyleDef { name: "Note".into(), attrs: attrs.as_object().unwrap().clone() });
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).char_styles.push(TextStyleDef::new("Note", attrs.as_object().unwrap().clone()));
     s.execute("document.setup", &json!({"subscript": {"size": 40}, "smallCapsSize": 80})).unwrap();
     let def = &s.doc().unwrap().doc.char_styles[0];
     assert_eq!(def.attrs["position"], json!({"kind": "subscript", "size": 40.0, "position": 33.3}));
     assert_eq!(def.attrs["small_caps"], json!(80.0));
+}
+
+/// New superscript and small caps proportions reach the type in symbols, patterns and graph designs,
+/// whose bounds follow, and the character attributes a graph keeps for its labels.
+#[test]
+fn embedded_type_and_graph_labels_follow_the_setup_sizes() {
+    let mut s = session();
+    let formula = |s: &mut Session| {
+        let id = create_text(s, "E=mc2");
+        s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 4, "end": 5, "position": "superscript"})).unwrap();
+        s.execute("text.setFormat", &json!({"ids": [id.0], "smallCaps": true})).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    };
+    formula(&mut s);
+    s.execute("symbol.new", &json!({"name": "Formula"})).unwrap();
+    formula(&mut s);
+    s.execute("object.pattern.make", &json!({"name": "Formula", "edit": false})).unwrap();
+    formula(&mut s);
+    s.execute("graph.design", &json!({"new": "Formula"})).unwrap();
+    let csv = ",2024\nQ1,3\nQ2,5";
+    let graph = s.execute("graph.create", &json!({"type": "column", "x": 100, "y": 150, "width": 200, "height": 100, "csv": csv})).unwrap();
+    let graph = NodeId(graph["id"].as_u64().unwrap());
+    let label = vectorcraft_doc::CharStyle { small_caps: Some(70.0), ..vectorcraft_doc::CharStyle::default() };
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.node_mut(graph).and_then(|n| n.extras_if_any()).and_then(|e| e.graph.as_deref_mut()).unwrap().label_styles.legend = Some(label);
+    let embedded = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let roots = [&d.symbols[0].art, &d.patterns[0].art[0], &d.graph_designs[0].art];
+        roots.map(|root| {
+            let mut found = None;
+            vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    found = Some((**t).clone());
+                }
+            });
+            found.unwrap()
+        })
+    };
+    let width = |t: &TextObject| t.cached_bounds.map(|b| b.width());
+    let before = embedded(&s);
+    s.execute("document.setup", &json!({"superscript": {"size": 100, "position": 40}, "smallCapsSize": 100})).unwrap();
+    for (t, old) in embedded(&s).iter().zip(&before) {
+        assert_eq!(t.runs.last().unwrap().style.position, CharPosition::Superscript(ScriptMetrics { size: 100.0, position: 40.0 }));
+        assert!(t.runs.iter().all(|r| r.style.small_caps == Some(100.0)));
+        assert!(width(t) > width(old), "bounds follow the bigger glyphs");
+    }
+    let kept = &s.doc().unwrap().doc.node(graph).unwrap().extras().graph.as_deref().unwrap().label_styles.legend;
+    assert_eq!(kept.as_ref().and_then(|st| st.small_caps), Some(100.0));
 }
 
 /// A file whose type, symbols, graph label styles, character styles or pattern definition saved in
@@ -339,7 +387,7 @@ fn a_file_with_script_proportions_out_of_range_opens_with_them_in_range() {
         t.runs[1].style.position = CharPosition::Superscript(ScriptMetrics { size: 0.0, position: f64::MAX });
     }
     let attrs = json!({"position": {"kind": "superscript", "size": 1000.0, "position": -1000.0}, "small_caps": 0.0, "tracking": -5000.0});
-    d.char_styles.push(TextStyleDef { name: "Note".into(), attrs: attrs.as_object().unwrap().clone() });
+    d.char_styles.push(TextStyleDef::new("Note", attrs.as_object().unwrap().clone()));
     let data = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&d));
     s.execute("document.open", &json!({"name": "scripts.vectorcraft", "dataBase64": data})).unwrap();
     let raised = CharPosition::Superscript(ScriptMetrics { size: 1.0, position: 500.0 });

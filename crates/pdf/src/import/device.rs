@@ -5,9 +5,9 @@ use vectorcraft_doc::stroke_geometry::stretched::STROKED_FILL;
 use super::entry::{INTENT_KEY, INVISIBLE_TEXT_NOTE, MAX_NESTED, OUTLINED_TEXT_NOTE, UNSORTED, WHITE_KEY};
 use super::state::{
     Builder, Decoded, Frame, FrameKind, GlyphRun, blend, fill_rule, gray_png, line_width, mean_scale, opacity_in_range, resize_alpha, rgba_png,
-    same_outline, same_stroke, samples_png, stroke_layer, stroke_outline,
+    same_outline, samples_png, stroke_layer, stroke_outline,
 };
-use super::stretched::{DrawnLine, same_ctm};
+use super::stretched::DrawnLine;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BlendMode, ClipPath, Device, FillLayer, FillRule, Glyph, GlyphDrawMode, Image, ImageBlob,
     ImageData, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, clipped, extend_clip, is_rectangle, mesh_shading, tag_key,
@@ -99,6 +99,30 @@ impl Builder<'_> {
         self.clips.last().map_or(self.view, |(area, _)| *area)
     }
 
+    /// The innermost clip ends.
+    fn close_clip(&mut self) {
+        let to_box = self.clips.pop().is_some_and(|(_, to_box)| to_box);
+        // Text waiting since the inner clip of a pair ended is art of the outer one, which then holds
+        // no unpainted path.
+        if !to_box || self.clip_pair.ended_empty() {
+            self.flush();
+        }
+        if !to_box && matches!(self.stack.last(), Some(Frame { kind: FrameKind::Repeated(_), .. })) {
+            // The inner clip of a pair: the outer one closes next.
+            self.pop_frame();
+            return;
+        }
+        let unpainted = self.clip_pair.closes(self.frame_len());
+        if !to_box {
+            self.pop_frame();
+        }
+        if let Some((path, rule)) = unpainted {
+            let path = PathData::from_bezpath(&path);
+            let id = self.id();
+            self.push_node(Node::new(id, NodeKind::Path { path, rule, live: None, clipping: false, guide: false }));
+        }
+    }
+
     /// `sh` fills the area the clips leave of what the interpreter draws. On a `.ai` page that is
     /// far wider than the artboard ([`Builder::place_page`]): the area `path` of an `sh`, its open
     /// sides moved to the artboard's. A side is open when nothing bounds it but a form's box past
@@ -167,7 +191,6 @@ impl<'a> Device<'a> for Builder<'_> {
     fn set_blend_mode(&mut self, blend_mode: craft::pdf::interpret::BlendMode) {
         let b = blend(blend_mode);
         if b != self.blend {
-            self.flush_glyphs();
             self.flush_text();
             self.blend = b;
         }
@@ -178,7 +201,7 @@ impl<'a> Device<'a> for Builder<'_> {
     }
 
     fn draw_path(&mut self, path: &BezPath, transform: Affine, paint: &craft::pdf::interpret::Paint<'a>, draw_mode: &PathDrawMode) {
-        self.flush_glyphs();
+        self.settle_strokes();
         self.flush_type3();
         let walked = self.walked(false);
         let mut bp = path.clone();
@@ -322,6 +345,11 @@ impl<'a> Device<'a> for Builder<'_> {
     }
 
     fn push_clip_path(&mut self, clip_path: &ClipPath) {
+        if self.open_groups.begins_layerless() {
+            let clips = self.clips.len();
+            self.open_groups.layerless.push(clips);
+            self.push_transparency_group(1.0, None, craft::pdf::interpret::BlendMode::Normal);
+        }
         let path = &clip_path.path;
         // Clips that contain the whole page do nothing visible; don't create groups for them. Only
         // a polygon that really covers it counts: a diamond touching the page edges has the page
@@ -363,6 +391,7 @@ impl<'a> Device<'a> for Builder<'_> {
         self.flush();
         let mask = mask.map(|m| self.soft_mask(&m));
         let opacity = opacity_in_range(opacity);
+        self.open_groups.push();
         self.stack.push(Frame::new(FrameKind::Group { opacity, blend: blend(blend_mode), mask, isolate: false, knockout: false }));
         // Blend mode applies to the group as a whole, not to its children.
         self.blend = BlendMode::Normal;
@@ -403,25 +432,12 @@ impl<'a> Device<'a> for Builder<'_> {
                 if self.type_glyph(o, transform * glyph_transform, transform, Some(paint), stroke.as_ref(), overprint) {
                     return;
                 }
-                // A line kept as outlines leaves them open: this glyph joins them.
+                // A line kept as outlines leaves them open: this glyph can join them.
                 self.end_text();
-                let mut bp = o.outline();
-                bp.apply_affine(transform * glyph_transform);
+                let mut path = o.outline();
+                path.apply_affine(transform * glyph_transform);
                 let (paint, opacity) = self.paint(paint, stroke.is_some(), self.walked(true));
-                let same = self.glyphs.as_ref().is_some_and(|r| {
-                    r.paint == paint
-                        && r.opacity == opacity
-                        && r.overprint == overprint
-                        && same_stroke(r.stroke.as_ref(), stroke.as_ref())
-                        && same_ctm(r.ctm, transform, stroke.is_some())
-                });
-                if !same {
-                    self.flush_glyphs();
-                    self.glyphs = Some(GlyphRun { path: BezPath::new(), paint, opacity, stroke, ctm: transform, overprint });
-                }
-                if let Some(r) = &mut self.glyphs {
-                    r.path.extend(bp.iter());
-                }
+                self.outline_glyph(GlyphRun { path, paint, opacity, stroke, ctm: transform, overprint, text: self.glyph_text(opacity) });
                 self.warn(OUTLINED_TEXT_NOTE);
             }
             Glyph::Type3(t3) => {
@@ -433,7 +449,6 @@ impl<'a> Device<'a> for Builder<'_> {
                 if self.type_type3_glyph(t3, transform * glyph_transform, transform, Some(paint), stroke.as_ref(), overprint) {
                     return;
                 }
-                self.flush_glyphs();
                 self.flush_text();
                 let cache_key = craft::pdf::interpret::CacheKey::cache_key(t3.as_ref());
                 let scope = Some(ImageScope::Type3(cache_key));
@@ -448,7 +463,6 @@ impl<'a> Device<'a> for Builder<'_> {
     }
 
     fn draw_image(&mut self, image: Image<'a, '_>, transform: Affine) {
-        self.flush_glyphs();
         self.flush_type3();
         self.flush_text();
         match image {
@@ -668,33 +682,25 @@ impl<'a> Device<'a> for Builder<'_> {
     }
 
     fn pop_clip_path(&mut self) {
-        let to_box = self.clips.pop().is_some_and(|(_, to_box)| to_box);
-        // Text waiting since the inner clip of a pair ended is art of the outer one, which then holds
-        // no unpainted path.
-        if !to_box || self.clip_pair.ended_empty() {
-            self.flush();
-        }
-        if !to_box && matches!(self.stack.last(), Some(Frame { kind: FrameKind::Repeated(_), .. })) {
-            // The inner clip of a pair: the outer one closes next.
-            self.pop_frame();
-            return;
-        }
-        let unpainted = self.clip_pair.closes(self.frame_len());
-        if !to_box {
-            self.pop_frame();
-        }
-        if let Some((path, rule)) = unpainted {
-            let path = PathData::from_bezpath(&path);
-            let id = self.id();
-            self.push_node(Node::new(id, NodeKind::Path { path, rule, live: None, clipping: false, guide: false }));
+        self.close_clip();
+        if self.open_groups.layerless.last() == Some(&self.clips.len()) {
+            self.open_groups.layerless.pop();
+            self.pop_transparency_group();
         }
     }
 
-    // The interpreter tells the flags of a form's group right after pushing it. (It draws a group
-    // that adds nothing straight onto its parent, without pushing it.)
+    // The interpreter draws a group that adds nothing to the page straight onto its parent, without
+    // pushing it. In a knockout group it is one element all the same, so it gets a frame of its own.
+    fn knockout_erase_wanted(&mut self) -> bool {
+        self.open_groups.ask();
+        false
+    }
+
+    // The interpreter tells the flags of a form's group right after pushing it.
     fn set_knockout(&mut self) {
         if let Some(Frame { kind: FrameKind::Group { knockout, .. }, .. }) = self.stack.last_mut() {
             *knockout = true;
+            self.open_groups.set_knockout();
         }
     }
 

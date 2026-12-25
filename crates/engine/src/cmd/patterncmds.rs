@@ -320,13 +320,16 @@ struct OverlapOptions {
 /// Pattern `name` with `art`, `tile` and `options`, for callers that keep their own copy of the
 /// patterns (`document.patch`): a new one with its swatch, the tile the art's bounds unless given;
 /// an existing one with what's given replaced, its other options kept. A tile given is the
-/// caller's, so Size Tile to Art turns off; without one, a tile sized to the art refits.
+/// caller's, so Size Tile to Art turns off; without one, a tile sized to the art refits. The ruler
+/// guides in `art` are left out. `sized`: the document whose symbols give the inline graphics in
+/// `art` their sizes, when not `d` ([`super::inline::symbols_sized`]).
 pub(crate) fn set_pattern(
     d: &mut Document,
     name: &str,
     tile: Option<Rect>,
     art: Option<&[Node]>,
     options: &PatternOptions,
+    sized: Option<&Document>,
 ) -> std::result::Result<(), String> {
     if d.pattern_edit.as_ref().is_some_and(|e| e.pattern == name) {
         return Err(format!("pattern `{name}` is being edited"));
@@ -334,7 +337,12 @@ pub(crate) fn set_pattern(
     if [options.h_spacing, options.v_spacing].into_iter().flatten().any(|v| !v.is_finite()) {
         return Err("spacings must be finite".into());
     }
-    let art: Option<Vec<Arc<Node>>> = art.map(|art| art.iter().map(|n| Arc::new(d.reid(n))).collect());
+    let mut art: Option<Vec<Arc<Node>>> = art.map(|art| art.iter().filter(|n| !n.is_ruler_guide()).map(|n| Arc::new(d.reid(n))).collect());
+    for n in art.iter_mut().flatten() {
+        Document::drop_ruler_guides(n);
+        // Art from a client holds type without its layout, which the tile's size below needs.
+        super::typecmd::refresh_bounds_in(sized.unwrap_or(d), n);
+    }
     let set = |def: &mut PatternDef| {
         def.tile_type = options.tile_type.unwrap_or(def.tile_type);
         if let Some(overlap) = &options.overlap {
@@ -621,6 +629,7 @@ fn pattern_place_art(s: &mut Session, p: &Value) -> Result<Value> {
         let art = d.reid(&art);
         let id = art.id;
         d.insert(parent, usize::MAX, art)?;
+        super::intertwine::check_placed(d, &[id], C)?;
         sel.set([id]);
         Ok(id)
     })?;
@@ -1104,11 +1113,16 @@ fn pattern_transform(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- Repeat ----------
 
-/// A compound assembles paths from direct members and cannot draw a Repeat. Wrapping uses
-/// the last root's parent, which must be checked before removing any members.
+/// A compound assembles paths from direct members and cannot draw a Repeat, and an Intertwine group
+/// can't hold one. Wrapping uses the last root's parent, which must be checked before removing any
+/// members.
 pub(super) fn check_repeat_parent(doc: &Document, roots: &[NodeId], command: &str) -> Result<()> {
-    if roots.last().and_then(|id| doc.parent_of(*id)).and_then(|id| doc.node(id)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })) {
+    let parent = roots.last().and_then(|id| doc.parent_of(*id));
+    if parent.and_then(|id| doc.node(id)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })) {
         return Err(bad(command, "a Repeat cannot be placed inside a compound path"));
+    }
+    if parent.is_some_and(|id| vectorcraft_tools::intertwine::in_intertwine(doc, id)) {
+        return Err(bad(command, "a Repeat can't be intertwined"));
     }
     Ok(())
 }
@@ -1948,8 +1962,10 @@ mod expansion_tests {
         check_sampled_row_effect("object.expand", false, false);
     }
 
+    /// A sampled copy with a geometry effect on its fill and a Drop Shadow is drawn as its symbol's art
+    /// in a group with a Transform effect, so Object › Expand makes all of the copies editable art.
     #[test]
-    fn object_expand_reports_sampled_symbols_in_transform_copies() {
+    fn object_expand_makes_sampled_symbols_in_transform_copies_editable() {
         check_sampled_row_effect("object.expand", true, true);
     }
 
@@ -1981,6 +1997,10 @@ mod expansion_tests {
                             };
                             item.effects_mut().push(effect);
                             inst.appearance.items.push(item);
+                            if transform_copies && visible {
+                                let params = json!({"x":3, "y":3, "blur":0, "opacity":100, "mode":"normal", "color":"#0000ff"});
+                                inst.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params, visible });
+                            }
                         }
                         Arc::new(inst)
                     })
@@ -2034,6 +2054,28 @@ mod expansion_tests {
         let params = if command == "object.expand" { json!({"stroke":false,"fill":false}) } else { json!({}) };
         let reply = s.execute(command, &params).unwrap();
         let group = s.doc().unwrap().doc.node(root).unwrap();
+        if transform_copies {
+            // The 10 pt square of each of the three sampled copies, offset to 14 pt in the first, and the
+            // Transform copy 150 pt to the right of each.
+            // The Drop Shadow of the first expands too.
+            let mut squares = vec![];
+            group.walk(&mut |node| {
+                assert!(!matches!(node.kind, NodeKind::SymbolInstance { .. }), "a sampled copy stayed linked");
+                assert!(node.appearance.effects.is_empty(), "live effects: {:?}", node.appearance.effects);
+                if let NodeKind::Path { path, .. } = &node.kind
+                    && node.appearance.fill().is_some_and(|item| item.paint == color)
+                {
+                    let bounds = path.bounds().unwrap();
+                    squares.push((bounds.x0.round() as i64, bounds.width().round() as i64));
+                }
+            });
+            let first = squares.iter().map(|(x, _)| *x).min().expect("the sampled squares");
+            let mut squares: Vec<_> = squares.into_iter().map(|(x, width)| (x - first, width)).collect();
+            squares.sort_unstable();
+            assert_eq!(squares, [(0, 14), (22, 10), (42, 10), (150, 14), (172, 10), (192, 10)]);
+            assert!(reply.get("linkedSampledSymbols").is_none(), "{reply}");
+            return;
+        }
         let mut linked = vec![];
         let mut editable = 0;
         group.walk(&mut |node| match &node.kind {
@@ -2051,15 +2093,7 @@ mod expansion_tests {
         });
         assert!(!linked.is_empty(), "{command} must keep sampled copies with visible row effects linked");
         assert_eq!(editable, linked.len() * 2, "{command} must expand copies with hidden or absent row effects");
-        if transform_copies {
-            assert!(linked.len() > 1, "the Transform effect must create additional linked copies");
-            let mut reported: Vec<u64> = serde_json::from_value(reply["linkedSampledSymbols"].clone()).unwrap();
-            reported.sort_unstable();
-            linked.sort_unstable();
-            assert_eq!(reported, linked, "{command} must report every final linked instance");
-        } else {
-            assert_eq!(reply["linkedSampledSymbols"], json!(linked), "{command}");
-        }
+        assert_eq!(reply["linkedSampledSymbols"], json!(linked), "{command}");
         assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("fill or stroke effects")), "{command}: {reply}");
     }
 

@@ -571,6 +571,12 @@ pub fn run_saving(
     start(app, enabled, label, Some(doc), Some(progress), Kind::Save, work, then)
 }
 
+/// Whether an enabled job goes to the worker now: false on the web, in tests without a shared
+/// writer and in [`in_foreground`], where [`run`] does the work at once.
+pub(crate) fn has_worker(app: &VectorcraftApp) -> bool {
+    app.services.write_shared.is_some() && !app.background.foreground && app.services.download.is_none()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start(
     app: &mut VectorcraftApp,
@@ -583,7 +589,7 @@ fn start(
     then: impl FnOnce(&mut VectorcraftApp, Result<Value, String>) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
     let work: Work = Box::new(work);
-    let shared = app.services.write_shared.clone().filter(|_| enabled && !app.background.foreground && app.services.download.is_none());
+    let shared = app.services.write_shared.clone().filter(|_| enabled && has_worker(app));
     if let Some(write) = shared {
         let id = app.background.next_id;
         let jobs = app.jobs();
@@ -964,14 +970,35 @@ pub fn wait_all(app: &mut VectorcraftApp) {
     }
 }
 
+/// [`wait_all`] that ends once no file of document `uid` is being written or queued: jobs started later
+/// may still run. A queued file waits for the running jobs and the queued work that can start, those of
+/// other documents too. Without a file of `uid` it does nothing.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn wait_for_files_of(app: &mut VectorcraftApp, uid: u64) {
+    while app.background.writes_for(uid) {
+        wait_until(app, |app| !app.background.writes_for(uid));
+        if app.background.writes_for(uid) && !start_queued(app) {
+            return;
+        }
+    }
+}
+
 /// [`wait_all`] for work of the document in front, which is in front again afterwards, also when the
-/// queued work of another document asks something.
-fn wait_all_behind(app: &mut VectorcraftApp) {
+/// queued work of another document asks something → that document, which had come to the front.
+pub(crate) fn wait_all_behind(app: &mut VectorcraftApp) -> Option<u64> {
     let front = app.session.active().map(|d| d.uid);
     wait_all(app);
-    if let Some(front) = front
-        && app.session.active().is_none_or(|d| d.uid != front)
-        && let Some(index) = app.session.documents().iter().position(|d| d.uid == front)
+    let asks = app.session.active().map(|d| d.uid).filter(|asks| Some(*asks) != front);
+    if let Some(front) = front {
+        bring_to_front(app, front);
+    }
+    asks
+}
+
+/// Bring document `uid` to the front, when it is still open.
+pub(crate) fn bring_to_front(app: &mut VectorcraftApp, uid: u64) {
+    if app.session.active().is_none_or(|d| d.uid != uid)
+        && let Some(index) = app.session.documents().iter().position(|d| d.uid == uid)
     {
         app.session.set_active(index);
     }
@@ -1184,7 +1211,13 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<export_progress::Shown> {
                 (Some(share), None)
             } else if total > 1 {
                 // One step says nothing a spinner doesn't: the bar would sit at 0 % until the file is written.
-                let step = if progress.counts_files() { tl!("File {n} of {total}") } else { tl!("Artboard {n} of {total}") };
+                let step = if progress.counts_assets() {
+                    tl!("Asset {n} of {total}")
+                } else if progress.counts_files() {
+                    tl!("File {n} of {total}")
+                } else {
+                    tl!("Artboard {n} of {total}")
+                };
                 let counts = crate::i18n::fmt(step, &[("n", &(done + 1).min(total).to_string()), ("total", &total.to_string())]);
                 (Some(share), Some(counts.to_string()))
             } else {

@@ -1,16 +1,22 @@
 //! TIFF export (baseline TIFF 6.0): little-endian (`II`) or big-endian (`MM`), strips of about
 //! 8 KiB stored as they are, LZW-compressed (weezl, with TIFF's early code-size switch) or
 //! PackBits; black and white, grey, RGB or CMYK (separated, ink amounts) samples with an optional
-//! unassociated alpha channel, the resolution and an embedded colour profile. [`write`] is the one
-//! TIFF writer: raster exports ([`encode`]) and EPS previews both use it.
+//! unassociated alpha channel, the resolution and an embedded colour profile. [`write`] writes a
+//! picture held in memory: raster exports ([`encode`]) and EPS previews both use it. A grey export
+//! too large to draw in one piece is drawn in tiles and written as they come ([`export_gray`]).
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
+use craft_geom::Rect;
 use vectorcraft_color::cms;
+use vectorcraft_doc::{Document, cancel};
 
 use super::jpeg::{self, ColorModel};
-use super::on_white;
-use crate::Rendered;
+use super::{RasterExportOptions, RasterFormat, on_white};
+use crate::options::straight;
+use crate::renderer::PixelRect;
+use crate::{RenderOptions, Rendered, Renderer};
 
 /// The order of the bytes in the file's numbers (the samples are bytes either way).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -183,7 +189,6 @@ impl Values {
 /// Write `img` as a TIFF file: header, the image file directory, the values too long for it, then
 /// the strips.
 pub fn write(img: &Image, l: &Layout) -> Result<Vec<u8>, String> {
-    let too_large = || "the image is too large for TIFF (at most 4 GB): lower the resolution".to_string();
     let (w, h) = (img.width as usize, img.height as usize);
     let row = (w * usize::from(img.samples) * usize::from(img.bits)).div_ceil(8);
     if w == 0 || h == 0 || !matches!(img.bits, 1 | 8) || img.samples == 0 || row.checked_mul(h) != Some(img.data.len()) {
@@ -191,31 +196,82 @@ pub fn write(img: &Image, l: &Layout) -> Result<Vec<u8>, String> {
     }
     let rows_per_strip = (STRIP_BYTES / row).clamp(1, h);
     let mut strips: Vec<u8> = Vec::with_capacity(img.data.len() / 2);
-    let mut offsets = vec![];
+    let mut starts = vec![];
     for strip in img.data.chunks(rows_per_strip * row) {
-        offsets.push(strips.len());
-        match l.compression {
-            Compression::None => strips.extend_from_slice(strip),
-            Compression::Lzw => strips.extend(craft_stream_codecs::lzw::encode(strip, true)),
-            Compression::PackBits => strip.chunks(row).for_each(|r| packbits(r, &mut strips)),
-        }
-        // Strips start on a word boundary.
-        if strips.len() % 2 == 1 {
-            strips.push(0);
-        }
+        starts.push(strips.len());
+        add_strip(strip, row, l.compression, &mut strips)?;
     }
-    let counts: Vec<usize> = offsets.iter().zip(offsets.iter().skip(1).chain([&strips.len()])).map(|(a, b)| b - a).collect();
+    let size = |n: usize| u32::try_from(n).map_err(|_| too_large());
+    let ends = starts.iter().copied().skip(1).chain([strips.len()]);
+    let counts: Vec<u32> = starts.iter().zip(ends).map(|(a, b)| size(b - a)).collect::<Result<_, _>>()?;
+    // The offsets are filled in once the directory's size is known.
+    let mut fields = fields(img, l, rows_per_strip, vec![0; starts.len()], counts);
+    let strip_at = 8 + directory_len(&fields);
+    let end = strip_at.checked_add(strips.len()).ok_or_else(too_large)?;
+    size(end)?;
+    if let Some((_, Values::Long(v))) = fields.iter_mut().find(|(tag, _)| *tag == STRIP_OFFSETS) {
+        *v = starts.iter().map(|at| size(strip_at + at)).collect::<Result<_, _>>()?;
+    }
+    let mut out = Vec::with_capacity(end);
+    out.extend(header(l.byte_order, 8));
+    out.extend(directory(&fields, 8, l.byte_order)?);
+    out.extend(strips);
+    Ok(out)
+}
+
+/// The error of an image whose file would pass the 4 GiB its offsets address.
+fn too_large() -> String {
+    "the image is too large for TIFF (at most 4 GB): lower the resolution".into()
+}
+
+/// The tag of the offsets of the strips.
+const STRIP_OFFSETS: u16 = 273;
+
+/// Append `strip` (rows of `row` bytes) to `out`, compressed, padded so that the next one starts on
+/// a word boundary. An error when there isn't enough memory for it.
+fn add_strip(strip: &[u8], row: usize, compression: Compression, out: &mut Vec<u8>) -> Result<(), String> {
+    let packed = match compression {
+        Compression::None => Cow::Borrowed(strip),
+        Compression::Lzw => Cow::Owned(craft_stream_codecs::lzw::encode(strip, true)),
+        Compression::PackBits => {
+            let mut packed = vec![];
+            strip.chunks(row).for_each(|r| packbits(r, &mut packed));
+            Cow::Owned(packed)
+        }
+    };
+    out.try_reserve(packed.len() + 1).map_err(no_memory)?;
+    out.extend_from_slice(&packed);
+    if out.len() % 2 == 1 {
+        out.push(0);
+    }
+    Ok(())
+}
+
+fn no_memory(e: std::collections::TryReserveError) -> String {
+    format!("not enough memory for the TIFF file: {e}")
+}
+
+/// The file's first 8 bytes: the byte order, 42 and where the directory is.
+fn header(o: ByteOrder, directory_at: u32) -> Vec<u8> {
+    let mut out = if o == ByteOrder::Little { b"II".to_vec() } else { b"MM".to_vec() };
+    out.extend(o.u16(42));
+    out.extend(o.u32(directory_at));
+    out
+}
+
+/// The directory's fields, in the order of their tags: `img`'s (all but its pixels), `l`'s, and the
+/// strips'.
+fn fields(img: &Image, l: &Layout, rows_per_strip: usize, offsets: Vec<u32>, counts: Vec<u32>) -> Vec<(u16, Values)> {
     let mut fields: Vec<(u16, Values)> = vec![
         (256, Values::Long(vec![img.width])),
         (257, Values::Long(vec![img.height])),
         (258, Values::Short(vec![img.bits; usize::from(img.samples)])),
         (259, Values::Short(vec![l.compression.code()])),
         (262, Values::Short(vec![img.photometric.code()])),
-        // StripOffsets: filled in once the directory's size is known.
-        (273, Values::Long(vec![0; offsets.len()])),
+        (STRIP_OFFSETS, Values::Long(offsets)),
         (277, Values::Short(vec![img.samples])),
         (278, Values::Long(vec![rows_per_strip as u32])),
-        (279, Values::Long(counts.iter().map(|c| u32::try_from(*c).unwrap_or(u32::MAX)).collect())),
+        (279, Values::Long(counts)),
         (282, resolution(l.ppi)),
         (283, resolution(l.ppi)),
         // Chunky: the samples of a pixel together.
@@ -238,22 +294,27 @@ pub fn write(img: &Image, l: &Layout) -> Result<Vec<u8>, String> {
     if let Some(icc) = l.icc {
         fields.push((34675, Values::Undefined(icc.to_vec())));
     }
-    // Header, directory (count, 12-byte entries, next directory), longer values, strips.
-    let dir_len = 2 + fields.len() * 12 + 4;
-    let extra_len: usize = fields.iter().map(|(_, v)| v.len()).filter(|n| *n > 4).map(|n| n.next_multiple_of(2)).sum();
-    let strip_at = 8 + dir_len + extra_len;
-    let end = strip_at.checked_add(strips.len()).filter(|n| u32::try_from(*n).is_ok()).ok_or_else(too_large)?;
-    if let Some((_, Values::Long(v))) = fields.iter_mut().find(|(tag, _)| *tag == 273) {
-        *v = offsets.iter().map(|o| (strip_at + o) as u32).collect();
-    }
-    let o = l.byte_order;
-    let mut out = Vec::with_capacity(end);
-    out.extend_from_slice(if o == ByteOrder::Little { b"II" } else { b"MM" });
-    out.extend(o.u16(42));
-    out.extend(o.u32(8));
+    fields
+}
+
+/// The bytes of the entries of `fields`: their count, 12 bytes each, and the next directory.
+fn entries_len(fields: &[(u16, Values)]) -> usize {
+    2 + fields.len() * 12 + 4
+}
+
+/// The bytes [`directory`] writes for `fields`.
+fn directory_len(fields: &[(u16, Values)]) -> usize {
+    entries_len(fields) + fields.iter().map(|(_, v)| v.len()).filter(|n| *n > 4).map(|n| n.next_multiple_of(2)).sum::<usize>()
+}
+
+/// The image file directory of `fields` for offset `at` of the file, then the values too long for
+/// its entries.
+fn directory(fields: &[(u16, Values)], at: usize, o: ByteOrder) -> Result<Vec<u8>, String> {
+    let extra_at = at + entries_len(fields);
+    let mut out = Vec::with_capacity(directory_len(fields));
     out.extend(o.u16(fields.len() as u16));
-    let mut extra = Vec::with_capacity(extra_len);
-    for (tag, v) in &fields {
+    let mut extra = vec![];
+    for (tag, v) in fields {
         let (ty, count) = v.kind();
         let mut bytes = v.bytes(o);
         out.extend(o.u16(*tag));
@@ -264,7 +325,7 @@ pub fn write(img: &Image, l: &Layout) -> Result<Vec<u8>, String> {
             bytes.resize(4, 0);
             out.extend(bytes);
         } else {
-            out.extend(o.u32((8 + dir_len + extra.len()) as u32));
+            out.extend(o.u32(u32::try_from(extra_at + extra.len()).map_err(|_| too_large())?));
             extra.extend(&bytes);
             if bytes.len() % 2 == 1 {
                 extra.push(0);
@@ -273,8 +334,166 @@ pub fn write(img: &Image, l: &Layout) -> Result<Vec<u8>, String> {
     }
     out.extend(o.u32(0));
     out.extend(extra);
-    out.extend(strips);
     Ok(out)
+}
+
+/// An 8-bit grey TIFF file written a few rows at a time, so that its pixels are never held together:
+/// the header, the strips as they come, then the directory.
+pub(crate) struct GrayWriter<'a> {
+    width: u32,
+    height: u32,
+    layout: Layout<'a>,
+    rows_per_strip: usize,
+    /// Rows still to come.
+    rows_left: usize,
+    offsets: Vec<u32>,
+    counts: Vec<u32>,
+    out: Vec<u8>,
+}
+
+impl<'a> GrayWriter<'a> {
+    /// A file of `width` × `height` pixels. An error when a side is 0, or when the pixels stored as
+    /// they are ([`Compression::None`]) don't fit in the file or in the memory.
+    pub(crate) fn new(width: u32, height: u32, layout: Layout<'a>) -> Result<Self, String> {
+        let (w, h) = (width as usize, height as usize);
+        if w == 0 || h == 0 {
+            return Err("TIFF encoding failed: the image has no pixels".into());
+        }
+        let rows_per_strip = (STRIP_BYTES / w).clamp(1, h);
+        let mut out = vec![];
+        if layout.compression == Compression::None {
+            out.try_reserve_exact(Self::stored_size(width, height, layout.icc)? as usize).map_err(no_memory)?;
+        }
+        // The directory's offset is written by [`Self::finish`].
+        out.extend(header(layout.byte_order, 0));
+        Ok(Self { width, height, layout, rows_per_strip, rows_left: h, offsets: vec![], counts: vec![], out })
+    }
+
+    /// The most bytes a file of `width` × `height` pixels stored as they are takes, with the profile
+    /// `icc`. An error when that is past what TIFF holds.
+    fn stored_size(width: u32, height: u32, icc: Option<&[u8]>) -> Result<u32, String> {
+        let rows_per_strip = (STRIP_BYTES / width.max(1) as usize).max(1) as u64;
+        // The pixels, and for each strip its padding, offset and byte count.
+        let strips = u64::from(height).div_ceil(rows_per_strip);
+        let end = u64::from(width) * u64::from(height) + strips * 9 + icc.map_or(0, <[u8]>::len) as u64 + 1024;
+        u32::try_from(end).map_err(|_| too_large())
+    }
+
+    /// Rows to a strip: every [`Self::add`] but the last takes a multiple of it.
+    pub(crate) fn rows_per_strip(&self) -> usize {
+        self.rows_per_strip
+    }
+
+    /// Add the next `rows`, one byte a pixel: whole strips, or the rows that are left. An error for
+    /// any other number of rows, or when the file grows past what TIFF or the memory holds.
+    pub(crate) fn add(&mut self, rows: &[u8]) -> Result<(), String> {
+        let w = self.width as usize;
+        let n = rows.len() / w;
+        if !rows.len().is_multiple_of(w) || n > self.rows_left || (n < self.rows_left && !n.is_multiple_of(self.rows_per_strip)) {
+            return Err("TIFF encoding failed: the rows don't fill whole strips".into());
+        }
+        for strip in rows.chunks(self.rows_per_strip * w) {
+            let at = u32::try_from(self.out.len()).map_err(|_| too_large())?;
+            add_strip(strip, w, self.layout.compression, &mut self.out)?;
+            let end = u32::try_from(self.out.len()).map_err(|_| too_large())?;
+            self.offsets.push(at);
+            self.counts.push(end - at);
+        }
+        self.rows_left -= n;
+        Ok(())
+    }
+
+    /// The finished file. An error when rows are missing.
+    pub(crate) fn finish(self) -> Result<Vec<u8>, String> {
+        let Self { width, height, layout, rows_per_strip, rows_left, offsets, counts, mut out } = self;
+        if rows_left > 0 {
+            return Err(format!("TIFF encoding failed: {rows_left} rows are missing"));
+        }
+        let image = Image { width, height, data: &[], photometric: Photometric::BlackIsZero, samples: 1, bits: 8, alpha: false };
+        let at = u32::try_from(out.len()).map_err(|_| too_large())?;
+        let directory = directory(&fields(&image, &layout, rows_per_strip, offsets, counts), out.len(), layout.byte_order)?;
+        u32::try_from(out.len() + directory.len()).map_err(|_| too_large())?;
+        out.try_reserve_exact(directory.len()).map_err(no_memory)?;
+        out.extend(directory);
+        for (byte, v) in out.iter_mut().zip(header(layout.byte_order, at)) {
+            *byte = v;
+        }
+        Ok(out)
+    }
+}
+
+/// An error when a grey file of `width` × `height` pixels is sure to pass what TIFF holds: its pixels
+/// are stored as they are. A compressed file's size is known once it is written.
+pub(crate) fn check_gray_size(width: u32, height: u32, o: &TiffOptions) -> Result<(), String> {
+    if !o.lzw {
+        GrayWriter::stored_size(width, height, profile(o)?.as_deref())?;
+    }
+    Ok(())
+}
+
+/// Side of the tiles a large grey TIFF is drawn in. A tile and what blurs and filters read around
+/// it mostly stay within the pixels an effect draws at full resolution.
+const TILE_SIDE: u32 = 2048;
+
+/// Most bytes of the rows held while the tiles across the image are drawn, where that leaves at
+/// least one strip.
+const ROWS_BYTES: usize = 128 << 20;
+
+/// `region` of `doc` as a grey TIFF, drawn tile by tile and written as the tiles come: the memory it
+/// takes is the file's and a few tiles', whatever the image's size. The tiles lie on the image's
+/// pixels, so that they meet as if drawn together. An error when the work is canceled.
+pub(crate) fn export_gray(r: &mut Renderer, doc: &Document, region: Rect, opts: &RasterExportOptions) -> Result<Vec<u8>, String> {
+    export_gray_tiles(r, doc, region, opts, TILE_SIDE)
+}
+
+/// [`export_gray`] in tiles of `side` pixels, at least a strip high.
+pub(crate) fn export_gray_tiles(r: &mut Renderer, doc: &Document, region: Rect, opts: &RasterExportOptions, side: u32) -> Result<Vec<u8>, String> {
+    let (width, height) = crate::region_pixels(region, opts.scale());
+    let icc = profile(&opts.tiff)?;
+    let mut file = GrayWriter::new(width, height, opts.tiff.layout(opts.ppi, icc.as_deref(), opts.xmp.as_deref()))?;
+    // Images this large are past what is supersampled ([`crate::supersample_factor`]).
+    let ro = RenderOptions { supersample: false, ..opts.render_options(RasterFormat::Tiff) };
+    let w = width as usize;
+    let side = side.clamp(1, crate::MAX_RASTER_SIDE);
+    let rows = (side as usize).min(ROWS_BYTES / w).max(1).next_multiple_of(file.rows_per_strip());
+    let longer = side.max(rows as u32);
+    let mut band = vec![];
+    let mut gray = gray_of_premultiplied();
+    let mut y = 0;
+    while y < height {
+        let h = (height - y).min(rows as u32);
+        band.resize(w * h as usize, 0);
+        let mut x = 0;
+        while x < width {
+            let tile = PixelRect { x, y, width: (width - x).min(side), height: h };
+            let img = r.render_region_part(doc, region, opts.scale(), &ro, tile, longer);
+            // A canceled render leaves art out.
+            cancel::check().map_err(|e| e.to_string())?;
+            let lines = img.pixels.chunks_exact(img.width as usize * 4);
+            for (to, from) in band.chunks_exact_mut(w).zip(lines) {
+                for (v, p) in to.iter_mut().skip(x as usize).zip(from.as_chunks::<4>().0) {
+                    *v = gray(*p);
+                }
+            }
+            x += tile.width;
+        }
+        file.add(&band)?;
+        y += h;
+    }
+    file.finish()
+}
+
+/// The grey of a premultiplied pixel on white, as [`encode`] writes it. A pixel like the one before
+/// it takes the same grey without working it out again.
+fn gray_of_premultiplied() -> impl FnMut([u8; 4]) -> u8 {
+    let gray = jpeg::to_gray();
+    let mut last = ([0; 4], 255);
+    move |p| {
+        if p != last.0 {
+            last = (p, gray(on_white(&straight(p))));
+        }
+        last.1
+    }
 }
 
 /// A resolution as a rational, to a hundredth of a pixel per inch.
@@ -308,6 +527,19 @@ impl Default for TiffOptions {
     }
 }
 
+impl TiffOptions {
+    /// The file's layout, with the profile `icc` ([`profile`]) and the XMP packet `xmp`.
+    fn layout<'a>(&self, ppi: f64, icc: Option<&'a [u8]>, xmp: Option<&'a str>) -> Layout<'a> {
+        let compression = if self.lzw { Compression::Lzw } else { Compression::None };
+        Layout { byte_order: self.byte_order, compression, ppi, icc, xmp }
+    }
+}
+
+/// The colour profile to embed: the colour model's, or `None` without [`TiffOptions::embed_icc`].
+fn profile(o: &TiffOptions) -> Result<Option<Arc<[u8]>>, String> {
+    o.embed_icc.then(|| cms::icc_bytes(&o.color_model.profile()).map_err(|e| format!("TIFF colour profile: {e}"))).transpose()
+}
+
 /// `img` as a TIFF in `o.color_model`: RGB, with an alpha channel when some pixel isn't opaque,
 /// grey on white (few readers take grey with alpha), or CMYK (its colours separated on white;
 /// [`crate::Renderer::export_region`] draws inks), holding the XMP packet `xmp`, if any.
@@ -336,9 +568,8 @@ pub(crate) fn encode_samples(px: &[u8], width: u32, height: u32, ppi: f64, xmp: 
             (px.as_chunks::<4>().0.iter().map(|p| gray(on_white(p))).collect(), Photometric::BlackIsZero, false)
         }
     };
-    let icc = if o.embed_icc { Some(cms::icc_bytes(&model.profile()).map_err(|e| format!("TIFF colour profile: {e}"))?) } else { None };
+    let icc = profile(o)?;
     let samples = (model.channels() + usize::from(alpha)) as u16;
     let image = Image { width, height, data: &data, photometric, samples, bits: 8, alpha };
-    let compression = if o.lzw { Compression::Lzw } else { Compression::None };
-    write(&image, &Layout { byte_order: o.byte_order, compression, ppi, icc: icc.as_deref(), xmp })
+    write(&image, &o.layout(ppi, icc.as_deref(), xmp))
 }

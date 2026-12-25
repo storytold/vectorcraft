@@ -482,8 +482,8 @@ fn an_effect_on_an_envelope_keeps_the_paint_of_a_clipping_path_bent() {
 }
 
 /// In a symbol's art, the outlined stroke of that clipping path takes the instance's stroke effects,
-/// and its pattern fill, which stays one fill there, takes the fill effects, on the canvas and in
-/// print. The region takes neither.
+/// and its pattern fill takes the fill effects as one fill: a pattern on the canvas, and the group of
+/// its bent tiles in print. The region takes neither.
 #[test]
 fn the_paint_of_a_clipping_path_in_an_envelope_takes_the_instances_row_effects() {
     let mut doc = doc_with_dots();
@@ -502,16 +502,24 @@ fn the_paint_of_a_clipping_path_in_an_envelope_takes_the_instances_row_effects()
     let mut print = art;
     transfer.transfer_instance(&instance, &mut print, &|_| true, &|_, _, _, _| None, &HashSet::new()).expect("print takes the art");
 
-    for (what, art) in [("canvas", canvas), ("print", print)] {
-        // The effects stay on the rows, so the outlines are where the envelope puts them.
-        assert_parts(&art, &[CLIP, PATTERN_INSIDE, CLIPPED, OUTLINED], 0.0, what);
+    let moves_of = |effects: &[Effect]| effects.iter().filter_map(|e| e.params["moveH"].as_f64()).collect::<Vec<_>>();
+    let printed = vec![vec![3.0], vec![], vec![3.0], vec![7.0]];
+    for (what, art, expected, expected_moves) in [
+        ("canvas", canvas, vec![CLIP, PATTERN_INSIDE, CLIPPED, OUTLINED], vec![vec![3.0], vec![3.0], vec![7.0]]),
+        ("print", print, vec![CLIP, DOT_CLIP, DOTS, CLIPPED, OUTLINED], printed),
+    ] {
+        // The effects stay on the rows and the tiles, so the outlines are where the envelope puts them.
+        assert_parts(&art, &expected, 0.0, what);
         let mut moves = vec![];
         art.walk(&mut |n| {
+            if n.extras().pattern_tiles {
+                moves.push(moves_of(&n.appearance.effects));
+            }
             for item in n.appearance.items.iter().filter(|item| crate::paints(item)) {
-                moves.push(item.effects().iter().filter_map(|e| e.params["moveH"].as_f64()).collect::<Vec<_>>());
+                moves.push(moves_of(item.effects()));
             }
         });
-        assert_eq!(moves, [[3.0], [3.0], [7.0]], "{what}: the pattern fill, the clipped art, then the stroke");
+        assert_eq!(moves, expected_moves, "{what}: the pattern fill or its tiles and their dot, the clipped art, then the stroke");
     }
 }
 
@@ -631,6 +639,43 @@ fn a_pathfinder_effect_on_a_path_with_a_bent_pattern_fill_combines_nothing() {
     let (moved, want) = (in_moved_group(&doc, art), in_moved_group(&doc, drawn(content)));
     assert!(painted(&want).len() > 1, "the tiles are drawn");
     assert_moved(&moved, &want, 0.0, "the tiles");
+}
+
+/// With a visible 3D effect before it, the Pathfinder effect of an object in an envelope stays on the
+/// group of its bent art, whose faces it combines: type and a symbol instance. It stays off that art
+/// when the 3D effect is hidden or comes after it. Distort Appearance bends a path with a pattern fill
+/// as the faces themselves, which the effect combines in either order, as it does outside an envelope,
+/// and with the 3D effect on the fill too.
+#[test]
+fn a_pathfinder_effect_after_a_3d_effect_stays_on_the_art_of_an_object() {
+    let (mut doc, instance) = with_instance();
+    let dot = shapes::rectangle(Rect::new(5.0, 5.0, 15.0, 15.0));
+    let dot = Node::path(NodeId(109), dot, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let mut dots = PatternDef::new("Dots", vec![Arc::new(dot)]);
+    dots.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+    doc.patterns.push(dots);
+    let mut patterned = stroked();
+    patterned.appearance = Appearance::basic(pattern_paint("Dots"), Paint::None, 0.0).into();
+    let (extrude, add) = (fx("threeD.extrude", json!({})), fx("pathfinder.add", json!({})));
+    let hidden = Effect { visible: false, ..extrude.clone() };
+    for (order, effects, kept, on_faces) in [
+        ("after it", [extrude.clone(), add.clone()], 1, 1),
+        ("before it", [add.clone(), extrude.clone()], 0, 1),
+        ("after a hidden one", [hidden, add.clone()], 0, 0),
+    ] {
+        for (what, object, options, kept) in [
+            ("type", two_run_type(102), EnvelopeOptions::default(), kept),
+            ("a symbol instance", instance.clone(), EnvelopeOptions::default(), kept),
+            ("a path with a pattern fill", patterned.clone(), bending(), on_faces),
+        ] {
+            let art = expand_live_deep(Some(&doc), &squeezed(with_effects(&object, &effects), options));
+            assert_eq!(combining(&art), kept, "{what}, {order}");
+        }
+    }
+    let mut on_fill = with_effects(&patterned, &[add]);
+    on_fill.appearance.items[0].effects_mut().push(extrude);
+    let art = expand_live_deep(Some(&doc), &squeezed(on_fill, bending()));
+    assert_eq!(combining(&art), 1, "the 3D effect on the pattern fill");
 }
 
 /// A group in an envelope keeps its Pathfinder effect, which combines its members.

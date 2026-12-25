@@ -63,7 +63,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Homography, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Appearance, Document, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox, Scaling, SliceOptions, SymbolBoxes};
+use vectorcraft_doc::{Appearance, Document, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind, PageBox, Scaling, SliceOptions, SymbolBoxes};
 use vectorcraft_pdf::CropTo;
 
 use super::fileio::{self, Format, RasterImage};
@@ -493,7 +493,7 @@ fn load_into(
         return Ok(Loaded { name, format, art: Art::Document(s, link.clone(), !crop), natural, warnings, link: Some(link), board: None });
     }
     let anchored = (format.id == "dxf" || fileio::reads_as_dwg(format.id)) && (opts.dxf.fit || !opts.dxf.center);
-    let (mut doc, warnings, format) = if format.id == "hpgl" {
+    let (mut doc, mut warnings, format) = if format.id == "hpgl" {
         // Every page of a plot in its own place. With `rect`, which scales the placed group to fit,
         // or with Replace, every page; else the pages whose art stays on the canvas where `apply`
         // places it.
@@ -537,6 +537,9 @@ fn load_into(
         doc = filled;
     }
     let board = doc.artboards.first().map(|a| a.rect).filter(|_| anchored);
+    if matches!(format.id, "svg" | "svgz") {
+        group_knockout_layers(&mut doc, true, &mut warnings);
+    }
     let layers = std::mem::take(&mut doc.layers);
     let drawn = doc.without_template_sublayers();
     let symbols = drawn.symbol_boxes();
@@ -554,17 +557,21 @@ fn load_into(
         // An EPS file's art is whatever lies on the artboard.
         (on_artboard(&symbols, &layers, board), crop.then_some(board))
     };
-    let natural = clip.or_else(|| {
-        if matches!(format.id, "svg" | "svgz") {
-            return nodes.iter().fold(None, |bounds, node| {
-                let measured = svg_measurement_art(node, false).and_then(|art| exported_bounds(&symbols, Arc::new(art.into_owned())));
-                craft_geom::union_opt(bounds, measured)
-            });
-        }
-        shown_bounds(&symbols, &nodes)
-    });
+    let natural = clip.or_else(|| placed_bounds(&symbols, &nodes, matches!(format.id, "svg" | "svgz")));
     let natural = natural.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| no_art(cmd, &format!("`{name}`"), &warnings))?;
     Ok(Loaded { name, format, art: Art::Vector { src: Box::new(doc), nodes, clip }, natural, warnings, link: None, board })
+}
+
+/// The box placed `nodes` are centered by: the bounds of what they draw ([`shown_bounds`]), for the
+/// art of an SVG file (`svg`) without the clips that show no art ([`svg_measurement_art`]).
+fn placed_bounds(symbols: &SymbolBoxes, nodes: &[Node], svg: bool) -> Option<Rect> {
+    if !svg {
+        return shown_bounds(symbols, nodes);
+    }
+    nodes.iter().fold(None, |bounds, node| {
+        let measured = svg_measurement_art(node, false).and_then(|art| exported_bounds(symbols, Arc::new(art.into_owned())));
+        craft_geom::union_opt(bounds, measured)
+    })
 }
 
 /// Returns the art used to measure an SVG for placement. A clip that shows no art stays in the
@@ -623,6 +630,87 @@ fn plugin_art(
         .filter(|r| r.width() > 0.0 || r.height() > 0.0)
         .ok_or_else(|| bad(cmd, format!("`{name}` has no art to place")))?;
     Ok(Loaded { name, format, art: Art::Vector { src: Box::new(doc), nodes, clip: None }, natural, warnings, link: None, board: None })
+}
+
+/// The art of the open document `st` as one group named `name`, for [`add_group`]: the art of every
+/// artboard and beside them, with the artboards' background colors behind it. Hidden and template
+/// layers and guides are left out, as File › Place leaves them out, and so are those inside groups
+/// ([`without_left_out`]). A layer with a look of its own
+/// ([`has_look`]) becomes a group with that look. The error for a document without art gives
+/// `warnings`, those of the read of its file.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn document_group(st: &crate::DocState, name: &str, warnings: &[String], cmd: &str) -> Result<DocumentGroup> {
+    let mut doc = (*st.doc).clone();
+    super::links::anchor_missing_relative(&mut doc, super::links::LinkBase::of(st));
+    doc.drop_edit_modes();
+    if let Some(filled) = doc.with_artboard_fills(0..doc.artboards.len()) {
+        doc = filled;
+    }
+    // Type is measured in the document's own composite fonts, whichever document is in front.
+    let fonts = doc.composite_fonts.clone();
+    let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&fonts);
+    let layers = std::mem::take(&mut doc.layers);
+    let shown = layers.iter().filter(|l| placeable(l));
+    let art = shown.flat_map(|l| if has_look(l) { std::slice::from_ref(l) } else { objects_of(l) });
+    let mut nodes = art_with_guides(art.filter(|n| !n.is_guide()), true);
+    for node in &mut nodes {
+        if let Some(kept) = without_left_out(node, false) {
+            *node = kept;
+        }
+    }
+    let svg = matches!(fileio::extension(name).as_str(), "svg" | "svgz");
+    let natural = placed_bounds(&doc.without_template_sublayers().symbol_boxes(), &nodes, svg)
+        .filter(|r| r.width() > 0.0 || r.height() > 0.0)
+        .ok_or_else(|| no_art(cmd, &format!("`{name}`"), warnings))?;
+    Ok(DocumentGroup { name: name.to_string(), src: Box::new(doc), nodes, natural })
+}
+
+/// An open document's art, ready to join another document ([`document_group`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct DocumentGroup {
+    name: String,
+    /// The document, its layers taken: the source of the art's resources.
+    src: Box<Document>,
+    nodes: Vec<Node>,
+    natural: Rect,
+}
+
+/// Add `group` to the active document at the top of the layer new art goes to, centered on the first
+/// artboard as File › Place centers art without `at`, as an undo step named `label`. The group and
+/// the objects `placed_before` are selected.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn add_group(s: &mut Session, label: &str, group: DocumentGroup, placed_before: &[NodeId], cmd: &str) -> Result<NodeId> {
+    let DocumentGroup { name, mut src, mut nodes, natural } = group;
+    let st = s.doc()?;
+    let parent = st.target_parent()?;
+    let center = st.doc.artboards.first().map(|a| a.rect.center()).unwrap_or_default();
+    let m = Affine::translate(center - natural.center());
+    let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
+    if !crate::sanity::rect_in_range(m.transform_rect_bbox(retained_bounds(&src, &nodes, natural))) {
+        return Err(bad(cmd, "placed art lies outside the canvas"));
+    }
+    symbols::fit(&mut src, &mut nodes, m, cmd)?;
+    s.edit(label, |d, sel| {
+        let node = placed(vector_group(d, *src, nodes, None, name, cmd)?, m);
+        let id = d.insert(parent, usize::MAX, node)?;
+        sel.set(placed_before.iter().copied().filter(|id| d.node(*id).is_some()).chain([id]));
+        Ok(id)
+    })
+}
+
+/// `natural` grown to the geometric bounds of every object in `nodes`, art of `src`, and in their
+/// opacity masks.
+fn retained_bounds(src: &Document, nodes: &[Node], natural: Rect) -> Rect {
+    let symbols = src.symbol_boxes();
+    let mut retained = natural;
+    for node in nodes {
+        vectorcraft_doc::swatches::walk_with_masks(node, &mut |node| {
+            if let Some(bounds) = node.geometric_bounds_with(&symbols) {
+                retained = retained.union(bounds);
+            }
+        });
+    }
+    retained
 }
 
 /// A PSD or PSB file's layers, read as `document.open` reads them into `doc`, as art to place: an
@@ -797,8 +885,8 @@ pub fn pdf_preview_document(name: &str, bytes: &[u8], path: Option<&str>, page: 
     })
 }
 
-/// The bounds of what `nodes` draw, as an export measures art
-/// ([`vectorcraft_render::encode::drawn_bounds`]): hidden objects, guides and template layers
+/// The bounds of what `nodes` draw, with type measured by its layout box
+/// ([`vectorcraft_render::encode::drawn_layout_bounds`]): hidden objects, guides and template layers
 /// left out, symbol instances measured by their art in `symbols`, the boxes of a document without
 /// template sublayers ([`Document::without_template_sublayers`]).
 pub(crate) fn shown_bounds(symbols: &SymbolBoxes, nodes: &[Node]) -> Option<Rect> {
@@ -810,7 +898,7 @@ fn exported_bounds(symbols: &SymbolBoxes, n: Arc<Node>) -> Option<Rect> {
     let mut drawn = [n];
     Document::empty_template_sublayers(&mut drawn);
     let [n] = drawn;
-    vectorcraft_render::encode::drawn_bounds(symbols, &n)
+    vectorcraft_render::encode::drawn_layout_bounds(symbols, &n)
 }
 
 /// The placeable art of `layers` that lies on `board`: each object whose drawn bounds
@@ -827,10 +915,89 @@ fn on_artboard(symbols: &SymbolBoxes, layers: &[Arc<Node>], board: Rect) -> Vec<
 /// The objects of the placeable `layers`, a clipping layer as itself: its objects alone would lose
 /// their clip, and its clipping path would come in as a loose path.
 fn layer_art(layers: &[Arc<Node>]) -> impl Iterator<Item = &Arc<Node>> {
-    layers.iter().filter(|l| placeable(l)).flat_map(|l| match &l.kind {
-        NodeKind::Layer { clip: true, .. } => std::slice::from_ref(l),
-        _ => l.children().map_or(&[][..], Vec::as_slice),
-    })
+    layers.iter().filter(|l| placeable(l)).flat_map(objects_of)
+}
+
+/// The objects of `layer`, or a clipping layer as itself.
+fn objects_of(layer: &Arc<Node>) -> &[Arc<Node>] {
+    match &layer.kind {
+        NodeKind::Layer { clip: true, .. } => std::slice::from_ref(layer),
+        _ => layer.children().map_or(&[][..], Vec::as_slice),
+    }
+}
+
+/// Whether the container `n` changes how its objects draw: opacity, blending, knockout, fills,
+/// strokes, effects or an opacity mask of its own.
+#[cfg(not(target_arch = "wasm32"))]
+fn has_look(n: &Node) -> bool {
+    n.opacity < 1.0
+        || n.blend != vectorcraft_color::BlendMode::Normal
+        || n.isolate
+        || n.knockout != vectorcraft_doc::Knockout::Neutral
+        || !n.appearance.items.is_empty()
+        || !n.appearance.effects.is_empty()
+        || n.extras().mask.is_some()
+}
+
+/// Puts the art of each knockout layer of `doc` in one group with the layer's look, for the readers
+/// that leave the layers out: the objects alone would no longer knock each other out. `placed`: for
+/// Place, which leaves hidden layers out and puts the art in one more group; pasting takes the art
+/// of every layer, visible. The group is unlocked, as the objects of other layers arrive. That of a
+/// clipping layer clips in its place, and hidden sublayers become hidden groups. Guides and
+/// template sublayers are left out, as [`art_of`] does with those of other layers. What the added
+/// levels nest too deep in the group is merged, and symbol instances and pattern paints they draw too
+/// deep are left out, as importers do, with a warning.
+pub(crate) fn group_knockout_layers(doc: &mut Document, placed: bool, warnings: &mut Vec<String>) {
+    /// Turns layer `n` into a group, and its sublayers into groups in it.
+    fn into_group(n: &mut Node) {
+        let NodeKind::Layer { children, clip, .. } = &mut n.kind else { return };
+        let mut children = std::mem::take(children);
+        // The clipping path of a clipping layer stays, whatever it is.
+        let mut clips = *clip;
+        children.retain(|c| std::mem::take(&mut clips) || !(c.is_guide() || c.is_template()));
+        for c in children.iter_mut().filter(|c| c.is_layer()) {
+            into_group(Arc::make_mut(c));
+        }
+        n.kind = NodeKind::Group { children, clip: *clip };
+    }
+    for i in 0..doc.layers.len() {
+        if doc.layers[i].knockout != Knockout::On || (placed && !placeable(&doc.layers[i])) {
+            continue;
+        }
+        let mut group = (*doc.layers[i]).clone();
+        group.id = doc.alloc_id();
+        (group.visible, group.locked) = (true, false);
+        group.strip_ruler_guides();
+        into_group(&mut group);
+        // A layer without art makes no group.
+        if group.children().is_none_or(Vec::is_empty) {
+            continue;
+        }
+        // A layer is 1 deep, what it holds 2.
+        let mut art = vec![Arc::new(group)];
+        doc.limit_art_noting(&mut art, 2 + usize::from(placed), warnings);
+        let layer = Arc::make_mut(&mut doc.layers[i]);
+        layer.set_clips(false);
+        if let Some(children) = layer.children_mut() {
+            *children = art;
+        }
+    }
+}
+
+/// Brings the art of `group`, placed `depth` deep in `d`, within the caps, with a warning: inside a
+/// group it nests deeper than in the file. Where nothing the group holds can be that deep it stays
+/// as it is, and the edit refuses it.
+fn limit_placed(d: &Document, group: &mut Node, depth: usize, warnings: &mut Vec<String>) -> Result<()> {
+    /// Does `n` hold a visible object besides clipping paths?
+    fn holds_art(n: &Node) -> bool {
+        n.visible && n.children().is_none_or(|held| held.iter().skip(usize::from(n.clips())).any(|c| holds_art(c)))
+    }
+    let Some(children) = group.children_mut().filter(|_| depth < vectorcraft_doc::MAX_DEPTH) else { return Ok(()) };
+    // Placing only empty groups, or the frame that clips the art, is no use.
+    if d.limit_art_noting(children, depth + 1, warnings) && !holds_art(group) {
+        return Err(EngineError::Other(crate::TOO_DEEP.into()));
+    }
+    Ok(())
 }
 
 /// A clipping path of rectangle `r`, with id `id`.
@@ -850,17 +1017,73 @@ fn placeable(l: &Node) -> bool {
 /// The placeable art among `nodes`: guides left out, visible sublayers as groups (clip groups for
 /// clipping layers).
 fn art_of<'a>(nodes: impl Iterator<Item = &'a Arc<Node>>) -> Vec<Node> {
+    art_with_guides(nodes, false)
+}
+
+/// [`art_of`], with the paths made into guides when `path_guides` is set.
+fn art_with_guides<'a>(nodes: impl Iterator<Item = &'a Arc<Node>>, path_guides: bool) -> Vec<Node> {
     nodes
         .filter_map(|c| match &c.kind {
-            _ if c.is_guide() => None,
+            _ if c.is_ruler_guide() || (c.is_guide() && !path_guides) => None,
             NodeKind::Layer { children, clip, .. } => placeable(c).then(|| {
                 let mut g = (**c).clone();
-                g.kind = NodeKind::Group { children: art_of(children.iter()).into_iter().map(Arc::new).collect(), clip: *clip };
+                let children = art_with_guides(children.iter(), path_guides).into_iter().map(Arc::new).collect();
+                g.kind = NodeKind::Group { children, clip: *clip };
                 g
             }),
             _ => Some((**c).clone()),
         })
         .collect()
+}
+
+/// Whether a guide in the container `n` can change how its art draws: its effects and unplaced
+/// gradients fit the bounds of all its members, and an Objects on Path group can follow the guide.
+#[cfg(not(target_arch = "wasm32"))]
+fn needs_guides(n: &Node) -> bool {
+    !n.appearance.effects.is_empty()
+        || n.appearance.items.iter().any(|item| !item.effects().is_empty())
+        || n.appearance.has_unplaced_gradient()
+        || n.extras().objects_on_path.is_some()
+}
+
+/// `n` without the guides and the hidden and template layers in it, or `None` when it has none. It
+/// looks in groups, layers and Intertwine groups and in the art of their opacity masks. These stay
+/// as they are: the clipping path of a clipping group or layer, the original shapes of a Shaper
+/// group, a compound path, which draws all its paths, guides or not, and the guides in a container
+/// that needs them ([`needs_guides`]) or, with `keep_guides`, in every container of `n`.
+#[cfg(not(target_arch = "wasm32"))]
+fn without_left_out(n: &Node, keep_guides: bool) -> Option<Node> {
+    let keep_guides = keep_guides || needs_guides(n);
+    let mut kept: Option<Vec<Arc<Node>>> = None;
+    let (children, clip) = match &n.kind {
+        NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => (&children[..], *clip),
+        NodeKind::Intertwine { children } => (&children[..], false),
+        _ => (&[][..], false),
+    };
+    let stays = usize::from(clip || n.extras().shaper.is_some());
+    for (index, child) in children.iter().enumerate().skip(stays) {
+        if (child.is_guide() && !keep_guides) || (child.is_layer() && !placeable(child)) {
+            kept.get_or_insert_with(|| children[..index].to_vec());
+        } else if let Some(new) = without_left_out(child, keep_guides) {
+            kept.get_or_insert_with(|| children[..index].to_vec()).push(Arc::new(new));
+        } else if let Some(kept) = &mut kept {
+            kept.push(child.clone());
+        }
+    }
+    let art = n.extras().mask.as_deref().and_then(|mask| without_left_out(&mask.art, false));
+    if kept.is_none() && art.is_none() {
+        return None;
+    }
+    let mut n = n.clone();
+    if let (Some(kept), Some(children)) = (kept, n.children_mut()) {
+        *children = kept;
+    }
+    if let Some(art) = art
+        && let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut())
+    {
+        mask.art = Arc::new(art);
+    }
+    Some(n)
 }
 
 /// The art as one object of `d` (its resources added), at its natural size and position.
@@ -898,17 +1121,48 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
         }
         Art::Text(t) => story_node(d, t, l.natural)?,
         Art::Document(s, link, bounding) => document::node(d, &s, link, bounding),
-        Art::Vector { mut src, mut nodes, clip } => {
-            super::colormgmt::place_colors(d, &mut src, &mut nodes);
-            adopt::adopt(d, &src, &mut nodes, PLACE)?;
-            let mut children: Vec<Arc<Node>> = nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
-            if let Some(r) = clip {
-                children.insert(0, Arc::new(clip_path(d.alloc_id(), r)));
-            }
-            Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() })
-        }
+        Art::Vector { src, nodes, clip } => return vector_group(d, *src, nodes, clip, l.name, PLACE),
     };
     node.name = Some(l.name);
+    Ok(node)
+}
+
+/// Copies of `nodes` with ids of `d`, and the `threads` of their document among the copies. Each run
+/// of a thread's frames without one that `nodes` lacks is a thread, when it has two frames or more.
+/// Frames drawn in a font their file carries stay apart: an edit flows a changed thread in the
+/// installed fonts, which would take the carried font from them and move their text.
+pub(super) fn copies(d: &mut Document, nodes: &[Node], threads: &[Vec<NodeId>]) -> (Vec<Arc<Node>>, Vec<Vec<NodeId>>) {
+    let children: Vec<Arc<Node>> = nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
+    let mut frames = std::collections::HashMap::new();
+    let mut in_file_fonts = std::collections::HashSet::new();
+    if !threads.is_empty() {
+        for (node, copy) in nodes.iter().zip(&children) {
+            super::edit::pasted_frame_ids(node, copy, &mut frames);
+            node.walk(&mut |n| {
+                if matches!(&n.kind, NodeKind::Text(t) if !t.file_fonts_in_use().is_empty()) {
+                    in_file_fonts.insert(n.id);
+                }
+            });
+        }
+    }
+    let runs = threads.iter().flat_map(|thread| thread.split(|id| !frames.contains_key(id)));
+    let runs = runs.filter(|run| run.len() >= 2 && !run.iter().any(|id| in_file_fonts.contains(id)));
+    let copied = runs.map(|run| run.iter().filter_map(|id| frames.get(id).copied()).collect()).collect();
+    (children, copied)
+}
+
+/// `nodes`, art of `src`, as one group of `d` named `name` (its resources added), clipped to `clip`
+/// when given. Its threaded frames are threads of `d` ([`copies`]).
+fn vector_group(d: &mut Document, mut src: Document, mut nodes: Vec<Node>, clip: Option<Rect>, name: String, cmd: &str) -> Result<Node> {
+    super::colormgmt::place_colors(d, &mut src, &mut nodes);
+    adopt::adopt(d, &src, &mut nodes, cmd)?;
+    let (mut children, threads) = copies(d, &nodes, &src.text_threads);
+    d.text_threads.extend(threads);
+    if let Some(r) = clip {
+        children.insert(0, Arc::new(clip_path(d.alloc_id(), r)));
+    }
+    let mut node = Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() });
+    node.name = Some(name);
     Ok(node)
 }
 
@@ -1479,16 +1733,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     };
     let mut retained = natural;
     match &loaded.art {
-        Art::Vector { src, nodes, .. } => {
-            let symbols = src.symbol_boxes();
-            for node in nodes {
-                node.walk(&mut |node| {
-                    if let Some(bounds) = node.geometric_bounds_with(&symbols) {
-                        retained = retained.union(bounds);
-                    }
-                });
-            }
-        }
+        Art::Vector { src, nodes, .. } => retained = retained_bounds(src, nodes, natural),
         Art::Image(image, _) => {
             let (sx, sy) = pt_per_px(image.ppi);
             retained = retained.union(Rect::new(0.0, 0.0, f64::from(image.width) * sx, f64::from(image.height) * sy));
@@ -1544,18 +1789,12 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     if let Art::Vector { src, nodes, .. } = &mut loaded.art {
         symbols::fit(src, nodes, m, PLACE)?;
     }
+    let vector = matches!(loaded.art, Art::Vector { .. });
     let (id, size, slice_ids) = s.edit("Place", |d, sel| {
         let mut node = placed(build(d, loaded, link)?, m);
         if let Some((old_image, (_, q, _))) = distorted {
             node = with_corners(node, q).ok_or_else(|| super::xform::distorted_image_error(PLACE, old_image))?;
         }
-        let symbols = d.symbol_boxes();
-        let size = if measure_svg_art {
-            svg_measurement_art(&node, false).and_then(|art| art.transform_bounds_in(&symbols, Affine::IDENTITY, false))
-        } else {
-            node.geometric_bounds_with(&symbols)
-        }
-        .unwrap_or_default();
         let (into, index) = match old {
             Some(old) => {
                 let (par, idx, _) = d.position(old).ok_or(EngineError::NoNode(old))?;
@@ -1565,6 +1804,17 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
             None if template => (Some(template_layer(d, below, &name)?), usize::MAX),
             None => (parent, usize::MAX),
         };
+        if vector {
+            let depth = into.and_then(|p| d.ancestry(p)).map_or(1, |up| up.len() + 1);
+            limit_placed(d, &mut node, depth, &mut warnings)?;
+        }
+        let symbols = d.symbol_boxes();
+        let size = if measure_svg_art {
+            svg_measurement_art(&node, false).and_then(|art| art.transform_bounds_in(&symbols, Affine::IDENTITY, false))
+        } else {
+            node.geometric_bounds_with(&symbols)
+        }
+        .unwrap_or_default();
         let id = d.insert(into, index, node)?;
         super::links::note_new_links(d, id);
         // `parent` is no tracing before the art goes in (`placed_parent`); an image first in an

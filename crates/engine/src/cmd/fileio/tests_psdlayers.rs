@@ -2261,6 +2261,357 @@ fn profile_resource(name: &str) -> (std::sync::Arc<[u8]>, Vec<u8>) {
     (profile, resources)
 }
 
+/// The images of an RGB file's layers and merges, PSD and PSB, 8 and 16 bits, keep the file's color
+/// numbers and carry the profile it embeds; the image of a layer mask carries none. A CMYK or Lab
+/// fill's color is converted into the profile, and an RGB fill's numbers stay. Opened and placed
+/// alike.
+#[test]
+fn rgb_layers_carry_the_embedded_profile() {
+    use super::tests_psdread::{icc_resource, near, swapped_rgb_profile, tagged_png};
+    use vectorcraft_color::cms::{Lab, lab::lab_to_srgb};
+    let icc = swapped_rgb_profile();
+    let fill = |name: &'static str, values: &[(&[u8], f64)]| {
+        let mut l = layer(name, [0, 0, 0, 0], [0; 4]);
+        l.blocks.push((*b"SoCo", descriptor(values)));
+        l
+    };
+    let mut plain = layer("Plain", [0, 0, 2, 2], [200, 40, 90, 128]);
+    plain.mask = Some(([0, 0, 1, 1], 0, 0, vec![200]));
+    let layers = [
+        plain,
+        layer("Base", [0, 0, 2, 2], [10, 200, 30, 255]),
+        L { clipped: true, ..layer("Clipped", [0, 0, 2, 2], [200, 40, 90, 255]) },
+        fill("Rgb", &[(b"redFloat", 0.0), (b"greenFloat", 1.0), (b"blueFloat", 0.0)]),
+        fill("Cmyk", &[(b"Cyn ", 0.0), (b"Mgnt", 100.0), (b"Ylw ", 60.0), (b"Blck", 20.0)]),
+        fill("Lab", &[(b"Lmnc", 60.0), (b"A   ", 50.0), (b"B   ", 30.0)]),
+    ];
+    let bytes = |c: [f32; 3]| c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    // An sRGB color in the profile's numbers: red and green trade places.
+    let in_file = |[r, g, b]: [u8; 3]| [g, r, b, 255];
+    let [cmyk, lab] =
+        [vectorcraft_color::cms::active().cmyk_to_srgb([0.0, 1.0, 0.6, 0.2], false), lab_to_srgb(Lab { l: 60.0, a: 50.0, b: 30.0 })].map(bytes);
+    assert!(cmyk[0].abs_diff(cmyk[1]) > 40 && lab[0].abs_diff(lab[1]) > 40, "{cmyk:?} {lab:?}");
+    let want = [
+        ("Plain", [200, 40, 90, 128]),
+        ("Base + Clipped", [200, 40, 90, 255]),
+        ("Rgb", [0, 255, 0, 255]),
+        ("Cmyk", in_file(cmyk)),
+        ("Lab", in_file(lab)),
+    ];
+    for (depth, psb) in [(8, false), (16, false), (8, true)] {
+        let what = format!("{depth} bits, PSB {psb}");
+        let f = file_in(4, 4, &layers, depth, (false, psb), 3, &icc_resource(&icc));
+        let check = |d: &vectorcraft_doc::Document, images: &[std::sync::Arc<Node>]| {
+            assert_eq!(images.len(), want.len(), "{what}");
+            for (n, (title, color)) in images.iter().zip(want) {
+                assert_eq!(name(n), title, "{what}");
+                let (stored, px) = tagged_png(cmyk_blob(d, n));
+                assert!(stored.as_ref() == Some(&icc), "{what}, {title}: carries the profile");
+                let got = px.get_pixel(0, 0).0;
+                assert!(near(got, color, 1), "{what}, {title}: {got:?}, not {color:?}");
+            }
+        };
+        let (s, _) = open(&f, json!({}));
+        let d = &s.doc().unwrap().doc;
+        check(d, &d.layers.iter().map(|l| l.children().unwrap()[0].clone()).collect::<Vec<_>>());
+        let mask = d.layers[0].extras().mask.as_deref().expect("a mask");
+        let (stored, px) = tagged_png(cmyk_blob(d, &mask.art));
+        assert_eq!((stored, px.get_pixel(0, 0).0), (None, [200, 200, 200, 255]), "{what}: the mask");
+        let (s, r) = place(&f, json!({"layers": true}));
+        check(&s.doc().unwrap().doc, placed(&s, &r.unwrap()).children().unwrap());
+    }
+}
+
+/// A Grayscale fill keeps its tone in a file tagged with a profile of another curve: 50% black is
+/// half of sRGB's range, linear 0.214, which ProPhoto RGB's gamma of 1.8 stores as 108.
+#[test]
+fn a_gray_fill_is_converted_into_the_embedded_profile() {
+    use super::tests_psdread::{icc_resource, near, tagged_png};
+    let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::PROPHOTO_RGB).unwrap();
+    let mut fill = layer("Gray", [0, 0, 0, 0], [0; 4]);
+    fill.blocks.push((*b"SoCo", descriptor(&[(b"Gry ", 50.0)])));
+    let (s, _) = open(&file_in(1, 1, &[fill], 8, (false, false), 3, &icc_resource(&icc)), json!({}));
+    let d = &s.doc().unwrap().doc;
+    let (stored, px) = tagged_png(cmyk_blob(d, &d.layers[0].children().unwrap()[0]));
+    assert!(stored.as_deref() == Some(&icc[..]), "carries the profile");
+    let got = px.get_pixel(0, 0).0;
+    assert!(near(got, [108, 108, 108, 255], 1), "{got:?}");
+}
+
+/// With a profile nothing converts into, a fill in a color other than RGB keeps its sRGB numbers
+/// and carries no profile, while an RGB fill and a layer's pixels carry it.
+#[test]
+fn a_fill_that_cannot_convert_into_the_profile_stays_srgb() {
+    use super::tests_psdread::{icc_resource, one_way_rgb_profile, tagged_png};
+    let icc = one_way_rgb_profile();
+    let fill = |title, block| L { blocks: vec![(*b"SoCo", block)], ..layer(title, [0, 0, 0, 0], [0; 4]) };
+    let layers = [
+        layer("Pixels", [0, 0, 1, 1], [200, 40, 90, 255]),
+        fill("Rgb", descriptor(&[(b"Rd  ", 200.0), (b"Grn ", 40.0), (b"Bl  ", 90.0)])),
+        fill("Gray", descriptor(&[(b"Gry ", 50.0)])),
+    ];
+    let (s, _) = open(&file_in(1, 1, &layers, 8, (false, false), 3, &icc_resource(&icc)), json!({}));
+    let d = &s.doc().unwrap().doc;
+    let want = [("Pixels", true, [200, 40, 90, 255]), ("Rgb", true, [200, 40, 90, 255]), ("Gray", false, [128, 128, 128, 255])];
+    assert_eq!(d.layers.len(), want.len());
+    for (l, (title, tagged, color)) in d.layers.iter().zip(want) {
+        let (stored, px) = tagged_png(cmyk_blob(d, &l.children().unwrap()[0]));
+        assert!(stored.as_deref() == tagged.then_some(&icc[..]), "{title}: the profile");
+        assert_eq!(px.get_pixel(0, 0).0, color, "{title}");
+    }
+}
+
+/// A merge with a fill that can't be converted into the file's profile is made in sRGB and carries
+/// no profile, whichever layer the fill is and whether it is clipped, blended, adjusted, a knockout
+/// or in a faded group. A merge without such a fill, or with one that is hidden (at 0 opacity, in a
+/// group at 0 opacity or whose mask hides the fill, though the mask shows other pixels, or clipped to
+/// a layer it doesn't overlap or whose mask hides it), keeps the file's numbers and its profile. The
+/// profile shows (128, 40, 90) as lightness 50.2, sRGB gray 119.
+#[test]
+fn merges_with_a_fill_that_cannot_convert_into_the_profile_are_srgb() {
+    use super::tests_psdread::{icc_resource, near, one_way_rgb_profile, tagged_png};
+    let icc = one_way_rgb_profile();
+    let pixels = || layer("Pixels", [0, 0, 1, 2], [128, 40, 90, 255]);
+    // A fill whose layer mask shows it on the left pixel only.
+    let fill = |values: &[(&[u8], f64)]| L {
+        blocks: vec![(*b"SoCo", descriptor(values))],
+        mask: Some(([0, 0, 1, 1], 0, 0, vec![255])),
+        ..layer("Fill", [0, 0, 0, 0], [0; 4])
+    };
+    let gray = || fill(&[(b"Gry ", 50.0)]);
+    let red = || fill(&[(b"Rd  ", 200.0), (b"Grn ", 40.0), (b"Bl  ", 90.0)]);
+    let invert = || adjustment("Invert", b"nvrt", &[]);
+    let (kept, shown, inverted) = ([128, 40, 90, 255], [119, 119, 119, 255], [127, 215, 165, 255]);
+    let in_group = |head: L| vec![pixels(), group_end(), gray(), head, invert()];
+    // A layer of the right pixel alone, and the fill clipped to it without a mask of its own.
+    let offset = || layer("Offset", [0, 1, 1, 2], [10, 0, 0, 255]);
+    let whole = || L { clipped: true, mask: None, ..gray() };
+    let offset_top = || layer("Top", [0, 1, 1, 2], [128, 40, 90, 255]);
+    let masked = |l: L, mask: [u8; 2]| L { mask: Some(([0, 0, 1, 2], 0, 0, mask.to_vec())), ..l };
+    // The fill beside that layer in a group that isn't Pass Through, with these mask values.
+    let isolated = |mask: Vec<u8>| {
+        vec![pixels(), group_end(), gray(), offset(), L { mask: Some(([0, 0, 1, 2], 0, 0, mask)), ..group("Group", b"norm") }, invert()]
+    };
+    // The right pixel alone, where the fill doesn't show.
+    let right = L { alpha: Some(vec![0, 255]), ..pixels() };
+    let dodge = L { blend: b"lddg", ..layer("Dodge", [0, 0, 1, 2], [10, 0, 0, 255]) };
+    let cases = [
+        ("clipped", vec![pixels(), L { clipped: true, ..gray() }], false, [[128, 128, 128, 255], shown]),
+        ("Linear Dodge", vec![pixels(), L { blend: b"lddg", ..gray() }], false, [[247, 247, 247, 255], shown]),
+        ("below", vec![gray(), L { blend: b"lddg", ..pixels() }], false, [[247, 247, 247, 255], shown]),
+        ("adjusted", vec![pixels(), gray(), invert()], false, [[127, 127, 127, 255], [136, 136, 136, 255]]),
+        ("a knockout", vec![group_end(), pixels(), knockout(gray(), 1, 255), group("Group", b"norm")], false, [[128, 128, 128, 255], shown]),
+        (
+            "in a faded group",
+            vec![pixels(), group_end(), gray(), L { opacity: 128, ..group("Group", b"pass") }, invert()],
+            false,
+            [[131, 131, 131, 255], [136, 136, 136, 255]],
+        ),
+        ("an RGB fill", vec![pixels(), L { clipped: true, ..red() }], true, [[200, 40, 90, 255], kept]),
+        ("hidden by its opacity", vec![pixels(), L { clipped: true, opacity: 0, ..gray() }], true, [kept, kept]),
+        ("beside the merge", vec![pixels(), L { clipped: true, ..red() }, gray()], true, [[200, 40, 90, 255], kept]),
+        ("clipped beside its base", vec![right, L { clipped: true, ..gray() }, dodge], true, [[10, 0, 0, 255], [138, 40, 90, 255]]),
+        ("in a group at 0 opacity", in_group(L { opacity: 0, ..group("Group", b"pass") }), true, [inverted, inverted]),
+        (
+            "in a group its mask hides",
+            in_group(L { mask: Some(([0, 0, 1, 2], 0, 0, vec![0, 0])), ..group("Group", b"pass") }),
+            true,
+            [inverted, inverted],
+        ),
+        (
+            "in a group its mask shows",
+            in_group(L { mask: Some(([0, 0, 1, 2], 0, 0, vec![255, 0])), ..group("Group", b"pass") }),
+            false,
+            [[127, 127, 127, 255], [136, 136, 136, 255]],
+        ),
+        (
+            "in a group whose mask hides the fill alone",
+            in_group(L { mask: Some(([0, 0, 1, 2], 0, 0, vec![0, 255])), ..group("Group", b"pass") }),
+            true,
+            [inverted, inverted],
+        ),
+        ("in an isolated group whose mask hides the fill alone", isolated(vec![0, 255]), true, [inverted, [245, 255, 255, 255]]),
+        ("in an isolated group whose mask shows the fill", isolated(vec![255, 0]), false, [[127, 127, 127, 255], [136, 136, 136, 255]]),
+        ("clipped to a layer at an offset", vec![pixels(), offset(), whole(), invert()], false, [[136, 136, 136, 255], [127, 127, 127, 255]]),
+        (
+            "clipped where only its group's mask hides it",
+            vec![pixels(), group_end(), offset(), whole(), L { mask: Some(([0, 0, 1, 2], 0, 0, vec![255, 0])), ..group("Group", b"pass") }, invert()],
+            true,
+            [inverted, inverted],
+        ),
+        // The mask of the base, or of a kept group, stays apart, so the image holds the fill's own
+        // numbers where the mask hides them.
+        (
+            "clipped where its base's mask hides it",
+            vec![masked(pixels(), [0, 255]), L { clipped: true, ..gray() }],
+            true,
+            [[128, 128, 128, 255], kept],
+        ),
+        (
+            "clipped where its base's mask shows it",
+            vec![masked(pixels(), [1, 0]), L { clipped: true, ..gray() }],
+            false,
+            [[128, 128, 128, 255], shown],
+        ),
+        (
+            "clipped to an adjustment layer whose mask hides it",
+            vec![masked(invert(), [0, 255]), L { clipped: true, ..pixels() }, L { clipped: true, ..gray() }],
+            true,
+            [[128, 128, 128, 255], kept],
+        ),
+        (
+            "the base at 0 fill, under a layer its mask hides and one it shows",
+            vec![
+                knockout(masked(gray(), [0, 255]), 0, 0),
+                L { clipped: true, ..layer("Left", [0, 0, 1, 1], [10, 0, 0, 255]) },
+                L { clipped: true, ..offset_top() },
+            ],
+            true,
+            [[10, 0, 0, 255], kept],
+        ),
+        (
+            "in a clipped group where the base's mask hides it",
+            vec![masked(pixels(), [0, 255]), group_end(), gray(), offset(), L { clipped: true, ..group("Group", b"norm") }],
+            true,
+            [[128, 128, 128, 255], [10, 0, 0, 255]],
+        ),
+        (
+            "in a clipping base whose mask hides it",
+            vec![group_end(), gray(), offset(), masked(group("Group", b"norm"), [0, 255]), L { clipped: true, ..offset_top() }],
+            true,
+            [[128, 128, 128, 255], kept],
+        ),
+        (
+            "in a clipping base whose mask shows it",
+            vec![group_end(), gray(), offset(), masked(group("Group", b"norm"), [255, 0]), L { clipped: true, ..offset_top() }],
+            false,
+            [[128, 128, 128, 255], shown],
+        ),
+        (
+            "merged in a kept group whose mask hides it",
+            vec![group_end(), pixels(), L { clipped: true, ..gray() }, masked(group("Group", b"norm"), [0, 255])],
+            true,
+            [[128, 128, 128, 255], kept],
+        ),
+        (
+            "merged in a kept group whose mask shows it",
+            vec![group_end(), pixels(), L { clipped: true, ..gray() }, masked(group("Group", b"norm"), [255, 0])],
+            false,
+            [[128, 128, 128, 255], shown],
+        ),
+    ];
+    for (what, layers, tagged, want) in cases {
+        let (s, r) = open(&file_in(2, 1, &layers, 8, (false, false), 3, &icc_resource(&icc)), json!({}));
+        let d = &s.doc().unwrap().doc;
+        // A group that is kept holds the merge.
+        let merged = if name(&d.layers[0]) == "Group" { &d.layers[0].children().unwrap()[0] } else { &d.layers[0] };
+        assert!(name(merged).contains(" + "), "{what}: a merged layer: {r}");
+        let (stored, px) = tagged_png(cmyk_blob(d, &merged.children().unwrap()[0]));
+        assert!(stored.as_deref() == tagged.then_some(&icc[..]), "{what}: the profile");
+        assert_eq!(px.dimensions(), (2, 1), "{what}");
+        let got = [px.get_pixel(0, 0).0, px.get_pixel(1, 0).0];
+        assert!(near(got[0], want[0], 2) && near(got[1], want[1], 2), "{what}: {got:?}, not {want:?}");
+    }
+}
+
+/// A fill that can't be converted into the file's profile, whose merge needs more memory than
+/// allowed, leaves the merge below it with the file's numbers and profile.
+#[test]
+fn a_merge_not_made_with_an_unconvertible_fill_keeps_the_profile_below() {
+    use super::tests_psdread::{icc_resource, one_way_rgb_profile, tagged_png};
+    let icc = one_way_rgb_profile();
+    let layers = [
+        layer("Low", [0, 0, 1, 1], [128, 40, 90, 255]),
+        L { blend: b"lddg", ..layer("Dodge", [0, 0, 1, 1], [10, 0, 0, 255]) },
+        L { blend: b"lddg", blocks: vec![(*b"SoCo", descriptor(&[(b"Gry ", 50.0)]))], ..layer("Fill", [0, 0, 0, 0], [0; 4]) },
+    ];
+    // The fill's 32 × 32 canvas takes 16,384 bytes, and the merge's another 16,384 beside it.
+    let allowed = 20_000;
+    assert!(icc.len() < allowed, "the profile fits: {}", icc.len());
+    let f = file_in(32, 32, &layers, 8, (false, false), 3, &icc_resource(&icc));
+    let (doc, warnings) = psdlayers::import(&f, false, allowed as u64, |c| [c[0], c[1], c[2]]).unwrap().unwrap();
+    assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Low + Dodge", "Fill"], "{warnings:?}");
+    let (stored, px) = tagged_png(cmyk_blob(&doc, &doc.layers[0].children().unwrap()[0]));
+    assert!(stored.as_deref() == Some(&icc[..]), "the merge below keeps the profile");
+    assert_eq!(px.get_pixel(0, 0).0, [138, 40, 90, 255]);
+}
+
+/// The layer mask of a fill that can't be converted into the file's profile is read once for all the
+/// layers clipped to the fill: reading its 1,024 bytes for each of 200 empty ones would take more than
+/// the import's allowance, 8 times the 20,000 bytes allowed for one image.
+#[test]
+fn a_clipping_base_mask_is_read_once_for_its_clipped_layers() {
+    use super::tests_psdread::{icc_resource, one_way_rgb_profile};
+    let icc = one_way_rgb_profile();
+    let mut layers = vec![L {
+        blocks: vec![(*b"SoCo", descriptor(&[(b"Gry ", 50.0)]))],
+        mask: Some(([0, 0, 32, 32], 0, 0, vec![255; 1024])),
+        ..layer("Fill", [0, 0, 0, 0], [0; 4])
+    }];
+    layers.extend((0..200).map(|_| L { clipped: true, ..layer("Empty", [0, 0, 0, 0], [0; 4]) }));
+    let f = file_in(32, 32, &layers, 8, (false, false), 3, &icc_resource(&icc));
+    let (doc, warnings) = psdlayers::import(&f, false, 20_000, |c| [c[0], c[1], c[2]]).unwrap().unwrap();
+    assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Fill"], "{warnings:?}");
+}
+
+/// The copies of the RGB profile the layers carry take at most the memory allowed for one image:
+/// with room for two and a half, two of four layers carry it, and the others hold sRGB pixels.
+#[test]
+fn layer_profiles_fit_the_allowance_for_one_image() {
+    use super::tests_psdread::{icc_resource, near, swapped_rgb_profile, tagged_png};
+    let icc = swapped_rgb_profile();
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let layers = [60, 90, 120, 150].map(|b| layer("Layer", [0, 0, 1, 1], [200, 40, b, 255]));
+    let f = file_in(1, 1, &layers, 8, (false, false), 3, &icc_resource(&icc));
+    let tagged = |allowed: usize| {
+        let (doc, warnings) = psdlayers::import(&f, false, allowed as u64, cms).unwrap().unwrap();
+        assert_eq!((doc.layers.len(), warnings), (4, vec![]));
+        let mut tagged = 0;
+        for (l, b) in doc.layers.iter().zip([60, 90, 120, 150]) {
+            let (stored, px) = tagged_png(cmyk_blob(&doc, &l.children().unwrap()[0]));
+            let got = px.get_pixel(0, 0).0;
+            if let Some(stored) = stored {
+                assert!(stored == icc);
+                assert_eq!(got, [200, 40, b, 255]);
+                tagged += 1;
+            } else {
+                assert!(near(got, [40, 200, b, 255], 1), "{got:?} for blue {b}");
+            }
+        }
+        tagged
+    };
+    assert_eq!(tagged(icc.len() * 5 / 2), 2);
+    assert_eq!(tagged(icc.len() * 4), 4);
+}
+
+/// A CMYK layer with transparency converts its inks through the CMYK profile the file embeds, and
+/// through the active color settings with a damaged one.
+#[test]
+fn cmyk_layers_with_transparency_convert_through_the_embedded_profile() {
+    use super::tests_psdread::{black_ink_only_profile, icc_resource, near, tagged_png};
+    let icc = black_ink_only_profile();
+    let mut broken = icc.clone();
+    broken[36] = b'x';
+    let layers = [
+        L { inks: Some([0, 255, 255, 255]), ..layer("Cyan", [0, 0, 1, 1], [0, 0, 0, 128]) },
+        L { inks: Some([255, 255, 255, 127]), ..layer("Gray", [0, 0, 1, 1], [0, 0, 0, 128]) },
+    ];
+    let colors = |icc: &[u8]| {
+        let (s, _) = open(&cmyk_file(1, 1, &layers, 8, &icc_resource(icc)), json!({}));
+        let d = &s.doc().unwrap().doc;
+        [0, 1].map(|i| {
+            let (stored, px) = tagged_png(cmyk_blob(d, &d.layers[i].children().unwrap()[0]));
+            assert_eq!(stored, None, "the pixels are sRGB");
+            px.get_pixel(0, 0).0
+        })
+    };
+    // The profile's cyan prints nothing; black ink at 128 of 255 is L 49.8, sRGB gray 118.
+    let [cyan, gray] = colors(&icc);
+    assert!(near(cyan, [255, 255, 255, 128], 1) && near(gray, [118, 118, 118, 128], 2), "{cyan:?} {gray:?}");
+    let [cyan, _] = colors(&broken);
+    assert!(cyan[0] < 128, "cyan in the active settings: {cyan:?}");
+}
+
 /// Every layer kept as inks holds its own copy of the file's profile, which counts against the
 /// import's memory allowance (eight times the allowance for one image): as many 1 × 1 layers as
 /// that allowance holds, with 4 bytes of inks and a profile each, fit, and one more doesn't.
@@ -3603,6 +3954,27 @@ fn a_solid_color_shape_without_pixels_comes_in_as_its_path() {
     let (s, r) = open(&cmyk_file(16, 16, &[inks], 8, &[]), json!({}));
     let kids = s.doc().unwrap().doc.layers[0].children().unwrap();
     assert_eq!(path_of(&kids[0]).1, vectorcraft_color::Color::cmyk(0.0, 1.0, 0.5, 0.0), "{r}");
+}
+
+/// A path can't carry a profile: in a file with an RGB profile, a solid shape's RGB numbers are
+/// converted from it, the red of a profile whose red and green are swapped into green, and its
+/// Grayscale color, which isn't in the file's numbers, stays.
+#[test]
+fn a_solid_color_shape_is_converted_from_the_embedded_profile() {
+    let outline = [square(1, 0.25, 0.25, 0.75, 0.5)];
+    let mut gray = layer("Gray", [0; 4], [0; 4]);
+    gray.blocks.push((*b"SoCo", descriptor(&[(b"Gry ", 50.0)])));
+    gray.blocks.push((*b"vmsk", vector_mask(0, false, &outline)));
+    let icc = super::tests_psdread::icc_resource(&super::tests_psdread::swapped_rgb_profile());
+    let (s, r) = open(&file_in(16, 16, &[solid_shape("Red", 0, &outline), gray], 8, (false, false), 3, &icc), json!({}));
+    let layers = &s.doc().unwrap().doc.layers;
+    for (l, want) in layers.iter().zip([[0.0, 1.0, 0.0], [0.5; 3]]) {
+        let color = path_of(&l.children().unwrap()[0]).1;
+        let vectorcraft_color::Color::Rgb { r: red, g: green, b: blue } = color else { panic!("{}: {color:?}", name(l)) };
+        let near = [red, green, blue].iter().zip(want).all(|(got, want)| (got - want).abs() < 0.005);
+        assert!(near, "{}: {color:?}, not {want:?}", name(l));
+    }
+    assert_eq!(layers.len(), 2, "{r}");
 }
 
 /// The canvas of a 16 × 16 file, for reading a vector mask alone.

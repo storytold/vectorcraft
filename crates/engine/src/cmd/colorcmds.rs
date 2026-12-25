@@ -659,8 +659,9 @@ impl<'a> Recolor<'a> {
     /// Key colors `colors` of a color mask, recoloured as pixels in those colors are of an image
     /// with ICC profile `icc`, `gray` or not.
     fn mask_colors(&self, colors: &[[u8; 3]], icc: Option<&[u8]>, gray: bool) -> Vec<[u8; 3]> {
-        // Only the color map reads the image's pixels through its profile ([`ImageBlob::map_colors`]).
-        let profile = if self.remake.is_some() || self.gray_images { None } else { source_icc::source_profile(icc, !gray) };
+        // Every pass reads the image's pixels through its profile ([`ImageBlob::map_colors`],
+        // [`ImageBlob::map_gray`], [`ImageBlob::rgba`]).
+        let profile = source_icc::source_profile(icc, !gray);
         let mut colors = colors.to_vec();
         for c in &mut colors {
             if let Some(p) = &profile {
