@@ -16,7 +16,8 @@
 //!   fills: what draws is the closed area the operation makes of them. A symbol instance among them
 //!   shows its symbol's art, which follows the rule. On a blend, an envelope, a repeat, an
 //!   Intertwine group or a clip group, a Pathfinder effect joins nothing and the members follow the
-//!   rule, but on a blend or clip group with a visible 3D effect it joins the faces.
+//!   rule, but on a blend, an envelope, a repeat or a clip group with a visible 3D effect it joins
+//!   the faces.
 //! - Type keeps its fills, its type path's included. A placed document follows its own setting.
 //!
 //! An open path left with no stroke to draw is marked [`OpenFill::Outline`], so that a vector file
