@@ -2,9 +2,9 @@
 //! cutting software and shows Custom again once one is changed), version, scale (1 unit of the
 //! art = N drawing units) and lineweights, number of colours, the format of placed images and
 //! Include Placed Images, Preserve Appearance or Maximize Editability, and Export Selected Art
-//! Only, Alter Paths for Appearance, Outline Text, Include Fill Hatches and Always Export Group as
-//! Block Reference (not set by a preset). DWG Options (Export As → DWG) is the same dialog for a DWG
-//! file of the same drawing, offering the versions from 2000.
+//! Only, Alter Paths for Appearance, Outline Text, Include Fill Hatches, and Always Export Group as
+//! Block Reference and Binary DXF (neither set by a preset). DWG Options (Export As → DWG) is the same
+//! dialog for a DWG file of the same drawing, offering the versions from 2000 and without Binary DXF.
 //!
 //! Fields: `document.export` params (`format: dxf|dwg`, `path?`, the artboard choice) and the DXF
 //! options of `document.exportDxf`. OK remembers the options for next time (DXF and DWG share them)
@@ -34,12 +34,16 @@ const PER_EXPORT: [&str; 8] = ["format", "path", "useArtboards", "range", "artbo
 /// The preset field (the `dxfPreset` param).
 const PRESET: &str = "dxfPreset";
 
+/// The Binary DXF field (the `binary` param), which DWG Options leave out.
+const BINARY: &str = "binary";
+
 /// The options a first DXF Options dialog starts from (the export's defaults).
 fn defaults() -> Map<String, Value> {
     let mut m = preset_fields(DxfPreset::Custom);
     m.insert(PRESET.into(), json!(DxfPreset::Custom.id()));
     m.insert("selectedOnly".into(), json!(false));
     m.insert("groupBlocks".into(), json!(DxfPreset::Custom.options().group_blocks));
+    m.insert(BINARY.into(), json!(DxfPreset::Custom.options().binary));
     m
 }
 
@@ -113,7 +117,7 @@ pub(super) fn check_param(key: &str, label: &'static str) -> Param {
 
 /// The rows. Export Selection leaves Export Selected Art Only out, as it writes the selected art alone;
 /// without a selection that row is off. `note` shows the true-colour note; `dwg` offers the versions a
-/// DWG file is written as.
+/// DWG file is written as and leaves Binary DXF out.
 fn rows(selection: bool, has_selection: bool, note: bool, dwg: bool) -> Vec<Param> {
     let keys: Vec<String> = preset_fields(DxfPreset::Custom).keys().cloned().collect();
     let versions = DxfVersion::ALL.iter().filter(|v| !dwg || vectorcraft_cad::dwg::writes(**v));
@@ -124,6 +128,10 @@ fn rows(selection: bool, has_selection: bool, note: bool, dwg: bool) -> Vec<Para
         check_param("scaleLineweights", tl!("Scale Lineweights")),
         choice_param("colors", tl!("Number of Colors:"), ColorDepth::ALL.iter().map(|c| (c.id(), c.label()))),
     ];
+    if !dwg {
+        // Under Version.
+        rows.insert(2, check_param(BINARY, tl!("Binary DXF")));
+    }
     if note {
         rows.push(Param::read_only_text("__colorNote", "", tl!("True colour needs version 2004 or later: the nearest of 256 colours is written.")));
     }
@@ -213,6 +221,10 @@ pub fn open_with(app: &mut VectorcraftApp, params: &Value, selection: bool) {
     if dwg && !version.is_some_and(vectorcraft_cad::dwg::writes) {
         fields.insert("version".into(), json!(DxfVersion::default().id()));
     }
+    if dwg {
+        // A DWG file has no ASCII or binary form to choose; `params` asking for one is noted by the export.
+        fields.remove(BINARY);
+    }
     if let Some(o) = params.as_object() {
         if let Some(p) = o.get(PRESET).and_then(Value::as_str).and_then(DxfPreset::from_id) {
             fields.extend(preset_fields(p));
@@ -258,7 +270,13 @@ pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
     if let Some(st) = app.session.active() {
         fileio::export_source(st, &params).map_err(|e| e.to_string())?;
     }
-    app.ui.dxf_options = Value::Object(map.into_iter().filter(|(k, _)| !PER_EXPORT.contains(&k.as_str())).collect());
+    let mut remembered: Map<String, Value> = map.into_iter().filter(|(k, _)| !PER_EXPORT.contains(&k.as_str())).collect();
+    if format == "dwg" {
+        // DWG Options have no Binary DXF row: the choice made for DXF stays as it was.
+        remembered.remove(BINARY);
+        remembered.extend(app.ui.dxf_options.get(BINARY).map(|v| (BINARY.to_string(), v.clone())));
+    }
+    app.ui.dxf_options = Value::Object(remembered);
     let path = fields.text("path").map(str::to_string);
     io::export(app, Some(format), path, &super::export_as::exported(open.selection, params)).map(|_| None)
 }
