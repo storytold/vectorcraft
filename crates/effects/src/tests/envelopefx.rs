@@ -1152,12 +1152,9 @@ fn a_3d_effect_on_an_envelope_takes_the_own_stroke_of_type_at_any_depth() {
     let blend = NodeKind::Blend { children: vec![Arc::new(object(102)), Arc::new(object(103))], spec: Box::new(spec) };
     let repeat = NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(object(102))], 10.0, 10.0));
     let doc = Document::new(400.0, 400.0);
-    for (what, content) in [
-        ("type", object(102)),
-        ("type on a path", on_path),
-        ("a blend", Node::new(NodeId(150), blend)),
-        ("a repeat", Node::new(NodeId(150), repeat)),
-    ] {
+    for (what, content) in
+        [("type", object(102)), ("type on a path", on_path), ("a blend", Node::new(NodeId(150), blend)), ("a repeat", Node::new(NodeId(150), repeat))]
+    {
         let faces = face_colors(&doc, &extruded(&squeezed(content, EnvelopeOptions::default()), false));
         assert!(!faces.is_empty(), "{what}");
         for (_, paint) in &faces {

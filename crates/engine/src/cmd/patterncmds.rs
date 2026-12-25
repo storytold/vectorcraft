@@ -1416,15 +1416,18 @@ impl<'a> RepeatExpansion<'a> {
     /// a Repeat in its keys becomes its steps first, and an envelope with one in its content becomes
     /// the art it draws. `label` starts the error of an expansion past the limit.
     pub(super) fn expand_nested(&mut self, d: &mut Document, art: &mut Node, label: &str) -> Result<()> {
-        self.expand_nested_at(d, art, false, label)
+        let solid = holds_repeat(art) && vectorcraft_render::effects::in_faces(d, art.id);
+        self.expand_nested_at(d, art, (false, solid), label)
     }
 
-    /// [`Self::expand_nested`] of `art`, which is a clipping path or in one with `clipping`. The
-    /// copies have new ids, so the document does not tell their place.
-    fn expand_nested_at(&mut self, d: &mut Document, art: &mut Node, clipping: bool, label: &str) -> Result<()> {
+    /// [`Self::expand_nested`] of `art`, which is a clipping path or in one with `clipping`, and which
+    /// a 3D effect around it builds faces from with `solid`. The copies have new ids, so the document
+    /// does not tell their place.
+    fn expand_nested_at(&mut self, d: &mut Document, art: &mut Node, (clipping, solid): (bool, bool), label: &str) -> Result<()> {
         if !holds_repeat(art) {
             return Ok(());
         }
+        let builds = !clipping && (solid || vectorcraft_render::effects::builds_faces(d, art));
         // The gradients of a group's own paint fit that larger box too.
         if let Some(pinned) = vectorcraft_render::effects::pinned_container_appearance(d, art) {
             art.appearance = pinned.into();
@@ -1441,7 +1444,7 @@ impl<'a> RepeatExpansion<'a> {
             }
             NodeKind::Envelope { content, .. } if holds(content) => {
                 let left = &mut self.copies_left;
-                *art = super::live::envelope_art(d, art, clipping, |d, n| {
+                *art = super::live::envelope_art(d, art, (clipping, solid), |d, n| {
                     let expanded = vectorcraft_render::effects::expanded_live_group_charged(Some(d), n, left);
                     expanded.map(|(group, _)| group).ok_or_else(|| past_expansion_limit(label))
                 })?;
@@ -1449,12 +1452,13 @@ impl<'a> RepeatExpansion<'a> {
             _ => {}
         }
         if let Some(mask) = art.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
-            self.expand_nested_at(d, Arc::make_mut(&mut mask.art), false, label)?;
+            self.expand_nested_at(d, Arc::make_mut(&mut mask.art), (false, false), label)?;
         }
         // The art that a clip group clips is in no clipping path, as in `settle_object_pieces`.
         let clips = art.clips();
         for (index, child) in art.children_mut().into_iter().flatten().enumerate() {
-            self.expand_nested_at(d, Arc::make_mut(child), if clips { index == 0 } else { clipping }, label)?;
+            let clipping = if clips { index == 0 } else { clipping };
+            self.expand_nested_at(d, Arc::make_mut(child), (clipping, builds && !clipping), label)?;
         }
         Ok(())
     }
@@ -1908,6 +1912,58 @@ mod expansion_tests {
             });
             assert!(solids > 0);
             assert_eq!(combining, if clips { 0 } else { solids }, "clips: {clips}, repeated: {repeated}");
+        }
+    }
+
+    /// Type that an envelope around a nested Repeat bends becomes one object in its own fill where a 3D
+    /// effect on a group or a Repeat around the envelope builds faces from it, though the document
+    /// does not hold the copies. Without a 3D effect the outline of its characters stays too.
+    #[test]
+    fn a_nested_repeat_leaves_type_one_object_in_a_3d_effect() {
+        let color = |r: f32, g: f32, b: f32| Paint::solid(Color::rgb(r, g, b));
+        for (on_group, on_repeat) in [(false, false), (true, false), (false, true)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+            let r = s.execute("text.create", &json!({"text": "Hi", "x": 20, "y": 60})).unwrap();
+            let mut doc = (*s.doc().unwrap().doc).clone();
+            let mut text = doc.node(NodeId(r["id"].as_u64().unwrap())).unwrap().clone();
+            let NodeKind::Text(t) = &mut text.kind else { panic!("type") };
+            for run in &mut t.runs {
+                run.style.fill = color(0.0, 0.0, 1.0);
+            }
+            text.appearance = Appearance::basic(color(1.0, 0.0, 0.0), Paint::None, 0.0).into();
+            let look = Appearance::basic(color(0.0, 1.0, 0.0), Paint::None, 0.0);
+            let square = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+            let grid =
+                |doc: &mut Document, source: Node| Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(source)], 2.0, 2.0)));
+            let envelope = NodeKind::Envelope {
+                content: vec![Arc::new(grid(&mut doc, square)), Arc::new(text)],
+                kind: Box::new(vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+                fidelity: 50.0,
+                editing: false,
+                options: Default::default(),
+                frame: Box::new(Affine::IDENTITY),
+            };
+            let envelope = Node::new(doc.alloc_id(), envelope);
+            let extrude = vectorcraft_doc::Effect { id: "threeD.extrude".into(), params: json!({"depth": 20}), visible: true };
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(envelope)]);
+            if on_group {
+                group.appearance.effects.push(extrude.clone());
+            }
+            let mut art = grid(&mut doc, group);
+            if on_repeat {
+                art.appearance.effects.push(extrude);
+            }
+            RepeatExpansion::new(&mut HashSet::new()).expand_nested(&mut doc, &mut art, "Test").unwrap();
+            assert!(!holds_repeat(&art));
+            let (mut own, mut characters) = (0, 0);
+            art.walk(&mut |n| {
+                let paints = |paint: Paint| n.path_data().is_some() && n.appearance.items.iter().any(|item| *item.paint() == paint);
+                own += usize::from(paints(color(1.0, 0.0, 0.0)));
+                characters += usize::from(paints(color(0.0, 0.0, 1.0)));
+            });
+            assert!(own > 1, "group: {on_group}, repeat: {on_repeat}, {own} copies");
+            assert_eq!(characters, if on_group || on_repeat { 0 } else { own }, "group: {on_group}, repeat: {on_repeat}");
         }
     }
 

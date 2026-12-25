@@ -802,6 +802,12 @@ pub fn separate_type_path(doc: &Document, n: &Node) -> Option<Node> {
 /// faces are built from where its own 3D effect builds them, or that of a group around it, in `art` or
 /// around the object of `doc` that `art` has the id of. Its outlines stay apart elsewhere.
 pub fn settle_object_pieces(doc: &Document, art: &mut Node, clipping: bool) {
+    settle_object_pieces_in(doc, art, clipping, false);
+}
+
+/// [`settle_object_pieces`] of `art` that can be a copy, which `doc` does not hold: `solid` is set
+/// when a 3D effect on an object around it builds faces from it ([`builds_faces`]).
+pub fn settle_object_pieces_in(doc: &Document, art: &mut Node, clipping: bool, solid: bool) {
     fn holds(n: &Node, marked: &dyn Fn(&Node) -> bool) -> bool {
         marked(n)
             || n.extras().mask.as_ref().is_some_and(|mask| holds(&mask.art, marked))
@@ -837,19 +843,19 @@ pub fn settle_object_pieces(doc: &Document, art: &mut Node, clipping: bool) {
     let bent = holds(art, &|n| n.extras().bent_type.is_some());
     // Most art holds none, and keeps the objects it shares.
     if bent || holds(art, &|n| n.extras().object_pieces) {
-        let solid = bent && !clipping && in_faces(doc, art.id);
+        let solid = bent && !clipping && (solid || in_faces(doc, art.id));
         settle(doc, art, clipping, solid);
     }
 }
 
 /// Does a visible 3D effect on `n` itself build faces?
-fn builds_faces(doc: &Document, n: &Node) -> bool {
+pub fn builds_faces(doc: &Document, n: &Node) -> bool {
     n.appearance.effects.iter().any(|e| e.visible && crate::is_three_d(&e.id)) && crate::three_d_bounds_art_in(Some(doc), n).is_some()
 }
 
 /// Does a 3D effect on an object around object `id` of `doc` (a group, a layer, a blend, an envelope
 /// or a repeat) build faces from its art?
-fn in_faces(doc: &Document, id: NodeId) -> bool {
+pub fn in_faces(doc: &Document, id: NodeId) -> bool {
     let Some(around) = doc.ancestry(id) else { return false };
     around.iter().rev().skip(1).filter_map(|id| doc.node(*id)).any(|n| builds_faces(doc, n))
 }
