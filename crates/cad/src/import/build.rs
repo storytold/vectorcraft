@@ -1085,6 +1085,7 @@ impl<'d, 'a> Build<'d, 'a> {
                     None => self.warn(TOO_MANY_DASHES),
                 }
             }
+            ap.keep_strokes_in_range();
             ap
         };
         let rule = if fill { FillRule::EvenOdd } else { FillRule::NonZero };

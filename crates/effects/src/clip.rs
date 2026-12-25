@@ -194,6 +194,10 @@ pub fn expand_clipping(n: &Node) -> Option<Node> {
     empty.set_clipping_path(true);
     let members = std::iter::once(std::sync::Arc::new(empty)).chain(rest[..guides].iter().cloned()).collect();
     let mut inner = Node::new(n.id, NodeKind::Group { children: members, clip: true });
+    // The art it hides stays here, with the group's own fills, strokes and Knockout Group.
+    m.appearance.items.clone_from(&n.appearance.items);
+    m.appearance.contents_index = n.appearance.contents_index;
+    m.knockout = n.knockout;
     crate::reshape::move_clip_appearance(n, &mut m, &mut inner);
     m.children_mut()?.insert(background, std::sync::Arc::new(inner));
     Some(m)
@@ -248,10 +252,11 @@ pub(crate) fn clip_draws_art(n: &Node) -> bool {
 /// other than Trap ([`crate::group::cuts_members`]), with its members replaced by the shapes the
 /// operation leaves, which it clips to the union of. Its other effects, fills and strokes stay. A
 /// symbol instance takes no part in the operation, as it adds nothing to a region
-/// ([`Node::clip_shapes`]), and type takes part as what it clips by: its glyphs ([`glyph_runs`]), or
-/// the shapes its own geometry effects make of its outlines, without its painted frame or the area
-/// that the character strokes of stretched type paint. `None` for any other object and when the
-/// operation passes its budget, as its members are then drawn, and clipped by, as they are.
+/// ([`Node::clip_shapes`]), a placed document takes part as its frame ([`Node::with_placed_frames`]),
+/// and type takes part as what it clips by: its glyphs ([`glyph_runs`]), or the shapes its own
+/// geometry effects make of its outlines, without its painted frame or the area that the character
+/// strokes of stretched type paint. `None` for any other object and when the operation passes its
+/// budget, as its members are then drawn, and clipped by, as they are.
 fn members_cut(n: &Node) -> Option<Node> {
     if !crate::group::cuts_members(n) {
         return None;
@@ -260,6 +265,9 @@ fn members_cut(n: &Node) -> Option<Node> {
     m.appearance.effects.retain(|e| e.id != crate::TRAP);
     crate::group::drop_shaper_sources(&mut m);
     clear_paint_beside_glyphs(&mut m);
+    if let Some(framed) = m.with_placed_frames(Some(&glyph_runs)) {
+        m = framed;
+    }
     let shapes = crate::pathfinder_children(None, &m, Some(&glyph_runs))?;
     // An operation past its budget gives the members themselves back.
     let members = m.children_mut()?;
@@ -269,25 +277,23 @@ fn members_cut(n: &Node) -> Option<Node> {
     *members = shapes;
     m.appearance.effects.retain(|e| !crate::is_pathfinder(&e.id));
     let mut extras = m.extras_mut();
-    (extras.compound_shape, extras.clip_intersect, extras.shaper) = (false, false, None);
+    (extras.compound_shape, extras.clip_intersect) = (false, false);
     drop(extras);
     Some(m)
 }
 
 /// Type `n` as the shapes of the region it clips to ([`outline_clip_glyphs`]), one path per run in
-/// the run's paint: without its underline and strikethrough bars and the art of its color glyphs,
-/// and projected onto its plane when it has one. `None` for any other object.
-fn glyph_runs(n: &Node) -> Option<Node> {
+/// the run's paint: without its painted frame, the strokes that would become paths, its underline and
+/// strikethrough bars and the art of its color glyphs, and projected onto its plane when it has one.
+/// `None` for any other object.
+pub(crate) fn glyph_runs(n: &Node) -> Option<Node> {
     let mut n = n.clone();
+    clear_paint_beside_glyphs(&mut n);
     let NodeKind::Text(t) = &mut n.kind else { return None };
     for r in &mut t.runs {
         (r.style.underline, r.style.strikethrough) = (false, false);
     }
     let mut runs = crate::reshape::outline_text_with_frame(&n, false)?;
-    // A color glyph is a group or an image among the paths of the runs.
-    if let Some(ch) = runs.children_mut() {
-        ch.retain(|c| matches!(c.kind, NodeKind::Path { .. }));
-    }
     if let Some(h) = n.projection() {
         crate::reshape::project_leaves(&mut runs, &h, None);
     }
@@ -335,7 +341,7 @@ fn holds_operation(n: &Node) -> bool {
 /// Live object `n`, a clipping path or part of one, as the group of the art it clips by when it
 /// [holds an operation](holds_operation), with the live objects in that art evaluated too and the
 /// effects of each on its group, but for its visible Pathfinder effects, which do nothing on a live
-/// object ([`crate::group::effects_for_art`]). The operations and effects in it are left for
+/// object ([`vectorcraft_doc::Effect::goes_on_art`]). The operations and effects in it are left for
 /// [`clip_effects_applied`], which flattening reaches with the same art. All the objects made count
 /// against one [`vectorcraft_doc::live::MAX_GENERATED`]; a live object past it adds nothing. `None`
 /// for any other object.
@@ -351,7 +357,7 @@ fn operated_live_art(n: &Node) -> Option<Node> {
                 return Node { visible: n.visible, ..Node::group(n.id, vec![]) };
             };
             // A distorted Repeater's group has its boundary's effects, which run before its own.
-            art.appearance.effects.extend(crate::group::effects_for_art(n));
+            art.appearance.effects.extend(n.appearance.effects_on_art());
             art.set_clipping_path(n.is_clipping_path());
             art.take_shape_mode(n);
             art
@@ -479,10 +485,12 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
     // A group's or layer's effects reshape each of its members (a clip group's its clipping
     // path), as an export evaluates them; otherwise they reshape its region, below. A group that
     // clips by its members' overlap has its effects reshape that overlap, below, so copies an
-    // effect makes of its members are not intersected with each other.
+    // effect makes of its members are not intersected with each other. The evaluation gives a
+    // placed document as its art, so those among the members are given as their frames first.
     if matches!(cur.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
         && !cur.clips_by_overlap()
-        && let Some(e) = crate::group::evaluate_container(None, cur)
+        && let Some(e) =
+            crate::group::evaluate_container(None, cur.with_placed_frames(Some(&crate::reshape::clipping_glyph_region)).as_ref().unwrap_or(cur))
     {
         return Some(e);
     }
@@ -499,7 +507,7 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
     // Type clips by its glyphs; uneven transforms turn painted strokes into extra paths.
     if let Some(mut o) = crate::reshape::clipping_text_runs(cur) {
         o.visible = n.visible;
-        o.appearance.effects = n.appearance.effects.clone();
+        o.appearance.effects = n.appearance.effects_on_art();
         if let Some(mut e) = crate::group::evaluate_container(None, &o) {
             if let Some(h) = cur.projection() {
                 crate::reshape::project_leaves(&mut e, &h, None);

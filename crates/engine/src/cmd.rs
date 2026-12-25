@@ -378,12 +378,6 @@ macro_rules! cmd {
 }
 pub(crate) use cmd;
 
-/// Whether command `id` changes the fonts available and lays the type of the open documents out
-/// again as it runs, so that a selected range of text can be lost.
-pub(crate) fn changes_fonts(id: &str) -> bool {
-    matches!(id, "text.rescanFonts" | "text.addFontFiles" | "text.useDocumentFonts")
-}
-
 pub fn command_specs() -> &'static [CommandSpec] {
     static SPECS: std::sync::OnceLock<Vec<CommandSpec>> = std::sync::OnceLock::new();
     SPECS.get_or_init(|| {
@@ -487,6 +481,9 @@ pub fn command_specs() -> &'static [CommandSpec] {
         // Language packs need a font store, which the web build has none of.
         #[cfg(not(target_arch = "wasm32"))]
         v.extend(packs::specs());
+        // Installed fonts need one too.
+        #[cfg(not(target_arch = "wasm32"))]
+        v.extend(crate::font_install::specs());
         v.extend(svgfilter::specs());
         v.extend(svg_source::specs());
         v.extend(newart::specs());

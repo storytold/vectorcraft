@@ -249,6 +249,39 @@ fn direct_selection_marquee_selects_frame_anchors() {
     assert!(!s.tool_claims_key(ToolKey::Left, v));
 }
 
+/// A frame corner Shift-clicked beside a selected ruler guide moves with the guide, in one step, by
+/// the arrow keys and by a drag, as a path's anchors do; without `guides` the guide stays.
+#[test]
+fn a_frame_corner_picked_beside_a_guide_moves_with_the_guide() {
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 120.0, 40.0, STORY);
+    s.execute("guide.add", &json!({"vertical": true, "pos": 500})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    let guide = |s: &Session| s.doc().unwrap().doc.ruler_guides()[0].pos;
+    let v = ViewInfo::default();
+    s.select_tool("directSelection", v).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 160.0, 80.0).with_mods(Mods { shift: true, ..Mods::default() }), v).unwrap();
+    }
+    assert_eq!((s.doc().unwrap().selection.objects.as_slice(), super::selected_guides(&s)), ([id].as_slice(), vec![0]));
+    let n = undo_len(&s);
+    s.tool_key(ToolKey::Right, Mods::default(), v).unwrap();
+    assert_eq!((undo_len(&s), last_step(&s).as_str()), (n + 1, "Reshape Type Area"));
+    let moved = |x: f64, y: f64| vec![Point::ZERO, Point::new(120.0, 0.0), Point::new(x, y), Point::new(0.0, 40.0)];
+    assert_eq!((corners(&s, id), guide(&s)), (moved(121.0, 40.0), 501.0));
+    drag(&mut s, "directSelection", Point::new(161.0, 80.0), Point::new(181.0, 100.0));
+    assert_eq!(undo_len(&s), n + 2, "one step");
+    assert_eq!((corners(&s, id), guide(&s)), (moved(141.0, 60.0), 521.0));
+    s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": [[0, 2]], "dx": 4, "dy": 0})).unwrap();
+    assert_eq!((corners(&s, id), guide(&s)), (moved(145.0, 60.0), 521.0));
+    s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": [[0, 2]], "dx": 4, "dy": 0, "guides": "yes"})).unwrap_err();
+    assert_eq!((corners(&s, id), guide(&s)), (moved(145.0, 60.0), 521.0));
+    for _ in 0..3 {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!((corners(&s, id), guide(&s)), (moved(120.0, 40.0), 500.0));
+}
+
 /// `text.reshapeArea` with `items` moves several frames' anchors in one step, and fails whole.
 #[test]
 fn reshape_area_moves_the_anchors_of_several_frames() {
@@ -792,5 +825,68 @@ fn letters_outside_the_frame_are_picked_where_they_paint_in_symbol_art() {
         if what != "past the lines" {
             assert_eq!(picked(&d, gap), None, "{what}: between the stems");
         }
+    }
+}
+
+/// A symbol of area type or type on a path alone is picked in the stem of a letter outside the frame
+/// or away from the path, at the edge of its art, and not between the stems: moved, turned or
+/// enlarged, in the art of another symbol and in a Repeat. Letters that only the upright box of a
+/// turned frame holds are picked too when the instance turns the frame back.
+#[test]
+fn letters_at_the_edge_of_a_symbols_art_are_picked() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{RepeatKind, RepeatSpec, Symbol};
+    let mut s = session();
+    let at = json!({"x": 100, "y": 300, "size": 200, "area": {"width": 900, "height": 200}, "text": "HHHH"});
+    let id = id_of(&s.execute("text.create", &at).unwrap());
+    s.execute("text.areaOptions", &json!({"ids": [id.0], "firstBaseline": "fixed", "firstBaselineMin": 0})).unwrap();
+    let area = text(&s, id);
+    let line = id_of(&s.execute("path.create", &json!({"d": "M100 300 L1000 300"})).unwrap());
+    let along = json!({"path": line.0, "mode": "onPath", "text": "HHHH", "size": 200, "at": [100, 300]});
+    let on_path = id_of(&s.execute("text.createInPath", &along).unwrap());
+    let on_path = text(&s, on_path);
+
+    let turn = Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let mut turned = area.clone();
+    turned.transform(turn);
+    let instance = |symbol: &str, xf| NodeKind::SymbolInstance { symbol: symbol.into(), xf };
+    let mirror = |kind| {
+        let source = vec![Arc::new(Node::new(NodeId(9000), kind))];
+        NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Mirror { angle: 90.0, center: Point::new(3000.0, 0.0) }, source })
+    };
+    let (moved, large) = (Affine::translate((30.0, 40.0)), Affine::scale(2.0));
+    let upended = Affine::rotate(std::f64::consts::FRAC_PI_2);
+    // The type, what shows it, and the transform from the type as it is to where it is drawn.
+    let cases = [
+        (&area, instance("Type", moved), moved, "moved"),
+        (&area, instance("Type", large), large, "enlarged"),
+        (&area, instance("Type", upended), upended, "turned"),
+        (&area, instance("Outer", moved), moved * large, "in another symbol"),
+        (&area, mirror(instance("Type", moved)), moved, "in a repeat"),
+        (&on_path, instance("Type", moved), moved, "on a path"),
+        (&turned, instance("Type", turn.inverse()), turn.inverse(), "turned back"),
+    ];
+    for (t, kind, to_doc, what) in cases {
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let glyph = layout.glyphs.iter().find(|g| g.byte == 3).unwrap();
+        let letter = craft_geom::Shape::bounding_box(&glyph.outline);
+        let to_doc = to_doc * t.xf;
+        let (stem, gap) = (to_doc * Point::new(letter.x0 + 8.0, letter.y0 + 20.0), to_doc * Point::new(letter.center().x, letter.y0 + 20.0));
+
+        let mut d = Document::new(1200.0, 1200.0);
+        let type_ = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t.clone())));
+        d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(type_) });
+        let outer = Node::new(d.alloc_id(), instance("Type", large));
+        d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(outer) });
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(id, kind)).unwrap();
+        let shown = d.node(id).unwrap().geometric_bounds_with(&d.symbol_boxes()).unwrap();
+        assert!(!shown.contains(stem), "setup, {what}: outside the box");
+
+        assert_eq!(picked(&d, stem), Some(id), "{what}: in a stem");
+        assert_eq!(picked(&d, gap), None, "{what}: between the stems");
+        let drag = |p: Point| vectorcraft_doc::hit::touched_by_path(&d, &[p, p + craft_geom::Vec2::new(1.0, 1.0)], Default::default());
+        assert_eq!(drag(stem), [id], "{what}: a drag in a stem");
+        assert!(drag(gap).is_empty(), "{what}: a drag between the stems");
     }
 }

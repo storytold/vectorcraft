@@ -76,6 +76,7 @@ impl Serialize for Node {
             e.image_quad.is_none(),
             is_default(&e.embedded_profile),
             is_default(&e.raised_copy),
+            is_default(&e.instance_art),
             generated.is_none(),
         ];
         let mut st = s.serialize_struct("Node", skips.iter().filter(|s| !**s).count())?;
@@ -151,6 +152,7 @@ impl Serialize for Node {
         field!("image_quad", &e.image_quad);
         field!("embedded_profile", &e.embedded_profile);
         field!("raised_copy", &e.raised_copy);
+        field!("instance_art", &e.instance_art);
         field!("generated", &generated.map(|g| crate::generated::Wire::of(g, self)));
         st.end()
     }
@@ -344,6 +346,9 @@ pub(super) struct NodeWire {
     /// Kept for clip groups only.
     #[serde(default)]
     raised_copy: bool,
+    /// Kept for groups only.
+    #[serde(default)]
+    instance_art: bool,
     /// Read as it is and checked against the node's kind and art ([`crate::generated`]).
     #[serde(default, deserialize_with = "present_value")]
     generated: Option<serde_json::Value>,
@@ -562,6 +567,7 @@ impl From<NodeWire> for Node {
             expanded_mesh_session: None,
             mask: w.mask,
             compact_unlinked_mask: false,
+            placed_image: None,
             trace: w.trace,
             wrap: w.wrap,
             auto_layer_name: w.auto_layer_name,
@@ -571,8 +577,11 @@ impl From<NodeWire> for Node {
             type_outlines: w.type_outlines,
             inline_art: false,
             outlined_text_stroke: false,
+            hidden_text_strokes: false,
             converted_type: false,
             repeater_copies: false,
+            instance_art: w.instance_art,
+            placed_around: None,
             slicing_box: None,
             layout_box: None,
             pixelated: w.pixelated,

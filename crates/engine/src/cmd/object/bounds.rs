@@ -1343,8 +1343,15 @@ type BoundsMeasure<'a> = &'a dyn Fn(f64, f64) -> Option<Rect>;
 /// Choose how to fit a side that stays too large.
 enum OversizedSide<'a> {
     /// `kept` holds the scales that replace a `scale` too small to scale back from.
-    TryMinimum { scale: f64, kept: [f64; 2], retry_empty: bool },
-    ProbeLarger { measure: BoundsMeasure<'a>, validate: &'a dyn Fn(f64, f64) -> bool },
+    TryMinimum {
+        scale: f64,
+        kept: [f64; 2],
+        retry_empty: bool,
+    },
+    ProbeLarger {
+        measure: BoundsMeasure<'a>,
+        validate: &'a dyn Fn(f64, f64) -> bool,
+    },
 }
 
 /// Starting from an empty sample at zero, bracket the first drawing sample by doubling the
@@ -1559,14 +1566,15 @@ fn nearer_sample(
 }
 
 /// The `width` and `height` `object.setBounds` asks for a box now `b`: the one not given stays, or
-/// with `proportional` follows the one given.
+/// with `proportional` follows the one given. A side with no length beyond rounding, such as the height
+/// of a level line, gives no proportion to follow.
 fn wanted_size(p: &Value, b: Rect) -> [f64; 2] {
     let mut w = f64_or(p, "width", b.width());
     let mut h = f64_or(p, "height", b.height());
     if bool_or(p, "proportional", false) {
-        if given(p, "width") && b.width() > 0.0 {
+        if given(p, "width") && b.width() > 1e-9 {
             h = b.height() * (w / b.width());
-        } else if given(p, "height") && b.height() > 0.0 {
+        } else if given(p, "height") && b.height() > 1e-9 {
             w = b.width() * (h / b.height());
         }
     }
