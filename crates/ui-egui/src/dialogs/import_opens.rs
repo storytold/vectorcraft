@@ -126,12 +126,11 @@ pub(crate) fn waits_for(app: &VectorcraftApp, same: impl Fn(&str) -> bool) -> bo
 
 /// Notes that the dialog opened last asks about the file read from `path`.
 pub(super) fn note_asked(app: &mut VectorcraftApp, path: Option<&str>) {
-    let opening = || {
-        let dialog = host::top_dialog(app)?;
+    let asked = host::top_dialog(app).and_then(|dialog| {
         let serial = app.dialogs()?.with(|h| h.open_serial(dialog))?;
         Some(Asked { path: path?.to_string(), dialog, serial })
-    };
-    app.import_opens.asked = opening();
+    });
+    app.import_opens.asked = asked;
 }
 
 /// Opens the import options of the file; false when it has none to ask for.
