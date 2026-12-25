@@ -525,23 +525,51 @@ fn the_drawn_box_of_a_clip_leaves_out_the_strokes_of_type_in_a_clipping_group() 
 }
 
 /// A compound shape in symbol art draws its area without the character strokes of the type in it, so an
-/// instance's drawn box has no room for their miter spikes.
+/// instance's drawn box has no room for their miter spikes, also when the shape holds an instance.
+/// A lowered underline is part of the area, and so are the strokes of type that the instance stretches,
+/// so the box holds them.
 #[test]
 fn the_drawn_box_of_an_instance_leaves_out_the_strokes_of_type_in_a_compound_shape() {
     use vectorcraft_doc::{Appearance, Symbol};
 
     let _fonts = fonts_steady();
-    let style = CharStyle { size: 100.0, ..stroked(LineJoin::Miter) };
-    let (mut d, n) = laid_out(TextObject::point(Point::new(120.0, 220.0), "V", style));
-    let letters = crate::effects::outline_text(&n).unwrap().visual_bounds().unwrap();
-    let square = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(140.0, 180.0, 150.0, 190.0)), Default::default());
-    let mut shape = Node::group(d.alloc_id(), vec![Arc::new(n), Arc::new(square)]);
-    shape.extras_mut().compound_shape = true;
-    *shape.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
-    d.symbols.push(Symbol { dynamic: false, name: "Shape".into(), art: Arc::new(shape) });
-    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Shape".into(), xf: Affine::IDENTITY });
-    let drawn = crate::drawn_bounds(&d, &instance).unwrap();
-    assert!(drawn.x0 > letters.x0 + 1.0 && drawn.x1 < letters.x1 - 1.0, "{drawn:?} ends inside the spikes {letters:?}");
+    let instance_of = |d: &mut Document, name: &str, xf: Affine| {
+        let id = d.alloc_id();
+        Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf })
+    };
+    let mitered = CharStyle { size: 100.0, ..stroked(LineJoin::Miter) };
+    let underlined = CharStyle { size: 40.0, underline: true, baseline_shift: -80.0, ..Default::default() };
+    for (text, style, spikes) in [("V", mitered, true), ("nnn", underlined, false)] {
+        for nested in [false, true] {
+            let (mut d, n) = laid_out(TextObject::point(Point::new(120.0, 220.0), text, style.clone()));
+            let letters = crate::effects::outline_text(&n).unwrap().visual_bounds().unwrap();
+            let visual = n.visual_bounds().unwrap();
+            assert!(!visual.inflate(1.0, 1.0).contains_rect(letters), "{text}: {letters:?} passes the type's box {visual:?}");
+            let c = visual.center();
+            let square = Rect::new(c.x - 5.0, c.y - 5.0, c.x + 5.0, c.y + 5.0);
+            let mut member = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(square), Appearance::default_art());
+            if nested {
+                d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(member) });
+                member = instance_of(&mut d, "Square", Affine::IDENTITY);
+            }
+            let mut shape = Node::group(d.alloc_id(), vec![Arc::new(n), Arc::new(member)]);
+            shape.extras_mut().compound_shape = true;
+            *shape.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            d.symbols.push(Symbol { dynamic: false, name: "Shape".into(), art: Arc::new(shape) });
+            let stretch = Affine::scale_non_uniform(2.0, 1.0);
+            for (placed, xf) in [("in place", Affine::IDENTITY), ("stretched", stretch)] {
+                let what = format!("{text} {placed}, with an instance in the shape {nested}");
+                let instance = instance_of(&mut d, "Shape", xf);
+                let drawn = crate::drawn_bounds(&d, &instance).unwrap();
+                let letters = xf.transform_rect_bbox(letters);
+                if spikes && xf == Affine::IDENTITY {
+                    assert!(drawn.x0 > letters.x0 + 1.0 && drawn.x1 < letters.x1 - 1.0, "{what}: {drawn:?} ends inside the spikes {letters:?}");
+                } else {
+                    assert!(drawn.inflate(0.1, 0.1).contains_rect(letters), "{what}: {drawn:?} holds {letters:?}");
+                }
+            }
+        }
+    }
 }
 
 /// Measuring type that stays in its box lays nothing out, however long the type is and whether or not

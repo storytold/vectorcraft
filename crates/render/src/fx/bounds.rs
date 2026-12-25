@@ -1106,7 +1106,8 @@ fn letters_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 
 /// [`letters_box`] of `n`, an object in the art of a symbol, which measures an instance as it does a
 /// live object. A group that draws a result of its members ([`draws_result`]) is measured by its
-/// [`painted_reach`], or as a live object when it holds an instance.
+/// [`painted_reach`], or as a live object when it holds an instance and is not a compound shape that
+/// draws as one area ([`draws_area`]).
 fn letters_box_in(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     match &n.kind {
         // A clipped Repeater hides what its copies draw past its boundary.
@@ -1124,13 +1125,26 @@ fn letters_box_in(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
             if reach <= 0.0 {
                 return None;
             }
-            let instance = |n: &Node| matches!(n.kind, NodeKind::SymbolInstance { .. });
-            if draws_result(n) && !node_holds(symbols, "instance", n, instance) {
+            if draws_result(n) && (!node_holds(symbols, "instance", n, is_instance) || draws_area(symbols, n)) {
                 return painted_reach(symbols, n);
             }
             n.visual_bounds_with(symbols).map(|b| b.inflate(reach, reach))
         }
     }
+}
+
+/// Is `n` a compound shape whose fills, strokes and effects draw the one area of its members
+/// ([`effects::evaluate_container`])? The area takes in the art of the symbol instances in `n`, so its
+/// [`painted_reach`] measures none of them on its own. False when an instance is left in what `n` draws.
+fn draws_area(symbols: &SymbolBoxes, n: &Node) -> bool {
+    n.is_compound_shape()
+        && effects::has_container_appearance(n)
+        && effects::measuring_effects(|| effects::evaluate_container(Some(symbols.document()), n))
+            .is_some_and(|art| !node_holds(symbols, "instance", &art, is_instance))
+}
+
+fn is_instance(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. })
 }
 
 /// Does group or layer `n` draw art made from its members in their place: a compound shape, or one with
