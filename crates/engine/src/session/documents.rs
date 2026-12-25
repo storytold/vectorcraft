@@ -179,6 +179,8 @@ impl Session {
             plugin_files: None,
             #[cfg(not(target_arch = "wasm32"))]
             own_dirs: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            own_fonts: None,
             panel_states: Default::default(),
             plugin_checked: Vec::new(),
             plugin_calling: None,

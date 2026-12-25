@@ -31,6 +31,8 @@ use vectorcraft_engine::font_export::{
 };
 use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZES, check_sample_limits, specimen};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod install;
 mod live_preview;
 mod master_view;
 mod window;
@@ -170,6 +172,9 @@ enum Message {
     Error,
     SpecimenSizes,
     Suggestion,
+    /// What an install, an update or a removal did, or why it failed.
+    #[cfg(not(target_arch = "wasm32"))]
+    Installed,
     Warnings,
 }
 
@@ -221,6 +226,10 @@ pub(crate) struct Studio {
     /// The live preview of the drawing and font settings.
     #[serde(skip)]
     live: live_preview::LivePreview,
+    /// The installed font of the drawing.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(skip)]
+    install: install::Install,
     /// The heights of the window's parts in its last frame.
     #[serde(skip)]
     parts: window::Parts,
@@ -768,12 +777,14 @@ impl Studio {
         Ok(())
     }
 
-    /// Drops the preview and the spacing proof of settings that no longer hold, and has the preview drawn again. The
-    /// last picture stays on screen until then.
+    /// Drops the preview and the spacing proof of settings that no longer hold, and has the preview drawn and the
+    /// installed font updated again. The last picture stays on screen until then.
     fn drop_preview(&mut self) {
         self.preview = None;
         self.spacing = None;
         self.live.restart();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.install.changed();
     }
 
     /// Drops everything made from the settings before the user changed them.
@@ -790,12 +801,31 @@ impl Studio {
     }
 
     /// Settings read again from the drawing keep the window state, including its picture, pending preview job,
-    /// measured heights and export format. The pending job becomes stale.
+    /// measured heights, export format and installed font. The pending preview job becomes stale.
     fn keep_window_state(&mut self, before: Studio) {
         self.live = before.live;
         self.live.restart();
         self.parts = before.parts;
         self.export_format = before.export_format;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.install = before.install;
+            self.install.changed();
+        }
+    }
+
+    /// The settings a font is built from, for a job.
+    fn font_settings(&self) -> Studio {
+        Studio {
+            family: self.family.clone(),
+            features: self.features.clone(),
+            sequence: self.sequence.clone(),
+            pairs: self.pairs.clone(),
+            baseline: self.baseline,
+            auto_space: self.auto_space,
+            margin: self.margin,
+            ..Default::default()
+        }
     }
 
     /// The glyphs of these settings in `doc`, checked for an export in the format `ext`. The preview has the format "".
@@ -1217,6 +1247,12 @@ impl Studio {
             );
         }
         Ok(())
+    }
+
+    /// Whether the drawing holds all settings of the editor, the sample included: Save Settings has nothing to do.
+    fn settings_saved(&self) -> bool {
+        let sample = self.saved.as_ref().map(|saved| saved.get("sample").and_then(serde_json::Value::as_str).unwrap_or_default());
+        self.draft_saved() && sample == Some(self.sample.as_str())
     }
 
     /// Whether the editor's settings that the exported faces use match the settings saved in the
@@ -2270,6 +2306,15 @@ fn kerning_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Doc
     changed
 }
 
+/// Drops the import choices of a closed Create Font and stops the updates of its installed font.
+fn window_closed(app: &mut VectorcraftApp) {
+    app.ui.font_import_pick = None;
+    app.ui.font_import_collection = None;
+    app.ui.font_import_coverage = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    install::window_closed(app);
+}
+
 /// Shows Create Font as a modeless dialog layer of the window, so the pointer and the wheel over it stay in it.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
@@ -2280,9 +2325,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         app.ui.font_export_warnings.retain(|uid, _| app.session.documents().iter().any(|doc| doc.uid == *uid));
     }
     if !app.ui.font_studio.as_ref().is_some_and(|s| s.open) {
-        app.ui.font_import_pick = None;
-        app.ui.font_import_collection = None;
-        app.ui.font_import_coverage = None;
+        window_closed(app);
         app.ui.font_studio_view.follow_import(false);
         return;
     }
@@ -2322,6 +2365,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             s.suggestion = None;
             s.assign_use_names = false;
             s.live.restart();
+            #[cfg(not(target_arch = "wasm32"))]
+            s.install.changed();
         } else {
             let read = saved.cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_else(|| Studio { margin: 50, ..Default::default() });
             let before = std::mem::replace(&mut s, read);
@@ -2339,6 +2384,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         s.preview = None;
         s.spacing = None;
         s.live.drawing_changed();
+        #[cfg(not(target_arch = "wasm32"))]
+        s.install.drawing_changed(st.revision);
         s.mapped.clear();
         s.checked_format = None;
         if s.audit.as_ref().is_some_and(|(revision, _)| *revision != st.revision) {
@@ -2374,6 +2421,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         None => dialog,
     };
     let manual_preview = app.jobs().runs_inline();
+    #[cfg(not(target_arch = "wasm32"))]
+    let install = install::shown(&mut s, app);
     let mut contents = window::Contents {
         s: &mut s,
         state: &mut app.ui,
@@ -2382,6 +2431,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         active_board,
         lang,
         manual_preview,
+        #[cfg(not(target_arch = "wasm32"))]
+        install,
         revealed: false,
         asked: window::Asked::default(),
     };
@@ -2414,7 +2465,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             }
         }
     });
-    let window::Asked { preview, action, collection, coverage, mut jump, add, assign } = contents.asked;
+    #[cfg(not(target_arch = "wasm32"))]
+    let asked_install = contents.asked.install;
+    let window::Asked { preview, action, collection, coverage, mut jump, add, assign, .. } = contents.asked;
     if measured_width != width {
         s.min_dialog_width = measured_width;
         ctx.request_repaint();
@@ -2485,10 +2538,13 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     apply_coverage_action(app, &mut s, &ctx, coverage, open);
     if open {
         live_preview::update(&mut s, app, &ctx, preview);
+        #[cfg(not(target_arch = "wasm32"))]
+        install::update(&mut s, app, &ctx, asked_install);
     } else {
-        app.ui.font_import_pick = None;
-        app.ui.font_import_collection = None;
-        app.ui.font_import_coverage = None;
+        // `window_closed` reaches only the settings in the window state, and these are not back there yet.
+        #[cfg(not(target_arch = "wasm32"))]
+        s.install.window_closed();
+        window_closed(app);
         clear_panel_error(app);
     }
     s.open = open;
@@ -4121,8 +4177,7 @@ mod tests {
         assert_eq!(studio.features.glyph_metric_links.len(), 1);
         panel.click("Update linked metrics");
         panel.frame();
-        panel.click("Save Settings");
-        panel.frame();
+        font_action(&mut panel, "Save Settings");
         let saved = panel.app().session.active().and_then(|state| state.doc.unknown.get(KEY)).cloned().ok_or("Missing saved settings")?;
         let reopened: Studio = serde_json::from_value(saved).map_err(|error| error.to_string())?;
         assert_eq!(reopened.features.glyph_metrics[&'B'].advance, 600);
@@ -4504,7 +4559,7 @@ mod tests {
         app.run("type.createFont", json!({})).unwrap();
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 800.));
-        assert!(!panel.shows("Save Settings"));
+        assert!(!panel.shows("More font actions"));
         assert!(panel.shows_role("Characters to import", Role::TEXT_INPUT));
         panel.focus("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
         assert!(panel.focused("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC"));
@@ -4988,22 +5043,21 @@ mod tests {
                 app.session.prefs.interface_language = "en".into();
                 let picker = if browser { crate::tests::picks::scripted_browser(&mut app) } else { crate::tests::picks::scripted(&mut app) };
                 let uid = app.session.active().map(|st| st.uid);
-                app.ui.font_studio = Some(Studio { open: true, uid, family: "Proof".into(), ..Default::default() });
+                app.ui.font_studio = Some(Studio { open: true, uid, family: "Proof".into(), export_format: Some("pdf"), ..Default::default() });
                 let mut panel = Panel::showing(app, show);
                 panel.room(egui::vec2(800., 1600.)).frame();
-                choose_export(&mut panel, "PDF specimen");
                 let recording = panel.app().run(START_RECORDING, json!({}))?;
                 let name = recording["name"].as_str().ok_or("no recording name")?;
                 let ctx = panel.ctx().clone();
                 if !browser {
                     let start = panel.app().session.journal.len();
-                    panel.click("Export");
+                    panel.click("Export PDF");
                     assert_eq!(picker.requests().len(), 1, "PDF Specimen opens a save panel to cancel");
                     picker.cancel();
                     crate::tests::picks::poll(&mut panel.app(), &ctx);
                     assert!(panel.app().session.journal_for_action(start).is_empty(), "canceling the save records no step");
                 }
-                panel.click("Export");
+                panel.click("Export PDF");
                 panel.frame();
                 assert!(!panel.announces(notice), "the size notice waits for the save");
                 let request = picker.requests().pop().ok_or("PDF Specimen asks for no file")?;
@@ -5119,14 +5173,11 @@ mod tests {
             let ctx = panel.ctx().clone();
             open_tab(&mut panel, "Spacing");
             choose_export(&mut panel, "PDF specimen");
-            panel.click("Export");
-            panel.frame();
             assert_eq!(picker.requests().len(), 1, "PDF Specimen asks for a file");
             match later {
                 "settings" => panel.click("Fit margins to visible outlines"),
                 "export" => {
                     choose_export(&mut panel, "TTF font");
-                    panel.click("Export");
                     assert_eq!(picker.requests().len(), 2, "TTF asks for a file while the specimen save waits");
                     picker.cancel();
                 }
@@ -5395,7 +5446,7 @@ mod tests {
         panel.frame();
 
         let fully_visible = |panel: &Panel, text| panel.painted_runs(text).iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(*rect));
-        let export = "Export";
+        let export = "Export PDF";
         let wheel_at = panel.rect_role("Create Font", craft::ui::contract::Role::DIALOG).center_bottom() - egui::vec2(0., 40.);
         assert!(!fully_visible(&panel, export), "the export starts below the visible area");
         panel.scroll_at(wheel_at, -2000.);
@@ -5525,7 +5576,7 @@ mod tests {
         );
 
         // The footer actions stay reachable in the narrowed dialog.
-        for action in ["Save Settings", "Export"] {
+        for action in ["More font actions", "Export TTF"] {
             panel.focus(action);
             for _ in 0..6 {
                 panel.advance(0.1);
@@ -5551,7 +5602,7 @@ mod tests {
         // The first control on the Glyphs tab.
         panel.focus_role("Import font outlines", Role::BUTTON);
         assert!(panel.focused_role("Import font outlines", Role::BUTTON), "Import font outlines receives focus");
-        for action in ["Save Settings", "Check", "Spacing proof", "Export format", "Export"] {
+        for action in ["More font actions", "Export TTF"] {
             let mut path = Vec::new();
             for _ in 0..200 {
                 panel.key(egui::Key::Tab, egui::Modifiers::NONE);
@@ -5565,7 +5616,6 @@ mod tests {
             assert!(panel.focused(action), "Tab reaches {action}, not {} through {path:#?}", panel.focus_stop());
             assert!(focused_shows_whole(&panel), "{action} fits inside the narrow scroll view");
         }
-        assert!(panel.rect("Export format").top() > panel.rect("Save Settings").top(), "the action row wraps");
 
         // With every section open no row is wider than the dialog, and Tab goes through all the controls without losing
         // the focus.
@@ -5720,12 +5770,12 @@ mod tests {
                 panel.key(egui::Key::Tab, egui::Modifiers::NONE);
                 path.push(panel.focus_name().unwrap_or_else(|| panel.focus_stop()));
                 assert!(focused_shows_whole(&panel), "every control holds the focus and shows whole: {path:#?}");
-                if panel.focused("Export") {
+                if panel.focused("Export TTF") {
                     break;
                 }
             }
-            assert!(panel.focused("Export"), "Tab reaches the last action through {path:#?}");
-            for control in controls.iter().copied().chain(["Sample", "Save Settings", "Check", "Spacing proof", "Export format", "Export"]) {
+            assert!(panel.focused("Export TTF"), "Tab reaches the last action through {path:#?}");
+            for control in controls.iter().copied().chain(["Sample", "More font actions", "Export TTF"]) {
                 assert!(path.iter().any(|stop| stop == control), "Tab stops at {control}: {path:#?}");
             }
             // A slider and its number field share a caption, and two sections have a kerning adjustment field.
@@ -6025,8 +6075,7 @@ mod tests {
         let revision = app.session.active().unwrap().revision;
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 1600.)).frame();
-        panel.click("Check");
-        panel.frame();
+        font_action(&mut panel, "Check");
         assert!(panel.shows("Glyphs with outline issues 2. Outline issues 2."));
         assert!(!panel.painted("Close all paths on this artboard.").is_empty());
         assert!(!panel.painted("The outline extends outside its artboard.").is_empty());
@@ -6059,10 +6108,19 @@ mod tests {
         panel.frame();
     }
 
-    /// Picks `format` from the Export format menu of Create Font.
+    /// Picks `format` from the menu of Export, which saves the font in it.
     pub(super) fn choose_export(panel: &mut crate::tests::panel_harness::Panel, format: &str) {
-        panel.click_role("Export format", craft::ui::contract::Role::COMBO_BOX);
-        panel.click(format);
+        panel.click("Export format");
+        panel.frame();
+        panel.click_menu_item(format);
+        panel.frame();
+    }
+
+    /// Runs `action` from the footer's menu.
+    pub(super) fn font_action(panel: &mut crate::tests::panel_harness::Panel, action: &str) {
+        panel.click("More font actions");
+        panel.frame();
+        panel.click(action);
         panel.frame();
     }
 
@@ -6179,8 +6237,7 @@ mod tests {
                 vec![vectorcraft_engine::font_export::VariationSequence { base: 'A', selector: '\u{FE01}', glyph: Some("missing".into()) }];
         }
         panel.frame();
-        panel.click("Check");
-        panel.frame();
+        font_action(&mut panel, "Check");
         let audit = panel.app().ui.font_studio.as_ref().and_then(|studio| studio.audit.as_ref().map(|(_, audit)| audit.clone()));
         assert!(audit.and_then(|audit| audit.variation_error).is_some_and(|error| error.contains("missing")));
         assert!(!panel.shows("No outline issues found."));
@@ -6192,8 +6249,7 @@ mod tests {
         let mut panel = studio_with_a_clean_glyph();
         panel.take_said();
         for check in ["first", "second"] {
-            panel.click("Check");
-            panel.frame();
+            font_action(&mut panel, "Check");
             assert_eq!(panel.take_said(), ["No outline issues found."], "the {check} check is announced");
         }
         assert!(!panel.is_live("No outline issues found."), "the notice is not a second live region");
