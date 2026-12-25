@@ -215,6 +215,7 @@ fn is_empty_operand(l: &Node) -> bool {
 /// while the symbol art budget permits the check. `n` is inside the art of the symbols that it names
 /// ([`vectorcraft_doc::NodeExtras::inside_symbols`]).
 fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, out: &mut Vec<Node>) {
+    let _operand = OperandArt::enter();
     let around = n.extras().inside_symbols.as_deref().unwrap_or_default();
     in_symbols(around, || leaves_inside(doc, n, hook, nodes, out));
 }
@@ -761,6 +762,7 @@ pub(crate) fn transparency_onto_members(n: &mut Node) {
 /// art, a group of its pieces, whose swatches and patterns must be in `doc` (without one, pieces
 /// that name one are refused and the path stays as it is).
 pub fn shape_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Option<Node> {
+    let _operand = OperandArt::enter();
     shape_art_in(doc, n, hook, &SymbolNodes::default())
 }
 
@@ -998,6 +1000,78 @@ fn compound_shape_art_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineH
     let mut art = Node::path(n.id, area, Appearance { items: n.appearance.items.clone(), ..Default::default() });
     (art.opacity, art.blend) = (n.opacity, n.blend);
     Some(art)
+}
+
+thread_local! {
+    /// Is the art being made what an object takes part in a Pathfinder operation or a compound shape
+    /// as ([`OperandArt`])?
+    static OPERAND_ART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Until it is dropped, [`members_as_drawn`] gives a compound shape as the one path it takes part in
+/// an operation as ([`compound_shape_operand`]), not as the art it draws. [`leaves`] and [`shape_art`]
+/// hold it for all the art they make, the inline graphics of type and the live objects in a symbol
+/// included. The art of an opacity mask is no operand ([`as_painted`]).
+struct OperandArt(bool);
+
+impl OperandArt {
+    fn enter() -> Self {
+        Self(OPERAND_ART.replace(true))
+    }
+
+    /// The other way round: until it is dropped, a compound shape is given as the art it draws.
+    fn leave() -> Self {
+        Self(OPERAND_ART.replace(false))
+    }
+}
+
+impl Drop for OperandArt {
+    fn drop(&mut self) {
+        OPERAND_ART.set(self.0);
+    }
+}
+
+/// While the art of an operand is made ([`OperandArt`]): compound shape `n` as one path of its area,
+/// reshaped by its own geometry effects, with its fills and strokes, its opacity mask and its other
+/// attributes, for the effects around it to reshape. [`evaluate_container`] gives the area without
+/// paint and a path for each fill and stroke instead, and each of them would be a shape of its own in
+/// the operation. A live-effect plug-in in its own effect list that paints its pieces gives a group of
+/// them ([`crate::reshape::own_effects_art`]); one on a fill or stroke stays on it. An empty area gives
+/// a group without objects, which the effects around it leave empty. Past the budget
+/// ([`compound_shape_area`]), its members take part as those of a group do, without the fills and
+/// strokes of the compound shape. `None` for a compound shape with a visible Pathfinder effect of its
+/// own other than Trap, which can make several shapes of the area.
+fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    let operates = n.appearance.effects.iter().any(|e| e.visible && op_of(&e.id).is_some());
+    if !OPERAND_ART.get() || !n.is_compound_shape() || operates {
+        return None;
+    }
+    let hook = |c: &Node| crate::outline_object(doc, c);
+    let area = compound_shape_area(doc, n, Some(&hook));
+    let mut m = n.clone();
+    m.extras_mut().compound_shape = false;
+    m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
+    // Neither a path nor the members alone have contents between the fills and strokes.
+    m.appearance.contents_index = None;
+    let Some(path) = area else {
+        crate::note_incomplete_effect();
+        m.appearance.items.clear();
+        return Some(evaluate_container(doc, &m).unwrap_or_else(|| {
+            members_as_drawn(doc, &mut m);
+            m
+        }));
+    };
+    if path.is_empty() {
+        return Some(Node::group(n.id, vec![]));
+    }
+    m.kind = NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: false };
+    if crate::reshape::geometry_effects(&m).is_empty() {
+        return Some(m);
+    }
+    if crate::reshape::paints_pieces(&m.appearance.effects) {
+        return crate::reshape::own_effects_art(doc, &m);
+    }
+    Some(reshaped(&m, &m, doc))
 }
 
 /// A result path styled like `src` (its appearance, opacity and blend mode).
@@ -2041,6 +2115,35 @@ pub fn evaluate_container_rows(doc: Option<&Document>, n: &Node, keep: fn(&Appea
     evaluate_container_carrying(doc, n, keep).map(|(art, _)| art)
 }
 
+/// `solids`, the art that a 3D effect of an object builds, after the geometry effects listed after
+/// the 3D effect ([`evaluate_container`]). When each copy that a Transform effect makes of the solids
+/// carries the raster effects listed before that Transform effect ([`crate::copies_carry_raster`]),
+/// also the effects left to draw once around all the copies. With `None`, the object's own raster
+/// effects draw around the art and no copy carries them.
+pub fn finish_solids(doc: Option<&Document>, solids: Node) -> (Node, Option<Vec<Effect>>) {
+    let carried = crate::copies_carry_raster(&solids);
+    let art = evaluate_container(doc, &solids).unwrap_or(solids);
+    let around = carried.then(|| art.appearance.effects.clone());
+    (art, around)
+}
+
+/// Do the copies of the solids that `n`'s own 3D effect builds carry raster effects of `n`
+/// ([`finish_solids`])? They do when the 3D effect builds solids and the effects it leaves on them
+/// split at a Transform effect listed after it ([`crate::copies_carry_raster`]). This does not build
+/// the solids.
+pub fn solids_may_carry_raster(n: &Node) -> bool {
+    let effects = &n.appearance.effects;
+    // Checked first: this runs for every object measured or drawn.
+    if !effects.iter().any(|e| e.visible && crate::raster::carried(&e.id)) {
+        return false;
+    }
+    let at = |found: fn(&str) -> bool| effects.iter().position(|e| e.visible && found(&e.id));
+    // Revolve builds the solids of an object that also has another 3D effect.
+    let Some(index) = at(crate::is_revolve).or_else(|| at(crate::is_three_d)) else { return false };
+    crate::geometry_makes_copies(effects.get(index..).unwrap_or_default())
+        && crate::copies_carry_raster(&crate::solids::built_group(n, index, vec![]))
+}
+
 /// [`evaluate_container_rows`], and the Transform effects of `n` left out of the art
 /// ([`crate::Carry::hide_skipped`]).
 fn evaluate_container_carrying(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem) -> bool) -> Option<(Node, crate::Carry)> {
@@ -2182,11 +2285,14 @@ fn faces_bounds(source: &Node, piece: &Node) -> Option<Rect> {
 /// `n` left out of it ([`crate::Carry::hide_skipped`]).
 fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&AppearanceItem) -> bool) -> (Node, crate::Carry) {
     let (mut m, guides, source) = copied_container_source(doc, n, t, keep);
+    // An Outline Stroke effect after the Transform effect is not among the effects of the source.
+    let outlined = crate::reshape::OutlinedMembers::enter(&n.appearance.effects);
     let (mut piece, mut left) = evaluate_container_carrying(doc, &source, keep).unwrap_or_else(|| {
         let mut p = source.clone();
         p.appearance.effects = crate::raster::without_geometry(&p.appearance.effects, n.id.0);
         (p, crate::Carry::default())
     });
+    drop(outlined);
     piece.appearance.effects.retain(|e| !is_pathfinder(&e.id));
     // The piece is one copy: the transparency, opacity mask and guides stay on the art.
     piece.name = None;
@@ -2362,7 +2468,7 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
             if !is_container(c) {
                 crate::reshape::own_effects_art(doc, c)
             } else if has_pathfinder(c) || !crate::reshape::geometry_effects(c).is_empty() {
-                evaluate_container(doc, c)
+                compound_shape_operand(doc, c).or_else(|| evaluate_container(doc, c))
             } else {
                 None
             }
@@ -2502,15 +2608,19 @@ pub(crate) fn in_symbol_of<T>(n: &Node, f: impl FnOnce() -> T) -> T {
     }
 }
 
-/// [`members_as_drawn`] of `art`, the art that symbol instance `n` places, before the effects of
-/// `n`'s active fill and stroke are added to it ([`crate::reshape::add_instance_row_effects`]). When
+/// [`members_as_drawn`] of `art`, the art that symbol instance `n` places, its Intertwine groups
+/// then being plain groups ([`crate::reshape::group_intertwines`]), before the effects of `n`'s
+/// active fill and stroke are added to it ([`crate::reshape::add_instance_row_effects`]). When
 /// those of its fill give the fills of images a shape to paint, an image with a fill that has none of
 /// its own stays as it is: its drawn art would leave that fill out. The same goes for strokes.
 pub(crate) fn instance_members_as_drawn(doc: Option<&Document>, n: &Node, art: &mut Node) {
     let (made, outer) = DrawnPlaced::state();
     let (fills, strokes) = crate::reshape::instance_shapes_images(n);
     DRAWN_PLACED.set((made, (outer.0 || fills, outer.1 || strokes)));
-    in_symbol_of(n, || members_as_drawn(doc, art));
+    in_symbol_of(n, || {
+        crate::reshape::group_intertwines(doc, art);
+        members_as_drawn(doc, art);
+    });
     DRAWN_PLACED.set((DrawnPlaced::state().0, outer));
 }
 
@@ -2649,8 +2759,10 @@ pub(crate) fn in_region<T>(region: bool, f: impl FnOnce() -> T) -> T {
 }
 
 /// Run `f` for painted art, such as that of an opacity mask, also inside a clipping path that an export
-/// bakes ([`crate::bake::with_clipping_path`]) or that other art is made for ([`in_region`]).
+/// bakes ([`crate::bake::with_clipping_path`]) or that other art is made for ([`in_region`]). A compound
+/// shape in it draws its art, also while the art of an operand is made ([`OperandArt`]).
 pub(crate) fn as_painted<T>(f: impl FnOnce() -> T) -> T {
+    let _operand = OperandArt::leave();
     in_region(false, || crate::bake::with_clipping_path(false, f))
 }
 

@@ -506,12 +506,17 @@ fn a_release_near_the_press_hides_the_guides_of_the_drag() {
     let (d, _) = doc_with_rect();
     let (s, p) = (Selection::default(), paint());
     let cx = cx(&d, &s, &p);
+    let labels = |t: &CircleTool| -> Vec<(String, Point)> {
+        let label = |o| if let Overlay::Label { p, text, .. } = o { Some((text, p)) } else { None };
+        t.overlays(&cx).into_iter().filter_map(label).collect()
+    };
     let mut t = CircleTool::default();
     click(&mut t, &cx, (300.0, 300.0));
     t.pointer(&cx, &ev(PointerKind::Down, (300.0, 300.0), Mods::default()));
     t.pointer(&cx, &ev(PointerKind::Drag, (201.0, 201.0), Mods::default()));
-    assert!(!t.snap.guides().is_empty(), "the drag snapped to the corner anchor");
+    assert_eq!(labels(&t), [("anchor".to_owned(), Point::new(200.0, 200.0))], "the drag snapped to the corner anchor");
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, (301.0, 300.0), Mods::default())), vec![]);
+    assert_eq!(labels(&t), []);
     assert!(t.snap.guides().is_empty(), "{:?}", t.snap.guides());
 }
 

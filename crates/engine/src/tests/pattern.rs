@@ -134,6 +134,32 @@ fn empty_point_type_is_not_saved_into_the_pattern() {
     }
 }
 
+/// The same for new type that Undo empties while the Eyedropper holds its edit.
+#[test]
+fn point_type_emptied_with_the_eyedropper_is_not_saved_into_the_pattern() {
+    for cmd in ["object.pattern.done", "object.exitIsolation"] {
+        let mut s = session();
+        s.prefs.placeholder_text = false;
+        let r = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+        sel(&mut s, &[r]);
+        s.execute("object.pattern.make", &json!({"name": "P"})).unwrap();
+        let v = ViewInfo::default();
+        s.select_tool("type", v).unwrap();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, 200.0, 200.0), v).unwrap();
+        }
+        s.tool_text("Hi", v).unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+        s.select_tool("eyedropper", v).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.tool_options()["editing"].is_u64(), "{cmd}: the Eyedropper holds the edit of the empty type");
+        s.execute(cmd, &json!({})).unwrap();
+        let art = &doc(&s).pattern("P").unwrap().art;
+        assert_eq!(art.len(), 1, "{cmd}: the tile keeps only the square");
+        assert!(!matches!(art[0].kind, NodeKind::Text(_)), "{cmd}");
+    }
+}
+
 /// The same while a Cmd/Ctrl press has lent the Selection tool to the Type tool: Done or Exit
 /// Isolation Mode before the release gives the Type tool back first, so the empty point type is
 /// still discarded, and the release that follows leaves the tile as it is.
@@ -2187,9 +2213,9 @@ fn pdf_export_writes_pattern_fills_as_tiling_patterns() {
     assert!(leaves.iter().any(|p| matches!(p, Paint::Pattern { pattern, .. } if *pattern == back.patterns[0].name)), "{leaves:?}");
 }
 
-/// A pattern fill nested more than four patterns deep is written as its tiles, and the export says so.
+/// A pattern fill nested more than four patterns deep is written as one color, and each export says so.
 #[test]
-fn pdf_export_writes_patterns_nested_too_deep_as_tiles_with_a_warning() {
+fn exports_warn_of_patterns_nested_too_deep() {
     use std::sync::Arc;
     use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
     use vectorcraft_doc::{Appearance, Document};
@@ -2201,15 +2227,19 @@ fn pdf_export_writes_patterns_nested_too_deep_as_tiles_with_a_warning() {
     for i in 1..=4 {
         d.patterns.push(PatternDef::new(&format!("P{i}"), vec![Arc::new(square(pattern_paint(&format!("P{}", i - 1))))]));
     }
-    // P3 nests four tiling patterns (P3 to P0); P4 one more, which is written as its tiles.
-    for (top, tiles) in [("P3", false), ("P4", true)] {
+    // P3 nests four patterns (P3 to P0); P4 one more, whose tiles are not written.
+    for (top, too_deep) in [("P3", false), ("P4", true)] {
         let mut d = d.clone();
         let mut n = square(pattern_paint(top));
         n.id = d.alloc_id();
         let layer = d.layers[0].id;
         d.insert(Some(layer), 0, n).unwrap();
-        let rep = vectorcraft_pdf::export_with_report(&d, &Default::default()).unwrap();
-        assert_eq!(rep.warnings.iter().any(|w| w.contains("are written as their tiles")), tiles, "{top}: {:?}", rep.warnings);
+        let pdf = vectorcraft_pdf::export_with_report(&d, &Default::default()).unwrap().warnings;
+        let svg = vectorcraft_svg::export_with_report(&d, &Default::default()).1;
+        for (format, warnings) in [("PDF", pdf), ("SVG", svg)] {
+            let warned = warnings.iter().any(|w| w == "patterns nested more than 4 deep are written as one color");
+            assert_eq!(warned, too_deep, "{format}, {top}: {warnings:?}");
+        }
     }
 }
 

@@ -545,8 +545,8 @@ fn a_hover_on_an_anchor_labels_it_with_snap_to_pixel() {
         assert_eq!(t.active(&c).is_some(), active);
         for end in ends {
             t.pointer(&c, &PointerEvent::new(PointerKind::Move, end.x + 1.6, end.y + 0.1));
-            let guides = t.snap.guides();
-            assert!(matches!(guides, [Overlay::Label { p, text, .. }] if *p == end && text == "anchor"), "active {active}, {end:?}: {guides:?}");
+            let guides = drawn_smart_guides(&t, &c);
+            assert!(matches!(&guides[..], [Overlay::Label { p, text, .. }] if *p == end && text == "anchor"), "active {active}, {end:?}: {guides:?}");
         }
     }
 }

@@ -155,9 +155,9 @@ pub struct NodeExtras {
     /// What this shape is from, while an Effect › Pathfinder effect that removes strokes evaluates
     /// its members. Copies keep it. Documents do not save it.
     pub shape_source: Option<ShapeSource>,
-    /// The fills of clipping type that an envelope takes apart: the strokes of its characters only
-    /// give an Outline Stroke effect their settings, and its glyph outlines get them as hidden
-    /// strokes. Documents do not save this flag.
+    /// The fills of clipping type ([`Node::clip_paint`]) whose characters' strokes have no paint and
+    /// only give an Outline Stroke effect their settings: its glyph outlines get a hidden stroke for
+    /// each character with a stroke weight above 0. Documents do not save this flag.
     pub hidden_text_strokes: bool,
     /// An image drawn without smoothing: each pixel of the picture takes the color of the image
     /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off,
@@ -195,7 +195,8 @@ pub struct NodeExtras {
     /// others there. Item `k` is the area of tier `k + 2`; [`NodeExtras::intertwine`] is tier 1
     /// (see [`crate::intertwine`]).
     pub intertwine_tiers: Vec<PathData>,
-    /// Live Paint group: its Gap Options (Object › Live Paint › Gap Options; `None`: the defaults).
+    /// Live Paint group: its Gap Options (Object › Live Paint › Gap Options), which mark it as one under
+    /// any name. `None`: the defaults, on a group known by its name.
     pub live_paint_gaps: Option<Box<crate::live_paint::GapOptions>>,
     /// Object › Objects on Path: the group's path and the objects attached to it (see
     /// [`crate::objects_on_path`]).
@@ -311,6 +312,11 @@ pub struct NodeExtras {
     /// The clip group holds the tiles of a pattern fill that an envelope bent. Only art expanded
     /// with [`crate::live::Hooks::mark_pattern_tiles`] has the mark; documents do not save it.
     pub pattern_tiles: bool,
+    /// Whether the meshes of a 3D effect show the gradients, the freeform gradients and the patterns
+    /// that paint this path in one color each: a piece that a clipping path left of a shape does not
+    /// tell where they are on that shape. Only the pieces that meshes are built from have the marks;
+    /// documents do not save them.
+    pub mesh_one_color: [bool; 3],
     /// The group holds the art given in place of a symbol instance. Pathfinder operations draw
     /// its paths with the group's opacity and blend mode, as they do an instance's. Expand Envelope
     /// keeps such groups in the document, so files save it.
@@ -406,6 +412,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     object_pieces: false,
     bent_type: None,
     pattern_tiles: false,
+    mesh_one_color: [false; 3],
     instance_art: false,
     placed_around: None,
     slicing_box: None,

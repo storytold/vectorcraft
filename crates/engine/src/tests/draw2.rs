@@ -1552,6 +1552,34 @@ fn the_blob_brush_drag_shows_the_area_its_release_paints() {
     }
 }
 
+/// A Blob Brush stroke along the long axis of the flattest tip is painted from one end to the other,
+/// whichever of the tip's values varies and whatever its mode.
+#[test]
+fn a_flat_blob_brush_tip_paints_the_whole_stroke_in_every_mode() {
+    for mode in ["fixed", "random", "pressure", "tilt", "bearing", "rotation", "stylusWheel"] {
+        for (mode_key, variation_key, variation) in
+            [("angleMode", "angleVariation", 0.01), ("roundnessMode", "roundnessVariation", 0.5), ("sizeMode", "sizeVariation", 0.5)]
+        {
+            let what = format!("{mode_key} {mode}");
+            let tip = |size: f64| json!({"size": size, mode_key: mode, variation_key: variation});
+            for (size, length) in [(1.0, 200.0), (10.0, 200.0), (1.0, 0.5), (1.0, 5000.0)] {
+                let mut s = session();
+                // Pressed half way, leaning 45° to the right, the barrel unturned and the wheel half
+                // way: every mode reads ½, which gives the value itself.
+                let at = |x: f64| json!([x, 300, 0.5, 45, 0, 0, 0.5]);
+                let stroke = json!({"points": [at(100.0), at(100.0 + length)], "roundness": 0});
+                s.execute("path.blob", &with(&stroke, tip(size))).unwrap();
+                let [(_, painted)] = &paths(&s)[..] else { panic!("{what}: {:?}", paths(&s)) };
+                let b = craft_geom::Shape::bounding_box(&painted.to_bezpath());
+                // Random takes a size within its variation, and an angle or roundness near the set one.
+                let half = [size / 2.0 - 0.26, size / 2.0 + 0.26];
+                let ends = [100.0 - b.x0, b.x1 - 100.0 - length];
+                assert!(ends.iter().all(|e| (half[0]..=half[1]).contains(e)), "{what}, {size} pt along {length}: {b:?}");
+            }
+        }
+    }
+}
+
 /// Eraser Tool Options' Size set to Pressure (#3961): the tip is Size − Variation across where the
 /// pen pressed lightest and Size + Variation where it pressed hardest; Fixed erases at the Size.
 #[test]
@@ -2718,6 +2746,7 @@ fn an_eraser_drag_in_whole_pixels_leaves_a_smooth_cut() {
     // Steps of 1 to 5 pixels along a slightly bent line.
     let mut points: Vec<(f64, f64)> = vec![];
     let mut x = 0.0_f64;
+    #[allow(clippy::while_float, reason = "each step is 1 to 5 of the 360 pixels")]
     while x < 360.0 {
         let y = 90.0 * x / 360.0 + 7.0 * (x / 40.0).sin();
         points.push((415.0 + x.round() / ZOOM, 160.0 + y.round() / ZOOM));

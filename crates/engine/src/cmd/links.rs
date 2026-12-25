@@ -31,6 +31,7 @@ use craft_docpath::PathKind;
 use craft_geom::{Affine, FillRule, Homography, PathData, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_brush::stored_art::StoredArt;
+use vectorcraft_doc::color_mask::ColorMask;
 use vectorcraft_doc::links::{Align, LinkGiven, Preserve, ShownFile, hash_bytes, path_separators};
 use vectorcraft_doc::separated::PlateFile;
 use vectorcraft_doc::{
@@ -3857,6 +3858,9 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             None
         } else {
             Some(linked_image(&bytes, Some(&path)).map_err(|e| {
+                if matches!(e, EngineError::Cancelled) {
+                    return e;
+                }
                 // A file in no image format; a damaged image keeps its own error.
                 if s.image_only.get().is_some() && !fileio::is_raster_image(&bytes) && !super::place::dcs::is_dcs(&bytes) {
                     s.image_only.set(Some(false));
@@ -4662,6 +4666,7 @@ impl EmbedRead {
             images.extend(read.iter().filter(|(_, img)| !img.blob.is_separated()).map(|(_, img)| img.clone()));
             files.insert(of, read.ok_or(g.link.relative));
         }
+        crate::cancel::check()?;
         let mut made = MadeImages::new();
         for img in images {
             if made_of(&made, &img).is_none() {
@@ -4800,7 +4805,12 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     let mut hidden = vec![];
     let hides = |ids: &[NodeId], blob: &ImageBlob| -> Vec<(NodeId, Vec<[u8; 3]>)> {
         let mask = |id: &NodeId| stored(&doc, *id).and_then(Document::color_mask_of).filter(|m| !m.colors.is_empty());
-        ids.iter().filter_map(|id| Some((*id, policies.picked_colors(blob, &mask(id)?.colors)?))).collect()
+        // The policies read the colors as numbers of the pixels they change.
+        let new = |m: &ColorMask| {
+            let colors = super::mask_colors_in_numbers_of(&st.doc, blob, m).unwrap_or_else(|| m.colors.clone());
+            policies.picked_colors(blob, &colors).unwrap_or(colors)
+        };
+        ids.iter().filter_map(|id| Some((*id, new(mask(id)?)))).collect()
     };
     for g in groups(&st.doc, Some(&ids)) {
         if !previewing(&st.doc, &g.key) {
@@ -4830,6 +4840,8 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
             },
         };
         let Some((link, img)) = read else {
+            // A file whose reading was canceled is not missing.
+            vectorcraft_doc::cancel::check()?;
             missing.extend(g.ids);
             continue;
         };
@@ -4862,10 +4874,8 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
                 for (id, colors) in hidden {
-                    if let Some(n) = d.stored_node_mut(id)
-                        && let Some(mask) = &mut n.extras_mut().color_mask
-                    {
-                        mask.colors = colors;
+                    if let Some(n) = d.stored_node_mut(id) {
+                        super::set_hidden_colors(n, colors);
                     }
                 }
                 for (old, img) in recolored {
@@ -4889,8 +4899,13 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
 /// The raster formats Unembed writes, by extension.
 const UNEMBED_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp"];
 
-/// Encoded image `bytes` re-encoded in the format of extension `ext` (JPEG without alpha).
-fn convert_image(bytes: &[u8], ext: &str) -> std::result::Result<Vec<u8>, String> {
+/// Encoded image `bytes` re-encoded in the format of extension `ext` (JPEG without alpha). The file
+/// carries the ICC profile the image embeds. GIF and BMP have no place for one, so an image with a
+/// profile is converted from it to sRGB there, and so is a gray one in JPEG, which is written in RGB.
+/// A `colorized` image keeps its numbers in every format: they are the tints of its paint.
+fn convert_image(bytes: &[u8], ext: &str, colorized: bool) -> std::result::Result<Vec<u8>, String> {
+    use craft_image_codecs::{ChannelLayout, Format, Image, SampleType};
+
     let format = match ext.to_ascii_lowercase().as_str() {
         "png" => craft_image_codecs::Format::Png,
         "jpg" | "jpeg" => craft_image_codecs::Format::Jpeg,
@@ -4905,20 +4920,62 @@ fn convert_image(bytes: &[u8], ext: &str) -> std::result::Result<Vec<u8>, String
     opts.limits.max_width = u32::MAX;
     opts.limits.max_height = u32::MAX;
     let img = vectorcraft_doc::decode::decode_stored(bytes, &opts).map_err(|e| e.to_string())?;
-    let raw = if format == craft_image_codecs::Format::Jpeg {
-        let rgb: Vec<u8> = img.to_rgba8().as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-        craft_image_codecs::Image::from_raw(
-            img.width(),
-            img.height(),
-            craft_image_codecs::ChannelLayout::Rgb,
-            craft_image_codecs::SampleType::U8,
-            rgb,
-        )
-        .map_err(|e| e.to_string())?
-    } else {
-        img
+    let (width, height) = img.dimensions();
+    let own = matches!(img.layout(), ChannelLayout::Rgb | ChannelLayout::Rgba);
+    let converts = || !colorized && vectorcraft_doc::source_icc::source_profile(img.icc.as_deref(), own).is_some();
+    let raw = match format {
+        Format::Jpeg => {
+            let icc = img.icc.clone().filter(|icc| own && vectorcraft_doc::cmyk::valid_icc(icc, *b"RGB "));
+            let rgba = if icc.is_some() || colorized { img.to_rgba8() } else { vectorcraft_doc::source_icc::shown_rgba8(&img) };
+            let rgb: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+            Image::from_raw(width, height, ChannelLayout::Rgb, SampleType::U8, rgb).map_err(|e| e.to_string())?.with_icc(icc)
+        }
+        Format::Gif | Format::Bmp if converts() => {
+            let rgba = vectorcraft_doc::source_icc::shown_rgba8(&img);
+            let px = rgba.as_chunks::<4>().0.iter();
+            let (layout, samples) = match img.layout() {
+                ChannelLayout::Gray => (ChannelLayout::Gray, px.map(|p| p[0]).collect()),
+                ChannelLayout::GrayA => (ChannelLayout::GrayA, px.flat_map(|p| [p[0], p[3]]).collect()),
+                ChannelLayout::Rgb => (ChannelLayout::Rgb, px.flat_map(|p| [p[0], p[1], p[2]]).collect()),
+                _ => (ChannelLayout::Rgba, rgba),
+            };
+            Image::from_raw(width, height, layout, SampleType::U8, samples).map_err(|e| e.to_string())?
+        }
+        _ => img,
     };
     craft_image_codecs::encode(&raw, format, &craft_image_codecs::EncodeOptions::default()).map_err(|e| e.to_string())
+}
+
+/// The colors `colors` picked from the pixels of `blob`, in sRGB, for an image whose file `written`
+/// ([`convert_image`]) holds those pixels converted from the profile `blob` embeds. `None` when the
+/// pixels keep their numbers.
+fn converted_colors(blob: &vectorcraft_doc::ImageBlob, written: &vectorcraft_doc::ImageBlob, colors: &[[u8; 3]]) -> Option<Vec<[u8; 3]>> {
+    use vectorcraft_doc::source_icc::{Scratch, rgba_in_srgb, source_profile};
+
+    if blob.is_cmyk() || blob.bytes == written.bytes {
+        return None;
+    }
+    let read = |blob: &vectorcraft_doc::ImageBlob| {
+        let (img, icc) = vectorcraft_doc::decode::decode_within(&blob.bytes, vectorcraft_doc::MAX_RASTER_ALLOC).ok().flatten()?;
+        Some((img.color().has_color(), icc))
+    };
+    let (color, icc) = read(blob)?;
+    let profile = source_profile(icc.as_deref(), color)?;
+    if read(written)?.1.is_some() {
+        return None;
+    }
+    let mut scratch = Scratch::default();
+    let shown = colors.iter().map(|&[r, g, b]| {
+        // A gray profile converts only grays.
+        if !color && (r != g || g != b) {
+            return Some([r, g, b]);
+        }
+        let mut px = [[r, g, b, 255]];
+        rgba_in_srgb(&mut px, &profile, !color, &mut scratch)?;
+        let [[r, g, b, _]] = px;
+        Some([r, g, b])
+    });
+    shown.collect()
 }
 
 /// The extension of the format embedded image `blob` is stored in (PNG for one Unembed doesn't
@@ -4928,10 +4985,10 @@ fn stored_extension(blob: &vectorcraft_doc::ImageBlob) -> &'static str {
 }
 
 /// The bytes of embedded image `blob` in the format of extension `ext`: its own bytes when it is
-/// stored in that format, else converted.
-fn unembed_bytes(blob: &vectorcraft_doc::ImageBlob, ext: &str) -> std::result::Result<Vec<u8>, String> {
+/// stored in that format, else converted ([`convert_image`]).
+fn unembed_bytes(blob: &vectorcraft_doc::ImageBlob, ext: &str, colorized: bool) -> std::result::Result<Vec<u8>, String> {
     let same = fileio::format(ext).is_some_and(|f| f.mime == blob.mime);
-    if same { Ok(blob.bytes.to_vec()) } else { convert_image(&blob.bytes, ext) }
+    if same { Ok(blob.bytes.to_vec()) } else { convert_image(&blob.bytes, ext, colorized) }
 }
 
 /// `path` with `.ext` added when it has no extension: the file Unembed writes for a `path` given.
@@ -4980,7 +5037,8 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
         Some(e) if !e.is_empty() => return Err(bad(C, format!("can't write .{e} images: use .png, .jpg, .gif, .webp, .tif or .bmp"))),
         _ => stored.to_string(),
     };
-    let bytes = unembed_bytes(blob, &ext).map_err(|e| bad(C, e))?;
+    let colorized = n.extras().colorize.is_some();
+    let bytes = unembed_bytes(blob, &ext, colorized).map_err(|e| bad(C, e))?;
     let Some(path) = path else {
         let name = n.display_name();
         let stem = Path::new(&name).file_stem().map_or_else(|| name.clone(), |s| s.to_string_lossy().into_owned());
@@ -4991,8 +5049,25 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
     let img = linked_image(&bytes, Some(&path))?;
     write_file(&path, &bytes)?;
     let link = link_info(&path, &bytes);
+    // The colors the image's mask hides, in the numbers of the file's pixels. A colorized image
+    // keeps its numbers.
+    let hidden = Document::color_mask_of(n).filter(|m| !m.colors.is_empty()).map(|m| {
+        let colors = super::mask_colors_in_numbers_of(&st.doc, blob, m).unwrap_or_else(|| m.colors.clone());
+        let converted = if colorized { None } else { converted_colors(blob, &img.blob, &colors) };
+        converted.unwrap_or(colors)
+    });
     drop(doc);
-    s.edit("Unembed", |d, _| editing_brush_art(d, |d| unembed_as(d, id, &link, img)))?;
+    s.edit("Unembed", |d, _| {
+        editing_brush_art(d, |d| {
+            unembed_as(d, id, &link, img)?;
+            if let Some(colors) = hidden
+                && let Some(n) = d.stored_node_mut(id)
+            {
+                super::set_hidden_colors(n, colors);
+            }
+            Ok(())
+        })
+    })?;
     Ok(json!({ "id": id.0, "path": path }))
 }
 
@@ -5046,7 +5121,8 @@ fn unembed_to_folder(s: &mut Session, p: &Value, ids: Option<Vec<NodeId>>) -> Re
     let wrote = embedded.iter().try_for_each(|(id, name, blob)| {
         vectorcraft_doc::cancel::check()?;
         let ext = stored_extension(blob);
-        let bytes = unembed_bytes(blob, ext).map_err(|e| bad(C, e))?;
+        // Its own format, or PNG: both keep the numbers and the profile.
+        let bytes = unembed_bytes(blob, ext, true).map_err(|e| bad(C, e))?;
         let name = format!("{}.{ext}", unembed_stem(name));
         let img = linked_image(&bytes, Some(Path::new(&dir).join(&name).to_string_lossy().as_ref()))?;
         let path = write_numbered(&dir, &name, &bytes)?;
@@ -5465,6 +5541,51 @@ mod tests {
 
     use super::*;
     use crate::tests::links::{Folder, RED, png, write};
+
+    /// Unembed keeps an image's RGB profile in the formats that hold one, and writes the colors the
+    /// image shows, in sRGB, in the ones that don't.
+    #[test]
+    fn unembed_keeps_the_profile_or_the_colors_it_shows() {
+        use craft_image_codecs::{ChannelLayout, Format, Image, encode};
+        use vectorcraft_color::cms;
+        let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        let numbers = [200u8, 40, 90, 255].repeat(64);
+        let img = Image::from_u8(8, 8, ChannelLayout::Rgba, numbers.clone()).unwrap().with_icc(Some(icc.clone()));
+        let shown = vectorcraft_doc::source_icc::shown_rgba8(&img);
+        assert!(shown[0].abs_diff(numbers[0]) > 8 || shown[1].abs_diff(numbers[1]) > 8 || shown[2].abs_diff(numbers[2]) > 8, "{:?}", &shown[..4]);
+        let source = encode(&img, Format::Png, &Default::default()).unwrap();
+        let written = |ext: &str| craft_image_codecs::decode(&convert_image(&source, ext, false).unwrap()).unwrap();
+        for ext in ["png", "tif", "webp", "jpg"] {
+            let out = written(ext);
+            assert_eq!(out.icc.as_deref(), Some(&icc[..]), "{ext}");
+            for (got, want) in out.to_rgba8().iter().zip(&numbers) {
+                assert!(got.abs_diff(*want) <= 4, "{ext}: {got} != {want}");
+            }
+        }
+        for ext in ["gif", "bmp"] {
+            let out = written(ext);
+            assert_eq!(out.icc, None, "{ext}");
+            for (got, want) in out.to_rgba8().iter().zip(&shown) {
+                assert!(got.abs_diff(*want) <= 4, "{ext}: {got} != {want}");
+            }
+        }
+    }
+
+    /// Unembed to BMP keeps the channels of the image it converts, and a colorized image keeps its
+    /// numbers, the tints of its paint.
+    #[test]
+    fn unembed_keeps_the_layout_and_a_colorized_images_numbers() {
+        use craft_image_codecs::{ChannelLayout, Format, Image, encode};
+        use vectorcraft_color::cms;
+        let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        let img = Image::from_u8(8, 8, ChannelLayout::Rgb, [200u8, 40, 90].repeat(64)).unwrap().with_icc(Some(icc));
+        let source = encode(&img, Format::Png, &Default::default()).unwrap();
+        let [converted, kept] =
+            [false, true].map(|colorized| craft_image_codecs::decode(&convert_image(&source, "bmp", colorized).unwrap()).unwrap());
+        assert_eq!(converted.layout(), ChannelLayout::Rgb);
+        assert!(converted.to_rgba8()[0].abs_diff(200) > 4, "{:?}", &converted.to_rgba8()[..4]);
+        assert_eq!(kept.to_rgba8()[..4], [200, 40, 90, 255]);
+    }
 
     #[test]
     fn link_times_are_trusted_only_after_the_settle_interval() {

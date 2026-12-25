@@ -458,6 +458,9 @@ impl Files {
             return None;
         }
         let Some((bytes, link)) = read(file) else { return Some(Outcome::not_read("not found")) };
+        if bytes.is_empty() && link.size.is_some_and(|size| size > 0) {
+            return Some(Outcome::not_read("is too large to read"));
+        }
         let counted = if nested { bytes.len() as u64 } else { 0 };
         reading.svg_text = reading.svg_text.saturating_add(counted);
         if nested && reading.spent() && image::guess_format(&bytes).is_ok() {
@@ -1021,6 +1024,11 @@ impl Files {
             Cow::Owned(edited) => Some(super::parse(edited).ok()?),
             Cow::Borrowed(_) => None,
         };
+        // The edits can add declarations to a `style`.
+        if let Some(Err(e)) = edited.as_ref().map(budget::check_parts) {
+            self.refuse(e);
+            return None;
+        }
         let Some(reuse) = circles::measure(edited.as_ref().unwrap_or(&xml)) else { return leave_out(&self.endless, true) };
         // In a `style`, the edits can write links that the image has in text usvg doesn't read.
         let height = match super::height_as_read(&keyed, matches!(keyed, Cow::Owned(_)), height, left) {
@@ -1921,6 +1929,41 @@ mod tests {
             assert_eq!(files.left_out().len(), 1, "{:?}", files.left_out());
             assert_eq!(read(&files), (false, 1, text));
         }
+    }
+
+    /// An SVG image whose `style` gets past the limit on parts with what is written in it before usvg
+    /// reads it is refused, as one past it as it came is.
+    #[test]
+    fn a_style_written_past_the_limit_on_parts_is_refused() {
+        let mixes = crate::export::MIXES;
+        let read = |parts: usize| {
+            let svg = doc(&format!(r#"<g {mixes}="true" style="{}"><rect width="1" height="1"/></g>"#, ";".repeat(parts)));
+            let files = Files::default();
+            let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
+            (matches!(kind, Some(ImageKind::SVG(_))), files.refused())
+        };
+        // `;clip-path:…` after a last `;` makes two parts more.
+        let (shown, refused) = read(budget::MAX_STYLE_PARTS - 2);
+        assert!(shown && refused.is_none(), "{refused:?}");
+        let (shown, refused) = read(budget::MAX_STYLE_PARTS - 1);
+        assert!(!shown && matches!(refused, Some(SvgError::TooManyStyles(budget::MAX_STYLE_PARTS))), "{refused:?}");
+    }
+
+    /// An SVG image whose style sheets, all their texts read as one for what is written in it, have more
+    /// rules and declarations than are kept is refused too, though the text usvg reads is short.
+    #[test]
+    fn an_image_whose_styles_would_be_cut_short_is_refused() {
+        let mixes = crate::export::MIXES;
+        let read = |rule: &str| {
+            let svg = doc(&format!(r#"<style>a{{b:c!important}}<!-- -->{rule}</style><g {mixes}="true"><rect width="1" height="1"/></g>"#));
+            let files = Files::default();
+            let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
+            (matches!(kind, Some(ImageKind::SVG(_))), files.refused())
+        };
+        let (shown, refused) = read("a,a{b:c}");
+        assert!(shown && refused.is_none(), "{refused:?}");
+        let (shown, refused) = read(&budget::rule_cut_short());
+        assert!(!shown && matches!(refused, Some(SvgError::TooManyStyles(budget::MAX_STYLE_PARTS))), "{refused:?}");
     }
 
     /// Styles written for an element an entity repeats count each time, though the text holds them once.

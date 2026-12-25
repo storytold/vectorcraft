@@ -15,6 +15,7 @@ pub mod objects;
 mod private;
 pub(crate) mod resources;
 mod table;
+mod type_paste;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,9 +35,10 @@ pub use craft_objects::{Report, model::Feature};
 #[cfg(feature = "craft-objects")]
 pub use flavours::OBJECTS;
 pub use flavours::{
-    AI, BITMAP, COPIES, DWG, DXF, EMF, EPS, FILE_HEAD, Flavour, HPGL, PASTE_ORDER, PDF, PNG, PUBLIC_ORDER, SVG, TEXT, file_flavour, is_address,
-    names_a_picture, table_before_picture,
+    AI, AICB, BITMAP, COPIES, DWG, DXF, EMF, EPS, FILE_HEAD, FREEHAND, FREEHAND_8, FREEHAND_9, FREEHAND_10, FREEHAND_11, FREEHAND_MX, Flavour, HPGL,
+    PASTE_ORDER, PDF, PNG, PUBLIC_ORDER, SVG, TEXT, file_flavour, is_address, names_a_picture, table_before_picture, types_after,
 };
+pub use flavours::{ArtRead, art_command, read_art};
 pub use flavours::{ImageRead, ImageWork, ImportedImage, read_image, read_pixels};
 pub use flavours::{MadeFlavour, put_metafile_after_picture};
 pub use private::PRIVATE;
@@ -54,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load SVG into Clipboard",
             [],
             None,
-            "{svg | dataBase64 (SVG or SVGZ bytes), center?: [x, y]} replace the clipboard with the SVG's objects (and the images, patterns and symbols they use), centred on `center` (default: the first artboard) → {count, warnings}; then run edit.pasteInPlace",
+            "{svg | dataBase64 (SVG or SVGZ bytes), center?: [x, y]} replace the clipboard with the SVG's objects (and the images, patterns and symbols they use), centred on `center` (default: the first artboard) → {count, warnings: [text] (what reading the SVG left out or changed)}; then run edit.pasteInPlace",
             has_doc,
             import_svg
         ),
@@ -218,6 +220,9 @@ pub struct Clipboard {
     pub type_range: Option<Arc<TypeFragment>>,
     /// The bitmap another app copied that [`Self::nodes`] show, as `clipboard.importImage` read it.
     pub imported: Option<Arc<ImportedImage>>,
+    /// What reading the SVG, PDF, EPS, metafile or CAD drawing the objects came from left out or
+    /// changed: the warnings of its `clipboard.import*` command, which each paste reports too.
+    pub read_warnings: Vec<String>,
     /// When the copied type was measured, as [`Document::type_measured`] says it of a document's:
     /// type measured before the fonts last changed is measured again ([`Session::poll_fonts`]).
     pub type_measured: vectorcraft_doc::TypeMeasured,
@@ -821,6 +826,7 @@ impl Clipboard {
             dont_fill_open_paths: self.dont_fill_open_paths,
             type_range: self.type_range.clone(),
             imported: self.imported.clone(),
+            read_warnings: self.read_warnings.clone(),
             type_measured: self.type_measured.clone(),
             source_canvas: self.source_canvas,
             import: self.import,
@@ -943,10 +949,11 @@ fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
             warnings.push(note);
         }
     }
-    let clip = Clipboard::from_document(&src);
+    let mut clip = Clipboard::from_document(&src);
     if clip.is_empty() {
         return Err(bad(C, "the SVG has no drawable objects"));
     }
+    clip.read_warnings.clone_from(&warnings);
     let count = s.load_clipboard(clip, p)?;
     Ok(json!({ "count": count, "warnings": warnings }))
 }

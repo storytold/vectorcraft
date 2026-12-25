@@ -13,8 +13,9 @@
 //!   the empty paragraph there does. In a story, the end of a frame whose text flows on is not a
 //!   line.
 //! - `insertionPoints` has one point before each character of the range and one after the last. An
-//!   insertion point stays after text that is inserted at it, and its `characters`, `words`,
-//!   `lines`, `paragraphs` and `textRanges` are those of an empty range there.
+//!   insertion point stays after text that is inserted at it, except text that `duplicate`, `move`
+//!   or `app.paste` puts there, which goes after it. Its `characters`, `words`, `lines`,
+//!   `paragraphs` and `textRanges` are those of an empty range there.
 //! - `textRanges` has one text range for each character.
 //! - `index` takes a number; the items have no names, so a string finds nothing.
 //! - `removeAll` deletes the text from the start of the first item to the end of the last one, as
@@ -254,8 +255,8 @@ fn lay_out(h: &Host, st: &DocState, id: NodeId, node: &Arc<Node>) -> std::result
 }
 
 /// The lines of the text of `ids`, the frames of one text in order, whose index is `index`. While
-/// they are kept, a frame is laid out again only after it, the fonts or the hyphenation exceptions
-/// changed. A frame's own lines and its story's are kept apart.
+/// they are kept, a frame is laid out again only after it, the fonts, the hyphenation exceptions or
+/// the Language packs changed. A frame's own lines and its story's are kept apart.
 fn lines_of(h: &Host, doc: Doc, ids: &[NodeId], index: &Index) -> std::result::Result<Rc<Lines>, HostError> {
     let Some(first) = ids.first() else { return Err(HostError::Error(STALE_ITEM.into())) };
     with_doc(h, doc, |_, st| {

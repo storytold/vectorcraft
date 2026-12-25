@@ -337,6 +337,40 @@ impl ScriptUiDialog {
     pub fn index_of(&self, id: u64) -> Option<usize> {
         self.nodes.iter().position(|n| n.id == id).filter(|i| *i > 0)
     }
+
+    /// Shows in the control of `event` the value the script reads once it has the event, before its
+    /// handlers run: a change's value, a check box turned over, or a radio button on and the ones
+    /// next to it in its container off. An event the dialog cannot take ([`check_event`]) shows
+    /// nothing.
+    pub fn show_event(&mut self, event: &UiEvent) {
+        match check_event(self, event.clone()) {
+            Ok(UiEvent::Change(i, value)) => {
+                if let Some(n) = self.nodes.get_mut(i) {
+                    match value {
+                        UiValue::Text(t) => n.text = t,
+                        UiValue::Number(v) => n.value = v,
+                        UiValue::Index(k) => n.selection = k,
+                    }
+                }
+            }
+            Ok(UiEvent::Click(i)) => match self.nodes.get(i).map(|n| (n.kind, n.parent)) {
+                Some((UiKind::CheckBox, _)) => self.nodes[i].checked = !self.nodes[i].checked,
+                Some((UiKind::RadioButton, parent)) => {
+                    let next_to = |k: &usize| self.nodes[*k].parent == parent;
+                    let radio = |k: &usize| self.nodes[*k].kind == UiKind::RadioButton;
+                    let before = (1..i).rev().filter(next_to).take_while(radio);
+                    let after = (i + 1..self.nodes.len()).filter(next_to).take_while(radio);
+                    let others: Vec<usize> = before.chain(after).collect();
+                    for k in others {
+                        self.nodes[k].checked = false;
+                    }
+                    self.nodes[i].checked = true;
+                }
+                _ => {}
+            },
+            Ok(UiEvent::Close) | Err(_) => {}
+        }
+    }
 }
 
 /// A value a control takes in a change.

@@ -37,6 +37,69 @@ fn a_painted_effect_without_a_document_is_incomplete_only_when_it_fails() {
     }
 }
 
+/// The painting plug-in of a compound shape in a group with an effect gives a Pathfinder operation the
+/// pieces it returns, as that of a path does, without the shape's own fill or its area beside them.
+#[test]
+fn a_compound_shapes_painted_effect_gives_its_pieces_under_the_effect_of_a_group() {
+    let id = "test.effects.compoundshape";
+    let square = |x: f64| shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0));
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let piece = |x: f64, color: Color| json!({"path": square(x), "fills": [serde_json::to_value(Paint::solid(color)).unwrap()]});
+    install_painting(id, &json!({"objects": [piece(0.0, Color::BLACK), piece(30.0, red)]}));
+    let mut path = Node::path(NodeId(2), square(0.0), Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0));
+    let mut shape = Node::group(NodeId(2), vec![std::sync::Arc::new(Node::path(NodeId(1), square(0.0), Appearance::default()))]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = path.appearance.clone();
+    for (what, n) in [("path", &mut path), ("compound shape", &mut shape)] {
+        n.appearance.effects.push(Effect { id: format!("plugin.{id}"), params: json!({}), visible: true });
+        let mut group = Node::group(NodeId(3), vec![std::sync::Arc::new(n.clone())]);
+        group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+        let leaves = crate::member_leaves(None, &group, None);
+        let colors: Vec<_> = leaves.iter().map(|l| l.appearance.fill_paint().color()).collect();
+        assert_eq!(colors, [Some(Color::BLACK), Some(red)], "{what}");
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
+/// A painting plug-in on the fill or the stroke of a compound shape in a group with an effect stays on
+/// it: the compound shape takes part in a Pathfinder operation as one path with both, also when it has
+/// a geometry effect of its own, which reshapes that path.
+#[test]
+fn a_painted_effect_on_a_fill_or_stroke_leaves_a_compound_shape_one_shape_under_the_effect_of_a_group() {
+    let id = "test.effects.compoundshaperow";
+    let plugin = format!("plugin.{id}");
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let red = serde_json::to_value(Paint::solid(Color::rgb(1.0, 0.0, 0.0))).unwrap();
+    install_painting(id, &json!({"objects": [{"path": square, "fills": [red]}]}));
+    let paints = [Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::solid(Color::BLACK)];
+    for row in [0, 1] {
+        // The area moved by 5 pt, and offset by 10 pt before that.
+        for (offset, want) in [(false, Rect::new(5.0, 0.0, 25.0, 20.0)), (true, Rect::new(-5.0, -10.0, 35.0, 30.0))] {
+            let mut shape = Node::group(NodeId(2), vec![std::sync::Arc::new(Node::path(NodeId(1), square.clone(), Appearance::default()))]);
+            shape.extras_mut().compound_shape = true;
+            shape.appearance = Appearance::basic(paints[0].clone(), paints[1].clone(), 1.0).into();
+            shape.appearance.items[row].effects_mut().push(Effect { id: plugin.clone(), params: json!({}), visible: true });
+            if offset {
+                shape.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 10}), visible: true });
+            }
+            let mut group = Node::group(NodeId(3), vec![std::sync::Arc::new(shape)]);
+            group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+
+            let leaves = crate::member_leaves(None, &group, None);
+            assert_eq!(leaves.len(), 1, "plug-in on item {row}, offset: {offset}");
+            let items = &leaves[0].appearance.items;
+            let kept: Vec<Paint> = items.iter().map(|i| i.paint().clone()).collect();
+            assert_eq!(kept, paints, "plug-in on item {row}, offset: {offset}");
+            let plugged: Vec<bool> = items.iter().map(|i| i.effects().iter().any(|e| e.id == plugin)).collect();
+            assert_eq!(plugged, [row == 0, row == 1], "offset: {offset}");
+            let b = leaves[0].geometric_bounds().unwrap();
+            let off = [b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1];
+            assert_eq!(off.iter().filter(|d| d.abs() < 1e-3).count(), 4, "plug-in on item {row}, offset: {offset}, {b:?}");
+        }
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
 /// A group's painting plug-in leaves an image with an effect of its own, the frame it is drawn in and
 /// the shape its fill paints as they are, and paints the paths beside it.
 #[test]
@@ -79,6 +142,46 @@ fn a_groups_painted_effect_leaves_the_frame_of_an_image_with_its_own_effect() {
         });
         assert_eq!(paths, [drawn, (20.0, false)]);
     }
+    vectorcraft_plugins::registry::remove(id);
+}
+
+/// A Transform effect after Rasterize places the image of an image object, and none of one that a
+/// painting plug-in draws, its own or on a fill that paints. One on a hidden fill changes nothing.
+#[test]
+fn an_image_with_a_painted_effect_has_no_places_for_its_rasterize_image() {
+    let id = "test.effects.imageplaces";
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let ink = serde_json::to_value(Paint::solid(Color::BLACK)).unwrap();
+    install_painting(id, &json!({"objects": [{"path": square, "fills": [ink]}]}));
+    let pixels = vectorcraft_doc::ImageObject {
+        key: "k".into(),
+        width: 10,
+        height: 10,
+        xf: craft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let painting = || effect(&format!("plugin.{id}"), json!({}));
+    let doc = vectorcraft_doc::Document::new(100.0, 100.0);
+    let places = |own: Vec<Effect>, on_fill: Vec<Effect>, shown: bool| {
+        let mut effects = own;
+        effects.push(effect(crate::RASTERIZE, json!({})));
+        effects.push(effect("distort.transform", json!({"moveH": 30.0})));
+        let at = effects.len() - 1;
+        let mut image = Node::new(NodeId(1), NodeKind::Image(Box::new(pixels.clone())));
+        let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+        fill.effects = on_fill;
+        fill.visible = shown;
+        image.appearance.items = vec![vectorcraft_doc::AppearanceItem::Fill(fill)];
+        image.appearance.effects = crate::staged_effects(&effects, &[at], image.id.0);
+        crate::art_stage_maps(Some(&doc), &image, &effects, &[at]).map(|maps| maps.len())
+    };
+    assert_eq!(places(vec![], vec![], true), Some(1));
+    assert_eq!(places(vec![painting()], vec![], true), None, "its own");
+    assert_eq!(places(vec![], vec![painting()], true), None, "on a fill");
+    assert_eq!(places(vec![], vec![painting()], false), Some(1), "on a hidden fill");
     vectorcraft_plugins::registry::remove(id);
 }
 
