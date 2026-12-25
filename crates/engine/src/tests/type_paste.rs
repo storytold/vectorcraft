@@ -489,12 +489,12 @@ fn a_paragraph_joins_the_next_frames_only_while_they_keep_their_text() {
 
 /// Characters pasted over all the text of a frame, its last paragraph break included, join the
 /// paragraph the next frame starts with, and join none when the frames after it hold no text. The
-/// Type tool's paste and `text.paste` do the same.
+/// Type tool's paste, `text.paste` and a script's `app.paste()` do the same.
 #[test]
 fn a_paste_over_a_frame_joins_the_text_that_comes_after_it() {
     for (story, first, after, own) in [("one\ntwo", "one\n", "Hitwo", false), ("word", "word", "Hi", true)] {
-        for tool in [false, true] {
-            let case = format!("{story:?}, Type tool: {tool}");
+        for route in ["Type tool", "text.paste", "app.paste()"] {
+            let case = format!("{story:?}, {route}");
             let mut s = Session::new();
             new_doc(&mut s);
             let (a, b) = threaded_with(&mut s, story);
@@ -504,17 +504,22 @@ fn a_paste_over_a_frame_joins_the_text_that_comes_after_it() {
             run(&mut s, "paraStyle.new", json!({"name": "Head", "attrs": {"space_after": 8.0}}));
             run(&mut s, "paraStyle.apply", json!({"name": "Head", "id": from.0, "start": 0, "end": 2}));
             copy_type(&mut s, from);
-            if tool {
-                run(&mut s, "select.set", json!({"ids": [a.0]}));
-                s.select_tool("type", ViewInfo::default()).unwrap();
-                s.set_tool_option("textSelection", &json!({"editing": a.0, "anchor": 0, "caret": first.len()}));
-                let mut copy = json!(**s.clipboard.type_range.as_ref().unwrap());
-                copy["clipboard"] = json!(true);
-                s.set_tool_option("copy", &copy);
-                s.tool_text("Hi", ViewInfo::default()).unwrap();
-                s.keep_typing().unwrap();
-            } else {
-                run(&mut s, "text.paste", json!({"id": a.0, "start": 0, "end": first.len()}));
+            run(&mut s, "select.set", json!({"ids": [a.0]}));
+            match route {
+                "Type tool" => {
+                    s.select_tool("type", ViewInfo::default()).unwrap();
+                    s.set_tool_option("textSelection", &json!({"editing": a.0, "anchor": 0, "caret": first.len()}));
+                    let mut copy = json!(**s.clipboard.type_range.as_ref().unwrap());
+                    copy["clipboard"] = json!(true);
+                    s.set_tool_option("copy", &copy);
+                    s.tool_text("Hi", ViewInfo::default()).unwrap();
+                    s.keep_typing().unwrap();
+                }
+                "text.paste" => run(&mut s, "text.paste", json!({"id": a.0, "start": 0, "end": first.len()})),
+                _ => {
+                    assert!(!s.clipboard.type_brings_resources(s.doc().unwrap()), "{case}: the document has what the text uses");
+                    script(&mut s, "app.activeDocument.selection[0].textRange.select(); app.paste();");
+                }
             }
             let t = text_of(&s, a);
             assert_eq!(t.plain_text() + &text_of(&s, b).plain_text(), after, "{case}");
