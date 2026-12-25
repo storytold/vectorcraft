@@ -1983,6 +1983,38 @@ fn each_copy_of_a_transform_effect_draws_its_own_shadow() {
     assert!(b.x1 >= 70.0 - 1e-9, "{b:?}");
 }
 
+/// Each copy of a path's or group's Transform effect draws the SVG filter listed before the effect
+/// in its own place: a filter that casts a green shadow 20 pt to the right of the red square
+/// (10..30) casts it 40 pt to the right of a copy scaled 200 % (0..40 across, 60..100 down), and
+/// 20 pt above a copy turned 90° counterclockwise (10..30 across, 70..90 down).
+#[test]
+fn each_copy_of_a_transform_effect_draws_its_own_svg_filter() {
+    let xml = r##"<filter id="Cast" x="0" y="0" width="3" height="1" color-interpolation-filters="sRGB"><feFlood flood-color="#00ff00"/><feComposite in2="SourceGraphic" operator="in"/><feOffset dx="20"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>"##;
+    let scaled = json!({"scaleH": 200, "scaleV": 200, "moveV": 60, "copies": 1});
+    let turned = json!({"rotate": 90, "moveV": 60, "copies": 1});
+    let is = |p: [u8; 4], want: [u8; 4]| p.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 4);
+    let (red, green, white) = ([255, 0, 0, 255], [0, 255, 0, 255], [255, 255, 255, 255]);
+    for (params, at, clear) in [(scaled, (70, 80), (85, 80)), (turned, (20, 60), (40, 80))] {
+        for grouped in [false, true] {
+            let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+            let mut n = Node::path(NodeId(0), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), look);
+            let mut d = Document::new(100.0, 100.0);
+            if grouped {
+                n.id = d.alloc_id();
+                n = Node::group(NodeId(0), vec![Arc::new(n)]);
+            }
+            n.appearance.effects = vec![fx("svg.filter", json!({"xml": xml})), fx("distort.transform", params.clone())];
+            let img = render(&doc_with(d, n));
+            let what = format!("{params}, grouped {grouped}");
+            assert!(is(img.pixel(20, 20), red), "{what}: the square {:?}", img.pixel(20, 20));
+            assert!(is(img.pixel(45, 20), green), "{what}: the square's shadow {:?}", img.pixel(45, 20));
+            assert!(is(img.pixel(20, 80), red), "{what}: the copy {:?}", img.pixel(20, 80));
+            assert!(is(img.pixel(at.0, at.1), green), "{what}: the copy's shadow {:?}", img.pixel(at.0, at.1));
+            assert!(is(img.pixel(clear.0, clear.1), white), "{what}: beside the copy {:?}", img.pixel(clear.0, clear.1));
+        }
+    }
+}
+
 /// Each copy of a fill's own Transform effect, and each copy of its object's Transform effect,
 /// draws the fill's drop shadow under itself, scaled with it: as for the object's own shadow
 /// above, the copy's green shadow is 40 pt to its right. The fill's own Transform effect scales
@@ -2062,6 +2094,57 @@ fn each_copy_of_a_groups_or_layers_transform_effect_draws_its_own_shadow() {
         let n = if layer { d.layers[0].clone() } else { d.layers[0].children().unwrap()[0].clone() };
         let b = crate::brush_fx::cull_bounds(&d.symbol_boxes(), &n).unwrap();
         assert!((b.x1 - 70.0).abs() < 1e-9, "layer {layer}: {b:?}");
+    }
+}
+
+/// The copies that a Transform effect makes of the solids of a 3D effect each draw the drop shadow
+/// listed before the Transform effect, once: a shadow at half opacity is as dark under the object and
+/// under its copy, 50 pt down, as without the copy, whichever of the 3D effect and the shadow is
+/// listed first. This holds for a path, a group, a symbol instance and type, each in the top half of
+/// the page with its shadow, and in the art written for export.
+#[test]
+fn the_shadow_of_a_copied_solid_is_drawn_once() {
+    let solid = || fx("threeD.extrude", json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0}));
+    let shadow = || fx("stylize.dropShadow", json!({"x": 40, "y": 0, "blur": 0, "opacity": 50, "mode": "normal", "color": "#000000"}));
+    let copied = || fx("distort.transform", json!({"moveV": 50, "copies": 1}));
+    let square = |id: u64, r: Rect| Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let path = square(0, Rect::new(10.0, 15.0, 30.0, 35.0));
+    let members = [Rect::new(10.0, 15.0, 20.0, 35.0), Rect::new(20.0, 15.0, 30.0, 35.0)];
+    let group = Node::group(NodeId(0), members.into_iter().zip(501u64..).map(|(r, id)| Arc::new(square(id, r))).collect());
+    let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::translate((20.0, 25.0)) });
+    let style = CharStyle { size: 24.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let text = Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(5.0, 35.0), "II", style))));
+    for (what, n) in [("a path", path), ("a group", group), ("an instance", instance), ("type", text)] {
+        let made = |effects: Vec<Effect>| {
+            let mut d = Document::new(100.0, 100.0);
+            d.raise_next_id(1000);
+            let art = square(500, Rect::new(-10.0, -10.0, 10.0, 10.0));
+            d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+            let mut n = n.clone();
+            n.appearance.effects = effects;
+            doc_with(d, n)
+        };
+        for solid_first in [true, false] {
+            let what = format!("{what}, the solid first {solid_first}");
+            let two = if solid_first { [solid(), shadow()] } else { [shadow(), solid()] };
+            let alone = render(&made(two.to_vec()));
+            let with_copy = made(two.into_iter().chain([copied()]).collect());
+            let (canvas, exported) = (render(&with_copy), render(&vectorcraft_effects::bake_document(&with_copy).unwrap()));
+            let mut shaded = 0;
+            for (x, y) in (0..50).flat_map(|y| (0..100).map(move |x| (x, y))) {
+                let want = alone.pixel(x, y);
+                // Half black on the white page, inside the shadow.
+                shaded += usize::from((120..=136).contains(&want[0]));
+                for (drawn, img) in [("the canvas", &canvas), ("the export", &exported)] {
+                    for down in [0, 50] {
+                        let got = img.pixel(x, y + down);
+                        // A second shadow would be 64 levels darker; the edges of type can differ by less.
+                        assert!(got[0].abs_diff(want[0]) <= 32, "{what}, {drawn} at {x}, {}: {got:?}, not {want:?}", y + down);
+                    }
+                }
+            }
+            assert!(shaded >= 20, "{what}: {shaded} pixels in the shadow alone");
+        }
     }
 }
 

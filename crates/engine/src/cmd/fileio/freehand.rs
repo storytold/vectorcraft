@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use kurbo::{Affine, BezPath, Point, Rect, Vec2};
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::appearance::{Appearance, AppearanceItem, Dash, FillLayer, StrokeLayer};
+use vectorcraft_doc::appearance::{Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, FillLayer, StrokeLayer};
 use vectorcraft_doc::geom::{FillRule, PathData, shapes};
 use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
 use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
@@ -54,6 +54,11 @@ struct Builder {
     patterns: HashMap<usize, Pattern>,
     /// The most patterns nested in the art read since the last tile was started.
     pattern_levels: u32,
+    /// Tiles whose art is read now. Each one has a place in [`MAX_PATTERNS`].
+    open_patterns: usize,
+    /// Arrowheads by the address of their art, `None` for one that was left off. Each entry holds its
+    /// art, so no other art can take the address.
+    arrows: HashMap<usize, (Arc<fh::Arrowhead>, Option<Arrowhead>)>,
 }
 
 /// What a tile became.
@@ -93,6 +98,8 @@ impl Builder {
             images_lost: 0,
             patterns: HashMap::new(),
             pattern_levels: 0,
+            open_patterns: 0,
+            arrows: HashMap::new(),
         }
     }
 
@@ -351,9 +358,17 @@ impl Builder {
             self.pattern_levels = self.pattern_levels.max(made.levels);
             return made.name.clone();
         }
+        // This is checked before the art is read, so that a tile without a pattern takes nothing from
+        // the images' allowance. A tile inside another one does not take the place of that one.
+        if self.doc.patterns.len() + self.open_patterns >= MAX_PATTERNS {
+            self.warn("tile fills past the safety limit were left unfilled");
+            return None;
+        }
         let lost = self.images_lost;
         let around = std::mem::replace(&mut self.pattern_levels, 0);
+        self.open_patterns += 1;
         let art: Vec<_> = tile.items.iter().filter_map(|item| self.item(item)).collect();
+        self.open_patterns -= 1;
         let levels = self.pattern_levels + 1;
         self.pattern_levels = around.max(levels);
         if levels > MAX_TILE_DEPTH {
@@ -361,9 +376,6 @@ impl Builder {
         }
         let name = if art.iter().all(|n| draws_nothing(n)) {
             self.warn("a tile fill whose art could not be read was left unfilled");
-            None
-        } else if self.doc.patterns.len() >= MAX_PATTERNS {
-            self.warn("tile fills past the safety limit were left unfilled");
             None
         } else {
             let name = format!("Pattern {}", self.doc.patterns.len() + 1);
@@ -388,8 +400,30 @@ impl Builder {
         if stroke.dash.len() >= 2 {
             layer.dash = Some(Dash { pattern: stroke.dash.clone(), offset: 0.0, align_corners: false });
         }
+        layer.start_arrow = stroke.start_arrow.as_ref().and_then(|head| self.arrowhead(head));
+        layer.end_arrow = stroke.end_arrow.as_ref().and_then(|head| self.arrowhead(head));
+        // The line keeps its full length, and the heads stand past its ends.
+        layer.arrow_align = ArrowAlign::Extend;
         layer.keep_in_range();
+        if layer.width > 0.0 && layer.width < StrokeLayer::LEAST_ARROW_WEIGHT && (layer.start_arrow.is_some() || layer.end_arrow.is_some()) {
+            self.warn("arrowheads on lines thinner than 0.25 pt were drawn as large as on a line of 0.25 pt");
+        }
         Some(layer)
+    }
+
+    /// `head` as a custom arrowhead, or a warning when it is past the limits of one. Strokes that share
+    /// the art share the arrowhead.
+    fn arrowhead(&mut self, head: &Arc<fh::Arrowhead>) -> Option<Arrowhead> {
+        let address = Arc::as_ptr(head) as usize;
+        if let Some((_, made)) = self.arrows.get(&address) {
+            return made.clone();
+        }
+        let made = custom_head(format!("Arrowhead {}", self.arrows.len() + 1), head);
+        if made.is_none() {
+            self.warn("an arrowhead that is too large or has too many points was left off");
+        }
+        self.arrows.insert(address, (Arc::clone(head), made.clone()));
+        made
     }
 
     fn text(&mut self, text: &fh::Text) -> Option<Arc<Node>> {
@@ -575,6 +609,21 @@ fn gradient(kind: GradientKind, stops: &[fh::Stop], geom: GradientGeom, angle: f
     Paint::Gradient(Box::new(paint))
 }
 
+/// `head` as a custom arrowhead whose line stops at the art's 0, 0. `None` past the limits of
+/// [`CustomArrowhead::fits`].
+fn custom_head(name: String, head: &fh::Arrowhead) -> Option<Arrowhead> {
+    let art = path_data(&FhPath { subpaths: vec![head.outline.clone()], even_odd: false, fill: Fill::None, stroke: None });
+    // A custom head is measured back from its tip. Art that ends before the end of the line has its
+    // tip there, since a stop cannot be past the tip.
+    let tip = art.bounds()?.x1.max(0.0);
+    let outline = art.transformed(Affine::new([-1.0, 0.0, 0.0, 1.0, tip, 0.0]));
+    if !CustomArrowhead::fits(&outline) {
+        return None;
+    }
+    let head = CustomArrowhead::new(name, outline).with_stop(tip);
+    head.stop.is_some().then(|| Arrowhead::Custom(Arc::new(head)))
+}
+
 fn path_data(path: &FhPath) -> PathData {
     let mut bp = BezPath::new();
     for sub in &path.subpaths {
@@ -646,6 +695,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn arrowheads_on_lines_too_thin_for_them_give_a_warning() {
+        let head = fh::Subpath { start: [-1.0, -2.0], cubics: vec![[[4.0, 0.0]; 3], [[-1.0, 2.0]; 3]], closed: true };
+        let head = Arc::new(fh::Arrowhead { outline: head });
+        // Nothing is drawn on a line without a width.
+        for (width, warns) in [(0.0, false), (0.1, true), (0.25, false)] {
+            let stroke =
+                Stroke { color: Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, width, dash: Vec::new(), start_arrow: None, end_arrow: Some(head.clone()) };
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            let layer = builder.stroke(&stroke).unwrap();
+            assert!(layer.start_arrow.is_none() && layer.end_arrow.is_some(), "{width}");
+            assert_eq!(builder.warnings.iter().any(|w| w.contains("thinner than 0.25 pt")), warns, "{width}: {:?}", builder.warnings);
+        }
+    }
+
+    /// The FreeHand reader leaves such a head off already. One that gets here is not put in the document.
+    #[test]
+    fn an_arrowhead_past_the_document_limits_leaves_its_line_plain() {
+        let head = fh::Subpath { start: [-1.0, -2.0], cubics: vec![[[80.0, 0.0]; 3], [[-1.0, 2.0]; 3]], closed: true };
+        let end_arrow = Some(Arc::new(fh::Arrowhead { outline: head }));
+        let stroke = Stroke { color: Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, width: 1.0, dash: Vec::new(), start_arrow: None, end_arrow };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        assert_eq!(builder.stroke(&stroke).unwrap().end_arrow, None);
+        assert!(builder.warnings.iter().any(|w| w.contains("too large or has too many points")), "{:?}", builder.warnings);
+    }
+
     fn square(fill: Rgba) -> FhPath {
         let line = |x: f64, y: f64| [[x, y]; 3];
         let sides = vec![line(50.0, 0.0), line(50.0, 50.0), line(0.0, 50.0)];
@@ -712,6 +787,31 @@ mod tests {
         let mut open = || builder.item(&Item::Path(tiled(vec![Item::Path(square(red))]))).unwrap();
         assert_eq!(pattern_of(&open()), Some("Pattern 10000"));
         assert!(open().appearance.items.is_empty(), "there is no room for another pattern");
+        assert_eq!(builder.warnings, ["tile fills past the safety limit were left unfilled"]);
+    }
+
+    #[test]
+    fn a_tile_past_the_pattern_limit_does_not_store_its_images() {
+        let shape = Item::Path(tiled(vec![Item::Image(placed(&png([0, 0, 255])))]));
+        for (taken, stored) in [(MAX_PATTERNS - 1, 1), (MAX_PATTERNS, 0)] {
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            builder.doc.patterns = vec![PatternDef::new("Taken", Vec::new()); taken];
+            assert_eq!(pattern_of(&builder.item(&shape).unwrap()).is_some(), stored == 1, "{taken}");
+            assert_eq!(builder.doc.images.len(), stored, "{taken}");
+            assert_eq!(builder.image_bytes == IMAGE_BYTES, stored == 0, "{taken}: only a drawn picture takes from the allowance");
+        }
+    }
+
+    #[test]
+    fn the_last_pattern_goes_to_the_tile_on_the_shape_and_not_to_one_inside_it() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let inner = Item::Path(tiled(vec![Item::Path(square(red))]));
+        let outer = Item::Path(tiled(vec![Item::Path(square(red)), inner]));
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        builder.doc.patterns = vec![PatternDef::new("Taken", Vec::new()); MAX_PATTERNS - 1];
+        assert_eq!(pattern_of(&builder.item(&outer).unwrap()), Some("Pattern 10000"));
+        let [solid, inner] = builder.doc.patterns[MAX_PATTERNS - 1].art.as_slice() else { panic!("two squares") };
+        assert_eq!((solid.appearance.items.len(), inner.appearance.items.len()), (1, 0), "the inner tile had no room");
         assert_eq!(builder.warnings, ["tile fills past the safety limit were left unfilled"]);
     }
 

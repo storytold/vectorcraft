@@ -1,9 +1,9 @@
 //! The layouts of a document that is opening, kept for its first frame: opening lays out every type
 //! object for its bounds and baselines, and the first frame needs the same glyphs. A kept layout is
-//! found by comparing the whole text object, and only while the fonts and the hyphenation exceptions
-//! are the ones it was made with. Each is taken once, the frame that takes one drops the rest, a run of
-//! [`KEPT_LAYOUTS_FRAMES`] frames that take none drops them all, and together they hold at most
-//! [`KEPT_LAYOUTS_BUDGET`] bytes.
+//! found by comparing the whole text object, and only while the fonts, the hyphenation exceptions and
+//! the Language packs are the ones it was made with. Each is taken once, the frame that takes one
+//! drops the rest, a run of [`KEPT_LAYOUTS_FRAMES`] frames that take none drops them all, and
+//! together they hold at most [`KEPT_LAYOUTS_BUDGET`] bytes.
 //!
 //! Beside them, the one layout an edit made last is shared while a tool edits type
 //! ([`LayoutSharing`]): the edit, the tool's caret and the frame that shows the edit read the same
@@ -37,13 +37,14 @@ const KEPT_LAYOUTS_PER_HASH: usize = 32;
 pub struct LayoutStamp {
     fonts: u64,
     system_fallback: bool,
+    /// The hyphenation exceptions and the Language packs ([`crate::hyphen::generation`]).
     hyphenation: u64,
 }
 
 impl LayoutStamp {
     pub fn now() -> Self {
         let db = FontDb::global();
-        Self { fonts: db.generation(), system_fallback: db.system_fallback_on(), hyphenation: crate::hyphen::exceptions_generation() }
+        Self { fonts: db.generation(), system_fallback: db.system_fallback_on(), hyphenation: crate::hyphen::generation() }
     }
 }
 

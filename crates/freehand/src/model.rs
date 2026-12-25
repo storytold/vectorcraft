@@ -7,8 +7,12 @@ use std::sync::Arc;
 use kurbo::{Affine, CubicBez, ParamCurveExtrema, Point, Rect, Vec2};
 
 use crate::Error;
+use crate::arrow::Arrowhead;
 use crate::container::{self, Limits};
-use crate::records::{ColorRec, FillRec, GradNote, IDENTITY, ImageRec, Matrix, Node3, Prop, RawFile, Rec, ShapeRec, StrokeRec, TextRec};
+use crate::perspective::{Bend, Projection, SLANTED_TEXT, art_box, art_size, has_unsized_text};
+use crate::records::{
+    ColorRec, FillRec, GradNote, IDENTITY, ImageRec, Matrix, Node3, PerspectiveRec, Prop, RawFile, Rec, ShapeRec, StrokeRec, TextRec,
+};
 
 mod tile;
 
@@ -67,6 +71,10 @@ pub struct Stroke {
     pub color: Rgba,
     pub width: f64,
     pub dash: Vec<f64>,
+    /// The arrowhead at the start of the first subpath. Strokes that name one record share it.
+    pub start_arrow: Option<Arc<Arrowhead>>,
+    /// The arrowhead at the end of the last subpath.
+    pub end_arrow: Option<Arc<Arrowhead>>,
 }
 
 /// One cubic segment. The three points are control 1, control 2 and the end, in absolute points.
@@ -180,6 +188,8 @@ const DEPTH: u8 = 64;
 const CUT_OFF: &str = "cyclic or deeply nested objects were left out";
 /// Most steps the blends of one drawing make in all. One live blend draws at most this many (`MAX_BLEND_STEPS` in the document crate).
 const MAX_STEPS: usize = 100_000;
+/// The warning for text on a path that has no usable path and no place of its own.
+const PATHLESS_TEXT: &str = "text whose path could not be read was placed at the top left of the first page";
 
 /// Read a FreeHand drawing. `limits` caps the sizes an untrusted file may ask for.
 pub fn read(bytes: &[u8], limits: Limits) -> Result<Document, Error> {
@@ -230,14 +240,32 @@ struct Builder<'a> {
     attribute_bytes: usize,
     /// Cubic segments still allowed. Starts at `Limits::max_geometry`.
     geometry: usize,
+    /// Cubic segments of arrowheads still allowed, counted for each line that has one. The steps of a
+    /// blend count theirs in `step_art`. Starts at `Limits::max_geometry`.
+    arrow_geometry: usize,
     /// Steps of blends still allowed. They are drawn from the blend later and are not built here.
     /// Starts at [`MAX_STEPS`].
     steps: usize,
     /// Art still allowed in those steps ([`step_size`]). Starts at `Limits::max_geometry`.
     step_art: usize,
-    /// Blends read so far, with or without their steps. A blend whose objects add to it holds
-    /// another one.
+    /// Blends read so far, with or without their steps, except in tiles and in content fills that were
+    /// not drawn.
+    /// A blend whose objects add to it holds another one.
     blends: usize,
+    /// Objects left out so far, except those of tiles. An envelope that loses art is fitted to the box
+    /// of the rest.
+    lost: usize,
+    /// Perspective envelopes around the object that is read now.
+    envelopes: usize,
+    /// Segments that envelopes may still add to their curves. Starts at `Limits::max_geometry`.
+    halvings: usize,
+    /// Segments added that way so far, except in tiles and in content fills that were not drawn.
+    added: usize,
+    /// Objects and segments that envelopes may still project. Art that is in several envelopes
+    /// counts for each one. Starts at twice what a drawing can hold.
+    projected: usize,
+    /// Text of those envelopes that already has its place on the page, and text that a tile leaves out.
+    page_text: Vec<Item>,
     notes: BTreeMap<String, usize>,
     // Cache only local data by source record. Parent transforms and style overrides
     // are applied separately on each visit. Record sizes are charged by the parser.
@@ -246,6 +274,8 @@ struct Builder<'a> {
     style_parts: HashMap<u32, StylePick>,
     styles: HashMap<u32, (u32, u32, u32)>,
     text_styles: HashMap<u32, (&'a str, f64, Rgba)>,
+    /// Arrowheads by the id of their record, or why one was left off. `None` draws nothing.
+    arrows: HashMap<u32, Result<Option<Arc<Arrowhead>>, &'static str>>,
     /// Image files by the id of their data list, or why one could not be read.
     images: HashMap<u32, Result<Arc<Vec<u8>>, &'static str>>,
     /// The joined image files, by size.
@@ -290,15 +320,23 @@ impl<'a> Builder<'a> {
             // Cubic segments still allowed across every path and shape. A shared path
             // record is charged again each time its geometry is built.
             geometry: limits.max_geometry,
+            arrow_geometry: limits.max_geometry,
             steps: MAX_STEPS,
             step_art: limits.max_geometry,
             blends: 0,
+            lost: 0,
+            envelopes: 0,
+            halvings: limits.max_geometry,
+            added: 0,
+            projected: limits.max_geometry.saturating_add(limits.max_items).saturating_mul(2),
+            page_text: Vec::new(),
             notes: BTreeMap::new(),
             frames: HashMap::new(),
             fonts: HashMap::new(),
             style_parts: HashMap::new(),
             styles: HashMap::new(),
             text_styles: HashMap::new(),
+            arrows: HashMap::new(),
             images: HashMap::new(),
             files: HashMap::new(),
             tiles: HashMap::new(),
@@ -314,6 +352,26 @@ impl<'a> Builder<'a> {
         *self.notes.entry(msg.to_string()).or_insert(0) += 1;
     }
 
+    /// Record `msg` for an object that is not in the drawing.
+    fn left_out(&mut self, msg: &str) {
+        self.lost += 1;
+        self.note(msg);
+    }
+
+    /// Count an object that has nothing to draw, such as a path with one point. It has no warning of its
+    /// own, but the objects of a blend or the art of an envelope are not whole without it.
+    fn skip_empty(&mut self) {
+        self.lost += 1;
+    }
+
+    /// Record `msg` for text that is drawn. A mask that holds text cannot be imported and has its own
+    /// warning, so its text gets none.
+    fn note_text(&mut self, msg: &str) {
+        if !self.mask_only {
+            self.note(msg);
+        }
+    }
+
     /// Record `msg` a single time. Further hits leave the count at 1.
     fn note_once(&mut self, msg: &str) {
         self.notes.entry(msg.to_string()).or_insert(1);
@@ -322,16 +380,17 @@ impl<'a> Builder<'a> {
     /// Whether object `id` is left out, because it is inside itself or too deep.
     fn cut_off(&mut self, id: u32) -> bool {
         if self.stack.len() >= usize::from(self.depth_cap) {
+            self.lost += 1;
             self.note_too_deep();
             return true;
         }
         let Some(at) = self.stack.iter().position(|&around| around == id) else { return false };
         self.cut_at = self.cut_at.min(at);
-        self.note(CUT_OFF);
+        self.left_out(CUT_OFF);
         true
     }
 
-    /// Record an object left out because of its depth. An object on a layer, first in `stack`, has
+    /// Record an object or a tile left out because of its depth. An object on a layer, first in `stack`, has
     /// the most room, so only a deeper place could be the reason.
     fn note_too_deep(&mut self) {
         self.cut_at = self.cut_at.min(1);
@@ -399,6 +458,15 @@ impl<'a> Builder<'a> {
             Some(Rec::List { ids, .. }) => ids,
             _ => &[],
         }
+    }
+
+    /// The objects in list `id`. A list that the file does not hold counts as an object left out, as
+    /// [`Step::Missing`] does. Id 0 is an empty list.
+    fn objects(&mut self, id: u32) -> &'a [u32] {
+        if id != 0 && !matches!(self.raw.get(id), Some(Rec::List { .. })) {
+            self.lost += 1;
+        }
+        self.list(id)
     }
 
     fn pages(&mut self) -> Result<(Vec<Page>, Matrix), Error> {
@@ -475,7 +543,7 @@ impl<'a> Builder<'a> {
     }
 
     fn children(&mut self, list: u32, matrix: Matrix) -> Result<Vec<Item>, Error> {
-        let ids = self.list(list);
+        let ids = self.objects(list);
         // Charge also zero ids and entries the cycle or depth check skips.
         self.spend_work(ids.len())?;
         let mut out = Vec::new();
@@ -518,28 +586,42 @@ impl<'a> Builder<'a> {
             Step::Shape(shape) => Ok(self.shape_item(&shape, matrix)?.into_iter().collect()),
             Step::Symbol { class, matrix: local } => self.symbol(class, local, matrix),
             Step::Blend { lists: [objects, first, last], steps } => {
-                let objects = self.list(objects);
+                let objects = self.objects(objects);
                 self.spend_work(objects.len())?;
                 self.blends = self.blends.saturating_add(1);
-                let blends = self.blends;
+                let (blends, added) = (self.blends, self.added);
                 let mut ends = [Vec::new(), Vec::new()];
                 let mut between = Vec::new();
+                // Whether an end went to the page as text, out of a perspective envelope.
+                let mut moved = [false; 2];
+                // Whether an end lost a part and kept another one. The parts that are left could
+                // match the wrong parts of the other end.
+                let mut partial = false;
                 for (i, &id) in objects.iter().enumerate() {
+                    let (texts, lost) = (self.page_text.len(), self.lost);
                     let items = self.one(id, matrix)?;
-                    match i {
-                        0 => ends[0] = items,
-                        _ if i + 1 == objects.len() => ends[1] = items,
-                        _ => between.extend(items),
-                    }
+                    let end = match i {
+                        0 => 0,
+                        _ if i + 1 == objects.len() => 1,
+                        _ => {
+                            between.extend(items);
+                            continue;
+                        }
+                    };
+                    partial |= self.lost != lost && has_art(&items);
+                    ends[end] = items;
+                    moved[end] = self.page_text.len() > texts;
                 }
                 // The other lists repeat the paths of the objects at the two ends. They stand in
                 // for an end that was left out.
-                for (end, paths) in ends.iter_mut().zip([first, last]) {
-                    if has_art(end) {
+                for ((end, paths), moved) in ends.iter_mut().zip([first, last]).zip(moved) {
+                    if moved || has_art(end) {
                         continue;
                     }
+                    let lost = self.lost;
                     let stand_in = self.children(paths, matrix)?;
                     if has_art(&stand_in) {
+                        partial |= self.lost != lost;
                         *end = stand_in;
                     }
                 }
@@ -548,7 +630,10 @@ impl<'a> Builder<'a> {
                 // of other blends are made is not known. A blend left without its steps looks like plain
                 // objects here, so blends inside this one are counted.
                 let nested = self.blends != blends;
-                let size = if objects.len() == 2 && !nested && has_art(&out) { step_size(&out, &last) } else { None };
+                // Envelopes in the two objects cut their curves apart, so the corners no longer pair up.
+                let uneven = self.added != added;
+                let whole = objects.len() == 2 && !nested && !uneven && !partial && has_art(&out);
+                let size = if whole { step_size(&out, &last) } else { None };
                 match steps.zip(size) {
                     Some((steps, size)) => {
                         if self.spend_steps(steps, size) {
@@ -564,8 +649,9 @@ impl<'a> Builder<'a> {
             }
             Step::Text(text) => Ok(self.text_item(id, text, matrix)?.into_iter().collect()),
             Step::Image(image) => Ok(self.image_item(image, matrix)?.into_iter().collect()),
+            Step::Perspective(envelope) => self.perspective(envelope, matrix),
             Step::Movie => {
-                self.note("placed Flash movies were left out");
+                self.left_out("placed Flash movies were left out");
                 Ok(Vec::new())
             }
             Step::Guides => {
@@ -573,10 +659,14 @@ impl<'a> Builder<'a> {
                 Ok(Vec::new())
             }
             Step::Other(label) => {
-                self.note(&format!("unsupported objects ({label}) were left out"));
+                self.left_out(&format!("unsupported objects ({label}) were left out"));
                 Ok(Vec::new())
             }
-            Step::Missing => Ok(Vec::new()),
+            Step::Missing => {
+                // The file names an object it does not hold. The blend or envelope around it warns.
+                self.lost += 1;
+                Ok(Vec::new())
+            }
         }
     }
 
@@ -593,6 +683,7 @@ impl<'a> Builder<'a> {
             Some(Rec::Blend { lists, steps }) => Step::Blend { lists: *lists, steps: *steps },
             Some(Rec::Text(text)) => Step::Text(text),
             Some(Rec::Image(image)) => Step::Image(*image),
+            Some(Rec::Perspective(envelope)) => Step::Perspective(*envelope),
             Some(Rec::Movie) => Step::Movie,
             Some(_) if self.raw.name(id) == "Guides" => Step::Guides,
             Some(_) => {
@@ -603,24 +694,90 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// The art of a perspective envelope, drawn so that the corners of its box are at the corners of
+    /// the envelope.
+    fn perspective(&mut self, envelope: PerspectiveRec, matrix: Matrix) -> Result<Vec<Item>, Error> {
+        self.envelopes += 1;
+        let items = self.in_perspective(envelope, matrix);
+        self.envelopes -= 1;
+        let mut items = items?;
+        if self.envelopes == 0 && self.corner.is_some() {
+            for text in std::mem::take(&mut self.page_text) {
+                self.note_text(PATHLESS_TEXT);
+                items.push(text);
+            }
+        }
+        Ok(items)
+    }
+
+    fn in_perspective(&mut self, envelope: PerspectiveRec, matrix: Matrix) -> Result<Vec<Item>, Error> {
+        // The art is read on its own first, with y down, because its box is needed to place it.
+        let down = [1.0, 0.0, 0.0, 0.0, -1.0, 0.0];
+        let lost = self.lost;
+        let items = self.one(envelope.art, down)?;
+        if !has_art(&items) {
+            self.left_out("perspective envelopes without art were left out");
+            return Ok(Vec::new());
+        }
+        let Some(room) = self.projected.checked_sub(art_size(&items)) else {
+            self.left_out("art in nested perspective envelopes past the safety limit was left out");
+            return Ok(Vec::new());
+        };
+        self.projected = room;
+        let to = envelope.corners.map(|corners| corners.map(|corner| apply(matrix, corner)));
+        let projection = to.and_then(|to| Projection::new(art_box(&items)?, to));
+        if projection.is_some() && (self.lost != lost || has_unsized_text(&items)) {
+            self.note("perspective envelopes were fitted without art that was left out or text without a size, so the art can be too large");
+        }
+        let map = projection.unwrap_or_else(|| {
+            self.note("art was drawn without its perspective, because its envelope could not be used");
+            Projection::flat(mul(matrix, down))
+        });
+        if self.styles(envelope.style)? != (0, 0, 0) {
+            self.note("the fill or stroke of a perspective envelope was left out");
+        }
+        if !envelope.plain {
+            self.note("perspective envelopes with bent sides were drawn from their four corners");
+        }
+        let halvings = self.halvings;
+        let mut bend = Bend::new(&map, &mut self.halvings, &mut self.step_art);
+        let items = bend.items(items);
+        let (notes, lost) = (bend.notes, bend.lost);
+        self.lost += lost;
+        self.added += halvings - self.halvings;
+        for note in notes {
+            if note == SLANTED_TEXT {
+                self.note_text(note);
+            } else {
+                self.note(note);
+            }
+        }
+        Ok(items)
+    }
+
     fn clip_source(&mut self, list: u32, matrix: Matrix) -> Result<Vec<Item>, Error> {
-        let ids = self.list(list);
+        let ids = self.objects(list);
         self.spend_work(ids.len())?;
         let Some((&first, rest)) = ids.split_first() else { return Ok(vec![Item::Group(Vec::new())]) };
         let was_mask = self.mask_only;
+        let texts = self.page_text.len();
         self.mask_only = true;
         let mask = self.one(first, matrix);
         self.mask_only = was_mask;
+        // A mask that holds text cannot be imported. Its text is not drawn, so it does not go to the
+        // page either.
+        let has_text = self.page_text.len() > texts;
+        self.page_text.truncate(texts);
         let mut mask = mask?;
         let mut children = Vec::new();
         for &id in rest {
             children.extend(self.one(id, matrix)?);
         }
-        if matches!(mask.as_slice(), [Item::Path(_) | Item::Compound(_)]) {
+        if !has_text && matches!(mask.as_slice(), [Item::Path(_) | Item::Compound(_)]) {
             mask.extend(children);
             Ok(self.clip(mask))
         } else {
-            self.note("a clipping mask could not be imported");
+            self.left_out("a clipping mask could not be imported");
             Ok(vec![Item::Group(children)])
         }
     }
@@ -637,7 +794,7 @@ impl<'a> Builder<'a> {
     /// Returns the style they are painted with: that of its first path with one, else its own
     /// `style`, else that of the first compound path inside it with one.
     fn compound_paths(&mut self, style: u32, list: u32, out: &mut Vec<u32>) -> Result<u32, Error> {
-        let ids = self.list(list);
+        let ids = self.objects(list);
         self.spend_work(ids.len())?;
         let (mut direct, mut nested) = (0, 0);
         for &id in ids {
@@ -659,7 +816,7 @@ impl<'a> Builder<'a> {
                         nested = inner;
                     }
                 }
-                _ => self.note("a compound path contained something other than a path"),
+                _ => self.left_out("a compound path contained something other than a path"),
             }
         }
         Ok([direct, style, nested].into_iter().find(|&id| id != 0).unwrap_or(0))
@@ -684,7 +841,10 @@ impl<'a> Builder<'a> {
                     self.refund_geometry(segs - used);
                     subpaths.push(sub);
                 }
-                None => self.refund_geometry(segs),
+                None => {
+                    self.refund_geometry(segs);
+                    self.skip_empty();
+                }
             }
         }
         if subpaths.is_empty() {
@@ -707,6 +867,7 @@ impl<'a> Builder<'a> {
         };
         let Some(sub) = built else {
             self.refund_geometry(segs);
+            self.skip_empty();
             return Ok(None);
         };
         let used = sub.cubics.len();
@@ -721,7 +882,10 @@ impl<'a> Builder<'a> {
     fn shape_item(&mut self, shape: &ShapeRec, matrix: Matrix) -> Result<Option<Item>, Error> {
         // Rectangles, ovals and polygons allocate a bounded point list (a polygon is at most 720).
         // Charge that upper bound before building it. Repeated visits of one shape still add up.
-        let Some(bound) = shape_segment_bound(shape) else { return Ok(None) };
+        let Some(bound) = shape_segment_bound(shape) else {
+            self.skip_empty();
+            return Ok(None);
+        };
         self.charge_geometry(bound)?;
         let built = match shape {
             ShapeRec::Rect { style, xform, b, rx, ry, .. } => rect_sub(*b, *rx, *ry).map(|sub| (*style, self.xform(*xform), sub, false)),
@@ -732,12 +896,13 @@ impl<'a> Builder<'a> {
         };
         let Some((style, local, sub, even_odd)) = built else {
             self.refund_geometry(bound);
+            self.skip_empty();
             return Ok(None);
         };
         let m = mul(matrix, local);
         if !std::iter::once(&sub.start).chain(sub.cubics.iter().flatten()).all(|p| finite_pt(apply(m, *p))) {
             self.refund_geometry(bound);
-            self.note("non-finite shape coordinates were left out");
+            self.left_out("non-finite shape coordinates were left out");
             return Ok(None);
         }
         let used = sub.cubics.len();
@@ -746,6 +911,7 @@ impl<'a> Builder<'a> {
         }
         self.refund_geometry(bound - used);
         if used == 0 {
+            self.skip_empty();
             return Ok(None);
         }
         let (path, contents) = self.paint(style, m, matrix, vec![sub], even_odd)?;
@@ -760,8 +926,14 @@ impl<'a> Builder<'a> {
         if self.mask_only || content == 0 {
             return Ok(plain(path));
         }
+        let before = (self.lost, self.blends, self.added);
+        let texts = self.page_text.len();
         let art = self.one(content, matrix)?;
         if !has_drawable(&art) {
+            // Only the fill is missing. The shape itself is whole, and what the fill held does not
+            // count. Its text does not go to the page. The work it took stays spent.
+            (self.lost, self.blends, self.added) = before;
+            self.page_text.truncate(texts);
             self.note("content fills were left unfilled");
             return Ok(plain(path));
         }
@@ -781,7 +953,7 @@ impl<'a> Builder<'a> {
 
     fn symbol(&mut self, class: u32, local: Matrix, matrix: Matrix) -> Result<Vec<Item>, Error> {
         let Some(Rec::SymbolClass { group }) = self.raw.get(class) else {
-            self.note("a symbol instance had no art");
+            self.left_out("a symbol instance had no art");
             return Ok(Vec::new());
         };
         let group = *group;
@@ -800,13 +972,13 @@ impl<'a> Builder<'a> {
         let area = (right[0] * down[1] - right[1] * down[0]).abs();
         let finite = origin.iter().chain(&right).chain(&down).all(|v| v.is_finite());
         if !finite || width <= 0.0 || height <= 0.0 || area <= 0.0 {
-            self.note("placed images without a size were left out");
+            self.left_out("placed images without a size were left out");
             return Ok(None);
         }
         let file = match self.image_file(image.data) {
             Ok(file) => file,
             Err(why) => {
-                self.note(why);
+                self.left_out(why);
                 return Ok(None);
             }
         };
@@ -909,15 +1081,16 @@ impl<'a> Builder<'a> {
         let origin = apply(m, [left, top]);
         let axes = text_axes(m);
         if !origin.iter().chain(axes.iter()).all(|v| v.is_finite()) {
-            self.note("non-finite text coordinates were left out");
+            self.left_out("non-finite text coordinates were left out");
             return Ok(None);
         }
         let runs = self.runs(text.text, text.attrs);
         if runs.iter().all(|r| r.text.is_empty()) {
+            self.skip_empty();
             return Ok(None);
         }
         if on_path {
-            self.note("text whose path could not be read was placed at its stored frame");
+            self.note_text("text whose path could not be read was placed at its stored frame");
         }
         // Glyph and frame coordinates run downwards from the FreeHand box top.
         Ok(Some(Item::Text(Text { x: origin[0], y: origin[1], width, height, axes, runs, path: None })))
@@ -940,19 +1113,20 @@ impl<'a> Builder<'a> {
         let axes = text_axes(m);
         let placed = std::iter::once(&start).chain(line.cubics.iter().flatten()).all(|p| finite_pt(apply(m, *p)));
         if !(placed && axes.iter().all(|v| v.is_finite())) {
-            self.note("non-finite text coordinates were left out");
+            self.left_out("non-finite text coordinates were left out");
             return None;
         }
         let mut runs = self.runs(text.text, text.attrs);
         let joined = join_lines(&mut runs);
         if runs.is_empty() {
+            self.skip_empty();
             return None;
         }
-        self.note(
+        self.note_text(
             "text on a path was laid out again from the start of its path, without its stored letter positions, and letters past the end of the path are hidden",
         );
         if joined {
-            self.note("text on a path with more than one line was joined into one line");
+            self.note_text("text on a path with more than one line was joined into one line");
         }
         line.start = [0.0, 0.0];
         for p in line.cubics.iter_mut().flatten() {
@@ -966,15 +1140,22 @@ impl<'a> Builder<'a> {
     fn unplaced_text(&mut self, text: &TextRec) -> Option<Item> {
         let runs = self.runs(text.text, text.attrs);
         if runs.iter().all(|r| r.text.is_empty()) {
+            self.skip_empty();
             return None;
         }
-        let Some([x, y]) = self.corner else {
-            self.note("text whose path could not be read was left out of a tile fill");
-            return None;
-        };
-        self.note("text whose path could not be read was placed at the top left of the first page");
         let size = runs.iter().map(|r| r.size).fold(0.0, f64::max);
-        Some(Item::Text(Text { x, y: y + size, width: 0.0, height: 0.0, axes: [1.0, 0.0, 0.0, 1.0], runs, path: None }))
+        let [x, y] = self.corner.unwrap_or_default();
+        let item = Item::Text(Text { x, y: y + size, width: 0.0, height: 0.0, axes: [1.0, 0.0, 0.0, 1.0], runs, path: None });
+        if self.envelopes > 0 || self.corner.is_none() {
+            // The envelope would move the text off this place. The outermost envelope adds it to the
+            // page with its warning, unless the art that holds it is not drawn. A tile has no such
+            // place, and leaves the text out with a warning of its own.
+            self.page_text.push(item);
+            self.lost += 1;
+            return None;
+        }
+        self.note_text(PATHLESS_TEXT);
+        Some(item)
     }
 
     fn runs(&mut self, story: u32, defaults: u32) -> Vec<TextRun> {
@@ -1120,7 +1301,10 @@ impl<'a> Builder<'a> {
             Some(Rec::Fill(fill)) => self.fill_of(fill, matrix, &subpaths),
             _ => Fill::None,
         };
-        let stroke = self.stroke_of(stroke_id);
+        let mut stroke = self.stroke_of(stroke_id);
+        if let Some(stroke) = &mut stroke {
+            [stroke.start_arrow, stroke.end_arrow] = self.arrowheads(stroke_id, &subpaths);
+        }
         for sub in &mut subpaths {
             sub.start = apply(matrix, sub.start);
             for p in sub.cubics.iter_mut().flatten() {
@@ -1283,15 +1467,21 @@ impl<'a> Builder<'a> {
                     return Fill::None;
                 }
                 let Some((start, end)) = linear_placement(*angle, matrix, subpaths) else { return Fill::None };
-                let axis = end - start;
-                let angle = if axis == Vec2::ZERO { 0.0 } else { (-axis.y).atan2(axis.x).to_degrees() };
-                Fill::Linear { angle, start: [start.x, start.y], end: [end.x, end.y], stops }
+                Fill::Linear { angle: gradient_angle(end - start), start: [start.x, start.y], end: [end.x, end.y], stops }
             }
             FillRec::Radial { c1, c2, cx, cy, stops, note } => {
                 self.grad_note(*note, true);
-                let stops = self.stops(*stops, *c1, *c2);
+                let mut stops = self.stops(*stops, *c1, *c2);
                 if stops.is_empty() {
                     return Fill::None;
+                }
+                if *note == GradNote::Contour {
+                    // The file lists a contour's stops from the outline inward, and a radial
+                    // gradient starts at its center.
+                    stops.reverse();
+                    for stop in &mut stops {
+                        stop.offset = 1.0 - stop.offset;
+                    }
                 }
                 let [cx, cy] = gradient_centre(*cx, *cy, matrix, subpaths);
                 Fill::Radial { cx, cy, stops }
@@ -1355,7 +1545,7 @@ impl<'a> Builder<'a> {
             if let Some(Rec::Fill(FillRec::Custom { color, width })) = self.raw.get(id) {
                 self.note("procedure paints were drawn as a solid colour");
                 let color = self.rgba(*color, 0)?;
-                return Some(Stroke { color, width: stroke_width(width.unwrap_or(1.0)), dash: Vec::new() });
+                return Some(Stroke { color, width: stroke_width(width.unwrap_or(1.0)), dash: Vec::new(), start_arrow: None, end_arrow: None });
             }
             return None;
         };
@@ -1364,9 +1554,6 @@ impl<'a> Builder<'a> {
     }
 
     fn stroke_rec(&mut self, stroke: &StrokeRec) -> Option<Stroke> {
-        if stroke.arrows {
-            self.note("arrowheads were left off");
-        }
         if stroke.patterned {
             self.note("pattern strokes were drawn solid");
         }
@@ -1379,7 +1566,52 @@ impl<'a> Builder<'a> {
             Some(Rec::Dashes(v)) if v.len() >= 2 && v.iter().all(|n| n.is_finite() && *n >= 0.0) => v.clone(),
             _ => Vec::new(),
         };
-        Some(Stroke { color, width, dash })
+        // The arrowheads depend on the path the stroke is on, so `paint` adds them.
+        Some(Stroke { color, width, dash, start_arrow: None, end_arrow: None })
+    }
+
+    /// The arrowheads of stroke `id` on a path of `subpaths`: at the start of the first subpath and at
+    /// the end of the last. A closed subpath has no ends, and one without a segment is not drawn.
+    fn arrowheads(&mut self, id: u32, subpaths: &[Subpath]) -> [Option<Arc<Arrowhead>>; 2] {
+        let Some(Rec::Stroke(stroke)) = self.raw.get(id) else { return [None, None] };
+        let arrows = stroke.arrows;
+        // A line without a width keeps its heads. They are not drawn on it, but the steps of a blend
+        // that starts or ends there have a width and take them.
+        if arrows == [0, 0] {
+            return [None, None];
+        }
+        let drawn = || subpaths.iter().filter(|sub| !sub.cubics.is_empty());
+        if drawn().nth(1).is_some() && drawn().any(|sub| !sub.closed) {
+            self.note("a compound path has arrowheads only at the start of its first path and the end of its last");
+        }
+        let [start, end] = arrows;
+        [(start, drawn().next()), (end, drawn().next_back())].map(|(id, sub)| sub.filter(|sub| !sub.closed).and_then(|_| self.arrowhead(id)))
+    }
+
+    /// The arrowhead in record `id`, or a warning that says why it was left off.
+    fn arrowhead(&mut self, id: u32) -> Option<Arc<Arrowhead>> {
+        if id == 0 {
+            return None;
+        }
+        let raw = self.raw;
+        let found = self.arrows.entry(id).or_insert_with(|| match raw.get(id) {
+            Some(Rec::Arrow(arrow)) => Ok(arrow.head()?.map(Arc::new)),
+            _ => Err("arrowheads whose art could not be read were left off"),
+        });
+        let head = match found.clone() {
+            Ok(head) => head?,
+            Err(why) => {
+                self.note(why);
+                return None;
+            }
+        };
+        let Some(left) = self.arrow_geometry.checked_sub(head.outline.cubics.len()) else {
+            self.note("arrowheads past the safety limit were left off");
+            return None;
+        };
+        self.arrow_geometry = left;
+        self.note("arrowheads were sized by the width of their line, and can be a little larger or smaller than in the drawing");
+        Some(head)
     }
 
     fn rgba(&self, id: u32, depth: u8) -> Option<Rgba> {
@@ -1419,21 +1651,28 @@ fn linear_placement(fh_deg: f64, m: Matrix, subpaths: &[Subpath]) -> Option<(Poi
     let local_start = bounds.center() - Vec2::new(cos, sin) * (span / 2.0);
     let start = Affine::new([m[0], m[3], m[1], m[4], m[2], m[5]]) * local_start;
     let map = |x, y| Vec2::new(m[0] * x + m[1] * y, m[3] * x + m[4] * y);
-    let axis = map(cos, sin) * span;
-    let band = map(-sin, cos);
-    // Project onto the normal of the mapped band, as GradientGeom::transform does.
-    // If the band collapses to a point, keep the mapped endpoints.
-    let length = band.hypot();
-    let end = if length > 0.0 {
-        let normal = Vec2::new(band.y, -band.x) / length;
-        start + normal * axis.dot(normal)
-    } else {
-        start + axis
-    };
+    let end = start + unslanted(map(cos, sin) * span, map(-sin, cos));
     (start.is_finite() && end.is_finite()).then_some((start, end))
 }
 
-fn outline_bounds(subpaths: &[Subpath], transform: Affine) -> Option<Rect> {
+/// The part of a gradient's mapped `axis` that is square to its mapped color bands, as in
+/// `GradientGeom::transform`. If the band collapses to a point, the axis stays as it is.
+pub(crate) fn unslanted(axis: Vec2, band: Vec2) -> Vec2 {
+    let length = band.hypot();
+    if length > 0.0 {
+        let normal = Vec2::new(band.y, -band.x) / length;
+        normal * axis.dot(normal)
+    } else {
+        axis
+    }
+}
+
+/// The angle of a linear gradient along `axis`, in degrees, counterclockwise from the right.
+pub(crate) fn gradient_angle(axis: Vec2) -> f64 {
+    if axis == Vec2::ZERO { 0.0 } else { (-axis.y).atan2(axis.x).to_degrees() }
+}
+
+pub(crate) fn outline_bounds(subpaths: &[Subpath], transform: Affine) -> Option<Rect> {
     let point = |[x, y]: [f64; 2]| Point::new(x, y);
     let mut bounds: Option<Rect> = None;
     for sub in subpaths {
@@ -1583,7 +1822,7 @@ fn path_segments(path: &Path) -> usize {
     path.subpaths.iter().map(|sub| sub.cubics.len()).sum()
 }
 
-fn subpath(nodes: &[Node3], closed: bool) -> Result<Option<Subpath>, Error> {
+pub(crate) fn subpath(nodes: &[Node3], closed: bool) -> Result<Option<Subpath>, Error> {
     let Some(first) = nodes.first() else { return Ok(None) };
     if !finite_pt(first.a) {
         return Ok(None);
@@ -1834,7 +2073,7 @@ fn one_item(mut items: Vec<Item>) -> Item {
 
 /// How much art a step between the objects `a` and `b` holds at most, or `None` when they are not
 /// made of the same parts: paths, compound paths with as many subpaths, and groups of those.
-fn step_size(a: &[Item], b: &[Item]) -> Option<usize> {
+pub(crate) fn step_size(a: &[Item], b: &[Item]) -> Option<usize> {
     if a.len() != b.len() {
         return None;
     }
@@ -1854,8 +2093,8 @@ fn step_size(a: &[Item], b: &[Item]) -> Option<usize> {
     })
 }
 
-/// [`step_size`] of two paths: the segments, subpaths, gradient stops and dash lengths of both,
-/// and the work of giving each pair of subpaths the same number of segments. For each segment that
+/// [`step_size`] of two paths: the segments, subpaths, gradient stops, dash lengths and arrowhead
+/// segments of both, and the work of giving each pair of subpaths the same number of segments. For each segment that
 /// is added, the segments of the shorter subpath are looked at. When one of the two is closed, the
 /// blend also tries up to 512 starts, and a 64th of the longer subpath's segments more, and looks at
 /// all of its segments for each. A thousand of those looks count as one segment. An open subpath runs
@@ -1867,8 +2106,11 @@ fn path_step_size(a: &Path, b: &Path) -> usize {
             // The steps share the tile.
             Fill::None | Fill::Solid(_) | Fill::Tile { .. } => 0,
         };
-        let dash = path.stroke.as_ref().map_or(0, |stroke| stroke.dash.len());
-        [path_segments(path), path.subpaths.len(), stops, dash].into_iter().fold(0, usize::saturating_add)
+        let stroke = path.stroke.as_ref();
+        let dash = stroke.map_or(0, |stroke| stroke.dash.len());
+        let head = |arrow: &Option<Arc<Arrowhead>>| arrow.as_ref().map_or(0, |head| head.outline.cubics.len());
+        let heads = stroke.map_or(0, |stroke| head(&stroke.start_arrow).saturating_add(head(&stroke.end_arrow)));
+        [path_segments(path), path.subpaths.len(), stops, dash, heads].into_iter().fold(0, usize::saturating_add)
     };
     let looks = a.subpaths.iter().zip(&b.subpaths).map(|(a, b)| {
         let segments = |sub: &Subpath| sub.cubics.len().saturating_mul(if !sub.closed && a.closed != b.closed { 2 } else { 1 });
@@ -1904,6 +2146,7 @@ enum Step<'a> {
     Blend { lists: [u32; 3], steps: Option<u32> },
     Text(&'a TextRec),
     Image(ImageRec),
+    Perspective(PerspectiveRec),
     Movie,
     Guides,
     Other(String),
@@ -1926,6 +2169,7 @@ impl RawFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arrow::ArrowRec;
 
     #[test]
     fn page_origin_prefers_position_over_alternate_coordinates() {
@@ -2103,6 +2347,187 @@ mod tests {
     }
 
     #[test]
+    fn a_blend_of_an_object_that_lost_a_part_has_no_steps() {
+        let path = |x| {
+            let node = |a| Node3 { a, cin: a, cout: a };
+            Rec::Path { style: 0, closed: false, even_odd: false, nodes: vec![node([x, 0.0]), node([x, 9.0])] }
+        };
+        let list = |ids: &[u32]| Rec::List { ids: ids.to_vec() };
+        let group = |elements| Rec::Group { style: 0, elements, xform: 0, clip: false };
+        let blend = |lists| Rec::Blend { lists, steps: Some(3) };
+        let corners = Some([[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]]);
+        let recs = vec![
+            path(1.0),
+            path(2.0),
+            Rec::Movie,
+            // A group of a movie and a path (5), and a group of a path (7).
+            list(&[3, 1]),
+            group(4),
+            list(&[2]),
+            group(6),
+            list(&[5, 7]),
+            blend([8, 0, 0]),
+            list(&[7, 5]),
+            blend([10, 0, 0]),
+            // A movie and a path. The copies stand in for the movie: all of them (14), or without a
+            // part (15).
+            list(&[3, 2]),
+            list(&[1]),
+            blend([12, 13, 0]),
+            blend([12, 4, 0]),
+            Rec::Perspective(PerspectiveRec { style: 0, art: 9, corners, plain: true }),
+            // A group of a path and a record that the file does not hold (18).
+            list(&[1, 999]),
+            group(17),
+            list(&[18, 7]),
+            blend([19, 0, 0]),
+        ];
+        let file = RawFile { version: 10, names: vec![], block_id: 0, props_id: 0, fallback: None, recs };
+        let without = "blends were drawn without their steps";
+        let cases = [(9, "[1] [2]", false), (11, "[2] [1]", false), (14, "3(1 2)", true), (15, "1 2", false), (20, "[1] [2]", false)];
+        for (id, expected, live) in cases {
+            let mut builder = Builder::new(&file, &Limits::default());
+            let items = builder.one(id, IDENTITY).expect("blend");
+            assert_eq!(items.iter().map(outline).collect::<Vec<_>>().join(" "), expected, "record {id}");
+            assert_eq!(builder.notes.contains_key(without), !live, "record {id}: {:?}", builder.notes);
+        }
+        let mut builder = Builder::new(&file, &Limits::default());
+        let items = builder.one(16, IDENTITY).expect("envelope");
+        assert!(matches!(items.as_slice(), [Item::Group(_), Item::Group(_)]), "{items:?}");
+        assert!(builder.notes.contains_key(without), "{:?}", builder.notes);
+    }
+
+    #[test]
+    fn an_object_list_that_the_file_does_not_hold_counts_as_lost_art() {
+        let path = |x| {
+            let node = |a| Node3 { a, cin: a, cout: a };
+            Rec::Path { style: 0, closed: false, even_odd: false, nodes: vec![node([x, 0.0]), node([x + 5.0, 9.0])] }
+        };
+        let list = |ids: &[u32]| Rec::List { ids: ids.to_vec() };
+        let group = |elements, clip| Rec::Group { style: 0, elements, xform: 0, clip };
+        let corners = Some([[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]]);
+        let fitted = "perspective envelopes were fitted without art that was left out or text without a size, so the art can be too large";
+        // List 0 is empty. Record 999 is past the end of the file, and record 1 is a path.
+        for (elements, lost) in [(0, false), (999, true), (1, true)] {
+            for (what, holder, empty) in [
+                ("group", group(elements, false), group(0, false)),
+                ("clip group", group(elements, true), group(0, true)),
+                ("compound path", Rec::Composite { style: 0, elements }, Rec::Composite { style: 0, elements: 0 }),
+            ] {
+                let recs = vec![
+                    path(1.0),
+                    path(2.0),
+                    holder,
+                    empty,
+                    // The two objects of the blend hold a path and an object without parts each.
+                    list(&[1, 3]),
+                    list(&[2, 4]),
+                    group(5, false),
+                    group(6, false),
+                    list(&[7, 8]),
+                    Rec::Blend { lists: [9, 0, 0], steps: Some(3) },
+                    Rec::Perspective(PerspectiveRec { style: 0, art: 7, corners, plain: true }),
+                ];
+                let file = RawFile { version: 10, names: vec![], block_id: 0, props_id: 0, fallback: None, recs };
+                let mut builder = Builder::new(&file, &Limits::default());
+                let items = builder.one(10, IDENTITY).expect("blend");
+                let live = matches!(items.as_slice(), [Item::Blend { steps: 3, .. }]);
+                assert_eq!(live, !lost, "{what} with list {elements}: {items:?}");
+                assert_eq!(builder.notes.contains_key("blends were drawn without their steps"), lost, "{what} with list {elements}");
+                let mut builder = Builder::new(&file, &Limits::default());
+                builder.one(11, IDENTITY).expect("envelope");
+                assert_eq!(builder.notes.contains_key(fitted), lost, "{what} with list {elements} in an envelope: {:?}", builder.notes);
+            }
+        }
+    }
+
+    #[test]
+    fn a_blend_of_objects_with_a_part_that_draws_nothing_has_no_steps() {
+        let list = |ids: &[u32]| Rec::List { ids: ids.to_vec() };
+        let text = |props| Rec::Text(TextRec { xform: 0, text: 0, attrs: 0, props });
+        let corners = Some([[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]]);
+        let fitted = "perspective envelopes were fitted without art that was left out or text without a size, so the art can be too large";
+        for compound in [false, true] {
+            for (what, empty, name, in_compound) in [
+                ("no points", line_through(&[], true), "Path", true),
+                ("one point", line_through(&[[3.0, 3.0]], false), "Path", true),
+                ("no height", Rec::Shape(ShapeRec::Rect { style: 0, xform: 0, b: [0., 4., 8., 4.], rx: 0., ry: 0. }), "Rectangle", false),
+                ("no letters", text(vec![]), "TextColumn", false),
+                ("no letters on a path", text(vec![line_id(1)]), "TFOnPath", false),
+                ("no letters and no path", text(vec![]), "TFOnPath", false),
+            ] {
+                if compound && !in_compound {
+                    continue;
+                }
+                let holder = |elements| {
+                    if compound { Rec::Composite { style: 0, elements } } else { Rec::Group { style: 0, elements, xform: 0, clip: false } }
+                };
+                // Both objects keep one path. It is the second part of the first object and the first
+                // part of the last one.
+                let recs = vec![
+                    line_through(&[[1.0, 0.0], [6.0, 9.0]], false),
+                    line_through(&[[2.0, 0.0], [7.0, 9.0]], false),
+                    empty,
+                    list(&[3, 1]),
+                    list(&[2, 3]),
+                    holder(4),
+                    holder(5),
+                    list(&[6, 7]),
+                    Rec::Blend { lists: [8, 0, 0], steps: Some(3) },
+                    Rec::Perspective(PerspectiveRec { style: 0, art: 6, corners, plain: true }),
+                ];
+                let names = ["", "", name].map(Into::into).to_vec();
+                let file = RawFile { version: 10, names, block_id: 0, props_id: 0, fallback: None, recs };
+                let mut builder = Builder::new(&file, &Limits::default());
+                let items = builder.one(9, IDENTITY).expect("blend");
+                assert_eq!(items.len(), 2, "{what}, compound {compound}: {items:?}");
+                assert!(builder.notes.contains_key("blends were drawn without their steps"), "{what}, compound {compound}: {:?}", builder.notes);
+                let mut builder = Builder::new(&file, &Limits::default());
+                builder.one(10, IDENTITY).expect("envelope");
+                assert!(builder.notes.contains_key(fitted), "{what}, compound {compound}: {:?}", builder.notes);
+            }
+        }
+    }
+
+    #[test]
+    fn a_blend_of_shapes_without_their_content_fills_keeps_its_steps() {
+        let path = |x| {
+            let node = |a| Node3 { a, cin: a, cout: a };
+            Rec::Path { style: 2, closed: false, even_odd: false, nodes: vec![node([x, 0.0]), node([x, 9.0])] }
+        };
+        let corners = Some([[0.0, 0.0], [100.0, 20.0], [100.0, 70.0], [0.0, 90.0]]);
+        let node = |a: [f64; 2], cout: [f64; 2]| Node3 { a, cin: a, cout };
+        let curve = vec![node([0.0, 0.0], [0.0, 10.0]), node([10.0, 0.0], [10.0, 0.0]), node([10.0, 10.0], [10.0, 10.0])];
+        // The fill of both paths is a movie, which is left out, or art without paint: a curve in an
+        // envelope, or a blend.
+        for (what, fill, cuts) in [
+            ("movie", Rec::Movie, false),
+            ("envelope", Rec::Perspective(PerspectiveRec { style: 0, art: 8, corners, plain: true }), true),
+            ("blend", Rec::Blend { lists: [9, 0, 0], steps: Some(3) }, false),
+        ] {
+            let recs = vec![
+                Rec::Str("contents".into()),
+                Rec::Pairs { parent: 0, pairs: vec![(1, 3)] },
+                fill,
+                path(1.0),
+                path(2.0),
+                Rec::List { ids: vec![4, 5] },
+                Rec::Blend { lists: [6, 0, 0], steps: Some(3) },
+                Rec::Path { style: 0, closed: false, even_odd: false, nodes: curve.clone() },
+                Rec::List { ids: vec![8, 8] },
+            ];
+            let file = RawFile { version: 10, names: vec!["MName".into()], block_id: 0, props_id: 0, fallback: None, recs };
+            let limits = Limits::default();
+            let mut builder = Builder::new(&file, &limits);
+            let items = builder.one(7, IDENTITY).expect("blend");
+            assert_eq!(items.iter().map(outline).collect::<Vec<_>>().join(" "), "3(1 2)", "{what}");
+            assert_eq!(builder.notes.contains_key("placed Flash movies were left out"), what == "movie", "{what}: {:?}", builder.notes);
+            assert!(builder.notes.contains_key("content fills were left unfilled"), "{what}: {:?}", builder.notes);
+            assert_eq!(builder.halvings < limits.max_geometry, cuts, "{what}: the pieces of the curve stay spent");
+        }
+    }
+
+    #[test]
     fn blend_steps_past_the_limit_are_left_out_with_a_warning() {
         let file = blends();
         // Each of the 5 steps of one blend counts 5: itself, and the subpath and the segment of each
@@ -2168,12 +2593,18 @@ mod tests {
         let compound = |lens: [usize; 2]| Item::Compound(Path { subpaths: lens.map(line).to_vec(), ..plain.clone() });
         let stops = vec![Stop { offset: 0.0, color: black }; 40];
         let shaded = Path { fill: Fill::Radial { cx: 0.5, cy: 0.5, stops }, ..plain.clone() };
-        let dashed = Path { stroke: Some(Stroke { color: black, width: 1.0, dash: vec![1.0; 20] }), ..plain.clone() };
+        let stroked = |dash: Vec<f64>, heads: [Option<usize>; 2]| {
+            let [start_arrow, end_arrow] = heads.map(|head| head.map(|n| Arc::new(Arrowhead { outline: line(n) })));
+            Path { stroke: Some(Stroke { color: black, width: 1.0, dash, start_arrow, end_arrow }), ..plain.clone() }
+        };
+        let dashed = stroked(vec![1.0; 20], [None, None]);
+        let arrowed = stroked(vec![], [Some(30), Some(7)]);
         let clip = |clip: &Path| Item::ClipGroup { clip: clip.clone(), children: vec![Item::Path(plain.clone())] };
         for (case, a, b, size) in [
             ("stops", clip(&shaded), clip(&plain), 50),
             ("shaded", Item::Path(shaded), long(1), 45),
             ("dashed", Item::Path(dashed), long(1), 25),
+            ("arrowheads", Item::Path(arrowed), long(1), 42),
             // 2000 segments are added to the shorter path of 1000.
             ("unequal", long(1000), long(3000), 1 + 1001 + 3001 + 2000),
             // 527 starts of 1000 segments, then 558 starts of 3000 beside the 2000 segments added.
@@ -2241,6 +2672,48 @@ mod tests {
     }
 
     #[test]
+    fn a_perspective_envelope_turns_with_its_group_and_warns_about_what_it_does_not_draw() {
+        let node = |a| Node3 { a, cin: a, cout: a };
+        let square = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]].map(node);
+        let corners = [[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]];
+        let envelope = |style, corners, plain| Rec::Perspective(PerspectiveRec { style, art: 5, corners, plain });
+        let file = RawFile {
+            version: 10,
+            block_id: 0,
+            props_id: 0,
+            fallback: None,
+            names: vec!["MName".into()],
+            recs: vec![
+                Rec::Str("stroke".into()),
+                Rec::Color(ColorRec::Rgb(0., 0., 0.)),
+                Rec::Stroke(StrokeRec { color: 2, dashes: 0, width: 1.0, arrows: [0, 0], patterned: false, postscript: false }),
+                Rec::Pairs { parent: 0, pairs: vec![(1, 3)] },
+                Rec::Path { style: 0, closed: true, even_odd: false, nodes: square.to_vec() },
+                envelope(0, Some(corners), true),
+                envelope(4, Some(corners), false),
+                envelope(0, None, true),
+            ],
+        };
+        // A quarter turn, twice as large, and moved.
+        let matrix = [0.0, -2.0, 30.0, 2.0, 0.0, 40.0];
+        let bent = "perspective envelopes with bent sides were drawn from their four corners";
+        let painted = "the fill or stroke of a perspective envelope was left out";
+        let unused = "art was drawn without its perspective, because its envelope could not be used";
+        for (id, wanted, notes) in [(6, corners, vec![]), (7, corners, vec![bent, painted]), (8, square.map(|n| n.a), vec![unused])] {
+            let mut builder = Builder::new(&file, &Limits::default());
+            let items = builder.one(id, matrix).expect("a square");
+            let [Item::Path(path)] = items.as_slice() else { panic!("{id}: {items:?}") };
+            let sub = &path.subpaths[0];
+            let found = [sub.start, sub.cubics[0][2], sub.cubics[1][2], sub.cubics[2][2]];
+            for (found, wanted) in found.iter().zip(wanted) {
+                let wanted = apply(matrix, wanted);
+                assert!((found[0] - wanted[0]).hypot(found[1] - wanted[1]) < 1e-6, "{id}: {found:?} {wanted:?}");
+            }
+            assert_eq!(builder.notes.keys().collect::<Vec<_>>(), notes, "{id}");
+        }
+    }
+
+    #[test]
     fn custom_strokes_use_the_same_width_rules_as_basic_strokes() {
         for width in [-2.0, 3.0, f64::NAN] {
             let file = RawFile {
@@ -2252,7 +2725,7 @@ mod tests {
                 recs: vec![
                     Rec::Color(ColorRec::Rgb(0., 0., 0.)),
                     Rec::Fill(FillRec::Custom { color: 1, width: Some(width) }),
-                    Rec::Stroke(StrokeRec { color: 1, dashes: 0, width, arrows: false, patterned: false, postscript: false }),
+                    Rec::Stroke(StrokeRec { color: 1, dashes: 0, width, arrows: [0, 0], patterned: false, postscript: false }),
                 ],
             };
             let mut builder = Builder::new(&file, &Limits::default());
@@ -2261,6 +2734,108 @@ mod tests {
             assert_eq!(custom, builder.stroke_of(3).unwrap());
         }
     }
+
+    /// Record 1 is a three-sided arrowhead, and record 2 a stroke with `arrows` at its ends.
+    fn arrow_file(arrows: [u32; 2]) -> RawFile {
+        let nodes = [[-0.25, 0.5], [1.0, 0.0], [-0.25, -0.5]].map(|a| Node3 { a, cin: a, cout: a }).to_vec();
+        RawFile {
+            version: 9,
+            block_id: 0,
+            props_id: 0,
+            fallback: None,
+            names: vec![],
+            recs: vec![
+                Rec::Arrow(ArrowRec { nodes: Some(nodes), kind: 5 }),
+                Rec::Stroke(StrokeRec { color: 0, dashes: 0, width: 1.0, arrows, patterned: false, postscript: false }),
+            ],
+        }
+    }
+
+    fn line(closed: bool) -> Subpath {
+        Subpath { start: [0.0, 0.0], cubics: vec![line_to([10.0, 0.0])], closed }
+    }
+
+    #[test]
+    fn arrowheads_past_the_segment_limit_are_left_off() {
+        let file = arrow_file([1, 1]);
+        for (max_geometry, shown) in [(6, [true, true]), (5, [true, false]), (2, [false, false])] {
+            let mut builder = Builder::new(&file, &Limits { max_geometry, ..Limits::default() });
+            let heads = builder.arrowheads(2, &[line(false)]);
+            assert_eq!(heads.map(|head| head.is_some()), shown, "{max_geometry}");
+            let lost = shown.iter().filter(|shown| !**shown).count();
+            assert_eq!(builder.notes.get("arrowheads past the safety limit were left off").copied().unwrap_or(0), lost, "{max_geometry}");
+            assert_eq!(builder.geometry, max_geometry, "the paths keep their own limit");
+        }
+    }
+
+    /// Each step of a blend counts the arrowheads of its strokes, so a stroke must not hold one that the
+    /// document has no room for.
+    #[test]
+    fn strokes_hold_only_arrowheads_that_a_document_has_room_for() {
+        let corners = |tip: f64, back: f64, side: f64| vec![[back, side], [tip, 0.0], [back, -side]];
+        let many = |n: usize| [[0.0, 0.25], [1.0, 0.0]].into_iter().cycle().take(n).collect::<Vec<_>>();
+        // One unit is four line widths, and an arrowhead has room for 64 from its tip.
+        for (what, art, fits) in [
+            ("ahead", corners(15.75, 0.0, 0.5), true),
+            ("too far ahead", corners(16.25, 1.0, 0.5), false),
+            ("behind", corners(-1.0, -15.75, 0.5), true),
+            ("too far behind", corners(-1.0, -16.25, 0.5), false),
+            ("too long", corners(8.0, -8.25, 0.5), false),
+            ("wide", corners(1.0, 0.0, 15.75), true),
+            ("too wide", corners(1.0, 0.0, 16.25), false),
+            ("many points", many(4096), true),
+            ("too many points", many(4097), false),
+        ] {
+            let nodes = art.into_iter().map(|a| Node3 { a, cin: a, cout: a }).collect();
+            let mut file = arrow_file([0, 1]);
+            file.recs[0] = Rec::Arrow(ArrowRec { nodes: Some(nodes), kind: 5 });
+            let mut builder = Builder::new(&file, &Limits::default());
+            let heads = builder.arrowheads(2, &[line(false)]);
+            assert_eq!(heads.map(|head| head.is_some()), [false, fits], "{what}");
+            let lost = builder.notes.get("arrowheads that are too large or have too many points were left off");
+            assert_eq!(lost.copied().unwrap_or(0), usize::from(!fits), "{what}");
+        }
+    }
+
+    #[test]
+    fn an_arrowhead_id_without_art_leaves_that_end_plain_with_a_warning() {
+        for missing in [2, 9] {
+            let file = arrow_file([missing, 1]);
+            let mut builder = Builder::new(&file, &Limits::default());
+            let heads = builder.arrowheads(2, &[line(false)]);
+            assert_eq!(heads.map(|head| head.is_some()), [false, true], "record {missing}");
+            assert_eq!(builder.notes.get("arrowheads whose art could not be read were left off"), Some(&1), "record {missing}");
+        }
+    }
+
+    #[test]
+    fn a_line_without_a_width_keeps_its_arrowheads_for_the_steps_of_a_blend() {
+        let mut file = arrow_file([1, 1]);
+        if let Some(Rec::Stroke(stroke)) = file.recs.last_mut() {
+            stroke.width = 0.0;
+        }
+        let mut builder = Builder::new(&file, &Limits::default());
+        assert_eq!(builder.arrowheads(2, &[line(false)]).map(|head| head.is_some()), [true, true]);
+    }
+
+    #[test]
+    fn a_compound_path_has_arrowheads_at_its_outer_ends_only() {
+        let file = arrow_file([1, 1]);
+        let dot = Subpath { cubics: vec![], ..line(false) };
+        for (subpaths, shown, warns) in [
+            (vec![line(false), line(false)], [true, true], true),
+            (vec![line(true), line(false)], [false, true], true),
+            (vec![line(false), line(true)], [true, false], true),
+            (vec![line(true), line(true)], [false, false], false),
+            (vec![dot.clone(), line(false), dot], [true, true], false),
+        ] {
+            let mut builder = Builder::new(&file, &Limits::default());
+            let heads = builder.arrowheads(2, &subpaths);
+            assert_eq!(heads.map(|head| head.is_some()), shown, "{subpaths:?}");
+            assert_eq!(builder.notes.keys().any(|note| note.starts_with("a compound path has arrowheads only")), warns, "{subpaths:?}");
+        }
+    }
+
     #[test]
     fn shared_font_keeps_each_character_styles_overrides() {
         let reference = |id, num| Prop { kind: 2, id, num };
@@ -2647,6 +3222,183 @@ mod tests {
             assert_eq!(t.y, 50.0 + t.runs[0].size, "{what}");
             assert!(builder.notes.contains_key("text whose path could not be read was placed at the top left of the first page"), "{what}");
         }
+    }
+
+    #[test]
+    fn an_envelope_warns_when_it_loses_art_and_leaves_page_text_in_its_corner() {
+        let corners = Some([[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]]);
+        let envelope = |art, corners| Rec::Perspective(PerspectiveRec { style: 0, art, corners, plain: true });
+        let group = |elements| Rec::Group { style: 0, elements, xform: 0, clip: false };
+        let mut file = path_text_file(line_through(&[], false));
+        // A square with text that lost its path (9), or with a movie (13).
+        file.recs.extend([
+            Rec::Text(on_line(vec![])),
+            line_through(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], true),
+            Rec::Movie,
+            Rec::List { ids: vec![5, 6] },
+            group(8),
+            envelope(9, corners),
+            envelope(10, corners),
+            envelope(9, None),
+            Rec::List { ids: vec![6, 7] },
+            group(13),
+            envelope(14, corners),
+            envelope(6, corners),
+        ]);
+        let fitted = "perspective envelopes were fitted without art that was left out or text without a size, so the art can be too large";
+        for (id, text, warns) in [(10, true, true), (11, true, true), (12, true, false), (15, false, true), (16, false, false)] {
+            let mut builder = Builder::new(&file, &Limits::default());
+            builder.corner = Some([300.0, 50.0]);
+            let mut items = builder.one(id, [1.0, 0.0, 7.0, 0.0, -1.0, 500.0]).unwrap();
+            if text {
+                let Some(Item::Text(t)) = items.pop() else { panic!("{id}: {items:?}") };
+                assert_eq!(([t.x, t.y], t.axes), ([300.0, 50.0 + t.runs[0].size], [1.0, 0.0, 0.0, 1.0]), "{id}");
+            }
+            assert!(matches!(items.as_slice(), [Item::Group(_) | Item::Path(_)]), "{id}: {items:?}");
+            assert_eq!(builder.notes.contains_key(fitted), warns, "{id}: {:?}", builder.notes);
+        }
+    }
+
+    #[test]
+    fn text_of_a_fill_or_mask_that_is_not_drawn_does_not_reach_the_page() {
+        let corners = Some([[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]]);
+        let envelope = |art| Rec::Perspective(PerspectiveRec { style: 0, art, corners, plain: true });
+        let square = |style| {
+            let nodes = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]].map(|a| Node3 { a, cin: a, cout: a }).to_vec();
+            Rec::Path { style, closed: true, even_odd: false, nodes }
+        };
+        let mut file = path_text_file(Rec::Str("contents".into()));
+        file.names[0] = "MName".into();
+        // Record 5 is text that lost its path. It is the fill of the square 7, the mask of the group
+        // 11, and a part of the blend that is the mask of the group 15.
+        file.recs.extend([
+            Rec::Text(on_line(vec![])),
+            Rec::Pairs { parent: 0, pairs: vec![(1, 5)] },
+            square(6),
+            envelope(7),
+            square(0),
+            Rec::List { ids: vec![5, 9] },
+            Rec::Group { style: 0, elements: 10, xform: 0, clip: true },
+            envelope(11),
+            Rec::Blend { lists: [10, 0, 0], steps: Some(3) },
+            Rec::List { ids: vec![13, 9] },
+            Rec::Group { style: 0, elements: 14, xform: 0, clip: true },
+            envelope(15),
+        ]);
+        let mask = "a clipping mask could not be imported";
+        for (id, warning) in [(8, "content fills were left unfilled"), (12, mask), (16, mask)] {
+            let mut builder = Builder::new(&file, &Limits::default());
+            let items = builder.one(id, IDENTITY).unwrap();
+            assert!(matches!(items.as_slice(), [Item::Path(_) | Item::Group(_)]), "{id}: {items:?}");
+            assert!(builder.notes.contains_key(warning), "{id}: {:?}", builder.notes);
+            assert!(!builder.notes.contains_key(PATHLESS_TEXT), "{id}: {:?}", builder.notes);
+        }
+    }
+
+    /// A mask that holds text is not drawn, so nothing is said about where its text went.
+    #[test]
+    fn text_in_a_mask_has_no_warning_of_its_own() {
+        let corners = Some([[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]]);
+        let left = Prop { kind: 0, id: 0x134C, num: 30 << 16 };
+        for (what, props, note) in [
+            ("no path", vec![], PATHLESS_TEXT),
+            ("a stored frame", vec![left], "text whose path could not be read was placed at its stored frame"),
+            ("a path", vec![line_id(1)], "text on a path with more than one line was joined into one line"),
+        ] {
+            let mut file = path_text_file(line_through(&[[0.0, 0.0], [90.0, 0.0]], false));
+            file.recs[3] = Rec::Story { paras: vec![3, 3] };
+            // The mask of the group 10 is the text 5, and that of the group 12 is the envelope 8,
+            // which holds the text and the square 6.
+            file.recs.extend([
+                Rec::Text(on_line(props)),
+                line_through(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], true),
+                Rec::Group { style: 0, elements: 13, xform: 0, clip: false },
+                Rec::Perspective(PerspectiveRec { style: 0, art: 7, corners, plain: true }),
+                Rec::List { ids: vec![5, 6] },
+                Rec::Group { style: 0, elements: 9, xform: 0, clip: true },
+                Rec::List { ids: vec![8, 6] },
+                Rec::Group { style: 0, elements: 11, xform: 0, clip: true },
+                Rec::List { ids: vec![5, 6] },
+            ]);
+            for (id, masked) in [(5, false), (8, false), (10, true), (12, true)] {
+                let mut builder = Builder::new(&file, &Limits::default());
+                let items = builder.one(id, IDENTITY).unwrap();
+                assert_eq!(builder.notes.contains_key(note), !masked, "{what}, {id}: {:?}", builder.notes);
+                if masked {
+                    assert!(matches!(items.as_slice(), [Item::Group(kids)] if matches!(kids.as_slice(), [Item::Path(_)])), "{what}, {id}: {items:?}");
+                    assert!(builder.notes.contains_key("a clipping mask could not be imported"), "{what}, {id}: {:?}", builder.notes);
+                    assert!(!builder.notes.keys().any(|note| note.starts_with("text ")), "{what}, {id}: {:?}", builder.notes);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_moved_out_of_a_blend_in_an_envelope_appears_once() {
+        let corners = Some([[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]]);
+        let mut file = path_text_file(line_through(&[], false));
+        // The list that repeats the paths of the first object names the text as well.
+        file.recs.extend([
+            Rec::Text(on_line(vec![])),
+            line_through(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], true),
+            Rec::List { ids: vec![5, 6] },
+            Rec::List { ids: vec![5] },
+            Rec::List { ids: vec![6] },
+            Rec::Blend { lists: [7, 8, 9], steps: Some(3) },
+            Rec::Perspective(PerspectiveRec { style: 0, art: 10, corners, plain: true }),
+        ]);
+        for id in [10, 11] {
+            let items = Builder::new(&file, &Limits::default()).one(id, IDENTITY).unwrap();
+            assert_eq!(items.len(), 2, "{id}: {items:?}");
+            assert_eq!(items.iter().filter(|item| matches!(item, Item::Text(_))).count(), 1, "{id}: {items:?}");
+        }
+    }
+
+    #[test]
+    fn a_blend_of_two_envelopes_keeps_its_steps_only_without_cut_curves() {
+        let node = |a: [f64; 2], cout: [f64; 2]| Node3 { a, cin: a, cout };
+        for (out, live) in [([0.0, 0.0], true), ([0.0, 10.0], false)] {
+            let nodes = vec![node([0.0, 0.0], out), node([10.0, 0.0], [10.0, 0.0]), node([10.0, 10.0], [10.0, 10.0])];
+            let envelope = |right: f64| {
+                let corners = Some([[0.0, 0.0], [right, 20.0], [right, 70.0], [0.0, 90.0]]);
+                Rec::Perspective(PerspectiveRec { style: 0, art: 1, corners, plain: true })
+            };
+            let recs = vec![
+                Rec::Path { style: 0, closed: false, even_odd: false, nodes },
+                envelope(100.0),
+                envelope(30.0),
+                Rec::List { ids: vec![2, 3] },
+                Rec::Blend { lists: [4, 0, 0], steps: Some(3) },
+            ];
+            let file = RawFile { version: 10, block_id: 0, props_id: 0, fallback: None, names: vec![], recs };
+            let mut builder = Builder::new(&file, &Limits::default());
+            let items = builder.one(5, IDENTITY).unwrap();
+            assert_eq!(matches!(items.as_slice(), [Item::Blend { steps: 3, .. }]), live, "{items:?}");
+            assert_eq!(builder.notes.contains_key("blends were drawn without their steps"), !live);
+        }
+    }
+
+    #[test]
+    fn envelopes_spend_their_own_allowances() {
+        let node = |a: [f64; 2], out: [f64; 2]| Node3 { a, cin: a, cout: out };
+        let curve = vec![node([0.0, 0.0], [0.0, 10.0]), node([10.0, 0.0], [10.0, 0.0]), node([10.0, 10.0], [10.0, 10.0])];
+        let corners = Some([[0.0, 0.0], [100.0, 20.0], [100.0, 70.0], [0.0, 90.0]]);
+        // Record 1 is the art, and each envelope after it holds the record before it.
+        let mut recs = vec![Rec::Path { style: 0, closed: true, even_odd: false, nodes: curve }];
+        recs.extend((1..=40).map(|art| Rec::Perspective(PerspectiveRec { style: 0, art, corners, plain: true })));
+        let file = RawFile { version: 10, block_id: 0, props_id: 0, fallback: None, names: vec![], recs };
+        let limits = Limits { max_geometry: 1000, max_items: 50, ..Limits::default() };
+        let mut builder = Builder::new(&file, &limits);
+        let items = builder.one(2, IDENTITY).unwrap();
+        let [Item::Path(path)] = items.as_slice() else { panic!("{items:?}") };
+        assert!(path.subpaths[0].cubics.len() > 3, "the curve was halved");
+        assert_eq!(builder.geometry, 1000 - 3, "added pieces leave the segments of other paths alone");
+
+        // Forty envelopes would project the path forty times.
+        let limits = Limits { max_geometry: 3, max_items: 50, ..Limits::default() };
+        let mut builder = Builder::new(&file, &limits);
+        assert!(builder.one(41, IDENTITY).unwrap().is_empty());
+        assert!(builder.notes.contains_key("art in nested perspective envelopes past the safety limit was left out"), "{:?}", builder.notes);
     }
 
     #[test]

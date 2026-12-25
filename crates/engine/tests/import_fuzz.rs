@@ -838,7 +838,20 @@ proptest! {
     }
 
     #[test]
-    fn freehand_path_text_renders_and_exports(text in "\\PC{0,12}", version in 9u8..=11) {
+    fn freehand_mutated_perspective_renders_and_exports(edits in prop::collection::vec((0usize..4000, any::<u8>()), 0..16)) {
+        // Version 8 stores its records uncompressed, so an edit changes a record.
+        let mut bytes = vectorcraft_freehand::synth::perspective_envelope(8);
+        let n = bytes.len().max(1);
+        for (at, b) in edits {
+            if let Some(slot) = bytes.get_mut(at % n) {
+                *slot = b;
+            }
+        }
+        prop_assert_ne!(freehand_artboards("FreeHand mutated perspective", &bytes)?, Some(0));
+    }
+
+    #[test]
+    fn freehand_path_text_renders_and_exports(text in "\\PC{0,12}", version in 8u8..=11) {
         let bytes = vectorcraft_freehand::synth::text_on_path(&text, version);
         prop_assert_eq!(freehand_artboards("FreeHand text on a path", &bytes)?, Some(1));
         // The text itself opens as one line of type on a path, or as nothing when it is empty.
@@ -854,6 +867,20 @@ proptest! {
         let pdf = vectorcraft_engine::export_pdf(&doc, &vectorcraft_pdf::PdfOptions::default());
         prop_assert!(pdf.is_ok(), "{:?}", pdf.err());
         prop_assert_eq!(lines, if text.is_empty() { vec![] } else { vec![text] });
+    }
+
+    // Arrowhead art of any kind and size, some of it past the limits of an arrowhead.
+    #[test]
+    fn freehand_arrowheads_render_and_export(
+        kind in 0u16..8,
+        art in prop::collection::vec([-300.0f64..300.0, -300.0f64..300.0], 0..8),
+        shrink in any::<bool>(),
+        version in 8u8..=11,
+    ) {
+        let scale = if shrink { 0.005 } else { 1.0 };
+        let art: Vec<[f64; 2]> = art.iter().map(|p| p.map(|v| v * scale)).collect();
+        let bytes = vectorcraft_freehand::synth::arrow_lines(kind, &art, version);
+        prop_assert_eq!(freehand_artboards("FreeHand arrowheads", &bytes)?, Some(1));
     }
 
     // Whatever the placed file holds, the drawing around it opens.
@@ -9876,6 +9903,22 @@ fn live_graph_text(rows: &str, cols: &str) -> String {
     )
 }
 
+/// [`live_graph_text`] as a pie graph with its legend in its wedge, a whole circle.
+fn live_pie_text() -> String {
+    live_graph_text("2", "2").replace("%_5 0 0 14", "%_8 0 0 15").replace(
+        "20 10 m\n20 50 L\n40 50 L\n40 10 L\n",
+        "60 50 m\n60 80 L\n76.57 80 90 66.57 90 50 C\n90 33.43 76.57 20 60 20 C\n43.43 20 30 33.43 30 50 C\n30 66.57 43.43 80 60 80 C\n60 50 L\n",
+    )
+}
+
+/// [`live_graph_text`] as a scatter graph of one point: a y column and an x column.
+fn live_scatter_text() -> String {
+    live_graph_text("2", "3")
+        .replace("%_5 0 0 14", "%_9 0 0 14")
+        .replace("%_0 13", "%_0 14")
+        .replace("(East) Gc (Q1) Gc 5", "(East) Gc () Gc (Q1) Gc 5 4")
+}
+
 proptest! {
     #![proptest_config(config())]
 
@@ -9891,6 +9934,294 @@ proptest! {
         let mut paths = 0;
         doc.walk(|n| paths += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. })));
         prop_assert_eq!(paths, 2, "{:?}", notes);
+    }
+
+    /// A `.ai` pie or scatter graph that reads whole, then cut or damaged, with any numbers for its
+    /// wedge's center, its table's size and its series' column, never panics and opens as one graph at most.
+    #[test]
+    fn ai_live_pie_and_scatter_graphs_never_panic(cut in 0usize..800, edits in prop::collection::vec((0usize..800, prop::sample::select(vec!['0', '9', '-', '.', ' ', '\n', '(', ')', '%', '_', 'G', 'C', 'L', 'm', 'o', 's', 'S', 'u', 'U'])), 0..12), numbers in prop::array::uniform4(arb_num())) {
+        let [x, y, cols, column] = &numbers;
+        let (pie, scatter) = (live_pie_text(), live_scatter_text());
+        let hostile = [
+            pie.replace("60 50 m", &format!("{x} {y} m")).replace("60 50 L", &format!("{x} {y} L")),
+            pie.replace("Gc 5 Gc", &format!("Gc {x} Gc")),
+            scatter.replace("%_2 3 1 1 Gz", &format!("%_2 {cols} 1 1 Gz")),
+            scatter.replace("%_2 1 0 0 Go", &format!("%_2 {column} 0 0 Go")),
+        ];
+        for text in [mutate_text(&pie, cut, &edits), mutate_text(&scatter, cut, &edits)].into_iter().chain(hostile) {
+            let mut live = 0;
+            survive("pie or scatter .ai graph", || {
+                let doc = vectorcraft_eps::layered_ai(&ai_private(&text), Document::new(100.0, 100.0), vec![], false, true, 1.0).unwrap().0;
+                doc.walk(|n| live += usize::from(n.extras().graph.is_some()));
+                Some(doc)
+            })?;
+            prop_assert!(live <= 1, "{live} live graphs from a file of one");
+        }
+    }
+}
+
+/// The setup's definition of the design `(Bar)` that [`designed_graph_text`] draws, on the tile
+/// `0 0 20 20`.
+const GRAPH_DESIGN: &str = "%AI3_BeginPattern: (Bar)\n(Bar) 0 0 20 20 [\n(0 O 0 R 0 0 0 1 k) @\n(2 2 m 2 18 L 18 18 L 18 2 L f) &\n\
+    (0 O 0 R 0 0 0 1 K) @\n(1 w 10 18 m 10 30 L S) &\n] E\n%AI3_EndPattern\n";
+
+/// [`live_graph_text`] with its series drawn as a copy of the design [`GRAPH_DESIGN`], repeated.
+fn designed_graph_text() -> String {
+    live_graph_text("2", "2")
+        .replace("Gc 5 Gc GC\n", "Gc 5 Gc GC\n%_2 Gt\n%_0 Gl\n%_(Bar) 8 16 0 GD\n%_2 Ge\n%_2 2 Gx\n%_GX\n%_GT\n")
+        .replace("u\n0 0 0 1 k\n20 10 m\n20 50 L\n40 50 L\n40 10 L\nf\nU\n", "u\nu\n0 0 0 1 k\n20 10 m\n20 50 L\n40 50 L\n40 10 L\nf\nU\nU\n")
+}
+
+/// [`ai_private`] with `setup` in the setup of its editing data.
+fn ai_private_with(setup: &str, layer_art: &str) -> Vec<u8> {
+    use vectorcraft_testkit::ai;
+    let data = ai::editing_data(4000.0, 200.0, &format!("{setup}{}", ai::layer("L", layer_art)));
+    [b"%AI24_ZStandard_Data".as_slice(), &zstd(&data)].concat()
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// A `.ai` graph drawn with a graph design, then its definition or its records cut or damaged, with
+    /// any numbers for the tile, the value a copy stands for, the design's type and the customization's
+    /// column and target, never panics and opens as one graph with one design at most.
+    #[test]
+    fn ai_graph_designs_never_panic(cut in 0usize..900, edits in prop::collection::vec((0usize..900, prop::sample::select(vec!['0', '9', '-', '.', ' ', '\n', '(', ')', '[', ']', '@', '&', '%', '_', 'G', 'D', 'X', 'E', 'e', 't', 'T', 'u', 'U'])), 0..12), numbers in prop::array::uniform4(arb_num())) {
+        let [a, b, c, d] = &numbers;
+        let graph = designed_graph_text();
+        for (setup, text) in [
+            (mutate_text(GRAPH_DESIGN, cut, &edits), graph.clone()),
+            (GRAPH_DESIGN.to_string(), mutate_text(&graph, cut, &edits)),
+            (GRAPH_DESIGN.replace("(Bar) 0 0 20 20 [", &format!("(Bar) {a} {b} {c} {d} [")), graph.clone()),
+            (GRAPH_DESIGN.to_string(), graph.replace("%_2 Ge", &format!("%_{a} Ge")).replace("Gc 5 Gc", &format!("Gc {b} Gc"))),
+            (GRAPH_DESIGN.to_string(), graph.replace("%_0 Gl", &format!("%_{a} Gl")).replace("8 16 0 GD", &format!("{b} {c} 0 GD")).replace("%_2 2 Gx", &format!("%_{d} 2 Gx"))),
+        ] {
+            let (mut live, mut designs) = (0, 0);
+            survive(".ai graph design", || {
+                let doc = vectorcraft_eps::layered_ai(&ai_private_with(&setup, &text), Document::new(100.0, 100.0), vec![], false, true, 1.0).unwrap().0;
+                doc.walk(|n| live += usize::from(n.extras().graph.is_some()));
+                designs = doc.graph_designs.len();
+                Some(doc)
+            })?;
+            prop_assert!(live <= 1 && designs <= live, "{live} live graphs and {designs} designs from a file of one");
+        }
+    }
+}
+
+/// The graph the fuzz test above starts from reads whole, with its design.
+#[test]
+fn the_fuzzed_graph_with_a_design_is_live() {
+    let data = ai_private_with(GRAPH_DESIGN, &designed_graph_text());
+    let (doc, notes, read) = vectorcraft_eps::layered_ai(&data, Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap();
+    assert!(read, "{notes:?}");
+    let mut used = vec![];
+    doc.walk(|n| used.extend(n.extras().graph.iter().flat_map(|g| g.series_columns.iter().flatten().map(|c| (c.design.clone(), c.each)))));
+    assert_eq!(used, [("Bar".to_string(), 2.0)], "{notes:?}");
+    assert_eq!(doc.graph_designs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Bar"]);
+}
+
+/// [`live_graph_text`] with a second series, a line on the right axis, and painted axis lines.
+fn customized_graph_text() -> String {
+    live_graph_text("2", "3")
+        .replace(
+            "(East) Gc (Q1) Gc 5 Gc GC\n",
+            "(East) Gc (West) Gc (Q1) Gc 5 3 Gc GC\n%_2 Gt\n%_1 Gl\n%_7 0 0 14 0 1 0 0 6 45 Gy\n%_2 1 Gx\n%_GX\n\
+             %_0 0 0 1 K\n%_1 w\n%_0 1 0 1 0 Gf\n%_1 Gp\n%_2 Gi\n%_17 0 Gx\n%_GX\n%_GT\n",
+        )
+        .replace("%_2 1 0 0 Go\n", "%_2 1 0 0 Go\nu\n0 0 0 1 K\n50 10 m\n70 50 L\nS\nU\n%_2 2 0 4 Go\n")
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// A `.ai` graph with a series of another type and axis and painted axis lines, then its records cut or
+    /// damaged, with any numbers for the customizations' column, axis, targets and parts and for the series'
+    /// style, never panics, opens as one graph at most and keeps its three drawn paths.
+    #[test]
+    fn ai_customized_graphs_never_panic(cut in 0usize..1200, edits in prop::collection::vec((0usize..1200, prop::sample::select(vec!['0', '9', '-', '.', ' ', '\n', '(', ')', '%', '_', 'G', 'K', 'X', 'x', 'y', 'l', 'p', 't', 'T', 'u', 'U'])), 0..12), numbers in prop::array::uniform4(arb_num())) {
+        let [a, b, c, d] = &numbers;
+        let graph = customized_graph_text();
+        let damaged = mutate_text(&graph, cut, &edits);
+        let hostile = [
+            graph.replace("%_1 Gl", &format!("%_{a} Gl")).replace("%_2 1 Gx", &format!("%_{b} 1 Gx")),
+            graph.replace("%_7 0 0 14 0 1 0 0 6 45 Gy", &format!("%_{a} 0 0 14 0 {b} 1 0 {c} {d} Gy")),
+            graph.replace("%_1 Gp", &format!("%_{a} Gp")).replace("%_2 Gi", &format!("%_{b} Gi")).replace("%_17 0 Gx", &format!("%_{c} {d} Gx")),
+            graph.replace("%_1 w", &format!("%_{a} w")).replace("%_2 2 0 4 Go", &format!("%_2 {b} {c} {d} Go")),
+        ];
+        for (whole, text) in std::iter::once((false, damaged)).chain(hostile.into_iter().map(|t| (true, t))) {
+            let (mut live, mut paths) = (0, 0);
+            survive("customized .ai graph", || {
+                let doc = vectorcraft_eps::layered_ai(&ai_private(&text), Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap().0;
+                doc.walk(|n| {
+                    live += usize::from(n.extras().graph.is_some());
+                    paths += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. }));
+                });
+                Some(doc)
+            })?;
+            prop_assert!(live <= 1, "{live} live graphs from a file of one");
+            prop_assert!(!whole || paths == 3, "{paths} paths: {text}");
+        }
+    }
+}
+
+/// The graph the fuzz test above starts from reads whole, with its series' types and axes and the paint of
+/// its axis lines.
+#[test]
+fn the_fuzzed_graph_with_customizations_is_live() {
+    let data = ai_private(&customized_graph_text());
+    let (doc, notes, read) = vectorcraft_eps::layered_ai(&data, Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap();
+    assert!(read, "{notes:?}");
+    let mut graphs = vec![];
+    doc.walk(|n| graphs.extend(n.extras().graph.as_deref().cloned()));
+    assert_eq!(graphs.len(), 1, "{notes:?}");
+    let g = &graphs[0];
+    assert_eq!([g.series_kind(0).id(), g.series_kind(1).id()], ["column", "line"]);
+    assert_eq!((g.right_series.as_slice(), g.label_styles.axis_rows.is_some()), (&[1][..], true));
+}
+
+/// [`live_graph_text`] with every series on the right axis, `useBothAxis` 1, set values on both value axes, and
+/// both of them drawn.
+fn right_axis_graph_text() -> String {
+    live_graph_text("2", "2")
+        .replace("0 6 44 Gy", "0 6 45 Gy")
+        .replace("%_10 2 0 0 90 80 0 Gd", "%_10 2 0 1 90 80 0 Gd")
+        .replace("%_2 () Ga\n%_0 14 0 0 0", "%_2 () Ga\n%_1 14 0 10 5")
+        .replace("%_4 () Ga\n%_0 14 0 0 0", "%_4 () Ga\n%_1 14 0 8 2")
+        .replace("%_2 1 0 0 Go", "%_2 1 0 4 Go")
+        .replace("110 10 L\nS\n", "110 10 L\n110 90 L\nS\n")
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// A `.ai` graph with its value axis on the right or on both sides, cut or damaged, or with any numbers for
+    /// `whichAxis`, `useBothAxis`, the axes' values and the tag's axis, never panics, opens as one graph at
+    /// most, whose set values are finite with 100 divisions at most, and keeps its two drawn paths.
+    #[test]
+    fn ai_right_axis_graphs_never_panic(cut in 0usize..800, edits in prop::collection::vec((0usize..800, prop::sample::select(vec!['0', '1', '4', '5', '9', '-', '.', ' ', '\n', '(', ')', '%', '_', 'G', 'a', 'A', 'd', 'y', 'o', 'u', 'U'])), 0..12), numbers in prop::array::uniform4(arb_num())) {
+        let [a, b, c, d] = &numbers;
+        let graph = right_axis_graph_text();
+        let hostile = [
+            graph.replace("0 6 45 Gy", &format!("0 6 {a} Gy")).replace("%_10 2 0 1 ", &format!("%_10 2 0 {b} ")),
+            graph.replace("%_1 14 0 8 2", &format!("%_1 14 {a} {b} {c}")).replace("%_2 1 0 4 Go", &format!("%_2 1 0 {d} Go")),
+            graph.replace("%_10 2 0 1 ", "%_10 2 0 0 ").replace("%_1 14 0 10 5", &format!("%_1 14 {a} {b} {c}")),
+        ];
+        for (whole, text) in std::iter::once((false, mutate_text(&graph, cut, &edits))).chain(hostile.into_iter().map(|t| (true, t))) {
+            let (mut graphs, mut paths) = (vec![], 0);
+            survive("right axis .ai graph", || {
+                let doc = vectorcraft_eps::layered_ai(&ai_private(&text), Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap().0;
+                doc.walk(|n| {
+                    graphs.extend(n.extras().graph.as_deref().cloned());
+                    paths += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. }));
+                });
+                Some(doc)
+            })?;
+            prop_assert!(graphs.len() <= 1, "{} live graphs from a file of one", graphs.len());
+            for g in &graphs {
+                prop_assert!(g.ticks <= 100 && g.right_ticks <= 100, "{} and {} divisions: {text}", g.ticks, g.right_ticks);
+                for v in [g.axis_min, g.axis_max, g.right_axis_min, g.right_axis_max].into_iter().flatten() {
+                    prop_assert!(v.is_finite(), "{v}: {text}");
+                }
+            }
+            prop_assert!(!whole || paths == 2, "{paths} paths: {text}");
+        }
+    }
+}
+
+/// The graph the fuzz test above starts from reads whole, with the right axis' values on both sides.
+#[test]
+fn the_fuzzed_graph_on_the_right_axis_is_live() {
+    let data = ai_private(&right_axis_graph_text());
+    let (doc, notes, read) = vectorcraft_eps::layered_ai(&data, Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap();
+    assert!(read, "{notes:?}");
+    let mut graphs = vec![];
+    doc.walk(|n| graphs.extend(n.extras().graph.as_deref().cloned()));
+    assert_eq!(graphs.len(), 1, "{notes:?}");
+    let g = &graphs[0];
+    assert_eq!((g.value_axis, g.separate_scales, g.right_series.as_slice()), (vectorcraft_doc::ValueAxisSide::Both, true, &[0][..]));
+    assert_eq!([(g.ticks, g.axis_max), (g.right_ticks, g.right_axis_max)], [(2, Some(10.0)), (4, Some(8.0))]);
+}
+
+/// [`live_graph_text`] with two value labels, a category's name and a series' name, and the customizations that
+/// give each kind of label a paint style and a character style.
+fn styled_labels_graph_text() -> String {
+    let label =
+        |x: f64, y: f64, text: &str, size: f64| format!("0 To\n1 0 0 1 {x} {y} 0 Tp\nTP\n0 Tr\n0 1 0 0 k\n/_Helvetica {size} Tf\n({text}) Tx\nTO\n");
+    let labels = [label(2.0, 10.0, "0", 7.0), label(2.0, 50.0, "5", 7.0), label(30.0, 2.0, "Q1", 8.0), label(120.0, 80.0, "East", 9.0)].concat();
+    live_graph_text("2", "2")
+        .replace(
+            " Gc GC\n",
+            " Gc GC\n%_2 Gt\n%_0 1 0 0 k\n%_1 0 1 0 0 Gf\n%_/_Helvetica 7 5 2 Tf\n%_0 0 Tl\n\
+             %_1 Gp\n%_2 Gi\n%_13 0 Gx\n%_GX\n%_10 Gp\n%_14 0 Gx\n%_GX\n%_5 Gv\n%_20 0 Gx\n%_GX\n%_15 0 Gx\n%_GX\n%_GT\n",
+        )
+        .replace("110 10 L\nS\n", &format!("110 10 L\nS\n{labels}"))
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// A `.ai` graph with customized labels, cut or damaged, or with any values for the customizations' part,
+    /// axis, target and value and for a label's size, place and color, never panics and opens as one graph at
+    /// most, whose label styles have sizes from 0.1 to 1,296 points. Values on its `%_` lines leave it its two
+    /// drawn paths. One in its drawn art can be an operator the reader doesn't know, which leaves the graph out.
+    #[test]
+    fn ai_graphs_with_label_styles_never_panic(cut in 0usize..1500, edits in prop::collection::vec((0usize..1500, prop::sample::select(vec!['0', '1', '5', '9', '-', '.', ' ', '\n', '(', ')', '%', '_', 'G', 'T', 'X', 'f', 'i', 'k', 'o', 'p', 'v', 'x'])), 0..12), numbers in prop::array::uniform4(arb_num())) {
+        let [a, b, c, d] = &numbers;
+        let graph = styled_labels_graph_text();
+        // Whether the drawn art is as written, and the text.
+        let hostile = [
+            (false, mutate_text(&graph, cut, &edits)),
+            (true, graph.replace("%_10 Gp", &format!("%_{a} Gp")).replace("%_2 Gi", &format!("%_{b} Gi")).replace("%_5 Gv", &format!("%_{c} Gv"))),
+            (true, graph.replace("%_14 0 Gx", &format!("%_{a} {b} Gx")).replace("%_15 0 Gx", &format!("%_{c} {d} Gx"))),
+            (false, graph.replace("Helvetica 8 Tf", &format!("Helvetica {a} Tf")).replace(" 30 2 0 Tp", &format!(" {b} {c} 0 Tp"))),
+            (false, graph.replace("0 1 0 0 k", &format!("{a} {b} {c} {d} k"))),
+        ];
+        for (whole, text) in hostile {
+            let (mut graphs, mut paths) = (vec![], 0);
+            survive(".ai graph with label styles", || {
+                let doc = vectorcraft_eps::layered_ai(&ai_private(&text), Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap().0;
+                doc.walk(|n| {
+                    graphs.extend(n.extras().graph.as_deref().cloned());
+                    paths += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. }));
+                });
+                Some(doc)
+            })?;
+            prop_assert!(graphs.len() <= 1, "{} live graphs from a file of one", graphs.len());
+            for g in &graphs {
+                let styles = &g.label_styles;
+                for st in [&styles.values, &styles.categories, &styles.legend].into_iter().flatten() {
+                    prop_assert!((0.1..=1296.0).contains(&st.size), "{}: {text}", st.size);
+                }
+            }
+            prop_assert!(!whole || paths == 2, "{paths} paths: {text}");
+        }
+    }
+}
+
+/// The graph the fuzz test above starts from reads whole, with a style for each kind of label.
+#[test]
+fn the_fuzzed_graph_with_label_styles_is_live() {
+    let data = ai_private(&styled_labels_graph_text());
+    let (doc, notes, read) = vectorcraft_eps::layered_ai(&data, Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap();
+    assert!(read, "{notes:?}");
+    let mut graphs = vec![];
+    doc.walk(|n| graphs.extend(n.extras().graph.as_deref().cloned()));
+    assert_eq!(graphs.len(), 1, "{notes:?}");
+    let styles = &graphs[0].label_styles;
+    assert_eq!([&styles.values, &styles.categories, &styles.legend].map(|st| st.as_ref().map(|st| st.size)), [Some(7.0), Some(8.0), Some(9.0)]);
+}
+
+/// The pie and scatter graphs the fuzz test above starts from read whole.
+#[test]
+fn the_fuzzed_pie_and_scatter_graphs_are_live() {
+    let pie = live_pie_text();
+    let scatter = live_scatter_text();
+    for (what, text) in [("pie", pie), ("scatter", scatter)] {
+        let (doc, notes, read) = vectorcraft_eps::layered_ai(&ai_private(&text), Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap();
+        assert!(read, "{what}: {notes:?}");
+        let mut kinds = vec![];
+        doc.walk(|n| kinds.extend(n.extras().graph.as_deref().map(|g| g.kind.id())));
+        assert_eq!(kinds, [what], "{notes:?}");
     }
 }
 

@@ -20,6 +20,18 @@ pub struct Tile {
     pub bounds: [f64; 4],
 }
 
+impl Tile {
+    /// Whether the tile placed by `xf` ([`Fill::Tile`]) is large enough to draw.
+    pub(crate) fn has_size(&self, xf: [f64; 6]) -> bool {
+        let [x0, y0, x1, y1] = self.bounds;
+        let (width, height) = (x1 - x0, y1 - y0);
+        let [a, b, c, d, ..] = xf;
+        let area = ((a * d - b * c) * width * height).abs();
+        let sides = (a * width).hypot(b * width) >= MIN_SIDE && (c * height).hypot(d * height) >= MIN_SIDE;
+        xf.iter().all(|v| v.is_finite()) && sides && area >= MIN_SIDE * MIN_SIDE
+    }
+}
+
 /// The tile a group makes, kept for every shape filled with it.
 pub(super) struct BuiltTile {
     tile: Option<Arc<Tile>>,
@@ -92,12 +104,17 @@ impl Builder<'_> {
         // The page's corner is no place in the art of a tile.
         let corner = self.corner.take();
         let cut_around = std::mem::replace(&mut self.cut_at, usize::MAX);
-        // A blend in the tile is not inside the blend of a shape filled with it.
-        let blends = self.blends;
+        // A tile is only a fill. Blends in it, objects it lacks and curves cut in its envelopes do not
+        // count for a blend or an envelope around a shape filled with it.
+        let before = (self.lost, self.blends, self.added);
+        let texts = self.page_text.len();
         let items = self.one(art, [1.0, 0.0, 0.0, 0.0, -1.0, 0.0]);
-        self.blends = blends;
+        (self.lost, self.blends, self.added) = before;
         self.mask_only = mask_only;
         self.corner = corner;
+        for _ in self.page_text.split_off(texts) {
+            self.note("text whose path could not be read was left out of a tile fill");
+        }
         let levels = self.deepest - base;
         self.deepest = self.deepest.max(around);
         let cut_at = self.cut_at;
@@ -125,16 +142,13 @@ fn placement(rec: &TileRec, tile: &Tile, matrix: Matrix) -> Option<[f64; 6]> {
     if !(sx > 0.0 && sy > 0.0) {
         return None;
     }
-    let [x0, y0, x1, y1] = tile.bounds;
-    let (width, height) = (x1 - x0, y1 - y0);
+    let height = tile.bounds[3] - tile.bounds[1];
     let (sin, cos) = rec.turn.to_radians().sin_cos();
     let turned = [cos * sx, -sin * sy, rec.offset[0], sin * sx, cos * sy, rec.offset[1]];
     // From the tile's top-left corner with y down to its lower left corner with y up.
     let m = mul(mul(matrix, turned), [1.0, 0.0, 0.0, 0.0, -1.0, height]);
-    let (across, down) = ((m[0] * width).hypot(m[3] * width), (m[1] * height).hypot(m[4] * height));
-    let area = ((m[0] * m[4] - m[1] * m[3]) * width * height).abs();
-    let drawn = m.iter().all(|v| v.is_finite()) && across >= MIN_SIDE && down >= MIN_SIDE && area >= MIN_SIDE * MIN_SIDE;
-    drawn.then_some([m[0], m[3], m[1], m[4], m[2], m[5]])
+    let xf = [m[0], m[3], m[1], m[4], m[2], m[5]];
+    tile.has_size(xf).then_some(xf)
 }
 
 /// The box of the outlines in `items`, painted or not. A clipping path cuts off what is outside it.
@@ -176,9 +190,9 @@ fn has_text(items: &[Item]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{FillRec, IDENTITY, Limits, RawFile, Rec, Rgba, ShapeRec, rect_sub};
+    use super::super::{FillRec, IDENTITY, Limits, PATHLESS_TEXT, RawFile, Rec, Rgba, ShapeRec, rect_sub};
     use super::*;
-    use crate::records::{ColorRec, Node3};
+    use crate::records::{ColorRec, Node3, PerspectiveRec};
 
     const FLIP: Matrix = [1.0, 0.0, 0.0, 0.0, -1.0, 100.0];
 
@@ -192,6 +206,11 @@ mod tests {
 
     fn group(elements: u32) -> Rec {
         Rec::Group { style: 0, elements, xform: 0, clip: false }
+    }
+
+    fn envelope(art: u32) -> Rec {
+        let corners = Some([[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]]);
+        Rec::Perspective(PerspectiveRec { style: 0, art, corners, plain: true })
     }
 
     /// Style 3 is black. Group 8 holds a black square from (30, 40) to (34, 44) in the lower left of
@@ -424,16 +443,54 @@ mod tests {
             Rec::Text(text),
             Rec::List { ids: vec![5, 13] },
             group(14),
+            envelope(15),
         ]);
         file.names[12] = "TFOnPath".into();
         let mut builder = Builder::new(&file, &Limits::default());
         builder.corner = Some([300.0, 50.0]);
         let (tile, _) = filled(&mut builder, rec(15), false).expect("a tile");
         assert_eq!(tile.bounds, [30.0, -44.0, 34.0, -40.0], "the square alone");
-        assert!(builder.notes.contains_key("text whose path could not be read was left out of a tile fill"), "{:?}", builder.notes);
+        let left_out = "text whose path could not be read was left out of a tile fill";
+        assert_eq!(builder.notes.get(left_out), Some(&1), "{:?}", builder.notes);
+        // An envelope in a tile has no page to put the text on either.
+        let (tile, _) = filled(&mut builder, rec(16), false).expect("a tile");
+        for (side, wanted) in tile.bounds.iter().zip([50.0, -90.0, 150.0, -10.0]) {
+            assert!((side - wanted).abs() < 1e-6, "the corners of the envelope: {:?}", tile.bounds);
+        }
+        assert!(!has_text(&tile.items), "{:?}", tile.items);
+        assert_eq!(builder.notes.get(left_out), Some(&2), "{:?}", builder.notes);
+        assert!(!builder.notes.contains_key(PATHLESS_TEXT), "{:?}", builder.notes);
         // The same text on the page still goes to the page's corner.
         let text = builder.one(13, FLIP).expect("within the budgets");
         assert!(matches!(text.as_slice(), [Item::Text(t)] if t.x == 300.0), "{text:?}");
+    }
+
+    #[test]
+    fn art_left_out_of_a_tile_does_not_count_for_the_shapes_filled_with_it() {
+        let file = tile_file(vec![
+            // 12 is a tile that lacks a movie, and square 15 is filled with it.
+            Rec::Movie,
+            Rec::List { ids: vec![5, 10] },
+            group(11),
+            Rec::Fill(FillRec::Tile(rec(12))),
+            Rec::Pairs { parent: 0, pairs: vec![(2, 13)] },
+            rect(14, [0.0, 0.0, 9.0, 9.0]),
+            Rec::List { ids: vec![15, 15] },
+            Rec::Blend { lists: [16, 0, 0], steps: Some(3) },
+            envelope(15),
+        ]);
+        for id in [17, 18] {
+            let mut builder = Builder::new(&file, &Limits::default());
+            let shown = builder.one(id, FLIP).expect("within the budgets");
+            let shape = match shown.as_slice() {
+                [Item::Blend { ends, steps: 3 }] if id == 17 => &ends[0],
+                [shape] if id == 18 => shape,
+                _ => panic!("{id}: {shown:?}"),
+            };
+            assert!(matches!(shape, Item::Path(path) if matches!(path.fill, Fill::Tile { .. })), "{id}: {shape:?}");
+            assert!(builder.notes.contains_key("placed Flash movies were left out"), "{id}: {:?}", builder.notes);
+            assert!(!builder.notes.keys().any(|note| note.contains("fitted without art")), "{id}: {:?}", builder.notes);
+        }
     }
 
     /// How many tiles are nested in the fill of `item`.

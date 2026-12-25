@@ -98,6 +98,39 @@ fn gradient_angle_and_centre_follow_the_group_transform() {
 }
 
 #[test]
+fn a_contour_gradient_opens_with_its_last_color_at_the_center() {
+    for version in [10, 11] {
+        let doc = read(&synth::contour_gradient(version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        let mut items = Vec::new();
+        flat(&doc.layers[0].items, &mut items);
+        let radial: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Path(Path { fill: Fill::Radial { cx, cy, stops }, .. }) => Some((*cx, *cy, stops)),
+                _ => None,
+            })
+            .collect();
+        let [(cx, cy, stops)] = radial.as_slice() else { panic!("v{version}: expected one radial fill, got {}", radial.len()) };
+        assert!(near(*cx, 0.25) && near(*cy, 0.375), "v{version}: center {cx}, {cy}");
+        let [center, outline] = stops.as_slice() else { panic!("v{version}: expected two stops, got {}", stops.len()) };
+        assert!(near(center.offset, 0.0) && near(center.color.b, 1.0) && near(center.color.r, 0.0), "v{version}: {center:?}");
+        assert!(near(outline.offset, 1.0) && near(outline.color.r, 1.0) && near(outline.color.b, 0.0), "v{version}: {outline:?}");
+        assert!(doc.warnings.iter().any(|w| w.contains("contour gradients were drawn as radial gradients")), "v{version}: {:?}", doc.warnings);
+    }
+}
+
+#[test]
+fn a_contour_gradient_in_freehand_8_and_9_is_refused_by_name() {
+    for version in [8, 9] {
+        assert_eq!(
+            message(&synth::contour_gradient(version)),
+            "the FreeHand file has a contour gradient, which cannot be read from this FreeHand version",
+            "v{version}"
+        );
+    }
+}
+
+#[test]
 fn linear_gradient_is_normal_to_the_transformed_bands() {
     // The local square is 10 by 10. Its origin maps to (80, 95) on the y-down page.
     for (matrix, input, degrees, from, to) in [
@@ -748,7 +781,7 @@ fn text_of(doc: &crate::Document) -> String {
 /// reader took the whole placement record.
 #[test]
 fn text_on_a_path_opens_with_the_art_stored_after_it() {
-    for version in 9..=11u8 {
+    for version in 8..=11u8 {
         let doc = read(&synth::text_on_path("Curved", version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
         assert_eq!(text_of(&doc), "Curved", "v{version}");
         let paths: Vec<_> = doc.layers.iter().flat_map(|layer| &layer.items).filter(|item| matches!(item, Item::Path(_))).collect();
@@ -774,7 +807,7 @@ fn only_text(doc: &crate::Document) -> &Text {
 /// transform moves it by (30, 40).
 #[test]
 fn text_on_a_path_follows_its_path_through_its_own_transform() {
-    for version in 9..=11u8 {
+    for version in 8..=11u8 {
         let doc = read(&synth::text_on_path("Curved", version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
         let text = only_text(&doc);
         assert!(near(text.x, 50.0) && near(text.y, 110.0), "v{version}: {} {}", text.x, text.y);
@@ -797,11 +830,6 @@ fn text_that_lost_its_path_stays_on_the_page_with_a_warning() {
     let lost = |w: &&String| w.starts_with("text whose path could not be read");
     assert_eq!(doc.warnings.iter().filter(lost).count(), 1, "{:?}", doc.warnings);
     assert!(!doc.warnings.iter().any(|w| w.starts_with("text on a path was laid out again")), "{:?}", doc.warnings);
-}
-
-#[test]
-fn text_on_a_path_in_freehand_8_is_refused_by_name() {
-    assert_eq!(message(&synth::text_on_path("Curved", 8)), "the FreeHand file has text on a path, which cannot be read from this FreeHand version");
 }
 
 /// The triangle is stored after the image, so it only comes back right when the reader took the
@@ -893,6 +921,174 @@ fn a_blend_of_groups_opens_with_the_art_stored_after_it() {
         assert_eq!(starts(second), [[100.0, 80.0], [100.0, 60.0]], "v{version}");
         assert_eq!(start(triangle), [0.0, 100.0], "v{version}");
         assert!(doc.warnings.is_empty(), "v{version}: {:?}", doc.warnings);
+    }
+}
+
+/// The triangle is stored after the envelope, so it only comes back right when the reader took the
+/// whole envelope record.
+#[test]
+fn art_in_a_perspective_envelope_fills_its_corners() {
+    for version in 8..=11u8 {
+        let doc = read(&synth::perspective_envelope(version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        let [Item::Group(squares), Item::Path(triangle)] = doc.layers[0].items.as_slice() else { panic!("v{version}: {:?}", doc.layers) };
+        let corners: Vec<[[f64; 2]; 4]> = squares
+            .iter()
+            .map(|item| {
+                let Item::Path(path) = item else { panic!("v{version}: {item:?}") };
+                let sub = &path.subpaths[0];
+                [sub.start, sub.cubics[0][2], sub.cubics[1][2], sub.cubics[2][2]]
+            })
+            .collect();
+        let at =
+            |found: [f64; 2], wanted: [f64; 2]| assert!(near(found[0], wanted[0]) && near(found[1], wanted[1]), "v{version}: {found:?} {wanted:?}");
+        let [low, low_right, high, high_right] = corners.as_slice() else { panic!("v{version}: {corners:?}") };
+        at(low[0], [50.0, 90.0]);
+        at(low_right[1], [150.0, 70.0]);
+        at(high_right[2], [150.0, 30.0]);
+        at(high[3], [50.0, 10.0]);
+        // The squares meet where the lines between opposite corners of the envelope cross.
+        let middle = [50.0 + 200.0 / 3.0, 50.0];
+        for corner in [low[2], low_right[3], high[1], high_right[0]] {
+            at(corner, middle);
+        }
+        at(triangle.subpaths[0].start, [0.0, 100.0]);
+        assert!(doc.warnings.is_empty(), "v{version}: {:?}", doc.warnings);
+    }
+}
+
+#[test]
+fn an_envelope_that_cannot_be_used_shows_its_art_where_it_was_drawn() {
+    // Two sides of this outline cross.
+    let crossed = [[50.0, 10.0], [150.0, 70.0], [150.0, 30.0], [50.0, 90.0]];
+    let square = || ("Path", synth::perspective_test_square());
+    let doc = read(&synth::in_perspective(&[square()], crossed, 9), Limits::default()).expect("a drawing");
+    let [Item::Group(kids), Item::Path(_)] = doc.layers[0].items.as_slice() else { panic!("{:?}", doc.layers) };
+    let [Item::Path(path)] = kids.as_slice() else { panic!("{kids:?}") };
+    assert_eq!(path.subpaths[0].start, [5.0, 95.0]);
+    assert_eq!(path.subpaths[0].cubics[1][2], [25.0, 75.0]);
+    assert_eq!(doc.warnings, ["art was drawn without its perspective, because its envelope could not be used (1)"]);
+
+    let doc = read(&synth::in_perspective(&[], crossed, 9), Limits::default()).expect("a drawing");
+    assert!(matches!(doc.layers[0].items.as_slice(), [Item::Path(_)]), "{:?}", doc.layers);
+    assert_eq!(doc.warnings, ["perspective envelopes without art were left out (1)"]);
+}
+
+#[test]
+fn an_envelope_that_holds_itself_or_another_one_is_read_once() {
+    let inner = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]];
+    let outer = [[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]];
+    // Record 3 is a square, and record 4 an envelope around it. The outer envelope holds both.
+    let art = [("Path", synth::perspective_test_square()), ("PerspectiveEnvelope", synth::perspective(0, 3, &inner, [0, 1, 2, 3]))];
+    let doc = read(&synth::in_perspective(&art, outer, 9), Limits::default()).expect("a drawing");
+    let [Item::Group(kids), Item::Path(_)] = doc.layers[0].items.as_slice() else { panic!("{:?}", doc.layers) };
+    let [Item::Path(alone), Item::Path(nested)] = kids.as_slice() else { panic!("{kids:?}") };
+    let end = |path: &Path| path.subpaths[0].cubics[1][2];
+    // The inner envelope makes the square 100 pt wide, so it fills the outer one by itself.
+    assert!(near(nested.subpaths[0].start[0], 50.0) && near(nested.subpaths[0].start[1], 90.0), "{nested:?}");
+    assert!(near(end(nested)[0], 150.0) && near(end(nested)[1], 30.0), "{nested:?}");
+    assert!(end(alone)[0] < 150.0, "{alone:?}");
+    assert!(doc.warnings.is_empty(), "{:?}", doc.warnings);
+
+    // Record 6 is the group the outer envelope holds, so this envelope holds its own group.
+    let cycle = [("Path", synth::perspective_test_square()), ("PerspectiveEnvelope", synth::perspective(0, 6, &inner, [0, 1, 2, 3]))];
+    let doc = read(&synth::in_perspective(&cycle, outer, 9), Limits::default()).expect("a drawing");
+    let [Item::Group(kids), Item::Path(_)] = doc.layers[0].items.as_slice() else { panic!("{:?}", doc.layers) };
+    assert!(matches!(kids.as_slice(), [Item::Path(_)]), "{kids:?}");
+    assert!(doc.warnings.iter().any(|w| w.contains("cyclic")), "{:?}", doc.warnings);
+}
+
+/// The strokes of [`synth::arrow_lines`] in order. The unpainted triangle after them only comes back
+/// right when the reader took the whole of each arrowhead record.
+fn arrow_strokes(doc: &crate::Document, what: &str) -> Vec<Stroke> {
+    let mut items = doc.layers[0].items.iter();
+    let Some(Item::Path(triangle)) = items.next_back() else { panic!("{what}: {:?}", doc.layers) };
+    assert_eq!((triangle.subpaths[0].start, &triangle.stroke), ([0.0, 100.0], &None), "{what}");
+    let strokes: Vec<Stroke> = items
+        .map(|item| match item {
+            Item::Path(path) => path.stroke.clone().unwrap_or_else(|| panic!("{what}: a path without its stroke")),
+            other => panic!("{what}: {other:?}"),
+        })
+        .collect();
+    assert_eq!(strokes.len(), 5, "{what}");
+    strokes
+}
+
+#[test]
+fn strokes_keep_the_arrowhead_of_each_end() {
+    // The older kind stores the same shape twelve times larger.
+    for (kind, size) in [(5, 1.0), (1, 12.0)] {
+        let art = [[-0.25, 0.5], [1.0, 0.0], [-0.25, -0.25]].map(|p| p.map(|v| v * size));
+        for version in 8..=11u8 {
+            let what = format!("kind {kind} v{version}");
+            let doc = read(&synth::arrow_lines(kind, &art, version), Limits::default()).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let strokes = arrow_strokes(&doc, &what);
+            let ends: Vec<_> = strokes.iter().map(|stroke| (stroke.start_arrow.is_some(), stroke.end_arrow.is_some())).collect();
+            // Art without a point draws nothing, and a closed path has no ends.
+            assert_eq!(ends, [(true, false), (false, true), (true, true), (false, false), (false, false)], "{what}");
+            let head = strokes[0].start_arrow.as_ref().expect("a start");
+            for other in [&strokes[1].end_arrow, &strokes[2].start_arrow, &strokes[2].end_arrow] {
+                assert!(other.as_ref().is_some_and(|other| std::sync::Arc::ptr_eq(other, head)), "{what}: one record, one arrowhead");
+            }
+            // One unit is four line widths, and y runs down.
+            let sides = head.outline.cubics.iter().map(|side| side[2]);
+            let corners: Vec<[f64; 2]> = std::iter::once(head.outline.start).chain(sides).collect();
+            let expected = [[-1.0, -2.0], [4.0, 0.0], [-1.0, 1.0], [-1.0, -2.0]];
+            assert_eq!(corners.len(), expected.len(), "{what}: {corners:?}");
+            assert!(corners.iter().zip(expected).all(|(got, want)| near(got[0], want[0]) && near(got[1], want[1])), "{what}: {corners:?}");
+            assert!(head.outline.closed, "{what}");
+            assert_eq!(
+                doc.warnings,
+                ["arrowheads were sized by the width of their line, and can be a little larger or smaller than in the drawing (4)"],
+                "{what}"
+            );
+        }
+    }
+}
+
+#[test]
+fn arrowheads_that_are_not_filled_shapes_are_left_off_with_a_warning() {
+    let art = [[-0.25, 0.5], [1.0, 0.0], [-0.25, -0.5]];
+    for (kind, warning) in [
+        (2, "arrowheads drawn as an outline were left off (4)"),
+        (6, "arrowheads drawn as an outline were left off (4)"),
+        (3, "arrowheads of an unknown kind were left off (4)"),
+    ] {
+        let what = format!("kind {kind}");
+        let doc = read(&synth::arrow_lines(kind, &art, 9), Limits::default()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(arrow_ends(&doc, &what), [(false, false); 5], "{what}");
+        assert_eq!(doc.warnings, [warning], "{what}");
+    }
+}
+
+/// Whether each stroke of [`arrow_strokes`] has an arrowhead at its start and at its end.
+fn arrow_ends(doc: &crate::Document, what: &str) -> Vec<(bool, bool)> {
+    arrow_strokes(doc, what).iter().map(|stroke| (stroke.start_arrow.is_some(), stroke.end_arrow.is_some())).collect()
+}
+
+/// The paths of the drawing have 14 nodes.
+#[test]
+fn arrowhead_art_does_not_spend_the_nodes_of_the_paths() {
+    let limits = Limits { max_nodes: 14, ..Limits::default() };
+    let art: Vec<[f64; 2]> = [[-0.25, 0.5], [1.0, 0.0], [-0.25, -0.5]].into_iter().cycle().take(15).collect();
+    for version in 8..=11u8 {
+        let what = format!("v{version}");
+        let full = read(&synth::arrow_lines(5, &art[..14], version), limits).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(arrow_ends(&full, &what), [(true, false), (false, true), (true, true), (false, false), (false, false)], "{what}");
+        let past = read(&synth::arrow_lines(5, &art, version), limits).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(arrow_ends(&past, &what), [(false, false); 5], "{what}");
+        assert_eq!(past.warnings, ["arrowheads past the safety limit were left off (4)"], "{what}");
+    }
+}
+
+/// A record counts its points in 16 bits, so art of 65,535 points has no room for one more.
+#[test]
+fn a_synthetic_arrowhead_of_as_many_points_as_a_record_can_count_opens() {
+    let art = vec![[0.0, 0.0]; 65_535];
+    for version in [8, 9] {
+        let what = format!("v{version}");
+        let doc = read(&synth::arrow_lines(5, &art, version), Limits::default()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(arrow_ends(&doc, &what), [(false, false); 5], "{what}");
+        assert_eq!(doc.warnings, ["arrowheads that are too large or have too many points were left off (4)"], "{what}");
     }
 }
 

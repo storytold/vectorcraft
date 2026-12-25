@@ -115,7 +115,8 @@ pages describe it.
   image, the effect draws its shaded faces. The image keeps transparency where no surface is, or is white with
   `background: white`. The image shows solid colors only: a solid painted with a gradient or a pattern, one with
   graphics, and a group member whose opacity mask or blending mode applies to its solid draw the shaded faces, as does
-  a later geometry effect that reshapes paths but leaves images unchanged. A solid painted below 100% opacity or in a
+  a later geometry effect that reshapes paths but leaves images unchanged, on the object or on a group or layer
+  whose effects reshape its 3D art ([Groups](#groups)). A solid painted below 100% opacity or in a
   blending mode other than Normal, a group member's own opacity and that of a nested group holding it included, draws
   its image in that opacity and blending mode, as the shaded faces draw its surface. An object or group whose solids
   are all opaque in Normal blending draws one image with its shadows. When any solid is see-through or blended, each
@@ -225,7 +226,7 @@ a pattern: its texture is that paint as it lies on the art before the 3D effect,
 point of the art it is made from ([3D assets in mcp.md](mcp.md#3d-assets)). The side of an Extrude & Bevel or a Revolve
 that shows graphics has one color under them instead of the gradient or pattern. Some paints are exported in one color
 wherever they lie, such as a contour gradient or a gradient along or across a stroke; mcp.md lists them all. On the canvas, a gradient that was not placed
-by hand is fitted to each face instead. The files do not write the parts. A
+by hand, nor turned, mirrored or unevenly scaled by a Transform effect before the 3D effect, is fitted to each face instead. The files do not write the parts. A
 mesh whose lists do not match, or that holds a value that is not a number, stops the export with an error before any
 file is written.
 
@@ -418,6 +419,13 @@ them all. The members stay editable: moving or editing one reshapes the solids. 
   on its own, the backmost member's first.
 - Hidden members and guides are left out. A group holding a placed document is refused with a message saying to
   release or expand it. A group with more than 4,096 shapes, counting the pieces of its gradient meshes, is refused too.
+- An object with a 3D effect in a group or layer with geometry effects of its own draws its 3D art first, with its
+  other effects in their listed order, and the effects of the group then reshape that art, its depth included. The
+  order is VectorCraft's own rule. The effects of the group run before the 3D effect when the group has a fill or
+  stroke of its own that paints, a Pathfinder effect, crop marks, a Vector Halftone or a 3D effect of its own, when it
+  is a compound shape, when the 3D art of its members would pass 262,144 objects, and when an effect of the group or
+  of an object in it cannot be applied in full. They also run before the 3D effects in the linked opacity mask of an
+  image in the group, and in that of a symbol instance without a 3D effect of its own.
 
 <a id="clipping-groups-blends-and-symbol-instances"></a>
 
