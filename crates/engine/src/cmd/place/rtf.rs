@@ -38,10 +38,10 @@
 //!   ([`headers`]) is placed once after the notes, each from a new paragraph and starting in the
 //!   default formatting: section after section, first the headers and then the footers, of the first
 //!   page, of odd pages (every page, when even pages have none of their own) and of even pages. One
-//!   with the same text and formatting as an earlier one is not placed again. Their footnotes follow
-//!   the footnotes of the document's text, and their endnotes its endnotes. The order and which ones
-//!   are placed are VectorCraft's own. Those that no page shows, and those in notes or in other
-//!   headers and footers, are left out with a warning.
+//!   with the same text and formatting as an earlier one, and automatic numbers in the same places,
+//!   is not placed again. Their footnotes follow the footnotes of the document's text, and their
+//!   endnotes its endnotes. The order and which ones are placed are VectorCraft's own. Those that no
+//!   page shows, and those in notes or in other headers and footers, are left out with a warning.
 //! - Tracked changes: deleted text (`\deleted`) is left out with its notes and inserted text
 //!   (`\revised`) is kept, with a warning. The number or bullet of a list item (`\listtext`,
 //!   `\pntext`) is left out with an item whose text and paragraph mark are hidden or deleted, and so
@@ -62,6 +62,7 @@
 //! refused.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 
 use craft_codepage::{MAC_ROMAN_CODE_PAGE, SYMBOL_CODE_PAGE, charset_code_page, is_text_code_page};
@@ -328,11 +329,14 @@ impl Default for Group {
 }
 
 /// Where the text being read ended before a list item's number or bullet: how many runs it had, how
-/// many bytes in the last one, and its [`Flow::cell_tab`].
+/// many bytes in the last one and how many of [`Flow::numbers`], its [`Flow::cell_tab`], and what
+/// [`Flow::last`] is without the number or bullet.
 struct Marker {
     spans: usize,
     bytes: usize,
+    numbers: usize,
     cell_tab: bool,
+    last: Para,
 }
 
 /// The document's text, a note, a header or a footer as it is read, or all notes of one kind or all
@@ -348,6 +352,9 @@ struct Flow {
     last: Para,
     /// A cell just ended: a tab goes before the next character of its row.
     cell_tab: bool,
+    /// The automatic numbers of notes written in the text, a run and the bytes in it each, in a header
+    /// or footer: by these it differs from one with the same digits typed ([`headers`]).
+    numbers: Vec<(usize, Range<usize>)>,
 }
 
 impl Flow {
@@ -377,6 +384,8 @@ impl Flow {
         if let Some((s, _)) = self.spans.last_mut() {
             s.push('\n');
         }
+        let runs = self.spans.len();
+        self.numbers.extend(next.numbers.into_iter().map(|(run, at)| (runs + run, at)));
         self.spans.extend(next.spans);
         self.paras.extend(next.paras);
     }
@@ -855,7 +864,9 @@ impl Reader {
                 if let Some((s, _)) = self.flow.spans.last_mut() {
                     s.truncate(m.bytes);
                 }
+                self.flow.numbers.truncate(m.numbers);
                 self.flow.cell_tab = m.cell_tab;
+                self.flow.last = m.last;
             }
         }
         self.end_paragraph();
@@ -872,7 +883,7 @@ impl Reader {
             self.set_dest(Dest::Skip);
             return;
         }
-        self.marker = Some(Marker { spans, bytes, cell_tab });
+        self.marker = Some(Marker { spans, bytes, numbers: self.flow.numbers.len(), cell_tab, last: self.flow.last });
         self.group.marker = true;
     }
 
@@ -914,6 +925,12 @@ impl Reader {
             let number = self.number();
             self.count_bytes(&number);
             number.chars().for_each(|c| self.text(c));
+            if self.in_header
+                && let Some((s, _)) = self.flow.spans.last()
+            {
+                let at = s.len().saturating_sub(number.len())..s.len();
+                self.flow.numbers.push((self.flow.spans.len().saturating_sub(1), at));
+            }
             return;
         }
         self.cell_tab();
@@ -938,6 +955,9 @@ impl Reader {
             && let Some((s, _)) = note.main.spans.get_mut(span)
         {
             s.insert_str(at, &number);
+            if self.in_header {
+                note.main.numbers.push((span, at..at + number.len()));
+            }
             self.count_bytes(&number);
         }
         number
@@ -1180,7 +1200,18 @@ impl Reader {
         }
         // Paragraph formatting after a paragraph's last character still applies to it.
         if self.group.para != para && self.group.dest == Dest::Body {
-            self.flow.last = self.group.para;
+            self.format_paragraph();
+        }
+    }
+
+    /// The paragraph being read takes the current formatting, also when the number or bullet before
+    /// this point is left out later.
+    fn format_paragraph(&mut self) {
+        self.flow.last = self.group.para;
+        if !self.group.marker
+            && let Some(m) = &mut self.marker
+        {
+            m.last = self.group.para;
         }
     }
 
@@ -1543,6 +1574,19 @@ mod tests {
             (r"a{\*\zz\deleted b}{\deleted\b}\deleted0\revised0", "a", vec![]),
         ] {
             assert_eq!(placed(body), (text.to_string(), warnings.iter().map(ToString::to_string).collect()), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_list_number_that_is_left_out_leaves_the_paragraph_as_it_was() {
+        use Justify::{Center, Right};
+        for (body, justify) in [
+            (r"\qr a\cell{\listtext\pard 1.}{\deleted b\par}", Right),
+            // Formatting after the number is the paragraph's.
+            (r"\qr a\cell{\listtext\pard 1.}\qc{\deleted b\par}", Center),
+        ] {
+            let s = read(&format!("{{\\rtf1{body}}}"));
+            assert_eq!((text_of(&s).as_str(), s.paras.first().map(|p| p.justify)), ("a", Some(justify)), "{body}");
         }
     }
 

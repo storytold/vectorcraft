@@ -18790,7 +18790,7 @@ notes or in groups nested more than 512 deep were left out, and when the file nu
 headers and footers come last, each from a new paragraph and once, not once for each page: for each section its headers
 and then its footers, those of the first page, of odd pages (every page, when even pages have none of their own) and of
 even pages. One that a section takes from the section before it, or that has the same text and formatting as an earlier
-one, is not placed again. One that no page shows is left out with a warning, unless it is blank or the same as a placed
+one, with automatic note numbers in the same places, is not placed again. One that no page shows is left out with a warning, unless it is blank or the same as a placed
 one, and so are one in a note or in another header or footer, and fields, page numbers, section numbers, dates and
 times that the file stores without a result. The limits of 100,000 paragraphs and 100,000 runs of one formatting count
 the notes, headers and footers too, and a file whose automatic numbers take more than 4 MB is refused. `file.place`
