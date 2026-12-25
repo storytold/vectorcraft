@@ -78,8 +78,7 @@ pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
 /// set included, as the in-window bar's rows show it. It is also the item's key equivalent. The model's own shortcuts
 /// (Window rows, Settings' first page) are read again here: the model built before the window's first keymap has none.
 /// While the Type tool types, an item has no shortcut that the user gave to one of the tool's own commands: AppKit would
-/// take the key for the item before the tool reads it. The Construction Guide Angles submenu is dimmed with its rows: the
-/// in-window bar dims a submenu whose rows are all dimmed, and AppKit's needs to be told.
+/// take the key for the item before the tool reads it.
 fn stated(app: &VectorcraftApp) -> MenuBar {
     fn walk(app: &VectorcraftApp, lang: crate::i18n::Lang, chord: &dyn Fn(&CommandRef) -> Option<Chord>, nodes: &mut [Node]) {
         for node in nodes {
@@ -100,12 +99,7 @@ fn stated(app: &VectorcraftApp) -> MenuBar {
                         it.label = title;
                     }
                 }
-                Node::Submenu { children, enabled, .. } => {
-                    walk(app, lang, chord, children);
-                    if crate::menus::smart_guides::dims_submenu(&app.session.prefs, children) {
-                        *enabled = false;
-                    }
-                }
+                Node::Submenu { children, .. } => walk(app, lang, chord, children),
                 _ => {}
             }
         }

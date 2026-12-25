@@ -751,6 +751,8 @@ struct TreeInputs {
     fonts_ready: bool,
     /// Font Preview, its samples on white, and font names in English.
     font_prefs: [bool; 3],
+    /// Construction Guides, which its submenu of angles is dimmed without ([`super::smart_guides::dims_submenu`]).
+    construction_guides: bool,
     overrides: Arc<craft::keymap::Overrides>,
 }
 
@@ -764,6 +766,7 @@ impl TreeInputs {
             revisions: [plugin_revision(), crate::scripts_menu::revision(), crate::dialogs::proof_setup::saved_revision(), fonts.generation()],
             fonts_ready: fonts.installed_fonts_ready(),
             font_prefs: [prefs.font_preview, prefs.font_samples_on_white, prefs.font_names_in_english],
+            construction_guides: prefs.construction_guides,
             overrides: app.shortcut_overrides.clone(),
         }
     }
@@ -1253,8 +1256,13 @@ impl Build<'_> {
                 let named = holds_plugin_commands(&children) || crate::scripts_menu::is_folder(&children);
                 let shown = self.title(&label, !named);
                 let translated = shown != label;
-                let mut submenu =
-                    Node::submenu(shown, self.nodes(children)).platforms(platforms).open_with_disabled_children(open_with_disabled_children);
+                // The bar's rows take their states from their commands, so the submenu of the angles is told that its rows
+                // are dimmed.
+                let enabled = !super::smart_guides::dims_submenu(&self.app.session.prefs, &children);
+                let mut submenu = Node::submenu(shown, self.nodes(children))
+                    .platforms(platforms)
+                    .enabled(enabled)
+                    .open_with_disabled_children(open_with_disabled_children);
                 if translated {
                     submenu = submenu.english(label);
                 }
@@ -1422,6 +1430,53 @@ mod tests {
         [&app.menus.bar, &*app.menus.laid].map(|bar| bar.items().into_iter().find(|it| it.command.id == id).map(|it| it.label.clone()))
     }
 
+    /// Whether the submenu among `nodes`, at any depth, whose first row runs `command` can be opened.
+    fn submenu_opens(nodes: &[Node], command: &str) -> Option<bool> {
+        nodes.iter().find_map(|node| match node {
+            Node::Submenu { children, enabled, .. } => match children.first() {
+                Some(Node::Item(it)) if it.command.id == command => Some(*enabled),
+                _ => submenu_opens(children, command),
+            },
+            _ => None,
+        })
+    }
+
+    /// While Construction Guides is off, the in-window bar dims the submenu of its angles, and the key of a set of
+    /// angles says why and leaves the set in use as it is. With Construction Guides on, the submenu opens and the key
+    /// sets the angles.
+    #[test]
+    fn construction_guides_off_dims_the_angles_submenu_and_their_keys() {
+        const ANGLES: &str = "view.smartGuides.constructionAngles";
+        if !crate::testing::in_own_process("menus::model::tests::construction_guides_off_dims_the_angles_submenu_and_their_keys") {
+            return;
+        }
+        let (mut app, ctx) = settled_app();
+        let id = CommandRef::with_params(ANGLES, json!({"angles": "30° Angles"})).key();
+        app.run("shortcuts.set", json!({"id": id, "shortcut": "Shift+F11", "force": true})).unwrap();
+        app.run("prefs.set", json!({"key": "constructionAngles", "value": "60° Angles"})).unwrap();
+        for (on, set) in [(false, "60° Angles"), (true, "30° Angles")] {
+            app.run("prefs.set", json!({"key": "constructionGuides", "value": on})).unwrap();
+            for _ in 0..2 {
+                crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+            }
+            let opens = app.menus.laid.menus.iter().find_map(|menu| submenu_opens(&menu.children, ANGLES));
+            assert_eq!(opens, Some(on), "the submenu with Construction Guides {on}");
+
+            app.ui.status.clear();
+            let key = egui::Event::Key {
+                key: egui::Key::F11,
+                physical_key: Some(egui::Key::F11),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::SHIFT,
+            };
+            crate::testing::app_frame(&mut app, &ctx, egui::RawInput { events: vec![key], ..Default::default() });
+            crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+            assert_eq!(app.session.prefs.construction_angles, set, "the key with Construction Guides {on}");
+            assert_eq!(app.ui.status.contains("turn on Construction Guides first"), !on, "{}", app.ui.status);
+        }
+    }
+
     /// A selection change and an ordinary command read the rows' states again and leave the tree and its layout as
     /// they are. Object › Group goes on in the menu with the selection, and its shortcut runs it in the next frame.
     #[test]
@@ -1503,6 +1558,7 @@ mod tests {
             ("font previews", |app| pref(app, "fontPreview")),
             ("samples on white", |app| pref(app, "fontSamplesOnWhite")),
             ("English font names", |app| pref(app, "fontNamesInEnglish")),
+            ("Construction Guides", |app| pref(app, "constructionGuides")),
             ("the language", |_| crate::i18n::set_current(crate::i18n::Lang::from_code("de").unwrap())),
             ("a row that comes", |app| app.ui.recent_files.insert(0, "/tmp/Drawing.svg".into())),
         ];
