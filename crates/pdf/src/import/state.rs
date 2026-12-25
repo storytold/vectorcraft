@@ -334,12 +334,15 @@ impl Builder<'_> {
         }
     }
 
-    /// The objects the open type comes in as: a path for each one kept, and one for each line of type
-    /// still open, for each stroke held with it and for each glyph that waits for the end of its span.
+    /// The most objects the open type can come in as: a path for each one kept, and for each line of
+    /// type one object, or a path for each of its glyphs when it is kept as outlines
+    /// ([`Self::text_glyphs`]). The strokes held with a line or for its glyphs, and the glyphs that
+    /// wait for the end of their span, count one each.
     fn open_type_objects(&self) -> usize {
-        let lines = self.parked.iter().map(|(line, _)| line).chain(&self.text);
-        let lines: usize = lines.map(|line| line.held.len().saturating_add(1)).sum();
-        self.glyphs.paths.saturating_add(lines).saturating_add(self.actual.waiting_len())
+        let parked = self.parked.iter().map(|(line, glyphs)| (line, glyphs.len()));
+        let lines = parked.chain(self.text.as_ref().map(|line| (line, self.text_glyphs.len())));
+        let lines: usize = lines.map(|(line, glyphs)| line.held.len().saturating_add(glyphs.max(1))).sum();
+        [self.glyphs.paths, self.held.len(), self.actual.waiting_len()].into_iter().fold(lines, usize::saturating_add)
     }
 
     /// Go on with the type `t` taken aside ([`Self::take_type`]).

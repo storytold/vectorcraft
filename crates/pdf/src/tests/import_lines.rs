@@ -739,16 +739,37 @@ fn a_pattern_cell_leaves_the_open_line_its_object() {
         "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>",
         "1 0 0 rg 0 0 5 5 re f",
     );
-    let content = "BT /Pattern cs /P0 scn /F1 10 Tf 20 60 Td (HH) Tj ET";
+    // The letters of a span wait for its end, and the line they will be on needs its object too.
+    for (tag, end, want) in [("", "", "HH"), ("/Span << /ActualText (Hi) >> BDC", "EMC", "Hi")] {
+        let content = format!("{tag} BT /Pattern cs /P0 scn /F1 10 Tf 20 60 Td (HH) Tj ET {end}");
+        let page = PdfPage { resources: format!("/Pattern << /P0 {p} 0 R >> {SOURCE_SANS_H}"), ..PdfPage::new(100.0, 100.0, &content) };
+        let bytes = vectorcraft_testkit::pdf::pdf_with(&[page], &[&cell], None);
+        // The cell read for the first letter takes one of the two objects.
+        let old = crate::import::TEST_MAX_OBJECTS.replace(2);
+        let r = import_with_report(&bytes, &ImportOptions::default());
+        crate::import::TEST_MAX_OBJECTS.set(old);
+        let r = r.unwrap();
+        assert_eq!(plain(&texts(&r.document)), [want], "{:?}", r.warnings);
+        let left_out = "the file draws more objects than can be imported: the rest were left out";
+        assert!(r.warnings.iter().any(|w| w == left_out), "{want}: {:?}", r.warnings);
+    }
+}
+
+/// The letters of a span wait for its end while the cell of their pattern is read for each of them:
+/// they stay one line with the span's replacement text, and none goes into the pattern.
+#[test]
+fn a_span_filled_with_a_tiling_pattern_keeps_its_replacement_text() {
+    let p = first_extra(1);
+    let cell = crate::tests_import_fidelity::stream(
+        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>",
+        "1 0 0 rg 0 0 5 5 re f",
+    );
+    let content = "/Span << /ActualText (Hi) >> BDC BT /Pattern cs /P0 scn /F1 10 Tf 20 60 Td (HHH) Tj ET EMC";
     let page = PdfPage { resources: format!("/Pattern << /P0 {p} 0 R >> {SOURCE_SANS_H}"), ..PdfPage::new(100.0, 100.0, content) };
-    let bytes = vectorcraft_testkit::pdf::pdf_with(&[page], &[&cell], None);
-    // The cell read for the first letter takes one of the two objects.
-    let old = crate::import::TEST_MAX_OBJECTS.replace(2);
-    let r = import_with_report(&bytes, &ImportOptions::default());
-    crate::import::TEST_MAX_OBJECTS.set(old);
-    let r = r.unwrap();
-    assert!(plain(&texts(&r.document)).first().is_some_and(|t| t.starts_with('H')), "{:?}", r.warnings);
-    assert!(r.warnings.iter().any(|w| w.contains("left out")), "{:?}", r.warnings);
+    let d = import(&vectorcraft_testkit::pdf::pdf_with(&[page], &[&cell], None)).unwrap();
+    let t = texts(&d);
+    assert_eq!(plain(&t), ["Hi"]);
+    assert!(matches!(t[0].first_style().fill, Paint::Pattern { .. }), "{:?}", t[0].first_style().fill);
 }
 
 #[test]

@@ -2523,6 +2523,29 @@ mod tests {
         });
     }
 
+    /// A line still open, or kept back for its strokes, can come in as a path for each of its glyphs: a
+    /// nested reading leaves an object for each.
+    #[test]
+    fn a_nested_reading_leaves_a_line_the_objects_of_its_outlines() {
+        for parked in [false, true] {
+            with_builder(4, usize::MAX, |b| {
+                let at = Placement::of(Affine::scale_non_uniform(0.01, -0.01)).unwrap();
+                let mut line = TextLine::new(at, 0.5);
+                line.file_conflict = true;
+                let glyphs: Vec<_> = (0..3).map(|i| glyph(i, i % 2 == 0, false)).collect();
+                if parked {
+                    b.parked.push((line, glyphs));
+                } else {
+                    (b.text, b.text_glyphs) = (Some(line), glyphs);
+                }
+                let cell = |b: &mut Builder<'_>| (0..5).for_each(|i| b.outline_glyph(glyph(i, i % 2 == 0, false)));
+                assert_eq!(b.nested(Rect::ZERO, BlendMode::Normal, None, cell).unwrap().len(), 1, "parked: {parked}");
+                b.flush();
+                assert_eq!(state(b), (vec![], 3, true), "parked: {parked}");
+            });
+        }
+    }
+
     /// The fills and strokes of a masked group that become elements of the file's knockout group each
     /// take a copy of the mask, and the objects of the masks in its own art count with each copy.
     /// Without room for the copies, or with too many such objects, the group keeps its one mask.
