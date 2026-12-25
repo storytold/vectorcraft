@@ -589,8 +589,9 @@ fn two_type_paths_and_a_guide() -> (Session, [NodeId; 3]) {
     (s, ids)
 }
 
-/// `select.typePath` with mode add or toggle keeps the key object while it stays selected and the
-/// selected ruler guides, as `select.add` and `select.toggle` do; mode set drops them.
+/// `select.typePath` with mode add or toggle keeps the selected ruler guides, and the key object
+/// while it stays selected together with another object or a guide, as `select.add` and
+/// `select.toggle` do; mode set drops them.
 #[test]
 fn adding_a_type_path_keeps_the_key_object_and_the_selected_guides() {
     let (mut s, [a, b, c]) = two_type_paths_and_a_guide();
@@ -614,9 +615,14 @@ fn adding_a_type_path_keeps_the_key_object_and_the_selected_guides() {
     assert_eq!((selection(&s).objects, selection(&s).key), (vec![c, b], None), "the key object left");
     assert_eq!(super::selected_guides(&s), [0]);
     s.execute("select.key", &json!({"id": b.0})).unwrap();
+    select_type_paths(&mut s, &[c], "toggle");
+    assert_eq!((selection(&s).objects, selection(&s).key), (vec![b], Some(b)), "alone with the guide");
     select_type_paths(&mut s, &[a, b], "set");
     assert_eq!((selection(&s).objects, selection(&s).key), (vec![a, b], None));
     assert!(selection(&s).guides.is_empty(), "a new selection");
+    s.execute("select.key", &json!({"id": a.0})).unwrap();
+    select_type_paths(&mut s, &[b], "toggle");
+    assert_eq!((selection(&s).objects, selection(&s).key), (vec![a], None), "alone, without a guide");
 }
 
 /// A key guide stays the key while type paths join and leave the selection, until none is left to
@@ -1218,13 +1224,20 @@ fn type_path_transparency_refuses_object_properties() {
         json!({"item": 0, "opacity": 20, "knockout": "on"}),
         json!({"item": 0, "opacity": 20, "knockoutShape": true}),
         json!({"item": 0, "opacity": 20, "target": "contents"}),
-        json!({"item": 0, "opacity": 20, "visible": false}),
     ] {
         let err = s.execute("transparency.set", &params).unwrap_err().to_string();
         assert!(err.contains("type path"), "{params}: {err}");
         assert_eq!(type_path(&s, id), before);
         assert_eq!(undo_len(&s), n);
     }
+    // A key of `object.setProps` alone is no parameter of the command. A saved step can hold one.
+    let params = json!({"item": 0, "opacity": 20, "visible": false});
+    let err = s.execute("transparency.set", &params).unwrap_err().to_string();
+    assert!(err.contains("unknown parameter `visible`"), "{err}");
+    let err = s.replay("transparency.set", &params).unwrap_err().to_string();
+    assert!(err.contains("`visible` is not supported on a selected type path row"), "{err}");
+    assert_eq!(type_path(&s, id), before);
+    assert_eq!(undo_len(&s), n);
 }
 
 /// Mixed type path stacks match rows by kind and rank, skip absent fills, and edit strokes at

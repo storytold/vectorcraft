@@ -2,6 +2,7 @@
 
 use craft_geom::{Anchor, CubicBez, ParamCurve, PathData, Point, Rect, SubPath, Vec2};
 use serde_json::Value;
+use vectorcraft_doc::segment_length::{full_size, near_copy, working_scale};
 
 /// Number param (also accepts numeric strings such as `"10 pt"`); non-finite → default.
 pub fn num(p: &Value, key: &str, default: f64) -> f64 {
@@ -60,7 +61,8 @@ pub fn seed(p: &Value) -> u64 {
 
 /// Mean side of a box (the reference for "relative" sizes).
 pub fn mean_size(b: Rect) -> f64 {
-    (b.width().abs() + b.height().abs()) / 2.0
+    // Halved first: a side can be longer than the largest number.
+    ((b.x1 / 2.0 - b.x0 / 2.0).abs() + (b.y1 / 2.0 - b.y0 / 2.0).abs()).min(f64::MAX)
 }
 
 /// Non-linear path mapping (shared with live envelopes in `vectorcraft-doc`), and the split of
@@ -93,7 +95,10 @@ pub fn catmull_rom(pts: &[Point], closed: bool, tension: f64) -> SubPath {
         .map(|i| {
             let prev = if i == 0 { if closed { pts[n - 1] } else { pts[0] } } else { pts[i - 1] };
             let next = if i == n - 1 { if closed { pts[0] } else { pts[n - 1] } } else { pts[i + 1] };
-            let t: Vec2 = turn_tangent(prev, pts[i], next) * (tension / 6.0);
+            // Far points are brought near, as the squares of their distances can pass the largest number.
+            let scale = working_scale([prev, pts[i], next].iter().fold(0.0, |far: f64, q| far.max(q.x.abs()).max(q.y.abs())));
+            let near = |q: Point| Point::new(q.x * scale, q.y * scale);
+            let t: Vec2 = turn_tangent(near(prev), near(pts[i]), near(next)) * (tension / 6.0) * (1.0 / scale);
             Anchor::with_handles(pts[i], pts[i] - t, pts[i] + t)
         })
         .collect();
@@ -127,13 +132,20 @@ fn turn_tangent(prev: Point, p: Point, next: Point) -> Vec2 {
 
 /// Unit normal (left of travel direction in y-down coordinates) of cubic `c` at `t`.
 pub fn normal_at(c: &CubicBez, t: f64) -> Vec2 {
+    let (map, scale) = near_copy([c.p0, c.p1, c.p2, c.p3]);
+    let c = map * *c;
     let eps = 1e-4;
     let a = c.eval((t - eps).max(0.0));
     let b = c.eval((t + eps).min(1.0));
-    let mut d = b - a;
+    // The tolerances are distances on the curve itself, not on its copy.
+    let mut d = full_size(b - a, scale);
     if d.hypot() < 1e-12 {
-        d = c.p3 - c.p0;
+        d = full_size(c.p3 - c.p0, scale);
     }
+    if d.hypot() < 1e-12 {
+        return Vec2::ZERO;
+    }
+    let d = d * working_scale(d.x.abs().max(d.y.abs()));
     let len = d.hypot();
-    if len < 1e-12 { Vec2::ZERO } else { Vec2::new(d.y / len, -d.x / len) }
+    Vec2::new(d.y / len, -d.x / len)
 }

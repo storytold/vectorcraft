@@ -315,6 +315,50 @@ fn pathfinder_takes_a_symbol_instance_fill_and_stroke_effects() {
     assert!(near(render(&s).pixel(44, 100), RED), "the nested art grows in the result: {:?}", render(&s).pixel(44, 100));
 }
 
+/// Effect › Pathfinder › Trim, Merge and Crop draw a group's members without their strokes, as the
+/// Pathfinder panel's buttons leave the same objects. Expand Appearance and SVG export give the same
+/// art without strokes, and the members keep theirs in the group.
+#[test]
+fn live_trim_merge_and_crop_draw_no_strokes_as_the_panel_does() {
+    // The red square from x = 50 to 150 with a green bar from 100 to 150 in front, both stroked.
+    let objects = |s: &mut Session| {
+        let back = square(s);
+        let front = NodeId(run(s, "shape.rectangle", json!({"x": 100, "y": 50, "width": 50, "height": 100}))["id"].as_u64().unwrap());
+        run(s, "paint.setFill", json!({"color": "#00ff00"}));
+        run(s, "paint.setStroke", json!({"color": "#0000ff"}));
+        run(s, "stroke.set", json!({"weight": 4}));
+        [back.0, front.0]
+    };
+    let svg = |s: &Session| vectorcraft_svg::export(&s.doc().unwrap().doc, &Default::default());
+    for op in ["trim", "merge", "crop"] {
+        let mut s = session();
+        let ids = objects(&mut s);
+        let g = NodeId(run(&mut s, "object.group", json!({"ids": ids}))["id"].as_u64().unwrap());
+        let plain = render(&s);
+        assert!(near(plain.pixel(151, 100), BLUE), "{op}: the stroke before the effect: {:?}", plain.pixel(151, 100));
+        assert!(svg(&s).contains("stroke=\""), "{op}: {}", svg(&s));
+
+        run(&mut s, "effect.apply", json!({"ids": [g.0], "effect": format!("pathfinder.{op}")}));
+        let live = render(&s);
+        assert!(near(live.pixel(151, 100), WHITE), "{op}: no stroke: {:?}", live.pixel(151, 100));
+        assert!(!near(live.pixel(125, 100), WHITE), "{op}: the fill stays: {:?}", live.pixel(125, 100));
+        assert!(!svg(&s).contains("stroke=\""), "{op}: {}", svg(&s));
+        for id in ids {
+            assert!(node(&s, NodeId(id)).appearance.stroke_width() > 0.0, "{op}: member {id} keeps its stroke");
+        }
+
+        let mut panel = session();
+        let ids = objects(&mut panel);
+        run(&mut panel, "select.set", json!({"ids": ids}));
+        run(&mut panel, &format!("object.pathfinder.{op}"), json!({}));
+        assert_eq!(differing(&live, &render(&panel), 8), 0, "{op}: the effect draws what the panel makes");
+
+        run(&mut s, "effect.expandAppearance", json!({"ids": [g.0]}));
+        assert_eq!(differing(&live, &render(&s), 8), 0, "{op}: the expanded art draws the same");
+        s.doc().unwrap().doc.walk(|n| assert!(n.appearance.stroke_paint().is_none(), "{op}: {:?} has a stroke", n.id));
+    }
+}
+
 /// A click where the effect on a symbol instance's fill or stroke paints its art outside the
 /// instance's bounds selects the instance; a click past the drawn art, a fill with Selection by
 /// Path Only and outline mode do not.
@@ -2258,6 +2302,36 @@ fn outlining_painted_clipping_type_keeps_its_paint() {
             assert!(moved < 40, "{command}, frame {frame}, uneven {uneven}, offset {offset}: {moved} pixels");
         }
     }
+}
+
+/// The outlines of clipping type with an Outline Stroke effect without a width keep the 6 pt strokes
+/// that the effect takes, in the region and in the fill that covers it.
+#[test]
+fn outlining_clipping_type_keeps_the_strokes_that_outline_stroke_takes() {
+    use craft_geom::Shape;
+    use vectorcraft_color::{Color, Paint};
+
+    let mut s = session();
+    let (art, t) = (backdrop(&mut s), type_at(&mut s, 120.0, "HI"));
+    let g = clip(&mut s, t, art);
+    apply(&mut s, t, "path.outlineStroke");
+    s.edit("Paint the type", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(t).unwrap().kind else { panic!("type") };
+        for r in &mut t.runs {
+            r.style.fill = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+            (r.style.stroke, r.style.stroke_width) = (Paint::solid(Color::BLACK), 6.0);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let want = region(&node(&s, g));
+    run(&mut s, "select.set", json!({"ids": [g.0]}));
+    run(&mut s, "type.createOutlines", json!({}));
+    let inner = first_clip(&node(&s, g)).unwrap();
+    inner.walk(&mut |part| assert!(!matches!(part.kind, NodeKind::Text(_))));
+    assert_same_region("the region", region(&inner), want);
+    let (fill, _) = vectorcraft_render::effects::clip_outline(&inner.children().unwrap()[1]).unwrap();
+    assert_same_region("the fill", (fill.bounding_box(), fill.area().abs()), want);
 }
 
 /// Clipping type's stroke stays outside its glyph region after geometry effects.

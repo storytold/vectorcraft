@@ -1582,6 +1582,143 @@ fn pattern_paints_in_symbols_stay_on_the_page() {
     assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.003);
 }
 
+/// Add patterns "1" to "`levels`" to `d`: each covers a 40 pt tile painted with the next, and the last
+/// is red at `opacity` from x = 0 to 4 in every 10.
+fn nest_patterns(d: &mut Document, levels: u32, opacity: f32) {
+    let page = Rect::new(0.0, 0.0, 40.0, 40.0);
+    for level in 1..levels {
+        let next = Appearance::basic(pattern_paint(&(level + 1).to_string()), Paint::None, 0.0);
+        let art = Node::path(d.alloc_id(), shapes::rectangle(page), next);
+        d.patterns.push(PatternDef { tile: page, ..PatternDef::new(&level.to_string(), vec![Arc::new(art)]) });
+    }
+    let red = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0);
+    let mut stripe = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 10.0)), red);
+    stripe.opacity = opacity;
+    d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new(&levels.to_string(), vec![Arc::new(stripe)]) });
+}
+
+/// Add a square filled with pattern `name` to `d`.
+fn patterned_square(d: &mut Document, r: Rect, name: &str) {
+    let n = Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(pattern_paint(name), Paint::None, 0.0));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), usize::MAX, n).unwrap();
+}
+
+/// The fifth pattern is written in the color and opacity of its art, as the canvas draws it, and the
+/// export says so.
+#[test]
+fn a_pattern_nested_too_deep_is_written_as_the_color_the_canvas_draws() {
+    for levels in [4, 5] {
+        let mut d = Document::new(40.0, 40.0);
+        nest_patterns(&mut d, levels, 0.5);
+        patterned_square(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0), "1");
+        let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+        for (name, image) in [("canvas", render_artboard(&d)), ("SVG", resvg_render(&svg, 40, 40))] {
+            let [stripe, gap] = [2, 7].map(|x| image.over_white(x, 25)[1]);
+            assert!(stripe.abs_diff(128) < 6, "{levels} levels, {name}: {stripe}");
+            let wanted = if levels == 4 { 255 } else { 128 };
+            assert!(gap.abs_diff(wanted) < 6, "{levels} levels, {name}: {gap}");
+        }
+        let warned = warnings.iter().any(|w| w == vectorcraft_doc::pattern::NESTED_WARNING);
+        assert_eq!(warned, levels == 5, "{levels} levels: {warnings:?}");
+    }
+}
+
+/// Characters filled with a pattern nested too deep take its color's opacity, and the opaque ones
+/// after them in the same line don't.
+#[test]
+fn the_opacity_of_a_pattern_nested_too_deep_stays_on_its_characters() {
+    let mut d = Document::new(40.0, 40.0);
+    nest_patterns(&mut d, 5, 0.5);
+    let plain = vectorcraft_doc::CharStyle::default();
+    let patterned = vectorcraft_doc::CharStyle { fill: pattern_paint("5"), ..plain.clone() };
+    let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(5.0, 30.0), "", plain.clone());
+    text.runs = vec![vectorcraft_doc::TextRun::new("A", patterned), vectorcraft_doc::TextRun::new("B", plain)];
+    d.patterns[3].art = vec![Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(text))))];
+    patterned_square(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0), "1");
+    let svg = export(&d, &ExportOptions::default());
+    let (start, end) = (svg.find("<text").expect("live text"), svg.find("</text>").expect("live text"));
+    let (first, second) = svg[start..end].split_once('B').map(|(before, _)| before).and_then(|t| t.split_once('A')).expect("both runs");
+    assert!(first.contains("fill-opacity=\"0.5\""), "{svg}");
+    assert!(second.contains("fill-opacity=\"1\""), "{svg}");
+}
+
+/// A definition of a pattern, and of a symbol painted with one, is used where the patterns in it are
+/// drawn alike: "1" nests four deep on the page, and in the tiles of "Outer" its last pattern is one
+/// color, whichever of the two comes first in the file.
+#[test]
+fn a_definition_serves_only_where_its_patterns_nest_alike() {
+    for symbol in [false, true] {
+        for outer_first in [false, true] {
+            let mut d = Document::new(40.0, 40.0);
+            nest_patterns(&mut d, 4, 1.0);
+            let page = Rect::new(0.0, 0.0, 40.0, 40.0);
+            let mut art = Node::path(d.alloc_id(), shapes::rectangle(page), Appearance::basic(pattern_paint("1"), Paint::None, 0.0));
+            if symbol {
+                d.symbols.push(Symbol { dynamic: false, name: "Sheet".into(), art: Arc::new(art) });
+                art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sheet".into(), xf: Affine::IDENTITY });
+            }
+            d.patterns.push(PatternDef { tile: page, ..PatternDef::new("Outer", vec![Arc::new(art)]) });
+            // "Outer" covers the right half, and "1" shows in the left half, written after or before it.
+            let (left, right) = (Rect::new(0.0, 0.0, 20.0, 40.0), Rect::new(20.0, 0.0, 40.0, 40.0));
+            let layer = d.layers[0].id;
+            if outer_first {
+                patterned_square(&mut d, right, "Outer");
+                if symbol {
+                    let mut group = vec![Node::path(d.alloc_id(), shapes::rectangle(left), Appearance::default())];
+                    group.push(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sheet".into(), xf: Affine::IDENTITY }));
+                    if let NodeKind::Path { clipping, .. } = &mut group[0].kind {
+                        *clipping = true;
+                    }
+                    let children = group.into_iter().map(Arc::new).collect();
+                    let clipped = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+                    d.insert(Some(layer), usize::MAX, clipped).unwrap();
+                } else {
+                    patterned_square(&mut d, left, "1");
+                }
+            } else {
+                if symbol {
+                    instance(&mut d, "Sheet", Affine::IDENTITY);
+                } else {
+                    patterned_square(&mut d, page, "1");
+                }
+                patterned_square(&mut d, right, "Outer");
+            }
+            let svg = export(&d, &ExportOptions::default());
+            for (name, image) in [("canvas", render_artboard(&d)), ("SVG", resvg_render(&svg, 40, 40))] {
+                let row = [2, 7, 22, 27].map(|x| image.over_white(x, 25)[1] < 128);
+                assert_eq!(row, [true, false, true, true], "symbol: {symbol}, outer first: {outer_first}, {name}");
+            }
+        }
+    }
+}
+
+/// Instances on the page share a definition of their own when the first one is in a pattern's tile,
+/// where the patterns of the symbol's brush art nest too deep.
+#[test]
+fn a_symbol_first_drawn_in_a_tile_has_a_definition_for_the_page_too() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let mut d = Document::new(40.0, 40.0);
+    nest_patterns(&mut d, 4, 1.0);
+    let page = Rect::new(0.0, 0.0, 40.0, 40.0);
+    let stamp = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(pattern_paint("1"), Paint::None, 0.0));
+    let scatter = Scatter { art: stamp, ..Default::default() };
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Stamp".into(), kind: BrushKind::Scatter(scatter) }]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Stamp".into());
+    let line = shapes::line(craft_geom::Point::new(10.0, 10.0), craft_geom::Point::new(20.0, 10.0));
+    let art = Node::path(d.alloc_id(), line, look);
+    d.symbols.push(Symbol { dynamic: false, name: "Stamped".into(), art: Arc::new(art) });
+    let placed = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamped".into(), xf: Affine::IDENTITY });
+    d.patterns.push(PatternDef { tile: page, ..PatternDef::new("Outer", vec![Arc::new(placed)]) });
+    patterned_square(&mut d, page, "Outer");
+    instance(&mut d, "Stamped", Affine::IDENTITY);
+    instance(&mut d, "Stamped", Affine::translate((0.0, 20.0)));
+    let svg = export(&d, &ExportOptions::default());
+    let (_, body) = svg.rsplit_once("</defs>").expect("definitions");
+    assert_eq!((svg.matches("<symbol ").count(), body.matches("<use ").count()), (2, 2), "{svg}");
+}
+
 /// A pattern stays on the page while an instance places the art it paints, and with it what stays
 /// put in the art of an instance in its tile: a pattern paint and an unlinked opacity mask.
 #[test]
@@ -1672,7 +1809,7 @@ fn a_pattern_used_by_stretched_outlined_type_keeps_text_space_precision() {
     let mut def = PatternDef::new("Checks", vec![Arc::new(art)]);
     def.tile = tile;
     d.patterns.push(def);
-    let paint = Paint::Pattern { pattern: "Checks".into(), xf: Affine::scale_non_uniform(0.0004, 1.0) };
+    let paint = Paint::Pattern { pattern: "Checks".into(), xf: Affine::translate((0.0004, 0.0)) * Affine::scale_non_uniform(0.0004, 1.0) };
     let path = Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::basic(paint.clone(), Paint::None, 0.0));
     let style = CharStyle { size: 0.014, fill: Paint::None, stroke: paint, stroke_width: 0.001, ..Default::default() };
     let mut text = TextObject::point(craft_geom::Point::new(0.06, 0.08), "H", style);
@@ -1684,7 +1821,7 @@ fn a_pattern_used_by_stretched_outlined_type_keeps_text_space_precision() {
 
     let svg = export(&d, &ExportOptions { outline_text: true, ..Default::default() });
     assert_eq!(svg.matches("<pattern ").count(), 2, "{svg}");
-    assert!(svg.contains("patternTransform=\"matrix(0.0004 0 0 1 0 0)\""), "{svg}");
+    assert!(svg.contains("patternTransform=\"matrix(0.0004 0 0 1 0.0004 0)\""), "{svg}");
 }
 
 /// `d` with every top-level instance replaced by its art moved as the instance moves it.

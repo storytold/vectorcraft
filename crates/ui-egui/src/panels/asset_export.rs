@@ -55,7 +55,6 @@ use vectorcraft_doc::{ColorMode, Document, ExportAsset, Node, NodeId};
 use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::fileio::{FORMATS_3D, SCREEN_SETTINGS_KEYS, format_3d_label, screen_export_builtin_presets, screen_export_preset_list};
 
-use crate::background::{self, Waits};
 use crate::dialogs::screen_formats::{self, PresetPick};
 use crate::dialogs::{
     ExportForScreensDialog, drop_screens_preset, drop_unread_screen_settings, open_export_for_screens_assets, screen_saved_options, screen_saved_rows,
@@ -358,34 +357,21 @@ fn export_now(app: &mut VectorcraftApp, ids: Vec<u64>, folder: Option<String>) {
     }
 }
 
-/// Runs `assets.export3D` with `meshes`, then `assets.export` with `pictures`. With both, the
-/// files there that either would replace are asked about at once, before the first is written.
+/// Runs `assets.export3D` with `meshes`, then `assets.export` with `pictures`. With both, they are
+/// one export: the files there that either would replace are asked about at once, before the first
+/// is written.
 pub(super) fn write_assets(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<Value>) -> Result<(), String> {
     if let (Some(m), Some(p), false) = (&meshes, &pictures, io::is_web(app)) {
         let asking = io::ReplaceAsk::new(app, "");
         let staged = io::export::stage_joint_assets(app, m.clone(), p.clone())?;
-        staged.validate_destinations()?;
-        let write = move |app: &mut VectorcraftApp, staged: io::export::JointAssets| {
-            let files = staged.replaced(&asking);
-            if files.is_empty() { staged.write(app, asking) } else { staged.ask(app, asking, files) }
-        };
-        // The files of the exports and saves started before are there by then.
-        if background::queues(app, Waits::All) {
-            let label = format!("Exporting {}", vectorcraft_engine::cmd::fileio::file_name(p["folder"].as_str().unwrap_or_default()));
-            let start = move |app: &mut VectorcraftApp| {
-                let staged = staged.after_waiting(app);
-                write(app, staged).map(|()| Value::Null)
-            };
-            return background::queue(app, Waits::All, background::Kind::Export, label, start).map(drop);
-        }
-        return write(app, staged);
+        return staged.write(app, asking);
     }
     write_both(app, meshes, pictures, &[])
 }
 
-/// Writes the `meshes` at once, before the `pictures` start on the background thread; each may
-/// replace the files in `allowed`. The pictures wait through mesh confirmation and do not run
-/// when the mesh export fails or is canceled.
+/// Writes the `meshes`, then starts the `pictures`; each may replace the files in `allowed`. Only
+/// the web runs both here. The pictures wait through mesh confirmation and do not run when the mesh
+/// export fails or is canceled.
 fn write_both(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<Value>, allowed: &[String]) -> Result<(), String> {
     if let Some(meshes) = meshes {
         let allowed = allowed.to_vec();

@@ -4,7 +4,8 @@ use super::{Value, VectorcraftApp, json};
 /// What a menu click runs: items whose label ends with "…" and that carry default params open a
 /// generic parameter dialog (fields = the defaults) instead of running immediately. A script of the
 /// Scripts folder runs, whatever its name ends with, and so does a proof setup saved in the Proof
-/// Setups folder. A plug-in command's item runs its command, which opens the plug-in's own dialog.
+/// Setups folder. A plug-in command's item runs its command, which opens the plug-in's own dialog, and
+/// so does an Edit › Edit Colors › Recolor with Preset item.
 pub fn click_target(label: &str, id: &str, p: &Value) -> (String, Value) {
     let dialog = label.ends_with('…')
         && p.as_object().is_some_and(|o| !o.is_empty())
@@ -17,6 +18,7 @@ pub fn click_target(label: &str, id: &str, p: &Value) -> (String, Value) {
                 | "window.brightness"
                 | "view.screenMode"
                 | "plugin.dialog"
+                | "ui.recolorDialog"
                 | crate::scripts_menu::COMMAND
                 | crate::dialogs::proof_setup::LOAD
         );
@@ -322,7 +324,7 @@ fn story_place(doc: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId, at:
     last.filter(|_| at == start)
 }
 
-/// The dialogs the Envelope, Variables, Pathfinder, Pixel Snapping, type, graph and View commands open when called without
+/// The dialogs the Envelope, Variables, Pathfinder, Pixel Snapping, type, graph and View commands open when invoked without
 /// params; whether `id` was one of them.
 fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     // Envelope Distort: Warp Options, Envelope Mesh and Envelope Options, from the selection.
@@ -453,6 +455,13 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
             }
             None => app.status("no document"),
         }
+        return true;
+    }
+    // Snapping Preset with no preset, as the command palette runs it, opens a dialog for the preset. The command run
+    // directly reports the preset in use.
+    if id == super::snapping_presets::COMMAND && p.as_object().is_none_or(|o| o.is_empty()) {
+        let preset = super::snapping_presets::current(&app.ui.view);
+        let _ = app.run("ui.paramDialog", json!({"command": id, "label": "Snapping Preset", "params": {"preset": preset}}));
         return true;
     }
     false
