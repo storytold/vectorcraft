@@ -1545,7 +1545,8 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
 /// ([`crate::group::member_shapes`]) are not charged.
 fn evaluated_container(d: &Document, n: &Node) -> Result<Option<Node>, RepeaterRefused> {
     let keeping_type = || {
-        let (art, incomplete) = crate::trial_effects(|| container_keeping_type(d, n));
+        // Without type that stays type, [`evaluate_container`] makes the copies again.
+        let (art, incomplete) = crate::trial_effects(|| vectorcraft_doc::live::dropping_unused_copies(|| container_keeping_type(d, n)));
         if incomplete && art.is_some() {
             crate::note_incomplete_effect();
         }

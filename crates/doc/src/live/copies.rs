@@ -83,6 +83,17 @@ pub fn copies_left_out() -> bool {
     ROOM.get().is_some_and(|room| room.made.cut)
 }
 
+/// `make`, where an evaluation that is dropped for another (`None`) gives back the room its copies took,
+/// and the copies it left out don't count.
+pub fn dropping_unused_copies<T>(make: impl FnOnce() -> Option<T>) -> Option<T> {
+    let room = CopyRoom::now();
+    let out = make();
+    if out.is_none() {
+        room.put_back();
+    }
+    out
+}
+
 /// The room for copies at one time, to put back when what was made since is dropped.
 pub(super) struct CopyRoom(Option<Room>);
 
@@ -208,6 +219,8 @@ mod tests {
                 Err::<(), ()>(())
             });
             assert!(dropped.is_err() && !copies_left_out());
+            let dropped = dropping_unused_copies(|| (take_copy(|| room) && take_copy(|| 1)).then_some(()));
+            assert!(dropped.is_none() && !copies_left_out());
             assert_eq!(super::super::undoing_failed_work(|| take_copy(|| room).then_some(()).ok_or(())), Ok(()), "all of it was given back");
             assert!(!take_copy(|| 1) && copies_left_out());
         });
