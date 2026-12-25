@@ -51,6 +51,25 @@ fn node(s: &Session, id: NodeId) -> crate::doc::Node {
     s.active().unwrap().doc.node(id).unwrap().clone()
 }
 
+/// A group on a locked artboard takes the paths a script makes in it, reversed ones and ones with no
+/// paint included, one after another in one undo step.
+#[test]
+fn a_group_on_a_locked_artboard_takes_new_paths() {
+    let (mut s, _, _) = doc();
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, g = d.layers[0].groupItems.add(), out = [];\
+         var a = g.pathItems.polygon(60, 60, 20, 5, true); out.push(g.pageItems[0] === a);\
+         var b = g.pathItems.rectangle(90, 10, 20, 20); out.push(g.pageItems[0] === b);\
+         d.defaultFilled = false; d.defaultStroked = false;\
+         var c = g.pathItems.add(); out.push(g.pageItems[0] === c); vc.log(out); vc.log(g.pathItems.length); vc.log(c.stroked);",
+    );
+    assert_eq!(out, [json!([true, true, true]), json!(3), json!(false)]);
+    assert_eq!(undo_steps(&s), steps + 1);
+}
+
 #[test]
 fn path_creation_replays_on_top_of_the_active_layer() {
     for mode in ["behind", "inside", "isolation"] {
@@ -1244,6 +1263,26 @@ fn paths_in_a_group_in_a_compound_shape_read_and_set_the_compound_shapes_paint()
 }
 
 #[test]
+fn a_compound_shape_and_a_group_in_one_take_new_paths() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [group.0, b.0]})).unwrap();
+    let shape = NodeId(s.execute("object.compoundShape.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("paint.setStroke", &json!({"color": "#00ff00"})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let before = node(&s, shape).appearance.clone();
+    log(
+        &mut s,
+        "var p = null, all = app.activeDocument.pathItems; for (var i = 0; i < all.length; i++) if (all[i].geometricBounds[0] < 50) p = all[i];\
+         var g = p.parent, c = g.parent; g.pathItems.rectangle(90, 10, 20, 20); c.pathItems.rectangle(60, 10, 20, 20); c.pathItems.add();",
+    );
+    assert_eq!(node(&s, group).children().map(|c| c.len()), Some(2), "the group in the compound shape takes the rectangle");
+    assert_eq!(node(&s, shape).children().map(|c| c.len()), Some(4), "the compound shape takes the rectangle and the path with no points");
+    assert_eq!(node(&s, shape).appearance, before, "the compound shape keeps its paint");
+}
+
+#[test]
 fn closed_set_on_an_empty_path_holds_until_it_has_points() {
     let (mut s, _, _) = doc();
     let out = log(
@@ -1579,10 +1618,10 @@ fn paint_and_point_edits_keep_the_list_of_paths() {
         &mut s,
         "var ps = app.activeDocument.pathItems;\
          for (var i = 0; i < ps.length; i++) { var c = new RGBColor(); c.red = i; ps[i].fillColor = c; ps[i].strokeWidth = 2;\
-         ps[i].fillOverprint = true; var q = ps[i].pathPoints[0]; q.anchor = [q.anchor[0] + 1, q.anchor[1]]; }",
+         ps[i].fillOverprint = true; ps[i].polarity = PolarityValues.NEGATIVE; var q = ps[i].pathPoints[0]; q.anchor = [q.anchor[0] + 1, q.anchor[1]]; }",
     );
     let built = crate::script::dom::PATH_LIST_BUILDS.with(|n| n.get()) - start;
-    assert_eq!(built, 1, "the paths are listed once for 50 paint and point edits");
+    assert_eq!(built, 1, "the paths are listed once for 50 paint, direction and point edits");
     let out = log(&mut s, "var ps = app.activeDocument.pathItems; var n = ps.length; ps.rectangle(0, 0, 1, 1); vc.log([n, ps.length]);");
     assert_eq!(out, vec![json!([50, 51])], "a new path is listed");
 }
@@ -2416,6 +2455,36 @@ fn stroke_options_map_to_stroke_set() {
 }
 
 #[test]
+fn a_path_takes_a_gradient_and_reads_it_back() {
+    let (mut s, _, _) = doc();
+    let steps = |s: &Session| s.active().unwrap().history.undo.len();
+    let ramp = json!({"kind": "radial", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]});
+    s.execute("swatch.new", &json!({"name": "Dawn", "gradient": ramp})).unwrap();
+    let before = steps(&s);
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, p = d.pathItems[0], c = new GradientColor(); c.gradient = d.gradients.getByName('Dawn');\
+         p.fillColor = c; p.strokeColor = c; vc.log(p.fillColor.typename); vc.log(p.fillColor.gradient.name); vc.log(p.strokeColor.gradient.name);",
+    );
+    assert_eq!(out, vec![json!("GradientColor"), json!("Dawn"), json!("Dawn")]);
+    assert_eq!(steps(&s), before + 1, "a run is one undo step");
+    // Assigning what the path has, here its own color read back, runs no command.
+    log(&mut s, "var p = app.activeDocument.pathItems[0]; p.fillColor = p.fillColor; p.strokeColor = p.strokeColor;");
+    assert_eq!(steps(&s), before + 1);
+    // Renaming the gradient keeps the link of the art painted with it.
+    let out = log(&mut s, "var d = app.activeDocument; d.gradients.getByName('Dawn').name = 'Dusk'; vc.log(d.pathItems[0].fillColor.gradient.name);");
+    assert_eq!(out, vec![json!("Dusk")]);
+    // The default gradient is no swatch of the document.
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems[0]; p.fillColor = new GradientColor(); vc.log(p.fillColor.typename); vc.log(p.fillColor.gradient);",
+    );
+    assert_eq!(out, vec![json!("GradientColor"), json!(null)]);
+    let e = failure(&mut s, "var p = app.activeDocument.pathItems[0]; p.fillColor = p.fillColor;");
+    assert!(e.contains("GradientColor.gradient is null"), "{e}");
+}
+
+#[test]
 fn bad_color_components_throw_and_change_nothing() {
     let (mut s, _, _) = doc();
     let before = art(&s);
@@ -2427,7 +2496,9 @@ fn bad_color_components_throw_and_change_nothing() {
         ("var c = new LabColor(); c.a = 200; app.activeDocument.pathItems[0].strokeColor = c;", "LabColor.a"),
         ("app.activeDocument.pathItems[0].fillColor = {typename: 'Foo'};", "color object"),
         ("app.activeDocument.pathItems[0].fillColor = 5;", "color object"),
-        ("app.activeDocument.pathItems[0].fillColor = new GradientColor();", "not available yet"),
+        ("app.activeDocument.pathItems[0].fillColor = new PatternColor();", "not available yet"),
+        ("app.activeDocument.pathItems[0].fillColor = {typename: 'GradientColor', gradient: null};", "GradientColor.gradient is null"),
+        ("app.activeDocument.pathItems[0].strokeColor = {typename: 'GradientColor', gradient: 'Sky'};", "must be a Gradient"),
         ("app.activeDocument.pathItems[0].strokeColor = new SpotColor();", "SpotColor.spot must be a Spot; a color read"),
     ] {
         let e = failure(&mut s, source);
@@ -2446,6 +2517,7 @@ fn locked_paths_and_wrong_objects_are_refused() {
         ("app.activeDocument.pathItems[0].setEntirePath([[0, 0], [1, 1]]);", "Cannot edit PathItem"),
         ("app.activeDocument.pathItems[0].pathPoints[0].anchor = [1, 1];", "Cannot edit PathItem"),
         ("app.activeDocument.pathItems[0].strokeWidth = 3;", "Cannot edit PathItem"),
+        ("app.activeDocument.pathItems[0].polarity = PolarityValues.NEGATIVE;", "Cannot edit PathItem"),
         ("app.activeDocument.pathItems[0].translate(5, 5);", "cannot transform locked objects"),
     ] {
         let e = failure(&mut s, source);
@@ -2582,6 +2654,222 @@ fn area_sign_follows_direction() {
     );
     let out: Vec<Value> = out.iter().map(rounded).collect();
     assert_eq!(out, vec![json!(-100), json!(40), json!(0), json!(100)]);
+}
+
+/// The path `id`'s subpaths, each as its anchor points.
+fn anchor_points(s: &Session, id: NodeId) -> Vec<Vec<Point>> {
+    node(s, id).path_data().unwrap().subpaths.iter().map(|sp| sp.anchors.iter().map(|a| a.p).collect()).collect()
+}
+
+/// `polarity` follows the sign of `area`, and assigning the other value reverses the path in one
+/// undo step, which the journal repeats.
+#[test]
+fn polarity_reads_and_reverses_the_direction_of_a_path() {
+    let (mut s, a, b) = doc();
+    let (points, other, steps) = (anchor_points(&s, a), anchor_points(&s, b), undo_steps(&s));
+    let start = s.journal.len();
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems[0]; vc.log(p.polarity); vc.log(p.area > 0);\
+         p.polarity = PolarityValues.NEGATIVE; vc.log(p.polarity); vc.log(p.area < 0);",
+    );
+    assert_eq!(out, vec![json!("PolarityValues.POSITIVE"), json!(true), json!("PolarityValues.NEGATIVE"), json!(true)]);
+    let reversed: Vec<Vec<Point>> = points.iter().map(|sp| sp.iter().rev().copied().collect()).collect();
+    assert_eq!(anchor_points(&s, a), reversed);
+    assert_eq!(anchor_points(&s, b), other, "the other path keeps its direction");
+    assert_eq!(undo_steps(&s), steps + 1);
+    let (mut replay, _, _) = doc();
+    for (id, params) in s.journal.since(start) {
+        replay.replay(id, params).unwrap();
+    }
+    assert_eq!(art(&replay), art(&s));
+
+    let r = run(&mut s, "app.activeDocument.pathItems[0].polarity = PolarityValues.NEGATIVE;").unwrap();
+    assert_eq!((undo_steps(&s), &r["slowestCommands"]), (steps + 1, &json!([])), "the value the path has runs no command");
+    log(&mut s, "app.activeDocument.pathItems[0].polarity = PolarityValues.POSITIVE;");
+    assert_eq!(anchor_points(&s, a), points);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(anchor_points(&s, a), reversed, "one Undo puts back the direction from before the assignment");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((anchor_points(&s, a), anchor_points(&s, b)), (points, other));
+}
+
+#[test]
+fn polarity_takes_only_its_own_values() {
+    let (mut s, _, _) = doc();
+    let before = art(&s);
+    for value in ["'NEGATIVE'", "'PolarityValues.OTHER'", "PointType.CORNER", "-1", "null", "undefined"] {
+        let e = failure(&mut s, &format!("app.activeDocument.pathItems[0].polarity = {value};"));
+        assert!(e.contains("polarity must be a PolarityValues value"), "{value}: {e}");
+    }
+    assert_eq!(art(&s), before);
+}
+
+/// Every subpath turns together, so a hole that runs against its outline still does.
+#[test]
+fn polarity_reverses_every_subpath_of_a_path_with_a_hole() {
+    let (mut s, _, _) = doc();
+    // On the page the outline runs clockwise and the hole counterclockwise.
+    let d = "M100 100 L200 100 L200 200 L100 200 Z M120 120 L120 180 L180 180 L180 120 Z";
+    let ring = NodeId(s.execute("path.create", &json!({"d": d})).unwrap()["id"].as_u64().unwrap());
+    let clockwise = |s: &Session| -> Vec<bool> { node(s, ring).path_data().unwrap().subpaths.iter().map(|sp| sp.signed_area() > 0.0).collect() };
+    let points = anchor_points(&s, ring);
+    // The new path is on top, so it is the first one listed.
+    let out = log(&mut s, "var p = app.activeDocument.pathItems[0]; vc.log(p.polarity); p.polarity = PolarityValues.POSITIVE;");
+    assert_eq!(out, vec![json!("PolarityValues.POSITIVE")]);
+    assert_eq!(anchor_points(&s, ring), points, "the hole does not turn to run as its outline");
+    log(&mut s, "app.activeDocument.pathItems[0].polarity = PolarityValues.NEGATIVE;");
+    assert_eq!(clockwise(&s), [false, true]);
+}
+
+#[test]
+fn polarity_reverses_one_path_of_a_compound_path() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let (points, other) = (anchor_points(&s, a), anchor_points(&s, b));
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems[0], now = p.polarity;\
+         p.polarity = now == PolarityValues.NEGATIVE ? PolarityValues.POSITIVE : PolarityValues.NEGATIVE; vc.log(p.polarity == now);",
+    );
+    assert_eq!(out, [json!(false)]);
+    let reversed: Vec<Vec<Point>> = points.iter().map(|sp| sp.iter().rev().copied().collect()).collect();
+    assert_eq!(anchor_points(&s, a), reversed);
+    assert_eq!(anchor_points(&s, b), other, "the compound path's other path keeps its direction");
+}
+
+/// The direct selection keeps the points and the segment it had, under their new indexes; a point
+/// read before the change is stale.
+#[test]
+fn polarity_keeps_the_selected_points_selected() {
+    let (mut s, a, b) = doc();
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 2]]})).unwrap();
+    s.execute("select.segments", &json!({"id": a.0, "segments": [[0, 0]], "mode": "add"})).unwrap();
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems[0], all = p.pathPoints, q = all[2], at = String(q.anchor);\
+         p.polarity = PolarityValues.NEGATIVE; vc.log(String(all[1].anchor) == at); vc.log(all[1].selected);\
+         try { q.anchor; } catch (e) { vc.log(e.message); }\
+         app.activeDocument.pathItems[1].polarity = PolarityValues.NEGATIVE;",
+    );
+    assert_eq!(out, vec![json!(true), json!("PathPointSelection.ANCHORPOINT"), json!("Stale path point")]);
+    let sel = &s.active().unwrap().selection;
+    // Points 0, 1 and 2 are now 3, 2 and 1: the segment's ends, and the point picked on its own.
+    assert_eq!(sel.anchors[&a].iter().copied().collect::<Vec<_>>(), [(0, 1), (0, 2), (0, 3)]);
+    // The segment from point 0 to point 1 now runs from point 2 to point 3.
+    assert_eq!(sel.segments[&a].iter().copied().collect::<Vec<_>>(), [(0, 2)]);
+    assert!(!sel.contains(b), "reversing a path that is not selected does not select it");
+}
+
+#[test]
+fn polarity_of_a_path_without_an_area_reads_positive() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems.add(); vc.log(p.polarity); p.setEntirePath([[10, 10], [90, 10]]);\
+         p.polarity = PolarityValues.POSITIVE; vc.log(p.pathPoints[0].anchor);\
+         p.polarity = PolarityValues.NEGATIVE; vc.log(p.pathPoints[0].anchor); vc.log(p.polarity);",
+    );
+    let positive = json!("PolarityValues.POSITIVE");
+    assert_eq!(out, vec![positive.clone(), json!([10, 10]), json!([90, 10]), positive.clone()]);
+    // The rounding of a slanted line's area gives it no direction either way.
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems.add(); p.setEntirePath([[33.3, 266.7], [71.9, 150.1]]); vc.log(p.area); vc.log(p.polarity);\
+         p.setEntirePath([[71.9, 150.1], [33.3, 266.7]]); vc.log(p.area); vc.log(p.polarity);",
+    );
+    assert_eq!(out, vec![json!(0), positive.clone(), json!(0), positive.clone()]);
+    // Neither does a straight line of three points near the document's origin, listed either way.
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems.add(); p.setEntirePath([[0.24, 299.51], [0.39, 299.45], [0.54, 299.39]]); vc.log(p.area);\
+         p.setEntirePath([[0.54, 299.39], [0.39, 299.45], [0.24, 299.51]]); vc.log(p.area); vc.log(p.polarity);",
+    );
+    assert_eq!(out, vec![json!(0), json!(0), positive]);
+    // A small path far from the origin keeps its direction.
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems.rectangle(-9000, 9000, 0.1, 0.1, true); vc.log(p.polarity); vc.log(Math.abs(p.area + 0.01) < 1e-6);",
+    );
+    assert_eq!(out, vec![json!("PolarityValues.NEGATIVE"), json!(true)]);
+    // So does a path whose two small subpaths are far from each other.
+    let d = "M0 0 L0 1 L1 1 L1 0 Z M3000000 3000000 L3000000 3000001 L3000001 3000001 L3000001 3000000 Z";
+    s.execute("path.create", &json!({"d": d})).unwrap();
+    let out = log(&mut s, "var p = app.activeDocument.pathItems[0]; vc.log(p.polarity); vc.log(Math.abs(p.area + 2) < 1e-6);");
+    assert_eq!(out, vec![json!("PolarityValues.NEGATIVE"), json!(true)]);
+    // A long line in the path does not hide the direction of a small shape.
+    s.execute("path.create", &json!({"d": "M10 10 L10 10.5 L10.5 10.5 L10.5 10 Z M0 0 L3900000 0"})).unwrap();
+    let out = log(&mut s, "var p = app.activeDocument.pathItems[0]; vc.log(p.polarity); vc.log(Math.abs(p.area + 0.25) < 1e-6);");
+    assert_eq!(out, vec![json!("PolarityValues.NEGATIVE"), json!(true)]);
+    // Neither does a long line out and back in the same subpath, wherever the subpath starts.
+    for d in [
+        "M0 0 L0 1 L1 1 L1 0 L0 0 L3900000 0 Z",
+        "M3900000 0 L0 0 L0 1 L1 1 L1 0 L0 0 Z",
+        "M0 0 L0 1 L1 1 L1 0 L0 0 L3900000 3900000 Z",
+        "M3900000 3900000 L0 0 L0 1 L1 1 L1 0 L0 0 Z",
+    ] {
+        s.execute("path.create", &json!({"d": d})).unwrap();
+        let out = log(&mut s, "var p = app.activeDocument.pathItems[0]; vc.log(p.polarity); vc.log(Math.abs(p.area + 1) < 1e-6);");
+        assert_eq!(out, vec![json!("PolarityValues.NEGATIVE"), json!(true)], "{d}");
+    }
+    // A slanted line of three points keeps no direction when it is moved in from the end of the canvas.
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems.add(); p.setEntirePath([[10.1, 20.3], [60.4, 95.75], [135.85, 208.925]]);\
+         p.translate(3900000.7, 3800000.3); p.translate(-3900000.7, -3800000.3); vc.log(p.area); vc.log(p.polarity);",
+    );
+    assert_eq!(out, vec![json!(0), json!("PolarityValues.POSITIVE")]);
+    // A thin slanted shape of 20,002 points keeps its direction: its area is 1.22 square points.
+    let side = |x: f64| (0..=10_000).map(move |i| json!({"x": f64::from(i) + x, "y": i}));
+    let anchors: Vec<Value> = side(0.0).chain(side(1.0 / 8192.0).rev()).collect();
+    s.execute("path.create", &json!({"anchors": anchors, "closed": true})).unwrap();
+    let out = log(&mut s, "var p = app.activeDocument.pathItems[0]; vc.log(p.polarity); vc.log(Math.abs(p.area + 10000 / 8192) < 1e-3);");
+    assert_eq!(out, vec![json!("PolarityValues.NEGATIVE"), json!(true)]);
+    // A curve whose handles are on the slanted line between its ends has no area.
+    s.execute("path.create", &json!({"d": "M33.3 33.3 C43.1 62.7 57.1 104.7 71.9 149.1"})).unwrap();
+    assert_eq!(log(&mut s, "vc.log(app.activeDocument.pathItems[0].area);"), vec![json!(0)]);
+}
+
+/// A path that is the same reversed is not changed: no undo step, and its points stay valid.
+#[test]
+fn polarity_leaves_a_path_that_is_the_same_reversed() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    for (name, make) in [
+        ("an empty closed path", "p.closed = true;"),
+        ("one point", "p.setEntirePath([[10, 10]]);"),
+        ("a line back along itself", "p.setEntirePath([[10, 10], [90, 10], [10, 10]]);"),
+    ] {
+        log(&mut s, &format!("var p = app.activeDocument.pathItems.add(); {make}"));
+        let steps = undo_steps(&s);
+        let out = log(
+            &mut s,
+            "var p = app.activeDocument.pathItems[0], q = p.pathPoints.length ? p.pathPoints[0] : null;\
+             p.polarity = PolarityValues.NEGATIVE; vc.log(q ? q.anchor : 'none'); vc.log(p.polarity);",
+        );
+        let first = if name == "an empty closed path" { json!("none") } else { json!([10, 10]) };
+        assert_eq!(out, [first, json!("PolarityValues.POSITIVE")], "{name}");
+        assert_eq!(undo_steps(&s), steps, "{name}");
+    }
+}
+
+#[test]
+fn polarity_of_a_guide_reads_and_refuses_a_change() {
+    let (mut s, _, _) = doc();
+    log(&mut s, "app.activeDocument.pathItems[0].guides = true;");
+    let before = art(&s);
+    let out = log(&mut s, "var p = app.activeDocument.pathItems[0]; vc.log(p.polarity); p.polarity = PolarityValues.POSITIVE;");
+    assert_eq!(out, vec![json!("PolarityValues.POSITIVE")]);
+    let e = failure(&mut s, "app.activeDocument.pathItems[0].polarity = PolarityValues.NEGATIVE;");
+    assert!(e.contains("Changing polarity on a guide is not available yet"), "{e}");
+    // While guides are locked the error says so, and the value the guide has still changes nothing.
+    s.set_guides_locked(true);
+    log(&mut s, "app.activeDocument.pathItems[0].polarity = PolarityValues.POSITIVE;");
+    let e = failure(&mut s, "app.activeDocument.pathItems[0].polarity = PolarityValues.NEGATIVE;");
+    assert!(e.contains("guides are locked"), "{e}");
+    assert_eq!(art(&s), before);
 }
 
 #[test]
@@ -2858,10 +3146,15 @@ fn path_changes_refuse_paths_on_a_locked_artboard() {
     let (mut s, a, _) = doc();
     s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
     let (before, steps) = (art(&s), undo_steps(&s));
-    // Points (waiting and written at once), paint and stroke.
-    for change in
-        ["p.closed = false;", "p.pathPoints[0].anchor = [1, 2];", "p.setEntirePath([[0, 0], [10, 10]]);", "p.filled = false;", "p.strokeWidth = 7;"]
-    {
+    // Points (waiting and written at once), direction, paint and stroke.
+    for change in [
+        "p.closed = false;",
+        "p.pathPoints[0].anchor = [1, 2];",
+        "p.setEntirePath([[0, 0], [10, 10]]);",
+        "p.polarity = PolarityValues.NEGATIVE;",
+        "p.filled = false;",
+        "p.strokeWidth = 7;",
+    ] {
         let e = failure(&mut s, &format!("var p = app.activeDocument.pathItems[0]; {change}"));
         assert!(e.contains(&format!("Cannot edit PathItem {}: it is on a locked artboard", a.0)), "{change}: {e}");
     }

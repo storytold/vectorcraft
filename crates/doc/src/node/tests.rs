@@ -1581,8 +1581,8 @@ fn clipping_marks_read_only_for_their_container_kind() {
 }
 
 /// A node whose kind changed in place keeps only the marks its new kind holds: the overlap mark
-/// on a plain group, the Release mark on a clip group, and the corners and embedded profile on an
-/// image. A native file reads back the same marks.
+/// on a plain group, the Release mark on a clip group, the symbol art mark on either, and the
+/// corners and embedded profile on an image. A native file reads back the same marks.
 #[test]
 fn marks_of_other_kinds_drop_and_reading_drops_the_same() {
     let image = ImageObject { key: "k".into(), width: 2, height: 2, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
@@ -1602,12 +1602,14 @@ fn marks_of_other_kinds_drop_and_reading_drops_the_same() {
         {
             let mut e = n.extras_mut();
             (e.clip_intersect, e.clip_wrapper, e.embedded_profile, e.image_quad) = (true, true, true, Some(quad.clone()));
+            e.instance_art = true;
         }
         let saved = serde_json::to_value(&n).unwrap();
         n.drop_marks_of_other_kinds();
         let e = n.extras();
         let what = format!("{:?}", n.kind);
         assert_eq!((e.clip_intersect, e.clip_wrapper), (overlap, wrapper), "{what}");
+        assert_eq!(e.instance_art, overlap || wrapper, "{what}: groups keep the symbol art mark");
         assert_eq!(e.embedded_profile, image_marks, "{what}");
         assert_eq!(e.image_quad, image_marks.then(|| quad.clone()), "{what}");
         // A file reads back the same marks, except an image's corners, which it also checks
@@ -1615,6 +1617,7 @@ fn marks_of_other_kinds_drop_and_reading_drops_the_same() {
         let read: Node = serde_json::from_value(saved).unwrap();
         let r = read.extras();
         assert_eq!((r.clip_intersect, r.clip_wrapper, r.embedded_profile), (overlap, wrapper, image_marks), "{what}: read");
+        assert_eq!(r.instance_art, overlap || wrapper, "{what}: read, groups keep the symbol art mark");
         if !image_marks {
             assert!(r.image_quad.is_none(), "{what}: read");
         }
@@ -1745,6 +1748,136 @@ fn review6_clip_frame_paint_splits_once() {
     assert!(n.clip_paint().background.is_none());
     assert!(n.clip_paint().fill.is_none());
     assert!(n.clip_paint().stroke.is_none());
+}
+
+/// The groups made of type's frame, as a clipping path's background and apart from the characters,
+/// carry the type's effects but for its visible Pathfinder effects, which do nothing on type without
+/// 3D faces.
+#[test]
+fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
+    let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
+    let mut t = crate::TextObject::point(Point::ZERO, "H", crate::CharStyle::default());
+    t.kind = crate::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)) };
+    t.type_path_paint = Some(Box::new(Appearance::default_art()));
+    let mut n = Node::new(NodeId(9), NodeKind::Text(Box::new(t)));
+    let (add, hidden, shadow) = (effect("pathfinder.add", true), effect("pathfinder.divide", false), effect("stylize.dropShadow", true));
+    n.appearance.effects = vec![add.clone(), hidden.clone(), shadow.clone()];
+    let kept = [hidden, shadow];
+    assert_eq!(n.appearance.effects_on_art(), kept);
+    assert_eq!(n.separate_type_path().unwrap().appearance.effects, kept);
+    assert_eq!(n.clip_paint().background.unwrap().appearance.effects, kept);
+
+    n.appearance.effects = vec![add.clone()];
+    assert!(n.separate_type_path().unwrap().appearance.effects.is_empty());
+    let background = n.clip_paint().background.unwrap();
+    assert!(matches!(background.kind, NodeKind::Path { .. }), "the frame alone, in no group");
+
+    // The faces of a visible 3D effect are combined by a Pathfinder effect after it or before it,
+    // and the groups are marked to leave their flat pieces apart until then.
+    let extrude = effect("threeD.extrude", true);
+    for faces in [[extrude.clone(), add.clone()], [add.clone(), extrude.clone()]] {
+        n.appearance.effects = faces.to_vec();
+        for group in [n.separate_type_path().unwrap(), n.clip_paint().background.unwrap()] {
+            assert_eq!(group.appearance.effects, faces);
+            assert!(group.awaits_faces());
+        }
+    }
+
+    // A 3D effect on a fill of the type builds no faces from the frame.
+    n.appearance = Appearance::default_art().into();
+    n.appearance.items[0].effects_mut().push(extrude);
+    n.appearance.effects = vec![add];
+    assert!(n.separate_type_path().unwrap().appearance.effects.is_empty());
+    assert!(matches!(n.clip_paint().background.unwrap().kind, NodeKind::Path { .. }), "the flat frame, in no group");
+}
+
+/// The group that takes the place of one object leaves out its visible Pathfinder effects, unless a
+/// visible 3D effect builds faces for them to combine: from a path, a compound path, type, a blend,
+/// an envelope or a repeat, but not from the other live objects. On a visible fill or stroke it does
+/// so only for the first three. The Pathfinder effects of a symbol instance do nothing on its faces either.
+#[test]
+fn effects_as_group_leave_out_pathfinder_effects_without_faces() {
+    let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
+    let (add, hidden) = (effect("pathfinder.add", true), effect("pathfinder.divide", false));
+    let (extrude, flat, shadow) = (effect("threeD.extrude", true), effect("threeD.extrude", false), effect("stylize.dropShadow", true));
+    let square = || Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+    let text = crate::TextObject::point(Point::ZERO, "H", crate::CharStyle::default());
+    let warp = crate::EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+    let envelope = NodeKind::Envelope {
+        content: vec![square()],
+        kind: Box::new(warp),
+        fidelity: 100.0,
+        editing: false,
+        options: Default::default(),
+        frame: Box::new(Affine::IDENTITY),
+    };
+    // Whether a 3D effect on the object, and one on its fill, build faces.
+    let kinds = [
+        ("path", square().kind.clone(), true, true),
+        ("compound path", NodeKind::Compound { children: vec![square()], rule: FillRule::NonZero }, true, true),
+        ("type", NodeKind::Text(Box::new(text)), true, true),
+        ("instance", NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY }, false, false),
+        ("blend", NodeKind::Blend { children: vec![square(), square()], spec: Box::default() }, true, false),
+        ("envelope", envelope, true, false),
+        ("repeat", NodeKind::Repeat(RepeatSpec::grid(vec![square()], 2.0, 2.0)), true, false),
+        ("Intertwine group", NodeKind::Intertwine { children: vec![square(), square()] }, false, false),
+    ];
+    for (what, kind, on_object, on_fill) in kinds {
+        let mut n = Node::new(NodeId(1), kind);
+        let mut with = |effects: &[&crate::Effect]| {
+            n.appearance.effects = effects.iter().map(|e| (*e).clone()).collect();
+            n.effects_as_group()
+        };
+        assert_eq!(with(&[&add, &hidden, &shadow]), [hidden.clone(), shadow.clone()], "{what}");
+        assert_eq!(with(&[&flat, &add]), std::slice::from_ref(&flat), "{what}: a hidden 3D effect");
+        let kept = if on_object { vec![extrude.clone(), add.clone()] } else { vec![extrude.clone()] };
+        assert_eq!(with(&[&extrude, &add]), kept, "{what}");
+
+        n.appearance = Appearance::default_art().into();
+        n.appearance.effects = vec![add.clone()];
+        n.appearance.items[0].effects_mut().push(extrude.clone());
+        assert_eq!(n.effects_as_group().len(), usize::from(on_fill), "{what}: on the fill");
+        let crate::AppearanceItem::Fill(fill) = &mut n.appearance.items[0] else { panic!("the fill") };
+        fill.visible = false;
+        assert!(n.effects_as_group().is_empty(), "{what}: a hidden fill has no faces");
+    }
+}
+
+/// The group that takes an object's effects is marked as its flat pieces exactly when the object
+/// itself has a visible 3D effect and a visible Pathfinder effect is among those taken.
+#[test]
+fn a_group_that_takes_effects_is_marked_when_it_waits_for_faces() {
+    let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
+    let (add, extrude, hidden) = (effect("pathfinder.add", true), effect("threeD.extrude", true), effect("threeD.extrude", false));
+    let square = || Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let taken = |from: &Node| {
+        let mut group = Node::group(NodeId(1), vec![Arc::new(square())]);
+        group.appearance.effects.push(effect("stylize.dropShadow", true));
+        // The mark of what it was made from is replaced.
+        group.extras_mut().object_pieces = true;
+        group.take_effects_as_group(from);
+        assert_eq!(group.appearance.effects, from.effects_as_group());
+        group.extras().object_pieces
+    };
+    for (effects, marked) in [
+        (vec![extrude.clone(), add.clone()], true),
+        (vec![add.clone(), extrude.clone()], true),
+        (vec![extrude.clone()], false),
+        (vec![add.clone()], false),
+        (vec![hidden, add.clone()], false),
+        (vec![], false),
+    ] {
+        let mut from = square();
+        from.appearance.effects = effects.clone();
+        assert_eq!(taken(&from), marked, "{effects:?}");
+    }
+
+    // The faces of a 3D effect on a fill are built from the object, not from the pieces.
+    let mut from = square();
+    from.appearance.effects = vec![add];
+    from.appearance.items[0].effects_mut().push(extrude);
+    assert_eq!(from.effects_as_group().len(), 1);
+    assert!(!taken(&from));
 }
 
 /// A translucent frame stroke is detected while character paint is opaque and object rows are empty.

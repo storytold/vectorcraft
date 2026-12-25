@@ -21,6 +21,7 @@ use crate::state::{ROTATE_VIEW_ANGLES, zoom_label};
 use crate::{VectorcraftApp, brand, menus};
 
 mod control_bar;
+mod document_bar;
 mod hints;
 mod status_bar;
 mod tabs;
@@ -29,14 +30,16 @@ pub use control_bar::{
     AnchorControls, CONTROL_BAR_EDGES, CONTROL_BAR_GROUPS, anchor_buttons, anchor_controls, control_bar, control_bar_placement, read_hidden_groups,
 };
 pub(crate) use control_bar::{control_bar_place, control_version, rank, set_control_bar_place};
+pub use document_bar::{DOCUMENT_BAR_SLOT, document_bar};
+pub(crate) use document_bar::{document_bar_version, document_bar_visible};
 #[cfg(test)]
 use hints::hint_segments;
 pub use hints::{HINT_SLOT, hint_bar, hint_strings};
 pub(crate) use hints::{hint_version, tool_hint};
-pub(crate) use status_bar::status_version;
 pub use status_bar::{StatusBarShow, deserialize_status_bar_show, set_status_bar_show, status_bar, status_readouts};
 #[cfg(test)]
 use status_bar::{color_profile_name, date_time_label};
+pub(crate) use status_bar::{status_message, status_version};
 #[cfg(test)]
 use tabs::tab_title;
 pub(crate) use tabs::{TabClose, TabCommand, document_window_title, show_document, window_tab};
@@ -215,9 +218,23 @@ pub fn app_bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut VectorcraftApp) {
     // and a close of the main window goes through the app's close guard, so the unsaved-changes prompt runs as it does
     // for an OS close.
     if out.close_requested {
-        let ctx = ui.ctx().clone();
-        WindowHost::of(&ctx).act(ctx.viewport_id(), WindowAction::Close);
+        close_window(ui);
     }
+}
+
+/// The title bar with the title and the caption buttons alone, for a window whose content does not draw
+/// ([`crate::caught`]).
+pub(crate) fn plain_bar(ui: &mut Ui) {
+    let bar = TitleBar::new().surface(SurfaceKind::Background).show_titled(ui, Title::new(caption_title()), |_, _| {}, |_, _| {});
+    if bar.close_requested {
+        close_window(ui);
+    }
+}
+
+/// Asks the window host to close the window `ui` is in.
+fn close_window(ui: &Ui) {
+    let ctx = ui.ctx().clone();
+    WindowHost::of(&ctx).act(ctx.viewport_id(), WindowAction::Close);
 }
 
 /// The OS window title: the active document's name suffixed with the app name (a `*` prefix

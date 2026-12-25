@@ -7,26 +7,21 @@
 use std::cmp::Reverse;
 
 use super::apply::{RegionFill, Regions, spread_fits};
-use super::compose::grown_clip;
+use super::reach::{Areas, CLOSE, REACH, meet};
 use super::{Appearance, Color, Document, FillRule, Node, Paint, PathData, Rect, isolated_doc, po, shapes};
-
-/// How far an area goes under the regions over it, in points: a pixel at 72 ppi.
-const REACH: f64 = 1.0;
 
 /// How far inside the outer edge of the regions over it an area stops, in points, so that its color
 /// does not show along that edge.
 const INSIDE: f64 = 0.25;
 
-/// Gaps up to twice this wide, in points, between areas that share an edge count as closed: their
-/// outlines are fitted one by one to the arrangement's precision.
-const CLOSE: f64 = 0.02;
-
-/// The most work [`underlap`] does for one group, in comparisons of bounds. The regions with the
-/// most anchors come first, and those left when it runs out keep their outlines.
+/// The most work [`underlap`] does for one group, in comparisons with a line or with the bounds of a
+/// region. The regions with the fewest anchors are extended first, and those left when it runs out
+/// keep their outlines.
 const MAX_WORK: usize = 1 << 30;
 
-/// The comparisons that count as much work as one path segment in the path operations.
-const SEGMENT_WORK: usize = 256;
+/// A region gets at most one part in this many of the work that is left, or an even share of it when
+/// fewer regions are left. One that needs more keeps its outline.
+const SHARE: usize = 8;
 
 impl RegionFill {
     /// Whether it hides everything under it.
@@ -47,24 +42,29 @@ impl RegionFill {
 /// the most anchors. The regions share no area, so the order alone changes nothing they show.
 /// Stops where it is when the operation is cancelled.
 pub(super) fn underlap(regions: &mut Regions) {
+    underlap_within(regions, MAX_WORK);
+}
+
+/// [`underlap`] with at most `work`, in comparisons.
+fn underlap_within(regions: &mut Regions, mut work: usize) {
     regions.sort_by_key(|(path, fill)| (fill.covers(), Reverse(path.anchor_count())));
     let first_opaque = regions.partition_point(|(_, fill)| !fill.covers());
-    let bounds: Vec<Option<Rect>> = regions.iter().map(|(path, _)| path.bounds()).collect();
-    let mut work = MAX_WORK;
-    for k in 0..regions.len() {
-        // The opaque regions after this one, which still have their own outlines.
-        let start = first_opaque.max(k + 1);
-        if start >= regions.len() {
-            return;
-        }
-        work = work.saturating_sub(regions.len() - start);
+    if first_opaque == regions.len() {
+        return;
+    }
+    let mut areas = Areas::new(regions.iter().map(|(path, fill)| (path, fill.line)), first_opaque, INSIDE);
+    // Each one is extended under the outlines the regions have now, so the ones that take the least
+    // work can go first.
+    for (k, (path, fill)) in regions.iter_mut().enumerate().rev() {
         if work == 0 || vectorcraft_doc::cancel::is_cancelled() {
             return;
         }
-        let (done, rest) = regions.split_at_mut(start);
-        let Some((path, fill)) = done.get_mut(k) else { return };
-        let over = rest.iter().zip(&bounds[start..]).filter(|((_, f), _)| f.line == fill.line).filter_map(|((p, _), b)| b.map(|b| (p, b)));
-        let Some(wide) = extended(path, over, INSIDE, &mut work) else { continue };
+        // One that takes a lot leaves most of the work to the others, if there are any left.
+        let share = work.div_ceil(SHARE.min(k + 1));
+        let mut rest = share;
+        let wide = areas.extended(k, path, &mut rest);
+        work -= share - rest;
+        let Some(wide) = wide else { continue };
         // A spread gradient can need more runs over the larger area than a file holds.
         if let Paint::Gradient(g) = &fill.paint
             && !wide.bounds().is_some_and(|b| spread_fits(g, b))
@@ -78,20 +78,38 @@ pub(super) fn underlap(regions: &mut Regions) {
 /// The area `rect` of an image under `regions`, and the outline it is clipped to if `clip` clips it,
 /// extended under the opaque ones. An image without a clip grows only when all of them are opaque.
 /// Both stop `px`, the size of the image's pixels, inside the outer edge of the regions if that is
-/// more than [`INSIDE`]: the image and its clip are drawn that much larger.
+/// more than [`INSIDE`]: the image and its clip are drawn that much larger. The image starts a whole
+/// number of its pixels before `rect`, so growing it moves none of them: art whose edges lie between
+/// two pixels keeps its sharp edges.
 pub(super) fn image_underlap(rect: Rect, clip: Option<PathData>, regions: &Regions, px: f64) -> (Rect, Option<PathData>) {
     if clip.is_none() && !regions.iter().all(|(_, fill)| fill.covers()) {
         return (rect, None);
     }
-    let over = regions.iter().filter(|(_, fill)| fill.covers()).filter_map(|(path, _)| path.bounds().map(|b| (path, b)));
-    let margin = INSIDE.max(px);
-    let wide = match &clip {
-        Some(clip) => extended(clip, over, margin, &mut { MAX_WORK }),
-        None => extended(&shapes::rectangle(rect), over, margin, &mut { MAX_WORK }),
+    extended_image(rect, clip.as_ref(), regions, px).unwrap_or((rect, clip))
+}
+
+/// [`image_underlap`], `None` when nothing is added or the clip is too complex to resolve.
+fn extended_image(rect: Rect, clip: Option<&PathData>, regions: &Regions, px: f64) -> Option<(Rect, Option<PathData>)> {
+    if !regions.iter().any(|(_, fill)| fill.covers()) {
+        return None;
+    }
+    // A clip can be made of several areas that share edges, or cross itself. What it is made into
+    // is resolved as well, since the clip is still grown by a pixel.
+    let resolved = |path: &PathData| po::try_unite_all(&[(path, FillRule::NonZero)]).ok();
+    let own = match clip {
+        Some(clip) => resolved(clip)?,
+        None => shapes::rectangle(rect),
     };
-    let Some(wide) = wide else { return (rect, clip) };
-    let rect = wide.bounds().map_or(rect, |b| rect.union(b));
-    (rect, clip.map(|_| wide))
+    let over = regions.iter().filter(|(_, fill)| fill.covers()).map(|(path, _)| path);
+    let mut areas = Areas::new([&own].into_iter().chain(over).map(|path| (path, 0)), 1, INSIDE.max(px));
+    let wide = areas.extended(0, &own, &mut { MAX_WORK })?;
+    // Rounded down to whole pixels: the image is drawn a pixel larger, which covers the rest.
+    let start = |own: f64, wide: f64| own - ((own - wide) / px + 1e-6).floor() * px;
+    let rect = wide.bounds().map_or(rect, |b| {
+        let b = rect.union(b);
+        Rect::new(start(rect.x0, b.x0), start(rect.y0, b.y0), b.x1, b.y1)
+    });
+    Some((rect, if clip.is_some() { Some(resolved(&wide)?) } else { None }))
 }
 
 /// The pixels of a group's image that lie across the edges it shares with the opaque regions over it.
@@ -247,59 +265,10 @@ impl SharedPixels {
     }
 }
 
-/// Whether `a` and `b` overlap or touch. Either can be a line or a point.
-fn meet(a: Rect, b: Rect) -> bool {
-    a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
-}
-
-/// `path` with what lies within [`REACH`] of it of those of `over` (each with its bounds) near its
-/// edge, but for the last `margin` before the outer edge they make with it. `None` when that adds
-/// no area, when the paths are too complex to resolve, or when there is less than the needed `work`
-/// left, which is then used up.
-fn extended<'a>(path: &PathData, over: impl Iterator<Item = (&'a PathData, Rect)>, margin: f64, work: &mut usize) -> Option<PathData> {
-    let mut spend = |n: usize| {
-        let enough = *work >= n;
-        *work = work.saturating_sub(n);
-        enough
-    };
-    let reach = path.bounds()?.inflate(REACH, REACH);
-    let near: Vec<(&PathData, Rect)> = over.filter(|(_, b)| meet(reach, *b)).collect();
-    if near.is_empty() {
-        return None;
-    }
-    let edges: Vec<Rect> = path.to_bezpath().segments().map(craft_geom::path::segment_bounds).collect();
-    if !spend(edges.len().saturating_mul(near.len())) {
-        return None;
-    }
-    let near: Vec<&PathData> = near
-        .into_iter()
-        .filter(|(_, b)| {
-            let b = b.inflate(REACH, REACH);
-            edges.iter().any(|e| meet(*e, b))
-        })
-        .map(|(p, _)| p)
-        .collect();
-    let segments = near.iter().map(|p| p.anchor_count()).sum::<usize>().saturating_add(edges.len());
-    if near.is_empty() || !spend(segments.saturating_mul(SEGMENT_WORK)) {
-        return None;
-    }
-    // Round corners: a mitered one reaches further than the distance.
-    let grown = grown_clip(path.clone(), REACH, po::Join::Round);
-    let join = po::Join::Miter;
-    // The area and the regions over it as one, with the gaps along their shared edges closed.
-    let over = PathData::new(near.into_iter().flat_map(|p| p.subpaths.iter().cloned()).collect());
-    let all = PathData::new(path.subpaths.iter().chain(&over.subpaths).cloned().collect());
-    let whole = po::try_offset_path(&all, CLOSE, join, 4.0).or_else(|_| po::try_unite_all(&[(&all, FillRule::NonZero)])).ok()?;
-    let inside = po::try_offset_path(&whole, -(CLOSE + margin), join, 4.0).ok()?;
-    // Only what the regions over it hide is added: a gap the art has stays open.
-    let parts = [path, &grown, &inside, &over].map(|p| (p, FillRule::NonZero));
-    let wide = po::try_boolean_n(&parts, |c| c.contains(&0) || [1, 2, 3].iter().all(|i| c.contains(i))).ok()?;
-    let area = |p: &PathData| p.subpaths.iter().map(|sp| sp.signed_area()).sum::<f64>().abs();
-    (area(&wide) > area(path) + 1e-6).then_some(wide)
-}
-
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Point, SubPath, Vec2};
+
     use super::*;
 
     fn fill() -> RegionFill {
@@ -380,6 +349,388 @@ mod tests {
         let mut regions = vec![(rect(0.0, 0.0, 50.0, 40.0), fill()), (rect(50.0, 0.0, 50.5, 40.0), fill())];
         underlap(&mut regions);
         assert!(is(&regions[0].0, [0.0, 0.0, 50.25, 40.0], 2000.0 + 0.25 * 39.5), "{:?}", regions[0].0);
+    }
+
+    fn holds(path: &PathData, x: f64, y: f64) -> bool {
+        craft_geom::Shape::winding(&path.to_bezpath(), Point::new(x, y)) != 0
+    }
+
+    fn polygon(points: impl IntoIterator<Item = (f64, f64)>) -> PathData {
+        let points: Vec<_> = points.into_iter().map(|(x, y)| Point::new(x, y)).collect();
+        PathData::single(SubPath::polyline(&points, true))
+    }
+
+    /// A region reaches under several thin ones side by side as far as under a wide one.
+    #[test]
+    fn a_region_reaches_across_thin_ones() {
+        let strips = (0..5).map(|i| 50.0 + 0.3 * f64::from(i)).map(|x| (rect(x, 0.0, x + 0.3, 40.0), fill()));
+        let mut regions: Regions = [(rect(0.0, 0.0, 50.0, 40.0), fill())].into_iter().chain(strips).collect();
+        underlap(&mut regions);
+        assert!(is(&regions[0].0, [0.0, 0.0, 51.0, 40.0], 2000.0 + 39.5), "{:?}", regions[0].0);
+    }
+
+    /// In a sharp notch the two sides reach further out than anywhere else. A hole in the region that
+    /// fills it stays free there as well.
+    #[test]
+    fn a_region_stays_out_of_a_hole_above_a_sharp_notch() {
+        let notch = [(-10.0, 0.0), (10.0, 0.0), (10.0, 20.0), (2.7, 20.0), (0.0, 10.0), (-2.7, 20.0), (-10.0, 20.0)];
+        let mut hole = rect(-0.2, 13.7, 0.2, 14.1);
+        hole.reverse();
+        let filled = polygon([(-2.7, 20.0), (0.0, 10.0), (2.7, 20.0)]);
+        let filled = PathData::new(filled.subpaths.into_iter().chain(hole.subpaths).collect());
+        for (over, free) in [(filled, true), (polygon([(-2.7, 20.0), (0.0, 10.0), (2.7, 20.0)]), false)] {
+            let notched = polygon(notch);
+            let mut areas = Areas::new([(&notched, 0), (&over, 0)].into_iter(), 1, INSIDE);
+            let wide = areas.extended(0, &notched, &mut { MAX_WORK }).unwrap();
+            // A little beside the middle, where the two sides meet.
+            assert!(holds(&wide, 0.05, 11.5), "{wide:?}");
+            assert_eq!(holds(&wide, 0.05, 13.6), !free, "{wide:?}");
+            assert!(!holds(&wide, 0.05, 14.2), "{wide:?}");
+        }
+    }
+
+    /// A sliver of a region painted before it that lies between a region and the one over it keeps
+    /// its color.
+    #[test]
+    fn a_sliver_beside_a_region_keeps_its_color() {
+        let sliver = (rect(50.0, 0.0, 50.035, 40.0), RegionFill { alpha: 0.5, ..fill() });
+        let mut regions = vec![sliver, (rect(0.0, 0.0, 50.0, 40.0), fill()), (rect(50.035, 0.0, 100.0, 40.0), fill())];
+        underlap(&mut regions);
+        assert!(holds(&regions[1].0, 49.99, 20.0) && !holds(&regions[1].0, 50.015, 20.0), "{:?}", regions[1].0);
+    }
+
+    /// The clip of an image that is made of two areas goes under a region around them at the corner
+    /// where they meet, as it does along their edges, and its contours don't cross.
+    #[test]
+    fn the_clip_of_an_image_reaches_around_a_corner_that_two_areas_share() {
+        let halves = [polygon([(0.0, 0.0), (40.0, 0.0), (40.0, 40.0)]), polygon([(0.0, 0.0), (40.0, 40.0), (0.0, 40.0)])];
+        let clip = PathData::new(halves.into_iter().flat_map(|p| p.subpaths).collect());
+        let shape = |p: PathData, key| po::Shape::new(p, FillRule::NonZero, key);
+        let around = po::regions(&[shape(rect(-20.0, -20.0, 60.0, 60.0), 0), shape(rect(0.0, 0.0, 40.0, 40.0), 1)]);
+        let over: Regions = around.into_iter().map(|r| r.path).filter(|p| p.bounds().unwrap().x0 < -1.0).map(|p| (p, fill())).collect();
+        let (_, clip) = image_underlap(Rect::new(0.0, 0.0, 40.0, 40.0), Some(clip), &over, 0.1);
+        let clip = clip.unwrap();
+        assert!(holds(&clip, 40.6, 40.6) && holds(&clip, -0.6, -0.6) && holds(&clip, 40.9, 20.0), "{clip:?}");
+        assert_eq!(clip.subpaths.len(), 1, "{clip:?}");
+    }
+
+    /// A gap in the art that runs away from a region's edge, and a region painted before it there,
+    /// stay free of its color.
+    #[test]
+    fn a_region_stays_out_of_a_gap_between_the_ones_over_it() {
+        for before in [None, Some((rect(50.0, 20.0, 90.0, 20.1), RegionFill { alpha: 0.5, ..fill() }))] {
+            let mut regions =
+                vec![(rect(0.0, 0.0, 50.0, 40.0), fill()), (rect(50.0, 0.0, 90.0, 20.0), fill()), (rect(50.0, 20.1, 90.0, 40.0), fill())];
+            regions.splice(0..0, before);
+            let k = regions.len() - 3;
+            underlap(&mut regions);
+            let wide = &regions[k].0;
+            assert!(holds(wide, 50.5, 19.7) && holds(wide, 50.5, 20.4), "{wide:?}");
+            for y in [19.8, 20.05, 20.3] {
+                assert!(!holds(wide, 50.05, y) && !holds(wide, 50.5, y), "{y}: {wide:?}");
+            }
+        }
+    }
+
+    /// A gap in the art no wider than the outlines can be off doesn't hold back a region that it ends
+    /// at, nor does a hole that small beside its edge.
+    #[test]
+    fn a_region_reaches_across_the_end_of_a_hairline_gap() {
+        let crack = vec![rect(50.0, 0.0, 90.0, 20.0), rect(50.0, 20.03, 90.0, 40.0)];
+        let dent = vec![polygon([(50.0, 0.0), (90.0, 0.0), (90.0, 40.0), (50.0, 40.0), (50.0, 20.03), (50.05, 20.015), (50.0, 20.0)])];
+        // Two gaps, nearer to each other than one of them may be wide, can count as one that is too
+        // wide. The region still reaches right up to them.
+        let cracks = vec![rect(50.0, 0.0, 90.0, 20.0), rect(50.0, 20.02, 90.0, 20.045), rect(50.0, 20.065, 90.0, 40.0)];
+        for (over, places) in [(crack, &[19.95, 20.015, 20.1][..]), (dent, &[19.95, 20.015, 20.1]), (cracks, &[19.95, 20.1])] {
+            let left = rect(0.0, 0.0, 50.0, 40.0);
+            let mut areas = Areas::new([&left].into_iter().chain(&over).map(|path| (path, 0)), 1, INSIDE);
+            let wide = areas.extended(0, &left, &mut { MAX_WORK }).unwrap();
+            for &y in places {
+                assert!(holds(&wide, 50.1, y) && holds(&wide, 50.9, y), "{y}: {wide:?}");
+            }
+        }
+    }
+
+    /// A hairline region between two others that ends with them stays off the paper there.
+    #[test]
+    fn a_hairline_region_stays_inside_the_outer_edge() {
+        let hairline = rect(50.0, 0.0, 50.03, 40.0);
+        let beside = [rect(0.0, 0.0, 50.0, 40.0), rect(50.03, 0.0, 100.0, 40.0)];
+        let mut areas = Areas::new([&hairline].into_iter().chain(&beside).map(|path| (path, 0)), 1, INSIDE);
+        let wide = areas.extended(0, &hairline, &mut { MAX_WORK }).unwrap();
+        assert!(holds(&wide, 49.1, 20.0) && holds(&wide, 50.9, 20.0), "{wide:?}");
+        let b = wide.bounds().unwrap();
+        assert!(b.y0 >= 0.0 && b.y1 <= 40.0, "{b:?}");
+    }
+
+    /// A detailed region doesn't hold back those in a hole of it, away from its edges.
+    #[test]
+    fn a_detailed_region_holds_back_only_what_it_touches() {
+        // The way around takes far more looks than the two squares in the hole.
+        let mut hole = rect(4000.0, 4000.0, 4100.0, 4100.0);
+        hole.reverse();
+        let around = PathData::new([rect(0.0, 0.0, 9000.0, 9000.0), hole].into_iter().flat_map(|p| p.subpaths).collect());
+        let (left, right) = (rect(4040.0, 4040.0, 4050.0, 4050.0), rect(4050.0, 4040.0, 4060.0, 4050.0));
+        let mut areas = Areas::new([(&left, 0), (&right, 0), (&around, 0)].into_iter(), 1, INSIDE);
+        let wide = areas.extended(0, &left, &mut 20_000).unwrap();
+        assert!(holds(&wide, 4050.5, 4045.0) && !holds(&wide, 4039.5, 4045.0), "{wide:?}");
+    }
+
+    /// A simple region that a detailed one left too little work to look at is looked at again for the
+    /// next one.
+    #[test]
+    fn a_simple_region_is_looked_at_again_when_the_work_ran_out() {
+        let strip = rect(0.0, 0.0, 1000.0, 10.0);
+        let (small, see_through) = (rect(1000.0, 0.0, 1010.0, 10.0), rect(1010.0, 0.0, 1020.0, 10.0));
+        let areas = || Areas::new([(&strip, 0), (&see_through, 0), (&small, 0)].into_iter(), 2, INSIDE);
+        let needed = (0..).map(|i| i * 200).find(|n| areas().extended(0, &strip, &mut { *n }).is_some()).unwrap();
+        for part in 90..100 {
+            let mut areas = areas();
+            assert!(areas.extended(0, &strip, &mut { needed * part / 100 }).is_none(), "{part}% of {needed}");
+            assert!(areas.extended(1, &see_through, &mut { MAX_WORK }).is_some(), "after {part}% of {needed}");
+        }
+    }
+
+    /// The last region gets all of the work that is left.
+    #[test]
+    fn the_last_region_can_use_up_the_work() {
+        let regions = || -> Regions { vec![(rect(0.0, 0.0, 100.0, 40.0), fill()), (rect(100.0, 0.0, 110.0, 40.0), fill())] };
+        let [(left, _), (right, _)] = &regions()[..] else { panic!("two regions") };
+        let needs = |n: usize| Areas::new([(left, 0), (right, 0)].into_iter(), 0, INSIDE).extended(0, left, &mut { n }).is_some();
+        let needed = (0..).map(|i| i * 50).find(|n| needs(*n)).unwrap();
+        let mut found = regions();
+        underlap_within(&mut found, needed * 5 / 4);
+        assert_ne!(found[0].0, *left, "with a little more than the {needed} it takes");
+    }
+
+    /// Where a region too thin for the margin lies along the outer edge, the ones beside it still
+    /// reach under each other, and it does too.
+    #[test]
+    fn a_thin_region_on_the_outer_edge_reaches_under_its_neighbor() {
+        let mut regions = vec![(rect(49.9, 0.0, 50.0, 40.0), fill()), (rect(50.0, 0.0, 100.0, 40.0), fill())];
+        underlap(&mut regions);
+        assert!(is(&regions[0].0, [49.9, 0.0, 51.0, 40.0], 4.0 + 39.5), "{:?}", regions[0].0);
+    }
+
+    /// A region around a small one keeps all of its own paint, also where its edges are nearer to each
+    /// other than it reaches, and covers what the small one hides.
+    #[test]
+    fn a_region_keeps_its_paint_around_small_ones() {
+        let ellipse = |rx: f64, ry: f64| shapes::ellipse(Rect::new(50.0 - rx, 50.0 - ry, 50.0 + rx, 50.0 + ry));
+        // A wide body with a tail 0.3 pt wide.
+        let tailed = [(48.0, 48.0), (52.0, 48.0), (52.0, 51.0), (50.15, 51.0), (50.15, 55.0), (49.85, 55.0), (49.85, 51.0), (48.0, 51.0)];
+        let small = [ellipse(0.1, 0.1), ellipse(0.5, 0.5), ellipse(1.5, 0.2), rect(49.75, 49.75, 50.25, 50.25), polygon(tailed)];
+        for small in small {
+            let shape = |p: PathData, key| po::Shape::new(p, FillRule::NonZero, key);
+            let parts = po::regions(&[shape(rect(0.0, 0.0, 100.0, 100.0), 0), shape(small.clone(), 1)]);
+            let mut around = parts.into_iter().map(|r| r.path).find(|p| p.bounds().unwrap().x0 < 1.0).unwrap();
+            let before = around.clone();
+            let mut areas = Areas::new([(&around, 0), (&small, 0)].into_iter(), 1, INSIDE);
+            around = areas.extended(0, &before, &mut { MAX_WORK }).unwrap();
+            let (mut hidden, mut missing) = (0, 0);
+            for i in 0..14_400 {
+                let (x, y) = (44.003 + 0.1 * f64::from(i % 120), 44.007 + 0.1 * f64::from(i / 120));
+                if holds(&before, x, y) {
+                    assert!(holds(&around, x, y), "({x}, {y}) is lost around {small:?}");
+                } else if small.nearest(Point::new(x, y)).unwrap().4 < 0.95 {
+                    hidden += 1;
+                    missing += usize::from(!holds(&around, x, y));
+                }
+            }
+            // The edges can leave a hair where they meet.
+            assert!(20 * missing <= hidden, "{missing} of {hidden} aren't covered under {small:?}");
+        }
+    }
+
+    /// Overlapping disks and rings, each a little further along, cut each other into many small
+    /// regions with curved edges.
+    fn cut_disks() -> Regions {
+        let ring = |i: i32| {
+            let c = 0.7 * f64::from(i);
+            let circle = |r: f64| shapes::ellipse(Rect::new(20.0 + c - r, 20.0 + c / 2.0 - r, 20.0 + c + r, 20.0 + c / 2.0 + r));
+            let mut hole = circle(6.0);
+            hole.reverse();
+            PathData::new(circle(12.0).subpaths.into_iter().chain(hole.subpaths).collect())
+        };
+        let shapes: Vec<_> = (0..6).map(|i| po::Shape::new(ring(i), FillRule::NonZero, i as u64)).collect();
+        po::regions(&shapes).into_iter().map(|r| (r.path, fill())).collect()
+    }
+
+    /// In art cut into many small regions, one gains only what regions painted after it hide, and
+    /// covers all of that beside its edges but for what is near an outer edge.
+    #[test]
+    fn small_regions_reach_under_every_one_beside_them() {
+        let mut regions = cut_disks();
+        assert!(regions.len() > 30, "{} regions", regions.len());
+        regions.sort_by_key(|(path, _)| Reverse(path.anchor_count()));
+        let before: Vec<_> = regions.iter().map(|(path, _)| (path.to_bezpath(), path.bounds().unwrap())).collect();
+        underlap(&mut regions);
+        let after: Vec<_> = regions.iter().map(|(path, _)| path.to_bezpath()).collect();
+        let owner = |p: Point| before.iter().position(|(path, b)| meet(*b, Rect::from_points(p, p)) && craft_geom::Shape::winding(path, p) != 0);
+        let around = |p: Point, r: f64| (0..16).map(move |i| p + craft_geom::Vec2::from_angle(f64::from(i) * std::f64::consts::TAU / 16.0) * r);
+        let (mut added, mut beside) = (0, 0);
+        for i in 0..28_900 {
+            let p = Point::new(7.0 + 0.2 * f64::from(i % 170) + 0.013, 7.0 + 0.2 * f64::from(i / 170) + 0.017);
+            let Some(own) = owner(p) else {
+                // On the outer edge itself the outlines can be a little off.
+                assert!(
+                    around(p, 0.05).any(|q| owner(q).is_some()) || after.iter().all(|path| craft_geom::Shape::winding(path, p) == 0),
+                    "paper at {p:?}"
+                );
+                continue;
+            };
+            let near: Vec<_> = around(p, 0.1).map(&owner).collect();
+            let wider: Vec<_> = around(p, 0.4).chain(around(p, 0.25)).map(&owner).collect();
+            for (k, path) in after.iter().enumerate().filter(|(k, _)| *k != own) {
+                let covered = craft_geom::Shape::winding(path, p) != 0;
+                if covered {
+                    added += 1;
+                    assert!(k < own || near.contains(&Some(k)), "region {k} over {own} at {p:?}");
+                }
+                if k < own && near.contains(&Some(k)) && wider.iter().all(|o| o.is_some_and(|o| o >= k)) {
+                    beside += 1;
+                    assert!(covered, "region {k} doesn't reach under {own} at {p:?}");
+                }
+            }
+        }
+        assert!(added > 1000 && beside > 200, "{added} added, {beside} beside");
+    }
+
+    /// Small regions beside one with 2,000 corners take the work that the stretch beside each of
+    /// them does, and don't go over its whole outline each.
+    #[test]
+    fn a_detailed_neighbor_costs_only_its_part_beside_a_region() {
+        let work_for = |small: i32| {
+            let zigzag = (0..2000).map(|i| (100.0 + f64::from(i % 2), f64::from(i)));
+            let detailed = polygon([(50.0, 0.0)].into_iter().chain(zigzag).chain([(50.0, 1999.0)]));
+            let beside = |i: i32| rect(45.0, 10.0 * f64::from(i) + 50.0, 50.0, 10.0 * f64::from(i) + 55.0);
+            let mut regions: Regions = (0..small).map(|i| (beside(i), RegionFill { alpha: 0.5, ..fill() })).collect();
+            regions.push((detailed.clone(), fill()));
+            let mut work = MAX_WORK;
+            let mut areas = Areas::new(regions.iter().map(|(path, _)| (path, 0)), small as usize, INSIDE);
+            for (k, (path, _)) in regions.iter().enumerate().take(small as usize) {
+                let wide = areas.extended(k, path, &mut work).unwrap();
+                assert!(is(&wide, [45.0, path.bounds().unwrap().y0, 51.0, path.bounds().unwrap().y1], 25.0 + 5.0), "{k}: {wide:?}");
+            }
+            MAX_WORK - work
+        };
+        // The first one works out what lies beside the detailed region, once for all of them.
+        let each = (work_for(190) - work_for(90)) / 100;
+        assert!(each < 10_000, "{each} comparisons for each");
+    }
+
+    /// The work that many small regions take grows with their number, and not with its square.
+    #[test]
+    fn many_small_regions_take_work_in_proportion() {
+        let work_for = |n: i32| {
+            let regions: Regions =
+                (0..n * n).map(|i| (f64::from(i % n), f64::from(i / n))).map(|(x, y)| (rect(x, y, x + 1.0, y + 1.0), fill())).collect();
+            let mut areas = Areas::new(regions.iter().map(|(path, _)| (path, 0)), 0, INSIDE);
+            let mut work = MAX_WORK;
+            let found = regions.iter().enumerate().filter(|(k, (path, _))| areas.extended(*k, path, &mut work).is_some()).count();
+            assert_eq!(found, regions.len() - 1, "all but the last one reach under another");
+            (MAX_WORK - work) / regions.len()
+        };
+        let (few, many) = (work_for(10), work_for(40));
+        assert!(many < 2 * few, "{few} for each of 100, {many} for each of 1,600");
+    }
+
+    /// What a region with many small ones on it takes grows with their number: neither its lines nor
+    /// the regions on it are compared with every stretch of its edges.
+    #[test]
+    fn a_region_with_many_others_on_it_takes_work_in_proportion() {
+        let work_for = |n: i32| {
+            let dots: Vec<_> = (0..n * n)
+                .map(|i| (4.0 * f64::from(i % n) + 2.0, 4.0 * f64::from(i / n) + 2.0))
+                .map(|(x, y)| shapes::ellipse(Rect::new(x - 1.0, y - 1.0, x + 1.0, y + 1.0)))
+                .collect();
+            let holes = dots.iter().map(|dot| {
+                let mut hole = dot.clone();
+                hole.reverse();
+                hole
+            });
+            let size = 4.0 * f64::from(n);
+            let back = PathData::new([rect(0.0, 0.0, size, size)].into_iter().chain(holes).flat_map(|p| p.subpaths).collect());
+            let mut areas = Areas::new([&back].into_iter().chain(&dots).map(|path| (path, 0)), 1, INSIDE);
+            let mut work = MAX_WORK;
+            let wide = areas.extended(0, &back, &mut work).unwrap();
+            assert!(holds(&wide, 2.9, 2.0) && holds(&wide, size - 2.9, size - 2.0), "it goes under the dots");
+            (MAX_WORK - work) / dots.len()
+        };
+        let (few, many) = (work_for(10), work_for(40));
+        assert!(many < 2 * few, "{few} for each of 100, {many} for each of 1,600");
+    }
+
+    /// A disc that only just goes under the ring around it keeps all of its own paint: the straight
+    /// lines under the ring don't cut off any of it.
+    #[test]
+    fn a_region_keeps_its_paint_under_a_narrow_ring() {
+        let circle = |r: f64| shapes::ellipse(Rect::new(-r, -r, r, r));
+        for radius in [88.0, 93.0, 98.0] {
+            let disc = circle(radius);
+            let mut inner = disc.clone();
+            inner.reverse();
+            let ring = PathData::new([circle(radius + 0.275), inner].into_iter().flat_map(|p| p.subpaths).collect());
+            let mut areas = Areas::new([(&disc, 0), (&ring, 0)].into_iter(), 1, INSIDE);
+            let wide = areas.extended(0, &disc, &mut { MAX_WORK }).unwrap();
+            let (mut lost, mut gained) = (0, 0);
+            for i in 0..10_000 {
+                // Places around the edge, from a little inside of it to a little outside.
+                let v = Vec2::from_angle(0.00628 * f64::from(i / 10)) * (radius - 0.005 + 0.0025 * f64::from(i % 10));
+                match (holds(&disc, v.x, v.y), holds(&wide, v.x, v.y)) {
+                    (true, false) => lost += 1,
+                    (false, true) => gained += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(lost, 0, "of the paint of a disc of radius {radius}");
+            assert!(gained > 1000, "{gained} places under the ring around a disc of radius {radius}");
+        }
+    }
+
+    /// A region that takes more than its part of the work keeps its outline, and so do those beside
+    /// it that need its edges. The others are extended all the same.
+    #[test]
+    fn a_region_that_takes_too_much_leaves_work_to_the_others() {
+        // The edges of the triangle take far more looks than those of the squares.
+        let triangle = polygon([(0.0, 0.0), (10_000.0, 0.0), (0.0, 10_000.0)]);
+        let square = |x: f64| rect(x, 20_000.0, x + 10.0, 20_010.0);
+        let beside = rect(-10.0, 0.0, 0.0, 10.0);
+        // The triangle has the fewest anchors, so it is over the square beside it, which comes before
+        // the others in taking its part of the work.
+        let paths = (0..10).map(|i| square(10.0 * f64::from(i))).chain([beside.clone(), triangle.clone()]);
+        let mut regions: Regions = paths.map(|path| (path, fill())).collect();
+        underlap_within(&mut regions, 400_000);
+        let extended = |old: &PathData| !regions.iter().any(|(path, _)| path == old);
+        assert!(!extended(&triangle) && !extended(&beside));
+        assert_eq!((0..10).filter(|i| extended(&square(10.0 * f64::from(*i)))).count(), 9, "all but the last one");
+        let mut regions = vec![(beside.clone(), fill()), (triangle, fill())];
+        underlap(&mut regions);
+        assert_ne!(regions[0].0, beside, "with enough work for it");
+    }
+
+    /// The regions left when the work runs out keep their outlines, those with the most anchors
+    /// first, and so do all of them when the operation is cancelled.
+    #[test]
+    fn regions_past_the_work_limit_keep_their_outlines() {
+        let row = || -> Regions {
+            let zigzag = (0..2000).map(|i| (-1.0 - f64::from(i % 2), 0.005 * f64::from(i)));
+            let detailed = polygon([(0.0, 0.0)].into_iter().chain(zigzag).chain([(0.0, 10.0)]));
+            let squares = (0..10).map(|i| f64::from(i) * 10.0).map(|x| rect(x, 0.0, x + 10.0, 10.0));
+            [detailed].into_iter().chain(squares).map(|path| (path, fill())).collect()
+        };
+        let mut all = row();
+        underlap(&mut all);
+        assert!(all.iter().zip(row()).take(10).all(|((a, _), (b, _))| *a != b));
+        let mut regions = row();
+        underlap_within(&mut regions, 100_000);
+        assert_eq!(regions[0].0, row()[0].0);
+        assert_eq!(regions[9].0, all[9].0);
+        let token = vectorcraft_doc::cancel::CancelToken::new();
+        token.cancel();
+        let mut regions = row();
+        vectorcraft_doc::cancel::scope(&token, None, || underlap(&mut regions));
+        assert!(regions.iter().zip(row()).all(|((a, _), (b, _))| *a == b));
     }
 
     /// Of a square and the region around it, the one with more anchors goes first, whichever way
@@ -474,5 +825,24 @@ mod tests {
         let thin = vec![(rect(50.0, 0.0, 50.75, 40.0), fill())];
         let (_, clip) = image_underlap(area, Some(outline), &thin, 0.5);
         assert!(is(&clip.unwrap(), [0.0, 0.0, 50.25, 40.0], 2000.0 + 0.25 * 39.0));
+    }
+
+    /// An image that grows under regions to its left and above it starts whole pixels before its own
+    /// area, no further than its outline reaches, so its pixels stay where they are. Pixels wider
+    /// than the reach leave the start in place.
+    #[test]
+    fn an_image_that_reaches_under_regions_keeps_its_pixels_in_place() {
+        let area = Rect::new(40.0, 40.0, 160.0, 100.0);
+        let regions = vec![(rect(0.0, 40.0, 40.0, 100.0), fill()), (rect(40.0, 0.0, 160.0, 40.0), fill())];
+        // The pixels at 150, 300 and 36 ppi, and how many of them fit in the reach.
+        for (px, pixels) in [(0.48, 2.0), (0.24, 4.0), (2.0, 0.0)] {
+            for clip in [None, Some(shapes::rectangle(area))] {
+                let clipped = clip.is_some();
+                let (r, _) = image_underlap(area, clip, &regions, px);
+                for grown in [area.x0 - r.x0, area.y0 - r.y0] {
+                    assert!((grown / px - pixels).abs() < 1e-6, "{px} pt pixels, clipped {clipped}: {r:?}");
+                }
+            }
+        }
     }
 }

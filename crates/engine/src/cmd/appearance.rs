@@ -24,10 +24,11 @@ use std::{
     sync::Arc,
 };
 
-use craft_geom::Rect;
+use craft_geom::{Affine, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::appearance::SharedStack;
+use vectorcraft_doc::text::{TypeChanges, TypeStyles};
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, FillLayer, Node, NodeKind, ParaStyle, StrokeLayer};
 use vectorcraft_tools::builder::{edges, faces, is_live_paint};
 
@@ -49,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add New Fill",
             ["Window", "Appearance"],
             Some("Cmd+/"),
-            "{ids?|id?, target?: \"object\"|\"contents\"} add a fill on top of each selected object's own stack, on an image right below its Contents row, with its top fill's paint (type without one: its characters' fill; else the default fill). In the contents of a Live Paint group the fill goes on its faces only, and its hidden source paths, like every contents edit, are left as they are. With a fill row active (appearance.setActiveItem), no `ids`, no `id` and no `target: \"contents\"`, the new fill takes that row's paint, goes right above it, and becomes the active row; appearance.duplicateItem copies a whole row. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, what the edit changes, and the row it adds when that row becomes the line's topmost visible row of its kind)",
+            "{ids?|id?, target?: \"object\"|\"contents\"} add a fill on top of each selected object's own stack, on an image right below its Contents row, with its top fill's paint (type without one: its characters' fill; else the default fill). In the contents of a Live Paint group the fill goes on its faces only, and its hidden source paths, like every contents edit, are left as they are. With a fill row active (appearance.setActiveItem), no `ids`, no `id` and no `target: \"contents\"`, the new fill takes that row's paint, goes right above it, and becomes the active row; appearance.duplicateItem copies a whole row. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity, blend mode and overprint of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, what the edit changes, and the row it adds when that row becomes the line's topmost visible row of its kind)",
             has_doc,
             |s, p| add_item(s, p, true)
         ),
@@ -58,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add New Stroke",
             ["Window", "Appearance"],
             Some("Cmd+Alt+/"),
-            "{ids?|id?, target?} add a stroke on top of each selected object's own stack, on an image right below its Contents row, with its top stroke's paint (else the default stroke) and that stroke's weight when it has paint, at least 1 pt. In the contents of a Live Paint group the stroke goes on its edges only, and its hidden source paths are left as they are. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, what the edit changes, and the row it adds when that row becomes the line's topmost visible row of its kind)",
+            "{ids?|id?, target?} add a stroke on top of each selected object's own stack, on an image right below its Contents row, with its top stroke's paint (else the default stroke) and that stroke's weight when it has paint, at least 1 pt. In the contents of a Live Paint group the stroke goes on its edges only, and its hidden source paths are left as they are. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity, blend mode and overprint of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, what the edit changes, and the row it adds when that row becomes the line's topmost visible row of its kind)",
             has_doc,
             |s, p| add_item(s, p, false)
         ),
@@ -67,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clear Appearance",
             ["Window", "Appearance"],
             None,
-            "{ids?|id?, target?} leave each object one empty fill and stroke (None; a group none of its own; in the contents of a Live Paint group, a face one empty fill and an edge one empty stroke) and reset its opacity and blend mode. On a path directly in a graph series (a series group's id stands for those paths and the group), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke and the object's opacity and blend mode (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind",
+            "{ids?|id?, target?} leave each object one empty fill and stroke (None; a group none of its own; in the contents of a Live Paint group, a face one empty fill and an edge one empty stroke) and reset its opacity and blend mode. On a path directly in a graph series (a series group's id stands for those paths and the group), the graph also stores the paint, weight, opacity, blend mode and overprint of the topmost visible fill and stroke and the object's opacity and blend mode (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind",
             has_doc,
             clear_appearance
         ),
@@ -76,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reduce to Basic Appearance",
             ["Window", "Appearance"],
             None,
-            "{ids?|id?, target?} keep only one visible fill and stroke (without ids: the Appearance panel's active row in place of the topmost one of its kind; else the topmost), without their own opacity, blend mode or effects (a group keeps no rows it lacked; in the contents of a Live Paint group, a face keeps only the fill and an edge only the stroke), and drop the object's effects. On a path directly in a graph series (a series group's id stands for those paths and the group), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, only what the edit changes)",
+            "{ids?|id?, target?} keep only one visible fill and stroke (without ids: the Appearance panel's active row in place of the topmost one of its kind; else the topmost), without their own opacity, blend mode or effects (a group keeps no rows it lacked; in the contents of a Live Paint group, a face keeps only the fill and an edge only the stroke), and drop the object's effects. On a path directly in a graph series (a series group's id stands for those paths and the group), the graph also stores the paint, weight, opacity, blend mode and overprint of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, only what the edit changes)",
             has_doc,
             reduce_basic
         ),
@@ -85,7 +86,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Appearance Item",
             [],
             None,
-            "{index: paint-order item index, ids?|id? (default: the selection), target?: \"object\"|\"contents\", opacity?: 0..100, blend?: name, visible?: bool, weight?: pt (strokes), color?|none?|swatch?|gradient? (as paint.setFill), tint?: 0..100, keepModel?: bool (both as paint.setFill), aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} edit one fill/stroke of each target object's own appearance stack (with type paths selected (select.typePath) and no ids, of each type path's own fills and strokes: index names the first listed type path's row, matched by kind and rank in paint order in each other path, skipping paths without that row; a missing first row is an error). Invalid blend mode names and non-string blends are errors before editing any target; a null blend counts as omitted. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, `index` needs `aligned` and is a row of the backmost one), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, what the edit changes, and the paint, weight, opacity and blend mode it writes to the line's topmost visible row)",
+            "{index: paint-order item index, ids?|id? (default: the selection), target?: \"object\"|\"contents\", opacity?: 0..100, blend?: name, visible?: bool, weight?: pt (strokes), color?|none?|swatch?|gradient? (as paint.setFill), tint?: 0..100, keepModel?: bool (both as paint.setFill), aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} edit one fill/stroke of each target object's own appearance stack (with type paths selected (select.typePath) and no ids, of each type path's own fills and strokes: index names the first listed type path's row, matched by kind and rank in paint order in each other path, skipping paths without that row; a missing first row is an error). Invalid blend mode names and non-string blends are errors before editing any target; a null blend counts as omitted. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity, blend mode and overprint of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, `index` needs `aligned` and is a row of the backmost one), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, what the edit changes, and the paint, weight, opacity and blend mode it writes to the line's topmost visible row)",
             has_doc,
             set_item
         ),
@@ -94,7 +95,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Item",
             [],
             None,
-            "{index | indices: [..] (paint-order item indices), ids?|id?, target?, aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} remove those fills/strokes from each target object's own stack. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, the indices need `aligned` and are rows of the backmost one), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, only what the edit changes)",
+            "{index | indices: [..] (paint-order item indices), ids?|id?, target?, aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} remove those fills/strokes from each target object's own stack. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity, blend mode and overprint of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, the indices need `aligned` and are rows of the backmost one), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, only what the edit changes)",
             has_doc,
             remove_item
         ),
@@ -112,7 +113,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Duplicate Item",
             ["Window", "Appearance"],
             None,
-            "{index | indices: [..] (paint-order item indices), to?: paint-order index of the copy (with several, of the lowest copy: they land together in their order; default: each right above its item; not with aligned rows of a mixed selection), contents?: count (with `to`: how many items paint below the Contents (Characters) row afterwards; default: it stays between the same items), ids?|id?, target?, aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} copy fills/strokes with their effects, as Alt-dragging rows places them. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, the indices need `aligned` and are rows of the backmost one), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, only what the edit changes)",
+            "{index | indices: [..] (paint-order item indices), to?: paint-order index of the copy (with several, of the lowest copy: they land together in their order; default: each right above its item; not with aligned rows of a mixed selection), contents?: count (with `to`: how many items paint below the Contents (Characters) row afterwards; default: it stays between the same items), ids?|id?, target?, aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} copy fills/strokes with their effects, as Alt-dragging rows places them. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity, blend mode and overprint of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, the indices need `aligned` and are rows of the backmost one), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, only what the edit changes)",
             has_doc,
             duplicate_item
         ),
@@ -121,7 +122,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reorder Appearance Item",
             [],
             None,
-            "{from: paint-order item index | \"contents\", indices?: [..] (several items instead of from: they move as one block in their order, the lowest landing at `to`; a block landing next to the Contents row keeps its lowest item's side), to, contents?: count, ids?|id?, target?, aligned?: bool (refused when the targets' appearances differ, or differ from that of a graph design's art given first)} move fill/stroke `from` to paint-order index `to`; on a group, layer or type the Contents (Characters) row stays between the same items (a moved item landing next to it keeps its side) unless `contents` says how many items paint below it afterwards. from \"contents\": move that row so `to` items paint below the members (characters) and the rest above. On a path directly in a graph series (a series group's id stands for those paths, except with from \"contents\", which moves the group's own row), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; moving rows of such a group whose members' rows differ is an error), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, only what the edit changes) → {index: where the item landed | contents: the row's slot}",
+            "{from: paint-order item index | \"contents\", indices?: [..] (several items instead of from: they move as one block in their order, the lowest landing at `to`; a block landing next to the Contents row keeps its lowest item's side), to, contents?: count, ids?|id?, target?, aligned?: bool (refused when the targets' appearances differ, or differ from that of a graph design's art given first)} move fill/stroke `from` to paint-order index `to`; on a group, layer or type the Contents (Characters) row stays between the same items (a moved item landing next to it keeps its side) unless `contents` says how many items paint below it afterwards. from \"contents\": move that row so `to` items paint below the members (characters) and the rest above. On a path directly in a graph series (a series group's id stands for those paths, except with from \"contents\", which moves the group's own row), the graph also stores the paint, weight, opacity, blend mode and overprint of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; moving rows of such a group whose members' rows differ is an error), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, only what the edit changes) → {index: where the item landed | contents: the row's slot}",
             has_doc,
             move_item
         ),
@@ -130,7 +131,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Eyedropper",
             [],
             None,
-            "{source: id, ids?, pickUp?, apply? (trees as eyedropper.setOptions, merged over the Eyedropper Options for this call), reverse?: bool, append?: bool, defaultsOnly?: bool} copy the attributes both picked up and applied (by default the whole appearance stack (except selected type with an active object paint row), opacity and blend mode, and from type to type the character and paragraph attributes using effective character dimensions while preserving target transforms) from `source` to ids (default: highlighted characters while editing type, after Select All in a frame of threaded text the text of the story's frames, leaving out `source`, otherwise the object selection; highlighted characters reject enabled non-neutral object transparency), the fill, stroke and weight also to the paint defaults; a copy of some fill or stroke attributes without append onto the selection writes each selected object's focal fill and stroke: the active Appearance row (appearance.setActiveItem) where it is a row of that kind (in the other selected objects, the row equal to it, else the row at the same place), else the topmost row of that kind (always for a selected group's members and on a part of a graph, whose topmost rows the graph keeps), and leaves the other rows; without append, type takes the paints on its characters, except a kind its own stack has rows of (except on a graph label, whose characters take them without append): a copy of some attributes writes its focal row of that kind and keeps the characters' paint of that kind; a whole copy onto the selection with an active object paint row also writes the focal rows and keeps the characters' paint of the kinds its stack holds; other whole copies put the picked rows below the characters, which keep no fill or stroke; type with rows of its own as `source` gives those rows, with its characters' painted fill or stroke for a kind it has no row of; `defaultsOnly` updates only paint defaults and cannot be combined with ids, reverse or append; `reverse` (Alt-click) copies from the first selected object (or ids) onto `source` instead, or with nothing selected what the Eyedropper picked up last (a click without Alt); `append` (Shift+Alt-click) adds the source's fills, strokes and effects on top of each target's stack; a whole Live Paint group (selected, in ids, or `source` with `reverse`) takes the fill attributes on its faces and the stroke attributes on its edges (a whole-appearance pick: every fill row on each face and every stroke row on each edge, which keep their rows of the other kind and their effects; `append` adds the source's rows but not its object effects to them), and its hidden source paths keep their paint; a whole Live Paint group picked up (`source`, or selected first with `reverse`) gives its first face's fills with its first edge's strokes above them and the group's own opacity, blend mode and effects; placed gradients land at the same place relative to each target's bounds (defaults: fitted to new art); with an object of a dynamic symbol instance selected by Direct Selection and no ids, reverse, append or defaultsOnly, that object takes the source's fill and stroke (solid, none, gradient or pattern) for this instance only, as the Eyedropper Options allow, and a source that is not a path, compound path or type, or options that pick up neither color, are refused. On a path directly in a graph series, the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke and the object's opacity and blend mode (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, the graph stores, for every label of its kind, the character attributes the pick gives all of its text, its object opacity and blend mode when transparency is applied, and with `append` its topmost visible fill and stroke rows of the kinds it adds; on a graph's axis line, tick mark or radar ring, its topmost visible fill and stroke rows, and when transparency is applied its object opacity and blend mode, for every line of its kind (a pick of some attributes without `append`: what it changes, and the paint, stroke weight and row transparency it applies to the topmost visible rows; with `append`: only the kinds of row it adds) → {ids}",
+            "{source: id, ids?, pickUp?, apply? (trees as eyedropper.setOptions, merged over the Eyedropper Options for this call), reverse?: bool, append?: bool, defaultsOnly?: bool} copy the attributes both picked up and applied (by default the whole appearance stack (except selected type with an active object paint row), opacity and blend mode, and from type to type the character and paragraph attributes using effective character dimensions while preserving target transforms) from `source` to ids (default: highlighted characters while editing type, after Select All in a frame of threaded text the text of the story's frames, leaving out `source`, otherwise the object selection; highlighted characters reject enabled non-neutral object transparency), the fill, stroke and weight also to the paint defaults; a copy of some fill or stroke attributes without append onto the selection writes each selected object's focal fill and stroke: the active Appearance row (appearance.setActiveItem) where it is a row of that kind (in the other selected objects, the row equal to it, else the row at the same place), else the topmost row of that kind (always for a selected group's members and on a part of a graph, whose topmost rows the graph keeps), and leaves the other rows; without append, type takes the paints on its characters, except a kind its own stack has rows of (except on a graph label, whose characters take them without append): a copy of some attributes writes its focal row of that kind and keeps the characters' paint of that kind; a whole copy onto the selection with an active object paint row also writes the focal rows and keeps the characters' paint of the kinds its stack holds; other whole copies from type to type (except onto a graph label) give the characters the fill and stroke of the source's first characters and replace the stack and effects with the source's own, each row on its side of the characters, and those from other objects put the picked rows below the characters of type with rows, which keep no fill or stroke; otherwise type with rows of its own as `source` gives those rows, with its characters' painted fill or stroke for a kind it has no row of; `defaultsOnly` updates only paint defaults and cannot be combined with ids, reverse or append; `reverse` (Alt-click) copies from the first selected object (or ids) onto `source` instead, or with nothing selected what the Eyedropper picked up last (a click without Alt); `append` (Shift+Alt-click) adds the source's fills, strokes and effects on top of each target's stack (from type to type, except onto a graph label, the rows below the source's characters go right below the target's characters); type without rows of its own as `source` gives its object effects, with or without `append`, only to other type, not to a path or a graph label; a whole Live Paint group (selected, in ids, or `source` with `reverse`) takes the fill attributes on its faces and the stroke attributes on its edges (a whole-appearance pick: every fill row on each face and every stroke row on each edge, which keep their rows of the other kind and their effects; `append` adds the source's rows but not its object effects to them), and its hidden source paths keep their paint; a whole Live Paint group picked up (`source`, or selected first with `reverse`) gives its first face's fills with its first edge's strokes above them and the group's own opacity, blend mode and effects; placed gradients land at the same place relative to each target's bounds (defaults: fitted to new art); with an object of a dynamic symbol instance selected by Direct Selection and no ids, reverse, append or defaultsOnly, that object takes the source's fill and stroke (solid, none, gradient or pattern) for this instance only, as the Eyedropper Options allow, and a source that is not a path, compound path or type, or options that pick up neither color, are refused. On a path directly in a graph series, the graph also stores the paint, weight, opacity, blend mode and overprint of the topmost visible fill and stroke and the object's opacity and blend mode (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, the graph stores, for every label of its kind, the character attributes the pick gives all of its text, its object opacity and blend mode when transparency is applied, and with `append` its topmost visible fill and stroke rows of the kinds it adds; on a graph's axis line, tick mark or radar ring, its topmost visible fill and stroke rows, and when transparency is applied its object opacity and blend mode, for every line of its kind (a pick of some attributes without `append`: what it changes, and the paint, stroke weight, overprint and row transparency it applies to the topmost visible rows; with `append`: only the kinds of row it adds) → {ids}",
             has_doc,
             copy_from
         ),
@@ -151,7 +152,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Show All Hidden Attributes",
             ["Window", "Appearance"],
             None,
-            "{ids?|id?, target?} make every hidden fill, stroke and effect (the object's and each item's) of each selected object visible again; errors when nothing is hidden. On a path directly in a graph series (a series group's id stands for those paths and the group), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, only what the edit changes) → {ids}",
+            "{ids?|id?, target?} make every hidden fill, stroke and effect (the object's and each item's) of each selected object visible again; errors when nothing is hidden. On a path directly in a graph series (a series group's id stands for those paths and the group), the graph also stores the paint, weight, opacity, blend mode and overprint of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, only what the edit changes) → {ids}",
             has_doc,
             show_all_hidden
         ),
@@ -171,7 +172,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Appearance",
             [],
             None,
-            "{source: id, target: id, copy?: bool} give `target` (a layer, group or object) the appearance (fills, strokes, effects) and transparency (opacity, blend mode, isolation, knockout) of `source`, as dragging a target circle onto another in the Layers panel does; the source is left with a cleared appearance (as appearance.clear) unless `copy` (Alt-drag). Opacity masks stay; placed gradients keep their place relative to each object's bounds. On a path directly in a graph series (a series group's id stands for those paths; as `source`, when the group has no effect, opacity, blend mode, isolation, knockout or style link of its own, the topmost one is read and a move clears them all; as `target` each takes the appearance and the group is cleared, a `source` among them keeps its look, and a `source` that is the group's only path is an error), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke and the object's opacity and blend mode (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind → {source, target}",
+            "{source: id, target: id, copy?: bool} give `target` (a layer, group or object) the appearance (fills, strokes, effects) and transparency (opacity, blend mode, isolation, knockout) of `source`, as dragging a target circle onto another in the Layers panel does; the source is left with a cleared appearance (as appearance.clear) unless `copy` (Alt-drag). Opacity masks stay; placed gradients keep their place relative to each object's bounds. On a path directly in a graph series (a series group's id stands for those paths; as `source`, when the group has no effect, opacity, blend mode, isolation, knockout or style link of its own, the topmost one is read and a move clears them all; as `target` each takes the appearance and the group is cleared, a `source` among them keeps its look, and a `source` that is the group's only path is an error), the graph also stores the paint, weight, opacity, blend mode and overprint of the topmost visible fill and stroke and the object's opacity and blend mode (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind → {source, target}",
             has_doc,
             transfer
         ),
@@ -365,9 +366,20 @@ impl Session {
             && !a.type_paths
             && ids.contains(&a.owner)
         {
+            let before = changed.then(|| a.clone());
             match f(a.index) {
                 Some(i) => a.index = i,
                 None => self.active_appearance_item = None,
+            }
+            // A command run during a preview is dropped when the preview is canceled or replaced, so the row goes back.
+            let after = self.active_appearance_item.clone();
+            if before.is_some()
+                && let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut())
+            {
+                match &mut it.active_appearance_item {
+                    Some(row) if row.after == before => row.after = after,
+                    row => *row = Some(crate::interaction::PreviewAppearanceItem { before, after }),
+                }
             }
         }
         if changed && let Some(st) = self.active_mut() {
@@ -1285,6 +1297,7 @@ fn set_active_item(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn clear_preview_item(s: &mut Session) {
     if !s.previewing {
+        s.appearance_item_writes = s.appearance_item_writes.wrapping_add(1);
         if let Some(it) = s.active_mut().and_then(|st| st.interaction.as_mut()) {
             it.active_appearance_item = None;
         }
@@ -1394,7 +1407,7 @@ fn add_item(s: &mut Session, p: &Value, fill: bool) -> Result<Value> {
                 }
             }
         }
-        super::graph::capture_series_opacity(d, &top_opacity_changed(&before, d, &ids));
+        capture_series_look_changes(&before, d, &ids);
         let lines: Vec<NodeId> = added.iter().map(|(id, _)| *id).collect();
         let mut rows = top_paint_changed(&before, d, &ids);
         rows.extend(painted_rows(d, added));
@@ -1426,7 +1439,7 @@ fn clear_appearance(s: &mut Session, p: &Value) -> Result<Value> {
                 super::object::snap_if_aligned(n);
             }
         }
-        let kept = super::graph::capture_series_opacity(d, &both_kinds(&ids));
+        let kept = capture_series_looks(&before, d, &ids);
         let painted = super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, &ids));
         let object = super::graph::capture_series_object_opacity(d, &ids);
         let labels = super::graph::capture_label_rows(d, &ids);
@@ -1449,6 +1462,48 @@ fn both_kinds(ids: &[NodeId]) -> Vec<(NodeId, bool)> {
     ids.iter().flat_map(|id| [(*id, true), (*id, false)]).collect()
 }
 
+/// Store on the graph the opacity, blend mode and overprint of the topmost visible fill and stroke of the series marks
+/// among `ids`, for an edit (from `before` to `d`) that replaces whole stacks. A row without paint both before and after
+/// it leaves the stored overprint alone. Returns whether a stored value changed.
+fn capture_series_looks(before: &vectorcraft_doc::Document, d: &mut vectorcraft_doc::Document, ids: &[NodeId]) -> bool {
+    let rows = both_kinds(ids);
+    let opacity = super::graph::capture_series_opacity(d, &rows);
+    let mut painted = painted_rows(before, rows.iter().copied());
+    painted.extend(painted_rows(d, rows));
+    super::graph::capture_series_overprint(d, &painted) || opacity
+}
+
+/// Store on the graph the opacity, blend mode and overprint that differ between `before` and `d` on the topmost visible
+/// fill and stroke of the series marks among `ids`. Returns whether a stored value changed.
+fn capture_series_look_changes(before: &vectorcraft_doc::Document, d: &mut vectorcraft_doc::Document, ids: &[NodeId]) -> bool {
+    let opacity = super::graph::capture_series_opacity(d, &top_opacity_changed(before, d, ids));
+    super::graph::capture_series_overprint(d, &top_overprint_changed(before, d, ids)) || opacity
+}
+
+/// Each of `ids` with each kind of row (fill `true`, stroke `false`) whose topmost visible row overprints in only one of
+/// `before` and `d` (no row counts as knocking out) and has paint in at least one of them, for
+/// [`super::graph::capture_series_overprint`]. The overprint of a row without paint is not kept, so a mark whose row has
+/// paint only in `d` counts too when no path of its series had paint in that kind of row before.
+pub(super) fn top_overprint_changed(before: &vectorcraft_doc::Document, d: &vectorcraft_doc::Document, ids: &[NodeId]) -> Vec<(NodeId, bool)> {
+    // Whether the row overprints, and whether it has paint.
+    let top = |d: &vectorcraft_doc::Document, id: NodeId, fill: bool| {
+        let row = d.node(id).and_then(|n| n.appearance.items.iter().rev().find(|it| it.is_fill() == fill && it.visible()));
+        (row.is_some_and(AppearanceItem::overprint), row.is_some_and(|it| !it.paint().is_none()))
+    };
+    // Whether a series group had paint in that kind of row, looked up once per group.
+    let mut series_painted: HashMap<(NodeId, bool), bool> = HashMap::new();
+    let mut first_paint = |id: NodeId, fill: bool| {
+        let Some(group) = before.parent_of(id).and_then(|p| before.node(p)).filter(|g| g.extras().series_index.is_some()) else { return false };
+        let had = || group.children().into_iter().flatten().any(|n| top(before, n.id, fill).1);
+        !*series_painted.entry((group.id, fill)).or_insert_with(had)
+    };
+    let mut changed = |id: NodeId, fill: bool| {
+        let ((was, painted_before), (is, painted)) = (top(before, id, fill), top(d, id, fill));
+        (was != is && (painted_before || painted)) || (painted && !painted_before && first_paint(id, fill))
+    };
+    both_kinds(ids).into_iter().filter(|(id, fill)| changed(*id, *fill)).collect()
+}
+
 /// Each of `ids` with each kind of row (fill `true`, stroke `false`) whose topmost visible row has another opacity or blend
 /// mode in `d` than in `before` (no row counts as opaque and Normal), for [`super::graph::capture_series_opacity`].
 fn top_opacity_changed(before: &vectorcraft_doc::Document, d: &vectorcraft_doc::Document, ids: &[NodeId]) -> Vec<(NodeId, bool)> {
@@ -1461,10 +1516,11 @@ fn top_opacity_changed(before: &vectorcraft_doc::Document, d: &vectorcraft_doc::
 }
 
 /// Each of `ids` with each kind of row (fill `true`, stroke `false`) whose topmost visible row has another paint, or a
-/// stroke another weight, in `d` than in `before` (no row counts as no paint), for
+/// stroke another weight, caps, joins, miter limit or dashes, in `d` than in `before` (no row counts as no paint), for
 /// [`super::graph::capture_series_top_paints`].
 fn top_paint_changed(before: &vectorcraft_doc::Document, d: &vectorcraft_doc::Document, ids: &[NodeId]) -> Vec<(NodeId, bool)> {
-    let top = |d: &vectorcraft_doc::Document, id: NodeId, fill: bool| d.node(id).map(|n| super::graph::shown_paint(n, fill));
+    let style = |n: &Node, fill: bool| if fill { None } else { super::graph::shown_stroke_style(n) };
+    let top = |d: &vectorcraft_doc::Document, id: NodeId, fill: bool| d.node(id).map(|n| (super::graph::shown_paint(n, fill), style(n, fill)));
     ids.iter().flat_map(|id| [(*id, true), (*id, false)]).filter(|(id, fill)| top(before, *id, *fill) != top(d, *id, *fill)).collect()
 }
 
@@ -1475,8 +1531,8 @@ fn painted_rows(d: &vectorcraft_doc::Document, rows: impl IntoIterator<Item = (N
 }
 
 /// Store on the graph what an edit of `ids` (from `before` to `d`) leaves on the topmost visible fill and stroke of the
-/// series marks among them: a paint, weight, opacity or blend mode that changed, and the paint (`paints`) and opacity and
-/// blend mode (`opacities`) of the kinds of row the edit wrote, as (fill, stroke). With `top_only` the edit wrote the
+/// series marks among them: a paint, weight, opacity, blend mode or overprint that changed, and the paint (`paints`) and
+/// the rest of the row (`looks`) of the kinds of row the edit wrote, as (fill, stroke). With `top_only` the edit wrote the
 /// topmost row of each kind, which counts only when it is visible. It also stores the marks' object opacity and blend mode
 /// when they changed, or on every mark when the edit wrote them (`object`). Returns whether the stored paint changed.
 pub(super) fn capture_series_writes(
@@ -1484,7 +1540,7 @@ pub(super) fn capture_series_writes(
     d: &mut vectorcraft_doc::Document,
     ids: &[NodeId],
     paints: (bool, bool),
-    opacities: (bool, bool),
+    looks: (bool, bool),
     top_only: bool,
     object: bool,
 ) -> bool {
@@ -1497,14 +1553,16 @@ pub(super) fn capture_series_writes(
         rows.filter(|(id, kind)| !top_only || top_shows(d, *id, *kind)).collect()
     };
     let written = |d: &vectorcraft_doc::Document, rows: (bool, bool)| painted_rows(d, kinds(rows));
-    let mut opacity_rows = top_opacity_changed(before, d, ids);
     // A written row that had paint before the edit counts too when the edit left it without paint: only a row without
     // paint both before and after keeps what the graph stores.
-    opacity_rows.extend(painted_rows(before, kinds(opacities)));
-    opacity_rows.extend(written(d, opacities));
+    let look_rows: Vec<(NodeId, bool)> = painted_rows(before, kinds(looks)).into_iter().chain(written(d, looks)).collect();
+    let mut opacity_rows = top_opacity_changed(before, d, ids);
+    opacity_rows.extend(look_rows.iter().copied());
+    let mut overprint_rows = top_overprint_changed(before, d, ids);
+    overprint_rows.extend(look_rows);
     let mut rows = top_paint_changed(before, d, ids);
     rows.extend(written(d, paints));
-    let kept = super::graph::capture_series_opacity(d, &opacity_rows);
+    let kept = super::graph::capture_series_opacity(d, &opacity_rows) | super::graph::capture_series_overprint(d, &overprint_rows);
     let painted = super::graph::capture_series_top_paints(d, &rows);
     let objects = if object { ids.to_vec() } else { object_opacity_changed(before, d, ids) };
     let stored = super::graph::capture_series_object_opacity(d, &objects);
@@ -1512,9 +1570,10 @@ pub(super) fn capture_series_writes(
 }
 
 /// Store on the graph what an edit of `ids` (from `before` to `d`) changed on the series marks among them: the paint,
-/// weight, opacity or blend mode of the topmost visible fill and stroke, and the object opacity and blend mode. Rows
-/// and objects the edit left as they were keep what the graph stores. When the edit changes several marks of one series,
-/// the frontmost one sets what the graph stores, whatever order `ids` are in. Returns whether the stored paint changed.
+/// weight, caps, joins, miter limit, dashes, opacity, blend mode or overprint of the topmost visible fill and stroke, and
+/// the object opacity and blend mode. Rows and objects the edit left as they were keep what the graph stores. When the
+/// edit changes several marks of one series, the frontmost one sets what the graph stores, whatever order `ids` are in.
+/// Returns whether the stored paint changed.
 pub(crate) fn capture_series_changes(before: &vectorcraft_doc::Document, d: &mut vectorcraft_doc::Document, ids: &[NodeId]) -> bool {
     let marks = series_children_in_paint_order(d, ids);
     !marks.is_empty() && capture_series_writes(before, d, &marks, (false, false), (false, false), false, false)
@@ -1534,8 +1593,8 @@ pub(crate) fn series_children_in_paint_order(d: &vectorcraft_doc::Document, ids:
 /// of the series marks among them: a paint or stroke weight that changed, and the paint of each row the edit wrote
 /// (`written`: an object with the index of the row) when that row is the topmost visible one of its kind and has paint.
 /// A row written under that one, and a hidden one, keep what the graph stores. When the edit reaches several marks of one
-/// series, the frontmost one sets what the graph stores, whatever order `ids` are in. Returns whether the stored paint
-/// changed.
+/// series, the frontmost one sets what the graph stores, whatever order `ids` are in. A row that had no paint before the
+/// edit gives the graph its overprint as well ([`top_overprint_changed`]). Returns whether the stored paint changed.
 pub(crate) fn capture_series_paint_writes(
     before: &vectorcraft_doc::Document,
     d: &mut vectorcraft_doc::Document,
@@ -1554,7 +1613,8 @@ pub(crate) fn capture_series_paint_writes(
         let shown = written.iter().filter(|(w, _)| w == id).filter_map(|(_, at)| Some((*id, top_row_kind(&d.node(*id)?.appearance, *at)?)));
         rows.extend(painted_rows(d, shown.collect::<Vec<_>>()));
     }
-    super::graph::capture_series_top_paints(d, &rows)
+    let overprint = super::graph::capture_series_overprint(d, &top_overprint_changed(before, d, &marks));
+    super::graph::capture_series_top_paints(d, &rows) || overprint
 }
 
 /// Store on the graph the opacity and blend mode of each row an edit wrote (`written`: an object with the index of the
@@ -1630,15 +1690,12 @@ fn transfer(s: &mut Session, p: &Value) -> Result<Value> {
         let src = d.node(read).cloned().ok_or(EngineError::NoNode(read))?;
         for id in &targets {
             let to = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
-            let mut ap = src.appearance.clone();
-            if let (Some(f), Some(t)) = (src.geometric_bounds(), to.geometric_bounds()) {
-                ap.rebase_gradients(f, t);
-            }
+            let mut ap = rebased(&src.appearance, src.geometric_bounds(), to.geometric_bounds());
             // Only groups, layers, type and images have a Contents (Characters) row to keep a slot for.
             if to.contents_label().is_none() {
                 ap.contents_index = None;
             }
-            to.appearance = ap;
+            to.appearance = ap.into();
             (to.opacity, to.blend, to.isolate, to.knockout, to.knockout_shape) =
                 (src.opacity, src.blend, src.isolate, src.knockout, src.knockout_shape);
             super::object::snap_if_aligned(to);
@@ -1652,7 +1709,7 @@ fn transfer(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let changed: Vec<NodeId> = cleared.iter().chain(&targets).copied().collect();
-        let kept = super::graph::capture_series_opacity(d, &both_kinds(&changed));
+        let kept = capture_series_looks(&before, d, &changed);
         // The targets last: on marks of one series, their paint is the one the series keeps.
         let mut rows = top_paint_changed(&before, d, &changed);
         rows.extend(painted_rows(d, both_kinds(&targets)));
@@ -1718,7 +1775,7 @@ fn reduce_basic(s: &mut Session, p: &Value) -> Result<Value> {
                 super::object::snap_if_aligned(n);
             }
         }
-        let kept = super::graph::capture_series_opacity(d, &both_kinds(&ids));
+        let kept = capture_series_looks(&before, d, &ids);
         let painted = super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, &ids));
         let labels = capture_row_edits(&before, d, &ids);
         Ok(count_changed(d, &before, &ids) + usize::from(kept || painted || labels))
@@ -1806,7 +1863,8 @@ pub(super) fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
         if p.get("opacity").and_then(Value::as_f64).is_some() || blend.is_some() {
             opacities.extend(edited.iter().copied());
         }
-        let kept = super::graph::capture_series_opacity(d, &opacities);
+        let kept =
+            super::graph::capture_series_opacity(d, &opacities) | super::graph::capture_series_overprint(d, &top_overprint_changed(&before, d, &ids));
         // A weight goes with the paint of its stroke; a stroke without paint leaves the series' paint alone.
         let written = edited.iter().copied().filter(|(_, fill)| paint.is_some() || (!*fill && p.get("weight").is_some()));
         let mut rows = top_paint_changed(&before, d, &ids);
@@ -1823,6 +1881,7 @@ pub(super) fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
             weight: p.get("weight").and_then(Value::as_f64).is_some(),
             opacity: p.get("opacity").and_then(Value::as_f64).is_some(),
             blend: blend.is_some(),
+            overprint: false,
         };
         let lines = super::graph::capture_line_row_writes(d, &tops, super::graph::RowWrites { weight: false, ..writes }, writes);
         Ok(count_changed(d, &before, &ids) + usize::from(kept || painted || labels || lines))
@@ -1918,7 +1977,7 @@ fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {
                 super::object::snap_if_aligned(n);
             }
         }
-        let kept = super::graph::capture_series_opacity(d, &top_opacity_changed(&before, d, &ids));
+        let kept = capture_series_look_changes(&before, d, &ids);
         let painted = super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, &ids));
         let labels = capture_row_edits(&before, d, &shown_rows_edited(&before, d, reached, |_| false));
         Ok(count_changed(d, &before, &ids) + usize::from(kept || painted || labels))
@@ -2016,7 +2075,7 @@ fn duplicate_item(s: &mut Session, p: &Value) -> Result<Value> {
         if !any {
             return Err(bad(C, format!("no item at index {}", idx[0])));
         }
-        super::graph::capture_series_opacity(d, &top_opacity_changed(&before, d, &ids));
+        capture_series_look_changes(&before, d, &ids);
         let mut rows = top_paint_changed(&before, d, &ids);
         let top_copies: HashSet<NodeId> = added.iter().map(|(id, _)| *id).collect();
         rows.extend(painted_rows(d, added));
@@ -2059,7 +2118,7 @@ fn show_all_hidden(s: &mut Session, p: &Value) -> Result<Value> {
         if shown.is_empty() {
             return Err(EngineError::Other("Show All Hidden Attributes: nothing is hidden".into()));
         }
-        super::graph::capture_series_opacity(d, &top_opacity_changed(&before, d, &shown));
+        capture_series_look_changes(&before, d, &shown);
         super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, &shown));
         capture_row_edits(&before, d, &shown);
         Ok(shown)
@@ -2115,7 +2174,7 @@ fn move_item(s: &mut Session, p: &Value) -> Result<Value> {
                 n.appearance.set_contents_at(k);
             }
         }
-        let kept = super::graph::capture_series_opacity(d, &top_opacity_changed(&before, d, &ids));
+        let kept = capture_series_look_changes(&before, d, &ids);
         let painted = super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, &ids));
         let labels = super::graph::capture_label_changes(&before, d, &ids, true, None);
         Ok(count_changed(d, &before, &ids) + usize::from(kept || painted || labels))
@@ -2162,7 +2221,7 @@ fn move_items(s: &mut Session, p: &Value, ids: &[NodeId], to: usize) -> Result<V
                 n.appearance.set_contents_at(k);
             }
         }
-        let kept = super::graph::capture_series_opacity(d, &top_opacity_changed(&before, d, ids));
+        let kept = capture_series_look_changes(&before, d, ids);
         let painted = super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, ids));
         let labels = super::graph::capture_label_changes(&before, d, ids, true, None);
         Ok(count_changed(d, &before, ids) + usize::from(kept || painted || labels))
@@ -2274,7 +2333,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         && !append
         && !defaults_only
         && p.get("ids").is_none()
-        && let Some((id, path)) = super::brushsym::selected_part(s)?
+        && let Some((id, path)) = super::brushsym::selected_paint_part(s)?
     {
         let d = &s.doc()?.doc;
         let src = Arc::new(d.node(clicked).ok_or(EngineError::NoNode(clicked))?.clone());
@@ -2459,8 +2518,27 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
     // What a graph keeps for the kind of a label whose whole text took the pick: the attributes the pick gave its
     // characters, with a picked gradient fitted to each label, and the picked paragraph attributes.
     let source_rows = picked.placed(None);
+    let kept_para = picked.text.as_ref().filter(|_| attrs.paragraph).map(|(_, para)| para);
+    // The characters of paragraphs that take another paragraph style take what it sets, and so do those a graph keeps
+    // for the kind of such a label. `label_styles`: the paragraph style the graph keeps for each target label.
+    let styles = TypeStyles::of(&s.doc()?.doc);
+    let label_styles: HashMap<NodeId, Option<String>> = if kept_para.is_some() && !append && styles.holds_chars() {
+        super::graph::kept_label_para_styles(&s.doc()?.doc, target_ids())
+    } else {
+        HashMap::new()
+    };
+    let label_changes = std::cell::RefCell::new(TypeChanges::new(styles.clone(), styles.clone()));
+    let mut changes = TypeChanges::new(styles.clone(), styles);
     let kept_text = |id: NodeId, st: &mut CharStyle| {
-        Picked::run(st, &source_rows, &attrs, characters.get(&id));
+        if let (Some(from), Some(para)) = (label_styles.get(&id), kept_para)
+            && let Some(followed) = label_changes.borrow_mut().follow(from.as_deref(), para.style_name.as_deref(), st)
+        {
+            *st = followed;
+        }
+        if let Some(cs) = characters.get(&id) {
+            Picked::characters(st, cs);
+        }
+        run_attrs(st, &source_rows, &attrs.appearance);
         if attrs.appearance.fill.color {
             st.fill = super::gradient::unplaced(&st.fill);
         }
@@ -2468,11 +2546,11 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
             st.stroke = super::gradient::unplaced(&st.stroke);
         }
     };
-    let kept_para = picked.text.as_ref().filter(|_| attrs.paragraph).map(|(_, para)| para);
-    // Only a pick that applies character attributes or the paints, overprint and stroke options characters take changes
-    // what a kind keeps for its characters.
+    // Only a pick that applies character attributes, a paragraph style or the paints, overprint and stroke options
+    // characters take changes what a kind keeps for its characters.
     let (f, k) = (attrs.appearance.fill, attrs.appearance.stroke);
     let to_characters = (attrs.character && picked.text.is_some())
+        || !label_styles.is_empty()
         || f.color
         || f.overprint
         || k.color
@@ -2500,12 +2578,21 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
             for &(id, range) in &ranges {
                 let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
                 let (start, end) = range.unwrap_or((0, vectorcraft_text::edit::runs_len(&t.runs)));
+                // The characters follow the picked paragraph style before they and their paragraphs take the pick.
+                let picked_para = picked.text.as_ref().filter(|_| attrs.paragraph).map(|(_, para)| para);
+                let leading_at = picked_para.and_then(|para| {
+                    let paras = t.paragraphs_in(start, end);
+                    super::textstyles::follow_paragraph_style(t, &mut changes, paras, &para.style_name)
+                });
+                picked.type_attrs(t, Some((start, end)), &attrs, characters.get(&id));
                 let placed = picked.placed(Some(t.local_bounds()));
-                vectorcraft_text::edit::style_range(&mut t.runs, start, end, |st| Picked::run(st, &placed, &attrs, characters.get(&id)));
-                if let Some((_, para)) = picked.text.as_ref().filter(|_| attrs.paragraph) {
-                    t.edit_paras(Some(t.paragraphs_in(start, end)), |p| *p = para.clone());
+                vectorcraft_text::edit::style_range(&mut t.runs, start, end, |st| run_attrs(st, &placed, &attrs.appearance));
+                // With Block on, a leading the picked paragraph style gives goes to the line gap, which
+                // a pick of character attributes leaves as it is.
+                match leading_at.filter(|_| !attrs.character) {
+                    Some(at) => super::typecmd::refresh_with_given_leading(t, at),
+                    None => super::typecmd::refresh_bounds(t),
                 }
-                super::typecmd::refresh_bounds(t);
             }
             check_text_bounds(d)?;
             let labels = super::graph::capture_label_text(d, &whole, kept_text, kept_para)?;
@@ -2526,11 +2613,13 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
                     // own; a row's effects go with the row.
                     Some(_) => {
                         let effects = n.appearance.effects.len();
+                        picked.follow_paragraphs(n, &attrs_for(id), append, &mut changes);
                         picked.apply(n, &attrs_for(id), append, characters.get(id), Focal::default(), false);
                         n.appearance.effects.truncate(effects);
                     }
                     None => {
                         let focal = focal.get(id).copied().unwrap_or_default();
+                        picked.follow_paragraphs(n, &attrs_for(id), append, &mut changes);
                         picked.apply(n, &attrs_for(id), append, characters.get(id), focal, !labels.contains(id));
                     }
                 }
@@ -2567,14 +2656,21 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
                 .filter(|(id, kind)| rows_written || top_shows(*id, *kind))
                 .collect()
         };
+        // A pick of the overprint writes it on the rows of the kinds the source has; `append` and a whole pick write it with
+        // their rows.
+        let overprints =
+            if append { paints } else { (fill.overprint && (whole || source_has(true)), stroke.overprint && (whole || source_has(false))) };
         let mut opacity_rows = top_opacity_changed(&before, d, &targets);
         // A written row that had paint before the pick counts too when the pick left it without paint, as in
         // `capture_series_writes`.
         opacity_rows.extend(painted_rows(&before, written(opacities)));
         opacity_rows.extend(painted_rows(d, written(opacities)));
+        let mut overprint_rows = top_overprint_changed(&before, d, &targets);
+        overprint_rows.extend(painted_rows(&before, written(overprints)));
+        overprint_rows.extend(painted_rows(d, written(overprints)));
         let mut rows = top_paint_changed(&before, d, &targets);
         rows.extend(painted_rows(d, written(paints)));
-        let kept = super::graph::capture_series_opacity(d, &opacity_rows);
+        let kept = super::graph::capture_series_opacity(d, &opacity_rows) | super::graph::capture_series_overprint(d, &overprint_rows);
         let painted = super::graph::capture_series_top_paints(d, &rows);
         // A pick of the object's transparency writes it on every target.
         let objects = if attrs.appearance.transparency { targets.clone() } else { object_opacity_changed(&before, d, &targets) };
@@ -2594,7 +2690,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         let text = !append && super::graph::capture_label_text(d, &targets, kept_text, kept_para)?;
         // A graph line is a path: a whole pick and `append` write its rows. A pick of some attributes keeps those it
         // changed, and the rest stay as its kind keeps them, which the line may not show yet. Row attributes the graph
-        // does not keep (overprint, caps, joins, miter limit, dashes) leave what its kind keeps as it is.
+        // does not keep for its lines (caps, joins, miter limit, dashes) leave what its kind keeps as it is.
         let lines = match (rows_written, transparency) {
             _ if append => super::graph::capture_line_kind_rows(d, &targets, paints, transparency),
             (true, true) => super::graph::capture_line_rows(d, &targets),
@@ -2609,12 +2705,14 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
                     })
                     .collect();
                 // A transparency pick applies the row's opacity and blend mode together.
-                let on_fill = super::graph::RowWrites { paint: fill.color, weight: false, opacity: opacities.0, blend: opacities.0 };
+                let on_fill =
+                    super::graph::RowWrites { paint: fill.color, weight: false, opacity: opacities.0, blend: opacities.0, overprint: overprints.0 };
                 let on_stroke = super::graph::RowWrites {
                     paint: stroke.color,
                     weight: stroke.weight && source_has(false),
                     opacity: opacities.1,
                     blend: opacities.1,
+                    overprint: overprints.1,
                 };
                 super::graph::capture_line_changes(&before, d, &targets) | super::graph::capture_line_row_writes(d, &tops, on_fill, on_stroke)
             }
@@ -2638,9 +2736,13 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         vec![]
     };
-    // Appending keeps the index but still records its baseline for undoing the added rows.
+    // Appending adds rows above the active row, or right below the Characters row, which moves an active row above the
+    // characters up. It records the baseline for undoing the added rows either way.
     if append {
-        s.remap_appearance_item(&before, &changed_stacks, Some);
+        let first = s.first_appearance_subject().map(|owner| owner.id);
+        let slot = |d: &Document| first.and_then(|id| d.node_uncached(id)).map_or(0, |n| n.appearance.contents_at());
+        let (was, now) = (slot(&before), slot(&s.doc()?.doc));
+        s.remap_appearance_item(&before, &changed_stacks, |i| Some(if i >= was { i + now.saturating_sub(was) } else { i }));
     }
     // Replacing a stack invalidates its row even when explicit targets bypass focal-row selection.
     if whole && !append {
@@ -2648,9 +2750,8 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
             .into_iter()
             .filter(|id| {
                 paths.get(id).and_then(|path| before.node_at(path)).is_some_and(|n| match &n.kind {
-                    NodeKind::Text(_) => {
-                        !labels.contains(id) && !n.appearance.items.is_empty() && focal.get(id).copied().unwrap_or_default() == Focal::default()
-                    }
+                    // Type without rows can get some from other type.
+                    NodeKind::Text(_) => !labels.contains(id) && focal.get(id).copied().unwrap_or_default() == Focal::default(),
                     _ => true,
                 })
             })
@@ -2788,11 +2889,49 @@ struct Picked {
     blend: BlendMode,
     /// Type's first character style and its paragraph attributes.
     text: Option<(CharStyle, ParaStyle)>,
+    /// Type's rows and character paints apart, for a pick onto other type.
+    own: Option<TypeLook>,
+}
+
+/// The look of type with its characters and its own rows apart, each on its side of the characters.
+struct TypeLook {
+    /// The type's own stack: its rows, effects and the place of its Characters row.
+    stack: Appearance,
+    /// The type's bounds, which the placed gradients of its rows are relative to.
+    bounds: Option<Rect>,
+    /// The first run's fill and stroke.
+    characters: Appearance,
+    /// The text's local box, which the placed gradients of its characters are relative to.
+    text_box: Rect,
+    /// How many of the characters' paints are at the bottom of [`Picked::appearance`], under the type's rows.
+    lead: usize,
+}
+
+impl TypeLook {
+    /// Is item `i` of [`Picked::appearance`] a row below the type's characters?
+    fn is_below(&self, i: usize) -> bool {
+        (self.lead..self.lead + self.stack.contents_at()).contains(&i)
+    }
+}
+
+/// A copy of `ap`, from an object whose box is `from`, for one whose box is `to`: placed gradients land at the same
+/// place relative to it, and the user space of an SVG filter starts as far from its top left corner.
+fn rebased(ap: &Appearance, from: Option<Rect>, to: Option<Rect>) -> Appearance {
+    let mut ap = ap.clone();
+    if let (Some(f), Some(t)) = (from, to) {
+        ap.rebase_gradients(f, t);
+        let moved = t.origin() - f.origin();
+        if ap.has_svg_filter() && moved != Vec2::ZERO {
+            ap.transform_svg_filters(Affine::translate(moved));
+        }
+    }
+    ap
 }
 
 impl Picked {
     fn of(n: &Node) -> Self {
-        let (appearance, bounds, text) = match &n.kind {
+        let mut lead = 0;
+        let (mut appearance, bounds, text) = match &n.kind {
             NodeKind::Text(t) if !t.runs.is_empty() => {
                 let st = &t.runs[0].style;
                 let own = |fill: bool| n.appearance.items.iter().any(|it| it.is_fill() == fill);
@@ -2809,6 +2948,7 @@ impl Picked {
                     }
                     if let Some(f) = chars.fill().filter(|f| !own(true) && !f.paint.is_none()) {
                         ap.items.insert(0, AppearanceItem::Fill(f.clone()));
+                        lead = 1;
                     }
                     if let Some(k) = chars.stroke().filter(|k| !own(false) && !k.paint.is_none()) {
                         ap.items.push(AppearanceItem::Stroke(k.clone()));
@@ -2818,17 +2958,22 @@ impl Picked {
             }
             _ => ((*n.appearance).clone(), n.geometric_bounds(), None),
         };
-        Self { appearance, bounds, opacity: n.opacity, blend: n.blend, text }
+        let own = match &n.kind {
+            NodeKind::Text(t) => t.runs.first().map(|r| {
+                let mut stack = (*n.appearance).clone();
+                stack.set_contents_at(stack.contents_at());
+                vectorcraft_render::effects::forget_reference_maps(&mut stack);
+                TypeLook { stack, bounds: n.geometric_bounds(), characters: r.style.basic_appearance(), text_box: t.local_bounds(), lead }
+            }),
+            _ => None,
+        };
+        vectorcraft_render::effects::forget_reference_maps(&mut appearance);
+        Self { appearance, bounds, opacity: n.opacity, blend: n.blend, text, own }
     }
 
-    /// The appearance placed on an object whose box (in its paint space) is `to`: placed gradients
-    /// land at the same place relative to it.
+    /// The appearance placed on an object whose box (in its paint space) is `to` ([`rebased`]).
     fn placed(&self, to: Option<Rect>) -> Appearance {
-        let mut ap = self.appearance.clone();
-        if let (Some(f), Some(t)) = (self.bounds, to) {
-            ap.rebase_gradients(f, t);
-        }
-        ap
+        rebased(&self.appearance, self.bounds, to)
     }
 
     /// The paint defaults for new art take the picked-up fill, stroke and weight.
@@ -2845,36 +2990,75 @@ impl Picked {
         }
     }
 
-    /// Copy character attributes and the enabled paint attributes through the same path for
-    /// whole text objects and highlighted character ranges.
-    fn run(st: &mut CharStyle, placed: &Appearance, a: &EyedropperAttrs, character: Option<&CharStyle>) {
+    /// Copy the character attributes of `cs`, leaving the paints of `st`.
+    fn characters(st: &mut CharStyle, cs: &CharStyle) {
+        *st = CharStyle {
+            fill: std::mem::take(&mut st.fill),
+            stroke: std::mem::take(&mut st.stroke),
+            stroke_width: st.stroke_width,
+            stroke_cap: st.stroke_cap,
+            stroke_join: st.stroke_join,
+            stroke_miter_limit: st.stroke_miter_limit,
+            stroke_dash: st.stroke_dash.clone(),
+            stroke_align: st.stroke_align,
+            overprint_fill: st.overprint_fill,
+            overprint_stroke: st.overprint_stroke,
+            // The space before a line's first character belongs to where the character is,
+            // not to how it looks: a sample from one doesn't move the target's (#5111).
+            kerning_before: st.kerning_before,
+            ..cs.clone()
+        };
+    }
+
+    /// Give the bytes `range` of `t` (None: all of it) the picked character attributes and their paragraphs the picked
+    /// paragraph attributes. When the pick has a gradient with a place, lay the text out again, so that the gradient is
+    /// placed on the box the text has with those attributes.
+    fn type_attrs(&self, t: &mut vectorcraft_doc::TextObject, range: Option<(usize, usize)>, a: &EyedropperAttrs, character: Option<&CharStyle>) {
         if let Some(cs) = character {
-            *st = CharStyle {
-                fill: std::mem::take(&mut st.fill),
-                stroke: std::mem::take(&mut st.stroke),
-                stroke_width: st.stroke_width,
-                stroke_cap: st.stroke_cap,
-                stroke_join: st.stroke_join,
-                stroke_miter_limit: st.stroke_miter_limit,
-                stroke_dash: st.stroke_dash.clone(),
-                stroke_align: st.stroke_align,
-                overprint_fill: st.overprint_fill,
-                overprint_stroke: st.overprint_stroke,
-                // The space before a line's first character belongs to where the character is,
-                // not to how it looks: a sample from one doesn't move the target's (#5111).
-                kerning_before: st.kerning_before,
-                ..cs.clone()
-            };
+            match range {
+                Some((start, end)) => vectorcraft_text::edit::style_range(&mut t.runs, start, end, |st| Self::characters(st, cs)),
+                None => t.runs.iter_mut().for_each(|r| Self::characters(&mut r.style, cs)),
+            }
         }
-        run_attrs(st, placed, &a.appearance);
+        let para = self.text.as_ref().filter(|_| a.paragraph).map(|(_, para)| para);
+        if let Some(para) = para {
+            // The source's first paragraph's attributes, on every one of these paragraphs.
+            match range {
+                Some((start, end)) => t.edit_paras(Some(t.paragraphs_in(start, end)), |p| *p = para.clone()),
+                None => t.set_all_paras(para.clone()),
+            }
+        }
+        let positioned = self.appearance.has_positioned_gradient() || self.own.as_ref().is_some_and(|o| o.characters.has_positioned_gradient());
+        if positioned && (character.is_some() || para.is_some()) {
+            super::typecmd::refresh_bounds(t);
+        }
+    }
+
+    /// Before [`Self::apply`] gives type `n` the picked paragraph attributes: its characters follow
+    /// from their paragraph style to the picked one. Character attributes the pick copies go over that.
+    /// With Block on, a leading the picked style gives goes to the frame's line gap, which a pick of
+    /// character attributes leaves as it is.
+    fn follow_paragraphs(&self, n: &mut Node, a: &EyedropperAttrs, append: bool, changes: &mut TypeChanges) {
+        if let (NodeKind::Text(t), Some((_, para))) = (&mut n.kind, self.text.as_ref().filter(|_| a.paragraph && !append))
+            && let Some(at) = super::textstyles::follow_paragraph_style(t, changes, 0..usize::MAX, &para.style_name)
+            && !a.character
+        {
+            // The lines are fitted with the picked indents.
+            t.set_all_paras(para.clone());
+            super::typecmd::given_leading_to_line_gap(t, at);
+        }
     }
 
     /// Apply attributes `a` to `n`. `append` adds the fills and strokes (and effects) on top of its
-    /// stack instead. A pick of some attributes writes the `focal` fill and stroke rows. Type takes the
+    /// stack instead, the rows below a type source's characters going right below the characters of type (with
+    /// `type_rows`).
+    /// A pick of some attributes writes the `focal` fill and stroke rows. Type takes the
     /// paints on its characters, except, with `type_rows`, a kind of row its own stack holds: a pick of
     /// some attributes writes its focal row of that kind and leaves the characters' paint of that kind,
     /// and a whole pick without a focal row puts the picked rows below the characters and leaves the characters without
-    /// fill and stroke. Type takes character and paragraph attributes from type.
+    /// fill and stroke. From type, that whole pick (with `type_rows`) gives the characters the source's character paints
+    /// and replaces the stack with the source's own, its Characters row in the same place. Type takes character and
+    /// paragraph attributes from type.
     fn apply(&self, n: &mut Node, a: &EyedropperAttrs, append: bool, character: Option<&CharStyle>, focal: Focal, type_rows: bool) {
         let ap = &a.appearance;
         if ap.transparency {
@@ -2882,41 +3066,57 @@ impl Picked {
             n.blend = self.blend;
         }
         if append {
-            let placed = self.placed(n.geometric_bounds());
-            n.appearance.items.extend(placed.items.into_iter().filter(|it| if it.is_fill() { ap.fill.color } else { ap.stroke.color }));
+            let mut placed = self.placed(n.geometric_bounds());
+            // A graph keeps only the topmost row of each kind for its labels, so those take every row on top.
+            let own = self.own.as_ref().filter(|_| type_rows && matches!(n.kind, NodeKind::Text(_)));
+            let rows = placed.items.into_iter().enumerate().filter(|(_, it)| if it.is_fill() { ap.fill.color } else { ap.stroke.color });
+            let (below, above): (Vec<_>, Vec<_>) = rows.partition(|(i, _)| own.is_some_and(|o| o.is_below(*i)));
+            if let Some(own) = own {
+                // The rows below the source's characters join those below these ones.
+                let at = n.appearance.contents_at();
+                let added = below.len();
+                n.appearance.items.splice(at..at, below.into_iter().map(|(_, it)| it));
+                n.appearance.set_contents_at(at + added);
+                placed.effects = rebased(&own.stack, own.bounds, n.geometric_bounds()).effects;
+            }
+            n.appearance.items.extend(above.into_iter().map(|(_, it)| it));
             n.appearance.effects.extend(placed.effects);
             super::object::snap_if_aligned(n);
             return;
         }
         let whole = ap.fill == FillAttrs::ALL && ap.stroke == StrokeAttrs::ALL;
         if let NodeKind::Text(t) = &mut n.kind {
+            // A whole pick from type to type keeps the source's rows on their side of the characters.
+            let look = self.own.as_ref().filter(|_| type_rows && whole && focal == Focal::default());
             let own = |fill: bool| type_rows && n.appearance.items.iter().any(|it| it.is_fill() == fill);
             let (own_fill, own_stroke) = (own(true), own(false));
-            let rows_replaced = whole && focal == Focal::default() && (own_fill || own_stroke);
-            // The paints the characters take: of the kinds the type's own stack holds no row of, and none when a
-            // whole pick replaces those rows.
+            let rows_replaced = look.is_none() && whole && focal == Focal::default() && (own_fill || own_stroke);
+            // The paints the characters take: all of them from the characters of a type source whose stack replaces
+            // this one, else of the kinds the type's own stack holds no row of, and none when a whole pick replaces
+            // those rows.
             let mut on_characters = *a;
-            if rows_replaced || own_fill {
+            if rows_replaced || (look.is_none() && own_fill) {
                 on_characters.appearance.fill = FillAttrs::NONE;
             }
-            if rows_replaced || own_stroke {
+            if rows_replaced || (look.is_none() && own_stroke) {
                 on_characters.appearance.stroke = StrokeAttrs::NONE;
             }
-            let placed = self.placed(Some(t.local_bounds()));
-            let text = self.text.as_ref();
+            self.type_attrs(t, None, a, character);
+            let to = Some(t.local_bounds());
+            let placed = look.map_or_else(|| self.placed(to), |l| rebased(&l.characters, Some(l.text_box), to));
             for r in &mut t.runs {
-                Self::run(&mut r.style, &placed, &on_characters, character);
+                run_attrs(&mut r.style, &placed, &on_characters.appearance);
                 if rows_replaced {
                     r.style.fill = Paint::None;
                     r.style.stroke = Paint::None;
                 }
             }
-            if let Some((_, para)) = text.filter(|_| a.paragraph) {
-                // The source's first paragraph's attributes, on every paragraph.
-                t.set_all_paras(para.clone());
-            }
-            if text.is_some() && (a.character || a.paragraph) {
+            if self.text.is_some() && (a.character || a.paragraph) {
                 super::typecmd::refresh_bounds(t);
+            }
+            if let Some(look) = look {
+                n.appearance = rebased(&look.stack, look.bounds, n.geometric_bounds()).into();
+                return;
             }
             if !(own_fill || own_stroke) {
                 return;
@@ -2937,8 +3137,12 @@ impl Picked {
             }
             return;
         }
-        let placed = self.placed(n.geometric_bounds());
+        let mut placed = self.placed(n.geometric_bounds());
         if whole {
+            // Only type and images have a Contents (Characters) row to keep a slot for.
+            if n.contents_label().is_none() {
+                placed.contents_index = None;
+            }
             n.appearance = placed.into();
         } else {
             focal_attrs(&mut n.appearance, &placed, ap, focal);
@@ -2981,13 +3185,12 @@ fn live_paint_look(n: &Node) -> Option<Node> {
     let rows = |part: Option<&Arc<Node>>, fill: bool| -> Vec<AppearanceItem> {
         part.map(|p| p.appearance.items.iter().filter(|it| it.is_fill() == fill).cloned().collect()).unwrap_or_default()
     };
-    // The edge's stroke gradients, placed relative to the look's bounds as they are to the edge's.
-    let mut strokes = Appearance { items: rows(edge, false), ..Default::default() };
-    if let (Some(from), Some(to)) = (edge.and_then(|e| e.geometric_bounds()), look.geometric_bounds()) {
-        strokes.rebase_gradients(from, to);
-    }
+    // The edge's strokes and the group's effects, placed relative to the look's bounds as they are to their own object's.
+    let to = look.geometric_bounds();
+    let strokes = Appearance { items: rows(edge, false), ..Default::default() };
+    let strokes = rebased(&strokes, edge.and_then(|e| e.geometric_bounds()), to);
     look.appearance.items = rows(face, true).into_iter().chain(strokes.items).collect();
-    look.appearance.effects = n.appearance.effects.clone();
+    look.appearance.effects = rebased(&n.appearance, n.geometric_bounds(), to).effects;
     look.opacity = n.opacity;
     look.blend = n.blend;
     Some(look)

@@ -19,9 +19,9 @@ const SLOT: &str = "\0vc-image-";
 /// The source identity of an image written as a link: its path, hash and plate names.
 type Link = (String, Option<String>, BTreeMap<String, String>);
 
-/// What the pixels of an image object are found by: its key and size, and its link when the file
-/// links to it.
-pub(super) type PlacedKey = (String, u32, u32, Option<Link>);
+/// What the pixels of an image object are found by: its key and size, whether it shows through the
+/// CMYK profile it embeds, and its link when the file links to it.
+pub(super) type PlacedKey = (String, u32, u32, bool, Option<Link>);
 
 /// What the element of a drawn image is made of, for the caller to write with the attributes of
 /// its own: `<{name} …{size}…{aspect}… xlink:href="{href}"/>`.
@@ -150,16 +150,17 @@ impl Writer<'_> {
     }
 
     /// The tag of image object `im`, or `None` when it has neither pixels nor a link. Objects that
-    /// show one image share it, linked or embedded.
-    pub(super) fn placed_image_tag(&mut self, im: &vectorcraft_doc::ImageObject) -> Option<ImageTag> {
+    /// show one image share it, linked or embedded. With `embedded` a CMYK
+    /// image's inks show through the profile its file embeds.
+    pub(super) fn placed_image_tag(&mut self, im: &vectorcraft_doc::ImageObject, embedded: bool) -> Option<ImageTag> {
         self.note_image(im);
         // An image with pixels of its own (a glyph's art) has a key that names no image of the
         // document, and other art can use it for other pixels.
-        let key = im.pixels.is_none().then(|| self.placed_key(im));
+        let key = im.pixels.is_none().then(|| self.placed_key(im, embedded));
         if let Some(tag) = key.as_ref().and_then(|key| self.images.placed.get(key)) {
             return Some(tag.clone());
         }
-        let href = self.image_href(im)?;
+        let href = self.image_href(im, embedded)?;
         let tag = self.tag(href, &im.width.to_string(), &im.height.to_string(), true);
         if let Some(key) = key {
             self.images.placed.insert(key, tag.clone());
@@ -168,9 +169,9 @@ impl Writer<'_> {
     }
 
     /// What the tag of image object `im` is kept by.
-    fn placed_key(&self, im: &vectorcraft_doc::ImageObject) -> PlacedKey {
+    fn placed_key(&self, im: &vectorcraft_doc::ImageObject, embedded: bool) -> PlacedKey {
         let link = self.external_image_link(im).map(|link| (link.path.clone(), link.hash.clone(), link.plate_names.clone()));
-        (im.key.clone(), im.width, im.height, link)
+        (im.key.clone(), im.width, im.height, embedded, link)
     }
 
     /// The tag of an image that shows `href`: slots when it can be shared (it holds its data, or

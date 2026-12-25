@@ -8,11 +8,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use craft_geom::Affine;
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Color, Paint};
 
 use crate::pattern::MaskScope;
-use crate::{AppearanceItem, Node, NodeKind};
+use crate::{AppearanceItem, Effect, Node, NodeKind};
 
 /// Deepest object an override may name: groups nested this deep in the symbol's art.
 pub const MAX_PATH_DEPTH: usize = 64;
@@ -88,16 +89,22 @@ impl SymbolOverride {
     }
 }
 
-/// Can Direct Selection select `n`, an object of a dynamic symbol's art, and change its fill and
-/// stroke for one instance? Paths, compound paths and type can; groups, images and every other
-/// object cannot.
+/// Can Direct Selection change the fill and stroke of `n`, an object of a dynamic symbol's art, for
+/// one instance? Paths, compound paths and type can; groups, images and every other object cannot.
 pub fn takes_part_paint(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_))
 }
 
+/// Can Direct Selection select `n`, an object of a dynamic symbol's art? Whatever takes paint for
+/// one instance ([`takes_part_paint`]) and a nested symbol instance, which Replace Symbol replaces
+/// for that instance ([`crate::SymbolVariant`]), can.
+pub fn selectable_part(n: &Node) -> bool {
+    takes_part_paint(n) || matches!(n.kind, NodeKind::SymbolInstance { .. })
+}
+
 /// An override's path read from a file: at most [`MAX_PATH_DEPTH`] indices, so a compressed file
 /// of one endless path stays small once read.
-fn short_path<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u32>, D::Error> {
+pub(crate) fn short_path<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u32>, D::Error> {
     struct Path;
     impl<'de> serde::de::Visitor<'de> for Path {
         type Value = Vec<u32>;
@@ -132,7 +139,7 @@ pub fn part<'a>(art: &'a Node, path: &[u32]) -> Option<&'a Node> {
 }
 
 /// [`part`], to change (the nodes on the way are copied when shared).
-fn part_mut<'a>(art: &'a mut Node, path: &[u32]) -> Option<&'a mut Node> {
+pub(crate) fn part_mut<'a>(art: &'a mut Node, path: &[u32]) -> Option<&'a mut Node> {
     let Some((&i, rest)) = path.split_first() else { return Some(art) };
     if !matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         return None;
@@ -144,6 +151,43 @@ fn part_mut<'a>(art: &'a mut Node, path: &[u32]) -> Option<&'a mut Node> {
 /// Put `overrides` on symbol art `art`; an override naming no object of it is left out.
 pub fn apply(art: &mut Node, overrides: &[SymbolOverride]) {
     apply_with_plate_strokes(art, overrides, &[]);
+}
+
+/// How far symbol art `art` with `overrides` on it ([`apply`]) and placed by `xf` reaches past its
+/// box, where `reach` measures how far an object reaches past the box of each object in a list, the
+/// farthest of them. The box of an instance is that of the art as the symbol has it, or of the art
+/// with the overrides when the instance scales its strokes, so the reach is measured past both. An
+/// instance's box leaves out the hidden members of the art, which can lie past everything that is
+/// drawn, so the reach is also measured without them, and the farthest counts: a hidden object's
+/// effects still give room, and a hidden object does not take in the reach of a visible one. The two
+/// copies that are compared lose the same members, so a clip group that only one of them draws stays
+/// in both. Overrides that change only opacities and blend modes change no box, so the art with them
+/// is then measured past its own box alone.
+pub fn reach_past_art(art: &Node, overrides: &[SymbolOverride], xf: Affine, reach: impl Fn(&Node, &[&Node]) -> f64) -> f64 {
+    let place = |mut art: Node| {
+        art.transform(xf, false);
+        art
+    };
+    let mut changed = art.clone();
+    apply(&mut changed, overrides);
+    let changed = place(changed);
+    let drawn = crate::symbols::pruned_drawn_art(&changed).map_or(0.0, |drawn| reach(&drawn, &[&drawn]));
+    if !overrides.iter().any(|o| o.fill.is_some() || o.stroke.is_some()) {
+        return drawn.max(reach(&changed, &[&changed]));
+    }
+    let plain = place(art.clone());
+    let alike = crate::symbols::pruned_alike([&changed, &plain]).map_or(0.0, |[changed, plain]| reach(&changed, &[&plain, &changed]));
+    drawn.max(alike).max(reach(&changed, &[&plain, &changed]))
+}
+
+/// [`reach_past_art`] for an instance that scales the strokes of the art by `strokes`
+/// ([`Node::art_stroke_scale`]). The box of an instance that scales them is that of the art with the
+/// overrides and the scaled strokes, so the reach is measured past that box alone.
+pub fn reach_past_scaled_art(art: &Node, overrides: &[SymbolOverride], strokes: f64, xf: Affine, reach: impl Fn(&Node, &[&Node]) -> f64) -> f64 {
+    if strokes == 1.0 {
+        return reach_past_art(art, overrides, xf, reach);
+    }
+    reach_past_art(&art_to_measure(art, overrides, strokes), &[], xf, reach)
 }
 
 /// A copy of each object of symbol art `art` that `overrides` changes, with that change.
@@ -313,6 +357,23 @@ pub(crate) fn paint_key(overrides: &[SymbolOverride]) -> PaintKey {
     overrides.iter().filter(|o| o.fill.is_some() || o.stroke.is_some()).map(|o| (o.path.clone(), [extent(&o.fill), extent(&o.stroke)])).collect()
 }
 
+/// What tells the overrides of two instances apart when the reach of the effects in their art is
+/// kept ([`crate::SymbolBoxes::effects_reach`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ReachPaints {
+    /// What in the overridden paints can change a box.
+    Extents(PaintKey),
+    /// Every value the overrides hold, colors and opacities included.
+    Values(String),
+}
+
+impl ReachPaints {
+    /// The key of `overrides`: every value in them when `by_value` is true.
+    pub(crate) fn of(overrides: &[SymbolOverride], by_value: bool) -> Self {
+        if by_value && !overrides.is_empty() { ReachPaints::Values(format!("{overrides:?}")) } else { ReachPaints::Extents(paint_key(overrides)) }
+    }
+}
+
 fn apply_with_plate_strokes(art: &mut Node, overrides: &[SymbolOverride], plate_strokes: &[Option<Paint>]) {
     for (i, o) in overrides.iter().enumerate().filter(|(_, o)| o.path.len() <= MAX_PATH_DEPTH) {
         if let Some(n) = part_mut(art, &o.path) {
@@ -352,6 +413,20 @@ pub fn dynamic_art(art: &Node, inst: &Node) -> Node {
 /// ([`Node::art_stroke_scale`] other than 1), so that it cannot share the art as the symbol has it.
 pub fn scales_art_strokes(inst: &Node) -> bool {
     inst.art_stroke_scale() != 1.0
+}
+
+/// Symbol art `art` with `overrides` on it and its strokes then scaled by `k`, as an instance with
+/// those overrides and that [`Node::art_stroke_scale`] shows it, to measure how far its effects
+/// reach. The art itself without overrides at a scale of 1.
+pub fn art_to_measure<'a>(art: &'a Node, overrides: &[SymbolOverride], k: f64) -> std::borrow::Cow<'a, Node> {
+    let mut shown = std::borrow::Cow::Borrowed(art);
+    if !overrides.is_empty() {
+        apply(shown.to_mut(), overrides);
+    }
+    if k != 1.0 {
+        scale_strokes_in(shown.to_mut(), k, MaskScope::default());
+    }
+    shown
 }
 
 /// Multiply the stroke weights and dash lengths of `n` and of every object in it by `k`, including
@@ -514,6 +589,23 @@ pub fn instance_art(art: &Node, inst: &Node) -> Node {
     a
 }
 
+/// Drop from `effects`, the effects that the group of art standing in for `n` takes from it, the
+/// visible Pathfinder effects of a symbol instance. A Pathfinder effect combines the objects of a
+/// group or layer and does nothing on an instance, but on that group it would combine the symbol's
+/// art. Its hidden Pathfinder effects stay, and so do all the effects of other objects.
+pub fn drop_instance_pathfinder(n: &Node, effects: &mut Vec<Effect>) {
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        effects.retain(|e| !(e.visible && e.id.starts_with("pathfinder.")));
+    }
+}
+
+/// The effects of `n` that the group of art standing in for it keeps ([`drop_instance_pathfinder`]).
+pub fn art_effects(n: &Node) -> Vec<Effect> {
+    let mut effects = n.appearance.effects.clone();
+    drop_instance_pathfinder(n, &mut effects);
+    effects
+}
+
 /// Keep the overrides that name an object of `art` (a symbol's new art), dropping the rest.
 pub fn retain_parts(overrides: &mut Vec<SymbolOverride>, art: &Node) {
     overrides.retain(|o| part(art, &o.path).is_some());
@@ -524,6 +616,20 @@ mod tests {
     use super::*;
     use crate::{Appearance, NodeId};
     use craft_geom::{Rect, shapes};
+
+    /// The art of a symbol instance takes its effects without its visible Pathfinder effects, and
+    /// the art of any other object takes all of them.
+    #[test]
+    fn the_art_of_an_instance_leaves_out_its_visible_pathfinder_effects() {
+        let fx = |id: &str, visible| Effect { id: id.into(), params: serde_json::json!({}), visible };
+        let effects = vec![fx("pathfinder.add", true), fx("stylize.dropShadow", true), fx("pathfinder.divide", false)];
+        let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+        instance.appearance.effects = effects.clone();
+        assert_eq!(art_effects(&instance), effects[1..]);
+        let mut group = Node::group(NodeId(2), vec![]);
+        group.appearance.effects = effects.clone();
+        assert_eq!(art_effects(&group), effects);
+    }
 
     #[test]
     fn enclosing_stain_updates_nested_brush_plate_stain() {
