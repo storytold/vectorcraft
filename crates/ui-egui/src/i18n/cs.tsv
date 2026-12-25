@@ -4743,6 +4743,8 @@ effect	Points	Body
 @id	fontsPanel.display	Akcidenční
 @id	fontPicker.scriptFilter	Systém písma
 @id	fontPicker.classScript	Psací
+@id	fontsBrowse.variable	Variabilní
+@id	fontPicker.formatVariable	Variabilní
 	Search fonts	Hledat písma
 	Search installed fonts	Hledat nainstalovaná písma
 	Selected text	Vybraný text
