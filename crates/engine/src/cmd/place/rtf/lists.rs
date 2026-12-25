@@ -14,7 +14,9 @@
 //!   by themselves. The file doesn't say where a numbering starts again, so its text in `\pntext`
 //!   decides: when a number isn't the one there, the numbering goes on from that one. So it is for
 //!   the numbers in a table, which go down the columns. A text that isn't a number in the format
-//!   of `\pn` is placed as it is, and so is that of a bullet that `\pn` gives no character.
+//!   of `\pn` is placed as it is and changes no count. One with other zeros before the number or
+//!   letters in the other case is placed as it is too, and the numbering goes on from it. The text of a
+//!   bullet that `\pn` gives no character is placed as it is.
 //! - Else the text in `\listtext` or `\pntext` is placed as it is, also for a level of the list table
 //!   without a `\leveltext`. It is not cut to [`MAX_MARKER`] bytes. Its hidden characters and
 //!   line-end codes (`\'0a`, `\'0d`) are left out, and a tab in it is a space in a table and in a
@@ -1535,6 +1537,19 @@ mod tests {
         // A numbering that goes on after a paragraph without one.
         let body = [item(dec, "1."), item(dec, "2."), r"\pard plain\par ".into(), item(dec, "3."), item(dec, "4.")].concat();
         assert_eq!(shown(&read(&file(&[], "", &body)).0), ["1. x", "2. x", "- plain", "3. x", "4. x"]);
+    }
+
+    #[test]
+    fn older_numbers_go_on_only_from_a_text_that_is_a_number_in_their_format() {
+        let texts = [(r"\pnucltr", "AB", "A", "C"), (r"\pnlcltr", "ab", "a", "c"), (r"\pnucrm", "IC", "I", "III"), (r"\pndec", "+7", "1", "3")];
+        // Zeros before a number and the case of letters make no other number.
+        let numbers = [(r"\pndec", "07", "1", "8"), (r"\pnucltr", "e", "A", "F")];
+        for (format, text, first, third) in texts.into_iter().chain(numbers) {
+            let item = |drawn: &str| format!(r"\pard{drawn}{{\*\pn\pnlvlbody{format}\pnstart1{{\pntxta .}}}}x\par ");
+            let drawn = |number: &str| item(&format!(r"{{\pntext {number}.\tab}}"));
+            let (story, _) = read(&file(&[], "", &[drawn(first), drawn(text), item("")].concat()));
+            assert_eq!(shown(&story), [format!("{first}. x"), format!("- {text}.\tx"), format!("{third}. x")], "{format}");
+        }
     }
 
     #[test]

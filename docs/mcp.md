@@ -19337,7 +19337,10 @@ subscript, baseline shift and color, and each paragraph's alignment, indents, sp
 Table cells are separated by tabs and each row is a paragraph; hidden text, pictures, headers, footers and notes are
 left out. Of cells merged into one, only the first gives its text: one that `\clmrg` merges into the cell to its left
 adds no tab, and one that `\clvmrg` merges into the cell above it, which has the same edges, is blank. What such a cell
-holds is left out without a warning, and its paragraphs don't count in lists.
+holds is left out without a warning, and its paragraphs don't count in lists. Some cells keep their text although the
+file marks them as merged: one that follows no merged cell, those of a row that has more or fewer cells than
+definitions (`\cellx`) or that the file doesn't end, a row's cells past the first 1,024, and those of tables nested more
+than 64 deep. The two limits are VectorCraft's own.
 The file's 8-bit text (its bytes and `\'hh` escapes) is read in the code page of the font it is set in, which
 the font table names with `\cpg` or `\fcharset`, or else in the document's (`\ansicpg`, or the page of `\ansi`, `\mac`,
 `\pc` or `\pca`). The code pages read are 874 and 1250 to 1258 (Windows), 437, 737, 850, 852, 857 and 866 (DOS), 10000
