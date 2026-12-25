@@ -828,7 +828,8 @@ impl<'a> Scene<'a> {
 #[derive(Clone, Copy, Debug)]
 struct ImageColor {
     color: Color,
-    /// The image's white pixels are paper white instead of clear ([`Node::colorize_opaque`]).
+    /// The image's white pixels are paper white instead of clear ([`Node::colorize_opaque`]), also
+    /// where the canvas draws them clear ([`Node::colorize_clear_on_screen`]), as in every export.
     opaque: bool,
 }
 
@@ -846,27 +847,36 @@ impl ImageColor {
         format!("{self:?}")
     }
 
-    /// The pixels of `blob` in this color, as the canvas draws them: each as opaque as it is dark,
-    /// or with [`Self::opaque`] in the tint its darkness gives, with its own alpha. The darkness is
-    /// that of the pixels in sRGB, converted from the ICC profile the image embeds. `None` when the
-    /// image can't be decoded.
+    /// The pixels of `blob` in this color, as a raster export draws them: each as opaque as it is
+    /// dark, or with [`Self::opaque`] in the tint its darkness gives, with its own alpha. The
+    /// darkness is that of the pixels in sRGB, converted from the gray or RGB ICC profile the image
+    /// embeds. `None` when the image can't be decoded.
     fn pixels(self, blob: &ImageBlob) -> Option<image::RgbaImage> {
-        let (img, icc) = vectorcraft_doc::decode::decode_within(&blob.bytes, vectorcraft_doc::MAX_RASTER_ALLOC).ok()??;
-        let mut img = vectorcraft_doc::source_icc::in_srgb(img, icc.as_deref()).into_rgba8();
+        use vectorcraft_doc::source_icc::{Scratch, rgba_in_srgb, source_profile};
+        // Not turned upright, as the canvas reads the pixels.
+        let opts = craft_image_codecs::DecodeOptions { keep_orientation: true, ..Default::default() };
+        let img = vectorcraft_doc::decode::decode_stored(&blob.bytes, &opts).ok()?;
+        let (w, h, gray) = (img.width(), img.height(), img.layout().is_gray());
+        let mut rgba = img.to_rgba8();
+        let pixels = rgba.as_chunks_mut::<4>().0;
+        if let Some(profile) = source_profile(img.icc.as_deref(), !gray) {
+            // Without a conversion the pixels stay as they are, as on the canvas.
+            let _converted = rgba_in_srgb(pixels, &profile, gray, &mut Scratch::default());
+        }
         let full = rgb_of(&self.color);
         // The color is tinted in its own model, then converted, once for each darkness.
         let tints: Option<[[u8; 3]; 256]> = self.opaque.then(|| std::array::from_fn(|dark| rgb_of(&self.color.tinted(dark as f32 / 255.0))));
-        for p in img.pixels_mut() {
-            let [r, g, b, a] = p.0;
+        for p in pixels {
+            let [r, g, b, a] = *p;
             let luma = 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
             let dark = (255.0 - luma).clamp(0.0, 255.0);
             let ([r, g, b], a) = match &tints {
                 Some(tints) => (tints.get(dark.round() as usize).copied().unwrap_or(full), a),
                 None => (full, (dark * f32::from(a) / 255.0).round() as u8),
             };
-            p.0 = [r, g, b, a];
+            *p = [r, g, b, a];
         }
-        Some(img)
+        image::RgbaImage::from_raw(w, h, rgba)
     }
 }
 
