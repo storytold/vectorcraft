@@ -47,7 +47,6 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, Line, PathData, PathEl, Point, Rect, Shape, Vec2, union_opt};
 use vectorcraft_doc::appearance::FillLayer;
-use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::hit::placed_within;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, OrientedBox, Selection, StrokeLayer, SymbolBoxes};
 
@@ -1720,7 +1719,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let background = background.or(paint.background).map(Arc::new);
         let strokes = strokes.or(paint.stroke).map(Arc::new);
-        Some(Node::group(n.id, background.into_iter().chain(std::iter::once(Arc::new(unstroked(clip)))).chain(strokes).collect()))
+        Some(Node::group(n.id, background.into_iter().chain(std::iter::once(Arc::new(clip.only_fills()))).chain(strokes).collect()))
     }
 }
 
@@ -1807,19 +1806,6 @@ fn trimmed_path_art(n: &Node) -> Option<Node> {
     Some(Node::group(n.id, pieces))
 }
 
-/// Clipping path `clip` without its strokes or its characters' strokes.
-fn unstroked(clip: &Node) -> Node {
-    let mut n = clip.clone();
-    n.appearance.items.retain(AppearanceItem::is_fill);
-    if let NodeKind::Text(t) = &mut n.kind {
-        t.type_path_paint = None;
-        for r in &mut t.runs {
-            r.style.stroke = Paint::None;
-        }
-    }
-    n
-}
-
 /// Whether `n` itself has a geometry effect that [`Drawn::own_art`] applies, its own or one of its
 /// fill's or stroke's (a group or layer: also a Pathfinder effect).
 fn reshapes(n: &Node) -> bool {
@@ -1873,6 +1859,8 @@ fn path_art(n: &Node) -> Option<Node> {
 /// Tests for measuring trimmed strokes.
 #[cfg(test)]
 mod tests {
+    use vectorcraft_doc::color::Paint;
+
     use super::*;
 
     #[test]

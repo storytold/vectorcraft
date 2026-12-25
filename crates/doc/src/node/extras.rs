@@ -131,9 +131,9 @@ pub struct NodeExtras {
     /// What this shape is from, while an Effect › Pathfinder effect that removes strokes evaluates
     /// its members. Copies keep it. Documents do not save it.
     pub shape_source: Option<ShapeSource>,
-    /// The fills of clipping type that an envelope takes apart: the strokes of its characters only
-    /// give an Outline Stroke effect their settings, and its glyph outlines get them as hidden
-    /// strokes. Documents do not save this flag.
+    /// The fills of clipping type ([`Node::clip_paint`]) whose characters' strokes have no paint and
+    /// only give an Outline Stroke effect their settings: its glyph outlines get a hidden stroke for
+    /// each character with a stroke weight above 0. Documents do not save this flag.
     pub hidden_text_strokes: bool,
     /// An image drawn without smoothing: each pixel of the picture takes the color of the image
     /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off,
