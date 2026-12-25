@@ -135,21 +135,52 @@ fn a_miter_from_an_object_outside_the_view_is_drawn() {
     }
 }
 
+/// The corner with a second segment that curves from it, toward (62, `toward`), back over the first.
+fn curved_corner(d: &mut Document, miter_limit: f64, toward: f64) -> Node {
+    let mut n = corner(d, miter_limit);
+    if let NodeKind::Path { path, .. } = &mut n.kind {
+        path.subpaths[0].anchors[1].h_out = Point::new(62.0, toward);
+        path.subpaths[0].anchors[2] = Anchor { h_in: Point::new(68.0, 49.0), ..Anchor::corner(Point::new(72.0, 38.0)) };
+    }
+    n
+}
+
+/// An edit of a curved path whose stroke is thinner than a pixel, but not drawn wider, redraws the
+/// miter between the lines that draw it: when the path or its group is deleted, and when its curve
+/// becomes a line. At 0.75 pt that miter ends at x 10, and the one of the curves at x 39.6. In the
+/// blunter corner, with a miter limit that keeps its reach under 16 pixels, they end at x 41.3 and
+/// 46.8.
+#[test]
+fn an_edit_of_a_thin_curve_redraws_the_miter_between_its_lines() {
+    for (limit, toward, grouped) in [(150.0, 50.7, false), (150.0, 50.7, true), (42.0, 51.0, false), (42.0, 51.0, true)] {
+        let old = page(|d| {
+            let mut n = curved_corner(d, limit, toward);
+            n.appearance.stroke_mut().unwrap().width = 0.75;
+            if grouped { Node::group(d.alloc_id(), vec![Arc::new(n)]) } else { n }
+        });
+        let top = &old.layers[0].children().unwrap()[0];
+        let path_id = top.children().map_or(top.id, |c| c[0].id);
+        let mut deleted = old.clone();
+        deleted.remove(top.id).unwrap();
+        let mut straight = old.clone();
+        if let NodeKind::Path { path, .. } = &mut straight.node_mut(path_id).unwrap().kind {
+            for a in &mut path.subpaths[0].anchors {
+                (a.h_in, a.h_out) = (a.p, a.p);
+            }
+        }
+        for (what, new) in [("deleted", &deleted), ("made straight", &straight)] {
+            assert_covers_the_change(&old, new, Affine::IDENTITY, &on_white(), &format!("{what}, miter limit {limit}, in a group: {grouped}"));
+        }
+    }
+}
+
 /// A thin stroke's curves are drawn as lines, which can meet at a sharper corner than the curves do.
 /// The box of the stroke holds the longer miter there, and a tile that only that miter reaches into
 /// draws it.
 #[test]
 fn a_miter_between_the_lines_of_a_thin_curve_is_drawn() {
     let opts = on_white();
-    let d = page(|d| {
-        let mut n = corner(d, 150.0);
-        if let NodeKind::Path { path, .. } = &mut n.kind {
-            // From the corner, the second segment curves back over the first.
-            path.subpaths[0].anchors[1].h_out = Point::new(62.0, 50.7);
-            path.subpaths[0].anchors[2] = Anchor { h_in: Point::new(68.0, 49.0), ..Anchor::corner(Point::new(72.0, 38.0)) };
-        }
-        n
-    });
+    let d = page(|d| curved_corner(d, 150.0, 50.7));
     let n = &d.layers[0].children().unwrap()[0];
     let drawn = vectorcraft_doc::StrokeLayer { width: 0.5, ..n.appearance.stroke().unwrap().clone() };
     let curves = n.stroke_path().unwrap();
