@@ -13608,7 +13608,7 @@ fn earlier_warp(id: &str, params: serde_json::Value) -> vectorcraft_doc::Effect 
 }
 
 /// How far apart `a` and `b` draw: the differences of their artboards' pixels over white, added up.
-fn drawn_apart(a: &Document, b: &Document) -> u64 {
+fn drawn_difference(a: &Document, b: &Document) -> u64 {
     let (a, b) = (vectorcraft_testkit::raster::render_artboard(a), vectorcraft_testkit::raster::render_artboard(b));
     assert_eq!((a.width, a.height), (b.width, b.height));
     let pixels = (0..a.height).flat_map(|y| (0..a.width).map(move |x| (x, y)));
@@ -13639,7 +13639,7 @@ fn an_image_with_a_warp_of_the_earlier_map_is_written_as_its_drawn_look() {
             assert!(matches!(art[0].kind, NodeKind::Group { .. }) && art[0].appearance.effects.is_empty(), "{what} {params}: {:?}", art[0]);
             assert!(!images_under(&art[0]).is_empty(), "{what} {params}: {:#?}", lines(&back));
             let newest = photo_doc(|d| make(d, vec![fx("warp.flag", serde_json::json!({"bend": 40.0}))]));
-            let (kept, changed) = (drawn_apart(&doc, &back), drawn_apart(&doc, &newest));
+            let (kept, changed) = (drawn_difference(&doc, &back), drawn_difference(&doc, &newest));
             assert!(changed > 0 && kept < changed / 4, "{what} {params}: {kept} from the document, the newest map {changed}");
         }
     }
