@@ -1,9 +1,10 @@
 //! Distort & Transform effects.
 
-use craft_geom::kurbo::{ParamCurveArclen, ParamCurveDeriv};
-use craft_geom::{Affine, Anchor, CubicBez, ParamCurve, PathData, Point, Rect, SubPath, Vec2};
+use craft_geom::kurbo::ParamCurveDeriv;
+use craft_geom::{Affine, Anchor, CubicBez, ParamCurve, PathData, PathSeg, Point, Rect, SubPath, Vec2};
 use craft_pathops::addons::pathtools::insert_at;
 use serde_json::{Map, Value};
+use vectorcraft_doc::segment_length::{segment_length, segment_param, segment_point};
 use vectorcraft_doc::{Appearance, Effect};
 
 use crate::util::{
@@ -64,6 +65,18 @@ pub fn pucker_bloat(path: &PathData, b: Rect, amount: f64) -> PathData {
     res
 }
 
+/// `sp` with anchors added at `places` ([`insert_at`]). A subpath within a factor 1024 of the
+/// largest number is cut on a copy 1024 times smaller, as sums of its coordinates would pass it.
+fn cut_at(sp: &SubPath, places: &[(usize, f64)]) -> SubPath {
+    const ROOM: f64 = 1.0 / 1024.0;
+    let far = sp.anchors.iter().flat_map(|a| [a.p, a.h_in, a.h_out]).fold(0.0, |far: f64, q| far.max(q.x.abs()).max(q.y.abs()));
+    if far <= f64::MAX * ROOM || !far.is_finite() {
+        return insert_at(sp, places).0;
+    }
+    let scaled = |sp: &SubPath, scale: f64| SubPath::new(sp.anchors.iter().map(|a| a.transform(Affine::scale(scale))).collect(), sp.closed);
+    scaled(&insert_at(&scaled(sp, ROOM), places).0, 1.0 / ROOM)
+}
+
 /// Most points Roughen resamples one segment into.
 const MAX_ROUGHEN_POINTS: usize = 2000;
 
@@ -77,7 +90,8 @@ pub fn roughen(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
     let detail = num(p, "detail", 10.0).clamp(0.0, 100.0);
     let spacing = if detail > 0.0 { 72.0 / detail } else { f64::INFINITY };
     // A segment of k points adds k - 1 anchors to the path.
-    let lens: Vec<f64> = path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(|i| sp.segment(i).arclen(0.1))).collect();
+    let lens: Vec<f64> =
+        path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(|i| segment_length(&PathSeg::Cubic(sp.segment(i)), 0.1))).collect();
     let spacing = fit_piece(&lens, spacing, MAX_ROUGHEN_POINTS, max.saturating_sub(path.anchor_count()));
     let mut lens = lens.iter();
     if amp == 0.0 {
@@ -90,13 +104,14 @@ pub fn roughen(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
                 if k <= 1 {
                     continue;
                 }
-                let c = sp.segment(i);
-                let len = c.arclen(ROUGHEN_ARCLEN_ACCURACY);
-                if len > 1e-9 && len.is_finite() {
-                    places.extend((1..k).map(|j| (i, c.inv_arclen(len * j as f64 / k as f64, ROUGHEN_ARCLEN_ACCURACY))));
+                let c = PathSeg::Cubic(sp.segment(i));
+                let len = segment_length(&c, ROUGHEN_ARCLEN_ACCURACY);
+                if len > 1e-9 {
+                    // The share comes first: `len * j` can pass the largest number.
+                    places.extend((1..k).map(|j| (i, segment_param(&c, len, len * (j as f64 / k as f64), ROUGHEN_ARCLEN_ACCURACY))));
                 }
             }
-            subs.push(insert_at(sp, &places).0);
+            subs.push(cut_at(sp, &places));
         }
         return PathData::new(subs);
     }
@@ -106,10 +121,10 @@ pub fn roughen(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
     for (si, sp) in path.subpaths.iter().enumerate() {
         let mut pts = vec![];
         for (i, &len) in (0..sp.segment_count()).zip(&mut lens) {
-            let c = sp.segment(i);
+            let c = PathSeg::Cubic(sp.segment(i));
             let k = pieces(len, spacing, MAX_ROUGHEN_POINTS);
             for j in 0..k {
-                pts.push(c.eval(j as f64 / k as f64));
+                pts.push(segment_point(&c, j as f64 / k as f64));
             }
         }
         if !sp.closed
@@ -643,7 +658,8 @@ pub fn zig_zag(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
     let mut subs = vec![];
     for sp in &path.subpaths {
         let segs = sp.segment_count();
-        let gap = |i: usize| sp.segment(i).arclen(ZIGZAG_ARCLEN_ACCURACY) / (ridges + 1) as f64;
+        let length = |i: usize| segment_length(&PathSeg::Cubic(sp.segment(i)), ZIGZAG_ARCLEN_ACCURACY);
+        let gap = |i: usize| length(i) / (ridges + 1) as f64;
         let mut pts: Vec<Ridge> = vec![];
         let mut k = 0usize;
         // The length of the next ridge's handle toward the one before it.
@@ -652,17 +668,27 @@ pub fn zig_zag(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
             let c = sp.segment(i);
             // Ridges are spaced by length, not by `t`: a line's retracted handles bunch `t` up
             // near the anchors, and so does any uneven curve.
-            let len = c.arclen(ZIGZAG_ARCLEN_ACCURACY);
+            let len = length(i);
             let step = len / (ridges + 1) as f64;
             let line = is_straight(&c);
             // The length of the handle at `t` of the piece of `c` that spans `dt` from there, either
             // way. Next to a short or retracted handle of the curve it is a sixth of the step, so
-            // that ridge is round as well.
-            let handle = |t: f64, dt: f64| if line { step / 2.0 } else { (c.deriv().eval(t).to_vec2().hypot() * dt / 3.0).max(step / 6.0) };
+            // that ridge is round as well. Where the curve is so long that its derivative passes the
+            // largest number, it is a third of the step.
+            let handle = |t: f64, dt: f64| {
+                let along = c.deriv().eval(t).to_vec2().hypot() * dt / 3.0;
+                if line {
+                    step / 2.0
+                } else if along.is_finite() {
+                    along.max(step / 6.0)
+                } else {
+                    step / 3.0
+                }
+            };
             let mut t = 0.0;
             for j in 0..=ridges {
                 let s = (j + 1) as f64 / (ridges + 1) as f64;
-                let next = if j < ridges && len > 1e-9 { c.inv_arclen(s * len, ZIGZAG_ARCLEN_ACCURACY).clamp(0.0, 1.0).max(t) } else { s };
+                let next = if j < ridges && len > 1e-9 { segment_param(&PathSeg::Cubic(c), len, s * len, ZIGZAG_ARCLEN_ACCURACY).max(t) } else { s };
                 let nrm = if j == 0 {
                     // Average the normals of the segments meeting at the anchor, each weighted by
                     // its step.
@@ -687,7 +713,8 @@ pub fn zig_zag(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
                 };
                 let sign = if k.is_multiple_of(2) { 1.0 } else { -1.0 };
                 let h_out = handle(t, next - t);
-                pts.push(Ridge { p: c.eval(t) + nrm * (amp * sign), dir: Vec2::new(-nrm.y, nrm.x), h_in, h_out });
+                let p = segment_point(&PathSeg::Cubic(c), t) + nrm * (amp * sign);
+                pts.push(Ridge { p, dir: Vec2::new(-nrm.y, nrm.x), h_in, h_out });
                 h_in = handle(next, next - t);
                 t = next;
                 k += 1;

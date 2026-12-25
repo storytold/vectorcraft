@@ -59,7 +59,6 @@ pub(crate) use frames::text_frames;
 pub(crate) use mesh::{MAX_SIDE as MAX_MESH_SIDE, mesh_reads};
 pub use obj::{NameEncoding, Names};
 pub(crate) use paint::MAX_STOPS as MAX_GRADIENT_STOPS;
-pub(crate) use read::TYPE_STYLE_UNREAD;
 #[cfg(test)]
 pub(crate) use read::objects_read;
 #[cfg(test)]
@@ -67,14 +66,16 @@ pub use read::read;
 #[cfg(test)]
 pub(crate) use read::with_image_limits;
 pub(crate) use read::{
-    BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_SYMBOLS, ParsedStyle,
-    join_and, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_over_page, read_parsed_style, read_program,
-    read_style_list, scale_perspective, slot_frame, slot_of, symbol_art_member, take_plane,
+    BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_ON_PATH_IDS,
+    MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_SYMBOLS, ON_PATH_NAME, ParsedStyle, join_and, parse_art_style, parsed_moves_with, parsed_type_color,
+    parsed_type_pattern, read_over_page, read_parsed_style, read_program, read_style_list, scale_perspective, slot_frame, slot_of, symbol_art_member,
+    take_plane,
 };
 pub use read::{
     BindingRef, Brushes, GraphicStyles, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage, STYLES_UNREAD, Structure,
     Symbols, TypeLeftPlain, active_artboard, artboards, bindings_note, brushes, graphic_styles, palette, read_beside, read_in, symbols, variables,
 };
+pub(crate) use read::{INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
 #[cfg(test)]
 pub(crate) use style::ART_STYLE_PARSES;
 

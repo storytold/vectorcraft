@@ -782,13 +782,13 @@ impl Writer<'_> {
         self.nest += 1;
         self.hidden += 1;
         // The tile's effects are its own, not those of a drawn look that first uses it.
-        let in_look = std::mem::take(&mut self.in_look);
+        let (in_look, rebound) = (std::mem::take(&mut self.in_look), self.on_path.rebound);
         let flat = std::mem::replace(&mut self.flat_gradients, true);
         for a in folded.as_ref().unwrap_or(&def.art) {
             self.node(a);
         }
         self.flat_gradients = flat;
-        self.in_look = in_look;
+        (self.in_look, self.on_path.rebound) = (in_look, rebound);
         self.hidden -= 1;
         self.nest -= 1;
         let art;

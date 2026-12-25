@@ -8892,6 +8892,209 @@ fn an_instance_whose_appearance_differs_from_its_symbols_comes_in_as_the_page_dr
     assert_eq!(r.doc.node(*id).and_then(|n| n.geometric_bounds()), Some(Rect::new(18.0, 48.0, 22.0, 52.0)));
 }
 
+/// The dictionary of the object just written, holding `entries`.
+fn art_dictionary(entries: &str) -> String {
+    let lines: String = entries.lines().map(|l| format!("%_{l}\n")).collect();
+    format!("%_/ArtDictionary :\n{lines}%_;\n%_\n")
+}
+
+/// A dynamic symbol named `name`: [`symbol`] with the entry that marks it.
+fn dynamic_symbol(name: &str, art: &str) -> String {
+    symbol(name, art, 5).replace("%_5 /Int", "%_1 /Bool (AI19SymbolAppearanceOverride) ,\n%_5 /Int")
+}
+
+/// Symbol art of two squares of 4 points in one group: `A`, red, and `B`, red with a black stroke
+/// of 2 points, both with ids.
+fn two_parts() -> String {
+    let id = |id: &str| art_dictionary(&format!("({id}) /String (AI19SymbolIDKey) ,"));
+    format!("{RED}{}f\n{}u\n{RED}{BLACK_STROKE}2 w\n{}b\n{}U\n", rect_path(-6.0, -2.0, -2.0, 2.0), id("A"), rect_path(2.0, -2.0, 6.0, 2.0), id("B"))
+}
+
+const GREEN: &str = "1 0 1 0 0 1 0 Xa\n";
+const BLACK_STROKE: &str = "0 0 0 1 0 0 0 XA\n0 J 0 j 10 M []0 d\n";
+
+/// The art style `(Anon n)` with the paint operators `ops`.
+fn anon_style(n: u32, ops: &str) -> String {
+    format!("/KnownStyle :\n((Anon {n})) /Name ,\n/SimpleStyle :\n0 O\n{ops}/Paint ;\n/Def ;\n")
+}
+
+/// The dictionary of an instance that gives each object `id` of its symbol's art style `(Anon n)`.
+fn instance_changes(changes: &[(&str, u32)]) -> String {
+    let changes: String = changes.iter().map(|(id, n)| format!("/GObjRef : ((Anon {n})) /ArtStyle ; ({id}) ,\n")).collect();
+    art_dictionary(&format!("/Dictionary :\n{changes}; (AI19SymbolAppearanceMap) ,"))
+}
+
+/// A dynamic symbol `Pair` of [`two_parts`], the art styles `styles` from 1 up, and an instance of
+/// it scaled `k` times with `changes`.
+fn changed_pair(styles: &[String], k: f64, changes: &str) -> Structure {
+    let styles: String = (1u32..).zip(styles).map(|(n, ops)| anon_style(n, ops)).collect();
+    let defs = symbols(&dynamic_symbol("Pair", &two_parts()));
+    let placed = instance("Pair", [k, 0.0, 0.0, -k, 100.0, 50.0]) + changes;
+    read_ok(&format!("{defs}%AI9_BeginArtStyles\n{styles}%AI9_EndArtStyles\n{}", layer(&placed)))
+}
+
+/// A dynamic symbol keeps its type, and each instance the changes it makes to the symbol's parts:
+/// paints, opacity and blending mode, by the parts' ids.
+#[test]
+fn a_dynamic_symbols_instance_keeps_its_changes() {
+    let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    let r = changed_pair(&[format!("{GREEN}0 1 Xd\n")], 1.0, &instance_changes(&[("A", 1)]));
+    assert!(r.unread.is_empty(), "{:?}", r.unread);
+    assert!(r.doc.symbols[0].dynamic, "the symbol's type");
+    let one = art(&r.doc)[0].extras().symbol_overrides.clone();
+    assert_eq!(one.len(), 1);
+    assert_eq!((&one[0].path, one[0].fill.as_ref()), (&vec![0], Some(&green)));
+    assert_eq!((&one[0].stroke, one[0].opacity, one[0].blend), (&None, None, None), "what the style leaves as it is");
+    // The part in the inner group: its fill, its transparency and no stroke.
+    let style = format!("{GREEN}1 0.5 0 0 0 Xy\n0 1 Xd\n");
+    let r = changed_pair(&[style], 1.0, &instance_changes(&[("B", 1)]));
+    let one = art(&r.doc)[0].extras().symbol_overrides.clone();
+    assert_eq!((&one[0].path, one[0].fill.as_ref(), one[0].stroke.as_ref()), (&vec![1, 0], Some(&green), Some(&Paint::None)));
+    assert_eq!((one[0].opacity, one[0].blend), (Some(0.5), Some(BlendMode::Multiply)));
+    // The style of a part that looks as the symbol has it changes nothing.
+    let r = changed_pair(&[format!("{RED}0 1 Xd\n")], 1.0, &instance_changes(&[("A", 1)]));
+    assert!(r.unread.is_empty());
+    assert!(art(&r.doc)[0].extras().symbol_overrides.is_empty());
+    // An instance without changes, or with none in its map, is one of a dynamic symbol all the same.
+    for changes in [String::new(), instance_changes(&[])] {
+        let r = changed_pair(&[], 1.0, &changes);
+        assert!(r.unread.is_empty() && r.doc.symbols[0].dynamic);
+        assert!(matches!(art(&r.doc)[0].kind, NodeKind::SymbolInstance { .. }));
+    }
+    // The overprint of a stroke the style turns off paints nothing.
+    let r = changed_pair(&[format!("{GREEN}1 R\n0 1 Xd\n")], 1.0, &instance_changes(&[("A", 1)]));
+    assert_eq!((art(&r.doc)[0].extras().symbol_overrides.len(), r.warnings.len()), (1, 0));
+    // The one group a symbol's art is in stays, when it has an id: here its opacity changes.
+    let group = art_dictionary("(G) /String (AI19SymbolIDKey) ,");
+    let grouped = dynamic_symbol("One", &format!("u\n{RED}{}f\nU\n{group}", rect_path(-2.0, -2.0, 2.0, 2.0)));
+    let half = format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", anon_style(1, "0 0.5 0 2 0 Xy\n0 0 Xd\n"));
+    let placed = instance("One", [1.0, 0.0, 0.0, -1.0, 100.0, 50.0]) + &instance_changes(&[("G", 1)]);
+    let r = read_ok(&format!("{}{half}{}", symbols(&grouped), layer(&placed)));
+    let one = art(&r.doc)[0].extras().symbol_overrides.clone();
+    assert_eq!((one.len(), one[0].path.len(), one[0].opacity), (1, 0, Some(0.5)));
+}
+
+/// Changes VectorCraft wrote stay on the parts that another app's changes to the same instance
+/// don't name, and go from those they name.
+#[test]
+fn changes_vectorcraft_wrote_stay_on_the_parts_another_app_leaves() {
+    let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    let own: String = br#"[{"path":[0],"opacity":0.25},{"path":[1,0],"opacity":0.5}]"#.iter().map(|b| format!("{b:02x}")).collect();
+    let read = |style: &str, changes: &[(&str, u32)]| {
+        let both = instance_changes(changes).replace("%_;\n%_\n", &format!("%_({own}) /String (VectorCraftSymbolOverrides) ,\n%_;\n%_\n"));
+        let r = changed_pair(&[format!("{style}0 1 Xd\n")], 1.0, &both);
+        let list = art(&r.doc)[0].extras().symbol_overrides.iter().map(|c| (c.path.clone(), c.fill.clone(), c.opacity)).collect::<Vec<_>>();
+        (list, r.warnings)
+    };
+    let (a, b) = ((vec![0], None, Some(0.25)), (vec![1, 0], None, Some(0.5)));
+    assert_eq!(read(GREEN, &[]), (vec![a, b.clone()], vec![]), "no changes by another app");
+    assert_eq!(read(GREEN, &[("A", 1)]), (vec![b.clone(), (vec![0], Some(green), None)], vec![]), "a changed part");
+    assert_eq!(read(RED, &[("A", 1)]), (vec![b.clone()], vec![]), "a part put back as the symbol has it");
+    let gradient = "0 Bb\n1 (Fade) 0 0 0 1 1 0 0 1 0 0 Bg\n0 BB\n";
+    assert_eq!(read(gradient, &[("A", 1)]), (vec![b], vec![INSTANCE_CHANGES_LEFT_OUT.to_string()]), "a change that isn't read");
+}
+
+/// Off and Neutral are two settings of Knockout Group: in a group that knocks out they draw
+/// differently, so a change from one to the other is one an instance can't hold.
+#[test]
+fn a_changed_groups_knockout_setting_has_to_be_its_symbols() {
+    let id = art_dictionary("(G) /String (AI19SymbolIDKey) ,");
+    let placed = instance("One", [1.0, 0.0, 0.0, -1.0, 100.0, 50.0]) + &instance_changes(&[("G", 1)]);
+    let off = "0 1 0 0 0 Xy\n0 0 Xd\n";
+    for (what, state, style, kept) in [
+        ("Neutral in both", "", 2, 1),
+        ("Neutral to Off", "", 0, 0),
+        ("Neutral to On", "", 1, 0),
+        ("Off in both", off, 0, 1),
+        ("Off to Neutral", off, 2, 0),
+    ] {
+        let grouped = dynamic_symbol("One", &format!("u\n{RED}{}f\nU\n{id}{state}", rect_path(-2.0, -2.0, 2.0, 2.0)));
+        let styles = format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", anon_style(1, &format!("0 0.5 0 {style} 0 Xy\n0 0 Xd\n")));
+        let r = read_ok(&format!("{}{styles}{}", symbols(&grouped), layer(&placed)));
+        if kept == 0 {
+            assert_left_out(&r, 0, what);
+        } else {
+            assert_eq!((art(&r.doc)[0].extras().symbol_overrides.len(), r.warnings.as_slice()), (kept, [].as_slice()), "{what}");
+        }
+    }
+}
+
+/// The note that a change was left out, which saving over the file asks about, comes after any
+/// number of others.
+#[test]
+fn an_unread_instance_change_is_noted_after_the_warning_limit() {
+    let rect = rect_path(10.0, 10.0, 30.0, 30.0);
+    let others: String = (0..65).map(|i| format!("{rect}Bb\n1 (Missing {i}) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\nf\n")).collect();
+    let placed = instance("Pair", [1.0, 0.0, 0.0, -1.0, 100.0, 50.0]) + &instance_changes(&[("A", 9)]);
+    let r = read_ok(&format!("{}{}", symbols(&dynamic_symbol("Pair", &two_parts())), layer(&(others + &placed))));
+    assert_eq!(r.warnings.iter().filter(|w| w.contains("isn't defined in the file")).count(), 64, "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w == INSTANCE_CHANGES_LEFT_OUT), "{:?}", r.warnings);
+}
+
+/// The strokes of an instance's art styles are at the instance's scale, as its symbol's are drawn.
+#[test]
+fn a_changed_part_keeps_its_stroke_at_the_instances_scale() {
+    let stroked = |w: f64| format!("{GREEN}{BLACK_STROKE}{w} w\n1 1 Xd\n");
+    let r = changed_pair(&[stroked(6.0)], 3.0, &instance_changes(&[("B", 1)]));
+    assert!(r.unread.is_empty(), "{:?}", r.unread);
+    let one = art(&r.doc)[0].extras().symbol_overrides.clone();
+    assert_eq!((one.len(), &one[0].stroke), (1, &None));
+    // A stroke of another weight is a change an instance can't hold.
+    assert_left_out(&changed_pair(&[stroked(2.0)], 3.0, &instance_changes(&[("B", 1)])), 0, "another weight");
+}
+
+/// The one object of the page is a live instance with `kept` changes, and a note says that others
+/// were left out.
+fn assert_left_out(r: &Structure, kept: usize, what: &str) {
+    assert!(r.unread.is_empty(), "{what}: {:?}", r.unread);
+    assert_eq!(r.warnings, [INSTANCE_CHANGES_LEFT_OUT], "{what}");
+    let art = art(&r.doc);
+    let [n] = art.as_slice() else { panic!("{what}: one object") };
+    assert!(matches!(n.kind, NodeKind::SymbolInstance { .. }), "{what}");
+    assert_eq!(n.extras().symbol_overrides.len(), kept, "{what}");
+}
+
+/// An instance stays live without a change that isn't read, and with those that are.
+#[test]
+fn an_instance_stays_live_without_a_change_that_isnt_read() {
+    assert!(crate::is_loss(INSTANCE_CHANGES_LEFT_OUT), "writing over the file would lose them");
+    assert!(crate::is_loss(&format!("a placed EPS file: {INSTANCE_CHANGES_LEFT_OUT}")), "in an EPS file it places too");
+    let green = format!("{GREEN}0 1 Xd\n");
+    let overprint = format!("{GREEN}1 O\n0 1 Xd\n");
+    let shape = format!("{RED}0 1 0 0 1 Xy\n0 1 Xd\n");
+    let gradient = "0 Bb\n1 (Fade) 0 0 0 1 1 0 0 1 0 0 Bg\n0 BB\n0 1 Xd\n".to_string();
+    let replaced = art_dictionary("/Dictionary :\n(Other) /SymbolRef (A) ,\n; (AI19SymbolOverriddenSymbolMap) ,");
+    for (what, style, changes, kept) in [
+        ("an id no part has", &green, instance_changes(&[("A", 1), ("C", 1)]), 1),
+        ("a style the file doesn't define", &green, instance_changes(&[("A", 9)]), 0),
+        ("a gradient", &gradient, instance_changes(&[("A", 1)]), 0),
+        ("overprint", &overprint, instance_changes(&[("A", 1)]), 0),
+        ("a knockout shape", &shape, instance_changes(&[("A", 1)]), 0),
+        ("an entry that isn't a style", &green, art_dictionary("/Dictionary :\n1 /Int (A) ,\n; (AI19SymbolAppearanceMap) ,"), 0),
+        ("a part listed twice", &green, instance_changes(&[("A", 1), ("A", 1)]), 1),
+        ("a replaced nested symbol", &green, replaced, 0),
+    ] {
+        assert_left_out(&changed_pair(std::slice::from_ref(style), 1.0, &changes), kept, what);
+    }
+    // Changes to a symbol that isn't dynamic aren't its instance's.
+    let styles = format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", anon_style(1, &green));
+    let placed = instance("Pair", [1.0, 0.0, 0.0, -1.0, 100.0, 50.0]) + &instance_changes(&[("A", 1)]);
+    let r = read_ok(&format!("{}{styles}{}", symbols(&symbol("Pair", &two_parts(), 5)), layer(&placed)));
+    assert!(!r.doc.symbols[0].dynamic);
+    assert_left_out(&r, 0, "a static symbol");
+    // Two parts with one id: which of them the change is for isn't known.
+    let same = two_parts().replace("(B)", "(A)");
+    let r = read_ok(&format!("{}{styles}{}", symbols(&dynamic_symbol("Pair", &same)), layer(&placed)));
+    assert_left_out(&r, 0, "one id for two parts");
+    // A changed instance in a symbol's art: that symbol is kept, with the instance as its symbol is.
+    let holder = symbol("Holder", &(dot() + &instance("Pair", [1.0, 0.0, 0.0, -1.0, 0.0, 0.0]) + &instance_changes(&[("A", 1)])), 5);
+    let defs = symbols(&(dynamic_symbol("Pair", &two_parts()) + &holder));
+    let page = layer(&instance("Holder", [1.0, 0.0, 0.0, -1.0, 100.0, 50.0]));
+    let r = read_ok(&format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{defs}{styles}{page}"));
+    assert_eq!(r.doc.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Pair", "Holder"]);
+    assert_left_out(&r, 0, "a changed instance in a symbol");
+}
+
 /// A symbol whose art holds an image that is left out (no matrix, a matrix with no area, data cut
 /// short) isn't kept, so its instances don't draw it without the image.
 #[test]

@@ -785,6 +785,37 @@ fn a_drawing_with_many_records_reads_its_far_ids() {
     }
 }
 
+/// The triangle is stored after the blend, so it only comes back right when the reader took the
+/// whole blend record.
+#[test]
+fn a_blend_of_groups_opens_with_the_art_stored_after_it() {
+    for version in 8..=11u8 {
+        let doc = read(&synth::blend_of_groups(version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        let start = |item: &Item| match item {
+            Item::Path(path) => path.subpaths[0].start,
+            other => panic!("v{version}: {other:?}"),
+        };
+        let [Item::Group(first), Item::Group(second), triangle] = doc.layers[0].items.as_slice() else { panic!("v{version}: {:?}", doc.layers) };
+        let starts = |items: &[Item]| items.iter().map(start).collect::<Vec<_>>();
+        assert_eq!(starts(first), [[10.0, 80.0], [10.0, 60.0]], "v{version}");
+        assert_eq!(starts(second), [[100.0, 80.0], [100.0, 60.0]], "v{version}");
+        assert_eq!(start(triangle), [0.0, 100.0], "v{version}");
+        assert_eq!(doc.warnings, ["blends were drawn without their steps (1)"], "v{version}");
+    }
+}
+
+/// Path nodes have a limit of their own. A drawing can hold more of them than the reader may
+/// visit objects.
+#[test]
+fn path_nodes_do_not_spend_the_object_budget() {
+    let bytes = synth::many_paths(4, 32);
+    let limits = Limits { max_nodes: 128, max_items: 64, ..Limits::default() };
+    let doc = read(&bytes, limits).expect("128 nodes in four paths");
+    assert_eq!(count_cubics(&doc.layers[0].items), 128);
+    let err = read(&bytes, Limits { max_nodes: 127, ..limits }).expect_err("one node past the limit");
+    assert_eq!(err.to_string(), "the FreeHand file claims more path nodes than can be read");
+}
+
 #[test]
 fn a_compound_path_that_names_itself_keeps_its_own_paths() {
     let doc = read(&synth::cyclic_compound(), Limits::default()).expect("a drawing");
@@ -803,7 +834,7 @@ fn raw_stream_len(bytes: &[u8]) -> usize {
 #[test]
 fn fuzz_seeds_have_complete_drawing_containers() {
     let seeds = synth::fuzz_seeds();
-    assert_eq!(seeds.len(), 16);
+    assert_eq!(seeds.len(), 17);
     for (name, bytes) in seeds {
         assert!(has_drawing_structure(&bytes), "{name}");
     }

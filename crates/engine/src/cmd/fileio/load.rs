@@ -38,7 +38,8 @@ pub struct Loaded {
     /// only, not `textAsDefault`.
     pub editor_copy: bool,
     /// What a PDF's text became: `textAs`, or `textAsDefault` where it applies
-    /// ([`LoadOptions::text_as_for`]); other formats keep `textAs` as given.
+    /// ([`LoadOptions::text_as_for`]); other formats keep `textAs` as given. It is the choice the
+    /// file was read with, which Revert reads it with again: a restored document keeps its type.
     pub text_as: vectorcraft_pdf::TextAs,
     /// Whether the native source declared a PDF; other formats carry no native save preference.
     pub native_pdf_compatible: Option<bool>,
@@ -455,7 +456,9 @@ fn is_page_note(w: &str) -> bool {
 /// them (`textAs: outlines`): the page that would have them has none to give. Threaded type first
 /// flows through its frames (the editing data gives a story in its first frame), and the outlined
 /// frames leave their threads. Each outline group keeps its type's transparency, opacity mask and
-/// effects. Type in a live clipping object that makes too many objects stays type, with a warning.
+/// effects. The type of opacity masks and of the definitions of symbols, graph designs, patterns and
+/// brushes becomes outlines too. Type in a live clipping object that makes too many objects stays
+/// type, with a warning, and so does type of a definition that would look different as outlines.
 pub(super) fn outlined_if_asked(mut doc: Document, mut warnings: Vec<String>, opts: &LoadOptions) -> (Document, Vec<String>) {
     if opts.text_as != vectorcraft_pdf::TextAs::Outlines {
         return (doc, warnings);
@@ -464,19 +467,9 @@ pub(super) fn outlined_if_asked(mut doc: Document, mut warnings: Vec<String>, op
         crate::cmd::threads::reflow(&Document::new(1.0, 1.0), &mut doc);
     }
     let threaded = crate::cmd::threads::frames(&doc);
-    let mut texts = Vec::new();
-    doc.walk(|n| {
-        if matches!(n.kind, vectorcraft_doc::NodeKind::Text(_)) {
-            texts.push(n.id);
-        }
-    });
-    let (mut kept, mut live_clips) = (false, crate::cmd::flatten::LiveClipWork::default());
-    for t in texts {
-        kept |= crate::cmd::flatten::outline_text_in_place(&mut doc, t, &mut live_clips, &|_| {}).is_err();
-    }
-    if kept {
-        warnings.push("type in a clipping path that makes too many objects was not converted to outlines".into());
-    }
+    let mut outliner = super::outlines::TypeOutliner::default();
+    outliner.document(&mut doc);
+    warnings.extend(outliner.warnings());
     crate::cmd::threads::leave_threads(&mut doc, &threaded);
     (doc, warnings)
 }
@@ -2188,14 +2181,14 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result
     let quarter = orientation.is_some_and(|o| o.to_exif() >= 5);
     let shown_ppi = ppi.map(|(x, y)| if quarter { (y, x) } else { (x, y) });
     if let Some(orientation) = orientation.filter(|_| matches!(f.id, "jpg" | "tiff"))
-        && let Some((tiff, size)) = vectorcraft_doc::cmyk::turned_cmyk(bytes, orientation, shown_ppi)
+        && let Some((tiff, size)) = vectorcraft_doc::cmyk::turned_cmyk(bytes, orientation, shown_ppi).map_err(err)?
     {
         return stored(tiff, "image/tiff", size, shown_ppi);
     }
     let kept = match f.id {
         _ if turned => None,
         "png" | "jpg" | "gif" | "webp" => Some(shared.cloned().unwrap_or_else(|| bytes.to_vec().into())),
-        "tiff" => vectorcraft_doc::cmyk::stored_cmyk_tiff(bytes, ppi).map(Into::into),
+        "tiff" => vectorcraft_doc::cmyk::stored_cmyk_tiff(bytes, ppi).map_err(err)?.map(Into::into),
         _ => None,
     };
     if let Some(kept) = kept {
@@ -2208,7 +2201,7 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result
     };
     // The ICC profile of the samples the image decoder reads; the other readers give sRGB pixels.
     let mut icc = None;
-    let mut img = match (f.id == "tiff").then(extra_samples).flatten() {
+    let mut img = match (f.id == "tiff").then(extra_samples).transpose().map_err(err)?.flatten() {
         Some(img) => image::DynamicImage::ImageRgba8(img),
         None => match (f.id == "tiff").then(|| vectorcraft_doc::cmyk::group3_tiff_rgba(bytes)).flatten() {
             Some(read) => image::DynamicImage::ImageRgba8(read.map_err(err)?),
@@ -2317,7 +2310,7 @@ pub fn texture_image(bytes: &[u8]) -> Result<String> {
     if u64::from(width) * u64::from(height) * 4 > MAX_RASTER_ALLOC {
         return Err(err(format!("an image of {width} × {height} pixels is too large to draw")));
     }
-    let texture = match blob.cmyk() {
+    let texture = match blob.try_cmyk().map_err(err)? {
         Some(inks) => {
             let cms = vectorcraft_color::cms::active();
             let rgba: Vec<u8> = (inks.data.as_chunks::<4>().0.iter())
