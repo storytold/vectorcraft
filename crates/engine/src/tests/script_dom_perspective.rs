@@ -151,6 +151,199 @@ fn a_bad_plane_or_a_right_plane_on_a_one_point_grid_throws() {
     assert_eq!(out, vec![json!("PerspectiveGridPlaneType.GRIDFLOORPLANETYPE")]);
 }
 
+/// The document's perspective grid.
+fn grid_of(s: &Session) -> vectorcraft_tools::distort::perspective::PerspectiveGrid {
+    vectorcraft_tools::distort::perspective::PerspectiveGrid::current(&s.active().unwrap().doc)
+}
+
+/// A document point as the script sees it: Y up from the bottom of the first artboard.
+fn to_script(s: &Session, p: craft_geom::Point) -> [f64; 2] {
+    let board = s.active().unwrap().doc.artboards[0].rect;
+    [p.x - board.x0, board.y1 - p.y]
+}
+
+/// The four anchors of the path on top, in script coordinates.
+fn anchors(s: &mut Session) -> Vec<[f64; 2]> {
+    let out = log(s, "var p = app.activeDocument.pageItems[0].pathPoints; for (var k = 0; k < p.length; k++) vc.log(p[k].anchor);");
+    assert_eq!(out.len(), 4);
+    out.iter().map(|a| [a[0].as_f64().unwrap(), a[1].as_f64().unwrap()]).collect()
+}
+
+/// How far `p` is from the nearest of `points`.
+fn nearest(points: &[[f64; 2]], p: [f64; 2]) -> f64 {
+    points.iter().map(|q| (q[0] - p[0]).hypot(q[1] - p[1])).fold(f64::INFINITY, f64::min)
+}
+
+fn bring(at: [f64; 2], plane: &str) -> String {
+    format!("app.activeDocument.pageItems[0].bringInPerspective({}, {}, PerspectiveGridPlaneType.{plane});", at[0], at[1])
+}
+
+#[test]
+fn bring_in_perspective_puts_the_top_left_corner_at_the_position_on_the_plane() {
+    use vectorcraft_tools::distort::perspective::Plane;
+
+    for (plane, name) in [(Plane::Left, "GRIDLEFTPLANETYPE"), (Plane::Right, "GRIDRIGHTPLANETYPE"), (Plane::Ground, "GRIDFLOORPLANETYPE")] {
+        let mut s = doc();
+        let made = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 8, "height": 6})).unwrap();
+        let id = NodeId(made["id"].as_u64().unwrap());
+        let g = grid_of(&s);
+        let at = |s: &Session, u: f64, v: f64| {
+            let d = g.domain(plane);
+            to_script(s, g.to_page(plane, craft_geom::Point::new(d.x0 + d.width() * u, d.y0 + d.height() * v)).unwrap())
+        };
+        let (first, second) = (at(&s, 0.4, 0.4), at(&s, 0.5, 0.5));
+        let on = |s: &Session| grid_of(s).attachment_of(&s.active().unwrap().doc, id).map(|(p, _)| p);
+        assert_eq!(on(&s), None);
+        let steps = undo_steps(&s);
+        run(&mut s, &bring(first, name)).unwrap();
+        assert_eq!(on(&s), Some(plane));
+        assert_eq!(undo_steps(&s), steps + 1, "{name}: the move and the attachment are one step");
+        let before = anchors(&mut s);
+        assert!(nearest(&before, first) < 1e-6, "{name}: {before:?} has a corner at {first:?}");
+        // The same call again finds the corner at the position.
+        run(&mut s, &bring(first, name)).unwrap();
+        assert_eq!(anchors(&mut s), before, "{name}");
+        assert_eq!(undo_steps(&s), steps + 1, "{name}");
+        // On the plane already: the object slides along it until that corner is at the position.
+        let board = s.active().unwrap().doc.artboards[0].rect;
+        let page = |p: [f64; 2]| craft_geom::Point::new(p[0] + board.x0, board.y1 - p[1]);
+        let slide = g.move_map(plane, page(first), page(second)).unwrap();
+        run(&mut s, &bring(second, name)).unwrap();
+        assert_eq!(on(&s), Some(plane));
+        assert_eq!(undo_steps(&s), steps + 2, "{name}");
+        let after = anchors(&mut s);
+        for p in &before {
+            let expected = to_script(&s, slide(page(*p)).unwrap());
+            assert!(nearest(&after, expected) < 1e-6, "{name}: {after:?} has a corner at {expected:?}");
+        }
+    }
+}
+
+/// Type and symbol instances keep their flat art and are drawn through a projection, and an image
+/// takes the nearest affine map; the same call again finds each one's corner at the position.
+#[test]
+fn bring_in_perspective_again_leaves_type_symbols_and_images_where_they_are() {
+    use vectorcraft_tools::distort::perspective::Plane;
+
+    for (kind, id, params) in [
+        ("type", "text.create", json!({"x": 20, "y": 40, "text": "Hi", "size": 12})),
+        ("symbol", "symbol.new", json!({"name": "Box"})),
+        ("image", "object.rasterize", json!({"ppi": 72})),
+    ] {
+        let mut s = doc();
+        // Selected, it becomes the symbol or the image.
+        s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 24, "height": 12})).unwrap();
+        let id = NodeId(s.execute(id, &params).unwrap()["id"].as_u64().unwrap());
+        let made = s.active().unwrap().doc.node(id).unwrap().clone();
+        let is_kind = match kind {
+            "type" => matches!(made.kind, NodeKind::Text(_)),
+            "symbol" => matches!(made.kind, NodeKind::SymbolInstance { .. }),
+            _ => matches!(made.kind, NodeKind::Image(_)),
+        };
+        assert!(is_kind, "{kind}");
+        let g = grid_of(&s);
+        let at = to_script(&s, g.to_page(Plane::Left, g.domain(Plane::Left).center()).unwrap());
+        let steps = undo_steps(&s);
+        run(&mut s, &bring(at, "GRIDLEFTPLANETYPE")).unwrap();
+        assert_eq!(undo_steps(&s), steps + 1, "{kind}");
+        let placed = s.active().unwrap().doc.node(id).unwrap().clone();
+        assert_ne!(placed, made, "{kind}");
+        run(&mut s, &bring(at, "GRIDLEFTPLANETYPE")).unwrap();
+        assert_eq!(undo_steps(&s), steps + 1, "{kind}");
+        assert_eq!(s.active().unwrap().doc.node(id), Some(&placed), "{kind}");
+    }
+}
+
+/// Align to Pixel Grid keeps the corner within half a point of the position on each axis, and the same
+/// call again changes nothing.
+#[test]
+fn bring_in_perspective_again_leaves_a_pixel_aligned_object_where_it_is() {
+    let mut s = doc();
+    let made = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 40, "height": 30})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    s.execute("object.setPixelAligned", &json!({"ids": [id.0], "on": true})).unwrap();
+    let g = grid_of(&s);
+    let plane = vectorcraft_tools::distort::perspective::Plane::Left;
+    // A quarter point off the half-point lines that a one-point centered stroke snaps to.
+    let center = to_script(&s, g.to_page(plane, g.domain(plane).center()).unwrap());
+    let at = [center[0].floor() + 0.25, center[1]];
+    let steps = undo_steps(&s);
+    run(&mut s, &bring(at, "GRIDLEFTPLANETYPE")).unwrap();
+    assert_eq!(undo_steps(&s), steps + 1);
+    let corners = anchors(&mut s);
+    let by = |q: &[f64; 2]| (q[0] - at[0]).abs() <= 0.5 + 1e-6 && (q[1] - at[1]).abs() <= 0.5 + 1e-6;
+    assert!(corners.iter().any(by), "{corners:?} has a corner by {at:?}");
+    let placed = s.active().unwrap().doc.node(id).unwrap().clone();
+    run(&mut s, &bring(at, "GRIDLEFTPLANETYPE")).unwrap();
+    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(s.active().unwrap().doc.node(id), Some(&placed));
+}
+
+/// With `CoordinateSystem.ARTBOARDCOORDINATESYSTEM` the position has Y down from the active
+/// artboard's top-left corner.
+#[test]
+fn bring_in_perspective_takes_the_position_in_the_runs_coordinates() {
+    use vectorcraft_tools::distort::perspective::Plane;
+
+    let mut s = doc();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 8, "height": 6})).unwrap();
+    let g = grid_of(&s);
+    let d = g.domain(Plane::Left);
+    let at = g.to_page(Plane::Left, d.center()).unwrap();
+    let board = s.active().unwrap().doc.artboards[0].rect;
+    let call = bring([at.x - board.x0, at.y - board.y0], "GRIDLEFTPLANETYPE");
+    run(&mut s, &format!("app.coordinateSystem = CoordinateSystem.ARTBOARDCOORDINATESYSTEM; {call}")).unwrap();
+    let (corners, expected) = (anchors(&mut s), to_script(&s, at));
+    assert!(nearest(&corners, expected) < 1e-6, "{corners:?} has a corner at {expected:?}");
+}
+
+#[test]
+fn bring_in_perspective_refuses_a_bad_call_and_leaves_the_object() {
+    let mut s = doc();
+    let made = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 8, "height": 6})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    let (steps, before) = (undo_steps(&s), s.active().unwrap().doc.node(id).unwrap().clone());
+    // Nothing on the floor plane lies above the horizon.
+    let above = to_script(&s, craft_geom::Point::new(200.0, grid_of(&s).horizon - 40.0));
+    let left = "PerspectiveGridPlaneType.GRIDLEFTPLANETYPE";
+    let calls = [
+        ("(0, 0)".into(), "perspectiveGridPlane must be a PerspectiveGridPlaneType value"),
+        ("(0, 0, 'left')".into(), "perspectiveGridPlane must be a PerspectiveGridPlaneType value"),
+        ("(0, 0, PerspectiveGridPlaneType.INVALIDGRIDPLANETYPE)".into(), "is not a plane to bring an object into"),
+        (format!("('0', 0, {left})"), "posX must be a finite number"),
+        (format!("(0, '0', {left})"), "posY must be a finite number"),
+        (format!("(0, NaN, {left})"), "is not a finite number"),
+        (format!("(1e12, 0, {left})"), "posX is outside the canvas"),
+        (format!("({}, {}, PerspectiveGridPlaneType.GRIDFLOORPLANETYPE)", above[0], above[1]), "horizon"),
+    ];
+    for (call, part) in &calls {
+        // The error is caught in the script, so the run keeps what the call left.
+        let out = log(
+            &mut s,
+            &format!("var e = ''; try {{ app.activeDocument.pageItems[0].bringInPerspective{call}; }} catch (x) {{ e = String(x); }} vc.log(e);"),
+        );
+        let e = out[0].as_str().unwrap_or_default();
+        assert!(e.contains(part), "{call}: {e}");
+        assert_eq!(s.active().unwrap().doc.node(id), Some(&before), "{call}");
+        assert_eq!(undo_steps(&s), steps, "{call}");
+    }
+    // An object in a locked layer is not moved.
+    let layer = s.active().unwrap().doc.layers[0].id.0;
+    s.execute("object.setProps", &json!({"ids": [layer], "locked": true})).unwrap();
+    let e = failure(&mut s, &bring([100.0, 100.0], "GRIDLEFTPLANETYPE"));
+    assert!(e.contains("Cannot edit"), "{e}");
+    s.execute("object.setProps", &json!({"ids": [layer], "locked": false})).unwrap();
+    // Nor is an object that is locked itself.
+    s.execute("object.setProps", &json!({"ids": [id.0], "locked": true})).unwrap();
+    let e = failure(&mut s, &bring([100.0, 100.0], "GRIDLEFTPLANETYPE"));
+    assert!(e.contains("Cannot select"), "{e}");
+    s.execute("object.setProps", &json!({"ids": [id.0], "locked": false})).unwrap();
+    s.execute("perspective.grid.preset", &json!({"kind": 1})).unwrap();
+    let e = failure(&mut s, &bring([100.0, 100.0], "GRIDRIGHTPLANETYPE"));
+    assert!(e.contains("one-point grid"), "{e}");
+    assert_eq!(s.active().unwrap().doc.node(id), Some(&before));
+}
+
 #[test]
 fn select_perspective_preset_checks_the_type_and_the_name() {
     let mut s = doc();

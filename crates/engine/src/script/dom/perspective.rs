@@ -1,6 +1,8 @@
-//! The perspective grid of a document and the New Document settings of a startup preset in the
-//! script object model, as the help pages <https://ai-scripting.docsforadobe.dev/jsobjref/Document/>
-//! and <https://ai-scripting.docsforadobe.dev/jsobjref/Application/> list them, with the values of
+//! The perspective grid of a document, `PageItem.bringInPerspective` and the New Document settings of
+//! a startup preset in the script object model, as the help pages
+//! <https://ai-scripting.docsforadobe.dev/jsobjref/Document/>,
+//! <https://ai-scripting.docsforadobe.dev/jsobjref/PageItem/> and
+//! <https://ai-scripting.docsforadobe.dev/jsobjref/Application/> list them, with the values of
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/>.
 //!
 //! `showPerspectiveGrid`, `hidePerspectiveGrid` and `setActivePlane` change view state with
@@ -19,6 +21,17 @@
 //!   (<https://web.archive.org/web/20170622004549/https://wwwimages.adobe.com/content/dam/Adobe/en/devnet/illustrator/sdk/CC2015_3/AI_ScriptGd.pdf>).
 //!   `INVALIDGRIDPLANETYPE` makes no plane active.
 //! - `showPerspectiveGrid` and `setActivePlane` also give `true` when nothing changed.
+//! - `bringInPerspective(posX, posY, perspectiveGridPlane)` moves the object so that the top-left
+//!   corner of its geometric bounds is at the position, in script coordinates, and attaches it to
+//!   the plane as `perspective.attach` does, which keeps that corner in place. An object already in
+//!   perspective on that plane slides along it as `perspective.move` does, so that the top-left
+//!   corner it has on the plane is at the position, and the same call again changes nothing. An
+//!   image keeps straight, parallel sides in perspective, so the corner it shows can lie off the
+//!   position, and Align to Pixel Grid can snap an object up to half a point from it on each axis.
+//!   An object with Align to Pixel Grid that is on the plane already does not slide when that corner
+//!   is within about 0.71 pt of the position. A call that is refused moves nothing.
+//!   `INVALIDGRIDPLANETYPE` and the right plane of a one-point grid throw a `RangeError`, and an
+//!   object that cannot be selected throws `Cannot select`.
 //! - `getPresetSettings(preset)` takes the names `documents.addDocument` takes, and gives a new
 //!   `DocumentPreset` with the settings a new document from that preset starts with, which
 //!   `addDocument` takes back unchanged. Settings it cannot take are left out: units other than
@@ -32,14 +45,19 @@
 //!   array; a script that changes that array does not change the list a later read gives.
 //! - `loadColorSettings`, `showPresets` and the perspective grid preset files are not available yet.
 
+use craft_geom::{Point, Vec2};
 use serde_json::json;
 use vectorcraft_js::{Data, HostError};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
+use vectorcraft_tools::distort::project_node;
 
 use super::{
-    Answer, Described, MAX_TEXT_BYTES, arg, get, later, method, named, num, on_doc, returns, startup_preset, text, this_doc, typed, with_doc,
+    Answer, Described, MAX_TEXT_BYTES, arg, coordinate, edit_item_with, get, item_rect, later, method, named, num, on_doc, refuse_protected_edit,
+    returns, selection_ids, startup_preset, text, this_doc, this_item, typed, with_doc,
 };
+use crate::cmd::{aligned_symbols, snaps_after_edit};
 use crate::script::{Host, Link};
+use crate::{Document, NodeId};
 
 type Result<T> = std::result::Result<T, HostError>;
 
@@ -76,13 +94,13 @@ fn grid_type(d: &Data) -> Result<Option<u8>> {
     found.map(|(_, k)| *k).ok_or_else(|| HostError::Type("gridType must be a PerspectiveGridType value".into()))
 }
 
-/// The plane a `PerspectiveGridPlaneType` value names.
-fn plane_type(d: &Data) -> Result<Plane> {
+/// The plane a `PerspectiveGridPlaneType` value names, given as the argument `what`.
+fn plane_type(d: &Data, what: &str) -> Result<Plane> {
     let found = match d {
         Data::String(s) => s.strip_prefix("PerspectiveGridPlaneType.").and_then(|m| PLANE_TYPES.iter().find(|(n, _)| *n == m)),
         _ => None,
     };
-    found.map(|(_, p)| *p).ok_or_else(|| HostError::Type("gridPlane must be a PerspectiveGridPlaneType value".into()))
+    found.map(|(_, p)| *p).ok_or_else(|| HostError::Type(format!("{what} must be a PerspectiveGridPlaneType value")))
 }
 
 /// The document `this` names and its perspective grid, without the objects attached to it.
@@ -119,7 +137,7 @@ fn active_plane(h: &Host, a: &[Data]) -> Answer {
 
 /// `setActivePlane(gridPlane)`: makes `gridPlane` the grid's active plane.
 fn set_active_plane(h: &Host, a: &[Data]) -> Answer {
-    let plane = plane_type(arg(a, 1))?;
+    let plane = plane_type(arg(a, 1), "gridPlane")?;
     let (doc, g) = grid(h, a)?;
     if g.kind == 1 && plane == Plane::Right {
         return Err(HostError::Range("a one-point grid has no right plane to make active".into()));
@@ -128,6 +146,76 @@ fn set_active_plane(h: &Host, a: &[Data]) -> Answer {
         on_doc(h, doc.uid, false, |h| super::command(h, "perspective.plane.set", &json!({"plane": plane.id()})))?;
     }
     Ok(Data::Bool(true))
+}
+
+/// Where the page shows the top-left corner that `id`, an object on `plane` at `depth`, has on the
+/// plane: the corner of its bounds in plane coordinates from which the plane's axes run right and
+/// down on the page, which `perspective.attach` keeps in place.
+fn corner_on_plane(d: &Document, g: &PerspectiveGrid, id: NodeId, (plane, depth): (Plane, f64)) -> Option<Point> {
+    let h = g.homography_at(plane, depth)?;
+    let mut flat = d.clone();
+    if !project_node(flat.node_mut(id)?, &h.inverse()?) {
+        return None;
+    }
+    let b = flat.bounds_of(&[id], false)?;
+    let top_left_at = |q: Point| {
+        let p = h.apply(q)?;
+        let (right, down) = (h.apply(q + Vec2::new(1.0, 0.0))?.x >= p.x, h.apply(q + Vec2::new(0.0, 1.0))?.y >= p.y);
+        Some(Point::new(if right { b.x0 } else { b.x1 }, if down { b.y0 } else { b.y1 }))
+    };
+    let corners = [Point::new(b.x0, b.y0), Point::new(b.x1, b.y0), Point::new(b.x1, b.y1), Point::new(b.x0, b.y1)];
+    let corner = corners.into_iter().find(|c| top_left_at(*c) == Some(*c)).or_else(|| top_left_at(b.center()))?;
+    h.apply(corner)
+}
+
+/// `PageItem.bringInPerspective(posX, posY, perspectiveGridPlane)`: puts the object on the plane with
+/// its top-left corner at the position.
+fn bring_in_perspective(h: &Host, a: &[Data]) -> Answer {
+    let item = this_item(h, a)?;
+    let position = [coordinate(arg(a, 1), "posX")?, coordinate(arg(a, 2), "posY")?];
+    let plane = plane_type(arg(a, 3), "perspectiveGridPlane")?;
+    if plane == Plane::None {
+        return Err(HostError::Range("INVALIDGRIDPLANETYPE is not a plane to bring an object into".into()));
+    }
+    let g = with_doc(h, item.doc, |_, st| PerspectiveGrid::current(&st.doc));
+    if g.kind == 1 && plane == Plane::Right {
+        return Err(HostError::Range("a one-point grid has no right plane to bring an object into".into()));
+    }
+    refuse_protected_edit(h, item)?;
+    selection_ids(h, item.doc, arg(a, 0))?;
+    // One change: a step that is refused leaves the object as it was.
+    edit_item_with(h, item, |h| {
+        let (Some(r), f) = item_rect(h, item, false)? else {
+            return Err(HostError::Error("the object has no geometry to bring into perspective".into()));
+        };
+        let to = f.to_document(h.dom.coords.get(), position);
+        let ids = [item.id.0];
+        let on_plane = |h: &Host| with_doc(h, item.doc, |_, st| g.attachment_of(&st.doc, item.id)).filter(|(on, _)| *on == plane);
+        // `perspective.attach` leaves an object on the plane where it is.
+        if on_plane(h).is_none() {
+            let (dx, dy) = (to.x - r.x0, to.y - r.y0);
+            if dx.abs() > 1e-9 || dy.abs() > 1e-9 {
+                super::command(h, "object.move", &json!({"ids": ids, "dx": dx, "dy": dy}))?;
+            }
+            super::command(h, "perspective.attach", &json!({"ids": ids, "plane": plane.id()}))?;
+        }
+        // Align to Pixel Grid snaps each axis by up to half a point after every edit, so a slide
+        // brings an object that has it no closer than that.
+        let snaps = with_doc(h, item.doc, |_, st| st.doc.node(item.id).is_some_and(|n| snaps_after_edit(n, &aligned_symbols(&st.doc))));
+        let near = if snaps { std::f64::consts::FRAC_1_SQRT_2 + 1e-6 } else { 1e-6 };
+        // One slide puts the corner of paths, type and symbols at the position. An image takes the
+        // affine map nearest to each step, so its corner gets there in a few.
+        for _ in 0..if snaps { 1 } else { 8 } {
+            let from = on_plane(h).and_then(|on| with_doc(h, item.doc, |_, st| corner_on_plane(&st.doc, &g, item.id, on)));
+            let from = from.ok_or_else(|| HostError::Error("the object is beyond the plane's horizon".into()))?;
+            if from.distance(to) <= near {
+                break;
+            }
+            super::command(h, "perspective.move", &json!({"ids": ids, "from": [from.x, from.y], "to": [to.x, to.y], "snap": false}))?;
+        }
+        Ok(())
+    })?;
+    Ok(Data::Undefined)
 }
 
 /// `selectPerspectivePreset(gridType, presetName)`: resets the grid to the preset `presetName`,
@@ -262,6 +350,12 @@ pub(super) fn document_members(l: &Link) -> Vec<Described> {
     ]);
     m.extend(["exportPerspectiveGridPreset", "importPerspectiveGridPreset"].into_iter().map(|n| later(l, "Document", n)));
     m
+}
+
+/// The member this module adds to `PageItem`'s.
+pub(super) fn page_item_members(l: &Link) -> Vec<Described> {
+    let arguments = [("posX", "number"), ("posY", "number"), ("perspectiveGridPlane", "PerspectiveGridPlaneType")];
+    named(vec![("bringInPerspective", method(l, bring_in_perspective), returns("undefined", &arguments))])
 }
 
 /// The members this module adds to `Application`'s.

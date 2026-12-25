@@ -5113,7 +5113,7 @@ through `$`:
   `Duplicating a path inside a compound path is not available yet`, and `zOrder` on one throws
   `Reordering a path inside a compound path is not available yet` and leaves the document unchanged. When a placed image is embedded, an
   object a script holds for it is stale, and the next read gives a new `RasterItem` object. The
-  enumerations `ElementPlacement`, `ZOrderMethod`, `BlendModes`, `RulerUnits`, `DocumentColorSpace`, `CoordinateSystem`,
+  enumerations `ElementPlacement`, `ZOrderMethod`, `KnockoutState`, `BlendModes`, `RulerUnits`, `DocumentColorSpace`, `CoordinateSystem`,
   `Transformation`, `DocumentArtboardLayout`, `DocumentPresetType`, `DocumentPreviewMode`, `DocumentRasterResolution` and
   `DocumentTransparencyGrid` hold strings such as `"ZOrderMethod.BRINGTOFRONT"`.
   `translate(deltaX?, deltaY?, transformObjects?, transformFillPatterns?, transformFillGradients?,
@@ -5226,7 +5226,7 @@ through `$`:
   `..`, a network path, a NUL character or more than 4,096 bytes throws an error. `app.redraw()` returns `undefined`
   and does not change the documents or add an undo step. In the app, the documents are drawn as they were before the
   run until the run ends, with or without the call. Some members the Application,
-  Document and PageItem pages list, such as `Document.swatches`, `PageItem.isIsolated`, `PageItem.bringInPerspective` and
+  Document and page-item pages list, such as `Document.gradients`, `PathItem.polarity` and
   `app.beep`, throw an error that says they are not available yet when they are read or assigned.
   `hasOwnProperty` and `propertyIsEnumerable` are false for those members and true for every other member of an
   object's class, so `item.hasOwnProperty("opacity")` is true on a page item, and `for (k in item)` lists the
@@ -5334,6 +5334,49 @@ through `$`:
   `Stale artboard`. `Layer.blendingMode` and `Layer.artworkKnockout` throw an
   error that says they are not available yet. `GroupItems.createFromFile` on a collection whose document, layer or
   group was deleted throws `Stale page item` or `Stale document` before it looks at the file.
+- Each page item also has these members (https://ai-scripting.docsforadobe.dev/jsobjref/PageItem/):
+  `artworkKnockout` is the Transparency panel's Knockout Group as a `KnockoutState` value
+  (https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/): `ENABLED`, `DISABLED` or `INHERITED`; any
+  other value throws. `isIsolated` is true for the object that isolation mode is on: `true` runs `object.isolate`,
+  and `false` on the isolated object runs `object.exitIsolation`. `pixelAligned` is Align to Pixel Grid, set with
+  `object.setPixelAligned`, for a compound path or a path that is not a guide; type, images,
+  groups and other objects read `false`, and `true` throws. `uRL` is the Attributes panel's URL, set with `attributes.set`; `""` removes it. `uuid` is read-only text that names the object
+  in its document, and `Document.getPageItemFromUuid(uuid)`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/Document/) gives the page item that has it. `wrapped` is whether the
+  object is a wrap object (`object.textWrap.make` and `object.textWrap.release`), and `wrapOffset` (points, -1000 to
+  1000) and `wrapInside` are the Offset and Invert Wrap of `object.textWrap.options`.
+  `bringInPerspective(posX, posY, perspectiveGridPlane)` puts the object on a plane of the perspective grid, a
+  `PerspectiveGridPlaneType` value.
+  VectorCraft's own rules: `uuid` is the object's `id` as decimal text, and `getPageItemFromUuid` throws `Not found`
+  for any other text, a layer's id included. The one exception is a tracing that the run traced again, as assigning a
+  tracing option does: its `uuid` changes, and until the run ends the `uuid` it had before still gives the tracing
+  instead of throwing `Not found`. After an undo, a new object can get the `uuid` of an object that was undone, so a
+  `uuid` kept from an earlier run can name another object. A path made into a guide keeps the `pixelAligned` value it
+  had and still snaps, and assigning a guide another value throws. `isIsolated` changes the selection as those two
+  commands do, and adds an undo step only when it leaves a Live Paint group with paths drawn in it, which join the
+  group. While a pattern is edited, `false` isolates the editing layer again and the editing goes on. While an
+  opacity mask is edited, `true` throws, as `object.isolate` is refused then. A Shaper Group is the isolated object
+  while its source group is isolated. A path inside a compound
+  path reads the compound path's `pixelAligned`, and assigning it another value throws. An object that is not a wrap
+  object reads 6 and `false` as its `wrapOffset` and `wrapInside`; assigning another value makes it a wrap object with
+  that value. `bringInPerspective` moves the object so that the top-left corner of its geometric bounds is at the
+  position, in the run's coordinates, and then runs `perspective.attach`; an object on that plane already slides
+  along it with `perspective.move`, without snapping to the grid, until the top-left corner it has on the plane is at
+  the position, so the same call again changes nothing. An image keeps straight, parallel sides in perspective, so the
+  corner it shows can lie off the position, and Align to Pixel Grid can snap an object up to half a point from it on
+  each axis. An object with Align to Pixel Grid that is on the plane already does not slide when that corner is within
+  about 0.71 pt of the position. `INVALIDGRIDPLANETYPE`, the right plane of a
+  one-point grid, a position the plane does not reach and an object with nothing in it throw an error, and the object
+  stays where it was. Except for `isIsolated`, each change is part of the run's undo step. Assigning the value a
+  member reads changes nothing and does not throw, with two exceptions. `uuid` is read-only, so assigning it throws in
+  strict mode. On a graph's series group whose graph keeps another Knockout Group state, opacity, blend mode, isolated
+  blending or knockout shape for it than the group has, assigning the `artworkKnockout` it has replaces what the graph
+  keeps with what the group has, as with `opacity` and `blendingMode`, so it adds to the undo step and can throw
+  `Cannot edit`. A graph read from a file can keep such a value: an opacity above 100% reads as 100%.
+  Assigning another `artworkKnockout`, `pixelAligned`, `wrapped`, `wrapInside` or `wrapOffset` to an object in a hidden
+  or locked layer or on a locked artboard, and `bringInPerspective` on one, throw `Cannot edit`; `uRL` still changes
+  there. Another `pixelAligned` value and `bringInPerspective` also throw `Cannot select` for an object
+  that cannot be selected, such as one that is itself hidden or locked or is outside the isolated object.
 - A document also has `showPerspectiveGrid()`, `hidePerspectiveGrid()`, `getPerspectiveActivePlane()`,
   `setActivePlane(gridPlane)` and `selectPerspectivePreset(gridType, presetName)`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Document/), and `app` has `getPresetSettings(preset)` and

@@ -222,6 +222,7 @@ mod script_dollar;
 mod script_dom;
 mod script_dom_defaults;
 mod script_dom_images;
+mod script_dom_item_settings;
 mod script_dom_paths;
 mod script_dom_perspective;
 mod script_dom_prefs;
