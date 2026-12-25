@@ -89,8 +89,9 @@ impl GivenSymbols {
     }
 
     /// Notes which symbols were renamed or deleted by one call, given the document `before` the call
-    /// and as it is `now`. A renamed symbol keeps its place in the list, and no symbol had its new
-    /// name before. A name that several symbols have means the first of them, as it does in commands.
+    /// and as it is `now`. A renamed symbol has a name that no symbol had before, and keeps its art, or
+    /// its place in the list when the call redefined it too: a call can also add and drop variants of
+    /// other symbols. A name that several symbols have means the first of them, as it does in commands.
     fn note_call(&mut self, before: &Document, now: &Document) {
         let same = before.symbols.iter().map(|s| &s.name).eq(now.symbols.iter().map(|s| &s.name));
         if self.symbols.is_empty() || same {
@@ -98,12 +99,20 @@ impl GivenSymbols {
         }
         // The place of the first symbol of each name.
         let had: HashMap<&str, usize> = before.symbols.iter().enumerate().rev().map(|(i, s)| (s.name.as_str(), i)).collect();
-        let has: HashSet<&str> = now.symbols.iter().map(|s| s.name.as_str()).collect();
+        let new = |s: &&Symbol| !had.contains_key(s.name.as_str());
+        // The first symbol of a new name with each art, and what the names and arts now are.
+        let by_art: HashMap<NodeId, &Symbol> = now.symbols.iter().rev().filter(new).map(|s| (s.art.id, s)).collect();
+        let has: HashSet<(&str, NodeId)> = now.symbols.iter().map(|s| (s.name.as_str(), s.art.id)).collect();
+        let names: HashSet<&str> = has.iter().map(|(name, _)| *name).collect();
         for symbol in &mut self.symbols {
-            let Some(name) = symbol.now.as_deref() else { continue };
-            let place = had.get(name).filter(|_| before.symbols.len() == now.symbols.len());
-            let renamed = place.and_then(|i| now.symbols.get(*i)).filter(|s| !had.contains_key(s.name.as_str()));
-            if renamed.is_some() || !has.contains(name) {
+            let Some((name, place)) = symbol.now.as_deref().and_then(|name| Some((name, *had.get(name)?))) else { continue };
+            let art = before.symbols[place].art.id;
+            if has.contains(&(name, art)) {
+                continue;
+            }
+            let redefined = || now.symbols.get(place).filter(new).filter(|_| !names.contains(name));
+            let renamed = by_art.get(&art).copied().or_else(redefined);
+            if renamed.is_some() || !names.contains(name) {
                 symbol.now = renamed.map(|s| s.name.clone());
             }
         }
@@ -293,6 +302,32 @@ mod tests {
         let logo = renamed(&twins, 0, "Logo");
         assert_eq!(named(&[&twins, &logo, &renamed(&logo, 1, "Sun")]), ["Logo"]);
         assert_eq!(named(&[&twins, &logo, &deleted(&logo, 1)]), ["Logo"]);
+    }
+
+    /// One call can rename a symbol and drop its variants, or drop a variant of another symbol and add
+    /// one, which moves the symbols after it in the list.
+    #[test]
+    fn a_symbol_is_followed_while_a_call_adds_and_drops_variants() {
+        let mut d = Document::new(100.0, 100.0);
+        for name in ["Card", "Card [0: Star]", "Mark", "Mark [0: Star]"] {
+            let art = Arc::new(path(&mut d));
+            d.symbols.push(Symbol { name: name.into(), art, dynamic: false });
+        }
+        let mut solid = path(&mut d);
+        solid.appearance.effects.push(Effect { id: "threeD.extrude".into(), params: mapping(&["Mark"]), visible: true });
+        let now = |docs: &[&Document]| after_calls(docs, &[&solid]).symbols[0].now.clone();
+        let logo = deleted(&renamed(&d, 2, "Logo"), 3);
+        assert_eq!(now(&[&d, &logo]).as_deref(), Some("Logo"), "renamed, with its variant dropped");
+        assert_eq!(now(&[&d, &redefined(&logo, 2)]).as_deref(), Some("Logo"), "redefined by that call too");
+        // The new variant of Card takes the place that Mark had.
+        let mut moved = deleted(&deleted(&d, 3), 1);
+        let art = Arc::new(path(&mut moved));
+        moved.symbols.push(Symbol { name: "Card [0: Moon]".into(), art, dynamic: false });
+        assert_eq!(moved.symbols[2].name, "Card [0: Moon]");
+        assert_eq!(now(&[&d, &moved]).as_deref(), Some("Mark"), "moved in the list");
+        assert_eq!(now(&[&d, &redefined(&moved, 1)]).as_deref(), Some("Mark"), "moved and redefined");
+        assert_eq!(now(&[&d, &moved, &renamed(&moved, 1, "Logo")]).as_deref(), Some("Logo"), "renamed after that");
+        assert_eq!(now(&[&d, &moved, &deleted(&moved, 1)]), None, "deleted after that");
     }
 
     /// A symbol that a call deleted may be named again, whatever the calls did to other symbols. One
