@@ -861,6 +861,9 @@ pub(crate) struct WarpedTypeSave {
     /// How many more objects of type may be written live: the checks that the envelopes and images
     /// don't take.
     room: usize,
+    /// How many comparisons with pages were made, for type written live or not
+    /// ([`MAX_PAGE_COMPARISONS`]).
+    compared: usize,
     /// The document's brushes.
     brushes: Brushes,
 }
@@ -882,14 +885,13 @@ impl WarpedTypeSave {
         let mut spent = Spent::default();
         // With no room, no type is compared.
         for &page in pages.iter().filter(|_| room > 0) {
-            let on = |b: &Rect| b.x0 < page.x1 && page.x0 < b.x1 && b.y0 < page.y1 && page.y0 < b.y1;
-            let there = others.iter().filter(|b| b.as_ref().is_none_or(on)).count();
+            let there = others.iter().filter(|b| on_page(b.map_or(page, compared_region), page).is_some()).count();
             if there > 0 {
                 spent.compared = spent.compared.saturating_add(there);
                 spent.set(page, MAX_DIFFERENCE / 4.0, MAX_SOLID_DIFFERENCE / 4.0);
             }
         }
-        Self { pages, spent, tried: None, left: MAX_CHECKED, room, brushes: Brushes::default() }
+        Self { pages, spent, tried: None, left: MAX_CHECKED, room, compared: 0, brushes: Brushes::default() }
     }
 
     /// The object of type last compared was written live.
@@ -904,7 +906,8 @@ impl WarpedTypeSave {
     /// without the effects that a drawn look is written without? Both are compared shown and opaque,
     /// without the opacity mask, which the file writes on the type, and with the pages only when
     /// `shown`: the type and all that holds it are. A look that paints nothing is not compared. What
-    /// the comparison spends counts once the type is [`Self::written`].
+    /// the comparison spends counts once the type is [`Self::written`], and the comparisons made count
+    /// against [`MAX_PAGE_COMPARISONS`] of their own whether it is or not.
     pub(crate) fn opens_live(&mut self, doc: &Document, text: &Node, look: &Node, shown: bool) -> bool {
         self.tried = None;
         if self.left == 0 || self.room == 0 {
@@ -925,9 +928,12 @@ impl WarpedTypeSave {
         let brushes = self.brushes.on(doc, text);
         let shared = Shared { patterns: &doc.patterns, images: &doc.images, brushes: &brushes };
         let on: &[Rect] = if shown { &self.pages } else { &[] };
-        let mut spent = self.spent.clone();
+        let before = self.spent.compared.max(self.compared);
+        let mut spent = Spent { compared: before, ..self.spent.clone() };
         let alike = warped_alike(&live, &drawn, None, NodeId(u64::MAX), &shared, on, &mut spent);
-        self.tried = alike.then_some(spent);
+        let made = spent.compared.saturating_sub(before);
+        self.compared += made;
+        self.tried = alike.then_some(Spent { compared: self.spent.compared + made, ..spent });
         alike
     }
 }
@@ -1517,6 +1523,22 @@ pub(super) fn warped_alike(
     alike_within(live, drawn, craft_geom::union_opt(live.visual_bounds(), reach), weighed, layer, shared, pages, spent)
 }
 
+/// The region that art drawing in `reach` is compared over: 2 points more on each side.
+fn compared_region(reach: Rect) -> Rect {
+    reach.inflate(2.0, 2.0)
+}
+
+/// What of `region` is on `page`, and the scale it is compared at there, as the page check draws the
+/// page (about 400 pixels along its longer side). `None` when that is less than a pixel, or the page
+/// has no size.
+fn on_page(region: Rect, page: Rect) -> Option<(Rect, f64)> {
+    if !(page.is_finite() && page.width() > 0.0 && page.height() > 0.0) {
+        return None;
+    }
+    let (on, scale) = (region.intersect(page), compare_scale(page));
+    (on.width() * scale >= 1.0 && on.height() * scale >= 1.0).then_some((on, scale))
+}
+
 /// [`warped_alike`], with `live` measured as `reach`.
 #[allow(clippy::too_many_arguments)]
 fn alike_within(
@@ -1536,7 +1558,7 @@ fn alike_within(
         return true;
     }
     let (Some(a), Some(b)) = (reach, drawn.visual_bounds()) else { return false };
-    let region = a.union(b).inflate(2.0, 2.0);
+    let region = compared_region(a.union(b));
     if !(region.is_finite() && region.width() > 0.0 && region.height() > 0.0) || region.width().max(region.height()) > 1e6 {
         return false;
     }
@@ -1555,19 +1577,14 @@ fn alike_within(
         return false;
     }
     let mut added = vec![];
-    for &page in pages.iter().filter(|p| p.is_finite() && p.width() > 0.0 && p.height() > 0.0) {
-        // Only what is on the page counts, drawn as the page check draws it (about 400 pixels along
-        // the page's longer side).
-        let on_page = region.intersect(page);
-        let scale = compare_scale(page);
-        if on_page.width() * scale < 1.0 || on_page.height() * scale < 1.0 {
-            continue;
-        }
+    for &page in pages {
+        // Only what is on the page counts.
+        let Some((there, scale)) = on_page(region, page) else { continue };
         if spent.compared >= MAX_PAGE_COMPARISONS {
             return false;
         }
         spent.compared += 1;
-        let Some((any, solid, _)) = differing(&x, &y, on_page, scale) else { return false };
+        let Some((any, solid, _)) = differing(&x, &y, there, scale) else { return false };
         let pixels = (page.width() * scale * page.height() * scale).max(1.0);
         let (was_any, was_solid) = spent.on(page);
         let (any, solid) = (was_any + any as f64 / pixels, was_solid + solid as f64 / pixels);

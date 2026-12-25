@@ -68,10 +68,30 @@ fn type_reads_back(n: &Node, doc: &Document) -> bool {
     }
 }
 
-/// Is `n` an envelope that the reader opens in the shape it has ([`record`])?
-pub(super) fn recorded(n: &Node) -> bool {
+/// Can the reader make an envelope's contents of `content`: nothing in it is type, or all of it reads
+/// back ([`type_reads_back`])?
+fn contents_read_back(content: &[Arc<Node>], doc: &Document) -> bool {
+    !content.iter().any(|c| holds_type(c)) || content.iter().all(|c| type_reads_back(c, doc))
+}
+
+/// Is `n` an envelope that the reader opens in the shape it has ([`record`]), with its type as type
+/// ([`contents_read_back`])?
+pub(super) fn recorded(n: &Node, doc: &Document) -> bool {
     let NodeKind::Envelope { content, kind, fidelity, editing, options, frame } = &n.kind else { return false };
-    record(n, content, kind, *fidelity, *editing, options, **frame).is_some()
+    contents_read_back(content, doc) && record(n, content, kind, *fidelity, *editing, options, **frame).is_some()
+}
+
+/// Is `n` an envelope whose contents hold type that is written on its own ([`Writer::text`]): among
+/// them or in a group? Type in a nested envelope or another live object is part of that object's art.
+pub(super) fn of_type(n: &Node) -> bool {
+    fn written(n: &Node) -> bool {
+        match &n.kind {
+            NodeKind::Text(_) => true,
+            NodeKind::Group { children, .. } => children.iter().any(|c| written(c)),
+            _ => false,
+        }
+    }
+    matches!(&n.kind, NodeKind::Envelope { content, .. } if content.iter().any(|c| written(c)))
 }
 
 /// The record of envelope `n` (its parts given), or `None` where the reader would open it in
@@ -375,7 +395,7 @@ impl Writer<'_> {
         if self.hidden > 0 || self.clip.is_some() || self.nest >= MAX_NEST || self.checks_left == 0 {
             return false;
         }
-        if content.iter().any(|c| holds_type(c)) && !content.iter().all(|c| type_reads_back(c, self.doc)) {
+        if !contents_read_back(content, self.doc) {
             return false;
         }
         let Some(record) = record(n, content, kind, *fidelity, *editing, options, **frame) else { return false };

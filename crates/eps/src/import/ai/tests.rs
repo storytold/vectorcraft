@@ -12247,8 +12247,33 @@ fn a_save_keeps_the_page_comparisons_of_envelopes_and_images() {
     let off = Some(Rect::new(500.0, 500.0, 510.0, 510.0));
     let mut elsewhere = WarpedTypeSave::new(boxes(), &[off; MAX_CHECKED - 1]);
     assert_eq!(opens(&mut elsewhere, 1), (true, true));
+    // Art is compared 2 points past its box on each side: one beside the pages is on them within that.
+    for (y, compared) in [(100.5, true), (103.0, false)] {
+        let beside = Some(Rect::new(20.0, y, 120.0, y + 10.0));
+        let mut save = WarpedTypeSave::new(boxes(), &[beside; MAX_CHECKED - 1]);
+        assert_eq!(opens(&mut save, 1), (true, !compared), "at {y}");
+    }
     let mut full = WarpedTypeSave::new(boxes(), &[off; MAX_CHECKED]);
     assert_eq!(opens(&mut full, 0), (false, false));
+}
+
+/// A save makes no more comparisons with pages than the reader, counting those made for type that
+/// isn't written after them. Type that no page shows needs none.
+#[test]
+fn a_save_makes_no_more_page_comparisons_than_the_reader() {
+    use super::envelope::{MAX_PAGE_COMPARISONS, WarpedTypeSave};
+    let (doc, looks) = warped_type_doc(2);
+    let count = 40;
+    let boxes = (0..count).map(|i| Rect::new(0.0, 0.0, 2000.0 + i as f64, 1000.0));
+    let mut save = WarpedTypeSave::new(boxes, &[]);
+    let mut opens = |i: usize| {
+        let text = doc.node(looks[i].slot).unwrap();
+        save.opens_live(&doc, text, &looks[i].look, text.visible)
+    };
+    let within = (0..=MAX_PAGE_COMPARISONS / count).take_while(|_| opens(1)).count();
+    assert_eq!(within, MAX_PAGE_COMPARISONS / count);
+    assert!(!opens(1), "shown type");
+    assert!(opens(0), "hidden type");
 }
 
 /// A save draws at most as many objects of type to compare them as the reader checks, whatever comes
