@@ -214,7 +214,7 @@ fn objects_on_path_groups_without_a_form_are_written_plain_with_a_warning() {
     fn object(g: &mut Node) -> &mut Node {
         Arc::make_mut(&mut g.children_mut().unwrap()[1])
     }
-    let cases: [(&str, Change); 17] = [
+    let cases: [(&str, Change); 18] = [
         ("an object with a stroke written as its outline", |_, g| {
             let mut stroke = StrokeLayer::new(solid(LEAF), 4.0);
             stroke.align = vectorcraft_doc::StrokeAlign::Outside;
@@ -263,6 +263,7 @@ fn objects_on_path_groups_without_a_form_are_written_plain_with_a_warning() {
         ("a later start", |_, g| options(g, |o| o.start = 8.0)),
         ("a sheared object", |_, g| options(g, |o| o.members[1].frame *= Affine::new([1.0, 0.0, 0.5, 1.0, 0.0, 0.0]))),
         ("a reflected object", |_, g| options(g, |o| o.members[1].frame *= Affine::scale_non_uniform(1.0, -1.0))),
+        ("an object in a frame of almost no area", |_, g| options(g, |o| o.members[1].frame *= Affine::scale_non_uniform(1e-13, 1.0))),
         ("a child the record doesn't list", |_, g| options(g, |o| o.members.truncate(2))),
         ("an object listed twice", |_, g| options(g, |o| o.members[1] = o.members[0])),
         ("a stroke inside the path", |_, g| path(g).appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Inside),

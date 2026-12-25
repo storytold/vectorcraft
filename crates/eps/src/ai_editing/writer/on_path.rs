@@ -16,7 +16,7 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use super::Writer;
 use crate::import::{MAX_ON_PATH_IDS, MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, ON_PATH_NAME};
 
-pub(in crate::ai_editing) const ON_PATH: &str = "Objects on Path groups with a Space or start of their own, with a sheared object, or a reflected one whose Pivot isn't the center, with an object that has no size, with a blend, envelope, gradient mesh or other live object than a graph, symbol instance or live shape as an object, with type that has an art style, a guide of several parts, an Image Trace, Shaper or compound shape group or an object or symbol whose strokes, patterns, effects or type are written as other art, or of whose image only a part is, as an object, whose path isn't written as one path (one with several parts, an opacity mask, several fills or strokes, a stroke a plain line can't draw or geometry effects among them), written with an art style, inside objects with geometry or Pathfinder effects or a group's own fills and strokes, or in opacity masks, pattern tiles, symbols, live objects, graphs and art cut to a clipping object that isn't a path, and those past 1,000 groups, 9,999 objects in a group or 100,000 paths and objects in all, are written as plain groups in the editing data for other apps";
+pub(in crate::ai_editing) const ON_PATH: &str = "Objects on Path groups with a Space or start of their own, with a sheared object, or a reflected one whose Pivot isn't the center, with an object that has no size or is scaled to almost none, with a blend, envelope, gradient mesh or other live object than a graph, symbol instance or live shape as an object, with type that has an art style, a guide of several parts, an Image Trace, Shaper or compound shape group or an object or symbol whose strokes, patterns, effects or type are written as other art, or of whose image only a part is, as an object, whose path isn't written as one path (one with several parts, an opacity mask, several fills or strokes, a stroke a plain line can't draw or geometry effects among them), written with an art style, inside objects with geometry or Pathfinder effects or a group's own fills and strokes, or in opacity masks, pattern tiles, symbols, live objects, graphs and art cut to a clipping object that isn't a path, and those past 1,000 groups, 9,999 objects in a group or 100,000 paths and objects in all, are written as plain groups in the editing data for other apps";
 
 /// How far each number of a frame, without its angle, may be from an unsheared scale's, against the
 /// largest of them.
@@ -117,8 +117,12 @@ fn starts_at_the_path(on_path: &ObjectsOnPath, n: &Node) -> bool {
 
 /// Does `m`'s frame, without its angle, only scale the object, so that the frame the reader gives it
 /// (turned by the angle, not scaled) puts the reference point `pivot` where this one does? One that
-/// also reflects does for the center alone.
+/// also reflects does for the center alone. One with almost no area does not: the object stays where
+/// it is when the path changes ([`Member::has_area`]), and would follow the path in the reader's.
 fn frame_reads_back(m: &Member, pivot: u8) -> bool {
+    if !m.has_area() {
+        return false;
+    }
     let [a, b, c, d, ..] = m.frame.as_coeffs();
     let (sin, cos) = m.angle.sin_cos();
     let shape = [cos * a + sin * b, cos * b - sin * a, cos * c + sin * d, cos * d - sin * c];

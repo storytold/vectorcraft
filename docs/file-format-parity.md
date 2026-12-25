@@ -257,9 +257,9 @@ private editing data. VectorCraft:
   objects, brushed strokes), blends whose art would pass the most objects VectorCraft's reader reads, and every blend
   on a large canvas. Objects on Path groups are written live, with their path, their objects in order along it, Pivot
   and Rotate. A group with a Space value or a start of its own, with a sheared object, with a reflected object and a
-  Pivot other than the center, with an object without a size, with a blend, envelope, gradient mesh or other live
-  object than a graph, symbol instance or live shape as an object, with type that has an art style, a guide of several
-  parts, an Image Trace, Shaper or compound shape group or an object or symbol whose strokes, patterns, effects or
+  Pivot other than the center, with an object without a size or scaled to almost none, with a blend, envelope,
+  gradient mesh or other live object than a graph, symbol instance or live shape as an object, with type that has an
+  art style, a guide of several parts, an Image Trace, Shaper or compound shape group or an object or symbol whose strokes, patterns, effects or
   type are written as other art, or of whose image only a part is, as an object, whose path isn't written as one path
   (several parts, an opacity mask, several fills or strokes, a stroke a plain line can't draw, geometry effects),
   written with an art style, inside an object with geometry or Pathfinder effects or a group's own fills and strokes,
