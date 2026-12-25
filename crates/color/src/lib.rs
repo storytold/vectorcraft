@@ -121,6 +121,38 @@ impl Color {
             }
         }
     }
+    /// The display (sRGB) color `rgb` in this color's model, as a change to this color: CMYK
+    /// separated through the active CMYK profile, with a color the inks print keeping its look, but
+    /// black ink alone where this color is that and `rgb` has about no more of a hue than it, and
+    /// the other models as [`Color::from_display_rgb_in`] gives them.
+    pub fn changed_to(self, rgb: [f32; 3]) -> Self {
+        let Color::Cmyk { c, m, y, .. } = self else { return Color::from_display_rgb_in(rgb, self.model()) };
+        let [r, g, b] = rgb;
+        let spread = |[r, g, b]: [f32; 3]| r.max(g).max(b) - r.min(g).min(b);
+        let hue_added = || {
+            // Black ink shows a trace of a hue. A lighter gray shows it stronger, at the same
+            // saturation.
+            let own = self.to_rgb();
+            let share = |rgb: [f32; 3]| rgb.map(|v| v / rgb.into_iter().fold(1e-3, f32::max));
+            let differs = |a: [f32; 3], b: [f32; 3]| spread([a[0] - b[0], a[1] - b[1], a[2] - b[2]]);
+            differs(rgb, own) > 0.01 && differs(share(rgb), share(own)) > 0.02
+        };
+        if c.max(m).max(y) > 0.005 || hue_added() {
+            let [c, m, y, k] = cms::inks(&Color::from_display_rgb(rgb), true);
+            return Color::Cmyk { c, m, y, k };
+        }
+        if cms::cmyk_is_device() {
+            return Color::from_display_rgb_in(rgb, cms::Model::Cmyk);
+        }
+        // The black that shows as bright.
+        let (mut light, mut dark) = (0.0, 1.0);
+        for _ in 0..16 {
+            let k = (light + dark) / 2.0;
+            let shown: f32 = Color::cmyk(0.0, 0.0, 0.0, k).to_rgb().iter().sum();
+            if shown > r + g + b { light = k } else { dark = k }
+        }
+        Color::cmyk(0.0, 0.0, 0.0, dark)
+    }
     /// This color changed to the display (sRGB) color `rgb` as its own model holds it
     /// ([`Color::from_display_rgb_in`]: Gray keeps its luminance, and the working RGB space clips
     /// what it can't show); the color as it is when it shows as `rgb` already.
@@ -145,6 +177,17 @@ impl Color {
     /// the working CMYK space) with `intent` (see [`Color::to_cmyk`] for the profile-free formula).
     pub fn to_cmyk_managed(&self, intent: cms::Intent) -> [f32; 4] {
         cms::active().to_cmyk(self, intent)
+    }
+    /// This color's inks through the active color settings and their rendering intent, as File ›
+    /// Document Color Mode converts it to CMYK. A CMYK color keeps its inks and a gray is black ink
+    /// only.
+    pub fn inks(&self) -> [f32; 4] {
+        cms::inks(self, false)
+    }
+    /// This color as a CMYK color of its [`Color::inks`].
+    pub fn separated(&self) -> Color {
+        let [c, m, y, k] = self.inks();
+        Color::Cmyk { c, m, y, k }
     }
     /// Gamut warning: true when this color can't be reproduced in the active CMYK space (the front
     /// document's assigned CMYK profile, else the working CMYK space).
@@ -297,10 +340,10 @@ impl Color {
             Color::Lab { .. } => cms::Model::Lab,
         }
     }
-    /// This colour expressed in `model` as Edit Colors converts it: RGB in the working RGB space
-    /// ([`Color::from_display_rgb`] of the display colour), and by profile-free formulas CMYK
-    /// ([`Color::to_cmyk`]), Gray as ink from luminance, and Lab ([`Color::to_lab`]). Unchanged
-    /// when it is in `model` already.
+    /// This colour expressed in `model`: RGB in the working RGB space ([`Color::from_display_rgb`]
+    /// of the display colour), and by profile-free formulas CMYK ([`Color::to_cmyk`]; Edit Colors
+    /// and Recolor Artwork convert with [`Color::separated`]), Gray as ink from luminance, and Lab
+    /// ([`Color::to_lab`]). Unchanged when it is in `model` already.
     pub fn in_model(self, model: cms::Model) -> Color {
         if self.model() == model {
             return self;
@@ -313,6 +356,11 @@ impl Color {
             }
             _ => Color::from_display_rgb_in(self.to_rgb(), model),
         }
+    }
+    /// [`Color::in_model`], with CMYK separated through the active color settings
+    /// ([`Color::separated`]).
+    pub fn in_model_separated(self, model: cms::Model) -> Color {
+        if model == cms::Model::Cmyk { self.separated() } else { self.in_model(model) }
     }
     /// Tint `t` (0..1) of this colour, the colour a tint of a global or spot swatch shows: CMYK and
     /// Gray inks scale by `t`, RGB and Lab mix toward white (`t` = 0 is paper white, 1 the colour

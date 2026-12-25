@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
+use vectorcraft_color::cms::without_ink_table;
 use vectorcraft_color::recolor::{
     ColorKey, GlobalAdjust, Method, Preserve, Rng, RowMap, WeighUnit, cluster, row_shares, same_color, same_ink, unrounded, weigh as weigh_rows,
 };
@@ -1756,7 +1757,10 @@ impl ColorMap {
         if r.converts(c) {
             self.converted.set(true);
         }
-        let new = self.adjust.apply(r.map(c));
+        // An image's pixels take the same inks as a fill of their color, unless the colors are too
+        // many to separate one by one.
+        let mapped = || self.adjust.apply(r.map(c));
+        let new = if self.keys.len() <= 4096 { without_ink_table(mapped) } else { mapped() };
         // Keys round, so a color its row leaves as it is keeps the value the art stores.
         if same_color(new, c) { c } else { new }
     }
@@ -1927,11 +1931,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let model = ModelRule::param(p, C)?.unwrap_or(ModelRule::Keep);
     let mode_model = s.doc()?.doc.color_mode.model();
     for r in rows.iter_mut().filter(|r| r.model.unwrap_or(model) == ModelRule::Document) {
-        r.to = r.to.map(|c| c.in_model(mode_model));
+        r.to = r.to.map(|c| c.in_model_separated(mode_model));
     }
     let doc_model = (model == ModelRule::Document).then_some(mode_model);
     // The colours a colour group takes follow the model too (`document` converts them).
-    let in_doc_model = |c: Color| doc_model.map_or(c, |m| c.in_model(m));
+    let in_doc_model = |c: Color| doc_model.map_or(c, |m| c.in_model_separated(m));
     let group_colors = match crate::cmd::given(p, "groupColors") {
         None => None,
         Some(Value::Array(cs)) => Some(cs),
