@@ -1,9 +1,9 @@
 use super::actual_text::ActualGlyph;
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
-    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_TAKEN_APART, MASK_SHARED, MAX_NESTED, OVERPRINT_UNREAD,
-    OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE,
-    UNNAMED_CHARACTERS_NOTE, UNSORTED, max_objects,
+    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_TAKEN_APART, MASK_SHARED, MAX_NESTED, OUTLINED_TEXT_NOTE,
+    OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS,
+    UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, max_objects,
 };
 use super::reshaped;
 use super::state::{
@@ -1644,6 +1644,7 @@ impl<'p> Builder<'p> {
         let line_file_font = line.file_font;
         let line_conflict = line.file_conflict;
         let line_type3 = line.has_type3;
+        let textless = line.textless;
         let can_outline = !glyphs.is_empty() && !line_type3;
         // Type the file names itself (ActualText) is in reading order as it stands.
         let checked = can_outline && line.mapped();
@@ -1686,6 +1687,8 @@ impl<'p> Builder<'p> {
             // No text of its own: in a kept font, the rest of a span whose replacement went to an
             // earlier line (#13142). Type can't draw its glyphs, so they come in as outlines.
             self.outline_line(glyphs, CONFLICTING_GLYPHS_NOTE);
+        } else if can_outline && textless {
+            self.outline_line(glyphs, OUTLINED_TEXT_NOTE);
         }
         // The strokes of its glyphs' outlines, right after it ([`import_lines`] makes them its stroke).
         for n in held {

@@ -692,6 +692,97 @@ fn the_text_of_an_actual_text_span_goes_to_one_stroke() {
     }
 }
 
+/// A stroke over the second glyph of a span's one line, after a change of blend mode, has no text of
+/// its own: the first glyph took all of it. It comes in as an outline, not left out, and so does a
+/// stroke over the first glyph after it, which would draw the whole text. Once the first glyph is
+/// stroked as type, that draws the second one's stroke. Type after the span leaves the outline. A
+/// stroke at the first glyph's origin in another size is an outline too.
+#[test]
+fn a_stroke_over_a_later_glyph_of_an_actual_text_span_comes_in_as_an_outline() {
+    let (a, b) = ("1 0 0 1 20 80 Tm (A) Tj", "1 0 0 1 60 80 Tm (B) Tj");
+    let look = |text: &str, characters| -> TypeLook { (text.to_string(), 1.0, characters, vec![]) };
+    let fill = look("AB", (true, false));
+    let stroke = |text| look(text, (false, true));
+    for (strokes, want, ink) in [
+        (format!("{b} EMC"), vec![fill.clone()], Some((55.0, 70.0))),
+        (format!("{b} {a} EMC"), vec![fill.clone()], Some((15.0, 25.0))),
+        (format!("{a} {b} EMC"), vec![fill.clone(), stroke("AB")], None),
+        (format!("/F1 52 Tf {a} EMC"), vec![fill.clone()], Some((15.0, 25.0))),
+        (format!("{b} EMC (C) Tj"), vec![fill, stroke("C")], Some((55.0, 70.0))),
+    ] {
+        let content = format!("BT /F1 48 Tf /Span << /ActualText (AB) >> BDC 0 Tr {a} {b} /M gs 1 Tr {strokes} 0 Tr ET");
+        let d = with_states("/M << /BM /Multiply >>", &content);
+        assert_eq!(type_looks(&d), want, "{content}");
+        let mut left: Option<f64> = None;
+        d.walk(|n| {
+            if let Some(bounds) = n.path_data().and_then(|p| p.bounds()) {
+                left = Some(left.map_or(bounds.x0, |x| x.min(bounds.x0)));
+            }
+        });
+        // Where the leftmost outline starts, as glyph `A` or `B` does.
+        let starts = left.map(|x| ink.is_some_and(|(from, to)| (from..to).contains(&x)));
+        assert_eq!(starts, ink.map(|_| true), "{content}: the outlines start at {left:?}");
+    }
+}
+
+/// Glyphs filled at one origin keep a part of the replacement each: a stroke over one of them has the
+/// text of that one, whether they are turned another way or are other glyphs of the font.
+#[test]
+fn a_stroke_takes_the_text_of_its_own_fill_among_those_at_one_origin() {
+    let look = |text: &str, characters| -> TypeLook { (text.to_string(), 1.0, characters, vec![]) };
+    let (level, turned) = ("1 0 0 1 100 80 Tm (A) Tj", "0 1 -1 0 100 80 Tm (A) Tj");
+    let (i, l) = ("1 0 0 1 100 80 Tm 1 0 0 rg (i) Tj", "1 0 0 1 100 80 Tm 0 0 1 rg (l) Tj");
+    let (fill, stroke, both) = ((true, false), (false, true), (true, true));
+    for (text, fills, strokes, want) in [
+        ("one two", [level, turned], format!("/M gs 1 Tr {turned}"), vec![look("one ", fill), look("two", fill), look("two", stroke)]),
+        ("one two", [level, turned], format!("1 Tr {level}"), vec![look("one ", both), look("two", fill)]),
+        ("il", [i, l], format!("/M gs 1 Tr {l}"), vec![look("il", fill), look("l", stroke)]),
+        ("il", [i, l], format!("/M gs 1 Tr {i}"), vec![look("il", fill), look("i", stroke)]),
+    ] {
+        let content = format!("BT /F1 48 Tf /Span << /ActualText ({text}) >> BDC 0 Tr {} {strokes} EMC 0 Tr ET", fills.join(" "));
+        assert_eq!(type_looks(&with_states("/M << /BM /Multiply >>", &content)), want, "{content}");
+    }
+}
+
+/// See-through strokes of a line of spans that touch are drawn in the file's order: one after a
+/// stroke at another opacity is an object of its own. Those apart share an object for each opacity,
+/// also with stroked spaces between them. An opaque one stays on the filled line. An opacity that
+/// comes after others in turn still has an object.
+#[test]
+fn the_strokes_of_a_line_of_spans_keep_the_order_they_overlap_in() {
+    const HALF: f32 = 128.0 / 255.0;
+    const QUARTER: f32 = 64.0 / 255.0;
+    const EIGHTH: f32 = 32.0 / 255.0;
+    let (touching, apart) = ([20, 35, 50], [20, 90, 160]);
+    let span = |state: &str, x: usize, text: &str| format!("/{state} gs 1 0 0 1 {x} 80 Tm /Span << /ActualText ({text}) >> BDC ({text}) Tj EMC ");
+    let spans = |states: [&str; 3], places: [usize; 3]| -> String { states.iter().zip(places).map(|(state, x)| span(state, x, "A")).collect() };
+    let spaced = [("Q", 20, "A"), ("Q", 60, " "), ("H", 90, "A"), ("H", 130, " "), ("Q", 160, "A")];
+    let in_turn: String = (0..8).map(|i| span(["H", "Q"][i % 2], 20 + 15 * i, "A")).collect();
+    // Seven objects leave one of the eight for `E`, so the last stroke of `Q` goes on `Q`'s last.
+    let mut turns: Vec<(f32, Vec<usize>)> = (0..7).map(|i| ([HALF, QUARTER][i % 2], vec![i])).collect();
+    turns[5].1.push(7);
+    turns.insert(0, (1.0, vec![]));
+    turns.push((EIGHTH, vec![8]));
+    for (shown, want) in [
+        (spans(["Q", "H", "Q"], touching), vec![(1.0, vec![]), (QUARTER, vec![0]), (HALF, vec![1]), (QUARTER, vec![2])]),
+        (spans(["Q", "H", "Q"], apart), vec![(1.0, vec![]), (QUARTER, vec![0, 2]), (HALF, vec![1])]),
+        (spaced.map(|(state, x, text)| span(state, x, text)).concat(), vec![(1.0, vec![]), (QUARTER, vec![0, 2]), (HALF, vec![1])]),
+        (spans(["H", "O", "H"], touching), vec![(1.0, vec![1]), (HALF, vec![0, 2])]),
+        (format!("{in_turn}{}", span("E", 140, "A")), turns),
+    ] {
+        let content = format!("1 j BT 2 Tr /F1 48 Tf {shown} 0 Tr ET");
+        let graphics = "/Q << /CA 0.25 /TK false >> /H << /CA 0.5 /TK false >> /O << /CA 1 /TK false >> /E << /CA 0.125 /TK false >>";
+        let mut stroked: Vec<(f32, Vec<usize>)> = vec![];
+        with_states(graphics, &content).walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                let letters = t.runs.iter().flat_map(|r| r.text.chars().filter(|c| *c == 'A').map(move |_| r.style.has_stroke()));
+                stroked.push((n.opacity, letters.enumerate().filter(|(_, stroke)| *stroke).map(|(i, _)| i).collect()));
+            }
+        });
+        assert_eq!(stroked, want, "{content}");
+    }
+}
+
 /// The strokes of the spans on a line come off it in at most eight opacities, each an object laid out
 /// on its own. Those of further opacities stay on the characters of the filled line.
 #[test]

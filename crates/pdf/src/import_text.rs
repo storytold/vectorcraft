@@ -301,6 +301,9 @@ pub(crate) struct TextLine {
     pub ink: Vec<Rect>,
     /// The area inside each glyph of `ink`.
     pub ink_areas: Vec<OutlineArea>,
+    /// The last character of the line (its index) as each glyph of `ink` was added: the glyph's own,
+    /// or for one with no text, the last of the replacement text it shares.
+    ink_chars: Vec<usize>,
     /// The gaps between adjacent glyphs that may read as spaces ([`finish`](Self::finish)
     /// decides).
     gaps: Vec<Gap>,
@@ -333,6 +336,10 @@ pub(crate) struct TextLine {
     /// strokes see-through ([`FillPass::stroke`]). The caller adds only such glyphs to it, and none
     /// to another line, so that the line has the text of the type it goes over.
     pub over_fill: bool,
+    /// Its glyphs are strokes over glyphs of an ActualText span whose text no stroke has: it comes in
+    /// as their outlines. The caller adds only such glyphs to it, and it takes no text, which would
+    /// be drawn in their place.
+    pub textless: bool,
 }
 
 /// Where the file put a glyph and how many characters it shows. `advance` is the advance in
@@ -370,7 +377,7 @@ fn may_stroke(fill: (u128, Placement, bool, Option<&str>), opaque: bool, font: u
     let (g_font, g_at, g_actual, g_text) = fill;
     if actual {
         let same = |a: f64, b: f64| a.to_bits() == b.to_bits();
-        return g_actual && g_font == font && same(g_at.origin.x, at.origin.x) && same(g_at.origin.y, at.origin.y);
+        return g_actual && g_font == font && same(g_at.origin.x, at.origin.x) && same(g_at.origin.y, at.origin.y) && g_at.same_as(&at);
     }
     !g_actual && opacity >= 0.999 && opaque && g_font == font && g_at.same_as(&at) && g_text == Some(text)
 }
@@ -586,6 +593,7 @@ impl TextLine {
             column: false,
             ink: vec![],
             ink_areas: vec![],
+            ink_chars: vec![],
             gaps: vec![],
             drawn_spaces: vec![],
             drawn_space: None,
@@ -598,6 +606,7 @@ impl TextLine {
             file_conflict: false,
             has_painted_ink: false,
             over_fill: false,
+            textless: false,
         }
     }
 
@@ -699,6 +708,7 @@ impl TextLine {
     pub fn add_ink(&mut self, outline: &BezPath) {
         self.ink.push(outline.bounding_box());
         self.ink_areas.push(OutlineArea::of(outline));
+        self.ink_chars.push(self.authored.len().saturating_sub(1));
     }
 
     /// The paint the last glyph is filled with.
@@ -716,6 +726,9 @@ impl TextLine {
     }
 
     pub fn push_upright_content(&mut self, look: &Look, at: Placement, opacity: f32, upright: Upright, content: TextContent<'_>) -> bool {
+        if self.textless && !matches!(content, TextContent::Pen) {
+            return false;
+        }
         self.flush_stroke();
         let text = content.text();
         if !text.is_empty() && self.authored.is_empty() && self.upright.is_some() {
@@ -823,7 +836,7 @@ impl TextLine {
         let text = content.text();
         let pen = matches!(content, TextContent::Pen);
         // A vertical line (even a single upright glyph) takes no horizontal glyphs.
-        if self.column || self.upright.is_some() {
+        if self.column || self.upright.is_some() || (self.textless && !pen) {
             return false;
         }
         if !pen && self.text_bytes == 0 && !self.baseline.is_empty() {
@@ -964,39 +977,103 @@ impl TextLine {
     /// hostile input: each is laid out on its own.
     const MAX_SPLIT_STROKES: usize = 8;
 
-    /// Take the strokes that have an opacity of their own ([`TypeStroke::opacity`]) off the line: a
-    /// line for each such opacity, at that opacity, with the same text in the same places, its
-    /// characters stroked where the stroke goes over them and without paint elsewhere.
+    /// Take the strokes that have an opacity of their own ([`TypeStroke::opacity`]) off the line:
+    /// lines over it, each at one opacity, with the same text in the same places, its characters
+    /// stroked where the stroke goes over them and without paint elsewhere.
     /// [`crate::import_lines`] makes one object of the line and the one over it where that looks the
-    /// same. Strokes of further opacities than [`MAX_SPLIT_STROKES`](Self::MAX_SPLIT_STROKES) stay
-    /// on the line, at its opacity.
+    /// same.
+    ///
+    /// Strokes that may touch stay in the order the file draws them: a stroke goes on the first line
+    /// at its opacity that isn't below a stroke it may reach ([`stroke_reaches`](Self::stroke_reaches)).
+    /// Of at most [`MAX_SPLIT_STROKES`](Self::MAX_SPLIT_STROKES) lines, one is kept for each opacity to
+    /// come, so a stroke past the others goes on the last line at its opacity whatever it touches.
+    /// One at a further opacity stays on the line, at the line's opacity.
     pub fn split_strokes(&mut self) -> Vec<Self> {
         self.flush_stroke();
-        let own = |look: &Look| look.stroke.as_ref().and_then(|stroke| stroke.opacity);
-        let mut found: Vec<f32> = vec![];
-        for opacity in self.runs.iter().filter(|(.., text)| !text.is_empty()).filter_map(|(look, ..)| own(look)) {
-            if found.len() < Self::MAX_SPLIT_STROKES && !found.contains(&opacity) {
-                found.push(opacity);
+        let own = |(look, _, text): &(Look, f64, String)| look.stroke.as_ref().and_then(|stroke| stroke.opacity).filter(|_| !text.is_empty());
+        // The first opacities the strokes have of their own.
+        let mut opacities: Vec<f32> = vec![];
+        for opacity in self.runs.iter().filter_map(own) {
+            if opacities.len() < Self::MAX_SPLIT_STROKES && !opacities.contains(&opacity) {
+                opacities.push(opacity);
             }
         }
-        let strokes = found.iter().map(|opacity| {
+        if opacities.is_empty() {
+            return vec![];
+        }
+        // Each line taken off: its opacity and how far its strokes reach.
+        let mut over: Vec<(f32, Rect)> = vec![];
+        // The line over this one that the stroke of each run goes on.
+        let mut goes_on: Vec<Option<usize>> = Vec::with_capacity(self.runs.len());
+        for (run, reach) in self.runs.iter().zip(self.stroke_reaches()) {
+            let Some(opacity) = own(run) else {
+                goes_on.push(None);
+                continue;
+            };
+            let from = over.iter().rposition(|(_, all)| all.overlaps(reach)).unwrap_or(0);
+            let mut found = over.iter().skip(from).position(|(o, _)| *o == opacity).map(|i| from.saturating_add(i));
+            if found.is_none() {
+                let last = over.iter().rposition(|(o, _)| *o == opacity);
+                let to_come = opacities.iter().filter(|o| !over.iter().any(|(p, _)| p == *o)).count();
+                let left = Self::MAX_SPLIT_STROKES.saturating_sub(over.len());
+                if left == 0 || (last.is_some() && left <= to_come) {
+                    found = last;
+                } else {
+                    found = Some(over.len());
+                    over.push((opacity, reach));
+                }
+            }
+            if let Some((_, all)) = found.and_then(|i| over.get_mut(i)) {
+                *all = all.union(reach);
+            }
+            goes_on.push(found);
+        }
+        let strokes = over.iter().enumerate().map(|(i, (opacity, _))| {
             let mut line = self.clone();
             line.opacity = *opacity;
-            for (look, ..) in &mut line.runs {
+            for ((look, ..), on) in line.runs.iter_mut().zip(&goes_on) {
                 (look.fill, look.overprint_fill) = (None, false);
-                if own(look) != Some(*opacity) {
+                if *on != Some(i) {
                     (look.stroke, look.overprint_stroke) = (None, false);
                 }
             }
             line
         });
         let strokes = strokes.collect();
-        for (look, ..) in &mut self.runs {
-            if own(look).is_some_and(|opacity| found.contains(&opacity)) {
+        for ((look, ..), on) in self.runs.iter_mut().zip(&goes_on) {
+            if on.is_some() {
                 (look.stroke, look.overprint_stroke) = (None, false);
             }
         }
         strokes
+    }
+
+    /// How far the stroke of each run may reach (document space): the ink of its glyphs, and around it
+    /// half the stroke's width, times the miter limit where its corners are mitered. Everywhere for a
+    /// run whose ink isn't known or whose pen isn't round ([`TypeStroke::round_pen`]), nowhere for one
+    /// of spaces.
+    fn stroke_reaches(&self) -> Vec<Rect> {
+        const EVERYWHERE: Rect = Rect::new(f64::MIN, f64::MIN, f64::MAX, f64::MAX);
+        // Overlaps no other, and is nothing in a union.
+        const NOWHERE: Rect = Rect::new(f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        let mut inks = self.ink.iter().zip(&self.ink_chars).peekable();
+        let mut end = 0usize;
+        let reach = |(look, _, text): &(Look, f64, String)| {
+            end = end.saturating_add(text.chars().count());
+            let mut ink: Option<Rect> = None;
+            while let Some((glyph, _)) = inks.next_if(|(_, at)| **at < end) {
+                ink = Some(ink.map_or(*glyph, |all| all.union(*glyph)));
+            }
+            if ink.is_none() && text.chars().all(is_space) {
+                return NOWHERE;
+            }
+            let Some((ink, stroke)) = ink.zip(look.stroke.as_ref()).filter(|(_, stroke)| stroke.round_pen) else { return EVERYWHERE };
+            // The corner of a square cap at the end of a dash is the farthest otherwise.
+            let corner = if stroke.join == LineJoin::Miter { stroke.miter_limit.max(std::f64::consts::SQRT_2) } else { std::f64::consts::SQRT_2 };
+            let around = stroke.width / 2.0 * corner;
+            ink.inflate(around, around)
+        };
+        self.runs.iter().map(reach).collect()
     }
 
     /// Has the baseline turned (more than about 3° from the first glyph to the last)?
@@ -1124,10 +1201,10 @@ impl TextLine {
     /// stroke over glyph `text` drawn at `at` in `font` at `opacity` may be drawn over: opaque,
     /// in the same font, with the same placement and text. With `actual`, a stroke over a glyph
     /// of an ActualText span instead: a glyph of the span filled in the same font at the same
-    /// origin, at any opacity ([`stroke_actual`](Self::stroke_actual)): the span's replacement
-    /// text goes with the glyph filled first, so a stroke kept apart from its fill here would be
-    /// type with no text. A stroke at another opacity than the line comes off it, with the text,
-    /// as the line is finished ([`split_strokes`](Self::split_strokes)).
+    /// origin and placed the same, at any opacity ([`stroke_actual`](Self::stroke_actual)): the
+    /// span's replacement text goes with the glyph filled first, so a stroke kept apart from its
+    /// fill here would be type with no text. A stroke at another opacity than the line comes off it,
+    /// with the text, as the line is finished ([`split_strokes`](Self::split_strokes)).
     pub fn fills_at(&self, index: usize, font: u128, at: Placement, opacity: f32, text: &str, actual: bool) -> bool {
         index >= self.stroked && self.filled.get(index).is_some_and(|g| self.fills(g, font, at, opacity, text, actual))
     }
