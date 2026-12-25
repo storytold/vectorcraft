@@ -595,8 +595,7 @@ fn eraser_spine_follows_drag(pts: &[Point], spine: &PathData, fidelity: f64) -> 
             if intervals >= f64::from(remaining) {
                 return false;
             }
-            let mut k = 0_u32;
-            while f64::from(k) <= intervals {
+            for k in 0..=intervals as u32 {
                 remaining -= 1;
                 let q = c.eval(f64::from(k) / intervals);
                 let start = last.saturating_sub(2);
@@ -605,7 +604,6 @@ fn eraser_spine_follows_drag(pts: &[Point], spine: &PathData, fidelity: f64) -> 
                     return false;
                 };
                 last = step;
-                k += 1;
             }
         }
     }
