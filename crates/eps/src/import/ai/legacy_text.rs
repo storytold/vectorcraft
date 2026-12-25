@@ -65,9 +65,13 @@ const MAX_TEXT_PATHS: usize = 4096;
 const MAX_THREAD_WORK: usize = MAX_CHARS;
 /// The warning when [`MAX_TEXT_PATHS`] or [`MAX_THREAD_WORK`] leaves frames of linked areas out.
 const LINKED_AREAS_LEFT_OUT: &str = "linked type areas past VectorCraft's limits were left out";
-/// The warning when type set in a mask rendering mode can't be a clipping path: type in linked
-/// areas (several frames), in wraparound text or in a compound path doesn't clip.
-const MASK_NOT_CLIPPED: &str = "type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
+/// The warning when type set in a mask rendering mode can't be a clipping path: type in wraparound
+/// text or in a compound path, and type in linked areas that can't clip with the letters in all of
+/// them, or not without losing something: the type or a frame is painted (a group used as a
+/// clipping path isn't), a limit left some areas out, the art is an opacity mask's, a symbol's or a
+/// pattern's (the story flows from area to area only in the document's layers), or the group of the
+/// frames would be deeper than a document can hold.
+pub(super) const MASK_NOT_CLIPPED: &str = "some type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
 /// The warning when `TV` changes after a text object's first character: the object keeps the
 /// direction of that character.
 const DIRECTION_CHANGE_LEFT_OUT: &str = "type that changes writing direction inside a text object opens in the direction of its first character";
@@ -994,6 +998,7 @@ impl Reader<'_> {
         style.stroke = paint(stroke, unread_stroke, &gs.stroke);
         style.stroke_width = if stroke { gs.line_width() } else { 0.0 };
         (style.stroke_cap, style.stroke_join, style.stroke_miter_limit, style.stroke_dash) = (gs.cap, gs.join, gs.miter, gs.dash.clone());
+        style.keep_stroke_in_range();
         (style.overprint_fill, style.overprint_stroke) = (gs.overprint_fill, gs.overprint_stroke);
         let mut text = String::new();
         if let Some(brk) = brk {
@@ -1067,8 +1072,6 @@ impl Reader<'_> {
         let chars: usize = t.runs.iter().map(|r| r.text.chars().count()).sum();
         let most = (MAX_THREAD_WORK / chars.max(1)).max(1);
         let all_areas = t.paths.iter().filter(|p| p.path.is_some()).count();
-        // Area type with linked areas, also when the limits leave one frame of it.
-        let linked = t.kind == 1 && (all_areas > 1 || t.past_limit);
         let areas: Vec<&TextPath> = t.paths.iter().filter(|p| p.path.is_some()).take(most).collect();
         let picked: Vec<(i64, Option<&TextPath>)> = match t.kind {
             1 if areas.len() > 1 => areas.into_iter().map(|p| (1, Some(p))).collect(),
@@ -1083,7 +1086,8 @@ impl Reader<'_> {
                 (m, kind, p.and_then(|p| p.paint.clone()), p.is_some_and(|p| p.unread_paint))
             })
             .collect();
-        if t.kind == 1 && (t.past_limit || all_areas > placed.len()) {
+        let areas_left_out = t.kind == 1 && (t.past_limit || all_areas > placed.len());
+        if areas_left_out {
             self.warn(LINKED_AREAS_LEFT_OUT);
         }
         if t.direction_changed {
@@ -1134,26 +1138,30 @@ impl Reader<'_> {
             self.warn(TABS_LEFT_OUT);
         }
         let frames: Vec<NodeId> = nodes.iter().map(|(n, _)| n.id).collect();
-        // Type used as a mask clips the objects of its clipping group, as a `W` path does. A
-        // clipping path is one object, and wraparound text and compound paths don't clip their
-        // objects with type, so the frames of linked areas and type in those don't clip, with a
-        // warning. The frames up to the clipping group or opacity mask's art are checked, a group in
-        // either included.
+        // Type used as a mask clips the objects of its clipping group, as a `W` path does. The frames
+        // of linked areas are one mask: they become one clipping path when the container around them
+        // closes ([`Reader::group_linked_type`]), whose paint would not be drawn, so painted ones
+        // don't clip. The art of opacity masks, symbols and patterns is outside the layers, where the
+        // story isn't laid out through its frames: they don't clip there. Wraparound text and compound
+        // paths don't clip their objects with type, so type in those doesn't clip either. The frames up
+        // to the clipping group or opacity mask's art are checked, a group in either included.
         let in_wrap_or_compound = self
             .frames
             .iter()
             .rev()
             .take_while(|f| !matches!(f.kind, Kind::Clip | Kind::Mask | Kind::Layer(_)))
             .any(|f| matches!(f.kind, Kind::Wrap | Kind::Compound));
-        let can_clip = !linked && nodes.len() == 1 && !in_wrap_or_compound;
-        if t.clips && !can_clip {
+        let one_clip = frames.len() == 1
+            || !(self.in_mask() || self.symbol.is_some() || self.pattern.is_some() || nodes.iter().any(|(n, unread)| *unread || is_painted(n)));
+        let clips = t.clips && one_clip && !areas_left_out && !in_wrap_or_compound;
+        if t.clips && !clips {
             self.warn(MASK_NOT_CLIPPED);
         }
+        if clips && let [first, _, ..] = frames.as_slice() {
+            self.linked_clips.extend(frames.iter().map(|id| (*id, *first)));
+        }
         for (node, unread) in nodes.into_iter().rev() {
-            if t.clips
-                && can_clip
-                && let Some(f) = self.frames.last_mut()
-            {
+            if clips && let Some(f) = self.frames.last_mut() {
                 f.clips.push(f.children.len());
             }
             self.add(node, t.hidden || hidden)?;
@@ -1170,21 +1178,34 @@ impl Reader<'_> {
         Ok(())
     }
 
-    /// Call `f` on the other frames of the threaded text object just read, whose first frame is
-    /// the last object ([`Reader::end_text`]): the opacity mask and text wrap of the object's
-    /// dictionary apply to every frame.
+    /// The frames after the first of the threaded text object just read, whose first frame is the last
+    /// object ([`Reader::end_text`]); none after any other object. The object's own dictionary can hold
+    /// threads too, in its opacity mask's art, so its thread isn't always the last one read. Threads
+    /// are read in the order of their first frames' ids.
+    pub(super) fn other_linked_frames(&self) -> &[NodeId] {
+        let last = self.frames.last().filter(|_| self.after_object).and_then(|fr| fr.children.last());
+        let threads = &self.doc.text_threads;
+        last.and_then(|n| threads.binary_search_by_key(&Some(n.id), |t| t.first().copied()).ok())
+            .and_then(|k| threads.get(k)?.split_first())
+            .map_or(&[], |(_, rest)| rest)
+    }
+
+    /// Call `f` on the other frames of the threaded text object just read
+    /// ([`Reader::other_linked_frames`]): the opacity mask and text wrap of the object's dictionary
+    /// apply to every frame.
     pub(super) fn each_linked_frame(&mut self, mut f: impl FnMut(&mut Node)) {
-        if !self.after_object {
-            return;
-        }
-        let Some(first) = self.frames.last().and_then(|fr| fr.children.last()).map(|n| n.id) else { return };
-        let Some(thread) = self.doc.text_threads.last().filter(|t| t.first() == Some(&first)) else { return };
-        let rest: HashSet<NodeId> = thread.iter().skip(1).copied().collect();
+        let rest: HashSet<NodeId> = self.other_linked_frames().iter().copied().collect();
         let Some(fr) = self.frames.last_mut() else { return };
         for n in fr.children.iter_mut().rev().skip(1).take(rest.len()).filter(|n| rest.contains(&n.id)) {
             f(n);
         }
     }
+}
+
+/// Does type `n` paint its characters, or its frame?
+fn is_painted(n: &Node) -> bool {
+    let NodeKind::Text(t) = &n.kind else { return false };
+    t.type_path_paint.is_some() || t.runs.iter().any(|r| !(r.style.fill.is_none() && r.style.stroke.is_none()))
 }
 
 /// A text object of type `kind` on text path `p` (none: at the origin): the matrix from text space

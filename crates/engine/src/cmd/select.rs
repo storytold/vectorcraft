@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Mark Size Reference",
             [],
             None,
-            "{} store the selected objects' width and height in points for snapping a resize in this document → {width, height}",
+            "{} store the selected objects' width and height in points and snap a resize in this document to them; turns the snapToSizeReference preference on and, when it was off, clears the sizes marked in other open documents → {width, height, warning?: given while Allow Snapping is off, which suspends the snap}",
             has_selection,
             mark_size_reference
         ),
@@ -54,12 +54,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clear Size Reference",
             [],
             None,
-            "{} clear the dimensions marked for resize snapping in this document",
+            "{} stop snapping a resize to the marked size in this document; turns the snapToSizeReference preference off when no other open document has a marked size",
             has_doc,
-            |s, _| {
-                s.doc_mut()?.snap_size_reference = None;
-                ok()
-            }
+            clear_size_reference
         ),
         cmd!("select.inverse", "Inverse", ["Select"], None, "{}", has_doc, inverse),
         cmd!("select.nextAbove", "Next Object Above", ["Select"], Some("Cmd+Alt+]"), "{}", has_selection, |s, _| step(s, 1)),
@@ -124,7 +121,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Type Path",
             [],
             None,
-            "{ids: [id…], mode?: \"set\"|\"add\"|\"toggle\" (set by default)} select the type path of area type or type on a path, as Direct Selection does with a click on an area's frame or on an anchor of its frame or of a path type's path, and Group Selection with a click on an area's frame. While only type paths are selected, paint.setFill, paint.setStroke, paint.none, paint.swap, paint.default, paint.invert, paint.complement, paint.editGradient, paint.setGradientGeom, stroke.set, stroke.setAdvanced, stroke.widthProfile.set, stroke.weightUp, stroke.weightDown and appearance.setItem without ids or id paint the type paths (drawn behind the characters) instead of the characters, and paint.proxies shows their paint. add and toggle keep the type paths already selected; removing selected type paths keeps the remaining type paths in this mode, and selecting ordinary objects ends it. Attaching selected type to perspective ends type path mode and keeps the object selection. Point type, type in perspective, other objects and targets that are hidden, locked or outside the isolated object are errors that leave the selection unchanged → {count, ids} (resulting selection)",
+            "{ids: [id…], mode?: \"set\"|\"add\"|\"toggle\" (set by default)} select the type path of area type or type on a path, as Direct Selection does with a click on an area's frame or on an anchor of its frame or of a path type's path, and Group Selection with a click on an area's frame. While only type paths are selected, paint.setFill, paint.setStroke, paint.none, paint.swap, paint.default, paint.invert, paint.complement, paint.editGradient, paint.setGradientGeom, stroke.set, stroke.setAdvanced, stroke.widthProfile.set, stroke.weightUp, stroke.weightDown and appearance.setItem without ids or id paint the type paths (drawn behind the characters) instead of the characters, and paint.proxies shows their paint. add and toggle keep the type paths already selected, the selected ruler guides, the key guide while a type path stays selected, and the key object while it stays selected itself; with other objects selected they deselect those objects first; set starts a new selection. Removing selected type paths keeps the remaining type paths in this mode, and selecting ordinary objects ends it. Attaching selected type to perspective ends type path mode and keeps the object selection. Point type, type in perspective, other objects and targets that are hidden, locked or outside the isolated object are errors that leave the selection unchanged → {count, ids} (resulting selection)",
             has_doc,
             type_path
         ),
@@ -288,6 +285,9 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
+/// Marks the selection's size in the current document and turns on the snap to it. When the snap was off, the marks of
+/// the other open documents are cleared, so it does not come back in them. A selection without a usable size is an
+/// error that keeps the earlier marks and the preference.
 fn mark_size_reference(s: &mut Session, _: &Value) -> Result<Value> {
     const CMD: &str = "select.markSizeReference";
     let bounds = s.shown_box(&s.doc()?.selection.objects).ok_or_else(|| bad(CMD, "the selection has no bounds"))?;
@@ -295,8 +295,27 @@ fn mark_size_reference(s: &mut Session, _: &Value) -> Result<Value> {
     if !width.is_finite() || !height.is_finite() || (width <= 0.0 && height <= 0.0) {
         return Err(bad(CMD, "the selection has no usable dimensions"));
     }
+    if !s.prefs.snap_to_size_reference {
+        for st in &mut s.docs {
+            st.snap_size_reference = None;
+        }
+    }
     s.doc_mut()?.snap_size_reference = Some([width, height]);
-    Ok(json!({"width": width, "height": height}))
+    s.prefs.snap_to_size_reference = true;
+    let mut marked = json!({"width": width, "height": height});
+    if !s.prefs.allow_snapping {
+        marked["warning"] = json!("The size is marked. Resizing does not snap to it while Allow Snapping is off.");
+    }
+    Ok(marked)
+}
+
+/// Clears the current document's marked size, and turns the snap off unless another open document has a marked size.
+fn clear_size_reference(s: &mut Session, _: &Value) -> Result<Value> {
+    s.doc_mut()?.snap_size_reference = None;
+    if !s.docs.iter().any(DocState::has_size_reference) {
+        s.prefs.snap_to_size_reference = false;
+    }
+    ok()
 }
 
 /// The attributes Select Similar Objects (`select.similar`) selects by, in its menu's order, each
@@ -805,18 +824,10 @@ fn type_path(s: &mut Session, p: &Value) -> Result<Value> {
         s.select_recorded_objects(ids, new_art, true, p[CLEAR_MISSING_SELECTION] == true)?;
         return selection_result(s);
     }
-    s.select(|_, sel| {
-        let mut picked: Vec<NodeId> = if mode == "set" || !sel.is_type_paths() { vec![] } else { sel.objects.clone() };
-        for id in ids {
-            match picked.iter().position(|x| *x == id) {
-                Some(i) if mode == "toggle" => {
-                    picked.remove(i);
-                }
-                Some(_) => {}
-                None => picked.push(id),
-            }
-        }
-        sel.set_type_paths(picked);
+    s.select(|_, sel| match mode {
+        "add" => sel.add_type_paths(ids),
+        "toggle" => sel.toggle_type_paths(ids),
+        _ => sel.set_type_paths(ids),
     })?;
     selection_result(s)
 }
