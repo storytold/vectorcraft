@@ -77,6 +77,8 @@ pub const TEXT_EDIT_OUTSIDE_ONE_FRAME: &str =
 pub struct ViewInfo {
     pub zoom: f64,
     pub outline: bool,
+    /// View → Show Artboards: the canvas draws the artboard backgrounds.
+    pub show_artboards: bool,
     pub smart_guides: bool,
     /// View → Show Guides: the ruler guides show (and, unlocked, can be picked).
     pub guides: bool,
@@ -117,6 +119,7 @@ impl Default for ViewInfo {
         Self {
             zoom: 1.0,
             outline: false,
+            show_artboards: true,
             smart_guides: true,
             guides: true,
             hide_templates: false,
@@ -824,7 +827,11 @@ impl Session {
             zoom: view.zoom,
             isolation: st.isolation,
             paint: &self.paint,
+            new_art_basic: self.prefs.new_art_basic,
             outline: view.outline,
+            show_artboards: view.show_artboards,
+            show_transparency_grid: st.transparency_grid && st.doc.setup.background == vectorcraft_doc::Background::Transparent,
+            mask_view: st.shown_mask().is_some(),
             smart_guides,
             snap_size_reference: if allow_snapping && self.prefs.snap_to_size_reference && !view.pixel_preview {
                 st.snap_size_reference
@@ -871,7 +878,6 @@ impl Session {
             slices_locked: self.menu.slices_locked,
             auto_add_delete: !self.prefs.disable_auto_add_delete,
             select_new_art: self.prefs.select_newly_drawn_objects,
-            scissors_cut_width_profile: self.prefs.scissors_cut_width_profile,
             select_width_edited_paths: self.prefs.select_width_edited_paths,
             width_start_arrow: self.prefs.width_tool_start_arrow,
             selection_tolerance: self.prefs.selection_tolerance,
@@ -889,6 +895,7 @@ impl Session {
             double_click_isolate: self.prefs.double_click_to_isolate,
             double_click_adds_anchor: self.prefs.double_click_adds_anchor_points,
             paintbrush_click_dot: self.prefs.paintbrush_click_draws_dot,
+            corner_tool_last_radius: self.prefs.corner_tool_uses_last_radius,
             select_behind: self.prefs.ctrl_click_selects_behind,
             behind_armed: self.behind_armed(),
             highlight_anchors: self.prefs.highlight_anchors_on_hover,
@@ -944,6 +951,7 @@ impl Session {
             precise_cursors: view.precise,
             global_edit: st.global_edit.as_ref().map_or(&[], |g| g.members.as_slice()),
             interaction_doc: st.interaction.as_ref().map(|it| &*it.doc),
+            interaction_base: st.interaction.as_ref().map(|it| (&*it.selection, it.revision)),
         };
         let tool = if lender {
             let Some(tool) = &mut self.lender else { return R::default() };
@@ -1469,16 +1477,22 @@ impl Session {
         if !keep {
             acts.retain(|a| matches!(a, Action::Cancel | Action::Notify(_)));
         }
+        let released = keep && ev.kind == PointerKind::Up;
         let r = self.take_tool_panic().and_then(|()| {
             // A gesture may change options (Alt-drag sizes a Liquify brush): keep them.
-            if keep && ev.kind == PointerKind::Up {
+            if released {
                 self.keep_tool_settings();
             }
+            // So may the tool once it hears that its edit has run (the radius a Corner Tool drag left).
+            let notified = released && acts.iter().any(|a| matches!(a, Action::Notify(_)));
             let mut ui = kept_first;
             ui.extend(self.apply_actions(acts)?);
+            if notified {
+                self.keep_tool_settings();
+            }
             Ok(with_status(ui, settled))
         });
-        let kept = if keep && ev.kind == PointerKind::Up { self.keep_cut_off_drag() } else { Ok(vec![]) };
+        let kept = if released { self.keep_cut_off_drag() } else { Ok(vec![]) };
         let r = r.and_then(|mut ui| {
             ui.extend(kept?);
             Ok(ui)
@@ -2782,14 +2796,16 @@ impl Session {
 
     /// Before the press or double-click `ev`, give the tool the release that never came of the drag
     /// it has open, when it is a selection tool, which then takes `ev` on the moved art, or when it
-    /// does not see `ev` because Cmd lends another tool for it. Any other tool takes `ev` with its
-    /// drag open.
+    /// does not see `ev` because Cmd lends another tool for it. The Corner Tool gets it too with
+    /// General › Corner Tool Uses Last Corner Radius on, so that `ev` cuts with the radius that drag
+    /// left. Any other tool takes `ev` with its drag open.
     fn end_lost_drag(&mut self, ev: &PointerEvent, view: ViewInfo) -> Result<Vec<UiRequest>> {
         let presses = matches!(ev.kind, PointerKind::Down | PointerKind::DoubleClick | PointerKind::TripleClick);
         if !presses || self.open_press_drag().is_none() {
             return Ok(vec![]);
         }
-        if vectorcraft_tools::catalog::is_selection_tool(self.tool.id()) || self.press_lends_tool(ev, view) {
+        let leaves_radius = self.prefs.corner_tool_uses_last_radius && self.tool.id() == vectorcraft_tools::addons::corner_tool::ID;
+        if leaves_radius || vectorcraft_tools::catalog::is_selection_tool(self.tool.id()) || self.press_lends_tool(ev, view) {
             return self.release_lost_press(view);
         }
         Ok(vec![])

@@ -3,7 +3,7 @@ use super::*;
 const ZH: fn() -> Lang = || lang("zh-hant");
 
 /// The language with `code`.
-fn lang(code: &str) -> Lang {
+pub(crate) fn lang(code: &str) -> Lang {
     Lang::from_code(code).unwrap_or_else(|| panic!("{code} registered"))
 }
 
@@ -428,6 +428,49 @@ fn persian_is_offered_and_a_saved_preference_restores_it() {
     for tag in ["fa", "FA", "fa-IR", "fa_IR.UTF-8", "fa-AF"] {
         assert_eq!(shared().match_tag(tag), Some(fa), "{tag}");
     }
+}
+
+/// Lao is offered in the picker by its own name, on the web only with a Lao face to draw it, a saved
+/// `lo` preference restores it, and the system locale of Laos selects it.
+#[test]
+fn lao_is_offered_and_a_saved_preference_restores_it() {
+    let lo = lang("lo");
+    assert_eq!(lo.name(), "ພາສາລາວ");
+    assert!(Lang::for_picker().contains(&lo));
+    assert!(offered_codes(false, &[]).contains(&"lo"));
+    assert!(offered_codes(true, &[&["Laoo"]]).contains(&"lo") && !offered_codes(true, &[&["Thai"]]).contains(&"lo"));
+    let saved: vectorcraft_engine::Prefs = serde_json::from_value(serde_json::json!({ "interfaceLanguage": "lo" })).unwrap();
+    let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.session.prefs = saved;
+    assert_eq!(app.ui_language(), lo);
+    assert_eq!(tr(lo, "All Tools"), "ເຄື່ອງມືທັງໝົດ");
+    for tag in ["lo", "LO", "lo-LA", "lo_LA.UTF-8"] {
+        assert_eq!(shared().match_tag(tag), Some(lo), "{tag}");
+    }
+}
+
+/// Lao has one plural form: a message with a count shows the same text for one file and for several.
+#[test]
+fn lao_messages_with_a_count_use_one_form() {
+    let lo = lang("lo");
+    for n in [1, 3] {
+        let message = msg_n(n, "{n} linked file not found", "{n} linked files not found", &[]);
+        assert_eq!(shared().message(lo, &message), format!("ບໍ່ພົບໄຟລ໌ທີ່ເຊື່ອມໂຍງ {n} ໄຟລ໌"));
+    }
+}
+
+/// Lao labels that named another thing: Knife read as Scissors, Release Selection as Deselect, an
+/// artboard as a workspace, and the Help menu by a name the menu bar does not show.
+#[test]
+fn lao_labels_name_what_they_open() {
+    let lo = lang("lo");
+    assert_ne!(tr(lo, "Release Selection"), tr(lo, "Deselect"));
+    assert!(!tr(lo, "Scissors Tool").ends_with(tr(lo, "Knife")));
+    assert!(tr(lo, "Use Artboards").ends_with(tr(lo, "Artboard")));
+    assert!(tr(lo, "Layer Options").ends_with(tr(lo, "Layer")));
+    assert_eq!(tr(lo, "Help › Search Commands…"), format!("{} › {}", tr(lo, "Help"), tr(lo, "Search Commands…")));
+    let place = format!("{} › {}", tr(lo, "File"), tr(lo, "Place…"));
+    assert!(tr(lo, "File › Place… brings in an image, linked or embedded.").starts_with(&place));
 }
 
 /// A numbered built-in name shows its name before the number translated and the number as it
@@ -1199,6 +1242,7 @@ fn literal_spans(code: &str) -> Vec<(usize, usize)> {
 #[test]
 #[ignore = "translator tool: writes the files VECTORCRAFT_I18N_DUMP and VECTORCRAFT_I18N_DUMP_MESSAGES name"]
 fn dump_source_strings() {
+    // test-lint: allow env-gate-unset a translator starts this by hand and names the file to write
     if let Ok(path) = std::env::var("VECTORCRAFT_I18N_DUMP") {
         let mut all = crate::menus::menu_strings();
         all.extend(tl_literals());
@@ -1215,6 +1259,7 @@ fn dump_source_strings() {
         assert!(missing.is_empty(), "the dump lacks run-time choice names: {missing:?}");
         std::fs::write(path, text).expect("write dump");
     }
+    // test-lint: allow env-gate-unset a translator starts this by hand and names the file to write
     if let Ok(path) = std::env::var("VECTORCRAFT_I18N_DUMP_MESSAGES") {
         let text: String = reported_messages().iter().map(|m| format!("{m}\n")).collect();
         std::fs::write(path, text).expect("write dump");
@@ -1666,6 +1711,16 @@ fn untranslated_report_checks_the_profile_question_words() {
         "Assign profile:",
     ] {
         assert!(!gaps.contains(word), "Czech opening profile prompt leaves {word:?} untranslated");
+    }
+}
+
+/// The untranslated report lists the titles of the windows of a file being opened and a drawing
+/// being converted.
+#[test]
+fn untranslated_report_checks_the_names_of_background_jobs() {
+    let reported = reported_messages();
+    for title in ["Opening {name}", "Converting {name}"] {
+        assert!(reported.contains(title), "the report skips {title:?}");
     }
 }
 
@@ -2565,7 +2620,8 @@ const MESSAGE_MARKERS: &[&str] = &[".status(", "ui.status = ", "status = ", "Oth
 /// `.type_error(msg)`, `.throw(kind, msg)` and the XPath evaluator's `.error(msg)`, with the reasons
 /// it gives for a property it cannot define or assign (`.reject_bool(throw, key, why)` and
 /// `.reject(throw, key, why)`), and the interface's `unavailable(tool, reason)` (a tool's place that
-/// no toolbar can show, which Help puts in the status bar). A helper that starts with `.` is a method of any receiver; any other
+/// no toolbar can show, which Help puts in the status bar) and `let label = format!(…)`, the name of a job
+/// that the status bar and the progress window show with `…` after it (`opening.rs`, `io/save.rs`). A helper that starts with `.` is a method of any receiver; any other
 /// is a function, not a type's own function of the same name (`Grays::param(C, p)`).
 const ERROR_HELPERS: &[(&str, &str, usize)] = &[
     ("engine", "bad(", 1),
@@ -2589,6 +2645,7 @@ const ERROR_HELPERS: &[(&str, &str, usize)] = &[
     ("js", ".reject_bool(", 2),
     ("js", ".reject(", 2),
     ("ui-egui", "unavailable(", 1),
+    ("ui-egui", "let label = format!(", 0),
 ];
 
 /// Error variants whose first argument is a name, not a message: a command id
@@ -2600,9 +2657,10 @@ const NAME_VARIANTS: &[&str] = &["UnknownCommand", "Ps"];
 const LATER_MESSAGE_VARIANTS: &[(&str, usize)] = &[("Disabled", 1)];
 
 /// Messages that are signals, not text for people, the name of a plug-in export that an error
-/// message holds (`vc_manifest points outside memory`), and the steps of the path to a script
-/// result's part that an error message holds (`vc.run: the result{place} is too large for a script`).
-const NOT_MESSAGES: &[&str] = &["quit", "cancelled", "vc_manifest", "[{i}]{place}", ".{k}{place}"];
+/// message holds (`vc_manifest points outside memory`), the steps of the path to a script
+/// result's part that an error message holds (`vc.run: the result{place} is too large for a script`),
+/// and labels made of names alone (`panels/retype.rs`, `dialogs/plugin_archive.rs`).
+const NOT_MESSAGES: &[&str] = &["quit", "cancelled", "vc_manifest", "[{i}]{place}", ".{k}{place}", "{name}: {family}", "{file}{folder}"];
 
 /// Every status and error message literal in [`MESSAGE_CRATES`] and every tool's status
 /// ([`tool_statuses`]), test modules aside, as catalog templates: `{}` becomes `{_1}`, `{_2}` …
@@ -2800,9 +2858,9 @@ fn marked_source_messages(
                 let owner = code[..at].strip_suffix("::").map(|p| p.rsplit(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or(""));
                 !owner.is_some_and(|o| o.starts_with(|c: char| c.is_ascii_uppercase()))
             })
-            // `format!(` given as a helper, and an `error(` helper that is an `#[error(…)]` attribute, take a format string.
+            // A helper that ends in `format!(`, and an `error(` helper that is an `#[error(…)]` attribute, take a format string.
             .filter_map(move |(at, _)| {
-                skip_args(&code[at + call.len()..], before).map(|rest| (rest, call == "format!(" || code[..at].ends_with("#[")))
+                skip_args(&code[at + call.len()..], before).map(|rest| (rest, call.ends_with("format!(") || code[..at].ends_with("#[")))
             })
     });
     let mut out = vec![];
@@ -3429,6 +3487,105 @@ fn swedish_print_messages_keep_the_queue_name_and_translate_the_default() {
     let shown = message(swedish, &status);
     assert_ne!(shown, status);
     assert!(shown.contains(queue), "{shown}");
+}
+
+/// A print job's name, in progress or failed, is shown in Chinese with the document's title as it is, also a
+/// title that reads like a message. The other statuses that start with "Printing" keep their own translation:
+/// the job's template does not take their text for a title.
+#[test]
+fn chinese_print_statuses_keep_the_title_and_leave_no_english() {
+    let title = "not found";
+    for code in ["zh-hans", "zh-hant"] {
+        let zh = lang(code);
+        assert_ne!(message(zh, title), title, "{code}: the title reads like a translated message");
+        for status in [
+            format!("Printing {title}"),
+            format!("Printing {title}…"),
+            format!("Printing {title} failed: the background worker stopped"),
+            format!("Printing “{title}”: pick the printer in the browser's print dialog"),
+        ] {
+            let shown = message(zh, &status);
+            let around = shown.replacen(title, "", 1);
+            assert!(shown.contains(title) && !around.contains(|c: char| c.is_ascii_alphabetic()), "{code}: {shown}");
+        }
+        for status in [
+            "Printing from a script",
+            "Printing from a script…",
+            "Printing from a script failed: the background worker stopped",
+            "Printing from a script failed: the background worker stopped (1 of 3 print jobs were sent)",
+            "Printing from a script failed: Choose a printer before applying driver options.",
+            "Printing from scripts is not available here: the script's print jobs were not sent",
+        ] {
+            let shown = message(zh, status);
+            assert!(!shown.contains(|c: char| c.is_ascii_alphabetic()), "{code}: {shown}");
+        }
+        let no_printer = message(zh, "Printing to a printer is not available here: set jobOptions.file to print to a file");
+        let around = no_printer.replacen("jobOptions.file", "", 1);
+        assert!(no_printer.contains("jobOptions.file") && !around.contains(|c: char| c.is_ascii_alphabetic()), "{code}: {no_printer}");
+    }
+}
+
+/// The failure of a save, an export or a package shows the job's name and the error each in the interface
+/// language and keeps the file's name, also for an error that says "failed" itself or starts with a path.
+#[test]
+fn a_failed_job_translates_its_name_and_its_error() {
+    let file = "Cannot select my artwork.png";
+    for code in ["de", "zh-hans"] {
+        let lang = lang(code);
+        for job in ["Saving".to_string(), format!("Saving {file}"), format!("Exporting {file}"), format!("Packaging {file}")] {
+            for error in ["the background worker stopped", "PNG encoding failed: the palette image is malformed", "/art/logo.png: not a file"] {
+                let (name, reason) = (message(lang, &job), message(lang, error));
+                assert!(name != job && reason != error, "{code}: {job:?} and {error:?} have rows");
+                let shown = message(lang, &format!("{job} failed: {error}"));
+                assert!(shown.contains(&name) && shown.contains(&reason) && !shown.contains(" failed"), "{code}: {shown}");
+            }
+        }
+    }
+}
+
+/// A catalog without the row for a job's failure uses its row for any failure, or else the English one, and still
+/// translates the job's name and the error.
+#[test]
+fn a_failed_job_without_its_own_row_translates_its_parts() {
+    let rows = "@msg\tSaving {_1}\tSichern von {_1}\n@msg\tnot a file\tkeine Datei";
+    let any = "\n@msg\t{_1} failed: {e}\t{_1} ging schief: {e}";
+    for (more, want) in [("", "Sichern von a.png failed: keine Datei"), (any, "Sichern von a.png ging schief: keine Datei")] {
+        let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), format!("{rows}{more}"))], &["de"]);
+        assert!(problems.is_empty(), "{problems:?}");
+        let de = catalog.from_code("de").expect("German offered in the fixture");
+        assert_eq!(message_in(&catalog, de, "Saving a.png failed: not a file"), want);
+    }
+}
+
+/// A job in progress on a file whose own name holds " failed: " is not shown as failed, and the name stays whole.
+#[test]
+fn a_job_in_progress_keeps_a_name_that_reads_like_a_failure() {
+    let file = "Scan failed: not found";
+    for code in ["de", "zh-hans"] {
+        for job in [format!("Saving {file}"), format!("Exporting {file}"), format!("Printing {file}")] {
+            let name = in_language(lang(code), || msg_job(&job));
+            let line = message(lang(code), &format!("{job}…"));
+            for shown in [name, line] {
+                assert!(shown.contains(file), "{code}: {shown}");
+            }
+        }
+    }
+    // The browser's line for a print it was handed quotes the title.
+    let status = format!("Printing “{file}”: pick the printer in the browser's print dialog");
+    let shown = message(lang("zh-hans"), &status);
+    assert!(shown.contains(file) && !shown.contains("pick the printer"), "{shown}");
+}
+
+/// Private-use characters in the file name of a job in progress stay in it, with and without " failed: " beside them.
+#[test]
+fn a_job_in_progress_keeps_the_private_use_characters_of_a_name() {
+    for file in ["proof\u{F0000}.png", "proof\u{F0000} failed: \u{F0001}.png"] {
+        for code in ["en", "de", "zh-hans"] {
+            let job = format!("Exporting {file}");
+            let name = in_language(lang(code), || msg_job(&job));
+            assert!(name.contains(file) && name.contains("Exporting") == (code == "en"), "{code}: {name:?}");
+        }
+    }
 }
 
 #[test]
