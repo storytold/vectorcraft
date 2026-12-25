@@ -8276,6 +8276,44 @@ fn kinsoku_settings_come_back_on_each_paragraph() {
     assert_eq!(export_ai_editing(&lossy, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
 }
 
+#[test]
+fn type_keeps_fill_overprint_in_the_ai_editing_copy() {
+    use vectorcraft_doc::{TextObject, TextRun};
+
+    let mut doc = Document::new(300.0, 200.0);
+    let layer = doc.layers[0].id;
+    let plain = style(24.0, Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let overprint = vectorcraft_doc::CharStyle { overprint_fill: true, ..plain.clone() };
+    let mut text = TextObject::point((20.0, 60.0).into(), "", plain.clone());
+    text.runs = vec![TextRun::new("A", overprint), TextRun::new("B", plain)];
+    let node = text_node(&mut doc, text);
+    doc.insert(Some(layer), usize::MAX, node).unwrap();
+
+    // Reopen only the editing payload, both directly and from a PDF-compatible .ai.
+    let (editing, _) = private_data(&doc, &opts()).unwrap();
+    let pdf =
+        vectorcraft_pdf::export(&doc, &vectorcraft_pdf::PdfOptions { private_data: Some(editing), ..vectorcraft_pdf::PdfOptions::uncompressed() })
+            .unwrap();
+    let (wrapped, _) = crate::ai_alone(&vectorcraft_pdf::illustrator_data(&pdf, None).unwrap()).unwrap();
+    for (container, back) in [("standalone editing data", read_back(&doc)), ("PDF-compatible .ai", wrapped)] {
+        let mut nodes = vec![];
+        paths(&back.layers, &mut nodes);
+        let flags = nodes
+            .iter()
+            .find_map(|node| match &node.kind {
+                NodeKind::Text(text) => {
+                    Some(text.runs.iter().flat_map(|run| run.text.chars().map(|c| (c, run.style.overprint_fill))).collect::<Vec<_>>())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(flags, [('A', true), ('B', false)], "{container}");
+    }
+
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+}
+
 /// Type in spot inks (CMYK, RGB and Lab) and a global process color, as its fill and as its
 /// stroke, at full strength and at a tint: each color reads back linked to its swatch at its tint, with no warning, as key 5
 /// of the run's paint names an art style of one paint that holds the link. A link to a process
