@@ -859,7 +859,8 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
             without_geometry_effects(&mut art, n.id.0);
             Some(art)
         }
-        NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => None,
+        // An Intertwine group is no operand of its own.
+        NodeKind::Image(_) | NodeKind::SymbolInstance { .. } | NodeKind::Intertwine { .. } => None,
         _ if crate::needs_outline(n) && (vectorcraft_doc::live::is_live(n) || !fx.is_empty()) => {
             crate::reshape::as_art_with(None, doc, n, None, outline, nodes)
         }

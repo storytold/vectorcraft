@@ -3044,7 +3044,10 @@ Omitted options use the dialog defaults. Nonpositive resolutions are rejected wh
 Export As goes through `options` too: for PNG, JPEG and WebP `useArtboards: true` writes one file per artboard (all,
 or `range`), named `<file>-<artboard>.<ext>`, and returns `{path, files}` (a PDF keeps them as pages of one file; an
 SVG writes one file per artboard of a `range`); `useArtboards: false` exports the bounds of the visible art with what
-its effects and the brush art of its brushed strokes paint, the effects of groups, type and images included. An SVG
+its effects and the brush art of its brushed strokes paint, the effects of groups, type and images included. Type is
+measured by the outlines of its letters with the joins and caps of their strokes, and blank type adds nothing. Type
+keeps its layout box under an effect that paints by the size of that box: Rasterize, an SVG filter, Radial Blur, and
+an inverted Vector Halftone without Clip to Art. An SVG
 of a document without artboards and `clipboard.exportSvg` are sized the same way. An SVG sized by its art that
 keeps hidden art (`hiddenLayers: true`) is large enough for that art too, except the hidden members of compound shapes
 and Pathfinder effects, which the file does not hold. One written as SVG Tiny has no room for the shadows, glows, blurs
@@ -8041,7 +8044,12 @@ selected group or compound path the same way, so the anchors given leave the sel
 of a selected group. A path inside a live object such as an envelope, a blend, an Objects on Path group, or a Live Paint
 group leaves that object selected.
 With mode `replace`, `select.anchorsMany` selects exactly the listed anchors that exist on each listed, already selected path.
-It deselects a listed path if none of its listed anchors exist and leaves unselected paths alone.
+An item may also give `segments`, `[[subpath, segment]…]`: they are selected with their endpoints. A listed path is
+deselected if its item gives no segments and none of its listed anchors exist. Unselected paths are left alone. A segment
+the path does not have, or `segments` with another mode, is an error that changes nothing. With mode `add` or `subtract`,
+`select.magicWand` keeps
+the picked points and segments of the selected paths that do not match, and selects the matching objects it adds as whole
+objects.
 Every id must be a non-negative integer naming an existing object.
 A malformed or unknown id is an error naming that value; the entire selection is left unchanged.
 All four commands return `{count, ids}` for the resulting selection, in selection order.
@@ -8314,6 +8322,11 @@ clipping path draws, together with the clipping path's own fill and stroke. Hidd
 area, nor do objects, fills, or strokes at 0% opacity. Symbol instances, images, blends, envelopes and other live
 objects overlap by the bounds they are drawn in. The 3D effects of paths, type and groups, every raster effect,
 opacity masks and inline graphics in type do not change the areas.
+
+A geometry effect on an Intertwine group itself reshapes the objects and the parts drawn over others together, as it does
+in the plain group Object › Expand makes. The group's raster effects draw around all of that art, the copies of a
+Transform effect included. The overlap areas are found before the group's own effects, so `at` and `area`, and the
+Intertwine tool, take places on the objects as they are without them.
 
 `layer.move` and `node.move` add objects to an Intertwine group: an object placed inside the group or beside one of its
 members becomes a member, drawn in its row's order, with no arranged areas; the other members keep theirs. An object
@@ -9250,9 +9263,10 @@ already walks Image Trace. Short agent entry points:
 ```
 - The Symbols panel menu's Select All Unused: `symbol.unused` (a query) lists the symbols nothing places, in panel
   order, and the panel shows them selected; its Delete Symbol then deletes them all, asked once, in one undo step.
-  Instances in the art (opacity masks included), inline graphics of type, graphics on 3D objects and type paths, graph
-  designs, pattern tiles (with the tiles that pattern editing's Cancel puts back) and the art of the document's brushes count, and so do the instances in the art of a symbol that
-  is used; a symbol placed only inside an unused symbol is unused too.
+  Instances, inline graphics in type (`text.insertInline`), and graphics and Map Art maps on 3D effects (a type path's
+  included) count, in the art (opacity masks included), graph designs, pattern tiles (with the tiles that pattern
+  editing's Cancel puts back), the art of the document's brushes and the art of a symbol that is used. The graphics in
+  a graphic style's 3D effects count too. A symbol placed only inside an unused symbol is unused.
 - The Symbols panel menu's Sort by Name: `symbol.sortByName` (`{}`) puts the document's symbols in name order,
   ignoring case, as one undo step; symbols whose names differ only in case keep their order. `symbol.list` and the
   panel list the symbols in the new order, the current symbol stays current, and instances are
@@ -10726,10 +10740,10 @@ overprint such an image.
 ## Revolve (initial 3D effect)
 
 `effect.apply {effect: "threeD.revolve", params: {...}, ids?, item?}` applies a live Revolve to a path,
-compound path, type, clipping group, blend, envelope, repeat, symbol instance, or a group or layer of them. `effect.dialog` opens compact options with artboard rotation and light gizmos, `effect.setParams` edits it, and
+compound path, type, clipping group, blend, envelope, repeat, gradient mesh, Intertwine, symbol instance, or a group or layer of them. `effect.dialog` opens compact options with artboard rotation and light gizmos, `effect.setParams` edits it, and
 `effect.expandAppearance` bakes it into shaded vector faces. Native saves keep the editable source;
 SVG/PDF exports bake the same faces the canvas draws. Only one Revolve is supported per profile.
-Type sweeps as its glyph outlines and stays type. On a group or layer, every visible member sweeps about one axis on the chosen edge of the members' bounds together, in its own paint, and the members stay editable. A clipping group sweeps its art inside the clipping path, a blend its keys and steps, an envelope its bent art, a repeat its copies, and a symbol instance its symbol's art where the instance places it, alone or in a group ([three-d.md](three-d.md#clipping-groups-blends-and-symbol-instances)). An image, alone or in a group, is refused with "trace it first with Object › Image Trace › Make"; a group holding another object that can't be swept is refused, and so is type with no outlines or a group with no shape in it.
+Type sweeps as its glyph outlines and stays type. On a group or layer, every visible member sweeps about one axis on the chosen edge of the members' bounds together, in its own paint, and the members stay editable. A clipping group sweeps its art inside the clipping path, a blend its keys and steps, an envelope its bent art, a repeat its copies, a gradient mesh its flat-colored pieces (at most 4,096), an Intertwine its members and their raised parts, and a symbol instance its symbol's art where the instance places it, alone or in a group ([three-d.md](three-d.md#clipping-groups-blends-and-symbol-instances)). An image, alone or in a group, is refused with "trace it first with Object › Image Trace › Make"; a group holding another object that can't be swept is refused, and so is type with no outlines or a group with no shape in it.
 A surface takes at most 16,384 profile points and 163,840 faces, the members of a group together, counted after any geometry effects before the Revolve. A straight segment takes one point, a curve takes at least four, and each contour takes one. Each curved segment takes 16 samples; on a surface over those limits every curve takes as many as fit, down to 4, and the call is refused below that with "reduce Segments or simplify the profile". The call is also refused with "reduce Segments or simplify the gradient" when the faces' copies of the paint would take more than 256 MiB, counted together for the members of a group and for the fills and strokes of one object that carry a Revolve. To find the holes, mesh export cuts each sampled piece of a closed contour where it crosses another closed contour, adding a profile point at each cut, and tests the middle of each part against the closed contours whose bounds share its cell of a grid over the profile. It refuses the profile as too complex when its contours overlap so much that the search would take more than 16,000,000 steps, where each path element tested, each contour looked at and each contour placed in a grid cell counts one.
 
 Parameters: `angle` (degrees, 0..360, default 360), `offset` (points, 0..100000, default 0),
@@ -10993,8 +11007,12 @@ checked as that effect's. It is one undo step. Any other `threeDType` value, or 
 
 ## 3D graphics
 
-`threeD.addGraphic {name?, ids?|id?}` keeps the selected art as a new document symbol (default name `Graphic`, made
-unique) and leaves the art as it is: the 3D and Materials panel's Add as Single Graphic. It returns `{name}`. Several
+`threeD.addGraphic {name?, ids?|id?}` keeps the selected art as a new document symbol and leaves the art as it is: the
+3D and Materials panel's Add as Single Graphic. A given `name` is made unique among the symbols. Without one the name is
+`Graphic`, or the first `Graphic N` (`N` from 2) that no symbol has and nothing in the document still names after its
+symbol was deleted: 3D effects (a type path's included), instances and inline graphics in the art, in the art of
+symbols, patterns, graph designs, brushes and opacity masks, and graphic styles.
+It returns `{name}`; `symbol.delete` with that name deletes the graphic, as the panel's Delete Graphic does. Several
 objects are taken as `symbol.new` takes them, in stacking order and each once. An id that names no object, a
 `name` that is not a string or is empty, or any other key, is refused.
 
@@ -11072,7 +11090,7 @@ played-back entry without it acts as `false`. Any value but true or false is an 
 the other 3D types to a path or compound path, live like Revolve (the source stays editable; SVG/PDF exports and
 `effect.expandAppearance` use the same shaded faces). An object takes one 3D effect, Revolve included. On a group or
 layer the 3D effect goes on the group itself: `effect.apply` and `effect.setParams` refuse one on its fill or stroke.
-Every 3D type, `threeD.classicExtrude` and `threeD.revolve` included, also applies to a clipping group, a blend, an envelope, a repeat or a
+Every 3D type, `threeD.classicExtrude` and `threeD.revolve` included, also applies to a clipping group, a blend, an envelope, a repeat, a gradient mesh, an Intertwine or a
 symbol instance, alone or in a group, and builds from the art it shows, the same way for the canvas, exports and
 `assets.add3D` ([three-d.md](three-d.md#clipping-groups-blends-and-symbol-instances)); like a group, it takes the
 effect on the object itself, not on a fill or stroke. An image, alone or in a group, is refused with "trace it first
@@ -14328,9 +14346,8 @@ Splitting the isolated root path into sibling pieces ends that path’s isolatio
 `rotation` outside 0 to 360 and a stylus `wheel` outside 0 to 1 with an error such as
 `` `tiltX` must be from -90 to 90 ``, naming the key, and a point given as an array of more than seven numbers with
 `` `points[3]` must be an array of at most 7 entries ``, naming the point. `path.blob` and `path.eraseRegion` refuse a `size` outside 0.1 to 1000 pt with
-`` `size` must be from 0.1 to 1000 `` and a `sizeVariation` over 1000 pt with
-`` `sizeVariation` must be from 0 to 1000 ``, in every `sizeMode` and when it is left out. `path.blob` refuses a
-negative `sizeVariation` with the same message, and `path.eraseRegion` with "sizeVariation must be 0 or more". The
+`` `size` must be from 0.1 to 1000 `` and a `sizeVariation` outside 0 to 1000 pt with
+`` `sizeVariation` must be from 0 to 1000 ``, in every `sizeMode` and when it is left out. The
 document and the selection do not change and no undo step is recorded. An explicit null option is rejected; omit it to keep its default. A point given as `[x, y]`
 has no pen values. The pressure and tilt ranges are those of
 [Pointer Events](https://www.w3.org/TR/pointerevents3/); the rotation, wheel, size and size variation ranges are
@@ -14366,22 +14383,30 @@ out differently. Otherwise, or left out, the cut runs along the points as given.
 as its fit tolerance. These are VectorCraft's own rules. `fidelity` with `rect` is an error unless it is null.
 `tool.setOption {tool: "eraser"}` takes the same tip keys except `fidelity`, with `sizeVariation` from 0 to 1000.
 
-`path.blob` (the Blob Brush) takes `sizeMode` with `sizeVariation` (points, 0 to 1000), as the Size menu of Blob Brush
-Tool Options sets it: `"fixed"` (the default), `"pressure"` or `"stylusWheel"`. Pressure goes from the size less the
-variation where the pen presses lightest to the size plus it where the pen presses hardest. Stylus Wheel goes from the
-size less the variation at 0 to the size plus it at 1 of an airbrush pen's finger wheel, the seventh value of each
-point; a point without a wheel counts as 0.5, the size itself, and a stroke with no wheel reading, such as a mouse
-drag, paints at the size. With either mode the width is at least 0.1 pt, also where the size less the variation is
-smaller. Which way the wheel runs and the size itself without a reading are VectorCraft's own rules.
-With Pressure or Stylus Wheel, a stroke whose points all lie at one place paints one dab sized from its first point's
-reading, as a single point does.
-The command refuses another mode with an error that names `sizeMode`, and the document does not change. In the
-desktop app the Blob Brush's tip outline at the pointer takes the size the pen gives while it paints, and keeps the
-size when Size is set to Stylus Wheel during the drag, which the release then paints at. A drag that starts on Fixed
-also keeps the size when Size is set to Pressure. A drag that starts on Stylus Wheel records the pen pressure at each
-point, so when Size is set to Pressure the tip and the release follow that pressure from the start of the drag, if the
-pen pressed less than fully anywhere; otherwise they keep the size.
-`tool.setOption {tool: "blobBrush"}` takes `sizeMode` and `sizeVariation` too.
+`path.blob` (the Blob Brush) takes the same six keys with the same modes and ranges, as the variation menus of Blob
+Brush Tool Options set them. The Blob Brush has the options of a calligraphic brush ([Blob Brush
+tool](https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf#page=263)), whose
+Angle, Roundness and Size each vary at random or with the pen ([calligraphic brush
+options](https://web.archive.org/web/20241230205225/https://helpx.adobe.com/illustrator/using/brushes.html)). Each mode
+reads the pen as `path.eraseRegion` does, and the tip changes evenly from each point of the stroke to the next, except that
+a value on Bearing or Rotation jumps from one end of its range to the other where the pen passes 180°. Between two points a bearing or a rotation turns the shorter way round, and
+counter-clockwise when that is exactly half a turn. The roundness stays within 0 to 100%, and the size is at least 0.1 pt. A point without a wheel counts as 0.5, the value
+itself, and a stroke without the reading a mode follows, such as a mouse drag, paints at the value itself. Random draws
+one value for the stroke from its points, so the same points paint the same shape. These are VectorCraft's own rules.
+With a mode that follows the pen, a stroke whose points all lie at one place paints one dab with its first point's
+readings, as a single point does.
+The command refuses another mode with an error that names its key, and a variation outside its range, and the document
+does not change. In the
+desktop app the Blob Brush's tip outline at the pointer takes the angle, roundness and size the pen gives while it
+paints, and the outline of the area a drag covers goes, along each step, from the tip the pen's readings give at its
+start to the tip they give at its end. A Random value shows as the value itself there. When Size is
+set to another mode during the drag, the tip and the release follow the readings of the drag if it has recorded them
+from its start, and otherwise keep the size. A drag that starts with Angle, Roundness or Size on Tilt, Bearing,
+Rotation or Stylus Wheel and a Variation above 0 records all the pen's readings, and one that starts with a value on
+Pressure and a Variation above 0 records the pressure. Pressure is followed only when the pen pressed less than fully
+anywhere in the drag. The outlines and the release read the same rounded readings: tilt and rotation to 0.01°, pressure
+and the wheel to 0.001.
+`tool.setOption {tool: "blobBrush"}` takes the same six keys.
 In the desktop app, when a Blob Brush or Eraser stroke with a value on Pressure and a Variation above 0, or a
 Paintbrush stroke with a brush that varies with pressure (a Bristle brush always does), has full pressure at every
 point (a mouse, or a pen whose driver sends no pressure), the status bar says that no pen pressure arrived, so the
@@ -14409,7 +14434,7 @@ naming the key; the document does not change and no undo step is recorded: `t`, 
 in `path.convertAnchor`; `t` in `path.insertAnchor`; `fidelity` and the `within` of `redraw` in `path.freehand` (and in
 `brush.freehand`, which runs it); `size`, `sizeVariation`, `angle`, `angleVariation`, `roundness` and
 `roundnessVariation` in `path.eraseRegion`;
-`size`, `sizeVariation`, `angle`, `roundness` and `fidelity` in `path.blob`; `width` in `path.eraseSegments`;
+the same keys and `fidelity` in `path.blob`; `width` in `path.eraseSegments`;
 `radius`, `fidelity` and `smoothness` in `path.smoothRegion`; `tolerance` in `path.joinScrub`; `dx` and `dy` in `path.moveAnchors`;
 and `dx`, `dy`, `tol` and `radius` in `path.reshape`. An explicit null is refused; omit the key to keep its default. `path.convertAnchor` refuses
 an `x` without a `y`, or a `y` without an `x`, with "x and y must be given together". `path.freehand`,
@@ -16551,8 +16576,15 @@ a path with only some anchors or segments selected, or a length the scale search
 edges aligned to the pixel grid only take other lengths or a connector is joined to an object that is not selected.
 
 Window › Path Length shows the length in the document's unit. Committing a value scales the selection about the
-Transform panel's reference point. A refused value is reported in the status bar. The field is disabled, with the
-reason under it, while the selection has no length to set. The panel and the command are VectorCraft's own.
+Transform panel's reference point. A press on the canvas commits a typed value first. The selection tools, Free
+Transform, Magic Wand and Eyedropper then act on what the canvas showed under the pointer before the resize.
+When `object.setLength` scales a path whose points are all picked, it leaves the path selected as a whole object. When the
+selected paths together already have the length and `copy` is false, nothing is scaled and every path keeps its picked
+points. A press that adds to the selection or takes from it (a Shift-click,
+a Shift-marquee, Magic Wand with Shift or Alt) first picks the points and segments again on the paths that lost them,
+and so does a click that sets or cancels the key object or key anchor. After any other press, those paths are selected
+as whole objects or as the press selects them. A refused value is reported in the status bar. The field is disabled,
+with the reason under it, while the selection has no length to set. The panel and the command are VectorCraft's own.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.setLength","params":{"length":500,"origin":[100,100]}}}
@@ -18205,7 +18237,8 @@ of its art, as one clipped group. A PDF, `.ai` or `.ait` page read from `path` (
 `textAs: "outlines"`) is a placed document the same way, showing page `page` clipped to its `crop` box (or its
 art's bounds); with `link: false` it is placed as one clipped group. An EPS file, a PostScript file or a PostScript `.ai` read from `path` is a placed document
 too, showing the art `link: false` places (clipped to its bounding box, or its art's bounds with `crop: "bounding"`);
-with `link: false` or from `dataBase64` it is one group. A placed document's art and symbols draw, on the canvas and in
+with `link: false` or from `dataBase64` it is one group. The art's bounds of a placed file hold its type by its
+layout box. A placed document's art and symbols draw, on the canvas and in
 every output, without the template sublayers inside a layer, group, blend, envelope, repeat or Intertwine object with a
 fill, stroke or effect of its own; the art of an opacity mask is read on its own, also on a clipping path. The saved
 preview is the exception: the canvas can show it until the file is read again, and output draws it, with a warning, when

@@ -18,8 +18,8 @@ fn select(s: &mut Session, ids: &[NodeId]) {
     s.execute("select.set", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
 }
 
-/// A clipping group, a blend, a symbol instance, an envelope, a repeat and a Repeater, each made
-/// through its command.
+/// A clipping group, a blend, a symbol instance, an envelope, a repeat, a Repeater, a gradient mesh
+/// and an Intertwine, each made through its command.
 fn sources(s: &mut Session) -> Vec<(&'static str, NodeId)> {
     let art = rect(s, 20.0, 20.0, 60.0, 60.0);
     let clip = rect(s, 40.0, 10.0, 20.0, 80.0);
@@ -39,7 +39,18 @@ fn sources(s: &mut Session) -> Vec<(&'static str, NodeId)> {
     let boundary = rect(s, 300.0, 200.0, 70.0, 50.0);
     let art = rect(s, 310.0, 210.0, 20.0, 10.0);
     let repeater = id_of(&s.execute("object.repeater.make", &json!({"ids": [boundary.0, art.0], "boundary": boundary.0})).unwrap());
+    let mesh = rect(s, 20.0, 300.0, 60.0, 40.0);
+    select(s, &[mesh]);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 2})).unwrap();
+    assert!(matches!(s.doc().unwrap().doc.node(mesh).unwrap().kind, NodeKind::Mesh(_)));
+    let back = rect(s, 120.0, 300.0, 50.0, 40.0);
+    let front = rect(s, 150.0, 320.0, 50.0, 40.0);
+    select(s, &[back, front]);
+    let intertwine = id_of(&s.execute("object.intertwine.make", &json!({})).unwrap());
+    s.execute("object.intertwine.arrange", &json!({"at": [160, 330]})).unwrap();
     vec![
+        ("gradient mesh", mesh),
+        ("Intertwine", intertwine),
         ("clipping group", clipped),
         ("blend", blend),
         ("symbol instance", instance),

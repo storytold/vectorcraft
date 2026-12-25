@@ -45,7 +45,7 @@ pub use crate::blend::{
 
 mod blend_spec;
 mod envelope;
-pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry};
+pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry, envelope_drawn_bounds};
 mod expand;
 mod mesh;
 mod outline;
@@ -1485,6 +1485,23 @@ mod tests {
         assert!(tints.iter().any(|t| *t < 0.2) && tints.iter().any(|t| *t > 0.8), "{tints:?}");
         m.points.pop();
         assert!(m.pieces(8).is_empty(), "invalid meshes produce no pieces");
+    }
+
+    /// A limit that the pieces fit gives them all, and one below their number, or below the number
+    /// of patches, gives none.
+    #[test]
+    fn mesh_pieces_within_a_limit_are_all_of_them_or_none() {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut m = GradientMesh::for_path(&square, 1, 2, Color::rgb(1.0, 0.0, 0.0), MeshAppearance::Flat, 0.0).unwrap();
+        m.points[0].color = Color::rgb(0.0, 0.0, 1.0);
+        let all = m.pieces(8);
+        assert!(all.len() > 2, "one patch keeps its quads");
+        assert_eq!(m.pieces_within(8, all.len()), Some(all.clone()));
+        for most in [all.len() - 1, 2, 1, 0] {
+            assert_eq!(m.pieces_within(8, most), None, "{most}");
+        }
+        m.points.pop();
+        assert_eq!(m.pieces_within(8, 0), Some(vec![]), "a damaged mesh has no pieces");
     }
 
     #[test]
