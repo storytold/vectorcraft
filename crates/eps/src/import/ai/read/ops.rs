@@ -1440,6 +1440,18 @@ impl StylePaints<'_> {
         self.brushes.iter().zip(self.kept).find(|(d, kept)| **kept && d.name == name).map(|(d, _)| d)
     }
 
+    /// Is `n`, an object of a drawn look, a copy on `%_` lines, or a compound path of such copies only?
+    fn copied(&self, n: &Node) -> bool {
+        let copy = |id: NodeId| self.copies.is_some_and(|copies| copies.contains(&id));
+        copy(n.id) || matches!(&n.kind, NodeKind::Compound { children, .. } if children.iter().all(|c| copy(c.id)))
+    }
+
+    /// Does drawn look `look` draw `n`, an object in it (as [`draws_as_shown`] has them, a hidden look
+    /// with every object in it shown)?
+    fn drawn_in(&self, look: &Node, n: &Node) -> bool {
+        !self.copied(n) && (n.visible || !look.visible)
+    }
+
     /// Note that an object opens with style `st`, on the art of the Art brush its stroke has
     /// ([`super::super::brush::BrushArt::take`]).
     fn take_art(&self, st: Option<&crate::import::ai::style::ArtStyle>) {
@@ -1975,7 +1987,7 @@ fn whole_path(object: &Node) -> Option<(PathData, FillRule)> {
 /// the reader nests them; a live envelope's contents show already. A live blend shows its key objects
 /// whether they are hidden or not, so what each key of a hidden blend holds is looked into as if the
 /// key were hidden.
-pub(super) fn show_look_members(look: &mut Node, own: &HashMap<NodeId, bool>, joined: &HashSet<NodeId>) {
+pub(crate) fn show_look_members(look: &mut Node, own: &HashMap<NodeId, bool>, joined: &HashSet<NodeId>) {
     let hidden = |n: &Node| !n.visible || joined.contains(&n.id);
     if !hidden(look) || own.contains_key(&look.id) {
         return;
@@ -2022,15 +2034,8 @@ fn look_placements(
     use crate::import::ai::style::StyleItem;
     let none = HashSet::new();
     let copies = paints.copies.unwrap_or(&none);
-    // A copy on `%_` lines, or a compound path of such copies only.
-    let copied = |n: &Node| {
-        copies.contains(&n.id) || matches!(&n.kind, NodeKind::Compound { children, .. } if children.iter().all(|c| copies.contains(&c.id)))
-    };
-    // The objects the look draws (as `draws_as_shown` has them, a hidden look with every object in
-    // it shown).
-    let drawn = |n: &Node| !copied(n) && (n.visible || !look.visible);
     let (mut placed, mut moved) = (HashMap::new(), HashSet::new());
-    placed_paints(look, &mut placed, &mut moved, stacked, &drawn, 0);
+    placed_paints(look, &mut placed, &mut moved, stacked, &|n: &Node| paints.drawn_in(look, n), 0);
     // What the look only has on copies and hidden objects is placed as they have it, except under
     // Zig Zag and for a stack when the look draws something: only a fill the style turns off, which
     // a look doesn't draw, is then placed so.
@@ -2226,7 +2231,7 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     let puckers = st.effects.iter().any(|e| e.id == "distort.puckerBloat" && e.params["amount"].as_f64() != Some(0.0));
     if zig_zag || (!slot && puckers) {
         let read = if puckers { puckers_whole(object, &appearance) } else { !matches!(object.kind, NodeKind::Group { .. }) };
-        let compared = |n: &Node| puckers || (!copied(n) && (!as_look || drawn(n)));
+        let compared = |n: &Node| puckers || if as_look { paints.drawn_in(look, n) } else { !paints.copied(n) };
         if !read || !draws_look_outline(object, &appearance, look, &compared, puckers || as_look) {
             return None;
         }

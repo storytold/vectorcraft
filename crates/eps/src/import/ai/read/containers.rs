@@ -806,13 +806,15 @@ impl<'a> Reader<'a> {
             return None;
         }
         let painted = clip.first().is_some_and(|(_, n)| !n.appearance.items.is_empty());
+        // The mode the paths share a fill in counts only once they are read as one.
+        let mut shared = None;
         if painted && !one_fill(&clip) {
-            let shared = self.color_model.is_none().then(|| one_waiting_fill(&mut clip)).flatten()?;
+            let mode = self.color_model.is_none().then(|| one_waiting_fill(&mut clip)).flatten()?;
             if self.subreader_depth > 0 {
-                self.left_out_shared.add(shared);
+                self.left_out_shared.add(mode);
                 return None;
             }
-            self.clips_shared.add(shared);
+            shared = Some(mode);
         }
         let mut outlines = Vec::with_capacity(clip.len());
         for (_, n) in &clip {
@@ -856,6 +858,7 @@ impl<'a> Reader<'a> {
         let mut first = clips.next()?;
         let common = NodeKind::Path { path: area, rule: FillRule::NonZero, live: None, clipping: true, guide: false };
         if painted {
+            shared.into_iter().for_each(|mode| self.clips_shared.add(mode));
             let inner = std::iter::once(self.joined(common)).chain(rest.into_iter().map(|(_, n)| n)).map(Arc::new).collect();
             let group = self.joined(NodeKind::Group { children: inner, clip: true });
             if let NodeKind::Path { clipping, .. } = &mut first.kind {
@@ -2857,6 +2860,28 @@ mod tests {
             let fill = reader.fill_apart(&mut path).unwrap().unwrap();
             assert_ne!(fill.id, path.id);
             assert_eq!(reader.own_states.get(&fill.id).copied(), own);
+        }
+    }
+
+    /// Clipping paths that share a fill in one color mode need that mode only when they are read as one:
+    /// those with an unsupported shape among them don't, as they are read another way or refused.
+    #[test]
+    fn clips_that_are_not_read_as_one_need_no_color_mode() {
+        let path = |id, color| {
+            let mut n = Node::path(NodeId(id), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+            n.appearance.set_fill(Paint::solid(color));
+            n
+        };
+        for (what, unsupported) in [("plain paths", false), ("a guide among them", true)] {
+            let mut last = path(2, vectorcraft_color::Color::BLACK);
+            if let NodeKind::Path { guide, .. } = &mut last.kind {
+                *guide = unsupported;
+            }
+            let mut reader = Reader::new(&[]);
+            let read = reader.clip_intersection(vec![(0, path(1, UNSET_BLACK)), (1, last)], vec![]);
+            assert_eq!(read.is_some(), !unsupported, "{what}");
+            assert_eq!(reader.clips_shared.has(ColorMode::Rgb), !unsupported, "{what}");
+            assert!(!reader.clips_shared.has(ColorMode::Cmyk), "{what}");
         }
     }
 

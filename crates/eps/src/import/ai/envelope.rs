@@ -1553,13 +1553,12 @@ pub(super) fn copied_alike(live: &Node, drawn: &Node, copies: usize, weighed: Op
 /// Does the last copy that the Transform of `object`, an object of `doc`, makes show where an import
 /// compares the object with its drawn look ([`copied_alike`], which else keeps the look)? An object
 /// that paints nothing has no copy that must. It is drawn with its dash patterns as they are written,
-/// as the import draws it and as [`CopyChecks::after_written`] counts it.
+/// as the import draws it and as [`CopyChecks::after_written`] counts it, and what a hidden object
+/// holds shows as the import shows it ([`super::read::show_look_members`]).
 pub(crate) fn last_copy_shows(object: &Node, doc: &Document) -> bool {
     let mut live = object.clone();
     write_dashes(&mut live);
-    if !live.visible {
-        show_members(&mut live);
-    }
+    super::read::show_look_members(&mut live, &HashMap::new(), &std::collections::HashSet::new());
     (live.visible, live.opacity, live.blend) = (true, 1.0, BlendMode::Normal);
     if !paints(&without_transforms(&live), 0) {
         return true;

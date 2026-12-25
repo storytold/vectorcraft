@@ -3427,6 +3427,7 @@ mod tests {
                 para_style_names: vec![],
                 frames: vec![],
                 paints: HashMap::new(),
+                default_black: Color::BLACK,
                 kinsoku_sets: vec![],
                 mojikumi_sets: vec![],
                 scripts: Scripts::default(),
