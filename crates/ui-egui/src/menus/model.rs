@@ -8,7 +8,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use craft::keymap::{Binding, CommandDef, CommandRef, Keymap, ModalRule, Mods, Scope, TypingRule};
+use craft::keymap::{Binding, CommandDef, CommandKind, CommandRef, Keymap, ModalRule, Mods, Scope, TypingRule};
 use craft::menu::{Item, LayoutOptions, Menu, MenuBar, MenuRole, Node, Target, layout};
 use craft::tracked::Tracked;
 use craft::ui::list::ThumbAspect;
@@ -99,6 +99,12 @@ impl Menus {
     pub(crate) fn behind(&self) -> bool {
         self.behind
     }
+
+    /// Makes [`Self::behind`] answer `behind` until the next frame.
+    #[cfg(test)]
+    pub(crate) fn set_behind(&mut self, behind: bool) {
+        self.behind = behind;
+    }
 }
 
 /// What the Home screen remembers when it opens (`app.home`): the active document and the
@@ -109,9 +115,12 @@ pub(crate) fn home_key(app: &VectorcraftApp) -> (Option<u64>, usize) {
 
 /// Whether the Home screen is up: chosen with the Home button (`app.home`), or no document is open
 /// and Preferences › General › Show The Home Screen When No Documents Are Open is on (#394). Off,
-/// an app with no document shows an empty window, and the Home button still opens the screen.
+/// an app with no document shows an empty window, and the Home button still opens the screen. With
+/// the Application Frame off ([`crate::application_frame`]) only the Home button opens it, so that
+/// it does not cover the desktop.
 pub(crate) fn home_showing(app: &VectorcraftApp) -> bool {
-    app.ui.home == Some(home_key(app)) || (app.session.active().is_none() && app.session.prefs.show_home_screen)
+    app.ui.home == Some(home_key(app))
+        || (app.session.active().is_none() && app.session.prefs.show_home_screen && !crate::application_frame::see_through(app))
 }
 
 /// A label the layout writes itself, in the UI language: `{app}` is filled in before the lookup
@@ -134,10 +143,11 @@ pub(crate) fn translate_label(english: &'static str) -> String {
 /// which each of its previews changes, and changes as it ends. The hash stays the same as a tool's drag begins. An
 /// interaction that a dialog, a panel or the font menu begins changes the hash as it begins, since commands that check
 /// for an open interaction change state then and the menus stay open while it previews. The window's keymap, which the
-/// shown shortcuts are read from, is in the hash too.
+/// shown shortcuts are read from, is in the hash too, and whether the Type tool types, when an item can lose its
+/// shortcut to one of the tool's own commands.
 pub(crate) fn state_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     let mut h = DefaultHasher::new();
-    (rows_key(app, input), window_keymap(app).map(|k| Arc::as_ptr(&k).addr())).hash(&mut h);
+    (rows_key(app, input), window_keymap(app).map(|k| Arc::as_ptr(&k).addr()), crate::type_editing::keeps_own_keys(app)).hash(&mut h);
     h.finish()
 }
 
@@ -179,6 +189,7 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     let (prefs, v) = (&s.prefs, &app.ui.view);
     (prefs.font_preview, prefs.font_samples_on_white, prefs.font_names_in_english, crate::workspaces::current_name(&app.ui)).hash(&mut h);
     prefs.repeat_options_on_make.hash(&mut h);
+    crate::application_frame::menu_key(app).hash(&mut h);
     prefs.menu_toggle_checkmarks.hash(&mut h);
     (v.edges, v.templates, v.corner_widgets, v.shape_widgets, v.text_threads, v.hidden_chars, v.gradient_annotator).hash(&mut h);
     (v.live_paint_gaps, v.curvature_comb, v.artboards, v.rulers, v.video_rulers, v.bounding_box, v.guides, v.grid).hash(&mut h);
@@ -615,9 +626,10 @@ fn each_text_style(
     empty
 }
 
-/// Whether Keyboard Shortcuts records a chord: menu commands wait meanwhile.
+/// Whether Keyboard Shortcuts records a chord: menu commands wait meanwhile. A window stopped after an error does not
+/// show the dialog, which takes no chord then.
 pub(crate) fn recording_shortcut(app: &VectorcraftApp) -> bool {
-    app.shortcuts_dialog.as_ref().is_some_and(|d| d.state.is_recording())
+    !app.window_stopped() && app.shortcuts_dialog.as_ref().is_some_and(|d| d.state.is_recording())
 }
 
 /// The command input of the frame: the catalog, the states, the user's shortcuts with the hold
@@ -636,16 +648,23 @@ pub(crate) fn command_input(app: &VectorcraftApp) -> CommandInput {
     input.gate(CommandGate::new(gate_state(app), gate_open))
 }
 
-/// What the commands' gate reads: whether a file dialog is open or a shortcut is being recorded, and whether the app
-/// presents.
-fn gate_state(app: &VectorcraftApp) -> (bool, bool) {
-    (app.file_dialog_open() || recording_shortcut(app), app.ui.screen_mode == 3)
+/// What the commands' gate reads: whether a file dialog is open or a shortcut is being recorded, whether the app
+/// presents, and whether the window is stopped after an error.
+fn gate_state(app: &VectorcraftApp) -> (bool, bool, bool) {
+    (app.file_dialog_open() || recording_shortcut(app), app.ui.screen_mode == 3, app.window_stopped())
 }
 
-/// Whether `command` may run now: nothing while a file dialog is open or a shortcut is being recorded, and only
-/// Presentation Mode's own toggle while presenting.
-fn gate_open(&(blocked, presenting): &(bool, bool), command: &CommandRef) -> bool {
-    !blocked && (!presenting || command.id == "view.presentation")
+/// Whether `command` may run now: nothing while a file dialog is open or a shortcut is being recorded, only
+/// Presentation Mode's own toggle while presenting, and only what saves or closes while the window is stopped, as it
+/// shows neither the document nor what another command opens.
+fn gate_open(&(blocked, presenting, stopped): &(bool, bool, bool), command: &CommandRef) -> bool {
+    if blocked {
+        false
+    } else if stopped {
+        matches!(command.id.as_ref(), "file.save" | "file.saveAs" | "file.close" | "app.quit")
+    } else {
+        !presenting || command.id == "view.presentation"
+    }
 }
 
 /// [`gate_open`] for `command` in the app's state now.
@@ -792,9 +811,9 @@ fn row_refs(rows: &[TreeRow]) -> Arc<[RowRef]> {
 /// place ([`patch_bar`]), and the tree is built again when a row comes or goes. Returns whether the tree was built.
 fn rebuild(app: &mut VectorcraftApp, target: Target) -> bool {
     // A plug-in effect installed or removed, or back with other options, keeps its shortcut under what its item runs now.
-    let moved = crate::keymap::effect_keys_in(&app.shortcut_overrides, &crate::shortcut_editor::snapshot().effects);
-    if moved.iter().any(|(k, _)| app.shortcut_overrides.get(k).is_none()) {
-        app.shortcut_overrides = std::sync::Arc::new(moved);
+    let in_use = crate::keymap::overrides_in_use(&app.shortcut_overrides, &crate::shortcut_editor::snapshot().effects);
+    if in_use != *app.shortcut_overrides {
+        app.shortcut_overrides = std::sync::Arc::new(in_use);
     }
     // The Symbols panel menu's states read the selection's instances from the walk this keeps.
     crate::panels::symbols::cache_instances(app);
@@ -935,6 +954,13 @@ fn catalog_defs(inputs: &CatalogInputs) -> (Vec<CommandDef>, HashSet<String>) {
             }
         }))
         .collect();
+    // A menu item with a row of its own in Keyboard Shortcuts is a toggle when the menu shows a check mark for it.
+    let checked: HashSet<String> = inputs.refs.iter().filter(|(c, _, on)| *on && c.key_text() != c.id.as_str()).map(|(c, ..)| c.key()).collect();
+    for def in &mut defs {
+        if checked.contains(def.command.key_text().as_ref()) {
+            def.kind = CommandKind::Toggle;
+        }
+    }
     let mut known: HashSet<String> = defs.iter().map(|d| d.command.key()).collect();
     for (command, label, checkable) in inputs.refs.iter() {
         if known.contains(&command.key()) || known.contains(&command.id) {

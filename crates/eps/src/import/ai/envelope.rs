@@ -26,7 +26,7 @@
 //! of type whose own warp doesn't come out as drawn opens as a mesh envelope on that grid where that
 //! does. An envelope whose parts don't read, or that doesn't come out as drawn, keeps its drawn art.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::PathData;
@@ -37,9 +37,10 @@ use vectorcraft_doc::live::{
     envelope_content_boxes_with, envelope_margin_lengths, envelope_stroke_margin,
 };
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, ImageBlob, LayerColor, LineCap, Node, NodeId, NodeKind, PatternDef, StrokeLayer,
+    Appearance, AppearanceItem, Document, Effect, ImageBlob, LayerColor, LineCap, Node, NodeId, NodeKind, PatternDef, StrokeAlign, StrokeLayer,
 };
 
+use super::masked_type::{InMask, fits, objects_in_masks, replace_in_masks};
 use super::obj::Obj;
 use crate::import::native::compare::{MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE, compare_scale, differ, differ_in_colour, differ_on_black};
 
@@ -52,6 +53,11 @@ pub(crate) const DRAWN: &str = "an envelope VectorCraft couldn't read as a live 
 pub(crate) const TYPE_DRAWN: &str = "type in an envelope comes in as the envelope's drawn art, not as editable type";
 /// The note for warped type that keeps its drawn art, before how many.
 pub(crate) const WARPED_TYPE_DRAWN: &str = "warped text objects that came in as drawn art, not as editable type";
+
+/// The note, before how many, for warped type whose saved look can't take its place: in an opacity mask
+/// where the look would nest past the depth limit, or as a clipping path whose look draws more than the
+/// letters or holds more than painted paths.
+pub(crate) const WARPED_TYPE_KEPT: &str = "warped text objects that stay type because the art saved with them can't take their place";
 
 /// The note for an envelope that keeps its drawn art: [`TYPE_DRAWN`] for an envelope of type
 /// (`typed`), else [`DRAWN`].
@@ -661,39 +667,52 @@ const MIN_WIDTH_PIXELS: f64 = 2.0;
 
 /// The variable-width stroke of an object compared with its drawn look, or the stroke of type with
 /// dashes aligned to corners: the differences are weighed against the pixels where it shows, so the
-/// object's other paints, over it or under it, don't hide widths or dashes unlike the look's.
+/// object's other paints, over it or under it, don't hide widths or dashes unlike the look's. A group
+/// with drawn looks put back in it is weighed against those looks the same way
+/// (`read::member_looks`): then they are what `with` has and `without` doesn't paint, under the
+/// group's effects, and `least` is infinite.
 pub(super) struct WeighedStroke {
-    /// The object, shown, with its fills and strokes, this stroke without arrowheads and at half its
+    /// The object, shown, with its fills and strokes and only the effects of its own that reshape it,
+    /// so that the stroke is where they draw it, this stroke without arrowheads and at half its
     /// opacity, so that one too faint for its edges to be compared doesn't show.
-    with: Node,
-    /// The same without this stroke.
-    without: Node,
+    pub(super) with: Node,
+    /// The same with this stroke at no opacity.
+    pub(super) without: Node,
     /// The shortest length of the stroke that must show: its width where it is widest and, when its
     /// dashes are what is compared, its shortest dash and gap ([`shortest_dash`]).
-    least: f64,
+    pub(super) least: f64,
 }
 
 impl WeighedStroke {
-    /// Item `at` of `appearance`, a stroke, on `object` under the object effects `effects`, or
-    /// `None` when `least`, scaled as the Transforms of the stroke and of `appearance` scale it, would
-    /// not show even with nothing past the object in the comparison ([`Self::shows_at`]).
-    pub(super) fn new(object: &Node, appearance: &Appearance, at: usize, effects: Vec<Effect>, least: f64) -> Option<Self> {
+    /// Item `at` of `appearance`, a stroke, on `object`, or `None` when `least`, scaled as the
+    /// Transforms of the stroke and of `appearance` scale it, would not show even with nothing past
+    /// the object in the comparison ([`Self::shows_at`]).
+    pub(super) fn new(object: &Node, appearance: &Appearance, at: usize, least: f64) -> Option<Self> {
         let AppearanceItem::Stroke(stroke) = appearance.items.get(at)? else { return None };
         let least = least * strokes_scale(stroke.effects.iter().chain(&appearance.effects));
+        // Effects that reshape the object stay: one that makes it smaller leaves fewer pixels to weigh
+        // the differences against. A glow or shadow doesn't: its pixels aren't the stroke's. Without
+        // the raster effects, the Transform effects keep the reference points they have with them.
+        let mut pinned = object.clone();
+        pinned.appearance = appearance.clone().into();
+        vectorcraft_effects::pin_transforms(&mut pinned);
+        let effects: Vec<Effect> = pinned.appearance.effects.iter().filter(|e| vectorcraft_effects::is_geometry(&e.id)).cloned().collect();
         // Its arrowheads don't take its widths or dashes. At half its opacity, it shows only where
-        // the comparison also tells a pixel it half covers from one it leaves.
-        let painted = |shown: bool| {
+        // the comparison also tells a pixel it half covers from one it leaves. At none it is still
+        // there for an effect that outlines the object's stroke, which gives the other paints one
+        // shape with and without it.
+        let painted = |share: f32| {
             let mut appearance = Appearance { effects: effects.clone(), ..appearance.clone() };
             if let Some(AppearanceItem::Stroke(s)) = appearance.items.get_mut(at) {
-                (s.start_arrow, s.end_arrow, s.visible) = (None, None, shown);
-                s.opacity /= 2.0;
+                (s.start_arrow, s.end_arrow) = (None, None);
+                s.opacity *= share;
             }
             let mut node = object.clone();
             node.appearance = appearance.into();
             (node.visible, node.opacity, node.blend) = (true, 1.0, BlendMode::Normal);
             node
         };
-        let stroke = Self { with: painted(true), without: painted(false), least };
+        let stroke = Self { with: painted(0.5), without: painted(0.0), least };
         let scale = compare_scale(stroke.with.visual_bounds()?);
         stroke.shows_at(scale).then_some(stroke)
     }
@@ -737,8 +756,7 @@ fn dashed_stroke(text: &Node, appearance: &Appearance) -> Option<WeighedStroke> 
     });
     let (Some((at, s)), None) = (aligned.next(), aligned.next()) else { return None };
     let width = s.width * s.profile.as_ref().map_or(1.0, |p| p.widest());
-    let effects = appearance.effects.iter().filter(|e| vectorcraft_effects::is_geometry(&e.id)).cloned().collect();
-    WeighedStroke::new(text, appearance, at, effects, width.min(shortest_dash(s)))
+    WeighedStroke::new(text, appearance, at, width.min(shortest_dash(s)))
 }
 
 /// How much the Transforms among `effects`, in order, scale a stroke's width and dashes: the mean
@@ -909,7 +927,7 @@ type Retyped = Vec<(NodeId, NodeId)>;
 
 /// The text objects read with a Warp or with dashes aligned to corners and the envelopes of type,
 /// and what the import has left of the budgets for checks ([`drawn_alike`]). Type is laid out after
-/// the layers are read, so these wait for that ([`Self::settle`], [`Self::settle_dashed`],
+/// the layers are read, so these wait for that ([`Self::settle_with`], [`Self::settle_dashed`],
 /// [`Self::settle_envelopes`]).
 #[derive(Debug, Default)]
 pub struct WarpedType {
@@ -1218,44 +1236,105 @@ impl WarpedType {
     }
 
     /// Replace each warped text object of `doc` that doesn't draw as its saved look (or that the
-    /// budget has no check left for) with that look: `made` gives the text object a slot became. A
-    /// frame in `threaded` stays type, since the frames of a thread share one story. A replaced
-    /// object's box goes back into the comparisons with the page (out of `restyled`), and only what
-    /// `doc` shows counts against the share of the budget of each page it is on. Returns how many
-    /// were replaced.
-    pub(crate) fn settle(
+    /// budget has no check left for) with that look: `made` gives the text object a slot became, and
+    /// the object that is all the slot became, that text object or a group of its painted frame and
+    /// it. The look draws the frame too, so it is compared with the group and takes the group's
+    /// place, except where the text object in the group has an opacity mask of its own, which doesn't
+    /// mask the frame: there the look takes the place of the text object alone. The file writes the
+    /// opacity mask of what the look replaces on that and not on the look, so the two are compared
+    /// without it, and a look without a mask, on it or in it, takes it with the place. A text object in
+    /// `threaded` stays type, since the frames of a thread share one story. A replaced object's box
+    /// goes back into the comparisons with the page (out of `restyled`), and only what `doc` shows
+    /// counts against the share of the budget of each page it is on. Text objects in the art of
+    /// opacity masks are settled the same way, in the order they were read among the others and within
+    /// the same budget: those in the masks of `doc`'s layers, and those in the masks of the art kept
+    /// `aside`, which can take its place in `doc` again (each with how deep it would be). There a look
+    /// that would nest past the depth limit, which would take the whole mask out, doesn't take the
+    /// type's place, and nowhere does a look take the place of type
+    /// that clips its group where it would clip elsewhere than the letters or lose paint there: one
+    /// that draws more than the letters, as the type's frame ([`draws_letters_alone`]), or one that is
+    /// or holds anything but painted paths and compound paths in plain groups, as an image
+    /// ([`clips_as_painted`]). Returns how many were replaced, and how many stay type for one of those
+    /// reasons.
+    pub(crate) fn settle_with(
         self,
         doc: &mut Document,
-        made: impl Fn(NodeId) -> Option<NodeId>,
+        aside: &mut [(usize, &mut Node)],
+        made: impl Fn(NodeId) -> Option<(NodeId, NodeId)>,
         threaded: &BTreeSet<NodeId>,
         restyled: &mut Vec<Rect>,
-    ) -> usize {
+    ) -> (usize, usize) {
         let Self { looks, mut checks, mut spent, pages, .. } = self;
         let mut shown_ids = BTreeSet::new();
         doc.layers.iter().for_each(|l| collect_shown(l, &mut shown_ids));
-        let mut replaced = 0;
-        for WarpedLook { slot, mut look, left_out } in looks {
-            let Some(id) = made(slot).filter(|id| !threaded.contains(id)) else { continue };
-            let Some(text) = doc.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)) && warps(&n.appearance)).cloned() else { continue };
+        let looks: Vec<([NodeId; 2], WarpedLook)> = looks
+            .into_iter()
+            .filter_map(|w| made(w.slot).filter(|(text, _)| !threaded.contains(text)).map(|(text, whole)| ([text, whole], w)))
+            .map(|([text, whole], w)| {
+                let own_mask = text != whole && doc.node(text).is_some_and(|n| n.extras().mask.is_some());
+                ([text, if own_mask { text } else { whole }], w)
+            })
+            .collect();
+        // What isn't among the layers' objects is in masks.
+        let on_layers = doc.index_paths(looks.iter().map(|([_, id], _)| *id));
+        let elsewhere: HashSet<NodeId> = looks.iter().map(|([_, id], _)| *id).filter(|id| !on_layers.contains_key(id)).collect();
+        let mut masked = if elsewhere.is_empty() { HashMap::new() } else { objects_in_masks(&doc.layers, aside, &elsewhere) };
+        let mut looks_in_masks = HashMap::new();
+        let (mut replaced, mut kept) = (0, 0);
+        for ([text, id], WarpedLook { mut look, left_out, .. }) in looks {
+            let in_mask = elsewhere.contains(&id);
+            let found = if in_mask {
+                masked.remove(&id)
+            } else {
+                let clips = matches!(doc.position(id), Some((Some(p), 0, _)) if doc.node(p).is_some_and(Node::clips));
+                doc.node(id).map(|n| InMask { node: n.clone(), shown: shown_ids.contains(&id), depth: 0, clips })
+            };
+            let Some(InMask { node: whole, shown: shows, depth, clips }) = found else { continue };
+            let Some(text) = text_in(&whole, text).filter(|n| warps(&n.appearance)) else { continue };
+            // The look would clip its group elsewhere than the letters do, or lose paint there.
+            let clips_apart = clips && !(draws_letters_alone(text) && clips_as_painted(&look, 0));
+            let name = text.name.clone();
+            let mut look_masked = false;
+            look.walk(&mut |n| look_masked |= n.extras().mask.is_some());
+            let mask = whole.extras().mask.clone().filter(|_| !look_masked);
             let mut alike = false;
             if checks > 0 {
                 checks -= 1;
                 let layer = doc.alloc_id();
                 let shared = Shared { patterns: &doc.patterns, images: &doc.images };
-                let (mut shown, mut plain) = (text.clone(), look.clone());
+                let (mut shown, mut plain) = (whole.clone(), look.clone());
+                // The mask would be on either, so what it covers is compared too.
+                if mask.is_some() {
+                    shown.extras_mut().mask = None;
+                }
                 (shown.visible, shown.opacity) = (true, 1.0);
                 (plain.visible, plain.opacity) = (true, 1.0);
-                let on: &[Rect] = if shown_ids.contains(&id) { &pages } else { &[] };
+                let on: &[Rect] = if shows { &pages } else { &[] };
                 alike = warped_alike(&shown, &plain, None, layer, &shared, on, &mut spent);
             }
             if alike {
                 continue;
             }
-            (look.id, look.name, look.visible, look.locked) = (id, text.name.clone(), text.visible, text.locked);
-            if let Some(wrap) = text.extras().wrap {
+            if mask.is_some() {
+                look.extras_mut().mask = mask;
+            }
+            if clips_apart || in_mask && !fits(&look, depth) {
+                kept += 1;
+                continue;
+            }
+            // As the clipping path of its group, the look paints its fills and strokes as the type did.
+            if clips {
+                fills_and_strokes_apart(&mut look, &mut || doc.alloc_id());
+                look.extras_mut().clip_pieces = true;
+            }
+            (look.id, look.name, look.visible, look.locked) = (id, name, whole.visible, whole.locked);
+            if let Some(wrap) = whole.extras().wrap {
                 look.extras_mut().wrap = Some(wrap);
             }
-            if let Some(n) = doc.node_mut(id) {
+            if in_mask {
+                looks_in_masks.insert(id, look);
+                replaced += 1;
+            } else if let Some(n) = doc.node_mut(id) {
                 *n = look;
                 replaced += 1;
                 if let Some(at) = left_out.and_then(|b| restyled.iter().position(|r| *r == b)) {
@@ -1263,12 +1342,25 @@ impl WarpedType {
                 }
             }
         }
-        replaced
+        replace_in_masks(&mut doc.layers, aside, looks_in_masks);
+        (replaced, kept)
     }
 }
 
 #[cfg(test)]
 impl WarpedType {
+    /// [`Self::settle_with`] with no art kept aside and each slot all one text object: how many were
+    /// replaced.
+    pub(crate) fn settle(
+        self,
+        doc: &mut Document,
+        made: impl Fn(NodeId) -> Option<NodeId>,
+        threaded: &BTreeSet<NodeId>,
+        restyled: &mut Vec<Rect>,
+    ) -> usize {
+        self.settle_with(doc, &mut [], |slot| made(slot).map(|id| (id, id)), threaded, restyled).0
+    }
+
     /// The text objects of `looks` (slot and saved look) with no check left.
     pub(crate) fn unchecked(looks: Vec<(NodeId, Node)>) -> Self {
         Self { looks: looks.into_iter().map(|(slot, look)| WarpedLook { slot, look, left_out: None }).collect(), ..Default::default() }
@@ -1303,6 +1395,88 @@ fn collect_shown(n: &Node, out: &mut BTreeSet<NodeId>) {
     if n.visible {
         out.insert(n.id);
         n.children().into_iter().flatten().for_each(|c| collect_shown(c, out));
+    }
+}
+
+/// The text object `id` in `n`, itself included.
+fn text_in(n: &Node, id: NodeId) -> Option<&Node> {
+    if n.id == id {
+        return Some(n).filter(|n| matches!(n.kind, NodeKind::Text(_)));
+    }
+    n.children().into_iter().flatten().find_map(|c| text_in(c, id))
+}
+
+/// Does the look of `text` draw the region that `text` clips to and nothing beside it? Not where the type
+/// has a painted frame, nor where a fill or a stroke has an effect of its own: type that clips doesn't
+/// clip by the shapes those effects draw ([`vectorcraft_effects::clip_region_path`]). Nor where a stroke is
+/// one that saved art can draw as filled shapes round the letters: with a brush, a width profile, an
+/// alignment to the inside or outside, or dashes aligned to corners. Of the object's own effects only
+/// those that change its geometry reshape that region; others, as Crop Marks, draw art beside it, and
+/// Outline Stroke and Scribble draw its strokes as shapes round the letters too.
+fn draws_letters_alone(text: &Node) -> bool {
+    let shaped = |i: &AppearanceItem| match i {
+        AppearanceItem::Stroke(s) => {
+            s.brush.is_some() || s.profile.is_some() || s.align != StrokeAlign::Center || s.dash.as_ref().is_some_and(|d| d.align_corners)
+        }
+        AppearanceItem::Fill(_) => false,
+    };
+    let reshapes = |e: &Effect| vectorcraft_effects::is_geometry(&e.id) && !matches!(e.id.as_str(), "path.outlineStroke" | "stylize.scribble");
+    text.type_path_shape().is_none()
+        && text.appearance.items.iter().filter(|i| i.visible()).all(|i| !shaped(i) && i.effects().iter().all(|e| !e.visible))
+        && text.appearance.effects.iter().filter(|e| e.visible).all(reshapes)
+}
+
+/// Puts the fills and the strokes of each path in the groups of `n` on paths of their own, as the pieces
+/// of a clipping path are ([`vectorcraft_doc::NodeExtras::clip_pieces`]), the ones painted first below.
+/// Fills and strokes that paint nothing go. `new_id` gives an added path its id.
+fn fills_and_strokes_apart(n: &mut Node, new_id: &mut dyn FnMut() -> NodeId) {
+    let NodeKind::Group { children, .. } = &mut n.kind else { return };
+    for mut c in std::mem::take(children) {
+        let piece = Arc::make_mut(&mut c);
+        if matches!(piece.kind, NodeKind::Group { .. }) {
+            fills_and_strokes_apart(piece, new_id);
+            children.push(c);
+            continue;
+        }
+        keep_items(piece, |i| i.visible() && !i.paint().is_none());
+        let lower = piece.appearance.items.first().is_some_and(AppearanceItem::is_fill);
+        let mut upper = piece.clone();
+        keep_items(piece, |i| i.is_fill() == lower);
+        keep_items(&mut upper, |i| i.is_fill() != lower);
+        children.push(c);
+        if !upper.appearance.items.is_empty() {
+            upper.id = new_id();
+            for path in upper.children_mut().into_iter().flatten() {
+                Arc::make_mut(path).id = new_id();
+            }
+            children.push(Arc::new(upper));
+        }
+    }
+}
+
+/// Removes the fills and strokes of `n` that aren't to `keep`.
+fn keep_items(n: &mut Node, keep: impl Fn(&AppearanceItem) -> bool) {
+    for i in (0..n.appearance.items.len()).rev() {
+        if !keep(&n.appearance.items[i]) {
+            n.appearance.remove_item(i);
+        }
+    }
+}
+
+/// Does `n`, as a clipping path, clip where it paints and still paint its fills and strokes
+/// ([`Node::clip_shapes`], [`Node::clip_paint`])? Each shown object in it has to be a path or a compound
+/// path that paints, in groups that don't clip and have no fill or stroke of their own. An image clips by
+/// its whole box, a path that paints nothing adds its shape, and an image, a mesh or a clipped group
+/// paints nothing as a clipping path.
+fn clips_as_painted(n: &Node, depth: usize) -> bool {
+    match &n.kind {
+        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()),
+        NodeKind::Group { children, clip: false } => {
+            depth <= vectorcraft_doc::MAX_DEPTH
+                && n.appearance.items.is_empty()
+                && children.iter().filter(|c| c.visible).all(|c| clips_as_painted(c, depth + 1))
+        }
+        _ => false,
     }
 }
 
@@ -1733,6 +1907,31 @@ mod tests {
                 let text = type_node(1, CharStyle::default());
                 assert_eq!(dashed_stroke(&text, &appearance).is_some(), compared, "{on_stroke} {strokes}");
             }
+        }
+    }
+
+    /// A stroke with aligned dashes is weighed where the object draws it: a shadow 40 pt to the right
+    /// before a Transform to 50 % moves the reference point of the square (10..50) to (50, 30), and
+    /// it stays there without the shadow.
+    #[test]
+    fn dashes_are_weighed_about_the_reference_point_that_a_shadow_moves() {
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 4.0);
+        stroke.dash = Some(aligned(vec![8.0, 6.0]));
+        let mut appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
+        appearance.effects = vec![
+            effect("stylize.dropShadow", serde_json::json!({"x": 40, "y": 0, "blur": 0})),
+            effect("distort.transform", serde_json::json!({"scaleH": 50, "scaleV": 50})),
+        ];
+        let weighed = dashed_stroke(&square_node(1, None), &appearance).unwrap();
+        for n in [&weighed.with, &weighed.without] {
+            assert_eq!(n.appearance.effects.len(), 1, "the Transform alone");
+            let path = n.path_data().unwrap();
+            let ctx = vectorcraft_effects::GeomContext::of(n);
+            let (made, _) = vectorcraft_effects::apply_geometry_carrying(&n.appearance.effects, path, path.bounds().unwrap(), &ctx);
+            let (at, want) = (made.bounds().unwrap(), Rect::new(30.0, 20.0, 50.0, 40.0));
+            let off = [at.x0 - want.x0, at.y0 - want.y0, at.x1 - want.x1, at.y1 - want.y1];
+            assert!(off.iter().all(|d| d.abs() < 1e-6), "{at:?}, not {want:?}");
         }
     }
 

@@ -12,6 +12,7 @@ use craft_geom::{Affine, Anchor, AnchorKind, BezPath, PathData, Point, SubPath, 
 use craft_pathops as po;
 use craft_pathops::{Cap, Join};
 use serde_json::{Value, json};
+use vectorcraft_brush::Variation;
 use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::{Action, PenPose, Tool, ToolContext, drawn};
@@ -98,7 +99,7 @@ pub fn pressure_size(size: f64, variation: f64, pressure: f64) -> f64 {
 
 /// The status message when a stroke that varies with pressure could not follow the pen because it
 /// read full pressure at every point, as with a mouse or a pen whose driver sends no pressure.
-pub const NO_PEN_PRESSURE: &str = "No pen pressure arrived, so the stroke did not follow the pen's pressure. On Windows, pen pressure needs Windows Ink turned on in the tablet settings";
+pub const NO_PEN_PRESSURE: &str = "No pen pressure arrived, so the stroke did not follow the pen's pressure. On Windows, install the tablet maker's driver, or turn on Windows Ink in the tablet settings";
 
 /// Show [`NO_PEN_PRESSURE`] when a released stroke that varies with pressure read full pressure at
 /// every point (`Some(false)`). Clear it when any point
@@ -114,38 +115,76 @@ pub fn pressure_status(released_light: Option<bool>) -> Option<Action> {
 /// The narrowest a Blob Brush or Eraser stroke gets, in points (their Size field's minimum).
 pub const MIN_BRUSH_SIZE: f64 = 0.1;
 
-/// The modes the Blob Brush's Size takes (`sizeMode`). The Eraser's Size takes every
-/// [`vectorcraft_brush::Variation`].
-pub const BLOB_SIZE_MODES: [vectorcraft_brush::Variation; 3] =
-    [vectorcraft_brush::Variation::Fixed, vectorcraft_brush::Variation::Pressure, vectorcraft_brush::Variation::StylusWheel];
+/// The least half-length, in points, of the short axis of a Blob Brush tip that `path.blob` paints as
+/// the area between neighboring tips. A thinner sliver is below what uniting those areas resolves.
+pub const MIN_HALF_AXIS: f64 = 0.005;
 
-/// A pen's tilt as a lean on the page (each tilt's tangent) and its angle from upright in degrees,
-/// as Pointer Events' tiltX and tiltY convert to an altitude and an azimuth.
-fn pen_lean(tilt: [f32; 2]) -> ([f64; 2], f64) {
-    let [x, y] = tilt.map(|d| f64::from(d).to_radians().tan());
+/// A pen's tilt or rotation, in degrees, as a stroke sends it to its command: to a hundredth. The tip
+/// outlines read it so too ([`pen_controls`], [`pen_bearing`]). A bearing and a rotation make a value
+/// jump at 180°, where a hundredth decides between the two ends of its range.
+pub(crate) fn sent_degrees(v: f32) -> f64 {
+    (f64::from(v) * 100.0).round() / 100.0
+}
+
+/// A pen's pressure or wheel (0..1) as a stroke sends it to its command: to a thousandth. The tip
+/// outlines read it so too ([`pen_controls`]).
+pub(crate) fn sent_fraction(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+/// Does `path.blob` paint a stroke as the area between neighboring tips along it, each at least
+/// twice [`MIN_HALF_AXIS`] thick? `modes`: how the tip's angle, roundness and size vary, Fixed for
+/// Random and for what the pen gave no reading of anywhere along the stroke. It does when the
+/// `roundness` (percent), or the angle of a tip that is not round, follows the pen, and when the size
+/// follows the tilt, bearing or rotation. The drag's outlines read the same rule.
+pub fn blob_paints_between_tips([angle, roundness_mode, size]: [Variation; 3], roundness: f64) -> bool {
+    roundness_mode != Variation::Fixed
+        || (angle != Variation::Fixed && roundness < 100.0)
+        || !matches!(size, Variation::Fixed | Variation::Pressure | Variation::StylusWheel)
+}
+
+/// A pen's `tilt` (tiltX and tiltY in degrees) as a lean on the page (each tilt's tangent) and its
+/// angle from upright in degrees, as Pointer Events' tiltX and tiltY convert to an altitude and an
+/// azimuth.
+fn pen_lean(tilt: [f64; 2]) -> ([f64; 2], f64) {
+    let [x, y] = tilt.map(|d| d.to_radians().tan());
     ([x, y], x.hypot(y).atan().to_degrees())
 }
 
-/// Which way pose `q` leans, in degrees counter-clockwise on the page from leaning to the right,
-/// when it leans 1° or more from upright (`path.eraseRegion` keeps the bearing before a pen
-/// nearer upright than that).
-pub(crate) fn pen_bearing(q: PenPose) -> Option<f64> {
-    let ([x, y], from_upright) = pen_lean(q.tilt?);
-    (from_upright >= 1.0).then(|| (-y).atan2(x).to_degrees())
+/// How far a pen at `tilt` (tiltX and tiltY in degrees) leans from upright, in degrees.
+pub fn tilt_from_upright(tilt: [f64; 2]) -> f64 {
+    pen_lean(tilt).1
 }
 
-/// The 0..1 that each of the Eraser's variation modes Pressure, Tilt, Bearing, Rotation and Stylus
-/// Wheel reads, in that order, from a pen at `pressure` (0..1) held as `pose`, leaning toward
-/// `bearing` (degrees, from [`pen_bearing`]): 0 gives the value less its variation and 1 the value
-/// plus it, as `path.eraseRegion` reads a stroke's points. Tilt reads 1 upright and 0 lying flat;
+/// Which way a pen at `tilt` (tiltX and tiltY in degrees) leans, in degrees counter-clockwise on the
+/// page from leaning to the right (above −180 up to 180), when it leans 1° or more from upright. A
+/// pen nearer upright leans no way in particular: its bearing is the one before it.
+pub fn tilt_bearing(tilt: [f64; 2]) -> Option<f64> {
+    let ([x, y], from_upright) = pen_lean(tilt);
+    // Leaning straight left is 180°, also where `-y` is -0 and `atan2` gives -180°.
+    (from_upright >= 1.0).then(|| craft_geom::normalize_deg((-y).atan2(x).to_degrees()))
+}
+
+/// Which way pose `q` leans ([`tilt_bearing`]), with its tilt as a stroke sends it
+/// ([`sent_degrees`]).
+pub(crate) fn pen_bearing(q: PenPose) -> Option<f64> {
+    tilt_bearing(q.tilt?.map(sent_degrees))
+}
+
+/// The 0..1 that each of the Blob Brush's and the Eraser's variation modes Pressure, Tilt, Bearing,
+/// Rotation and Stylus Wheel reads, in that order, from a pen at `pressure` (0..1) held as `pose`,
+/// leaning toward `bearing` (degrees, from [`pen_bearing`]): 0 gives the value less its variation and
+/// 1 the value plus it, as `path.blob` and `path.eraseRegion` read a stroke's points. Tilt reads 1
+/// upright and 0 lying flat;
 /// Bearing and Rotation read ½ plus the angle over 360°, the rotation turned counter-clockwise;
 /// Stylus Wheel reads the pen's wheel (0..1). What the pen does not give reads ½, the value itself.
+/// Every reading is the rounded one a stroke sends ([`sent_fraction`], [`sent_degrees`]).
 pub(crate) fn pen_controls(pressure: f64, pose: Option<PenPose>, bearing: Option<f64>) -> [f64; 5] {
-    let tilt = pose.and_then(|q| q.tilt).map_or(0.5, |t| 1.0 - pen_lean(t).1 / 90.0);
-    let rotation = pose.and_then(|q| q.rotation).map_or(0.5, |r| 0.5 + craft_geom::normalize_deg(-f64::from(r)) / 360.0);
+    let tilt = pose.and_then(|q| q.tilt).map_or(0.5, |t| 1.0 - tilt_from_upright(t.map(sent_degrees)) / 90.0);
+    let rotation = pose.and_then(|q| q.rotation).map_or(0.5, |r| 0.5 + craft_geom::normalize_deg(-sent_degrees(r)) / 360.0);
     let bearing = bearing.map_or(0.5, |b| 0.5 + b / 360.0);
-    let wheel = pose.and_then(|q| q.wheel).map_or(0.5, f64::from);
-    [pressure, tilt, bearing, rotation, wheel].map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.5 })
+    let wheel = pose.and_then(|q| q.wheel).map_or(0.5, |w| sent_fraction(f64::from(w)));
+    [sent_fraction(pressure), tilt, bearing, rotation, wheel].map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.5 })
 }
 
 /// Create a drawing tool by id (None = not one of ours).

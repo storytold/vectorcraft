@@ -4,8 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use craft::platform::open::same_file;
-use craft_geom::Point;
 use serde_json::{Value, json};
+use vectorcraft_engine::cmd::fileio::{SaveMode, saves_library_graphic};
 use vectorcraft_engine::cmd::rasterfx::{png_export_render_options, with_png_export_warnings};
 use vectorcraft_engine::file_access::{self, AutomationRoots};
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
@@ -282,9 +282,7 @@ impl Headless {
                 if s(e, "space") == Some("screen") {
                     return Err("screen-space pointer events need the desktop app; use document coordinates".to_string());
                 }
-                let x = e.get("x").and_then(Value::as_f64).ok_or("pointer event needs numeric `x`")?;
-                let y = e.get("y").and_then(Value::as_f64).ok_or("pointer event needs numeric `y`")?;
-                Ok((e, kind, Point::new(x, y), mods, backquote))
+                Ok((e, kind, PointerEvent::json_position(e)?, mods, backquote))
             })
             .collect::<Result<Vec<_>, String>>()?;
         self.ensure_document();
@@ -474,10 +472,12 @@ impl Headless {
     }
 
     /// `app.save {path?, format?, options?}`: `document.save` (by default the document's own path and
-    /// format); remembers the path and clears the dirty flag.
+    /// format); remembers the path and clears the dirty flag. A document opened from a library graphic
+    /// is saved to the library without a path.
     pub fn save(&mut self, p: &Value) -> Result<Value, String> {
         let st = self.session.active().ok_or("no document")?;
-        if s(p, "path").is_none() && st.path.is_none() {
+        let needs_path = s(p, "path").is_none() && st.path.is_none();
+        if needs_path && !saves_library_graphic(&self.session, SaveMode::Save, p) {
             return Err("missing `path` (document was never saved)".into());
         }
         let roots = self.roots.clone();
