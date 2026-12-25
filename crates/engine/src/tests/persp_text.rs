@@ -1806,6 +1806,45 @@ fn an_instance_with_art_behind_the_viewer_still_moves_in_perspective() {
     s.execute("perspective.move", &json!({"ids": [repeat.0], "from": [500, 380], "to": [505, 380]})).unwrap();
 }
 
+/// The guides cut the triangle of a mask and place its patterned rectangle whole by the middle cell.
+/// The corners end where the two shapes overlap, not where their boxes do, which share the whole
+/// height of 10 pt.
+#[test]
+fn the_corners_of_a_sliced_instance_end_at_the_overlap_its_mask_clips_to() {
+    use craft_geom::{Affine, PathData, SubPath};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Node, PatternDef, Symbol, SymbolNineSlice};
+
+    let mut s = art_session();
+    let id = insert(&mut s, |d| {
+        let stamp = instance(d, "Art", Affine::IDENTITY);
+        d.patterns.push(PatternDef::new("Symbols", vec![Arc::new(stamp)]));
+        let triangle = SubPath::polyline(&[Point::ZERO, Point::new(40.0, 0.0), Point::new(40.0, 10.0)], true);
+        let triangle = Node::path(d.alloc_id(), PathData::single(triangle), vectorcraft_doc::Appearance::default_art());
+        let mut patterned = box_path(d, Rect::new(5.0, 0.0, 25.0, 10.0));
+        patterned.appearance.set_fill(vectorcraft_color::Paint::Pattern { pattern: "Symbols".into(), xf: Affine::IDENTITY });
+        let mut mask = Node::group(d.alloc_id(), vec![Arc::new(triangle), Arc::new(patterned)]);
+        mask.extras_mut().clip_intersect = true;
+        let content = box_path(d, Rect::new(0.0, 0.0, 40.0, 10.0));
+        let mut frame = content.clone();
+        frame.visible = false;
+        let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(content)], clip: true });
+        let art = Node::group(d.alloc_id(), vec![Arc::new(clipped), Arc::new(frame)]);
+        d.symbols.push(Symbol { dynamic: false, name: "Masked".into(), art: Arc::new(art) });
+        d.set_symbol_nine_slice("Masked", Some(SymbolNineSlice::default()));
+        instance(d, "Masked", Affine::scale_non_uniform(3.0, 1.0))
+    });
+    let doc = s.doc().unwrap().doc.clone();
+    for symbols in [doc.symbol_boxes(), doc.symbol_boxes().with_exact_geometry()] {
+        let [a, _, c, _] = doc.node(id).unwrap().drawn_corners(&symbols).unwrap();
+        // The rectangle is drawn from x -15 to 85, where the triangle is 6.25 pt high.
+        let (got, want) = (Rect::from_points(a, c), Rect::new(0.0, 0.0, 85.0, 6.25));
+        for (a, b) in [(got.x0, want.x0), (got.y0, want.y0), (got.x1, want.x1), (got.y1, want.y1)] {
+            assert!((a - b).abs() < 0.01, "{got:?}, not {want:?}");
+        }
+    }
+}
+
 /// An instance of a missing symbol, or of one whose art has no box, attaches as the 20 pt square it
 /// is measured by elsewhere, and art without a size attaches at the scale of the plane.
 #[test]
