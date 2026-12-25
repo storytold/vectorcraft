@@ -591,7 +591,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   go with the glyph's art; text and scripts are left out, as the table asks. Limit: CPAL palette variables; estimate
   unchanged.
 - **Done:** threading ports (#2572): every selected area type and type on a path shows an in port and an out port,
-  empty, with an arrow where it is threaded or with the red "+" of text that doesn't fit; with the Selection tool a
+  empty, with an arrow where it is threaded or with the red "+" of text that doesn't fit; with the Selection tool or a
+  Type tool ([create text threads](https://helpx.adobe.com/illustrator/desktop/design-with-text/add-manage-text/create-text-threads-between-objects.html)) a
   click on the out port of any of them loads the text to thread on, and a click on the in port threads a new or
   clicked frame before it, so the story starts there (`text.thread.add` `before`). A double-click on a port where the
   frame is threaded breaks the thread there, the story flowing into the frames before the break and the frames after it
