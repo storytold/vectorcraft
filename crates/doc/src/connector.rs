@@ -1,9 +1,14 @@
 //! A connector is a path with optional bindings to ports on other objects.
 
-use craft_geom::{Affine, BezPath, Homography, PathData, Point, Rect, Vec2};
+use craft_geom::{Affine, BezPath, Homography, ParamCurve, PathData, PathSeg, Point, Rect, Shape, Vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::{Document, LiveShape, Node, NodeId, NodeKind, SymbolBoxes};
+
+mod around;
+mod sides;
+
+pub use sides::CORNER_RADIUS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -13,10 +18,23 @@ pub enum Port {
     Bottom,
     Left,
     Center,
+    /// The whole object. The connector uses the side that faces its other end and changes side
+    /// when either end moves.
+    Auto,
+    /// A position on the object's outline: `t`, from 0 to 1, along its `segment`, counting the segments of
+    /// every subpath in order with the one that closes a subpath. The connector leaves squarely from the outline.
+    #[serde(rename_all = "camelCase")]
+    Outline {
+        segment: u32,
+        t: f64,
+    },
 }
 
 impl Port {
+    /// The fixed ports.
     pub const ALL: [Self; 5] = [Self::Top, Self::Right, Self::Bottom, Self::Left, Self::Center];
+    /// The ports an [`Port::Auto`] binding chooses from.
+    pub const SIDES: [Self; 4] = [Self::Right, Self::Bottom, Self::Left, Self::Top];
 
     fn direction(self) -> Vec2 {
         match self {
@@ -24,7 +42,7 @@ impl Port {
             Self::Right => Vec2::new(1.0, 0.0),
             Self::Bottom => Vec2::new(0.0, 1.0),
             Self::Left => Vec2::new(-1.0, 0.0),
-            Self::Center => Vec2::ZERO,
+            Self::Center | Self::Auto | Self::Outline { .. } => Vec2::ZERO,
         }
     }
 }
@@ -38,14 +56,19 @@ pub struct Binding {
 
 impl Binding {
     /// Return the position and outward direction in document coordinates. A port travels with
-    /// the shape's local side when the shape or symbol is turned or reflected.
+    /// the shape's local side when the shape or symbol is turned or reflected. An automatic port
+    /// reports the object's center here; [`attach`] picks its side from the connector's other end.
     pub fn resolve(self, doc: &Document, symbols: &SymbolBoxes) -> Option<(Point, Vec2)> {
-        PortFrame::new(doc, doc.node(self.object)?, symbols, false)?.resolve(self.port)
+        let node = doc.node(self.object)?;
+        let found = PortFrame::new(doc, node, symbols, false)?.attachment(node, self.port)?;
+        Some((found.at, found.direction))
     }
 
     /// Follow an existing link to envelope source art even outside Edit Contents.
     pub fn resolve_existing(self, doc: &Document, symbols: &SymbolBoxes) -> Option<(Point, Vec2)> {
-        PortFrame::new(doc, doc.node(self.object)?, symbols, true)?.resolve(self.port)
+        let node = doc.node(self.object)?;
+        let found = PortFrame::new(doc, node, symbols, true)?.attachment(node, self.port)?;
+        Some((found.at, found.direction))
     }
 
     /// Resolve the ports on one object, measuring its frame once.
@@ -125,7 +148,68 @@ impl PortFrame {
         Some(Self { geometry, xf, drawn_center: live.and_then(LiveShape::center), projection: node.projection() })
     }
 
+    /// The object's extent in document coordinates.
+    fn extent(self) -> Option<Rect> {
+        let corners = match self.geometry {
+            PortGeometry::Bounds(r) => {
+                [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)].map(|p| self.xf * p)
+            }
+            PortGeometry::FlattenedSegment { center, segment, .. } => {
+                let (a, b) = (center - segment / 2.0, center + segment / 2.0);
+                [a, b, a, b]
+            }
+            PortGeometry::LegacySegment(a, b) => [a, b, a, b],
+        };
+        let mut bounds: Option<Rect> = None;
+        for corner in corners {
+            let p = match self.projection {
+                Some(h) => h.apply(corner)?,
+                None => corner,
+            };
+            if !p.is_finite() {
+                return None;
+            }
+            bounds = Some(bounds.map_or_else(|| Rect::from_points(p, p), |r| r.union_pt(p)));
+        }
+        bounds
+    }
+
+    fn attachment(self, node: &Node, port: Port) -> Option<Attachment> {
+        let (at, direction) = match port {
+            Port::Outline { segment, t } => self.on_outline(node, segment, t)?,
+            _ => self.resolve(port)?,
+        };
+        Some(Attachment { at, direction })
+    }
+
+    /// The point `t` along a segment of the object's outline, and the direction squarely away from the object there.
+    fn on_outline(self, node: &Node, segment: u32, t: f64) -> Option<(Point, Vec2)> {
+        if !t.is_finite() {
+            return None;
+        }
+        let path = node.path_data()?.to_bezpath();
+        let piece = path.segments().nth(usize::try_from(segment).ok()?)?;
+        let t = t.clamp(0.0, 1.0);
+        let at = piece.eval(t);
+        let along = piece.eval((t + 1e-3).min(1.0)) - piece.eval((t - 1e-3).max(0.0));
+        let length = along.hypot();
+        let mut out = if length > 0.0 && length.is_finite() { Vec2::new(along.y, -along.x) / length } else { Vec2::ZERO };
+        // A closed outline has an inside to point away from. An open one points away from its middle.
+        let bounds = path.bounding_box();
+        let step = 1e-3 * (1.0 + bounds.width().max(bounds.height()));
+        let (ahead, behind) = (path.contains(at + out * step), path.contains(at - out * step));
+        if (ahead && !behind) || (ahead == behind && out.dot(at - bounds.center()) < 0.0) {
+            out = -out;
+        }
+        let Some(h) = self.projection else { return at.is_finite().then_some((at, out)) };
+        let projected = h.apply(at)?;
+        let turned = h.apply(at + out).map_or(Vec2::ZERO, |ahead| ahead - projected);
+        let length = turned.hypot();
+        projected.is_finite().then_some((projected, if length > 0.0 && length.is_finite() { turned / length } else { Vec2::ZERO }))
+    }
+
     fn resolve(self, port: Port) -> Option<(Point, Vec2)> {
+        let port = if port == Port::Auto { Port::Center } else { port };
         let Self { geometry, xf, drawn_center, projection } = self;
         let direction = port.direction();
         let flat_direction = transform_direction(xf, direction);
@@ -240,43 +324,474 @@ pub enum Route {
     #[default]
     Straight,
     Curved,
+    #[serde(alias = "orthogonal")]
     Elbow,
+    /// An [`Route::Elbow`] route with its corners rounded.
+    Rounded,
+}
+
+/// The most waypoints a connector keeps.
+pub const MAX_WAYPOINTS: usize = 64;
+
+/// The waypoints of `points` a route can pass through: the finite ones, up to [`MAX_WAYPOINTS`].
+pub fn usable_waypoints(mut points: Vec<Point>) -> Vec<Point> {
+    points.retain(|p| p.is_finite());
+    points.truncate(MAX_WAYPOINTS);
+    points
 }
 
 impl Route {
     pub fn path(self, a: Point, b: Point, a_dir: Vec2, b_dir: Vec2) -> PathData {
+        self.path_between(Attachment { at: a, direction: a_dir }, Attachment { at: b, direction: b_dir })
+    }
+
+    /// The path from `from` to `to`.
+    pub fn path_between(self, from: Attachment, to: Attachment) -> PathData {
+        self.path_through(from, to, &[], None)
+    }
+
+    /// The path from `from` to `to` through `waypoints` in order. `radius` rounds the corners of a
+    /// [`Route::Rounded`] route in place of the default.
+    pub fn path_through(self, from: Attachment, to: Attachment, waypoints: &[Point], radius: Option<f64>) -> PathData {
+        let spans = self.spans(from, to, waypoints);
         let mut path = BezPath::new();
-        path.move_to(a);
+        path.move_to(from.at);
+        if self == Self::Curved {
+            for el in spans.iter().flat_map(|span| span.elements().iter().skip(1)) {
+                path.push(*el);
+            }
+            return PathData::from_bezpath(&path);
+        }
+        let mut corners: Vec<Point> = vec![from.at];
+        corners.extend(spans.iter().flat_map(|span| span.elements().iter().skip(1)).filter_map(|el| el.end_point()));
+        if self == Self::Rounded || !waypoints.is_empty() {
+            corners.dedup();
+        }
+        if !waypoints.is_empty() && matches!(self, Self::Elbow | Self::Rounded) {
+            // An end that has moved past a waypoint would run out to it and straight back: the route turns where
+            // it meets its own next leg instead. The waypoint stays, for when the end moves back.
+            corners = around::without_spikes(corners);
+        }
+        let radius = if self == Self::Rounded { radius.filter(|r| r.is_finite()).unwrap_or(sides::CORNER_RADIUS).max(0.0) } else { 0.0 };
+        for (i, &corner) in corners.iter().enumerate().skip(1) {
+            let Some(&next) = corners.get(i + 1) else {
+                path.line_to(corner);
+                break;
+            };
+            let (before, after) = (corner - corners[i - 1], next - corner);
+            let straight = before.cross(after) == 0.0;
+            if straight && before.dot(after) > 0.0 && (radius > 0.0 || !waypoints.is_empty()) {
+                // A point on a straight run is no corner.
+                continue;
+            }
+            if radius == 0.0 || straight {
+                // A sharp corner, or one where the route doubles back, has no arc.
+                path.line_to(corner);
+                continue;
+            }
+            // Each corner takes at most half of the legs it joins, so neighbouring arcs never overlap.
+            let radius = radius.min(before.hypot() / 2.0).min(after.hypot() / 2.0);
+            if radius <= 0.0 || !radius.is_finite() {
+                path.line_to(corner);
+                continue;
+            }
+            let (into, out) = (before / before.hypot() * radius, after / after.hypot() * radius);
+            // The control points of a quarter circle.
+            let reach = 1.0 - 0.552_284_749_830_793_4;
+            path.line_to(corner - into);
+            path.curve_to(corner - into * reach, corner + out * reach, corner + out);
+        }
+        PathData::from_bezpath(&path)
+    }
+
+    /// The route in pieces, one from each end or waypoint to the next, before any corner is rounded. A waypoint
+    /// added to piece `i` goes at index `i` of the waypoints.
+    pub fn spans(self, from: Attachment, to: Attachment, waypoints: &[Point]) -> Vec<BezPath> {
+        let (a, b, a_dir, b_dir) = (from.at, to.at, from.direction, to.direction);
+        let waypoints = &waypoints[..waypoints.len().min(MAX_WAYPOINTS)];
+        let polyline = |points: &[Point]| {
+            let mut span = BezPath::new();
+            if let Some((first, rest)) = points.split_first() {
+                span.move_to(*first);
+                for p in rest {
+                    span.line_to(*p);
+                }
+            }
+            span
+        };
+        let stops: Vec<Point> = std::iter::once(a).chain(waypoints.iter().copied()).chain(std::iter::once(b)).collect();
         match self {
-            Self::Straight => path.line_to(b),
-            Self::Curved => {
+            Self::Straight => stops.windows(2).map(polyline).collect(),
+            Self::Curved if waypoints.is_empty() => {
                 let extent = a.distance(b) / 3.0;
                 let side = if b.x > a.x || (b.x == a.x && b.y >= a.y) { Vec2::new(1.0, 0.0) } else { Vec2::new(-1.0, 0.0) };
                 let a_dir = if a_dir == Vec2::ZERO { side } else { a_dir };
                 let b_dir = if b_dir == Vec2::ZERO { -side } else { b_dir };
-                path.curve_to(a + a_dir * extent, b + b_dir * extent, b);
+                let mut span = BezPath::new();
+                span.move_to(a);
+                span.curve_to(a + a_dir * extent, b + b_dir * extent, b);
+                vec![span]
             }
-            Self::Elbow => {
-                let a_vertical = a_dir.y.abs() > a_dir.x.abs();
-                let b_vertical = b_dir.y.abs() > b_dir.x.abs();
-                if a_vertical && b_vertical {
-                    let y = (a.y + b.y) / 2.0;
-                    path.line_to(Point::new(a.x, y));
-                    path.line_to(Point::new(b.x, y));
-                } else if a_vertical {
-                    path.line_to(Point::new(a.x, b.y));
-                } else if b_vertical {
-                    path.line_to(Point::new(b.x, a.y));
-                } else {
-                    let x = (a.x + b.x) / 2.0;
-                    path.line_to(Point::new(x, a.y));
-                    path.line_to(Point::new(x, b.y));
+            Self::Curved => {
+                // A smooth curve through every stop: at a waypoint it runs parallel to the line between its neighbours.
+                let last = stops.len() - 1;
+                let tangent = |i: usize| {
+                    if i == 0 {
+                        let leg = stops[1] - stops[0];
+                        if a_dir == Vec2::ZERO { leg } else { a_dir * leg.hypot() }
+                    } else if i == last {
+                        let leg = stops[last] - stops[last - 1];
+                        if b_dir == Vec2::ZERO { leg } else { -b_dir * leg.hypot() }
+                    } else {
+                        (stops[i + 1] - stops[i - 1]) / 2.0
+                    }
+                };
+                (0..last)
+                    .map(|i| {
+                        let mut span = BezPath::new();
+                        span.move_to(stops[i]);
+                        span.curve_to(stops[i] + tangent(i) / 3.0, stops[i + 1] - tangent(i + 1) / 3.0, stops[i + 1]);
+                        span
+                    })
+                    .collect()
+            }
+            Self::Elbow | Self::Rounded => {
+                // Each waypoint sets where one leg runs: the route turns once on its way to the waypoint and passes
+                // straight through it.
+                let mut spans = Vec::with_capacity(stops.len() - 1);
+                let (mut at, mut heading) = (a, a_dir);
+                // A leg that would run straight back along the one before it turns aside instead.
+                let back = |heading: Vec2, at: Point, corner: Point| (corner - at).dot(heading) < 0.0;
+                for &waypoint in waypoints {
+                    let across = Point::new(waypoint.x, at.y);
+                    let along = Point::new(at.x, waypoint.y);
+                    let vertical = heading.y.abs() > heading.x.abs();
+                    let mut corner = if vertical { along } else { across };
+                    if back(heading, at, corner) {
+                        corner = if vertical { across } else { along };
+                    }
+                    spans.push(polyline(&[at, corner, waypoint]));
+                    if waypoint != corner {
+                        heading = waypoint - corner;
+                    } else if corner != at {
+                        heading = corner - at;
+                    }
+                    at = waypoint;
                 }
-                path.line_to(b);
+                let mut rest = vec![at];
+                let corners = elbow_corners(at, b, heading, b_dir);
+                match corners.first() {
+                    Some(&first) if !waypoints.is_empty() && back(heading, at, first) => {
+                        rest.push(if heading.y.abs() > heading.x.abs() { Point::new(b.x, at.y) } else { Point::new(at.x, b.y) });
+                    }
+                    _ => rest.extend(corners),
+                }
+                rest.push(b);
+                spans.push(polyline(&rest));
+                spans
             }
         }
-        PathData::from_bezpath(&path)
     }
+
+    /// The middle of each piece of [`Route::spans`], where a new waypoint is offered.
+    pub fn span_middles(self, from: Attachment, to: Attachment, waypoints: &[Point]) -> Vec<Point> {
+        use craft_geom::kurbo::ParamCurveArclen;
+        self.spans(from, to, waypoints)
+            .iter()
+            .map(|span| {
+                let pieces: Vec<PathSeg> = span.segments().collect();
+                let lengths: Vec<f64> = pieces.iter().map(|piece| piece.arclen(1e-3)).collect();
+                let mut left = lengths.iter().sum::<f64>() / 2.0;
+                for (piece, length) in pieces.iter().zip(&lengths) {
+                    if left <= *length && *length > 0.0 {
+                        return piece.eval(piece.inv_arclen(left, 1e-3));
+                    }
+                    left -= length;
+                }
+                pieces.last().map_or(from.at, |piece| piece.eval(1.0))
+            })
+            .collect()
+    }
+}
+
+/// The corners of an elbow route between its two ends. Each end leaves along the axis its direction is nearest to.
+fn elbow_corners(a: Point, b: Point, a_dir: Vec2, b_dir: Vec2) -> Vec<Point> {
+    let a_vertical = a_dir.y.abs() > a_dir.x.abs();
+    let b_vertical = b_dir.y.abs() > b_dir.x.abs();
+    // Ends that face the same way are joined past both of them, not along the line they share.
+    let past = 2.0 * sides::LEAD;
+    if a_vertical && b_vertical {
+        let y = if a_dir.y * b_dir.y > 0.0 && a.x != b.x {
+            if a_dir.y > 0.0 { a.y.max(b.y) + past } else { a.y.min(b.y) - past }
+        } else {
+            (a.y + b.y) / 2.0
+        };
+        vec![Point::new(a.x, y), Point::new(b.x, y)]
+    } else if a_vertical {
+        vec![Point::new(a.x, b.y)]
+    } else if b_vertical {
+        vec![Point::new(b.x, a.y)]
+    } else {
+        let level = |v: Vec2| v.x != 0.0 && v.x.abs() >= v.y.abs();
+        let x = if level(a_dir) && level(b_dir) && a_dir.x * b_dir.x > 0.0 && a.y != b.y {
+            if a_dir.x > 0.0 { a.x.max(b.x) + past } else { a.x.min(b.x) - past }
+        } else {
+            (a.x + b.x) / 2.0
+        };
+        vec![Point::new(x, a.y), Point::new(x, b.y)]
+    }
+}
+
+/// Where one end of a connector meets its object.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Attachment {
+    pub at: Point,
+    /// Unit direction out of the object, or zero for a free end and for a center port.
+    pub direction: Vec2,
+}
+
+impl Attachment {
+    pub fn free(at: Point) -> Self {
+        Self { at, direction: Vec2::ZERO }
+    }
+}
+
+/// Resolve both ends of a connector together. Each end is its binding, if any, and the point it
+/// is at now. An end with no binding, or whose binding has no usable port, gives `None`. An
+/// automatic port takes the side that gives the shortest route with the fewest corners to the
+/// other end. `existing` follows links to envelope source art outside Edit Contents, as
+/// [`Binding::resolve_existing`] does.
+pub fn attach(doc: &Document, symbols: &SymbolBoxes, ends: [(Option<Binding>, Point); 2], existing: bool) -> [Option<Attachment>; 2] {
+    let choices = |(binding, _): (Option<Binding>, Point)| -> Vec<Attachment> {
+        let Some(binding) = binding else { return Vec::new() };
+        let Some(node) = doc.node(binding.object) else { return Vec::new() };
+        let Some(frame) = PortFrame::new(doc, node, symbols, existing) else { return Vec::new() };
+        if binding.port != Port::Auto {
+            return frame.attachment(node, binding.port).into_iter().collect();
+        }
+        let sides: Vec<_> =
+            Port::SIDES.into_iter().filter_map(|port| frame.attachment(node, port)).filter(|side| side.direction != Vec2::ZERO).collect();
+        if sides.is_empty() { frame.attachment(node, Port::Center).into_iter().collect() } else { sides }
+    };
+    let [first, second] = ends.map(choices);
+    let or_free = |found: &[Attachment], at: Point| if found.is_empty() { vec![Attachment::free(at)] } else { found.to_vec() };
+    let mut best: Option<(f64, Attachment, Attachment)> = None;
+    for a in or_free(&first, ends[0].1) {
+        for b in or_free(&second, ends[1].1) {
+            let cost = side_cost(a, b);
+            if best.is_none_or(|(least, ..)| cost < least) {
+                best = Some((cost, a, b));
+            }
+        }
+    }
+    let Some((_, a, b)) = best else { return [None, None] };
+    [(!first.is_empty()).then_some(a), (!second.is_empty()).then_some(b)]
+}
+
+/// The waypoints that take a new `route` from `from` to `to` around shapes: around the objects `ends` names,
+/// which it is attached to, and around the other objects in its way. None when the route is not an elbow, when
+/// the plain elbow already crosses nothing, and when there is no way around. The waypoints are found once, for a
+/// connector that is being drawn: a connector keeps them when its objects move, as it keeps any waypoints.
+pub fn waypoints_around(
+    doc: &Document,
+    symbols: &SymbolBoxes,
+    route: Route,
+    from: Attachment,
+    to: Attachment,
+    ends: [Option<NodeId>; 2],
+) -> Vec<Point> {
+    if !matches!(route, Route::Elbow | Route::Rounded) {
+        return Vec::new();
+    }
+    let (own, others) = in_the_way(doc, symbols, [from, to], ends);
+    around_these(from, to, own, &others)
+}
+
+/// The extents a route between `at` keeps clear of: of the objects `ends` names, which it is attached to, and of
+/// every other visible object a connector can attach to.
+fn in_the_way(doc: &Document, symbols: &SymbolBoxes, at: [Attachment; 2], ends: [Option<NodeId>; 2]) -> ([Option<Rect>; 2], Vec<Rect>) {
+    let bounds = |id: NodeId| doc.node(id).and_then(|node| target_bounds(doc, node, symbols));
+    // An end with no direction, such as a center, starts inside its object: there is no going around that one.
+    let own = [(ends[0], at[0]), (ends[1], at[1])].map(|(end, at)| end.filter(|_| at.direction != Vec2::ZERO).and_then(bounds));
+    // What is inside an object the route is attached to is part of that object.
+    let mut inside_an_end = std::collections::HashSet::new();
+    for end in ends.into_iter().flatten().filter_map(|id| doc.node(id)) {
+        end.walk(&mut |node| {
+            inside_an_end.insert(node.id);
+        });
+    }
+    let mut others = Vec::new();
+    doc.walk(|node| {
+        if node.children().is_none_or(|children| children.is_empty())
+            && doc.is_visible(node.id)
+            && !inside_an_end.contains(&node.id)
+            && let Some(r) = target_bounds(doc, node, symbols)
+            && r.width() > 0.0
+            && r.height() > 0.0
+        {
+            others.push(r);
+        }
+    });
+    (own, others)
+}
+
+/// The place of a text object that labels a connector: it stays at the same part of the route as the route
+/// changes. The text is an object of its own, so it is edited, styled and turned as any type is. Kept on the text.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Label {
+    pub connector: NodeId,
+    /// How far along the route the label is, as a fraction of the route's length.
+    pub at: f64,
+    /// From that point of the route to the center of the label.
+    pub offset: Vec2,
+    /// Where the center of the label was put last. A label whose center is elsewhere has been moved by hand, and
+    /// takes that place on the route.
+    pub placed: Point,
+}
+
+impl Label {
+    /// The label of `connector` with its center at `center`: at the part of `route` nearest to it.
+    pub fn on(connector: NodeId, route: &PathData, center: Point) -> Self {
+        let arc = craft_geom::ArcPath::new(route);
+        let at = arc.fraction_at(center).unwrap_or(0.5);
+        let (on_route, _) = arc.at(at * arc.len());
+        Self { connector, at, offset: center - on_route, placed: center }
+    }
+
+    /// Where the center of the label belongs on `route`.
+    pub fn center(&self, route: &PathData) -> Point {
+        let arc = craft_geom::ArcPath::new(route);
+        arc.at(self.at.clamp(0.0, 1.0) * arc.len()).0 + self.offset
+    }
+
+    /// The label as read from a file, or None for one with a number that is no place.
+    pub fn usable(self) -> Option<Self> {
+        (self.at.is_finite() && self.offset.is_finite() && self.placed.is_finite()).then_some(self)
+    }
+}
+
+/// The corners of the elbow from `from` to `to` through `waypoints`, both ends included.
+pub fn elbow_through(from: Attachment, to: Attachment, waypoints: &[Point]) -> Vec<Point> {
+    let path = Route::Elbow.path_through(from, to, waypoints, None).to_bezpath();
+    around::simplify(path.elements().iter().filter_map(|el| el.end_point()).collect())
+}
+
+fn around_these(from: Attachment, to: Attachment, own: [Option<Rect>; 2], others: &[Rect]) -> Vec<Point> {
+    let corners = |waypoints: &[Point]| elbow_through(from, to, waypoints);
+    let plain = corners(&[]);
+    if !own.iter().flatten().chain(others).any(|r| around::crosses(&plain, r)) {
+        return Vec::new();
+    }
+    let wanted = around::corners(from, to, own, others);
+    // A way around that crosses as much as the plain elbow is no better than it.
+    let crossed = |points: &[Point]| own.iter().flatten().chain(others).filter(|r| around::crosses(points, r)).count();
+    if wanted.len() < 3 || crossed(&wanted) >= crossed(&plain) {
+        return Vec::new();
+    }
+    // An elbow turns once on its way to a waypoint, so every other corner is enough where the legs fall that way.
+    let inner = &wanted[1..wanted.len() - 1];
+    let same = |got: &[Point]| got.len() == wanted.len() && got.iter().zip(&wanted).all(|(p, q)| p.distance(*q) <= 1e-6);
+    let every_other = |skip: usize| inner.iter().copied().skip(skip).step_by(2).collect::<Vec<_>>();
+    let waypoints = [every_other(1), every_other(0)].into_iter().find(|picked| same(&corners(picked))).unwrap_or_else(|| inner.to_vec());
+    if waypoints.len() > MAX_WAYPOINTS { Vec::new() } else { waypoints }
+}
+
+/// The waypoints of an elbow after one of its ends is attached somewhere else: `last` says which, and `ends`
+/// are the two ends as they now are, each with the object it is attached to. `corners` are the corners the route had between its ends, in order. Only the
+/// corners nearest the moved end are looked at again, one to three of them, more for a route with more corners: the
+/// rest stay. From the last corner kept, the route is found as for a connector that is being drawn, around the
+/// shapes in its way, and the corners looked at stay too unless the route without them is plainly simpler. Another
+/// route than an elbow keeps `corners` as they are.
+pub fn waypoints_reattached(
+    doc: &Document,
+    symbols: &SymbolBoxes,
+    route: Route,
+    ends: [(Attachment, Option<NodeId>); 2],
+    corners: &[Point],
+    last: bool,
+) -> Vec<Point> {
+    let ([from, to], ends) = (ends.map(|end| end.0), ends.map(|end| end.1));
+    let waypoints = corners;
+    if !matches!(route, Route::Elbow | Route::Rounded) || waypoints.is_empty() {
+        return waypoints.to_vec();
+    }
+    // Looked at from the end that stayed to the end that moved.
+    let (stays, moves, ids) = if last { (from, to, ends) } else { (to, from, [ends[1], ends[0]]) };
+    let kept: Vec<Point> = if last { waypoints.to_vec() } else { waypoints.iter().rev().copied().collect() };
+    let (own, others) = in_the_way(doc, symbols, [stays, moves], ids);
+    let cost = |corners: &[Point]| {
+        let length: f64 = corners.windows(2).map(|leg| leg[0].distance(leg[1])).sum();
+        let turns = corners.len().saturating_sub(2) as f64;
+        let back = corners.windows(3).filter(|w| (w[1] - w[0]).dot(w[2] - w[1]) < 0.0 && (w[1] - w[0]).cross(w[2] - w[1]).abs() < 1e-9).count();
+        let crossed = own.iter().flatten().chain(&others).filter(|r| around::crosses(corners, r)).count();
+        length + sides::BEND_COST * turns + 1e6 * (back + crossed) as f64
+    };
+    let mut best: Option<(f64, Vec<Point>)> = None;
+    let open = kept.len().div_ceil(2).min(3);
+    for keep in (kept.len() - open..=kept.len()).rev() {
+        let head = &kept[..keep];
+        let lead = match head {
+            [] => stays,
+            [only] => Attachment { at: *only, direction: *only - stays.at },
+            [.., before, at] => Attachment { at: *at, direction: *at - *before },
+        };
+        let own_here = if keep == 0 { own } else { [None, own[1]] };
+        let mut through = head.to_vec();
+        through.extend(around_these(lead, moves, own_here, &others));
+        let corners = elbow_through(stays, moves, &through);
+        let price = cost(&corners);
+        // A route that keeps more of the waypoints wins over a new one that saves less than a corner.
+        if best.as_ref().is_none_or(|(least, _)| price + sides::BEND_COST < *least) {
+            best = Some((price, corners));
+        }
+    }
+    let Some((_, corners)) = best else { return waypoints.to_vec() };
+    // A leg that overshoots the moved end and runs back to it is cut to where it turns.
+    let corners = around::without_spikes(corners);
+    let mut inner = corners[1..corners.len().max(2) - 1].to_vec();
+    if !last {
+        inner.reverse();
+    }
+    if inner.len() > MAX_WAYPOINTS { waypoints.to_vec() } else { inner }
+}
+
+/// The object's extent in document coordinates if a connector can attach to it.
+pub fn target_bounds(doc: &Document, node: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+    PortFrame::new(doc, node, symbols, false)?.extent()
+}
+
+/// An estimate of the route between two candidate sides: its length, a charge for each corner,
+/// and a larger charge for a side that faces away from the other end.
+fn side_cost(a: Attachment, b: Attachment) -> f64 {
+    use sides::{BEND_COST, Heading, LEAD};
+    let (ha, hb) = (Heading::of(a.direction), Heading::of(b.direction));
+    let out = |end: Attachment, heading: Option<Heading>| heading.map_or(end.at, |h| end.at + h.vec() * LEAD);
+    let (sa, sb) = (out(a, ha), out(b, hb));
+    let between = sb - sa;
+    let aligned = |h: Heading| if h.is_horizontal() { between.y.abs() <= 1e-9 } else { between.x.abs() <= 1e-9 };
+    let bends = match (ha, hb) {
+        (Some(ha), Some(hb)) if ha == hb.opposite() => {
+            if aligned(ha) {
+                0.0
+            } else {
+                2.0
+            }
+        }
+        (Some(ha), Some(hb)) if ha == hb => 2.0,
+        (Some(_), Some(_)) => 1.0,
+        (Some(h), None) | (None, Some(h)) => {
+            if aligned(h) {
+                0.0
+            } else {
+                1.0
+            }
+        }
+        (None, None) => 0.0,
+    };
+    let behind = |heading: Option<Heading>, toward: Vec2| heading.is_some_and(|h| h.vec().dot(toward) < 0.0);
+    let turned_away = f64::from(u8::from(behind(ha, between))) + f64::from(u8::from(behind(hb, -between)));
+    between.x.abs() + between.y.abs() + BEND_COST * bends + 4.0 * BEND_COST * turned_away
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -287,6 +802,9 @@ pub struct Connector {
     /// A copy that lost one link keeps its placed path until a port moves or an endpoint is edited.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_copied_route: bool,
+    /// The corner radius of a [`Route::Rounded`] route, in document units, in place of the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<f64>,
 }
 
 #[cfg(test)]
@@ -410,6 +928,7 @@ mod tests {
             start: Some(Binding { object: NodeId(999999), port: Port::Top }),
             end: Some(Binding { object: target.id, port: Port::Right }),
             keep_copied_route: false,
+            radius: None,
         });
         let group = Node::group(doc.alloc_id(), vec![Arc::new(target), Arc::new(wire)]);
         assert!(doc.reid(&group).children().unwrap()[1].extras().connector.is_none());
@@ -420,6 +939,217 @@ mod tests {
         assert_eq!(c.end.unwrap().object, ch[0].id);
         assert_ne!(ch[0].id, group.children().unwrap()[0].id);
         assert!(doc.connectors);
+    }
+
+    fn insert_box(doc: &mut Document, x: f64, y: f64) -> NodeId {
+        let xf = Affine::translate((x, y));
+        insert_live(doc, LiveShape::Rectangle { w: 100.0, h: 60.0, xf, radii: [0.0; 4], kinds: Default::default(), radii_relative: false })
+    }
+
+    #[test]
+    fn an_automatic_port_faces_the_other_end_and_changes_side_when_it_moves() {
+        let mut doc = Document::new(1000.0, 1000.0);
+        let (a, b) = (insert_box(&mut doc, 400.0, 400.0), insert_box(&mut doc, 700.0, 400.0));
+        let auto = |object| Some(Binding { object, port: Port::Auto });
+        let sides = |doc: &Document| {
+            let [from, to] = attach(doc, &doc.symbol_boxes(), [(auto(a), Point::ZERO), (auto(b), Point::ZERO)], true);
+            (from.unwrap().direction, to.unwrap().direction)
+        };
+        assert_eq!(sides(&doc), (Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0)), "side by side: right to left");
+        doc.node_mut(b).unwrap().transform(Affine::translate((-300.0, 300.0)), false);
+        assert_eq!(sides(&doc), (Vec2::new(0.0, 1.0), Vec2::new(0.0, -1.0)), "stacked: bottom to top");
+        doc.node_mut(b).unwrap().transform(Affine::translate((-300.0, -300.0)), false);
+        assert_eq!(sides(&doc), (Vec2::new(-1.0, 0.0), Vec2::new(1.0, 0.0)), "swapped: left to right");
+
+        // A free end pulls the side toward itself, and a fixed port stays where it is.
+        let [from, to] = attach(&doc, &doc.symbol_boxes(), [(auto(a), Point::ZERO), (None, Point::new(450.0, 100.0))], true);
+        assert_eq!((from.unwrap().direction, to), (Vec2::new(0.0, -1.0), None));
+        let fixed = Some(Binding { object: b, port: Port::Top });
+        let [from, to] = attach(&doc, &doc.symbol_boxes(), [(auto(a), Point::ZERO), (fixed, Point::ZERO)], true);
+        assert_eq!(to.unwrap().direction, Vec2::new(0.0, -1.0));
+        assert_eq!(from.unwrap().direction, Vec2::new(0.0, -1.0), "the route leaves upward to reach a top port beside it");
+        assert_eq!(auto(a).unwrap().resolve(&doc, &doc.symbol_boxes()), Some((Point::new(450.0, 430.0), Vec2::ZERO)));
+    }
+
+    #[test]
+    fn an_outline_port_stays_at_its_place_on_the_path_and_points_away_from_the_shape() {
+        let mut doc = Document::new(1000.0, 1000.0);
+        let object = insert_box(&mut doc, 400.0, 400.0);
+        let symbols = doc.symbol_boxes();
+        let center = Point::new(450.0, 430.0);
+        let segments = doc.node(object).unwrap().path_data().unwrap().to_bezpath().segments().count() as u32;
+        assert_eq!(segments, 4);
+        for segment in 0..segments {
+            for t in [0.1, 0.25, 0.8] {
+                let binding = Binding { object, port: Port::Outline { segment, t } };
+                let (at, out) = binding.resolve(&doc, &symbols).unwrap();
+                let on_edge =
+                    (at.x - 400.0).abs() < 1e-9 || (at.x - 500.0).abs() < 1e-9 || (at.y - 400.0).abs() < 1e-9 || (at.y - 460.0).abs() < 1e-9;
+                assert!(on_edge && (out.hypot() - 1.0).abs() < 1e-9, "{segment} {t}: {at:?} {out:?}");
+                assert!((at + out * 5.0).distance(center) > at.distance(center), "{segment} {t}: {out:?} points into the shape");
+                let saved = serde_json::to_value(binding).unwrap();
+                assert_eq!(serde_json::from_value::<Binding>(saved).unwrap(), binding);
+            }
+        }
+        let binding = Binding { object, port: Port::Outline { segment: 1, t: 0.25 } };
+        let before = binding.resolve(&doc, &symbols).unwrap().0;
+        let turn = Affine::rotate_about(0.5, center) * Affine::translate((30.0, -20.0));
+        doc.node_mut(object).unwrap().transform(turn, false);
+        let after = binding.resolve(&doc, &doc.symbol_boxes()).unwrap().0;
+        assert!(after.distance(turn * before) < 1e-9, "the port moves and turns with its shape");
+        for port in [Port::Outline { segment: 9, t: 0.5 }, Port::Outline { segment: 0, t: f64::NAN }] {
+            assert!(Binding { object, port }.resolve(&doc, &doc.symbol_boxes()).is_none(), "{port:?}");
+        }
+    }
+
+    #[test]
+    fn a_rounded_elbow_keeps_the_elbows_ends_and_replaces_each_corner_with_an_arc() {
+        let (a, b) = (Point::new(100.0, 100.0), Point::new(300.0, 220.0));
+        for (a_dir, b_dir) in [(Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0)), (Vec2::new(0.0, 1.0), Vec2::new(-1.0, 0.0)), (Vec2::ZERO, Vec2::ZERO)] {
+            let sharp: Vec<_> = Route::Elbow.path(a, b, a_dir, b_dir).subpaths[0].anchors.iter().map(|anchor| anchor.p).collect();
+            let round: Vec<_> = Route::Rounded.path(a, b, a_dir, b_dir).subpaths[0].anchors.iter().map(|anchor| anchor.p).collect();
+            assert_eq!((round[0], round[round.len() - 1]), (a, b), "rounding keeps both ends");
+            assert_eq!(round.len(), 2 * (sharp.len() - 2) + 2, "each corner becomes an arc between two points");
+            assert!(sharp[1..sharp.len() - 1].iter().all(|corner| round.iter().all(|p| p.distance(*corner) > 1.0)), "no sharp corner is left");
+        }
+        // Ends on one line have no corner to round, and a file that named the route by its earlier name still opens.
+        assert_eq!(Route::Rounded.path(a, Point::new(300.0, 100.0), Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0)).subpaths[0].anchors.len(), 2);
+        assert_eq!(serde_json::from_str::<Route>("\"orthogonal\"").unwrap(), Route::Elbow);
+        assert_eq!(serde_json::to_string(&Route::Rounded).unwrap(), "\"rounded\"");
+    }
+
+    #[test]
+    fn a_new_elbow_goes_around_a_shape_in_its_way_and_stays_plain_where_nothing_is() {
+        let mut doc = Document::new(1000.0, 1000.0);
+        let (a, b) = (insert_box(&mut doc, 100.0, 400.0), insert_box(&mut doc, 700.0, 400.0));
+        let auto = |object| Some(Binding { object, port: Port::Auto });
+        let around = |doc: &Document, route: Route| {
+            let symbols = doc.symbol_boxes();
+            let [from, to] = attach(doc, &symbols, [(auto(a), Point::ZERO), (auto(b), Point::ZERO)], true).map(Option::unwrap);
+            let waypoints = waypoints_around(doc, &symbols, route, from, to, [Some(a), Some(b)]);
+            let corners: Vec<Point> =
+                Route::Elbow.path_through(from, to, &waypoints, None).to_bezpath().elements().iter().filter_map(|el| el.end_point()).collect();
+            (waypoints, corners)
+        };
+        assert!(around(&doc, Route::Elbow).0.is_empty(), "nothing is in the way of the plain elbow");
+        let blocker = insert_box(&mut doc, 400.0, 400.0);
+        let symbols = doc.symbol_boxes();
+        let wall = target_bounds(&doc, doc.node(blocker).unwrap(), &symbols).unwrap();
+        let (waypoints, corners) = around(&doc, Route::Elbow);
+        assert!(!waypoints.is_empty() && !around::crosses(&corners, &wall), "{corners:?} passes around {wall:?}");
+        assert_eq!(around(&doc, Route::Rounded).0, waypoints, "a rounded elbow takes the same way");
+        assert!(around(&doc, Route::Straight).0.is_empty() && around(&doc, Route::Curved).0.is_empty(), "the other routes stay direct");
+        // Ends on the centers of their shapes go around the shape between them too.
+        let center = |object| Some(Binding { object, port: Port::Center });
+        let [from, to] = attach(&doc, &symbols, [(center(a), Point::ZERO), (center(b), Point::ZERO)], true).map(Option::unwrap);
+        let through = waypoints_around(&doc, &symbols, Route::Elbow, from, to, [Some(a), Some(b)]);
+        let corners: Vec<Point> =
+            Route::Elbow.path_through(from, to, &through, None).to_bezpath().elements().iter().filter_map(|el| el.end_point()).collect();
+        assert!(!through.is_empty() && !around::crosses(&corners, &wall), "{corners:?}");
+        // A hidden shape is not in the way.
+        doc.node_mut(blocker).unwrap().visible = false;
+        assert!(around(&doc, Route::Elbow).0.is_empty());
+    }
+
+    #[test]
+    fn an_elbow_between_ends_that_face_the_same_way_passes_beyond_both() {
+        let down = Vec2::new(0.0, 1.0);
+        let (a, b) = (Point::new(100.0, 200.0), Point::new(400.0, 180.0));
+        let corners: Vec<Point> = Route::Elbow.path(a, b, down, down).subpaths[0].anchors.iter().map(|anchor| anchor.p).collect();
+        assert_eq!(corners.len(), 4);
+        assert!(corners[1].y > a.y.max(b.y) && corners[1].y == corners[2].y, "the level leg is below both ends: {corners:?}");
+        let right = Vec2::new(1.0, 0.0);
+        let corners: Vec<Point> = Route::Elbow.path(a, b, right, right).subpaths[0].anchors.iter().map(|anchor| anchor.p).collect();
+        assert!(corners[1].x > a.x.max(b.x) && corners[1].x == corners[2].x, "the upright leg is right of both ends: {corners:?}");
+    }
+
+    #[test]
+    fn an_elbow_whose_end_has_moved_past_a_waypoint_does_not_run_out_to_it_and_back() {
+        let down = |x: f64| Attachment { at: Point::new(x, 100.0), direction: Vec2::new(0.0, 1.0) };
+        let to = Attachment { at: Point::new(500.0, 200.0), direction: Vec2::new(-1.0, 0.0) };
+        let waypoints = [Point::new(100.0, 300.0), Point::new(400.0, 300.0)];
+        let doubles_back =
+            |corners: &[Point]| corners.windows(3).any(|w| (w[1] - w[0]).cross(w[2] - w[1]).abs() < 1e-9 && (w[1] - w[0]).dot(w[2] - w[1]) < 0.0);
+        // Above its first waypoint the route comes straight down to it.
+        assert!(!doubles_back(&elbow_through(down(100.0), to, &waypoints)));
+        // Moved to the right of it, the route turns where it meets the leg to the next waypoint.
+        let moved = elbow_through(down(200.0), to, &waypoints);
+        assert!(!doubles_back(&moved), "{moved:?}");
+        assert!(moved.iter().all(|p| p.x >= 200.0 - 1e-9), "nothing left of the end: {moved:?}");
+        assert!(
+            moved.windows(2).any(|leg| leg[0].y == 300.0 && leg[1].y == 300.0 && leg[1].x >= 400.0),
+            "the leg through the next waypoint stays: {moved:?}"
+        );
+    }
+
+    #[test]
+    fn a_reattached_end_takes_a_new_way_for_the_corners_beside_it_and_keeps_the_rest() {
+        let mut doc = Document::new(1000.0, 1000.0);
+        let (a, b) = (insert_box(&mut doc, 100.0, 400.0), insert_box(&mut doc, 700.0, 400.0));
+        let symbols = doc.symbol_boxes();
+        let side = |object, port| Binding { object, port }.resolve(&doc, &symbols).map(|(at, direction)| Attachment { at, direction }).unwrap();
+        let (from, to) = (side(a, Port::Right), side(b, Port::Left));
+        // A long way round, below both boxes, with six corners.
+        let detour = [(300.0, 430.0), (300.0, 600.0), (450.0, 600.0), (450.0, 700.0), (600.0, 700.0), (600.0, 430.0)].map(Point::from);
+        let was = elbow_through(from, to, &detour);
+        assert_eq!(&was[1..was.len() - 1], detour, "each corner is a waypoint");
+        // The end moves to the top of its box. The corners beside it are found again; the ones by the start stay.
+        let top = side(b, Port::Top);
+        let now = waypoints_reattached(&doc, &symbols, Route::Elbow, [(from, Some(a)), (top, Some(b))], &detour, true);
+        assert_eq!(now[..2], detour[..2], "the corners far from the moved end stay: {now:?}");
+        let route = elbow_through(from, top, &now);
+        let wall = target_bounds(&doc, doc.node(b).unwrap(), &symbols).unwrap();
+        assert!(!around::crosses(&route, &wall), "the new end is reached from outside its box: {route:?}");
+        // The start moved instead: the corners by the end stay.
+        let from_top = side(a, Port::Top);
+        let now = waypoints_reattached(&doc, &symbols, Route::Elbow, [(from_top, Some(a)), (to, Some(b))], &detour, false);
+        assert_eq!(now[now.len() - 2..], detour[4..], "{now:?}");
+        // An end moved to where the last leg would overshoot it and run back leaves no such leg.
+        let bent = [Point::new(300.0, 430.0), Point::new(300.0, 600.0)];
+        let under = Attachment { at: Point::new(500.0, 600.0), direction: Vec2::new(-1.0, 0.0) };
+        let far = Attachment { at: Point::new(200.0, 600.0), direction: Vec2::new(1.0, 0.0) };
+        for end in [under, far] {
+            let now = waypoints_reattached(&doc, &symbols, Route::Elbow, [(from, Some(a)), (end, None)], &bent, true);
+            let route = elbow_through(from, end, &now);
+            let back = |w: &[Point]| (w[1] - w[0]).cross(w[2] - w[1]).abs() < 1e-9 && (w[1] - w[0]).dot(w[2] - w[1]) < 0.0;
+            assert!(!route.windows(3).any(back), "{route:?}");
+        }
+        // A straight route keeps what it has.
+        assert_eq!(waypoints_reattached(&doc, &symbols, Route::Straight, [(from, Some(a)), (top, Some(b))], &detour, true), detour);
+    }
+
+    #[test]
+    fn a_route_passes_through_its_waypoints_and_offers_a_new_one_on_each_piece() {
+        use craft_geom::kurbo::ParamCurveNearest;
+        let from = Attachment { at: Point::new(100.0, 100.0), direction: Vec2::new(1.0, 0.0) };
+        let to = Attachment { at: Point::new(300.0, 220.0), direction: Vec2::new(-1.0, 0.0) };
+        let waypoints = [Point::new(160.0, 40.0), Point::new(240.0, 300.0)];
+        for route in [Route::Straight, Route::Curved, Route::Elbow, Route::Rounded] {
+            let path = route.path_through(from, to, &waypoints, None).to_bezpath();
+            let near = |p: Point| path.segments().map(|piece| piece.nearest(p, 1e-6).distance_sq).fold(f64::INFINITY, f64::min).sqrt();
+            // A waypoint the route turns at is cut by less than the corner's radius when the corner is rounded.
+            let cut = if route == Route::Rounded { CORNER_RADIUS } else { 1e-6 };
+            assert!(waypoints.iter().all(|w| near(*w) < cut), "{route:?} passes through each waypoint");
+            // No leg runs straight back along the one before it.
+            let corners: Vec<Point> =
+                Route::Elbow.path_through(from, to, &waypoints, None).to_bezpath().elements().iter().filter_map(|el| el.end_point()).collect();
+            assert!(corners.windows(3).all(|w| (w[1] - w[0]).cross(w[2] - w[1]) != 0.0 || (w[1] - w[0]).dot(w[2] - w[1]) > 0.0), "{corners:?}");
+            let middles = route.span_middles(from, to, &waypoints);
+            assert_eq!(middles.len(), waypoints.len() + 1, "{route:?} has one piece more than it has waypoints");
+            // A rounded corner may cut the middle of a short piece by less than its radius.
+            assert!(middles.iter().all(|m| near(*m) < 8.0), "{route:?} offers each new waypoint on the route");
+            assert_eq!(route.path_through(from, to, &[], None), route.path_between(from, to));
+        }
+        // One waypoint of an elbow between two sides sets where the middle leg runs.
+        let moved: Vec<_> = Route::Elbow.path_through(from, to, &[Point::new(130.0, 180.0)], None).subpaths[0].anchors.iter().map(|a| a.p).collect();
+        assert_eq!(moved, [from.at, Point::new(130.0, 100.0), Point::new(130.0, 220.0), to.at]);
+        // A larger radius rounds more, and none leaves the elbow.
+        let wide = Route::Rounded.path_through(from, to, &[], Some(30.0)).to_bezpath();
+        let tight = Route::Rounded.path_through(from, to, &[], None).to_bezpath();
+        let corner = Point::new(200.0, 100.0);
+        let gap = |path: &BezPath| path.segments().map(|piece| piece.nearest(corner, 1e-6).distance_sq).fold(f64::INFINITY, f64::min);
+        assert!(gap(&wide) > gap(&tight));
+        assert_eq!(Route::Rounded.path_through(from, to, &[], Some(0.0)), Route::Elbow.path_between(from, to));
     }
 
     fn insert_live(doc: &mut Document, shape: LiveShape) -> NodeId {

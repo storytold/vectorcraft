@@ -859,6 +859,14 @@ impl Document {
                 node.extras_mut().connector = Some(connector);
                 found = true;
             }
+            // A label copied with its connector labels the copy.
+            if renamed.get(&source.id) == Some(&Some(node.id))
+                && let Some(mut label) = source.extras().connector_label
+                && let Some(connector) = renamed.get(&label.connector).copied().flatten()
+            {
+                label.connector = connector;
+                node.extras_mut().connector_label = Some(label);
+            }
             if let (Some(a), Some(b)) = (source.children(), node.children_mut()) {
                 for (source, copy) in a.iter().zip(b) {
                     found |= restore(source, Arc::make_mut(copy), renamed);
@@ -910,6 +918,8 @@ impl Document {
         // The copied curve keeps its appearance. A copied binding could point to an unrelated id.
         if let Some(e) = n.extras_if_any() {
             e.connector = None;
+            // A copy of a label is type like any other: its connector keeps the one label it has.
+            e.connector_label = None;
         }
         // A copy of a threaded frame is in no thread, so its first paragraph starts in it and its
         // layout caches are dropped. A caller that keeps the copy as an object fills them again.

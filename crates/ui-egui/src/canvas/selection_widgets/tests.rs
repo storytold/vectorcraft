@@ -719,3 +719,119 @@ fn review_shift_handles_keep_their_grab_offset_during_preview() {
         assert!(held.is_none());
     }
 }
+
+#[test]
+fn a_selected_smart_connector_shows_its_own_handles_in_place_of_the_box_and_a_handle_drag_is_one_undo_step() {
+    let mut app = app();
+    let left = app.run("shape.rectangle", json!({"x": 40, "y": 60, "width": 60, "height": 60})).unwrap()["id"].clone();
+    let right = app.run("shape.rectangle", json!({"x": 260, "y": 160, "width": 60, "height": 60})).unwrap()["id"].clone();
+    let ends = json!({"start": {"object": left, "port": "auto"}, "end": {"object": right, "port": "auto"}, "route": "elbow"});
+    let id = app.run("connector.create", ends).unwrap()["id"].clone();
+    assert!(crate::canvas::widgets::bounding_box(&mut app, "selection").is_none(), "a connector has no box to scale or turn");
+    let connectors = |app: &mut VectorcraftApp, drag: Option<&connector_edit::ConnectorDrag>| {
+        let (view, info) = (view(app), app.view_info());
+        app.session.with_tool_context(info, |cx| {
+            let mut layout = Layout::default();
+            layout.connectors(cx, &view, drag);
+            layout
+        })
+    };
+    let shown = connectors(&mut app, None);
+    let marks = shown.connector.clone().unwrap();
+    assert_eq!((marks.ends.len(), marks.waypoints.len()), (2, 0));
+    assert!(!marks.middles.is_empty(), "each leg long enough has a handle in its middle");
+    assert!(widgets(&shown, Widget::Connector) >= 3, "the ends, the middles and the line take a press");
+
+    // Dragging the middle of the leg on the start moves it across its length, which leaves a lead out of the start
+    // and so more legs; the press keeps its part while the route changes under it.
+    let (v, from) = (view(&app), marks.middles[0]);
+    let mut held = None;
+    advance(&mut app, &mut held, Widget::Connector, Gesture::Press(v.to_doc(from)), Mods::default());
+    advance(&mut app, &mut held, Widget::Connector, Gesture::Move(v.to_doc(from + Vec2::new(0.0, 30.0))), Mods::default());
+    let Some(Held { drag: Drag::Connector(drag), .. }) = held.as_ref() else { panic!("the middle takes the press") };
+    let during = connectors(&mut app, Some(drag));
+    assert_eq!(during.items.iter().map(|item| item.index).collect::<Vec<_>>(), [drag.key()], "only the held part is declared");
+    advance(&mut app, &mut held, Widget::Connector, Gesture::Release(v.to_doc(from + Vec2::new(0.0, 40.0))), Mods::default());
+    let waypoints = |app: &mut VectorcraftApp| app.run("connector.get", json!({"id": id})).unwrap()["waypoints"].as_array().unwrap().len();
+    assert!(waypoints(&mut app) > 0, "the moved leg is kept as waypoints");
+    let after = connectors(&mut app, None).connector.unwrap();
+    assert!(after.waypoints.is_empty() && after.middles.len() >= marks.middles.len(), "an elbow shows its legs' middles, not its waypoints");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(waypoints(&mut app), 0, "one undo takes the whole drag back");
+
+    // With another object selected too, the ordinary box is back.
+    app.run("select.set", json!({"ids": [id, left]})).unwrap();
+    assert!(connectors(&mut app, None).connector.is_none());
+    assert!(crate::canvas::widgets::bounding_box(&mut app, "selection").is_some());
+}
+
+/// The connector handles alone over the canvas view, with the keys run as the canvas runs them.
+fn connector_handles(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    let (view, info) = (view(app), app.view_info());
+    let layout = app.session.with_tool_context(info, |cx| {
+        let mut layout = Layout::default();
+        layout.connectors(cx, &view, None);
+        layout
+    });
+    let mut widgets = SelectionWidgets::new(layout);
+    widgets.refocus = app.ui.connector_refocus.take();
+    let out = widgets.show_at(ui, view.rect);
+    for (index, key) in out.keys {
+        handle_key(app, &view, index, key);
+    }
+}
+
+/// Each handle of a selected connector is a focus stop. On the focused handle the arrow keys move a waypoint and an
+/// end, Delete removes a waypoint, Enter makes a waypoint of a plus sign, and Tab goes on to the next handle.
+#[test]
+fn the_keys_move_the_focused_handle_of_a_connector_and_the_line_takes_the_next_route() {
+    use crate::tests::panel_harness::Panel;
+    use egui::{Key, Modifiers};
+    let mut app = app();
+    let left = app.run("shape.rectangle", json!({"x": 40, "y": 60, "width": 60, "height": 60})).unwrap()["id"].clone();
+    let right = app.run("shape.rectangle", json!({"x": 260, "y": 160, "width": 60, "height": 60})).unwrap()["id"].clone();
+    let ends = json!({"start": {"object": left, "port": "right"}, "end": {"object": right, "port": "left"}, "route": "straight"});
+    let id = app.run("connector.create", ends).unwrap()["id"].clone();
+    let node_id = vectorcraft_doc::NodeId(id.as_u64().unwrap());
+    app.run("connector.set", json!({"id": id, "waypoints": [[180.0, 30.0]]})).unwrap();
+    let mut panel = Panel::new(app, connector_handles);
+    let info = |panel: &Panel| panel.app().run("connector.get", json!({"id": id})).unwrap();
+    let waypoints = |panel: &Panel| info(panel)["waypoints"].as_array().unwrap().clone();
+    let undo = |panel: &Panel| panel.app().session.active().unwrap().history.undo.len();
+
+    panel.focus("Smart Connector Waypoint 1");
+    assert!(panel.focused("Smart Connector Waypoint 1"));
+    let (before, steps) = (waypoints(&panel)[0].clone(), undo(&panel));
+    panel.key(Key::ArrowRight, Modifiers::NONE);
+    let moved = waypoints(&panel)[0].clone();
+    assert!(moved[0].as_f64() > before[0].as_f64() && moved[1] == before[1], "the arrow moves the waypoint: {before} to {moved}");
+    assert_eq!(undo(&panel), steps + 1, "as one undo step");
+    assert!(panel.focused("Smart Connector Waypoint 1"), "the keyboard stays on it");
+
+    panel.key(Key::Delete, Modifiers::NONE);
+    assert!(waypoints(&panel).is_empty(), "Delete removes the waypoint, not the connector");
+    panel.frame();
+    assert!(panel.focused("Add Smart Connector Waypoint 1"), "the plus sign in its place has the keyboard: {:?}", panel.read_out());
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(waypoints(&panel).len(), 1, "Enter makes a waypoint of the plus sign");
+    panel.frame();
+    assert!(panel.focused("Smart Connector Waypoint 1"), "{:?}", panel.read_out());
+
+    // An end lets go of its port as it moves away from it, and the status bar says so.
+    panel.focus("Smart Connector End");
+    assert!(!info(&panel)["end"].is_null());
+    panel.key(Key::ArrowLeft, Modifiers::SHIFT);
+    assert!(info(&panel)["end"].is_null(), "{}", info(&panel));
+    assert_eq!(panel.app().ui.status, "Smart Connector end free.", "the status bar, a live region, says it");
+    // Back toward the port, within reach of it: attached again.
+    panel.key(Key::ArrowRight, Modifiers::SHIFT);
+    assert!(!info(&panel)["end"].is_null(), "{}", info(&panel));
+    assert_eq!(panel.app().ui.status, "Smart Connector end attached.");
+    // Delete on an end is Delete on the canvas: the selected connector goes.
+    panel.key(Key::Tab, Modifiers::SHIFT);
+    assert!(!panel.focused("Smart Connector End"), "Shift+Tab goes to the handle before");
+    let (route, kept) = (info(&panel)["route"].clone(), waypoints(&panel).len());
+    next_route(&mut panel.app(), node_id);
+    assert_ne!(info(&panel)["route"], route);
+    assert_eq!(waypoints(&panel).len(), kept, "the next route keeps the waypoints");
+}

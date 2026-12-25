@@ -1,0 +1,7 @@
+Smart Connectors have waypoints: points the route passes through between its ends, set with `connector.set {waypoints}` and reported by `connector.get` with the places new ones are offered. A selected connector shows its own handles on the canvas in place of a bounding box and anchor points, with the Selection, Direct Selection and Smart Connector tools: dragging an end attaches it somewhere else, dragging a plus sign adds a waypoint, dragging a waypoint moves it, drawn into line with its neighbours when close, and a waypoint the route does not need is removed, and a Cmd-press adds or removes one. Waypoints go along when both attached objects move alike.
+
+A rounded elbow's corner radius is adjustable (`connector.set {radius}`, Corner Radius in the Properties panel), and a new connector's arrowheads are drawn at 200% with their tips on its ends. A connector shows no corner widgets: its own corner radius rounds its corners.
+
+The waypoint pressed last is ringed: Delete removes it and the arrow keys move it by the keyboard increment (`connector.set {nudge}`), while its connector is what is selected. A double click on a plus sign gives the connector the next route.
+
+Not done: the Pen and other path tools can still edit a connector's generated path, and the next reroute discards that edit. Each end, waypoint and plus sign has a named entry in the accessibility tree, but none is a focus stop yet: the keyboard reaches them through `connector.set`, and through Delete and the arrow keys after a press.

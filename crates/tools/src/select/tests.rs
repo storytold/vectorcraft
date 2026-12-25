@@ -5040,6 +5040,27 @@ fn the_bounding_box_of_point_type_follows_measure_type_by_glyph_bounds() {
     assert_eq!(memo.measurements(), 4, "the same revision measured again for the setting");
 }
 
+/// A double-click on a smart connector gives it its label where it was clicked and takes the Type tool to edit it,
+/// in place of isolating the connector as a path; a connector that has its label only has it selected.
+#[test]
+fn a_double_click_on_a_connector_gives_it_a_label_to_edit() {
+    use vectorcraft_doc::connector::{Connector, Label, Route};
+    use vectorcraft_doc::{Appearance, Node, NodeKind, TextObject};
+    let (mut d, _) = doc_with_rect();
+    let layer = d.layers[0].id;
+    let mut wire = Node::path(d.alloc_id(), craft_geom::shapes::line(Point::new(300.0, 300.0), Point::new(500.0, 300.0)), Appearance::default_art());
+    wire.extras_mut().connector = Some(Connector { route: Route::Straight, start: None, end: None, keep_copied_route: false, radius: None });
+    let wire = d.insert(Some(layer), usize::MAX, wire).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    let double = |d: &vectorcraft_doc::Document| SelectionTool::default().pointer(&cx(d, &s, &p), &ev(PointerKind::DoubleClick, 400.0, 300.0));
+    let label = Action::Exec("connector.label".into(), json!({"id": wire.0, "at": [400.0, 300.0]}));
+    assert_eq!(double(&d), vec![label.clone(), Action::SwitchTool("type".into())]);
+    let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(100.0, 350.0), "yes", Default::default()))));
+    text.extras_mut().connector_label = Some(Label { connector: wire, at: 0.5, offset: Vec2::ZERO, placed: Point::ZERO });
+    d.insert(Some(layer), usize::MAX, text).unwrap();
+    assert_eq!(double(&d), vec![label]);
+}
+
 /// A double-click on a symbol instance edits its symbol in symbol editing mode (`symbol.edit`), and
 /// one outside the symbol's art in that mode leaves it, as it leaves isolation mode. An instance
 /// inside the art of the symbol being edited is not entered.
@@ -6326,4 +6347,38 @@ fn preferred_snap_targets_keep_a_shift_move_exactly_on_a_ruler_guide() {
     assert!(moved_by(moved, (13.0, 0.0)), "exactly on the guide: {moved:?}");
     let (moved, _) = MoveSnap::new(&c).snap_along(&c, start, Vec2::new(13.1, 0.0), false);
     assert!(moved_by(moved, (13.0, 0.0)), "near the guide: {moved:?}");
+}
+
+/// A connector's label belongs to its connector as a member to its group: a press or a marquee on the label selects
+/// the connector, a double-click selects the label, and the selected label is an object like any other.
+#[test]
+fn a_connectors_label_is_reached_through_its_connector() {
+    use vectorcraft_doc::connector::{Connector, Label, Route};
+    use vectorcraft_doc::{Appearance, Node, NodeKind, TextObject};
+    let (mut d, _) = doc_with_rect();
+    let layer = d.layers[0].id;
+    let mut wire = Node::path(d.alloc_id(), craft_geom::shapes::line(Point::new(300.0, 300.0), Point::new(500.0, 300.0)), Appearance::default_art());
+    wire.extras_mut().connector = Some(Connector { route: Route::Straight, start: None, end: None, keep_copied_route: false, radius: None });
+    let wire = d.insert(Some(layer), usize::MAX, wire).unwrap();
+    let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(400.0, 500.0), "yes", Default::default()))));
+    text.extras_mut().connector_label = Some(Label { connector: wire, at: 0.5, offset: Vec2::ZERO, placed: Point::ZERO });
+    let text = d.insert(Some(layer), usize::MAX, text).unwrap();
+    let at = d.node(text).unwrap().geometric_bounds().unwrap().center();
+    let (none, p) = (Selection::default(), paint());
+    let mut entered = Selection::default();
+    entered.add(text);
+    let set = |id: NodeId| Action::Exec("select.set".into(), json!({"ids": [id.0]}));
+    let enter = vec![Action::Exec("connector.label".into(), json!({"id": wire.0}))];
+    let around = (Point::new(at.x - 60.0, at.y - 60.0), Point::new(at.x + 60.0, at.y + 60.0));
+    let c = cx(&d, &none, &p);
+    assert_eq!(SelectionTool::default().pointer(&c, &ev(PointerKind::Down, at.x, at.y)), vec![set(wire)]);
+    assert_eq!(SelectionTool::default().pointer(&c, &ev(PointerKind::DoubleClick, at.x, at.y)), enter);
+    let mut t = SelectionTool::default();
+    t.pointer(&c, &ev(PointerKind::Down, around.0.x, around.0.y));
+    t.pointer(&c, &ev(PointerKind::Drag, around.1.x, around.1.y));
+    assert_eq!(t.pointer(&c, &ev(PointerKind::Up, around.1.x, around.1.y)), vec![set(wire)]);
+    // Selected, the label is pressed and edited itself.
+    let c = cx(&d, &entered, &p);
+    assert_eq!(SelectionTool::default().pointer(&c, &ev(PointerKind::Down, at.x, at.y)), vec![]);
+    assert_eq!(SelectionTool::default().pointer(&c, &ev(PointerKind::DoubleClick, at.x, at.y)), vec![Action::SwitchTool("type".into())]);
 }

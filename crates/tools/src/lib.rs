@@ -72,6 +72,7 @@ use vectorcraft_doc::{AnchorRef, Document, NodeId, Selection, Unit};
 pub use catalog::{TOOL_GROUPS, ToolInfo, tool_info};
 
 pub mod connector;
+pub mod connector_edit;
 mod context;
 mod cursor;
 mod input;

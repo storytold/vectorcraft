@@ -1326,7 +1326,9 @@ mod tests {
         let mut session = editing_session();
         let model = session.execute("path.create", &json!({"d":"M0 0 L20 0 L20 20 L0 20 Z"})).unwrap();
         let peer = session.execute("path.create", &json!({"d":"M40 50 L60 50 L60 70 L40 70 Z"})).unwrap();
-        session.execute("connector.create", &json!({"start":{"object":peer["id"],"port":"right"},"end":[100,60],"route":"straight"})).unwrap();
+        session
+            .execute("connector.create", &json!({"start":{"object":peer["id"],"port":"right"},"end":[100,60],"route":"straight","arrow":false}))
+            .unwrap();
         session.execute("select.set", &json!({"ids":[model["id"]]})).unwrap();
         let base = session.execute(QUERY, &json!({})).unwrap();
         let source = base["source"].as_str().unwrap();

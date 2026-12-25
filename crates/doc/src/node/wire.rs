@@ -49,6 +49,8 @@ impl Serialize for Node {
             e.perspective.is_none(),
             e.dimension.is_none(),
             e.connector.is_none(),
+            e.connector_waypoints.is_empty(),
+            e.connector_label.is_none(),
             e.port_frame.is_none(),
             e.port_segment_delta.is_none(),
             e.flare.is_none(),
@@ -124,6 +126,8 @@ impl Serialize for Node {
         field!("perspective", &e.perspective);
         field!("dimension", &e.dimension);
         field!("connector", &e.connector);
+        field!("connector_waypoints", &e.connector_waypoints);
+        field!("connector_label", &e.connector_label);
         field!("port_frame", &e.port_frame);
         field!("port_segment_delta", &e.port_segment_delta);
         field!("flare", &e.flare);
@@ -288,6 +292,10 @@ pub(super) struct NodeWire {
     dimension: Option<Box<crate::dimension::Dimension>>,
     #[serde(default)]
     connector: Option<crate::connector::Connector>,
+    #[serde(default)]
+    connector_waypoints: Vec<craft_geom::Point>,
+    #[serde(default)]
+    connector_label: Option<crate::connector::Label>,
     #[serde(default)]
     port_frame: Option<craft_geom::Affine>,
     #[serde(default)]
@@ -592,6 +600,8 @@ impl From<NodeWire> for Node {
             perspective: w.perspective,
             dimension: w.dimension,
             connector: w.connector,
+            connector_waypoints: crate::connector::usable_waypoints(w.connector_waypoints),
+            connector_label: w.connector_label.and_then(crate::connector::Label::usable),
             port_frame: w.port_frame,
             port_segment_delta: w.port_segment_delta,
             flare: w.flare,

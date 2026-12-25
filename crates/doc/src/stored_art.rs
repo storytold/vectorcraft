@@ -168,6 +168,11 @@ fn follow_connectors_in(old: &Node, new: &mut Arc<Node>, ids: &std::collections:
             Arc::make_mut(new).extras_mut().connector = Some(connector);
         }
     }
+    if let Some(was) = new.extras().connector_label
+        && let Some(connector) = ids.get(&was.connector).copied().filter(|id| *id != was.connector)
+    {
+        Arc::make_mut(new).extras_mut().connector_label = Some(crate::connector::Label { connector, ..was });
+    }
     if let (Some(was), Some(is)) = (&old.extras().mask, &new.extras().mask) {
         let mut art = Arc::clone(&is.art);
         follow_connectors(&was.art, &mut art);
@@ -849,7 +854,7 @@ mod tests {
         use crate::connector::{Binding, Connector, Port, Route};
         let to = |object| Some(Binding { object: NodeId(object), port: Port::Top });
         let mut n = rect(id);
-        n.extras_mut().connector = Some(Connector { route: Route::Straight, start: to(start), end: to(end), keep_copied_route: false });
+        n.extras_mut().connector = Some(Connector { route: Route::Straight, start: to(start), end: to(end), keep_copied_route: false, radius: None });
         Arc::new(n)
     }
 

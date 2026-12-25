@@ -380,7 +380,7 @@ mod tests {
         let path = route.path(Point::ZERO, Point::new(30.0, 30.0), Vec2::ZERO, Vec2::ZERO);
         let mut wire = Node::path(id, path, Appearance::default_art());
         wire.extras_mut().connector =
-            Some(Connector { route, start: None, end: Some(Binding { object: target, port: Port::Center }), keep_copied_route: false });
+            Some(Connector { route, start: None, end: Some(Binding { object: target, port: Port::Center }), keep_copied_route: false, radius: None });
         d.insert(Some(layer), 1, wire).unwrap();
 
         let p = paint();
@@ -485,6 +485,7 @@ mod tests {
             start: None,
             end: Some(Binding { object: target, port: Port::Center }),
             keep_copied_route: false,
+            radius: None,
         });
         let member_node = Node::path(member, line(Point::new(40.0, 30.0), Point::new(60.0, 30.0)), Appearance::default_art());
         let record = ObjectsOnPath::new(spine, &[&member_node], CENTER, 0.0);

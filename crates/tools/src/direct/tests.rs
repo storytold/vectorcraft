@@ -5145,3 +5145,96 @@ fn linked_page_notice_uses_current_spine_hits() {
     let actions = spine_marquee(&mut tool, &cx, (450.0, 80.0), (480.0, 150.0), shift);
     assert!(!actions.iter().any(|a| matches!(a, Action::Status(_))));
 }
+
+/// A smart connector is one object to Direct Selection, as to the Selection tool: a press on its end, on its line
+/// or a marquee over it selects it whole and never picks an anchor or a segment of its generated path, and a
+/// double-click gives it its label.
+#[test]
+fn direct_selection_takes_a_smart_connector_whole() {
+    use vectorcraft_doc::connector::{Connector, Route};
+    use vectorcraft_doc::{Appearance, Node};
+    let (mut d, _) = doc_with_rect();
+    let layer = d.layers[0].id;
+    let mut wire = Node::path(d.alloc_id(), craft_geom::shapes::line(Point::new(300.0, 300.0), Point::new(500.0, 300.0)), Appearance::default_art());
+    wire.extras_mut().connector = Some(Connector { route: Route::Straight, start: None, end: None, keep_copied_route: false, radius: None });
+    let wire = d.insert(Some(layer), usize::MAX, wire).unwrap();
+    let (none, p) = (Selection::default(), paint());
+    let mut picked = Selection::default();
+    picked.add(wire);
+    let whole = vec![Action::Exec("select.set".into(), json!({"ids": [wire.0]}))];
+    let parts = |out: &[Action]| out.iter().any(|a| matches!(a, Action::Exec(c, _) if c == "select.anchors" || c == "select.segments"));
+    // On the end, then on the line.
+    for x in [300.0, 400.0] {
+        let c = cx(&d, &none, &p);
+        let mut t = DirectSelectionTool::new(false);
+        assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, x, 300.0)), whole, "unselected, at {x}");
+        let c = cx(&d, &picked, &p);
+        let mut t = DirectSelectionTool::new(false);
+        let down = t.pointer(&c, &PointerEvent::new(PointerKind::Down, x, 300.0));
+        assert!(!parts(&down), "selected, at {x}: {down:?}");
+        let moved = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, x + 30.0, 330.0));
+        assert!(moved.iter().any(|a| matches!(a, Action::Begin(n) if n == "Move")), "the drag moves it whole, at {x}: {moved:?}");
+    }
+    // A marquee over one end.
+    let c = cx(&d, &none, &p);
+    let mut t = DirectSelectionTool::new(false);
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 280.0, 280.0));
+    t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 320.0, 320.0));
+    let up = t.pointer(&c, &PointerEvent::new(PointerKind::Up, 320.0, 320.0));
+    assert!(!parts(&up), "{up:?}");
+    let items = up.iter().find_map(|a| {
+        matches!(a, Action::Exec(c, _) if c == "select.anchorsMany").then(|| match a {
+            Action::Exec(_, v) => v["items"].clone(),
+            _ => Value::Null,
+        })
+    });
+    assert_eq!(items, Some(json!([{"id": wire.0, "anchors": []}])), "{up:?}");
+    // A double-click.
+    let double = DirectSelectionTool::new(false).pointer(&c, &PointerEvent::new(PointerKind::DoubleClick, 400.0, 300.0));
+    assert_eq!(double, vec![Action::Exec("connector.label".into(), json!({"id": wire.0, "at": [400.0, 300.0]})), Action::SwitchTool("type".into())]);
+}
+
+/// A connector's label belongs to its connector as a member to its group: a press or a marquee on the label selects
+/// the connector, a double-click selects the label, and the selected label is an object like any other.
+#[test]
+fn direct_selection_reaches_a_connectors_label_through_its_connector() {
+    use vectorcraft_doc::connector::{Connector, Label, Route};
+    use vectorcraft_doc::{Appearance, Node, NodeKind, TextObject};
+    let (mut d, _) = doc_with_rect();
+    let layer = d.layers[0].id;
+    let mut wire = Node::path(d.alloc_id(), craft_geom::shapes::line(Point::new(300.0, 300.0), Point::new(500.0, 300.0)), Appearance::default_art());
+    wire.extras_mut().connector = Some(Connector { route: Route::Straight, start: None, end: None, keep_copied_route: false, radius: None });
+    let wire = d.insert(Some(layer), usize::MAX, wire).unwrap();
+    let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(400.0, 500.0), "yes", Default::default()))));
+    text.extras_mut().connector_label = Some(Label { connector: wire, at: 0.5, offset: Vec2::ZERO, placed: Point::ZERO });
+    let text = d.insert(Some(layer), usize::MAX, text).unwrap();
+    let at = d.node(text).unwrap().geometric_bounds().unwrap().center();
+    let (none, p) = (Selection::default(), paint());
+    let mut entered = Selection::default();
+    entered.add(text);
+    let set = |id: NodeId| Action::Exec("select.set".into(), json!({"ids": [id.0]}));
+    let enter = vec![Action::Exec("connector.label".into(), json!({"id": wire.0}))];
+    let around = (Point::new(at.x - 60.0, at.y - 60.0), Point::new(at.x + 60.0, at.y + 60.0));
+    let ev = |kind, q: Point| PointerEvent::new(kind, q.x, q.y);
+    for group in [false, true] {
+        let c = cx(&d, &none, &p);
+        assert_eq!(DirectSelectionTool::new(group).pointer(&c, &ev(PointerKind::Down, at)), vec![set(wire)], "group: {group}");
+        let mut t = DirectSelectionTool::new(group);
+        t.pointer(&c, &ev(PointerKind::Down, around.0));
+        t.pointer(&c, &ev(PointerKind::Drag, around.1));
+        let up = t.pointer(&c, &ev(PointerKind::Up, around.1));
+        let ids = |v: &Value| v["items"].as_array().map_or_else(|| v["ids"].clone(), |items| items.iter().map(|i| i["id"].clone()).collect());
+        let picked: Vec<Value> = up
+            .iter()
+            .filter_map(|a| match a {
+                Action::Exec(c, v) if c.starts_with("select.") => Some(ids(v)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(picked, vec![json!([wire.0])], "group: {group}: {up:?}");
+        let c = cx(&d, &entered, &p);
+        assert_eq!(DirectSelectionTool::new(group).pointer(&c, &ev(PointerKind::Down, at)), vec![], "selected, group: {group}");
+    }
+    let c = cx(&d, &none, &p);
+    assert_eq!(DirectSelectionTool::new(false).pointer(&c, &ev(PointerKind::DoubleClick, at)), enter);
+}

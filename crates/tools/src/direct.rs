@@ -736,10 +736,18 @@ fn spine_path(cx: &ToolContext, id: NodeId) -> Option<PathData> {
     }
 }
 
+/// Whether `n` is a smart connector. Its route is generated, so Direct Selection takes it whole, as the Selection
+/// tool does: it has no anchors, segments or direction handles to pick, and shows its own handles once selected
+/// ([`crate::connector_edit`]).
+fn is_connector(n: &Node) -> bool {
+    n.extras().connector.is_some()
+}
+
 /// The anchors Direct Selection edits on `n`, in document space: a path's, area type's frame or
-/// type on a path's path.
+/// type on a path's path. A smart connector has none.
 fn editable_path(n: &Node) -> Option<Cow<'_, PathData>> {
     match &n.kind {
+        NodeKind::Path { .. } if is_connector(n) => None,
         NodeKind::Path { path, .. } => Some(Cow::Borrowed(path)),
         NodeKind::Text(t) => t.area_frame().or_else(|| t.type_path()).map(Cow::Owned),
         _ => None,
@@ -754,7 +762,7 @@ fn drawn_editable_path<'a>(cx: &ToolContext<'a>, id: NodeId) -> Option<Cow<'a, P
 
 /// Whether Direct Selection takes the anchors of `n`: a path, area type or type on a path.
 fn edits_anchors_of(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Path { .. }) || is_area_type(n) || is_path_type(n)
+    !is_connector(n) && (matches!(n.kind, NodeKind::Path { .. }) || is_area_type(n) || is_path_type(n))
 }
 
 /// Where the anchor of a direction handle of path `id` and the handle's end are drawn.
@@ -1044,6 +1052,7 @@ fn handle_anchors(cx: &ToolContext) -> Vec<(NodeId, usize, usize, Anchor)> {
 /// a path's, or type on a path's path (#3565), in document space.
 fn handle_path(n: &Node) -> Option<Cow<'_, PathData>> {
     match &n.kind {
+        NodeKind::Path { .. } if is_connector(n) => None,
         NodeKind::Path { path, .. } => Some(Cow::Borrowed(path)),
         NodeKind::Text(t) if is_path_type(n) => t.type_path().map(Cow::Owned),
         _ => None,
@@ -1231,7 +1240,7 @@ impl SegmentEdit {
         }
         let tol = cx.pick_tol();
         let id = compound_part_hit(cx.doc, h.leaf, p, tol).unwrap_or(h.leaf);
-        if !cx.doc.is_editable(id) || !matches!(cx.doc.node(id)?.kind, NodeKind::Path { .. }) {
+        if !cx.doc.is_editable(id) || !matches!(cx.doc.node(id)?.kind, NodeKind::Path { .. }) || is_connector(cx.doc.node(id)?) {
             return None;
         }
         let (_, subpath, segment, _) = crate::draw2::segment_in(cx, [id], p, tol)?;
@@ -1403,7 +1412,7 @@ fn add_anchor_at(cx: &ToolContext, ev: &PointerEvent, p: Point) -> Option<Action
     }
     let h = hit_test(cx.doc, p, cx.selection_hit_options()).filter(|h| matches!(h.kind, HitKind::Stroke | HitKind::Outline))?;
     let id = compound_part_hit(cx.doc, h.leaf, p, tol).unwrap_or(h.leaf);
-    if !cx.doc.is_editable(id) || !cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. })) {
+    if !cx.doc.is_editable(id) || !cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. }) && !is_connector(n)) {
         return None;
     }
     let (id, si, seg, t) = crate::draw2::segment_in(cx, [id], p, tol)?;
@@ -1717,6 +1726,8 @@ impl Tool for DirectSelectionTool {
                     return out;
                 }
                 if let Some(h) = hit_test(cx.doc, p, cx.selection_hit_options()) {
+                    // A press on a connector's label is a press on its connector, until a double-click selects it.
+                    let h = crate::connector_edit::hit_for_label(cx, h);
                     return self.press_segment_or_object(cx, ev, tol, h);
                 }
                 if let Some(out) = self.press_hidden(cx, ev, p) {
@@ -2036,7 +2047,9 @@ impl DirectSelectionTool {
         }
         let h = hit?;
         let whole = in_selection(cx, h.leaf) && cx.selection.partial(h.leaf).is_none();
-        let curved = matches!(h.kind, HitKind::Stroke | HitKind::Outline) && segment_at(cx, h.leaf, p).is_some_and(|s| s.curved);
+        let curved = matches!(h.kind, HitKind::Stroke | HitKind::Outline)
+            && !cx.doc.node(h.leaf).is_some_and(is_connector)
+            && segment_at(cx, h.leaf, p).is_some_and(|s| s.curved);
         (!whole && curved).then_some(Cursor::ReshapeSegment)
     }
 }
@@ -2515,7 +2528,7 @@ impl DirectSelectionTool {
             self.state = State::Idle;
             return out;
         }
-        let Some(mut h) = hit_test(cx.doc, p, cx.selection_hit_options()) else {
+        let Some(mut h) = hit_test(cx.doc, p, cx.selection_hit_options()).map(|h| crate::connector_edit::hit_for_label(cx, h)) else {
             if let Some(out) = self.press_hidden(cx, ev, p) {
                 return out;
             }
@@ -2572,8 +2585,16 @@ impl DirectSelectionTool {
         }
         // A double-click edits what is drawn: not a clipping path's outline.
         let hit = hit_test(cx.doc, p, cx.double_click_hit_options());
+        // A connector's label that is not selected: the double-click selects it, as with the Selection tool.
+        if let Some(connector) = hit.as_ref().and_then(|h| crate::connector_edit::label_owner(cx, h.leaf)) {
+            return vec![Action::Exec("connector.label".into(), json!({ "id": connector.0 }))];
+        }
         if hit.as_ref().and_then(|h| cx.doc.node(h.leaf)).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))) {
             return vec![Action::SwitchTool("type".into())];
+        }
+        // A smart connector takes its label, as with the Selection tool.
+        if let Some(id) = hit.as_ref().map(|h| h.leaf).filter(|id| cx.doc.node(*id).is_some_and(is_connector)) {
+            return crate::connector_edit::label_at(cx, id, p);
         }
         // Outside the isolated art it runs Exit Isolation Mode, as with the Selection tool (#4466).
         if hit.is_none() && cx.isolation.is_some() {
@@ -2601,18 +2622,8 @@ impl DirectSelectionTool {
         }
         // A path with all its anchors selected is stored whole (no partial entry), and so is each
         // path inside a selected group.
-        // On a connector, a press on either endpoint picks the anchor even when the path is
-        // selected whole, so dragging the endpoint can release its binding immediately.
-        let connector_end = si == 0
-            && cx.selection.partial(id).is_none()
-            && cx.doc.node(id).is_some_and(|node| {
-                node.extras().connector.is_some()
-                    && node.path_data().and_then(|path| path.subpaths.first()).is_some_and(|part| ai == 0 || ai + 1 == part.anchors.len())
-            });
-        let already = !connector_end
-            && in_selection(cx, id)
-            && !cx.selection.segments.contains_key(&id)
-            && cx.selection.partial(id).is_none_or(|s| s.contains(&(si, ai)));
+        let already =
+            in_selection(cx, id) && !cx.selection.segments.contains_key(&id) && cx.selection.partial(id).is_none_or(|s| s.contains(&(si, ai)));
         // Paths all selected whole move as objects, held by this anchor, so Alt can turn
         // the copy on and off during the drag as with the Selection tool.
         self.state = if already && cx.selection.anchors.is_empty() {
@@ -2704,6 +2715,7 @@ impl DirectSelectionTool {
         let whole = in_selection(cx, h.leaf) && cx.selection.partial(h.leaf).is_none() && !part_picked(cx, h.leaf);
         if !ev.mods.alt
             && matches!(h.kind, HitKind::Stroke | HitKind::Outline)
+            && !cx.doc.node(h.leaf).is_some_and(is_connector)
             && let Some(s) = segment_at(cx, h.leaf, p)
         {
             if whole && !ev.mods.shift {
@@ -3133,6 +3145,7 @@ impl DirectSelectionTool {
             let mut touched = vectorcraft_doc::hit::marquee_in_view(cx.doc, r, cx.isolation, true, cx.outline, !cx.guides);
             let editable = cx.doc.editable();
             touched.retain(|id| editable(*id));
+            let touched = crate::connector_edit::owners_for_labels(cx, touched);
             let picked = if enclosed { crate::select::inside(cx, r, touched) } else { touched };
             let ids: Vec<Value> = picked.into_iter().map(|id| json!(id.0)).collect();
             let art = Action::Exec(if toggle { "select.toggle" } else { "select.set" }.into(), json!({ "ids": ids }));
@@ -3141,7 +3154,8 @@ impl DirectSelectionTool {
         // Anchors inside the rect, on editable paths inside isolation mode.
         let mut sel: Vec<(NodeId, Vec<AnchorRef>)> = vec![];
         // Guide paths only while guides can be picked: not while they are locked or hidden (#8538).
-        let pickable = |n: &Node| matches!(n.kind, NodeKind::Path { guide, .. } if cx.guides || !guide);
+        // A smart connector has no anchors to pick: the marquee selects it whole, below.
+        let pickable = |n: &Node| matches!(n.kind, NodeKind::Path { guide, .. } if cx.guides || !guide) && !is_connector(n);
         walk_drawn(cx.doc, cx.isolation, pickable, |n, drawn, _| {
             if let Some(path) = drawn.path_data() {
                 let v: Vec<AnchorRef> = path.anchors().filter(|(_, _, a)| r.contains(a.p)).map(|(s, i, _)| (s, i)).collect();
@@ -3236,10 +3250,12 @@ impl DirectSelectionTool {
                 sel.push((*id, vec![]));
             }
         }
-        // Objects without anchors to pick (type, images, symbols…) are selected whole when
-        // the marquee touches them, as with the Selection tool (#927).
-        for id in vectorcraft_doc::hit::marquee_in_view(cx.doc, r, cx.isolation, true, cx.outline, !cx.guides) {
-            let whole = cx.doc.node(id).is_some_and(|n| !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }));
+        // Objects without anchors to pick (type, images, symbols, smart connectors…) are selected
+        // whole when the marquee touches them, as with the Selection tool (#927).
+        let touched = vectorcraft_doc::hit::marquee_in_view(cx.doc, r, cx.isolation, true, cx.outline, !cx.guides);
+        // A connector's label is reached through its connector.
+        for id in crate::connector_edit::owners_for_labels(cx, touched) {
+            let whole = cx.doc.node(id).is_some_and(|n| !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || is_connector(n));
             if whole && !sel.iter().any(|(s, _)| *s == id) && !framed.iter().any(|(f, _)| *f == id) && !meshed.contains(&id) && spined != Some(id) {
                 sel.push((id, vec![]));
             }

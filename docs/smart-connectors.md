@@ -1,0 +1,145 @@
+# Smart Connectors
+
+A smart connector is a line that joins two objects and stays joined: when either object moves, scales or turns,
+the connector redraws itself between them. Use connectors for flowcharts, wiring and network diagrams, org charts
+and callouts. The command reference for agents and scripts is in [mcp.md](mcp.md#smart-connectors).
+
+<p align="center">
+  <img src="images/art-connector-diagram.png" alt="A small flowchart of boxes joined by rounded elbow connectors with arrowheads: Start to Check, Check to Done by a connector labelled yes that runs around a Cache box, Check down to Retry by a connector labelled no, Retry back to Start, and a dashed connector without an arrowhead from Done to Notes" width="100%">
+</p>
+
+## Drawing a connector
+
+Choose **Smart Connector** in the Dimension flyout of the toolbar and drag from one shape or symbol instance to
+another. Releasing draws the connector and selects it.
+
+Where an end attaches depends on where the pointer is:
+
+| Pointer | The end attaches to | It then |
+|---|---|---|
+| On a path's outline | That place on the outline, marked with a plus sign. Smaller plus signs mark the quarters of the segment, which the pointer sticks to | Keeps its place along the path as the object moves, scales, turns or is reshaped |
+| Near a port | The center port, and on symbols and compound paths the top, right, bottom and left ports | Stays on that port |
+| Inside a shape, away from its outline and ports | The whole shape (with **Attach to Whole Shapes** on, the default) | Uses the side that faces the other end, and changes side as the objects move |
+| On empty canvas | Nothing: the end is a free point | Stays where it is |
+
+## Routes
+
+A connector takes one of four routes. The tool starts with a rounded elbow and an end arrowhead.
+
+<p align="center">
+  <img src="images/art-connector-routes.png" alt="Four pairs of boxes, each joined by a connector with an arrowhead: a straight line, a curve, an elbow with square corners and a rounded elbow" width="100%">
+</p>
+
+| Route | What it draws |
+|---|---|
+| **Straight** | One line between the ends |
+| **Curved** | A curve that leaves each end squarely |
+| **Elbow** | Level and upright legs with square corners |
+| **Rounded Elbow** | An elbow with rounded corners: 8 pt, or half of a shorter leg, unless you set a corner radius |
+
+With **Route Around Shapes** on (the default), a new elbow or rounded elbow that would cross a shape is drawn
+around the two shapes it joins and the visible shapes in its way, and the preview shows that way while you drag.
+The way around is found once, when the connector is drawn. After that its corners are the connector's own: they
+stay when the shapes move, so a connector whose shapes move may cross other art until you adjust it. Straight and
+curved routes are never taken around.
+
+## Tool options
+
+The Control bar, and the Properties panel's **Smart Connector Tool** section while the tool is active, set the
+route, the arrowhead, Attach to Whole Shapes and Route Around Shapes.
+
+A new connector follows the connector selected last, which is the one you just drew or the last of those you
+selected with another tool before drawing:
+
+- The tool's route and arrowhead options become that connector's.
+- The new connector takes its stroke (color, weight, dashes and both arrowheads) and its corner radius.
+- A route or arrowhead option you set after that stays, until you select another connector or change the followed
+  one.
+- The connector is still followed once nothing is selected. When it has been deleted and no connector is selected,
+  a new connector has the tool's options and the current stroke.
+
+## Editing a connector
+
+A selected connector shows its own handles in place of a bounding box and anchor points, with the Selection,
+Direct Selection and Smart Connector tools. Each drag is one undo step and Esc cancels it.
+
+<p align="center">
+  <img src="images/shot-connector-handles.png" alt="VectorCraft with a rounded elbow connector selected between two boxes: a square handle at each end, a dot at the middle of each leg, the corner radius widget inside the first corner, the connector's Contextual Task Bar below it and the Smart Connector section of the Properties panel" width="100%">
+</p>
+
+| Handle | Where | Dragging it |
+|---|---|---|
+| Square | Each end | Attaches the end somewhere else, as when drawing. Alt keeps it a free point; Shift keeps a free end to 45° steps |
+| Dot on a leg | The middle of each leg of an elbow or rounded elbow | Moves that leg across its length. Legs drawn back into line become one |
+| Ring | Each waypoint of a straight or curved route | Moves the waypoint, with Shift in 45° steps |
+| Dot on a piece | The middle of each piece of a straight or curved route | Adds a waypoint the route then passes through |
+| Ring around a dot | Inside the first corner of a rounded elbow | Sets the radius of all the connector's corners, down to 0 at the corner |
+
+More ways to edit:
+
+- **Next route:** double-click a dot.
+- **Add or remove a waypoint:** press with Cmd (Ctrl) on the line or on a waypoint, without moving.
+- **Move the whole connector:** press elsewhere on the line and drag, when its ends are free.
+- **Re-attaching an elbow's end** keeps its corners except the one to three nearest that end, which are found again
+  around the shapes in the way.
+
+With a connector selected, the Contextual Task Bar and the Properties panel's **Smart Connector** section change
+its route, corner radius, arrowheads, weight, dashes and color. Every other stroke setting is in the Stroke panel.
+
+### By keyboard
+
+Each handle is a focus stop with its own name in the accessibility tree. Tab and Shift+Tab go from one to the
+next, and the focused handle is ringed.
+
+| Key | On the focused handle |
+|---|---|
+| Arrow keys | Move it by the keyboard increment: ten times as far with Shift, a tenth with Cmd (Ctrl). On the corner radius widget, Right and Up make the radius larger, Left and Down smaller |
+| Enter or Space | On a dot that offers a waypoint, makes the waypoint there |
+| Delete or Backspace | On a waypoint, removes it. On any other handle, deletes the selection |
+
+An end moved by the arrow keys attaches when the move brings it within reach of a port, an outline or a shape, and
+lets go when it moves away. The status bar says whether the end is attached or free.
+
+## Labels
+
+Double-click a connector with the Selection tool to give it a label where you clicked and edit its text. A
+connector has one label; double-clicking a connector that has one selects it.
+
+- The label is centred point type with a white backing that hides the line under it. Edit and style it like any
+  type.
+- It keeps its place along the route, and its distance from the line, as the route changes. Dragged, it takes the
+  place on the route nearest to where you put it.
+- It is deleted with its connector, and Duplicate, Copy and Paste take it along with its connector.
+
+## What a connector keeps
+
+- A bound end follows its object when the object moves, scales or rotates.
+- Deleting an object leaves the connector's end where it was, as a free point.
+- A duplicated or pasted connector is still a connector. It is attached to the copies of the objects it joined
+  that were copied with it, and free at an end whose object was not.
+- Waypoints stay where they are when one attached object moves, and go along when both move alike.
+- A new connector's arrowheads are drawn at 200% with their tips on its ends, so they touch the shapes.
+
+## Limits
+
+- No route avoids objects after it is drawn. Route Around Shapes applies when the connector is drawn and when an
+  elbow's end is re-attached.
+- The Pen and other path tools can still edit a connector's generated path, and the next reroute discards that
+  edit. Use the connector's own handles.
+- A connector has one corner radius for all its corners, and one label.
+
+## Automation
+
+Everything above is available without the window, through `connector.create`, `connector.set`, `connector.get`
+and `connector.label`. Called with only its two ends, `connector.create` draws what the tool draws by default, a
+rounded elbow with an end arrowhead:
+
+```sh
+vectorcraft-cli run --cmd file.new --params '{"width":400,"height":200}' \
+  --cmd shape.rectangle --params '{"x":40,"y":60,"width":80,"height":60}' \
+  --cmd shape.rectangle --params '{"x":280,"y":100,"width":80,"height":60}' \
+  --cmd connector.create --params '{"start":{"object":"$1.id","port":"auto"},"end":{"object":"$2.id","port":"auto"}}' \
+  --export joined.png
+```
+
+The parameters of each command are in [mcp.md](mcp.md#smart-connectors).

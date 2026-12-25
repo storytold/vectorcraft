@@ -439,6 +439,7 @@ fn expansion_detaches_split_targets_and_keeps_one_to_one_targets() {
                 start: Some(Binding { object: corner.id, port: Port::Right }),
                 end: Some(Binding { object: frame.id, port: Port::Right }),
                 keep_copied_route: false,
+                radius: None,
             });
             let frame_id = frame.id;
             children.push(Arc::new(wire));

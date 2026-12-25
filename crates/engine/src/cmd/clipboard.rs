@@ -487,6 +487,8 @@ impl Clipboard {
     /// Objects `roots` of `st`'s document with their resources, source artboard and layers.
     pub(crate) fn copy(st: &DocState, roots: &[NodeId], direct: bool) -> Self {
         let d = &*st.doc;
+        // A smart connector's label is copied with it.
+        let roots = &super::connector::with_labels(d, roots);
         let mut nodes = vec![];
         let mut source_layers = vec![];
         // Each compound's bounds, measured once however many of its members are copied.

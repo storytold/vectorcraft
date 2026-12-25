@@ -823,10 +823,11 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
 }
 
-/// The arrowhead rows: the start and end heads with Swap, the two scales with their link, and the alignment. `target`
-/// is the current edit target used to track scale gestures.
-fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, target: EditTarget) {
-    let scale_target = gesture_target(&mut app.ui.stroke_panel.scale_gesture, target.clone());
+/// The start and the end arrowhead of `st`, each a list of the heads drawn as the canvas draws them; a pick sets
+/// that head on the selection's stroke, with its tip on the end point where `tip` is set (a smart connector's
+/// head touches the shape its end is attached to). Returns whether either was used. The Stroke panel and a smart connector's
+/// Contextual Task Bar show them.
+pub(crate) fn arrow_selects(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, tip: bool) -> bool {
     let mut updated = false;
     let entries: Vec<Entry<Option<Arrowhead>>> = std::iter::once(None)
         .chain(Arrowhead::ALL.iter().cloned().map(Some))
@@ -840,22 +841,37 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, t
         (st.and_then(|s| s.start_arrow.clone()), true, tl!("Start arrowhead"), "startArrow"),
         (st.and_then(|s| s.end_arrow.clone()), false, tl!("End arrowhead"), "endArrow"),
     ];
+    for (head, start, label, key) in &heads {
+        let (start, key) = (*start, *key);
+        let select = Select::new(*label, Bind::given(head.clone()), &entries)
+            .picture(move |a, cx, rect| arrow_thumb(cx, rect, a.as_ref(), start))
+            .picture_only()
+            .picture_aspect(ThumbAspect::new(ARROWHEAD_ASPECT.0, ARROWHEAD_ASPECT.1));
+        // A head outside the list (one an opened file brought) is drawn and named on the face, not listed.
+        let listed = entries.iter().any(|entry| entry.value() == Some(head));
+        let out = if listed { select } else { select.unlisted_label(unlisted_arrow_name(head.as_ref())) }.show(ui);
+        // A custom head goes with its art, as document.inspect reports it.
+        apply_select(app, key, &out, |app, a| {
+            let mut params = json!({ key: a });
+            if tip && a.is_some() {
+                params["arrowAlign"] = json!("tip");
+            }
+            set(app, params);
+        });
+        updated |= out.events.iter().next().is_some();
+    }
+    updated
+}
+
+/// The arrowhead rows: the start and end heads with Swap, the two scales with their link, and the alignment. `target`
+/// is the current edit target used to track scale gestures.
+fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, target: EditTarget) {
+    let scale_target = gesture_target(&mut app.ui.stroke_panel.scale_gesture, target.clone());
+    let mut updated = false;
     Field::new(tl!("Arrowheads")).show(ui, |ui, _| {
         // The two heads share the width the Swap button leaves, on one line.
         Grid::new(&ARROWHEAD_COLUMNS).sizing(Sizing::FillWidth).show(ui, |ui, _| {
-            for (head, start, label, key) in &heads {
-                let (start, key) = (*start, *key);
-                let select = Select::new(*label, Bind::given(head.clone()), &entries)
-                    .picture(move |a, cx, rect| arrow_thumb(cx, rect, a.as_ref(), start))
-                    .picture_only()
-                    .picture_aspect(ThumbAspect::new(ARROWHEAD_ASPECT.0, ARROWHEAD_ASPECT.1));
-                // A head outside the list (one an opened file brought) is drawn and named on the face, not listed.
-                let listed = entries.iter().any(|entry| entry.value() == Some(head));
-                let out = if listed { select } else { select.unlisted_label(unlisted_arrow_name(head.as_ref())) }.show(ui);
-                // A custom head goes with its art, as document.inspect reports it.
-                apply_select(app, key, &out, |app, a| set(app, json!({ key: a })));
-                updated |= out.events.iter().next().is_some();
-            }
+            updated |= arrow_selects(app, ui, st, false);
             let swap = IconButton::new(IconId::new("arrow-left-right")).label(tl!("Swap start and end arrowheads")).enabled(st.is_some()).show(ui);
             if swap.clicked() {
                 super::run_or_report(app, "stroke.setAdvanced", json!({"swapArrows": true}));

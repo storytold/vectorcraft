@@ -144,6 +144,10 @@ impl PathWidgets {
             return None;
         }
         let node = doc.node(id)?;
+        // A smart connector's corners are generated: its own corner radius rounds them.
+        if node.extras().connector.is_some() {
+            return None;
+        }
         let NodeKind::Path { path, live, .. } = &node.kind else { return None };
         if !any_path && !matches!(live.as_deref(), Some(LiveShape::Rectangle { .. } | LiveShape::Polygon { .. })) {
             return None;

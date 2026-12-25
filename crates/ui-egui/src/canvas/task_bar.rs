@@ -35,6 +35,8 @@ pub(crate) struct Offer {
     pub fonts: bool,
     /// The Smooth tool's Fidelity.
     pub fidelity: Option<f64>,
+    /// With only smart connectors selected, what the connector controls show: they run again when it changes.
+    pub connector: Option<String>,
     /// The Free Transform tool's mode and whether its Constrain is on.
     pub transform: Option<(String, bool)>,
     /// The kind of dimension the Dimension tool draws.
@@ -76,6 +78,13 @@ fn only_type_selected(app: &VectorcraftApp) -> bool {
 fn selection_tool_with_selection(app: &VectorcraftApp) -> bool {
     matches!(app.session.tool_id(), "selection" | "directSelection" | "groupSelection")
         && app.session.active().is_some_and(|st| !st.selection.is_empty())
+}
+
+/// The Smart Connector tool with only smart connectors selected, as it leaves the one it has just drawn: the bar has
+/// the connector's controls, as it has with the selection tools.
+fn connector_tool_on_connectors(app: &VectorcraftApp) -> bool {
+    app.session.tool_id() == vectorcraft_tools::connector::ID
+        && app.session.active().is_some_and(|st| vectorcraft_tools::connector_edit::only_connectors(&st.doc, &st.selection))
 }
 
 /// The basic shape tools whose Contextual Task Bar shows Edit Path, Fill, Stroke and the selected
@@ -258,7 +267,8 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
     let smoothing = smooth_tool_on_paths(app, smooth_memo);
     // The Free Transform, Dimension and Objects on Path tools offer their options too, as the same help page describes.
     let options_tool = options_tool(app);
-    if !(on_artboards || typing || blank || shaping || smoothing || options_tool.is_some() || selection_tool_with_selection(app)) {
+    let shown = on_artboards || typing || blank || shaping || smoothing || options_tool.is_some();
+    if !(shown || selection_tool_with_selection(app) || connector_tool_on_connectors(app)) {
         return None;
     }
     // Selected type has the font controls too, as the help page describes
@@ -299,6 +309,16 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
         })
         .cloned()
         .map(std::sync::Arc::new);
+    // Smart connectors alone: the bar has the connector's own controls in place of a path's actions, which do not
+    // apply to a line the app routes.
+    let connector = (app.session.tool_id() != "artboard" && vectorcraft_tools::connector_edit::only_connectors(&st.doc, &st.selection)).then(|| {
+        let shown = |id: &vectorcraft_doc::NodeId| {
+            let node = st.doc.node(*id)?;
+            let stroke = node.appearance.painted_strokes().next().map(|s| (s.start_arrow.clone(), s.end_arrow.clone(), s.dash.clone(), s.width));
+            Some(format!("{:?} {stroke:?}", node.extras().connector))
+        };
+        st.selection.objects.iter().filter_map(shown).collect::<Vec<_>>().join("\n")
+    });
     let mut items: Vec<Action> = vec![];
     let none = || json!({});
     // Edit Path: the Direct Selection tool, to edit the path's anchors.
@@ -318,6 +338,9 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
         items.push((tl!("Tool Options…"), "settings", "tool.options", json!({"tool": "smooth"})));
     } else if let Some(tool) = options_tool {
         options_tool_items(app, tool, &mut items);
+    } else if connector.is_some() && !typing {
+        items.push((tl!("Smart Connector"), "", TASK_BAR_CONNECTOR, none()));
+        items.push((tl!("Duplicate"), "copy", "edit.duplicate", none()));
     } else if !typing {
         // The selection tools' object actions. A Type tool's bar leaves them out, Create Outlines
         // and the type conversions included.
@@ -432,10 +455,12 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
     // Free Transform, Dimension and Objects on Path tools have none of them.
     let objects = !on_artboards && !blank && !smoothing && options_tool.is_none();
     let chips: Vec<Chip> = [
-        (objects, Chip::Fill),
+        // A connector is a line: its colour is its stroke's.
+        (objects && connector.is_none(), Chip::Fill),
         (objects && !typing, Chip::Stroke),
-        (objects && !typing && !shaping && colored, Chip::Recolor),
-        (objects && !typing && (!shaping || shape.is_some()), Chip::Lock),
+        (objects && !typing && !shaping && colored && connector.is_none(), Chip::Recolor),
+        // A connector follows the objects it joins, so the bar has no Lock for it.
+        (objects && !typing && (!shaping || shape.is_some()) && connector.is_none(), Chip::Lock),
     ]
     .into_iter()
     .filter_map(|(shown, chip)| shown.then_some(chip))
@@ -458,7 +483,7 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
     let fidelity = if smoothing { app.session.tool_options()["fidelity"].as_f64() } else { None };
     let transform = options_tool.and_then(|_| crate::free_transform::options(app));
     let dimension = (options_tool == Some("dimension")).then(|| app.session.tool_options()["mode"].as_str().unwrap_or("linear").to_owned());
-    Some(Offer { actions: items, listed, chips, fonts, fidelity, transform, dimension, anchor: vec![], shape })
+    Some(Offer { actions: items, listed, chips, fonts, fidelity, connector, transform, dimension, anchor: vec![], shape })
 }
 
 /// What the bar offers and where it hangs, for this canvas view; `None` where it shows no bar.
@@ -880,6 +905,8 @@ fn center_on_path_items(app: &VectorcraftApp, items: &mut Vec<Action>) {
 /// The Contextual Task Bar's Fidelity field with the Smooth tool.
 const TASK_BAR_FIDELITY: &str = "taskBar.fidelity";
 
+/// The Contextual Task Bar's controls for selected smart connectors ([`crate::toolbar::connector_bar`]).
+const TASK_BAR_CONNECTOR: &str = "taskBar.connector";
 /// The Contextual Task Bar's Constrain button with the Free Transform tool.
 const TASK_BAR_CONSTRAIN: &str = "taskBar.constrain";
 

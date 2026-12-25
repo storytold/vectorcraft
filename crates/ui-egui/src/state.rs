@@ -963,6 +963,10 @@ pub struct UiState {
     /// selected ([`crate::shortcuts::escape`]). Not saved.
     #[serde(skip)]
     pub(crate) rotation_escape: Option<crate::shortcuts::RotationEscape>,
+    /// The handle of a selected smart connector that takes the keyboard at the next pass: the one a key made of the
+    /// focused handle (a plus sign's waypoint), by its number. Not saved.
+    #[serde(skip)]
+    pub(crate) connector_refocus: Option<u64>,
     /// Window › Arrange › Tile: the open documents share the document area, one pane each, until
     /// Consolidate All Windows. Not saved: the reference app does not save windows with a document.
     #[serde(skip)]
@@ -1919,6 +1923,7 @@ impl Default for UiState {
             palette_toggled: false,
             screen_mode: 0,
             rotation_escape: None,
+            connector_refocus: None,
             tiled: false,
             tile_layout: crate::canvas::TileLayout::Grid,
             floating: Vec::new(),

@@ -1057,7 +1057,7 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     }
     if app.session.tool_id() == vectorcraft_tools::connector::ID {
-        return connector_options(app, ui);
+        return connector_options(app, ui, false);
     }
     /// (value, label) of each choice.
     type Choices = &'static [(&'static str, &'static str)];
@@ -1109,18 +1109,244 @@ pub(crate) fn trim_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
+/// The Properties panel's Smart Connector Tool section, shown while the tool is active: the options the next
+/// connector is drawn with. The Control bar shows the same options where a workspace has it.
+pub fn connector_tool_section(app: &mut VectorcraftApp, ui: &mut Ui) {
+    if app.session.tool_id() != vectorcraft_tools::connector::ID {
+        return;
+    }
+    crate::panels::section(tl!("Smart Connector Tool")).show(ui, |ui, _| connector_options(app, ui, true));
+}
+
+/// The routes a connector can take: the `connector.create` and `connector.set` value, and its name.
+const CONNECTOR_ROUTES: [(&str, &str); 4] = [("straight", "Straight"), ("curved", "Curved"), ("elbow", "Elbow"), ("rounded", "Rounded Elbow")];
+
+/// The routes as a row of icons, each named by its route for a tip and a screen reader.
+fn connector_route_icons() -> Vec<Entry<&'static str>> {
+    let icons = ["dc-connector-straight", "dc-connector-curved", "dc-connector-elbow", "dc-connector-rounded"];
+    CONNECTOR_ROUTES.iter().zip(icons).map(|(&(key, name), icon)| Entry::new(key, tl!(name)).icon(IconId::new(icon))).collect()
+}
+
+/// Whether the selection holds a smart connector, which the Properties panel then shows a section for.
+pub fn connector_selected(app: &VectorcraftApp) -> bool {
+    app.session
+        .active()
+        .is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).is_some_and(|node| node.extras().connector.is_some())))
+}
+
+/// The Properties panel's Smart Connector section: the route of the selected connectors and, with one connector
+/// selected, the port each end holds on to. Every change runs `connector.set`.
+pub fn connector_section(app: &mut VectorcraftApp, ui: &mut Ui) {
+    use vectorcraft_doc::connector::Port;
+    const PORTS: [(&str, &str); 6] =
+        [("auto", "Automatic Side"), ("top", "Top"), ("right", "Right"), ("bottom", "Bottom"), ("left", "Left"), ("center", "Center")];
+    const DETACH: &str = "free";
+    // An end placed on the outline by the tool: shown as the current choice, and kept until another is picked.
+    const OUTLINE: &str = "outline";
+    let Some(st) = app.session.active() else { return };
+    let connectors: Vec<_> = st
+        .selection
+        .objects
+        .iter()
+        .filter_map(|id| {
+            let node = st.doc.node(*id)?;
+            let anchors = &node.path_data()?.subpaths.first()?.anchors;
+            Some((node.id, node.extras().connector?, [anchors.first()?.p, anchors.last()?.p]))
+        })
+        .collect();
+    let Some(&(first, connector, points)) = connectors.first() else { return };
+    // The line's own look is its stroke. The switches change it only while nothing but connectors is selected.
+    let only_connectors = connectors.len() == st.selection.objects.len();
+    let stroke = st.doc.node(first).and_then(|node| node.appearance.painted_strokes().next());
+    let look = [
+        ("startArrow", tl!("Start Arrowhead"), stroke.is_some_and(|s| s.start_arrow.is_some()), json!("Triangle")),
+        ("endArrow", tl!("End Arrowhead"), stroke.is_some_and(|s| s.end_arrow.is_some()), json!("Triangle")),
+        ("dash", tl!("Dashed"), stroke.is_some_and(|s| s.dash.is_some()), json!([6, 4])),
+    ];
+    let mut restyle = None;
+    let route_key = |route| serde_json::to_value(route).ok().and_then(|v| CONNECTOR_ROUTES.iter().map(|&(key, _)| key).find(|key| v == *key));
+    let route = match route_key(connector.route) {
+        Some(key) if connectors.iter().all(|(_, other, _)| other.route == connector.route) => Mixed::Same(key),
+        _ => Mixed::Mixed,
+    };
+    let port_key = |port: Port| match port {
+        Port::Outline { .. } => Some(OUTLINE),
+        _ => serde_json::to_value(port).ok().and_then(|v| PORTS.iter().map(|&(key, _)| key).find(|key| v == *key)),
+    };
+    let single =
+        (connectors.len() == 1).then_some([("start", tl!("Start:"), connector.start, points[0]), ("end", tl!("End:"), connector.end, points[1])]);
+    let mut set = None;
+    crate::panels::section(tl!("Smart Connector")).show(ui, |ui, _| {
+        let entries = connector_route_icons();
+        let picked = Field::new(tl!("Route:"))
+            .show(ui, |ui, _| craft::ui::choice::Segmented::new(tl!("Route:"), Bind::given(route), &entries).show(ui).events.committed().copied())
+            .inner
+            .flatten();
+        if let Some(value) = picked.filter(|value| route != Mixed::Same(*value)) {
+            set = Some(json!({"route": value}));
+        }
+        // The corners of a rounded elbow, where its legs are long enough for them.
+        if connectors.iter().all(|(_, other, _)| other.route == vectorcraft_doc::connector::Route::Rounded) {
+            let radius = connector.radius.unwrap_or(vectorcraft_doc::connector::CORNER_RADIUS);
+            let same = connectors.iter().all(|(_, other, _)| other.radius.unwrap_or(vectorcraft_doc::connector::CORNER_RADIUS) == radius);
+            let picked = Field::new(tl!("Corner Radius:"))
+                .show(ui, |ui, _| {
+                    let field = NumberField::new(tl!("Corner Radius:"), Bind::given(same.then_some(radius))).range(0.0..=1000.0);
+                    field.show(ui).value().copied().flatten()
+                })
+                .inner
+                .flatten();
+            if let Some(value) = picked.filter(|value| !same || *value != radius) {
+                set = Some(json!({"radius": value}));
+            }
+        }
+        for (key, label, binding, at) in single.into_iter().flatten() {
+            let Some((binding, current)) = binding.and_then(|binding| Some((binding, port_key(binding.port)?))) else {
+                Field::new(label).show(ui, |ui, _| craft::ui::display::Text::new(tl!("Not attached")).show(ui));
+                continue;
+            };
+            let mut entries: Vec<_> = PORTS.iter().map(|&(port, name)| Entry::new(port, tl!(name))).collect();
+            if current == OUTLINE {
+                entries.insert(0, Entry::new(OUTLINE, tl!("On Outline")));
+            }
+            entries.push(Entry::new(DETACH, tl!("Detach")));
+            let picked = Field::new(label)
+                .show(ui, |ui, _| Select::new(label, Bind::given(Mixed::Same(current)), &entries).id_salt(key).show(ui).events.committed().copied())
+                .inner
+                .flatten();
+            match picked {
+                Some(DETACH) => set = Some(json!({"id": first, key: [at.x, at.y]})),
+                Some(port) if port != current => set = Some(json!({"id": first, key: {"object": binding.object, "port": port}})),
+                _ => {}
+            }
+        }
+        if only_connectors {
+            for (key, label, on, value) in &look {
+                let picked = Checkbox::new(Bind::given(*on)).label(*label).id_salt(*key).show(ui).value().copied();
+                if let Some(now) = picked.filter(|now| now != on) {
+                    // An arrowhead's tip sits on the connector's end, so that it touches the attached shape.
+                    let mut params = json!({ *key: if now { value.clone() } else { Value::Null } });
+                    if now && *key != "dash" {
+                        params["arrowAlign"] = json!("tip");
+                    }
+                    restyle = Some(params);
+                }
+            }
+        }
+    });
+    if let Some(params) = restyle
+        && let Err(e) = app.run("stroke.set", params)
+    {
+        app.ui.status = e;
+    }
+    if let Some(params) = set
+        && let Err(e) = app.run("connector.set", params)
+    {
+        app.ui.status = e;
+    }
+}
+
+/// The Contextual Task Bar's controls for selected smart connectors: the route, a rounded elbow's corner radius, the
+/// start and end arrowheads, the line's weight and Dashed. The route and the radius run `connector.set`; the rest
+/// change the line's stroke, as the Stroke panel does.
+pub(crate) fn connector_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
+    use vectorcraft_doc::connector::{CORNER_RADIUS, Route};
+    let Some(st) = app.session.active() else { return };
+    let connectors: Vec<_> = st.selection.objects.iter().filter_map(|id| Some((*id, st.doc.node(*id)?.extras().connector?))).collect();
+    let Some(&(first, connector)) = connectors.first() else { return };
+    let stroke = st.doc.node(first).and_then(|node| node.appearance.painted_strokes().next()).cloned();
+    let route_key = |route| serde_json::to_value(route).ok().and_then(|v| CONNECTOR_ROUTES.iter().map(|&(key, _)| key).find(|key| v == *key));
+    let route = match route_key(connector.route) {
+        Some(key) if connectors.iter().all(|(_, other)| other.route == connector.route) => Mixed::Same(key),
+        _ => Mixed::Mixed,
+    };
+    let rounded = connectors.iter().all(|(_, other)| other.route == Route::Rounded);
+    let radius = connector.radius.unwrap_or(CORNER_RADIUS);
+    let same_radius = connectors.iter().all(|(_, other)| other.radius.unwrap_or(CORNER_RADIUS) == radius);
+    let mut set = None;
+    let picked = craft::ui::choice::Segmented::new(tl!("Route:"), Bind::given(route), &connector_route_icons())
+        .id_salt("connectorBarRoute")
+        .show(ui)
+        .events
+        .committed()
+        .copied();
+    if let Some(value) = picked.filter(|value| route != Mixed::Same(*value)) {
+        set = Some(json!({"route": value}));
+    }
+    if rounded {
+        craft::ui::display::Text::new(tl!("Radius:")).show(ui);
+        let field =
+            NumberField::new(tl!("Corner Radius:"), Bind::given(same_radius.then_some(radius))).range(0.0..=1000.0).id_salt("connectorBarRadius");
+        if let Some(value) = field.show(ui).value().copied().flatten().filter(|value| !same_radius || *value != radius) {
+            set = Some(json!({"radius": value}));
+        }
+    }
+    crate::panels::stroke::arrow_selects(app, ui, stroke.as_ref(), true);
+    if let Some(stroke) = &stroke {
+        let target = crate::panels::stroke::edit_target(app, ui.ctx());
+        let out = crate::panels::stroke::weight_number(app, Some(stroke.width), &target).show(ui);
+        crate::panels::stroke::apply_weight(app, &out, crate::panels::stroke::WeightTarget::Shown);
+    }
+    let dashed = stroke.as_ref().is_some_and(|s| s.dash.is_some());
+    let picked = Checkbox::new(Bind::given(dashed)).label(tl!("Dashed")).id_salt("connectorBarDashed").show(ui).value().copied();
+    if let Some(now) = picked.filter(|now| *now != dashed)
+        && let Err(e) = app.run("stroke.set", json!({"dash": if now { json!([6, 4]) } else { Value::Null }}))
+    {
+        app.ui.status = e;
+    }
+    if let Some(params) = set
+        && let Err(e) = app.run("connector.set", params)
+    {
+        app.ui.status = e;
+    }
+}
+
 /// Connector routing and arrowhead options, set through `tool.setOption`.
-fn connector_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+///
+/// `stacked` gives each option its own row, for a panel, with the route in a field of its own.
+fn connector_options(app: &mut VectorcraftApp, ui: &mut Ui, stacked: bool) {
     let opts = app.session.tool_options();
-    let choices = [("straight", tl!("Straight")), ("curved", tl!("Curved")), ("elbow", tl!("Elbow"))];
-    let entries: Vec<_> = choices.iter().map(|&(key, name)| Entry::new(key, name)).collect();
+    let choices = CONNECTOR_ROUTES.map(|(key, name)| (key, tl!(name)));
     let route = opts["route"].as_str().and_then(|r| choices.iter().map(|&(key, _)| key).find(|&key| key == r)).unwrap_or("straight");
-    if let Some(value) = Select::new(tl!("Route"), Bind::given(Mixed::Same(route)), &entries).show(ui).events.committed().copied() {
+    let entries: Vec<_> = choices.iter().map(|&(key, name)| Entry::new(key, name)).collect();
+    let picked = if stacked {
+        Field::new(tl!("Route:"))
+            .show(ui, |ui, _| {
+                craft::ui::choice::Segmented::new(tl!("Route:"), Bind::given(route), &connector_route_icons())
+                    .id_salt("connectorToolRoute")
+                    .show(ui)
+                    .events
+                    .committed()
+                    .copied()
+            })
+            .inner
+            .flatten()
+    } else {
+        Select::new(tl!("Route"), Bind::given(Mixed::Same(route)), &entries).show(ui).events.committed().copied()
+    };
+    if let Some(value) = picked.filter(|value| *value != route) {
         app.run("tool.setOption", json!({"key":"route","value":value})).ok();
     }
     let arrow = opts["arrow"].as_bool().unwrap_or(false);
     if let Some(value) = Checkbox::new(Bind::given(arrow)).label(tl!("Arrowhead")).show(ui).value().copied() {
         app.run("tool.setOption", json!({"key":"arrow","value":value})).ok();
+    }
+    let float = opts["float"].as_bool().unwrap_or(true);
+    let picked = Checkbox::new(Bind::given(float)).label(tl!("Attach to Whole Shapes")).id_salt("connectorFloat").show(ui).value().copied();
+    if let Some(value) = picked.filter(|value| *value != float) {
+        app.run("tool.setOption", json!({"key":"float","value":value})).ok();
+    }
+    // Only an elbow turns, so only an elbow can pass around a shape.
+    let around = opts["around"].as_bool().unwrap_or(true);
+    let picked = Checkbox::new(Bind::given(around))
+        .label(tl!("Route Around Shapes"))
+        .id_salt("connectorAround")
+        .enabled(matches!(route, "elbow" | "rounded"))
+        .show(ui)
+        .value()
+        .copied();
+    if let Some(value) = picked.filter(|value| *value != around) {
+        app.run("tool.setOption", json!({"key":"around","value":value})).ok();
     }
 }
 

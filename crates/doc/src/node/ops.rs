@@ -1023,6 +1023,9 @@ impl Node {
         if let Some(flare) = &mut e.flare {
             flare.transform(a);
         }
+        for waypoint in &mut e.connector_waypoints {
+            *waypoint = a * *waypoint;
+        }
         if let Some(generated) = &mut e.generated {
             generated.transform(a, sc);
         }

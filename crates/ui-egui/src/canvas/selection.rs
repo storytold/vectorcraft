@@ -424,6 +424,10 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
                 return;
             }
             let NodeKind::Path { path, .. } = &c.kind else { return };
+            // A smart connector's route is generated: it shows its own handles, not anchors to edit.
+            if c.extras().connector.is_some() {
+                return;
+            }
             let segments = sel.segments.get(&c.id);
             // The handles the tools drag ([`vectorcraft_tools::direct`]'s `handle_anchors`): a partial selection's, a
             // selected segment's, and those of a path selected itself under a tool that edits anchors.

@@ -1,0 +1,7 @@
+Smart Connectors reroute on their own when the shapes they join move. An end can attach anywhere along a path's outline (`port: {outline: {segment, t}}`): over an outline the tool shows a plus sign where the connector will attach and smaller ones at the quarters of the segment under the pointer, which the pointer sticks to, and the end keeps its place along the path as the object changes. An end dropped inside a shape, away from its outline and ports, attaches to the whole shape (`port: "auto"`): the connector uses the side that faces its other end and picks again whenever either object moves, scales or turns. The tool's Attach to Whole Shapes option (`float`, on by default) turns this off.
+
+Routes are Straight, Curved, Elbow and the new Rounded Elbow (`route: "rounded"`), an elbow with each corner rounded by 8 pt, or half of a shorter leg. No route avoids objects.
+
+`connector.set {id?, route?, start?, end?}` changes the routing of the given or selected connectors and moves one connector's end to a free point or another port. With a connector selected, dragging one of its ends with the Smart Connector tool does the same on the canvas.
+
+The tool's options show in the Properties panel's Smart Connector Tool section while it is active, as well as in the Control bar, and a selected connector has a Smart Connector section in the Properties panel: route, the port each end holds, Detach, and switches for the start arrowhead, end arrowhead and dashes, which set the stroke as the Stroke panel does.

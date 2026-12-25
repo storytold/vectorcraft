@@ -1428,7 +1428,10 @@ pub(crate) fn lone_anchors(cx: &ToolContext, read: impl FnOnce() -> std::sync::A
 /// anchor selected, so Cmd/Ctrl lending the Selection tool doesn't scale it by hidden handles (#4980).
 /// The shape tools press it too (#5477).
 pub(crate) fn shown_box(cx: &ToolContext) -> Option<OrientedBox> {
-    (cx.show_bbox && cx.selection.anchors.is_empty()).then(|| selection_box(cx)).flatten()
+    // Smart connectors show their own handles in place of the box.
+    (cx.show_bbox && cx.selection.anchors.is_empty() && !crate::connector_edit::only_connectors(cx.doc, cx.selection))
+        .then(|| selection_box(cx))
+        .flatten()
 }
 
 /// The selected object whose centre point (Attributes panel › Show Center), drawn while it is
@@ -2822,7 +2825,8 @@ impl Tool for SelectionTool {
                 if r.width() < Self::drag_threshold(cx) && r.height() < Self::drag_threshold(cx) {
                     return if toggle { vec![] } else { vec![Action::Exec("select.none".into(), json!({}))] };
                 }
-                let touched = marquee_in_view(cx.doc, r, cx.isolation, false, cx.outline, !cx.guides);
+                // A connector's label is reached through its connector.
+                let touched = crate::connector_edit::owners_for_labels(cx, marquee_in_view(cx.doc, r, cx.isolation, false, cx.outline, !cx.guides));
                 let enclosed = marquee_enclosed(cx, enclosed, marquee_direction(cx, start, p, directional_inside));
                 let ids = if enclosed { inside(cx, r, touched) } else { touched };
                 let art = Action::Exec(if toggle { "select.toggle" } else { "select.set" }.into(), json!({ "ids": json_ids(&ids) }));
@@ -3009,7 +3013,8 @@ impl SelectionTool {
         }
         let (hit, scope) = match selected_source_hit(cx, p) {
             Some((h, sources)) => (Some(h), Some(sources)),
-            None => (hit_test(cx.doc, p, cx.selection_hit_options()), cx.isolation),
+            // A press on a connector's label is a press on its connector, until a double-click selects the label.
+            None => (hit_test(cx.doc, p, cx.selection_hit_options()).map(|h| crate::connector_edit::hit_for_label(cx, h)), cx.isolation),
         };
         match hit {
             Some(h) => {
@@ -3555,8 +3560,19 @@ impl SelectionTool {
         // A double-click edits what is drawn: not a clipping path's outline.
         if let Some(h) = hit_test(cx.doc, p, cx.double_click_hit_options()) {
             let top = h.top_object(cx.isolation);
+            // A connector's label that is not selected: the double-click selects it, to move, scale or edit. One
+            // more on the selected label edits its text, as on any type.
+            if let Some(connector) = crate::connector_edit::label_owner(cx, top) {
+                return vec![Action::Exec("connector.label".into(), json!({ "id": connector.0 }))];
+            }
             if cx.doc.node(top).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Text(_))) {
                 return vec![Action::SwitchTool("type".into())];
+            }
+            // A smart connector's path is the app's to route: there are no anchors of it to edit in isolation. A
+            // double-click gives it its label where it was clicked, and the Type tool, which takes the click
+            // again, edits the label there. A connector that has its label has it selected.
+            if cx.doc.node(top).is_some_and(|n| n.extras().connector.is_some()) {
+                return crate::connector_edit::label_at(cx, top, p);
             }
             if cx.doc.node(top).is_some_and(
                 |n| matches!(&n.kind, vectorcraft_doc::NodeKind::Repeat(spec) if matches!(spec.kind, vectorcraft_doc::RepeatKind::Repeater(_))),

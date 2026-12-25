@@ -185,10 +185,15 @@ fn refresh_path_attachments(
     let current = Arc::make_mut(doc);
     let placed = cmd::objects_on_path::refresh(before, current);
     let mut snapped = cmd::keep_aligned_in(current, &placed);
+    // Read before the connectors refresh: the edit that deletes the last connector still has its label to remove.
+    let connectors = doc.connectors;
     if let Some(before_route) = cmd::connector::refresh(doc, Some((before, before_sel)), selection, bound_art) {
         let current = Arc::make_mut(doc);
         let placed = cmd::objects_on_path::refresh(&before_route, current);
         snapped |= cmd::keep_aligned_in(current, &placed);
+    }
+    if connectors {
+        cmd::connector::refresh_labels(doc, selection);
     }
     snapped
 }
