@@ -1,6 +1,6 @@
 //! The Fill/Stroke proxies' "?" ([`DocState::proxy_mixed`]) finds the selected objects through the
 //! id cache: it answers as a walk of the whole document does, and with a few objects selected it
-//! reads only those.
+//! reads only those. The two edits of `transparency.set` are one undo step, or none when one fails.
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -9,10 +9,10 @@ use std::sync::Arc;
 use craft_geom::{Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, LayerColor, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, Document, LayerColor, Node, NodeId, NodeKind, Selection};
 
 use super::{live_paint_covered, painted, picked_paints, proxy_paint, same_in_proxy};
-use crate::{DocState, Session};
+use crate::{DocState, EngineError, Session};
 
 thread_local! {
     /// [`gathered`] of this thread.
@@ -478,4 +478,133 @@ fn proxy_shows_all_compares_picked_mesh_points() {
     s.set_tool_option("meshPoints", &json!([{"id": mesh.0, "index": 999_999}]));
     assert!(s.fill_mesh_points().is_empty());
     assert!(s.proxy_shows_all(false), "invalid picks leave the proxy on the whole object's paint");
+}
+
+/// The document, its selection and how many undo and redo steps it has.
+fn document_and_steps(s: &Session) -> (Arc<Document>, Selection, usize, usize) {
+    let st = s.doc().unwrap();
+    (st.doc.clone(), st.selection.clone(), st.history.undo.len(), st.history.redo.len())
+}
+
+/// The first of `transparency.set`'s two edits on `id`: its fill row at 60 %.
+fn set_fill_row(s: &mut Session, id: NodeId) -> crate::Result<serde_json::Value> {
+    s.execute("appearance.setItem", &json!({"ids": [id.0], "index": 0, "opacity": 60}))
+}
+
+/// When the second of two edits run as one is refused, the first one goes too: the document, the
+/// selection, Undo and Redo are as they were, in an open undo group and during an interaction as well.
+#[test]
+fn a_refused_second_edit_takes_the_first_one_back() {
+    for around in ["nothing", "undo group", "interaction"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let id = rect(&mut s, 10.0, "#ff0000", "#000000");
+        s.execute("object.setProps", &json!({"ids": [id.0], "opacity": 30})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        match around {
+            "undo group" => s.begin_undo_group(),
+            "interaction" => s.begin_interaction("Opacity").unwrap(),
+            _ => {}
+        }
+        let before = document_and_steps(&s);
+        assert_eq!(before.3, 1, "{around}: a step to redo");
+        let r = s.run_nested(|s| {
+            super::edits_as_one(s, |s| {
+                set_fill_row(s, id)?;
+                assert_eq!(s.doc()?.doc.node(id).unwrap().appearance.items[0].opacity(), 0.6, "{around}: the first edit was made");
+                s.execute("object.setProps", &json!({"ids": [id.0], "opacity": "half"}))
+            })
+        });
+        assert!(r.is_err(), "{around}");
+        assert!(document_and_steps(&s) == before, "{around}");
+        assert_eq!(s.doc().unwrap().interaction.is_some(), around == "interaction");
+        assert_eq!(s.doc().unwrap().undo_group.is_some(), around == "undo group");
+    }
+}
+
+/// Two edits run as one: the fill row of `id`, then a refused edit of the object.
+fn refused_second_edit(s: &mut Session, id: NodeId) {
+    let r = s.run_nested(|s| {
+        super::edits_as_one(s, |s| {
+            set_fill_row(s, id)?;
+            s.execute("object.setProps", &json!({"ids": [id.0], "opacity": "half"}))
+        })
+    });
+    assert!(r.is_err());
+}
+
+/// At the undo step limit, two edits of which the second is refused leave the oldest undo step in
+/// place, in an open undo group too. When both are made, one step comes and the oldest one goes.
+#[test]
+fn a_refused_second_edit_at_the_step_limit_keeps_the_oldest_step() {
+    for group in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let id = rect(&mut s, 10.0, "#ff0000", "#000000");
+        if group {
+            s.begin_undo_group();
+        }
+        let history = &mut s.doc_mut().unwrap().history;
+        let limit = history.undo.len();
+        history.limit = limit;
+        let oldest = history.undo[0].doc.clone();
+        let before = document_and_steps(&s);
+        refused_second_edit(&mut s, id);
+        assert!(document_and_steps(&s) == before, "group: {group}");
+        assert!(Arc::ptr_eq(&s.doc().unwrap().history.undo[0].doc, &oldest), "group: {group}");
+
+        s.run_nested(|s| {
+            super::edits_as_one(s, |s| {
+                set_fill_row(s, id)?;
+                s.execute("object.setProps", &json!({"ids": [id.0], "opacity": 40}))
+            })
+        })
+        .unwrap();
+        let history = &s.doc().unwrap().history;
+        assert_eq!((history.limit, history.undo.len()), (limit, limit), "group: {group}");
+        assert!(!Arc::ptr_eq(&history.undo[0].doc, &oldest), "group: {group}: the oldest step went");
+    }
+}
+
+/// A refused second edit leaves the interaction's step naming its objects as before: a move still
+/// names its rectangle, and a step that an earlier edit left with a plain name keeps it.
+#[test]
+fn a_refused_second_edit_leaves_the_name_of_the_interactions_step() {
+    for (plain, name) in [(false, "Move Rectangle"), (true, "Move")] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let id = rect(&mut s, 10.0, "#ff0000", "#000000");
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.begin_interaction("Move").unwrap();
+        s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        if plain {
+            s.run_nested(|s| s.execute("object.setProps", &json!({"ids": [id.0], "opacity": 40}))).unwrap();
+        }
+        refused_second_edit(&mut s, id);
+        s.commit_interaction().unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.last().unwrap().described(), name);
+    }
+}
+
+/// A panic in the second edit takes the first one back and closes the undo group the two ran in:
+/// the edits after it are steps of their own.
+#[test]
+fn a_panicking_second_edit_leaves_no_undo_group_open() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let id = rect(&mut s, 10.0, "#ff0000", "#000000");
+    let before = document_and_steps(&s);
+    let r = s.run_guarded("test.panic", |s| {
+        super::edits_as_one(s, |s| {
+            set_fill_row(s, id)?;
+            panic!("boom")
+        })
+    });
+    assert!(matches!(r, Err(EngineError::Internal { .. })), "{r:?}");
+    assert!(document_and_steps(&s) == before);
+    assert!(s.doc().unwrap().undo_group.is_none());
+    for opacity in [50, 40] {
+        s.execute("object.setProps", &json!({"ids": [id.0], "opacity": opacity})).unwrap();
+    }
+    assert_eq!(s.doc().unwrap().history.undo.len(), before.2 + 2);
 }

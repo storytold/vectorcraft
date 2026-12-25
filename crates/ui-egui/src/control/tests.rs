@@ -1554,6 +1554,34 @@ fn the_method_table_routes_each_method_and_checks_its_params() {
     assert_eq!(app.view().map(|v| v.zoom), Some(crate::state::zoom_from_display_percent(100.0, app.print_ppi())));
 }
 
+/// A request whose params are not an object is refused with the kind of value they are, and none of
+/// their content, for the app's own commands, the engine's, and a save or an export; null params
+/// stay none given.
+#[test]
+fn requests_refuse_params_that_are_not_an_object() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.session.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let preview = app.ui.image_trace_preview;
+    for method in ["engine.execute", "ui.menu.invoke"] {
+        for (id, params, got) in [("imageTrace.preview", json!("off"), "a string"), ("prefs.reset", json!(["General"]), "an array")] {
+            let r = input_request(&mut app, method, json!({"command": id, "params": params}));
+            let refused = format!("invalid parameters for `{id}`: the params must be an object, not {got}");
+            assert_eq!((&r["ok"], &r["error"]), (&json!(false), &json!(refused)), "{method}");
+        }
+    }
+    assert_eq!(app.ui.image_trace_preview, preview, "the preview does not toggle");
+    assert_eq!(app.session.execute("prefs.get", &json!({"key": "usePreviewBounds"})).unwrap(), json!(true), "nothing is reset");
+    for (method, id) in [("app.save", "document.save"), ("app.export", "document.export")] {
+        let r = input_request(&mut app, method, json!([1]));
+        let refused = format!("invalid parameters for `{id}`: the params must be an object, not an array");
+        assert_eq!((&r["ok"], &r["error"]), (&json!(false), &json!(refused)), "{method}");
+    }
+    let r = input_request(&mut app, "engine.execute", json!({"command": "imageTrace.preview", "params": null}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(app.ui.image_trace_preview, !preview);
+}
+
 /// `ui.inspect` gives the measured density of the main window's display and the points an inch
 /// takes at 100% while Display Print Size at 100% Zoom is on, and neither with it off (#9051).
 #[test]

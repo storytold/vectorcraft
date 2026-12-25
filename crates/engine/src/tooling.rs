@@ -2385,10 +2385,13 @@ impl Session {
     }
 
     /// Does the active tool take `key`, pressed with `mods` held, ahead of the shortcuts bound to it
-    /// (see `Tool::claims_key_with`)?
+    /// (see `Tool::claims_key_with`)? With no gesture running, the perspective grid takes
+    /// its plane keys only without Shift, Alt, Cmd or Ctrl; a gesture gets them with the keys that
+    /// constrain it.
     pub fn tool_claims_key_with(&mut self, key: ToolKey, mods: Mods, view: ViewInfo) -> bool {
         self.tell_tool_history_moved();
-        self.plane_key(key).is_some() || self.with_tool_cx(view, |t, cx| t.claims_key_with(cx, key, mods))
+        let plain = !(mods.shift || mods.alt || mods.cmd || mods.ctrl);
+        (plain || self.tool_busy()) && self.plane_key(key).is_some() || self.with_tool_cx(view, |t, cx| t.claims_key_with(cx, key, mods))
     }
 
     /// The current state of a toggle the active tool can change with `key`.
