@@ -294,24 +294,28 @@ fn the_art_for_clicks_copies_a_group_about_the_box_of_its_3d_art() {
     }
 }
 
-/// The flat outlines in the art for clicks keep to one total of objects. Once it is reached, the members after
-/// that keep their own effects past the group's.
+/// The flat outlines in the art for clicks keep to one total of objects. Once it is reached, or a member's
+/// outlines pass it, that member and those after it keep their own effects past the group's.
 #[test]
 fn the_flat_outlines_in_the_art_for_clicks_keep_to_one_total() {
     let d = doc();
-    let moved = effect("distort.transform", serde_json::json!({"moveH": 200}));
-    let members = [2, 3].map(|id| Arc::new(square_with(id, vec![extrude(), moved.clone()])));
-    let group = with_effect(Node::group(NodeId(10), members.to_vec()), scaled(50.0));
+    let group = |copies: u32| {
+        let moved = effect("distort.transform", serde_json::json!({"moveH": 200, "copies": copies}));
+        let members = [2, 3].map(|id| Arc::new(square_with(id, vec![extrude(), moved.clone()])));
+        with_effect(Node::group(NodeId(10), members.to_vec()), scaled(50.0))
+    };
     let symbols = d.symbol_boxes();
     // The ids of the paths that still have their own Transform effect.
-    let keep_theirs = |room: u64| {
-        let art = with_flat_room(room, || crate::preview::drawn_own_art(&symbols, &group)).unwrap();
+    let keep_theirs = |room: u64, copies: u32| {
+        let art = with_flat_room(room, || crate::preview::drawn_own_art(&symbols, &group(copies))).unwrap();
         let mut ids = vec![];
         art.walk(&mut |c| ids.extend(c.appearance.effects.iter().filter(|e| e.visible && e.id == "distort.transform").map(|_| c.id.0)));
         ids
     };
-    assert_eq!(keep_theirs(crate::SYMBOL_ART_MAX_NODES), Vec::<u64>::new());
-    assert_eq!(keep_theirs(1), vec![3_u64], "the first outline takes the room");
+    assert_eq!(keep_theirs(crate::SYMBOL_ART_MAX_NODES, 0), Vec::<u64>::new());
+    assert_eq!(keep_theirs(1, 0), vec![3_u64], "the first outline takes the room");
+    assert_eq!(keep_theirs(crate::SYMBOL_ART_MAX_NODES, 2), Vec::<u64>::new());
+    assert_eq!(keep_theirs(1, 2), vec![2_u64, 3], "the first member's outline and its copies pass the room");
 }
 
 /// A 3D effect on a symbol instance builds from the outlines of the objects in the symbol, not from the
@@ -395,45 +399,6 @@ fn a_rendered_member_draws_its_image_under_a_transform_and_faces_under_a_path_ef
     }
 }
 
-/// Export of art taken out of its layers gives a rendered object its shaded faces in the layers marked for
-/// them, and its image in the others, in a group with a fill of its own and a blend, whose members keep
-/// their 3D effects, and as a clipping path, which the effects around it do not reshape.
-#[test]
-fn export_draws_faces_in_the_layers_marked_for_them() {
-    let params = serde_json::json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
-    let member = |id| square_with(id, vec![effect(crate::solids::EXTRUDE, params.clone())]);
-    let mut painted = Node::group(NodeId(12), vec![Arc::new(member(13))]);
-    painted.appearance = square_at_100().appearance;
-    let mut d = doc();
-    let first = d.layers[0].id;
-    let mut second = (*d.layers[0]).clone();
-    second.id = NodeId(20);
-    d.layers.push(Arc::new(second));
-    d.insert(Some(first), 0, member(10)).unwrap();
-    d.insert(Some(NodeId(20)), 0, member(11)).unwrap();
-    d.insert(Some(NodeId(20)), 1, painted).unwrap();
-    let children = vec![Arc::new(member(15)), Arc::new(member(16))];
-    d.insert(Some(NodeId(20)), 2, Node::new(NodeId(14), NodeKind::Blend { children, spec: Default::default() })).unwrap();
-    let mut content = square_at_100();
-    content.id = NodeId(19);
-    let clipped = NodeKind::Group { children: vec![Arc::new(member(18)), Arc::new(content)], clip: true };
-    d.insert(Some(NodeId(20)), 3, Node::new(NodeId(17), clipped)).unwrap();
-    d.fix_next_id();
-    let images = |n: &Node| {
-        let mut images = 0;
-        n.walk(&mut |c| images += usize::from(matches!(c.kind, NodeKind::Image(_))));
-        images
-    };
-
-    for (faces, expected) in [(vec![], [1, 1, 1, 2, 1]), (vec![NodeId(20)], [1, 0, 1, 2, 1])] {
-        let baked = crate::bake_document_drawing_faces(&d, &faces).unwrap();
-
-        let objects: Vec<usize> = baked.layers.iter().flat_map(|l| l.children().unwrap().iter().map(|n| images(n))).collect();
-        assert_eq!(objects, expected, "faces in {faces:?}");
-        assert_eq!(baked.layers.iter().map(|l| three_d_left(l)).sum::<usize>(), 0);
-    }
-}
-
 /// When a limit on the work refuses the copies of the 3D art, the group draws as it does with its members' 3D
 /// effects after its own, in the room that the dropped copies give back. Once the dropped evaluations have
 /// made too many objects, the next group builds no 3D art.
@@ -502,23 +467,51 @@ fn dropped_3d_art_in_a_dropped_evaluation_counts_once() {
     });
 }
 
-/// A group whose rendered member is hidden, or is in a hidden nested group, shows no faces of it and has no
-/// warning for them.
+/// A rendered member that is hidden, or is in a hidden group, shows no faces, so neither it nor the group
+/// around it has a warning for them.
 #[test]
-fn hidden_rendered_members_give_their_group_no_warning() {
+fn hidden_rendered_members_give_no_warning() {
     let params = serde_json::json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
-    for (what, shown, member_shown, warning) in
-        [("shown", true, true, Some(crate::rendered::PATHS_ONLY)), ("a hidden group", false, true, None), ("a hidden member", true, false, None)]
-    {
+    for (what, outer_shown, shown, member_shown, warning) in [
+        ("shown", true, true, true, Some(crate::rendered::PATHS_ONLY)),
+        ("a hidden group with the effect", false, true, true, None),
+        ("a hidden group", true, false, true, None),
+        ("a hidden member", true, true, false, None),
+    ] {
         let mut member = square_with(3, vec![effect(crate::solids::EXTRUDE, params.clone())]);
         member.visible = member_shown;
         let mut nested = Node::group(NodeId(5), vec![Arc::new(member)]);
         nested.visible = shown;
         let mut d = doc();
         let layer = d.layers[0].id;
-        d.insert(Some(layer), 0, with_effect(Node::group(NodeId(10), vec![Arc::new(nested)]), offset_10())).unwrap();
+        let mut outer = with_effect(Node::group(NodeId(10), vec![Arc::new(nested)]), offset_10());
+        outer.visible = outer_shown;
+        d.insert(Some(layer), 0, outer).unwrap();
         assert_eq!(crate::members_rendered_warning(&d, d.node(NodeId(10)).unwrap()).as_deref(), warning, "{what}");
+        assert_eq!(crate::rendered_warning(&d, d.node(NodeId(3)).unwrap()).as_deref(), warning, "{what}: the member");
     }
+}
+
+/// A rendered 3D effect on a hidden fill draws nothing, so neither the member nor the group around it has a
+/// warning for it.
+#[test]
+fn a_rendered_effect_on_a_hidden_fill_gives_no_warning() {
+    let params = serde_json::json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
+    let doc_with = |shown: bool| {
+        let mut member = square_with(3, vec![]);
+        let vectorcraft_doc::AppearanceItem::Fill(fill) = &mut member.appearance.items[0] else { panic!("the fill") };
+        fill.effects.push(effect(crate::solids::EXTRUDE, params.clone()));
+        fill.visible = shown;
+        let mut d = doc();
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), offset_10())).unwrap();
+        d
+    };
+    let of_group = |d: &Document| crate::members_rendered_warning(d, d.node(NodeId(10)).unwrap());
+    assert_eq!(of_group(&doc_with(true)).as_deref(), Some(crate::rendered::PATHS_ONLY));
+    let hidden = doc_with(false);
+    assert_eq!(of_group(&hidden), None);
+    assert_eq!(crate::rendered_warning(&hidden, hidden.node(NodeId(3)).unwrap()), None);
 }
 
 /// The 3D art of the members keeps to one total of objects. When a member has no room, no more 3D art is built

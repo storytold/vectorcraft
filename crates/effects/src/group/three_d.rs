@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeKind};
 
 use super::{DRAWN, DRAWN_IMAGES, DRAWN_PLACED, has_own_paint, has_pathfinder, is_container};
 use crate::solids::Build;
@@ -26,8 +26,6 @@ struct State {
     /// Do effects around the members reshape paths and leave images unchanged? A rendered image would
     /// stay as it was, so the 3D art is then the shaded faces.
     paths_only: bool,
-    /// The clipping path whose paint is baked as art of its own ([`baking_clip_paint`]).
-    clip_paint: Option<NodeId>,
     /// Do members keep their 3D effects, with their 3D art beside them for the reference boxes of the
     /// effects around them ([`evaluate_container_unprojected`])?
     beside: bool,
@@ -71,7 +69,6 @@ thread_local! {
             kept: false,
             attempt: false,
             paths_only: false,
-            clip_paint: None,
             beside: false,
             build: Build::Vector,
             dropped: None,
@@ -112,58 +109,6 @@ pub fn drawing_three_d_members<T>(draft: bool, f: impl FnOnce() -> T) -> T {
 /// [`drawing_three_d_members`] have their size and no pixels ([`crate::three_d_bounds_art_in`]).
 pub fn measuring_three_d_members<T>(f: impl FnOnce() -> T) -> T {
     with_state(|s| s.build = Build::Bounds, f)
-}
-
-/// Run `f`, which bakes or evaluates art without the groups and layers around it, whose effects reshape
-/// paths and leave images unchanged: the 3D effects in Render Settings › Rendered give their shaded
-/// faces, as those of the members of such a group or layer do ([`has_paths_only_effects_around`]).
-pub fn drawing_three_d_faces<T>(f: impl FnOnce() -> T) -> T {
-    with_state(|s| s.paths_only = true, f)
-}
-
-/// What the 3D art of an object that is baked on its own is built for: the art it draws, or its shaded
-/// faces under effects that leave images unchanged ([`drawing_three_d_faces`]).
-pub(crate) fn object_build() -> Build {
-    if STATE.get().paths_only { Build::Vector } else { Build::Draw }
-}
-
-/// Do the members of `n` keep their 3D effects past the effects of the groups and layers around it, and so
-/// draw their images ([`has_paths_only_effects_around`])? For a group or layer that does not take those
-/// effects to its members, a blend, a repeat, a symbol instance without geometry effects of its own, which
-/// stays whole ([`crate::reshape::has_own_effects_art`]), and an object with crop marks or a Vector
-/// Halftone, whose own 3D effects are kept too. Not for another object with a 3D effect of its own, nor for
-/// a distorted Repeater whose boundary has effects that leave images unchanged.
-pub fn keeps_members_three_d(n: &Node) -> bool {
-    let keeps = match &n.kind {
-        NodeKind::SymbolInstance { .. } => !crate::reshape::has_own_effects_art(n),
-        NodeKind::Blend { .. } => true,
-        NodeKind::Repeat(r) => match &r.kind {
-            vectorcraft_doc::RepeatKind::Repeater(grid) if r.distorted() => {
-                !grid.boundary_distortion.as_ref().is_some_and(|d| crate::rendered::reshapes_paths_only(&d.effects))
-            }
-            _ => true,
-        },
-        _ => is_container(n) && !reshapes_three_d_members(n),
-    };
-    is_marked(n) || keeps && !has_three_d(n)
-}
-
-/// Is `n` baked in art that draws its shaded faces ([`drawing_three_d_faces`]), and either
-/// [`keeps_members_three_d`] or the paint of a clipping path, which the effects around it do not reshape?
-pub(crate) fn keeps_member_images(n: &Node) -> bool {
-    let State { paths_only, clip_paint, .. } = STATE.get();
-    paths_only && (clip_paint == Some(n.id) || keeps_members_three_d(n))
-}
-
-/// Run `f`, which bakes a clip group or clipping layer whose clipping path `clip` was separated into its
-/// region and pieces of its paint with its id.
-pub(crate) fn baking_clip_paint<T>(clip: Option<NodeId>, f: impl FnOnce() -> T) -> T {
-    with_state(|s| s.clip_paint = clip, f)
-}
-
-/// Run `f` for an object that [`keeps_member_images`].
-pub(crate) fn drawing_member_images<T>(f: impl FnOnce() -> T) -> T {
-    with_state(|s| s.paths_only = false, f)
 }
 
 /// Run `f`, whose limits count the work ([`vectorcraft_doc::live::counts_work`]). A dropped evaluation
@@ -242,6 +187,21 @@ pub(super) fn under_effects<T>(effects: &[vectorcraft_doc::Effect], f: impl FnOn
     with_state(|s| s.paths_only |= crate::rendered::reshapes_paths_only(effects), f)
 }
 
+/// Run `f`, which draws objects taken out of the groups and layers around them. `faces` is whether the
+/// effects of those reshape paths and leave images unchanged ([`crate::rendered::reshapes_paths_only`]).
+pub(crate) fn taken_from_around<T>(faces: bool, f: impl FnOnce() -> T) -> T {
+    with_state(|s| s.paths_only = faces, f)
+}
+
+/// Do the objects in `n`, drawn under effects that reshape paths and leave images unchanged, keep their 3D
+/// effects past those? They do in a group or layer whose members' 3D art does not follow
+/// ([`reshapes_three_d_members`]) and in a symbol instance that those effects leave live
+/// ([`crate::reshape::has_own_effects_art`]).
+pub(crate) fn ends_paths_only(n: &Node) -> bool {
+    let live = matches!(n.kind, NodeKind::SymbolInstance { .. }) && !crate::reshape::has_own_effects_art(n);
+    STATE.get().paths_only && (live || is_container(n) && !reshapes_three_d_members(n))
+}
+
 /// Start the count of the objects in 3D art again, unless a group or layer around is being evaluated.
 pub(super) fn start_count() {
     let state = STATE.get();
@@ -262,7 +222,7 @@ pub(super) fn note_members_left() {
 /// `n`? Not for an object other than a group or layer, a compound shape, a group or layer with a
 /// Pathfinder effect or a fill or stroke of its own that paints (they take the geometry of the
 /// members, not their faces), and one with crop marks, a Vector Halftone or a 3D effect of its own.
-pub(super) fn reshapes_three_d_members(n: &Node) -> bool {
+pub(crate) fn reshapes_three_d_members(n: &Node) -> bool {
     is_container(n) && !n.is_compound_shape() && !has_pathfinder(n) && !has_own_paint(n) && !is_marked(n) && !has_three_d(n)
 }
 
@@ -344,10 +304,12 @@ fn draw(doc: &Document, n: &mut Node, faces: bool) -> Result<(), NoRoom> {
             }
             if state.beside {
                 // Its mask bounds nothing, so it is left as it is.
-                // Past the limit on such art, the objects keep their own effects.
-                let object = if STATE.get().flat < crate::SYMBOL_ART_MAX_NODES { unprojected(doc, n) } else { n.clone() };
-                let flat = STATE.get().flat.saturating_add(object.count_with_masks() as u64);
-                STATE.set(State { flat, ..STATE.get() });
+                // Such art keeps to a limit on its objects: once a member's does not fit, that member and
+                // those after it keep their own effects.
+                let room = crate::SYMBOL_ART_MAX_NODES.saturating_sub(STATE.get().flat);
+                let made = (room > 0).then(|| unprojected(doc, n)).map(|object| (object.count_with_masks() as u64, object));
+                let (used, object) = made.filter(|(nodes, _)| *nodes <= room).unwrap_or_else(|| (u64::MAX, n.clone()));
+                STATE.set(State { flat: STATE.get().flat.saturating_add(used), ..STATE.get() });
                 let mut both = Node::group(n.id, vec![Arc::new(object), Arc::new(art)]);
                 both.extras_mut().measured_by_last = true;
                 *n = both;

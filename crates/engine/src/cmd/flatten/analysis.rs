@@ -187,9 +187,6 @@ pub(super) struct Scratch {
     /// The clip groups and clipping layers that paint around them paints ([`painted_clips`]), found
     /// before baking turned that paint into members.
     pub(super) painted_clips: HashSet<NodeId>,
-    /// The objects of the document whose members keep their images under the effects around them
-    /// ([`image_keepers`]).
-    pub(super) image_keepers: HashSet<NodeId>,
     /// Nested artwork calls, including groups inside symbol definitions.
     depth: usize,
     /// Preparation exposes decorated placements while preserving live painting until rendering.
@@ -301,7 +298,6 @@ impl Scratch {
             unshown_nodes_left: vectorcraft_doc::MAX_SYMBOL_NODES,
             apart: false,
             painted_clips: HashSet::new(),
-            image_keepers: HashSet::new(),
             depth: 0,
             preparing: false,
             inspecting: false,
@@ -398,12 +394,13 @@ impl Scratch {
     }
 
     /// [`Self::plain_in`] for `root` of `source`, with the opacity and knockout of the groups and
-    /// layers around it that isolation leaves out. `faces` is whether they draw 3D effects as shaded
-    /// faces ([`around_draws_faces`]).
-    pub(super) fn plain_root(&mut self, n: &Node, source: &Document, (root, faces): (NodeId, bool), output: Option<OutlineOutput<'_>>) -> Node {
+    /// layers around it that isolation leaves out. `n` is baked, with the 3D art those groups and
+    /// layers ask for ([`effects::bake_isolated_document`]). They do not reshape what is still live in
+    /// it, such as a symbol instance without geometry effects, so that draws its 3D art as on its own.
+    pub(super) fn plain_root(&mut self, n: &Node, source: &Document, root: NodeId, output: Option<OutlineOutput<'_>>) -> Node {
         let previous = (self.ancestor_opacity, self.parent_knockout, self.faces);
         (self.ancestor_opacity, self.parent_knockout) = enclosing_transparency(source, root);
-        self.faces = faces;
+        self.faces = false;
         let plain = self.plain_in(n, output);
         (self.ancestor_opacity, self.parent_knockout, self.faces) = previous;
         plain
@@ -418,7 +415,6 @@ impl Scratch {
         // Keep unresolved instances live, as the renderer does. Readers remove cycles from
         // files, but callers can also supply an in-memory document. A path guard alone does
         // not bound the repeated expansion of shared symbols in an acyclic graph.
-        let faces = self.faces_around(n);
         let symbol = if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
             if !self.symbols.insert(symbol.clone()) {
                 return n.clone();
@@ -430,9 +426,7 @@ impl Scratch {
         self.depth += 1;
         // A clipping path takes from the budget of the group or layer it clips.
         let apart = self.set_apart(self.apart || (!self.clipping && self.cannot_show(n, output)));
-        let outer_faces = std::mem::replace(&mut self.faces, faces);
         let plain = self.plain_inner(n, output);
-        self.faces = outer_faces;
         self.set_apart(apart);
         self.depth -= 1;
         if let Some(symbol) = symbol {
@@ -442,87 +436,6 @@ impl Scratch {
             self.note_made_images(&plain);
         }
         plain
-    }
-
-    /// Whether 3D effects in Rendered mode in `n` draw their shaded faces: `n` [`draws_faces`], or
-    /// the objects around it do ([`Self::faces_around`]).
-    fn faces_in(&self, n: &Node) -> bool {
-        self.faces_around(n) || draws_faces(n)
-    }
-
-    /// Whether the objects around `n` draw 3D effects in Rendered mode in it as their shaded faces,
-    /// and it is not one of [`Self::image_keepers`]. The art of symbols and placed documents has ids
-    /// of its own.
-    fn faces_around(&self, n: &Node) -> bool {
-        let in_document = self.symbols.is_empty() && !self.in_placed;
-        self.faces && !(in_document && self.image_keepers.contains(&n.id))
-    }
-
-    /// Replace the symbol instances and placed documents in each of `art` that `faces` marks by the
-    /// art they show when one of them draws a 3D effect in Rendered mode, for a raster: drawn on its
-    /// own, such an object has its image, and under the effects around it its shaded faces. Clipping
-    /// paths, live objects, placed documents with a fill or stroke of their own and
-    /// [`Self::image_keepers`] stay as they are, and so does an object whose art cannot be converted.
-    /// → whether any was replaced.
-    pub(super) fn show_faces(&mut self, art: &mut [Node], faces: &[bool]) -> bool {
-        fn show(sc: &mut Scratch, n: &mut Node, symbols: bool) -> bool {
-            if !n.visible || sc.image_keepers.contains(&n.id) {
-                return false;
-            }
-            let clips = usize::from(n.clips());
-            let holds = match &n.kind {
-                NodeKind::SymbolInstance { .. } => symbols,
-                NodeKind::PlacedDocument(p) => {
-                    let read = vectorcraft_doc::placed_document::read_cached(p);
-                    symbols || read.is_some_and(|read| read.doc.has_placed() || read.doc.layers.iter().any(|l| renders_three_d(l)))
-                }
-                NodeKind::Group { .. } | NodeKind::Layer { .. } => {
-                    let mut any = false;
-                    for c in n.children_mut().into_iter().flatten().skip(clips).filter(|c| holds_placement(c)) {
-                        any |= show(sc, Arc::make_mut(c), symbols);
-                    }
-                    return any;
-                }
-                _ => false,
-            };
-            if !holds {
-                return false;
-            }
-            let flags = (sc.outline_error.take(), std::mem::take(&mut sc.live_refused), std::mem::take(&mut sc.clip_refused));
-            let outer = std::mem::replace(&mut sc.faces, true);
-            let shown = sc.plain(n);
-            sc.faces = outer;
-            let whole = sc.outline_error.is_none()
-                && !(sc.live_refused || sc.clip_refused)
-                && !matches!(shown.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_));
-            (sc.outline_error, sc.live_refused, sc.clip_refused) = flags;
-            if whole {
-                *n = shown;
-            }
-            whole
-        }
-        let marked = || faces.iter().enumerate().filter(|(_, faces)| **faces).map(|(i, _)| i);
-        if !marked().any(|i| art.get(i).is_some_and(holds_placement)) {
-            return false;
-        }
-        let places = |n: &Node| {
-            let mut any = false;
-            n.walk(&mut |c| any |= matches!(c.kind, NodeKind::PlacedDocument(_)));
-            any
-        };
-        let symbols = self.doc.symbols.iter().any(|s| renders_three_d(&s.art) || places(&s.art));
-        // The same art as planning converted, so it fits in as many objects: those of both budgets
-        // together, as nothing here is charged as art that cannot show.
-        let most = vectorcraft_doc::MAX_SYMBOL_NODES;
-        let left = (std::mem::replace(&mut self.symbol_nodes_left, most.saturating_mul(2)), std::mem::replace(&mut self.unshown_nodes_left, most));
-        let mut any = false;
-        for i in marked() {
-            if let Some(n) = art.get_mut(i) {
-                any |= show(self, n, symbols);
-            }
-        }
-        (self.symbol_nodes_left, self.unshown_nodes_left) = left;
-        any
     }
 
     /// Take from the budget of the art that cannot show from here on, or from the other one. Returns
@@ -650,16 +563,14 @@ impl Scratch {
         art.and_then(|(art, _)| finish(self, art, failed_bakes.into_inner()))
     }
 
-    /// [`effects::draw_mask_art`] for `n` where the art is being converted, which `place` moves from
+    /// [`effects::draw_rendered_mask_art`] for `n` where the art is being converted, which `place` moves from
     /// its file's coordinates to the document's, with the effects around it. An enclosing group at 0%
     /// opacity hides `n`, and masks do not change a clipping region, so the masks stay as they are there.
     /// The masks of objects that miss `output` do too.
     /// The masks in a blend, envelope or repeat stay as they are too, for [`Self::live_art`] to draw in
     /// the copies that reach `output`, unless `live_members` or preparation, which keeps live objects.
     ///
-    /// Members in the masks with a 3D effect in Rendered mode give their image, as on the canvas, or
-    /// their shaded faces where `after`, the effects applied to `n` later, or those of an object in `n`
-    /// reshape masks: except Transform, they leave a mask with an image as it is.
+    /// `after` is the effects applied to `n` later.
     fn draw_mask_art(
         &self,
         n: &mut Node,
@@ -672,12 +583,8 @@ impl Scratch {
         if self.ancestor_opacity <= 0.0 || self.clipping {
             return true;
         }
-        let reshapes = |e: &Effect| e.visible && e.id != "distort.transform" && (effects::is_geometry(&e.id) || effects::is_pathfinder(&e.id));
-        let mut faces = after.iter().any(reshapes);
-        n.walk(&mut |c| faces |= c.appearance.effects.iter().any(reshapes));
         let draw = |n: &mut Node, left: &mut u64, shown: &dyn Fn(&[usize]) -> bool| {
-            let mut run = || effects::draw_mask_art(&self.doc, n, left, self.parent_knockout, shown);
-            if faces { run() } else { effects::drawing_three_d_members(false, run) }
+            effects::draw_rendered_mask_art(&self.doc, n, left, self.parent_knockout, after, shown)
         };
         let live_members = live_members || self.preparing;
         if live_members && output.is_none() {
@@ -852,7 +759,7 @@ impl Scratch {
             }
         }
         let mut failed_bakes = None;
-        let faces = self.faces_in(n);
+        let faces = self.faces || draws_faces(n);
         let made = match &n.kind {
             NodeKind::Text(_) if self.clipping => outlined_clipping_text(n),
             NodeKind::Text(_) => outlined_text_as_drawn(&self.doc, n, faces),
@@ -960,7 +867,7 @@ impl Scratch {
         };
         let previous = self.preserve_strokes;
         let outer_faces = self.faces;
-        self.faces = self.faces_in(&m);
+        self.faces = outer_faces || draws_faces(&m);
         let preserve_strokes = previous || (self.preparing && !self.inspecting && vectorcraft_doc::live::is_drawn_live(&m));
         // A Repeater does not paint its boundary, its last source node.
         let boundary = matches!(&m.kind, NodeKind::Repeat(r) if r.boundary().is_some());
@@ -1232,7 +1139,7 @@ impl Scratch {
         let own_effects = std::mem::take(&mut g.appearance.effects);
         let own_mask = g.extras_mut().mask.take();
         if bakes {
-            g = self.baked_in_place(&g).unwrap_or(g);
+            g = effects::bake_art(&mut self.doc, &g).unwrap_or(g);
         }
         // Masks are drawn whole, not taken apart as the art is: the symbols and geometry effects in
         // them, in the file's coordinates, are placed with it too. Baking the placement's own effects
@@ -1253,15 +1160,9 @@ impl Scratch {
         g.appearance.effects = own_effects;
         g.extras_mut().mask = own_mask;
         if bakes_own {
-            g = self.baked_in_place(&g).unwrap_or(g);
+            g = effects::bake_art(&mut self.doc, &g).unwrap_or(g);
         }
         (g, masks_fit)
-    }
-
-    /// [`effects::bake_art`], with shaded faces for 3D effects where the objects around the art being
-    /// converted draw them.
-    fn baked_in_place(&mut self, n: &Node) -> Option<Node> {
-        if self.faces { effects::drawing_three_d_faces(|| effects::bake_art(&mut self.doc, n)) } else { effects::bake_art(&mut self.doc, n) }
     }
 
     /// `n` with its pattern fills whose tile art has transparency expanded; `None` when it has
@@ -1332,51 +1233,9 @@ fn with_three_d_art<T>(faces: bool, f: impl FnOnce() -> T) -> T {
     if faces { f() } else { effects::drawing_three_d_members(false, f) }
 }
 
-/// Whether 3D effects in Rendered mode in object `id` of `d` draw their shaded faces for the groups,
-/// layers and live objects around it: one of them [`combines_paths`], or has effects that leave images
-/// as they are ([`effects::has_paths_only_effects_around`]).
-pub(super) fn around_draws_faces(d: &Document, id: NodeId) -> bool {
-    let ancestry = d.ancestry(id).unwrap_or_default();
-    let around: Vec<&Node> = ancestry.iter().filter(|a| **a != id).filter_map(|a| d.node(*a)).collect();
-    around.iter().any(|n| combines_paths(n))
-        || (around.iter().any(|n| effects::reshapes_paths_only(&n.appearance.effects))
-            && d.node(id).is_some_and(|n| effects::has_paths_only_effects_around(d, n)))
-}
-
-/// The objects in `roots` of `d` whose art keeps its 3D effects, and so its images, past the effects
-/// around them ([`effects::keeps_members_three_d`]), but for those in an object that
-/// [`combines_paths`].
-pub(super) fn image_keepers(d: &Document, roots: &[NodeId]) -> HashSet<NodeId> {
-    fn visit(n: &Node, found: &mut HashSet<NodeId>) {
-        if combines_paths(n) {
-            return;
-        }
-        if effects::keeps_members_three_d(n) {
-            found.insert(n.id);
-        }
-        n.children().into_iter().flatten().for_each(|c| visit(c, found));
-    }
-    let combined = |id: NodeId| d.ancestry(id).into_iter().flatten().any(|a| a != id && d.node(a).is_some_and(combines_paths));
-    let mut found = HashSet::new();
-    for n in roots.iter().filter(|id| !combined(**id)).filter_map(|id| d.node(*id)) {
-        visit(n, &mut found);
-    }
-    found
-}
-
-/// Whether `n` or art in it has a visible 3D effect in Rendered mode.
-fn renders_three_d(n: &Node) -> bool {
-    let rendered = |fx: &[Effect]| fx.iter().any(|e| e.visible && effects::renders_image(e));
-    let mut any = false;
-    n.walk(&mut |c| any |= rendered(&c.appearance.effects) || c.appearance.items.iter().any(|i| rendered(i.effects())));
-    any
-}
-
-/// Whether `n` is or holds a symbol instance or a placed document.
-fn holds_placement(n: &Node) -> bool {
-    let mut any = false;
-    n.walk(&mut |c| any |= matches!(c.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_)));
-    any
+/// Whether a group, layer or live object around object `id` of `d` is one that [`draws_faces`].
+fn around_draws_faces(d: &Document, id: NodeId) -> bool {
+    d.ancestry(id).into_iter().flatten().any(|a| a != id && d.node(a).is_some_and(draws_faces))
 }
 
 /// Whether the art in `n` draws 3D effects in Rendered mode as their shaded faces: `n` reshapes,
@@ -1384,12 +1243,6 @@ fn holds_placement(n: &Node) -> bool {
 /// reshape images too. Placed documents, blends, repeats and groups with a fill or stroke of their own
 /// draw the objects in them as they are, apart from the effects of a distorted Repeater's boundary.
 pub(super) fn draws_faces(n: &Node) -> bool {
-    combines_paths(n) || effects::reshapes_paths_only(&n.appearance.effects)
-}
-
-/// The part of [`draws_faces`] that is not about geometry effects of a group or layer: `n` distorts,
-/// combines or extrudes the paths in it.
-fn combines_paths(n: &Node) -> bool {
     let distorts = match &n.kind {
         NodeKind::Envelope { .. } => true,
         // The copies of a distorted Repeater take the effects kept from its boundary.
@@ -1401,11 +1254,7 @@ fn combines_paths(n: &Node) -> bool {
         },
         _ => false,
     };
-    distorts
-        || n.is_compound_shape()
-        || effects::has_solid(n)
-        || effects::has_revolve(n)
-        || n.appearance.effects.iter().any(|e| e.visible && effects::is_pathfinder(&e.id))
+    distorts || n.is_compound_shape() || effects::has_solid(n) || effects::has_revolve(n) || effects::reshapes_paths_only(&n.appearance.effects)
 }
 
 /// The art drawn for type or a symbol instance `n` of `d` on a perspective plane
@@ -3705,7 +3554,8 @@ mod tests {
 
     /// A rendered member of a group with a Transform in an opacity mask draws its image, as on the
     /// canvas. It draws its shaded faces under effects that leave a mask with an image as it is: those
-    /// of the placed document, or of an object in the art.
+    /// of the placed document, of the masked object, or of a group around it. An effect of another
+    /// object in the art does not reach the mask.
     #[test]
     fn rendered_members_in_a_mask_draw_their_image_unless_later_effects_reshape_the_mask() {
         use serde_json::json;
@@ -3721,23 +3571,36 @@ mod tests {
         group.appearance.effects.push(effect("distort.transform", json!({"scaleH": 50, "scaleV": 50})));
         let mut art = black_square(&mut d, rect);
         art.extras_mut().mask = Some(Box::new(OpacityMask::new(group, true)));
-        let sc = Scratch::new(d, Default::default());
         let (moved, warp) = (effect("distort.transform", json!({"moveH": 10})), effect("warp.arc", json!({"bend": 40})));
         let mut warped = art.clone();
         warped.appearance.effects.push(warp.clone());
+        let mut other = black_square(&mut d, rect);
+        other.appearance.effects.push(warp.clone());
+        let beside = Node::group(d.alloc_id(), vec![Arc::new(art.clone()), Arc::new(other)]);
+        let mut around = Node::group(d.alloc_id(), vec![Arc::new(art.clone())]);
+        around.appearance.effects.push(warp.clone());
+        let sc = Scratch::new(d, Default::default());
 
         for (what, art, after, image) in [
             ("no later effect", &art, None, true),
             ("a Transform", &art, Some(moved), true),
             ("a Warp", &art, Some(warp), false),
             ("a Warp of the masked object", &warped, None, false),
+            ("a Warp of the group around it", &around, None, false),
+            ("a Warp of an object beside it", &beside, None, true),
         ] {
             let (mut n, mut left) = (art.clone(), 100_000);
 
             assert!(sc.draw_mask_art(&mut n, &mut left, false, None, after.as_slice(), &|_| ()), "{what}");
 
+            let mut mask = None;
+            n.walk(&mut |c| {
+                if let Some(m) = &c.extras().mask {
+                    mask = Some(m.art.clone());
+                }
+            });
             let (mut images, mut paths, mut effects) = (0, 0, 0);
-            n.extras().mask.as_ref().unwrap().art.walk(&mut |c| {
+            mask.unwrap().walk(&mut |c| {
                 images += usize::from(matches!(&c.kind, NodeKind::Image(_)));
                 paths += usize::from(matches!(&c.kind, NodeKind::Path { .. }));
                 effects += c.appearance.effects.len();
@@ -3843,11 +3706,42 @@ mod tests {
                 d.node_mut(layer).unwrap().appearance.effects.push(Effect { id: effect.into(), params, visible: true });
             }
 
-            let plain = Scratch::new(d.clone(), Default::default()).plain_root(&root, &d, (id, around_draws_faces(&d, id)), None);
+            let faces = effects::has_paths_only_effects_around(&d, &root);
+            let baked = effects::bake_isolated_document(&isolated_doc(&d, vec![root]), &[faces]).unwrap();
+            let root = baked.layers[0].children().unwrap()[0].clone();
+
+            let plain = Scratch::new(baked, Default::default()).plain_root(&root, &d, id, None);
 
             let (images, paths) = images_and_paths(&plain);
             assert_eq!((images, paths > 0), (usize::from(image), !image), "{layer_effect:?}");
         }
+    }
+
+    /// A symbol instance without effects of its own stays whole under a layer whose effects leave
+    /// images as they are, so its art, here an instance with a Transform, keeps the image of a 3D
+    /// object in Rendered mode, as the raster draws it.
+    #[test]
+    fn a_plain_symbol_instance_keeps_its_image_under_the_effects_of_its_layer() {
+        use serde_json::json;
+        use vectorcraft_doc::Symbol;
+
+        let mut d = Document::new(200.0, 200.0);
+        let solid = group_with_solid(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0), true);
+        d.symbols.push(Symbol { name: "Solid".into(), art: Arc::new(solid), dynamic: false });
+        let mut moved = instance(&mut d, "Solid");
+        moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+        let outer = Node::group(d.alloc_id(), vec![Arc::new(moved)]);
+        d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(outer), dynamic: false });
+        let root = instance(&mut d, "Outer");
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, root.clone()).unwrap();
+        let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true };
+        d.node_mut(layer).unwrap().appearance.effects.push(offset);
+        assert!(!effects::needs_bake(&root), "the instance stays live");
+
+        let plain = Scratch::new(d.clone(), Default::default()).plain_root(&root, &d, root.id, None);
+
+        assert_eq!(images_and_paths(&plain), (1, 0));
     }
 
     /// Type on a perspective plane holds the image of an inline graphic's member in Rendered mode.
@@ -5070,70 +4964,6 @@ mod tests {
 
         let counted = ["hidden mask root", "hidden symbol root", "inline", "mask", "root", "symbol", "tile"];
         assert_eq!(see_through_images(&d), BTreeSet::from(counted.map(String::from)));
-    }
-
-    /// The effects of a layer that leave images as they are give a 3D object its shaded faces, but
-    /// not in a group with a fill of its own, whose members keep their 3D effects. A compound shape
-    /// around that group combines its paths.
-    #[test]
-    fn a_painted_group_keeps_the_images_in_it_under_the_effects_of_its_layer() {
-        use serde_json::json;
-
-        for (painted, compound, faces) in [(false, false, true), (true, false, false), (true, true, true)] {
-            let mut d = Document::new(200.0, 200.0);
-            let solid = black_square(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0));
-            let id = solid.id;
-            let mut group = Node::group(d.alloc_id(), vec![Arc::new(solid)]);
-            if painted {
-                group.appearance = black_square(&mut d, Rect::ZERO).appearance;
-            }
-            let group_id = group.id;
-            let mut holder = Node::group(d.alloc_id(), vec![Arc::new(group)]);
-            holder.extras_mut().compound_shape = compound;
-            let (layer, holder_id) = (d.layers[0].id, holder.id);
-            d.insert(Some(layer), 0, holder).unwrap();
-            assert!(!around_draws_faces(&d, id) || compound, "without effects on the layer");
-            let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true };
-            d.node_mut(layer).unwrap().appearance.effects.push(offset);
-
-            assert_eq!(around_draws_faces(&d, id), faces, "painted {painted}, compound {compound}");
-            let keeps = image_keepers(&d, &[holder_id]) == HashSet::from([group_id]);
-            assert_eq!(keeps, painted && !compound, "painted {painted}, compound {compound}");
-        }
-    }
-
-    /// A symbol instance without effects of its own stays whole under a layer whose effects leave
-    /// images as they are, so its art, here an instance with a Transform, keeps the image of a 3D
-    /// object in Rendered mode. In a compound shape it gives the shaded faces.
-    #[test]
-    fn a_plain_symbol_instance_keeps_its_image_under_the_effects_of_its_layer() {
-        use serde_json::json;
-        use vectorcraft_doc::Symbol;
-
-        for (compound, image) in [(false, true), (true, false)] {
-            let mut d = Document::new(200.0, 200.0);
-            let solid = group_with_solid(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0), true);
-            d.symbols.push(Symbol { name: "Solid".into(), art: Arc::new(solid), dynamic: false });
-            let mut moved = instance(&mut d, "Solid");
-            moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
-            let outer = Node::group(d.alloc_id(), vec![Arc::new(moved)]);
-            d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(outer), dynamic: false });
-            let shown = instance(&mut d, "Outer");
-            let id = shown.id;
-            let mut holder = Node::group(d.alloc_id(), vec![Arc::new(shown.clone())]);
-            holder.extras_mut().compound_shape = compound;
-            let layer = d.layers[0].id;
-            d.insert(Some(layer), 0, holder).unwrap();
-            let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true };
-            d.node_mut(layer).unwrap().appearance.effects.push(offset);
-            let mut sc = Scratch::new(d.clone(), Default::default());
-            sc.image_keepers = image_keepers(&d, &[id]);
-
-            let plain = sc.plain_root(&shown, &d, (id, around_draws_faces(&d, id)), None);
-
-            let (images, paths) = images_and_paths(&plain);
-            assert_eq!((images, paths > 0), (usize::from(image), !image), "compound {compound}");
-        }
     }
 
     /// What [`overlapping`] gives, comparing every pair.
