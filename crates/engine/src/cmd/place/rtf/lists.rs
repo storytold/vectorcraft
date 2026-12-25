@@ -292,7 +292,7 @@ pub(super) struct FileLists {
     /// The color table's number of each color of a marker.
     colors: HashMap<[u8; 3], i32>,
     /// The text of `\listtext` or `\pntext` of the paragraph being read.
-    drawn: Vec<(String, Chars)>,
+    pub(super) drawn: Vec<(String, Chars)>,
     /// The bytes of the markers read so far, blank and hidden ones and those that a list draws
     /// included: of each one's level text, or of its own text where that is longer.
     marker_bytes: usize,
@@ -344,7 +344,7 @@ impl FileLists {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Line {
     /// It has a character.
-    begun: bool,
+    pub(super) begun: bool,
     /// The paragraph being read has added one to it.
     added: bool,
     /// Where its first character is: the span and the byte in it.
@@ -386,12 +386,14 @@ impl Reader {
         let part = match self.group.dest {
             Dest::List(part) => Some(part),
             Dest::Body => None,
-            Dest::Fonts | Dest::Colors | Dest::Skip => return false,
+            Dest::Fonts | Dest::Colors | Dest::NestedRow | Dest::Skip => return false,
         };
         let opened = match (part, w) {
             (None, "listtable" | "listoverridetable") => Part::Table,
             (None, "listtext" | "pntext") if !starred => {
-                self.lists.drawn.clear();
+                if !self.left_out() {
+                    self.lists.drawn.clear();
+                }
                 Part::Drawn
             }
             (None, "pn") => {
@@ -608,6 +610,9 @@ impl Reader {
             self.lists.unit(part, Unit::Char(c));
             return;
         }
+        if self.left_out() {
+            return;
+        }
         let chars = self.group.chars;
         match self.lists.drawn.last_mut() {
             _ if chars.hidden || matches!(c, '\n' | '\r') => {}
@@ -692,7 +697,9 @@ impl Reader {
                     pn.text = self.pn_text(&pn);
                     (pn.before, pn.after) = Default::default();
                     self.group.para.pn = Some(self.lists.pns.len());
-                    self.last.pn = self.group.para.pn;
+                    if !self.left_out() {
+                        self.last.pn = self.group.para.pn;
+                    }
                     self.lists.pns.push(pn);
                 }
             }

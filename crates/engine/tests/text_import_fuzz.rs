@@ -49,11 +49,12 @@ proptest! {
     #[test]
     fn any_rtf_places_without_panics(
         lists in prop_oneof![3 => Just(vec![]), 2 => arb_rtf_lists()],
+        rows in prop::collection::vec(arb_rtf_row(), 0..8),
         tokens in prop::collection::vec(arb_rtf_token(), 0..200),
         name in prop::sample::select(vec!["fuzz.rtf", "fuzz.doc"]),
     ) {
         vectorcraft_text::FontDb::global().set_system_fallback(false);
-        let data = [&b"{\\rtf1"[..], &lists, &tokens.concat()].concat();
+        let data = [&b"{\\rtf1"[..], &lists, &rows.concat(), &tokens.concat()].concat();
         let r = catch_quiet(|| {
             let mut s = vectorcraft_engine::Session::new();
             s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
@@ -829,7 +830,32 @@ const RTF_WORDS: &str = "par line pard plain b i ul ulnone fs f cf u uc qc qj li
                          pict bin deff super sub up dn scaps caps ansi ansicpg mac pc pca fcharset cpg stylesheet upr ud zzunknown \
                          v line sect intbl ls ilvl listtext pntext pn pnlvl pnlvlblt pnlvlcont pnseclvl pndec pnprev \
                          pnrestart pnstart pnhang pnindent pnf pntxta pntxtb listtable list listlevel listid listoverridetable \
-                         listoverride lfolevel levelstartat levelnfcn leveltext";
+                         listoverride lfolevel levelstartat levelnfcn leveltext \
+                         trowd trleft tcelld cellx clmgf clmrg clvmgf clvmrg itap nestcell nestrow nesttableprops nonesttables";
+
+/// A row of a table or of a nested one: its cells, some hidden or with several paragraphs, and their
+/// definitions before them, after them or both, with merged cells and edges in or out of order.
+fn arb_rtf_row() -> impl Strategy<Value = Vec<u8>> {
+    let merge = prop::sample::select(vec!["", "", "\\clmgf", "\\clmrg", "\\clvmgf", "\\clvmrg", "\\clmgf\\clvmgf", "\\clmrg\\clvmrg"]);
+    let edge = prop_oneof![6 => (1i64..5).prop_map(|n| n * 100), 1 => prop::sample::select(vec![-1, i64::from(i32::MAX), i64::from(i32::MIN)])];
+    let cell = (merge, edge).prop_map(|(words, right)| format!("{words}\\cellx{right}"));
+    let definitions = || {
+        let left = prop::sample::select(vec!["", "\\trleft100", "\\trleft-2147483648"]);
+        (left, prop::collection::vec(cell.clone(), 0..5)).prop_map(|(left, cells)| format!("\\trowd{left}{}", cells.concat()))
+    };
+    let text = prop::sample::select(vec!["", "a", "b\\par c", "d\\line ", "\\ls1 e", "{\\listtext 1.\\tab}f", "{\\v g}", "\\'93"]);
+    let depth = prop::sample::select(vec![1, 1, 2, 2, 3, 65]);
+    (depth, prop::option::of(definitions()), prop::collection::vec((text, any::<bool>()), 0..5), prop::option::of(definitions())).prop_map(
+        |(depth, before, texts, after)| {
+            let (before, after) = (before.unwrap_or_default(), after.unwrap_or_default());
+            let mark = if depth > 1 { "\\nestcell" } else { "\\cell" };
+            let cell = |(text, hidden): &(&str, bool)| if *hidden { format!("{text}{{\\v{mark}}}") } else { format!("{text}{mark} ") };
+            let cells: String = texts.iter().map(cell).collect();
+            let row = if depth > 1 { format!("{{\\*\\nesttableprops{after}\\nestrow}}") } else { format!("{after}\\row ") };
+            format!("{before}\\pard\\intbl\\itap{depth} {cells}{row}").into_bytes()
+        },
+    )
+}
 
 /// A pair of list tables, whose levels have number formats, starts, indents and texts in or out of
 /// range, and paragraphs in their lists, some in table cells or with hidden marks.

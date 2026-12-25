@@ -2,8 +2,8 @@
 //! VectorCraft has, read as the Rich Text Format (RTF) Specification 1.9.1 describes the format
 //! (<https://www.microsoft.com/en-us/download/details.aspx?id=10725>).
 //!
-//! - Text: `\par`, `\line` and `\sect` start a new paragraph, and so does `\row` (the end of a
-//!   table row, whose cells, ended by `\cell` or `\nestcell`, are separated by tabs). `\tab` is a
+//! - Text: `\par`, `\line` and `\sect` start a new paragraph, and so do `\row` and `\nestrow` (the ends
+//!   of table rows, whose cells, ended by `\cell` or `\nestcell`, are separated by tabs). `\tab` is a
 //!   tab, `\uN` a Unicode character (the `\ucN` fallback characters after it are skipped), and
 //!   `\'hh` a byte in the code page of the font it is set in. Of a `\upr` group's ANSI and
 //!   Unicode (`\*\ud`) groups, the Unicode one is read. The control symbols `\~`, `\-` and `\_`
@@ -25,6 +25,8 @@
 //!   paragraph marked right to left (`\rtlpar`) ends its last line on the right.
 //! - Lists: the number or bullet of a paragraph in a list (`\ls`, `\pn`, `\listtext` or `\pntext`),
 //!   and its level's indents where the paragraph gives none ([`lists`]).
+//! - Merged cells: the text of cells merged across or down a table is that of the first one ([`merged`]).
+//!   The rows' definitions say which cells those are, and a nested row's are in `\*\nesttableprops`.
 //!
 //! Other control words are skipped, and so are hidden text (`\v`) and the groups of destinations
 //! that are not the document's text: every other `\*` destination, the style sheet, document
@@ -47,6 +49,7 @@ use super::text::{self, Story};
 use super::{Paint, Result, bad, fileio};
 
 mod lists;
+mod merged;
 
 /// RTF files as `file.place` reports them (not a format `document.open` reads).
 pub(super) const FORMAT: fileio::Format = fileio::Format {
@@ -122,6 +125,18 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
         return Err(bad(cmd, "not an RTF file: it doesn't start with {\\rtf"));
     }
     let mut r = Reader::default();
+    // The words that say which cells are covered can come after the cells.
+    if merged::has_covered_cells(bytes) {
+        let mut first = Reader { cells: merged::Cells::first_reading(), ..Reader::default() };
+        read_file(bytes, &mut first);
+        r.cells = first.cells.second_reading();
+    }
+    read_file(bytes, &mut r);
+    r.finish(cmd)
+}
+
+/// Reads the RTF file `bytes` with `r`, up to the end of its outermost group.
+fn read_file(bytes: &[u8], r: &mut Reader) {
     let mut i = bytes.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(0);
     let mut starred = false;
     while let Some(&b) = bytes.get(i) {
@@ -188,7 +203,6 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
             _ => r.byte(b),
         }
     }
-    r.finish(cmd)
 }
 
 /// The control word whose letters start at `bytes[at]`: its name (at most 32 letters), its numeric
@@ -232,6 +246,8 @@ enum Dest {
     Colors,
     /// The list tables, and the numbers and bullets of paragraphs.
     List(lists::Part),
+    /// The definitions and the end of a nested table's row (`\nesttableprops`).
+    NestedRow,
     /// Anything else: skipped.
     Skip,
 }
@@ -303,6 +319,8 @@ struct Para {
     pn: Option<usize>,
     /// In a table (`\intbl`, `\itap`).
     table: bool,
+    /// How deep it is in nested tables (`\itap`): 2 is a table in a table's cell.
+    itap: i32,
     /// The list that draws the paragraph's marker; a numbered one starts at the paragraph's number.
     list: Option<ParaList>,
     /// The paragraph starts with a marker placed as text and a tab, which goes to its left indent.
@@ -322,11 +340,15 @@ struct Group {
     uc: usize,
     /// A `\upr` group: of its two groups, the ANSI one is skipped and the `\*\ud` one is read.
     upr: bool,
+    /// How many table cells and rows had ended ([`merged::Cells::ended`]) at the last `\pard`.
+    pard: Option<usize>,
+    /// The same at the last `\plain`.
+    plain: Option<usize>,
 }
 
 impl Default for Group {
     fn default() -> Self {
-        Self { dest: Dest::Body, chars: Chars::default(), para: Para::default(), uc: 1, upr: false }
+        Self { dest: Dest::Body, chars: Chars::default(), para: Para::default(), uc: 1, upr: false, pard: None, plain: None }
     }
 }
 
@@ -370,6 +392,17 @@ struct Reader {
     high: Option<u16>,
     /// A cell just ended: a tab goes before the next character of its row.
     cell_tab: bool,
+    /// The cell being read has placed text or an end of a paragraph.
+    cell_text: bool,
+    /// The formatting at the end of the last cell that isn't covered, for the tab to a blank one. A cell
+    /// that is all hidden doesn't count, and neither do hidden characters.
+    cell_end: (Para, Chars),
+    /// How deep in tables the last cell is whose mark is hidden, until a mark in its row that isn't.
+    hidden_end: Option<usize>,
+    /// The formatting at the end of the last cell when that one is covered, as visible text has it.
+    covered_end: Option<(Para, Chars)>,
+    /// The covered cells of the file's tables.
+    cells: merged::Cells,
     /// The text, in runs of one character formatting; paragraphs end with `\n`.
     spans: Vec<(String, Chars)>,
     /// The formatting of each paragraph that has ended.
@@ -542,7 +575,7 @@ impl Reader {
     fn character(&mut self, c: char) {
         match self.group.dest {
             // A line end's code (`\'0a`) isn't a paragraph's end.
-            Dest::Body if self.group.chars.hidden || matches!(c, '\n' | '\r') => {}
+            Dest::Body if self.group.chars.hidden || matches!(c, '\n' | '\r') || self.left_out() => {}
             Dest::Body => {
                 if std::mem::take(&mut self.cell_tab) {
                     self.push('\t');
@@ -554,7 +587,7 @@ impl Reader {
             Dest::Fonts if c == ';' => self.commit_font(),
             Dest::Fonts if self.font_name.len() < MAX_NAME => self.font_name.push(c),
             Dest::Colors if c == ';' => self.commit_color(),
-            Dest::Fonts | Dest::Colors | Dest::Skip => {}
+            Dest::Fonts | Dest::Colors | Dest::NestedRow | Dest::Skip => {}
         }
     }
 
@@ -571,12 +604,23 @@ impl Reader {
             _ => self.spans.push((c.to_string(), chars)),
         }
         self.last = self.group.para;
+        // The end of a paragraph before the table isn't in a cell.
+        self.cell_text = c != '\n' || self.last.table;
     }
 
     /// Ends the paragraph being read at control word `w` (unless its mark is hidden text).
     fn end_paragraph(&mut self, w: &str) {
         self.finish_bytes();
         if self.group.dest != Dest::Body {
+            return;
+        }
+        if matches!(w, "par" | "sect") {
+            self.end_tables();
+        }
+        if self.left_out() {
+            if w == "sect" {
+                self.lists.end_section();
+            }
             return;
         }
         if self.group.chars.hidden {
@@ -654,7 +698,7 @@ impl Reader {
             self.group.dest = parent.dest;
             return;
         }
-        if self.list_word(w, n, starred) {
+        if self.list_word(w, n, starred) || self.table_word(w, n, starred) {
             return;
         }
         // An ignorable destination (`\*`): VectorCraft reads none of the others.
@@ -715,18 +759,9 @@ impl Reader {
             "uc" => self.group.uc = usize::try_from(v).unwrap_or(0),
             "u" => self.unicode(v),
             "par" | "line" | "sect" => self.end_paragraph(w),
-            "row" | "nestrow" => {
-                self.end_paragraph(w);
-                self.cell_tab = false;
-            }
-            "cell" | "nestcell" if self.group.dest == Dest::Body && !c.hidden => {
-                self.finish_bytes();
-                self.end_cell();
-                if self.cell_tab {
-                    self.push('\t');
-                }
-                self.cell_tab = true;
-            }
+            "row" if self.group.dest == Dest::Body => self.end_table_row(w),
+            "nestrow" if matches!(self.group.dest, Dest::Body | Dest::NestedRow) => self.end_table_row(w),
+            "cell" | "nestcell" if self.group.dest == Dest::Body => self.end_table_cell(w == "nestcell"),
             "tab" => self.text('\t'),
             "emdash" => self.text('\u{2014}'),
             "endash" => self.text('\u{2013}'),
@@ -745,6 +780,7 @@ impl Reader {
             "plain" => {
                 self.set_hidden(false);
                 self.group.chars = Chars::default();
+                self.group.plain = Some(self.cells.ended);
             }
             "fs" => c.half_points = n.unwrap_or(24),
             "b" => c.bold = on,
@@ -762,7 +798,10 @@ impl Reader {
             "dn" => c.shift = n.unwrap_or(6).saturating_neg(),
             "cf" => c.color = v,
             "v" => self.set_hidden(on),
-            "pard" => *p = Para::default(),
+            "pard" => {
+                *p = Para::default();
+                self.group.pard = Some(self.cells.ended);
+            }
             "ql" => p.justify = Justify::Left,
             "qc" => p.justify = Justify::Center,
             "qr" => p.justify = Justify::Right,
@@ -774,7 +813,7 @@ impl Reader {
             "ls" => p.ls = v,
             "ilvl" => p.ilvl = v,
             "intbl" => p.table = true,
-            "itap" => p.table = v > 0,
+            "itap" => (p.table, p.itap) = (v > 0, v),
             "sb" => p.before = v,
             "sa" => p.after = v,
             "rtlpar" => p.rtl = Some(true),
@@ -782,7 +821,7 @@ impl Reader {
             _ => {}
         }
         // Paragraph formatting after a paragraph's last character still applies to it.
-        if self.group.para != para && self.group.dest == Dest::Body {
+        if self.group.para != para && self.group.dest == Dest::Body && !self.left_out() {
             self.last = self.group.para;
         }
     }
