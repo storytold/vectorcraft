@@ -1305,8 +1305,9 @@ impl WarpedType {
     /// that clips its group where it would clip elsewhere than the letters or lose paint there: one
     /// that draws more than the letters, as the type's frame ([`draws_letters_alone`]), or one that is
     /// or holds anything but painted paths and compound paths in plain groups, as an image
-    /// ([`clips_as_painted`]). Returns how many were replaced, and how many stay type for one of those
-    /// reasons.
+    /// ([`clips_as_painted`]), or one that holds an object of [`Self::masked`], whose look can't be compared
+    /// with it once its fill and stroke are apart. Returns how many were replaced, and how many stay type for
+    /// one of those reasons.
     pub(crate) fn settle_with(
         &mut self,
         doc: &mut Document,
@@ -1315,7 +1316,7 @@ impl WarpedType {
         threaded: &BTreeSet<NodeId>,
         restyled: &mut Vec<Rect>,
     ) -> (usize, usize) {
-        let Self { looks, checks, spent, pages, .. } = self;
+        let Self { looks, checks, spent, pages, masked: waiting, .. } = self;
         let looks = std::mem::take(looks);
         let mut shown_ids = BTreeSet::new();
         doc.layers.iter().for_each(|l| collect_shown(l, &mut shown_ids));
@@ -1338,8 +1339,9 @@ impl WarpedType {
             let found = if in_mask { masked.remove(&id) } else { on_layer(doc, id, &shown_ids) };
             let Some(InMask { node: whole, shown: shows, depth, clips, .. }) = found else { continue };
             let Some(text) = text_in(&whole, text).filter(|n| warps(&n.appearance)) else { continue };
-            // The look would clip its group elsewhere than the letters do, or lose paint there.
-            let clips_apart = clips && !(draws_letters_alone(text) && clips_as_painted(&look, 0));
+            // The look would clip its group elsewhere than the letters do, or lose paint there, or have an
+            // object taken apart that waits to be compared with its own look.
+            let clips_apart = clips && !(draws_letters_alone(text) && clips_as_painted(&look, 0) && !holds_one_of(&look, waiting));
             let name = text.name.clone();
             let mut look_masked = false;
             look.walk(&mut |n| look_masked |= n.extras().mask.is_some());
@@ -1459,6 +1461,13 @@ fn held_by_others(found: &HashMap<NodeId, InMask>, masked: &BTreeMap<NodeId, Nod
         }
     }
     held
+}
+
+/// Is `n`, or an object in it or in its opacity masks, one of `masked`?
+fn holds_one_of(n: &Node, masked: &BTreeMap<NodeId, Node>) -> bool {
+    let mut holds = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| holds |= masked.contains_key(&n.id));
+    holds
 }
 
 /// The opacity mask of `whole`, which `look`, its drawn look, takes with its place unless it has masks.
@@ -2231,6 +2240,37 @@ mod tests {
         assert_eq!(warped.settle_masked(&mut doc, &mut []), 1);
         assert_eq!(doc.layers[0].children().unwrap().iter().map(|n| live(n)).collect::<Vec<_>>(), [true, false]);
         assert_eq!(warped.spent.compared, MAX_PAGE_COMPARISONS);
+    }
+
+    /// Warped type that clips its group stays type where its look holds an object that waits to be compared
+    /// with a look of its own, as the clipping path has the fill and the stroke of that object apart.
+    /// Without such an object the look takes the type's place.
+    #[test]
+    fn a_look_with_a_waiting_object_does_not_clip_for_its_type() {
+        for waits in [true, false] {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(50.0, 50.0), "TILT", Default::default()))));
+            let mut appearance = Appearance::default();
+            appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 40.0}), visible: true });
+            text.appearance = appearance.into();
+            let slot = text.id;
+            let (leaf, own_look) = square_and_look(&mut doc, 2.0);
+            let id = leaf.id;
+            let look = Node::group(doc.alloc_id(), vec![Arc::new(leaf)]);
+            let mut warped = WarpedType::unchecked(vec![(slot, look)]);
+            if waits {
+                warped.masked.insert(id, own_look);
+            }
+            let clipped = square_node(doc.alloc_id().0, Some(1.0));
+            let kind = NodeKind::Group { children: vec![Arc::new(text), Arc::new(clipped)], clip: true };
+            let art = Arc::new(Node::new(doc.alloc_id(), kind));
+            let object = masked_square(&mut doc, &art);
+            doc.insert(Some(doc.layers[0].id), 0, object).unwrap();
+            let settled = warped.settle_with(&mut doc, &mut [], |s| Some((s, s)), &BTreeSet::new(), &mut vec![]);
+            assert_eq!(settled, if waits { (0, 1) } else { (1, 0) });
+            let clip = &mask_of(&doc.layers[0].children().unwrap()[0]).children().unwrap()[0];
+            assert_eq!((clip.id, matches!(clip.kind, NodeKind::Text(_))), (slot, waits), "{clip:#?}");
+        }
     }
 
     /// The look that takes an object's place in mask art that several objects share has the object's id,

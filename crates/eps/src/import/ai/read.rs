@@ -194,6 +194,8 @@ pub(crate) use legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT_LEFT_OUT, legac
 #[cfg(test)]
 pub(crate) use on_path::on_path_measured;
 #[cfg(test)]
+pub(crate) use ops::LOOKS_LIMIT;
+#[cfg(test)]
 pub(crate) use ops::array_slots;
 pub(crate) use ops::take_attributes;
 pub(crate) use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_parsed_style, read_style_list};
@@ -904,6 +906,9 @@ struct Reader<'a> {
     /// objects' ids ([`super::envelope::WarpedType::settle_masked`]). None holds an object of these or a
     /// text slot.
     masked_looks: BTreeMap<NodeId, Node>,
+    /// How much more the looks in `masked_looks`, and the looks of warped type with some of those put back
+    /// in them, may hold in all, as a copy of each would count toward the objects read ([`MAX_NODES`]).
+    looks_room: usize,
     /// The envelopes of type read with their drawn art, settled once the type is laid out
     /// ([`super::envelope::TypedEnvelope`]).
     typed_envelopes: Vec<super::envelope::TypedEnvelope>,
@@ -1308,6 +1313,10 @@ impl<'a> Reader<'a> {
             warped_slots: HashMap::new(),
             dashed_type: Vec::new(),
             masked_looks: BTreeMap::new(),
+            #[cfg(not(test))]
+            looks_room: types::MAX_NODES,
+            #[cfg(test)]
+            looks_room: ops::LOOKS_LIMIT.get(),
             typed_envelopes: Vec::new(),
             envelopes_drawn: Vec::new(),
             clip_fills: HashSet::new(),

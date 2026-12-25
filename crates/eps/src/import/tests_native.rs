@@ -12791,6 +12791,23 @@ fn objects_in_opacity_masks_share_what_the_page_allows() {
     }
 }
 
+/// An object in a mask whose drawn look can't be kept aside, as the import has no room left for such looks,
+/// comes in as that look, and the note on drawn looks counts it.
+#[test]
+fn an_object_in_an_opacity_mask_without_room_for_its_look_comes_in_as_the_look() {
+    let limit = &crate::import::ai::LOOKS_LIMIT;
+    let art = masked_by(&tapered_object(&tapered_look(8.0, &TAPER)).replace("%_", ""));
+    let file = private(&native(&(tapered_style(8.0, &TAPER, None) + &layer("Art", true, &art))));
+    for (room, live) in [(limit.get(), true), (1, false)] {
+        let was = limit.replace(room);
+        let (d, notes) = crate::ai_alone(&file).unwrap();
+        limit.set(was);
+        let mask = &d.layers[0].children().unwrap()[0].extras().mask.as_ref().unwrap().art;
+        assert_eq!(has_appearance(mask), live, "{room}: {mask:#?}");
+        assert_eq!(notes.iter().any(|n| n.contains("came in as their drawn look (1)")), !live, "{room}: {notes:?}");
+    }
+}
+
 /// The copy of a clipping path's mask, on the path that keeps its fill, has the look of its object too:
 /// past what the page allows, both masks have the look, each with ids of its own.
 #[test]

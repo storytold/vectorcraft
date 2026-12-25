@@ -63,6 +63,8 @@ pub use obj::{NameEncoding, Names};
 pub(crate) use obj::{SWATCH_NAMES_SHORTENED, short_swatch_name};
 pub(crate) use paint::MAX_STOPS as MAX_GRADIENT_STOPS;
 #[cfg(test)]
+pub(crate) use read::LOOKS_LIMIT;
+#[cfg(test)]
 pub(crate) use read::objects_read;
 #[cfg(test)]
 pub use read::read;

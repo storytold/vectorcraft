@@ -965,7 +965,8 @@ impl<'a> Reader<'a> {
         let frame = self.slot_frames.get(&id).and_then(Option::as_ref).map_or(0, |f| f.elements().len());
         let painted = self.painted_frames.get(&id).and_then(|(f, _)| f.path_data()).map_or(0, PathData::anchor_count);
         let name = self.slot_names.get(&id).map_or(0, String::len);
-        // A look holds no text slot and no object with a look kept, so this goes no deeper.
+        // A look holds no text slot. That of warped type can hold objects with a look kept, whose looks count too, and
+        // theirs hold no other such object, so this goes no deeper.
         let look = self.warped_slots.get(&id).and_then(|i| self.warped_type.get(*i)).map(|w| &w.look).or_else(|| self.masked_looks.get(&id));
         let look = look.map_or(0, |look| self.copy_weight(look, 1));
         [painted, name, look].into_iter().fold(frame, usize::saturating_add)
@@ -999,7 +1000,7 @@ impl<'a> Reader<'a> {
             if let Some(slot) = self.type_clips.get(&from).and_then(|slot| same_copy(slot, n)) {
                 self.type_clips.insert(to, slot);
             }
-            if let Some(slot) = self.text_looks.get(&from).and_then(|slot| ids.get(slot)).copied() {
+            if let Some(slot) = self.text_looks.get(&from).and_then(|slot| same_copy(slot, n)) {
                 self.text_looks.insert(to, slot);
             }
             if let Some(beside) = self.type_left_plain.get(&from) {
@@ -1022,6 +1023,7 @@ impl<'a> Reader<'a> {
             let Some(read) = self.warped_type.get(at).map(|w| w.look.clone()).filter(|_| self.warped_type.len() < MAX_NODES) else { continue };
             let mut look = self.doc.reid(&read);
             self.reid_masks(&mut look, 0);
+            self.copy_masked_looks(&read, &look);
             self.warped_slots.insert(slot, self.warped_type.len());
             self.warped_type.push(WarpedLook { slot, look, left_out: None });
         }
@@ -1031,11 +1033,14 @@ impl<'a> Reader<'a> {
         let dashed: Vec<DashedLook> = self
             .dashed_type
             .iter()
-            .filter_map(|d| {
-                let (slot, look) = (*ids.get(&d.slot)?, *ids.get(&d.look)?);
-                let mut styled = Node::clone(&d.styled);
-                styled.id = slot;
-                Some(DashedLook { slot, look, characters: d.characters, style: d.style.clone(), styled: Arc::new(styled) })
+            .flat_map(|d| {
+                let slots = ids.get(&d.slot).into_iter().flatten().copied().enumerate();
+                slots.filter_map(move |(n, slot)| {
+                    let look = same_copy(&d.look, n)?;
+                    let mut styled = Node::clone(&d.styled);
+                    styled.id = slot;
+                    Some(DashedLook { slot, look, characters: d.characters, style: d.style.clone(), styled: Arc::new(styled) })
+                })
             })
             .take(room)
             .collect();
@@ -1043,7 +1048,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Keeps a copy of the look of each object in `read` that has one kept ([`Reader::masked_looks`]) for the object in
-    /// its place in `copy`.
+    /// each of its places in `copy` ([`pair_ids`]).
     fn copy_masked_looks(&mut self, read: &Node, copy: &Node) {
         if self.masked_looks.is_empty() {
             return;
@@ -1051,7 +1056,8 @@ impl<'a> Reader<'a> {
         let mut ids = HashMap::new();
         pair_ids(read, copy, &mut ids, 0);
         // In the order they were read, which the copies' own order follows.
-        let mut kept: Vec<(NodeId, NodeId)> = ids.into_iter().filter(|(from, _)| self.masked_looks.contains_key(from)).collect();
+        let looks = ids.into_iter().filter(|(from, _)| self.masked_looks.contains_key(from));
+        let mut kept: Vec<(NodeId, NodeId)> = looks.flat_map(|(from, copies)| copies.into_iter().map(move |to| (from, to))).collect();
         kept.sort_unstable();
         for (from, to) in kept {
             let Some(mut look) = self.masked_looks.get(&from).map(|look| self.doc.reid(look)) else { continue };
@@ -3134,7 +3140,10 @@ mod tests {
         reader.ungrouped_looks.insert(text, (0.5, BlendMode::Normal, false, false));
         reader.type_left_plain.insert(text, vec![other]);
         reader.warped_slots.insert(text, 0);
-        reader.warped_type.push(WarpedLook { slot: text, look: Node::path(NodeId(901), square.clone(), Default::default()), left_out: None });
+        // The look holds an object that has a look of its own kept.
+        let look = Node::group(NodeId(901), vec![Arc::new(Node::path(NodeId(902), square.clone(), Default::default()))]);
+        reader.warped_type.push(WarpedLook { slot: text, look, left_out: None });
+        reader.masked_looks.insert(NodeId(902), Node::path(NodeId(903), square.clone(), Default::default()));
         let art = Arc::new(Node::group(reader.doc.alloc_id(), vec![Arc::new(clipped), Arc::new(beside)]));
         let masked: Vec<Arc<Node>> = (0..2)
             .map(|_| {
@@ -3162,8 +3171,52 @@ mod tests {
             assert_eq!(reader.type_left_plain.get(&text), Some(&vec![beside.id]), "{i}");
             let look = reader.warped_slots.get(&text).and_then(|at| reader.warped_type.get(*at));
             assert_eq!(look.map(|w| w.slot), Some(text), "{i}");
+            let held = look.and_then(|w| w.look.children()?.first()).map(|n| n.id).unwrap();
+            assert!(held != NodeId(902) && reader.masked_looks.contains_key(&held), "{i}");
         }
-        assert_eq!(reader.warped_type.len(), 3);
+        assert_eq!((reader.warped_type.len(), reader.masked_looks.len()), (3, 3));
+    }
+
+    /// In a copy of two objects that share the art of an opacity mask, the object in each copy of the art has a copy of
+    /// the look kept for it, and type with dashes aligned to corners is over the look in the same copy.
+    #[test]
+    fn copies_of_mask_art_that_objects_share_each_keep_the_looks_of_their_objects() {
+        let mut reader = Reader::new(&[]);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let leaf = Node::path(reader.doc.alloc_id(), square.clone(), Default::default());
+        reader.masked_looks.insert(leaf.id, Node::path(reader.doc.alloc_id(), square.clone(), Default::default()));
+        let look = Node::path(reader.doc.alloc_id(), square.clone(), Default::default());
+        let mut text = Node::group(reader.doc.alloc_id(), vec![]);
+        text.name = Some(format!("{}0:0", super::super::document::TEXT_SLOT));
+        let styled = Arc::new(text.clone());
+        reader.dashed_type.push(DashedLook { slot: text.id, look: look.id, characters: true, style: "Dashed".into(), styled });
+        let slot = text.id;
+        let typed = Node::group(reader.doc.alloc_id(), vec![Arc::new(look), Arc::new(text)]);
+        reader.text_looks.insert(typed.id, slot);
+        let art = Arc::new(Node::group(reader.doc.alloc_id(), vec![Arc::new(leaf), Arc::new(typed)]));
+        let mut masked = vec![];
+        for _ in 0..2 {
+            let mut n = Node::path(reader.doc.alloc_id(), square.clone(), Default::default());
+            let mask = vectorcraft_doc::OpacityMask { art: art.clone(), clip: true, invert: false, disabled: false, linked: true };
+            n.extras_mut().mask = Some(Box::new(mask));
+            masked.push(Arc::new(n));
+        }
+        let read = Node::group(reader.doc.alloc_id(), masked);
+        let mut copy = reader.doc.reid(&read);
+        reader.reid_masks(&mut copy, 0);
+        reader.copy_slots(&read, &copy);
+        for (i, c) in copy.children().unwrap().iter().enumerate() {
+            let in_mask = c.extras().mask.as_ref().unwrap().art.children().unwrap().clone();
+            let [leaf, typed] = in_mask.as_slice() else { panic!("{in_mask:#?}") };
+            let [look, text] = typed.children().unwrap().as_slice() else { panic!("{typed:#?}") };
+            assert!(reader.masked_looks.contains_key(&leaf.id), "{i}");
+            assert_eq!(reader.text_looks.get(&typed.id), Some(&text.id), "{i}");
+            let dashed: Vec<NodeId> = reader.dashed_type.iter().filter(|d| d.slot == text.id).map(|d| d.look).collect();
+            assert_eq!(dashed, [look.id], "{i}");
+        }
+        assert_eq!((reader.masked_looks.len(), reader.dashed_type.len(), reader.text_looks.len()), (3, 3, 3));
+        let ids: HashSet<NodeId> = reader.masked_looks.values().map(|n| n.id).collect();
+        assert_eq!(ids.len(), 3);
     }
 
     /// What was found out about a container is looked up again once a style takes objects out of it, at

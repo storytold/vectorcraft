@@ -1,7 +1,8 @@
-use super::containers::{close, drop_waiting_blends_in_last};
+use super::containers::{close, drop_waiting_blends_in_last, with_parts};
 use super::directives::masks_with_text_slot;
 use super::document::slot_of;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, last_kept, legacy_data_end};
+use super::masks::copy_weight;
 use super::member_looks::{MemberLooks, Moves, PutBack};
 use super::types::{
     BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, ObjectState, Place, SetFor, URL_TAG, line_width,
@@ -23,6 +24,8 @@ thread_local! {
     static OUTLINE_PAIRS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The flattened segments [`draws_look_outline`] has kept on this thread.
     static OUTLINE_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The room that a reader made on this thread has for looks kept aside ([`Reader::looks_room`]).
+    pub(crate) static LOOKS_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_NODES) };
 }
 
 /// [`ARRAY_SLOTS`] of this thread.
@@ -1077,11 +1080,12 @@ impl<'a> Reader<'a> {
         };
         let waits =
             in_mask && appearance.as_ref().is_some_and(|ap| put_back.is_some() || centered || aligns_dashes(ap) || is_warped_image(object, ap));
-        // A look with type of its own can't be kept aside, as its type is filled in where the look is: it
-        // stays in the object's place, and the note counts it.
-        let typed_look = waits && (holds_type(look) || masks_with_text_slot(look, 0));
-        self.drawn_looks += usize::from(typed_look && hidden);
-        let appearance = appearance.filter(|_| !typed_look);
+        // A look with type of its own can't be kept aside, as its type is filled in where the look is, nor
+        // can one that there is no room for ([`Reader::looks_room`]): it stays in the object's place, and
+        // the note counts it.
+        let look_stays = waits && (holds_type(look) || masks_with_text_slot(look, 0) || !takes_room(look, &self.masked_looks, &mut self.looks_room));
+        self.drawn_looks += usize::from(look_stays && hidden);
+        let appearance = appearance.filter(|_| !look_stays);
         if let Some(appearance) = appearance {
             paints.take_art(read);
             self.painted_frames.extend(drawn_frame);
@@ -1103,7 +1107,7 @@ impl<'a> Reader<'a> {
             // the type only when it holds all that the object draws: not when it draws nothing or
             // draws type of its own, in its opacity masks too.
             if slot_of(object.name.as_deref()).is_some() && crate::import::ai::envelope::warps(&appearance) && self.warped_type.len() < MAX_NODES {
-                let mut saved = with_looks_back(look.clone(), &self.masked_looks);
+                let mut saved = with_looks_in_room(look.clone(), &self.masked_looks, &mut self.looks_room);
                 // When the object itself is on `%_` lines, every child of its look is too, so the
                 // look's own copies can't be told apart from the rest.
                 if !hidden {
@@ -1786,20 +1790,43 @@ fn is_warped_image(object: &Node, appearance: &Appearance) -> bool {
 
 /// `look`, the drawn look of an object that came in with its appearance in a mask, as it can take the
 /// object's place ([`Reader::masked_looks`]): shown as `own` and `joined` say ([`show_look_members`]),
-/// with the drawn looks in `waiting` of the objects in it back in their places.
+/// with the drawn looks in `waiting` of the objects in it back in their places. What it holds is taken
+/// off the room for such looks first ([`takes_room`]).
 fn waiting_look(look: &Node, own: &HashMap<NodeId, bool>, joined: &HashSet<NodeId>, waiting: &std::collections::BTreeMap<NodeId, Node>) -> Node {
     let mut look = look.clone();
     show_look_members(&mut look, own, joined);
     with_looks_back(look, waiting)
 }
 
-/// `look`, the drawn look of an object, with the drawn looks in `waiting` of the objects in it back in
-/// their places ([`Reader::masked_looks`]).
-fn with_looks_back(mut look: Node, waiting: &std::collections::BTreeMap<NodeId, Node>) -> Node {
-    if holds_waiting(&look, waiting, 0) {
-        put_looks_back(&mut look, waiting, 0);
+/// Is there room for `look`, a drawn look, with the drawn looks in `waiting` of the objects in it back in
+/// their places? What it holds then is worked out before any of it is copied, and taken off `room`
+/// ([`Reader::looks_room`]). A look can hold an object in several places, in mask art that others share,
+/// and each has a copy of the object's look, which can hold such art too. A look that is too large for
+/// the room takes what is left, so that no more are gone through.
+fn takes_room(look: &Node, waiting: &std::collections::BTreeMap<NodeId, Node>, room: &mut usize) -> bool {
+    if *room == 0 {
+        return false;
+    }
+    let beside = |id: NodeId| waiting.get(&id).map_or(0, |look| copy_weight(look, 1, &|_| 0));
+    let left = room.checked_sub(copy_weight(look, 1, &beside));
+    *room = left.unwrap_or(0);
+    left.is_some()
+}
+
+/// `look`, the drawn look of warped type, as [`with_looks_back`] gives it. Without `room` for that
+/// ([`takes_room`]) it is as it was read: the objects in it that have a look in `waiting` stay, and are
+/// compared where the look comes in.
+fn with_looks_in_room(look: Node, waiting: &std::collections::BTreeMap<NodeId, Node>, room: &mut usize) -> Node {
+    if holds_waiting(&look, waiting, 0) && takes_room(&look, waiting, room) {
+        return with_looks_back(look, waiting);
     }
     look
+}
+
+/// `look`, the drawn look of an object, with the drawn looks in `waiting` of the objects in it back in
+/// their places ([`Reader::masked_looks`]).
+fn with_looks_back(look: Node, waiting: &std::collections::BTreeMap<NodeId, Node>) -> Node {
+    LooksBack { waiting, done: HashMap::new() }.within(&look, 0).unwrap_or(look)
 }
 
 /// Is any object that `n` or an opacity mask in it holds in `waiting`?
@@ -1808,30 +1835,50 @@ fn holds_waiting(n: &Node, waiting: &std::collections::BTreeMap<NodeId, Node>, d
     depth <= MAX_DEPTH && n.children().into_iter().flatten().chain(mask).any(|c| waiting.contains_key(&c.id) || holds_waiting(c, waiting, depth + 1))
 }
 
-/// Put the look that `waiting` has for each object that `n` or an opacity mask in it holds in that
-/// object's place, those in the object's own mask included. A mask's art keeps its mark for a compact
-/// unlinked mask.
-fn put_looks_back(n: &mut Node, waiting: &std::collections::BTreeMap<NodeId, Node>, depth: usize) {
-    if depth > MAX_DEPTH {
-        return;
-    }
-    let put = |c: &mut Arc<Node>| match waiting.get(&c.id) {
-        Some(look) => {
-            let mut look = look.clone();
-            crate::import::ai::envelope::take_place(&mut look, c);
-            put_looks_back(&mut look, waiting, depth + 1);
-            *c = Arc::new(look);
+/// Puts drawn looks back in the places of the objects they are the looks of ([`with_looks_back`]). What
+/// holds no such object stays shared with where it was, and so does mask art that several objects share.
+struct LooksBack<'a> {
+    /// The looks, by the objects' ids.
+    waiting: &'a std::collections::BTreeMap<NodeId, Node>,
+    /// The mask art passed so far by its address, held so that no other takes it, and what it became
+    /// when that is other art.
+    done: HashMap<*const Node, (Arc<Node>, Option<Arc<Node>>)>,
+}
+
+impl LooksBack<'_> {
+    /// `n` with the looks of the objects that it or an opacity mask in it holds in their places; `None`
+    /// when there are none.
+    fn within(&mut self, n: &Node, depth: usize) -> Option<Node> {
+        if depth > MAX_DEPTH {
+            return None;
         }
-        None => put_looks_back(Arc::make_mut(c), waiting, depth + 1),
-    };
-    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        let compact = mask.art.extras().compact_unlinked_mask;
-        put(&mut mask.art);
-        if compact {
-            Arc::make_mut(&mut mask.art).extras_mut().compact_unlinked_mask = true;
-        }
+        let mask = n.extras().mask.as_deref().and_then(|m| self.art(&m.art, depth + 1));
+        let children = n.children().into_iter().flatten().enumerate();
+        let changed: Vec<(usize, Arc<Node>)> = children.filter_map(|(i, c)| Some((i, Arc::new(self.object(c, depth + 1)?)))).collect();
+        (mask.is_some() || !changed.is_empty()).then(|| with_parts(n, mask, changed))
     }
-    n.children_mut().into_iter().flatten().for_each(put);
+
+    /// The look of `n`, in its place, with those of the objects in the object's own mask in theirs, or `n`
+    /// as [`Self::within`] has it when it has no look.
+    fn object(&mut self, n: &Node, depth: usize) -> Option<Node> {
+        let Some(mut look) = self.waiting.get(&n.id).cloned() else { return self.within(n, depth) };
+        crate::import::ai::envelope::take_place(&mut look, n);
+        Some(self.within(&look, depth).unwrap_or(look))
+    }
+
+    /// Mask art `art` as [`Self::object`] has it. It keeps its mark for a compact unlinked mask.
+    fn art(&mut self, art: &Arc<Node>, depth: usize) -> Option<Arc<Node>> {
+        if let Some((_, done)) = self.done.get(&Arc::as_ptr(art)) {
+            return done.clone();
+        }
+        let mut changed = self.object(art, depth);
+        if let Some(root) = changed.as_mut().filter(|_| art.extras().compact_unlinked_mask) {
+            root.extras_mut().compact_unlinked_mask = true;
+        }
+        let changed = changed.map(Arc::new);
+        self.done.insert(Arc::as_ptr(art), (art.clone(), changed.clone()));
+        changed
+    }
 }
 
 /// Does `object` with `appearance` (an image's Warp, a stroke with dashes aligned to corners or
@@ -2928,6 +2975,53 @@ mod tests {
         };
         assert_eq!((first.id, first.opacity, art(first)), (NodeId(10), 0.5, (NodeId(60), true)));
         assert_eq!((second.id, art(second)), (NodeId(3), (NodeId(20), true)));
+    }
+
+    /// Looks in looks can grow by multiplication: each look here holds three objects that share mask art, the
+    /// object of the look before it, so each has that look in it three times. What they hold is taken off the
+    /// room before they are kept, and no more are kept once one doesn't fit. The three still share the art.
+    #[test]
+    fn looks_put_back_in_looks_stay_within_the_room_for_them() {
+        const ROOM: usize = 2_000;
+        let black = || Paint::solid(vectorcraft_color::Color::BLACK);
+        let mut waiting = std::collections::BTreeMap::new();
+        let (mut room, mut held, mut kept) = (ROOM, 0, vec![]);
+        let mut inner = square(1, black());
+        for id in (10..200).step_by(10) {
+            let masked = |id: u64| {
+                let mut n = Node::clone(&square(id, black()));
+                let mask = vectorcraft_doc::OpacityMask { art: inner.clone(), clip: true, invert: false, disabled: false, linked: true };
+                n.extras_mut().mask = Some(Box::new(mask));
+                Arc::new(n)
+            };
+            let look = Node::group(NodeId(id), (1..4).map(|i| masked(id + i)).collect());
+            let before = room;
+            if !takes_room(&look, &waiting, &mut room) {
+                break;
+            }
+            let look = waiting_look(&look, &HashMap::new(), &HashSet::new(), &waiting);
+            let mut objects = 0;
+            vectorcraft_doc::swatches::walk_with_masks(&look, &mut |_| objects += 1);
+            assert!(objects <= before - room, "{id}: {objects} objects took {}", before - room);
+            let arts: Vec<_> = look.children().unwrap().iter().map(|c| Arc::as_ptr(&c.extras().mask.as_ref().unwrap().art)).collect();
+            assert_eq!(arts, [arts[0]; 3], "{id}");
+            held += objects;
+            kept.push(objects);
+            inner = square(id + 5, black());
+            waiting.insert(inner.id, look);
+        }
+        // A look holds its group, the three objects and what each is masked by: a square, then the look before.
+        assert_eq!(kept.get(..3), Some(&[7, 25, 79][..]), "{kept:?}");
+        assert!(held <= ROOM && kept.len() < 7, "{kept:?}");
+        assert_eq!(room, 0);
+        assert!(!takes_room(&square(300, black()), &waiting, &mut room));
+
+        // The look of warped type stays as it was read, with the objects in it, when there is no room.
+        let look = Node::group(NodeId(400), vec![inner.clone()]);
+        let first = |look: &Node| look.children().unwrap()[0].id;
+        assert_eq!(first(&with_looks_in_room(look.clone(), &waiting, &mut room)), inner.id);
+        let mut plenty = MAX_NODES;
+        assert_eq!(first(&with_looks_in_room(look, &waiting, &mut plenty)), waiting[&inner.id].id);
     }
 
     /// A character's pattern that the type's space can't place with finite numbers stays as it was
