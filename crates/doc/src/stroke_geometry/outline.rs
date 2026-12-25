@@ -243,13 +243,15 @@ impl Windings {
         self.before(self.crossings.partition_point(|crossing| crossing.0 <= t))
     }
 
-    /// Does `test` hold for a winding number anywhere from `from` to `to`? One that holds over no more than
-    /// `rounding` does not count: edges on top of each other can cross the line that far apart.
-    fn any_between(&self, (from, to): (f64, f64), rounding: f64, test: impl Fn(i32) -> bool) -> bool {
-        let [first, last] = [from, to].map(|t| self.crossings.partition_point(|crossing| crossing.0 <= t));
-        let starts = |k: usize| k.checked_sub(1).and_then(|k| self.crossings.get(k)).map_or(f64::NEG_INFINITY, |crossing| crossing.0);
-        let ends = |k: usize| self.crossings.get(k).map_or(f64::INFINITY, |crossing| crossing.0);
-        (first..=last).any(|k| ends(k) - starts(k) > rounding && test(self.before(k)))
+    /// The stretches between crossings that have a winding number `test` holds for, in order. Those no longer
+    /// than `rounding` do not count: edges on top of each other can cross the line that far apart.
+    fn stretches(&self, rounding: f64, test: impl Fn(i32) -> bool) -> Vec<(f64, f64)> {
+        #[cfg(test)]
+        WINDING_STRETCHES.with(|looked_at| looked_at.set(looked_at.get() + self.crossings.len() + 1));
+        let starts = std::iter::once(f64::NEG_INFINITY).chain(self.crossings.iter().map(|crossing| crossing.0));
+        let ends = self.crossings.iter().map(|crossing| crossing.0).chain(std::iter::once(f64::INFINITY));
+        let stretches = starts.zip(ends).enumerate();
+        stretches.filter(|(k, (start, end))| end - start > rounding && test(self.before(*k))).map(|(_, stretch)| stretch).collect()
     }
 }
 
@@ -307,9 +309,14 @@ pub(crate) fn probe_on_side(probe: Line, path: &BezPath, rule: FillRule, inside:
     }
     // A corner of the side reaches a line beside the probe this near, unless it is almost along the probe.
     let around = 1e3 * PROBE_TOL / len;
+    let near = LazyCell::new(|| beside.each_ref().map(|along| along.stretches(rounding, on_side)));
     let touches = |t: f64| {
         let next = spans.partition_point(|span| span.1 < t);
-        spans.get(next).is_none_or(|span| t < span.0) && beside.iter().any(|along| along.any_between((t - around, t + around), rounding, on_side))
+        spans.get(next).is_none_or(|span| t < span.0)
+            && near.iter().any(|stretches| {
+                let next = stretches.partition_point(|stretch| stretch.1 <= t - around);
+                stretches.get(next).is_some_and(|stretch| stretch.0 <= t + around)
+            })
     };
     let points = cuts.iter().filter(|t| **t > 0.0 && **t < 1.0 && touches(**t)).map(|t| probe.eval(*t)).collect();
     let parts = spans.iter().map(|(t0, t1)| probe.subsegment(*t0..*t1)).filter(|span| span.p0 != span.p1).collect();
@@ -369,6 +376,10 @@ thread_local! {
     /// How many edges of fills [`Windings::along`] looked at on this thread.
     #[cfg(test)]
     pub(crate) static WINDING_EDGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
+    /// How many stretches between crossings [`Windings::stretches`] looked at on this thread.
+    #[cfg(test)]
+    pub(crate) static WINDING_STRETCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The boundary of the area `outline` fills with the non-zero rule, without the edges that cancel

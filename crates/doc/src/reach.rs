@@ -4203,6 +4203,30 @@ mod tests {
         assert_eq!(looked_at() - before, 3 * edges);
     }
 
+    /// Where a line crosses many edges close to each other, what is between the crossings is looked at once on
+    /// each side of the line, and a corner that the line touches there is found.
+    #[test]
+    fn a_line_across_many_close_lines_looks_between_them_once() {
+        let mut lines = BezPath::new();
+        for i in 0..500 {
+            let y = f64::from(i) * 1e-6;
+            lines.extend(polyline(&[(0.0, y), (100.0, y)]).elements().iter().copied());
+        }
+        let line = Line::new((50.0, -1.0), (50.0, 1.0));
+        let looked_at = || crate::stroke_geometry::WINDING_STRETCHES.with(std::cell::Cell::get);
+        for (corner, touched) in [(3000.0, false), (50.0, true)] {
+            let mut bp = lines.clone();
+            bp.extend(closed_polyline(&[(corner, 0.000_25), (corner + 40.0, -40.0), (corner + 40.0, 40.0)]).elements().iter().copied());
+            let edges = crate::stroke_geometry::fill_edges(&bp).count();
+            let before = looked_at();
+            let (parts, touches) = crate::stroke_geometry::probe_on_side(line, &bp, FillRule::NonZero, true);
+            let found: Vec<Point> = parts.iter().map(|part| part.p0).chain(touches).collect();
+            assert_eq!(!found.is_empty(), touched, "{corner}: {found:?}");
+            assert!(found.iter().all(|p| p.distance(Point::new(50.0, 0.000_25)) < 0.01), "{corner}: {found:?}");
+            assert!(looked_at() - before <= 2 * (edges + 1), "{corner}: {}", looked_at() - before);
+        }
+    }
+
     /// The whole of an open subpath is kept on the side of the path an aligned stroke paints: its body and
     /// its caps, with and without a width profile, and the dot of a subpath without length.
     #[test]

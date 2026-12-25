@@ -55,7 +55,7 @@ pub use outline::{
     trimmed_stroke_hit_segment, try_outline_region, written_region,
 };
 #[cfg(test)]
-pub(crate) use outline::{PROBE_SPLITS, WINDING_EDGES};
+pub(crate) use outline::{PROBE_SPLITS, WINDING_EDGES, WINDING_STRETCHES};
 pub(crate) use width::end_cap;
 pub use width::round_cap_support;
 
