@@ -19,7 +19,7 @@ pub(crate) struct Writer {
     /// `cmyk_blending`).
     cmyk: bool,
     /// Spot colours written with a Lab alternate, gathered from the exporters ([`Self::absorb`]).
-    lab_spots: Vec<(String, vectorcraft_color::cms::Lab)>,
+    lab_spots: Vec<crate::lab_spot::LabSpot>,
     /// Spot colors written with an RGB alternate, gathered from the exporters ([`Self::absorb`]).
     rgb_spots: Vec<crate::rgb_spot::RgbSpot>,
     warnings: Vec<String>,
@@ -355,7 +355,7 @@ impl Writer {
             cmyk_blending(&mut bytes, self.out.tagged, profile.as_deref(), without);
         }
         let lab = !self.lab_spots.is_empty() && !self.out.standard.cmyk_only();
-        let bytes = if lab { crate::lab_spot::lab_alternates(bytes, &self.lab_spots) } else { bytes };
+        let bytes = if lab { crate::lab_spot::lab_alternates(bytes, &self.lab_spots)? } else { bytes };
         let bytes =
             if self.rgb_spots.is_empty() { bytes } else { crate::rgb_spot::rgb_alternates(bytes, &self.rgb_spots, self.out.tagged, self.version)? };
         let (bytes, settings) = self.out.write_catalog(bytes, display_doc_title)?;

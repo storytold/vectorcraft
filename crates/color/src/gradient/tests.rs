@@ -37,6 +37,33 @@ fn two_spot_inks_multiply_what_they_let_through() {
     assert_eq!(mixed.with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color), None, "a mixed gradient has no two inks side by side");
 }
 
+/// Two Lab inks multiply the light (X, Y and Z) they let through, and the stops added stay Lab. A
+/// process plate beside them, or an ink of another model, mixes them in display RGB.
+#[test]
+fn two_lab_spot_inks_multiply_their_light() {
+    use crate::cms::lab::{D50, Lab, lab_to_xyz, xyz_to_lab};
+    let (coral, sage) = (Color::lab(55.0, 60.0, 40.0), Color::lab(70.0, -30.0, 25.0));
+    let g = two_swatches(coral, sage);
+    let ink = |name: &str| Some(if name == "First" { coral } else { sage });
+    let middle = |g: &Gradient, ink: &dyn Fn(&str) -> Option<Color>| g.with_spot_mixes(ink, SpotMix::Color).unwrap().sample_keep_model(0.5).0;
+    // Each ink at half its tint.
+    let (over, under) = (lab_to_xyz(Lab::new(77.5, 30.0, 20.0)), lab_to_xyz(Lab::new(85.0, -15.0, 12.5)));
+    let want = xyz_to_lab(std::array::from_fn(|i| over[i] * under[i] / D50[i]));
+    let got = middle(&g, &ink);
+    let Color::Lab { l, a, b } = got else { panic!("{got:?} is not Lab") };
+    assert!(apart([l, a, b], [want.l, want.a, want.b]) < 0.01, "{got:?} against {want:?}");
+
+    let mut no_ink_on_plates = g.clone();
+    no_ink_on_plates.stops[0].plates = Some([0.0; 4]);
+    assert_eq!(middle(&no_ink_on_plates, &ink), got, "plates that print nothing");
+    let mut plates = g.clone();
+    plates.stops[0].plates = Some([0.0, 0.0, 0.5, 0.0]);
+    assert!(matches!(middle(&plates, &ink), Color::Rgb { .. }), "a process plate");
+    let rgb = Color::rgb(0.2, 0.6, 0.4);
+    let other = two_swatches(coral, rgb);
+    assert!(matches!(middle(&other, &|name| Some(if name == "First" { coral } else { rgb })), Color::Rgb { .. }), "an RGB ink");
+}
+
 #[test]
 fn spot_mixes_follow_the_clamped_midpoint() {
     let mut g = two_swatches(Color::rgb(1.0, 0.3, 0.0), Color::BLACK);

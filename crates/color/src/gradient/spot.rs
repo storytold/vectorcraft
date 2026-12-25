@@ -4,6 +4,8 @@ use std::collections::HashMap;
 
 use super::{Gradient, GradientKind, GradientStop, PERCEPTUAL_TOLERANCE, curve_mixes, curve_stops};
 use crate::Color;
+use crate::cms::Lab;
+use crate::cms::lab::{lab_to_roots, roots_to_lab};
 
 /// Most times each half of a segment between two spot inks (either side of its midpoint) is halved
 /// to keep within [`PERCEPTUAL_TOLERANCE`]: at most 63 stops are added between two stops, or twice
@@ -13,7 +15,8 @@ const SPOT_MIX_DEPTH: u32 = 6;
 /// What two spot inks and their process plates overlap in ([`Gradient::with_spot_mixes`]).
 #[derive(Clone, Copy)]
 pub enum SpotMix<'a> {
-    /// In CMYK when both stops are CMYK or gray, otherwise in display RGB.
+    /// In CMYK when both stops are CMYK or gray, in Lab ([`lab_to_roots`]) when both inks and their
+    /// stops are Lab and print no process plates, otherwise in display RGB.
     Color,
     /// In CMYK, using the ink amounts (0..1) for each color. The separation function returns
     /// existing CMYK amounts unchanged. When stops are added to a gradient with RGB or Lab stops,
@@ -64,9 +67,13 @@ fn between_inks((a, ink_a): (&GradientStop, Color), (b, ink_b): (&GradientStop, 
         SpotMix::Proof(_) => false,
     };
     let has_plates = a.plates.is_some() || b.plates.is_some();
+    let prints_plates = [a, b].iter().any(|s| s.plates.is_some_and(|p| p.iter().any(|v| *v > 0.0)));
+    let in_lab =
+        matches!(mix, SpotMix::Color) && !prints_plates && [&a.color, &b.color, &ink_a, &ink_b].into_iter().all(|c| matches!(c, Color::Lab { .. }));
     let plate_light = |amounts: [f32; 4]| {
         let [c, m, y, k] = amounts;
         match mix {
+            _ if in_lab => [1.0; 4],
             SpotMix::Proof(shown) => light(shown(amounts)),
             _ if in_cmyk => left(amounts),
             _ if has_plates => light(Color::cmyk(c, m, y, k).to_rgb()),
@@ -74,7 +81,9 @@ fn between_inks((a, ink_a): (&GradientStop, Color), (b, ink_b): (&GradientStop, 
         }
     };
     let color_light = |c: &Color| {
-        if in_cmyk {
+        if let (true, Color::Lab { l, a, b }) = (in_lab, *c) {
+            light(lab_to_roots(Lab::new(l, a, b)))
+        } else if in_cmyk {
             left(match mix {
                 SpotMix::Inks(inks) => inks(c),
                 _ => process(c).unwrap_or_else(|| c.to_cmyk()),
@@ -92,11 +101,17 @@ fn between_inks((a, ink_a): (&GradientStop, Color), (b, ink_b): (&GradientStop, 
     let to = spot_layer(color_light(&b.color), plate_light(plates_b), tinted_light(ink_b, b.tint));
     let color = |v: f32| {
         let plates = plate_light(std::array::from_fn(|i| plates_a[i] + (plates_b[i] - plates_a[i]) * v));
-        let [r, g, b, w] = std::array::from_fn(|i| {
+        let through: [f32; 4] = std::array::from_fn(|i| {
             let out = 1.0 - (1.0 - from[i]) * (1.0 - v);
             let into = 1.0 - (1.0 - to[i]) * v;
-            (plates[i] * out * into).clamp(0.0, 1.0)
+            plates[i] * out * into
         });
+        if in_lab {
+            let [x, y, z, _] = through;
+            let Lab { l, a, b } = roots_to_lab([x, y, z]);
+            return Color::Lab { l, a, b };
+        }
+        let [r, g, b, w] = through.map(|v| v.clamp(0.0, 1.0));
         if in_cmyk { Color::cmyk(1.0 - r, 1.0 - g, 1.0 - b, 1.0 - w) } else { Color::from_display_rgb([r, g, b]) }
     };
     // The mix is followed as it shows and, in CMYK, in its inks, which ink planes draw.
@@ -133,7 +148,8 @@ impl Gradient {
     /// In each channel, the light both let through is the product of what each lets through: for
     /// amounts `a` and `b` of one process ink in the two spot colors,
     /// `1 - (1 - a(1 - v))(1 - bv)` at mix position `v`. `mix` tells whether the channels are
-    /// CMYK's or display RGB's. The process plates interpolate in CMYK amounts, with missing
+    /// CMYK's, display RGB's or, for two Lab inks, the cube roots of X, Y and Z, as the tint
+    /// function PDF export writes for their DeviceN space has them. The process plates interpolate in CMYK amounts, with missing
     /// plates contributing zero ink. The two spots overlap on those mixed plates, converted to
     /// display RGB when needed. Each spot layer comes from its stop's color and process plates.
     ///
