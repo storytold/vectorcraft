@@ -86,8 +86,17 @@ pub(super) fn split_decls(s: &str) -> Vec<&str> {
 }
 
 /// The properties [`font_longhands`] gives.
-const FONT: [&str; 8] =
-    ["font-style", "font-variant", "font-weight", "font-stretch", "font-size", "font-family", "font-feature-settings", "font-variation-settings"];
+const FONT: [&str; 9] = [
+    "font-style",
+    "font-variant",
+    "font-weight",
+    "font-stretch",
+    "font-size",
+    "font-family",
+    "font-feature-settings",
+    "font-optical-sizing",
+    "font-variation-settings",
+];
 
 /// What the value of each of [`FONT`] starts with when it is a whole `font` shorthand with a `var()`: a
 /// private use character.
@@ -98,19 +107,29 @@ pub(super) fn initial_font_size() -> String {
     format!("{DEFAULT_FONT_SIZE}px")
 }
 
+/// The `font-size` of the element around, as usvg reads it: it takes `inherit` for that size as it is
+/// written, so that one in `em` counts twice.
+pub(super) const INHERITED_FONT_SIZE: &str = "1em";
+
+/// Whether `v` is a keyword that sets every longhand of `font`
+/// (<https://www.w3.org/TR/css-cascade-4/#defaulting-keywords>). `revert-layer` isn't one: in a `style`
+/// attribute it brings back what the style sheets set.
+pub(super) fn is_font_keyword(v: &str) -> bool {
+    ["initial", "inherit", "unset", "revert"].iter().any(|k| v.trim().eq_ignore_ascii_case(k))
+}
+
 /// The longhands of a `font` shorthand: those it leaves out back to their initial values, among them
-/// the settings it can't give (<https://www.w3.org/TR/css-fonts-4/#font-prop>). A keyword that every
-/// property takes sets each of them (<https://www.w3.org/TR/css-cascade-4/#defaulting-keywords>), with
-/// `initial` the family to the one inherited, as its initial value depends on the viewer. None when it
-/// doesn't parse (it is then ignored, as in CSS), and for `revert-layer`, which in a `style` attribute
-/// brings back what the style sheets set.
+/// the settings it can't give (<https://www.w3.org/TR/css-fonts-4/#font-prop>). A keyword
+/// ([`is_font_keyword`]) sets each of them, with `initial` the family to the one inherited, as its
+/// initial value depends on the viewer. None when it doesn't parse: it is then ignored, as in CSS.
 pub(super) fn font_longhands(v: &str) -> Vec<(&'static str, String)> {
-    let keyword = v.trim().to_ascii_lowercase();
-    if matches!(keyword.as_str(), "initial" | "inherit" | "unset" | "revert") {
+    if is_font_keyword(v) {
+        let initial = v.trim().eq_ignore_ascii_case("initial");
         let value = |k: &str| match k {
-            _ if keyword != "initial" => "inherit".to_string(),
+            _ if !initial => "inherit".to_string(),
             "font-family" => "inherit".to_string(),
             "font-size" => initial_font_size(),
+            "font-optical-sizing" => "auto".to_string(),
             _ => "normal".to_string(),
         };
         return FONT.map(|k| (k, value(k))).to_vec();
@@ -125,6 +144,7 @@ pub(super) fn font_longhands(v: &str) -> Vec<(&'static str, String)> {
         ("font-size", f.font_size.to_string()),
         ("font-family", f.font_family.to_string()),
         ("font-feature-settings", or(None)),
+        ("font-optical-sizing", "auto".to_string()),
         ("font-variation-settings", or(None)),
     ]
 }
@@ -639,8 +659,9 @@ impl Styles {
             if !self.unsplit_fonts && value.starts_with(UNSPLIT_FONT) {
                 return;
             }
-            // Whether one with a `var()` is a value is known once the variable is.
-            if !text::is_value(name, value) && !variables::may_have_var(value) {
+            // Whether one with a `var()` is a value is known once the variable is, and a longhand of a
+            // whole `font` once that is split.
+            if !text::is_value(name, value) && !value.starts_with(UNSPLIT_FONT) && !variables::has_reference(value) {
                 return;
             }
             if best.get(name).is_none_or(|(k, _)| key >= *k) {

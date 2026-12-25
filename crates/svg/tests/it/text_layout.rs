@@ -672,15 +672,21 @@ fn the_optical_size_type_is_drawn_at_is_written() {
     let (off, sizes, svg) = written(regular.clone());
     assert_eq!((off, sizes), (true, 0), "{svg}");
     let (off, sizes, svg) = written(CharStyle { font_style: "10pt Bold".into(), ..regular.clone() });
-    assert_eq!((off, sizes), (false, 1), "{svg}");
+    assert_eq!((off, sizes), (true, 1), "{svg}");
     assert!(svg.contains("&quot;opsz&quot; 10"), "{svg}");
     // The style's own size is no setting of the type once the file is open.
     let settings = |svg: &str| the_text(&vectorcraft_svg::import(svg).unwrap()).runs[0].style.font_axes.clone();
     assert!(settings(&svg).is_empty(), "{:?}", settings(&svg));
-    let (off, sizes, svg) = written(CharStyle { font_axes: [("opsz".to_string(), 20.0)].into(), ..regular });
-    assert_eq!((off, sizes), (false, 1), "{svg}");
-    assert!(svg.contains("&quot;opsz&quot; 20"), "{svg}");
-    assert_eq!(settings(&svg).get("opsz"), Some(&20.0));
+    let variable = svg.replace("font-optical-sizing:none", "font-optical-sizing:var(--o, none)");
+    assert!(variable != svg && settings(&variable).is_empty(), "{:?}", settings(&variable));
+    // One set on the type stays a setting, also when it is the size the style has.
+    for (font_style, size) in [("Regular", 20.0), ("Regular", 12.0), ("10pt Bold", 10.0)] {
+        let st = CharStyle { font_style: font_style.into(), font_axes: [("opsz".to_string(), size)].into(), ..regular.clone() };
+        let (off, sizes, svg) = written(st);
+        assert_eq!((off, sizes), (false, 1), "{svg}");
+        assert!(svg.contains(&format!("&quot;opsz&quot; {size}")), "{svg}");
+        assert_eq!(settings(&svg).get("opsz"), Some(&size), "{font_style}: {svg}");
+    }
 }
 
 /// An underline is drawn through the letters that cross it, and the file asks for that beside the

@@ -315,10 +315,12 @@ fn a_keyword_for_the_font_shorthand_sets_its_longhands() {
         let value = match *k {
             "font-size" => "12px",
             "font-family" => "inherit",
+            "font-optical-sizing" => "auto",
             _ => "normal",
         };
         assert_eq!(v, value, "{k}");
     }
+    assert_eq!(font_longhands("12px Inter").iter().map(|(k, _)| *k).collect::<Vec<_>>(), FONT);
     assert!(font_longhands("inherit 12px").is_empty() && font_longhands("revert-layer").is_empty());
 }
 
