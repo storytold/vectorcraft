@@ -12,6 +12,7 @@ use vectorcraft_doc::{
 
 use super::*;
 
+mod on_path;
 mod v14;
 
 fn opts() -> AiEditingOptions {
@@ -13661,10 +13662,10 @@ fn a_pathfinder_effect_is_live_only_with_options_the_reader_reads() {
     }
 }
 
-/// A group with Divide or Outline that has a member drawn by its stroke alone, or with Trim, Merge or
-/// Crop that has a member with a stroke, filled or not, is written as its drawn look; members in
-/// nested groups count. With the member hidden, with a filled member under Divide or Outline, or
-/// with another operation, the effect stays live.
+/// A group with Divide or Outline that has a member drawn by its stroke alone is written as its drawn
+/// look; members in nested groups count. With the member hidden or filled, or with another operation,
+/// Trim, Merge and Crop included, the effect stays live, and the reopened group keeps the member's
+/// stroke.
 #[test]
 fn a_pathfinder_effect_that_may_lose_a_members_stroke_is_written_as_its_drawn_look() {
     for (id, filled, nested, hidden, live) in [
@@ -13678,13 +13679,13 @@ fn a_pathfinder_effect_that_may_lose_a_members_stroke_is_written_as_its_drawn_lo
         ("pathfinder.outline", true, false, false, true),
         ("pathfinder.outline", false, false, true, true),
         ("pathfinder.outline", false, true, true, true),
-        ("pathfinder.trim", false, false, false, false),
-        ("pathfinder.trim", true, false, false, false),
-        ("pathfinder.trim", true, true, false, false),
+        ("pathfinder.trim", false, false, false, true),
+        ("pathfinder.trim", true, false, false, true),
+        ("pathfinder.trim", true, true, false, true),
         ("pathfinder.trim", true, false, true, true),
-        ("pathfinder.merge", true, false, false, false),
+        ("pathfinder.merge", true, false, false, true),
         ("pathfinder.merge", true, false, true, true),
-        ("pathfinder.crop", true, false, false, false),
+        ("pathfinder.crop", true, false, false, true),
         ("pathfinder.crop", true, false, true, true),
         ("pathfinder.intersect", false, false, false, true),
         ("pathfinder.intersect", true, false, false, true),
@@ -13708,21 +13709,59 @@ fn a_pathfinder_effect_that_may_lose_a_members_stroke_is_written_as_its_drawn_lo
         if live {
             let shown: Vec<_> = n.children().unwrap().iter().map(|c| c.visible).collect();
             assert_eq!(shown, [true, !hidden], "{what}");
+            let mut strokes = 0;
+            n.walk(&mut |c| strokes += usize::from(!c.appearance.stroke_paint().is_none()));
+            assert!(hidden || strokes == 1, "{what}: the member's stroke stays in the group, not {strokes}");
         }
     }
 }
 
-/// Outline leaves edges with a stroke and no fill, so a group of filled squares with a Divide, an
-/// Outline, a Trim, a Merge or a Crop after it is written as its drawn look. With Outline last or
-/// hidden, or with an operation that keeps unfilled art after it, the effects stay live.
+/// A Trim, a Merge or a Crop on a group of stroked squares draws the same after a save and a reopen:
+/// the same fills in the same boxes, and no strokes.
+#[test]
+fn a_trim_a_merge_and_a_crop_of_stroked_members_draw_the_same_when_read_back() {
+    let faces = |g: &Node| vectorcraft_effects::pathfinder_children(None, g, None).unwrap();
+    // The front red square hides the back one inside the black square, so Crop leaves one shape.
+    for (id, count) in [("pathfinder.trim", 3), ("pathfinder.merge", 2), ("pathfinder.crop", 1)] {
+        let mut made = None;
+        let (back, _, p) = read_one(|doc| {
+            let look = |fill: Paint, width: f64| Appearance::basic(fill, solid(Color::rgb(0.0, 0.0, 1.0)), width);
+            // Two red squares that overlap, with strokes of two widths, and a black one in front.
+            let squares = [(10.0, solid(Color::rgb(1.0, 0.0, 0.0)), 1.0), (30.0, solid(Color::rgb(1.0, 0.0, 0.0)), 2.0), (45.0, black_fill(), 3.0)];
+            let members = squares.map(|(x, fill, width)| {
+                Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 10.0 + x / 10.0, x + 40.0, 50.0 + x / 10.0)), look(fill, width))
+            });
+            let mut g = group(doc, members.to_vec(), false);
+            g.appearance = Appearance { effects: vec![fx(id, serde_json::json!({}))], ..Appearance::default() }.into();
+            made = Some(g.clone());
+            g
+        });
+        assert!(p.contains("(Adobe Pathfinder)"), "{id}: {p}");
+        let (made, back) = (faces(&made.unwrap()), faces(&back));
+        assert_eq!((made.len(), back.len()), (count, count), "{id}: {back:?}");
+        for (a, b) in made.iter().zip(&back) {
+            assert!(b.appearance.stroke_paint().is_none(), "{id}: {b:?}");
+            assert!(writer::same_appearance(&a.appearance, &b.appearance), "{id}: {b:?}, want {a:?}");
+            let (a, b) = (a.geometric_bounds().unwrap(), b.geometric_bounds().unwrap());
+            assert!(
+                [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].into_iter().map(f64::abs).fold(0.0, f64::max) < 0.05,
+                "{id}: {b:?}, want {a:?}"
+            );
+        }
+    }
+}
+
+/// Outline leaves edges with a stroke and no fill, so a group of filled squares with a Divide or an
+/// Outline after it is written as its drawn look. With Outline last or hidden, or with another
+/// operation after it, the effects stay live.
 #[test]
 fn a_pathfinder_effect_that_may_lose_the_edges_of_an_outline_is_written_as_its_drawn_look() {
     for (first, shown, second, live) in [
         ("pathfinder.outline", true, "pathfinder.divide", false),
         ("pathfinder.outline", true, "pathfinder.outline", false),
-        ("pathfinder.outline", true, "pathfinder.trim", false),
-        ("pathfinder.outline", true, "pathfinder.merge", false),
-        ("pathfinder.outline", true, "pathfinder.crop", false),
+        ("pathfinder.outline", true, "pathfinder.trim", true),
+        ("pathfinder.outline", true, "pathfinder.merge", true),
+        ("pathfinder.outline", true, "pathfinder.crop", true),
         ("pathfinder.outline", false, "pathfinder.divide", true),
         ("pathfinder.outline", false, "pathfinder.trim", true),
         ("pathfinder.outline", true, "pathfinder.add", true),
@@ -15293,6 +15332,80 @@ fn a_linked_image_with_a_warp_in_a_mask_is_embedded_with_its_warp_live() {
     let NodeKind::Image(im) = &mask.kind else { panic!("{:?}", mask.kind) };
     assert!(im.link.is_none());
     assert_eq!(mask.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["warp.arc"]);
+}
+
+/// A Warp effect with `params` as they are, without the map version a new one gets.
+fn earlier_warp(id: &str, params: serde_json::Value) -> vectorcraft_doc::Effect {
+    vectorcraft_doc::Effect { id: id.into(), params, visible: true }
+}
+
+/// How far apart `a` and `b` draw: the differences of their artboards' pixels over white, added up.
+fn drawn_difference(a: &Document, b: &Document) -> u64 {
+    let (a, b) = (vectorcraft_testkit::raster::render_artboard(a), vectorcraft_testkit::raster::render_artboard(b));
+    assert_eq!((a.width, a.height), (b.width, b.height));
+    let pixels = (0..a.height).flat_map(|y| (0..a.width).map(move |x| (x, y)));
+    pixels.map(|(x, y)| a.over_white(x, y).iter().zip(b.over_white(x, y)).map(|(p, q)| u64::from(p.abs_diff(q))).sum::<u64>()).sum()
+}
+
+/// The editing data holds no map version, and the reader gives every Warp the newest map: an image
+/// whose Warp has the earlier one, embedded or linked, is written as its drawn look, with a warning,
+/// on the layers and in an opacity mask's art. It opens drawing as it did, not as the newest map
+/// draws it, without the note about drawn looks.
+#[test]
+fn an_image_with_a_warp_of_the_earlier_map_is_written_as_its_drawn_look() {
+    // GUARDS: such an image was written with its Warp live, without a warning, and opened as its
+    // drawn look or with a Warp that bends it otherwise.
+    type Make = fn(&mut Document, Vec<vectorcraft_doc::Effect>) -> Node;
+    let makes: [(&str, Make); 2] = [("embedded", warped_photo), ("linked", linked_warped_photo)];
+    for (what, make) in makes {
+        for params in [serde_json::json!({"bend": 40.0}), serde_json::json!({"bend": 40.0, "version": 0})] {
+            let doc = photo_doc(|d| make(d, vec![earlier_warp("warp.flag", params.clone())]));
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            assert!(out.warnings.iter().any(|w| w == writer::EARLIER_WARPS), "{what} {params}: {:?}", out.warnings);
+            assert!(!out.warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{what} {params}: {:?}", out.warnings);
+            assert!(!program_shown(&doc).contains("1 (Anon"), "{what} {params}");
+            let (back, notes) = crate::ai_alone(&private_data(&doc, &opts()).unwrap().0.data).unwrap();
+            assert!(!notes.iter().any(|n| n.contains("drawn look")), "{what} {params}: {notes:?}");
+            let art = back.layers[0].children().unwrap();
+            assert_eq!(art.len(), 1, "{what} {params}: {:#?}", lines(&back));
+            assert!(matches!(art[0].kind, NodeKind::Group { .. }) && art[0].appearance.effects.is_empty(), "{what} {params}: {:?}", art[0]);
+            assert!(!images_under(&art[0]).is_empty(), "{what} {params}: {:#?}", lines(&back));
+            let newest = photo_doc(|d| make(d, vec![fx("warp.flag", serde_json::json!({"bend": 40.0}))]));
+            let (kept, changed) = (drawn_difference(&doc, &back), drawn_difference(&doc, &newest));
+            assert!(changed > 0 && kept < changed / 4, "{what} {params}: {kept} from the document, the newest map {changed}");
+        }
+    }
+    let masked = photo_doc(|d| {
+        let art = warped_photo(d, vec![earlier_warp("warp.flag", serde_json::json!({"bend": 40.0}))]);
+        let mut n = square(d, Rect::new(20.0, 10.0, 100.0, 90.0), Color::BLACK);
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
+        n
+    });
+    let warnings = export_ai_editing(&masked, &opts()).unwrap().warnings;
+    assert!(warnings.iter().any(|w| w == writer::EARLIER_WARPS), "{warnings:?}");
+    assert!(!program_shown(&masked).contains("1 (Anon"));
+}
+
+/// A Warp of the earlier map that draws the same with the newest one, as it is hidden or has no bend
+/// and no distortion, stays live on an image without a warning, as a Warp of the newest map does.
+#[test]
+fn an_image_with_a_warp_that_draws_the_same_with_either_map_stays_live() {
+    let hidden = vectorcraft_doc::Effect { visible: false, ..earlier_warp("warp.flag", serde_json::json!({"bend": 40.0})) };
+    let cases = [
+        ("no bend", earlier_warp("warp.flag", serde_json::json!({"bend": 0.0}))),
+        ("hidden", hidden),
+        ("newest map", fx("warp.flag", serde_json::json!({"bend": 40.0}))),
+    ];
+    for (what, warp) in cases {
+        let doc = photo_doc(|d| warped_photo(d, vec![warp.clone()]));
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.is_empty(), "{what}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        let [n] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", lines(&back)) };
+        assert!(matches!(n.kind, NodeKind::Image(_)), "{what}: {:?}", n.kind);
+        let [read] = n.appearance.effects.as_slice() else { panic!("{what}: {:?}", n.appearance) };
+        assert_eq!((read.id.as_str(), read.visible), ("warp.flag", warp.visible), "{what}");
+    }
 }
 
 /// An image with an opacity mask and an image with a Warp and another effect are written as their
