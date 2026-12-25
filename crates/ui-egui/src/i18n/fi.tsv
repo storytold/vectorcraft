@@ -4652,6 +4652,8 @@ effect	Points	Pisteet
 @id	fontsPanel.display	Otsikkofontit
 @id	fontPicker.scriptFilter	Kirjoitusjärjestelmä
 @id	fontPicker.classScript	Kaunokirjoitus
+@id	fontsBrowse.variable	Muuttuva
+@id	fontPicker.formatVariable	Muuttuva
 	Search fonts	Etsi fontteja
 	Search installed fonts	Etsi asennettuja fontteja
 	Selected text	Valittu teksti

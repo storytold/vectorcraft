@@ -1159,7 +1159,7 @@ impl Writer<'_> {
         let (charges, body, state, gs) = (self.charges(), self.body.len(), self.state, self.gs);
         let (bound, assets) = (self.bound.len(), self.asset_order.len());
         let (texts, typed) = (self.texts.written(), self.typed_definitions);
-        if self.styled_object(&pieces(n), applied, name, None) && !self.left_out_since(charges) {
+        if self.styled_object(&pieces(n), applied, name, None) == Styling::Written {
             return true;
         }
         let lines = self.body.split_off(body);
@@ -1232,15 +1232,18 @@ impl Writer<'_> {
         {
             return true;
         }
+        self.drawn_warps += usize::from(!map_changes);
         self.warn(if map_changes { EARLIER_WARPS } else { WARPED_IMAGES });
         false
     }
 
     /// Writes object `n` (as baking left it; `orig` before baking) with an art style, when there is
     /// one that the reader reads as its appearance ([`Self::object_style`]). False, writing nothing,
-    /// when there isn't. The look of a group with Pathfinder effects is its [`pieces`].
-    /// Type is written so on the layers only, outside symbols' art, opacity masks
-    /// and the art of a graph written as a graph, and only when the text document holds its story
+    /// when there isn't, or the type's look or stub is cut short at the object limit
+    /// ([`Styling::Cut`]); another object cut short so is written here as its drawn look. The look of
+    /// a group with Pathfinder effects is its [`pieces`]. Type is
+    /// written with a style on the layers only, outside symbols' art, opacity masks and the art
+    /// of a graph written as a graph, and only when the text document holds its story
     /// ([`Self::styled_type`]), which is taken out again when it isn't written with a style. A style
     /// is looked for once: the outlines the type is written as without one have its id. Type that
     /// baking made into its outlines warns here when it is written as them. Other objects of a graph
@@ -1250,9 +1253,27 @@ impl Writer<'_> {
             if self.in_graph && self.hidden == 0 {
                 return false;
             }
+            let charges = self.charges();
             let Some(name) = self.object_style(n, orig) else { return false };
+            // The definitions that its opacity masks and those in its brushes' art ask for stay when it
+            // is taken out again; the stories of type in those masks go with it.
+            self.define_mask_symbols(orig);
             let look = if vectorcraft_effects::has_pathfinder(orig) { pieces(n) } else { Cow::Borrowed(n) };
-            self.styled_object(&look, orig, &name, None);
+            let styling = self.styled_object(&look, orig, &name, None);
+            if styling != Styling::Written {
+                // Its style took comparisons for its own brush.
+                self.compare_back(charges);
+            }
+            if styling == Styling::Cut {
+                // Its drawn look, which may hold an object with its id, has no style.
+                let entry = self.styled.remove(&orig.id);
+                self.node(n);
+                // A styled group around the mask it is in may be cut too and write it once more, with
+                // more room. Each mask deeper would double the work.
+                if self.nest <= MAX_RETRY_NEST {
+                    self.styled.extend(entry.map(|e| (orig.id, e)));
+                }
+            }
             return true;
         };
         self.styled.remove(&orig.id);
@@ -1261,15 +1282,20 @@ impl Writer<'_> {
         if on_layers && type_style_reads(orig) {
             #[cfg(test)]
             TYPE_STYLES_TRIED.set(TYPE_STYLES_TRIED.get() + 1);
+            // As for the objects above.
+            self.define_mask_symbols(orig);
             let (before, definitions) = (self.texts.written(), self.typed_definitions);
             let typed = self.styled_type(orig.id, t);
             name = typed.as_ref().and_then(|_| self.object_style(n, orig));
-            let written = match (&name, &typed) {
-                (Some(name), Some(typed)) => self.styled_object(n, orig, name, Some(typed)),
-                _ => false,
+            let styling = match (&name, &typed) {
+                (Some(name), Some(typed)) => Some(self.styled_object(n, orig, name, Some(typed))),
+                _ => None,
             };
-            if !written {
+            if styling != Some(Styling::Written) {
                 self.texts_back(before, definitions);
+            }
+            if styling == Some(Styling::Cut) {
+                name = None;
             }
         }
         if name.is_none() && !holds_type(n) {
@@ -1320,10 +1346,12 @@ impl Writer<'_> {
     /// The look's group, the object itself and in a copy of art the style's name are counted first
     /// ([`Self::take_art`]), and an image written before is checked against the limit on image data
     /// after writing: without room for the objects, the name or all the image's pixels, nothing is
-    /// written (false), and the object counts neither as written with its graphic style nor as written
-    /// with a brush on its stroke. An image written as an image takes one of the reader's checks
+    /// written ([`Styling::NoRoom`]), and the object counts neither as written with its graphic style
+    /// nor as written with a brush on its stroke. So too when some of the look's art, of the object or
+    /// of its opacity mask's art is left out for a limit after that ([`Styling::Cut`]): what was written
+    /// is taken out again, with what it counted. An image written as an image takes one of the reader's checks
     /// ([`Self::check_left`]).
-    fn styled_object(&mut self, n: &Node, orig: &Node, name: &str, typed: Option<&StyledType>) -> bool {
+    fn styled_object(&mut self, n: &Node, orig: &Node, name: &str, typed: Option<&StyledType>) -> Styling {
         let own = match &orig.kind {
             NodeKind::Path { path, .. } => super::object_count(path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
             NodeKind::Compound { .. } => super::object_count(compound_path(orig).subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
@@ -1339,19 +1367,18 @@ impl Writer<'_> {
         };
         let charges = self.charges();
         if !self.take_art(1 + own, long_text(name.len())) {
-            return false;
+            return Styling::NoRoom;
         }
         let start = self.body.len();
         let (state, gs, block_start, block_end) = (self.state, self.gs, self.block_start, self.block_end);
-        let (checks, bound_before, assets) = (self.checks_left, self.bound.len(), self.asset_order.len());
+        let (bound_before, assets) = (self.bound.len(), self.asset_order.len());
+        let (texts, definitions) = (self.texts.written(), self.typed_definitions);
         let (placed, was_typed, wrap_moved, deform) = (self.placed, self.typed, self.wrap_moved, self.deform);
         let (wrote_fixed, wrote_pattern, inner_scale) = (self.wrote_fixed, self.wrote_pattern, self.inner_scale);
-        let root_entries = copied.then(|| self.root_entries.clone());
-        let instance_entries = copied.then(|| self.instance_entries.clone());
-        let blend_role = copied.then(|| self.blend_role.clone());
-        let clip = copied.then(|| self.clip.clone());
-        let windowed = if copied { self.windowed.take() } else { None };
-        let live_brushes = self.brush_set.live_written;
+        let entries = (self.root_entries.clone(), self.instance_entries.clone(), self.blend_role.clone());
+        let on_path = self.on_path.member();
+        let clip = self.clip.clone();
+        let windowed = copied.then(|| self.windowed.take());
         // Type's dictionary finds its own variables, text variables among them ([`Self::bound_type`]).
         let lent = typed.is_none().then(|| self.bound_variables(n, false, false, false));
         let linked = orig
@@ -1438,8 +1465,13 @@ impl Writer<'_> {
             }
         }
         self.images_fit = images_fit;
-        self.lent_bound = lent.map(|names| (orig.id, names));
-        self.dictionary(orig);
+        let mut cut = self.art_left_out_since(charges);
+        if !cut {
+            self.lent_bound = lent.map(|names| (orig.id, names));
+            self.dictionary(orig);
+            // Its opacity mask is left out when its art has no room.
+            cut = self.art_left_out_since(charges);
+        }
         self.bound_type = None;
         self.hidden -= 1;
         self.shown = shown_by;
@@ -1447,25 +1479,34 @@ impl Writer<'_> {
         hide(&part, &mut self.body);
         self.block_end = usize::MAX;
         let _ = writeln!(self.body, "1 {} XW", ps::bytes(name.as_bytes()));
-        if copied && self.payload_bytes > super::images::max_image_data() {
-            let lines = self.body.split_off(start);
-            // The warnings stay: definitions its mask's art wrote first are kept.
-            self.give_back(charges, &lines);
-            self.bound.truncate(bound_before);
-            self.assets_back(assets);
-            self.brush_set.live_written = live_brushes;
-            (self.state, self.gs, self.block_start, self.block_end) = (state, gs, block_start, block_end);
-            (self.checks_left, self.windowed, self.clip) = (checks, windowed, clip.flatten());
-            (self.placed, self.typed, self.wrap_moved, self.deform) = (placed, was_typed, wrap_moved, deform);
-            (self.wrote_fixed, self.wrote_pattern, self.inner_scale) = (wrote_fixed, wrote_pattern, inner_scale);
-            self.root_entries = root_entries.flatten();
-            self.instance_entries = instance_entries.flatten();
-            self.blend_role = blend_role.flatten();
-            (self.left_out, self.left_out_anchors) = (charges.left_out + 1, charges.left_out_anchors);
-            self.warn(super::images::IMAGE_DATA);
-            return false;
+        if !cut && !(copied && self.payload_bytes > super::images::max_image_data()) {
+            return Styling::Written;
         }
-        true
+        let lines = self.body.split_off(start);
+        // The warnings stay: definitions its mask's art wrote first are kept.
+        self.give_back(charges, &lines);
+        self.bound.truncate(bound_before);
+        self.assets_back(assets);
+        // Type in the masks of its members, or in its own.
+        self.texts_back(texts, definitions);
+        (self.state, self.gs, self.block_start, self.block_end) = (state, gs, block_start, block_end);
+        (self.placed, self.typed, self.wrap_moved, self.deform) = (placed, was_typed, wrap_moved, deform);
+        (self.wrote_fixed, self.wrote_pattern, self.inner_scale) = (wrote_fixed, wrote_pattern, inner_scale);
+        (self.root_entries, self.instance_entries, self.blend_role) = entries;
+        self.on_path.member_back(on_path);
+        self.clip = clip;
+        if let Some(windowed) = windowed {
+            self.windowed = windowed;
+        }
+        if cut {
+            // What has no room when it is written without its style is counted then.
+            self.replaced_since(charges);
+            return Styling::Cut;
+        }
+        self.forget_left_out(charges);
+        self.left_out += 1;
+        self.warn(super::images::IMAGE_DATA);
+        Styling::NoRoom
     }
 
     /// The text object of type written with an art style ([`texts::stub`]), and the warning
@@ -1502,10 +1543,26 @@ impl Writer<'_> {
     /// `%AI9_EndArtStyles`.
     /// A style that only holds a paint of type is written when the text document names it: type
     /// whose story isn't written (written as its outlines instead) leaves none behind.
+    ///
+    /// So is an object's own style, once art was left out for the object limit, only when an object
+    /// in the definitions `s` holds or on the layers names it: an object taken out again
+    /// ([`Styling::Cut`]) leaves none behind, which may name a brush that isn't written.
     pub(in crate::ai_editing) fn art_styles(&self, s: &mut String) {
         let named = self.texts.named_styles();
-        let written: Vec<&(String, String)> =
-            self.styles.known.iter().filter(|(name, _)| !self.styles.type_paints.contains(name) || named.contains(name.as_str())).collect();
+        // A group written without its style leaves nothing counted ([`Self::with_applied_style`]).
+        let limited = self.left_out > 0 || self.warnings.iter().any(|w| w == super::OBJECT_LIMIT);
+        let used: Option<HashSet<&str>> = limited.then(|| {
+            let lines = s.lines().chain(self.body.lines()).map(|l| l.trim_start_matches("%_"));
+            lines.filter(|l| l.starts_with("1 (") && l.ends_with(") XW")).collect()
+        });
+        let keeps = |name: &String| {
+            if named.contains(name.as_str()) {
+                return true;
+            }
+            let marked = || used.as_ref().is_none_or(|u| u.contains(format!("1 {} XW", ps::bytes(name.as_bytes())).as_str()));
+            !self.styles.type_paints.contains(name) && (self.styles.listed.contains(name) || marked())
+        };
+        let written: Vec<&(String, String)> = self.styles.known.iter().filter(|(name, _)| keeps(name)).collect();
         if written.is_empty() {
             return;
         }
@@ -1529,6 +1586,23 @@ impl Writer<'_> {
         }
         s.push_str("%AI9_EndArtStyleList\n%AI5_End_NonPrinting--\n");
     }
+}
+
+/// The deepest opacity mask whose objects are tried with their art styles again after a cut
+/// ([`Writer::with_style`]).
+const MAX_RETRY_NEST: u32 = 2;
+
+/// What [`Writer::styled_object`] did with an object.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Styling {
+    /// Written with its style.
+    Written,
+    /// Left out: no room for its look's group, the object and in a copy of art the style's name
+    /// ([`Writer::take_art`]), or for the pixels of all its copies ([`Writer::payload_bytes`]).
+    NoRoom,
+    /// Taken out again, as some of its look, of the object or of its opacity mask had no room: it is
+    /// written as its drawn look, without its style.
+    Cut,
 }
 
 /// What the drawn look of `n`, a group as baking its Pathfinder effects left it, holds: `n` without

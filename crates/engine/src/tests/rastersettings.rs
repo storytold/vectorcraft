@@ -621,6 +621,42 @@ fn a_long_list_of_placed_images_exports_one_image() {
     }
 }
 
+/// A Rasterize effect after the Transform effect that places the image of an earlier one exports as
+/// the image Object › Rasterize makes of the object without it: at its own resolution, not at the
+/// finer one of the earlier effect. A Transform effect after it moves that image.
+#[test]
+fn a_rasterize_after_a_placed_image_exports_at_its_own_resolution() {
+    let raster = |ppi: u32| json!({"useDocumentResolution": false, "resolution": ppi, "background": "white"});
+    let object = |effects: &[(&str, Value)]| {
+        let mut s = session();
+        let r = red_rectangle(&mut s);
+        for (effect, params) in effects {
+            s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [r.0]})).unwrap();
+        }
+        s
+    };
+    let placed = [("rasterize", raster(150)), ("distort.transform", json!({"rotate": 30}))];
+    let mut s = object(&placed);
+    s.execute("object.rasterize", &json!({"ppi": 36, "background": "white"})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let (w, h, xf, png, _) = rasterized(d, &d.layers[0].children().unwrap()[0]);
+
+    for moved in [0.0, 20.0] {
+        let mut list = placed.to_vec();
+        list.push(("rasterize", raster(36)));
+        if moved > 0.0 {
+            list.push(("distort.transform", json!({"moveH": moved})));
+        }
+        let flat = crate::flatten_raster_effects(&object(&list).doc().unwrap().doc).unwrap();
+        let (w2, h2, xf2, png2, _) = rasterized(&flat, &flat.layers[0].children().unwrap()[0]);
+        assert_eq!((w2, h2), (w, h), "moved by {moved}");
+        assert!(png2 == png, "the same pixels, moved by {moved}");
+        let want = craft_geom::Affine::translate((moved, 0.0)) * xf;
+        let near = xf2.as_coeffs().iter().zip(want.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6);
+        assert!(near, "{xf2:?} {want:?}");
+    }
+}
+
 /// Object › Rasterize and Expand Appearance make the image the canvas draws: for an object with a
 /// Drop Shadow after the Transform effect that places its Rasterize image, the image they make of a
 /// group with that Drop Shadow around the object without it.

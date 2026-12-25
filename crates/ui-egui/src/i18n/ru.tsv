@@ -1664,6 +1664,8 @@ file-filter	Templates	Шаблоны
 @id	fontsPanel.display	Акцидентные
 @id	fontPicker.scriptFilter	Письменность
 @id	fontPicker.classScript	Каллиграфические
+@id	fontsBrowse.variable	Вариативный
+@id	fontPicker.formatVariable	Вариативный
 	Search fonts	Поиск шрифтов
 	Search installed fonts	Поиск установленных шрифтов
 	Selected text	Выделенный текст
