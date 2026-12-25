@@ -1330,6 +1330,29 @@ fn moved_type_group(n: &Node) -> Option<Node> {
     Some(g)
 }
 
+/// Does `n` hold type, itself included? Type in a placed document is not seen.
+fn holds_type(n: &Node) -> bool {
+    let mut text = false;
+    n.walk(&mut |c| text |= matches!(c.kind, NodeKind::Text(_)));
+    text
+}
+
+/// Can group or layer `n` hold type that [`container_keeping_type`] keeps as type under `moves`? Not in
+/// its clipping path, nor in a member that export bakes to art: a group, layer or blend with a 3D
+/// effect, or a group or layer with a Pathfinder or geometry effect or a fill or stroke of its own
+/// that paints. Live objects are not evaluated here, so any other that holds type counts, and so does
+/// any placed document.
+fn may_keep_type(n: &Node, moves: &[serde_json::Value]) -> bool {
+    n.children().into_iter().flatten().skip(usize::from(n.clips())).any(|c| match c.kind {
+        NodeKind::Text(_) => moved_type(c, moves).is_some(),
+        NodeKind::PlacedDocument(_) => true,
+        NodeKind::Blend { .. } if crate::exports_three_d(c) => false,
+        _ if vectorcraft_doc::live::is_live(c) => holds_type(c),
+        _ if crate::exports_three_d(c) => false,
+        _ => !has_pathfinder(c) && !has_own_paint(c) && geometry_effects(c).is_empty() && may_keep_type(c, moves),
+    })
+}
+
 /// `n`, a group or layer without Pathfinder effects or fills and strokes that paint, whose geometry
 /// effects only move its members ([`transform_moves`]), as plain art in which the type it holds
 /// stays type: each type object moved, or replaced by a group of its copies ([`moved_type`]).
@@ -1384,9 +1407,9 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     }
     let fx = geometry_effects(n);
     let moves = transform_moves(&fx)?;
-    let mut text = false;
-    n.walk(&mut |c| text |= matches!(c.kind, NodeKind::Text(_)));
-    if !text {
+    // Checked before the 3D art of the members is made: without type that stays type that art would be
+    // dropped, and `evaluate_container` would make it again.
+    if !holds_type(n) || !may_keep_type(n, &moves) {
         return None;
     }
     crate::group::with_three_d_members_drawn(Some(d), n, |n| {
