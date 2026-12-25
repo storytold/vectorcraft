@@ -1888,7 +1888,7 @@ impl<'p> Builder<'p> {
         if (0.005..=0.995).contains(&outside) {
             let fill =
                 Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::gray(1.0 - outside))))], ..Default::default() };
-            let area = PathData::from_bezpath(&self.view.union(self.page).to_path(0.1));
+            let area = PathData::from_bezpath(&self.seen.to_path(0.1));
             let children = vec![Arc::new(Node::path(self.id(), area, fill)), m.art];
             m.art = Arc::new(Node::group(self.id(), children));
         }
@@ -1921,7 +1921,10 @@ impl<'p> Builder<'p> {
 
     /// Tiling pattern `t` as a pattern swatch's paint (the swatch made the first time).
     fn tiling(&mut self, t: &TilingPattern<'_>, stroke: bool) -> Option<Paint> {
-        let key = (t.cache_key(), stroke);
+        // Inside an alpha mask only what the cell paints counts: a white swatch of its own, as uses
+        // outside the mask keep the colours.
+        let white = self.white_images;
+        let key = (t.cache_key(), stroke, white);
         let tile = Rect::from_origin_size(t.bbox.origin(), (t.x_step.abs().max(1e-3) as f64, t.y_step.abs().max(1e-3) as f64));
         let xf = t.matrix * Affine::translate(tile.origin().to_vec2());
         let enlarged = self.enlarged;
@@ -1935,9 +1938,6 @@ impl<'p> Builder<'p> {
             self.sized |= made.size.is_some();
             return Some(Paint::Pattern { pattern: made.name.clone(), xf });
         }
-        // A swatch is shared with uses outside an alpha mask, and pattern paints keep their
-        // colours there: its images are read as they are.
-        let white = std::mem::take(&mut self.white_images);
         let mut sized_around = false;
         let scope = crate::import_scan::ImageScope::Pattern(t.cache_key());
         let seen = std::mem::replace(&mut self.seen, t.bbox);
@@ -1950,11 +1950,13 @@ impl<'p> Builder<'p> {
             let _ = t.interpret(b, Affine::IDENTITY, stroke);
         });
         self.seen = seen;
-        self.white_images = white;
         self.enlarged = enlarged;
         let size = self.sized.then_some(shown);
         self.sized |= sized_around;
-        let art = art?;
+        let mut art = art?;
+        if white {
+            art.iter_mut().for_each(|n| vectorcraft_doc::node::whiten(Arc::make_mut(n)));
+        }
         let sig = paints(&art);
         let readings = self.pattern_keys.entry(key).or_default();
         let name = match readings.iter_mut().find(|r| r.paints == sig && r.fits(shown)) {

@@ -1,0 +1,1 @@
+PDF import: an image mask painted with a tiling pattern in an alpha soft mask counts where the pattern paints, so its gaps stay gaps. It used to count as all of its shape. The gray that a transfer function gives outside the art of a soft mask reaches as far as what is masked shows: the crop box, or the cell of a pattern. Headline numbers unchanged.
