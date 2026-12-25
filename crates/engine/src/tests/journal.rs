@@ -1025,7 +1025,10 @@ fn a_batch_step_records_what_it_took_from_the_preferences() {
     let p = &s.journal.last().unwrap().1;
     assert_eq!(
         p["commands"][2]["params"],
-        json!({"sx": 300, "strokes": true, "symbolArtStrokes": false, "corners": false, "basis": "box", "guideBox": true, "guideLines": true})
+        json!({
+            "sx": 300, "strokes": true, "symbolArtStrokes": false, "corners": false, "basis": "page", "pivot": "page",
+            "guideBox": true, "guideLines": true
+        })
     );
     // Replayed with other preferences, the scale still scales the stroke.
     let r = replayed(&s);

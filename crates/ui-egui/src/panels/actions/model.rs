@@ -154,7 +154,7 @@ pub fn default_sets() -> ActionsFile {
             action("Center on Artboard", vec![("object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard"}))]),
             action("Outline Text", vec![("type.createOutlines", json!({}))]),
             action("Rotate 90° CW", vec![("object.rotate", json!({"angle": -90}))]),
-            action("Reflect Horizontal", vec![("object.reflect", json!({"axis": "vertical", "basis": "page"}))]),
+            action("Reflect Horizontal", vec![("object.reflect", json!({"axis": "vertical", "basis": "page", "pivot": "page"}))]),
             action("Delete Unused Panel Items", vec![("document.deleteUnused", json!({}))]),
         ],
         vec![],

@@ -1549,7 +1549,7 @@ fn a_transform_that_moves_nothing_records_no_undo_step() {
     for (id, p) in calls {
         assert_eq!(s.execute(id, &p).unwrap(), json!({"ids": [a.0]}), "{id} {p}");
         assert_eq!(history(&s), before, "{id} {p}");
-        // The journal adds the scale frame, the rotation pivot and the guide box and guide line defaults for
+        // The journal adds the scale frame, the scale and rotation pivots and the guide box and guide line defaults for
         // every transform except Move and Nudge, so replaying on another selection keeps those options.
         let mut recorded = p;
         if !matches!(id, "object.move" | "object.nudge") {
@@ -1558,6 +1558,7 @@ fn a_transform_that_moves_nothing_records_no_undo_step() {
         }
         if id == "object.scale" {
             recorded["basis"] = json!("page");
+            recorded["pivot"] = json!("page");
         }
         if id == "object.rotate" {
             recorded["pivot"] = json!("shape");

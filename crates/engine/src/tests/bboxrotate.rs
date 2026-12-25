@@ -2433,6 +2433,52 @@ fn page_scales_and_flips_of_a_turned_triangle_keep_the_center_of_its_page_bounds
     assert!(selection_box(&s).center().distance(center) < 1e-6);
 }
 
+/// A step recorded now notes `pivot: "page"` and replays about the center of the page bounds. A step
+/// saved before `pivot` replays about the center of the turned box, as it did when it was recorded.
+#[test]
+fn a_saved_scale_or_flip_without_a_pivot_replays_about_the_center_of_the_box() {
+    // The turned triangle's page bounds after `run` runs on it, with the step it left in the journal.
+    let after = |run: &dyn Fn(&mut Session)| {
+        let mut s = session();
+        let a = id_of(&s.execute("path.create", &json!({"d": "M0 0 L100 0 L0 50 Z"})).unwrap());
+        sel(&mut s, &[a]);
+        s.execute("object.rotate", &json!({"angle": 45})).unwrap();
+        run(&mut s);
+        (s.doc().unwrap().doc.bounds_of(&[a], false).unwrap(), s.journal.last().unwrap().1.clone())
+    };
+    for (id, old) in [
+        ("object.reflect", json!({"axis": 90})),
+        ("object.reflect", json!({"axis": "vertical", "basis": "page"})),
+        ("object.scale", json!({"sx": 200, "sy": 100, "basis": "page"})),
+    ] {
+        let (now, noted) = after(&|s| {
+            s.execute(id, &old).unwrap();
+        });
+        assert_eq!(noted["pivot"], "page", "{id} {old}");
+        let (replayed, _) = after(&|s| {
+            s.replay(id, &noted).unwrap();
+        });
+        assert!(near_rect(replayed, now), "{id} {noted}: {replayed:?} is not {now:?}");
+
+        let mut about_box = old.clone();
+        about_box["pivot"] = json!("box");
+        let (boxed, _) = after(&|s| {
+            s.execute(id, &about_box).unwrap();
+        });
+        assert!(!near_rect(boxed, now), "{id} {old}: the two centers give one result");
+        let (saved, _) = after(&|s| {
+            s.replay(id, &old).unwrap();
+        });
+        assert!(near_rect(saved, boxed), "{id} {old}: {saved:?} is not {boxed:?}");
+    }
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    sel(&mut s, &[a]);
+    for (id, p) in [("object.scale", json!({"sx": 50, "pivot": "middle"})), ("object.reflect", json!({"axis": 90, "pivot": 1}))] {
+        assert!(s.execute(id, &p).is_err(), "{id} {p}");
+    }
+}
+
 /// Once Reset Bounding Box squares the box, and for objects standing at different angles, Scale with
 /// `basis: "box"` acts along the page's axes.
 #[test]

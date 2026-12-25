@@ -29,12 +29,28 @@ pub(crate) fn check_origin(p: &Value, cmd: &str) -> Result<()> {
 /// The point a transform of `ids` acts about: the `origin` param, else the center of the direct-selected
 /// anchors that transform alone, else the center of the bounding box.
 fn origin_of(s: &Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
-    basis_origin(s, p, ids, false)
+    pivot_origin(s, p, ids, false)
 }
 
-/// [`origin_of`] for a command with a `basis`: with `page`, the center of the objects' box square to
-/// the page, which their X, Y, W and H measure, so a flip leaves that box where it is.
-fn basis_origin(s: &Session, p: &Value, ids: &[NodeId], page: bool) -> Result<Point> {
+/// Whether `object.scale` and `object.reflect` act by default about the center of the objects' box
+/// square to the page and not of the turned bounding box, from their `pivot`: `"page"` or `"box"`,
+/// and without it the one their `basis` names (`page`). With no `origin` the journal notes
+/// `pivot: "page"`. A saved step without `pivot` (recorded before it) acts about the center of the
+/// bounding box, as it did when it was recorded.
+fn page_pivot(s: &mut Session, p: &Value, cmd: &str, page: bool) -> Result<bool> {
+    let page = match choice(p, cmd, "pivot", &["page", "box"])? {
+        Some(pivot) => pivot == "page",
+        None => page && !s.replaying(),
+    };
+    if page && point_param(p, "origin").is_none() {
+        s.note_journal("pivot", json!("page"));
+    }
+    Ok(page)
+}
+
+/// [`origin_of`] for a command with a [`page_pivot`]: with `page`, the center of the objects' box
+/// square to the page, which their X, Y, W and H measure, so a flip leaves that box where it is.
+fn pivot_origin(s: &Session, p: &Value, ids: &[NodeId], page: bool) -> Result<Point> {
     if let Some(o) = point_param(p, "origin") {
         return Ok(o);
     }
@@ -1133,8 +1149,9 @@ pub(super) fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.scale")?;
     check_origin(p, "object.scale")?;
     let page = page_basis(p, "object.scale")?;
+    let pivot = page_pivot(s, p, "object.scale", page)?;
     let ids = selected_roots_to_transform(s)?;
-    let o = basis_origin(s, p, &ids, page)?;
+    let o = pivot_origin(s, p, &ids, pivot)?;
     let sx = f64_req(p, "sx", "object.scale")?;
     let (sx, sy) = scale_factors(sx, f64_or(p, "sy", sx)).map_err(|e| bad("object.scale", e))?;
     let frame = basis_frame(s, p, &ids, page)?;
@@ -1176,8 +1193,9 @@ pub(super) fn reflect(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.reflect")?;
     check_origin(p, "object.reflect")?;
     let page = page_basis(p, "object.reflect")?;
+    let pivot = page_pivot(s, p, "object.reflect", page)?;
     let ids = selected_roots_to_transform(s)?;
-    let o = basis_origin(s, p, &ids, page)?;
+    let o = pivot_origin(s, p, &ids, pivot)?;
     // A named axis is one of the `basis` frame's (see [`basis_frame`]); an angle is a line on the page.
     let named = reflect_axis(p.get("axis")).map_err(|e| bad("object.reflect", e))?;
     let m = match named {
