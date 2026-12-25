@@ -750,6 +750,8 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         Ok(json!(*b))
     };
     let r = match id {
+        id if let Some(why) = crate::application_frame::off_reason(app, id) => Err(why.into()),
+        crate::application_frame::FRAME | crate::application_frame::BAR => crate::application_frame::run(app, id, p),
         "window.taskBar" => flag(&mut app.ui.task_bar),
         "window.pathfinder.compoundShapes" => flag(&mut app.ui.shape_modes_compound),
         "window.taskBar.pin" => pin_bar(&mut app.ui.task_bar_place, p),
