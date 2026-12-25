@@ -402,11 +402,12 @@ fn a_canceled_call_looks_for_the_window_only_to_close_an_undo_group() {
 fn a_canceled_call_still_reaches_the_headless_session() {
     let dir = TempFolder::new("agents-canceled-headless");
     let mut b = live(&dir, |_| false, settings_error, dir.file("Agents"));
-    b.call("document.inspect", json!({})).unwrap();
+    let before = b.call("document.inspect", json!({})).unwrap()["objects"].as_u64().unwrap();
     let token = CancelToken::new();
     token.cancel();
-    let r = cancel::scope(&token, None, || b.call("document.inspect", json!({})));
-    assert!(r.is_ok(), "{r:?}");
+    let rectangle = json!({"command": "shape.rectangle", "params": {"x": 10, "y": 10, "width": 20, "height": 20}});
+    cancel::scope(&token, None, || b.call("engine.execute", rectangle)).unwrap();
+    assert_eq!(b.call("document.inspect", json!({})).unwrap()["objects"], before + 1);
 }
 
 /// An edit longer than the buffers between the two ends of a connection hold.
