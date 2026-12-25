@@ -259,8 +259,8 @@ pub struct Session {
     /// The number of the last write of the process-wide hyphenation exceptions that this session made
     /// ([`vectorcraft_text::set_hyphenation_exceptions`]).
     hyphenation_write: Option<u64>,
-    /// The number of the last write of the plug-in folder last loaded that this session made
-    /// ([`cmd::plugin::SavedFolder`]).
+    /// The number of the last write of the plug-in folder last loaded that this session's preference
+    /// made ([`cmd::plugin::SavedFolder`]), not a `plugin.reload`.
     plugin_folder_write: Option<u64>,
     /// The saved export presets deleted since the last [`Session::take_deleted_export_presets`].
     pub(crate) deleted_export_presets: std::collections::BTreeSet<String>,

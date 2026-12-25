@@ -3407,6 +3407,30 @@ fn a_folder_load_that_ended_meanwhile_is_not_put_back_as_loading() {
     assert_eq!(listed["folder"]["loading"], Value::Null, "{listed}");
 }
 
+/// A batch that sets the plug-ins folder and clears it again before it fails puts back the report of
+/// the folder that another session loaded.
+#[test]
+fn a_failed_batch_that_cleared_its_plugins_folder_puts_back_another_sessions() {
+    // Other tests' `prefs.set` replaces the folder last loaded, which the process keeps.
+    if !in_own_process("a_failed_batch_that_cleared_its_plugins_folder_puts_back_another_sessions") {
+        return;
+    }
+    let (theirs, set) = ("test.engine.batchcleared.theirs", "test.engine.batchcleared.set");
+    let (their_folder, _) = store_with("plugin-batch-cleared-theirs", theirs);
+    let (set_folder, _) = store_with("plugin-batch-cleared-set", set);
+    let (mut other, mut s) = (session(), session());
+    run(&mut other, "prefs.set", json!({"values": {"pluginsFolder": their_folder.0.display().to_string()}}));
+    let steps = json!([
+        {"command": "prefs.set", "params": {"key": "pluginsFolder", "value": set_folder.0.display().to_string()}},
+        {"command": "prefs.set", "params": {"key": "pluginsFolder", "value": ""}},
+        {"command": "select.set", "params": {"ids": [999_999]}},
+    ]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    let listed = run(&mut s, "plugin.list", json!({}));
+    assert!(vectorcraft_plugins::registry::remove(theirs) && vectorcraft_plugins::registry::remove(set));
+    assert_eq!(listed["folder"]["loaded"], json!([theirs]), "{listed}");
+}
+
 /// The report of a `plugin.reload` in a batch that fails stays: its plug-ins stay installed.
 #[test]
 fn a_failed_batch_leaves_the_report_of_its_plugin_reload() {

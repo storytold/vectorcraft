@@ -1250,7 +1250,7 @@ impl SavedPrefs {
         }
         if s.prefs == self.prefs {
             self.type_settings.put_back(s);
-            self.plugin_folder.put_back(s, false);
+            self.plugin_folder.put_back(s);
             return None;
         }
         s.note_export_presets(&self.prefs);
@@ -1268,8 +1268,7 @@ impl SavedPrefs {
         }
         s.follow_prefs(&was);
         self.type_settings.put_back(s);
-        let folder_changed = s.prefs.plugins_folder != was.plugins_folder;
-        self.plugin_folder.put_back(s, folder_changed);
+        self.plugin_folder.put_back(s);
         Some(ReplacedPrefs { prefs: was, tool_options: self.tool_options })
     }
 }

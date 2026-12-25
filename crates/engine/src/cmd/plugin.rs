@@ -2340,18 +2340,14 @@ impl SavedFolder {
 
     /// The Additional Plug-ins Folder preference of `s` is back as it was: so is the folder last loaded, without
     /// loading it again, which would install plug-ins removed since it loaded. The loads `s` started since end without
-    /// installing more. When the preference did not change (`changed`) and `s` ended no load, the folder last loaded
-    /// stays as it is now, a `plugin.reload`'s included. It also stays when `s` did not replace it since, and when
-    /// another session replaced it after `s` did. A folder that `s` was still loading, and whose load ended since, is
-    /// loaded again. Automation roots can refuse it, and then it is loaded when the preferences are next applied. A
-    /// folder that another session was loading is not loaded for it.
-    pub(crate) fn put_back(self, s: &mut Session, changed: bool) {
+    /// installing more. The folder last loaded stays as it is now when the preference of `s` did not replace it since,
+    /// and when another session or a `plugin.reload` replaced it after that. A folder that `s` was still loading, and
+    /// whose load ended since, is loaded again. Automation roots can refuse it, and then it is loaded when the
+    /// preferences are next applied. A folder that another session was loading is not loaded for it.
+    pub(crate) fn put_back(self, s: &mut Session) {
         let started_since = |l: &PluginLoad| matches!(l, PluginLoad::Folder(f) if f.record.is_some_and(|token| token > self.loads));
         let (since, before) = std::mem::take(&mut s.plugin_loads).into_iter().partition::<Vec<_>, _>(started_since);
         s.plugin_loads = before.into();
-        if since.is_empty() && !changed {
-            return;
-        }
         for load in since {
             if let PluginLoad::Folder(mut folder) = load {
                 folder.cancel();
@@ -2687,7 +2683,12 @@ pub(crate) fn end_folder(s: &mut Session, mut load: FolderPending, turn: &StoreT
                 }
                 Some((load.folder.clone(), load.store.clone(), recorded, token, retry))
             };
-            s.plugin_folder_write = Some(set_folder(&mut last, record));
+            let write = set_folder(&mut last, record);
+            // The plug-ins of a `plugin.reload` stay when a batch is taken back, and so does its report
+            // ([`SavedFolder::put_back`]).
+            if !load.reload {
+                s.plugin_folder_write = Some(write);
+            }
         }
     }
     // A file retry sanitizes its rows before updating the shared report.
