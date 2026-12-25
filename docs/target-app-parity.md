@@ -1245,7 +1245,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - estimated;
 
-- View › Snapping groups five existing toggles and Pixel Snapping Options… (G13), retaining top-level commands and shortcuts;
+- View › Snapping groups Allow Snapping, Snap to Point/Grid/Pixel/Glyph, Snapping Scope, Presets, Pixel Snapping Options… and Snap to Glyph Options… (G13), retaining top-level commands and shortcuts;
 
 - Control bar quick access includes Snap to Glyph (Snapping menu) and Alignment Guides (Smart Guides menu) (#6164);
 
