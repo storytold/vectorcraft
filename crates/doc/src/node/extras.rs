@@ -155,6 +155,10 @@ pub struct NodeExtras {
     /// What this shape is from, while an Effect › Pathfinder effect that removes strokes evaluates
     /// its members. Copies keep it. Documents do not save it.
     pub shape_source: Option<ShapeSource>,
+    /// The number of this shape among those that an Effect › Pathfinder effect takes, back to front,
+    /// while the effect evaluates members of an Intertwine that pass over each other. Documents do not
+    /// save it.
+    pub operand: Option<usize>,
     /// The fills of clipping type ([`Node::clip_paint`]) whose characters' strokes have no paint and
     /// only give an Outline Stroke effect their settings: its glyph outlines get a hidden stroke for
     /// each character with a stroke weight above 0. Documents do not save this flag.
@@ -301,7 +305,8 @@ pub struct NodeExtras {
     /// save it.
     pub repeater_copies: bool,
     /// The clip group is the copy of a raised member of an Intertwine, which is drawn but adds no
-    /// shapes to a compound shape or a live Pathfinder effect around it. Art expanded under
+    /// shapes to a compound shape or a live Pathfinder effect around it. The effect takes from it where
+    /// the member is raised ([`crate::intertwine::raised_runs`]). Art expanded under
     /// [`crate::intertwine::MarkRaised`] has the mark. Documents save it, for the copies that Expand
     /// leaves in a compound shape or in a group with a Pathfinder effect.
     pub raised_copy: bool,
@@ -370,6 +375,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     converted_type: false,
     outlined_text_stroke: false,
     shape_source: None,
+    operand: None,
     hidden_text_strokes: false,
     pixelated: false,
     shaper: None,

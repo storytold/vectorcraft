@@ -840,8 +840,8 @@ impl PathShapes {
     /// [`Self::enter`] when `n` is a group or layer that takes the shapes of its members: one with a
     /// Pathfinder effect, a compound shape, or one with a fill or stroke of its own. In a compound shape
     /// or a group with a Pathfinder effect, the copies of the raised members of an Intertwine are
-    /// marked: they add no shapes to the operation, and are still drawn with the members where the
-    /// operation leaves them as they are.
+    /// marked: they add no shapes to the operation, only where members are raised, and are still drawn
+    /// with the members where the operation leaves them as they are.
     fn for_members_of(n: &Node) -> Option<(Self, Option<MarkRaised>)> {
         let pathfinder = crate::group::has_pathfinder(n);
         (pathfinder || crate::group::has_own_paint(n)).then(|| (Self::enter(), pathfinder.then(MarkRaised::enter)))

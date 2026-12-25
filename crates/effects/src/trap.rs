@@ -191,16 +191,19 @@ fn trap_paint(p: &Paint, color: Color, o: &TrapOptions) -> Paint {
 }
 
 /// The visible part of each source: the faces of their arrangement that it is the top one of.
-/// Sources that paint no fill hide nothing and have none.
-fn visible(sources: &[TrapSource]) -> Vec<PathData> {
+/// Sources that paint no fill hide nothing and have none. `weaves` raise some of them over others.
+fn visible(sources: &[TrapSource], weaves: Vec<po::Weave>) -> Vec<PathData> {
     let mut shapes = vec![];
+    let mut kept = vec![];
     for (i, s) in sources.iter().enumerate() {
         if !s.fill.is_none() && !s.path.is_empty() && finite(&s.path) {
             shapes.push(po::Shape::new(s.path.clone(), s.rule, i as u64));
+            kept.push(i);
         }
     }
+    let weaves = crate::group::weaves_of(weaves, &kept);
     let mut faces: Vec<Vec<PathData>> = vec![vec![]; sources.len()];
-    for r in po::regions(&shapes) {
+    for r in po::regions_woven(&shapes, &weaves, po::DEFAULT_PRECISION, po::WovenSplit::Front) {
         if let Some(face) = r.sources.last().and_then(|&si| shapes.get(si)).and_then(|s| faces.get_mut(s.key as usize)) {
             face.push(r.path);
         }
@@ -296,6 +299,22 @@ pub enum TrapFailure {
 /// [`try_traps`] of only the pairs of sources that `wanted` holds for. The other sources still hide
 /// the art below them.
 pub fn try_traps_between(sources: &[TrapSource], o: &TrapOptions, wanted: impl Fn(usize, usize) -> bool) -> Result<Vec<TrapPiece>, TrapFailure> {
+    woven_traps_between(sources, vec![], o, wanted)
+}
+
+/// [`try_traps`] of sources that `weaves` raise over each other in some areas: the traps follow the edges
+/// that show there.
+pub(crate) fn try_woven_traps(sources: &[TrapSource], weaves: Vec<po::Weave>, o: &TrapOptions) -> Option<Vec<TrapPiece>> {
+    woven_traps_between(sources, weaves, o, |_, _| true).ok()
+}
+
+/// [`try_traps_between`] of sources that `weaves` raise over each other in some areas.
+fn woven_traps_between(
+    sources: &[TrapSource],
+    weaves: Vec<po::Weave>,
+    o: &TrapOptions,
+    wanted: impl Fn(usize, usize) -> bool,
+) -> Result<Vec<TrapPiece>, TrapFailure> {
     let colors: Vec<Option<Color>> = sources.iter().map(|s| trap_color(&s.fill)).collect();
     if colors.iter().flatten().count() < 2 {
         return Ok(vec![]);
@@ -304,7 +323,7 @@ pub fn try_traps_between(sources: &[TrapSource], o: &TrapOptions, wanted: impl F
     if !(w.is_finite() && w > 0.0 && r.is_finite() && r > 0.0) {
         return Ok(vec![]); // `trap_band` cuts nothing with these.
     }
-    let vis = visible(sources);
+    let vis = visible(sources, weaves);
     if lost(sources, &vis) {
         return Err(TrapFailure::NoAreas);
     }
@@ -451,10 +470,10 @@ mod tests {
     #[test]
     fn shapes_without_any_visible_area_are_told_from_shapes_too_complex_to_trap() {
         let s = abutting();
-        assert!(!lost(&s, &visible(&s)));
+        assert!(!lost(&s, &visible(&s, vec![])));
         assert!(lost(&s, &[PathData::default(), PathData::default()]));
         let flat = vec![src(Rect::new(0.0, 0.0, 50.0, 0.0), yellow()), src(Rect::new(0.0, 0.0, 0.0, 40.0), blue())];
-        assert!(!lost(&flat, &visible(&flat)), "neither shape has an area to see");
+        assert!(!lost(&flat, &visible(&flat, vec![])), "neither shape has an area to see");
         let hair = vec![src(Rect::new(0.0, 0.0, 2000.0, 0.004), yellow())];
         assert!(!lost(&hair, &[PathData::default()]), "thinner than the precision");
     }
