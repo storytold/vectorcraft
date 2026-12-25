@@ -339,7 +339,7 @@ fn assert_delete_dialog(t: &Trial, message: &str) {
 }
 
 /// The Delete Brush question when a stroke uses one of the brushes.
-const IN_USE: &str = "Strokes use one or more of these brushes. Take the brushes off those strokes and delete the brushes?";
+const IN_USE: &str = "Strokes use one or more of these brushes. Expand those strokes or take the brushes off them, and delete the brushes?";
 
 /// Deleting several unused brushes asks one question about the selection, with no count in it.
 #[test]
@@ -578,6 +578,80 @@ fn a_brush_dragged_onto_another_of_its_type_moves_before_it() {
     t.gesture(round.center(), dots.center(), PointerButton::Primary, Modifiers::NONE);
     assert_eq!(brushes(&t.app()).0, list);
     assert_eq!(undo(&t), steps);
+}
+
+/// A brush dropped on New Brush is duplicated in either view as one undo step, with no New Brush dialog; the brush
+/// selected in the panel stays selected. A dragged brush that is one of several selected brings the others, copied in
+/// the order the panel shows them.
+#[test]
+fn a_brush_dropped_on_new_brush_is_duplicated() {
+    let selected = |panel: &Panel| {
+        let app = panel.app();
+        let (list, current) = brushes(&app);
+        targets(&app, &list, current.as_deref())
+    };
+    let with = |before: &[String], added: &[&str]| -> Vec<String> {
+        before.iter().map(String::as_str).chain(added.iter().copied()).map(str::to_string).collect()
+    };
+    for list in [true, false] {
+        // Dots, while Charcoal is the brush selected.
+        let mut panel = clicked(list, "Charcoal");
+        let before = names(&panel.app());
+        let steps = undo_count(&panel.app());
+        panel.drag("Dots", "New Brush", Modifiers::NONE);
+        assert_eq!(names(&panel.app()), with(&before, &["Dots copy"]), "list view: {list}");
+        assert_eq!(undo_count(&panel.app()), steps + 1, "list view: {list}: one undo step");
+        assert!(open_dialogs(&panel.app()).is_empty(), "list view: {list}: New Brush does not open");
+        assert_eq!(selected(&panel), ["Charcoal"], "list view: {list}: the selected brush stays selected");
+
+        // Charcoal and Dots, both selected: the panel shows scatter brushes before art brushes.
+        let mut panel = clicked(list, "Charcoal");
+        panel.click_with("Dots", Modifiers::COMMAND);
+        assert_eq!(selected(&panel), ["Charcoal", "Dots"]);
+        let steps = undo_count(&panel.app());
+        panel.drag("Charcoal", "New Brush", Modifiers::NONE);
+        assert_eq!(names(&panel.app()), with(&before, &["Dots copy", "Charcoal copy"]), "list view: {list}: both, in panel order");
+        assert_eq!(undo_count(&panel.app()), steps + 1, "list view: {list}: one undo step for both");
+
+        // Dots stays selected while the panel hides scatter brushes, and is copied too.
+        let mut panel = clicked(list, "Charcoal");
+        panel.click_with("Dots", Modifiers::COMMAND);
+        panel.app().ui.brushes_view.hidden = vec!["scatter".into()];
+        panel.frame();
+        assert!(!panel.shows("Dots"), "list view: {list}: the panel hides Dots");
+        panel.drag("Charcoal", "New Brush", Modifiers::NONE);
+        assert_eq!(names(&panel.app()), with(&before, &["Dots copy", "Charcoal copy"]), "list view: {list}: a hidden type is copied");
+    }
+}
+
+/// A brush held over New Brush while another document becomes active, or while the brush is deleted, is not
+/// duplicated.
+#[test]
+fn a_brush_no_longer_in_the_panel_is_not_duplicated_on_new_brush() {
+    use craft::ui::runtime::drag;
+
+    let hold = |panel: &mut Panel| {
+        let (from, to) = (panel.rect("Dots").center(), panel.rect("New Brush").center());
+        panel.drag_hold_between(from, to);
+        assert!(drag::mark(panel.ctx()).is_some(), "New Brush takes a brush of the document shown");
+    };
+    // The new document has a brush named Dots too.
+    let mut panel = clicked(true, "Charcoal");
+    hold(&mut panel);
+    panel.app().run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    panel.frame();
+    let before = names(&panel.app());
+    assert!(before.contains(&"Dots".into()), "{before:?}");
+    assert!(drag::mark(panel.ctx()).is_none(), "New Brush refuses a brush of another document");
+    panel.release();
+    assert_eq!(names(&panel.app()), before);
+
+    let mut panel = clicked(true, "Charcoal");
+    hold(&mut panel);
+    panel.app().run("brush.delete", json!({"name": "Dots"})).unwrap();
+    let before = names(&panel.app());
+    panel.release();
+    assert_eq!(names(&panel.app()), before);
 }
 
 /// Opaque pixels of brush definition `def`'s 80 × 40 pt preview with the resources of `doc`,

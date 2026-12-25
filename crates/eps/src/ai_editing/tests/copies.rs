@@ -1,4 +1,4 @@
-//! The limit on the anchors of copies of art, and definitions there is no room for.
+//! The limits on the anchors and the names of copies of art, and definitions there is no room for.
 
 use craft_geom::{Point, SubPath, Vec2};
 
@@ -9,6 +9,14 @@ fn with_copied_anchors<T>(limit: usize, f: impl FnOnce() -> T) -> T {
     writer::COPIED_ANCHOR_LIMIT.with(|c| c.set(limit));
     let out = f();
     writer::COPIED_ANCHOR_LIMIT.with(|c| c.set(writer::MAX_COPIED_ANCHORS));
+    out
+}
+
+/// `f` run with at most `limit` bytes of names in the copies the writers it makes write.
+fn with_copied_names<T>(limit: usize, f: impl FnOnce() -> T) -> T {
+    writer::COPIED_NAME_LIMIT.with(|c| c.set(limit));
+    let out = f();
+    writer::COPIED_NAME_LIMIT.with(|c| c.set(writer::MAX_COPIED_NAMES));
     out
 }
 
@@ -30,13 +38,18 @@ fn isolated(doc: &mut Document, symbol: &str, at: f64) -> Node {
     n
 }
 
-/// The anchors of each path on the layers of `out` read back, and whether art was left out.
-fn anchors_written(out: &AiEditingOutput) -> (Vec<usize>, bool) {
+/// The objects without members on the layers of `out` read back, bottom first.
+fn leaves(out: &AiEditingOutput) -> Vec<Node> {
     let mut found = vec![];
     for layer in &crate::ai_alone(&out.program).unwrap().0.layers {
         paths(std::slice::from_ref(layer), &mut found);
     }
-    let anchors = found.iter().filter_map(|n| n.path_data()).map(|p| p.subpaths.iter().map(|sp| sp.anchors.len()).sum()).collect();
+    found
+}
+
+/// The anchors of each path on the layers of `out` read back, and whether art was left out.
+fn anchors_written(out: &AiEditingOutput) -> (Vec<usize>, bool) {
+    let anchors = leaves(out).iter().filter_map(|n| n.path_data()).map(|p| p.subpaths.iter().map(|sp| sp.anchors.len()).sum()).collect();
     (anchors, out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
 }
 
@@ -73,6 +86,296 @@ fn copies_of_a_detailed_path_stay_within_the_anchor_limit() {
         assert_eq!(written(6 * each - 1), (whole[..6].to_vec(), true), "{kind}");
         assert_eq!(written(each - 1), (vec![1000], true), "{kind}");
     }
+}
+
+/// The names of the paths on the layers of `out` read back, the XML ids written, and whether the
+/// limit's warning is given.
+fn names_written(out: &AiEditingOutput) -> (Vec<Option<String>>, Vec<String>, bool) {
+    let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+    let ids = text.lines().filter(|l| l.contains("/XMLUID : (")).map(str::to_string).collect();
+    (leaves(out).into_iter().map(|n| n.name).collect(), ids, out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
+}
+
+/// A symbol `Leaf` of a square named `name`, in a group.
+fn add_named_leaf(doc: &mut Document, name: &str) {
+    let leaf = named(polygon(doc, 4), name);
+    let art = group(doc, vec![leaf], false);
+    add_symbol(doc, "Leaf", art);
+}
+
+/// With room for 500 bytes of names, 5 of 20 copies of a square with a name of 100 bytes keep it. The
+/// other 15 are written without a name or an XML id, with the warning. The document's own square of
+/// that name, written last, keeps it, and no two XML ids are the same. With room for all 20 names,
+/// each copy keeps its own, without the warning.
+#[test]
+fn names_of_objects_in_copies_stay_within_their_limit() {
+    // GUARDS: each copy of an object wrote its whole name and kept it as an XML id, without a limit.
+    let name = "N".repeat(100);
+    let mut doc = Document::new(400.0, 100.0);
+    add_named_leaf(&mut doc, &name);
+    for i in 0..20 {
+        let n = isolated(&mut doc, "Leaf", 10.0 * f64::from(i));
+        put(&mut doc, n);
+    }
+    let own = named(polygon(&mut doc, 4), &name);
+    put(&mut doc, own);
+    let written = |limit: usize| names_written(&with_copied_names(limit, || export_ai_editing(&doc, &opts()).unwrap()));
+    let (whole, whole_ids, warned) = written(20 * name.len());
+    assert_eq!(whole, vec![Some(name.clone()); 21]);
+    assert!(!warned);
+    let (cut, cut_ids, warned) = written(5 * name.len());
+    let want = [vec![Some(name.clone()); 5], vec![None; 15], vec![Some(name.clone())]].concat();
+    assert_eq!(cut, want);
+    assert!(warned);
+    assert_eq!(whole_ids.len() - cut_ids.len(), 15);
+    for ids in [&whole_ids, &cut_ids] {
+        let unique: std::collections::HashSet<&String> = ids.iter().collect();
+        assert_eq!(unique.len(), ids.len(), "{ids:?}");
+    }
+    let (short, _, warned) = written(20 * name.len() - 1);
+    assert_eq!((short.iter().flatten().count(), warned), (20, true));
+}
+
+/// Three copies keep their names within the limit a save has, and a name that doesn't fit leaves the
+/// room to a shorter one after it.
+#[test]
+fn a_few_copies_keep_their_names() {
+    let long = "N".repeat(100);
+    let mut doc = Document::new(400.0, 100.0);
+    let members = vec![named(polygon(&mut doc, 4), &long), named(polygon(&mut doc, 4), "Stem")];
+    let art = group(&mut doc, members, false);
+    add_symbol(&mut doc, "Leaf", art);
+    for i in 0..3 {
+        let n = isolated(&mut doc, "Leaf", 50.0 * f64::from(i));
+        put(&mut doc, n);
+    }
+    let (long, stem) = (Some(long), Some("Stem".to_string()));
+    let (names, _, warned) = names_written(&export_ai_editing(&doc, &opts()).unwrap());
+    assert_eq!((names, warned), (vec![[long.clone(), stem.clone()]; 3].concat(), false));
+    let (names, _, warned) = names_written(&with_copied_names(150, || export_ai_editing(&doc, &opts()).unwrap()));
+    assert_eq!((names, warned), (vec![long, stem.clone(), None, stem.clone(), None, stem], true));
+}
+
+/// Layers in copies of art count their names too: with room for 2 of 5, the other 3 are named `Layer`.
+#[test]
+fn names_of_layers_in_copies_stay_within_their_limit() {
+    let name = "N".repeat(100);
+    let mut doc = Document::new(400.0, 100.0);
+    let leaf = polygon(&mut doc, 4);
+    let mut layer = Node::layer(doc.alloc_id(), &name, LayerColor::Preset(0));
+    if let NodeKind::Layer { children, .. } = &mut layer.kind {
+        children.push(Arc::new(leaf));
+    }
+    let art = group(&mut doc, vec![layer], false);
+    add_symbol(&mut doc, "Leaf", art);
+    for i in 0..5 {
+        let n = isolated(&mut doc, "Leaf", 50.0 * f64::from(i));
+        put(&mut doc, n);
+    }
+    let written = |limit: usize| {
+        let out = with_copied_names(limit, || export_ai_editing(&doc, &opts()).unwrap());
+        let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+        (text.matches(&format!("({name}) Ln\n")).count(), text.matches("\n(Layer) Ln\n").count())
+    };
+    let (whole, plain) = written(5 * name.len());
+    assert!(whole >= 5, "{whole} layers with their name");
+    assert_eq!(written(2 * name.len()), (whole - 3, plain + 3));
+}
+
+/// Without room for the names of copies, the document's own objects are still bound to their
+/// variables, and an object of a copy keeps its opacity mask.
+#[test]
+fn variables_and_masks_stay_without_room_for_the_names_of_copies() {
+    let mut doc = variables_doc();
+    let mut leaf = named(polygon(&mut doc, 4), "Badge");
+    leaf.extras_mut().mask = Some(Box::new(OpacityMask::new(polygon(&mut doc, 10), false)));
+    let art = group(&mut doc, vec![leaf], false);
+    add_symbol(&mut doc, "Leaf", art);
+    let layer = doc.layers[0].id;
+    let first = isolated(&mut doc, "Leaf", 0.0);
+    doc.insert(Some(layer), 0, first).unwrap();
+    let written = |limit: usize| {
+        let out = with_copied_names(limit, || export_ai_editing(&doc, &opts()).unwrap());
+        let masks = String::from_utf8_lossy(&out.program).matches("(AI9_Mask)").count();
+        let (names, _, warned) = names_written(&out);
+        (names.iter().flatten().filter(|n| *n == "Badge").count(), masks, warned)
+    };
+    let (badges, masks, warned) = written(writer::MAX_COPIED_NAMES);
+    assert!(badges == 2 && masks >= 1 && !warned, "{badges} named, {masks} masks, warned: {warned}");
+    assert_eq!(written(0), (1, masks, true));
+    let back = with_copied_names(0, || read_back(&doc));
+    assert_eq!(bound_objects(&back), bound_objects(&doc));
+}
+
+/// The name of the swatch that a path in a copy is painted with counts past its first 64 bytes: with
+/// room for 3 of 10 copies of a square of a spot color or a gradient swatch with a long name, 3 are
+/// written. The document's own square of that paint is written each time.
+#[test]
+fn long_swatch_names_in_copies_stay_within_the_anchor_limit() {
+    // GUARDS: a copy counted its 4 anchors alone, whatever its swatch's name added to the file.
+    let name = "S".repeat(writer::SHORT_TEXT + 100);
+    let full = Color::rgb(0.8, 0.1, 0.2);
+    let ramp = ramp(GradientKind::Linear, &[(0.0, Color::rgb(1.0, 0.0, 0.0), 1.0, 0.5), (1.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5)]);
+    let spot = Swatch { name: name.clone(), paint: solid(full), global: true, spot: true };
+    let gradient = Swatch { name: name.clone(), paint: gradient_paint(ramp.clone(), None, None), global: false, spot: false };
+    for (what, swatch, paint) in [("spot", spot, linked(&name, full, 1.0)), ("gradient", gradient, gradient_paint(ramp, None, Some(&name)))] {
+        let mut doc = Document::new(400.0, 100.0);
+        doc.swatches.push(swatch);
+        let mut leaf = polygon(&mut doc, 4);
+        leaf.appearance = Appearance::basic(paint, Paint::None, 0.0).into();
+        let mut own = leaf.clone();
+        own.id = doc.alloc_id();
+        add_symbol(&mut doc, "Leaf", leaf);
+        put(&mut doc, own);
+        for i in 0..10 {
+            let n = isolated(&mut doc, "Leaf", 10.0 * f64::from(i));
+            put(&mut doc, n);
+        }
+        let written = |limit: usize| anchors_written(&with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap()));
+        assert_eq!(written(10 * 104), (vec![4; 11], false), "{what}");
+        assert_eq!(written(3 * 104), (vec![4; 4], true), "{what}");
+    }
+}
+
+/// How many of 5 copies of an image linked by `link` are written as placed files with room for `limit`
+/// anchors, and whether art was left out.
+fn placed_copies(link: vectorcraft_doc::LinkInfo, limit: usize) -> (usize, bool) {
+    let mut doc = Document::new(400.0, 100.0);
+    let photo = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), Some(link));
+    add_symbol(&mut doc, "Photo", photo);
+    for i in 0..5 {
+        let n = isolated(&mut doc, "Photo", 50.0 * f64::from(i));
+        put(&mut doc, n);
+    }
+    let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+    (String::from_utf8_lossy(&out.program).matches("%AI5_BeginPlace").count(), out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
+}
+
+/// The path of a linked image in a copy, which is written twice, counts past its first 64 bytes: with
+/// room for 3 of 5 copies, 3 are written as placed files.
+#[test]
+fn long_link_paths_in_copies_stay_within_the_anchor_limit() {
+    // GUARDS: an image has no anchors, so its copies took no room whatever their paths added.
+    let path = format!("/{}.png", "p".repeat(writer::SHORT_TEXT + 45));
+    let link = vectorcraft_doc::LinkInfo::new(path.as_str());
+    assert_eq!(placed_copies(link.clone(), 5 * 100), (5, false));
+    assert_eq!(placed_copies(link, 3 * 100), (3, true));
+}
+
+/// Of a linked image's path relative to the document, only the folder counts, as only that is written,
+/// and nothing when the path leads to a file of another name.
+#[test]
+fn relative_link_paths_in_copies_count_by_their_folder() {
+    let name = format!("{}.png", "p".repeat(writer::SHORT_TEXT + 46));
+    let folder = "f".repeat(writer::SHORT_TEXT + 49);
+    let link = |relative: String| {
+        let mut link = vectorcraft_doc::LinkInfo::new(name.as_str());
+        link.relative = Some(relative);
+        link
+    };
+    // GUARDS: the whole relative path counted, the file's name included, so copies that fit were
+    // left out. The path alone counts 100, for the 50 bytes past the first 64 written twice.
+    assert_eq!(placed_copies(link(name.clone()), 5 * 100), (5, false), "in the document's folder");
+    assert_eq!(placed_copies(link(format!("{folder}/other.png")), 5 * 100), (5, false), "another file");
+    // The folder and its slash count 50 more.
+    assert_eq!(placed_copies(link(format!("{folder}/{name}")), 5 * 150), (5, false), "in a folder");
+    assert_eq!(placed_copies(link(format!("{folder}/{name}")), 5 * 150 - 1), (4, true), "in a folder");
+}
+
+/// Of a relative path, no more than the longest file name that can be the image's is read, as a path to
+/// a file of another name counts nothing, however long it is.
+#[test]
+fn the_file_name_of_a_relative_path_is_read_only_as_far_as_it_can_match() {
+    let start = writer::file_name_start;
+    assert_eq!(start("photo.png", 9), Some(0));
+    assert_eq!(start("art/photo.png", 9), Some(4));
+    assert_eq!(start("art\\new/photo.png", 9), Some(8));
+    assert_eq!(start("art\\photo.png", 9), Some(4));
+    // GUARDS: a long file name was read whole for each copy.
+    let long = "p".repeat(5 * 9 + 2);
+    assert_eq!(start(&long, 9), None, "a longer name than any that matches");
+    assert_eq!(start(&format!("/{long}"), 9), None);
+    // A Kelvin sign takes 3 bytes, and its lowercase letter 1.
+    assert_eq!(start("art/\u{212a}\u{212a}\u{212a}", 3), Some(4));
+}
+
+/// The pieces of a brush made of a linked image with a long path are bounded for all strokes together:
+/// with a limit of 10, those of the first of 20 alike strokes alone are made. The strokes are on a
+/// large canvas, where each is written as its pieces alone.
+#[test]
+fn pieces_of_a_linked_image_brush_are_made_a_bounded_number_of_times() {
+    // GUARDS: images left out for their paths added no objects, so every stroke made all its pieces.
+    let mut doc = Document::new(400.0, 400.0);
+    let path = format!("/{}.png", "p".repeat(writer::SHORT_TEXT + 45));
+    let art = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(3.0), Some(vectorcraft_doc::LinkInfo::new(path.as_str())));
+    let doc = on_large_canvas(brushed(doc, art, 20));
+    let made = |limit: usize| {
+        writer::PIECES_MADE.with(|c| c.set(0));
+        with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+        writer::PIECES_MADE.with(std::cell::Cell::get)
+    };
+    let whole = made(writer::MAX_COPIED_ANCHORS);
+    assert!(whole > 120, "{whole} pieces");
+    let cut = made(10);
+    assert!((1..=whole / 20).contains(&cut), "{cut} of {whole} pieces");
+}
+
+/// The changes of a dynamic symbol's instance in a copy count: with room for the changes of some of 30
+/// copies, the other instances are written as their art. Small changes need no room: an instance
+/// whose opacity alone changes stays live.
+#[test]
+fn changes_of_instances_in_copies_stay_within_the_anchor_limit() {
+    // GUARDS: each copy wrote the changes of the instances in it whole, without a limit on them.
+    // The instances written as instances and as paths.
+    let written = |change: vectorcraft_doc::SymbolOverride, limit: usize| {
+        let mut doc = Document::new(400.0, 100.0);
+        let leaf = polygon(&mut doc, 4);
+        doc.symbols.push(Symbol { dynamic: true, name: "Leaf".into(), art: Arc::new(leaf) });
+        let mut changed = instance(&mut doc, "Leaf", Affine::IDENTITY);
+        changed.extras_mut().symbol_overrides = vec![change];
+        let twig = group(&mut doc, vec![changed], false);
+        add_symbol(&mut doc, "Twig", twig);
+        for i in 0..30 {
+            let n = isolated(&mut doc, "Twig", 10.0 * f64::from(i));
+            put(&mut doc, n);
+        }
+        let found = leaves(&with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap()));
+        let live = found.iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count();
+        (live, found.iter().filter(|n| n.path_data().is_some()).count())
+    };
+    // A color linked to a name the document has no swatch of: the name is in the changes alone.
+    let fill = linked(&"S".repeat(1000), Color::rgb(1.0, 0.0, 0.0), 1.0);
+    let long = vectorcraft_doc::SymbolOverride { fill: Some(fill), ..Default::default() };
+    assert_eq!(written(long.clone(), writer::MAX_COPIED_ANCHORS), (30, 0));
+    // The changes hold the name of 1,000 bytes, written as 2,000 digits.
+    let (live, drawn) = written(long, 5000);
+    assert!((1..=2).contains(&live) && live + drawn == 30, "{live} instances, {drawn} paths");
+    let faint = vectorcraft_doc::SymbolOverride { opacity: Some(0.5), ..Default::default() };
+    assert_eq!(written(faint, 0), (30, 0));
+}
+
+/// A live instance eight copies deep, where it can't be written as its art, is left out with the
+/// limit's warning when its symbol's long name doesn't fit.
+#[test]
+fn an_instance_too_deep_to_draw_is_left_out_with_a_warning() {
+    let name = "B".repeat(writer::SHORT_TEXT + 100);
+    let mut doc = Document::new(400.0, 100.0);
+    let base = polygon(&mut doc, 4);
+    add_symbol(&mut doc, &name, base);
+    let mut art = instance(&mut doc, &name, Affine::IDENTITY);
+    for i in 0..8 {
+        let nested = format!("S{i}");
+        add_symbol(&mut doc, &nested, art);
+        art = isolated(&mut doc, &nested, 0.0);
+    }
+    put(&mut doc, art);
+    let written = |limit: usize| {
+        let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+        let live = leaves(&out).iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count();
+        (live, out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
+    };
+    assert_eq!(written(writer::MAX_COPIED_ANCHORS), (1, false));
+    assert_eq!(written(99), (0, true));
 }
 
 /// The limit holds 400 copies of a path of 10,000 anchors and 40 of one of 100,000, and 300 copies of
@@ -160,6 +463,66 @@ fn placed_of(doc: &mut Document, symbol: &str, count: usize, limit: usize) -> us
     writer::INSTANCES_PLACED.with(std::cell::Cell::get)
 }
 
+/// A copy of an image and a path of 100 anchors without room for the path is left out whole, with the
+/// image. Of six copies, those that fit are written with both: with the path beside the image, in an
+/// instance beside it or in its opacity mask, in instances with isolation of their own or a live
+/// effect, and as inline graphics in type.
+#[test]
+fn copies_without_room_for_all_their_paths_are_left_out_whole() {
+    // GUARDS: the rest of a copy stayed in the data when one of its paths was refused.
+    for kind in ["beside", "nested", "masked", "moved by an effect", "inline"] {
+        let mut doc = Document::new(400.0, 100.0);
+        let mut photo = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), None);
+        let path = polygon(&mut doc, 100);
+        let art = match kind {
+            "masked" => {
+                photo.extras_mut().mask = Some(Box::new(OpacityMask::new(path, false)));
+                photo
+            }
+            "nested" => {
+                add_symbol(&mut doc, "Leaf", path);
+                let leaf = isolated(&mut doc, "Leaf", 0.0);
+                group(&mut doc, vec![photo, leaf], false)
+            }
+            _ => group(&mut doc, vec![photo, path], false),
+        };
+        add_symbol(&mut doc, "Card", art);
+        if kind == "inline" {
+            let style = vectorcraft_doc::CharStyle { size: 18.0, ..vectorcraft_doc::CharStyle::default() };
+            let mut t = vectorcraft_doc::TextObject::point(Point::new(10.0, 70.0), "", style.clone());
+            t.runs = vec![vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Card"), style); 6];
+            let typed = text_node(&mut doc, t);
+            put(&mut doc, typed);
+        } else {
+            for i in 0..6 {
+                let n = if kind == "moved by an effect" {
+                    let mut n = instance(&mut doc, "Card", Affine::translate((50.0 * f64::from(i), 0.0)));
+                    n.appearance.effects.push(fx("distort.transform", serde_json::json!({"moveH": 10.0})));
+                    n
+                } else {
+                    isolated(&mut doc, "Card", 50.0 * f64::from(i))
+                };
+                put(&mut doc, n);
+            }
+        }
+        // The images and the anchors of paths on the layers, and whether art was left out.
+        let written = |limit: usize| {
+            let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+            let mut found = vec![];
+            paths(&crate::ai_alone(&out.program).unwrap().0.layers, &mut found);
+            let images = found.iter().filter(|n| matches!(n.kind, NodeKind::Image(_))).count();
+            let (anchors, left_out) = anchors_written(&out);
+            (images, anchors.iter().sum::<usize>(), left_out)
+        };
+        let (images, anchors, left_out) = written(writer::MAX_COPIED_ANCHORS);
+        assert_eq!((images, left_out), (6, false), "{kind}");
+        // The effect may split a path where it moves it, the same way in each copy.
+        let each = if kind == "masked" { 100 } else { anchors / 6 };
+        assert!(each >= 100 && (kind == "masked") == (anchors == 0), "{kind}: {anchors} anchors");
+        assert_eq!(written(4 * each + each / 2), (4, 4 * anchors / 6, true), "{kind}");
+    }
+}
+
 /// An image beside a path of 100 anchors, or with an opacity mask of one, doesn't keep the copies past
 /// the limit being placed: with room for 450 anchors, 4 of 20 are written, 5 are placed and left out,
 /// and the last 11 aren't placed.
@@ -181,16 +544,58 @@ fn copies_with_an_image_past_the_anchor_limit_are_not_placed() {
     }
 }
 
-/// Copies that a clipping object cuts away take no room, but the anchors made for them are bounded:
-/// a path of 100 anchors cut to a square far from it is placed 4 times in 20 with a limit of 100.
+/// The part of a copy that a clipping object in it cuts away takes no room, so the copy is written once
+/// the room is used up: an image beside a path of 10 anchors cut to a square far from it, on its own and
+/// in an instance beside another image.
+#[test]
+fn copies_whose_paths_are_cut_away_are_written_past_the_anchor_limit() {
+    // GUARDS: the path that is cut away was counted, so the image was left out with it.
+    let mut doc = Document::new(400.0, 100.0);
+    let leaf = polygon(&mut doc, 100);
+    add_symbol(&mut doc, "Leaf", leaf);
+    let photo = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), None);
+    let path = polygon(&mut doc, 10);
+    let away = cut_by_a_group(&mut doc, &[Rect::new(300.0, 0.0, 310.0, 10.0)], path);
+    let mixed = group(&mut doc, vec![photo, away], false);
+    add_symbol(&mut doc, "Mixed", mixed);
+    let photo = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), None);
+    let inner = isolated(&mut doc, "Mixed", 50.0);
+    let card = group(&mut doc, vec![photo, inner], false);
+    add_symbol(&mut doc, "Card", card);
+    for symbol in ["Leaf"; 10].into_iter().chain(["Mixed", "Card"]) {
+        let n = isolated(&mut doc, symbol, 0.0);
+        put(&mut doc, n);
+    }
+    let out = with_copied_anchors(100, || export_ai_editing(&doc, &opts()).unwrap());
+    let mut found = vec![];
+    paths(&crate::ai_alone(&out.program).unwrap().0.layers, &mut found);
+    assert_eq!(found.iter().filter(|n| matches!(n.kind, NodeKind::Image(_))).count(), 3);
+}
+
+/// Copies of art that a clipping object in it cuts away whole aren't placed once as many anchors are
+/// made as may be written, and aren't left out: with a limit of 100, a path of 100 anchors cut to a
+/// square far from it is placed once for 20 instances. Cut to a square it reaches, it is left out once
+/// there is no room for it.
 #[test]
 fn copies_cut_away_are_placed_a_bounded_number_of_times() {
-    // GUARDS: art that is cut away was charged nothing, so it was placed for every instance.
-    let mut doc = Document::new(400.0, 100.0);
-    let path = polygon(&mut doc, 100);
-    let art = cut_by_a_group(&mut doc, &[Rect::new(300.0, 0.0, 310.0, 10.0)], path);
-    add_symbol(&mut doc, "Away", art);
-    assert_eq!(placed_of(&mut doc, "Away", 20, 100), 4);
+    // GUARDS: art that is cut away was charged nothing, so it was placed for every instance; once it
+    // was bounded, the copies past the bound were reported as left out.
+    for (square, left_out) in [(Rect::new(300.0, 0.0, 310.0, 10.0), false), (Rect::new(-5.0, -5.0, 45.0, 45.0), true)] {
+        let mut doc = Document::new(400.0, 100.0);
+        let path = polygon(&mut doc, 100);
+        let art = cut_by_a_group(&mut doc, &[square], path);
+        add_symbol(&mut doc, "Cut", art);
+        for i in 0..20 {
+            let n = isolated(&mut doc, "Cut", f64::from(i));
+            put(&mut doc, n);
+        }
+        writer::INSTANCES_PLACED.with(|c| c.set(0));
+        let out = with_copied_anchors(100, || export_ai_editing(&doc, &opts()).unwrap());
+        assert_eq!(anchors_written(&out).1, left_out, "{square:?}");
+        if !left_out {
+            assert_eq!(writer::INSTANCES_PLACED.with(std::cell::Cell::get), 1);
+        }
+    }
 }
 
 /// The opacity mask of an instance with a live effect is the document's own: with no room left for
@@ -313,7 +718,6 @@ fn only_strokes_of_brushes_with_art_are_copies() {
 fn tiles_of_detailed_art_stay_within_the_anchor_limit() {
     let mut doc = Document::new(400.0, 400.0);
     let dot = polygon(&mut doc, 50);
-    // Rows of bricks aren't a grid, so the fill is written as its tiles.
     doc.patterns.push(vectorcraft_doc::PatternDef {
         tile: Rect::new(0.0, 0.0, 40.0, 40.0),
         tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
@@ -322,12 +726,43 @@ fn tiles_of_detailed_art_stay_within_the_anchor_limit() {
     let fill = Paint::Pattern { pattern: "Bricks".into(), xf: Affine::IDENTITY };
     let filled = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 320.0, 320.0)), Appearance::basic(fill, Paint::None, 0.0));
     put(&mut doc, filled);
-    let (whole, warned) = anchors_written(&export_ai_editing(&doc, &opts()).unwrap());
+    let written = |limit: usize| anchors_written(&with_copied_anchors(limit, || as_tiles(|| export_ai_editing(&doc, &opts()).unwrap())));
+    let (whole, warned) = written(writer::MAX_COPIED_ANCHORS);
     let whole: usize = whole.iter().sum();
     assert!(whole > 1000 && !warned, "{whole} anchors, left out: {warned}");
-    let (cut, warned) = anchors_written(&with_copied_anchors(200, || export_ai_editing(&doc, &opts()).unwrap()));
+    let (cut, warned) = written(200);
     let cut: usize = cut.iter().sum();
     assert!((50..=200).contains(&cut) && warned, "{cut} anchors, left out: {warned}");
+}
+
+/// One repeat of a pattern that holds several copies of its art counts their anchors, and the tile of a
+/// grid counts none: with room for 100 anchors, rows of bricks of a path of 50 aren't defined, with
+/// empty groups beside the path too.
+#[test]
+fn one_repeat_of_a_pattern_counts_the_copies_in_it() {
+    // GUARDS: the copies in one repeat had no limit on their anchors, or none while they were fewer
+    // than the objects of the art.
+    let bricks = vectorcraft_doc::TileType::BrickByRow { offset: 0.5 };
+    for (tile_type, empty, left_out) in [(vectorcraft_doc::TileType::Grid, 0, false), (bricks, 0, true), (bricks, 20, true)] {
+        let mut doc = Document::new(400.0, 400.0);
+        let mut art = vec![Arc::new(polygon(&mut doc, 50))];
+        art.extend((0..empty).map(|_| Arc::new(group(&mut doc, vec![], false))));
+        doc.patterns.push(vectorcraft_doc::PatternDef {
+            tile: Rect::new(0.0, 0.0, 40.0, 40.0),
+            tile_type,
+            ..vectorcraft_doc::PatternDef::new("Rows", art)
+        });
+        let fill = Paint::Pattern { pattern: "Rows".into(), xf: Affine::IDENTITY };
+        let filled = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 320.0, 320.0)), Appearance::basic(fill, Paint::None, 0.0));
+        put(&mut doc, filled);
+        let written = |limit: usize| {
+            let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+            let defined = String::from_utf8_lossy(&out.program).contains("%AI3_BeginPattern: (Rows)");
+            (defined, out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
+        };
+        assert_eq!(written(writer::MAX_COPIED_ANCHORS), (true, false), "{tile_type:?}");
+        assert_eq!(written(100), (!left_out, left_out), "{tile_type:?}");
+    }
 }
 
 /// The small members of a pattern's tiles go on being written, for as long as there is room for them,
@@ -349,7 +784,7 @@ fn small_members_of_tiles_are_written_when_a_large_one_can_not_be() {
     let filled = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 320.0, 320.0)), Appearance::basic(fill, Paint::None, 0.0));
     put(&mut doc, filled);
     let objects = 12;
-    let (written, left_out) = anchors_written(&export_within(&doc, &opts(), objects).unwrap());
+    let (written, left_out) = anchors_written(&as_tiles(|| export_within(&doc, &opts(), objects).unwrap()));
     assert!(written.len() > objects / 2 && left_out, "{written:?}, left out: {left_out}");
 }
 
@@ -370,9 +805,10 @@ fn tiles_a_shape_cuts_away_leave_no_others_out() {
     let band = PathData::single(SubPath::polyline(&points, true));
     let band = Node::path(doc.alloc_id(), band, Appearance::basic(fill, Paint::None, 0.0));
     put(&mut doc, band);
-    let (whole, _) = anchors_written(&export_ai_editing(&doc, &opts()).unwrap());
+    let written = |limit: usize| anchors_written(&with_copied_anchors(limit, || as_tiles(|| export_ai_editing(&doc, &opts()).unwrap())));
+    let (whole, _) = written(writer::MAX_COPIED_ANCHORS);
     let limit = whole.iter().sum::<usize>() + 2000;
-    assert_eq!(anchors_written(&with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap())), (whole, false));
+    assert_eq!(written(limit), (whole, false));
 }
 
 /// Symbol instances that a clipping object cuts away whole aren't placed once as many anchors are
@@ -484,12 +920,18 @@ fn pieces_of_an_image_brush_stop_at_the_object_limit() {
 
 /// The tiles of a pattern made of an image, which holds no anchors, stop at the object limit too: no
 /// more are made than objects fit, whether the last ones fill the room or leave some that is too small.
+/// So do those of a linked image with a long path.
 #[test]
 fn tiles_of_an_image_stop_at_the_object_limit() {
     // GUARDS: every tile left was made and left out once the objects ran out partway through a fill.
+    tiles_stop_at_the_object_limit(None);
+    tiles_stop_at_the_object_limit(Some(vectorcraft_doc::LinkInfo::new(format!("/{}.png", "p".repeat(writer::SHORT_TEXT + 45)))));
+}
+
+/// The tiles of an image with `link` are no more than objects fit.
+fn tiles_stop_at_the_object_limit(link: Option<vectorcraft_doc::LinkInfo>) {
     let mut doc = Document::new(400.0, 400.0);
-    let photo = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), None);
-    // Rows of bricks aren't a grid, so the fill is written as its tiles.
+    let photo = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), link);
     doc.patterns.push(vectorcraft_doc::PatternDef {
         tile: Rect::new(0.0, 0.0, 40.0, 40.0),
         tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
@@ -500,7 +942,7 @@ fn tiles_of_an_image_stop_at_the_object_limit() {
     put(&mut doc, filled);
     let made = |objects: usize| {
         writer::TILES_MADE.with(|c| c.set(0));
-        let out = export_within(&doc, &opts(), objects).unwrap();
+        let out = as_tiles(|| export_within(&doc, &opts(), objects).unwrap());
         (writer::TILES_MADE.with(std::cell::Cell::get), out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
     };
     let (whole, left_out) = made(crate::import::MAX_EDITING_OBJECTS);
@@ -564,6 +1006,34 @@ fn a_symbol_is_written_again_once_one_it_uses_is_defined() {
         }
     }
     assert!(both > 0);
+}
+
+/// A symbol that doesn't fit because the one in it was nested too deep to be defined is defined once it
+/// is asked for with fewer symbols around it.
+#[test]
+fn a_symbol_is_written_again_once_one_it_uses_is_less_deep() {
+    // GUARDS: the room at the first try alone counted, so `Outer` was never defined.
+    let mut doc = Document::new(400.0, 100.0);
+    // Each of seven symbols holds the next, and the last one `Outer`, so `Inner` is the ninth.
+    for i in 0..7 {
+        let next = if i == 6 { "Outer".to_string() } else { format!("Wrap {}", i + 1) };
+        let next = instance(&mut doc, &next, Affine::IDENTITY);
+        let art = group(&mut doc, vec![next], false);
+        add_symbol(&mut doc, &format!("Wrap {i}"), art);
+    }
+    let mut parts: Vec<Node> = (0..3).map(|_| squares(&mut doc)).collect();
+    parts.extend([0.0, 50.0].map(|x| instance(&mut doc, "Inner", Affine::translate((x, 0.0)))));
+    let outer = group(&mut doc, parts, false);
+    add_symbol(&mut doc, "Outer", outer);
+    let parts = (0..2).map(|_| squares(&mut doc)).collect();
+    let inner = group(&mut doc, parts, false);
+    add_symbol(&mut doc, "Inner", inner);
+    // `Inner` holds 43 objects, and `Outer` 66 with two instances of it, or about 150 with its art twice.
+    for objects in [120, 130, 140] {
+        let out = export_within(&doc, &opts(), objects).unwrap();
+        let defined = |name: &str| String::from_utf8_lossy(&out.program).replace("\r\n", "\n").contains(&format!("%AI14_BeginSymbol\n({name}"));
+        assert!(defined("Inner") && defined("Outer"), "with room for {objects} objects");
+    }
 }
 
 /// A gradient mesh holds no anchors that count, so a copy of one is written when the copies of a path
@@ -711,6 +1181,39 @@ fn no_region_is_cut_for_a_mesh_without_room() {
     };
     assert_eq!(cut(crate::import::MAX_EDITING_OBJECTS), (7, 7, false));
     assert_eq!(cut(200), (1, 1, true));
+}
+
+/// A copy of a symbol's art whose opacity mask is a group with a Pathfinder effect and a shadow, which
+/// writes the group's pieces twice, has room for the anchors of the pieces once: it is written with the
+/// pieces and without the shadow. With room for one anchor less, the copy is left out whole.
+#[test]
+fn a_copy_without_room_for_a_masks_pieces_twice_keeps_them_once() {
+    // GUARDS: the anchors left out of the first try left the whole copy out.
+    let make = |shadow: bool| {
+        let mut doc = Document::new(400.0, 100.0);
+        let mut effects = vec![fx("pathfinder.trim", serde_json::json!({}))];
+        effects.extend(shadow.then(drop_shadow));
+        let mask = stroked_with(&mut doc, true, effects);
+        let art = masked_square(&mut doc, mask);
+        add_symbol(&mut doc, "Leaf", art);
+        let n = isolated(&mut doc, "Leaf", 0.0);
+        put(&mut doc, n);
+        doc
+    };
+    let (plain, shadowed) = (make(false), make(true));
+    // The pieces of the copy's mask, whether its shadow is live, and whether art was left out.
+    let written = |doc: &Document, limit: usize| {
+        let out = with_copied_anchors(limit, || export_ai_editing(doc, &opts()).unwrap());
+        let mask = mask_art_in(&crate::ai_alone(&out.program).unwrap().0.layers[0]);
+        let mask = mask.map(|m| (m.children().map_or(0, Vec::len), !m.appearance.effects.is_empty()));
+        (mask, out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
+    };
+    let (Some((pieces, true)), false) = written(&shadowed, writer::MAX_COPIED_ANCHORS) else { panic!("the shadow is live in a copy") };
+    assert!(pieces > 1, "{pieces} pieces");
+    let once = (1..100).find(|&limit| !written(&plain, limit).1).expect("room for the plain copy");
+    assert_eq!(written(&plain, once), (Some((pieces, false)), false));
+    assert_eq!(written(&shadowed, once), (Some((pieces, false)), true));
+    assert_eq!(written(&shadowed, once - 1), (None, true));
 }
 
 /// A copy of a mesh far from the region it is cut to doesn't show, so without room for its 256
@@ -989,6 +1492,98 @@ fn type_taken_out_takes_the_stories_of_its_inline_graphics() {
     assert_eq!(stories, stubs);
 }
 
+/// The story of type taken out goes with it when a symbol defined since holds no type: the graphic
+/// in a line of type shows a word and an instance of a symbol of a path, which is defined there first.
+#[test]
+fn type_taken_out_takes_its_stories_past_a_definition_without_type() {
+    // GUARDS: any symbol defined since kept the story in the text document, named by no object.
+    let mut doc = Document::new(400.0, 100.0);
+    let dot = polygon(&mut doc, 4);
+    add_symbol(&mut doc, "Dot", dot);
+    let word = type_of(&mut doc, 10.0, "Quill");
+    let dot = instance(&mut doc, "Dot", Affine::IDENTITY);
+    let art = group(&mut doc, vec![word, dot], false);
+    add_symbol(&mut doc, "Word", art);
+    let mut t = vectorcraft_doc::TextObject::point(Point::new(10.0, 40.0), "aa", style(10.0, Color::BLACK));
+    t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Word"), style(10.0, Color::BLACK)));
+    let mut tale = text_node(&mut doc, t);
+    let fill = AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(solid(BRAND)));
+    tale.appearance = Appearance { items: vec![fill], contents_index: Some(0), ..Appearance::default() }.into();
+    add_symbol(&mut doc, "Tale", tale);
+    let n = isolated(&mut doc, "Tale", 0.0);
+    put(&mut doc, n);
+    // The stories and the type objects that name them, whether the path's symbol is defined, and
+    // whether art was left out.
+    let written = |limit: usize| {
+        let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+        let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+        let stories = (text_document(&text).matches("Quill").count(), text.matches("/AI11Text :").count());
+        (stories, text.contains("(Dot)"), anchors_written(&out))
+    };
+    let ((stories, stubs), defined, (anchors, left_out)) = written(writer::MAX_COPIED_ANCHORS);
+    assert!(stories > 0 && stories == stubs && defined && !left_out, "{stories} stories, {stubs} type objects, left out: {left_out}");
+    // The letters take half of the anchors and their fill the other half, so three quarters hold the
+    // letters and the graphic's five bytes, but not the fill.
+    let anchors: usize = anchors.iter().sum();
+    let ((stories, stubs), defined, (_, left_out)) = written(anchors * 3 / 4);
+    assert!(defined && left_out, "defined: {defined}, left out: {left_out}");
+    assert_eq!(stories, stubs);
+}
+
+/// Type in a pattern's tiles goes whole when the graphic in it doesn't fit: with room for the letter
+/// and the graphic of two tiles and the letter of a third, two letters and two graphics are written.
+#[test]
+fn type_in_a_copy_goes_with_an_inline_graphic_that_does_not_fit() {
+    // GUARDS: the letters stayed without their graphic.
+    let mut doc = Document::new(400.0, 400.0);
+    let mut badge = polygon(&mut doc, 100);
+    badge.appearance = Appearance::basic(solid(BRAND), Paint::None, 0.0).into();
+    add_symbol(&mut doc, "Badge", badge);
+    let mut t = vectorcraft_doc::TextObject::point(Point::new(10.0, 70.0), "l", style(10.0, Color::BLACK));
+    t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Badge"), style(10.0, Color::BLACK)));
+    let line = text_node(&mut doc, t);
+    doc.patterns.push(vectorcraft_doc::PatternDef {
+        tile: Rect::new(0.0, 0.0, 100.0, 100.0),
+        tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.0 },
+        ..vectorcraft_doc::PatternDef::new("Badges", vec![Arc::new(line)])
+    });
+    let fill = Paint::Pattern { pattern: "Badges".into(), xf: Affine::IDENTITY };
+    let filled = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 300.0)), Appearance::basic(fill, Paint::None, 0.0));
+    put(&mut doc, filled);
+    // The anchors of the letters' paths and of the graphics', and whether art was left out.
+    let written = |limit: usize| {
+        let out = as_tiles(|| with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap()));
+        let (mut found, mut anchors) = (vec![], [vec![], vec![]]);
+        paths(&crate::ai_alone(&out.program).unwrap().0.layers, &mut found);
+        for n in &found {
+            if let (Some(p), Some(Paint::Solid { color, .. })) = (n.path_data(), n.appearance.items.first().map(AppearanceItem::paint)) {
+                anchors[usize::from(*color != Color::BLACK)].push(p.subpaths.iter().map(|sp| sp.anchors.len()).sum::<usize>());
+            }
+        }
+        (anchors, anchors_written(&out).1)
+    };
+    let ([letters, badges], left_out) = written(writer::MAX_COPIED_ANCHORS);
+    assert_eq!((letters.len(), badges.len(), left_out), (9, 9, false));
+    let (letter, badge) = (letters[0], badges[0]);
+    assert!(letter > 0 && badge >= 100, "a letter of {letter} anchors, a graphic of {badge}");
+    let ([letters, badges], left_out) = written(2 * (letter + badge) + letter + badge / 2);
+    assert_eq!((letters.len(), badges.len(), left_out), (2, 2, true));
+}
+
+/// Type whose story is longer than the data holds is written as its outlines in a copy too, and counts
+/// by their anchors: a letter and a million spaces fit in a limit of 1,000.
+#[test]
+fn a_copy_of_a_story_too_long_for_type_counts_by_its_outlines() {
+    // GUARDS: the bytes of the story, which isn't written, were counted, and the copy was left out.
+    let mut doc = Document::new(400.0, 100.0);
+    let art = type_of(&mut doc, 10.0, &format!("A{}", " ".repeat(crate::import::MAX_STORY)));
+    add_symbol(&mut doc, "Long", art);
+    let n = isolated(&mut doc, "Long", 0.0);
+    put(&mut doc, n);
+    let (anchors, left_out) = anchors_written(&with_copied_anchors(1000, || export_ai_editing(&doc, &opts()).unwrap()));
+    assert!(anchors.iter().sum::<usize>() > 2 && !left_out, "{anchors:?}, left out: {left_out}");
+}
+
 /// Copies of type that a clipping object cuts away whole aren't laid out once as many anchors are made
 /// as may be written, and aren't counted as left out.
 #[test]
@@ -1034,7 +1629,7 @@ fn tiles_of_type_are_soon_not_laid_out() {
     put(&mut doc, filled);
     let laid_out = |limit: usize| {
         writer::TYPE_OUTLINED.with(|c| c.set(0));
-        let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+        let out = as_tiles(|| with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap()));
         (writer::TYPE_OUTLINED.with(std::cell::Cell::get), anchors_written(&out).1)
     };
     let (whole, left_out) = laid_out(writer::MAX_COPIED_ANCHORS);

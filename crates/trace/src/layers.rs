@@ -350,7 +350,8 @@ impl Layers<'_> {
         let (thin, lines) = if params.strokes {
             // The ink the lines are read against: the layer's colour; Black and White's own black.
             let ink = if params.mode == Mode::BlackAndWhite { [self.bw_tones[usize::from(ci == 1)]; 3] } else { color.map(f64::from) };
-            centerline::lines(self.traced, u16::try_from(ci).unwrap_or(TRANSPARENT), self.w, self.h, params.stroke_width, self.img, ink, &self.style)
+            let label = u16::try_from(ci).unwrap_or(TRANSPARENT);
+            centerline::lines(self.traced, label, self.w, self.h, (params.stroke_width, params.variable_width), self.img, ink, &self.style)
         } else {
             (vec![], vec![])
         };
@@ -600,14 +601,16 @@ impl Layers<'_> {
         let area_stroke = (params.strokes && !params.fills).then_some(1.0);
         let min_hole = params.noise.max(1) as i64;
         let mut paths = vec![];
-        let mut add = |path: PathData, pixels: usize, stroke: Option<f64>, shape: Option<TracedShape>, square_caps: bool| {
+        // (`stroke`: its width and how that changes along the path.)
+        let mut add = |path: PathData, pixels: usize, stroke: Option<(f64, Vec<(f64, f64)>)>, shape: Option<TracedShape>, square_caps: bool| {
             let n = path.anchor_count();
             if self.anchors.fetch_add(n, Ordering::Relaxed).saturating_add(n) > self.max_anchors {
                 return false;
             }
             // (A gradient fills; a stroked line of it is its middle colour.)
             let gradient = self.gradients.get(ci).cloned().flatten().filter(|_| stroke.is_none());
-            paths.push(TracedPath { path, color, pixels, stroke, shape, gradient, square_caps });
+            let (stroke, widths) = stroke.unzip();
+            paths.push(TracedPath { path, color, pixels, stroke, widths: widths.unwrap_or_default(), shape, gradient, square_caps });
             true
         };
         // One component's paths: a pure function of its loops and the shared read-only state, so components are fitted in
@@ -686,13 +689,13 @@ impl Layers<'_> {
         // the rest of one chunk, not after every component is fitted.
         let accepted = fit_in_chunks(comps, FIT_CHUNK, fit_comp, |comp, fitted| {
             let Some((path, shape)) = fitted else { return true };
-            add(path, comp.pixels, area_stroke, shape, false)
+            add(path, comp.pixels, area_stroke.map(|width| (width, vec![])), shape, false)
         });
         if !accepted {
             return None;
         }
         for line in lines {
-            if !add(line.path, line.pixels, Some(line.width), None, line.square) {
+            if !add(line.path, line.pixels, Some((line.width, line.widths)), None, line.square) {
                 return None;
             }
         }
@@ -1482,14 +1485,17 @@ mod tests {
                     && [s[2], s[3]].iter().all(|v| (v - 8.0 * 3f64.sqrt()).abs() < 1e-9)
                     && (s[4] - 2.0 * 3f64.sqrt()).abs() < 1e-9
             };
+            assert_eq!(shares.len(), 8, "{mode:?}: one crack for each row");
             assert!(shares.iter().all(fits), "{mode:?}: {shares:?}");
             assert!(contour);
         }
         // Black and White's tones are no area's colors.
         let (shares, contour) = steps(40, 20, ramp, &[[120; 3], [160; 3]], Mode::BlackAndWhite);
+        assert_eq!(shares.len(), 8);
         assert!(shares.iter().all(|s| s[0] == 1.0 && s[1] == 1.0 && s[2..].iter().all(|v| v.is_nan())) && !contour, "{shares:?}");
         // By the image's border there is nothing further out.
         let (shares, contour) = steps(6, 3, ramp, &[[90; 3], [130; 3]], Mode::Color);
+        assert_eq!(shares.len(), 8);
         assert!(shares.iter().all(|s| s[1].is_nan()) && contour, "{shares:?}");
     }
 
@@ -1499,22 +1505,26 @@ mod tests {
         // half the step between the two entries, but the same further out.
         let flat = |x: u32| if x < 10 { [140; 3] } else { [255; 3] };
         let (shares, contour) = steps(20, 10, flat, &[[10; 3], [255; 3]], Mode::Color);
+        assert_eq!(shares.len(), 8, "one crack for each row");
         assert!(shares.iter().all(|s| s[0] < 0.5 && s[0] == s[1] && s[4] == 0.0), "{shares:?}");
         assert!(!contour);
         // Two flat grays 6 levels apart, in entries 25 apart: under a half of the step and a
         // change of under `FLAT`, but nothing changes within either side.
         let close = |split: u32| move |x: u32| if x < split { [100; 3] } else { [106; 3] };
         let (shares, contour) = steps(20, 10, close(10), &[[90; 3], [115; 3]], Mode::Color);
+        assert_eq!(shares.len(), 8);
         assert!(shares.iter().all(|s| (s[0] - 0.24).abs() < 1e-9 && s[0] == s[1] && s[4] == 0.0), "{shares:?}");
         assert!(!contour);
         // The same by the image's border, where there is nothing further out.
         let (shares, contour) = steps(6, 3, close(3), &[[90; 3], [115; 3]], Mode::Color);
+        assert_eq!(shares.len(), 8);
         assert!(shares.iter().all(|s| s[1].is_nan() && s[4] == 0.0), "{shares:?}");
         assert!(!contour);
         // Two flat colors whose difference is square to the line between their entries: none of
         // the step near the crack or further out.
         let square = |x: u32| if x < 10 { [100, 100, 100] } else { [100, 106, 94] };
         let (shares, contour) = steps(20, 10, square, &[[90; 3], [115; 3]], Mode::Color);
+        assert_eq!(shares.len(), 8);
         assert!(shares.iter().all(|s| s[0] == 0.0 && s[1] == 0.0 && s[4] == 0.0), "{shares:?}");
         assert!(!contour);
     }
@@ -1535,6 +1545,7 @@ mod tests {
             _ => 2,
         };
         let (shares, contour) = steps_labeled(20, 10, color, label, &[[255; 3], [140; 3], [0; 3]], Mode::Color);
+        assert_eq!(shares.len(), 8, "one crack for each row");
         assert!(shares.iter().all(|s| s[0] < 0.5 && s[1] > 1.25 * s[0] && s[4] == 0.0), "{shares:?}");
         assert!(!contour);
     }
@@ -1545,6 +1556,7 @@ mod tests {
         // same 200, so read as colors the image would make none of the step between them.
         let flat = |x: u32| if x < 10 { [200, 0, 0] } else { [0, 200, 0] };
         let (shares, contour) = steps(20, 10, flat, &[[60; 3], [117; 3]], Mode::Grayscale);
+        assert_eq!(shares.len(), 8, "one crack for each row");
         assert!(shares.iter().all(|s| s[0] == 1.0 && s[1] == 1.0), "{shares:?}");
         assert!(!contour);
     }
@@ -1563,6 +1575,7 @@ mod tests {
             Mode::Grayscale,
             |job, cracks| cracks.into_iter().map(|c| job.shift(c)).collect(),
         );
+        assert_eq!(shifts.len(), 8, "one crack for each row");
         assert!(shifts.iter().all(|&s| s == 0.0), "{shifts:?}");
     }
 
@@ -1572,6 +1585,7 @@ mod tests {
         // from black towards white.
         let flat = |x: u32| if x < 10 { [160, 0, 0] } else { [0, 160, 0] };
         let (shares, contour) = steps(20, 10, flat, &[[0; 3], [255; 3]], Mode::Color);
+        assert_eq!(shares.len(), 8, "one crack for each row");
         assert!(shares.iter().all(|s| s[0] == 0.0 && s[1] == 0.0 && (s[3] - 160.0 * 2f64.sqrt()).abs() < 1e-9), "{shares:?}");
         assert!(!contour);
     }

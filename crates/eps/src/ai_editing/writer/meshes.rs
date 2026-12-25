@@ -102,6 +102,19 @@ impl Writer<'_> {
         if self.v14 && see_through(m) { MESH_OPACITY_14 } else { MESHES }
     }
 
+    /// May a freeform gradient be written as a mesh here? Not in art cut to a clipping object, in
+    /// pattern tiles or on a large canvas.
+    pub(super) fn meshes_here(&self) -> bool {
+        self.meshes_live && self.clip.is_none() && self.defining.is_empty()
+    }
+
+    /// May mesh `m`, which is not one of the document's own, be written here as a mesh
+    /// ([`Self::mesh_art`])? Past the object limit this holds for a mesh whose record was not
+    /// built: the caller checks the room for its patches.
+    pub(super) fn mesh_writable(&self, m: &GradientMesh) -> bool {
+        self.meshes_here() && self.mesh_art(NodeId(0), m).is_some()
+    }
+
     /// How mesh `m`, object `id`, is written as a mesh, or `None` when the reader would read it
     /// otherwise (it is then written as its drawn look). The room for its objects is checked before
     /// its corners are measured and its region is cut, and the room for all of it before its record is
@@ -137,7 +150,7 @@ impl Writer<'_> {
         // In a symbol's art, corners are written in the space an image's matrix is written in there.
         let to_art = if self.in_symbol { self.instance_space } else { self.to_art };
         let first = self.drawn == 0 && self.own_meshes.get(&id).and_then(|l| l.get(self.mesh_place())).is_some_and(|left| *left > 0);
-        let own = if first { 1 } else { (m.rows as usize).saturating_mul(m.cols as usize).max(1) };
+        let own = if first { 1 } else { patch_objects(m) };
         // Without room for the mesh's own objects, or for one anchor of a region, it is left out
         // ([`Self::write_mesh`]) before its corners are measured and a region is cut for it. A mesh none
         // of whose region is near doesn't show, so it isn't art left out.
@@ -256,6 +269,11 @@ impl Writer<'_> {
         self.block_end = usize::MAX;
         self.clip = clip;
     }
+}
+
+/// The objects a mesh that isn't the document's own counts as ([`Writer::write_mesh`]): its patches.
+pub(super) fn patch_objects(m: &GradientMesh) -> usize {
+    (m.rows as usize).saturating_mul(m.cols as usize).max(1)
 }
 
 /// How many meshes `doc` holds on its layers and in its symbols' art, their opacity masks' art

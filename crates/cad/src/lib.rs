@@ -467,7 +467,7 @@ pub fn export_drawings(doc: &Document, opts: &DxfOptions, drawings: &[(Rect, boo
 fn bake_for_drawings(doc: &Document) -> Option<Document> {
     // Symbols' art is placed without clipping, as the scene places it.
     let layers = vectorcraft_effects::WrittenLayers { hidden: true, non_printing: true, hidden_objects: false };
-    vectorcraft_effects::bake_document_placing_symbols(doc, false, layers)
+    vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), false, layers)
 }
 
 /// Write the drawings with the given shared baking and per-drawing writing steps.
