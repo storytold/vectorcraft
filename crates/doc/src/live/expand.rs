@@ -592,10 +592,10 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
             && let Some(bake) = w.hooks.piece_group_effects
         {
             plane.draw_pieces(&mut pieces);
-            // With a 3D effect among them, the solid is built below, between the effects around it.
-            if w.hooks.on_plane.is_none_or(|solid| !solid(&pieces, false)) {
-                pieces = bake(&pieces).unwrap_or(pieces);
-            }
+            // The solid that a 3D effect builds comes between the geometry effects around it. Without
+            // one, they all reshape the flat pieces.
+            let solid = w.hooks.appearance.and_then(|h| h(&pieces));
+            pieces = solid.or_else(|| bake(&pieces)).unwrap_or(pieces);
             d = d.on_page();
         }
         let added = pieces.count_with_masks().saturating_sub(n.count_with_masks());
