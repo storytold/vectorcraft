@@ -8,9 +8,9 @@
 //!
 //! Points mode (the Gradient panel's Draw toggle): a click inside the selected art adds a point
 //! there, coloured as the gradient is there. Lines mode: successive clicks draw a smooth line
-//! through the points they add, until Escape, a click off the art or moving the pointer out of
-//! the object ends it; clicking an existing point first starts the line from it. Delete or
-//! Backspace removes the selected point.
+//! through the points they add; a click on an existing point starts the line from it or, with the
+//! line open, joins it to that point and continues from there, until Escape, a click off the art or
+//! moving the pointer out of the object ends it. Delete or Backspace removes the selected point.
 
 use craft_geom::{Point, Shape, Vec2};
 use serde_json::{Value, json};
@@ -158,6 +158,9 @@ enum Grab {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Gesture {
     grab: Grab,
+    /// In Lines mode, the point the open line continued from before this press selected another
+    /// existing point: a release without a drag joins the two.
+    join_from: Option<usize>,
     /// The object whose gradient it edits and its point count at the press.
     id: NodeId,
     points: usize,
@@ -280,7 +283,7 @@ fn on_object(cx: &ToolContext, id: NodeId, p: Point) -> bool {
     hit_test_visible_skipping(cx.doc, p, opt, &|n| !keep.contains(&n)).is_some_and(|h| h.leaf == id || h.ancestry.contains(&id))
 }
 
-pub(super) fn press(cx: &ToolContext, a: &Annotator, p: Point) -> (Vec<Action>, Gesture) {
+pub(super) fn press(cx: &ToolContext, a: &Annotator, lines: &Lines, p: Point) -> (Vec<Action>, Gesture) {
     let mut out = vec![];
     let grab = if let Some(i) = a.point_at(cx, p) {
         if cx.freeform_point != Some(i) {
@@ -302,10 +305,17 @@ pub(super) fn press(cx: &ToolContext, a: &Annotator, p: Point) -> (Vec<Action>, 
     } else {
         Grab::Clear
     };
+    // In Lines mode, a click on another existing point joins it to the open line: remember the
+    // point the line continues from before this press selects the clicked one.
+    let join_from = match grab {
+        Grab::Point(i) if a.freeform.mode == FreeformMode::Lines && lines.open => a.selected(cx).filter(|from| *from != i),
+        _ => None,
+    };
     (
         out,
         Gesture {
             grab,
+            join_from,
             id: a.id,
             points: a.freeform.points.len(),
             item: a.item,
@@ -376,10 +386,17 @@ pub(super) fn release(cx: &ToolContext, a: Option<&Annotator>, g: Gesture, lines
         return out;
     }
     match g.grab {
-        // In Lines mode a line can start from an existing point.
-        Grab::Point(_) => {
-            lines.open = mode == FreeformMode::Lines;
-            vec![]
+        // In Lines mode a line can start from an existing point, and a click on another existing
+        // point joins the open line to it; the line continues from the clicked point.
+        Grab::Point(i) => {
+            if let Some(from) = g.join_from {
+                lines.open = true;
+                let params = on_proxy(cx, g.id, g.item, json!({ "from": from, "to": i }));
+                vec![Action::Exec("paint.freeform.connectPoints".into(), params)]
+            } else {
+                lines.open = mode == FreeformMode::Lines;
+                vec![]
+            }
         }
         Grab::Spread { .. } => vec![],
         Grab::Line(h) => {
@@ -493,6 +510,11 @@ mod tests {
         PointerEvent::new(kind, x, y)
     }
 
+    fn set_freeform_lines(d: &mut Document, id: NodeId, lines: Vec<Vec<usize>>) {
+        let Some(Paint::Gradient(g)) = d.node_mut(id).and_then(|n| n.appearance.fill_mut()).map(|f| &mut f.paint) else { panic!("freeform fill") };
+        g.freeform.as_mut().unwrap().lines = lines;
+    }
+
     fn click(t: &mut GradientTool, cx: &ToolContext, x: f64, y: f64) -> Vec<Action> {
         let mut a = t.pointer(cx, &ev(PointerKind::Down, x, y));
         a.extend(t.pointer(cx, &ev(PointerKind::Up, x, y)));
@@ -546,6 +568,50 @@ mod tests {
             t.key(&cx, ToolKey::Delete, Default::default()),
             vec![Action::Exec("paint.freeform.deletePoint".into(), json!({"index": 1, "stroke": false}))]
         );
+    }
+
+    /// In Lines mode, clicking another existing point joins the open line to it and the line
+    /// continues from the clicked point. A drag still moves the point, and Points mode never joins.
+    #[test]
+    fn lines_mode_connects_existing_points() {
+        let (mut d, s) = doc(FreeformMode::Lines);
+        let id = s.objects[0];
+        set_freeform_lines(&mut d, id, vec![]);
+        let p = paint();
+        let mut cx = cx(&d, &s, &p);
+        let mut t = GradientTool::default();
+        let connect = |from: usize, to: usize| Action::Exec("paint.freeform.connectPoints".into(), json!({"from": from, "to": to, "stroke": false}));
+        // A click on the first point starts a line from it.
+        cx.freeform_point = Some(2);
+        assert!(click(&mut t, &cx, 150.0, 180.0).is_empty());
+        // A click on a second point connects it: it is selected and the line continues from it.
+        assert_eq!(click(&mut t, &cx, 120.0, 120.0), vec![select(Some(0)), connect(2, 0)]);
+        cx.freeform_point = Some(0);
+        assert!(t.claims_key(&cx, ToolKey::Escape));
+        // The rubber band follows the pointer from the point just connected.
+        t.pointer(&cx, &ev(PointerKind::Move, 140.0, 150.0));
+        let dashed = |t: &GradientTool, cx: &ToolContext| t.overlays(cx).iter().filter(|o| matches!(o, Overlay::Path { dashed: true, .. })).count();
+        assert_eq!(dashed(&t, &cx), 2, "the rubber band and the selected point's spread ring");
+        // A click inside the art adds a new point joined from it.
+        let add = Action::Exec("paint.freeform.addPoint".into(), json!({"at": [140.0, 150.0], "line": true, "stroke": false}));
+        assert_eq!(click(&mut t, &cx, 140.0, 150.0), vec![add]);
+        // Clicking the selected point again joins nothing.
+        cx.freeform_point = Some(1);
+        assert!(click(&mut t, &cx, 180.0, 120.0).is_empty());
+        assert!(t.claims_key(&cx, ToolKey::Escape), "the line stays open from it");
+        // Dragging a point selects and moves it, without joining it to the line.
+        t.pointer(&cx, &ev(PointerKind::Down, 120.0, 121.0));
+        let a = t.pointer(&cx, &ev(PointerKind::Drag, 130.0, 140.0));
+        assert_eq!(a[0], Action::Begin("Gradient".into()));
+        assert!(a.iter().all(|action| !matches!(action, Action::Exec(cmd, _) if cmd == "paint.freeform.connectPoints")));
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 130.0, 140.0)), vec![Action::Commit]);
+        // Points mode only selects the second point.
+        let (d, s) = doc(FreeformMode::Points);
+        let mut cx = crate::testutil::cx(&d, &s, &p);
+        let mut t = GradientTool::default();
+        cx.freeform_point = Some(2);
+        assert!(click(&mut t, &cx, 150.0, 180.0).is_empty());
+        assert_eq!(click(&mut t, &cx, 120.0, 120.0), vec![select(Some(0))]);
     }
 
     #[test]
@@ -1004,7 +1070,7 @@ mod tests {
             let paint = paint();
             let cx = cx(&d, &selection, &paint);
             let a = Annotator::of(&cx).unwrap();
-            let (_, mut g) = press(&cx, &a, Point::new(120.0, 120.0));
+            let (_, mut g) = press(&cx, &a, &Lines::default(), Point::new(120.0, 120.0));
             let actions = drag(&cx, &mut g, Point::new(150.0, 95.0));
             assert!(!g.out, "painted stroke retains a point outside the fill");
             assert!(actions.iter().any(|a| matches!(a, Action::Preview(cmd,p) if cmd == "paint.freeform.setPoint" && p["typePath"] == id.0)));
