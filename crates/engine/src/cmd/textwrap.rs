@@ -22,6 +22,12 @@ impl WrapRefreshBudget {
         Self(MAX_WRAP_WORK)
     }
 
+    /// A budget with nothing left.
+    #[cfg(test)]
+    pub(crate) fn spent() -> Self {
+        Self(0)
+    }
+
     pub(crate) fn resolve(&mut self, art: &Arc<Node>, group: bool) -> Result<Option<Arc<Node>>> {
         let units = vectorcraft_doc::text::symbol_wrap_copy_units(art, group);
         self.charge(units, "Text Wrap: stored artwork exceeds the wrap work limit")?;

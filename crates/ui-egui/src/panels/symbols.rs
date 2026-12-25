@@ -157,6 +157,7 @@ impl Thumbs {
         use std::hash::{Hash, Hasher};
         let mut keys = HashMap::new();
         let mut kept = vec![];
+        // The variants too, which a 3D object's mapped graphic can draw.
         for s in &doc.symbols {
             #[cfg(test)]
             counters::KEYED.with(|c| c.set(c.get() + 1));
@@ -264,7 +265,7 @@ fn walk_instances(st: &DocState) -> SymbolInstances {
     for n in st.selection.objects.iter().filter_map(|id| st.doc.node(*id)) {
         n.walk(&mut |c| {
             if matches!(c.kind, NodeKind::SymbolInstance { .. }) {
-                found.changed |= !c.extras().symbol_overrides.is_empty();
+                found.changed = found.changed || vectorcraft_engine::cmd::instance_changed(&st.doc, c);
                 found.ids.push(c.id);
             }
         });
@@ -336,7 +337,7 @@ fn symbol_names(doc: &Document, ids: &[NodeId]) -> Vec<String> {
     let names: std::collections::BTreeSet<&str> = ids
         .iter()
         .filter_map(|id| match doc.node(*id).map(|n| &n.kind) {
-            Some(NodeKind::SymbolInstance { symbol, .. }) => Some(symbol.as_str()),
+            Some(NodeKind::SymbolInstance { symbol, .. }) => Some(doc.base_symbol(symbol)),
             _ => None,
         })
         .collect();
@@ -359,7 +360,7 @@ fn selected_symbol_instances(app: &VectorcraftApp, name: &str) -> Vec<u64> {
         for id in &st.selection.objects {
             if let Some(n) = st.doc.node(*id) {
                 n.walk(&mut |c| {
-                    if matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == name) {
+                    if matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if st.doc.base_symbol(symbol) == name) {
                         ids.push(c.id.0);
                     }
                 });
@@ -450,6 +451,7 @@ fn shared_symbol(st: &DocState) -> Option<String> {
     let mut shared: Option<&str> = None;
     for id in &st.selection.objects {
         let Some(NodeKind::SymbolInstance { symbol, .. }) = st.doc.node(*id).map(|n| &n.kind) else { return None };
+        let symbol = st.doc.base_symbol(symbol);
         if shared.is_some_and(|s| s != symbol) {
             shared = Some("");
         } else if shared.is_none() {
@@ -485,17 +487,21 @@ fn selected_shared_symbol(app: &mut VectorcraftApp) -> Option<String> {
 /// (<https://helpx.adobe.com/illustrator/desktop/manage-objects/traces-mockups-symbols/edit-symbols.html>),
 /// and the Reset button, which gives them their symbol's scale, rotation and shear again
 /// (<https://helpx.adobe.com/illustrator/desktop/manage-objects/traces-mockups-symbols/transform-symbols.html>).
+/// While a symbol instance nested in a dynamic instance's art is selected with Direct Selection,
+/// Replace shows the nested instance's symbol and replaces it for that dynamic instance alone, and
+/// Edit Symbol edits it.
 /// The controls are one ranked row of the bar: a bar too narrow for it leaves the whole group out
 /// by its rank before the Transform link. Returns whether it drew them (symbol instances alone are
 /// selected).
 pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
-    let Some(shared) = selected_shared_symbol(app) else { return false };
+    let nested = app.session.active().and_then(|st| vectorcraft_engine::cmd::picked_nested_symbol(&st.doc, &st.selection));
+    let Some(shared) = nested.clone().or_else(|| selected_shared_symbol(app)) else { return false };
     let Some(st) = app.session.active() else { return false };
     thread_local! {
         static REPLACE_ROWS: RefCell<Memo<Document, Vec<Entry<String>>>> = RefCell::new(Memo::default());
     }
     let entries = REPLACE_ROWS
-        .with(|m| m.borrow_mut().get(&st.doc, st.revision, || st.doc.symbols.iter().map(|s| Entry::new(s.name.clone(), s.name.clone())).collect()));
+        .with(|m| m.borrow_mut().get(&st.doc, st.revision, || st.doc.listed_symbols().map(|s| Entry::new(s.name.clone(), s.name.clone())).collect()));
     // Reset: Reset Transformation, enabled while an instance's scale, rotation or shear differs
     // from its symbol's.
     let transformed = transformed_instances_selected(app);
@@ -519,7 +525,7 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     });
     let (edit, replace, reset) = shown.settle(|_, picked| std::mem::take(picked)).unwrap_or_default();
     if edit {
-        run_reported(app, "symbol.edit", json!({}));
+        run_reported(app, "symbol.edit", nested.map_or_else(|| json!({}), |name| json!({ "name": name })));
     }
     if let Some(name) = replace.filter(|name| *name != shared) {
         run_reported(app, "symbol.replace", json!({ "name": name }));
@@ -542,13 +548,12 @@ struct SymbolSource<'a> {
     keys: &'a Thumbs,
 }
 
-/// The panel's presets: a row per symbol of the document, in its order, each with its thumbnail.
+/// The panel's presets: a row per listed symbol of the document, in its order, each with its thumbnail.
 /// `in_place` says whether a symbol is renamed in its row.
 fn symbol_source(inputs: SymbolSource<'_>, in_place: bool) -> PresetSource<'_, SymbolKey> {
     let fns = PresetFns::<SymbolSource<'_>, SymbolKey>::new(|s, _| {
         s.doc
-            .symbols
-            .iter()
+            .listed_symbols()
             .map(|sym| PresetRow::item(SymbolKey { doc: s.uid, reverts: s.reverts, name: sym.name.clone() }, sym.name.clone(), 0))
             .collect()
     })
@@ -858,7 +863,7 @@ enum MenuLine {
 /// [`menu_states`], so a row and its state cannot part.
 fn menu_lines(app: &VectorcraftApp) -> Vec<MenuLine> {
     let sel = current(app);
-    let (symbols, has_sel) = app.session.active().map_or((0, false), |st| (st.doc.symbols.len(), !st.selection.is_empty()));
+    let (symbols, has_sel) = app.session.active().map_or((0, false), |st| (st.doc.listed_symbols().count(), !st.selection.is_empty()));
     let picked = !marked(app).is_empty();
     let inst = instance_flags(app);
     let name = json!({ "name": sel });

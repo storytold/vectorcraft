@@ -806,12 +806,17 @@ fn arrange_overlap(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use craft_geom::{Rect, shapes};
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
+    use std::sync::Arc;
+
+    use craft_geom::{Point, Rect, shapes};
+    use serde_json::json;
     use vectorcraft_doc::pattern::{RepeatKind, RepeatSpec};
-    use vectorcraft_doc::{Appearance, Effect};
+    use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind};
     use vectorcraft_render::effects::has_pathfinder;
 
-    use super::*;
+    use super::{Arrivals, expand_intertwines, refused_in_symbol, settle_members};
+    use crate::Session;
 
     /// The plain group that Object › Expand makes of an Intertwine group, and the one that stays
     /// when a single member is left, carry the group's effects but for its visible Pathfinder
@@ -839,7 +844,7 @@ mod tests {
             if members == 1 {
                 settle_members(&mut d, &[], &[id]).unwrap();
             } else {
-                assert_eq!(expand_intertwines(&mut d, &[id], &HashSet::new(), &mut 1000).unwrap(), 1);
+                assert_eq!(expand_intertwines(&mut d, &[id], &HashSet::new(), &mut 100).unwrap(), 1);
             }
             let made = d.node(id).unwrap();
             assert!(matches!(made.kind, NodeKind::Group { clip: false, .. }), "{members}");
