@@ -953,31 +953,39 @@ fn metafile_and_epsi_previews_stand_in() {
 /// A placeable Windows metafile (1000 units an inch) of a red rectangle from (100, 100) to
 /// (900, 900) on a frame of 1000 × 1000 units.
 fn wmf_rectangle() -> Vec<u8> {
+    // CreateBrushIndirect: solid red.
+    wmf_rectangle_with(1000, vec![0x02FC, 0, 0x00FF, 0, 0])
+}
+
+/// The metafile of [`wmf_rectangle`] at `inch` units an inch, its rectangle drawn with the brush or
+/// pen that the record `object` makes.
+pub(super) fn wmf_rectangle_with(inch: u16, object: Vec<u16>) -> Vec<u8> {
     let mut v = vec![];
     let w16 = |v: &mut Vec<u8>, x: u16| v.extend(x.to_le_bytes());
     let w32 = |v: &mut Vec<u8>, x: u32| v.extend(x.to_le_bytes());
     w32(&mut v, 0x9AC6_CDD7);
-    for x in [0u16, 0, 0, 1000, 1000, 1000] {
+    for x in [0u16, 0, 0, 1000, 1000, inch] {
         w16(&mut v, x);
     }
     w32(&mut v, 0);
     let sum = v.chunks(2).fold(0u16, |a, c| a ^ u16::from_le_bytes([c[0], c[1]]));
     w16(&mut v, sum);
     let records: Vec<Vec<u16>> = vec![
-        vec![0x020B, 0, 0],               // SetWindowOrg
-        vec![0x020C, 1000, 1000],         // SetWindowExt
-        vec![0x02FC, 0, 0x00FF, 0, 0],    // CreateBrushIndirect: solid red
+        vec![0x020B, 0, 0],       // SetWindowOrg
+        vec![0x020C, 1000, 1000], // SetWindowExt
+        object,
         vec![0x012D, 0],                  // SelectObject
         vec![0x041B, 900, 900, 100, 100], // Rectangle (bottom, right, top, left)
         vec![0x0000],                     // EOF
     ];
+    let longest = records.iter().map(|r| r.len() + 2).max().unwrap_or(0);
     let size: usize = 9 + records.iter().map(|r| r.len() + 2).sum::<usize>();
     for x in [1u16, 9, 0x0300] {
         w16(&mut v, x);
     }
     w32(&mut v, size as u32);
     w16(&mut v, 1);
-    w32(&mut v, 7);
+    w32(&mut v, longest as u32);
     w16(&mut v, 0);
     for r in records {
         w32(&mut v, r.len() as u32 + 2);
@@ -1231,6 +1239,17 @@ fn a_tint_transform_that_makes_too_much_keeps_the_stops_of_the_gradient() {
     }
 }
 
+/// Each copy of a string of 4 MiB counts once against that memory: two of them for each of the seven
+/// colors in the middle fit.
+#[test]
+fn a_string_copied_between_the_stops_of_a_gradient_counts_once() {
+    for middle in ["text 0 def", "<< text 0 >> pop", "text cvx stopped pop", "text { pop exit } forall"] {
+        let program = format!("/text 4194304 string def text 0 (stop ) putinterval {}", shfill_with(&format!("2 {{ {middle} }} repeat")));
+        let r = read(&program);
+        assert!(!r.warnings.iter().any(|w| w == super::graphics::CURVES_CUT), "{middle}: {:?}", r.warnings);
+    }
+}
+
 /// A full dictionary moves all its entries to a larger table for one more, and back for the next
 /// color, so that counts too. The program stops filling it when its table has no room left.
 #[test]
@@ -1251,7 +1270,7 @@ fn the_long_arrays_of_a_gradient_count_against_the_operation_budget() {
     for (shading, function) in [("[0 1]", "wide"), ("wide", "[0 1]")] {
         let r = super::interp::with_ops_limit(20_000, || {
             read(&format!(
-                "/wide 1048576 array def wide 0 0 put wide 1 1 put /sh << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] \
+                "/wide 16384 array def wide 0 0 put wide 1 1 put /sh << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] \
                  /Domain {shading} /Function << /FunctionType 2 /Domain {function} /C0 [0] /C1 [1] /N 1 >> >> def 20 {{ sh shfill }} repeat"
             ))
         });

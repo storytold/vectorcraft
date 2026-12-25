@@ -909,6 +909,10 @@ impl DocState {
         let art = self.doc.without_template_sublayers();
         indices.iter().filter_map(|i| art.artboards.get(*i)).any(|a| !a.locked && r.art_bounds_on(&art, a.rect).is_some())
     }
+    /// Whether the document has a size marked for resizes to snap to (`select.markSizeReference`).
+    pub fn has_size_reference(&self) -> bool {
+        self.snap_size_reference.is_some()
+    }
     /// Unsaved changes: the document differs from the saved one (selection changes and changes that
     /// are not edits to save don't count, [`DocState::same_content`]).
     pub fn is_dirty(&self) -> bool {

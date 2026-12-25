@@ -146,7 +146,7 @@ impl<'a> Reader<'a> {
             // GUARDS: a definition's art takes the file's art styles and hands them back, so a
             // section inside it would replace the file's own.
             if self.subreader_depth == 0 {
-                self.styles = crate::import::ai::style::art_styles_in(section, &mut self.names);
+                self.styles = crate::import::ai::style::art_styles_in(section, &mut self.names, self.styles_ppi);
                 self.read_arrowheads();
             }
             return Ok(());
@@ -720,7 +720,8 @@ impl<'a> Reader<'a> {
         let Some(frame) = sub.frames.pop().filter(|_| measured) else { return };
         // Of type written twice, the copy on `%_` lines goes, as it does on the layers.
         let mut kids: Vec<Arc<Node>> = frame.children.into_iter().map(Arc::new).collect();
-        drop_commented_copies(&mut kids, &sub.hidden_ids);
+        // No blend in a symbol waits for its type.
+        drop_commented_copies(&mut kids, &sub.hidden_ids, &Default::default());
         sub.keep_symbol_frames(&kids, head.pattern_space);
         let mut kids: Vec<Node> = kids.into_iter().map(Arc::unwrap_or_clone).collect();
         // Unmarked foreign symbols do not declare the coordinate convention of their patterns.

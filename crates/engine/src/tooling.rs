@@ -903,6 +903,8 @@ impl Session {
             snap_tolerance: self.prefs.snap_to_point_tolerance,
             handles_multiple: self.prefs.show_handles_multiple_anchors,
             cmd_drag_scales_handles: self.prefs.cmd_drag_scales_handles,
+            alt_drag_keeps_copy: self.prefs.alt_drag_keeps_copy,
+            copy_shown: st.interaction.as_ref().is_some_and(|it| it.copy_shown),
             corner_widget_max_angle: self.prefs.hide_corner_widget_above,
             move_locked_with_artboard: self.prefs.move_locked_with_artboard,
             pen_rubber_band: self.prefs.pen_rubber_band,
@@ -914,7 +916,6 @@ impl Session {
             alignment_guides: self.prefs.alignment_guides,
             anchor_path_labels: self.prefs.anchor_path_labels,
             measurement_labels: self.prefs.measurement_labels,
-            measure_curve_normals: self.prefs.measure_curve_normals,
             measure_curve_normal_divisions: self.prefs.measure_curve_normal_divisions,
             transform_tools_guides: self.prefs.transform_tools_guides,
             spacing_guides: self.prefs.spacing_guides,
@@ -1043,6 +1044,8 @@ impl Session {
     /// the selection ([`Self::tool_moves_selection`]): only the last preview of the run is applied.
     /// The drag that opens the move or copy is recognized as soon as it is fed, so later drags
     /// in the batch hold their previews. The decision is made again after each event that is not a drag.
+    /// Applied or held, a preview of the batch is not on show until the batch ends, so a copy that Alt
+    /// asked for and let go of within it is not kept ([`ToolContext::copy_shown`]).
     /// Feeding stops after a sample that fails, that asks the frontend for more than a status
     /// message, or that leaves the tool computing an edit on another thread, so the frontend acts
     /// on it before the samples after it.
@@ -1054,6 +1057,7 @@ impl Session {
         let mut fed = 0;
         let mut holds = self.holds_previews || self.sampled_previews_held();
         let outer = std::mem::replace(&mut self.holds_previews, holds);
+        self.feeds_samples = true;
         for ev in evs {
             fed += 1;
             if ev.kind != PointerKind::Drag && !outer {
@@ -1090,6 +1094,11 @@ impl Session {
         }
         self.holds_previews = outer;
         let held = if outer { Ok(vec![]) } else { self.apply_sampled_preview() };
+        self.feeds_samples = false;
+        if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+            it.copy_shown |= it.preview_copied;
+        }
+        self.measure_queued_copy();
         let r = match (failed, held) {
             (Some(e), _) | (None, Err(e)) => Err(e),
             (None, Ok(more)) => {
@@ -2914,6 +2923,9 @@ impl Session {
                         && !nine_slice_guide_preview(&cmd, &p)
                     {
                         self.queue_tool_preview(cmd, p)?;
+                        if !self.feeds_samples {
+                            self.measure_queued_copy();
+                        }
                         continue;
                     }
                     if holds {
@@ -3032,6 +3044,20 @@ impl Session {
         Ok(ui)
     }
 
+    /// With Alt-Drag Keeps the Copy When Alt Is Released First on, whether a drag can show a copy decides
+    /// what its next move without Alt does ([`ToolContext::copy_shown`]). With Real-time Drawing off, a
+    /// queued copy is therefore measured here until one has shown: after each move, or once for a batch
+    /// of samples. The canvas reuses the measurement for its outlines.
+    fn measure_queued_copy(&mut self) {
+        if !self.prefs.alt_drag_keeps_copy {
+            return;
+        }
+        let queued = self.active().and_then(|st| st.interaction.as_ref()).filter(|it| it.preview_queued && !it.copy_shown);
+        if let Some((cmd, p)) = queued.and_then(|it| it.preview.clone()).filter(|(cmd, p)| crate::session::previews_copy(cmd, p)) {
+            self.deferred_feedback(&cmd, &p);
+        }
+    }
+
     /// Replaces the shown preview with a command to apply when the tool commits.
     fn queue_tool_preview(&mut self, cmd: String, p: Value) -> Result<()> {
         self.clear_deferred_overlay_cache();
@@ -3058,6 +3084,7 @@ impl Session {
             it.preview = Some((cmd, p));
             it.preview_warn_on_snap = false;
             it.preview_queued = true;
+            it.preview_copied = false;
             it.clear_preview_commands();
             it.repeater_last = None;
             crate::deselect_hidden(&menu, &st.doc, &mut st.selection);

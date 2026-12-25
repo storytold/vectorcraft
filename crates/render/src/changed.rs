@@ -76,7 +76,7 @@ fn add_placed(symbols: &SymbolBoxes, n: &Node, files: &HashSet<String>, area: &m
                 add_placed(symbols, c, files, area);
             }
         }
-        _ if shows(n, files) => *area = craft_geom::union_opt(*area, crate::brush_fx::cull_bounds(symbols, n)),
+        _ if shows(n, files) => *area = craft_geom::union_opt(*area, crate::painted_bounds_with(symbols, n)),
         _ => {}
     }
 }
@@ -1210,8 +1210,9 @@ fn passes_through(n: &Node) -> bool {
 
 /// Are `e` the extras of an object that draws as its kind and appearance say, wherever it is: none
 /// but those that draw nothing (a layer's automatic name, the graphic style last applied, the
-/// Attributes panel's, Align to Pixel Grid and the frame of its ports) and the marks of a clipping
-/// path and of a clip group ([`clip_marks`])?
+/// Attributes panel's, Align to Pixel Grid, the frame of its ports and the mark of art that took the
+/// place of a symbol instance, which only a Pathfinder effect around it reads) and the marks of a
+/// clipping path and of a clip group ([`clip_marks`])?
 fn plain_extras(e: &NodeExtras) -> bool {
     *e == NodeExtras {
         auto_layer_name: e.auto_layer_name,
@@ -1220,6 +1221,7 @@ fn plain_extras(e: &NodeExtras) -> bool {
         pixel_aligned: e.pixel_aligned,
         port_frame: e.port_frame,
         port_segment_delta: e.port_segment_delta,
+        instance_art: e.instance_art,
         clip_intersect: e.clip_intersect,
         clip_wrapper: e.clip_wrapper,
         clipping: e.clipping,
