@@ -20120,13 +20120,13 @@ result carries the same files as a zip (`{name: "<name>.zip", dataBase64}`, entr
 `document.info {selectionOnly?, category?, format?: "text"}` adds `sections` (`[{id, title, rows: [[label, value]]}]`:
 document, objects, graphicStyles, brushes, spotColors, patterns, gradients, symbols, fonts, fontDetails, linkedImages,
 embeddedImages, repeats), `fonts` (the fonts the document's type uses, the type in opacity masks and in the art of
-its symbols and pattern swatches included, type in a composite font giving the fonts of the parts its characters fall
-in, which the fonts and fontDetails categories list; with `selectionOnly`, the fonts of the selected type),
+its symbols, pattern swatches and graph designs included, type in a composite font giving the fonts of the parts its
+characters fall in, which the fonts and fontDetails categories list; with `selectionOnly`, the fonts of the selected type),
 `fontUses` (`[{font, type, uses}]`: each font of `fonts`, in order, as the fonts
 category's rows give it, such as `TrueType; 2 uses`: `type` is `truetype` or `opentype` by the outlines of the face
 the type is drawn in (`glyf`, or `CFF` or `CFF2`), `unknown` for a font not installed in the family and style it
 names; `uses` is the number of text objects set in the font, each counted once however many of its runs use it, the
-type in a mask or in a symbol's or pattern's art once however many objects show it), `fontDetails`
+type in a mask or in a symbol's, pattern's or graph design's art once however many objects show it), `fontDetails`
 (`[{font, match, family, style, file, embedding}]`: each font of `fonts`, in order, as the fontDetails category's rows give it: `match` is `exact`, `style` (a style the family lacks, shown in
 `family` `style`), `missingWithFallback` (not installed, shown in `family` `style`) or `missing`; `file` is the face's
 file name, null for a built-in face; `embedding` is `allowed`, `editing`, `previewPrint` or `forbidden`, null when no
@@ -25763,8 +25763,8 @@ parameters it opens Type › Compare Fonts….
 {"name":"run_command","arguments":{"command":"text.rescanFonts","params":{}}}
 ```
 
-`text.missingFonts` lists the fonts that the active document's type uses, in its layers, its symbols and its pattern
-swatches, the type in opacity masks included, and that aren't available as named:
+`text.missingFonts` lists the fonts that the active document's type uses, in its layers, its symbols, its pattern
+swatches and its graph designs, the type in opacity masks included, and that aren't available as named:
 `{fonts: [{family, style, status, resolved}], count, fontsNextToDocument?}`. `status` is `missing` or `substitute`, as
 in `text.fonts`. CSS generic families such as `sans-serif`, which no font file provides, and names
 longer than 256 bytes are left out. `fontsNextToDocument` is the `Fonts` folder next to the saved document
@@ -27377,8 +27377,8 @@ lands where it was drawn.
   size and the centre of its text. With `scale: true` the horizontal scale goes too, the object's and each character's.
 - `addon.cleanup.replaceFonts {font?}` replaces unavailable font families and retained PostScript names that differ
   from the face the text displays in. It uses `font` (Source Sans 3 by default) in the closest available style. The
-  type in the art of the document's symbols and pattern swatches and in opacity masks is replaced too, including
-  hidden or locked type and the type in disabled masks. The command fails when `font` is not available, and the error
+  type in the art of the document's symbols, pattern swatches and graph designs and in opacity masks is replaced too,
+  including hidden or locked type and the type in disabled masks. The command fails when `font` is not available, and the error
   includes any font folder problems.
 
 In the panel, the Text row (which the panel can hide) runs them: Shift-click Lines to break into paragraphs, and

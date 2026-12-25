@@ -23,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fonts in Document",
             [],
             None,
-            "{selectionOnly?} (the type in the opacity masks of the objects in scope and in the art of the symbols and patterns in scope included: all of the document's, a pattern swatch that nothing paints included, or those the selected objects show through their instances and paints; disabled masks too) → [{family, style, runs, objects, missing, status: exact|substitute|missing, resolved: {family, style}, missingGlyphs, version?: the installed version the type names (when it names one)}] sorted by name. A font is found by any of its names (ヒラギノ角ゴシック = Hiragino Sans) among the loaded and installed fonts; substitute: the family is there but not the style (resolved names the stand-in); missing: the family is unknown (the fallback family stands in); missingGlyphs: how many of the different characters its text is drawn in (capitals in All Caps and for the lowercase letters of Small Caps) the resolved font lacks (drawn by a fallback font). For a composite font, status is the worst among the parts its characters are drawn in, and missingGlyphs counts the characters their part's font lacks",
+            "{selectionOnly?} (the type in the opacity masks of the objects in scope and in the art of the symbols and patterns in scope included: all of the document's, a pattern swatch that nothing paints and the art of graph designs included, or those the selected objects show through their instances and paints; disabled masks too) → [{family, style, runs, objects, missing, status: exact|substitute|missing, resolved: {family, style}, missingGlyphs, version?: the installed version the type names (when it names one)}] sorted by name. A font is found by any of its names (ヒラギノ角ゴシック = Hiragino Sans) among the loaded and installed fonts; substitute: the family is there but not the style (resolved names the stand-in); missing: the family is unknown (the fallback family stands in); missingGlyphs: how many of the different characters its text is drawn in (capitals in All Caps and for the lowercase letters of Small Caps) the resolved font lacks (drawn by a fallback font). For a composite font, status is the worst among the parts its characters are drawn in, and missingGlyphs counts the characters their part's font lacks",
             has_doc,
             fonts
         ),
@@ -32,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Font",
             [],
             None,
-            "{from: {family, style?}, to: {family (any of its names; stored as the font's own family name, a composite font's as its own name), style?}, selectionOnly?} (style omitted: every style of the family / keep the closest style); an unavailable replacement family is an error that includes any font folder problems; the type in the opacity masks of the objects in scope (disabled masks too) and in the art of the symbols and patterns in scope changes too (all of the document's, or those the selected objects show through their instances and paints, so every instance of a symbol and every object a pattern paints follows); text that is hidden or locked, in a hidden or locked group or layer (or group of a symbol's, pattern's or mask's art), in the mask of a hidden or locked object, or on a locked artboard keeps its font; when no run changes (text already set in the new font, or none to change), the document and its undo history stay as they are → {runs: the runs changed, skipped?: the text objects left in the font, warning?: text (some text was left in its font, or the style set isn't available: its type is drawn in the family's closest style)}",
+            "{from: {family, style?}, to: {family (any of its names; stored as the font's own family name, a composite font's as its own name), style?}, selectionOnly?} (style omitted: every style of the family / keep the closest style); an unavailable replacement family is an error that includes any font folder problems; the type in the opacity masks of the objects in scope (disabled masks too) and in the art of the symbols and patterns in scope changes too (all of the document's and the art of its graph designs, or those the selected objects show through their instances and paints, so every instance of a symbol and every object a pattern paints follows); text that is hidden or locked, in a hidden or locked group or layer (or group of a symbol's, pattern's, graph design's or mask's art), in the mask of a hidden or locked object, or on a locked artboard keeps its font; when no run changes (text already set in the new font, or none to change), the document and its undo history stay as they are → {runs: the runs changed, skipped?: the text objects left in the font, warning?: text (some text was left in its font, or the style set isn't available: its type is drawn in the family's closest style)}",
             has_doc,
             replace
         ),
@@ -41,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Text by Font",
             [],
             None,
-            "{family, style?, scope?: \"document\" (default) | {artboards: [index, …] (0-based whole numbers)} | {layers: [id, …] (layers or sublayers)}} select the text objects using the font, the instances of the symbols whose art uses it, the text whose inline graphics draw such a symbol, the objects painted with a pattern whose art uses it (by a visible fill or stroke whose opacity is above 0, a stroke wider than 0) and the objects whose opacity mask uses it (in type that is not hidden or locked in that art), that are not hidden or locked, in a hidden or locked group or layer, or on a locked artboard; a pattern swatch that nothing paints, or a layer's mask, selects nothing; with scope, only those on one of the artboards (as All on Active Artboard takes them: their bounds overlap it or their center is on it) or in one of the layers → {count}",
+            "{family, style?, scope?: \"document\" (default) | {artboards: [index, …] (0-based whole numbers)} | {layers: [id, …] (layers or sublayers)}} select the text objects using the font, the instances of the symbols whose art uses it, the text whose inline graphics draw such a symbol, the objects painted with a pattern whose art uses it (by a visible fill or stroke whose opacity is above 0, a stroke wider than 0) and the objects whose opacity mask uses it (in type that is not hidden or locked in that art), that are not hidden or locked, in a hidden or locked group or layer, or on a locked artboard; a pattern swatch that nothing paints, a graph design's art or a layer's mask selects nothing; with scope, only those on one of the artboards (as All on Active Artboard takes them: their bounds overlap it or their center is on it) or in one of the layers → {count}",
             has_doc,
             select_font
         ),
@@ -353,10 +353,11 @@ fn mask_texts<'a>(d: &'a Document, masked: &[(NodeId, bool)]) -> Vec<ArtText<'a>
     out
 }
 
-/// The text objects in the art of `d`'s symbols and patterns (with `only`, of those it names, a
-/// pattern's art read once however many objects it paints), opacity masks in that art included.
-/// The symbol and the pattern being edited are left out: their art is on the editing layer. So are
-/// the variants of dynamic symbols, whose type is their symbol's.
+/// The text objects in the art of `d`'s symbols, patterns and graph designs (with `only`, of the
+/// symbols and patterns it names, a pattern's art read once however many objects it paints, and of
+/// no graph design: the marks a graph draws with one are objects of the graph), opacity masks in
+/// that art included. The symbol and the pattern being edited are left out: their art is on the
+/// editing layer. So are the variants of dynamic symbols, whose type is their symbol's.
 fn resource_texts<'a>(d: &'a Document, only: Option<&Resources>) -> Vec<ArtText<'a>> {
     let mut out = vec![];
     for s in d.listed_symbols().filter(|s| !being_edited(d, &s.name) && only.is_none_or(|o| o.symbols.contains(&s.name))) {
@@ -365,6 +366,11 @@ fn resource_texts<'a>(d: &'a Document, only: Option<&Resources>) -> Vec<ArtText<
     for p in d.patterns.iter().filter(|p| !pattern_being_edited(d, &p.name) && only.is_none_or(|o| o.patterns.contains(&p.name))) {
         for art in &p.art {
             art_texts(art, true, &mut out);
+        }
+    }
+    if only.is_none() {
+        for g in &d.graph_designs {
+            art_texts(&g.art, true, &mut out);
         }
     }
     out
@@ -424,8 +430,8 @@ fn edit_mask_texts(d: &mut Document, masked: &[(NodeId, bool)], wants: &impl Fn(
     }
 }
 
-/// Calls `f` on each text object in the art of `d`'s symbols and patterns (as [`resource_texts`]
-/// finds them) for which `wants(text, open)` holds. Art without such text is left as it is.
+/// Calls `f` on each text object in the art of `d`'s symbols, patterns and graph designs (as
+/// [`resource_texts`] finds them) for which `wants(text, open)` holds. Art without such text is left as it is.
 fn edit_resource_texts(d: &mut Document, only: Option<&Resources>, wants: &impl Fn(&TextObject, bool) -> bool, f: &mut impl FnMut(&mut TextObject)) {
     let symbol = d.symbol_edit.as_ref().map(|e| e.symbol.clone());
     let pattern = d.pattern_edit.as_ref().map(|e| e.pattern.clone());
@@ -449,11 +455,16 @@ fn edit_resource_texts(d: &mut Document, only: Option<&Resources>, wants: &impl 
             }
         }
     }
+    if only.is_none() {
+        for g in d.graph_designs.iter_mut().filter(|g| wanted(&g.art, true, wants)) {
+            edit_art(Arc::make_mut(&mut g.art), true, wants, f);
+        }
+    }
 }
 
 /// Every text object of `d` outside the objects of its layers: in the opacity masks of the
-/// objects on its layers, and in the art of its symbols and patterns (as [`mask_texts`] and
-/// [`resource_texts`] find them, each mask's text open).
+/// objects on its layers, and in the art of its symbols, patterns and graph designs (as
+/// [`mask_texts`] and [`resource_texts`] find them, each mask's text open).
 pub(super) fn art_texts_of(d: &Document) -> Vec<ArtText<'_>> {
     let masked = masked_objects(d);
     let mut out = mask_texts(d, &masked);
@@ -502,28 +513,38 @@ pub(super) fn run_fonts(r: &TextRun) -> Vec<UsedFont> {
     }
 }
 
-/// The fonts (family, style, version) the type in the layers, symbols and patterns of `d` is drawn
-/// in, the type in opacity masks included, a composite font's parts in place of its name
-/// ([`run_fonts`]).
+/// The fonts (family, style, version) the type in the layers, symbols, patterns and graph designs of
+/// `d` is drawn in, the type in opacity masks included, a composite font's parts in place of its
+/// name ([`run_fonts`]).
 pub(super) fn used_fonts(d: &Document) -> BTreeSet<UsedFont> {
-    art_fonts(d, &[])
+    let mut fonts = art_fonts(d, &[]);
+    for g in &d.graph_designs {
+        add_fonts(&g.art, &mut fonts);
+    }
+    fonts
 }
 
 /// The fonts (family, style, version) of the type in the layers, symbols and patterns of `d` and
 /// in `art` (art read from a file, its resources in `d`), the type in opacity masks included. The
-/// pattern being edited is read from the editing layer only.
+/// pattern being edited is read from the editing layer only. Graph designs are left out: the marks
+/// the graphs draw with them are objects of the art.
 pub(super) fn art_fonts(d: &Document, art: &[Node]) -> BTreeSet<UsedFont> {
     let mut fonts = BTreeSet::new();
-    let mut add = |n: &Node| {
+    let patterns = d.patterns.iter().filter(|p| !pattern_being_edited(d, &p.name)).flat_map(|p| p.art.iter().map(|a| &**a));
+    for n in d.layers.iter().map(|l| &**l).chain(d.symbols.iter().map(|s| &*s.art)).chain(patterns).chain(art) {
+        add_fonts(n, &mut fonts);
+    }
+    fonts
+}
+
+/// Adds the fonts of the type of `n` and its descendants, the type in opacity masks included, to
+/// `fonts`.
+fn add_fonts(n: &Node, fonts: &mut BTreeSet<UsedFont>) {
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
         if let NodeKind::Text(t) = &n.kind {
             fonts.extend(t.runs.iter().flat_map(run_fonts));
         }
-    };
-    let patterns = d.patterns.iter().filter(|p| !pattern_being_edited(d, &p.name)).flat_map(|p| p.art.iter().map(|a| &**a));
-    for n in d.layers.iter().map(|l| &**l).chain(d.symbols.iter().map(|s| &*s.art)).chain(patterns).chain(art) {
-        vectorcraft_doc::swatches::walk_with_masks(n, &mut add);
-    }
-    fonts
+    });
 }
 
 /// The type of `d` that prints on pages showing `areas` (document space): the fonts (family, style,
@@ -1712,8 +1733,8 @@ impl Session {
 
 /// What Replace Font looks at: the text objects in scope that the Selection tool can reach and
 /// those it can't, the objects with an opacity mask (each with whether it can reach them), and the
-/// symbols and patterns whose art is in scope (`None`: all of the document's) with those shown
-/// only by hidden or locked objects of the selection.
+/// symbols and patterns whose art is in scope (`None`: all of the document's, and its graph
+/// designs) with those shown only by hidden or locked objects of the selection.
 struct ReplaceScope {
     ids: Vec<NodeId>,
     other: Vec<NodeId>,
@@ -1741,7 +1762,7 @@ impl ReplaceScope {
         Ok(Self { ids, other, masked, resources, closed })
     }
 
-    /// The text objects in the art of opacity masks, symbols and patterns in scope.
+    /// The text objects in the art of opacity masks, symbols, patterns and graph designs in scope.
     fn art<'a>(&self, d: &'a Document) -> Vec<ArtText<'a>> {
         let mut texts = mask_texts(d, &self.masked);
         texts.extend(resource_texts(d, self.resources.as_ref()));
@@ -1766,7 +1787,7 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
     let d = &s.doc()?.doc;
     let db = vectorcraft_text::FontDb::global();
     // The type in the art of the opacity masks of the objects in scope, and of the symbols and
-    // patterns in scope: all of them, or those the selection shows.
+    // patterns in scope: all of them and the graph designs, or those the selection shows.
     let resources = if selected.is_some() { Some(selected_art(s, selected)?.0) } else { None };
     let mut texts: Vec<&TextObject> = ids.iter().filter_map(|id| text(d, *id)).collect();
     let masked: Vec<(NodeId, bool)> = masked.into_iter().map(|id| (id, true)).collect();
@@ -1896,8 +1917,8 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     // Only text the Selection tool can reach changes: not hidden or locked, in a hidden or locked
     // group or layer, or on a locked artboard. The text left in the font is counted. The type in
     // the opacity masks of the objects in scope, and in the art of the symbols and patterns in
-    // scope (all of them, or those the selection shows), changes too, unless it, a group around it
-    // in the art or the object whose mask holds it is hidden or locked.
+    // scope (all of them and the graph designs, or those the selection shows), changes too, unless
+    // it, a group around it in the art or the object whose mask holds it is hidden or locked.
     let selection_only = bool_or(p, "selectionOnly", false);
     let uses = |t: &TextObject| t.runs.iter().any(|r| matches(&r.style));
     // Whether a run of `t` changes.
@@ -3216,6 +3237,114 @@ mod tests {
         assert_eq!(families, ["Inter", "Source Serif 4"], "the pattern's stored art is left out while it is edited");
         s.execute("object.pattern.done", &json!({})).unwrap();
         assert_eq!(pattern_families(&s, "Dots"), ["Inter"]);
+    }
+
+    /// The font families of the first runs of the text in the art of the document's graph designs.
+    fn design_families(s: &Session) -> Vec<String> {
+        let mut out = vec![];
+        for g in &s.doc().unwrap().doc.graph_designs {
+            art_texts(&g.art, true, &mut out);
+        }
+        out.iter().map(|(_, t, _)| t.runs[0].style.font_family.clone()).collect()
+    }
+
+    /// A graph design named "Tag" with no object of it left on the layers: a rectangle with two texts
+    /// in the missing font "Design Only Family", the second one hidden.
+    fn tag_design(s: &mut Session) {
+        let mut ids = vec![s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].clone()];
+        for y in [20, 40] {
+            let p = json!({"x": 5, "y": y, "text": "Tag", "font": "Design Only Family"});
+            ids.push(s.execute("text.create", &p).unwrap()["id"].clone());
+        }
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("graph.design", &json!({"new": "Tag"})).unwrap();
+        s.execute("edit.clear", &json!({})).unwrap();
+        s.edit("Hide", |d, _| {
+            let art = Arc::make_mut(&mut d.graph_designs[0].art);
+            Arc::make_mut(&mut art.children_mut().unwrap()[2]).visible = false;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A font used only in a graph design is a missing font, a font of the document and one of
+    /// Document Info's fonts. Find selects nothing for it, and a Change with nothing selected leaves
+    /// the design as it is. Change All changes its open type and counts its hidden type as skipped.
+    #[test]
+    fn find_font_reaches_the_type_in_graph_designs() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        tag_design(&mut s);
+        let missing = |s: &mut Session| -> Vec<(String, String)> {
+            let r = s.execute("text.missingFonts", &json!({})).unwrap();
+            let name = |v: &Value| v.as_str().unwrap().to_string();
+            r["fonts"].as_array().unwrap().iter().map(|f| (name(&f["family"]), name(&f["status"]))).collect()
+        };
+        let lost = [("Design Only Family".to_string(), "missing".to_string())];
+        assert_eq!(missing(&mut s), lost);
+        // Package reads the fonts of a placed file with `art_fonts`: its designs draw nothing there.
+        assert!(art_fonts(&s.doc().unwrap().doc, &[]).is_empty());
+        assert_eq!(font_rows(&mut s, json!({})), [("Design Only Family".to_string(), 2, 2)]);
+        let info = s.execute("document.info", &json!({"category": "fonts"})).unwrap();
+        assert_eq!(info["fontUses"], json!([{"font": "Design Only Family Regular", "type": "unknown", "uses": 2}]));
+        assert_eq!(s.execute("select.font", &json!({"family": "Design Only Family"})).unwrap()["count"], 0);
+        assert!(font_rows(&mut s, json!({"selectionOnly": true})).is_empty());
+
+        let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+        let before = steps(&s);
+        let change =
+            |selection_only: bool| json!({"from": {"family": "Design Only Family"}, "to": {"family": "Inter"}, "selectionOnly": selection_only});
+        assert_eq!(s.execute("text.replaceFont", &change(true)).unwrap(), json!({"runs": 0}));
+        assert_eq!(steps(&s), before);
+        let r = s.execute("text.replaceFont", &change(false)).unwrap();
+        assert_eq!(r, json!({"runs": 1, "skipped": 1, "warning": REPLACE_SKIPPED}));
+        assert_eq!(steps(&s), before + 1);
+        assert_eq!(design_families(&s), ["Inter", "Design Only Family"]);
+        // Only the hidden type is left, so a second Change All changes nothing.
+        assert_eq!(s.execute("text.replaceFont", &change(false)).unwrap()["runs"], 0);
+        assert_eq!(steps(&s), before + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(design_families(&s), ["Design Only Family", "Design Only Family"]);
+
+        // Replace Missing Fonts takes hidden type too.
+        assert_eq!(s.execute("addon.cleanup.replaceFonts", &json!({"font": "Inter"})).unwrap()["runs"], 2);
+        assert_eq!(design_families(&s), ["Inter", "Inter"]);
+        assert!(missing(&mut s).is_empty());
+    }
+
+    /// After Change All, a graph drawn again with a design keeps the new font. A Change of the
+    /// selected graph changes the marks it drew and leaves the design in its font.
+    #[test]
+    fn a_graph_drawn_again_after_change_all_keeps_the_new_font_of_its_design() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        tag_design(&mut s);
+        let p = json!({"type": "column", "x": 100, "y": 100, "width": 200, "height": 200, "series": ["A"], "rows": [[3], [5]]});
+        let id = s.execute("graph.create", &p).unwrap()["id"].clone();
+        s.execute("graph.column", &json!({"id": id, "design": "Tag", "columnType": "uniform"})).unwrap();
+        // The families of the open type in the graph's marks, without the graph's own labels.
+        let marks = |s: &Session| {
+            let mut texts = vec![];
+            art_texts(s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap(), true, &mut texts);
+            let tags = texts.into_iter().filter(|(_, t, open)| *open && t.plain_text() == "Tag");
+            tags.map(|(_, t, _)| t.runs[0].style.font_family.clone()).collect::<BTreeSet<_>>()
+        };
+        let only = |family: &str| BTreeSet::from([family.to_string()]);
+        assert_eq!(marks(&s), only("Design Only Family"), "the graph draws the design's type");
+        let change =
+            |selection_only: bool| json!({"from": {"family": "Design Only Family"}, "to": {"family": "Inter"}, "selectionOnly": selection_only});
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("text.replaceFont", &change(true)).unwrap();
+        assert_eq!(marks(&s), only("Inter"));
+        assert_eq!(design_families(&s)[0], "Design Only Family");
+        s.execute("edit.undo", &json!({})).unwrap();
+
+        s.execute("text.replaceFont", &change(false)).unwrap();
+        assert_eq!(marks(&s), only("Inter"));
+        assert_eq!(design_families(&s)[0], "Inter");
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("graph.setType", &json!({"id": id, "columnWidth": 40})).unwrap();
+        assert_eq!(marks(&s), only("Inter"), "drawn again from the design");
     }
 
     /// A pattern whose art holds a symbol instance, painting objects inside and outside a symbol:

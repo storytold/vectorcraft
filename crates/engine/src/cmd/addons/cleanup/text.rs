@@ -109,7 +109,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Missing Fonts…",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{font?: family (default: the default type font, Source Sans 3; any of its names)} set every character of the document's type (the type in its opacity masks and in the art of its symbols and patterns included, hidden or locked type and disabled masks too) whose font family is unavailable or whose retained PostScript name differs from the displayed face in `font`, in the style it has closest to the one each had, as one undo step; an unavailable replacement font is an error that includes any font folder problems → {runs (style runs changed), font}",
+            "{font?: family (default: the default type font, Source Sans 3; any of its names)} set every character of the document's type (the type in its opacity masks and in the art of its symbols, patterns and graph designs included, hidden or locked type and disabled masks too) whose font family is unavailable or whose retained PostScript name differs from the displayed face in `font`, in the style it has closest to the one each had, as one undo step; an unavailable replacement font is an error that includes any font folder problems → {runs (style runs changed), font}",
             has_doc,
             replace_fonts
         ),
@@ -1106,8 +1106,8 @@ fn replace_fonts(s: &mut Session, p: &Value) -> Result<Value> {
             }
         });
     }
-    // The type in opacity masks and in the art of symbols and patterns too, hidden or locked type
-    // included, which exports name when its font is missing.
+    // The type in opacity masks and in the art of symbols, patterns and graph designs too, hidden or
+    // locked type included, which exports name when its font is missing.
     if ids.is_empty() && !art_texts_of(d).into_iter().any(|(_, t, _)| lacks(t)) {
         return Err(EngineError::Other("No fonts are missing".into()));
     }
