@@ -6323,9 +6323,9 @@ through `$`:
   `textSelection`, `remove()`, `changeCaseTo`, `duplicate` and `move`; its character and paragraph attributes and the
   other members are not available yet. `changeCaseTo` and `move` throw
   `Cannot edit` in the same way when a frame that holds some of the range's text is hidden or locked, and `duplicate`
-  and `move` when the frame that takes the text is: the one with the character before the place, or the first frame at
-  the start of the story. `add` and `addBefore` on its `characters`, `words` and
-  `paragraphs` insert text as on a frame's; `relativeObject` is then a text range of the story, or a frame of it or
+  and `move` when the frame that takes the text is: the one with the character before the place, the next one with text
+  when a paragraph break ends that frame there, or the first frame at the start of the story. `add` and `addBefore` on
+  its `characters`, `words` and `paragraphs` insert text as on a frame's; `relativeObject` is then a text range of the story, or a frame of it or
   text of that frame. Text added where one frame's text ends and the next one's starts goes into the first of the two,
   or into the second after a paragraph break, and takes the character attributes of the character before it. When
   the break ends the story's text and its frame is hidden or locked, text goes into the empty frame that follows if
