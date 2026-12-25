@@ -5,9 +5,10 @@
 
 use craft_geom::bez::{CORNER_COS, has_length, kink, segments, subpaths, tangent, unit};
 use craft_geom::hit::fill_contains;
-use craft_geom::kurbo::{Line, ParamCurveArclen, ParamCurveExtrema, ParamCurveNearest};
+use craft_geom::kurbo::{Line, ParamCurveExtrema, ParamCurveNearest};
 use craft_geom::{BezPath, FillRule, ParamCurve, PathSeg, Point, Rect, Shape, Vec2};
 
+use crate::segment_length::{segment_length, segment_param};
 use crate::{Appearance, ArrowAlign, Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
 
 /// Arc-length accuracy for placing a point along a profile (document points).
@@ -117,7 +118,7 @@ fn profile_at(
 ) -> (f64, f64) {
     let n = segs.len();
     let before = lens[..i].iter().sum::<f64>();
-    let mut w = sample_profile(st, profile, closed, (before + segs[i].subsegment(0.0..t).arclen(ARCLEN_ACCURACY)) / total);
+    let mut w = sample_profile(st, profile, closed, (before + segment_length(&segs[i].subsegment(0.0..t), ARCLEN_ACCURACY)) / total);
     let corner = |a: usize, b: usize| (closed || a < b) && kink(&segs[a], &segs[b]);
     let starts = n > 1 && corner((i + n - 1) % n, i);
     let ends = n > 1 && corner(i, (i + 1) % n);
@@ -460,7 +461,7 @@ impl StrokeLayer {
                 } else {
                     self.profile.as_ref().map_or(1.0, |pr| {
                         let (lens, total) = lengths.get_or_insert_with(|| {
-                            let lens: Vec<f64> = segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).collect();
+                            let lens: Vec<f64> = segs.iter().map(|s| segment_length(s, ARCLEN_ACCURACY)).collect();
                             let total = lens.iter().sum::<f64>().max(1e-12);
                             (lens, total)
                         });
@@ -710,7 +711,7 @@ impl StrokeLayer {
                         continue;
                     }
                     let local = (frac * total - prefix[i]).clamp(0.0, lens[i]);
-                    let u = if lens[i] <= 1e-12 { 0.0 } else { seg.inv_arclen(local, ARCLEN_ACCURACY).clamp(0.0, 1.0) };
+                    let u = if lens[i] <= 1e-12 { 0.0 } else { segment_param(&seg, lens[i], local, ARCLEN_ACCURACY) };
                     let at = seg.eval(u);
                     if !seg_bb.contains(at) {
                         continue;
@@ -1178,7 +1179,7 @@ struct SubpathArcLen {
 
 impl SubpathArcLen {
     fn new(segs: &[PathSeg]) -> Self {
-        let lens: Vec<f64> = segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).collect();
+        let lens: Vec<f64> = segs.iter().map(|s| segment_length(s, ARCLEN_ACCURACY)).collect();
         let mut prefix = Vec::with_capacity(lens.len() + 1);
         prefix.push(0.0);
         for &len in &lens {
@@ -1193,7 +1194,7 @@ impl SubpathArcLen {
 fn profile_at_prefix(st: &StrokeLayer, profile: &WidthProfile, segs: &[PathSeg], al: &SubpathArcLen, closed: bool, i: usize, t: f64) -> (f64, f64) {
     let n = segs.len();
     let before = al.prefix[i];
-    let mut w = sample_profile(st, profile, closed, (before + segs[i].subsegment(0.0..t).arclen(ARCLEN_ACCURACY)) / al.total);
+    let mut w = sample_profile(st, profile, closed, (before + segment_length(&segs[i].subsegment(0.0..t), ARCLEN_ACCURACY)) / al.total);
     let corner = |a: usize, b: usize| (closed || a < b) && kink(&segs[a], &segs[b]);
     let starts = n > 1 && corner((i + n - 1) % n, i);
     let ends = n > 1 && corner(i, (i + 1) % n);

@@ -86,6 +86,14 @@ pub fn transformed_angle(angle: f64, a: Affine) -> f64 {
     if !len.is_finite() || len <= 1e-12 {
         return angle;
     }
+    // A scale that leaves the x axis far shorter than the y axis can turn it by a rounding error alone.
+    // In a real turn the y axis leaves its line as well, at right angles to the x axis.
+    let w = Vec2::new(m2 * c - m0 * s, m3 * c - m1 * s);
+    let rounding = 4.0 * f64::EPSILON * (m0.abs() + m1.abs() + m2.abs() + m3.abs());
+    let turned = (w.x * c + w.y * s).abs() > rounding && v.dot(w).abs() <= 1e-9 * len * w.hypot();
+    if !turned && (v.x * s - v.y * c).abs() <= rounding && (v.x * c + v.y * s > 0.0 || a.determinant() < 0.0) {
+        return angle;
+    }
     let mut out = normalize_deg(-v.y.atan2(v.x).to_degrees());
     let dist = |x: f64| normalize_deg(x - angle).abs();
     if a.determinant() < 0.0 {
@@ -566,6 +574,25 @@ mod tests {
         // A flip along the object's own axis keeps the box too.
         let b = OrientedBox { angle: 135.0, rect: Rect::ZERO };
         assert_eq!(transformed_angle(135.0, b.conjugate(Affine::scale_non_uniform(-1.0, 1.0))), 135.0);
+        // So does a scale that leaves the x axis so short that rounding turns it.
+        let b = OrientedBox { angle: 30.0, rect: Rect::ZERO };
+        for x in [1e-7, -1e-7] {
+            assert_eq!(transformed_angle(30.0, b.conjugate(Affine::scale_non_uniform(x, 2e6))), 30.0, "{x}");
+        }
+        // So does one along the page's axes for a box at a quarter turn, whose sine or cosine is not exactly 0.
+        for (angle, x, y) in [(90.0, 2e6, 1e-7), (-90.0, 2e6, 1e-7), (180.0, 1e-7, 2e6)] {
+            assert_eq!(transformed_angle(angle, Affine::scale_non_uniform(x, y)), angle, "{angle}°");
+        }
+        // So does one worked out through a turned placement, which leaves rounding errors as large as the long side's.
+        let placement = OrientedBox { angle: 20.0, rect: Rect::ZERO };
+        let drawn = placement.conjugate(Affine::scale_non_uniform(1e-7, 2e6));
+        assert_eq!(transformed_angle(0.0, rot(20.0).inverse() * drawn * rot(20.0)), 0.0);
+        // So does one that also slants the y axis along the x axis.
+        assert_eq!(transformed_angle(30.0, b.conjugate(Affine::new([1e-7, 0.0, 1e6, 2e6, 0.0, 0.0]))), 30.0);
+        // A real turn of an axis that short still turns the box.
+        assert!((transformed_angle(0.0, rot(20.0) * Affine::scale_non_uniform(1e-7, 1.0)) - 20.0).abs() < 1e-6);
+        // So does a small one, however long the y axis is.
+        assert!((transformed_angle(0.0, rot(0.1) * Affine::scale_non_uniform(1e-7, 2e6)) - 0.1).abs() < 1e-6);
     }
 
     #[test]

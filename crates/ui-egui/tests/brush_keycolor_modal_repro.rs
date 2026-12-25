@@ -168,6 +168,7 @@ fn key_color_release_samples_once_without_lending_or_sending_up_to_paintbrush() 
     let before = document_defaults(&app);
     let modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
     sample_press(&mut app, &ctx, at, modifiers);
+    assert!(!app.session.tool_holds_press(), "the press was the pick's: nothing waits for its release");
     frame(&mut app, &ctx, vec![Event::PointerMoved(at + vec2(2.0, 0.0))]).textures_delta.clear();
     frame(&mut app, &ctx, vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers }]).textures_delta.clear();
     settle(&mut app, &ctx);

@@ -36,10 +36,14 @@ pub mod addons;
 /// the ArtCraft Launcher's switch (desktop).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
+/// Apple events from other programs, for the macOS app (AppleScript).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod apple_events;
 pub mod autosave;
 pub mod background;
 mod brand;
 pub mod canvas;
+mod caught;
 pub mod chrome;
 pub mod community;
 pub mod control;
@@ -59,6 +63,7 @@ pub mod find_font;
 /// Downloads into the Craft apps' shared font store (desktop: the web has no store).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod font_downloads;
+pub mod font_library;
 pub mod font_menu;
 mod font_studio;
 mod frame_rate;
@@ -180,10 +185,12 @@ pub struct VectorcraftApp {
     pub perf: Perf,
     /// The parts of the main window's last finished frame, which `ui.inspect` reports.
     pub(crate) spans: caches::FrameSpans,
+    /// The panics caught while the window drew, and the parts of it that stopped for them.
+    pub(crate) caught: caught::Caught,
     /// Docking state that lives for the session only.
     pub(crate) dock_rt: panel_docking::Runtime,
-    /// macOS: the room the app bar keeps at its left for the window buttons over it, in points
-    /// (0 where the OS draws no buttons over the app bar).
+    /// macOS: the room the app bar keeps for the window buttons the host centered on it, in the
+    /// interface's points (0 where the host centers none, and the title bar keeps its own room).
     pub titlebar_inset: f32,
     /// Last applied effect (Effect → Apply Last Effect).
     pub last_effect: Option<(String, serde_json::Value)>,
@@ -213,6 +220,8 @@ pub struct VectorcraftApp {
     pub(crate) held_before: control::Hiding,
     /// The confirms whose replies wait for the app's answer to a dialog's held OK.
     pub(crate) held_confirms: Vec<control::HeldConfirm>,
+    /// What the control requests left to the dialog pumps ([`Self::with_dialog_origin`]).
+    dialog_work: app::DialogWork,
     /// Where a control-channel Rotate View drag began, kept between its requests.
     pub(crate) control_rotate_press: Option<control::RotateViewPress>,
     /// The `ui.pointer` replies that wait for the edit their gesture started on another thread.
@@ -299,6 +308,11 @@ pub struct VectorcraftApp {
     /// The font list and the font download running ([`font_downloads`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) font_downloads: font_downloads::Runtime,
+    /// The Fonts panel's browser while it is open ([`panels::fonts`]). The web has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fonts_panel: panels::fonts::Runtime,
+    /// The user's font library, whose marks the font menu filters by ([`font_library`]). The web has none.
+    pub(crate) font_library: font_library::Runtime,
     /// The Retype panel's fonts to download that look like the selection ([`panels::retype::similar`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) similar_fonts: panels::retype::similar::Similar,
@@ -334,6 +348,8 @@ pub struct VectorcraftApp {
     /// The undo step each value gesture in progress edits under: a scrub or a slider drag is one
     /// step however many values it sets.
     pub(crate) edit_scopes: HashMap<GestureId, edits::OpenScope>,
+    /// What the latest gesture in progress of a corner field has set on its corners.
+    pub(crate) corner_edit: Option<panels::CornerEdit>,
     /// The engine interaction each preview gesture in progress opened with its first preview.
     pub(crate) edit_previews: HashMap<GestureId, edits::OpenPreview>,
     /// The next command on the text the Type tool edits is the preview of a field's gesture
@@ -419,6 +435,9 @@ pub struct VectorcraftApp {
     /// ArtCraft Launcher's switch may let agents in ([`Self::with_agents`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) agents: Option<Box<agents::Agents>>,
+    /// The Apple events other programs sent and those not answered yet ([`Self::with_apple_events`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) apple_events: apple_events::AppleEvents,
     /// The plug-in install the approval dialog asks about, kept out of the dialog's fields, which
     /// `ui.dialog.set` writes.
     pub(crate) pending_plugin_install: Option<dialogs::plugin::PendingInstall>,

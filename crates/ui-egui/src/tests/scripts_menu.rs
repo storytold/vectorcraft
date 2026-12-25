@@ -200,6 +200,7 @@ fn a_listed_script_reads_its_included_files_and_runs_files_beside_it() {
 }
 
 #[test]
+// test-lint: allow census each note the menu shows must be among the strings to translate, beside the labels checked here
 fn script_and_folder_names_are_shown_as_they_are_in_every_language() {
     let dir = folder("language");
     let mut app = app(&dir);

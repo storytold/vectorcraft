@@ -24,6 +24,8 @@ pub(super) struct Found {
     pub(super) files: files::Files,
     /// Ids of the shapes whose strokes don't scale ([`vector_effect`]).
     pub(super) non_scaling: HashSet<String>,
+    /// Ids of those that can't always keep such a stroke, with an empty one for their copies.
+    pub(super) non_scaling_lost: HashSet<String>,
     /// The `data-*` attributes of elements, by id ([`user_data`]).
     pub(super) data: HashMap<String, Extras>,
     /// The event attributes of elements, by id ([`user_events`]).
@@ -37,6 +39,8 @@ pub(super) struct Found {
     /// Ids of the `<circle>` and `<ellipse>` elements, which come back as the ellipse VectorCraft
     /// draws ([`drawn_ellipse`](super::convert::drawn_ellipse)).
     pub(super) ellipses: HashSet<String>,
+    /// Ids of the open paths our export marked as unpainted ([`UNPAINTED`](crate::export::UNPAINTED)).
+    pub(super) unpainted: HashSet<String>,
     /// Ids of the clip paths of the groups our export marked as not isolated ([`mixing`]).
     pub(super) mixing: HashSet<String>,
     /// The text importer reads styles from this SVG before tracking IDs are added.
@@ -285,6 +289,11 @@ pub(super) fn prepass<'s>(
             found.ellipses.insert(edits.id(svg, e));
         }
     }
+    if markers.contains(crate::export::UNPAINTED) {
+        for e in elements().filter(|e| e.has_attribute(crate::export::UNPAINTED)) {
+            found.unpainted.insert(edits.id(svg, e));
+        }
+    }
     if markers.contains("script") {
         found.scripts = linked_scripts(xml, &mut found.warnings);
     }
@@ -314,7 +323,7 @@ pub(super) fn prepass<'s>(
             hidden_objects(svg, xml, &css, &mut edits, &mut found.hidden);
         }
         if non_scaling {
-            vector_effect::find(svg, xml, &css, &mut edits, &mut found.non_scaling, &mut found.warnings);
+            vector_effect::find(svg, xml, &css, &mut edits, &mut found);
         }
     }
     found.files = files::Files::read(svg, xml, opts, &mut edits, &mut found.warnings);
