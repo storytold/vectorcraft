@@ -806,7 +806,7 @@ fn arrange_overlap(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
     use std::sync::Arc;
 
     use craft_geom::{Point, Rect, shapes};
@@ -844,7 +844,7 @@ mod tests {
             if members == 1 {
                 settle_members(&mut d, &[], &[id]).unwrap();
             } else {
-                assert_eq!(expand_intertwines(&mut d, &[id]).unwrap(), 1);
+                assert_eq!(expand_intertwines(&mut d, &[id], &HashSet::new(), &mut 100).unwrap(), 1);
             }
             let made = d.node(id).unwrap();
             assert!(matches!(made.kind, NodeKind::Group { clip: false, .. }), "{members}");
