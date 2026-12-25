@@ -358,12 +358,13 @@ impl Headless {
             tk = None;
         }
         // An active text edit keeps Backspace and Delete after the pointer has been released.
-        // A busy tool and a tool that claims a specific key also take it before commands. A tool claims `[` and `]`
-        // without Cmd, Ctrl or Alt; with one held they are shortcuts (Cmd+] is Bring Forward), as in the desktop app.
+        // A busy tool and a tool that claims a specific key with these modifiers also take it before commands. A tool
+        // claims `[` and `]` without Cmd, Ctrl or Alt; with one held they are shortcuts (Cmd+] is Bring Forward), as in
+        // the desktop app.
         let bracket_chord = matches!(tk, Some(ToolKey::BracketLeft | ToolKey::BracketRight)) && (mods.cmd || mods.ctrl || mods.alt);
         if let Some(k) = tk
             && (self.session.tool_busy()
-                || !bracket_chord && self.session.tool_claims_key(k, self.view)
+                || !bracket_chord && self.session.tool_claims_key_with(k, mods, self.view)
                 || matches!(k, ToolKey::Backspace | ToolKey::Delete) && self.session.tool_wants_text())
         {
             let mut out = vec![];
