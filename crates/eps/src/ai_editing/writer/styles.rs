@@ -2008,8 +2008,9 @@ impl Writer<'_> {
             let reads = placed && (!warped || self.path_reads(n, orig));
             // Its check is taken before the definitions it needs, and the objects with a Warp in its
             // opacity mask, take theirs.
-            let check = usize::from(reads && compared_path(orig));
-            self.checks_left = self.checks_left.saturating_sub(check);
+            // With none left it takes none, and gives none back.
+            let check = usize::from(reads && compared_path(orig)).min(self.checks_left);
+            self.checks_left -= check;
             let spent = self.warped_type.as_mut().filter(|_| check > 0).and_then(|save| save.path_written());
             let (mark, warned) = (self.style_mark(), self.warnings.len());
             let name = if reads { self.object_style(n, orig) } else { None };

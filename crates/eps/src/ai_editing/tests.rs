@@ -21069,6 +21069,21 @@ fn a_warped_path_takes_the_last_check_before_a_symbol_in_its_mask_does() {
     assert!(matches!(path.kind, NodeKind::Path { .. }) && warps_in(path) == 1, "{notes:?}");
 }
 
+/// A path with a Feather on its fill, which no style of its own holds, takes no check when none is
+/// left, and gives none back: an image with a Warp after it is written as its drawn look.
+#[test]
+fn a_path_no_style_holds_adds_no_check() {
+    let mut doc = document_with_checks_left(0);
+    let feathered = with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), fx("stylize.feather", serde_json::json!({"radius": 2.0})));
+    let mut n = painted(&mut doc, shapes::rectangle(Rect::new(40.0, 30.0, 110.0, 70.0)), vec![feathered]);
+    n.appearance.effects = vec![drop_shadow()];
+    put(&mut doc, n);
+    let photo = arched_photo(&mut doc);
+    put(&mut doc, photo);
+    let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+    assert!(warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{warnings:?}");
+}
+
 /// Art taken out at the object limit gives the reader's checks its warped images took back: the
 /// image in the mask of a cut styled group's member keeps its Warp, and so does an image after a mask
 /// that is left out, without the warning that was about the mask's art. The checks of a pattern
