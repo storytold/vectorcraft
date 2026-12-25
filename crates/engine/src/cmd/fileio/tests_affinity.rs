@@ -124,6 +124,22 @@ fn placing_a_preview_is_rejected_even_when_renamed_or_queued() {
     assert_eq!(s.doc().unwrap().doc, original);
 }
 
+/// Batch's Place Object in Same Document refuses the file as File › Place does.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_batch_does_not_place_a_preview_in_the_open_document() {
+    let dir = vectorcraft_testkit::TempDir::new("batch-place-preview");
+    std::fs::write(dir.join("test.af"), file(&png())).unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width":100,"height":100})).unwrap();
+    let original = s.doc().unwrap().doc.clone();
+    let p = json!({"folder": dir.to_string_lossy(), "placeInSameDocument": true, "commands": [{"command": "object.unlockAll"}]});
+    let r = s.execute("action.batch", &p).unwrap();
+    assert!(r["processed"][0]["error"].as_str().unwrap().contains("embedded preview"), "{r}");
+    assert_eq!(s.documents().len(), 1);
+    assert_eq!(s.doc().unwrap().doc, original);
+}
+
 #[test]
 fn templates_and_libraries_cannot_silently_extract_preview_content() {
     let mut s = Session::new();
