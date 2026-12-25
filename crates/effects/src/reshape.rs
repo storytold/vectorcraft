@@ -6682,7 +6682,10 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
         AppearanceItem::Stroke(s) => Some(s),
         AppearanceItem::Fill(_) => None,
     };
-    let copied = crate::offset::offsets(item.effects().get(at.j + 1..).unwrap_or_default()) && crate::geometry_makes_copies(std::slice::from_ref(e));
+    // With an Offset Path on a group around it, the effect below unites the copies itself.
+    let copied = !crate::raster::LaterGroups::offsets()
+        && crate::offset::offsets(item.effects().get(at.j + 1..).unwrap_or_default())
+        && crate::geometry_makes_copies(std::slice::from_ref(e));
     let outline = copied.then(|| crate::offset::to_copy(path.clone(), rule));
     let source = outline.as_ref().unwrap_or(&path);
     let ctx =

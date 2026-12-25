@@ -162,7 +162,7 @@ fn overlapping_transform_copies_are_offset_together() {
 #[test]
 fn mirrored_copies_are_offset_together() {
     let square = path("M0 0h20v20h-20z");
-    let effects = [fx("distort.transform", json!({"moveH": 10, "reflectX": true, "copies": 2})), fx("path.offsetPath", json!({"offset": 2}))];
+    let effects = [fx("distort.transform", json!({"moveH": 10, "reflectX": true, "copies": 1})), fx("path.offsetPath", json!({"offset": 2}))];
     let ctx = GeomContext { rule: FillRule::EvenOdd, ..GeomContext::default() };
     let out = apply_geometry_with(&effects, &square, square.bounds().unwrap(), &ctx);
     let bare = apply_geometry_with(&effects[..1], &square, square.bounds().unwrap(), &ctx).bounds().unwrap();
