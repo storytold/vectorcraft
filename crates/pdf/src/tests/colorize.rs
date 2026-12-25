@@ -211,6 +211,7 @@ fn colorized_images_export_to_pdf_a_in_process_colors() {
                     .unwrap_or_else(|e| panic!("{case}: {e}"));
                 let text = String::from_utf8_lossy(&out.bytes);
                 assert!(text.contains("pdfaid") && !text.contains("/DeviceN") && !text.contains("/FunctionType 4"), "{case}");
+                assert!(!text.contains("/OP true"), "{case}: no overprint in the graphics state");
                 match lost {
                     Some(lost) => assert!(out.warnings.iter().any(|w| w.contains(lost) && w.contains("PDF/A")), "{case}: {:?}", out.warnings),
                     None => assert!(!out.warnings.iter().any(|w| w.contains("PDF/A")), "{case}: {:?}", out.warnings),
