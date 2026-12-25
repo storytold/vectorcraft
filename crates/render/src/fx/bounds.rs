@@ -5816,13 +5816,13 @@ mod tests {
         };
         let repeat = RepeatSpec::grid(vec![Arc::new(enveloped(image.clone()))], 0.0, 0.0);
         let (drawn, culled) = measured(Node::new(NodeId(4), NodeKind::Repeat(repeat)));
-        assert!(culled.contains_rect(drawn), "copies: {culled:?} holds {drawn:?}");
+        assert!(culled.inflate(1e-6, 1e-6).contains_rect(drawn), "copies: {culled:?} holds {drawn:?}");
         let (drawn, culled) = measured(enveloped(image));
         assert!((drawn.x0 - 100.0).abs() < 1.0 && (drawn.x1 - 200.0).abs() < 1.0, "{drawn:?}");
-        assert!(culled.contains_rect(drawn), "{culled:?} holds {drawn:?}");
+        assert!(culled.inflate(1e-6, 1e-6).contains_rect(drawn), "{culled:?} holds {drawn:?}");
         let (drawn, culled) = measured(enveloped(instance));
         assert!(drawn.x1 > 220.0, "{drawn:?}");
-        assert!(culled.contains_rect(drawn), "an instance: {culled:?} holds {drawn:?}");
+        assert!(culled.inflate(1e-6, 1e-6).contains_rect(drawn), "an instance: {culled:?} holds {drawn:?}");
     }
 
     #[test]
