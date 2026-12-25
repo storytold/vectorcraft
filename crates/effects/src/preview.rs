@@ -68,11 +68,12 @@ use crate::raster::drawn_rasterize;
 use crate::reshape::{geometry_effects, leaf_geometry};
 use crate::stroke;
 use crate::{
-    GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_carrying, apply_geometry_with, copies_carry_raster,
-    crop_marks_art, evaluate_container, expanded_live_group, expanded_live_group_charged, has_adjustment, has_container_appearance,
-    has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry, has_pathfinder, has_revolve, has_solid,
-    has_transform_art, is_pathfinder, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints, placed_image_group,
-    raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, stage_maps, staged_effects, without_clipped_raster,
+    GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_carrying, apply_geometry_with, art_stage_maps,
+    copies_carry_raster, crop_marks_art, evaluate_container, expanded_live_group, expanded_live_group_charged, has_adjustment,
+    has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry, has_pathfinder,
+    has_revolve, has_solid, has_transform_art, is_pathfinder, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints,
+    placed_image_group, raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, stage_maps, staged_effects,
+    without_clipped_raster,
 };
 
 /// Most symbol instances in one object whose art [`Drawn`] measures with geometry or 3D effects
@@ -1084,9 +1085,9 @@ impl InstanceCount {
     const FULL: Self = Self { left: MAX_INSTANCES, paid: 0, counted: 0 };
 }
 
-/// A path whose Rasterize image Transform effects place ([`Drawn::raster_stage`]).
+/// An object whose Rasterize image Transform effects place ([`Drawn::raster_stage`]).
 struct RasterStage {
-    /// The path without those Transform effects: what the image is made of.
+    /// The object without those Transform effects: what the image is made of.
     node: Arc<Node>,
     /// The places of the image.
     maps: Vec<Affine>,
@@ -1516,9 +1517,17 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return self.paint_solids(n, &solids, a, whole);
         }
         // Raster effects after the Transform effects that place a Rasterize image paint around it.
-        if leaf && let Some(group) = self.placed_group(n) {
+        let art = matches!(n.kind, NodeKind::Text(_) | NodeKind::Image(_));
+        if (leaf || art)
+            && let Some(group) = self.placed_group(n)
+        {
             let measure = |c: &Node| self.bounds_in(c, a);
             return self.placing(&group, || self.paint(&group, a, &mut || measure(&group), &measure, true));
+        }
+        // The image is of the art before those Transform effects, which make no copies of the fills and
+        // strokes of an image.
+        if art && let Some(placed) = self.staged_paint(n, a) {
+            return Painted { bounds: placed, raster: true };
         }
         // A path without paint of its own has only what an effect such as a Rasterize on white paints.
         if leaf && !n.appearance.items.iter().any(paints) && !needs_extent(&raster_effects_of(&n.appearance.effects, n.id.0)) {
@@ -2345,7 +2354,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         crate::clip_outline(art.as_deref().unwrap_or(n)).map(|(g, _)| g)
     }
 
-    /// The contours, for measuring, of what raster effects on `n`, a path or compound path, clip to
+    /// The contours, for measuring, of what raster effects on `n`, a path, type or an image, clip to
     /// when a Rasterize effect drew it as an image ([`Self::image_places`]). Places that overlap can
     /// cancel each other out in it, which leaves its bounds as they are.
     fn image_outline(&self, n: &Node) -> Option<BezPath> {
@@ -2353,8 +2362,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
         Some(crate::outline_in_places(&outline, &maps))
     }
 
-    /// The outline, with its fill rule, of the image that a Rasterize effect made of `n`, a path or
-    /// compound path, and the places it is drawn in: the box of an image on white, else the outline
+    /// The outline, with its fill rule, of the image that a Rasterize effect made of `n`, a path,
+    /// type or an image, and the places it is drawn in: the box of an image on white, else the outline
     /// of the art in the image, in every place the Transform effects after it put the image. `None`
     /// when no Rasterize effect on white is listed and no Transform effect moves the image.
     fn image_places(&self, n: &Node) -> Option<((BezPath, FillRule), Vec<Affine>)> {
@@ -2369,7 +2378,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return white(&group).or_else(|| self.image_places(group.children()?.first()?));
         }
         if let Some(RasterStage { node, maps }) = self.raster_stage(n).as_deref() {
-            let (outline, inner) = self.image_places(node).or_else(|| Some((crate::clip_outline(node)?, vec![Affine::IDENTITY])))?;
+            let outline = || match leaf_geometry(node) {
+                Some(_) => crate::clip_outline(node),
+                None => crate::clip_outline(self.art_of(node).as_deref().unwrap_or(node)),
+            };
+            let (outline, inner) = self.image_places(node).or_else(|| Some((outline()?, vec![Affine::IDENTITY])))?;
             return Some((outline, crate::nested_places(maps, &inner)));
         }
         white(n)
@@ -2391,11 +2404,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
         Some(self.placing(node, || maps.iter().filter_map(place).reduce(|x, y| x.union(y))))
     }
 
-    /// A path whose own Rasterize effect is followed by Transform effects that move or copy its
-    /// image ([`rasterize_stage`]), with those Transform effects hidden, and the maps that place the
-    /// image. `None` for any other object, and for one the renderer draws through other art (with a
-    /// 3D effect, Crop Marks, Vector Halftone or a color adjustment), which makes one image of that
-    /// art after its Transform effects.
+    /// A path, type or an image whose own Rasterize effect is followed by Transform effects that move
+    /// or copy its image ([`rasterize_stage`]), with those Transform effects hidden, and the maps that
+    /// place the image. `None` for any other object, and for one the renderer draws through other art
+    /// (with a 3D effect, Crop Marks, Vector Halftone or a color adjustment), which makes one image of
+    /// that art after its Transform effects.
     fn raster_stage(&self, n: &Node) -> Option<Rc<RasterStage>> {
         self.once(n, |p| &p.stage, || self.make_raster_stage(n).map(Rc::new))
     }
@@ -2417,10 +2430,15 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if has_transform_art(&stage) && self.placed_group(&stage).is_none() {
             return None;
         }
-        let (path, _) = leaf_geometry(&stage)?;
-        let ctx = GeomContext { doc: Some(self.symbols.document()), ..GeomContext::of(&stage) };
-        let geometry = |fx: &[vectorcraft_doc::Effect]| apply_geometry_carrying(fx, &path, path.bounds().unwrap_or_default(), &ctx);
-        let mut maps = stage_maps(&n.appearance.effects, &at, &geometry, n.id.0)?;
+        let doc = Some(self.symbols.document());
+        let mut maps = match leaf_geometry(&stage) {
+            Some((path, _)) => {
+                let ctx = GeomContext { doc, ..GeomContext::of(&stage) };
+                let geometry = |fx: &[vectorcraft_doc::Effect]| apply_geometry_carrying(fx, &path, path.bounds().unwrap_or_default(), &ctx);
+                stage_maps(&n.appearance.effects, &at, &geometry, n.id.0)?
+            }
+            None => art_stage_maps(doc, &stage, &n.appearance.effects, &at)?,
+        };
         maps.retain(|m| m.determinant().is_finite() && m.determinant().abs() > 1e-12);
         Some(RasterStage { node: stage, maps })
     }

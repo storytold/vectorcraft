@@ -427,9 +427,14 @@ pub(crate) fn painted_plugin(e: &Effect) -> Option<&str> {
 /// ([`painted_plugin`]), its own or on a fill or stroke that paints? Each piece the plug-in returns
 /// is then an object of its own with its own paints ([`paint_leaf`], [`transform_item_leaf`]).
 pub fn has_painted_effects(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. })
-        && (n.appearance.effects.iter().any(|e| painted_plugin(e).is_some())
-            || n.appearance.items.iter().any(|i| crate::paints(i) && i.effects().iter().any(|e| painted_plugin(e).is_some())))
+    matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }) && painting_plugin_draws(n)
+}
+
+/// Does `n` have a live-effect plug-in that paints what it returns ([`painted_plugin`]), its own or
+/// on a fill or stroke that paints? One on a hidden fill or stroke draws nothing.
+fn painting_plugin_draws(n: &Node) -> bool {
+    n.appearance.effects.iter().any(|e| painted_plugin(e).is_some())
+        || n.appearance.items.iter().any(|i| crate::paints(i) && i.effects().iter().any(|e| painted_plugin(e).is_some()))
 }
 
 /// Is `n` type without inline graphics that has a fill or stroke of its own that paints and has a
@@ -3771,13 +3776,14 @@ fn as_art_opts(
     symbol_art: Option<&Node>,
     outline: OutlineHook,
     within: (&SymbolNodes, &[String], Option<ReserveArtwork<'_>>),
-    flags: (bool, Option<&mut bool>),
+    (apart, complete): (bool, Option<&mut bool>),
 ) -> Option<Node> {
-    as_art_carrying(symbols, paint_doc, n, symbol_art, outline, within, flags).map(|(art, _)| art)
+    as_art_carrying(symbols, paint_doc, n, symbol_art, outline, within, (apart, true, complete)).map(|(art, _)| art)
 }
 
 /// [`as_art_opts`], and the Transform effects of `n` left out of the art
-/// ([`crate::Carry::hide_skipped`]).
+/// ([`crate::Carry::hide_skipped`]). Without `pieces`, the fills and strokes in the art keep the
+/// effects of their own that [`transform_items`] makes objects of.
 fn as_art_carrying(
     symbols: Option<&Document>,
     paint_doc: Option<&Document>,
@@ -3785,7 +3791,7 @@ fn as_art_carrying(
     symbol_art: Option<&Node>,
     outline: OutlineHook,
     (nodes, shown, reserve): (&SymbolNodes, &[String], Option<ReserveArtwork<'_>>),
-    (apart, mut complete): (bool, Option<&mut bool>),
+    (apart, pieces, mut complete): (bool, bool, Option<&mut bool>),
 ) -> Option<(Node, crate::Carry)> {
     let is_type = matches!(n.kind, NodeKind::Text(_));
     if let Some(t) = copied_raster_at(n) {
@@ -3793,7 +3799,8 @@ fn as_art_carrying(
         let (whole, mut copied) = (Cell::new(true), true);
         let outlined = |s: &Node| {
             let mut ok = true;
-            let art = as_art_carrying(symbols, paint_doc, s, symbol_art, outline, (nodes, shown, reserve), (apart, checked.then_some(&mut ok)));
+            let flags = (apart, pieces, checked.then_some(&mut ok));
+            let art = as_art_carrying(symbols, paint_doc, s, symbol_art, outline, (nodes, shown, reserve), flags);
             whole.set(whole.get() && ok);
             art
         };
@@ -3807,7 +3814,7 @@ fn as_art_carrying(
             }
             flat
         });
-        let art = copied_raster_art(paint_doc, flat.as_ref().unwrap_or(n), t, (apart, true), &outlined, check);
+        let art = copied_raster_art(paint_doc, flat.as_ref().unwrap_or(n), t, (apart, pieces), &outlined, check);
         if let Some(complete) = complete.filter(|_| !(copied && whole.get())) {
             *complete = false;
             return None;
@@ -3923,7 +3930,9 @@ fn as_art_carrying(
     if apart {
         hoist_copies(&mut art);
     }
-    transform_items(&mut art, paint_doc);
+    if pieces {
+        transform_items(&mut art, paint_doc);
+    }
     project_onto_plane(&mut art, n, paint_doc);
     // The art is a group with `n`'s id (for an image without fills or strokes that paint, a clip
     // group).
@@ -4180,28 +4189,92 @@ fn one_piece(n: &Node) -> Node {
     Node::group(n.id, vec![Arc::new(one)])
 }
 
-/// For `n`, a path or compound path whose own effects list a Rasterize effect, Transform effects
-/// that move its image and then raster effects only ([`crate::raster::placed_image_end`]): a group
-/// with `n`'s id, name, transparency and opacity mask and those last raster effects, whose one
-/// member is `n` with the effects before them. The member's image keeps its pixel grid in each place
-/// the Transform effects put it ([`crate::rasterize_stage`]), and the group's effects paint around
-/// what the member paints. `None` for any other object, and for one drawn through other art: with a
-/// 3D effect, Crop Marks, Vector Halftone, a color adjustment, a live-effect plug-in that paints
-/// what it returns, or copies that each carry the raster effects listed before them
-/// ([`copied_raster_at`]).
-pub fn placed_image_group(n: &Node) -> Option<Node> {
-    if !matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }) || n.projection().is_some() {
-        return None;
-    }
-    let end = crate::raster::placed_image_end(&n.appearance.effects, n.id.0)?;
-    if crate::has_solid(n)
+/// Is `n` drawn through art other than its own shape, so that no image of it is placed: with a 3D
+/// effect, Crop Marks, Vector Halftone, a color adjustment, a live-effect plug-in that paints what it
+/// returns, or copies that each carry the raster effects listed before them ([`copied_raster_at`])?
+/// Type is too when its painted frame has effects, a brush or more than one fill or stroke: export and
+/// Expand Appearance take it apart into a group of the frame and the characters
+/// ([`Node::separate_type_path`]).
+fn places_no_image(n: &Node) -> bool {
+    let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
+    n.type_path_shape().is_some_and(|frame| !frame.appearance.is_basic() || frame.appearance.items.iter().any(brushed))
+        || crate::has_solid(n)
         || crate::has_revolve(n)
         || crate::has_crop_marks(n)
         || crate::addons::halftone::has_halftone(n)
         || crate::has_adjustment(n)
         || has_painted_effects(n)
+        || (matches!(n.kind, NodeKind::Text(_) | NodeKind::Image(_)) && painting_plugin_draws(n))
         || copied_raster_at(n).is_some()
-    {
+}
+
+/// Add to `out` paths with the box of `n`, the art of type or of an image, as it is and turned: its
+/// paths, the clipping path of a clip group, and the frame or the box of any other object.
+fn push_measured_paths(n: &Node, out: &mut PathData) {
+    let paths = match &n.kind {
+        NodeKind::Group { clip: false, .. } if n.clip_paint_bounds().is_none() && painted_clip_inner(n).is_none() => {
+            return n.editing_children().iter().for_each(|c| push_measured_paths(c, out));
+        }
+        NodeKind::Group { children, clip: true } if children.first().is_some_and(|c| leaf_geometry(c).is_some()) => {
+            children.first().and_then(|c| leaf_geometry(c)).map(|(path, _)| path)
+        }
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => leaf_geometry(n).map(|(path, _)| path),
+        NodeKind::Image(_) => n.image_frame().map(|frame| PathData::from_bezpath(&frame)),
+        _ => clip_bounds(n).map(shapes::rectangle),
+    };
+    out.subpaths.extend(paths.into_iter().flat_map(|path| path.subpaths));
+}
+
+/// What the effects `fx` make of the art of `n`, type or an image, as one path with the box that
+/// the next effect takes its reference point from ([`reshape_leaves_checked`]): type by its letters
+/// and its painted frame, without its inline graphics when it has either, and an image by its frame.
+/// The effects of the fills and strokes of `n` leave that box as it is. With the [`crate::Carry`] of
+/// that pass.
+fn measured_art(doc: Option<&Document>, n: &Node, fx: &[Effect]) -> (PathData, crate::Carry) {
+    let mut one = n.clone();
+    one.appearance.effects = fx.to_vec();
+    let within: (&SymbolNodes, &[String], Option<ReserveArtwork<'_>>) = (&SymbolNodes::default(), &[], None);
+    let Some((art, carry)) = as_art_carrying(doc, doc, &one, None, &outline_text, within, (false, false, None)) else {
+        return Default::default();
+    };
+    let paths = |art: &Node| {
+        let mut out = PathData::default();
+        push_measured_paths(art, &mut out);
+        out
+    };
+    let letters = if matches!(n.kind, NodeKind::Text(_)) { letters_of(&art) } else { None };
+    let letters = letters.map(|letters| paths(&letters)).filter(|path| path.bounds().is_some());
+    (letters.unwrap_or_else(|| paths(&art)), carry)
+}
+
+/// The places that the Transform effects at `at` of `effects` put the Rasterize image of type or an
+/// image in ([`crate::stage_maps`]). `stage` is the object with those effects hidden
+/// ([`crate::staged_effects`]). `None` for any other object, for one in perspective or drawn through
+/// other art ([`places_no_image`]), and when its art is empty.
+pub fn art_stage_maps(doc: Option<&Document>, stage: &Node, effects: &[Effect], at: &[usize]) -> Option<Vec<Affine>> {
+    if !matches!(stage.kind, NodeKind::Text(_) | NodeKind::Image(_)) || stage.projection().is_some() || places_no_image(stage) {
+        return None;
+    }
+    crate::stage_maps(effects, at, &|fx| measured_art(doc, stage, fx), stage.id.0)
+}
+
+/// For `n`, a path, compound path, type or image whose own effects list a Rasterize effect, Transform
+/// effects that move its image and then raster effects only ([`crate::raster::placed_image_end`]): a
+/// group with `n`'s id, name, transparency and opacity mask and those last raster effects, whose one
+/// member is `n` with the effects before them. The member's image keeps its pixel grid in each place
+/// the Transform effects put it ([`crate::rasterize_stage`]), and the group's effects paint around
+/// what the member paints. `None` for any other object, for one in perspective, and for one drawn
+/// through other art: with a 3D effect, Crop Marks, Vector Halftone, a color adjustment, a
+/// live-effect plug-in that paints what it returns, or copies that each carry the raster effects
+/// listed before them ([`copied_raster_at`]).
+pub fn placed_image_group(n: &Node) -> Option<Node> {
+    let placed =
+        matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Image(_));
+    if !placed || n.projection().is_some() {
+        return None;
+    }
+    let end = crate::raster::placed_image_end(&n.appearance.effects, n.id.0)?;
+    if places_no_image(n) {
         return None;
     }
     let effects = crate::raster::within_image_limits(&n.appearance.effects, n.id.0);
@@ -4966,18 +5039,22 @@ fn without_inlines(n: &mut Node) {
     }
 }
 
-/// The bounds that `measure` gives the letters of `art`, the outlines of type, and its painted
-/// frame, without its inline graphics. `None` when it holds no inline graphic or nothing else that
-/// has bounds.
-fn letter_bounds(art: &Node, measure: impl FnOnce(&Node) -> Option<Rect>) -> Option<Rect> {
+/// The letters of `art`, the outlines of type, and its painted frame, without its inline graphics.
+/// `None` when it holds no inline graphic.
+fn letters_of(art: &Node) -> Option<Node> {
     let mut holds = false;
     art.walk(&mut |n| holds |= is_inline_graphic(n));
-    if !holds {
-        return None;
-    }
-    let mut letters = art.clone();
-    without_inlines(&mut letters);
-    measure(&letters)
+    holds.then(|| {
+        let mut letters = art.clone();
+        without_inlines(&mut letters);
+        letters
+    })
+}
+
+/// The bounds that `measure` gives the [`letters_of`] `art`. `None` when it holds no inline graphic
+/// or nothing else that has bounds.
+fn letter_bounds(art: &Node, measure: impl FnOnce(&Node) -> Option<Rect>) -> Option<Rect> {
+    measure(&letters_of(art)?)
 }
 
 /// Run `f` on the art of each inline graphic in `n`, a group of type's outlines, in order.

@@ -13423,7 +13423,8 @@ and `layerRows`, the rows highlighted in the panel.
   recorded. When the isolated Live Paint group was drawn in another isolated Live Paint group, leaving both does this
   for each group, innermost first, one undo step each, so the inner group joins the outer one. Face and Edge are the names of a Live Paint group's faces and edges: `layer.setProps` and
   `object.setProps` return an error when they would give either name to another path directly in the group, and a
-  path pasted directly into the group under either name loses its name.
+  path pasted directly into the group under either name loses its name. A Live Paint group given another name, or
+  none, stays a Live Paint group.
 - **Dialogs and panel state** (control channel and the app's MCP): `ui.layerOptions {ids?}` and `ui.newLayer
   {sublayer?}` open Layer Options (dialog `ui.layerOptions`: name, color, template, locked, visible, printable, preview,
   dimImages, dimPercent; for existing rows, unchanged approval adds no undo step; an edit is one undo step.
@@ -17179,8 +17180,8 @@ the user opens or places embedded in the app, or that `file.place` run in the ap
 `disableAutoAddDelete` (off by default): on, the Pen no longer adds or deletes an anchor when a click lands on a
 segment or an anchor of a selected path.
 `regularWidthTabTitles` (Preferences › User Interface › Document Tabs › Regular-Width Tab Titles, off by default).
-On builds that embed the condensed tab-title face from craft-fonts, turn on this setting to draw standard-size tab
-titles in the semibold label face and widen the tabs to fit. It applies when Large Tabs (`largeTabs`) is off.
+On builds that embed the condensed tab-title face from craft-fonts, turn on this setting to draw document tab
+titles in the semibold label face and widen the tabs to fit. Large Tabs (`largeTabs`) follow it too.
 Web builds and desktop builds without the face already use the semibold label face and hide the Preferences row.
 There `prefs.set` still stores the value without changing tab titles. Its reply adds `warnings: [<message>]` beside
 the values whenever `regularWidthTabTitles` is among the keys set. `prefs.list` adds the same array to that preference's
@@ -18176,6 +18177,21 @@ with an `index` it closes the document and all its views. `window.nextDocument` 
 through the views in tab order and add `view` to their reply for a document with more than one view. `ui.inspect`
 reports `windows` (every window as `[document index, view number]`, in tab order), `currentWindow` and each pane's
 `view`. Views are not saved.
+`window.applicationFrame {on}` (Window › Application Frame, in the macOS desktop app) with `on: false` leaves the bars
+and the docked panels at the edges of the screen, shows the desktop between them and puts each document in a floating
+window of its own. Clicks between the bars go to what is behind them, and with no document open the desktop stays in
+view instead of Home. The bars and docked panels are hidden while another app is active; the document windows stay.
+`on: true` makes one window of it again, and the documents that floated for it go back under their tabs. Without `on`
+it toggles. A full screen mode shows the window until the mode ends; each document is then in its own window again, at the
+zoom it had there. A document that floated before the frame went off fits its window again after Presentation Mode
+showed it, as it does with the frame on. The macOS Window › Zoom fills the room between the bars with a document window,
+a document window let go of under the bars comes out from under them, and Window › Minimize takes the current document's
+window.
+While the frame is off, `window.arrange.tile` and `window.arrange.consolidateAllWindows` fail.
+`window.applicationBar {on}` (Window › Application Bar) shows or hides the bar at the top while the frame is off, and
+fails while it is on. A full screen mode does not use this setting until the mode ends. Each command returns its saved
+setting, and both are saved with the preferences. On other platforms, and when the app draws its window with OpenGL,
+both fail and the Window menu does not list them.
 `window.documentBar {}` (desktop app, Window › Document Bar) shows or hides the Document Bar, a bar of artboard and zoom
 controls in larger targets at the bottom of the window, and returns the new setting. Each workspace keeps its own: until
 the command sets it, the bar is on in Touch and in the workspaces saved from it, and off in the others. The bar is
@@ -19166,17 +19182,22 @@ where the rectangle is the only art. When Rasterize is on a fill or stroke, anot
 on the same object, or its own grid exceeds the size limits, Expand Appearance renders the appearance and
 finishes the resulting image with Document Raster Effects Settings. A coarser grid can retain partial alpha in
 dark pixels before the document's color model and background are applied.
-When only Transform effects follow a path's or compound path's own Rasterize and they make copies, with Random on
-or off, each copy carries the image, copies of copies included, for up to 1,001 places in all with the original.
-Past that, or where the path is drawn through other art (for example, with a 3D effect or Vector Halftone),
-Rasterize makes one image of all the copies. Where each copy carries the image, Expand Appearance makes a group
-with the image in each place if Rasterize is the object's only visible raster effect and the image is within the
-size limits above. The group leaves out a copy that a Transform flattens to a line or a point, such as with
-`scaleH: 0`; when one place is left, the result is that place's image, without a group around it. With
-`clippingMask`, the image in each place is in a clip group of its own with the art's outline, also when one place
-is left. An image that keeps spot inks is a group of images in each place, as described above; with
-`clippingMask`, each image in that group has its own clip group. A path whose Transform effects can't make all
-the copies they ask for stays as it is ([Expand Appearance](#expand-appearance)).
+When only Transform effects follow Rasterize in the object's effects of a path, a compound path, type or an image,
+they move the image that Rasterize makes of the art before them. When they make copies, with Random on or off, each
+copy carries the image, copies of copies included, for up to 1,001 places in all with the original. Past that, or
+where the object is drawn through other art (for example, with a 3D effect or Vector Halftone), Rasterize makes one
+image of the moved art and all its copies. The same holds where an earlier Transform makes copies that carry the
+raster effects listed before it (for example, Drop Shadow, Transform with copies, Rasterize, Transform), for type and
+images in perspective, and for type whose frame has effects, a brush, transparency, more than one fill or stroke, or
+a hidden one. The Transform effects turn and scale type about the box of its letters and its painted frame, without
+its inline graphics.
+Where each copy carries the image, Expand Appearance makes a group with the image in each place if Rasterize is the
+object's only visible raster effect and the image is within the size limits above. The group leaves out a copy that a
+Transform flattens to a line or a point, such as with `scaleH: 0`; when one place is left, the result is that
+place's image, without a group around it. With `clippingMask`, the image in each place is in a clip group of its own
+with the art's outline, also when one place is left. An image that keeps spot inks is a group of images in each
+place, as described above; with `clippingMask`, each image in that group has its own clip group. An object whose
+Transform effects can't make all the copies they ask for stays as it is ([Expand Appearance](#expand-appearance)).
 When only raster effects follow those Transform effects, such as a Drop Shadow, a blur or another Rasterize, they
 paint around the placed images, each on its own pixel grid. Such a list can draw the image up to 4,004 times: once
 in each place, and again in each place for every raster effect after the Transform effects. Past that, Rasterize
