@@ -119,10 +119,20 @@ struct Replace {
 
 impl Replace {
     /// `n`, part of a mask's art or not (`in_mask`), with the looks in their places and without the
-    /// objects taken out; `None` when it has none of either.
+    /// objects taken out; `None` when it has none of either. A look takes no object's place inside
+    /// itself, where its parts can have the id of the object it is the look of.
     fn node(&mut self, n: &Node, in_mask: bool) -> Option<Node> {
-        let look = if in_mask { self.looks.get(&n.id).cloned() } else { None };
-        let from = look.as_ref().unwrap_or(n);
+        let look = if in_mask { self.looks.remove(&n.id) } else { None };
+        let changed = self.parts(look.as_ref().unwrap_or(n), in_mask);
+        let Some(look) = look else { return changed };
+        let placed = changed.unwrap_or_else(|| look.clone());
+        self.looks.insert(n.id, look);
+        Some(placed)
+    }
+
+    /// `from` with the looks in the places of objects in it and in its mask, and without the objects
+    /// taken out; `None` when it has none of either.
+    fn parts(&mut self, from: &Node, in_mask: bool) -> Option<Node> {
         let mask = from.extras().mask.as_deref().and_then(|m| self.art(&m.art));
         let (mut changed, mut fewer) = (vec![], false);
         for (i, c) in from.children().into_iter().flatten().enumerate() {
@@ -133,7 +143,7 @@ impl Replace {
             }
         }
         if mask.is_none() && changed.is_empty() && !fewer {
-            return look;
+            return None;
         }
         let mut n = with_parts(from, mask, changed);
         if let Some(children) = n.children_mut().filter(|_| fewer) {

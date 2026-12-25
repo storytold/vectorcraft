@@ -47,9 +47,10 @@ fn append_resolved(out: &mut String, declaration: &simplecss::Declaration<'_>, r
     Ok(())
 }
 
-/// Only declarations that place root coordinates. Keep their order and importance for usvg
-/// to resolve, using the same selector adapter as the artwork pre-pass.
-pub(in crate::import) fn root_geometry_style(xml: &roxmltree::Document) -> Result<String, SvgError> {
+/// The root element's declarations of the properties that are `relevant`, escaped for XML. Keep
+/// their order and importance for usvg to resolve, using the same selector adapter as the artwork
+/// pre-pass.
+pub(in crate::import) fn root_style(xml: &roxmltree::Document, relevant: impl Fn(&str) -> bool) -> Result<String, SvgError> {
     let mut sheet = simplecss::StyleSheet::new();
     // This XML has already passed through the artwork pre-pass. Read the same stylesheet
     // text node as usvg, including its handling of comments within a style element.
@@ -61,7 +62,6 @@ pub(in crate::import) fn root_geometry_style(xml: &roxmltree::Document) -> Resul
     let root = xml.root_element();
     let mut out = String::new();
     let mut remaining = MAX_STYLES;
-    let relevant = |name: &str| matches!(name, "transform" | "transform-origin" | "font" | "font-size");
     for rule in sheet.rules.iter().filter(|r| r.selector.matches(&Element(root))) {
         for declaration in rule.declarations.iter().filter(|d| relevant(d.name)) {
             append_resolved(&mut out, declaration, &mut remaining)?;

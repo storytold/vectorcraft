@@ -835,7 +835,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - character settings chosen with nothing selected (font, leading, scale, baseline shift, OpenType) do not become the settings of new type;
 
-- automatic hyphenation is missing for some languages, Catalan, Swedish, Norwegian, Czech, Croatian and Serbian among them;
+- automatic hyphenation needs an installed Language pack with patterns in some languages, Catalan, Swedish, Norwegian, Czech, Croatian and Serbian among them;
 
 - color fonts: CPAL palette variables, some bitmap glyph types, and color glyphs in ruby;
 
