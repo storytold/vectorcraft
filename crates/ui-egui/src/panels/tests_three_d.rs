@@ -179,6 +179,8 @@ fn a_pick_of_the_type_shown_applies_it_to_a_mixed_selection() {
     let all = |id: &str| vec![vec![id.to_string()]; 3];
     let history = undo_len(&app);
     let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    assert_eq!(effect_ids(&panel.app(), &[a, b, c]), mixed, "showing the panel applies nothing");
+    assert_eq!(undo_len(&panel.app()), history);
 
     panel.click_role("Extrude", Role::TAB);
     assert_eq!(effect_ids(&panel.app(), &[a, b, c]), all("threeD.extrude"), "a click on the tab shown applies it");
