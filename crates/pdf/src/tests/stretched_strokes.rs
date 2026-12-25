@@ -4,7 +4,7 @@
 
 use craft_geom::{FillRule, Point, Rect, hit};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::stroke_geometry::stretched::{HAIRLINE, LINE_OUTLINE, MEAN_WEIGHTS, STROKED_FILL};
+use vectorcraft_doc::stroke_geometry::stretched::{HAIRLINE, LINE_OUTLINE, MAX_OUTLINED, MEAN_WEIGHTS, STROKED_FILL};
 use vectorcraft_doc::{Document, Node, NodeKind, StrokeLayer};
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 
@@ -184,7 +184,7 @@ fn strokes_on_type_are_its_stroke_across_the_limit_on_outlines() {
     let line = stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", &unpainted(1000));
     let on = |c: char, x: f64| format!("q 2.25 0 0 1 0 0 cm 0 0 1 RG 0.5 w {}Q ", outline_under(c, x, 50.0, 2.25));
     let (h, i) = (on('H', 10.0), on('i', 10.0 + 0.722 * 24.0));
-    let content = format!("BT 1 0 0 rg /F1 24 Tf 10 50 Td (Hi) Tj ET {h}{}{i}", "/X0 Do ".repeat(45));
+    let content = format!("BT 1 0 0 rg /F1 24 Tf 10 50 Td (Hi) Tj ET {h}{}{i}", "/X0 Do ".repeat(uses_to_the_limit(1000)));
     let r =
         import_with_report(&page(&content, &format!("{HELVETICA} /XObject << /X0 {} 0 R >>", first_extra(1)), &[&line]), &ImportOptions::default())
             .unwrap();
@@ -231,7 +231,9 @@ fn forms_soft_masks_and_gradients_apply_to_the_outline() {
     let d = open(&format!("/GS gs 0 G 4 w q 2 0 0 1 0 0 cm {RING} S Q"));
     let o = objects(&d);
     let line = o.iter().find(|n| is_outline(n)).unwrap_or_else(|| panic!("an outline: {o:?}"));
-    assert!((line.opacity * line.appearance.fill().unwrap().opacity - 0.5).abs() < 1e-3, "the stroke's opacity: {line:?}");
+    // A plain color's opacity is read with the color, in 8 bits.
+    let half = 128.0 / 255.0;
+    assert!((line.opacity * line.appearance.fill().unwrap().opacity - half).abs() < 1e-3, "the stroke's opacity: {line:?}");
     assert!(all(&d).iter().any(|n| n.extras().mask.is_some()), "{:?}", all(&d));
     let d = open(&format!("/Pattern CS /P0 SCN 4 w q 2 0 0 1 0 0 cm {RING} S Q"));
     let nodes = all(&d);
@@ -286,10 +288,19 @@ fn a_stroked_glyph_before_one_filled_with_an_enlarged_pattern_keeps_its_weight()
     assert!(matches!(filled.appearance.fill().unwrap().paint, Paint::Pattern { .. }), "{filled:?}");
 }
 
-/// `subpaths` short lines, each in the first gap of a dash pattern of 100 entries: outlined, they
-/// take a step for each entry and paint nothing.
+/// Entries of the dash pattern of [`unpainted`]: the most the import keeps of one.
+const UNPAINTED_DASHES: usize = 64;
+
+/// `subpaths` short lines, each in the first gap of a dash pattern of [`UNPAINTED_DASHES`] entries:
+/// outlined, they take a step for each entry and paint nothing.
 fn unpainted(subpaths: usize) -> String {
-    format!("0 G 2 w [{}] 10 d 2 0 0 1 0 0 cm {}S", "1 1000 ".repeat(50), "0 50 m 5 55 l ".repeat(subpaths))
+    format!("0 G 2 w [{}] 10 d 2 0 0 1 0 0 cm {}S", "1 1000 ".repeat(UNPAINTED_DASHES / 2), "0 50 m 5 55 l ".repeat(subpaths))
+}
+
+/// How many times [`unpainted`] lines of `subpaths` are drawn to reach the limit on outlines, and no
+/// more: past it they are strokes of the mean weight. Each counts its two points and its dashes.
+fn uses_to_the_limit(subpaths: usize) -> usize {
+    MAX_OUTLINED.div_ceil(subpaths * (2 + UNPAINTED_DASHES))
 }
 
 /// Lines that paint nothing count toward the limit on outlines too.
@@ -304,7 +315,7 @@ fn lines_that_paint_nothing_reach_the_limit_on_outlines() {
     let r = open(1);
     let o = objects(&r.document);
     assert!(o.len() == 1 && is_outline(&o[0]) && r.warnings.is_empty(), "{o:?} {:?}", r.warnings);
-    let r = open(45);
+    let r = open(uses_to_the_limit(1000));
     let o = objects(&r.document);
     assert!(o.len() == 1 && stroke(&o[0]).is_some_and(|st| (st.width - 6.0).abs() < 1e-6), "{o:?}");
     assert!(r.warnings.iter().any(|w| w == MEAN_WEIGHTS), "{:?}", r.warnings);

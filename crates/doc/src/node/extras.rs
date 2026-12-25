@@ -275,6 +275,9 @@ pub struct NodeExtras {
     /// art expanded with [`crate::live::Hooks::mark_repeater_copies`] has the mark; documents do not
     /// save it.
     pub repeater_copies: bool,
+    /// The clip group holds the tiles of a pattern fill that an envelope bent. Only art expanded
+    /// with [`crate::live::Hooks::mark_pattern_tiles`] has the mark; documents do not save it.
+    pub pattern_tiles: bool,
     /// The group holds the art given in place of a symbol instance. Pathfinder operations draw
     /// its paths with the group's opacity and blend mode, as they do an instance's. Expand Envelope
     /// keeps such groups in the document, so files save it.
@@ -364,6 +367,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     generated: None,
     clipping: false,
     repeater_copies: false,
+    pattern_tiles: false,
     instance_art: false,
     placed_around: None,
     slicing_box: None,

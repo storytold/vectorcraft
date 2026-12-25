@@ -970,6 +970,7 @@ pub(super) fn brush_place_art(s: &mut Session, p: &Value) -> Result<Value> {
         let art = d.reid(&art);
         let id = art.id;
         d.insert(parent, usize::MAX, art)?;
+        crate::cmd::intertwine::check_placed(d, &[id], C)?;
         sel.set([id]);
         Ok(id)
     })?;

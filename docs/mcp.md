@@ -1450,7 +1450,8 @@ undo step:
 - `threads` links type frames, `patterns` and `symbols` add or replace definitions the objects use, and `images` adds
   image data. To give an image object other data, also `replace` it with the new content key as its `key`.
 - What a patch sends is kept within the ranges a file's is: type values out of range are put back in it, and tags
-  and opacity-mask art whose ids are missing or taken get ids of their own.
+  and opacity-mask art whose ids are missing or taken get ids of their own. Ruler guides in the art of a symbol or
+  pattern are left out, as they are when a file is opened.
 
 Every patch names the document its client's copy came from: `uid`, `revision` and `identity`, as `document.inspect`
 returns them, and each patch's reply returns them for the next one. A patch from another document, or from before
@@ -5929,13 +5930,14 @@ through `$`:
   `Cannot add an object to a Live Paint group` from their `add()` and the shape methods, and nothing is made; a Live
   Paint group that is hidden or locked, or that is in a hidden or locked layer or group, throws the hidden-or-locked
   error above instead. A `PathItem` (https://ai-scripting.docsforadobe.dev/jsobjref/PathItem/) adds to the page item
-  members `pathPoints`, `closed`, `evenodd`, `area` (negative for a path that runs counterclockwise), `length`,
+  members `pathPoints`, `closed`, `evenodd`, `area` (negative for a path that runs counterclockwise),
+  `polarity` (a `PolarityValues` value; https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/), `length`,
   `guides`, `clipping`, `selectedPathPoints`, `setEntirePath(points)`, `filled`, `fillColor`, `fillOverprint`,
   `stroked`, `strokeColor`, `strokeOverprint`, `strokeWidth`, `strokeCap`, `strokeJoin`, `strokeMiterLimit` (1 to
   500), `strokeDashes` and `strokeDashOffset`, and takes the page item transforms above. The
   geometry changes through `path.setAnchors`, the fill and stroke through `paint.setFill` and `paint.setStroke`, the
   stroke options through `stroke.set`, the fill rule through `path.setFillRule`, overprint through
-  `object.setOverprint`.
+  `object.setOverprint`, and the direction through `path.reverse`.
   Script path paint and stroke edits pass `objectOnly: true` with explicit `ids` to keep new-art paint, the active proxy
   and remembered colors during execution and replay. `paint.setFill`, `paint.setStroke` and `stroke.set` accept
   this option with `ids` or `id`; it cannot be combined with `defaultsOnly: true`. Changes to the
@@ -5974,7 +5976,13 @@ through `$`:
   and `Transformation` hold strings such as `"StrokeCap.ROUNDENDCAP"`.
   VectorCraft's own rules: a point's index counts across the path's subpaths; `closed` is true when every subpath is
   closed, and assigning it opens or closes them all. An empty path keeps an assigned closure state for its first
-  subpath. `setEntirePath` takes at most 100,000 points and gives corner
+  subpath. `polarity` is `PolarityValues.NEGATIVE` while `area` is negative and `PolarityValues.POSITIVE` otherwise.
+  Assigning the other value reverses every subpath of the path, so holes in it stay holes; its selected anchors and
+  segments stay selected, and points read before throw `Stale path point`. A path with no area always reads `POSITIVE`
+  and is reversed each time `NEGATIVE` is assigned. Assigning the value the path has, or any value on a path that is
+  the same reversed (such as one with no points or one corner point), runs no command. Assigning a guide the value it does not have
+  throws an error that says it is not available yet or, while guides are locked, a `Cannot edit` error that ends in
+  `guides are locked`. `setEntirePath` takes at most 100,000 points and gives corner
   points with no handles, keeping the path closed when it was; moving `anchor` leaves its handles where they are, and
   `pointType` changes only the type; `PathPoints.add()` adds a corner point at the last point, or at `[0, 0]`; a point
   whose index is past the end of its path throws `Stale path point`, and so does a point read before the script removed
@@ -6036,7 +6044,7 @@ through `$`:
   the origin, 1,000,000,000 pt on an infinite canvas) throws a range
   error when it is given, and the path keeps its points. A path in a compound path or compound shape reads the fill, stroke and overprint of that compound path or
   shape, which the paint commands paint in its place. A change to a path's paint or stroke leaves the paint for new
-  art, the active Fill or Stroke proxy and Recent Colors as they were. `transform` and `polarity` are not available
+  art, the active Fill or Stroke proxy and Recent Colors as they were. `transform` and `resolution` are not available
   yet.
 - A `Document`'s default paint members (https://ai-scripting.docsforadobe.dev/jsobjref/Document/) read and set what
   the next object drawn gets, as `appearance.newArt` reports it, the same for every open document: `defaultFillColor`,
@@ -8084,6 +8092,26 @@ placed in a group that is a member becomes part of that member and is drawn with
 becomes a plain group of that member when the group has an opacity, blending, appearance, opacity mask, lock or hidden
 state of its own. A group left with none is removed. Each of these happens in the move's undo step.
 
+Commands that would put other art in an Intertwine group, or in a group inside it, refuse the same objects with the same
+error, and leave the document and its undo history as they were:
+
+- Pasting (`edit.paste` and the other paste commands), `graph.create`, `graph.design {paste}`, `pattern.placeArt` and
+  `brush.placeArt`.
+- `links.embed`, for the art of a placed document, also in an Intertwine group in the art of a symbol, graph design,
+  pattern, brush or opacity mask; `symbol.breakLink` and `symbol.delete`, for the art of an instance; and
+  `transparency.releaseOpacityMask`, for the mask's art. `object.expand` makes the Repeats and Intertwine groups in the
+  art of a placed document or an instance plain groups, so it refuses only art that holds a graph or a Live Paint
+  group, except one that a raster effect such as a blur makes an image. It refuses the tiles of a pattern fill that hold
+  any of these objects. With the Intertwine group itself selected and Object on, `object.expand` makes that a plain
+  group too and refuses none of them.
+- `object.repeat.grid`, `object.repeat.radial`, `object.repeat.mirror`, `object.repeater.make` and `livePaint.make`, when
+  the topmost object they take is a member.
+- `object.group`, `object.clippingMask.make`, `object.compoundShape.make`, `object.blend.make`,
+  `object.envelope.makeWithWarp`, `object.envelope.makeWithMesh`, `object.envelope.makeWithTopObject`,
+  `transparency.makeOpacityMask`, `object.stepAndRepeat` and a Pathfinder effect applied to several objects, when the
+  group they make goes in an Intertwine group and takes in such an object from outside it. They put it where the
+  topmost of the objects in it was.
+
 ## Global Edit
 
 Select › Start Global Edit is `select.globalEdit {appearance?, size?, artboards?, includeCanvas?}`. With one path,
@@ -8244,8 +8272,10 @@ and use an estimate. `readout` is included when the tool has its own value to sh
 - `{kind: "rotate", center, angle}` and `{kind: "reflect", center, angle}` during a Rotate or Reflect tool drag.
   `angle` is the angle turned, as `object.rotate` takes it, or the angle of the reflection axis, as `object.reflect`
   takes its `axis`. Both are in degrees counter-clockwise.
-- `{kind: "shear", center, axis, angle}` during a Shear tool drag. `axis` is 0 for a horizontal shear and 90 for a
-  vertical one, and `angle` is the shear angle in degrees, as `object.shear` takes it.
+- `{kind: "shear", center, axis, angle}` during a Shear tool drag. `axis` is the line the art slides along, in
+  degrees counter-clockwise on the page: 0 for a horizontal shear and 90 for a vertical one, plus the angle of a turned
+  bounding box. With anchors selected with Direct Selection it is 0 or 90 whatever the box's angle, unless Alt or the
+  backquote key is held. `angle` is the shear angle in degrees. Both are as `object.shear` takes them.
 - `{kind: "brush", brush}` while the Paintbrush is the tool. `brush` is the brush it paints with, or null.
 
 Lengths are in points. A drag's `angle` is in degrees counter-clockwise from the x axis. `center` is the center of the
@@ -8798,9 +8828,13 @@ already walks Image Trace. Short agent entry points:
   `symbol.edit {id?, ids?, name?, x?, y?, artboard?, viewCenter?}` (symbol editing mode: the symbol's art on a temporary
   isolated layer, where the instance `id` shows it or centered on (x, y), by default on the center of artboard
   `artboard`, the active one the app passes, or in a document without artboards on `viewCenter`, the view's center the
-  app passes; every instance follows each edit and stays linked; while another symbol is edited, that edit ends first,
+  app passes; every instance follows each edit and stays linked; ruler guides on that layer and on its sublayers are not
+  part of the symbol, and they stay in the document when the mode ends; while another symbol is edited, that edit ends first,
   and a call that fails leaves it open), `symbol.exitEditing`
-  (leaves the mode; without an edit it adds no undo step), `symbol.duplicate`,
+  (leaves the mode; with nothing changed since the mode was entered it adds no undo step; it keeps ruler guides changed or
+  reordered since then, also in the undo group or batch that entered the mode, and is then an undo step of its own; in an
+  open undo group or a batch it is part of that group's or batch's step instead, and undoing that step takes back
+  everything in it, the changes to the guides included), `symbol.duplicate`,
   `symbol.selectInstances {name}`, `symbol.delete {name | names, expandInstances?}` (`names` deletes several in one
   undo step). `symbol.new` and `symbol.duplicate {name, newName?}` trim the white space around the
   name they are given, as `symbol.options` trims `newName`; a blank one gives "New Symbol" or "<name> copy".
@@ -9379,8 +9413,10 @@ already walks Image Trace. Short agent entry points:
   `xml`). A path with any other extension, or none, is refused before the file is read. The panel menu's Import Data
   Sets… and Load Variable Library… stay.
 - Batch: `action.batch {commands, source?: folder|datasets, folder?, destination?: none|saveAndClose|folder,
-  destinationFolder?, overrideOpen?, overrideSave?, overrideExport?, includeSubdirs?, stopOnError?, errorLogPath?}` plays an
-  action on every file in a folder or every data set (the Actions panel menu's Batch…). Override Save and Override
+  destinationFolder?, overrideOpen?, overrideSave?, overrideExport?, includeSubdirs?, placeInSameDocument?,
+  stopOnError?, errorLogPath?}` plays an action on every file in a folder or every data set (the Actions panel menu's
+  Batch…). `placeInSameDocument: true` puts all the files into one open document
+  ([below](#batch-into-one-document)). Override Save and Override
   Export end the file name of a step with `format` in that `format`, in lower case and without a leading dot, when it
   is one of the format's extensions (`.svg` and `SVG` give `.svg`, `.JPEG` gives `.jpeg`), and otherwise in the
   format's first extension (`png8` gives `.png`, `template` gives `.vctemplate`). A step without `format` keeps the
@@ -11844,10 +11880,25 @@ without the graphics, or from the graphics when the type has neither letters nor
 ## Flatten Transparency
 
 `object.flattenTransparency {ids?, preset?, …options}` turns transparent art into opaque art that looks the same, in
-one undo step. A layer in `ids` stands for the art in it and in its sublayers. Hidden and locked objects in `ids` or
-directly in these layers and sublayers stay as they are. A group or other object is flattened as a whole:
+one undo step. A layer or sublayer in `ids` with opacity, a blend mode, an opacity mask, raster effects or see-through
+fills or strokes of its own is flattened with them as one object: the flat art stays in the layer, unless it takes the
+place of an object in another layer that it is flattened with (see below), and the layer goes
+back to full opacity, Normal mode and no mask or appearance. Its guides stay in it, and its hidden objects go in a hidden
+sublayer above the flat art that keeps the layer's look, those of its visible sublayers and groups (a group that is the clipping path too) in copies of them.
+A copy that clips has no fills or strokes of its own. When a layer or group has some, the copies of the clip groups in
+it go in a second copy without them, so a layer can leave two hidden sublayers. Hidden parts of a live object, such as the source image of an Image Trace object, are removed with it. The command fails and
+changes nothing when that sublayer would nest hidden objects more than 32 deep. A template layer, a layer at 0% opacity,
+a layer whose art paints nothing, and a layer that holds visible locked art (at any depth, in groups too) or a visible sublayer that is at 0% opacity or differs from it in
+Print or Template keep their own transparency. They, and layers without transparency of their own, stand for the art in them and in their sublayers. Without `ids`, a layer with transparency of
+its own that is targeted in the Layers panel counts with the selection while all of its art is selected. Hidden and
+locked objects in `ids` or directly in the layers and sublayers that stand for their art stay as they are. A group or
+other object is flattened as a whole:
 `textToOutlines` and `strokesToOutlines` can also outline hidden and locked art inside it, `preserveOverprints: false`
-clears the overprints of that art too, and when regions or an image replace the object, its hidden art is removed.
+clears the overprints of that art too, and when regions or an image replace the object, its locked art goes with it. So
+does its hidden art, unless the object is in a layer that is flattened as one object.
+When `textToOutlines` places the copies of a Repeat, art in different layers stays in its layers, but for art that blends
+in a mode other than Normal, or has a shadow or outer glow that does: it is flattened with the art it overlaps in lower
+layers, in the upper layer, when those layers print, show and are templates alike.
 The targets split into groups. A group holds each object with transparency and every object it
 overlaps, counting 1 pt around each object for antialiasing. It also holds each object without transparency that
 overlaps a member in the same way and lies above that member but below the group's topmost object, whose place the
@@ -11923,7 +11974,8 @@ it. When that layer prints, shows or is a template where the clipping layer diff
 around the art has opacity, a blend mode or isolation, or the clipping path has a fill,
 the group holds only the art inside the clipping layer, drawn over the fill and over the art below in the same kind of
 layer as its own layers draw it (over nothing with `preserveAlpha`), and the art outside is flattened on its own.
-A layer among the targets stands for the objects in it and in its sublayers. The clipping path of a clipping layer stays
+A layer among the targets that is not flattened as one object stands for the objects in it and in its sublayers. In such
+a layer, the clipping path of a clipping layer stays
 as it is, except when it paints a fill, stroke or type frame with transparency and it and all visible art in the
 layer are targets (the layer's id, or all of its objects). The layer then flattens as a clip group does and stops being
 a clipping layer. Its visible sublayers become part of the flat art, with their opacity, blend modes and opacity
@@ -11931,7 +11983,10 @@ masks. Art below it stays out of the layer, and is flattened on its own, when it
 shows or is a template where this one differs, or when one of the two layers or a layer around one of them has
 opacity, a blend mode, isolation, an opacity mask or effects. When art of another layer on top is flattened with them,
 the art below stays out only when its layer prints, shows or is a template where that one differs. The art of the
-clipping layer stays out of a layer above in all of these cases. Its hidden objects and paths made into guides stay,
+clipping layer stays out of a layer above in all of these cases. A layer flattened with its own transparency keeps
+apart from the art of other layers in the same cases. Opaque art over all of the transparency in the group that is in such
+a layer stays as it is, and so does the opaque art over it, unless art of another group would then cover it. Opaque art
+on top also stays as it is when see-through art under it is in such a layer. The clipping layer's hidden objects and paths made into guides stay,
 those in its sublayers and groups too: they move to a clip group with an unpainted copy of the path and the layer's
 effects, above the flat art, so a hidden object that is shown again covers that art. Hidden parts of a live object, such as the
 source image of an Image Trace object, are not kept. Ruler guides stay in the layer. A locked object in the layer, or a
@@ -13118,7 +13173,10 @@ the preferences and work as `preset` in `object.flattenTransparency` (and anywhe
 `flattener.preview {highlight?, overprints?, preset?, …options, ids?|id?, trimInnerStrokeLobes?}` reports what flattening the document (or
 `ids`, or one `id`) would do without changing it. A report on the whole document leaves the art of template layers and
 template sublayers out of its `counts`, its `regions` and their bounds. It counts each sublayer directly in a layer as
-one object, as an export flattens it. A layer in `ids` stands for the art in it and in its sublayers. A report on `ids` can include the art of template
+one object, and each layer with transparency of its own as one object, as a PDF file without transparency flattens them.
+A layer whose art paints nothing is not counted, with transparency of its own or without: the objects in it are. With `overprints: "discard"`,
+for example, the affected object is a path with a hidden overprinting fill, and not its layer. The report takes a layer in
+`ids` as `object.flattenTransparency` does. A report on `ids` can include the art of template
 layers. The command returns `counts` of transparent objects, all affected objects, patterns, outlined strokes and type, rasterized
 complex regions (areas the raster/vector balance rasterizes whole), all rasterized areas and flat-colour regions, plus
 `regions` with bounds for the requested `highlight`. Regions for objects in the live document also include an
@@ -13402,6 +13460,10 @@ overprintStroke?, showCenter?, imageMap?, url?, note?, ids?}` sets them in one u
 paths and compound paths, and `path.reverse {reversed?}` makes subpaths run counter-clockwise (true) or clockwise
 (false). When every subpath of a path or compound path turns alike, its strokes' width profiles (left and right swapped) and pen
 pressure, tilt, bearing, rotation and wheel turn with it, so the strokes draw as before. SVG export wraps an object with a URL in `<a xlink:href>`, and SVG import reads `<a href>` links back.
+The image map of a JPEG export (`imageMap`) leaves out, with a warning, an object whose URL is a `javascript:`,
+`vbscript:`, `data:` or `file:` one, and links to any other URL, relative ones such as `page.html` included. When no other object has a link, the export
+writes no image map, and `action.batch` counts the map's name only after a step that can change the URL
+and with `useArtboards: false`.
 
 With Show Center on, a selected object's center point is drawn at the center that a live rectangle, ellipse, polygon
 or star was drawn about (for a triangle that was not scaled unevenly or sheared, the point its three vertices are
@@ -13536,8 +13598,14 @@ its y axis `[c, d]`, before `scale`; absent or `[1, 0, 0, 1]`, the document's ax
 back with `[1, 0, 0, 1]`, since the commands refuse `null`; each number -1000 to 1000 and `a·d - b·c` at least
 0.001 from 0, or the command refuses it), its object bounding box the drawn object's, and at the Document Raster Effects resolution when the view is finer. The
 filter runs on coarser pixels when a morphology radius or kernel unit would span more than 32 of them, or a standard
-deviation more than 512. On pixels coarser than the view's, the result is cut to the filter region at the view's
-pixels, except for a filter that is cut at its own pixels: one with an `feImage`, with
+deviation more than 512. The `dx` and `dy` of an `feOffset` or `feDropShadow` move by the nearest whole pixels the
+filter runs on. On pixels coarser than the view's, the result is cut to the filter region, and to the last primitive's
+own `x` and `width` and `y` and `height` (not an `feOffset`'s, and not when a primitive's is a percentage or in em or
+ex), at the view's pixels; the sides of another primitive's go to the nearest of the filter's own pixels, except in a
+turned view. A side on the edge that the result is cut to, or past it, goes outward to the end of the pixel it lies in,
+and a subregion that rounding would leave without a size covers one pixel. The input of an `feTile` has its width and
+height rounded to the nearest whole pixels instead of each side, at least one, and the tiles repeat at that size; an
+input at least as large as the filter region covers every pixel it touches. A filter is cut at its own pixels alone when it is one with an `feImage`, with
 `primitiveUnits="objectBoundingBox"`, with an `feTurbulence` whose `stitchTiles` is `stitch`, with a primitive that
 has only one of `x` and `width` or of `y` and `height`, or whose region has a value with a space in it or, in the
 object's bounding box, a unit. With `axes`, the filter runs on pixels lined up with its own axes, so offsets, blurs and the
@@ -14789,6 +14857,12 @@ journal entry recorded before it) plays along the page's axes, as it did when it
 and Reflect dialogs, the Transform and Properties panels' flips, the Scale tool and the Reflect tool's default axis
 and Shift steps follow the box the same way; a Reflect axis drawn with the tool is the line drawn on the page.
 
+A Shear tool drag also acts along the box: it slides the art along the box's width or its height, whichever is nearer
+the direction of the drag. Selections whose objects stand at different angles, and anchors selected with Direct
+Selection, shear along the page's axes. With anchors selected, a drag released with Alt copies the whole objects, and
+one with the backquote key held transforms only their pattern tiles; both act along the box. `object.shear` and the
+Shear dialog do not follow the box: their `axis` is a line on the page.
+
 The X, Y, W and H fields of the Transform panel, Properties and the Control bar and the Info panel's W and H measure the
 selection square to the page, also after a rotation: a 100 × 50 pt rectangle turned 90° shows W 50 and H 100, and
 turned 45° shows 106.066 × 106.066. The bounding box and its handles stay turned. The size shown beside the pointer
@@ -15709,7 +15783,7 @@ files or data sets, 8 folder levels, 256 steps. The resolved values captured for
 with the values a replayed entry already holds, have a 32 MiB estimated memory limit across all sources in
 one batch, checked after each step. Exceeding it stops the entire batch with an
 error even with `stopOnError: false`. Source edits or files may already have changed. The failed batch has
-no outer replay entry. `action.batch` refuses `includeSubdirs`, `overrideOpen`,
+no outer replay entry. `action.batch` refuses `includeSubdirs`, `placeInSameDocument`, `overrideOpen`,
 `overrideSave`, `overrideExport` or `stopOnError` given as anything but true or false, such as `"false"`, with
 `` `stopOnError` must be true or false ``, and `source`, `folder`, `destination`, `destinationFolder`,
 `datasetFileNaming`, `errorLogPath` or `label` given as anything but a string with `` `label` must be a string ``, naming the key.
@@ -15788,6 +15862,63 @@ the active artboard.
 {"name":"run_command","arguments":{"command":"object.align","params":{"horizontal":"left","to":"artboard","artboard":1}}}
 {"name":"run_command","arguments":{"command":"object.distribute","params":{"horizontal":"left","to":"artboard","artboard":1}}}
 {"name":"run_command","arguments":{"command":"select.allOnArtboard","params":{"artboard":1}}}
+```
+
+## Batch into one document
+
+`action.batch` with `placeInSameDocument: true` and a folder source puts all the processed files into one open
+document ([Batch options](https://helpx.adobe.com/illustrator/desktop/automate-visualize-data/automate-actions/batch-options.html)).
+In the Batch dialog this is Place Object in Same Document, which shows with a Folder source. While it is on, the
+dialog hides Destination and keeps its choice for later. The page does not cover the rules below, which are
+VectorCraft's own:
+
+- The files go into the document that is active when the batch starts, and it is active again afterwards. The batch
+  is refused before it opens a file when no document is open, or when the layer that takes new art is locked or
+  hidden. It is also refused with `source: "datasets"`, with a `destination` other than `none`, and with an
+  `edit.undoGroup.begin`, `edit.undoGroup.end`, `edit.clearHistory`, `file.revert` or `file.closeAll` step.
+- Each file is opened, the steps play on it, its art is copied, and the file is closed without saving. Its own file
+  changes only when a step saves it. When `destinationFolder` is given, `overrideSave` still points `document.save` and
+  `file.saveAs` steps into it, and `overrideExport` points `document.export`, `document.exportSelection`,
+  `document.exportFont`, `document.exportFontFeatures`, `document.exportFontCollection`, `document.exportFontSpecimen`,
+  `document.exportForScreens` and `assets.export` steps into it. Any other step that writes a file, such as
+  `file.saveCopy` or `document.exportPdf`, keeps its own path. A document that a step opens stays open and is not
+  placed.
+- A file's art becomes one group named after the file, as an editable copy, with the resources it uses. It takes in the
+  art on and beside all the artboards and the artboards' background colors. A layer with its own opacity, blending
+  mode, fills, strokes, effects or opacity mask becomes a group with them inside it. Guides, hidden layers and template
+  layers are left out, those inside groups included. A guide stays in a compound path, which draws it, and in a group
+  or layer that has an effect or a gradient fitted to its bounds, or in an Objects on Path group, so the art looks the
+  same. Threaded type stays threaded, as with `file.place` without `link` and with `links.embed`; a frame that is left
+  out splits its thread, and frames drawn in a font embedded in the file become separate frames that keep their text
+  and font. Such a frame starts a paragraph of its own, so a frame whose text went on from the frame before can show
+  that paragraph's first-line indent and list marker. Type drawn in a font from the Fonts folder next to the file
+  (`loadDocumentFonts`) keeps that font: the document uses it from the folder. When the Fonts folders of two files
+  hold different versions of one font, type that names no version is drawn in the one loaded first, also while the
+  steps play on the later file.
+- The groups go on top of the active layer, in the order of the files. Each one is centered on the document's first
+  artboard, as `file.place` centers art without `at`. They are selected after the batch, also when the last files
+  failed; when no file was placed, the selection stays as the steps left it. Once a step runs Undo or Redo in that
+  document, a group that a step renamed, before or after it, or changed into another kind of object is left out of the
+  selection.
+- All the groups are one undo step named by `label`, together with any edits the steps make to that document. A batch
+  that places nothing and whose steps don't edit that document adds no undo step.
+- A file with no art to place, with art or opacity-mask art that would lie outside the canvas, whose document a step
+  closed, or that opens only as the embedded preview of an Affinity file gives an `error` like any other failed file:
+  `stopOnError` applies to it, and `errorLogPath` logs it. When a step closes the document the files go into, or a
+  script it runs reverts that document, that file gives an error too. The default `stopOnError: true` ends the batch
+  there, and the later files have no rows or log lines. With `stopOnError: false` every later file gives an error as
+  well. The error of a file with no art to place includes the warnings from opening it, such as an external reference
+  that was not found. The files placed before it stay, unless a step closed or reverted the document. When the whole
+  batch ends in an error, such as the replay memory limit, the placed groups are taken back.
+- The file is closed after it is placed or fails, so its row keeps what `document.open` warned of as `warnings`, with a
+  line for each linked file that was not found. After a batch from the dialog, a message lists the first 10 warnings
+  and counts the rest. It leaves out a warning that a listed error already gives.
+
+The row of each placed file gives the group's id as `placed`. A step for a later file that edits the document, such as
+`document.activate` and then `edit.undo`, can take that group away again; the row stays as it was:
+
+```json
+{"name":"run_command","arguments":{"command":"action.batch","params":{"folder":"C:/art/icons","placeInSameDocument":true,"commands":[{"command":"object.unlockAll"}]}}}
 ```
 
 ## Align by Optical Center
@@ -16242,17 +16373,6 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   not drag draws a dot at the press (`path.freehand` with `dot: true`) with the current stroke, as one undo step, while
   no named brush is applied; with a named brush the click still draws nothing. A gesture whose pointer stays within
   one screen pixel of the press, so that it adds no stroke sample, counts as a click. Drags, and Pencil clicks, draw as before. Off, a Paintbrush click draws nothing.
-- `cornerToolUsesLastRadius` (General › Corner Tool Uses Last Corner Radius, off by default): on, while the Corner Tool
-  is active, a corner radius or kind committed in the Control bar, the Properties or Transform panel, the Contextual
-  Task Bar or the Corners pop-up also becomes the tool's `radius` or `kind`, so its next click on a sharp corner cuts
-  with it, and a drag that sizes a corner leaves its final radius in the tool. A press on the canvas commits a value
-  still being typed or picked first, so a click on a sharp corner already cuts with it; a press on a cut corner's marker
-  loads that corner's values instead. A radius of 0, a canceled edit, a radius field left blank, which puts its corners
-  back as they were, and an edit the command refuses leave the tool's values alone, and so do the Corners and Set Corners
-  dialogs and `object.setLiveShape` run as a command. When an edit in another field, or the field's own removal, ends a
-  radius field that was cleared but not yet entered, its corners keep the last radius typed, and so does the tool
-  unless that radius is 0. Setting the tool's values adds no undo step. Off, the tool's values change only through
-  `tool.setOption`, the Anchor Inspector panel's Corners section, or a press on a cut corner's marker.
 - `repeatOptionsOnMake` (General › Repeat › Open Repeat Options After Making a Repeat, off by default): on, Object ›
   Repeat › Radial, Grid and Mirror (including the Nest Repeat submenu), make the repeat and then open Repeat Options on
   it, and their menu labels end in "…". After a standalone make, OK applies changed values as a second undo step;
@@ -17303,7 +17423,7 @@ selected text. It checks every value first, as `prefs.set` does: a file over 1 M
 another `format`, a newer `version`, an empty `prefs`, an unknown preference, a value of the wrong type or out of range, or a folder preference
 is an error, and nothing changes. For `scratchPrimary` and `scratchSecondary` only a folder is an error: an empty
 value and the choices `Startup` and `None` are read. A preference an earlier version had
-(`addToolMenuBeside`) is skipped and not counted; a file that holds nothing else is an error, as an empty one is. Preferences the file leaves out keep their values. An import leaves the open
+(`addToolMenuBeside`, `cornerToolUsesLastRadius`) is skipped and not counted; a file that holds nothing else is an error, as an empty one is. Preferences the file leaves out keep their values. An import leaves the open
 document's units as they are, records no undo step, and is saved with the other preferences. An open Preferences
 dialog shows the imported values. `prefs.import` is refused as a `command.batch` step and as a dialog's preview. The dialog's Export Preferences… and Import Preferences… buttons run the two
 commands with a save or open dialog; the web build downloads the exported file and has no Import Preferences… button.
@@ -21297,7 +21417,7 @@ intervals share storage, resources (categories made from `Generic`, `resourcefor
 runs their data; `flushfile` skips it), axial and radial shadings and shading patterns (gradients; one in several inks gets
 more stops where its tint transform doesn't mix the colors of two stops linearly), images and image
 masks (data in the file through ASCII85, hex, run-length, Flate, LZW or DCT filters, or from procedures), and type as
-point type in the font the file names (embedded Type 1 and Type 42 fonts' characters and widths come from the font program they carry, and the show operators' spacing along the baseline is kept as tracking, while spacing that moves characters off it (`yshow`, `xyshow`) makes a text object per character; CID-keyed fonts draw the glyphs of the Type 0 and Type 2 CIDFonts the file carries, CIDFonts in a FontSet's Compact Font Format data included; a CID-keyed font whose CIDFont the file only names, over a predefined CMap such as `UniJIS-UCS2-H`, `90ms-RKSJ-H` or `GBK-EUC-H`, sets the characters its codes stand for as type in the font of the CIDFont's name, as vertical type over a `-V` CMap, and type in a predefined CMap that can't be read is left out with a warning). In a file in Illustrator's own format
+point type in the font the file names (embedded Type 1 and Type 42 fonts' characters and widths come from the font program they carry, and the show operators' spacing along the baseline is kept as tracking, a character more than ten ems past the end of the one before it, or more than one em back from it, starting a text object of its own, while spacing that moves characters off the baseline (`yshow`, `xyshow`) makes a text object per character; CID-keyed fonts draw the glyphs of the Type 0 and Type 2 CIDFonts the file carries, CIDFonts in a FontSet's Compact Font Format data included; a CID-keyed font whose CIDFont the file only names, over a predefined CMap such as `UniJIS-UCS2-H`, `90ms-RKSJ-H` or `GBK-EUC-H`, sets the characters its codes stand for as type in the font of the CIDFont's name, as vertical type over a `-V` CMap, and type in a predefined CMap that can't be read is left out with a warning; over `Identity-H`, `Identity-V` or a CMap the file defines, it sets the characters its CIDs stand for in the character collection Adobe-Japan1, GB1, CNS1 or Korea1 that the CIDFont's `CIDSystemInfo` gives, else the CMap's unless that is Adobe-Identity, else the CIDFont's name, else the installed CID-keyed OpenType (CFF) font of that name; a CID with no character, or with only a private-use one, is left out with a warning and moves the point one em, and type whose collection is another or unknown is left out with a warning). In a file in Illustrator's own format
 (Illustrator 3–8 `.ai` and their EPS, written with the prolog that defines its operators) the groups it writes (`u` …
 `U`) come in as groups, nested as they were; clips and groups nest at most 128 deep. The artboard is the `%%HiResBoundingBox`
 (else `%%BoundingBox`; a letter page without one). A program the interpreter can't run (an operator it doesn't know,
@@ -25244,10 +25364,13 @@ effect outlines each character's fill by that character's own stroke, or a 1 pt 
 the fill does not reach the edge of an area that a wider stroke of the type object gives.
 When a clip group is itself inside a clipping path, its own clipping path gives only a region: the fill and strokes of
 that path do not paint, and Expand does not separate them.
-There is one exception to Distort Pattern Fills, in clipping paths and in other art. A composite print that flattens
-transparency with `advanced.overprints` set to `simulate` keeps the tiles straight in the envelopes inside a symbol's
-art, for an instance that has geometry or raster effects on its fill or stroke and shows type with overprinting
-characters. An envelope around the instance bends its tiles in that print too.
+There is one exception to Distort Pattern Fills, in clipping paths and in other art: the envelopes inside a symbol's
+art, for an instance that has geometry or raster effects on its fill or stroke. The canvas and the exports keep the
+pattern tiles there straight. A composite print that flattens transparency with `advanced.overprints` set to `simulate`
+bends them when the instance shows type with overprinting characters. An envelope around the instance bends its tiles
+on the canvas and in print. A pattern fill whose tiles would take more than 250,000 positions does not bend: it stays
+a pattern fill. EPS, version 7 `.ai`, EMF, WMF and PICT files leave a pattern fill out, in an envelope or not, when the
+part they write takes more than that many positions.
 Type's strokes (its characters'
 and those on its own appearance) don't bend, with Distort Appearance or without: they paint along the bent glyph
 outlines at their own weight, as `.ai` files draw type in an envelope, so a squeezed or stretched envelope keeps them
@@ -26385,14 +26508,26 @@ Tools:
   ruler's unit; no larger than fits). A cut corner shows a marker at the centre of its cut: a click selects the corner
   and loads its radius and kind into the tool, a drag resizes it (to 0 it goes), a double-click removes it. An Alt-drag
   cuts corners on every anchor in the marquee, replacing those there; a plain marquee selects the corners inside (Shift
-  toggles), and a click away deselects. The panel section sets `radius` and `kind`, counts the selected corners and has
-  Apply to Selected Anchors. Canceling a Radius edit or Corner menu choice restores its opening tool value;
-  accepting keeps the new setting without editing the document or adding Undo. With the `cornerToolUsesLastRadius`
-  preference on, the tool also takes over a corner radius or kind set in the bars, panels and pop-up that the
-  preference lists while it is active, and the radius above 0 that a drag leaves on its corner. A double-click on the
+  toggles), and a click away deselects. The panel section sets the tool's options (`tool.setOption`, kept with the
+  preferences) `radius`, `kind` and `useLastRadius` (Use Last Corner Radius, true or false, false), counts the selected
+  corners and has Apply to Selected Anchors. Canceling a Radius edit or Corner menu choice restores its opening tool
+  value; accepting keeps the new setting without editing the document or adding Undo. A double-click on the
   tool (`tool.options {tool: "cornerTool"}`) shows the Anchor Inspector panel and, with a document open, scrolls
   to its Corners section and puts the keyboard focus on Radius with its value selected;
   `addon.pathtools.cornerTool` does not move the focus to Radius.
+  With `useLastRadius` on, while the tool is active, a corner radius or kind committed in the Control bar, the
+  Properties or Transform panel, the Contextual Task Bar or the Corners pop-up also becomes the tool's `radius` or
+  `kind`, so its next click on a sharp corner cuts with it, and a drag that sizes a corner leaves its final radius in
+  the tool. A press on the canvas commits a value still being typed or picked first, so a click on a sharp corner
+  already cuts with it; a press on a cut corner's marker loads that corner's values instead. A radius of 0, a canceled
+  edit, a radius field entered blank or with text that is no radius, which puts its corners back as they were, and an
+  edit the command refuses leave the tool's values alone, and so do the Corners and Set Corners dialogs and
+  `object.setLiveShape` run as a command. A radius field that is cleared but not yet entered goes back to the radius it
+  opened on, and when a press on the canvas or an edit in another field ends it then, the tool takes that radius. A
+  field that opened blank, because its corners differ, has no radius to go back to: a press puts its corners back and
+  leaves the tool's radius alone, and an edit in another field, or the field's own removal, keeps the last radius typed
+  on the corners and, unless it is 0, in the tool. Setting the tool's values adds no undo step. Off, the tool's values
+  change only through `tool.setOption`, the panel section, or a press on a cut corner's marker.
 - **Slide Anchor Along Path** (`slideAnchor`): a drag on an anchor runs `addon.pathtools.slideAnchor`, previewed while
   dragging: the anchor runs along the curve it sits on, as far as just short of its neighbours, and the two segments
   beside it are refitted. Shift snaps to where the path's tangent is at a multiple of 45° from the Constrain Angle. Ends

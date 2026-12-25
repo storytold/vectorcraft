@@ -166,7 +166,7 @@ const IMAGE_MAP: FormatOption = FormatOption {
     name: "imageMap",
     ty: "string",
     default: "\"none\"",
-    description: "none, client (an HTML page with <map>, <stem>.html) or server (an NCSA <stem>.map): the areas of objects with a URL and an Image Map shape (attributes.set)",
+    description: "none, client (an HTML page with <map>, <stem>.html) or server (an NCSA <stem>.map): the areas of objects with a URL and an Image Map shape (attributes.set); javascript:, vbscript:, data: and file: URLs are left out with a warning",
 };
 
 const COLORS: FormatOption =
