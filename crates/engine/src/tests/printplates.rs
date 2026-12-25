@@ -126,7 +126,11 @@ fn spot_art_that_fades_or_is_masked_stays_on_its_plate() {
     };
     for name in ["fade", "mask"] {
         let mut s = session();
-        if name == "fade" { fade(&mut s) } else { mask(&mut s) }
+        if name == "fade" {
+            fade(&mut s);
+        } else {
+            mask(&mut s);
+        }
         for ink in INKS {
             let [ps, pdf] = ["postscript", "pdf"].map(|format| ink_at(&plate(&mut s, format, ink, "medium").0, (100, 100)));
             if ink == "Red Ink" {
