@@ -271,9 +271,11 @@ pub(crate) fn keeping_marks(n: &mut Node, recolor: impl FnOnce(&mut Node)) {
     }
 }
 
-/// Is a visible raster effect listed among the effects of `n` before the one at `t`?
+/// Is a visible raster effect that paints listed among the effects of `n` before the one at `t`? An
+/// SVG filter without a filter to draw ([`crate::svg_filter::draws`]) paints nothing.
 pub(crate) fn raster_before(n: &Node, t: usize) -> bool {
-    n.appearance.effects.iter().take(t).any(|e| e.visible && crate::is_raster(&e.id))
+    let paints = |e: &Effect| e.id != crate::SVG_FILTER || crate::svg_filter::draws(&e.params);
+    n.appearance.effects.iter().take(t).any(|e| e.visible && crate::is_raster(&e.id) && paints(e))
 }
 
 /// Can a fill or stroke of `n`, or an object in it, paint past the box that its crop marks go around

@@ -1059,6 +1059,8 @@ fn type_whose_copies_carry_crop_marks_stays_type() {
         [vec![fx("cropMarks", json!({}))], more, vec![fx("distort.transform", json!({"moveV": moved, "copies": 1}))]].concat()
     };
     let shadow = || vec![fx("stylize.dropShadow", json!({}))];
+    // An effect whose filter was deleted from the document paints nothing.
+    let deleted = || vec![fx("svg.filter", json!({"xml": ""}))];
     let mut clipping = type_group(marked(vec![], 200.0));
     clipping.children_mut().unwrap().reverse();
     clipping.set_clips(true);
@@ -1085,6 +1087,8 @@ fn type_whose_copies_carry_crop_marks_stays_type() {
         ("a group, marks that meet", type_group(marked(vec![], 50.0)), false),
         ("type with a shadow", own(marked(shadow(), 200.0)), false),
         ("a group with a shadow", type_group(marked(shadow(), 200.0)), false),
+        ("type with a deleted SVG filter", own(marked(deleted(), 200.0)), true),
+        ("a group with a deleted SVG filter", type_group(marked(deleted(), 200.0)), true),
         ("a clip group", clipping, false),
     ] {
         let mut d = Document::new(400.0, 400.0);
