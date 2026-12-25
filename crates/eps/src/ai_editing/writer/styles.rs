@@ -165,6 +165,93 @@ fn warped_symbols<'a>(doc: &'a Document, symbols: &BTreeMap<String, StyledMap>) 
     warped
 }
 
+/// The symbols and patterns of a document whose own art, copied, loses the Warp of a path.
+#[derive(Default)]
+pub(in crate::ai_editing) struct WarpedArt<'a> {
+    symbols: HashSet<&'a str>,
+    patterns: HashSet<&'a str>,
+}
+
+/// What [`WarpedArt::bent_in`] has looked in: symbols, each with whether the envelope around it
+/// distorts pattern fills, and patterns.
+type LookedIn<'n> = (HashSet<(&'n str, bool)>, HashSet<&'n str>);
+
+impl<'a> WarpedArt<'a> {
+    /// Those of `doc`: `symbols` and `patterns` are what [`styled_definitions`] finds in them, and
+    /// `tiles` the patterns of [`warped_patterns`].
+    pub(in crate::ai_editing) fn of(
+        doc: &'a Document,
+        symbols: &BTreeMap<String, StyledMap>,
+        patterns: &BTreeMap<String, StyledMap>,
+        tiles: &HashSet<String>,
+    ) -> Self {
+        let symbols = doc.symbols.iter().filter(|s| copy_loses_warp(symbols.get(&s.name)));
+        let patterns = doc.patterns.iter().filter(|p| tiles.contains(&p.name) || copy_loses_warp(patterns.get(&p.name)));
+        WarpedArt { symbols: symbols.map(|s| s.name.as_str()).collect(), patterns: patterns.map(|p| p.name.as_str()).collect() }
+    }
+
+    /// Does an envelope that is `n` or in it, written as its art, copy the art of such a symbol or
+    /// pattern of `doc`? An envelope has the art of its contents' instances in place of them, and
+    /// one that distorts pattern fills has their tiles as art too. The type in it is outlines,
+    /// without its inline graphics.
+    pub(super) fn bent_in(&self, doc: &Document, n: &Node) -> bool {
+        !(self.symbols.is_empty() && self.patterns.is_empty()) && self.bent(doc, n, None, &mut LookedIn::default())
+    }
+
+    /// [`Self::bent_in`] of `n`, which is in the contents of an envelope when `within` is given: does
+    /// that envelope distort pattern fills?
+    fn bent<'n>(&self, doc: &'n Document, n: &'n Node, within: Option<bool>, looked: &mut LookedIn<'n>) -> bool {
+        if let Some(patterns) = within {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                && (self.symbols.contains(symbol.as_str())
+                    || (looked.0.insert((symbol.as_str(), patterns))
+                        && doc.symbols.iter().find(|s| &s.name == symbol).is_some_and(|s| self.bent(doc, &s.art, within, looked))))
+            {
+                return true;
+            }
+            if patterns && shown_patterns(n).into_iter().any(|name| self.tiles_bent(doc, name, looked)) {
+                return true;
+            }
+        }
+        // A mask that doesn't move with its object isn't bent with it.
+        if let Some(m) = n.extras().mask.as_ref()
+            && self.bent(doc, &m.art, within.filter(|_| m.linked && !m.disabled), looked)
+        {
+            return true;
+        }
+        let inside = match &n.kind {
+            NodeKind::Envelope { options, .. } => Some(within == Some(true) || options.patterns()),
+            _ => within,
+        };
+        n.children().into_iter().flatten().any(|c| self.bent(doc, c, inside, looked))
+    }
+
+    /// Do the tiles of pattern `name`, bent in an envelope, lose a Warp? The patterns in them aren't
+    /// bent.
+    fn tiles_bent<'n>(&self, doc: &'n Document, name: &'n str, looked: &mut LookedIn<'n>) -> bool {
+        self.patterns.contains(name)
+            || (looked.1.insert(name)
+                && doc.patterns.iter().find(|p| p.name == name).is_some_and(|p| p.art.iter().any(|a| self.bent(doc, a, Some(false), looked))))
+    }
+}
+
+/// The patterns that fills and strokes of `n` itself show, its characters' and type path's included.
+fn shown_patterns(n: &Node) -> Vec<&str> {
+    fn name(p: &Paint) -> Option<&str> {
+        match p {
+            Paint::Pattern { pattern, .. } => Some(pattern),
+            _ => None,
+        }
+    }
+    let (runs, type_path) = match &n.kind {
+        NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_paint.as_deref()),
+        _ => (&[][..], None),
+    };
+    let rows = n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items)).filter(|i| vectorcraft_effects::paints(i));
+    let characters = runs.iter().flat_map(|r| [Some(&r.style.fill), (r.style.stroke_width > 0.0).then_some(&r.style.stroke)]).flatten();
+    rows.map(AppearanceItem::paint).chain(characters).filter_map(name).collect()
+}
+
 /// Is there in `n`, opacity masks included, an instance of a symbol in `symbols` or type with one as an
 /// inline graphic?
 fn places(n: &Node, symbols: &HashSet<&str>) -> bool {
@@ -1678,9 +1765,7 @@ impl Writer<'_> {
     /// its art ([`Self::keeps_definition`]) and type's inline graphics show.
     fn live_envelopes(&mut self, n: &Node, place: Place, held: &mut PlacedEnvelopes) -> usize {
         match &n.kind {
-            NodeKind::Envelope { content, .. } => {
-                usize::from(!(place.in_symbol && super::envelopes::of_type(n)) && self.contents_read_back(content))
-            }
+            NodeKind::Envelope { content, .. } => usize::from(!(place.in_symbol && super::envelopes::of_type(n)) && self.contents_read_back(content)),
             NodeKind::SymbolInstance { symbol, xf } => {
                 let moved = place.moved && super::symbols::only_moves(*xf);
                 let count = self.symbol_envelopes(symbol, Place { moved, nest: place.nest + 1, ..place }, held);

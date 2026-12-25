@@ -225,7 +225,7 @@ pub(super) struct ArtStyle {
     /// over fills and strokes in solid colors or gradients, but no freeform one (strokes without a
     /// brush, a gradient, a pattern or [`Self::centered`] widths) that have no other effects of their
     /// own, with only Warps and the effects any object takes that don't move the outline on the
-    /// object: what a path or compound path is read with when its live Warps draw as its drawn look and
+    /// object, a blur only where it draws in the file's order ([`style`]): what a path or compound path is read with when its live Warps draw as its drawn look and
     /// each gradient is placed as that look has it (`read::ops`' `styled`).
     pub path_warp: bool,
     /// Its fills and strokes, bottom first.
@@ -2300,6 +2300,7 @@ fn style(filters: &[Filter]) -> ArtStyle {
     let warp = |e: &&Effect| e.id.starts_with("warp.");
     let warps = st.effects.iter().chain(st.looks.iter().flat_map(|l| &l.effects)).filter(warp).count();
     st.path_warp = st.plain
+        && blur_as_drawn
         && (1..=MAX_PATH_WARPS).contains(&warps)
         && !st.centered
         && !st.pathfinder

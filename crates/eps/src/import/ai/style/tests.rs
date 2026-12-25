@@ -580,12 +580,15 @@ fn blend(mode: u8, opacity: f64) -> String {
 
 /// A style with Warps on a fill, a stroke or the object, up to [`MAX_PATH_WARPS`] of them, is one a
 /// path takes; one with more, with another effect on a fill or stroke, an effect on the object that
-/// moves the outline, a pattern or nothing painted is not.
+/// moves the outline, a blur that would draw otherwise than the file has it, a pattern or nothing
+/// painted is not.
 #[test]
 fn a_path_takes_a_style_of_warps_within_the_limit() {
     let warp = || basic("Adobe Deform", "1 /Int (DeformStyle) ,\n0.4 /Real (DeformValue) ,\n"); // brand-ok: the filter's name in the files
     let offset = || basic("Adobe Offset Path", "3.5 /Real (ofst) ,\n0 /Int (jntp) ,\n4 /Real (mlim) ,\n"); // brand-ok: the filter's name in the files
     let twirl = || basic("Adobe Twirl", "45 /Real (angle) ,\n"); // brand-ok: the filter's name in the files
+    // A blur saved in a document at the scale `at`.
+    let blur = |at: &str| basic("Adobe PSL Gaussian Blur", &format!("3 /Real (blur) ,\n{at} /Real (PrevDocScale) ,\n")); // brand-ok: the filter's name in the files
     let red = || fill("0 0 0 0 1 0 0 Xa");
     let stroke = || {
         basic("Stroke Style Filter", "/StrokeStyle : 0 1 0 0 0 Xy\n0 J 0 j 2 w 10 M []0 d0 XR\n0 0 0 1 0 0 0 XA\n1 0 Xd\n/Def ;\n (StrokeStyle) ,\n")
@@ -602,6 +605,8 @@ fn a_path_takes_a_style_of_warps_within_the_limit() {
         ("on the stroke", read(vec![], vec![chain(vec![warp(), stroke()]), red()]), 1),
         ("on both and the object", read(vec![warp()], vec![chain(vec![warp(), stroke()]), chain(vec![warp(), red()])]), 3),
         ("beside Offset Path on the object", read(vec![offset(), warp()], vec![red()]), 1),
+        ("before a blur", read(vec![warp(), blur("1")], vec![red()]), 1),
+        ("after a blur that is off", read(vec![blur("10").replacen("1 /Visible", "0 /Visible", 1), warp()], vec![red()]), 1),
         ("as many as are read", read(vec![], (0..most).map(|_| chain(vec![warp(), red()])).collect()), most),
     ];
     for (what, st, want) in taken {
@@ -612,6 +617,8 @@ fn a_path_takes_a_style_of_warps_within_the_limit() {
         ("no Warp", read(vec![], vec![red()])),
         ("Offset Path on the fill", read(vec![], vec![chain(vec![warp(), offset(), red()])])),
         ("Twist on the object", read(vec![twirl()], vec![chain(vec![warp(), red()])])),
+        ("a blur before the Warp", read(vec![blur("1"), warp()], vec![red()])),
+        ("a blur at another document scale", read(vec![warp(), blur("10")], vec![red()])),
         ("a pattern fill", read(vec![], vec![chain(vec![warp(), fill("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p")])])),
         ("nothing painted", read(vec![warp()], vec![])),
         ("one Warp too many", read(vec![], (0..=most).map(|_| chain(vec![warp(), red()])).collect())),

@@ -550,6 +550,7 @@ fn export_held_inner(
     w.reserve_swatch_gradients();
     if scale == 1.0 {
         w.styled = styled.clone();
+        w.warped_art = writer::WarpedArt::of(doc, &symbol_styled, &pattern_styled, &w.warped_patterns);
         (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
         w.panel_styles();
         w.weigh_warped_paths();

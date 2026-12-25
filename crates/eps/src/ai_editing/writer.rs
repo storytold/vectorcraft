@@ -42,7 +42,7 @@ pub(super) use meshes::own_meshes;
 #[cfg(test)]
 pub(super) use meshes::{MESH_RECORDS, MESHES};
 pub(super) use styles::{
-    LARGE_CANVAS_STYLES, StyledMap, WARPED_PATHS, baked_copies_lose_warp, style_links, styled_definitions, styled_objects, unstyled_warps,
+    LARGE_CANVAS_STYLES, StyledMap, WARPED_PATHS, WarpedArt, baked_copies_lose_warp, style_links, styled_definitions, styled_objects, unstyled_warps,
     warped_patterns,
 };
 #[cfg(test)]
@@ -399,6 +399,9 @@ pub(super) struct Writer<'a> {
     /// The patterns whose tile art loses the Warp of a path ([`styles::warped_patterns`]), and those
     /// defined by one repeat of their tiling whose opacity masks do ([`styles::copy_loses_warp`]).
     pub(super) warped_patterns: HashSet<String>,
+    /// The symbols and patterns whose art loses the Warp of a path where [`Self::drawn_art`] has a copy
+    /// of it.
+    pub(super) warped_art: styles::WarpedArt<'a>,
     /// The art styles written ([`styles`]).
     styles: styles::Styles,
     /// An object's drawn look is being written: no object in it is written with a style, and its
@@ -571,6 +574,7 @@ impl<'a> Writer<'a> {
             symbol_styled: BTreeMap::new(),
             pattern_styled: BTreeMap::new(),
             warped_patterns: HashSet::new(),
+            warped_art: styles::WarpedArt::default(),
             styles: styles::Styles::default(),
             in_look: false,
             drawn: 0,
@@ -1244,6 +1248,10 @@ impl<'a> Writer<'a> {
         if self.nest < MAX_NEST || matches!(n.kind, NodeKind::Mesh(_)) || n.is_distorted_image() {
             let written = vectorcraft_effects::WrittenArt { hidden: true, ..Default::default() };
             let (g, copies) = vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written);
+            // Without a warning, `n` itself is in the data too, with what it shows.
+            if warning.is_some() && self.warped_art.bent_in(self.doc, n) {
+                self.warn(WARPED_PATHS);
+            }
             let groups = std::mem::replace(&mut self.undistorted_groups, copies == vectorcraft_effects::UndistortedCopies::Groups);
             let painted = self.painted;
             self.nest += 1;

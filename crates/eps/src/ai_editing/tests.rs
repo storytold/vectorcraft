@@ -15663,8 +15663,9 @@ fn a_warped_path_where_no_object_has_a_style_gives_the_warning() {
 /// A path with a Warp on its fill in the opacity mask of a pattern's or symbol's art gives the warning
 /// where the save writes a copy of that art, which has no art styles: one repeat of a pattern of
 /// bricks, a pattern written as its tiles, an instance written as its symbol's art, instances and type
-/// with an effect (also in a pattern's tile, in a blend, and of a symbol that places the masked one)
-/// and an inline graphic. The same art without the Warp doesn't give it.
+/// with an effect (also in a pattern's tile, in a blend, and of a symbol that places the masked one),
+/// an inline graphic, and an instance and a pattern fill in an envelope written as its art. The same
+/// art without the Warp doesn't give it, nor does an instance in an envelope written live.
 #[test]
 fn a_warped_path_in_a_copied_mask_gives_the_warning() {
     // GUARDS: the copies were written without the Warp and without a warning.
@@ -15744,7 +15745,48 @@ fn a_warped_path_in_a_copied_mask_gives_the_warning() {
         let n = twist(with_graphic(doc, art));
         put(doc, n);
     };
-    let copied: [Copied; 10] = [
+    // An envelope of `n` and a square that bends pattern fills. The reader reads Fidelity as a whole
+    // number, so one at 50.5 is written as its art alone.
+    fn enveloped(doc: &mut Document, n: Node, fidelity: f64) {
+        let (_, kind) = live_envelope_kinds().remove(0);
+        let options = vectorcraft_doc::live::EnvelopeOptions { distort_pattern_fills: true, ..vectorcraft_doc::live::EnvelopeOptions::NEW };
+        let mut envelope = envelope_node(doc, kind, fidelity, false, options);
+        if let NodeKind::Envelope { content, .. } = &mut envelope.kind {
+            content.truncate(1);
+            content.push(Arc::new(n));
+        }
+        put(doc, envelope);
+    }
+    let bent_instance = |doc: &mut Document, art: Node| {
+        masked(doc, art);
+        let n = instance(doc, "Masked", Affine::IDENTITY);
+        enveloped(doc, n, 50.5);
+    };
+    let bent_tiles = |doc: &mut Document, art: Node| {
+        let mut def = vectorcraft_doc::PatternDef::new("Bent", vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, 80.0, 60.0);
+        doc.patterns.push(def);
+        let n = painted(doc, shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), vec![tiled_fill("Bent", Affine::IDENTITY)]);
+        enveloped(doc, n, 50.5);
+    };
+    // The instance in the group's mask, which doesn't move with the group, stays an instance.
+    let bent_and_kept = |doc: &mut Document, art: Node| {
+        masked(doc, art);
+        let (bent, kept) = (instance(doc, "Masked", Affine::IDENTITY), instance(doc, "Masked", Affine::IDENTITY));
+        let mut bent = group(doc, vec![bent], false);
+        bent.extras_mut().mask = Some(Box::new(OpacityMask { linked: false, ..OpacityMask::new(kept, true) }));
+        enveloped(doc, bent, 50.5);
+    };
+    let bent_tiled_symbol = |doc: &mut Document, art: Node| {
+        let mut def = vectorcraft_doc::PatternDef::new("Bent", vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, 80.0, 60.0);
+        doc.patterns.push(def);
+        let tiled = painted(doc, shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), vec![tiled_fill("Bent", Affine::IDENTITY)]);
+        doc.symbols.push(Symbol { dynamic: false, name: "Tiled".into(), art: Arc::new(tiled) });
+        let n = instance(doc, "Tiled", Affine::IDENTITY);
+        enveloped(doc, n, 50.5);
+    };
+    let copied: [Copied; 14] = [
         ("one repeat", bricks, false, Some(writer::PATTERN_FOLDED)),
         ("tiles", bricks, true, Some(writer::PATTERNS)),
         ("a symbol's art", isolated, false, Some(writer::SYMBOL_ART)),
@@ -15755,6 +15797,10 @@ fn a_warped_path_in_a_copied_mask_gives_the_warning() {
         ("a blend in a group with an effect", bent_blend, false, None),
         ("type with an effect", bent_type, false, None),
         ("an inline graphic", inline, false, Some(writer::TYPE)),
+        ("an instance in an envelope written as its art", bent_instance, false, Some(writer::ENVELOPES)),
+        ("a pattern bent in an envelope written as its art", bent_tiles, false, Some(writer::ENVELOPES)),
+        ("a bent instance beside one in a mask that isn't linked", bent_and_kept, false, Some(writer::ENVELOPES)),
+        ("a bent instance of a symbol with the pattern", bent_tiled_symbol, false, Some(writer::ENVELOPES)),
     ];
     for (what, make, tiles, other) in copied {
         for (effects, warned) in [(vec![arc()], true), (vec![], false)] {
@@ -15771,6 +15817,17 @@ fn a_warped_path_in_a_copied_mask_gives_the_warning() {
             assert!(other.is_none_or(|other| out.warnings.iter().any(|w| w == other)), "{what}, warned {warned}: {:?}", out.warnings);
         }
     }
+    // An envelope written live has the instance itself in its contents.
+    let mut doc = Document::new(200.0, 100.0);
+    let mut fill = FillLayer::new(solid(LEAF));
+    fill.effects = vec![arc()];
+    let bent = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 40.0)), vec![AppearanceItem::Fill(fill)]);
+    let art = masked_square(&mut doc, bent);
+    masked(&mut doc, art);
+    let n = instance(&mut doc, "Masked", Affine::IDENTITY);
+    enveloped(&mut doc, n, 50.0);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::WARPED_PATHS || w == writer::ENVELOPES), "{:?}", out.warnings);
 }
 
 /// A path in a graph written as a graph has no art style, so a Warp on its fill is in its drawn look
