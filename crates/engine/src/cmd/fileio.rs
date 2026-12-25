@@ -189,7 +189,7 @@ pub(crate) use access::{READ_TOO_LARGE, check_document_data, check_images_in, ch
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::{SCRIPT_OPEN_MAX_BYTES, SCRIPT_OPEN_TOO_LARGE};
 pub use access::{
-    check_document_prefix, check_linked_images, check_linked_scripts, document_prefix_limit, importer_probe, past_importer_limit,
+    check_document_prefix, check_linked_images, check_linked_scripts, document_prefix_limit, importer_probe, importer_reach, past_importer_limit,
     read_document_stream, read_document_stream_for, write_file_with, write_save_file, write_save_file_with,
 };
 
