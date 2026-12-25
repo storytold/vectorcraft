@@ -2284,7 +2284,8 @@ const HANDLE_SELECTIONS: &[&str] = &["PathPointSelection.LEFTDIRECTION", "PathPo
 /// `selected = PathPointSelection.ANCHORPOINT` adds the point to the direct-selected anchors, and
 /// `NOSELECTION` removes it, with `select.anchorsMany`; the other selected objects and anchors stay
 /// selected, except that selecting an anchor of a path with selected segments replaces that path's
-/// segment selection, as `select.anchorsMany` does. A value the point has already runs no command.
+/// segment selection, as `select.anchorsMany` does. A value the point has already runs no command;
+/// `ANCHORPOINT` leaves no text of the document selected then too, as `PageItem.selected` does.
 /// Direction handles cannot be selected, so `LEFTDIRECTION`, `RIGHTDIRECTION` and
 /// `LEFTRIGHTPOINT` throw an error, and so does `NOSELECTION` on a path selected through a group or
 /// compound path that holds it, and `ANCHORPOINT` on a guide while guides are locked. The setter
@@ -2308,6 +2309,9 @@ fn pt_set_selected(h: &super::Host, a: &[Data]) -> Answer {
         (anchor_selected(&st.selection, item.id, held, subs, i), locate(subs, i), selectable, held, guide)
     });
     if now == on {
+        if on {
+            super::text::selection::end_in(h, item.doc.uid);
+        }
         return Ok(Data::Undefined);
     }
     let Some((s, j)) = at else { return Err(HostError::Error(STALE_POINT.into())) };
