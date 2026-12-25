@@ -1612,7 +1612,8 @@ pub(crate) fn shows_faces(d: &Document, n: &Node) -> bool {
 /// Whether the art in `n` draws 3D effects in Rendered mode as their shaded faces: `n` reshapes,
 /// combines or extrudes the paths in it, which leaves an image as it is. Transform and Warp effects
 /// reshape images too. Placed documents, blends, repeats and groups with a fill or stroke of their own
-/// draw the objects in them as they are, apart from the effects of a distorted Repeater's boundary.
+/// draw the objects in them as they are, apart from the effects of a distorted Repeater's boundary. The
+/// effects of such a group leave the objects' 3D effects as they are too, except Pathfinder effects.
 pub(super) fn draws_faces(n: &Node) -> bool {
     let distorts = match &n.kind {
         NodeKind::Envelope { .. } => true,
@@ -1625,7 +1626,13 @@ pub(super) fn draws_faces(n: &Node) -> bool {
         },
         _ => false,
     };
-    distorts || n.is_compound_shape() || effects::has_solid(n) || effects::has_revolve(n) || effects::reshapes_paths_only(&n.appearance.effects)
+    // A Pathfinder effect combines the paths of members whose 3D effects the other effects leave.
+    let reaches = || effects::has_pathfinder(n) || !effects::keeps_members_three_d(n);
+    distorts
+        || n.is_compound_shape()
+        || effects::has_solid(n)
+        || effects::has_revolve(n)
+        || effects::reshapes_paths_only(&n.appearance.effects) && reaches()
 }
 
 /// The art drawn for type or a symbol instance `n` of `d` on a perspective plane
@@ -4826,7 +4833,8 @@ mod tests {
 
     /// A root converted without its layer gives the image of a rendered member in its symbol's art,
     /// or its shaded faces when the layer has an effect that reshapes paths only. That effect does not
-    /// reach the art of an instance without a geometry effect of its own, nor art in a painted group.
+    /// reach the art of an instance without a geometry effect of its own, nor art in a painted group or
+    /// layer.
     #[test]
     fn rendered_members_in_a_root_follow_the_effects_of_its_layer() {
         use serde_json::json;
@@ -4836,6 +4844,7 @@ mod tests {
             ("instance", Some("path.offsetPath"), false),
             ("instance in a plain instance", Some("path.offsetPath"), true),
             ("instance in a painted group", Some("path.offsetPath"), true),
+            ("instance on a painted layer", Some("path.offsetPath"), true),
         ] {
             let mut d = Document::new(200.0, 200.0);
             let solid = group_with_solid(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0), true);
@@ -4853,6 +4862,10 @@ mod tests {
             let layer = d.layers[0].id;
             let id = root.id;
             d.insert(Some(layer), 0, root.clone()).unwrap();
+            if what == "instance on a painted layer" {
+                let look = black_square(&mut d, Rect::ZERO).appearance;
+                d.node_mut(layer).unwrap().appearance = look;
+            }
             if let Some(effect) = layer_effect {
                 let params = json!({"offset": 2});
                 d.node_mut(layer).unwrap().appearance.effects.push(Effect { id: effect.into(), params, visible: true });
@@ -4937,6 +4950,11 @@ mod tests {
             group.appearance.effects.push(effect(id));
             group
         };
+        let painted = |id: &str| {
+            let mut group = with(id);
+            group.appearance.items = square.appearance.items.clone();
+            group
+        };
         let mut hidden = with("path.offsetPath");
         hidden.appearance.effects[0].visible = false;
         let mut compound = Node::group(NodeId(901), vec![Arc::new(square.clone())]);
@@ -4954,6 +4972,8 @@ mod tests {
             ("Transform", with("distort.transform"), false),
             ("Warp", with("warp.arc"), false),
             ("Pathfinder", with("pathfinder.add"), true),
+            ("Offset Path on a painted group", painted("path.offsetPath"), false),
+            ("Pathfinder on a painted group", painted("pathfinder.add"), true),
             ("Extrude", with(effects::EXTRUDE), true),
             ("Revolve", with(effects::REVOLVE), true),
             ("a compound shape", compound, true),
