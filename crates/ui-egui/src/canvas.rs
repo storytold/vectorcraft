@@ -27,6 +27,7 @@ mod alternates_bar;
 mod artboards;
 pub(crate) mod bar_place;
 mod context_menu;
+pub(crate) mod context_widget;
 pub(crate) mod contour_bar;
 mod cursor;
 mod drops;
@@ -443,6 +444,8 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
         return pressed;
     }
     if let Some(space) = output.space.as_ref() {
+        let held = context_widget::held(app, ui, canvas_id(win), output.press.phase);
+        let request = request.or(held.and_then(|at| context_widget::open(app, ui, space, at)));
         context_menu::show(app, ui, space, &output.response, request);
     }
     if let Some(tap) = output.multi_tap
@@ -626,7 +629,12 @@ fn show_body(
             // The bars give way to a drag, not to a click.
             let dragging = in_gesture(app, ui.ctx()) && ui.input(|i| i.pointer.is_decidedly_dragging());
             let comparing = font_comparison::active(app);
-            let task_bar = app.ui.task_bar && !revolve_editing(app) && !strip && !comparing && !dragging;
+            // The Context widget takes the task bar's place.
+            let context_widget = context_widget::showing(app);
+            if let Some(at) = context_widget::show(app, ui, space) {
+                (out.context_at, out.context_key) = (Some(at), false);
+            }
+            let task_bar = app.ui.task_bar && !revolve_editing(app) && !strip && !comparing && !dragging && !context_widget;
             let task_bar = task_bar.then(|| task_bar::task_bar(app, ui, space, !was_visible)).flatten();
             task_bar_visible = task_bar.is_some();
             PaintSlot::reserve(ui.painter()).extend(ui.ctx(), bar_shapes);
