@@ -125,6 +125,7 @@ impl VectorcraftApp {
         let host = Arc::new(Host::builder(app_info()).i18n(i18n::shared()).build());
         Self {
             session,
+            sketch: Default::default(),
             ui: UiState::default(),
             views,
             view_uids,
@@ -722,6 +723,12 @@ impl VectorcraftApp {
 
     /// [`Self::tick`]'s work.
     fn tick_frame(&mut self, ctx: &egui::Context) {
+        if !self.session.prefs.parametric_relations {
+            self.sketch = Default::default();
+            if self.ui.open_panel.as_deref() == Some(crate::canvas::parametric::PANEL) {
+                self.ui.open_panel = None;
+            }
+        }
         self.drop_formats_after_direct_editor_copy(ctx);
         self.ticked_pass = Some(ctx.cumulative_pass_nr());
         if ctx.current_pass_index() == 0 {

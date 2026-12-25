@@ -1038,6 +1038,7 @@ pub(crate) mod testutil {
             corner_widget_max_angle: 177.0,
             move_locked_with_artboard: false,
             pen_rubber_band: true,
+            infer_pen: None,
             curvature_rubber_band: true,
             placeholder_text: false,
             new_type_attrs: None,

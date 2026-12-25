@@ -598,6 +598,7 @@ fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> Vec<HelpEntry>
         .iter()
         .zip(params)
         .filter(|(d, _)| d.id != menus::TODO)
+        .filter(|(d, _)| app.session.prefs.parametric_relations || !crate::canvas::parametric::control_key(&d.id))
         .map(|(d, params)| {
             let home = homes.get(&d.id);
             let shown = d.name(lang);
@@ -2132,7 +2133,12 @@ mod tests {
     /// leaves it showing rather than hiding it as the Window menu item does.
     #[test]
     fn a_panel_is_a_result_whose_pick_shows_it() {
-        let built = built_for(&app_on(Session::new()));
+        let mut app = app_on(Session::new());
+        let default = built_for(&app);
+        assert!(!default.entries.iter().any(|e| id_of(e) == "panel:parametric" || id_of(e).starts_with("sketch.")));
+        app.session.prefs.parametric_relations = true;
+        let built = built_for(&app);
+        assert!(built.entries.iter().any(|e| id_of(e) == "sketch.dimension"));
         let panels = built.entries.iter().filter(|e| id_of(e).starts_with("panel:")).count();
         assert_eq!(panels, crate::state::all_panels().count());
         // Many results hold "layers" in their menu path; the panel, named Layers, is shown first,

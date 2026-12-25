@@ -1093,3 +1093,28 @@ fn points_of_a_turned_key_align_to_the_artboard_they_are_drawn_on() {
     s.execute("object.align", &json!({"vertical": "top", "to": "artboard"})).unwrap();
     assert_at(&drawn(&s, small), &want, "the top of the second artboard");
 }
+
+#[test]
+fn parametric_join_keeps_a_fixed_blend_key_in_the_drawn_frame() {
+    use crate::cmd::parametric::{Kind, Part, Pick};
+    for (part, end) in [(Part::Segment(0), "last"), (Part::Object, "first"), (Part::Anchor(0), "last")] {
+        let mut s = session();
+        let a = rect(&mut s, (50., 50.), (20., 20.));
+        let line = id_of(&s.execute("path.create", &json!({"d":"M220 250 L280 250"})).unwrap());
+        blend_round(&mut s, (a, Point::new(50., 50.)), (line, Point::new(250., 250.)), &[Point::new(250., 50.)]);
+        let pick = Pick { part, ..Pick::object(line) };
+        s.execute("parametric.edit", &json!({"action":"add","kind":Kind::Fix,"picks":[pick]})).unwrap();
+        let tail = id_of(&s.execute("path.create", &json!({"d":"M250 400 L250 330"})).unwrap());
+        let mut want = drawn(&s, tail);
+        let mut key = drawn(&s, line);
+        if end == "last" {
+            key.reverse();
+        }
+        want.extend(key);
+        s.execute("path.join", &json!({"ids":[tail,line],"ends":["last",end]})).unwrap();
+        assert_at(&drawn(&s, tail), &want, "fixed key stays in place");
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_at(&drawn(&s, tail), &want, "redo keeps the same coordinates");
+    }
+}

@@ -272,6 +272,126 @@ fn the_default_layout_is_the_canvas_beside_the_main_column_and_the_icon_column()
     assert_eq!(count(&h), before + 1);
 }
 
+#[test]
+fn parametric_pen_toggles_the_same_preference_as_the_menu() {
+    let mut h = Harness::new();
+    h.app.session.prefs.parametric_relations = true;
+    h.app.select_tool("pen");
+    h.frames(3);
+    let before = h.app.session.prefs.pen_auto_relations;
+    let toggle = h.named("Auto Relations", egui::accesskit::Role::CheckBox).expect("Auto Relations while the Pen is active");
+    h.click(toggle.center());
+    assert_eq!(h.app.session.prefs.pen_auto_relations, !before);
+    h.app.run("sketch.autoRelations", json!({})).unwrap();
+    assert_eq!(h.app.session.prefs.pen_auto_relations, before);
+}
+
+#[test]
+fn parametric_inline_field_takes_focus_from_the_panel_and_recovers_from_errors() {
+    use egui::{Key, Modifiers, accesskit::Role};
+    let mut h = Harness::new();
+    h.app.session.prefs.parametric_relations = true;
+    let line = h.app.run("path.create", json!({"d":"M60 80 L220 80"})).unwrap()["id"].clone();
+    h.app.select_tool("selection");
+    h.app.run("select.set", json!({"ids":[line]})).unwrap();
+    h.app.run("sketch.panel", json!({})).unwrap();
+    h.frames(4);
+    let at = h.app.canvas_view().unwrap().to_screen(craft_geom::Point::new(140., 165.));
+    let distance = h.icon("Distance").expect("distance choice");
+    h.click(distance.center());
+    h.frames(2);
+    h.click(at);
+    let field = h.named("Dimension value", Role::TextInput).expect("on-canvas input");
+    assert!(field.contains(at), "{field:?} should contain {at:?}");
+    let focused =
+        |h: &Harness| h.nodes.iter().any(|(id, n)| Some(*id) == h.focus && n.role() == Role::TextInput && n.label() == Some("Dimension value"));
+    assert!(focused(&h), "focus must move from the dock to the canvas");
+    h.frame(vec![Event::Text("2 *".into())]);
+    h.press(Key::Enter, Modifiers::NONE);
+    h.frames(2);
+    assert!(focused(&h));
+    assert!(h.app.run("parametric.inspect", json!({})).unwrap()["sketch"]["rules"].as_array().unwrap().is_empty());
+    h.frame(vec![Event::Text("2 * 100 px".into())]);
+    h.press(Key::Enter, Modifiers::NONE);
+    h.frames(2);
+    assert!(h.text_field("Dimension value").is_none());
+    let data = h.app.run("parametric.inspect", json!({})).unwrap();
+    assert_eq!(data["sketch"]["rules"][0]["expression"], "2 * 100 px");
+    assert!((data["measurements"][0].as_f64().unwrap() - 200.).abs() < 0.00001);
+    h.click(at);
+    h.frame(vec![Event::Text("500".into())]);
+    h.press(Key::Escape, Modifiers::NONE);
+    h.frames(2);
+    assert!(h.text_field("Dimension value").is_none());
+    assert_eq!(h.app.run("parametric.inspect", json!({})).unwrap()["sketch"], data["sketch"]);
+}
+
+#[test]
+fn parametric_click_existing_value_keeps_keyboard_focus_when_its_flyout_opens() {
+    use egui::{Key, Modifiers, accesskit::Role};
+    let mut h = Harness::new();
+    h.app.session.prefs.parametric_relations = true;
+    let id = h.app.run("path.create", json!({"d":"M60 80 L220 80"})).unwrap()["id"].clone();
+    h.app.select_tool("selection");
+    h.app.run("select.set", json!({"ids":[id]})).unwrap();
+    h.frames(3);
+    let at = h.app.canvas_view().unwrap().to_screen(craft_geom::Point::new(140., 165.));
+    h.app.run("sketch.choose", json!({"kind":"distance"})).unwrap();
+    h.click(at);
+    h.frame(vec![Event::Text("240 px".into())]);
+    h.press(Key::Enter, Modifiers::NONE);
+    h.frames(4);
+    h.click(at);
+    h.frames(4);
+    assert!(
+        h.nodes.iter().any(|(id, n)| Some(*id) == h.focus && n.role() == Role::TextInput && n.label() == Some("Dimension value")),
+        "reopened field must be ready to type, got {:?}, location {:?}",
+        h.nodes.iter().find(|(id, _)| Some(*id) == h.focus).map(|(_, n)| (n.label(), n.role())),
+        h.text_field("Dimension value")
+    );
+    h.frame(vec![Event::Text("3 in".into())]);
+    h.press(Key::Enter, Modifiers::NONE);
+    h.frames(2);
+    let data = h.app.run("parametric.inspect", json!({})).unwrap();
+    assert_eq!(data["sketch"]["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(data["sketch"]["rules"][0]["expression"], "3 in");
+    assert!((data["measurements"][0].as_f64().unwrap() - 216.).abs() < 0.00001);
+}
+
+#[test]
+fn parametric_dock_icon_shows_the_panel_and_its_focused_dimension_editor() {
+    use egui::accesskit::Role;
+    let mut h = Harness::new();
+    h.app.session.prefs.parametric_relations = true;
+    let line = h.app.run("path.create", json!({"d":"M60 80 L220 80"})).unwrap()["id"].clone();
+    h.app.run("select.set", json!({"ids":[line]})).unwrap();
+    h.frames(3);
+    let icon = h
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.role() == Role::Button && n.label() == Some("Parametric Relations"))
+        .filter_map(|(_, n)| n.bounds())
+        .find(|r| r.x0 >= h.canvas().right() as f64)
+        .expect("dock icon");
+    h.click(pos2(((icon.x0 + icon.x1) / 2.) as f32, ((icon.y0 + icon.y1) / 2.) as f32));
+    h.frames(3);
+    assert!(panel_body_shown(&h.app, "parametric"));
+    assert!(h.tab("Parametric Relations").is_some());
+    assert!(h.text_field("Name").is_some() && h.text_field("Formula").is_some());
+    let distance = h.icon("Distance").expect("line length button");
+    h.click(distance.center());
+    h.frames(2);
+    assert!(h.text_field("Value").is_some());
+    h.frame(vec![Event::Text("135 pt".into())]);
+    let apply = h.icon("Apply").expect("Apply in the dock");
+    h.click(apply.center());
+    let data = h.app.run("parametric.inspect", json!({})).unwrap();
+    assert!((data["measurements"][0].as_f64().unwrap() - 135.).abs() < 0.0001);
+    h.app.run("window.panel", json!({"panel":"parametric","toggle":true})).unwrap();
+    h.frames(2);
+    assert!(!panel_body_shown(&h.app, "parametric"));
+}
+
 /// In a window too short for every icon, the icon column scrolls: the Variables icon at its foot comes into the
 /// window and opens its panel.
 #[test]
@@ -3276,4 +3396,46 @@ fn a_character_typed_on_the_canvas_runs_the_docked_properties_panel_once() {
     assert_eq!(typed, format!("HHHH{}", "x".repeat(21)), "the canvas took the keys");
     assert!(on_keys >= 20, "each character runs the Properties body: {on_keys}");
     assert_eq!(after_keys, 0, "the frames after a character replay it");
+}
+
+#[test]
+fn parametric_controls_follow_the_switch_even_with_an_open_panel() {
+    use egui::accesskit::Role;
+    let mut h = Harness::new();
+    let line = h.app.run("path.create", json!({"d":"M60 80 L220 80"})).unwrap()["id"].clone();
+    h.app.run("select.set", json!({"ids":[line]})).unwrap();
+    for enabled in [false, true, false] {
+        h.app.run("prefs.set", json!({"key":"parametricRelations","value":enabled})).unwrap();
+        h.frames(3);
+        let buttons = h.nodes.iter().filter(|(_, node)| node.role() == Role::Button && node.label() == Some("Parametric Relations")).count();
+        assert_eq!(buttons, if enabled { 2 } else { 0 }, "tool rail and dock");
+        assert_eq!(h.icon("All relations and dimensions").is_some(), enabled, "Properties");
+        assert_eq!(h.app.run("sketch.panel", json!({})).is_ok(), enabled);
+        h.frames(3);
+        assert_eq!(panel_body_shown(&h.app, "parametric"), enabled);
+        assert_eq!(h.text_field("Formula").is_some(), enabled);
+        if !enabled {
+            assert!(h.app.run("window.panel", json!({"panel":"parametric"})).is_err());
+            assert!(h.app.run("sketch.wheel", json!({})).is_err());
+        }
+    }
+    h.app.select_tool("pen");
+    h.frames(3);
+    assert!(h.named("Auto Relations", Role::CheckBox).is_none());
+}
+
+#[test]
+fn parametric_disabled_stays_hidden_during_a_temporary_dock_reveal() {
+    for toggle in [ChromeToggle::Panels, ChromeToggle::PanelsKeepTools] {
+        let mut h = Harness::new();
+        let tools = matches!(toggle, ChromeToggle::PanelsKeepTools);
+        h.hide_panels(toggle);
+        let layout = h.layout();
+        request_chrome_toggle(&h.ctx, ViewportId::ROOT, ChromeToggle::Reveal(Some(RevealEdge::End)));
+        h.frames(3);
+        assert!(h.tab("Properties").is_some() && h.icon("swatches").is_some(), "the end dock is revealed");
+        assert_eq!(column_rect(&h.app, crate::toolbar::TOOLS).is_some(), tools);
+        assert!(h.icon("Parametric Relations").is_none(), "a reveal must respect the preference");
+        assert_eq!(h.layout(), layout, "filtering the reveal must preserve the saved dock");
+    }
 }

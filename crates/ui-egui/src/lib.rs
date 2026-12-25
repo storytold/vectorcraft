@@ -164,6 +164,7 @@ pub use ui_fonts::{configure_ui_fonts, ui_fonts};
 
 pub struct VectorcraftApp {
     pub session: Session,
+    pub(crate) sketch: crate::canvas::parametric::SketchUi,
     pub ui: UiState,
     pub views: Vec<View>,
     /// The document ([`vectorcraft_engine::DocState::uid`]) each of `views` belonged to at the last

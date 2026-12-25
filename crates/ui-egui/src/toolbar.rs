@@ -578,6 +578,7 @@ pub(crate) fn rail_version(app: &VectorcraftApp, ctx: &egui::Context, owner: &Ow
             }
             // The columns follow the width of the dock column, which its place holds.
             DrawModes::of(app, false, &mut Vec::new()).key(&mut key);
+            (app.session.prefs.parametric_relations, crate::menus::enabled(app, "sketch.panel"), short_rail(ctx)).key(&mut key);
             (app.ui.palette_open, crate::menus::enabled(app, "window.editToolbar")).key(&mut key);
         }
         Owner::Toolbar(id) => {
@@ -778,8 +779,19 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     let footer = |ui: &mut Ui, footer: RailFooter| {
         with_standard_place(ui, |ui| {
             if tools_panel {
-                bottom_controls(app, ui, footer);
-                tools_edit = search_and_edit_buttons(app, ui, footer);
+                let compact = app.session.prefs.parametric_relations && footer.columns == 1 && density.percent() == 100 && short_rail(ui.ctx());
+                with_env(
+                    ui,
+                    |env| {
+                        if compact {
+                            env.size = Some(craft::theme::ControlSize::Sm);
+                        }
+                    },
+                    |ui| {
+                        bottom_controls(app, ui, footer);
+                        tools_edit = search_and_edit_buttons(app, ui, footer);
+                    },
+                );
             } else if let Some(id) = bar {
                 crate::custom_toolbars::add_menu(app, ui, id, footer.columns, measured, placed);
             }
@@ -1277,6 +1289,9 @@ fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
     // Each part is replayed while what it reads holds still and nothing reaches it (`MemoView`), so frames that change
     // none of it, such as the frames of a pointer move over the canvas, do not lay the controls out again. A part the
     // rail scrolled out of view still runs or replays, as the tool buttons do, so its accessibility nodes stay.
+    if app.session.prefs.parametric_relations {
+        with_rail_size(ui, |ui| Row::new().id_salt("sketch-relations").show(ui, |ui, _| relation_button(ui)));
+    }
     if show.fill_stroke {
         let enlarged = rail_density(app, &Owner::Tools).percent() > 100;
         crate::panels::proxy_replayed(app, ui, "rail-proxy", footer.columns > 1 || enlarged);
@@ -1482,8 +1497,25 @@ fn puppet_warp_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 pub(crate) mod card;
+// Keep the regular footer size where there is room. At the minimum 1000 pt
+// workspace height the extra command needs one more 28 pt row.
+fn short_rail(ctx: &egui::Context) -> bool {
+    ctx.content_rect().height() < 1000.0 + 28.0
+}
+
+fn relation_button(ui: &mut Ui) {
+    IconButton::command(IconId::new("link"), "sketch.panel")
+        .label(tl!("Parametric Relations"))
+        .tooltip(if crate::keymap::platform().is_mac() {
+            tl!("Relations and dimensions · Select a path or point, then Control-Command-drag for the wheel")
+        } else {
+            tl!("Relations and dimensions · Object → Relations → Relation Wheel")
+        })
+        .show(ui);
+}
+
 /// Search and Edit Toolbar share a row in a wide rail. A one-column rail shows Edit Toolbar alone, so the default
-/// rail still fits a 1000 pt window; Search Commands stays in the title bar, the Help menu and on its shortcut.
+/// rail still fits a 1000 pt window. The compact controls keep the Edit button visible.
 fn search_and_edit_buttons(app: &VectorcraftApp, ui: &mut Ui, footer: RailFooter) -> Option<egui::Response> {
     let wide = footer.columns > 1;
     let mut edit = None;

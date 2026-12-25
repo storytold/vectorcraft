@@ -33,7 +33,7 @@ use craft::ui::patterns::dock::DockArea;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::CommandRef;
 use craft::ui::runtime::drag;
-use craft::ui::runtime::env::{Env, PaneEdge, RevealEdge, ShellCx};
+use craft::ui::runtime::env::{Env, PaneEdge, RevealEdge, ShellCx, with_values};
 use craft::ui::runtime::focus;
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use craft::ui::runtime::windows::WindowHost;
@@ -637,7 +637,7 @@ pub(crate) fn open(ui: &UiState, panel: &str) -> bool {
 
 /// Can `panel` be seen? The Window menu's check marks follow this.
 pub(crate) fn visible(app: &VectorcraftApp, panel: &str) -> bool {
-    panels_shown(app) && showing(&app.ui, panel) && !(panel == "tools" && home_hides_floating_tools(app))
+    !disabled_panel(app, panel) && panels_shown(app) && showing(&app.ui, panel) && !(panel == "tools" && home_hides_floating_tools(app))
 }
 
 /// Home omits the floating Tools palette from the dock frame without closing its layout entry.
@@ -652,8 +652,15 @@ pub(crate) fn tools_reveal_unavailable(app: &VectorcraftApp) -> Option<&'static 
         .then_some("Home hides the floating Tools panel: open a document to make it visible")
 }
 
+fn disabled_panel(app: &VectorcraftApp, panel: &str) -> bool {
+    panel == crate::canvas::parametric::PANEL && !app.session.prefs.parametric_relations
+}
+
 /// A reveal keeps the saved placement, which Home can prevent from being shown.
 fn check_panel_reveal(app: &VectorcraftApp, panel: &str) -> Result<(), String> {
+    if disabled_panel(app, panel) {
+        return Err(crate::canvas::parametric::off_message());
+    }
     if panel == "tools"
         && let Some(reason) = tools_reveal_unavailable(app)
     {
@@ -670,20 +677,21 @@ fn shows_panels_alone(shell: &ShellCx) -> bool {
 /// Whether the shell hides the tool rail `panel` while it shows the panels alone. A docked rail shows while its window
 /// edge is revealed.
 fn hides_rail(layout: &Layout<String>, shell: &ShellCx, panel: &str) -> bool {
-    if !is_rail(panel) || !shows_panels_alone(shell) {
-        return false;
-    }
+    is_rail(panel) && shows_panels_alone(shell) && !revealed_edge(layout, shell, panel)
+}
+
+fn revealed_edge(layout: &Layout<String>, shell: &ShellCx, panel: &str) -> bool {
     match column_of(layout, panel).and_then(|(slot, _)| slot) {
-        Some((DockEdge::Start, _)) => !shell.edge_revealed(RevealEdge::Start),
-        Some((DockEdge::End, _)) => !shell.edge_revealed(RevealEdge::End),
-        _ => true,
+        Some((DockEdge::Start, _)) => shell.edge_revealed(RevealEdge::Start),
+        Some((DockEdge::End, _)) => shell.edge_revealed(RevealEdge::End),
+        _ => false,
     }
 }
 
 /// Whether the dock draws the body of a panel, including during a temporary edge reveal.
 pub(crate) fn panel_body_shown(app: &VectorcraftApp, panel: &str) -> bool {
     let layout = layout_of(&app.ui);
-    if app.ui.screen_mode >= 3 || !showing(&app.ui, panel) || group_minimized(layout, panel) {
+    if disabled_panel(app, panel) || app.ui.screen_mode >= 3 || !showing(&app.ui, panel) || group_minimized(layout, panel) {
         return false;
     }
     let Some(shell) = app.dock_rt.shell.as_ref() else { return panels_shown(app) };
@@ -2089,6 +2097,9 @@ pub(crate) fn window_viewport(app: &VectorcraftApp, panel: &str) -> Option<egui:
 /// Can the floating window draw under the main window's shell? Shift+Tab keeps floating tool rails.
 /// A changed screen mode or queued chrome toggle needs a shell pass before its visibility can be read.
 pub(crate) fn floating_window_shown(app: &VectorcraftApp, panel: &str) -> Option<bool> {
+    if disabled_panel(app, panel) {
+        return Some(false);
+    }
     let Some(window) = floating_window(layout_of(&app.ui), panel) else { return Some(false) };
     // Home hides the floating Tools palette without closing its saved layout entry. A
     // floating group can share that viewport with other panels, which remain visible.
@@ -2172,14 +2183,23 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     // In full screen Shift+Tab shows the panels and no rail.
     let mut kept_panels = app.dock_rt.kept_panels.take();
     let home_hides = home_hides_floating_tools(app);
+    // A Shift+Tab edge reveal normally overrides HidePanels::Except for
+    // the entire dock. On an edge containing the disabled panel, list the
+    // revealed panels explicitly so the preference still applies.
+    let filtered_reveal = shell.filter(|shell| {
+        keeps_tools && !app.session.prefs.parametric_relations && revealed_edge(workspace.layout(), shell, crate::canvas::parametric::PANEL)
+    });
     let hide = if presenting {
         HidePanels::All
-    } else if home_hides || shell.is_some_and(shows_panels_alone) {
+    } else if home_hides || !app.session.prefs.parametric_relations || shell.is_some_and(shows_panels_alone) {
         let layout = workspace.layout();
         let kept = layout
             .panels()
             .into_iter()
-            .filter(|panel| !(home_hides && panel.as_str() == "tools") && (!keeps_tools || is_rail(panel)))
+            // Filter this pass only. Preserve custom dock and floating positions on disk.
+            .filter(|panel| !disabled_panel(app, panel))
+            .filter(|panel| !(home_hides && panel.as_str() == "tools"))
+            .filter(|panel| !keeps_tools || is_rail(panel) || filtered_reveal.is_some_and(|shell| revealed_edge(layout, shell, panel)))
             .filter(|panel| !shell.is_some_and(|shell| hides_rail(layout, shell, panel)))
             .map(PanelKey::of)
             .collect();
@@ -2220,7 +2240,12 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
         if let Some(panel) = raise {
             area = area.raise(panel);
         }
-        if auto_collapse { area.auto_collapse().show(ui) } else { area.show(ui) }
+        let area = if auto_collapse { area.auto_collapse() } else { area };
+        if let Some(shell) = filtered_reveal {
+            with_values(ui, |values| shell.clone().with_panels_hidden(false).put(values), |ui| area.show(ui))
+        } else {
+            area.show(ui)
+        }
     };
     if let Some(at) = around {
         crate::application_frame::paint_around(app, ui, body, at);

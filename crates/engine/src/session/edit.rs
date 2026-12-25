@@ -497,6 +497,7 @@ fn refresh_after_edit(
     cmd::drop_unused_variants(current);
     // Pixel-aligned objects the edit changed go back on the pixel grid.
     let mut snapped = cmd::refresh_pixel_aligned(before, current);
+    let sketch = cmd::parametric::enforce(before, current)?;
     // Color masks of images whose own pixels the edit replaced are made for the new ones.
     cmd::refresh_color_masks(Some(before), current);
     cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
@@ -551,6 +552,9 @@ fn refresh_after_edit(
     if !Arc::ptr_eq(&before_samples, doc) {
         snapped |= save_blend_matches(&before_samples, doc, &mut wrap)?;
         cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
+    }
+    if let Some(sketch) = sketch {
+        sketch.validate_refresh(before, doc)?;
     }
     Ok((resolved, snapped))
 }

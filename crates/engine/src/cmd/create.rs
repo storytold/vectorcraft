@@ -245,7 +245,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Path",
             [],
             None,
-            "{anchors: [{x, y, in?: [x,y], out?: [x,y]}], onLayer?: layer id|null (draw normally on this layer), parent?: id (as shape.rectangle), memberOf?: id (as shape.rectangle), reversed?: bool = false (true: the path runs the other way), closed?: bool, d?: SVG path data, keepUnpainted?: bool = false (an open path drawn while new art has no fill and no stroke gets a black stroke, and with true stays unpainted)} → {id}",
+            "{anchors: [{x, y, in?: [x,y], out?: [x,y]}], onLayer?: layer id|null (draw normally on this layer), parent?: id (as shape.rectangle), memberOf?: id (as shape.rectangle), reversed?: bool = false (true: the path runs the other way), closed?: bool, d?: SVG path data, penRelation?: inferred point relation, keepUnpainted?: bool = false (an open path drawn while new art has no fill and no stroke gets a black stroke, and with true stays unpainted)} → {id}",
             has_doc,
             path_create
         ),
@@ -283,7 +283,9 @@ pub(crate) fn insert_look(s: &mut Session, label: &str, kind: NodeKind, look: Ne
 
 /// How a new object goes into the document.
 #[derive(Clone, Copy)]
-struct Placing {
+struct Placing<'a> {
+    /// Optional Pen inference to attach after the new artwork has been placed.
+    pen_relation: Option<&'a Value>,
     /// Respect the document's Align New Objects to Pixel Grid setting.
     align: bool,
     /// Reverse the direction of the new path, as `path.reverse` does.
@@ -293,14 +295,14 @@ struct Placing {
     member_of: Option<NodeId>,
 }
 
-impl Placing {
-    const ALIGNED: Self = Self { align: true, reversed: false, member_of: None };
+impl Placing<'_> {
+    const ALIGNED: Self = Self { align: true, reversed: false, member_of: None, pen_relation: None };
     const UNALIGNED: Self = Self { align: false, ..Self::ALIGNED };
 
     /// The placing the `reversed` and `memberOf` of command `cmd` ask for ([`on_layer`] checks the
     /// container).
     fn given(p: &Value, align: bool, cmd: &str) -> Result<Self> {
-        Ok(Self { align, reversed: switch_or(p, "reversed", false, cmd)?, member_of: object_param(p, "memberOf", cmd)? })
+        Ok(Self { pen_relation: None, align, reversed: switch_or(p, "reversed", false, cmd)?, member_of: object_param(p, "memberOf", cmd)? })
     }
 }
 
@@ -351,7 +353,7 @@ fn insert_look_turned(
     name: Option<String>,
     select: bool,
     bbox_angle: f64,
-    Placing { align, reversed, member_of }: Placing,
+    Placing { align, reversed, member_of, pen_relation }: Placing,
 ) -> Result<Value> {
     let parent = s.doc()?.target_parent()?;
     let mode = s.draw_mode;
@@ -398,6 +400,9 @@ fn insert_look_turned(
         place_after_wrap(d, pre, id, &look);
         if member_of.is_some() {
             super::layer::NodeMove::plan(d, id, member_of, usize::MAX, "node.move")?.apply(d, sel)?;
+        }
+        if pen_relation.is_some() {
+            super::parametric::infer::placed(d, id, 0, pen_relation)?;
         }
         if select {
             sel.set([id]);
@@ -1211,7 +1216,7 @@ fn path_create(s: &mut Session, p: &Value) -> Result<Value> {
     // Checked with `d` too, where the path data alone decides whether the path is closed.
     let closed = switch_or(p, "closed", false, "path.create")?;
     let keep_unpainted = switch_or(p, "keepUnpainted", false, "path.create")?;
-    let placing = Placing::given(p, true, "path.create")?;
+    let placing = Placing { pen_relation: p.get("penRelation"), ..Placing::given(p, true, "path.create")? };
     let path = if let Some(d) = str_param(p, "d") {
         let bp = vectorcraft_svg::parse_svg_path(d).map_err(|e| bad("path.create", format!("bad path data: {e}")))?;
         PathData::from_bezpath(&bp)

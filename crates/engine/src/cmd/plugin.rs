@@ -722,11 +722,20 @@ impl FilterRun {
         } else {
             // The document is shared with `now` no longer, so `s.edit` does not copy it again.
             drop(now);
-            s.edit(&label, |doc, sel| {
-                sel.set_keeping_picks(selectable(&d), doc, &d);
-                *doc = d;
-                Ok(())
-            })?;
+            s.edit_validated(
+                &label,
+                |doc, sel| {
+                    sel.set_keeping_picks(selectable(&d), doc, &d);
+                    *doc = d;
+                    Ok(())
+                },
+                |stage| {
+                    if let crate::session::EditValidation::BeforeCommit { before, doc, .. } = stage {
+                        super::parametric::check_filter_scope(before, doc, &inputs)?;
+                    }
+                    Ok(())
+                },
+            )?;
         }
         if !self.scope.is_selection() {
             s.note_journal(RECORDED_DECLARED_SCOPE, json!(true));
@@ -1209,6 +1218,8 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["Edit"], "Preferences…"),
     (&["Edit", "Edit Colors"], "Recolor with Preset"),
     (&["Object"], "Transform"),
+    (&["Object"], "Relations"),
+    (&["Object"], "Dimensions"),
     (&["Object"], "Arrange"),
     (&["Object"], "Align"),
     (&["Object"], "Distribute"),

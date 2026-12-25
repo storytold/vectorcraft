@@ -46,8 +46,21 @@ use crate::drawn::on_canvas;
 use crate::guides::{DrawSnap, Leave};
 use crate::{Action, Cursor, DrawingSelection, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
+/// The engine owns the relation model. The tool previews the resulting point
+/// and passes the suggestion back with this placement only.
+pub type Infer = fn(&vectorcraft_doc::Document, Option<(NodeId, usize)>, Point, f64) -> Option<Suggestion>;
+
+#[derive(Clone)]
+pub struct Suggestion {
+    pub at: Point,
+    pub label: &'static str,
+    pub relation: serde_json::Value,
+    pub on_point: bool,
+}
+
 #[derive(Default)]
 pub struct PenTool {
+    suggestion: Option<Suggestion>,
     /// A path is being drawn...
     drawing: bool,
     /// ...this one, once the engine made it: another path selected meanwhile isn't drawn on.
@@ -489,6 +502,21 @@ impl Tool for PenTool {
             PointerKind::Down => self.snap.press(cx, ev.pos, drawn.as_slice(), from.as_ref()),
             _ => ev.pos,
         };
+        let mut p = p;
+        if matches!(ev.kind, PointerKind::Move | PointerKind::Down) {
+            self.suggestion = None;
+            if !ev.mods.ctrl
+                && !ev.mods.alt
+                && !ev.mods.cmd
+                && !ev.mods.space
+                && let Some(infer) = cx.infer_pen
+                && let Some(hint) = infer(cx.doc, active.map(|a| (a.0, a.1)), p, cx.tol(5.0))
+                && (!ev.mods.shift || hint.at.distance(p) < 1e-6)
+            {
+                p = hint.at;
+                self.suggestion = Some(hint);
+            }
+        }
         // A press on an anchor takes it, not the whole pixel beside it.
         if matches!(ev.kind, PointerKind::Move | PointerKind::Down)
             && cx.smart_guides
@@ -557,7 +585,7 @@ impl Tool for PenTool {
                     self.drag = Some(Place { at: p, path: Some(id), subpath: Some(si), closing: false, moved: false });
                     self.pulled = PulledHandles::at(p);
                     let params = on_canvas(cx, [id], json!({"id": id.0, "x": p.x, "y": p.y, "subpath": si}));
-                    return vec![Action::Begin("Pen".into()), Action::Preview("path.appendAnchor".into(), params)];
+                    return vec![Action::Begin("Pen".into()), self.placement("path.appendAnchor", params, false)];
                 }
                 if let Some(acts) = self.alt_convert(cx, ev) {
                     return acts;
@@ -596,7 +624,7 @@ impl Tool for PenTool {
                 self.before = Some(DrawingSelection::new(cx.doc, cx.selection.clone()));
                 self.drag = Some(Place { at: p, path: None, subpath: None, closing: false, moved: false });
                 self.pulled = PulledHandles::at(p);
-                vec![Action::Begin("Pen".into()), Action::Preview("path.create".into(), json!({"anchors": [{"x": p.x, "y": p.y}]}))]
+                vec![Action::Begin("Pen".into()), self.placement("path.create", json!({"anchors": [{"x": p.x, "y": p.y}]}), false)]
             }
             PointerKind::Drag => {
                 if let Some(t) = &mut self.convert {
@@ -624,6 +652,7 @@ impl Tool for PenTool {
                 // Space held moves the anchor being placed, handles and all; while closing, the
                 // first anchor, with the outgoing handle a closing drag keeps.
                 if ev.mods.space {
+                    self.suggestion = None;
                     let d = ev.pos - self.last;
                     a += d;
                     self.pulled.translate(d);
@@ -651,18 +680,20 @@ impl Tool for PenTool {
                 self.vector = Some(out_h - a);
                 let Some(id) = path else {
                     // First anchor of a new path: re-issue create with handles.
-                    return vec![Action::Preview(
-                        "path.create".into(),
+                    return vec![self.placement(
+                        "path.create",
                         json!({"anchors": [{"x": a.x, "y": a.y, "out": [out_h.x, out_h.y], "in": [in_h.x, in_h.y]}]}),
+                        true,
                     )];
                 };
                 let mut params = json!({"id": id.0, "x": a.x, "y": a.y, "in": [in_h.x, in_h.y], "out": [out_h.x, out_h.y]});
                 if let Some(si) = subpath {
                     params["subpath"] = json!(si);
                 }
-                vec![Action::Preview("path.appendAnchor".into(), on_canvas(cx, [id], params))]
+                vec![self.placement("path.appendAnchor", on_canvas(cx, [id], params), true)]
             }
             PointerKind::Up => {
+                self.suggestion = None;
                 self.snap.clear();
                 self.vector = None;
                 if let Some(mut t) = self.convert.take() {
@@ -777,6 +808,13 @@ impl Tool for PenTool {
         }
         // Pen + Alt and Auto Add/Delete edit selected type on a path's path, so its anchors show.
         let mut o = crate::direct::type_path_overlays(cx);
+        if cx.infer_pen.is_some()
+            && let Some(hint) = &self.suggestion
+            && (self.drag.is_none() || !self.dragged || hint.on_point)
+            && self.handle.is_none()
+        {
+            o.push(Overlay::Measure { p: hint.at + Vec2::new(cx.tol(14.), cx.tol(-32.)), text: hint.label.into() });
+        }
         let snapping = cx.smart_guides || cx.snap_to_point || cx.snap_to_grid || cx.snaps_to_pixel(PixelOp::Drawing);
         // The rubber band preference hides only the preview segment; Measurement Labels decides the readout.
         if self.drag.is_none()
@@ -786,7 +824,7 @@ impl Tool for PenTool {
             // The segment a click at `h` adds, if any: it leaves the last anchor along its outgoing
             // handle and arrives at the anchor the click ends it on, with that anchor's handle.
             let raw = self.hover_raw.unwrap_or(h);
-            let h = if snapping {
+            let h = if snapping || (cx.infer_pen.is_some() && self.suggestion.is_some()) {
                 h
             } else {
                 let leave = Leave::segment(cx, last, self.hover_mods.shift);
@@ -931,8 +969,19 @@ impl PenTool {
         active_path(cx).filter(|(id, si, ..)| self.drawing && self.path.is_none_or(|p| p == *id) && self.subpath.is_none_or(|s| s == *si))
     }
 
-    /// The path is finished.
+    /// Carry a suggested relation in the same preview as its new geometry.
+    fn placement(&self, command: &str, mut params: serde_json::Value, curved: bool) -> Action {
+        if let Some(hint) = &self.suggestion
+            && (!curved || hint.on_point)
+        {
+            params["penRelation"] = hint.relation.clone();
+        }
+        Action::Preview(command.into(), params)
+    }
+
+    /// End the current path and clear the pending suggestion.
     fn stop(&mut self) {
+        self.suggestion = None;
         (self.drawing, self.path, self.subpath) = (false, None, None);
         self.closing_selection = None;
     }
@@ -945,7 +994,7 @@ impl PenTool {
         self.first = first_anchor(cx, id, si).map(|a| (a, a.h_out));
         self.closing_selection = Some(cx.selection.clone());
         let params = on_canvas(cx, [id], json!({"id": id.0, "subpath": si, "in": [at.x, at.y], "independent": true}));
-        vec![Action::Begin("Close Path".into()), Action::Preview("path.close".into(), params)]
+        vec![Action::Begin("Close Path".into()), self.placement("path.close", params, false)]
     }
 
     /// Hand an Alt press on a selected path's handle, anchor or segment to the Anchor Point tool.

@@ -830,6 +830,9 @@ pub(super) const DENIED: &[&str] = &[
     "object.repeater.geometry.list",
     "object.repeater.geometry.paste",
     "object.repeater.tool",
+    // Filter plug-ins have no access to document-wide formulas and constraints.
+    "parametric.edit",
+    "parametric.inspect",
     "select.clearSizeReference",
     "select.markSizeReference",
     "shape.drawTrail",

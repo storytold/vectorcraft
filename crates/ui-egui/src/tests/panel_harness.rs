@@ -182,7 +182,7 @@ impl Panel {
 
     /// [`Panel::new`] for a `draw` that holds its own values, such as the id of the panel it shows.
     pub(crate) fn showing(app: VectorcraftApp, draw: impl FnMut(&mut VectorcraftApp, &mut Ui) + 'static) -> Self {
-        Self::with_paint(app, draw, false)
+        Self::with_paint(app, draw, false, None)
     }
 
     /// [`Panel::new`] with a measuring run of `draw` before every run that shows it, as the dock makes one when a
@@ -203,13 +203,27 @@ impl Panel {
 
     /// A panel whose frames, including its initial texture uploads, are kept for a renderer.
     pub(crate) fn recording(app: VectorcraftApp, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Self {
-        Self::with_paint(app, draw, true)
+        Self::with_paint(app, draw, true, None)
     }
 
-    fn with_paint(app: VectorcraftApp, mut draw: impl FnMut(&mut VectorcraftApp, &mut Ui) + 'static, record: bool) -> Self {
+    /// The in-window menu needs a host that paints the bar inside the fixture,
+    /// including when the test itself runs on a Mac with a native menu.
+    pub(crate) fn in_window_menu(app: VectorcraftApp, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Self {
+        Self::with_paint(app, draw, false, Some(craft::host::target::Os::Windows))
+    }
+
+    fn with_paint(
+        app: VectorcraftApp,
+        mut draw: impl FnMut(&mut VectorcraftApp, &mut Ui) + 'static,
+        record: bool,
+        os: Option<craft::host::target::Os>,
+    ) -> Self {
         let app = Rc::new(RefCell::new(app));
         let shown = Rc::clone(&app);
         let mut fixture = Fixture::new(move |ui| draw(&mut shown.borrow_mut(), ui));
+        if let Some(os) = os {
+            fixture.os(os);
+        }
         fixture.room(ROOM);
         if record {
             fixture.record_paint();

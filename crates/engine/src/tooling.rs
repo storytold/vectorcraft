@@ -953,6 +953,7 @@ impl Session {
             corner_widget_max_angle: self.prefs.hide_corner_widget_above,
             move_locked_with_artboard: self.prefs.move_locked_with_artboard,
             pen_rubber_band: self.prefs.pen_rubber_band,
+            infer_pen: (self.prefs.parametric_relations && self.prefs.pen_auto_relations).then_some(crate::cmd::parametric::infer::suggest),
             curvature_rubber_band: self.prefs.curvature_rubber_band,
             placeholder_text: self.prefs.placeholder_text,
             new_type_attrs: Some(&*new_type_attrs).filter(|attrs| !attrs.is_empty()),

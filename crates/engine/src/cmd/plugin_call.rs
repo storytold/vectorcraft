@@ -417,7 +417,12 @@ pub(crate) fn panel_refuses(m: &vectorcraft_plugins::Manifest, id: &str, args: &
 /// ([`names_plugin`]) or a file or folder ([`names_file`]), or change a library of the app, as the
 /// `library.` commands do ([`super::library::writes_library`])?
 fn refuses(spec: &CommandSpec, args: &Value) -> bool {
-    denied(spec).is_some() || names_plugin(spec.id, args) || names_file(spec.id, args) || super::library::writes_library(spec.id, args)
+    // A path grant does not authorize creating persistent constraints through a Pen hint.
+    denied(spec).is_some()
+        || (spec.id.starts_with("path.") && args.get("penRelation").is_some())
+        || names_plugin(spec.id, args)
+        || names_file(spec.id, args)
+        || super::library::writes_library(spec.id, args)
 }
 
 /// Does params text `text` name the key `key`: `key:` or `key?:`, not as the end of a longer word?
@@ -1076,6 +1081,21 @@ mod tests {
         }
         assert!(names_file("select.all", &deep));
         std::mem::forget(deep);
+    }
+
+    #[test]
+    fn path_grants_do_not_let_plugins_create_parametric_rules() {
+        use serde_json::json;
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width":200,"height":200})).unwrap();
+        let run = Calls::of(&s, true, true);
+        let id = call(&mut s, &run, "path.create", &json!({"anchors":[{"x":10,"y":10}]})).unwrap()["id"].clone();
+        let mut next = json!({"id":id,"x":80,"y":10,"penRelation":{"kind":"horizontal","target":null}});
+        let refusal = call(&mut s, &run, "path.appendAnchor", &next).unwrap_err();
+        assert_eq!(refusal.code, CALL_DENIED_COMMAND);
+        next.as_object_mut().unwrap().remove("penRelation");
+        call(&mut s, &run, "path.appendAnchor", &next).unwrap();
+        assert!(!super::super::parametric::Sketch::present(&s.active().unwrap().doc));
     }
 
     /// A call reads no file even when a param the checks above don't know carries its path: the
