@@ -119,9 +119,10 @@ impl GivenSymbols {
 
     /// For the filter's output, applied to `doc`, where the art it was given is `art` once its calls
     /// have run: a symbol that the art named before the calls may be named again when the document
-    /// does not have it. One that only a call mapped onto that art may not, nor one that is gone while
-    /// `art` names a symbol the calls made: a call that renames a symbol and one that redefines it
-    /// leave that, and the output has to give the new name.
+    /// does not have it. One that only a call mapped onto that art may not, nor one that is gone, that
+    /// `art` names no longer, while `art` names a symbol the calls made: a call that renames a symbol
+    /// and one that redefines it leave that, and the output has to give the new name. Deleting a
+    /// symbol leaves its name in `art`.
     pub(super) fn mapped_art<'a>(&self, doc: &Document, art: impl IntoIterator<Item = &'a Node>) -> MappedArt {
         let mut kept = self.named.clone();
         let gone = |(name, art): &&(String, NodeId)| !doc.symbols.iter().any(|s| s.name == *name || s.art.id == *art);
@@ -131,7 +132,7 @@ impl GivenSymbols {
             let named = named_in(art);
             let made = |s: &vectorcraft_doc::Symbol| !names.contains(&s.name) && !arts.contains(&s.art.id);
             if doc.symbols.iter().any(|s| named.contains(&s.name) && made(s)) {
-                kept.retain(|name| !gone.contains(&name));
+                kept.retain(|name| named.contains(name) || !gone.contains(&name));
             }
         }
         MappedArt { kept, ..MappedArt::default() }
@@ -355,6 +356,9 @@ mod tests {
         d.symbols[0] = Symbol { name: "Logo".into(), art, dynamic: false };
         solid.appearance.effects = maps(&["Logo"]);
         assert_eq!(missing(&d, &solid).as_deref(), Some("Mark"), "renamed and redefined");
+        // Deleted, so an object still names it, while a call mapped the new symbol onto another.
+        solid.appearance.effects = maps(&["Mark", "Logo"]);
+        assert_eq!(missing(&d, &solid), None, "deleted, with a new symbol mapped too");
     }
 
     #[test]
