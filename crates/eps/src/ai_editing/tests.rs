@@ -17757,6 +17757,80 @@ fn a_linked_image_with_a_warp_in_a_mask_is_embedded_with_its_warp_live() {
     assert_eq!(mask.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["warp.arc"]);
 }
 
+/// A Warp effect with `params` as they are, without the map version a new one gets.
+fn earlier_warp(id: &str, params: serde_json::Value) -> vectorcraft_doc::Effect {
+    vectorcraft_doc::Effect { id: id.into(), params, visible: true }
+}
+
+/// How far apart `a` and `b` draw: the differences of their artboards' pixels over white, added up.
+fn drawn_difference(a: &Document, b: &Document) -> u64 {
+    let (a, b) = (vectorcraft_testkit::raster::render_artboard(a), vectorcraft_testkit::raster::render_artboard(b));
+    assert_eq!((a.width, a.height), (b.width, b.height));
+    let pixels = (0..a.height).flat_map(|y| (0..a.width).map(move |x| (x, y)));
+    pixels.map(|(x, y)| a.over_white(x, y).iter().zip(b.over_white(x, y)).map(|(p, q)| u64::from(p.abs_diff(q))).sum::<u64>()).sum()
+}
+
+/// The editing data holds no map version, and the reader gives every Warp the newest map: an image
+/// whose Warp has the earlier one, embedded or linked, is written as its drawn look, with a warning,
+/// on the layers and in an opacity mask's art. It opens drawing as it did, not as the newest map
+/// draws it, without the note about drawn looks.
+#[test]
+fn an_image_with_a_warp_of_the_earlier_map_is_written_as_its_drawn_look() {
+    // GUARDS: such an image was written with its Warp live, without a warning, and opened as its
+    // drawn look or with a Warp that bends it otherwise.
+    type Make = fn(&mut Document, Vec<vectorcraft_doc::Effect>) -> Node;
+    let makes: [(&str, Make); 2] = [("embedded", warped_photo), ("linked", linked_warped_photo)];
+    for (what, make) in makes {
+        for params in [serde_json::json!({"bend": 40.0}), serde_json::json!({"bend": 40.0, "version": 0})] {
+            let doc = photo_doc(|d| make(d, vec![earlier_warp("warp.flag", params.clone())]));
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            assert!(out.warnings.iter().any(|w| w == writer::EARLIER_WARPS), "{what} {params}: {:?}", out.warnings);
+            assert!(!out.warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{what} {params}: {:?}", out.warnings);
+            assert!(!program_shown(&doc).contains("1 (Anon"), "{what} {params}");
+            let (back, notes) = crate::ai_alone(&private_data(&doc, &opts()).unwrap().0.data).unwrap();
+            assert!(!notes.iter().any(|n| n.contains("drawn look")), "{what} {params}: {notes:?}");
+            let art = back.layers[0].children().unwrap();
+            assert_eq!(art.len(), 1, "{what} {params}: {:#?}", lines(&back));
+            assert!(matches!(art[0].kind, NodeKind::Group { .. }) && art[0].appearance.effects.is_empty(), "{what} {params}: {:?}", art[0]);
+            assert!(!images_under(&art[0]).is_empty(), "{what} {params}: {:#?}", lines(&back));
+            let newest = photo_doc(|d| make(d, vec![fx("warp.flag", serde_json::json!({"bend": 40.0}))]));
+            let (kept, changed) = (drawn_difference(&doc, &back), drawn_difference(&doc, &newest));
+            assert!(changed > 0 && kept < changed / 4, "{what} {params}: {kept} from the document, the newest map {changed}");
+        }
+    }
+    let masked = photo_doc(|d| {
+        let art = warped_photo(d, vec![earlier_warp("warp.flag", serde_json::json!({"bend": 40.0}))]);
+        let mut n = square(d, Rect::new(20.0, 10.0, 100.0, 90.0), Color::BLACK);
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
+        n
+    });
+    let warnings = export_ai_editing(&masked, &opts()).unwrap().warnings;
+    assert!(warnings.iter().any(|w| w == writer::EARLIER_WARPS), "{warnings:?}");
+    assert!(!program_shown(&masked).contains("1 (Anon"));
+}
+
+/// A Warp of the earlier map that draws the same with the newest one, as it is hidden or has no bend
+/// and no distortion, stays live on an image without a warning, as a Warp of the newest map does.
+#[test]
+fn an_image_with_a_warp_that_draws_the_same_with_either_map_stays_live() {
+    let hidden = vectorcraft_doc::Effect { visible: false, ..earlier_warp("warp.flag", serde_json::json!({"bend": 40.0})) };
+    let cases = [
+        ("no bend", earlier_warp("warp.flag", serde_json::json!({"bend": 0.0}))),
+        ("hidden", hidden),
+        ("newest map", fx("warp.flag", serde_json::json!({"bend": 40.0}))),
+    ];
+    for (what, warp) in cases {
+        let doc = photo_doc(|d| warped_photo(d, vec![warp.clone()]));
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.is_empty(), "{what}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        let [n] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", lines(&back)) };
+        assert!(matches!(n.kind, NodeKind::Image(_)), "{what}: {:?}", n.kind);
+        let [read] = n.appearance.effects.as_slice() else { panic!("{what}: {:?}", n.appearance) };
+        assert_eq!((read.id.as_str(), read.visible), ("warp.flag", warp.visible), "{what}");
+    }
+}
+
 /// An image with an opacity mask and an image with a Warp and another effect are written as their
 /// drawn art, with no art style, linked or embedded.
 #[test]
