@@ -1901,7 +1901,6 @@ impl<'p> Builder<'p> {
         if self.text_as != TextAs::Text || self.nested > 0 || self.actual.textless() {
             return false;
         }
-        let scale = mean_scale(ctm);
         let authored = self.actual.active();
         let key = o.font_cache_key();
         let glyph = o.glyph_id().to_u32();
