@@ -586,15 +586,13 @@ impl Session {
     /// Run `read`, which writes, prints or copies out the active document, with the document laid out
     /// in the fonts now, also while something under way keeps the open one from being
     /// ([`Session::finish_fonts`]). `read` then finds a laid-out copy in its place, and the document is
-    /// put back afterward. A document that `read` changes (Export for Screens keeps its settings in it)
-    /// stays laid out.
+    /// put back afterward, with the export settings that `read` left in the copy, also when `read`
+    /// panics.
     pub fn with_layout_now<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
-        let layout = self.lend_layout();
-        let r = read(self);
-        if let Some(layout) = layout {
-            self.return_layout(layout);
-        }
-        r
+        let Some(layout) = self.lend_layout() else { return read(self) };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(self)));
+        self.return_layout(layout);
+        r.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
     /// Put a copy of the active document laid out in the fonts now in its place. `None` when it is laid
@@ -610,13 +608,19 @@ impl Session {
         Some(LentLayout { document: st.uid, kept, lent })
     }
 
-    /// Put back the document that [`Session::lend_layout`] replaced, unless its copy was changed.
+    /// Put back the document that [`Session::lend_layout`] replaced. An export may have kept its
+    /// settings in the copy: the document takes them. A copy with any other change stays.
     fn return_layout(&mut self, layout: LentLayout) {
-        if let Some(st) = self.document_mut(layout.document)
-            && Arc::ptr_eq(&st.doc, &layout.lent)
-        {
-            st.doc = layout.kept;
+        let LentLayout { document, mut kept, mut lent } = layout;
+        let Some(st) = self.document_mut(document) else { return };
+        if !Arc::ptr_eq(&st.doc, &lent) {
+            Arc::make_mut(&mut lent).export_settings = st.doc.export_settings.clone();
+            if *lent != *st.doc {
+                return;
+            }
+            Arc::make_mut(&mut kept).export_settings = st.doc.export_settings.clone();
         }
+        st.doc = kept;
     }
 
     /// Look up the font names that `doc` still has as its file gave them
@@ -753,7 +757,15 @@ impl Session {
     /// Whether the active document's type was measured before the fonts last changed. Laying it out
     /// again waits while something is under way in it ([`Session::poll_fonts`]).
     pub fn type_out_of_date(&self) -> bool {
-        self.active().is_some_and(|st| st.doc.type_measured.get() != cmd::fonts::generation())
+        self.fonts_not_laid_out_in().is_some()
+    }
+
+    /// While the active document's type is out of date ([`Session::type_out_of_date`]): the count of
+    /// font changes now. What is made of a copy laid out in the fonts now
+    /// ([`Session::with_layout_now`]) is out of date once this is another.
+    pub fn fonts_not_laid_out_in(&self) -> Option<u64> {
+        let now = cmd::fonts::generation();
+        self.active().is_some_and(|st| st.doc.type_measured.get() != now).then_some(now)
     }
 
     /// Whether something under way needs every document's type left as it is.

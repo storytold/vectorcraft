@@ -1353,6 +1353,18 @@ fn a_document_exported_between_the_clicks_of_a_tool_is_laid_out_in_the_fonts_now
     assert_eq!(frame_height(&written, id), in_the_face, "the file has the frame laid out in the fallback");
     assert!(s.tool_busy(), "the first point still waits for the second");
     assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &shown), "the open document was replaced");
+
+    // So does an export that stops with a panic.
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.with_layout_now::<()>(|_| panic!("a writer fails"))));
+    assert!(stopped.is_err());
+    assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &shown), "the panic left the laid-out copy open");
+
+    // Export for Screens keeps its settings in the document, and nothing else changes in it.
+    s.execute("document.exportForScreens", &json!({"formats": [{"format": "vectorcraft"}]})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    assert_ne!(doc.export_settings, shown.export_settings, "the settings are kept");
+    assert_eq!(frame_height(&doc, id), frame_height(&shown, id), "the open document was laid out under the tool");
+    assert!(s.tool_busy());
 }
 
 /// The Type tool editing a frame of threaded type hears of the flow the fonts changed: after an
