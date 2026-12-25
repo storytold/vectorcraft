@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
@@ -473,8 +473,8 @@ pub(crate) fn painted_stroke_hit_segment(st: &StrokeLayer, bp: &BezPath, rule: F
 
 /// An object evaluated by [`live_art`] or [`image_paint`] on this thread: the object, its
 /// document's symbols (by name and art), patterns, swatches and color groups, the document data
-/// that symbols' 9-slice guides and natural sizes are kept in, and the [`LiveInputs`] as they
-/// were, the result and its size.
+/// that symbols' 9-slice guides and natural sizes are kept in, the image files the evaluation can
+/// read ([`images_read`]), and the [`LiveInputs`] as they were, the result and its size.
 struct Evaluated<T> {
     node: Node,
     symbols: Vec<(String, Arc<Node>)>,
@@ -482,9 +482,75 @@ struct Evaluated<T> {
     swatches: crate::Shared<Vec<vectorcraft_color::Swatch>>,
     swatch_groups: crate::Shared<Vec<vectorcraft_color::SwatchGroup>>,
     unknown: crate::Shared<serde_json::Map<String, serde_json::Value>>,
+    images: Vec<ImageRead>,
     inputs: u64,
     art: Rc<T>,
     size: usize,
+}
+
+/// An image file in [`Document::images`] that an evaluation can read, as it was then: its key, its
+/// bytes and its preview (`None` for one the document does not hold). They are held weakly, so that
+/// a kept evaluation keeps no pixels, and while it is kept no other file can take their addresses.
+struct ImageRead {
+    key: String,
+    bytes: Option<std::sync::Weak<Vec<u8>>>,
+    preview: Option<std::sync::Weak<Vec<u8>>>,
+}
+
+impl ImageRead {
+    fn of(doc: &Document, key: &str) -> Self {
+        let blob = doc.images.get(key);
+        let preview = blob.and_then(|b| b.proxy.as_ref());
+        Self { key: key.to_owned(), bytes: blob.map(|b| Arc::downgrade(&b.bytes)), preview: preview.map(Arc::downgrade) }
+    }
+
+    /// Does `doc` hold the same file under the key?
+    fn is_in(&self, doc: &Document) -> bool {
+        let blob = doc.images.get(&self.key);
+        let same = |was: &Option<std::sync::Weak<Vec<u8>>>, now: Option<&Arc<Vec<u8>>>| was.as_ref().map(|w| w.as_ptr()) == now.map(Arc::as_ptr);
+        same(&self.bytes, blob.map(|b| &b.bytes)) && same(&self.preview, blob.and_then(|b| b.proxy.as_ref()))
+    }
+}
+
+/// The image files that evaluating `n` in `doc` can read, each once: those of the images and placed
+/// documents in `n`, in the art of the symbols it shows at any depth, and, when a live object can
+/// bend the tiles of its patterns, in the patterns of `doc`. The outline of an image follows its
+/// pixels, so the evaluation changes with the file.
+fn images_read(doc: &Document, n: &Node) -> Vec<ImageRead> {
+    let symbols = doc.symbol_boxes();
+    let (mut keys, mut shown) = (BTreeSet::new(), HashSet::new());
+    let mut patterns_read = false;
+    let mut pending = vec![n];
+    while let Some(art) = pending.pop() {
+        let mut live = false;
+        let mut names = Vec::new();
+        art.walk(&mut |c| {
+            live |= crate::live::is_live(c);
+            match &c.kind {
+                NodeKind::Image(im) => {
+                    keys.insert(im.key.as_str());
+                }
+                NodeKind::PlacedDocument(p) => {
+                    keys.insert(p.key.as_str());
+                }
+                NodeKind::SymbolInstance { symbol, .. } => names.push(symbol.as_str()),
+                NodeKind::Text(t) => names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str())),
+                _ => {}
+            }
+        });
+        for name in names {
+            if shown.insert(name)
+                && let Some(s) = symbols.symbol(name)
+            {
+                pending.push(&s.art);
+            }
+        }
+        if live && !patterns_read {
+            patterns_read = true;
+            pending.extend(doc.patterns.iter().flat_map(|p| p.art.iter().map(|a| &**a)));
+        }
+    }
+    keys.into_iter().map(|key| ImageRead::of(doc, key)).collect()
 }
 
 /// The evaluations kept on this thread in one store, the latest first.
@@ -531,6 +597,7 @@ impl<T> Evaluated<T> {
             swatches: doc.swatches.clone(),
             swatch_groups: doc.swatch_groups.clone(),
             unknown: doc.unknown.clone(),
+            images: images_read(doc, n),
             inputs,
             art: art.clone(),
             size,
@@ -547,6 +614,7 @@ impl<T> Evaluated<T> {
             && self.swatches == doc.swatches
             && self.swatch_groups == doc.swatch_groups
             && self.unknown == doc.unknown
+            && self.images.iter().all(|i| i.is_in(doc))
     }
 }
 
@@ -757,38 +825,144 @@ pub fn set_drawn_art(f: DrawnArt) {
     let _ = DRAWN_ART.set(f);
 }
 
-/// The art of an object found by [`drawn`] (none, or one object), with what it was found from, and
-/// the box round everything that art can paint.
-struct EvaluatedDrawn {
-    of: Evaluated<Vec<Node>>,
+/// What is known of the art an object draws ([`DrawnArt`]) without that art, so that clicks and
+/// marquees away from it pass over the object.
+#[derive(Clone, Copy)]
+struct DrawnBox {
+    /// The box round everything the art can paint, `None` when it paints nothing.
     reach: Option<Rect>,
+    /// A box that holds every point where a click or a marquee can hit the art, also on outlines
+    /// that nothing paints. `None` when none is known.
+    within: Option<Rect>,
+    /// Whether there is art, and for a clip group or layer, whether it holds the art it clips
+    /// ([`holds_clipped_art`]).
+    shown: bool,
+}
+
+impl DrawnBox {
+    /// The box of `art`, what `n` draws.
+    fn of(symbols: &SymbolBoxes, n: &Node, art: &[Node]) -> Self {
+        let reach = art.iter().fold(None, |acc, a| craft_geom::union_opt(acc, a.reach_bounds_with(symbols)));
+        let within = reach.and_then(|reach| hit_box(symbols, art, reach));
+        Self { reach, within, shown: !art.is_empty() && (!n.clips() || holds_clipped_art(n, art)) }
+    }
+
+    /// Is `n` hit by its drawn art, and not by its own geometry ([`drawn_art`])?
+    fn shows(&self, n: &Node) -> bool {
+        self.shown && (self.reach.is_some() || !live_reshaped(n))
+    }
+}
+
+/// `reach`, the box round what `art` can paint, grown to hold every object in it at its own place, which
+/// is hit also where nothing paints it: guides, paths without a fill or stroke, and what clips, a path or
+/// another object. `None` when the art can be hit past such a box: it holds a layer whose Preview is off
+/// ([`draws_outlined`]), inline graphics that lie outside their type
+/// ([`SymbolBoxes::shows_turned_repeats_inline`]) or an envelope in Edit Contents.
+fn hit_box(symbols: &SymbolBoxes, art: &[Node], reach: Rect) -> Option<Rect> {
+    let (mut all, mut edited) = (reach, false);
+    for a in art {
+        if draws_outlined(a, symbols) || symbols.shows_turned_repeats_inline(a, Affine::IDENTITY) {
+            return None;
+        }
+        a.walk(&mut |c| {
+            edited |= edits_contents(c);
+            let own = match &c.kind {
+                NodeKind::Path { path, .. } => path.control_bounds(),
+                // Their members are walked one by one.
+                NodeKind::Compound { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Intertwine { .. } => None,
+                _ => c.reach_bounds_with(symbols),
+            };
+            all = own.into_iter().chain(guide_clip_box(c, symbols)).fold(all, |all, b| all.union(b));
+        });
+    }
+    (!edited).then_some(all)
+}
+
+/// The [`DrawnBox`] of an object, with what its art was found from. Its size is that of the object.
+struct KeptBox {
+    of: Evaluated<DrawnBox>,
     /// The state of the placed documents' art ([`crate::placed_document::art_state`]) when the object
     /// or the document's symbols or patterns hold one ([`holds_placed`]).
     placed: Option<(u64, bool, bool)>,
 }
 
-/// How many objects' drawn art [`drawn`] keeps on each thread. Every pointer move measures every
-/// object with effects that it passes, so the art of all of a document's objects with effects is
-/// kept, within [`LIVE_KEPT_SIZE`], not only the latest few as with live objects.
+/// How many objects' [`DrawnBox`]es are kept on each thread. Every pointer move measures every object
+/// with effects that it passes, so the boxes of all of a document's objects with effects are kept,
+/// not only the latest few as with live objects.
 const DRAWN_KEPT: usize = 4096;
 
+/// Most size the objects whose [`DrawnBox`]es are kept add up to ([`art_size`]), leaving out the last
+/// one kept. A kept box holds its object as it was measured, which shares its members and anchors
+/// with the document until either changes.
+const DRAWN_SOURCES_KEPT: usize = 8 * LIVE_KEPT_SIZE;
+
+/// The boxes of the drawn art of the objects measured on a thread, and the latest of that art. Art is
+/// let go before its box is: an object away from the pointer needs only the box.
+#[derive(Default)]
+struct DrawnStore {
+    boxes: HashMap<NodeId, KeptBox>,
+    /// The sum of the sizes of the objects in `boxes`.
+    sources: usize,
+    /// The art of objects in `boxes` (none, or one object each) and its size ([`art_size`]).
+    art: HashMap<NodeId, (Rc<Vec<Node>>, usize)>,
+    /// The sum of the sizes in `art`. Without the last art kept, it is [`LIVE_KEPT_SIZE`] at most.
+    size: usize,
+}
+
+impl DrawnStore {
+    /// Keep `kept` as the box of object `id`, and `art` as its art. Other boxes and other art make
+    /// room for them first. The art of an object that alone is larger than [`LIVE_KEPT_SIZE`] stays
+    /// until the next art is kept.
+    fn keep(&mut self, id: NodeId, kept: KeptBox, art: Rc<Vec<Node>>) {
+        self.remove(id);
+        while self.boxes.len() >= DRAWN_KEPT || self.sources > DRAWN_SOURCES_KEPT {
+            let Some(other) = self.boxes.keys().next().copied() else { break };
+            self.remove(other);
+        }
+        while self.size > LIVE_KEPT_SIZE {
+            let Some(other) = self.art.keys().next().copied() else { break };
+            self.let_art_go(other);
+        }
+        let size = art_size(&art);
+        self.size = self.size.saturating_add(size);
+        self.art.insert(id, (art, size));
+        self.sources = self.sources.saturating_add(kept.of.size);
+        self.boxes.insert(id, kept);
+    }
+
+    /// Let the box and the art of object `id` go.
+    fn remove(&mut self, id: NodeId) {
+        self.let_art_go(id);
+        if let Some(old) = self.boxes.remove(&id) {
+            self.sources = self.sources.saturating_sub(old.of.size);
+        }
+    }
+
+    /// Let the art of object `id` go. Its box stays.
+    fn let_art_go(&mut self, id: NodeId) {
+        if let Some((_, size)) = self.art.remove(&id) {
+            self.size = self.size.saturating_sub(size);
+        }
+    }
+}
+
 thread_local! {
-    /// The drawn art [`drawn`] keeps, by object, and the sum of their sizes.
-    static DRAWN: RefCell<(HashMap<NodeId, EvaluatedDrawn>, usize)> = RefCell::new((HashMap::new(), 0));
-    /// Whether [`drawn`] gives no art: set while art it gave is tested ([`DrawnOff`]).
+    /// The boxes and the art that [`drawn`] and [`drawn_art`] keep, by object.
+    static DRAWN: RefCell<DrawnStore> = RefCell::default();
+    /// Whether [`drawn`] gives nothing: set while drawn art is tested ([`DrawnOff`]).
     static DRAWN_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
 thread_local! {
-    /// How many objects' drawn art [`drawn`] evaluated on this thread.
+    /// How many objects' drawn art [`evaluate_drawn`] evaluated on this thread.
     static DRAWN_EVALUATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many times [`has_own_effects`] read an object's effects on this thread.
     static OWN_EFFECTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// While a guard lives, [`drawn`] gives no art: the art it gave already has every geometry effect
-/// in it applied, and is tested as it is.
+/// While a guard lives, [`drawn`] gives nothing: the art being tested already has every geometry
+/// effect in it applied, and is tested as it is.
 struct DrawnOff {
     was: bool,
 }
@@ -897,71 +1071,68 @@ fn plain<T>(mask: bool, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// The art object `n` draws with the geometry effects in it applied ([`set_drawn_art`]), empty when
-/// none changes what it draws, and the box round everything that art can paint. `None` while
-/// nothing is registered, while a [`DrawnOff`] guard lives, for objects whose art is not evaluated
-/// ([`evaluates`]), and when nothing in `n`, nor the art of a symbol an instance in it shows, has a
-/// visible effect ([`draws_effects`]). The art is evaluated again when `n`, a symbol of the
-/// document or its 9-slice guides or natural size, its patterns, swatches or color groups, or the
-/// [`LiveInputs`] have changed since, or, while it holds a placed document ([`holds_placed`]), when a
-/// file was read or let go ([`crate::placed_document::art_state`]). When the art kept is full, new
-/// art replaces as much other art as it needs room for, and art larger than [`LIVE_KEPT_SIZE`] is
-/// kept alone.
-fn drawn(symbols: &SymbolBoxes, n: &Node) -> Option<(Rc<Vec<Node>>, Option<Rect>)> {
-    if DRAWN_ART.get().is_none() || DRAWN_OFF.get() || !evaluates(n) || !draws_effects(symbols, n) {
+/// Can geometry effects change what object `n` draws where clicks and marquees test it? Not while
+/// nothing is registered ([`set_drawn_art`]), while a [`DrawnOff`] guard lives, for objects whose art
+/// is not evaluated ([`evaluates`]), and when nothing in `n`, nor the art of a symbol an instance in
+/// it shows, has a visible effect ([`draws_effects`]).
+fn may_be_reshaped(symbols: &SymbolBoxes, n: &Node) -> bool {
+    DRAWN_ART.get().is_some() && !DRAWN_OFF.get() && evaluates(n) && draws_effects(symbols, n)
+}
+
+/// The box of the art object `n` draws with the geometry effects in it applied ([`set_drawn_art`]),
+/// `None` when they can't change what it draws ([`may_be_reshaped`]). The box is kept, also once the
+/// art is let go ([`DrawnStore`]). The art is evaluated again when `n`, a symbol of the document or its
+/// 9-slice guides or natural size, its patterns, swatches or color groups, an image file it can read
+/// ([`images_read`]), or the [`LiveInputs`] have changed since, or, while it holds a placed document
+/// ([`holds_placed`]), when a file was read or let go ([`crate::placed_document::art_state`]).
+fn drawn(symbols: &SymbolBoxes, n: &Node) -> Option<DrawnBox> {
+    if !may_be_reshaped(symbols, n) {
         return None;
     }
-    evaluated_drawn(symbols, n)
+    kept_drawn(symbols, n).map(|(_, b)| b).or_else(|| evaluate_drawn(symbols, n).map(|(_, b)| b))
 }
 
 /// The art compound shape `n` draws in Preview, its area painted by its own fills and strokes and
-/// with any geometry effects in it applied, as [`drawn`] evaluates and keeps it. Returns `None`
+/// with any geometry effects in it applied, evaluated and kept as [`drawn`] says. Returns `None`
 /// in Outline mode, for other objects, while `n` or one of its direct members is isolated, when
 /// no evaluator is registered, or while a [`DrawnOff`] guard lives.
 fn compound_area(symbols: &SymbolBoxes, n: &Node, opt: HitOptions) -> Option<Rc<Vec<Node>>> {
     if opt.outline || !n.is_compound_shape() || DRAWN_OFF.get() || edits_inside(n, opt.scope) {
         return None;
     }
-    evaluated_drawn(symbols, n).map(|(art, _)| art)
+    kept_drawn(symbols, n).and_then(|(art, _)| art).or_else(|| evaluate_drawn(symbols, n).map(|(art, _)| art))
 }
 
-/// What the registered [`DrawnArt`] gives `n`, as [`drawn`] keeps it.
-fn evaluated_drawn(symbols: &SymbolBoxes, n: &Node) -> Option<(Rc<Vec<Node>>, Option<Rect>)> {
+/// What is kept of the art `n` draws, while it is as it was: its box, and the art itself unless it was
+/// let go.
+fn kept_drawn(symbols: &SymbolBoxes, n: &Node) -> Option<(Option<Rc<Vec<Node>>>, DrawnBox)> {
+    let doc = symbols.document();
+    DRAWN.with_borrow(|store| {
+        let kept = store.boxes.get(&n.id)?;
+        let current = (kept.placed.is_none() || kept.placed == crate::placed_document::art_state(doc)) && kept.of.is_of(doc, n, live_inputs());
+        current.then(|| (store.art.get(&n.id).map(|(art, _)| art.clone()), *kept.of.art))
+    })
+}
+
+/// What the registered [`DrawnArt`] gives `n`, evaluated now, and its box. Both are kept
+/// ([`DrawnStore::keep`]).
+fn evaluate_drawn(symbols: &SymbolBoxes, n: &Node) -> Option<(Rc<Vec<Node>>, DrawnBox)> {
     let f = DRAWN_ART.get()?;
     let doc = symbols.document();
     let inputs = live_inputs();
     let state = crate::placed_document::art_state(doc);
-    let current = |e: &&EvaluatedDrawn| (e.placed.is_none() || e.placed == state) && e.of.is_of(doc, n, inputs);
-    let kept = DRAWN.with_borrow(|(kept, _)| kept.get(&n.id).filter(current).map(|e| (e.of.art.clone(), e.reach)));
-    if kept.is_some() {
-        return kept;
-    }
     #[cfg(test)]
     DRAWN_EVALUATED.with(|c| c.set(c.get() + 1));
-    let art = f(symbols, n);
-    let reach = art.as_ref().and_then(|a| a.reach_bounds_with(symbols));
-    let art = Rc::new(art.into_iter().collect::<Vec<_>>());
-    let size = art_size(&art).saturating_add(art_size(std::slice::from_ref(n)));
+    let art = Rc::new(f(symbols, n).into_iter().collect::<Vec<_>>());
+    let found = DrawnBox::of(symbols, n, &art);
     // Art read from an output document's own reads is not kept.
     let holds_placed = holds_placed(doc, n);
     if !holds_placed || state.is_some() {
         let placed = state.filter(|_| holds_placed);
-        let of = Evaluated::new(doc, n, inputs, &art, size);
-        DRAWN.with_borrow_mut(|(kept, total)| {
-            if let Some(old) = kept.remove(&n.id) {
-                *total = total.saturating_sub(old.of.size);
-            }
-            while kept.len() >= DRAWN_KEPT || total.saturating_add(size) > LIVE_KEPT_SIZE {
-                let Some(other) = kept.keys().next().copied() else { break };
-                if let Some(old) = kept.remove(&other) {
-                    *total = total.saturating_sub(old.of.size);
-                }
-            }
-            kept.insert(n.id, EvaluatedDrawn { of, reach, placed });
-            *total = total.saturating_add(size);
-        });
+        let of = Evaluated::new(doc, n, inputs, &Rc::new(found), art_size(std::slice::from_ref(n)));
+        DRAWN.with_borrow_mut(|store| store.keep(n.id, KeptBox { of, placed }, art.clone()));
     }
-    Some((art, reach))
+    Some((art, found))
 }
 
 /// Is `n` an object whose art [`drawn`] evaluates: a path or compound path, an Intertwine group with
@@ -1000,12 +1171,29 @@ fn live_reshaped(n: &Node) -> bool {
 /// paints nothing, such as a placed document whose file is not read, gives `None` too, and stays
 /// selectable at its own place.
 fn drawn_art(symbols: &SymbolBoxes, n: &Node, outline: bool) -> Option<Rc<Vec<Node>>> {
-    if outline {
+    drawn_art_near(symbols, n, outline, |_| true)
+}
+
+/// [`drawn_art`] for a click or a marquee that can hit only art whose box ([`DrawnBox::within`]) `near`
+/// takes: for other art, which it misses, no objects, without evaluating the art again when only its
+/// box is kept. A clip group or layer gives its art wherever it is, since a click also finds its
+/// clipping path at its own place.
+fn drawn_art_near(symbols: &SymbolBoxes, n: &Node, outline: bool, near: impl Fn(Rect) -> bool) -> Option<Rc<Vec<Node>>> {
+    if outline || !may_be_reshaped(symbols, n) {
         return None;
     }
-    let (art, reach) = drawn(symbols, n)?;
-    let shown = !art.is_empty() && (!n.clips() || holds_clipped_art(n, &art)) && (reach.is_some() || !live_reshaped(n));
-    shown.then_some(art)
+    let (art, found) = match kept_drawn(symbols, n) {
+        Some((_, found)) if !found.shows(n) => return None,
+        Some((_, DrawnBox { within: Some(within), .. })) if !n.clips() && !near(within) => return Some(Rc::default()),
+        Some((Some(art), found)) => (art, found),
+        _ => evaluate_drawn(symbols, n)?,
+    };
+    found.shows(n).then_some(art)
+}
+
+/// Whether [`drawn_art`] gives `n` its art, without evaluating it again when only its box is kept.
+fn draws_art(symbols: &SymbolBoxes, n: &Node, outline: bool) -> bool {
+    !outline && drawn(symbols, n).is_some_and(|found| found.shows(n))
 }
 
 /// Does isolation mode (`scope`) edit the sources of `n`, a live object that its own geometry effects
@@ -1035,7 +1223,7 @@ pub fn hits_without_own_effects(doc: &Document, id: NodeId, p: Point, opt: HitOp
 /// `n` itself: no key moves, or its own geometry effects reshape it and each key is found in the art
 /// they draw ([`drawn_art`]), other than while isolation mode edits the keys ([`edits_sources`]).
 fn moved_keys(symbols: &SymbolBoxes, n: &Node, opt: HitOptions) -> Option<Rc<Node>> {
-    if !edits_sources(n, opt.scope) && drawn_art(symbols, n, opt.outline).is_some() { None } else { placed_keys(n) }
+    if !edits_sources(n, opt.scope) && draws_art(symbols, n, opt.outline) { None } else { placed_keys(n) }
 }
 
 /// Does a visible Transform effect of `n` make copies? The box round the art `n` then draws takes in the
@@ -1076,7 +1264,7 @@ fn effects_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         return None;
     }
     if evaluates(n) {
-        let reach = drawn(symbols, n).filter(|(art, _)| !art.is_empty()).and_then(|(_, reach)| reach);
+        let reach = drawn(symbols, n).and_then(|found| found.reach);
         // Raster-only text effects leave its frame's geometry effects to the path traversal.
         if reach.is_some() || !matches!(n.kind, NodeKind::Text(_)) {
             return reach;
@@ -1342,7 +1530,7 @@ pub fn still_hides(doc: &Document, id: NodeId, hidden: NodeId, p: Point, opt: Hi
     let (Some(nodes), Some(shown)) = (lineage(doc, id), drawn_object(doc, id)) else { return false };
     let symbols = doc.kept_symbol_boxes();
     let holders = nodes.split_last().map_or(&[][..], |(_, holders)| holders);
-    if holders.iter().any(|n| n.is_compound_shape() || drawn_art(&symbols, n, false).is_some()) {
+    if holders.iter().any(|n| n.is_compound_shape() || draws_art(&symbols, n, false)) {
         return false;
     }
     let _around = AroundHidden::of(doc, hidden, Some(&nodes));
@@ -1595,7 +1783,7 @@ fn objects_at_layer(layer: &Node, p: Point, opt: HitOptions, symbols: &SymbolBox
     let opt = if !opt.ignore_layer_preview && previews_off(layer) { HitOptions { outline: true, ..opt } } else { opt };
     // A layer whose own geometry effects reshape its art is hit where that art is drawn, which the
     // general traversal finds ([`hit_children`]).
-    if drawn_art(symbols, layer, opt.outline).is_some() {
+    if draws_art(symbols, layer, opt.outline) {
         return false;
     }
     if layer.clips()
@@ -1772,7 +1960,7 @@ fn leaves_in(
     hits: &mut Vec<Hit>,
 ) -> bool {
     let Some(children) = parent.children() else { return true };
-    if parent.clips() || !edits_sources(parent, opt.scope) && drawn_art(symbols, parent, opt.outline).is_some() {
+    if parent.clips() || !edits_sources(parent, opt.scope) && draws_art(symbols, parent, opt.outline) {
         return false;
     }
     let area = compound_area(symbols, parent, opt);
@@ -1882,7 +2070,7 @@ fn locked_children(parent: &Node, p: Point, opt: HitOptions, symbols: &SymbolBox
     // A group, layer or live object whose own geometry effects reshape what it holds: the locked
     // objects drawn under `p` ([`drawn_hit`]).
     if !(parent.clips() && edits_inside(parent, opt.scope) || edits_sources(parent, opt.scope))
-        && let Some(art) = drawn_art(symbols, parent, opt.outline)
+        && let Some(art) = drawn_art_near(symbols, parent, opt.outline, |b| b.inflate(opt.tol, opt.tol).contains(p))
     {
         let _off = DrawnOff::set();
         let mut list = |id: NodeId, _: HitKind| {
@@ -3491,7 +3679,8 @@ fn hit_children(
     let edited = clip.is_some() && opt.clip_outlines && editable_only && edits_inside(parent, opt.scope);
     // A group, layer or live object whose own geometry effects reshape what it holds hits where that
     // art is drawn.
-    let art = if edited || edits_sources(parent, opt.scope) { None } else { drawn_art(symbols, parent, opt.outline) };
+    let near = |b: Rect| b.inflate(opt.tol, opt.tol).contains(p);
+    let art = if edited || edits_sources(parent, opt.scope) { None } else { drawn_art_near(symbols, parent, opt.outline, near) };
     if let Some(clip) = clip {
         // The clipping mask's outline first, where it is drawn.
         let drawn_clip = art.as_deref().and_then(|a| a.first()).filter(|a| a.clips()).and_then(|a| a.children()?.first());
@@ -3979,7 +4168,8 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
     LEAVES_TESTED.with(|c| c.set(c.get() + 1));
     // A path, compound path or live object whose geometry effects reshape it is hit where its art is
     // drawn, and not where its own geometry no longer paints.
-    if let Some(art) = drawn_art(symbols, n, opt.outline || opt.type_path_only && matches!(n.kind, NodeKind::Text(_))) {
+    let near = |b: Rect| b.inflate(opt.tol, opt.tol).contains(p);
+    if let Some(art) = drawn_art_near(symbols, n, opt.outline || opt.type_path_only && matches!(n.kind, NodeKind::Text(_)), near) {
         return drawn_leaf_hit(n, &art, p, opt, symbols);
     }
     match &n.kind {
@@ -5608,6 +5798,12 @@ impl Probe {
         }
     }
 
+    /// Can the probe touch drawn art that `within` holds ([`DrawnBox::within`])? The margin is wider than
+    /// the distance at which a loop's segments touch an edge ([`crosses_painted_edge`]).
+    fn meets_drawn(&self, within: Rect) -> bool {
+        self.meets_reach(within.inflate(1e-2, 1e-2))
+    }
+
     fn touches_outline_path(&self, path: &PathData) -> bool {
         match self {
             Self::Rect(r) => craft_geom::hit::intersects_rect(path, *r),
@@ -6313,7 +6509,7 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
     /// effects ([`drawn_art`]) that `probe` touches, as [`collect_leaves`] collects them.
     /// `None` in outline and when it has no such effects.
     fn touched_in_art(n: &Node, s: &SymbolBoxes, probe: &Probe, rules: Rules, outline: bool) -> Option<Rc<HashSet<NodeId>>> {
-        let art = drawn_art(s, n, outline)?;
+        let art = drawn_art_near(s, n, outline, |b| probe.meets_drawn(b))?;
         let _off = DrawnOff::set();
         let mut ids = vec![];
         for a in art.iter().filter(|a| a.visible) {
@@ -6402,7 +6598,8 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
         }
         // A path or compound path whose geometry effects reshape it, or a group, layer or live object
         // whose own geometry effects reshape its art, is touched where that art is drawn ([`drawn_art`]).
-        if let Some(art) = drawn_art(s, n, outline || previews_off(n) || rules.type_path_only && matches!(n.kind, NodeKind::Text(_))) {
+        let own_place = outline || previews_off(n) || rules.type_path_only && matches!(n.kind, NodeKind::Text(_));
+        if let Some(art) = drawn_art_near(s, n, own_place, |b| probe.meets_drawn(b)) {
             return drawn_art_touches(n, &art, s, probe, rules);
         }
         if let Probe::ClippedRect { rect, parts, .. } = probe
