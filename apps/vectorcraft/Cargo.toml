@@ -77,6 +77,11 @@ windows = { version = "0.62", features = ["Win32_Devices_Display", "Win32_Founda
 # The renderer's worker count follows those cores (src/windows_cores.rs).
 vectorcraft-render = { workspace = true }
 
+# `tablet-wintab`: a pen's pressure, tilt, rotation, wheel and eraser end where the tablet driver has
+# Windows Ink turned off (src/windows_tablet.rs). It loads the driver's own `Wintab32.dll` at run time.
+[target.'cfg(all(windows, not(target_vendor = "win7")))'.dependencies]
+craft = { workspace = true, features = ["tablet-wintab"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 # NSPasteboard: the pasteboard's change count, checked around a paste of a picture beside its

@@ -9196,10 +9196,10 @@ already walks Image Trace. Short agent entry points:
   way. Brush Options offers Stylus Wheel for a Calligraphic or Scatter brush's Size and an Art brush's Width. The
   desktop app reads the wheel from XInput2 (`Abs Wheel`) under X11, from AppKit (`tangentialPressure`) on macOS, and
   on Windows from the tablet driver's Wintab interface (`pkTangentPressure`) of an airbrush pen, when `Wintab32.dll`
-  is installed; without it a Windows pen reads no wheel. Windows opens the Wintab context only while the active tool
-  uses the wheel (the Paintbrush with a brush on Stylus Wheel whose range the wheel can change, or the Blob Brush or
-  the Eraser with a value on it and a variation above 0), so there a Paintbrush stroke drawn with another brush keeps
-  no wheel. The web build does not read it. `.ai` brush definitions read and write the wheel as variation code 3.
+  is installed; without it a Windows pen reads no wheel. With Windows Ink, Windows opens the Wintab context only while
+  the active tool uses the wheel (the Paintbrush with a brush on Stylus Wheel whose range the wheel can change, or the
+  Blob Brush or the Eraser with a value on it and a variation above 0), so there a Paintbrush stroke drawn with another
+  brush keeps no wheel. The web build does not read it. `.ai` brush definitions read and write the wheel as variation code 3.
 - Pattern brush scale from the pen: a pattern brush's `scale_mode` (`brush.new`, `brush.options`,
   `brush.objectOptions`; `null` for Fixed) takes `pressure`, `tilt`, `bearing`, `rotation` and
   `stylusWheel`, and `scale_max` (1..10000%) is the second scale. `brush.new` without a `scale_mode` makes a
@@ -13903,8 +13903,9 @@ pen pressed less than fully anywhere; otherwise they keep the size.
 In the desktop app, when a Blob Brush or Eraser stroke with a value on Pressure and a Variation above 0, or a
 Paintbrush stroke with a brush that varies with pressure (a Bristle brush always does), has full pressure at every
 point (a mouse, or a pen whose driver sends no pressure), the status bar says that no pen pressure arrived, so the
-stroke did not follow the pen's pressure. On Windows, pen pressure needs Windows Ink turned on in the tablet settings. The next such stroke that reads
-pressure clears the message. In Tool Options and Brush Options, a value on a mode other than Fixed with a Variation
+stroke did not follow the pen's pressure. For Windows it says to install the tablet maker's driver or to turn on
+Windows Ink in the tablet settings: the app reads the pen through Windows Ink, or, except in the Windows 7 build,
+through the driver's Wintab interface when Windows Ink is off. The next such stroke that reads pressure clears the message. In Tool Options and Brush Options, a value on a mode other than Fixed with a Variation
 of 0 shows "At a Variation of 0, the value does not change." under its Variation field. These are VectorCraft's own rules.
 
 `path.eraseRegion {rect: [x, y, width, height]}` takes a rectangle in place of `points` and erases everything inside
