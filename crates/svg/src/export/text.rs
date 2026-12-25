@@ -531,6 +531,11 @@ impl Writer<'_> {
                 self.warn("type on a path with Tsume is outlined to keep its look");
                 return self.text_outlines(n, t, lay);
             }
+            // Optical kerning is the layout's own: a reader sets the font's. A kerning value replaces it.
+            if t.runs.iter().any(|r| !r.text.is_empty() && r.style.optical_kerning && r.style.kerning.is_none()) {
+                self.warn("type on a path with Optical kerning is outlined to keep its look");
+                return self.text_outlines(n, t, lay);
+            }
             // Whole-point advances are the layout's: a reader sets the font's own widths.
             if t.system_layout || !t.fractional_widths {
                 self.warn("type on a path with System Layout on or Fractional Widths off is outlined to keep its look");

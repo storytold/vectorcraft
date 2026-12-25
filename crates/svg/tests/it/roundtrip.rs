@@ -640,6 +640,30 @@ fn character_styles_once_round_a_closed_path_keep_their_look() {
     }
 }
 
+/// Type on a path with Optical kerning is outlined, as the layout works out the space between its
+/// characters: on an open path, and on a closed one with an end bracket or without one. A kerning
+/// value replaces the Optical kerning, and the type stays a `<textPath>`.
+#[test]
+fn text_on_a_path_with_optical_kerning_is_outlined() {
+    let mut line = craft_geom::BezPath::new();
+    line.move_to((20.0, 100.0));
+    line.line_to((180.0, 100.0));
+    let open = PathData::from_bezpath(&line);
+    let closed = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0));
+    for (path, end) in [(&open, None), (&closed, None), (&closed, Some(0.0))] {
+        for (optical_kerning, kerning, live) in [(false, None, true), (true, None, false), (true, Some(0.0), true)] {
+            let case = format!("closed {}, end {end:?}, Optical {optical_kerning}, kerning {kerning:?}", path.is_closed());
+            let mut t = TextObject::point(Point::ZERO, "To", CharStyle { size: 14.0, optical_kerning, kerning, ..CharStyle::default() });
+            t.kind = TextKind::OnPath { path: path.clone(), start: 0.0, end };
+            let id = Document::new(200.0, 200.0).alloc_id();
+            let (svg, warnings) =
+                vectorcraft_svg::export_with_report(&doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]), &ExportOptions::default());
+            assert_eq!(svg.contains("<textPath"), live, "{case}: {svg}");
+            assert_eq!(warnings.iter().any(|w| w.contains("Optical kerning")), !live, "{case}: {warnings:?}");
+        }
+    }
+}
+
 /// Type on a path whose characters advance by whole points, with System Layout on or Fractional
 /// Widths off, is outlined: the reader of a `<textPath>` sets the font's own widths. On an open path,
 /// and on a closed one with an end bracket or without one.
