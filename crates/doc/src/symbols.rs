@@ -34,8 +34,8 @@ type ReachKey = (&'static str, String, crate::symbol_overrides::ReachPaints);
 /// Most transformed symbol measurements retained within one query.
 const MAX_MEASURED_PLACEMENTS: usize = 4096;
 
-/// Most objects copied within one query to estimate boxes through nested 9-slice guides. Past it, an
-/// estimate places the box the object has in the art.
+/// Most objects copied and Repeat copies laid out within one query to estimate boxes through nested
+/// 9-slice guides. Past it, an estimate places the box the object has in the art.
 const MAX_ESTIMATE_COPIES: u64 = 1_000_000;
 
 /// Most objects of nested symbol art expanded to measure the art of one inline graphic
@@ -216,8 +216,9 @@ struct SlicedPiece {
     /// Whether it stays in one piece when it crosses a guide too: it draws symbol art. The guides cut
     /// any other object there, and place one that rebuilds when scaled in one piece inside a cell.
     whole: bool,
-    /// How many objects `art` holds, when it shows symbols with 9-slice guides of their own
-    /// ([`SymbolBoxes::draws_sliced_symbols`]), which place their art again when a cell scales it.
+    /// How many objects `art` holds and copies its Repeats can lay out ([`placement_work`]), when it
+    /// shows symbols with 9-slice guides of their own ([`SymbolBoxes::draws_sliced_symbols`]), which
+    /// place their art again when a cell scales it.
     resliced: Option<u64>,
     /// The box that picks the cell it is placed by ([`SymbolBoxes::slicing_box`]).
     slicing: Rect,
@@ -321,7 +322,7 @@ pub struct SymbolBoxes<'a> {
     measured_placements: RefCell<HashMap<PlacementMeasure, Option<Rect>>>,
     /// Remaining measurement work, including live Repeat layout and cache misses.
     geometric_work: Cell<Option<u64>>,
-    /// How many more objects [`Self::placed_in_cells`] may copy to estimate boxes.
+    /// How many more objects and Repeat copies [`Self::placed_in_cells`] may place to estimate boxes.
     estimate_work: Cell<u64>,
     preview_work_limited: Cell<bool>,
     /// What [`Self::measure_sliced`] has measured, by symbol name and the bits of the linear part of
@@ -2150,9 +2151,9 @@ impl<'a> SymbolBoxes<'a> {
                 return sides(piece.drawn);
             }
             let cell = cells.cell_at(piece.slicing.center());
-            // Placing the art copies it, so the copied objects are counted on their own: this also runs
-            // once the measuring work has run out.
-            let left = piece.resliced.and_then(|objects| self.estimate_work.get().checked_sub(objects));
+            // Placing the art copies it and lays its Repeats out again, so that work is counted on its
+            // own: this also runs once the measuring work has run out.
+            let left = piece.resliced.and_then(|work| self.estimate_work.get().checked_sub(work));
             let resliced = left.and_then(|left| {
                 self.estimate_work.set(left);
                 self.quickly(|| transformed(&piece.art, cell).geometric(Some(self)))
@@ -2319,7 +2320,7 @@ impl<'a> SymbolBoxes<'a> {
         let slicing = if whole || self.rebuilds_when_scaled(n) { self.slicing_box(n) } else { None };
         match slicing {
             Some(slicing) => {
-                let resliced = (whole && self.draws_sliced_symbols(shown)).then(|| shown.count_with_masks() as u64);
+                let resliced = (whole && self.draws_sliced_symbols(shown)).then(|| placement_work(shown, false, true, false));
                 parts.pieces.push(SlicedPiece { whole, resliced, slicing, drawn, art: shown.clone() });
             }
             None => parts.cut = craft_geom::union_opt(parts.cut, Some(drawn)),
@@ -5744,6 +5745,48 @@ mod tests {
         for estimate in [quick, limited] {
             assert_eq!(estimate.union(drawn.inflate(-1e-6, -1e-6)), estimate, "{estimate:?} holds {drawn:?}");
         }
+    }
+
+    /// An estimate lays out the copies of a Repeat again for each shape a cell gives it, so it counts
+    /// them before it does, and places the box the Repeat has in the art when too little work is left.
+    #[test]
+    fn estimated_corners_count_the_copies_a_repeat_lays_out() {
+        let mut d = Document::new(400.0, 200.0);
+        let shown = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Inner", vec![shown]);
+        d.set_symbol_nine_slice("Inner", Some(crate::SymbolNineSlice::default()));
+        let repeat = crate::RepeatSpec {
+            kind: crate::RepeatKind::Grid {
+                h_spacing: 5.0,
+                v_spacing: 5.0,
+                rows: 4,
+                cols: 5,
+                grid_type: crate::TileType::Grid,
+                flip_rows: false,
+                flip_cols: false,
+            },
+            source: vec![Arc::new(instance(&mut d, "Inner", Affine::IDENTITY))],
+        };
+        let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(repeat));
+        let in_art = repeat.geometric_bounds_with(&d.symbol_boxes().quick()).unwrap();
+        symbol(&mut d, "Outer", vec![repeat]);
+        d.set_symbol_nine_slice("Outer", Some(crate::SymbolNineSlice::default()));
+        let [wide, wider] = [3.0, 4.0].map(|x| instance(&mut d, "Outer", Affine::scale_non_uniform(x, 1.0)));
+        // The Repeat, its source and 20 copies.
+        let work = 22;
+        let boxes = d.symbol_boxes().quick();
+        for (n, placed) in [(&wide, 1), (&wide, 1), (&wider, 2)] {
+            n.drawn_corners(&boxes).unwrap();
+            assert_eq!(boxes.estimate_work.get(), MAX_ESTIMATE_COPIES - placed * work, "each shape is laid out once");
+        }
+        let limited = d.symbol_boxes().quick();
+        limited.estimate_work.set(work - 1);
+        let [a, _, c, _] = wide.drawn_corners(&limited).unwrap();
+        assert_eq!(limited.estimate_work.get(), work - 1, "the copies are not laid out");
+        // The guides keep the outer quarters of the art, so the middle cell stretches by 5.
+        let got = Rect::from_points(a, c);
+        let expected = (in_art.width() * 5.0, in_art.height());
+        assert!((got.width() - expected.0).abs() < 1e-6 && (got.height() - expected.1).abs() < 1e-6, "{got:?}, not {expected:?}");
     }
 
     #[test]
