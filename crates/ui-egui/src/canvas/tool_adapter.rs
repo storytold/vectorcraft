@@ -363,12 +363,17 @@ pub(crate) fn busy_tool(app: &VectorcraftApp) -> bool {
     app.session.tool_busy() && !app.session.tool_wants_text()
 }
 
-/// Whether an edit on the canvas is under way: an open interaction, or a tool that drags with the button down.
+/// Whether an edit on the canvas is under way: an open interaction, or a tool press with the button down.
 /// Background work that changes the document or activates another waits for its end, and so does the progress window,
 /// which would block the input that ends it.
 pub(crate) fn edit_in_progress(app: &VectorcraftApp) -> bool {
-    let session = &app.session;
-    session.in_interaction() || (session.tool_busy() && session.pointer_held())
+    app.session.in_interaction() || press_in_progress(app)
+}
+
+/// Whether a tool holds a press with the pointer button down, with or without an interaction open
+/// ([`vectorcraft_engine::Session::tool_holds_press`]).
+pub(crate) fn press_in_progress(app: &VectorcraftApp) -> bool {
+    app.session.tool_holds_press()
 }
 
 /// The engine's key for the letter or digit key `key`, from its physical name (`KeyA`, `Digit5`).
@@ -471,6 +476,7 @@ impl CanvasTool for SessionTool<'_> {
             // An armed pick takes this press whole, as does the one of the pass that ended a stale pick: no drag or
             // release follows, and it is not a click of a run.
             app.ui.trace_pick_clicks = pointer.clicks;
+            app.session.forget_tool_press();
             return ToolAction::Done;
         }
         drop(app);
@@ -603,6 +609,7 @@ impl CanvasTool for SessionTool<'_> {
         let mods = tool_mods(cx.mods, cx.held(Key::Space));
         let r = if reason == CancelReason::Escape {
             app.canvas.escaped_press = true;
+            app.session.forget_tool_press();
             app.session.tool_key(EngineKey::Escape, mods, view)
         } else {
             app.session.drop_tool_press(view).map(|()| vec![])
