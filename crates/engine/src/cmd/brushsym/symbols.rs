@@ -181,7 +181,49 @@ fn art_symbols(n: &Node, out: &mut Vec<String>) {
             _ => {}
         }
         out.extend(vectorcraft_render::effects::graphic_symbols(m));
+        // A piece of a Shaper group that is hidden now takes its look again when it reappears.
+        let looks = m.extras().shaper.iter().flat_map(|spec| spec.piece_looks());
+        out.extend(looks.flat_map(vectorcraft_render::effects::appearance_graphic_symbols));
     });
+}
+
+/// Select All Unused (#4918): the symbols that nothing draws ([`drawn_symbols`]). A symbol placed
+/// only inside an unused symbol is unused too.
+pub(super) fn symbol_unused(s: &mut Session, _: &Value) -> Result<Value> {
+    Ok(json!({ "names": unused_symbols(&s.doc()?.doc) }))
+}
+
+/// Delete the symbols nothing places ([`symbol_unused`]) → how many went. Only an unused symbol's art
+/// can place another, so nothing left in the document places a deleted one.
+pub(in crate::cmd) fn delete_unused_symbols(d: &mut Document) -> usize {
+    let names: std::collections::HashSet<String> = unused_symbols(d).into_iter().map(str::to_string).collect();
+    let before = d.symbols.len();
+    remove_symbols(d, &names);
+    before - d.symbols.len()
+}
+
+/// Take the symbols `names`, and what `d` stores by their names, out of it.
+fn remove_symbols(d: &mut Document, names: &std::collections::HashSet<String>) {
+    if names.is_empty() {
+        return;
+    }
+    d.symbols.retain(|x| !names.contains(&x.name));
+    for name in names {
+        set_natural_size(d, name, None);
+        d.set_symbol_registration(name, SymbolRegistration::CENTER);
+        d.clear_symbol_export_type(name);
+        d.set_symbol_nine_slice(name, None);
+        d.set_symbol_pixel_aligned(name, false);
+    }
+    if d.unknown.get(CURRENT_SYMBOL).and_then(Value::as_str).is_some_and(|current| names.contains(current)) {
+        d.unknown.remove(CURRENT_SYMBOL);
+    }
+}
+
+/// The symbols of `d` that nothing draws, in panel order ([`symbol_unused`]).
+fn unused_symbols(d: &Document) -> Vec<&str> {
+    let drawn = drawn_symbols(d);
+    d.symbols.iter().map(|sym| sym.name.as_str()).filter(|n| !drawn.contains(*n)).collect()
 }
 
 /// The names of the symbols that something in `d` draws ([`art_symbols`]): the objects in the layers
@@ -207,15 +249,6 @@ pub(crate) fn drawn_symbols(d: &Document) -> std::collections::HashSet<String> {
         }
     }
     drawn
-}
-
-/// Select All Unused (#4918): the symbols that nothing draws ([`drawn_symbols`]). A symbol placed
-/// only inside an unused symbol is unused too.
-pub(super) fn symbol_unused(s: &mut Session, _: &Value) -> Result<Value> {
-    let d = &s.doc()?.doc;
-    let drawn = drawn_symbols(d);
-    let names: Vec<&str> = d.symbols.iter().map(|sym| sym.name.as_str()).filter(|n| !drawn.contains(*n)).collect();
-    Ok(json!({ "names": names }))
 }
 
 /// `symbol.sortByName`: the symbols in name order, ignoring case; a stable sort, so names that
@@ -292,14 +325,15 @@ pub(crate) fn instance_in_place(d: &mut Document, ids: &[NodeId], name: &str, xf
 }
 
 /// Symbol `name` with `art`, in the symbol's own space, for callers that keep their own copy of
-/// the symbols (`document.patch`). Unlike Redefine Symbol, the art stays as it is and so do the
-/// instances' transforms: they show the new art through them. A new symbol has its natural size
-/// unset, so Place puts its art at 100%.
+/// the symbols (`document.patch`). Unlike Redefine Symbol, the art stays as it is, without the ruler
+/// guides in it, and so do the instances' transforms: they show the new art through them. A new
+/// symbol has its natural size unset, so Place puts its art at 100%.
 pub(crate) fn set_symbol(d: &mut Document, name: &str, art: &Node) -> std::result::Result<(), String> {
     if d.symbol_edit.as_ref().is_some_and(|e| e.symbol == name) {
         return Err(format!("symbol `{name}` is being edited"));
     }
-    let art = Arc::new(d.reid_with_connectors(art));
+    let mut art = Arc::new(d.reid_with_connectors(art));
+    Document::drop_ruler_guides(&mut art);
     match d.symbols.iter_mut().find(|s| s.name == name) {
         Some(symbol) => symbol.art = art,
         None if name.trim().is_empty() => return Err("a symbol needs a name".into()),
@@ -597,7 +631,7 @@ pub(super) fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
 /// guides when it has them. The art's bounding boxes turn with the instance's own box, so after
 /// Reset Bounding Box they stand as the instance's box does. The instance's opacity mask goes on
 /// the art or on a wrapper when the art already has a mask. The wrapper carries the instance's
-/// compositing, object effects and box angle.
+/// compositing, object effects ([`vectorcraft_doc::symbol_overrides::art_effects`]) and box angle.
 fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return None };
     let sym = d.symbols.iter().find(|s| &s.name == symbol)?;
@@ -605,16 +639,17 @@ fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
     let art = d.place_symbol_art_for_angle(symbol, &art, *xf, inst.bbox_angle)?;
     let mut art = d.reid_with_connectors(&art);
     let mask = &inst.extras().mask;
+    let effects = vectorcraft_doc::symbol_overrides::art_effects(inst);
     if inst.isolate
         || inst.knockout_shape
         || inst.opacity < 1.0
         || inst.blend != vectorcraft_color::BlendMode::Normal
-        || !inst.appearance.effects.is_empty()
+        || !effects.is_empty()
         || (mask.is_some() && art.extras().mask.is_some())
     {
         let mut group = Node::group(d.alloc_id(), vec![Arc::new(art)]);
         group.bbox_angle = inst.bbox_angle;
-        group.appearance.effects = inst.appearance.effects.clone();
+        group.appearance.effects = effects;
         group.opacity = inst.opacity;
         group.blend = inst.blend;
         group.isolate = inst.isolate;
@@ -658,8 +693,9 @@ fn expansion_fits(mut costs: impl Iterator<Item = u64>) -> bool {
 /// Replace instances `ids` with their art ([`expanded_instance`]). A hidden or
 /// locked instance's art stays hidden or locked. Returns each replaced instance's id with its art's
 /// id. Fails before any edit when the instances together would make more than
-/// [`MAX_EXPAND_NODES`] objects.
-fn break_links(d: &mut Document, ids: &[NodeId]) -> Result<Vec<(NodeId, NodeId)>> {
+/// [`MAX_EXPAND_NODES`] objects, and when the art of one in an Intertwine group can't be
+/// intertwined, naming command `cmd`.
+fn break_links(d: &mut Document, ids: &[NodeId], cmd: &str) -> Result<Vec<(NodeId, NodeId)>> {
     if !expansion_fits(ids.iter().filter_map(|id| d.node(*id)).map(|n| expanded_bound(d, n))) {
         return Err(EngineError::Other("Too many pieces to make at once".into()));
     }
@@ -675,14 +711,25 @@ fn break_links(d: &mut Document, ids: &[NodeId]) -> Result<Vec<(NodeId, NodeId)>
         d.insert(par, idx, art)?;
         out.push((*id, aid));
     }
+    let made: Vec<NodeId> = out.iter().map(|(_, art)| *art).collect();
+    crate::cmd::intertwine::check_placed(d, &made, cmd)?;
     Ok(out)
 }
 
 /// A sampled symbol stays linked when expansion would lose its projection or row effects.
 pub(crate) fn sampled_instance_stays_linked(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::SymbolInstance { .. })
-        && n.extras().repeater_color.is_some()
-        && (n.projection().is_some() || n.appearance.items.iter().any(|item| item.visible() && item.effects().iter().any(|e| e.visible)))
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.extras().repeater_color.is_some() && needs_live_instance(n)
+}
+
+/// Is `n` in perspective, or does a fill or stroke of it have effects? Its art alone loses those.
+fn needs_live_instance(n: &Node) -> bool {
+    n.projection().is_some() || n.appearance.items.iter().any(|item| item.visible() && item.effects().iter().any(|e| e.visible))
+}
+
+/// Does expanding a Repeat make art of the copies of symbol instance `n`? Those whose paints are
+/// sampled become art; `recolored` says that the Repeat samples them.
+pub(crate) fn sampling_makes_art(n: &Node, recolored: bool) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) && (recolored || n.extras().repeater_color.is_some()) && !needs_live_instance(n)
 }
 
 /// Bake sampled symbol paints into editable art at this node. Leave its children to
@@ -707,36 +754,73 @@ pub(crate) fn expand_colored_instance(d: &mut Document, art: &mut Node, left: &m
 /// by their art, as Break Link places it, each keeping the instance's id and place. The instances
 /// that art holds stay instances. A hidden or locked instance's art stays hidden or locked. When
 /// the instances together would make more than [`MAX_EXPAND_NODES`] objects, all of them stay
-/// instances. Returns whether any instance was expanded.
-pub(crate) fn expand_instances_under(d: &mut Document, roots: &[NodeId]) -> Result<bool> {
-    let ids = expandable_instances(d, roots);
+/// instances, and so do those in `kept`. Returns whether any instance was expanded.
+pub(crate) fn expand_instances_under(d: &mut Document, roots: &[NodeId], kept: &std::collections::HashSet<NodeId>) -> Result<bool> {
+    let mut ids = expandable_instances(d, roots);
+    ids.retain(|id| !kept.contains(id));
     if !expansion_fits(ids.iter().filter_map(|id| d.node(*id)).map(|n| expanded_bound(d, n))) {
         return Ok(false);
     }
     let mut any = false;
     for id in ids {
-        let Some(inst) = d.node(id).cloned() else { continue };
-        let Some(mut art) = expanded_instance(d, &inst) else { continue };
-        let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
-        art.id = id;
-        art.visible &= inst.visible;
-        art.locked |= inst.locked;
-        d.remove(id)?;
-        d.insert(par, idx, art)?;
-        any = true;
+        any |= expand_in_place(d, id)?;
     }
     Ok(any)
+}
+
+/// Symbol instance `id` of `d` replaced by its art ([`expanded_instance`]), which keeps the
+/// instance's id and place and stays hidden or locked as it was. → whether it was replaced.
+fn expand_in_place(d: &mut Document, id: NodeId) -> Result<bool> {
+    let Some(inst) = d.node(id).cloned() else { return Ok(false) };
+    let Some(mut art) = expanded_instance(d, &inst) else { return Ok(false) };
+    let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
+    art.id = id;
+    art.visible &= inst.visible;
+    art.locked |= inst.locked;
+    d.remove(id)?;
+    d.insert(par, idx, art)?;
+    Ok(true)
+}
+
+/// Whether symbol instance `inst` is on a perspective plane or has effects on its fills and
+/// strokes, so that [`expand_drawn_instance`] gives the art drawn for it.
+pub(crate) fn expands_as_drawn(inst: &Node) -> bool {
+    inst.projection().is_some() || inst.appearance.items.iter().any(|item| item.visible() && item.effects().iter().any(|e| e.visible))
+}
+
+/// Symbol instance `id` of `d` replaced by the art it draws, which keeps the instance's id, place,
+/// visibility and lock: editable art ([`expanded_instance`]), or, for an instance on a perspective
+/// plane or with effects on its fills and strokes, the art drawn for it
+/// ([`crate::cmd::flatten::instance_group_as_drawn`]). The estimate of what it makes
+/// ([`expanded_bound`]) comes off `left`, and so do the objects drawn art has past it: the copies of
+/// a Repeat and the outlines of type. → whether it was replaced; `None` when it does not fit.
+pub(crate) fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64) -> Result<Option<bool>> {
+    let Some(inst) = d.node(id).cloned() else { return Ok(Some(false)) };
+    let bound = expanded_bound(d, &inst);
+    let Some(rest) = left.checked_sub(bound) else { return Ok(None) };
+    *left = rest;
+    if !expands_as_drawn(&inst) {
+        return expand_in_place(d, id).map(Some);
+    }
+    let Some(art) = crate::cmd::flatten::instance_group_as_drawn(d, &inst) else { return Ok(Some(false)) };
+    let Some(rest) = left.checked_sub((art.count_with_masks() as u64).saturating_sub(bound)) else { return Ok(None) };
+    *left = rest;
+    let art = Node { id, visible: inst.visible, locked: inst.locked, ..d.reid(&art) };
+    *d.node_mut(id).ok_or(EngineError::NoNode(id))? = art;
+    Ok(Some(true))
 }
 
 /// The symbol instances under `roots` of `d` that Object › Expand turns into their art: those
 /// without effects (Expand Appearance bakes the others), with no effects on their fills and
 /// strokes, not in perspective, and whose symbol `d` holds. The instances in blends, repeats and
-/// Intertwine groups are left to Expand, which turns those into plain groups.
+/// Intertwine groups are left to Expand, which turns those into plain groups. The instances that
+/// add nothing to a clipping region ([`InstanceClip`]) are left out: their art would add to it.
 pub(crate) fn expandable_instances(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
-    fn collect(d: &Document, n: &Node, out: &mut Vec<NodeId>) {
+    fn collect(d: &Document, n: &Node, clip: InstanceClip, out: &mut Vec<NodeId>) {
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => {
-                if n.appearance.effects.is_empty()
+                if !clip.adds_nothing
+                    && n.appearance.effects.is_empty()
                     && n.appearance.items.iter().all(|i| i.effects().is_empty())
                     && n.projection().is_none()
                     && d.symbols.iter().any(|s| &s.name == symbol)
@@ -746,17 +830,54 @@ pub(crate) fn expandable_instances(d: &Document, roots: &[NodeId]) -> Vec<NodeId
             }
             NodeKind::Blend { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {}
             _ => {
-                for c in n.children().into_iter().flatten() {
-                    collect(d, c, out);
+                for (i, c) in n.children().into_iter().flatten().enumerate() {
+                    collect(d, c, clip.child(n, i), out);
                 }
             }
         }
     }
     let mut out = vec![];
     for n in roots.iter().filter_map(|r| d.node(*r)) {
-        collect(d, n, &mut out);
+        collect(d, n, InstanceClip::of(d, n.id), &mut out);
     }
     out
+}
+
+/// An instance that is a clipping path or in one adds nothing to the clipping region
+/// ([`Node::clip_shapes`]). The art that a clip group in a clipping path clips is not in the
+/// clipping path, except in an envelope, which bends everything in a clipping path as part of the
+/// region ([`vectorcraft_doc::live::Hooks::clipping`]).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct InstanceClip {
+    pub(crate) adds_nothing: bool,
+    in_envelope: bool,
+}
+
+impl InstanceClip {
+    /// The place of object `id` of `d`.
+    pub(crate) fn of(d: &Document, id: NodeId) -> Self {
+        let mut clip = Self::default();
+        let Some(path) = d.index_path(id) else { return clip };
+        let Some((&layer, rest)) = path.split_first() else { return clip };
+        let Some(mut n) = d.layers.get(layer) else { return clip };
+        for &index in rest {
+            clip = clip.child(n, index);
+            let Some(child) = n.children().and_then(|children| children.get(index)) else { return Self::default() };
+            n = child;
+        }
+        clip
+    }
+
+    /// The place of child `index` of `n`, which is at this place.
+    pub(crate) fn child(self, n: &Node, index: usize) -> Self {
+        if matches!(n.kind, NodeKind::Envelope { .. }) {
+            Self { in_envelope: true, ..self }
+        } else if n.clips() {
+            Self { adds_nothing: index == 0 || (self.in_envelope && self.adds_nothing), ..self }
+        } else {
+            self
+        }
+    }
 }
 
 /// How many objects [`break_links`] and [`expand_instances_under`] may make at once.
@@ -785,7 +906,7 @@ pub(super) fn symbol_break_link(s: &mut Session, p: &Value) -> Result<Value> {
     let iso = s.doc()?.isolation;
     let out = s.edit("Break Link to Symbol", |d, sel| {
         let fresh = d.new_art.get();
-        let made = break_links(d, &ids)?;
+        let made = break_links(d, &ids, "symbol.breakLink")?;
         // Art that is hidden or locked, or in a hidden or locked group or layer, is left out of the
         // selection, as is art on a locked artboard unless the instance it replaces was new art.
         let locks = d.locked_artboards();
@@ -939,7 +1060,7 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
                 break;
             }
             if expand {
-                break_links(d, &inst)?;
+                break_links(d, &inst, C)?;
             } else {
                 remove_each(d, &inst)?;
             }
@@ -947,17 +1068,7 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
         if !of_names(d).is_empty() {
             return Err(EngineError::Other("the symbols are nested too deeply to expand their instances".into()));
         }
-        for name in &names {
-            d.symbols.retain(|x| &x.name != name);
-            set_natural_size(d, name, None);
-            d.set_symbol_registration(name, SymbolRegistration::CENTER);
-            d.clear_symbol_export_type(name);
-            d.set_symbol_nine_slice(name, None);
-            d.set_symbol_pixel_aligned(name, false);
-            if d.unknown.get(CURRENT_SYMBOL).and_then(Value::as_str) == Some(name.as_str()) {
-                d.unknown.remove(CURRENT_SYMBOL);
-            }
-        }
+        remove_symbols(d, &names.iter().cloned().collect());
         Ok(())
     })?;
     if let Some(se) = &session {

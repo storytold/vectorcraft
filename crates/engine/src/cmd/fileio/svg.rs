@@ -103,7 +103,7 @@ pub const OPTIONS: &[FormatOption] = &[
         name: "embedFonts",
         ty: "boolean",
         default: "false",
-        description: "embed the fonts type uses as @font-face, subset to the characters used (whole when the font's licence forbids subsetting, left out with a warning when it forbids embedding, or when a font used from a document's own Fonts folder can only be embedded whole and its file is outside the automation read roots); type in a font only the document carries is written as outlines, with a warning, when this is false or the font can't be embedded with every glyph the type uses",
+        description: "embed the fonts type uses as @font-face, subset to the characters used (whole when the font's licence forbids subsetting, left out with a warning when it forbids embedding, or when a font used from a document's own Fonts folder can only be embedded whole and its file is outside the automation read roots); type in a font only the document carries is written as outlines, with a warning, when this is false or the font can't be embedded with every glyph the type uses; right-to-left or mixed-direction type that needs the kerning, ligatures or joined, mirrored or placed glyphs a subset leaves out, or that uses a font that is left out, is written as outlines, with a warning, when this is true",
     },
     FormatOption {
         name: "variableData",
@@ -683,9 +683,10 @@ fn warning_art(doc: &Document, regions: &[craft_geom::Rect], opts: &ExportOption
     art_written_as(&over, |art| crate::cmd::links::svg_written_art(art, opts.hidden_layers, tiny))
 }
 
-/// `doc` with its placed files mounted, holding only the art and resources that `written` returns.
+/// `doc` with its placed files mounted and their brushes named as the writer names them, holding only
+/// the art and resources that `written` returns.
 fn art_written_as(doc: &Document, written: impl FnOnce(&Document) -> crate::cmd::clipboard::Clipboard) -> Document {
-    let mut artwork = doc.with_placed_art().into_owned();
+    let mut artwork = vectorcraft_brush::with_placed_brushes(doc).with_placed_art().into_owned();
     let written = written(&artwork);
     artwork.layers = written.nodes.into_iter().map(std::sync::Arc::new).collect();
     artwork.symbols = written.symbols;
