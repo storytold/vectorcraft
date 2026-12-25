@@ -1149,9 +1149,8 @@ fn width_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let on = app.session.prefs.width_tool_start_arrow;
     Row::new().fit_rank(crate::chrome::rank::GROUP).show(ui, |ui, _| {
         Divider::vertical().show(ui);
-        let switch = ToggleButton::new(tl!("Show a Start Arrow with the Width Tool"), Bind::given(on))
+        let switch = ToggleButton::new(tl!("Start Arrow"), Bind::given(on))
             .icon(IconId::new("dc-width-start-arrow"))
-            .painted(tl!("Start Arrow"))
             .variant(Variant::GHOST)
             .tooltip(tl!(
                 "With the Width tool, shows an arrow beside a selected or hovered closed path whose stroke has a width profile; drag it to move where the profile starts."

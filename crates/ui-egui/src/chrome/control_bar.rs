@@ -137,7 +137,7 @@ pub fn anchor_buttons(app: &mut VectorcraftApp, ui: &mut Ui, controls: AnchorCon
 pub(crate) fn preference_switch(app: &mut VectorcraftApp, ui: &mut Ui, key: &str, on: bool, switch: ToggleButton<'_>) {
     let picked = switch.show(ui).events.committed().copied();
     if let Some(value) = picked.filter(|value| *value != on)
-        && let Err(e) = app.run("prefs.set", json!({ "key": key, "value": value }))
+        && let Err(e) = crate::prefs_dialog::save_switch(app, key, value)
     {
         app.status(e);
     }

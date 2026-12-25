@@ -2080,11 +2080,14 @@ fn control_shown(app: crate::VectorcraftApp) -> Shown {
     Shown::new(app, egui::vec2(1600.0, 300.0), super::control_bar)
 }
 
-/// Clicks the switch `name` on and off again: each click sets the preference that `value` reads, and the switch shows it.
+/// Clicks the switch `name` on and off again: each click sets the preference that `value` reads and asks the host to
+/// save it, and the switch shows it.
 fn switches_its_preference(bar: &mut Shown, name: &str, value: fn(&vectorcraft_engine::Prefs) -> bool) {
+    bar.app().take_prefs_changed();
     for want in [true, false] {
         bar.click(name).settle();
         assert_eq!(value(&bar.app().session.prefs), want, "a click on {name} sets the preference");
+        assert!(bar.app().take_prefs_changed(), "a click on {name} asks the host to save the preferences");
         let target = bar.named(name);
         assert_eq!(bar.checked(&target), want, "{name} shows the preference");
     }
@@ -2095,7 +2098,7 @@ fn switches_its_preference(bar: &mut Shown, name: &str, value: fn(&vectorcraft_e
 #[test]
 fn the_width_tools_start_arrow_switch_sets_its_preference() {
     crate::i18n::set_current(crate::i18n::Lang::EN);
-    let name = "Show a Start Arrow with the Width Tool";
+    let name = "Start Arrow";
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
     app.select_tool("selection");
