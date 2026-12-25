@@ -2260,7 +2260,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
 }
 
 /// Pair source and pasted area text frames before placement changes their parent.
-fn pasted_frame_ids(source: &Node, pasted: &Node, frames: &mut HashMap<NodeId, NodeId>) {
+pub(super) fn pasted_frame_ids(source: &Node, pasted: &Node, frames: &mut HashMap<NodeId, NodeId>) {
     if matches!(source.kind, NodeKind::Text(_)) && matches!(pasted.kind, NodeKind::Text(_)) {
         frames.insert(source.id, pasted.id);
     }
