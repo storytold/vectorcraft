@@ -2518,6 +2518,39 @@ fn shifted_grid_letters_during_a_drag_go_to_the_grid_tool() {
     }
 }
 
+/// A number key with the Paintbrush and a Bristle brush sets the brush's paint opacity, and with Cmd
+/// it still runs the command bound to it (Cmd+3 hides the selection).
+#[test]
+fn number_keys_set_a_bristle_brushs_paint_opacity() {
+    let mut s = server();
+    let r = call(&mut s, 1, "draw_shape", json!({"shape": "rectangle", "x": 100, "y": 100, "width": 50, "height": 50}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 2, "run_command", json!({"command": "brush.setCurrent", "params": {"name": "Bristle Round"}}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 3, "select_tool", json!({"tool": "paintbrush"}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 4, "press_key", json!({"key": "0"}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["handledBy"], "tool", "{r}");
+    let r = call(&mut s, 5, "press_key", json!({"key": "3", "mods": {"cmd": true}}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["command"], "object.hide", "{r}");
+    let r = call(&mut s, 6, "run_command", json!({"command": "brush.get", "params": {"name": "Bristle Round"}}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["opacity"].as_f64(), Some(100.0), "{r}");
+}
+
+/// While the perspective grid shows, 3 picks a plane and Cmd+3 still hides the selection.
+#[test]
+fn modified_plane_keys_keep_their_commands() {
+    let mut s = server();
+    let r = call(&mut s, 1, "draw_shape", json!({"shape": "rectangle", "x": 100, "y": 100, "width": 50, "height": 50}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 2, "run_command", json!({"command": "perspective.grid.show", "params": {"visible": true}}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 3, "press_key", json!({"key": "3"}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["handledBy"], "tool", "{r}");
+    let r = call(&mut s, 4, "press_key", json!({"key": "3", "mods": {"cmd": true}}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["command"], "object.hide", "{r}");
+}
+
 /// A click on one of two selected objects makes it the key object: `pointer_gesture` replies
 /// with it as `key` and `inspect_document` lists it, and a click on the key again lets it go.
 #[test]

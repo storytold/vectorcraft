@@ -367,7 +367,7 @@ impl Writer<'_> {
             self.texts_back(texts, typed);
             // The warnings of art written as its steps again are those steps'.
             if !self.left_out_since(charges) {
-                self.warnings.truncate(warnings);
+                self.warnings_back(warnings);
             }
             (self.state, self.gs, self.block_end, self.blend_budget) = (state, gs, usize::MAX, budget);
             return false;

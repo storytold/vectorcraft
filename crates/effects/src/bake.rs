@@ -640,9 +640,10 @@ pub enum UndistortedCopies {
     All,
 }
 
-/// Live object `n` expanded ([`crate::expand_live_deep`]), and where that art has the copies of
-/// distorted Repeaters. The copies that the expansion had no room for are not in it.
-pub fn expand_with_undistorted_copies(doc: &Document, n: &Node, written: WrittenArt) -> (Node, UndistortedCopies) {
+/// Live object `n` expanded for a writer that draws it under `placed`
+/// ([`crate::expand_live_deep_placed`]), and where that art has the copies of distorted Repeaters.
+/// The copies that the expansion had no room for are not in it.
+pub fn expand_with_undistorted_copies(doc: &Document, n: &Node, written: WrittenArt, placed: Affine) -> (Node, UndistortedCopies) {
     fn in_groups(n: &Node, written: WrittenArt) -> bool {
         (written.hidden || n.visible)
             && (written.clear || n.opacity > 0.0)
@@ -650,7 +651,7 @@ pub fn expand_with_undistorted_copies(doc: &Document, n: &Node, written: Written
                 || n.children().is_some_and(|c| c.iter().any(|c| in_groups(c, written)))
                 || (written.masks && n.extras().mask.as_ref().is_some_and(|m| in_groups(&m.art, written))))
     }
-    let art = crate::live::expand_live_deep_marked(doc, n);
+    let art = crate::live::expand_live_deep_marked(doc, n, placed);
     let copies = if is_undistorted_group(&art) {
         UndistortedCopies::All
     } else if art.children().is_some_and(|c| c.iter().any(|c| in_groups(c, written))) {
@@ -2501,7 +2502,11 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
                     }
                 }
             }
-            _ => piece(ig, rule, it),
+            _ => {
+                let mut made = piece(ig, rule, it);
+                crate::reshape::keep_outlined_stroke(&m.appearance, Arc::make_mut(&mut made));
+                made
+            }
         };
         // A stroke outlined as a filled path draws only that stroke, also when the path has no fill.
         pieces.push(marked(made, outlined(item) || (filled && !item.is_fill())));

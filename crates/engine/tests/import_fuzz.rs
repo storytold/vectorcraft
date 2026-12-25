@@ -25,6 +25,7 @@
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
+use vectorcraft_engine::cmd::clipboard;
 use vectorcraft_testkit::catch_quiet;
 use vectorcraft_testkit::fixtures::rich_session;
 
@@ -824,6 +825,19 @@ proptest! {
     }
 
     #[test]
+    fn freehand_mutated_blends_render_and_export(edits in prop::collection::vec((0usize..4000, any::<u8>()), 0..16)) {
+        // Version 8 stores its records uncompressed, so an edit changes a record.
+        let mut bytes = vectorcraft_freehand::synth::blend_of_groups(8);
+        let n = bytes.len().max(1);
+        for (at, b) in edits {
+            if let Some(slot) = bytes.get_mut(at % n) {
+                *slot = b;
+            }
+        }
+        prop_assert_ne!(freehand_artboards("FreeHand mutated blend", &bytes)?, Some(0));
+    }
+
+    #[test]
     fn freehand_path_text_renders_and_exports(text in "\\PC{0,12}", version in 9u8..=11) {
         let bytes = vectorcraft_freehand::synth::text_on_path(&text, version);
         prop_assert_eq!(freehand_artboards("FreeHand text on a path", &bytes)?, Some(1));
@@ -934,6 +948,7 @@ fn freehand_cubics(items: &[vectorcraft_freehand::Item]) -> usize {
         .map(|item| match item {
             vectorcraft_freehand::Item::Group(kids) => freehand_cubics(kids),
             vectorcraft_freehand::Item::ClipGroup { clip, children } => freehand_path_cubics(clip) + freehand_cubics(children),
+            vectorcraft_freehand::Item::Blend { ends, .. } => freehand_cubics(&ends[..]),
             vectorcraft_freehand::Item::Path(path) | vectorcraft_freehand::Item::Compound(path) => freehand_path_cubics(path),
             vectorcraft_freehand::Item::Text(_) | vectorcraft_freehand::Item::Image(_) => 0,
         })
@@ -3714,6 +3729,29 @@ proptest! {
     fn pasted_eps_never_panics(cut in 0usize..400_000, edits in prop::collection::vec((0usize..400_000, any::<u8>()), 0..12)) {
         static SAMPLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
         paste_from_elsewhere("clipboard.importEps", json!({"dataBase64": mutated_b64(SAMPLE.get_or_init(foreign_eps_sample).clone(), cut, &edits)}))?;
+    }
+
+    /// Damaged FreeHand clipboard data: Paste reads it as an error or as objects.
+    #[test]
+    fn pasted_freehand_data_never_panics(version in 8u8..=11, cut in 0usize..8_000, edits in prop::collection::vec((0usize..8_000, any::<u8>()), 0..12)) {
+        let bytes = vectorcraft_freehand::synth::demo_at(version);
+        paste_from_elsewhere("clipboard.importFreeHand", json!({"dataBase64": mutated_b64(bytes, cut, &edits)}))?;
+    }
+
+    /// Any bytes read on a paste's thread as a type of art another app copies: an error or objects,
+    /// and the checks of what was read hold.
+    #[test]
+    fn art_read_from_any_bytes_never_panics(
+        mime in prop::sample::select(vec![clipboard::FREEHAND_9, clipboard::AICB, clipboard::EPS, clipboard::EMF]),
+        head in prop::sample::select(vec![&b""[..], b"AGD4", b"%!PS-Adobe-3.0\n%AI3_TemplateBox: 0 0 0 0\n%%EndComments\n%%EndSetup\n", b"\xC5\xD0\xD3\xC6"]),
+        tail in prop::collection::vec(any::<u8>(), 0..512),
+    ) {
+        let bytes = [head, &tail].concat();
+        let r = catch_quiet(|| {
+            // The read turns a reader's panic into an internal error.
+            let _ = no_panic(clipboard::read_art(mime, &bytes).map(|read| json!([read.is_preview(), read.is_picture()])));
+        });
+        prop_assert!(r.is_ok(), "{mime}: panicked: {:?}", r.err());
     }
 
     /// Hostile PostScript programs: operators in any order with any operands, opened and placed;
@@ -9576,14 +9614,15 @@ fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
         group.knockout = Knockout::On;
         group
     };
-    // Patterns painted with one another.
+    // As many patterns in one another's tiles as are drawn, each one's art 29 groups around a square.
     let mut patterns = nested_document(1);
-    for i in 0..MAX_DRAWN_DEPTH - 2 {
-        let fill = if i + 3 < MAX_DRAWN_DEPTH { pattern(format!("p{}", i + 1)) } else { green() };
-        let tile = square(&mut patterns, fill);
+    for i in 1..=vectorcraft_doc::pattern::MAX_TILE_DEPTH {
+        let fill = if i < vectorcraft_doc::pattern::MAX_TILE_DEPTH { pattern(format!("p{}", i + 1)) } else { green() };
+        let inner = square(&mut patterns, fill);
+        let tile = (0..29).fold(inner, |inner, _| plain(&mut patterns, inner));
         patterns.patterns.push(PatternDef::new(&format!("p{i}"), vec![std::sync::Arc::new(tile)]));
     }
-    let painted = square(&mut patterns, pattern("p0".into()));
+    let painted = square(&mut patterns, pattern("p1".into()));
     let layer = patterns.layers[0].id;
     patterns.insert(Some(layer), usize::MAX, painted).unwrap();
     for (what, doc) in [

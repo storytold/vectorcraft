@@ -19,8 +19,8 @@ use crate::{ImportOptions, ImportSizing, Imported, LinkPlaceholder, SvgError, fn
 use css::XNode;
 use text::TextSlots;
 
-pub use depth::MAX_ELEMENT_DEPTH;
 pub(crate) use depth::xml_too_deep;
+pub use depth::{DocumentType, MAX_ELEMENT_DEPTH, document_type, tag_len};
 pub(crate) use files::percent_decoded;
 pub use files::{MAX_DATA_URL_BYTES, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT};
 pub(crate) use fx::BLEND;
@@ -201,8 +201,8 @@ fn convolve_matrices_ok(xml: &roxmltree::Document) -> Result<(), SvgError> {
 }
 
 /// The SVG filters of SVG text `svg` ([`vectorcraft_effects::svg_filter::filters_of`]), read with
-/// the limits on depth and entities that [`import`] reads documents with: up to `room`, leaving
-/// out the names `taken` says.
+/// the limits on depth, entities, elements and styles that [`import`] reads documents with: up to
+/// `room`, leaving out the names `taken` says.
 pub(crate) fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) -> Result<(Vec<(String, String)>, usize), SvgError> {
     let mut texts = Texts::default();
     let Source { svg, xml, .. } = Source::read(svg, &mut texts)?;

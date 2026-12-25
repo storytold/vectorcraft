@@ -1466,6 +1466,27 @@ pub fn current(doc: &Document) -> Option<String> {
     doc.unknown.get(CURRENT_KEY).and_then(|v| v.as_str()).map(str::to_string)
 }
 
+/// Is `name` a Bristle brush of the document's own library ([`find`])? The art of the library's
+/// other brushes is not read, so a tool can ask on every frame.
+pub fn is_bristle(doc: &Document, name: &str) -> bool {
+    // The name of the entry, or for a repeated name the numbered one its later brushes get.
+    let numbered = |rest: &str| rest.strip_prefix(' ').is_some_and(|number| number.parse::<u64>().is_ok());
+    let named = |entry: &str| name.strip_prefix(entry).is_some_and(|rest| rest.is_empty() || numbered(rest));
+    let possible = doc.unknown.get(DOC_KEY).and_then(serde_json::Value::as_array).is_none_or(|entries| {
+        entries.iter().any(|entry| {
+            let text = |key: &str| entry.get(key).and_then(serde_json::Value::as_str);
+            text("type") == Some("bristle") && text("name").is_some_and(named)
+        })
+    });
+    possible && stored_brush(doc, name).is_some_and(|brush| matches!(brush.kind, BrushKind::Bristle(_)))
+}
+
+/// Does the document's own library have a brush called `name` ([`find`])? Only the entries of that
+/// name are read; one that is no valid brush does not count.
+pub fn is_listed(doc: &Document, name: &str) -> bool {
+    stored_brush(doc, name).is_some()
+}
+
 /// A unique name based on `base` ("Base", "Base 2", …).
 pub fn unique_name(lib: &[Brush], base: &str) -> String {
     if !lib.iter().any(|b| b.name == base) {

@@ -1898,6 +1898,8 @@ file-filter	Templates	Mẫu
 @id	fontsPanel.display	Phông tiêu đề
 @id	fontPicker.scriptFilter	Hệ chữ viết
 @id	fontPicker.classScript	Viết tay nghệ thuật
+@id	fontsBrowse.variable	Biến thiên
+@id	fontPicker.formatVariable	Biến thiên
 	Search fonts	Tìm phông chữ
 	Search installed fonts	Tìm phông chữ đã cài đặt
 	Selected text	Văn bản đã chọn
