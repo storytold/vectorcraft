@@ -116,6 +116,20 @@ impl Node {
         if self.has_faces() { self.appearance.effects.clone() } else { self.appearance.effects_on_art() }
     }
 
+    /// Give this group, which takes the place of `from`, the effects of `from` in place of its own
+    /// ([`Self::effects_as_group`]). With a 3D effect on `from` itself the group is marked so that a
+    /// Pathfinder effect among them combines only faces ([`crate::NodeExtras::object_pieces`]). A
+    /// document does not save the mark: a group stored in one is settled first
+    /// (`settle_object_pieces` of the effects crate).
+    pub fn take_effects_as_group(&mut self, from: &Node) {
+        self.appearance.effects = from.effects_as_group();
+        let combines = !self.appearance.effects.iter().all(crate::Effect::goes_on_art);
+        let marked = combines && three_d(&self.appearance.effects);
+        if self.extras().object_pieces != marked {
+            self.extras_mut().object_pieces = marked;
+        }
+    }
+
     /// The effects that a group of flat pieces of this object, which is no group or layer, carries:
     /// type as its outlines, a symbol instance as its art, pattern tiles or a type path's frame. A
     /// visible 3D effect on the object itself builds faces from the pieces, and the Pathfinder effects
@@ -907,9 +921,13 @@ impl Node {
                 });
                 craft_geom::union_opt(b, spec.spine.as_ref().and_then(|s| s.bounds()).map(|r| r.inflate(o, o)))
             }
-            NodeKind::Envelope { content, .. } => {
+            NodeKind::Envelope { content, kind, frame, options, .. } => {
                 let o = crate::live::max_outset_enveloped(content, symbols);
-                self.geometric(symbols).map(|b| b.inflate(o, o))
+                let b = match symbols {
+                    Some(symbols) => crate::live::envelope_drawn_bounds(content, kind, **frame, *options, symbols),
+                    None => self.geometric(None),
+                };
+                b.map(|b| b.inflate(o, o))
             }
             NodeKind::Repeat(r) if symbols.is_some_and(SymbolBoxes::measures_exact_geometry) => r.bounds_in_frame(symbols?, Affine::IDENTITY, true),
             NodeKind::Repeat(r) => {

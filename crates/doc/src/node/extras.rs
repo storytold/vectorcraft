@@ -300,9 +300,9 @@ pub struct NodeExtras {
     /// save it.
     pub repeater_copies: bool,
     /// The group holds the flat pieces of one object with a visible 3D effect: type as its outlines, a
-    /// path with a pattern fill as its tiles, a live object as its art. The object's Pathfinder effects
-    /// combine the faces built from the pieces, and leave the pieces apart when none can be built.
-    /// Documents do not save it.
+    /// path with a pattern fill as its tiles, a blend as its keys and steps, an envelope as its bent
+    /// art, a repeat as its copies. The object's Pathfinder effects combine the faces built from the
+    /// pieces, and leave the pieces apart when none can be built. Documents do not save it.
     pub object_pieces: bool,
     /// The object is the outlines of type that an envelope bends, or one of them. A 3D effect builds
     /// the faces of the group as those of one object, as it does for the type outside an envelope.

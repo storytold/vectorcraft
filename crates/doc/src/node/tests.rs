@@ -1802,6 +1802,15 @@ fn effects_as_group_leave_out_pathfinder_effects_without_faces() {
     let (extrude, flat, shadow) = (effect("threeD.extrude", true), effect("threeD.extrude", false), effect("stylize.dropShadow", true));
     let square = || Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
     let text = crate::TextObject::point(Point::ZERO, "H", crate::CharStyle::default());
+    let warp = crate::EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+    let envelope = NodeKind::Envelope {
+        content: vec![square()],
+        kind: Box::new(warp),
+        fidelity: 100.0,
+        editing: false,
+        options: Default::default(),
+        frame: Box::new(Affine::IDENTITY),
+    };
     // Whether a 3D effect on the object, and one on its fill, build faces.
     let kinds = [
         ("path", square().kind.clone(), true, true),
@@ -1809,6 +1818,7 @@ fn effects_as_group_leave_out_pathfinder_effects_without_faces() {
         ("type", NodeKind::Text(Box::new(text)), true, true),
         ("instance", NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY }, false, false),
         ("blend", NodeKind::Blend { children: vec![square(), square()], spec: Box::default() }, true, false),
+        ("envelope", envelope, true, false),
         ("repeat", NodeKind::Repeat(RepeatSpec::grid(vec![square()], 2.0, 2.0)), true, false),
         ("Intertwine group", NodeKind::Intertwine { children: vec![square(), square()] }, false, false),
     ];
@@ -1831,6 +1841,43 @@ fn effects_as_group_leave_out_pathfinder_effects_without_faces() {
         fill.visible = false;
         assert!(n.effects_as_group().is_empty(), "{what}: a hidden fill has no faces");
     }
+}
+
+/// The group that takes an object's effects is marked as its flat pieces exactly when the object
+/// itself has a visible 3D effect and a visible Pathfinder effect is among those taken.
+#[test]
+fn a_group_that_takes_effects_is_marked_when_it_waits_for_faces() {
+    let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
+    let (add, extrude, hidden) = (effect("pathfinder.add", true), effect("threeD.extrude", true), effect("threeD.extrude", false));
+    let square = || Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let taken = |from: &Node| {
+        let mut group = Node::group(NodeId(1), vec![Arc::new(square())]);
+        group.appearance.effects.push(effect("stylize.dropShadow", true));
+        // The mark of what it was made from is replaced.
+        group.extras_mut().object_pieces = true;
+        group.take_effects_as_group(from);
+        assert_eq!(group.appearance.effects, from.effects_as_group());
+        group.extras().object_pieces
+    };
+    for (effects, marked) in [
+        (vec![extrude.clone(), add.clone()], true),
+        (vec![add.clone(), extrude.clone()], true),
+        (vec![extrude.clone()], false),
+        (vec![add.clone()], false),
+        (vec![hidden, add.clone()], false),
+        (vec![], false),
+    ] {
+        let mut from = square();
+        from.appearance.effects = effects.clone();
+        assert_eq!(taken(&from), marked, "{effects:?}");
+    }
+
+    // The faces of a 3D effect on a fill are built from the object, not from the pieces.
+    let mut from = square();
+    from.appearance.effects = vec![add];
+    from.appearance.items[0].effects_mut().push(extrude);
+    assert_eq!(from.effects_as_group().len(), 1);
+    assert!(!taken(&from));
 }
 
 /// A translucent frame stroke is detected while character paint is opaque and object rows are empty.

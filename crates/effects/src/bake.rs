@@ -666,16 +666,16 @@ pub fn with_repeater_allowance<T>(limit: usize, f: impl FnOnce() -> T) -> T {
 }
 
 /// Distorted Repeater `n` as Expand makes it, baked: its copies in the group that carries the
-/// boundary's effects, followed by the Repeater's own ([`Node::effects_as_group`]),
-/// with its attributes, and the knockout between the copies off, as the canvas draws them. Writers
-/// expand a Repeater without the boundary's effects. `None` for other objects and inside an object the
-/// export leaves out ([`UNWRITTEN`]).
+/// boundary's effects, followed by the Repeater's own ([`take_live_effects`]), with its attributes,
+/// and the knockout between the copies off, as the canvas draws them. Writers expand a Repeater
+/// without the boundary's effects. `None` for other objects and inside an object the export leaves
+/// out ([`UNWRITTEN`]).
 fn bake_distorted_repeater(d: &mut Document, n: &Node) -> Option<Node> {
     if !is_distorted_repeater(n) || UNWRITTEN.with(std::cell::Cell::get) {
         return None;
     }
     let mut m = crate::expanded_live_group(Some(d), n);
-    m.appearance.effects.extend(n.effects_as_group());
+    take_live_effects(d, &mut m, n, baking_clipping_path());
     m.extras_mut().attrs = n.extras().attrs.clone();
     m.knockout = Knockout::Off;
     Some(bake_node(d, &m).unwrap_or(m))
@@ -1159,54 +1159,66 @@ pub fn settle_object_pieces(doc: &Document, art: &mut Node, clipping: bool) -> b
 /// [`settle_object_pieces`] of `art` that can be a copy, which `doc` does not hold: `solid` is set
 /// when a 3D effect on an object around it builds faces from it ([`builds_faces`]).
 pub fn settle_object_pieces_in(doc: &Document, art: &mut Node, clipping: bool, solid: bool) -> bool {
-    fn holds(n: &Node, marked: &dyn Fn(&Node) -> bool) -> bool {
-        marked(n)
-            || n.extras().mask.as_ref().is_some_and(|mask| holds(&mask.art, marked))
-            || n.children().into_iter().flatten().any(|child| holds(child, marked))
-    }
-    /// `clipping` as above, and in `solid` whether a 3D effect around `art` builds faces from it.
-    /// Returns whether bent type became one object.
-    fn settle(doc: &Document, art: &mut Node, clipping: bool, solid: bool) -> bool {
-        let mut one_object = false;
-        let builds = !clipping && holds(art, &|n| n.extras().object_pieces || n.extras().bent_type.is_some()) && builds_faces(doc, art);
-        if art.extras().object_pieces {
-            if art.awaits_faces() && !builds {
-                art.appearance.effects.retain(Effect::goes_on_art);
-            }
-            art.extras_mut().object_pieces = false;
-        }
-        if art.extras().bent_type.is_some() {
-            if (builds || solid)
-                && let Some(joined) = crate::solids::bent_type::joined(art)
-            {
-                *art = joined;
-                one_object = true;
-            }
-            art.extras_mut().bent_type = None;
-        }
-        if let Some(mask) = art.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
-            one_object |= settle(doc, Arc::make_mut(&mut mask.art), false, false);
-        }
-        let clips = art.clips();
-        let solid = !clipping && (builds || solid);
-        for (index, child) in art.children_mut().into_iter().flatten().enumerate() {
-            let clipping = if clips { index == 0 } else { clipping };
-            one_object |= settle(doc, Arc::make_mut(child), clipping, solid && !clipping);
-        }
-        one_object
-    }
-    let bent = holds(art, &|n| n.extras().bent_type.is_some());
+    let bent = holds(art, &is_bent_type);
     // Most art holds none, and keeps the objects it shares.
-    if !bent && !holds(art, &|n| n.extras().object_pieces) {
+    if !bent && !holds(art, &is_object_pieces) {
         return false;
     }
     let solid = bent && !clipping && (solid || in_faces(doc, art.id));
-    settle(doc, art, clipping, solid)
+    settle(doc, art, clipping, Some(solid))
+}
+
+/// Is `marked` true of `n`, a member of it or one of their opacity masks?
+fn holds(n: &Node, marked: &dyn Fn(&Node) -> bool) -> bool {
+    marked(n)
+        || n.extras().mask.as_ref().is_some_and(|mask| holds(&mask.art, marked))
+        || n.children().into_iter().flatten().any(|child| holds(child, marked))
+}
+
+fn is_object_pieces(n: &Node) -> bool {
+    n.extras().object_pieces
+}
+
+fn is_bent_type(n: &Node) -> bool {
+    n.extras().bent_type.is_some()
+}
+
+/// Settle `art` ([`settle_object_pieces`]). `bent` tells whether a 3D effect around `art` builds faces
+/// from it. With `None`, bent type keeps its marks. Returns whether bent type became one object.
+fn settle(doc: &Document, art: &mut Node, clipping: bool, bent: Option<bool>) -> bool {
+    let mut one_object = false;
+    let asks = art.awaits_faces() || (bent.is_some() && holds(art, &is_bent_type));
+    let builds = !clipping && asks && builds_faces(doc, art);
+    if art.extras().object_pieces {
+        if art.awaits_faces() && !builds {
+            art.appearance.effects.retain(Effect::goes_on_art);
+        }
+        art.extras_mut().object_pieces = false;
+    }
+    let bent = bent.map(|solid| !clipping && (builds || solid));
+    if let Some(solid) = bent
+        && is_bent_type(art)
+    {
+        if solid && let Some(joined) = crate::solids::bent_type::joined(art) {
+            *art = joined;
+            one_object = true;
+        }
+        art.extras_mut().bent_type = None;
+    }
+    if let Some(mask) = art.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
+        one_object |= settle(doc, Arc::make_mut(&mut mask.art), false, bent.map(|_| false));
+    }
+    let clips = art.clips();
+    for (index, child) in art.children_mut().into_iter().flatten().enumerate() {
+        let clipping = if clips { index == 0 } else { clipping };
+        one_object |= settle(doc, Arc::make_mut(child), clipping, bent.map(|solid| solid && !clipping));
+    }
+    one_object
 }
 
 /// Does a visible 3D effect on `n` itself build faces?
 pub fn builds_faces(doc: &Document, n: &Node) -> bool {
-    n.appearance.effects.iter().any(|e| e.visible && crate::is_three_d(&e.id)) && crate::three_d_bounds_art_in(Some(doc), n).is_some()
+    n.appearance.effects.iter().any(|e| e.visible && crate::is_three_d(&e.id)) && builds_three_d_art(doc, n)
 }
 
 /// Does a 3D effect on an object around object `id` of `doc` (a group, a layer, a blend, an envelope
@@ -1214,6 +1226,50 @@ pub fn builds_faces(doc: &Document, n: &Node) -> bool {
 pub fn in_faces(doc: &Document, id: NodeId) -> bool {
     let Some(around) = doc.ancestry(id) else { return false };
     around.iter().rev().skip(1).filter_map(|id| doc.node(*id)).any(|n| builds_faces(doc, n))
+}
+
+/// Give `art`, the group a document holds in place of `from` (no group or layer), the effects of
+/// `from` ([`Node::take_effects_as_group`]), settled ([`settle_object_pieces`]). The visible
+/// Pathfinder effects of `from` are among them only where its 3D effect builds faces for them to
+/// combine. A 3D effect on the object itself builds those from the members of `art`, one on a fill
+/// or stroke from `from`. `clipping` tells whether `art` is, or is in, a clipping path of the
+/// document. It is asked only when the answer matters. Bent type keeps its marks: `doc` need not hold
+/// an object around `art` whose 3D effect builds faces from it later.
+pub fn take_group_effects(doc: &Document, art: &mut Node, from: &Node, clipping: impl FnOnce() -> bool) {
+    art.take_effects_as_group(from);
+    let combines = !art.appearance.effects.iter().all(Effect::goes_on_art);
+    if !combines && !holds(art, &is_object_pieces) {
+        return;
+    }
+    let clipping = clipping();
+    if combines && !art.awaits_faces() && (clipping || !builds_three_d_art(doc, from)) {
+        art.appearance.effects.retain(Effect::goes_on_art);
+    }
+    if holds(art, &is_object_pieces) {
+        settle(doc, art, clipping, None);
+    }
+}
+
+/// Give `art`, the art that live object `from` (a blend, an envelope or a repeat) expands to, the
+/// effects of `from` as [`take_group_effects`] does. The effects `art` already has, those of a
+/// distorted Repeater's boundary, run before them, and the 3D effect builds its faces from what
+/// those leave.
+pub fn take_live_effects(doc: &Document, art: &mut Node, from: &Node, clipping: bool) {
+    let first = std::mem::take(&mut art.appearance.effects);
+    art.take_effects_as_group(from);
+    art.appearance.effects.splice(0..0, first);
+    if holds(art, &is_object_pieces) {
+        settle(doc, art, clipping, None);
+    }
+}
+
+/// Does a visible 3D effect of `n`, or of its fills and strokes, build art? It is measured with the
+/// limits it is drawn with. An evaluation around this one is not charged for the art and does not
+/// fail for an effect or a stroke outline left incomplete in it.
+fn builds_three_d_art(doc: &Document, n: &Node) -> bool {
+    let refusals = vectorcraft_doc::live::generation_refusals();
+    let built = || crate::three_d_bounds_art_in(Some(doc), n).is_some();
+    crate::measuring_effects(|| crate::geometry::with_drawn_outlines(|| vectorcraft_doc::live::without_second_charge(refusals, built)))
 }
 
 /// `n` with its geometry effects evaluated (`None` = unchanged); its opacity mask is left to

@@ -840,6 +840,81 @@ fn a_pathfinder_effect_leaves_the_flat_pieces_of_a_bent_object_apart() {
     assert_eq!(revolved, 1);
 }
 
+/// Settling the group of an expanded blend builds its solids once more to learn whether there are
+/// faces to combine. The evaluation around it is not charged for them: it can still make all the
+/// objects it was allowed, and nothing was refused.
+#[test]
+fn settling_an_expanded_blend_takes_nothing_from_the_budget() {
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec, charge_generated, generation_refusals, with_generation_budget};
+    let doc = Document::new(400.0, 400.0);
+    let bar = |id: u64, x: f64, color: Color| {
+        let shape = shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 40.0));
+        Arc::new(Node::path(NodeId(id), shape, Appearance::basic(Paint::solid(color), Paint::None, 0.0)))
+    };
+    let blend = |id: u64, children: Vec<Arc<Node>>| {
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(20), ..Default::default() };
+        Node::new(NodeId(id), NodeKind::Blend { children, spec: Box::new(spec) })
+    };
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let inner = Arc::new(blend(110, vec![bar(111, 0.0, red), bar(112, 200.0, blue)]));
+    let picture = vectorcraft_doc::ImageObject {
+        key: "picture".into(),
+        width: 40,
+        height: 40,
+        xf: Affine::translate((300.0, 0.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    // A 3D effect builds nothing from art that holds an image.
+    for (member, faces) in [(bar(113, 300.0, blue), true), (Arc::new(Node::new(NodeId(113), NodeKind::Image(Box::new(picture)))), false)] {
+        let outer = with_effects(&blend(120, vec![inner.clone(), member]), &[extrude(), fx("pathfinder.add", json!({}))]);
+        let NodeKind::Blend { children, .. } = &outer.kind else { panic!("a blend") };
+        let mut group = Node::group(NodeId(121), children.clone());
+        group.take_effects_as_group(&outer);
+        assert!(group.awaits_faces());
+        with_generation_budget(10, || {
+            let refusals = generation_refusals();
+            crate::settle_object_pieces(&doc, &mut group, false);
+            assert_eq!(generation_refusals(), refusals, "faces: {faces}");
+            assert!(charge_generated(10), "faces: {faces}: the budget is whole");
+        });
+        assert!(!group.extras().object_pieces);
+        let combines = group.appearance.effects.iter().any(|e| crate::is_pathfinder(&e.id));
+        assert_eq!(combines, faces, "a blend of more objects than the budget has left is built whole");
+    }
+}
+
+/// Learning whether a 3D effect builds faces does not fail an edit that requires complete stroke
+/// outlines: one too complex, which Outline Stroke before the 3D effect makes, is only measured.
+#[test]
+fn settling_a_group_does_not_report_a_stroke_outline_it_only_measures() {
+    let doc = Document::new(400.0, 400.0);
+    let mut path = craft_geom::BezPath::new();
+    for _ in 0..2048 {
+        path.move_to((0.0, 0.0));
+        path.line_to((1.0, 0.0));
+        path.line_to((1.0, 1.0));
+    }
+    let mut look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::BLACK), 20.0);
+    for item in &mut look.items {
+        match item {
+            AppearanceItem::Stroke(stroke) => {
+                stroke.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+            }
+            AppearanceItem::Fill(_) => item.effects_mut().extend([fx("path.outlineStroke", json!({})), extrude()]),
+        }
+    }
+    look.effects.push(fx("pathfinder.add", json!({})));
+    let from = Node::path(NodeId(102), craft_geom::PathData::from_bezpath(&path), look);
+    let measured = crate::try_live_outlines(|| crate::three_d_bounds_art_in(Some(&doc), &from));
+    assert!(measured.is_err(), "the outline is too complex");
+
+    let mut group = Node::group(NodeId(103), vec![Arc::new(stroked())]);
+    let settled = crate::try_live_outlines(|| crate::take_group_effects(&doc, &mut group, &from, || false));
+    assert!(settled.is_ok());
+}
+
 /// Bent type that clips a group clips by its flat characters, which have no 3D faces: expanded into a
 /// document, it has no Pathfinder effect, which would intersect them.
 #[test]

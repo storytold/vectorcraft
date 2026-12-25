@@ -157,6 +157,29 @@ pub fn exports_three_d(n: &Node) -> bool {
     }
 }
 
+/// Does `n` carry a 3D effect ([`exports_three_d`]) that takes the art `n` shows: nothing in it
+/// that can't become a solid, such as an image or a missing symbol, and no more objects than
+/// [`MAX_THREE_D_MEMBERS`], the pieces of its gradient meshes counted? `n` draws flat with the
+/// effect otherwise, and also when a solid of the art it takes is past the limits, which this does
+/// not find out: it builds no solids. The symbols come from `doc`.
+pub fn takes_three_d_art(doc: Option<&Document>, n: &Node) -> bool {
+    if !exports_three_d(n) {
+        return false;
+    }
+    // Revolve, which draws in place of the other 3D effects, takes the top fill.
+    let effects = &n.appearance.effects;
+    let revolves = effects.iter().any(|e| e.visible && crate::is_revolve(&e.id));
+    let resolved = if revolves { resolve_for(doc, n, "", false) } else { resolve(doc, n, "") };
+    resolved.is_ok_and(|shown| {
+        if is_container(&shown) {
+            // Art drawn as a group builds from an effect on the object itself, not on a fill or stroke.
+            (revolves || solid(effects).is_some()) && members(&shown, "").is_ok()
+        } else {
+            profile(&shown).is_some()
+        }
+    })
+}
+
 /// The Position presets: (id, [rotation X, Y, Z]). Front, Back, Left, Right, Top and Bottom face
 /// the art that way; Off-Axis tilts each 20° down and 25° aside (showing the top and right);
 /// Isometric lays the art on the left, right, top or bottom plane of an isometric view (the
@@ -461,8 +484,8 @@ pub fn validate_solid(n: &Node, id: &str, p: &Value) -> Result<(), String> {
     validate_solid_in(None, n, id, p)
 }
 
-/// [`validate_solid`] with the symbols of `doc`: a symbol instance, a blend, an envelope, a repeat
-/// and a clipping group build from the art they show ([`resolve`]).
+/// [`validate_solid`] with the symbols of `doc`: a symbol instance, a live object other than a placed
+/// document and a clipping group build from the art they show ([`resolve`]).
 pub fn validate_solid_in(doc: Option<&Document>, n: &Node, id: &str, p: &Value) -> Result<(), String> {
     validate_solid_for(doc, n, id, p, (None, None))
 }
@@ -648,8 +671,9 @@ pub(crate) fn object_profile(n: &Node, label: &str) -> Result<(PathData, FillRul
     profile(n).ok_or_else(|| match n.kind {
         NodeKind::Text(_) => format!("{label} requires a shape with at least two anchors"),
         NodeKind::Image(_) => source::image_refusal(label),
+        NodeKind::PlacedDocument(_) => format!("{label} can't build a solid from a placed document: expand it first with Object › Expand."),
         _ => format!(
-            "{label} currently requires a path, compound path, type, group, blend, envelope, repeat or symbol instance. Expand other objects first."
+            "{label} currently requires a path, compound path, type, group, blend, envelope, repeat, gradient mesh, Intertwine or symbol instance. Expand other objects first."
         ),
     })
 }
@@ -752,8 +776,9 @@ pub(crate) fn union_bounds(shapes: &[Profile]) -> Option<Rect> {
     shapes.iter().filter_map(|s| s.path.bounds()).reduce(|a, c| a.union(c))
 }
 
-/// The most members a 3D effect on a group builds solids from.
-const MAX_MEMBERS: usize = 4096;
+/// The most members a 3D effect on a group, or on an object whose art it resolves, builds solids from.
+pub const MAX_THREE_D_MEMBERS: usize = 4096;
+const MAX_MEMBERS: usize = MAX_THREE_D_MEMBERS;
 
 /// The most triangles the meshes of one 3D effect hold together (about 290 MB of corners and
 /// normals): past it the object is too complex to export.
@@ -766,8 +791,8 @@ pub(crate) const MAX_MESH_TRIANGLES: usize = 2_000_000;
 const MAX_FACE_COMPOSITES: usize = 30_720;
 
 /// The shapes a 3D effect on group or layer `n` builds its solids from: every visible path,
-/// compound path and type in it (after [`resolve`] gives it the art of its symbol instances, blends,
-/// envelopes, repeats and clipping groups), at any depth of its groups, each through its own geometry
+/// compound path and type in it (after [`resolve`] gives it the art of its symbol instances, live
+/// objects and clipping groups), at any depth of its groups, each through its own geometry
 /// effects, then those of each group it is in (on that group's members together), and painted
 /// with its own fills and strokes. Like the effect on a group in the
 /// reference app, they turn about one shared axis (the centre of their bounds together) rather
@@ -805,10 +830,11 @@ pub(crate) fn members(n: &Node, label: &str) -> Result<Vec<Profile>, String> {
                 let what = match &c.kind {
                     NodeKind::Image(_) => return Err(source::image_refusal(label)),
                     NodeKind::Path { clipping: true, .. } => "clipping paths",
+                    NodeKind::PlacedDocument(_) => "placed documents",
                     _ => "other objects",
                 };
                 return Err(format!(
-                    "{label} on a group needs paths, compound paths, type, groups, clipping groups, blends, envelopes, repeats and symbol instances: release or expand its {what} first."
+                    "{label} on a group needs paths, compound paths, type, groups, clipping groups, blends, envelopes, repeats, gradient meshes, Intertwine groups and symbol instances: release or expand its {what} first."
                 ));
             };
             if w.out.len() >= MAX_MEMBERS {
@@ -851,8 +877,7 @@ pub fn validate_three_d_at(n: &Node, id: &str, p: &Value, at: (Option<usize>, us
 }
 
 /// [`validate_three_d_at`] with the symbols of `doc` ([`validate_solid_in`]). A symbol instance, a
-/// blend, an envelope, a repeat and a clipping group take a 3D effect as groups do: on the object
-/// itself.
+/// live object and a clipping group take a 3D effect as groups do: on the object itself.
 pub fn validate_three_d_at_in(doc: Option<&Document>, n: &Node, id: &str, p: &Value, at: (Option<usize>, usize)) -> Result<(), String> {
     graphics::validate(id, p)?;
     match at {
@@ -2946,9 +2971,9 @@ pub fn solid_art(n: &Node) -> Option<Node> {
     solid_art_in(None, n)
 }
 
-/// [`solid_art`] with the symbols of `doc`: a symbol instance, a blend, an envelope, a repeat and a
-/// clipping group, alone or in a group, build from the art they show ([`resolve`]). `None` too when
-/// that art can't be resolved.
+/// [`solid_art`] with the symbols of `doc`: a symbol instance, a live object other than a placed
+/// document and a clipping group, alone or in a group, build from the art they show ([`resolve`]).
+/// `None` too when that art can't be resolved.
 pub fn solid_art_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
     solid_art_reporting(doc, n, Build::Vector, &mut None)
 }
@@ -3846,9 +3871,9 @@ pub fn three_d_meshes(n: &Node) -> Result<Vec<SolidMesh>, String> {
     three_d_meshes_in(None, n)
 }
 
-/// [`three_d_meshes`] with the symbols of `doc`: a symbol instance, a blend, an envelope, a repeat
-/// and a clipping group build from the art they show ([`resolve`]), and each surface that Map Art
-/// maps a symbol onto is a mesh of its own ([`MeshGraphics::map`]).
+/// [`three_d_meshes`] with the symbols of `doc`: a symbol instance, a live object other than a placed
+/// document and a clipping group build from the art they show ([`resolve`]), and each surface that
+/// Map Art maps a symbol onto is a mesh of its own ([`MeshGraphics::map`]).
 pub fn three_d_meshes_in(doc: Option<&Document>, n: &Node) -> Result<Vec<SolidMesh>, String> {
     meshes_within(doc.map(MapSource::new).as_ref(), n, &mut 0, MAX_MESH_TRIANGLES)
 }

@@ -885,8 +885,8 @@ pub fn pdf_preview_document(name: &str, bytes: &[u8], path: Option<&str>, page: 
     })
 }
 
-/// The bounds of what `nodes` draw, as an export measures art
-/// ([`vectorcraft_render::encode::drawn_bounds`]): hidden objects, guides and template layers
+/// The bounds of what `nodes` draw, with type measured by its layout box
+/// ([`vectorcraft_render::encode::drawn_layout_bounds`]): hidden objects, guides and template layers
 /// left out, symbol instances measured by their art in `symbols`, the boxes of a document without
 /// template sublayers ([`Document::without_template_sublayers`]).
 pub(crate) fn shown_bounds(symbols: &SymbolBoxes, nodes: &[Node]) -> Option<Rect> {
@@ -898,7 +898,7 @@ fn exported_bounds(symbols: &SymbolBoxes, n: Arc<Node>) -> Option<Rect> {
     let mut drawn = [n];
     Document::empty_template_sublayers(&mut drawn);
     let [n] = drawn;
-    vectorcraft_render::encode::drawn_bounds(symbols, &n)
+    vectorcraft_render::encode::drawn_layout_bounds(symbols, &n)
 }
 
 /// The placeable art of `layers` that lies on `board`: each object whose drawn bounds

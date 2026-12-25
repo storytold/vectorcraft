@@ -1,7 +1,9 @@
 //! Hosting the active tool: pointer/key events → actions → commands.
 
+use std::collections::HashSet;
+
 use craft_geom::Point;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use vectorcraft_doc::{NodeId, Selection};
 use vectorcraft_render::effects::stroke::trim_key;
 use vectorcraft_tools::distort::perspective::widget::{WidgetOptions, WidgetPlace};
@@ -13,6 +15,34 @@ use vectorcraft_tools::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind
 use crate::interaction::MeshPickSnapshot;
 use crate::session::TextAffinity;
 use crate::{EngineError, Prefs, Result, Session};
+
+/// A document as the canvas showed it ([`Session::shown_document`]).
+#[derive(Clone, Debug)]
+pub struct ShownDocument {
+    uid: u64,
+    revision: u64,
+    doc: std::sync::Arc<vectorcraft_doc::Document>,
+    selection: Selection,
+}
+
+/// The selection of the art a press was made on, when it held picked points, and the active document's
+/// uid and revision, which moves with the selection, at the press.
+pub(crate) struct ShownPicks {
+    state: Option<(u64, u64)>,
+    selection: Selection,
+}
+
+/// Whether `action` changes the selection: `Some(true)` when it keeps the rest of it, as a Shift-click or a click that
+/// picks the key does.
+fn changes_selection(action: &Action) -> Option<bool> {
+    let Action::Exec(cmd, args) = action else { return None };
+    match cmd.as_str() {
+        "select.toggle" | "select.add" | "select.remove" | "select.key" => Some(true),
+        "guide.select" => Some(args["toggle"] == true),
+        cmd if cmd.starts_with("select.") => Some(matches!(args["mode"].as_str(), Some("toggle" | "add" | "subtract"))),
+        _ => None,
+    }
+}
 
 pub(crate) struct FreeformPointPick {
     document: (u64, u64, u64),
@@ -808,8 +838,10 @@ impl Session {
         R: Default,
     {
         let Some(st) = self.active.and_then(|i| self.docs.get(i)) else { return R::default() };
-        let doc = match &st.interaction {
-            Some(it) if confirmed && it.dialog_preview => &it.doc,
+        let shown = self.press_shown.as_ref().filter(|shown| shown.uid == st.uid);
+        let doc = match (shown, &st.interaction) {
+            (Some(shown), _) => &shown.doc,
+            (None, Some(it)) if confirmed && it.dialog_preview => &it.doc,
             _ => &st.doc,
         };
         // The tools check their geometry against the document's coordinate limit.
@@ -830,13 +862,13 @@ impl Session {
         let cx = ToolContext {
             doc,
             ruler_origin: doc.ruler_origin_for(view.artboard),
-            revision: (st.uid, st.revision),
+            revision: (st.uid, shown.map_or(st.revision, |shown| shown.revision)),
             deferred_text_preview: st.interaction.as_ref().is_some_and(|it| {
                 it.label == "Typing"
                     && std::sync::Arc::ptr_eq(&it.doc, &st.doc)
                     && it.preview.as_ref().is_some_and(|(cmd, _)| cmd == "text.editRange")
             }),
-            selection: &st.selection,
+            selection: shown.map_or(&st.selection, |shown| &shown.selection),
             cancel_selection: cancel_selection.as_ref().map(|restored| restored as &dyn Fn() -> Selection),
             zoom: view.zoom,
             isolation: st.isolation,
@@ -1007,6 +1039,63 @@ impl Session {
     /// The active document (its uid) and its [`crate::History::step`].
     fn history_step(&self) -> Option<(u64, (u64, u64))> {
         self.active().map(|d| (d.uid, d.history.step()))
+    }
+
+    /// The active document and its selection as they are, to keep before an edit that a press enters. None with no
+    /// document open, and during a dialog's live preview, which a press leaves before it acts.
+    pub fn shown_document(&self) -> Option<ShownDocument> {
+        let st = self.active().filter(|st| st.interaction.as_ref().is_none_or(|it| !it.dialog_preview))?;
+        Some(ShownDocument { uid: st.uid, revision: st.revision, doc: st.doc.clone(), selection: st.selection.clone() })
+    }
+
+    /// The document the canvas showed when the next press was made ([`Session::shown_document`]), when an edit that
+    /// the press entered has changed it since: the tool then finds what was pressed there
+    /// ([`Tool::press_shown`]). The press uses it up; a caller whose press may not reach the tool sets None after it.
+    pub fn set_press_shown(&mut self, shown: Option<ShownDocument>) {
+        self.press_shown = shown.filter(|shown| self.shows_other_state(shown));
+    }
+
+    /// Whether `shown` is the active document in another state than it is in now.
+    fn shows_other_state(&self, shown: &ShownDocument) -> bool {
+        self.active().is_some_and(|st| st.uid == shown.uid && !std::sync::Arc::ptr_eq(&st.doc, &shown.doc))
+    }
+
+    /// Hands the tool the press `ev`, made on `shown`, with the document as it is now.
+    fn press_tool_on(&mut self, shown: ShownDocument, ev: &PointerEvent, view: ViewInfo) -> Vec<Action> {
+        let Some(st) = self.active() else { return vec![] };
+        let (doc, selection, revision) = (st.doc.clone(), st.selection.clone(), (st.uid, st.revision));
+        self.press_shown = Some(shown);
+        let acts = self.with_tool_cx(view, |t, cx| t.press_shown(cx, &ToolContext { doc: &doc, selection: &selection, revision, ..*cx }, ev));
+        self.press_shown = None;
+        acts
+    }
+
+    /// Picks the points and segments of the art the held press was made on again, on every path that the edit the
+    /// press entered left selected as a whole, before the first of `acts` that adds to the selection, takes from it or
+    /// picks its key. One command puts them all back, and one more the key anchor.
+    fn put_back_shown_picks(&mut self, acts: &mut Vec<Action>) {
+        let Some((at, keeps)) = acts.iter().enumerate().find_map(|(at, action)| Some((at, changes_selection(action)?))) else { return };
+        let Some(picks) = self.shown_picks.take() else { return };
+        let Some(st) = self.active().filter(|st| keeps && picks.state == Some((st.uid, st.revision))) else { return };
+        let now = &st.selection;
+        let shown = &picks.selection;
+        let selected: HashSet<NodeId> = now.objects.iter().copied().collect();
+        let items: Vec<Value> = shown
+            .anchors
+            .iter()
+            .filter(|(id, _)| selected.contains(id) && now.partial(**id).is_none())
+            .map(|(id, anchors)| match shown.segments.get(id) {
+                Some(segments) => json!({ "id": id.0, "anchors": anchors, "segments": segments }),
+                None => json!({ "id": id.0, "anchors": anchors }),
+            })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        let key = shown.key_anchor.filter(|(id, _)| !now.has_key() && selected.contains(id));
+        let key = key.map(|(id, (subpath, anchor))| Action::Exec("select.key".into(), json!({ "id": id.0, "anchor": [subpath, anchor] })));
+        let picks = Action::Exec("select.anchorsMany".into(), json!({ "items": items, "mode": "replace" }));
+        acts.splice(at..at, std::iter::once(picks).chain(key));
     }
 
     /// Tell the active tool when the history moved, or another document became active, since it
@@ -1499,10 +1588,21 @@ impl Session {
         if self.tool.id() == vectorcraft_tools::circle::ID && !self.tool.busy() && ev.kind == PointerKind::Down {
             self.doc()?.target_parent()?;
         }
+        let shown = self.press_shown.take().filter(|shown| ev.kind == PointerKind::Down && self.shows_other_state(shown));
         if ev.kind == PointerKind::Down {
             self.tool_pressed = true;
+            let picked = shown.as_ref().map(|shown| &shown.selection).filter(|selection| !selection.anchors.is_empty());
+            self.shown_picks =
+                picked.map(|selection| ShownPicks { state: self.active().map(|st| (st.uid, st.revision)), selection: selection.clone() });
         }
-        let mut acts = self.with_tool_cx(view, |t, cx| t.pointer(cx, ev));
+        let mut acts = match shown {
+            Some(shown) => self.press_tool_on(shown, ev, view),
+            None => self.with_tool_cx(view, |t, cx| t.pointer(cx, ev)),
+        };
+        self.put_back_shown_picks(&mut acts);
+        if ev.kind == PointerKind::Up {
+            self.shown_picks = None;
+        }
         if !keep {
             acts.retain(|a| matches!(a, Action::Cancel | Action::Notify(_)));
         }

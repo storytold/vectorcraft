@@ -1,3 +1,6 @@
+use vectorcraft_render::effects::take_group_effects;
+
+use super::super::flatten::in_clipping_path;
 use super::super::object::choice;
 use super::super::pathops::with_trim_param;
 use super::common::{fix_ids, ids_json, is_envelope, keep_own_look, roots_param, selected_of, wrap};
@@ -250,11 +253,12 @@ fn envelope_shape(env: &Node, kind: &EnvelopeKind) -> Option<Node> {
 
 /// The art a live object `from` (an envelope or a Repeat) releases keeps `from`'s object effects,
 /// opacity, blend mode, isolation, knockout and opacity mask. Effects go on a group around the art
-/// with `from`'s id, which seeds random effects. A visible Pathfinder effect stays
-/// where a visible 3D effect of `from` builds faces for it to combine. Otherwise it does nothing on
-/// `from` and is left off, as it would combine the art in the group ([`Node::effects_as_group`]).
-/// Without effects to carry, a single object without transparency of its own takes the rest, else a
-/// new group around the art does.
+/// with `from`'s id, which seeds random effects. A visible Pathfinder effect is left off, as it would
+/// combine the art in the group, unless a 3D effect builds faces from the art for it to combine
+/// ([`take_group_effects`]). The art of a Repeater holds its boundary, which the Repeater does not
+/// draw, so the effect is always left off there. `from` is still in the document. Without effects to
+/// carry, a single object without transparency of its own takes the rest, else a new group around the
+/// art does.
 pub(in super::super) fn carry_look(d: &mut Document, from: &Node, mut nodes: Vec<Node>) -> Vec<Node> {
     let effects = from.effects_as_group();
     if effects.is_empty() && from.has_default_transparency() {
@@ -279,7 +283,10 @@ pub(in super::super) fn carry_look(d: &mut Document, from: &Node, mut nodes: Vec
     let mut g = Node::group(id, nodes.into_iter().map(Arc::new).collect());
     carry(&mut g);
     if !effects.is_empty() {
-        g.appearance.effects = effects;
+        take_group_effects(d, &mut g, from, || in_clipping_path(d, from.id));
+        if matches!(&from.kind, NodeKind::Repeat(spec) if spec.boundary().is_some()) {
+            g.appearance.effects.retain(vectorcraft_doc::Effect::goes_on_art);
+        }
     }
     vec![g]
 }
@@ -361,7 +368,7 @@ fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
     let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
     let clips = crate::cmd::brushsym::InstanceClip::of(d, id).adds_nothing;
     let framed = d.stored_in_clipping_path(id);
-    let clipping = crate::cmd::flatten::in_clipping_path(d, id);
+    let clipping = in_clipping_path(d, id);
     let g = envelope_art(d, &n, (clipping, false), |doc, n| {
         Ok(if clips { expanded_clipping_live_group(doc, n, framed) } else { expanded_live_group(Some(doc), n) })
     })?;
