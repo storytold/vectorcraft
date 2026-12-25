@@ -396,9 +396,7 @@ mod tests {
             let i = info(&mut s, false);
             i["gradientObjects"].as_array().unwrap().iter().map(|o| (o["id"].as_u64().unwrap(), o["gradients"].clone())).collect()
         };
-        let part = |path: u32, paint: &vectorcraft_color::Paint| {
-            SymbolOverride { path: vec![path], fill: Some(paint.clone()), ..Default::default() }
-        };
+        let part = |path: u32, paint: &vectorcraft_color::Paint| SymbolOverride { path: vec![path], fill: Some(paint.clone()), ..Default::default() };
         let kept = (plain.0, json!(["Radial gradient"]));
         assert_eq!(names(vec![part(0, &solid)]), std::slice::from_ref(&kept));
         assert_eq!(names(vec![part(0, &solid), part(1, &gradient)]), [kept.clone(), (own.0, json!(["Conic gradient"]))]);
@@ -420,7 +418,8 @@ mod tests {
         let other = square(&mut s, "Other");
         s.execute("select.set", &json!({"ids": [inside.0, other.0]})).unwrap();
         let shape = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
-        let place = |s: &mut Session| NodeId(s.execute("symbol.place", &json!({"name": "Mark", "x": 100, "y": 100})).unwrap()["id"].as_u64().unwrap());
+        let place =
+            |s: &mut Session| NodeId(s.execute("symbol.place", &json!({"name": "Mark", "x": 100, "y": 100})).unwrap()["id"].as_u64().unwrap());
         let (colored, plain) = (place(&mut s), place(&mut s));
         let solid = s.doc().unwrap().doc.node(other).unwrap().appearance.fill().unwrap().paint.clone();
         s.edit("Mark", |d, _| {
