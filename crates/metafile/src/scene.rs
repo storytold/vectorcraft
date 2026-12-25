@@ -183,8 +183,9 @@ pub(crate) struct Scene<'a> {
     outline_pen: bool,
     ops: Vec<Op>,
     warnings: Vec<String>,
-    /// Decoded images by key (`None`: can't be decoded, left out).
-    images: HashMap<String, Option<Arc<Image>>>,
+    /// Decoded images by key and whether they show through the CMYK profile they embed (`None`:
+    /// can't be decoded, left out).
+    images: HashMap<(String, bool), Option<Arc<Image>>>,
     brushes: vectorcraft_brush::BrushLookup,
     /// The opacity of the containers around the current object.
     opacity: f32,
@@ -375,9 +376,12 @@ impl<'a> Scene<'a> {
                 }
                 Some(xf) => {
                     self.warn(DISTORTED_IMAGES);
-                    self.image(&ImageObject { xf, ..self.doc.shown_image(n, im).into_owned() });
+                    self.image(
+                        &ImageObject { xf, ..self.doc.shown_image(n, im).into_owned() },
+                        vectorcraft_render::shows_embedded_profile(self.doc, n),
+                    );
                 }
-                None => self.image(&self.doc.shown_image(n, im)),
+                None => self.image(&self.doc.shown_image(n, im), vectorcraft_render::shows_embedded_profile(self.doc, n)),
             },
             NodeKind::SymbolInstance { symbol, .. } if self.nest >= MAX_NEST => {
                 if self.symbols.symbol(symbol).is_some() {
@@ -797,9 +801,9 @@ impl<'a> Scene<'a> {
         Some(vectorcraft_brush::stroke_pieces(doc, &b, bp, st))
     }
 
-    /// A placed image, decoded once per image.
-    fn image(&mut self, im: &ImageObject) {
-        let Some(img) = self.decoded(im) else { return };
+    /// A placed image, decoded once per image; `embedded` as in [`Self::decoded`].
+    fn image(&mut self, im: &ImageObject, embedded: bool) {
+        let Some(img) = self.decoded(im, embedded) else { return };
         let (dw, dh) = (f64::from(img.width), f64::from(img.height));
         let xf = im.xf * Affine::scale_non_uniform(f64::from(im.width.max(1)) / dw, f64::from(im.height.max(1)) / dh);
         let (img, xf) = match self.crop.flatten() {
@@ -814,11 +818,12 @@ impl<'a> Scene<'a> {
     }
 
     /// Image `im`'s pixels in sRGB, converted from the profile it embeds, as a metafile carries none
-    /// (scaled down to what a metafile stores). `None` with a warning when it has none or can't be
-    /// decoded.
-    fn decoded(&mut self, im: &ImageObject) -> Option<Arc<Image>> {
-        let key = im.key.as_str();
-        if let Some(i) = self.images.get(key).cloned() {
+    /// (scaled down to what a metafile stores). A CMYK image has the colors the canvas shows, through
+    /// the CMYK profile its file embeds with `embedded`. `None` with a warning when it has none or
+    /// can't be decoded.
+    fn decoded(&mut self, im: &ImageObject, embedded: bool) -> Option<Arc<Image>> {
+        let key = (im.key.clone(), embedded);
+        if let Some(i) = self.images.get(&key).cloned() {
             // Warnings can be cut back after an image was decoded (a pattern's tiles written
             // again), so a cached failure reports itself again.
             if i.is_none() {
@@ -828,15 +833,20 @@ impl<'a> Scene<'a> {
         }
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty());
         let img = blob
-            .and_then(|b| vectorcraft_doc::decode::decode_stored(&b.bytes, &Default::default()).ok())
-            .and_then(|i| image::RgbaImage::from_raw(i.width(), i.height(), vectorcraft_doc::source_icc::shown_rgba8(&i)))
+            .and_then(|b| {
+                vectorcraft_render::cmyk_rgba(b, embedded).or_else(|| {
+                    let i = vectorcraft_doc::decode::decode_stored(&b.bytes, &Default::default()).ok()?;
+                    Some((i.width(), i.height(), vectorcraft_doc::source_icc::shown_rgba8(&i)))
+                })
+            })
+            .and_then(|(w, h, rgba)| image::RgbaImage::from_raw(w, h, rgba))
             .map(crate::dib::fitted)
             .filter(|i| i.width > 0 && i.height > 0)
             .map(Arc::new);
         if img.is_none() {
             self.warn(UNDECODED);
         }
-        self.images.insert(key.to_string(), img.clone());
+        self.images.insert(key, img.clone());
         img
     }
 }

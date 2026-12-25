@@ -4344,6 +4344,28 @@ fn eps_contour_coverage_budgets_the_cached_image_reference() {
     assert!(skipped.warnings.iter().any(|w| w.contains("uses its first color stop")), "{:?}", skipped.warnings);
 }
 
+/// A CMYK image keeps its inks where the file's colors are CMYK, and has the colors a fill of them
+/// has where they are RGB.
+#[test]
+fn cmyk_images_keep_their_inks_or_the_colors_the_canvas_shows() {
+    let ink = [204, 51, 0, 26];
+    let mut d = png_doc();
+    let inks = vectorcraft_doc::cmyk::Inks::new(4, 2, ink.repeat(8)).unwrap();
+    d.images.insert("pic".into(), ImageBlob::cmyk_tiff(&inks).unwrap());
+    vectorcraft_color::cms::with_active(Arc::new(vectorcraft_color::cms::Cms::default()), || {
+        let samples = |cmyk| {
+            let page = text(&export(&d, &EpsOptions { cmyk, ..opts(&d) }, None, None).unwrap());
+            let mut raw = vec![];
+            std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(image_data(&page).as_slice()), &mut raw).unwrap();
+            raw
+        };
+        assert_eq!(samples(true), ink.repeat(8));
+        let (rgb, fill) = (samples(false), Color::cmyk(0.8, 0.2, 0.0, 26.0 / 255.0).to_rgba8(1.0));
+        assert_eq!(rgb.len(), 3 * 8);
+        assert!(rgb[..3].iter().zip(fill).all(|(a, b)| a.abs_diff(b) <= 2), "{:?}, not {fill:?}", &rgb[..3]);
+    });
+}
+
 /// Type of a hundredth of a point stretched to 84 by 42 looks as the same type set at 14 pt does on
 /// the canvas: its fitted dashes and its pattern stroke are outlined at the size they are shown at.
 /// A pattern's art shows the same with strokes and without.

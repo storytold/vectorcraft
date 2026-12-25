@@ -381,7 +381,7 @@ impl Clipboard {
     /// when there are no objects or their visual bounds have no area.
     fn cropped(&self) -> Option<(Document, Rect, Vec<String>)> {
         let visual = self.bounds().filter(has_area)?;
-        let doc = self.to_document();
+        let doc = self.picture_document();
         // The visual bounds, with room for rounding.
         let whole = visual.inflate(0.01, 0.01);
         let (b, notes) = match fileio::svg_art_page_bounds(&doc, false).filter(has_area) {
@@ -396,15 +396,16 @@ impl Clipboard {
     /// [`fileio::encode_with_warnings`] gives); `None` when there are none.
     pub fn png(&self, scale: f64) -> Result<Option<Png>> {
         let Some((doc, b, mut notes)) = self.cropped() else { return Ok(None) };
-        let (png, w, h, warnings) = png_of(&doc, b, scale)?;
+        let (png, w, h, warnings) = self.in_source_colors(|| png_of(&doc, b, scale))?;
         notes.extend(warnings);
         Ok(Some((png, w, h, notes)))
     }
 
-    /// A PNG of the objects over `b` at `scale` pixels per point, as [`Self::png`].
+    /// A PNG of the objects over `b` at `scale` pixels per point, as [`Self::png`] but in the active
+    /// color settings: those of the payload when it is a fallback in one.
     #[cfg(feature = "craft-objects")]
     pub(super) fn png_over(&self, b: Rect, scale: f64) -> Result<Png> {
-        png_of(&fileio::with_single_artboard(self.to_document(), b, "Clipboard"), b, scale)
+        png_of(&fileio::with_single_artboard(self.picture_document(), b, "Clipboard"), b, scale)
     }
 
     /// The PNG Copy offers, at [`png_scale`], with the encoder's warnings. Brush art and effects can
@@ -412,7 +413,7 @@ impl Clipboard {
     fn copy_png(&self) -> (Option<Vec<u8>>, Vec<String>) {
         let Some((doc, b, mut notes)) = self.cropped() else { return (None, vec![]) };
         let Some(scale) = png_scale(b) else { return (None, vec![TOO_LARGE_FOR_PNG.to_string()]) };
-        match png_of(&doc, b, scale) {
+        match self.in_source_colors(|| png_of(&doc, b, scale)) {
             Ok((png, _, _, warnings)) => {
                 notes.extend(warnings);
                 (Some(png), notes)
@@ -434,7 +435,7 @@ impl Clipboard {
     /// `p` → (bytes, the notes); `None` when there are none.
     fn encoded(&self, format: &str, p: &Value) -> Result<Option<(Vec<u8>, Vec<String>)>> {
         let Some((doc, _, mut notes)) = self.cropped() else { return Ok(None) };
-        let (bytes, warnings) = fileio::encode_with_warnings(&doc, format, p)?;
+        let (bytes, warnings) = self.in_source_colors(|| fileio::encode_with_warnings(&doc, format, p))?;
         notes.extend(warnings);
         Ok(Some((bytes, notes)))
     }
@@ -443,7 +444,7 @@ impl Clipboard {
     /// encoder's warnings; `None` when there are none.
     pub fn emf(&self) -> Result<Option<vectorcraft_metafile::Output>> {
         let Some((doc, _, mut warnings)) = self.cropped() else { return Ok(None) };
-        let made = fileio::encode_all(&doc, "emf", &json!({}))?;
+        let made = self.in_source_colors(|| fileio::encode_all(&doc, "emf", &json!({})))?;
         warnings.extend(made.notes());
         let changes_look = made.metafile_changes_look;
         Ok(made.files.into_iter().next().map(|(_, bytes)| vectorcraft_metafile::Output { bytes, warnings, changes_look }))

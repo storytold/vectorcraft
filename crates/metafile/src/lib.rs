@@ -146,6 +146,7 @@ fn export_regions_with(
     if regions.is_empty() {
         return Ok(Vec::new());
     }
+    let _profiles = vectorcraft_render::keep_cmyk_profiles();
     let drawn = doc.with_open_fills_hidden();
     let baked = with_baked_lobe_fallbacks(|| bake(&drawn));
     let doc = baked.as_ref().unwrap_or(&drawn);

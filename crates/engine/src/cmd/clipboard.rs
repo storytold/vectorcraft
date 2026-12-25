@@ -224,6 +224,9 @@ pub struct Clipboard {
     /// The canvas of the document the objects came from: its coordinate limit bounds the Auto Size
     /// frames measured again here.
     pub source_canvas: vectorcraft_doc::CanvasKind,
+    /// The color mode of the document the objects came from: a CMYK document shows a CMYK image
+    /// through its own profile, never through the one the image embeds.
+    pub source_color_mode: vectorcraft_doc::ColorMode,
     /// The `clipboard.import*` command that put the objects here; none for a copy.
     pub import: ImportStamp,
 }
@@ -655,6 +658,27 @@ impl Clipboard {
         self.conflicts(&st.doc, &self.used(&st.doc))
     }
 
+    /// [`Self::to_document`] for a picture other apps get: it is an RGB document, so the CMYK images
+    /// of a CMYK document don't show through the profiles they embed in it either.
+    fn picture_document(&self) -> Document {
+        let mut d = self.to_document();
+        if self.source_color_mode == vectorcraft_doc::ColorMode::Cmyk {
+            d.edit_nodes_where(|n| n.extras().embedded_profile, |n| n.extras_mut().embedded_profile = false);
+        }
+        d
+    }
+
+    /// Runs `f` with the profiles the objects were copied with ([`Self::source_profiles`]), so a
+    /// picture of them looks the same whichever document is in front; with the active color
+    /// settings when the clipboard has none.
+    fn in_source_colors<R>(&self, f: impl FnOnce() -> R) -> R {
+        use vectorcraft_color::cms;
+        match &self.source_profiles {
+            Some([rgb, cmyk]) => cms::with_active(cms::for_document(Some(rgb), Some(cmyk)), f),
+            None => f(),
+        }
+    }
+
     /// The clipboard with each unnamed Template Repeater source that draws a variant named after its
     /// base symbol ([`name_template_sources`]), for a document without the variants' links.
     pub(crate) fn with_template_names(&self) -> Cow<'_, Self> {
@@ -823,6 +847,7 @@ impl Clipboard {
             imported: self.imported.clone(),
             type_measured: self.type_measured.clone(),
             source_canvas: self.source_canvas,
+            source_color_mode: self.source_color_mode,
             import: self.import,
         }
     }
@@ -866,7 +891,7 @@ impl Clipboard {
         if !self.has_art() {
             return None;
         }
-        let mut d = self.to_document();
+        let mut d = self.picture_document();
         // Sized in the source document's units, so SVG readers that treat unitless lengths as
         // CSS pixels (96 per inch) read a millimeter document's art at its size.
         d.units = self.units;
@@ -876,18 +901,20 @@ impl Clipboard {
         d.svg_size_in_points = self.units == vectorcraft_doc::Unit::Points;
         let d = &*d.without_template_sublayers();
         let d = &*d.with_open_fills_hidden();
-        // SVG has no filters for the Photoshop-style effects: their objects go in as images.
-        let flat = super::rasterfx::flatten_pixel_effects(d);
-        let d = flat.as_ref().unwrap_or(d);
-        Some(vectorcraft_svg::export(
-            d,
-            &vectorcraft_svg::ExportOptions {
-                artboard: None,
-                art_bounds: super::fileio::svg_art_page_bounds(d, false),
-                object_ids: vectorcraft_svg::ObjectIds::Minimal,
-                ..Default::default()
-            },
-        ))
+        self.in_source_colors(|| {
+            // SVG has no filters for the Photoshop-style effects: their objects go in as images.
+            let flat = super::rasterfx::flatten_pixel_effects(d);
+            let d = flat.as_ref().unwrap_or(d);
+            Some(vectorcraft_svg::export(
+                d,
+                &vectorcraft_svg::ExportOptions {
+                    artboard: None,
+                    art_bounds: super::fileio::svg_art_page_bounds(d, false),
+                    object_ids: vectorcraft_svg::ObjectIds::Minimal,
+                    ..Default::default()
+                },
+            ))
+        })
     }
 }
 

@@ -127,6 +127,8 @@ pub(super) struct Writer<'a> {
     /// The image decoded last (`None` when it can't be): the pieces of a warped image, which follow
     /// one another, decode it once.
     last_image: Option<(ImageBlob, Option<Arc<image::DynamicImage>>)>,
+    /// Whether [`Self::last_image`] shows through the CMYK profile its file embeds.
+    last_embedded: bool,
     /// The coverage of [`Self::last_image`] once a colorized piece of it asked for it (`None` in it
     /// when it can't be worked out), and whether that piece is opaque, so the pieces of a colorized
     /// warped image work it out once.
@@ -173,6 +175,7 @@ impl<'a> Writer<'a> {
             kumi: false,
             clips: vec![],
             last_image: None,
+            last_embedded: false,
             last_coverage: None,
             last_alpha: None,
             whole_images: std::collections::HashMap::new(),
@@ -430,7 +433,8 @@ impl<'a> Writer<'a> {
                     }
                     None => im.xf,
                 };
-                self.image(blob, im.width, im.height, xf, colorize.map(|p| (p, n.colorize_overprints(), n.colorize_opaque())));
+                let embedded = vectorcraft_render::shows_embedded_profile(self.doc, n);
+                self.image(blob, embedded, im.width, im.height, xf, colorize.map(|p| (p, n.colorize_overprints(), n.colorize_opaque())));
             }
             NodeKind::SymbolInstance { symbol, xf } => {
                 self.warn(LIVE);
@@ -1320,7 +1324,7 @@ impl<'a> Writer<'a> {
                 bp.extend(g.outline.iter());
                 // Colour bitmap glyphs (emoji): their images, which the run's paint doesn't paint.
                 if let Some((image, to_text)) = g.placed_image() {
-                    self.image(Some(&image.blob), image.width, image.height, t.xf * to_text, None);
+                    self.image(Some(&image.blob), false, image.width, image.height, t.xf * to_text, None);
                 }
                 // COLR glyphs: their layers, as art, locked as the type is.
                 if let Some(art) = g.placed_colour(t.xf) {
@@ -1361,7 +1365,7 @@ impl<'a> Writer<'a> {
     /// pixel's darkness, then converted): a spot color or overprint it has is left out,
     /// with a warning. In a clipping group, an image whose pixels were written whole
     /// already is written as the part of them the group shows ([`ai_ops::image_window`]).
-    fn image(&mut self, blob: Option<&ImageBlob>, width: u32, height: u32, xf: Affine, colorize: Option<(&Paint, bool, bool)>) {
+    fn image(&mut self, blob: Option<&ImageBlob>, embedded: bool, width: u32, height: u32, xf: Affine, colorize: Option<(&Paint, bool, bool)>) {
         let flip = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
         let m = self.to_art * xf * flip;
         if !invertible(m) {
@@ -1371,7 +1375,7 @@ impl<'a> Writer<'a> {
             self.warn(LARGE_IMAGE);
             return;
         }
-        let Some((blob, img)) = blob.and_then(|b| Some((b, self.decoded(b)?))) else {
+        let Some((blob, img)) = blob.and_then(|b| Some((b, self.decoded(b, embedded)?))) else {
             self.warn(UNDECODED);
             return;
         };
@@ -1471,9 +1475,11 @@ impl<'a> Writer<'a> {
     }
 
     /// The pixels of `blob` in sRGB, converted from the profile it embeds, decoded once for images
-    /// that follow one another with the same data.
-    fn decoded(&mut self, blob: &ImageBlob) -> Option<Arc<image::DynamicImage>> {
-        if let Some((last, img)) = &self.last_image
+    /// that follow one another with the same data. A CMYK image's are as the canvas shows them,
+    /// through the CMYK profile it embeds with `embedded`.
+    fn decoded(&mut self, blob: &ImageBlob, embedded: bool) -> Option<Arc<image::DynamicImage>> {
+        if self.last_embedded == embedded
+            && let Some((last, img)) = &self.last_image
             && Arc::ptr_eq(&last.bytes, &blob.bytes)
             && last.mime == blob.mime
         {
@@ -1482,6 +1488,8 @@ impl<'a> Writer<'a> {
         let too_large = |w: u32, h: u32| w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS;
         let img = if vectorcraft_doc::header_size(&blob.bytes).is_some_and(|(w, h)| too_large(w, h)) {
             None
+        } else if let Some(shown) = vectorcraft_render::cmyk_rgba(blob, embedded).and_then(|(w, h, rgba)| image::RgbaImage::from_raw(w, h, rgba)) {
+            Some(image::DynamicImage::ImageRgba8(shown))
         } else {
             vectorcraft_doc::decode::decode_within(&blob.bytes, MAX_IMAGE_PIXELS.saturating_mul(8))
                 .ok()
@@ -1491,6 +1499,7 @@ impl<'a> Writer<'a> {
         }
         .map(Arc::new);
         self.last_image = Some((blob.clone(), img.clone()));
+        self.last_embedded = embedded;
         self.last_coverage = None;
         self.last_alpha = None;
         img

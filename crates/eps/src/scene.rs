@@ -179,8 +179,9 @@ impl ImageCode {
 /// An image the page draws in its own colors, whatever its document calls it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ImageKey {
-    /// A placed image, by its key among the document's images.
-    Placed(String),
+    /// A placed image, by its key among the document's images, and whether it shows through the CMYK
+    /// profile its file embeds.
+    Placed(String, bool),
     /// A font's bitmap glyph, by a hash of its image file.
     Glyph(String),
 }
@@ -990,7 +991,12 @@ impl<'a> Scene<'a> {
                             self.overprint_off(on);
                         }
                     }
-                    _ => self.image(ImageKey::Placed(im.key.clone()), blob, (im.width, im.height), im.xf, n.extras().pixelated),
+                    _ => {
+                        // The profile matters only where a CMYK image is written in RGB.
+                        let embedded = !self.cmyk && vectorcraft_render::shows_embedded_profile(self.doc, n);
+                        let key = ImageKey::Placed(im.key.clone(), embedded);
+                        self.image(key, blob, (im.width, im.height), im.xf, n.extras().pixelated);
+                    }
                 }
             }
             NodeKind::SymbolInstance { symbol, xf } => {
@@ -2663,7 +2669,7 @@ impl<'a> Scene<'a> {
                 let code = match (plates, inks) {
                     (Some(plates), _) => self.encode_plates(&plates),
                     (None, Some((samples, w, h))) => self.encode_inks(&samples, w, h),
-                    (None, None) => self.decode_image(blob).and_then(|img| self.encode_image(img.as_raw(), img.width(), img.height())),
+                    (None, None) => self.encode_blob(blob, matches!(cache.0, ImageKey::Placed(_, true))),
                 };
                 let code = if pixelated { code.map(ImageCode::pixelated) } else { code };
                 // An image that can't be placed isn't kept.
@@ -3038,13 +3044,40 @@ impl<'a> Scene<'a> {
         std::mem::replace(&mut self.body, body)
     }
 
-    /// Image `blob` as RGBA pixels in sRGB, converted from the profile it embeds; `None` (with a
-    /// warning) when it can't be written.
-    fn decode_image(&mut self, blob: Option<&ImageBlob>) -> Option<image::RgbaImage> {
+    /// Image `blob` as the operators and data that draw it. A CMYK image keeps its inks where the
+    /// file's colors are CMYK, as PDF export keeps them; elsewhere it has the colors the canvas
+    /// shows, through the profile it embeds with `embedded`. The ink amounts of a page that the
+    /// output device separates come from [`Self::cmyk_samples`], and a plate's images are separated.
+    fn encode_blob(&mut self, blob: Option<&ImageBlob>, embedded: bool) -> Option<ImageCode> {
+        let fits = |b: &&ImageBlob| b.header_size().is_some_and(|(w, h)| u64::from(w) * u64::from(h) <= MAX_IMAGE_PIXELS);
+        if self.cmyk
+            && !self.in_rip
+            && !self.plate
+            && let Some((inks, alpha)) = blob.filter(fits).filter(|b| b.is_cmyk()).and_then(inks_and_alpha)
+        {
+            let opacity = |i: usize| alpha.as_ref().and_then(|a| a.get(i).copied()).unwrap_or(255);
+            let samples: Vec<u8> = inks.data.as_chunks::<4>().0.iter().enumerate().flat_map(|(i, &[c, m, y, k])| [c, m, y, k, opacity(i)]).collect();
+            return self.encode_inks(&samples, inks.width, inks.height);
+        }
+        let img = self.decode_image(blob, embedded)?;
+        self.encode_image(img.as_raw(), img.width(), img.height())
+    }
+
+    /// Image `blob` as RGBA pixels in sRGB, converted from the RGB or gray profile it embeds. On an
+    /// RGB page a CMYK image's are as the canvas shows them, through the CMYK profile it embeds with
+    /// `embedded`. `None` (with a warning) when it can't be written.
+    fn decode_image(&mut self, blob: Option<&ImageBlob>, embedded: bool) -> Option<image::RgbaImage> {
         let too_large = |w: u32, h: u32| w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS;
         if blob.is_some_and(|b| vectorcraft_doc::header_size(&b.bytes).is_some_and(|(w, h)| too_large(w, h))) {
             self.warn(LARGE_IMAGE);
             return None;
+        }
+        if let Some(shown) = blob
+            .filter(|_| !self.cmyk && !self.plate)
+            .and_then(|b| vectorcraft_render::cmyk_rgba(b, embedded))
+            .and_then(|(w, h, rgba)| image::RgbaImage::from_raw(w, h, rgba))
+        {
+            return Some(shown);
         }
         let Some(img) = blob.and_then(|blob| {
             let (img, icc) = vectorcraft_doc::decode::decode_within(&blob.bytes, MAX_IMAGE_PIXELS.saturating_mul(8)).ok()??;
@@ -3174,6 +3207,14 @@ impl<'a> Scene<'a> {
             let _ = write!(dict, " /MaskColor [{}]", mask.join(" "));
         }
         Some(image_code(prelude, dict, filter, "image", encoded))
+    }
+}
+
+/// The inks of CMYK image `blob`, and its alpha when it has one; `None` when they can't be read.
+fn inks_and_alpha(blob: &ImageBlob) -> Option<(vectorcraft_doc::cmyk::Inks, Option<Vec<u8>>)> {
+    match vectorcraft_doc::cmyk::extra_samples_tiff_inks(&blob.bytes).ok()? {
+        Some((inks, alpha)) => Some((inks, Some(alpha))),
+        None => Some((blob.cmyk()?, None)),
     }
 }
 

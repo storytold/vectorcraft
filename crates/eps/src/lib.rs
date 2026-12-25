@@ -277,6 +277,7 @@ pub fn preview_rect(region: Rect, origin: Point) -> Rect {
 pub fn export(doc: &Document, opts: &EpsOptions, preview: Option<&Raster>, thumbnail: Option<&Raster>) -> Result<EpsOutput, String> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
+    let _profiles = vectorcraft_render::keep_cmyk_profiles();
     let (out, fallback) = with_lobe_fallback(|| export_inner(doc, opts, preview, thumbnail));
     let mut out = out?;
     if fallback {

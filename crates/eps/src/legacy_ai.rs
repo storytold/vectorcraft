@@ -203,6 +203,7 @@ pub fn writes_image_mask(doc: &Document, n: &Node) -> bool {
 /// just under its bottom edge: the artboard's top is on a whole point, where readers that place
 /// the artboard by rounding the template box out to whole points put it too.
 pub fn export_legacy_ai(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyAiOutput, String> {
+    let _profiles = vectorcraft_render::keep_cmyk_profiles();
     let (out, fallback) = stroke::with_lobe_fallback(|| export_legacy_ai_inner(doc, o));
     let mut out = out?;
     if fallback {

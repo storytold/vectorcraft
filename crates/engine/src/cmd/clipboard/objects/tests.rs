@@ -1575,3 +1575,75 @@ fn offer_budget_counts_identical_stored_images_once() {
     assert_eq!(payload.nodes.len(), 2);
     assert!(super::to_objects_with_limit(&clip, png.len() - 1).is_none());
 }
+
+/// A CMYK TIFF is copied as a PNG with the colors the canvas shows: those a fill of its inks has,
+/// or in an RGB document those of the profile it embeds when the image shows through that one. The
+/// metafile beside it follows the same rule.
+#[test]
+fn a_cmyk_image_is_copied_in_the_colors_the_canvas_shows() {
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::{ColorMode, Document};
+    let fogra = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+    let inks = vectorcraft_doc::cmyk::Inks::new(1, 1, vec![0, 204, 51, 0]).unwrap();
+    let blob = ImageBlob::cmyk_tiff_with_icc(&inks, Some(&fogra)).unwrap();
+    let copy = |mode, embedded| {
+        let mut d = Document::new(100.0, 100.0);
+        d.color_mode = mode;
+        d.images.insert("pic".into(), blob.clone());
+        let image =
+            ImageObject { key: "pic".into(), width: 1, height: 1, xf: Affine::scale(20.0), link: None, placement: Default::default(), pixels: None };
+        let mut n = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
+        n.extras_mut().embedded_profile = embedded;
+        Clipboard::gather(&d, vec![n])
+    };
+    let copied = |mode, embedded| {
+        let (back, _) = round_trip(&copy(mode, embedded));
+        let image = back.images.values().next().expect("the image");
+        assert_eq!(image.mime, "image/png");
+        let (.., pixel) = image.rgba().unwrap();
+        <[u8; 4]>::try_from(pixel).unwrap()
+    };
+    let near = |a: [u8; 4], b: [u8; 4]| (0..4).all(|i| a[i].abs_diff(b[i]) <= 2);
+    cms::with_active(Arc::new(cms::Cms::default()), || {
+        let fill = Color::cmyk(0.0, 0.8, 0.2, 0.0).to_rgba8(1.0);
+        let [r, g, b] = cms::Cms::default().with_cmyk_icc(&fogra).unwrap().cmyk_to_srgb([0.0, 0.8, 0.2, 0.0], false);
+        let own = Color::rgb(r, g, b).to_rgba8(1.0);
+        assert!(!near(fill, own), "{fill:?} {own:?}");
+        for (mode, embedded, want) in [(ColorMode::Rgb, false, fill), (ColorMode::Rgb, true, own), (ColorMode::Cmyk, true, fill)] {
+            let got = copied(mode, embedded);
+            assert!(near(got, want), "{mode:?}, embedded {embedded}: {got:?}, not {want:?}");
+        }
+        let emf = |mode, embedded| copy(mode, embedded).emf().unwrap().expect("a metafile").bytes;
+        assert!(emf(ColorMode::Cmyk, true) == emf(ColorMode::Cmyk, false), "a CMYK document's own profile");
+        assert!(emf(ColorMode::Rgb, true) != emf(ColorMode::Rgb, false), "the image's own profile");
+    });
+}
+
+/// The PNG and the metafile of a copy show a CMYK image through the profile of the document it was
+/// copied from, whichever document is in front. A copy without profiles follows the active one.
+#[test]
+fn pictures_of_a_copy_keep_the_profile_it_was_copied_with() {
+    use vectorcraft_color::cms;
+    let inks = vectorcraft_doc::cmyk::Inks::new(1, 1, vec![0, 204, 51, 0]).unwrap();
+    let mut d = vectorcraft_doc::Document::new(100.0, 100.0);
+    d.images.insert("pic".into(), ImageBlob::cmyk_tiff(&inks).unwrap());
+    let image =
+        ImageObject { key: "pic".into(), width: 1, height: 1, xf: Affine::scale(20.0), link: None, placement: Default::default(), pixels: None };
+    let mut clip = Clipboard::gather(&d, vec![Node::new(NodeId(1), NodeKind::Image(Box::new(image)))]);
+    clip.source_profiles = Some([cms::SRGB.into(), cms::GENERIC_CMYK.into()]);
+    let own = cms::for_document(Some(cms::SRGB), Some(cms::GENERIC_CMYK));
+    let front = cms::for_document(Some(cms::SRGB), Some(cms::FOGRA51_CMYK));
+    let made = |clip: &Clipboard, active: &Arc<cms::Cms>| {
+        cms::with_active(active.clone(), || (clip.png(1.0).unwrap().expect("a PNG").0, clip.emf().unwrap().expect("a metafile").bytes))
+    };
+    let (png, emf) = made(&clip, &front);
+    let at_home = made(&clip, &own);
+    assert!(at_home.0 == png && at_home.1 == emf, "the same with either document in front");
+    let (.., pixels) = ImageBlob::png(png.clone()).rgba().unwrap();
+    let middle: Vec<u8> = pixels[(10 * 20 + 10) * 4..][..4].to_vec();
+    let fill = cms::with_active(own.clone(), || Color::cmyk(0.0, 0.8, 0.2, 0.0).to_rgba8(1.0));
+    assert!((0..4).all(|i| middle[i].abs_diff(fill[i]) <= 2), "{middle:?}, a fill shows {fill:?}");
+    clip.source_profiles = None;
+    let followed = made(&clip, &front);
+    assert!(followed.0 != png && followed.1 != emf, "without profiles the active one counts");
+}

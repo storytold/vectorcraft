@@ -65,6 +65,9 @@ struct Side {
     /// Standard in a copy from a version that did not write it.
     #[serde(default)]
     source_canvas: CanvasKind,
+    /// RGB in a copy from a version that did not write it.
+    #[serde(default)]
+    source_color_mode: vectorcraft_doc::ColorMode,
 }
 
 /// Returning an error stops serialization instead of allocating data that the clipboard must drop.
@@ -131,6 +134,7 @@ impl Clipboard {
             type_range: self.type_range.as_deref().cloned(),
             normal_type: self.normal_type.clone(),
             source_canvas: self.source_canvas,
+            source_color_mode: self.source_color_mode,
         };
         let mut out = ClipboardWriter { bytes: Vec::new(), max_bytes };
         out.write_all(&[0; HEADER]).ok()?;
@@ -208,6 +212,7 @@ impl Clipboard {
             normal_type: side.normal_type,
             type_measured: d.type_measured.clone(),
             source_canvas: side.source_canvas,
+            source_color_mode: side.source_color_mode,
             ..Clipboard::default()
         };
         Ok(here.with_document(&d))
@@ -296,6 +301,7 @@ mod tests {
             source_profiles: Some(["sRGB".into(), "FOGRA39".into()]),
             units: Unit::Millimeters,
             source_canvas: CanvasKind::Infinite,
+            source_color_mode: vectorcraft_doc::ColorMode::Cmyk,
             ..Clipboard::default()
         }
     }
