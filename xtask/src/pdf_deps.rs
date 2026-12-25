@@ -47,11 +47,7 @@ fn validate(metadata: &Value) -> Result<(), String> {
     let packages = metadata.get("packages").and_then(Value::as_array).ok_or("cargo metadata has no packages")?;
     for &(name, version, rev) in PACKAGES {
         let source = source(rev);
-        let mut found = packages.iter().filter(|p| p.get("name").and_then(Value::as_str) == Some(name));
-        let package = found.next().ok_or_else(|| format!("{name}: missing resolved package"))?;
-        if found.next().is_some() {
-            return Err(format!("{name}: expected one resolved package"));
-        }
+        let package = only(packages, name)?;
         if package.get("version").and_then(Value::as_str) != Some(version) || package.get("source").and_then(Value::as_str) != Some(source.as_str()) {
             return Err(format!("{name}: expected {version} from {source}; got {package}"));
         }
@@ -60,11 +56,7 @@ fn validate(metadata: &Value) -> Result<(), String> {
     let (name, version, rev) = USVG;
     let source = source(rev);
     for reader in SVG_READERS {
-        let id = packages
-            .iter()
-            .find(|p| text(p, "name") == *reader)
-            .map(|p| text(p, "id"))
-            .ok_or_else(|| format!("{reader}: missing resolved package"))?;
+        let id = text(only(packages, reader)?, "id");
         let deps = nodes.iter().find(|n| text(n, "id") == id).and_then(|n| n.get("deps")).and_then(Value::as_array);
         let used: Vec<_> = deps.into_iter().flatten().map(|d| text(d, "pkg")).collect();
         let found: Vec<_> = packages
@@ -77,6 +69,16 @@ fn validate(metadata: &Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The one package named `name`. A second one could come from another source and go unchecked, so it is an error.
+fn only<'a>(packages: &'a [Value], name: &str) -> Result<&'a Value, String> {
+    let mut found = packages.iter().filter(|p| text(p, "name") == name);
+    let package = found.next().ok_or_else(|| format!("{name}: missing resolved package"))?;
+    match found.next() {
+        Some(_) => Err(format!("{name}: expected one resolved package")),
+        None => Ok(package),
+    }
 }
 
 /// The text at `key`, or nothing when there is none.
@@ -120,6 +122,19 @@ mod tests {
             let duplicate = m["packages"][index].clone();
             m["packages"].as_array_mut().unwrap().push(duplicate);
             assert!(validate(&m).is_err());
+        }
+    }
+
+    /// A second copy of a crate that reads drawings could use a usvg that nothing checks.
+    #[test]
+    fn rejects_missing_or_duplicate_svg_readers() {
+        for reader in SVG_READERS {
+            let mut m = metadata();
+            m["packages"].as_array_mut().unwrap().retain(|p| text(p, "name") != *reader);
+            assert_eq!(validate(&m), Err(format!("{reader}: missing resolved package")));
+            let mut m = metadata();
+            m["packages"].as_array_mut().unwrap().push(json!({"id":"second copy", "name":reader}));
+            assert_eq!(validate(&m), Err(format!("{reader}: expected one resolved package")));
         }
     }
 
