@@ -2178,6 +2178,16 @@ fn the_pen_curvature_and_scissors_options_show_only_with_their_tool() {
     assert!(bar.find("Show Nearest Cut Point").is_none(), "Tool Options is off");
 }
 
+/// A narrow bar leaves the Snapping menu out before the active tool's switch.
+#[test]
+fn the_scissors_switch_outlasts_snapping_in_a_narrow_bar() {
+    let mut bar = tool_bar("scissors");
+    let seen = control_bar_widths(&mut bar, &["Show Nearest Cut Point", "Snapping"]);
+    assert!(seen.iter().any(|shown| shown[0] && shown[1]), "a wide bar shows both");
+    assert!(seen.iter().any(|shown| shown[0] && !shown[1]), "some width shows the switch without Snapping");
+    assert!(seen.iter().all(|shown| shown[0] || !shown[1]), "Snapping leaves first");
+}
+
 /// While anchor points are selected, the Control bar has the switch of the interpolation preference; it has none for a
 /// path selected as a whole. A narrow bar leaves the switch out before the anchor buttons.
 #[test]
