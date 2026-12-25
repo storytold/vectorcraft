@@ -4,7 +4,7 @@ use craft::host::{AppInfo, Host, Wake};
 use craft::layers::ui::filter::ObjectsSearch;
 use craft::platform::clipboard::{Clipboard, ClipboardProbe, EventClipboard};
 use craft::platform::clock::monotonic_ms;
-use craft::theme::{ContrastChoice, MotionChoice, variant::Tone};
+use craft::theme::{MotionChoice, variant::Tone};
 use craft::ui::buttons::PushButtonLook;
 use craft::ui::canvas::RulerStrip;
 use craft::ui::choice::{ChoiceLook, SwatchCorners};
@@ -52,6 +52,7 @@ mod prefs;
 mod tests;
 pub(crate) mod view;
 
+pub(crate) use control::DialogWork;
 pub use fonts::MAX_RECENT_FONTS;
 
 /// VectorCraft as the framework's services know it: the settings id, the name and the version.
@@ -195,6 +196,8 @@ impl VectorcraftApp {
                 carry_target: None,
                 carry_cursor: None,
                 last_drag: None,
+                brush_rest: None,
+                brush_press: false,
                 escaped_press: false,
                 press_selection: None,
                 pressed_at: None,
@@ -265,6 +268,7 @@ impl VectorcraftApp {
             held_set: None,
             held_before: crate::control::Hiding::default(),
             held_confirms: Vec::new(),
+            dialog_work: Default::default(),
             control_rotate_press: None,
             pointer_waits: Vec::new(),
             context: 0,
@@ -643,6 +647,7 @@ impl VectorcraftApp {
         // The canvas steps through the zoom stops of the current window's display.
         // The runtime mirrors the interface, egui's own widgets included, when the root runs right to left.
         let mut root = root_env(&self.session.prefs, native_ppp, self.print_ppi()).direction(self.ui_direction());
+        root.values.set(theme::active_look(&self.session.prefs, self.ui_ctx.as_ref()));
         // The current window's document sets the zoom range: an infinite canvas zooms further.
         let canvas = self.canvas_of(None);
         if canvas.is_infinite() {
@@ -721,10 +726,10 @@ impl VectorcraftApp {
         self.perf.fps = self.frame_rate.frame(now, self.perf.frame_ms / 1000.0);
         self.sync_views();
         self.canvas.selection_descriptions.retain(|uid, _| self.view_uids.contains(uid));
-        // With no document open too, so closing the last one stops the host reading the wheel. A
+        // With no document open too, so closing the last one stops the host reading the tablet. A
         // held press, whose previews change the document each frame, keeps what it was told.
         if self.canvas.grab.is_none() {
-            crate::stylus::sync_wheel_use(self);
+            crate::stylus::sync_pen_use(self);
         }
         // A document that moved between the main window and a floating OS window, or opened, takes
         // the density of the display that shows it.
@@ -1206,12 +1211,16 @@ pub(crate) fn interface_direction(choice: &str, lang: i18n::Lang) -> craft::i18n
 /// over the display's `native_ppp`), Show Tool Tips, the zoom stops (100% at `print` screen points
 /// to an inch, [`crate::state::print_ppi`]) and which drags scrub a value (Scrub Numeric Fields: the
 /// side label only, or nothing) and the decimals of an ink percent (Show CMYK and Gray Percents as Whole Numbers).
-/// Motion follows the system's reduced motion setting.
+/// Motion follows the system's reduced motion setting. With Contrast: System the look of an icon button that is on is
+/// Standard's here: [`VectorcraftApp::frame_input`], which has the window's context, sets the one the system asks for.
 pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print: Option<f64>) -> RootEnv {
     let (theme, mode, accent) = theme::root_theme(prefs);
     let scaling = applied_ui_scaling(prefs.ui_scaling);
-    let contrast = if theme::high_contrast(prefs) { ContrastChoice::High } else { ContrastChoice::Standard };
-    let mut root = RootEnv::new().theme(theme).mode(mode).accent(accent).contrast(contrast).scale(Scale::new(scaling)).tooltips(prefs.show_tool_tips);
+    let contrast = theme::contrast_choice(prefs);
+    let mut root = RootEnv::new().theme(theme).mode(mode).accent(accent).contrast(contrast).tooltips(prefs.show_tool_tips);
+    // Over the window's own scale: in an X11 window under GNOME or Cinnamon that scale carries the desktop's text size,
+    // which stays in the interface.
+    root = root.scale_over_window(Scale::new(scaling));
     // egui's own style, which scroll bars and app-drawn bodies read, follows the interface theme and not the system's.
     root.values.set(EguiStyle::Theme);
     // Painted tool cursors grow with UI Scaling only when Scale Cursor Proportional to UI is on.
@@ -1242,7 +1251,7 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(PushButtonLook::Filled);
     // Every icon button that is on (the current tool, Snap, Guides, a panel toggle) shows production's highlight, the
     // pressed fill (`tool_active`) with no accent edge, or the accent's fill and edge with Contrast: High.
-    root.values.set(theme::active_look(prefs));
+    root.values.set(theme::active_look(prefs, None));
     // A glyph that stands for a word caption ("X", "W") takes a form's colon as production drew it ("X:"); "#" and
     // the colour channel letters stay bare.
     root.values.set(GlyphColon::Form);

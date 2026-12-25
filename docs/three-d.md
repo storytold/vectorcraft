@@ -554,7 +554,7 @@ Existing documents keep their appearance unless a preset is chosen.
 
 ### Lighting widget
 
-On the 3D and Materials panel's Lighting tab, above the list of lights, a sphere shows every light of the
+On the 3D and Materials panel's Lighting tab, below the list of lights, a sphere shows every light of the
 effect where it shines from, as the public
 [3D and Materials panel options](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/3d-materials-panel-options.html)
 page describes for dragging light sources around the object. The sphere is seen from the front: a light's
@@ -567,7 +567,8 @@ is drawn larger, above the others.
   down and is one undo step when it is released.
 - **Move Light to Back** moves the selected light behind the object, and **Move Light to Front** moves it back
   in front, as the page's "Move selected light to the back/front of object" does. It sets the same
-  `lightBehind` (or a list light's `behind`) as the **Light behind the object** checkbox.
+  `lightBehind` (or a list light's `behind`) as the **Light behind the object** checkbox. In the panel the button
+  is on the line of **Add Light** (plus icon) and **Delete Light** (trash icon), above the sphere.
 - Each light takes the keyboard focus. Left and Right turn the focused light around the object by 1°
   (counterclockwise and clockwise), Up and Down raise and lower it by 1°, and Shift makes each step 15°. Each
   press changes only the setting it moves and is one undo step. A
@@ -593,7 +594,7 @@ One to ten directional lights. **Lights** selects the light whose settings and a
 
 | Option | |
 |---|---|
-| Color | Opaque RGB light color, white by default. In the panel and the effect dialog, click **OK** in the Color Picker to apply the light color. |
+| Color | Opaque RGB light color, white by default. The panel shows the swatch beside the list of lights. In the panel and the effect dialog, click **OK** in the Color Picker to apply the light color. |
 | Intensity | 0–100 %, default 80 %: the light's brightness. |
 | Rotation | −180° to 180°: round the object on the page. Our reading: 0° is on the object's right, counterclockwise, as Illustrator's other angles. |
 | Height | 0° to 90°: from beside the object (0°) to straight in front of it (90°). |
