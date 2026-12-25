@@ -1,3 +1,4 @@
+use std::cell::LazyCell;
 use std::collections::HashSet;
 
 use craft_geom::Shape;
@@ -1054,7 +1055,8 @@ fn restore_contrast(n: &mut Node, ids: &[NodeId], mode: ColorMode) {
             Some(g) => redrawn_on_dark(n, g).unwrap_or_else(|| legend_on_dark(n, g)),
             None => HashMap::new(),
         };
-        set_legend_fills(n, &on_dark, mode, |fill, dark| black_or_white(fill) && is_dark(fill) == dark);
+        let converted: LazyCell<Vec<[f32; 3]>> = LazyCell::new(converted_black_and_white);
+        set_legend_fills(n, &on_dark, mode, |fill, dark| is_dark(fill) == dark && black_or_white(fill, &converted));
     }
     let holds = |c: &Node| {
         let mut found = false;
@@ -1074,17 +1076,34 @@ fn restore_contrast(n: &mut Node, ids: &[NodeId], mode: ColorMode) {
 }
 
 /// Whether `fill` is a solid color, linked to a swatch or not, of the black or white a graph draws its legend labels in:
-/// the default black or white of either color mode, however it shows, or a neutral that shows with every channel at most
-/// 0.2 or at least 0.9, since a color conversion can turn a label's black into a dark gray.
-fn black_or_white(fill: &Paint) -> bool {
+/// the default black or white of either color mode, however it shows; a near neutral (channels within 0.04 of each
+/// other) that shows with every channel at most 0.2 or at least 0.9, since a color conversion can turn a label's black
+/// into a dark gray with a slight cast; or a color that shows as one of `converted` ([`converted_black_and_white`]) to
+/// within 0.01 in each channel. A dark red or a pale pink is none of these. The limits are VectorCraft's own values.
+fn black_or_white(fill: &Paint, converted: &LazyCell<Vec<[f32; 3]>>) -> bool {
     fill.color().is_some_and(|c| {
         if [ColorMode::Rgb, ColorMode::Cmyk].into_iter().any(|mode| c == default_black(mode) || c == default_white(mode)) {
             return true;
         }
-        let [r, g, b] = c.to_rgb();
+        let shown = c.to_rgb();
+        let [r, g, b] = shown;
         let (low, high) = (r.min(g).min(b), r.max(g).max(b));
-        high - low <= 0.1 && (high <= 0.2 || low >= 0.9)
+        (high - low <= 0.04 && (high <= 0.2 || low >= 0.9)) || converted.iter().any(|like| like.iter().zip(shown).all(|(x, y)| (x - y).abs() <= 0.01))
     })
+}
+
+/// The default black and white of each color mode converted to the other one with every rendering intent through the
+/// active color settings, as they show. Absolute colorimetric conversion gives white the tint of the paper.
+fn converted_black_and_white() -> Vec<[f32; 3]> {
+    use vectorcraft_color::cms::{self, Intent, Model};
+    let settings = cms::active();
+    let mut shown = vec![];
+    for (from, to) in [(ColorMode::Rgb, Model::Cmyk), (ColorMode::Cmyk, Model::Rgb)] {
+        for color in [default_black(from), default_white(from)] {
+            shown.extend(Intent::ALL.map(|intent| settings.convert(&color, to, intent).to_rgb()));
+        }
+    }
+    shown
 }
 
 /// The legend labels of graph `n`: the type in its Legend group, as [`own_labels`] finds them.

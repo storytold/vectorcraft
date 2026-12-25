@@ -1206,36 +1206,66 @@ fn a_swatch_edit_leaves_legend_labels_with_a_fill_of_their_own() {
     assert_eq!(label(&s, "North").1, red);
 }
 
-/// Characters of a legend label in another color, which the graph does not store, keep it when a swatch edit turns a
-/// wedge of the pie dark. The black characters turn white in that wedge and stay black in the other one.
-#[test]
-fn a_swatch_edit_leaves_colored_characters_of_legend_labels() {
-    let mut s = session();
-    let g = branded_pie(&mut s);
-    let labels = ["North", "South"].map(|name| legend_label(doc(&s).node(g).unwrap(), name).0);
-    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+/// Give the first two characters of each legend label in `labels` the fill `fill`, as a run of their own.
+fn color_first_characters(s: &mut Session, labels: [NodeId; 2], fill: &Paint) {
     s.edit("Color characters", |d, _| {
         for id in labels {
             if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
                 let mut rest = t.runs[0].clone();
                 rest.text = t.runs[0].text.split_off(2);
-                t.runs[0].style.fill = red.clone();
+                t.runs[0].style.fill = fill.clone();
                 t.runs.push(rest);
             }
         }
         Ok(())
     })
     .unwrap();
-    let fills = |s: &Session, id: NodeId| match &doc(s).node(id).unwrap().kind {
-        NodeKind::Text(t) => t.runs.iter().map(|r| r.style.fill.clone()).collect::<Vec<_>>(),
+}
+
+/// The fill of each run of type `id`.
+fn run_fills(s: &Session, id: NodeId) -> Vec<Paint> {
+    match &doc(s).node(id).unwrap().kind {
+        NodeKind::Text(t) => t.runs.iter().map(|r| r.style.fill.clone()).collect(),
         _ => vec![],
-    };
-    let (black, white) = (Paint::solid(Color::BLACK), Paint::solid(Color::WHITE));
+    }
+}
+
+/// Characters of a legend label in another color, a dark red and a pale pink included, which the graph does not store,
+/// keep it when a swatch edit turns a wedge of the pie dark and light again. The black characters turn white in that
+/// wedge and black again, and stay black in the other one.
+#[test]
+fn a_swatch_edit_leaves_colored_characters_of_legend_labels() {
+    for color in [Color::rgb(1.0, 0.0, 0.0), Color::rgb8(0x19, 0, 0), Color::rgb8(0xff, 0xe6, 0xe6)] {
+        let mut s = session();
+        let g = branded_pie(&mut s);
+        let labels = ["North", "South"].map(|name| legend_label(doc(&s).node(g).unwrap(), name).0);
+        let colored = Paint::solid(color);
+        color_first_characters(&mut s, labels, &colored);
+        let (black, white) = (Paint::solid(Color::BLACK), Paint::solid(Color::WHITE));
+        let [north, south] = labels;
+        assert_eq!(run_fills(&s, north), [colored.clone(), black.clone()]);
+        run(&mut s, "swatch.edit", json!({"name": "Brand", "color": "#202020"}));
+        assert_eq!(run_fills(&s, north), [colored.clone(), white], "{color:?}: on the dark wedge");
+        assert_eq!(run_fills(&s, south), [colored.clone(), black.clone()], "{color:?}");
+        run(&mut s, "swatch.edit", json!({"name": "Brand", "color": "#ffff66"}));
+        assert_eq!(run_fills(&s, north), [colored, black], "{color:?}: on the light wedge");
+    }
+}
+
+/// Characters of a legend label in a black with a slight cast, as a color conversion can leave it, turn white when a
+/// swatch edit turns their wedge dark, as the black ones do.
+#[test]
+fn a_swatch_edit_recolors_legend_characters_in_a_black_with_a_slight_cast() {
+    let mut s = session();
+    let g = branded_pie(&mut s);
+    let labels = ["North", "South"].map(|name| legend_label(doc(&s).node(g).unwrap(), name).0);
+    let cast = Paint::solid(Color::rgb8(0x23, 0x1f, 0x20));
+    color_first_characters(&mut s, labels, &cast);
     let [north, south] = labels;
-    assert_eq!(fills(&s, north), [red.clone(), black.clone()]);
     run(&mut s, "swatch.edit", json!({"name": "Brand", "color": "#202020"}));
-    assert_eq!(fills(&s, north), [red.clone(), white]);
-    assert_eq!(fills(&s, south), [red, black]);
+    let fills = run_fills(&s, north);
+    assert!(!fills.is_empty() && fills.iter().all(|f| *f == Paint::solid(Color::WHITE)), "{fills:?}");
+    assert_eq!(run_fills(&s, south), [cast, Paint::solid(Color::BLACK)]);
 }
 
 /// A legend label whose black was linked to a new global swatch, as New Color Group links the selected art's colors,
@@ -1270,6 +1300,29 @@ fn a_swatch_edit_keeps_the_contrast_of_legend_labels_with_a_light_black_ink() {
         assert_eq!(north(&s), Paint::solid(black));
         run(&mut s, "swatch.edit", json!({"name": "Brand", "color": "#202020"}));
         assert_eq!(north(&s), Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)));
+    });
+}
+
+/// Legend labels whose white took the tint of the paper, or whose black became a gray, when Document Color Mode
+/// converted a CMYK document to RGB with absolute colorimetric intent still follow a swatch edit.
+#[test]
+fn a_swatch_edit_keeps_the_contrast_of_legend_labels_converted_with_the_paper_tint() {
+    use vectorcraft_color::cms::{Cms, ColorSettings, FOGRA52_CMYK, with_active};
+    let settings = ColorSettings { cmyk: FOGRA52_CMYK.into(), ..Default::default() };
+    with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || {
+        for (from, to, label) in [("#202020", "#ffff66", Color::BLACK), ("#ffff66", "#202020", Color::WHITE)] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 400, "height": 300, "colorMode": "cmyk"}));
+            let g = branded_pie(&mut s);
+            run(&mut s, "swatch.edit", json!({"name": "Brand", "color": from}));
+            run(&mut s, "file.documentColorMode", json!({"mode": "rgb", "intent": "absolute"}));
+            let north = |s: &Session| legend_label(doc(s).node(g).unwrap(), "North").1;
+            let [r, g, b] = north(&s).color().unwrap().to_rgb();
+            let (low, high) = (r.min(g).min(b), r.max(g).max(b));
+            assert!(high - low > 0.04 || (0.2..0.9).contains(&low), "{from}: neither black nor white by its channels alone: {r} {g} {b}");
+            run(&mut s, "swatch.edit", json!({"name": "Brand", "color": to}));
+            assert_eq!(north(&s), Paint::solid(label), "{from} to {to}");
+        }
     });
 }
 
