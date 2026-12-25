@@ -117,8 +117,8 @@ pub(crate) use load::samples_png;
 pub(crate) use load::source;
 pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};
 pub use load::{
-    Loaded, RasterImage, ReadFile, detect, file_name, load, load_with, open_bytes, open_bytes_with, open_read, open_template, raster_image,
-    read_for_open, read_for_open_asking, texture_image,
+    Loaded, RasterImage, ReadFile, TemplatePrefs, detect, file_name, load, load_with, open_bytes, open_bytes_with, open_read, open_template,
+    raster_image, read_for_open, read_for_open_asking, read_for_template, texture_image,
 };
 pub use load::{losses_summary, lossy_source, overwrite_losses, source_overwrite_losses};
 #[cfg(test)]

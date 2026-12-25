@@ -4047,22 +4047,21 @@ pub fn outer_effects(n: &Node) -> &[Effect] {
 
 /// [`outer_effects`] of `n` as they are drawn around `art`, the art its effects make: with a
 /// Transform effect left out past the budget, the raster effects as `art` carries them
-/// ([`crate::Carry::hide_skipped`]), in the colors of `n`'s own.
+/// ([`crate::Carry::hide_skipped`]), in the colors of `n`'s own and without its Pathfinder effects.
 pub fn drawn_outer_effects<'a>(n: &'a Node, art: &Node) -> Cow<'a, [Effect]> {
     let own = outer_effects(n);
     let moves = |e: &Effect| e.visible && e.id == "distort.transform";
     if !own.iter().any(moves) || crate::has_revolve(n) || crate::has_solid(n) || art.appearance.effects.iter().any(|e| is_geometry(&e.id)) {
         return Cow::Borrowed(own);
     }
-    // The art of one object carries none of its visible Pathfinder effects.
-    let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-    let followed = if container { crate::raster::without_geometry(own, n.id.0) } else { crate::raster::on_art(own, n.id.0) };
-    let carried = &art.appearance.effects;
+    // Pathfinder effects paint nothing around the art, which carries some or none of them.
+    let painting = |effects: Vec<Effect>| effects.into_iter().filter(|e| !crate::is_pathfinder(&e.id)).collect::<Vec<_>>();
+    let followed = painting(crate::raster::without_geometry(own, n.id.0));
+    let mut out = painting(art.appearance.effects.clone());
     let same = |(a, b): (&Effect, &Effect)| a.id == b.id && a.visible == b.visible;
-    if followed.len() != carried.len() || followed == *carried || !followed.iter().zip(carried).all(same) {
+    if followed.len() != out.len() || followed == out || !followed.iter().zip(&out).all(same) {
         return Cow::Borrowed(own);
     }
-    let mut out = carried.clone();
     for (e, was) in out.iter_mut().zip(&followed) {
         let (Some(params), Some(was)) = (e.params.as_object_mut(), was.params.as_object()) else { continue };
         for (key, value) in was.iter().filter(|(key, _)| key.to_ascii_lowercase().contains("color")) {

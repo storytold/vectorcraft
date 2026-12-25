@@ -1830,7 +1830,8 @@ impl<'p> Builder<'p> {
         let spec = match art {
             Some(mut art) => {
                 // A cover the file blends is art, not the Clip option: what is above may blend with it.
-                let keep_bottom = art.first().is_some_and(|n| n.blend != BlendMode::Normal);
+                // So is one that isolates its blending.
+                let keep_bottom = art.first().is_some_and(|n| n.blend != BlendMode::Normal || n.isolate);
                 unblend_bottom(&mut art);
                 let backdrop = luminance(&crate::import_color::backdrop_color(&m.background_color()));
                 let gray = gray_backdrop(m);
@@ -2992,18 +2993,17 @@ fn unwrap_clips(children: &mut Vec<Arc<Node>>, depth: usize) -> Vec<Node> {
 }
 
 /// Gives the bottom object of `art`, the art of a soft mask, and of each group that is at its bottom the
-/// Normal blend mode, and so the only fill or stroke of a path there: they have nothing below them to blend
-/// with, as blending in the art doesn't reach the backdrop of the mask.
+/// Normal blend mode, and so the bottom fill or stroke of a path there ([`isolates_inside`]): they have
+/// nothing below them to blend with, as blending in the art doesn't reach the backdrop of the mask.
 fn unblend_bottom(art: &mut [Arc<Node>]) {
     let Some(bottom) = art.first_mut() else { return };
     let n = Arc::make_mut(bottom);
     n.blend = BlendMode::Normal;
-    if matches!(n.kind, NodeKind::Path { .. })
-        && let [item] = n.appearance.items.as_mut_slice()
-    {
-        match item {
-            AppearanceItem::Fill(f) => f.blend = BlendMode::Normal,
-            AppearanceItem::Stroke(st) => st.blend = BlendMode::Normal,
+    if matches!(n.kind, NodeKind::Path { .. }) {
+        match n.appearance.items.first_mut() {
+            Some(AppearanceItem::Fill(f)) => f.blend = BlendMode::Normal,
+            Some(AppearanceItem::Stroke(st)) => st.blend = BlendMode::Normal,
+            None => {}
         }
     }
     if let NodeKind::Group { children, clip } = &mut n.kind {
@@ -3722,7 +3722,8 @@ mod tests {
             for (left, whole) in [(100, true), (99, false)] {
                 b.below_frames_left = left;
                 let art = vec![square(b, far), square(b, far)];
-                let group = Node::group(b.id(), art);
+                let mut group = Node::group(b.id(), art);
+                group.knockout = Knockout::Off;
                 b.plain_groups.insert(group.id, vec![None; 2]);
                 // Art with no such group in it needs no look.
                 let other = square(b, far);

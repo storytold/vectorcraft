@@ -385,14 +385,34 @@ fn a_background_of_a_soft_mask_with_a_blend_mode_stays_below_the_art_that_blends
             ),
             &format!("/B gs {background} g 0 0 100 100 re f {square} g 40 40 20 20 re f"),
         );
+        // The background again, in an isolated group.
+        let form = stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> \
+                 /Resources << /ExtGState << /B << /BM /{mode:?} >> >> >>"
+            ),
+            &format!("/B gs {background} g 0 0 100 100 re f"),
+        );
+        let apart = stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >> \
+                 /Resources << /ExtGState << /B << /BM /{mode:?} >> >> /XObject << /X {} 0 R >> >>",
+                g + 1
+            ),
+            &format!("/X Do /B gs {square} g 40 40 20 20 re f"),
+        );
         let resources = format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /G {g} 0 R >> >> >>");
-        let d = open(&one_page("/GS0 gs 1 0 0 rg 0 0 100 100 re f", &resources, &[&group]));
-        let (_, m) = the_mask(&d);
-        let [below, above] = m.art.children().expect("the background and the square").as_slice() else { panic!("{case}: {:#?}", m.art) };
-        assert_eq!((below.blend, above.blend), (BlendMode::Normal, mode), "{case}");
-        let drawn = vectorcraft_testkit::raster::render_artboard(&d);
-        for (at, want) in [(10, outside), (50, inside)] {
-            vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+        for (group, isolates) in [(&group, false), (&apart, true)] {
+            let case = format!("{case}, isolated {isolates}");
+            let d = open(&one_page("/GS0 gs 1 0 0 rg 0 0 100 100 re f", &resources, &[group, &form]));
+            let (_, m) = the_mask(&d);
+            let [below, above] = m.art.children().expect("the background and the square").as_slice() else { panic!("{case}: {:#?}", m.art) };
+            assert_eq!((below.blend, below.isolate, above.blend), (BlendMode::Normal, isolates, mode), "{case}");
+            assert_eq!(below.appearance.fill().map(|f| f.blend), Some(BlendMode::Normal), "{case}");
+            let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+            for (at, want) in [(10, outside), (50, inside)] {
+                vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+            }
         }
     }
 }
@@ -545,26 +565,26 @@ fn a_transfer_function_reaches_the_gradients_and_images_of_a_soft_mask() {
 
     // Art with a blend mode at the bottom of the mask has nothing to blend with: a shape, a gradient that
     // ends at x = 80, and each of them in an isolated group.
-    let shape = "/Mul gs 0.5 g 0 0 80 100 re f";
     let bounded = "/Shading << /S << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 80 0] /Extend [false false] /Function << /FunctionType 2 /Domain [0 1] /C0 [0.5] /C1 [0.5] /N 1 >> >> >>";
-    let form = |ops: &str| {
+    let (shape, shade) = ("/Mul gs 0.5 g 0 0 80 100 re f", "/Mul gs /S sh");
+    let form = |content: &str| {
         stream(
             &format!(
                 "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> /Resources << /ExtGState << /Mul << /BM /Multiply >> >> {bounded} >>"
             ),
-            ops,
+            content,
         )
     };
     let resources = format!("{bounded} /XObject << /X {{0}} >>");
-    for (content, grouped) in [(shape, shape), ("/Mul gs /S sh", shape), ("/X Do", "/Mul gs /S sh"), ("/X Do", shape)] {
-        let r = transferred("Luminosity", cube, content, &resources, &[&form(grouped)]);
-        let content = format!("{content} with {grouped} in /X");
+    for (content, inside) in [(shape, shade), (shade, shade), ("/X Do", shade), ("/X Do", shape)] {
+        let r = transferred("Luminosity", cube, content, &resources, &[&form(inside)]);
+        let content = format!("{content}, {inside}");
         assert!(!notes_transfer(&r), "{content}: {:?}", r.warnings);
         let mut read = 0;
         the_mask(&r.document).1.art.walk(&mut |n| {
             assert_eq!(n.blend, BlendMode::Normal, "{content}");
             let Some(f) = n.appearance.fill() else { return };
-            assert_eq!(f.blend, BlendMode::Normal, "{content}");
+            assert_eq!(f.blend, BlendMode::Normal, "{content}: the fill");
             let color = match &f.paint {
                 Paint::Gradient(g) => g.gradient.sample(0.5).0,
                 paint => paint.color().expect("a gradient or a solid fill"),
@@ -818,8 +838,12 @@ fn knockout_groups(d: &Document) -> Vec<usize> {
     all(d).iter().filter(|n| n.knockout == Knockout::On).map(|n| n.children().unwrap().len()).collect()
 }
 
-/// A clipping path that cuts the top corners of the page off.
-const CORNERS_CUT: &str = "-20 0 m 120 0 l 50 140 l h W n";
+/// A clipping path within the page that cuts its top corners off.
+const CORNERS_CUT: &str = "0 0 m 100 0 l 100 40 l 70 100 l 30 100 l 0 40 l h W n";
+
+/// The same corners cut off by a triangle that reaches past the page. Art that does is clipped to the
+/// page's box too.
+const CORNERS_CUT_FROM_OUTSIDE: &str = "-20 0 m 120 0 l 50 140 l h W n";
 
 /// Objects of different opacities or blend modes in a clipping path of a knockout group are elements of
 /// that group, as those drawn with no clip are (ISO 32000-1, 8.5.4 and 11.4.6): each hides the art of the
@@ -831,12 +855,20 @@ fn objects_of_different_opacities_in_a_clip_replace_the_art_of_a_knockout_group_
     let blue = "/H gs 0 0 1 rg 10 40 40 20 re f";
     let green = "/Q gs 0 1 0 rg 30 40 40 20 re f";
     type Colors = Vec<(u32, [u8; 3])>;
-    let cases: [(&str, bool, String, Vec<usize>, Colors); 5] = [
+    let cases: [(&str, bool, String, Vec<usize>, Colors); 6] = [
         (
             "two opacities",
             false,
             format!("q {CORNERS_CUT} {blue} {green} Q"),
             vec![1, 1],
+            vec![(5, red), (20, half_blue), (40, light_green), (60, light_green), (80, red)],
+        ),
+        (
+            // The first clip group is the page's box, round the knockout group.
+            "a clip that reaches past the page",
+            false,
+            format!("q {CORNERS_CUT_FROM_OUTSIDE} {blue} {green} Q"),
+            vec![1, 1, 1],
             vec![(5, red), (20, half_blue), (40, light_green), (60, light_green), (80, red)],
         ),
         (
