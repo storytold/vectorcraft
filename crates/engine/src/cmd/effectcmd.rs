@@ -73,7 +73,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Remove Effect",
             [],
             None,
-            "{index: int (position in the effect list), indices?: [int] (several positions in the same list instead of index, removed in one undo step; every one must exist), item?: appearance item index|null (that fill/stroke's effects; omitted: the active item, else the object's), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} → {ids}",
+            "{index: int (position in the effect list), indices?: [int] (several positions in the same list instead of index, removed in one undo step; every one must exist), item?: appearance item index|null (that fill/stroke's effects; omitted: the active item, else the object's), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} → {ids, skipped?: [ids] (with aligned, when the edit changed an object: the targets it found no matching effect in, each once), warning? (with skipped: how many of the targets were changed)}",
             has_doc,
             remove
         ),
@@ -82,7 +82,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Effect Options",
             [],
             None,
-            "{index: int, params?: {…} (merged into the current parameters; without a type, style or visibility setting, validated 3D values equal to their current values including defaults change nothing and add no undo step), warpStyle?: string (an existing Warp style suffix, e.g. arc or flag; changes only an applied Warp in place; params are checked against the new style), threeDType?: plane|extrude|revolve|inflate (the 3D and Materials panel's object type: changes only an applied 3D effect in place into Rotate, Extrude & Bevel, Revolve or Inflate; the settings the new effect also takes keep their values, rotation angles wrapped into -180..180 outside Revolve, and the others start at its defaults; params then merge into the new effect's; the type the effect already has, with nothing else given, changes nothing and records no undo step), visible?: bool (any other value but null is refused, when a step plays too), item?: appearance item index|null (as effect.remove), itemFallback?: bool (for a captured active row with aligned and named targets: use the same row index when no equal row exists), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal effect or, for ordinary object effects, the same effect ID at the same index if it fits the stacking order; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md), savedBevel?: [[x, y]…] (as effect.apply)} → {ids}",
+            "{index: int, params?: {…} (merged into the current parameters; without a type, style or visibility setting, validated 3D values equal to their current values including defaults change nothing and add no undo step), warpStyle?: string (an existing Warp style suffix, e.g. arc or flag; changes only an applied Warp in place; params are checked against the new style), threeDType?: plane|extrude|revolve|inflate (the 3D and Materials panel's object type: changes only an applied 3D effect in place into Rotate, Extrude & Bevel, Revolve or Inflate; the settings the new effect also takes keep their values, rotation angles wrapped into -180..180 outside Revolve, and the others start at its defaults; params then merge into the new effect's; the type the effect already has, with nothing else given, changes nothing and records no undo step), visible?: bool (any other value but null is refused, when a step plays too), item?: appearance item index|null (as effect.remove), itemFallback?: bool (for a captured active row with aligned and named targets: use the same row index when no equal row exists), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal effect or, for ordinary object effects, the same effect ID at the same index if it fits the stacking order; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md), savedBevel?: [[x, y]…] (as effect.apply)} → {ids, skipped?: [ids] (with aligned, when the edit changed an object: the targets it found no matching effect in, each once), warning? (with skipped: how many of the targets were changed; also when a rendered 3D effect keeps its shaded faces)}",
             has_doc,
             set_params
         ),
@@ -109,7 +109,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Duplicate Effect",
             [],
             None,
-            "{index: int, indices?: [int] (several positions in the same list instead of index; every one must exist), item?: appearance item index|null (as effect.remove), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} insert a copy of each effect right after it, in one undo step → {ids}",
+            "{index: int, indices?: [int] (several positions in the same list instead of index; every one must exist), item?: appearance item index|null (as effect.remove), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} insert a copy of each effect right after it, in one undo step → {ids, skipped?: [ids] (with aligned, when the edit changed an object: the targets it found no matching effect in, each once), warning? (with skipped: how many of the targets were changed)}",
             has_doc,
             duplicate
         ),
@@ -316,10 +316,13 @@ fn effect_reply(ids: &[NodeId], anchor: usize, item: Option<usize>, index: Optio
 type EffectTarget = (NodeId, Option<usize>, usize);
 
 pub(crate) fn effect_targets(s: &Session, p: &Value, item: ItemTarget, index: Option<usize>, cmd: &str) -> Result<Vec<EffectTarget>> {
-    Ok(resolve_effect_targets(s, p, item, index.as_slice(), cmd, None)?
-        .into_iter()
-        .filter_map(|t| Some((t.id, t.item, *t.indices.first()?)))
-        .collect())
+    Ok(effect_targets_and_left_out(s, p, item, index, cmd)?.0)
+}
+
+/// [`effect_targets`], and the targets an aligned edit leaves out ([`LeftOut`]).
+fn effect_targets_and_left_out(s: &Session, p: &Value, item: ItemTarget, index: Option<usize>, cmd: &str) -> Result<(Vec<EffectTarget>, LeftOut)> {
+    let (targets, left_out) = resolve_effect_targets(s, p, item, index.as_slice(), cmd, None)?;
+    Ok((targets.into_iter().filter_map(|t| Some((t.id, t.item, *t.indices.first()?))).collect(), left_out))
 }
 
 struct EffectTargetList {
@@ -328,9 +331,40 @@ struct EffectTargetList {
     indices: Vec<usize>,
 }
 
+/// The targets an aligned effect edit resolved no effect in (no equal row, no matching effect, or a list too long to
+/// match): their ids, each once, and how many different objects the targets are. Empty for an edit that is not
+/// aligned and for an append. A graph design's art given as the reference is not a target.
+#[derive(Default)]
+struct LeftOut {
+    ids: Vec<NodeId>,
+    of: usize,
+}
+
+impl LeftOut {
+    /// Add `skipped` and a `warning` to the reply `out` of an edit that changed `changed` objects and left others out.
+    /// `done` starts the warning, which counts the objects changed among all of them, and the objects that have the
+    /// matching effect and did not change apart from the ones left out; a warning `out` has follows it.
+    fn report(&self, mut out: Value, done: &str, changed: usize) -> Value {
+        if self.ids.is_empty() || changed == 0 {
+            return out;
+        }
+        let partial = match self.of.saturating_sub(changed + self.ids.len()) {
+            0 => format!("{done} {changed} of {} objects: no matching effect was found in the rest", self.of),
+            same => format!("{done} {changed} of {} objects: {same} did not change and no matching effect was found in {}", self.of, self.ids.len()),
+        };
+        out["skipped"] = ids_json(&self.ids);
+        out["warning"] = json!(match out["warning"].as_str() {
+            Some(other) => format!("{partial}; {other}"),
+            None => partial,
+        });
+        out
+    }
+}
+
 /// Resolve each object's row and its effect alignment once. An empty request resolves the list
 /// for appending. An explicit aligned row must match, while an active row may use the same index.
-/// A multi-index edit passes the error to use if any index has no target.
+/// A multi-index edit passes the error to use if any index has no target. Also returns the
+/// targets an aligned edit resolved nothing in ([`LeftOut`]).
 fn resolve_effect_targets(
     s: &Session,
     p: &Value,
@@ -338,7 +372,7 @@ fn resolve_effect_targets(
     indices: &[usize],
     cmd: &str,
     missing: Option<&str>,
-) -> Result<Vec<EffectTargetList>> {
+) -> Result<(Vec<EffectTargetList>, LeftOut)> {
     let mut roots = edit_targets(s, p, cmd)?;
     if missing.is_some() {
         let mut seen = HashSet::new();
@@ -388,9 +422,16 @@ fn resolve_effect_targets(
     if cmd == "effect.lightingPreset" && out.len() != roots.len() {
         return Err(bad(cmd, "every target needs a matching 3D effect"));
     }
+    let mut left_out = LeftOut::default();
+    if aligned && !append {
+        let resolved: HashSet<NodeId> = out.iter().map(|(_, target)| target.id).collect();
+        let mut seen = HashSet::new();
+        left_out.ids = roots.iter().copied().filter(|id| !resolved.contains(id) && seen.insert(*id)).collect();
+        left_out.of = resolved.len() + left_out.ids.len();
+    }
     // Preserve reply order: first by the requested effect each object matches, then by root order.
     out.sort_by_key(|(first, _)| *first);
-    Ok(out.into_iter().map(|(_, target)| target).collect())
+    Ok((out.into_iter().map(|(_, target)| target).collect(), left_out))
 }
 
 #[cfg(test)]
@@ -490,8 +531,8 @@ fn edit_effects_on(
 
 /// [`edit_effects`] for several effects of one list (`indices`): `f` gets each target's list and
 /// the positions of `indices` there, ascending; with `aligned`, a position a target doesn't share
-/// is left out of it, and a target sharing none of them is left out. A position no target has is
-/// an error with `none`, and nothing changes.
+/// is left out of it, and a target sharing none of them is left out ([`LeftOut`], returned with the
+/// changed ids). A position no target has is an error with `none`, and nothing changes.
 #[allow(clippy::too_many_arguments)]
 fn edit_effects_at(
     s: &mut Session,
@@ -502,7 +543,7 @@ fn edit_effects_at(
     none: &str,
     indices: &[usize],
     mut f: impl FnMut(&mut Vec<Effect>, &[usize]) -> bool,
-) -> Result<Vec<NodeId>> {
+) -> Result<(Vec<NodeId>, LeftOut)> {
     // With a graph design's art given first, the indices are effects of its list: one it doesn't have names no effect,
     // and the edit is refused as a whole, as it is in a list that lacks one of them.
     let roots = appearance_targets(s, p)?;
@@ -518,8 +559,8 @@ fn edit_effects_at(
             return Err(EngineError::Other(none.into()));
         }
     }
-    let targets = resolve_effect_targets(s, p, item, indices, cmd, Some(none))?;
-    s.edit(label, |d, _| {
+    let (targets, left_out) = resolve_effect_targets(s, p, item, indices, cmd, Some(none))?;
+    let done = s.edit(label, |d, _| {
         let mut done = vec![];
         for target in &targets {
             let Some(n) = d.node_mut(target.id) else { continue };
@@ -532,7 +573,8 @@ fn edit_effects_at(
             return Err(EngineError::Other(none.into()));
         }
         Ok(done)
-    })
+    })?;
+    Ok((done, left_out))
 }
 
 fn check_revolve_count(n: &Node, cmd: &str) -> Result<()> {
@@ -761,7 +803,7 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let (idx, none) = effect_indices(p, C)?;
     let item = item_target(s, p, C)?;
     let label = if idx.len() == 1 { "Remove Effect" } else { "Remove Effects" };
-    let ids = edit_effects_at(s, p, item, C, label, &none, &idx, |fx, idx| {
+    let (ids, left_out) = edit_effects_at(s, p, item, C, label, &none, &idx, |fx, idx| {
         // Every effect must exist; from the top down, so the lower positions stay valid.
         if idx.iter().any(|i| *i >= fx.len()) {
             return false;
@@ -771,7 +813,7 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
         }
         true
     })?;
-    Ok(json!({ "ids": ids_json(&ids) }))
+    Ok(left_out.report(json!({ "ids": ids_json(&ids) }), "Removed effects from", ids.len()))
 }
 
 /// `effect.duplicate`: copies effect `index`, or each of `indices`, right after its original, in one undo step.
@@ -780,7 +822,7 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let (idx, none) = effect_indices(p, C)?;
     let item = item_target(s, p, C)?;
     let label = if idx.len() == 1 { "Duplicate Effect" } else { "Duplicate Effects" };
-    let ids = edit_effects_at(s, p, item, C, label, &none, &idx, |fx, idx| {
+    let (ids, left_out) = edit_effects_at(s, p, item, C, label, &none, &idx, |fx, idx| {
         if idx.iter().any(|i| *i >= fx.len()) {
             return false;
         }
@@ -792,7 +834,7 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         }
         true
     })?;
-    Ok(json!({ "ids": ids_json(&ids) }))
+    Ok(left_out.report(json!({ "ids": ids_json(&ids) }), "Duplicated effects in", ids.len()))
 }
 
 impl Session {
@@ -975,13 +1017,35 @@ fn lighting_preset(s: &mut Session, p: &Value) -> Result<Value> {
 /// `effect.setParams`: merges `params` into the effect at `index` of the targets' active item, and
 /// sets its Warp style (`warpStyle`), its 3D type (`threeDType`) or visibility (`visible`), as one
 /// undo step. They are checked as `effect.apply` checks them, and a visible 3D effect must still
-/// fit; a hidden one has its given values checked. → `{ids}`.
+/// fit; a hidden one has its given values checked. → `{ids}`, with `skipped` and a `warning` when an
+/// aligned edit changed an object and left others out.
 pub(crate) fn set_params(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "effect.setParams";
     let index = index_param(p, "index", C)?;
     let item = item_target(s, p, C)?;
-    let targets = effect_targets(s, p, item, Some(index), C)?;
-    set_params_on(s, p, index, &targets)
+    let (targets, left_out) = effect_targets_and_left_out(s, p, item, Some(index), C)?;
+    if left_out.ids.is_empty() {
+        return set_params_on(s, p, index, &targets);
+    }
+    // The reply's `ids` hold every object the effect was found in, also one that stores it as asked already. The
+    // warning counts the objects whose stored effect the edit changed (its ID, parameters or visibility), whatever the
+    // edit set. The comparison is of what is stored: a value the effect only drew with (a default it did not store) or
+    // held in another number form (5.0 for 5) is written to it, and that object counts as changed. A call
+    // `set_params_on` finds to be no edit (only `params` every effect has already, compared by value and with defaults,
+    // where all take Pathfinder Options or all are 3D, or only the 3D type every effect already is) writes nothing, so
+    // it changes no object and answers `{ids: []}`.
+    let before = target_effects(s, &targets)?;
+    let out = set_params_on(s, p, index, &targets)?;
+    let d = &s.doc()?.doc;
+    let stored = |&(id, at, index): &EffectTarget| d.node(id)?.appearance.effects_at(at)?.get(index);
+    let changed: HashSet<NodeId> = targets.iter().zip(&before).filter(|(target, before)| before.as_ref() != stored(target)).map(|t| t.0.0).collect();
+    Ok(left_out.report(out, "Edited the effect in", changed.len()))
+}
+
+/// A copy of the effect each target resolved, None for a target without one there.
+fn target_effects(s: &Session, targets: &[EffectTarget]) -> Result<Vec<Option<Effect>>> {
+    let d = &s.doc()?.doc;
+    Ok(targets.iter().map(|&(id, at, index)| d.node(id)?.appearance.effects_at(at)?.get(index).cloned()).collect())
 }
 
 fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarget]) -> Result<Value> {

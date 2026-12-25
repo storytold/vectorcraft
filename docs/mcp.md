@@ -2450,6 +2450,23 @@ Explicit aligned rows apply only to matching rows on other targets.
 An aligned effect index selects the effect directly on the reference and matches it in stacking order in each
 other target's resolved effect list. An omitted item can use the active row and fall back to the same row index,
 but an aligned effect edit skips a target whose row is missing or whose list lacks the matching effect.
+When an aligned `effect.setParams`, `effect.remove` or `effect.duplicate` changes an object and skips other targets,
+its answer also has `skipped`, the ids of the skipped targets, each once however often it was given or reached, and a
+`warning` that counts the objects whose stored effect it changed among all of them. An `effect.setParams` target
+whose matching effect is stored as asked already is in `ids` (not in the no-edit calls below) and is neither counted
+as changed nor skipped; the warning then also says how many such targets there are and how many were skipped. The
+comparison is of the stored effect: a
+value equal to one the effect only draws with (a default it does not store) or stores in another number form (5.0 for
+5) is written to it, and that target counts as changed. Some `effect.setParams` calls are no edit: when
+every matching effect takes Pathfinder Options (the Pathfinder effects but Trap), or every one is a 3D effect, a valid
+call that gives `params` they already have and nothing else, numbers compared by value and their defaults counted (a
+Soft Mix `mixingRate` of 50 over a stored 50.0), writes nothing and answers `{"ids": []}`, without `skipped`. So does one
+that gives the `threeDType` every one already is and nothing else. The warning `effect.setParams` gives for a rendered 3D
+effect is apart from the partial-edit warning: a call that changes no object still has it, and where both apply it
+follows the partial-edit warning after `; `. A graph design's art is not a target and is not listed, given
+as the reference or elsewhere in `ids`, and neither is an id inside another given one. A call that skips no target,
+changes no object or has no `aligned: true` answers without `skipped`. An aligned `effect.apply` does not list the
+targets it skips.
 For object-level parameter edits, a target can also use the same index when it holds the same effect ID
 and that position fits between the exact matches. Edits with `itemFallback: true` use the dialog rule below.
 Graph design references require equal effects.
@@ -10827,8 +10844,9 @@ matching effect can also be the effect with the same ID
 at the original index if that position fits between exact matches. The fallback only picks the row: a target whose
 row has neither an equal effect nor that same-ID effect is left out. With `aligned: true`, `effect.lightingPreset`
 returns an error without changing any target if any target lacks a matching 3D effect. Other aligned row edits outside
-a captured dialog skip targets whose lists lack a matching effect. With `aligned: false`, `effect.setParams` uses the
-requested index on each target without matching effects.
+a captured dialog skip targets whose lists lack a matching effect. Aligned `effect.setParams`, `effect.remove` and
+`effect.duplicate` list the targets they skip in `skipped`, each once, with a `warning`, when they change another
+object. With `aligned: false`, `effect.setParams` uses the requested index on each target without matching effects.
 Dialogs with Map Art require a
 selected object to supply surfaces. The Transform dialog previews valid
 numbers as they are typed, including Copies, distances with units, and rotation. With Preview off, changes apply
