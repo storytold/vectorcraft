@@ -156,28 +156,6 @@ impl Slide {
     }
 }
 
-/// The Sobel gradient's length over a `w` × `h` plane of values (zero beyond its edges): 8 × the
-/// slope per pixel on a ramp, 4 × the step at a sharp edge. Empty when the sizes don't match.
-pub(super) fn sobel(v: &[f32], w: usize, h: usize) -> Vec<f32> {
-    if w == 0 || w.checked_mul(h) != Some(v.len()) {
-        return Vec::new();
-    }
-    let at = |x: usize, dx: isize, y: usize, dy: isize| -> f32 {
-        match (x.checked_add_signed(dx), y.checked_add_signed(dy)) {
-            (Some(x), Some(y)) if x < w && y < h => v.get(y * w + x).copied().unwrap_or(0.0),
-            _ => 0.0,
-        }
-    };
-    (0..v.len())
-        .map(|i| {
-            let (x, y) = (i % w, i / w);
-            let gx = at(x, 1, y, -1) - at(x, -1, y, -1) + 2.0 * (at(x, 1, y, 0) - at(x, -1, y, 0)) + at(x, 1, y, 1) - at(x, -1, y, 1);
-            let gy = at(x, -1, y, 1) - at(x, -1, y, -1) + 2.0 * (at(x, 0, y, 1) - at(x, 0, y, -1)) + at(x, 1, y, 1) - at(x, 1, y, -1);
-            gx.hypot(gy)
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

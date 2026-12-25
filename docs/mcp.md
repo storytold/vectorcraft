@@ -2560,8 +2560,7 @@ name). A replacement colour, gradient or pattern given as
 swatch's own kind unless `anyKind: true` is given, which goes with `paint` and without `mode`, `global` and `spot`: a
 gradient or pattern (refused for a swatch in a color group), `{swatch, tint?}` of another global or spot color (a tint
 swatch linked to it, also at 100%), or any paint for a tint swatch then replaces the swatch's paint, the swatch is
-neither global nor spot, and art linked to it keeps its color or gradient, unlinked. A contour gradient needs the
-`showContourGradient` preference on, unless the swatch holds a contour gradient already;
+neither global nor spot, and art linked to it keeps its color or gradient, unlinked;
 `swatch.delete {names, unlink?}` deletes
 swatches and colour groups in one undo step (art using a deleted global or gradient swatch keeps its colour or gradient, unlinked).
 `swatch.new {color?, mode?, spot?, global?, group?, paint?}` saves a colour (into a colour group with `group`), gradient

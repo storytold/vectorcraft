@@ -269,17 +269,16 @@ fn assigning_a_type_keeps_the_stops_and_their_objects() {
 fn the_stops_of_a_contour_gradient_change_while_the_preferences_do_not_offer_the_kind() {
     let (mut s, _) = doc();
     let contour = json!({"kind": "contour", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]});
-    s.execute("prefs.set", &json!({"key": "showContourGradient", "value": true})).unwrap();
+    assert!(!s.prefs.show_contour_gradient, "the preference is off by default");
     s.execute("swatch.new", &json!({"name": "Rim", "gradient": contour})).unwrap();
-    s.execute("prefs.set", &json!({"key": "showContourGradient", "value": false})).unwrap();
     let out = log(&mut s, "var t = app.activeDocument.gradients.getByName('Rim').gradientStops; t[0].opacity = 50; vc.log(t[0].opacity);");
     assert_eq!(out, vec![json!(50)]);
     let g = ramp(&s, "Rim");
     assert_eq!((g.kind, g.stops[0].opacity), (vectorcraft_color::GradientKind::Contour, 0.5));
-    // A swatch of another kind still takes none.
+    // A swatch of another kind of gradient takes one too.
     dawn(&mut s);
-    let e = s.execute("swatch.edit", &json!({"name": "Dawn", "paint": {"gradient": contour}})).unwrap_err().to_string();
-    assert!(e.contains("Show Contour Gradient Type"), "{e}");
+    s.execute("swatch.edit", &json!({"name": "Dawn", "paint": {"gradient": contour}})).unwrap();
+    assert_eq!(ramp(&s, "Dawn").kind, vectorcraft_color::GradientKind::Contour);
 }
 
 #[test]

@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Swatch Options",
             ["Window", "Swatches"],
             None,
-            "{name, newName?, color? (e.g. {l, a, b} for a Lab colour; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill; the swatch's own color and a color given with mode keep their model; `paint` may hold its own, which goes before this one), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour), global?, spot? (spot colours are always global), paint?: paint.setFill params ({color}, {gradient} or {swatch}) or {pattern: name} replacing the swatch's colour (instead of `color`: `paint` next to color, colors, swatch, tint, gradient, pattern or none is an error, as in swatch.new); gradient or pattern with one of the same kind (stored as swatch.new stores it: a gradient keeps its aspect with or without start/end and holds no swatch link; a stop may give sourceStop, a zero-based index into the original ramp, to preserve the display color of an exact copied mixed-ink stop; a pattern is untransformed; a contour gradient needs showContourGradient on in General preferences unless the swatch holds one), anyKind?: bool (with `paint`, and without mode, global and spot: the paint may be of another kind than the swatch's. A gradient or pattern, which a swatch in a color group refuses, and `{swatch, tint?}` of another global or spot color, which makes a tint swatch linked to it also at 100%, replace the swatch's paint, and so does any paint given to a tint swatch; the swatch is then neither global nor spot, and art linked to it keeps its color or gradient, unlinked)} edit a swatch in any colour group, as one undo step (none when nothing changes). Fills, strokes, text, gradient stops and tint swatches linked to a global swatch take its new colour (at their own tint) and name; turning Global off unlinks them (they keep their colour). Paints given a gradient swatch's gradient follow its new name and keep their gradient. A new name must be unused by other image plates and active links. Renaming an embedded image plate also requires a non-process name and pixels owned by the embedded image. Placing the source TIFF again uses its original plate names. A fold line role the swatch carries (addon.packaging.roles) stays with it under its new name, and moves to a new swatch name when Global is turned off. Colour, mode and spot apply to solid colours only; without `anyKind`, a tint swatch only takes a new name (edit its base) → {name, relinked: paints changed}",
+            "{name, newName?, color? (e.g. {l, a, b} for a Lab colour; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill; the swatch's own color and a color given with mode keep their model; `paint` may hold its own, which goes before this one), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour), global?, spot? (spot colours are always global), paint?: paint.setFill params ({color}, {gradient} or {swatch}) or {pattern: name} replacing the swatch's colour (instead of `color`: `paint` next to color, colors, swatch, tint, gradient, pattern or none is an error, as in swatch.new); gradient or pattern with one of the same kind (stored as swatch.new stores it: a gradient keeps its aspect with or without start/end and holds no swatch link; a stop may give sourceStop, a zero-based index into the original ramp, to preserve the display color of an exact copied mixed-ink stop; a pattern is untransformed), anyKind?: bool (with `paint`, and without mode, global and spot: the paint may be of another kind than the swatch's. A gradient or pattern, which a swatch in a color group refuses, and `{swatch, tint?}` of another global or spot color, which makes a tint swatch linked to it also at 100%, replace the swatch's paint, and so does any paint given to a tint swatch; the swatch is then neither global nor spot, and art linked to it keeps its color or gradient, unlinked)} edit a swatch in any colour group, as one undo step (none when nothing changes). Fills, strokes, text, gradient stops and tint swatches linked to a global swatch take its new colour (at their own tint) and name; turning Global off unlinks them (they keep their colour). Paints given a gradient swatch's gradient follow its new name and keep their gradient. A new name must be unused by other image plates and active links. Renaming an embedded image plate also requires a non-process name and pixels owned by the embedded image. Placing the source TIFF again uses its original plate names. A fold line role the swatch carries (addon.packaging.roles) stays with it under its new name, and moves to a new swatch name when Global is turned off. Colour, mode and spot apply to solid colours only; without `anyKind`, a tint swatch only takes a new name (edit its base) → {name, relinked: paints changed}",
             has_doc,
             swatch_edit
         ),
@@ -180,7 +180,7 @@ fn swatch_new(s: &mut Session, p: &Value) -> Result<Value> {
             cs
         }
         None => {
-            let paint = match swatch_paint(s, p, source, None, C)? {
+            let paint = match swatch_paint(s, p, source, C)? {
                 Some(paint) => paint,
                 None if nested.is_some() => return Err(bad(C, "`paint` must give a color, swatch, gradient or pattern")),
                 None => s.paint.fill.clone(),
@@ -266,10 +266,8 @@ fn check_paint_alone(p: &Value, cmd: &str) -> Result<()> {
 /// The paint that `source` gives a swatch: the params `p` of `swatch.new` or `swatch.edit`, or
 /// their `paint`. It takes the paint params of `paint.setFill`, and `pattern`, a pattern by name.
 /// A color keeps its model with `keepModel` (the one in `source` goes before the one in `p`), and
-/// with a `mode` in `p`, which converts it later. `now` is the paint of the swatch an edit changes:
-/// one that is a contour gradient takes another also while the preferences do not offer that kind.
-/// `None` when `source` gives no paint.
-fn swatch_paint(s: &Session, p: &Value, source: &Value, now: Option<&Paint>, cmd: &str) -> Result<Option<Paint>> {
+/// with a `mode` in `p`, which converts it later. `None` when `source` gives no paint.
+fn swatch_paint(s: &Session, p: &Value, source: &Value, cmd: &str) -> Result<Option<Paint>> {
     // Checked here too: a `pattern` is used without reading them.
     check_switches(source, &["none"], cmd)?;
     super::paint::swatch_name(source, cmd)?;
@@ -283,9 +281,7 @@ fn swatch_paint(s: &Session, p: &Value, source: &Value, now: Option<&Paint>, cmd
         };
     }
     let keeps = str_param(p, "mode").is_some() || bool_or(source, "keepModel", bool_or(p, "keepModel", false));
-    let contour = matches!(now, Some(Paint::Gradient(g)) if g.gradient.kind == vectorcraft_color::GradientKind::Contour);
-    let parse = if contour { super::paint::paint_of_any_kind } else { paint_from };
-    if keeps { parse(s, &keeping_model(source)) } else { parse(s, source) }
+    if keeps { paint_from(s, &keeping_model(source)) } else { paint_from(s, source) }
 }
 
 /// A gradient or pattern `paint`, parsed from the paint params `p`, as a new or edited swatch
@@ -1172,7 +1168,7 @@ fn preserve_mixed_stop_colors(doc: &Document, new: &mut Gradient, old: &Gradient
 /// swatch, or any paint for a tint swatch. `None` when `paint` is of the swatch's own kind.
 fn other_kind(s: &Session, p: &Value, sw: &Swatch, cmd: &str) -> Result<Option<Paint>> {
     let Some(source) = p.get("paint").filter(|v| !v.is_null()) else { return Ok(None) };
-    let paint = swatch_paint(s, p, source, Some(&sw.paint), cmd)?
+    let paint = swatch_paint(s, p, source, cmd)?
         .filter(|paint| !paint.is_none())
         .ok_or_else(|| bad(cmd, "`paint` must give a color, swatch, gradient or pattern"))?;
     match (&paint, &sw.paint) {
@@ -1224,7 +1220,7 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let replaced = if any_kind { other_kind(s, p, &sw, C)? } else { None };
     // A replacement paint of the swatch's kind (a dropped colour or edited gradient).
     let paint = match p.get("paint").filter(|v| !v.is_null() && replaced.is_none()) {
-        Some(v) => match (swatch_paint(s, p, v, Some(&sw.paint), C)?, &sw.paint) {
+        Some(v) => match (swatch_paint(s, p, v, C)?, &sw.paint) {
             (Some(Paint::Solid { color, .. }), Paint::Solid { .. }) => {
                 // The swatch's own color keeps its model, as it does in `color` below.
                 let own = solid.filter(|own| !super::paint::names_swatch(v) && v.get("color").and_then(color_value) == Some(*own));
