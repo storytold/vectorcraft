@@ -30,7 +30,9 @@ fn on_white(p: &[u8]) -> [f64; 3] {
 #[test]
 #[ignore = "local samples: set AFFINITY_SAMPLES to a folder of Affinity documents"]
 fn local_affinity_documents_render_like_their_thumbnails() {
+    // test-lint: allow env-gate-unset report started by hand; the variable names a folder of local samples
     let root = PathBuf::from(std::env::var_os("AFFINITY_SAMPLES").expect("AFFINITY_SAMPLES names the folder of documents to check"));
+    // test-lint: allow env-gate-unset report started by hand; the variable names the folder it writes to
     let out = std::env::var_os("AFFINITY_SAMPLES_OUT").map(PathBuf::from);
     let mut paths = Vec::new();
     files(&root, &mut paths);

@@ -58,6 +58,81 @@ token never crosses the wire, or `auth {token}`. Every request on it runs inside
 Preferences › AI Integrations, as with `--automation-read-root` and `--automation-write-root`, and
 `prefs.agents` refuses to change them from there. See [Agents in the open window](mcp.md#agents-in-the-open-window).
 
+## AppleScript
+
+On macOS, AppleScript and other programs that send Apple events control the open window with these commands:
+
+| Command | What it does |
+|---|---|
+| `open artwork` *file* | Opens a file, or a list of files, and gives the document or documents. |
+| `save` *document* `in` *file* | Saves the document. With `in`, that file becomes the document's file. A document that was never saved needs `in`. |
+| `close` *document* `saving` `yes`, `no` or `ask`, `saving in` *file* | Closes the document. With unsaved changes it needs `saving yes`, `saving no` or `saving in`. |
+| `export` *document* `to` *file* `as` *format* | Writes a copy in the format of the file's extension, or in the one `as` names, such as `"pdf"`. |
+| `do script` *text or file* | Runs a JavaScript script as `script.run` does, waits until it ends, and gives the lines it wrote to the Script Console. |
+| `count`, `exists`, `get` | Work on documents, on the application's `name` and `version`, and on a document's `name`, `id`, `modified` and `file`. |
+
+```applescript
+tell application "VectorCraft"
+	set art to open artwork POSIX file "/Users/me/Documents/ArtCraft/Agents/VectorCraft/logo.svg"
+	export art to POSIX file "/Users/me/Documents/ArtCraft/Agents/VectorCraft/logo.pdf"
+	close art saving no
+end tell
+```
+
+`document 1` is the document that is in front when the command starts, and the others follow in the order of their tabs.
+A document can also be named by its name or its `id`, which stays the same while the document is open, and
+`every document` names them all. Filters (`whose`) and ranges are not supported. `make` and `set` are not supported
+either. A command that brings another document to the front puts the previous one back when it ends, except
+`open artwork`.
+
+AppleScript's own `open` is not one of these commands. It opens a file as the Finder does, without the rules below, and
+gives no document.
+
+These commands follow the rules of the control channel. They work only while **Let AI agents use this window** and
+**Allow Agent Control** are on in Preferences › AI Integrations, or while the app runs with `--control`, and otherwise
+fail with error -10004. With the suite's `AI-MCP` flag, Preferences does not show those two switches, and the ArtCraft
+Launcher's *Settings › AI agents* switch lets the commands in instead ([Agents in the open window](#agents-in-the-open-window)).
+Allow Agent Control saved as off still refuses them then. The commands read and write only inside the automation folders ([Confining file access](#confining-file-access)).
+With `--control` and no automation folders they are not confined, as other control requests are not. A document's `file`
+is `missing value` when the document was never saved or its file is outside the read folders. A command that arrives
+while the app starts waits up to a minute for the control channel, the plug-ins and the startup scripts. `count`,
+`exists` and `get` do not wait for the startup scripts. Commands run in the order they arrive, so one behind a command
+that waits also waits. A started `do script` does not hold back the commands behind it. A command that has not started a minute after VectorCraft received it fails and does not run.
+
+Except for the dialogs of a script, a command does not wait for an answer in a dialog:
+
+- `open artwork` uses the import choices saved in Preferences, such as how a PDF's text comes in, the default for every
+  other import option, and the choice Color Settings makes about a color profile. It does not ask about missing fonts or
+  linked files.
+- `save`, `close` and `export` fail with an error where the menu command would ask. That is the case when another program
+  changed the file, when opening the file left something out that a save would lose, and when files written beside the
+  named one would replace others.
+- While a dialog is open, a drag goes on or a script runs, a command that opens, writes, closes or changes to a document fails.
+- `do script` waits while its script shows an `alert`, a `confirm` or another dialog, until a person answers it in the window.
+
+`save` applies an edit waiting in the SVG Source panel first, as the window's Save does. When that edit cannot be applied, `save`
+writes the drawing without it and gives no error, and the document's `modified` stays true.
+
+`save`, `export` and a `close` that saves first wait for every file VectorCraft is writing. Any other `close` waits only
+while a file of its own document is being written or is queued behind other files, and fails when that file cannot be
+written yet.
+
+A command on several documents or files stops at the first one that fails. The ones before it stay opened, written or closed.
+`open artwork` checks its whole list first. When an item is not a file or a full path, it opens nothing.
+
+The Script Console keeps the last 2,048 lines of up to 4,096 bytes each, and at most 1 MiB. `do script` fails when the
+script wrote more than that. The script has run to its end by then.
+
+AppleScript reads the names of these commands from the dictionary `VectorCraft.sdef`
+(`crates/ui-egui/src/apple_events/`), which `VectorCraft.app` holds in `Contents/Resources`. Its `Info.plist` names the file in
+[`OSAScriptingDefinition`](https://developer.apple.com/documentation/bundleresources/information-property-list/osascriptingdefinition)
+and sets
+[`NSAppleScriptEnabled`](https://developer.apple.com/documentation/bundleresources/information-property-list/nsapplescriptenabled)
+to true. VectorCraft Nightly has no dictionary and refuses these commands, as it has no control channel. macOS asks the
+person to allow the program that sends the events, the first time it controls VectorCraft. A sender with the hardened runtime needs the
+[Apple events entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.automation.apple-events)
+and an [`NSAppleEventsUsageDescription`](https://developer.apple.com/documentation/bundleresources/information-property-list/nsappleeventsusagedescription).
+
 ## Synthetic input budgets
 
 `ui.drag` accepts at most **256** `steps`; `ui.click` and `ui.drag` accept at most **16** `count`.
@@ -104,8 +179,19 @@ or the relative path `./-folder`.
 
 What is confined: the requests themselves, the frames that carry input they inject (`ui.click`, `ui.key`,
 `ui.text`…, so a menu item an agent clicks is confined too), the background saves and exports they start,
-and window captures. The person at the keyboard is not: files opened from the command line, Finder or a
-file dialog, and everything done with the mouse and keyboard, work as usual. The preferences that move
+window captures, and what a dialog does once a request answers it (`ui.dialog.confirm`, or `ui.dialog.set` with
+`action: "confirm"`): Package, Batch, an answer to Save Changes and the documents it goes on to, a question the
+person's own command asked, and the rest of a running script whose dialog a request answered. A file the script has
+open outside the write roots by then is written with what the script gave it before the answer, and takes no more
+writes; text it had read from a file outside the read roots can no longer be read from that file's object. When the
+person answers Save Changes with Save and Apply to All and a request answers what one of those saves asks, or a request
+or a script it runs saves that document itself, the documents after it are confined too. A confirm can reply with
+success before the work it starts is refused, for example the save after an answer to Save Changes: the refusal then
+shows in the status bar (`ui.inspect` → `ui.status`) or in a message dialog (`ui.inspect` → `dialogs`), so check both
+after such a confirm. The person at the keyboard is not confined: files opened from the command line, Finder or a file dialog, and everything done with the
+mouse and keyboard, work as usual, except that a dialog the person answers in the same frame as a `ui.dialog.*` request
+that was not refused, in the first frame drawn after one that a hidden window took, or while the app still carries out
+a request's OK, is confined as the request is. The preferences that move
 folders the app reads or writes on its own (Additional Fonts Folder, Additional Plug-ins Folder, Data
 Recovery's folder, the Templates folder) can only be pointed inside the roots by automation. An Additional
 Fonts Folder or Additional Plug-ins Folder that automation chose under roots stays confined after a restart: the app
@@ -140,7 +226,7 @@ No matches return an empty array. The result retains catalogue order.
 | `ui.click` / `ui.drag` | `{x, y, button?, count?, shift?, alt?, ctrl?, cmd?}` / `{x, y, toX, toY, steps?, count?, button?, shift?, alt?, ctrl?, cmd?}` | egui pointer input; see synthetic input budgets above |
 | `ui.wheel` | `{x, y, dy?, dx?, unit?: "line"\|"point", shift?, alt?, cmd?}` | a mouse wheel turn over screen point (x, y): `dy` notches up (+) or down, `dx` sideways. Over the canvas the wheel scrolls, Cmd-wheel (Ctrl on Windows and Linux) scrolls sideways and Alt-wheel (Option on the Mac) zooms about the pointer (with the `ctrlWheelScrollsSideways` preference off, Cmd-wheel zooms too); with the `zoomWithMouseWheel` preference the wheel and Alt-wheel zoom about the pointer, Shift-wheel scrolls up and down and Cmd-wheel (Ctrl on Windows and Linux) sideways. Over a focused numeric field (click it first) each notch steps its value as Up/Down do (Shift: ten, Cmd/Ctrl: a tenth) and the panel stays put; over anything else in a panel the wheel scrolls it. Over the canvas, the wheel preferences in `docs/mcp.md` change what these keys do |
 | `ui.set` | `{brightness?, panel?, rulers?, outline?, grid?, smartGuides?, boundingBox?, controlBar?, imageTracePreview?}` | `outline`: View › Outline for the active document only (each document has its own, a document opens in Preview, and `ui.inspect` shows it as `view.outline`; an error without a document). `imageTracePreview`: the Image Trace panel's Preview (`ui.inspect` shows it as `ui.image_trace_preview`) |
-| `ui.dialog.set` / `.confirm` / `.cancel` | `{field, value, action?}` or `{fields: [{field, value}…], action?}` | fill and submit the open dialog. `ui.dialog.set` takes the fields the dialog has (`ui.inspect`) other than its `__` fields, the `__` fields that are controls of the dialog (such as `__constrain` in Transform Each and the shape dialogs, and `__search` and `__category` in Preferences), `choice` on a dialog whose OK can give more than one answer (such as Delete in Width Point Edit), `discard`, `download` and `stopDownload` in Missing Fonts, `preview` on one with a live preview, the fields that the dialog reads but adds only when a control changes (such as `searchFolder`, or `copy` in the Transform dialogs), and the fields it passes to the command it runs: every parameter of the `command` dialog's command (`ui.paramDialog`), and the `textureImage` that Load Texture… sets in the Glass, Texturizer and Rough Pastels effects; any other field is an error (in most dialogs "unknown field `<field>`"), and the dialog stays as it was. In Preferences, `ui.dialog.set` refuses `true` and `"true"` for `invertTextSelection` when the window cannot invert colors and still accepts `false` and `"false"`. A question that asks before a command runs (a `confirm` or `replaceFiles` dialog) lists only `choice`; the command and its parameters are not fields. `fields` sets the list (at most 256 items) in order (a missing `value` is `null`) and checks every item first: when one is refused, the call is an error and no field changes. `action: "confirm"` or `"cancel"` on `ui.dialog.set` then confirms or cancels the same dialog in the same request, as `ui.dialog.confirm` and `ui.dialog.cancel` do, and the reply is `{dialog, result}`: the dialog after the fields were set and the reply to confirm (`null` for cancel); any other `action` is an error and no field changes. When the dialog waits for the app to accept or refuse its OK (a color adjustment refuses OK while another document is the active one), `ui.dialog.confirm` and `action: "confirm"` reply once the app has answered: `null` (`result: null` for `action`) when it accepts the OK, and the app's refusal as the error when it refuses it, with the dialog left open. A control confirmation of a plug-in command waits for that command to finish. If it fails, the confirmation returns the error and leaves the fields available for correction. A confirm whose dialog closes first is the error "the dialog closed while its OK waited for the app's answer". A dialog whose OK the app has accepted closes at the next pass: until then `ui.inspect` does not list it or the dialogs over it, a request that names one of them is the error "no dialog `<id>`", `"top"` names the dialog under them, a confirm or cancel of a dialog they are over is refused, and `ui.dialogReset` resets the top dialog under them |
+| `ui.dialog.set` / `.confirm` / `.cancel` | `{field, value, action?}` or `{fields: [{field, value}…], action?}` | fill and submit the open dialog. `ui.dialog.set` takes the fields the dialog has (`ui.inspect`) other than its `__` fields, the `__` fields that are controls of the dialog (such as `__constrain` in Transform Each and the shape dialogs, and `__search` and `__category` in Preferences), `choice` on a dialog whose OK can give more than one answer (such as Delete in Width Point Edit), `discard`, `useForDocument`, `download` and `stopDownload` in Missing Fonts, `preview` on one with a live preview, the fields that the dialog reads but adds only when a control changes (such as `searchFolder`, or `copy` in the Transform dialogs), and the fields it passes to the command it runs: every parameter of the `command` dialog's command (`ui.paramDialog`), and the `textureImage` that Load Texture… sets in the Glass, Texturizer and Rough Pastels effects; any other field is an error (in most dialogs "unknown field `<field>`"), and the dialog stays as it was. In Preferences, `ui.dialog.set` refuses `true` and `"true"` for `invertTextSelection` when the window cannot invert colors and still accepts `false` and `"false"`. A question that asks before a command runs (a `confirm` or `replaceFiles` dialog) lists only `choice`; the command and its parameters are not fields. `fields` sets the list (at most 256 items) in order (a missing `value` is `null`) and checks every item first: when one is refused, the call is an error and no field changes. `action: "confirm"` or `"cancel"` on `ui.dialog.set` then confirms or cancels the same dialog in the same request, as `ui.dialog.confirm` and `ui.dialog.cancel` do, and the reply is `{dialog, result}`: the dialog after the fields were set and the reply to confirm (`null` for cancel); any other `action` is an error and no field changes. When the dialog waits for the app to accept or refuse its OK (a color adjustment refuses OK while another document is the active one), `ui.dialog.confirm` and `action: "confirm"` reply once the app has answered: `null` (`result: null` for `action`) when it accepts the OK, and the app's refusal as the error when it refuses it, with the dialog left open. A control confirmation of a plug-in command waits for that command to finish. If it fails, the confirmation returns the error and leaves the fields available for correction. A confirm whose dialog closes first is the error "the dialog closed while its OK waited for the app's answer". A dialog whose OK the app has accepted closes at the next pass: until then `ui.inspect` does not list it or the dialogs over it, a request that names one of them is the error "no dialog `<id>`", `"top"` names the dialog under them, a confirm or cancel of a dialog they are over is refused, and `ui.dialogReset` resets the top dialog under them |
 | `ui.screenshot` | `{path?, data?, focus?, viewport?}` | capture the window (PNG), written to `path`; `data: true` sends it back as `pngBase64` too. `viewport` names the window: `"main"` (the default), `"preferences"` for the Preferences window, or the id of any panel in a floating panel window (`ui.docking` lists them); a non-string value, a window that is not open, or a floating window hidden by the screen mode, Tab, or Shift+Tab is an error. Shift+Tab keeps floating toolbars available. A floating panel embedded in the main window has no separate window to capture. Captures of newly opened windows wait for their first draw, requesting a UI pass even when the main window is minimized or covered. Captures of floating windows wait for pending changes to screen mode or Tab visibility to reach the shell. `focus: false` leaves the window's focus as it is. The inline PNG is capped at 64 MiB: with a `path` the file is still written and `pngBase64` is omitted when the image is larger, while a path-less `data: true` request fails if either the raw RGBA image or the encoded PNG exceeds the cap. Needs a presented frame: with the screen locked or the window minimized/covered it fails after ~8 s with an explanatory error |
 | `ui.render` | `{path?, scale?, artboard?, data?, traceViews?}` | render an artboard headlessly (PNG with the pixels of `app.export {format: "png", background: "white"}` at the same scale; `artboard`: its 0-based index, default the first; `traceViews: true`: Image Trace objects draw in their View, as on the canvas, instead of their tracing result): written to `path`, else (or with `data: true` as well) sent back as `pngBase64`. Linked images and placed documents are drawn from their files, as the export draws them, the artboard's background color is drawn behind its art, the temporary layer of symbol or opacity mask editing is left out, and pure CMYK black is drawn as the `blackOutput` preference sets it. The reply has `warnings` when a PNG `app.export` gives them, in its order and wording: type on the artboard that doesn't fit its frame, a stroke outline drawn with its inner lobes, an image that couldn't be decoded and is missing from the picture, a Rasterize image made at the resolution of the drawing around it, type in a font or style that isn't available, and a linked file that can't be read (its preview is drawn) |
 | `ui.resize` | `{width?, height?}` | request the window's inner size; omitted or null `width` and `height` default to 1440 and 900. Returns `null` |
@@ -158,10 +244,11 @@ No matches return an empty array. The result retains catalogue order.
 | `app.export` Text and WebP | `{path?, format: txt, encoding?: utf8 \| utf16, lineEndings?: lf \| crlf, selectionOnly?}` / `{format: webp, lossless?, quality?}` | Text writes the stories in stacking order (back to front; a thread once; hidden objects and template layers left out), each line ended by `lineEndings`; `utf16` is little-endian with a byte order mark. Export As → Text opens `txtOptions` (fields `path`, `encoding`, `lineEndings`, `selectionOnly`; OK writes the file). WebP is always lossless: `lossless: false` adds a warning |
 | `engine.execute` `document.exportForOffice` | `{}` / `{path?, ppi?: 72 \| 150 \| 300, transparent?, artboard?}` | File → Save for Office Documents…: without params opens `saveForOffice` (fields `ppi`, `transparent`, `artboard`; OK picks the file); with params writes the artboard as a PNG (`path`, else a picked file) → `{path}`, and the status bar shows the export's `warnings` as Save As shows a save's notes. Headless it returns `{dataBase64, width, height, warnings}` |
 | Native file dialogs | any command with no `path` that needs one (`file.open`, `file.saveAs`, `file.place`, exports…) | on macOS (a sheet on the window) and Linux the dialog doesn't hold the window: the call returns `"cancelled"` at once, `ui.inspect` reports `fileDialog`, and when the person at the computer picks a file the command runs again on the document it was asked for. While it is open another dialog is refused: that call returns `"cancelled"` too, and the status bar (`ui.inspect` → `ui.status`) says `"A file dialog is open: choose there first"`; on macOS `app.quit`, `file.close` and `file.closeAll` return that message and the menu bar does nothing (#592, #867). On Windows the dialog is shown in line: the call returns once it closes. Pass `path` to skip the dialog |
-| Background Save / Export | `app.save`, `app.export {path}`, `file.save`, `file.saveAs`, `file.saveCopy`, `file.exportForScreens {folder, …}` | with the `backgroundSave` / `backgroundExport` preferences on (the default) the desktop app writes the file from a snapshot on a worker thread: the call returns `{path, background: true, status}` at once (`file.exportForScreens`: `{background: true, status}`, and the files are written into the folder from a snapshot taken at the call; an `app.export` given an option the format doesn't read: also `warnings`, naming the option), `ui.inspect` lists the jobs still running in `background` (labels such as `"Saving a.vectorcraft"`), then the saves and exports that wait for one of them, and the document counts as saved (as of the snapshot) once its file is written. An `app.quit`, `file.close`, `file.closeAll`, second save of a document, or Export for Screens, asset export or package made with Background Export off, that a control request asks for waits for these files before it replies. When a dialog or a drag in the app holds one of them back, a save or export is queued behind it and replies `{background: true, queued: true}`, or is refused with `wait: true`, and a close or quit replies `{pending: "saving"}` and follows once the file is written. With Background Export off, `app.export` writes its file at once, and only `wait: true` has it wait for the jobs already running. The same action by the person at the computer does not hold the window: the close, save or export follows in a later frame, and `file.cancelSave` and `file.cancelExport` also drop the ones that still wait. A job that fails reports the error in the status bar only (`ui.inspect` → `ui.status`), a path outside `--automation-write-root` included. With the preferences off (`prefs.set`), saves return once written. `app.save {path?, wait: true}` and `app.export {path, wait: true}` wait for the jobs already running, write the file before they reply whatever the preferences are set to, and return its result or the error. When the save asks first (the question before replacing a file that opened with losses, or on macOS and Linux the file dialog for an untitled document without `path`), the reply is `{pending}` or `"cancelled"` as before, and the save that runs after the answer uses the preferences. A `wait` that is not `true`, `false` or `null` is refused with "`wait` must be true or false", and nothing is written |
+| Background Save / Export | `app.save`, `app.export {path}`, `file.save`, `file.saveAs`, `file.saveCopy`, `file.exportForScreens {folder, …}` | with the `backgroundSave` / `backgroundExport` preferences on (the default) the desktop app writes the file from a snapshot on a worker thread: the call returns `{path, background: true, status}` at once (`file.exportForScreens`: `{background: true, status}`, and the files are written into the folder from a snapshot taken at the call; an `app.export` given an option the format doesn't read: also `warnings`, naming the option), `ui.inspect` lists the jobs still running in `background` (labels such as `"Saving a.vectorcraft"`), then the saves and exports that wait for one of them, and the document counts as saved (as of the snapshot) once its file is written. An `app.quit`, `file.close`, `file.closeAll`, second save of a document, or Export for Screens, asset export or package made with Background Export off, that a control request asks for waits for these files before it replies. `app.quit` also waits for a font that Create Font is installing or removing. When a dialog or a drag in the app holds one of them back, a save or export is queued behind it and replies `{background: true, queued: true}`, or is refused with `wait: true`, and a close or quit replies `{pending: "saving"}` and follows once the file is written. With Background Export off, `app.export` writes its file at once, and only `wait: true` has it wait for the jobs already running. The same action by the person at the computer does not hold the window: the close, save or export follows in a later frame, and `file.cancelSave` and `file.cancelExport` also drop the ones that still wait. A job that fails reports the error in the status bar only (`ui.inspect` → `ui.status`), a path outside `--automation-write-root` included. With the preferences off (`prefs.set`), saves return once written. `app.save {path?, wait: true}` and `app.export {path, wait: true}` wait for the jobs already running, write the file before they reply whatever the preferences are set to, and return its result or the error. When the save asks first (the question before replacing a file that opened with losses, or on macOS and Linux the file dialog for an untitled document without `path`), the reply is `{pending}` or `"cancelled"` as before, and the save that runs after the answer uses the preferences. A `wait` that is not `true`, `false` or `null` is refused with "`wait` must be true or false", and nothing is written |
 | `engine.execute` `file.exportForScreens` | `{}` / `{…document.exportForScreens params}` | without params opens `exportForScreens` on the settings the document last exported with (`document.exportSettings`). While the Artboard tool is in use, the artboards it has selected (its `selected` option, the rows the Artboards panel highlights) are checked instead, and `select` is `range`, or `all` when every artboard is selected. Fields: `tab` (`artboards` \| `assets` \| `layers` \| `selection`; OK reads Export Layer or Export Selection on those), `layers` ([layer id…] checked), `selectionMode` (`one` \| `each`), `name` (the file name pattern of `document.exportForScreens`), `counterStart`, `folders` (`none` \| `rows` \| `format` \| `item` \| `itemFormat`), `exportPreset` (the preset applied last), `__savePreset` (the name typed to save one), `select` (`all` \| `range` \| `full`), `range` ("1-3, 5"), `boards` (a bool per artboard; checking them sets `select` and `range`), `includeBleed`, `folder` (desktop; default the Desktop, else home), `openLocation`, `subfolders`, `prefix`, `preset` (`""` \| `mobile` \| `density`), `formats` (rows `{format, scale: "2x" \| "100w" \| "100h" \| "72ppi", suffix, quality?, folder?}`), `settings` (`{png \| png8 \| jpg \| webp \| gif \| svg \| pdf: {…options}}`, the gear's Format Settings; `__settings` names the format shown). `ui.dialog.confirm` exports (a bad range or no folder keeps it open); on the web OK reads "Download" and the files download (several as one `.zip`). With params it runs `document.exportForScreens`: no `folder` returns the files (or with `zip: true` one zip) as `dataBase64`; with `openLocation` the first file is shown in the file manager. When `warnings` is not empty, an export into a folder or a download shows the first in the status bar as Save As shows a save's notes |
-| Export for Screens' Assets tab, Asset Export panel | `ui.dialog.set` `tab: "assets"`, `assets: [asset id…]`; `window.panel {panel: "assetExport"}` | on the Assets tab of `exportForScreens` the `assets` field lists the checked asset ids (all of them when it opens); `ui.dialog.confirm` runs `document.exportForScreens {assets}` (nothing checked keeps it open) and OK reads "Export Asset". The Asset Export panel acts through `assets.*` and shares the format rows with the dialog (`assets.settings.set`). The dialog has the format presets menu (☰). In the dialog, `exportPreset` names the preset applied last (`ui.dialog.set` of it applies the preset it names, as picking it does; a name that is not a preset's is an error and leaves the dialog as it was), and `__savePreset` holds the name being typed after Save Preset…. The panel menu applies presets through `assets.settings.set {exportPreset}` and holds Save As Preset…, Save Changes, Delete Preset, Import Preset… and Export Preset…. Import and Export use picked files. Its Create Sub-folders and Open Location after Export run `assets.settings.set {subfolders}` and `{openLocation}`; its Format Settings… opens the dialog on the Assets tab with `__settings` set to the first row's format. |
-| `engine.execute` `file.exportSelection` | `{multiple?}` | File › Export Selection…: collects the selected objects as assets (`assets.add`). Omitted `multiple` uses the File Handling preference `exportSelectionPerObject` (off by default). Explicit `multiple: true` collects one asset per object and `multiple: false` collects one combined asset, overriding the preference. An explicit null also collects one combined asset. With one asset per object, an object inside another selected object is part of that object's asset and gets none of its own, and a selected path of a compound path stands for the whole compound path. Opens `exportForScreens` on its Assets tab with just them checked → `{assets}`. `document.exportSelection` with params still exports the selection in one go, without the options dialog (without `path`, the save panel picks the file first); with no params or `{}` the save panel picks the file and its format's options dialog follows, as after Export As, and the call returns `null` while the dialog is open (OK returns what `file.exportAs` returns, without `format` or `bounds`). `file.exportAs {path, exportSelection: true, …options}` writes the selection without a dialog |
+| Export for Screens' Assets tab, Asset Export panel | `ui.dialog.set` `tab: "assets"`, `assets: [asset id…]`; `window.panel {panel: "assetExport"}` | on the Assets tab of `exportForScreens` the `assets` field lists the checked asset ids (all of them when it opens); `ui.dialog.confirm` runs `document.exportForScreens {assets}` (nothing checked keeps it open) and OK reads "Export Asset". The Asset Export panel acts through `assets.*` and shares the format rows with the dialog (`assets.settings.set`). The dialog has the format presets menu (☰). In the dialog, `exportPreset` names the preset applied last (`ui.dialog.set` of it applies the preset it names, also when that preset is already applied, and `""` is none; in the menu, Custom or the checked preset turns the preset off and keeps the settings; a name that is not a preset's is an error and leaves the dialog as it was), and `__savePreset` holds the name being typed after Save Preset…. The panel menu applies presets through `assets.settings.set {exportPreset}` and holds Save As Preset…, Save Changes, Delete Preset, Import Preset… and Export Preset…. Import and Export use picked files. Its Create Sub-folders and Open Location after Export run `assets.settings.set {subfolders}` and `{openLocation}`; its Format Settings… opens the dialog on the Assets tab with `__settings` set to the first row's format. |
+| `engine.execute` `file.exportSelection` | `{multiple?}` | File › Export Selection…: collects the selected objects as assets (`assets.add`). Omitted `multiple` uses the preference `exportSelectionPerObject` (off by default; it has no row in the Preferences window, and `prefs.set` changes it). Explicit `multiple: true` collects one asset per object and `multiple: false` collects one combined asset, overriding the preference. An explicit null also collects one combined asset. With one asset per object, an object inside another selected object is part of that object's asset and gets none of its own, and a selected path of a compound path stands for the whole compound path. Opens `exportForScreens` on its Assets tab with just them checked → `{assets}`. `document.exportSelection` with params still exports the selection in one go, without the options dialog (without `path`, the save panel picks the file first); with no params or `{}` the save panel picks the file and its format's options dialog follows, as after Export As, and the call returns `null` while the dialog is open (OK returns what `file.exportAs` returns, without `format` or `bounds`). `file.exportAs {path, exportSelection: true, …options}` writes the selection without a dialog |
+| `engine.execute` `file.exportSelectionMultiple` | `{}` | File › Export Selection as Multiple Assets…: does what `file.exportSelection {multiple: true}` does, whatever `exportSelectionPerObject` says → `{assets}`. Any param is an error |
 | CSS Properties panel | `window.panel {panel: "cssProperties"}`; `engine.execute` `css.copy` / `css.exportFile` | the panel shows `css.selection` of the selection (after Generate CSS, while nothing is selected, `css.generate`); its menu holds the options the commands take (`units`, `position`, `dimensions`, `unnamed`, `rasterize`). `css.copy {scope?, …options}` copies the CSS to the clipboard → `{css, rules}`; `css.exportFile {path?, scope?, …options}` writes `css.export` to `path` (else a picked file; the web downloads it) with the pictures of rasterized art next to it → `{path, rules, images, warnings}`, and the status bar shows `warnings` as Export As shows an export's notes |
 | `ui.dialog.*` on `openAiEditingData` | `{field: "source", value: "pdf" \| "editable"}` | Opening a PDF-compatible `.ai` in the window can ask which version to open if readable editing data draws differently from the PDF artwork. The initial choice is PDF artwork. Confirm opens the choice and Cancel abandons the open. The headless `document.open` default still falls back to PDF artwork and `editingData: "always"` chooses the editing data. |
 | `ui.dialog.*` on `importPdf` | `{field: "page" \| "allPages" \| "range" \| "cropTo" \| "password", value}` | opening (`app.open`, `file.open`) a PDF, `.ai` or `.ait` with a password, or one with several pages unless it is a `.ai` or `.ait` with its editing data or carries its VectorCraft document (those open whole), or placing (`file.place` without `page`) any of them with several pages or a password, opens the Import PDF dialog (`mode`: `open` or `place`; `pageCount`). While `__locked` is true, set `password` and `ui.dialog.confirm` to unlock it (a one-page file then opens or is placed). Then set `allPages: false` and `range` ("2-3, 5") to open some pages, or `page` to place one, and `cropTo` (`bounding`, `art`, `crop`, `trim`, `bleed`, `media`); `ui.dialog.confirm` opens or places them (placing keeps the other `file.place` params, such as `link`, `template` and `at`, in `__place`). `document.open {pages, cropTo, password}` and `file.place {page, crop, password}` do the same without the dialog |
@@ -169,7 +256,9 @@ No matches return an empty array. The result retains catalogue order.
 Swatch editors: `engine.execute` with `ui.swatchOptions {name}` opens the `swatchOptions` dialog for a colour swatch
 (fields `name`, `spot`, `global`, `mode`: `gray`/`rgb`/`hsb`/`lab`/`cmyk`/`web`, `color`: `"#rrggbb"` or a colour object,
 `preview`), which previews on the canvas while open; `ui.dialog.confirm` applies it with `swatch.edit` as one undo
-step and `ui.dialog.cancel` rolls the preview back. Under the colour it shows the out-of-gamut warning (in RGB, HSB
+step (none when nothing changed) and `ui.dialog.cancel` rolls the preview back. The sliders show `color` in `mode`, and
+confirming converts it to that mode; the `color` field stays as it is until a slider, the hex field or a warning sets
+it. Under the colour it shows the out-of-gamut warning (in RGB, HSB
 and Lab) and the out-of-web-color warning (in every mode but `web`); a click on one sets `color` to the correction
 and `mode` to `cmyk` for the gamut correction, or to `rgb` for a web correction of a `gray`, `lab` or `cmyk` colour.
 The warnings are not fields: set `color` and `mode` to apply a correction from a script. For a gradient swatch the dialog has `name` only (it shows the
@@ -186,8 +275,10 @@ panel's trash, its menu's Delete Selection and Delete or Backspace run) opens a 
 those rows with `layer.delete` in the document the question was asked in. `layer.delete` itself deletes at once.
 
 New swatches and colour groups: `ui.newSwatch {spot?, global?, group?}` opens the `newSwatch` dialog prefilled from the active
-fill or stroke (fields as in `swatchOptions` plus `group`; a gradient or pattern only takes `name`) and
-`ui.newColorGroup {swatches?}` opens `newColorGroup` (fields `name`, `fromArtwork`, `toGlobal`, `includeTints`,
+fill or stroke (fields as in `swatchOptions`; of those, a gradient, a pattern or a tint only takes `name`). Its
+`addToLibrary` (false each time it opens), `library` (a library's id, or `/new` for Create New Library) and `newLibrary`
+(the new library's name) also add the swatch to a library, only on `ui.dialog.confirm`; when the library can't be saved,
+or no library has its id and the name it had when the dialog opened, no swatch is made and the dialog stays open. `ui.newColorGroup {swatches?}` opens `newColorGroup` (fields `name`, `fromArtwork`, `toGlobal`, `includeTints`,
 `swatches`); `ui.dialog.confirm` runs `swatch.new` / `swatch.newGroup`. `ui.colorGroupOptions {group?}` opens
 `colorGroupOptions` (field `name`) for `group`, or without it for the
 color group selected alone in the Swatches panel; its `ui.dialog.confirm` runs `swatch.renameGroup`. A refused name keeps
@@ -330,8 +421,8 @@ recolours as usual; with nothing selected the colours themselves are the rows an
 new colour group (`swatch.newGroup`, named by the `groupName` field).
 
 Color panel options: `ui.colorPanel {mode?, options?, recentColors?, rgbPercent?, popup?}` picks the panel's mode as its
-panel menu does (`grayscale`, `rgb`, `hsb`, `cmyk` or `websafe`; the active color converts to the mode's model as one
-undo step, and a rejected conversion leaves the previous mode selected), shows (`options: true`) or hides (`false`)
+panel menu does (`grayscale`, `rgb`, `hsb`, `cmyk` or `websafe`; the panel shows the active color's values in that mode
+without changing the color or adding an undo step), shows (`options: true`) or hides (`false`)
 the options, and checks (`recentColors: true`) or unchecks
 (`false`) Show Recent Colors, which shows or hides the panel's Recent Colors row. Applied colors still join the list
 while the row is hidden, and the Swatches panel keeps its own row. `rgbPercent: true` shows the RGB mode's R, G and B
@@ -356,6 +447,15 @@ that wraps to the panel's room and scrolls when they do not fit. `window.panel.d
 line. A click on a chip runs `paint.setFill {swatch}` (`{none: true}` for None) and a right-click, an Alt-click,
 Shift+F10 (or the Menu key off macOS) on the focused chip, or a screen reader's context menu action runs `paint.setStroke`, both
 with `focus: false`, so the active proxy stays as it was.
+
+Fonts panel (`window.panel {panel: "fonts"}`, desktop only): its Browse tab searches the online fonts of a list that
+ships with the app, and its Installed tab lists the installed ones. Type selected in the document is the preview text.
+Install downloads a family into the font store the Craft apps share, and the font is then in the font menus. Install also
+copies it into the operating system's font folder for other apps, unless its menu's choice for Craft apps only is
+picked. Apply runs `text.setStyle` (`text.setRangeStyle` while the Type tool edits text) as one undo step, or
+`text.newTypeStyle` when no type is selected. No font downloads until the person has allowed downloads, and opening and
+searching the panel makes no request unless the font store's settings name a preview service. A click the control channel
+injects cannot allow downloads, install fonts or remove them.
 
 Color Themes panel (`window.panel {panel: "colorThemes"}`): its Create tab makes a theme on a harmony wheel and its
 My Themes tab lists the saved themes; every action runs a command (`colorTheme.save`, `colorTheme.delete`,
@@ -930,15 +1030,22 @@ empty), `state` (empty, `searching`, `done`, `stopped` or `failed`), `search` (t
 (`text.findFontFiles`'s `fonts`, with the files found), `searched`, `skipped`, `unreadable`, `stopped`, `error` and
 `chosen` (the files to add; a font's first file is chosen when the search finds it). Its buttons are Find Fonts and
 Close, with Search Fonts Folder, Find in Folder… and, once files are found, Add Fonts in the dialog.
+`canUseForDocument` (read only) is true where the dialog also has Use for This Document: there is a searchable `Fonts`
+folder next to the document. The button is hidden when the last completed search was in that folder and covered all
+the fonts and versions the document now needs to look for.
+`ui.dialog.set {field: "useForDocument", value: true}` then
+`ui.dialog.confirm` presses it: the dialog closes, the fonts are read and used from that folder while the document is
+open (`text.useDocumentFonts`), and the dialog opens again if fonts are still missing. Fonts read for a document that
+was closed or reverted meanwhile are not used. While a folder search or download runs, the button is dimmed and
+confirmation returns an error naming the operation in progress.
 `ui.dialog.set {field: "discard", value: true}` then `ui.dialog.confirm` is Find Fonts: the dialog closes and Type ›
 Find Font opens (dialog `findFont`) with the first missing font selected. `ui.dialog.set {field: "searchFolder",
 value}` then `ui.dialog.confirm` searches that folder (`text.findFontFiles`), keeps the dialog open and clears
 `searchFolder`, also when the search doesn't start. The fields change as frames draw the dialog; `text.findFontFiles
-{}` reports the search directly. `ui.dialog.confirm` without `discard`, `searchFolder` or one of the download's fields
-below is Add Fonts: it copies the files in `chosen` (`text.addFontFiles`) and closes the dialog. Add Fonts is refused
-while a font download runs. `ui.dialog.cancel`
-(Close) closes it and stops its search and its download. After Find Fonts or Close, the dialog doesn't open again for
-that open.
+{}` reports the search directly. `ui.dialog.confirm` without `discard`, `useForDocument`, `searchFolder` or one of the
+download's fields below is Add Fonts: it copies the files in `chosen` (`text.addFontFiles`) and closes the dialog. Add
+Fonts is refused while a font download runs. `ui.dialog.cancel` (Close) closes it and stops its search and its download.
+After Find Fonts or Close, the dialog doesn't open again for that open.
 
 In the desktop app the dialog also downloads missing fonts into the font store the Craft apps share. These rules are
 VectorCraft's own. It looks each missing font up in the font list built into the app, by its exact family and style or
@@ -983,7 +1090,9 @@ another message has replaced the Copy or Cut's meanwhile), and every Paste comma
 the Windows clipboard and, with SVG, from the macOS pasteboard, and an `.eps` file, or a `.ai` or `.ait` file that holds a PDF or PostScript, copied in a file manager anywhere; a copied `.ai` or `.ait` file that holds a PDF loads with `importPdf {editingData: true}`, which reads its editing data); an import error answers the Paste with that error
 and pastes nothing. After a Copy or Cut whose formats could not be written to the system clipboard, every Paste
 command takes the internal clipboard instead until another app copies something (only while the clipboard held text
-that could be read when the write failed). Cmd+V also pastes a bitmap or PDF with no text beside it (on the key's release, as egui sends no
+that could be read when the write failed). After a `clipboard.import*` command, also one in a batch or a script, every
+Paste command takes what it imported until something is copied, in VectorCraft or in another app; the paste keys in type
+and text fields still paste the system clipboard's text. Cmd+V also pastes a bitmap or PDF with no text beside it (on the key's release, as egui sends no
 Paste event for it). Screenshots paste on every platform: Windows reads `PNG`, else `CF_DIBV5`/`CF_DIB`, macOS the
 pasteboard's PNG or TIFF, Linux `image/png`, and the web the picture the browser's paste event carries (#457).
 In the desktop app a Paste from the menus or the keys (`ui.key`) decodes a bitmap off the UI thread: `ui.inspect` lists
@@ -1070,8 +1179,8 @@ Read slice options with `slice.list`.
 
 The Slice tools: `ui.pointer` drags with the `slice` tool make a user slice (Shift square, Alt from the centre; one
 undo step). With `sliceSelection` a click selects a slice (Shift toggles), a drag moves the selected slices, a drag on
-a selected user slice's handle resizes it, a double click opens Slice Options and `ui.key` Delete deletes the
-selected slices. Hidden or locked slices (`view.slices.hide`, `view.slices.lock`) can't be picked.
+a selected user slice's handle resizes it (both snap), a double click opens Slice Options and `ui.key` Delete deletes
+the selected slices. Hidden or locked slices (`view.slices.hide`, `view.slices.lock`) can't be picked.
 
 EPS Options: Export As… with the EPS format (`file.exportAs {format: "eps"}`, then the save dialog), or
 `ui.epsOptionsDialog {path?, …document.exportEps options}` for agents, opens the `epsOptions` dialog. Its fields are
@@ -1190,7 +1299,8 @@ prints without the dialog (with `printerOptions?` for the driver options); `prin
 where Setup… shows the driver's own dialog) and `print.printerSetup {printer?}` opens their system settings (Setup…). On
 Windows it shows the printer driver's own dialog (print quality, media type and the driver's other options), and the jobs
 printed through the driver on that printer for the rest of the session use the settings chosen there (a `directPdf` job
-does not); a driver without such a dialog opens the printer's preferences instead. Desktop submission returns `{background: true, printed: false, printer, status}`
+does not); a driver without such a dialog opens the printer's preferences instead, and a printer's
+driver still being asked for its paper sizes after 3 seconds makes it an error. Desktop submission returns `{background: true, printed: false, printer, status}`
 while the spooler runs on a worker. `ui.inspect` lists it under `background`; completion or refusal
 appears in `ui.status`. Quit waits for submissions. PDF/PostScript export and the browser's print
 dialog retain their existing command results.
@@ -1288,6 +1398,10 @@ then the tool's options `detail`, `simplify` and `simplifyOn` (Warp, Twirl, Puck
 `complexity`, `affectAnchors`, `affectIn` and `affectOut` (Scallop, Crystallize, Wrinkle), `horizontal` and
 `vertical` (Wrinkle, %), and `showBrush`. `ui.dialog.confirm` runs `tool.setOption {tool, values}`. `ui.pointer`
 events take `pressure` (0..1, default 1): it is the Liquify intensity while Use Pressure Pen is on.
+
+Measure & Inspect Tool Options: double-clicking the tool (`tool.options {tool: "measureInspect"}`) opens a
+`pathToolOptions` dialog. Its one field is `measureCurveNormalDivisions` (2 to 1000; 20): how many equal divisions of a
+curve Shift shows normals at. `ui.dialog.confirm` runs `prefs.set {key: "measureCurveNormalDivisions", value}`.
 
 Freehand Tool Options: double-clicking the Pencil, Paintbrush, Smooth, Blob Brush or Eraser tool
 (`tool.options {tool: "pencil"}`) opens a `freehandOptions` dialog. Its fields are `tool` and the options the tool

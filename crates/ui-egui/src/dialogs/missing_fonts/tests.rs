@@ -435,6 +435,33 @@ fn generic_families_are_not_asked_about() {
     assert!(!app.any_dialog_open() && !is_open::<MissingFontsDialog>(&app) && app.ui.pending_fonts.is_empty());
 }
 
+#[test]
+fn a_search_folder_keeps_the_setters_read_roots_through_confirmation() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+
+    let root = folder("denied-search");
+    let allowed = root.join("allowed");
+    std::fs::create_dir(&allowed).unwrap();
+    let roots = AutomationRoots::new(&[&allowed], &[]).unwrap().unwrap();
+    let mut app = app_for(&root);
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("text.create", json!({"x": 10, "y": 40, "text": "Gone", "font": "Denied Search Fixture"})).unwrap();
+    app.run("ui.missingFontsDialog", json!({})).unwrap();
+    confine(Some(&roots), || set_field(&app, "searchFolder", json!(root.to_string_lossy()))).unwrap();
+
+    let ctx = app.ui_ctx.clone().unwrap();
+    let (request, _reply) = craft::automation::ControlRequest::new("ui.dialog.confirm", json!({}));
+    let craft::automation::Reply::Done(reply) = crate::control::handle(&mut app, &ctx, &request) else { panic!("confirm answered later") };
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("outside the read root"), "{reply}");
+    pump(&mut app);
+    assert!(app.ui.dialog_search.is_none());
+
+    assert!(answer_ok(&mut app));
+    assert!(app.ui.status.contains("outside the read root"), "{}", app.ui.status);
+    assert!(app.ui.dialog_search.is_none());
+}
+
 /// A `searchFolder` whose search doesn't start is dropped from the dialog: OK doesn't try it
 /// again.
 #[test]

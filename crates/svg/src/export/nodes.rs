@@ -2,7 +2,7 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use craft_geom::kurbo::PathEl;
-use vectorcraft_doc::{MaskId, OpacityMask};
+use vectorcraft_doc::{InlinePlacement, MaskId, OpacityMask};
 
 use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
 use super::paint::{StrokePlan, has_raster, pixel_gradient};
@@ -535,6 +535,17 @@ pub(crate) const MASK_FLAGS: &str = "data-vectorcraft-mask";
 pub(crate) const MIXES: &str = "data-vc-blend-through";
 const MIXES_ATTR: &str = " data-vc-blend-through=\"true\"";
 
+/// Attribute of an exported open path that Don't Fill Open Paths leaves unpainted
+/// ([`keeps_outline`](vectorcraft_doc::Appearance::keeps_outline)). Import opens it as that path; it
+/// leaves out the other paths that paint nothing.
+pub(crate) const UNPAINTED: &str = "data-vc-unpainted";
+const UNPAINTED_ATTR: &str = " data-vc-unpainted=\"true\"";
+
+/// The [`UNPAINTED`] attribute of the element of `n`. `empty`: the element has no fill and no stroke.
+fn unpainted_mark(n: &Node, empty: bool) -> &'static str {
+    if empty && n.appearance.keeps_outline() { UNPAINTED_ATTR } else { "" }
+}
+
 /// The [`MIXES`] attribute of the filter groups around fill or stroke `item`: the canvas blends it with
 /// the art below the object.
 fn item_mixes(item: &AppearanceItem) -> &'static str {
@@ -609,24 +620,54 @@ pub(super) struct SharedMask {
 struct ShapePaint {
     rule: FillRule,
     bounds: Option<Rect>,
-    stroke_scale: Option<f64>,
+    stroke_scale: Option<OutlineScale>,
 }
 
-fn glyph_stroke_plan(path: &PathData, rule: FillRule, stroke: &StrokeLayer, scale: f64) -> Option<StrokePlan> {
+/// How glyph outlines are shown, for outlining their strokes.
+#[derive(Clone, Copy)]
+pub(super) struct OutlineScale {
+    /// The size they are shown at, relative to text space.
+    pub(super) scale: f64,
+    /// Whether every direction is scaled alike, so that a plain stroke keeps its look.
+    pub(super) even: bool,
+}
+
+/// `stroke` along `path`, enlarged by `scale`, as the region it paints mapped back to the space of
+/// `path`. Empty when it cannot be outlined.
+fn enlarged_region(path: &BezPath, rule: FillRule, stroke: &StrokeLayer, scale: f64) -> BezPath {
+    // Outline at the displayed scale so the geometry tolerance stays in document units.
+    let outline = stroke::EnlargedStroke::new(path, stroke, scale).region(rule).unwrap_or_default();
+    Affine::scale(scale.recip()) * outline.to_bezpath()
+}
+
+/// The region that `stroke`, whose gradient has contours, paints along `path`, outlined at the size
+/// glyphs are shown at (`shown`) when that is larger.
+fn contour_stroke_region(
+    path: &BezPath,
+    rule: FillRule,
+    stroke: &StrokeLayer,
+    shown: Option<OutlineScale>,
+) -> Result<BezPath, craft_pathops::PathOpsError> {
+    if let Some(shown) = shown.filter(|shown| shown.scale > 1.0) {
+        let region = enlarged_region(path, rule, stroke, shown.scale);
+        if !region.elements().is_empty() {
+            return Ok(region);
+        }
+    }
+    stroke::contour_region(&PathData::from_bezpath(path), rule, stroke, 0.0).map(|region| region.to_bezpath())
+}
+
+/// The outline of a glyph stroke shown at `shown`. `None` for a stroke to plan as any other: a plain
+/// stroke scaled evenly, or one that cannot be outlined.
+fn glyph_stroke_plan(path: &PathData, rule: FillRule, stroke: &StrokeLayer, shown: OutlineScale) -> Option<StrokePlan> {
     if !(stroke.width > 0.0 && stroke.width.is_finite()) || path.is_empty() {
         return Some(StrokePlan::Written { stroke: Written { shape: WrittenShape::Fill(Vec::new()), side: None }, placed: None });
     }
-    let region = if scale > 1.0 {
-        // Outline at the displayed scale so the geometry tolerance stays in document units.
-        // The returned geometry is mapped back to the paint space for SVG serialization.
-        let mut scaled = stroke.clone();
-        scaled.width *= scale;
-        if let Some(dash) = &mut scaled.dash {
-            dash.scale(scale);
-        }
-        let path = path.transformed(Affine::scale(scale));
-        let outline = stroke::outline_region(&path, rule, &scaled);
-        Affine::scale(scale.recip()) * outline.to_bezpath()
+    if shown.even && pixel_gradient(&stroke.paint, false).is_none() && !stroke::writes_outline(&path.to_bezpath(), stroke) {
+        return None;
+    }
+    let region = if shown.scale > 1.0 {
+        enlarged_region(&path.to_bezpath(), rule, stroke, shown.scale)
     } else {
         stroke::outline_region(path, rule, stroke).to_bezpath()
     };
@@ -646,7 +687,7 @@ impl Writer<'_> {
 
     /// Write a run of glyph outlines. A native stroke under a stretch would become isotropic
     /// when reopened, so write the painted region of such strokes as a filled path.
-    pub(super) fn glyph_shape(&mut self, n: &Node, path: &PathData, bounds: Rect, stroke_scale: Option<f64>) {
+    pub(super) fn glyph_shape(&mut self, n: &Node, path: &PathData, bounds: Rect, stroke_scale: Option<OutlineScale>) {
         let d = self.path_d(path, self.xf);
         self.shape_with_path_data(n, |_| d.as_str(), None, &[path], ShapePaint { rule: FillRule::NonZero, bounds: Some(bounds), stroke_scale });
     }
@@ -701,8 +742,7 @@ impl Writer<'_> {
         let local_bounds = bounds.map(|b| s.paint_bounds(b));
         let mut paint_from_local = Affine::IDENTITY;
         let mut paint_box = local_bounds;
-        let mut paint_stroke =
-            if placed.is_some() && matches!(s.paint, Paint::Gradient(_)) { self.placed_stroke(s, plan_xf) } else { std::borrow::Cow::Borrowed(s) };
+        let mut paint_stroke = std::borrow::Cow::Borrowed(s);
         // Fit the gradient to the placed stroke and map it back with the outlines.
         if let (Some(line), Paint::Gradient(g)) = (placed, &s.paint)
             && s.path_gradient().is_none()
@@ -726,7 +766,6 @@ impl Writer<'_> {
     /// on its side of an aligned stroke's path. `None` when it can't be made: the line's own
     /// outline is then clipped to its side.
     fn image_stroke_region(
-        &self,
         s: &StrokeLayer,
         placed: Option<&BezPath>,
         plan_xf: Affine,
@@ -734,10 +773,10 @@ impl Writer<'_> {
         paths: &[&PathData],
         rule: FillRule,
     ) -> Option<BezPath> {
-        let clean = |line: &BezPath, st: &StrokeLayer| stroke::written_region(&PathData::from_bezpath(line), rule, st);
+        let clean = |line: &BezPath| stroke::written_region(&PathData::from_bezpath(line), rule, s);
         match placed {
-            Some(line) => clean(line, &self.placed_stroke(s, plan_xf)).map(|region| plan_xf.inverse() * region.to_bezpath()),
-            None => clean(bp.get_or_insert_with(|| doc_path(paths)), s).map(|region| region.to_bezpath()),
+            Some(line) => clean(line).map(|region| plan_xf.inverse() * region.to_bezpath()),
+            None => clean(bp.get_or_insert_with(|| doc_path(paths))).map(|region| region.to_bezpath()),
         }
     }
 
@@ -798,7 +837,8 @@ impl Writer<'_> {
             let mut p = self.simple_shape_props(&items, fills, rule, bounds);
             p.extend(css::transparency(n));
             let a = self.attrs(&p);
-            self.line(&format!("<{tag}{id}{geom}{a}/>"));
+            let mark = unpainted_mark(n, items.is_empty());
+            self.line(&format!("<{tag}{id}{geom}{mark}{a}/>"));
             return;
         }
         let a = self.attrs(&css::transparency(n));
@@ -867,8 +907,8 @@ impl Writer<'_> {
                     p.extend((s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3))));
                     p.extend((s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).into())));
                     let bp = bp.get_or_insert_with(|| doc_path(paths));
-                    match stroke::contour_region(&PathData::from_bezpath(bp), rule, s, 0.0) {
-                        Ok(region) => self.contour_image(g, &region.to_bezpath(), FillRule::NonZero, &p, false),
+                    match contour_stroke_region(bp, rule, s, stroke_scale) {
+                        Ok(region) => self.contour_image(g, &region, FillRule::NonZero, &p, false),
                         Err(_) if !g.has_only_transparent_stops() || self.filter_context.active => {
                             self.warn("a contour stroke outline could not be written and was left out");
                         }
@@ -879,7 +919,7 @@ impl Writer<'_> {
                     let xf = self.xf;
                     let plan_xf = self.stroke_plan_xf();
                     let image = matches!(w.shape, WrittenShape::Stroke { .. }) && pixel_gradient(&s.paint, false).is_some();
-                    let region = image.then(|| self.image_stroke_region(s, placed.as_ref(), plan_xf, &mut bp, paths, rule)).flatten();
+                    let region = image.then(|| Self::image_stroke_region(s, placed.as_ref(), plan_xf, &mut bp, paths, rule)).flatten();
                     let sided = w.side.filter(|_| region.is_none());
                     let d = sided.map_or("", |_| path_data(self));
                     let side = self.side_attr(sided, d, rule, w.reach(s, bounds.unwrap_or_default()));
@@ -984,7 +1024,7 @@ impl Writer<'_> {
     /// `props` and the `side` attribute) of its slices, clipped to its outlines.
     fn sliced(&mut self, ws: &stroke::WrittenSlices, props: &Props, side: &str) {
         self.warn("gradients along or across strokes are written as slices of linear gradients");
-        let cid = self.fresh_id("clip-path");
+        let cid = self.clip_path_id();
         let clip = self.path_d(&PathData::from_bezpath(&ws.clip), self.xf);
         self.def(1, &format!("<clipPath id=\"{cid}\">"));
         self.def(2, &format!("<path d=\"{clip}\"/>"));
@@ -1325,9 +1365,8 @@ impl Writer<'_> {
         };
         let items = n.appearance.items.iter().map(|i| reach(i.effects())).fold(0.0, f64::max);
         let brush = if vectorcraft_brush::has_brush(n) {
-            let w =
-                n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.width) } else { None }).fold(1.0, f64::max);
-            16.0 * w + 8.0
+            let weights = n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.brush_weight()) } else { None });
+            16.0 * weights.fold(1.0, f64::max) + 8.0
         } else {
             0.0
         };
@@ -1894,7 +1933,7 @@ impl Writer<'_> {
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 let Some((clip, rest)) = children.split_first() else { return };
-                let cid = self.fresh_id("clip-path");
+                let cid = self.clip_path_id();
                 self.def(1, &format!("<clipPath id=\"{cid}\">"));
                 // The region every output clips to; with nothing to clip by, an empty clip path
                 // hides the clipped art.
@@ -2036,7 +2075,7 @@ impl Writer<'_> {
                     // transforms of the instances it sits in. The placed art of all such instances in
                     // the export holds at most `MAX_SYMBOL_NODES` objects: an instance that would take
                     // it past that is left out, as the canvas leaves it out.
-                    if let Some(map) = doc.symbol_slice_map(symbol, self.xf * *xf).filter(|_| !inline) {
+                    if let Some(map) = doc.symbol_slice_map(symbol, self.xf * *xf).filter(|_| inline.is_none()) {
                         let stained = vectorcraft_brush::instance_art(&sym.art, n);
                         let most = map.most_placed(&stained, doc);
                         let Some(art) = vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
@@ -2063,6 +2102,8 @@ impl Writer<'_> {
                     }
                     let m = self.xf * *xf;
                     let stroke_xf = self.stroke_instance_xf * *xf;
+                    // The type inside the instances around it is sized by them too.
+                    let inline = inline.map(|scale| scale * self.stroke_instance_xf.determinant().abs().sqrt());
                     if let Some(def) = self.symbol_use(sym, n, m, stroke_xf, inline) {
                         let tr = if m == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(m)) };
                         self.line(&format!("<use{id} xlink:href=\"#{def}\"{tr}{a}/>"));
@@ -2073,19 +2114,32 @@ impl Writer<'_> {
                     let mut art = vectorcraft_brush::instance_art(&sym.art, n);
                     let moved = self.instance_xf * *xf;
                     let saved = (self.xf, self.instance_xf, self.stroke_instance_xf, self.stroke_space);
-                    self.xf = saved.0 * *xf;
-                    self.instance_xf = moved;
-                    self.stroke_instance_xf = stroke_xf;
-                    self.stroke_space = if inline { StrokeSpace::Inline } else { StrokeSpace::Placed };
-                    if moved.determinant().abs() > 1e-12 {
-                        // `stroke_xf` and `moved` are the same here: both start again in symbol defs
-                        // and in pattern tiles.
-                        if placed_first(&art, stroke_xf) {
-                            art.transform(stroke_xf, inline);
+                    self.stroke_space = StrokeSpace::Placed;
+                    // `stroke_xf` and `moved` are the same: both start again in symbol defs and in
+                    // pattern tiles.
+                    if let Some(stroke_scale) = inline {
+                        // As the canvas does, the art is placed before it is written: its strokes and
+                        // dashes scale with the type.
+                        if saved.2.determinant().abs() > 1e-12 {
+                            InlinePlacement { xf: stroke_xf, stroke_scale }.place(&mut art);
                             self.xf = saved.0 * saved.2.inverse();
                             (self.instance_xf, self.stroke_instance_xf) = (Affine::IDENTITY, Affine::IDENTITY);
                         } else {
-                            pin_to_page(&mut art, moved.inverse(), Default::default());
+                            // Nothing leads back to the page from instances that flatten the type.
+                            InlinePlacement { xf: *xf, stroke_scale }.place(&mut art);
+                        }
+                    } else {
+                        self.xf = saved.0 * *xf;
+                        self.instance_xf = moved;
+                        self.stroke_instance_xf = stroke_xf;
+                        if moved.determinant().abs() > 1e-12 {
+                            if placed_first(&art, stroke_xf) {
+                                art.transform(stroke_xf, false);
+                                self.xf = saved.0 * saved.2.inverse();
+                                (self.instance_xf, self.stroke_instance_xf) = (Affine::IDENTITY, Affine::IDENTITY);
+                            } else {
+                                pin_to_page(&mut art, moved.inverse(), Default::default());
+                            }
                         }
                     }
                     self.line(&format!("<g{id}{a}>"));
@@ -2137,7 +2191,9 @@ impl Writer<'_> {
     /// transform after those of the instances it sits in), written on first use. Instances whose
     /// appearance ([`SymbolAppearance::of`]) or transform ([`Reuse`]) prevents reuse get their own
     /// art. When trimming, check stroke placement even when writing into a transformed definition.
-    fn symbol_use(&mut self, sym: &vectorcraft_doc::Symbol, inst: &Node, xf: Affine, stroke_xf: Affine, inline: bool) -> Option<String> {
+    /// `inline` is what the strokes in the art of an inline graphic scale by: art with strokes of its
+    /// own is shared only where the `<use>` scales them by as much.
+    fn symbol_use(&mut self, sym: &vectorcraft_doc::Symbol, inst: &Node, xf: Affine, stroke_xf: Affine, inline: Option<f64>) -> Option<String> {
         // SVG Tiny has no `<symbol>`.
         if self.tiny() {
             return None;
@@ -2163,6 +2219,10 @@ impl Writer<'_> {
         if !def.reuse.allows(xf) {
             return None;
         }
+        // Strokes keep the definition from scaling, so a `<use>` of it leaves their weights alone.
+        if !def.reuse.scales && inline.is_some_and(|k| (k - 1.0).abs() > 1e-9) {
+            return None;
+        }
         if trim {
             // The canvas decides the lobes of strokes that scale with the art at their placed size,
             // so the def stands for them only under placements that keep stroke weights.
@@ -2170,7 +2230,7 @@ impl Writer<'_> {
             let stretched = !is_similarity(stroke_xf);
             let nested = &def.nested_strokes;
             let own_strokes_change =
-                if inline { (!def.reuse.scales && stretched) || (nested.own_lobes && resized) } else { !def.reuse.allows(stroke_xf) };
+                if inline.is_some() { (!def.reuse.scales && stretched) || (nested.own_lobes && resized) } else { !def.reuse.allows(stroke_xf) };
             let inline_widths_reverse = nested.inline_uneven_width && stroke_xf.determinant() < 0.0;
             if own_strokes_change || inline_widths_reverse || (resized && (nested.ordinary || nested.inline_lobes || (stretched && nested.inline))) {
                 return None;
@@ -2382,7 +2442,53 @@ mod path_format_tests {
     fn glyph_stroke_requests_fallback_when_scaled_width_overflows() {
         let path = shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 0.5));
         let stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
-        assert!(glyph_stroke_plan(&path, FillRule::NonZero, &stroke, f64::MAX).is_none());
+        assert!(glyph_stroke_plan(&path, FillRule::NonZero, &stroke, OutlineScale { scale: f64::MAX, even: false }).is_none());
+    }
+
+    #[test]
+    fn evenly_enlarged_glyphs_keep_plain_strokes_native() {
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let plain = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+        let dash = vectorcraft_doc::Dash { pattern: vec![3.0, 2.0], offset: 0.0, align_corners: true };
+        let fitted = StrokeLayer { dash: Some(dash), ..plain.clone() };
+        stroke::with_trim_inner_lobes(false, || {
+            let planned =
+                |stroke: &StrokeLayer, even| glyph_stroke_plan(&path, FillRule::NonZero, stroke, OutlineScale { scale: 4.0, even }).is_some();
+            assert!(!planned(&plain, true), "a plain stroke scaled evenly stays a stroke");
+            assert!(planned(&fitted, true), "fitted dashes are outlined at the size they are shown at");
+            assert!(planned(&plain, false), "a stretched stroke is outlined");
+        });
+    }
+
+    #[test]
+    fn a_contour_stroke_of_an_enlarged_glyph_keeps_its_area() {
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 0.01, 0.01)).to_bezpath();
+        let contour = vectorcraft_color::Gradient { kind: vectorcraft_color::GradientKind::Contour, ..Default::default() };
+        let stroke = StrokeLayer::new(Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(contour))), 0.002);
+        let region = contour_stroke_region(&path, FillRule::NonZero, &stroke, Some(OutlineScale { scale: 1000.0, even: true })).unwrap();
+        // Shown, a 10 pt square under a 2 pt stroke with mitered corners: 12 by 12 outside, 8 by 8 inside.
+        let area = craft_geom::kurbo::Shape::area(&region).abs() * 1e6;
+        assert!((area - 80.0).abs() < 0.1, "{area}");
+    }
+
+    /// The canvas decides in text space which inner lobes to trim, where one of tiny type is too
+    /// short to trim.
+    #[test]
+    fn an_enlarged_glyph_stroke_keeps_the_lobes_the_canvas_keeps() {
+        let arc = BezPath::from_svg("M30 0 C30 16.57 16.57 30 0 30 C-16.57 30 -30 16.57 -30 0 C-30 -16.57 -16.57 -30 0 -30").unwrap();
+        let paints_lobe = |size: f64| {
+            let path = PathData::from_bezpath(&(Affine::scale(size) * &arc));
+            let stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0 * size);
+            let shown = OutlineScale { scale: 4.0 / size, even: false };
+            let plan = stroke::with_trim_inner_lobes(true, || glyph_stroke_plan(&path, FillRule::NonZero, &stroke, shown));
+            let Some(StrokePlan::Written { stroke: Written { shape: WrittenShape::Fill(outlines), .. }, .. }) = plan else {
+                panic!("a stretched stroke is outlined")
+            };
+            // The lobe past the arc's center shows in the quarter between the caps.
+            craft_geom::kurbo::Shape::winding(&outlines[0], craft_geom::Point::new(14.0 * size, -14.0 * size)) != 0
+        };
+        assert!(!paints_lobe(1.0), "type at its size loses the lobe");
+        assert!(paints_lobe(5e-6), "tiny type keeps it");
     }
 
     fn export_paths(paths: [(PathData, Appearance); 2]) -> Result<(String, usize), String> {
