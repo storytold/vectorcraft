@@ -22924,6 +22924,28 @@ fn a_graph_bound_to_variables_is_read_back() {
     assert_eq!(library_notes(&doc), Vec::<String>::new());
 }
 
+/// A graph whose labels turn out not to show the style its records name opens as its art, which no
+/// graph variable binds: that binding is counted as skipped, and the visibility variable keeps its own.
+#[test]
+fn a_graph_that_is_plain_art_for_its_labels_is_bound_to_no_graph_variable() {
+    use crate::ai_graph::sample;
+    let mut spec = sample::spec(vectorcraft_doc::GraphKind::Column);
+    spec.label_styles.legend = Some(vectorcraft_doc::CharStyle { size: 7.0, ..Default::default() });
+    let doc = bound_graph(sample::document(spec));
+    let written = String::from_utf8(export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    // The categories have no labels in this art.
+    let restyled = written.replace("%_15 0 Gx", "%_20 0 Gx");
+    assert_ne!(written, restyled);
+    for (program, graphs, skipped) in [(&written, 1, 0), (&restyled, 0, 1)] {
+        let (back, notes) = crate::ai_alone(program.as_bytes()).unwrap();
+        let mut live = 0;
+        back.walk(|n| live += usize::from(n.extras().graph.is_some()));
+        let bound = ["chart", "show"].map(|name| back.variables.objects_of(name).len());
+        assert_eq!((live, bound), (graphs, [graphs, 1]), "{notes:?}");
+        assert_eq!(notes.iter().filter(|n| n.contains("bindings skipped: 1")).count(), skipped, "{notes:?}");
+    }
+}
+
 /// `doc` with a data set for each of `values`, named `Row 0` and up, holding the value for `chart` and
 /// its own name as the text for `name`.
 fn with_graph_values(mut doc: Document, values: &[String]) -> Document {
@@ -26743,12 +26765,17 @@ fn graphs_are_written_with_their_records_and_open_live() {
         assert!(!out.warnings.iter().any(|w| w == writer::GRAPHS), "{what}: {:?}", out.warnings);
         let text = program(&doc);
         assert_eq!((text.matches("%_Gs\n").count(), text.matches("%_GS\n").count()), (1, 1), "{what}: {text}");
-        assert!(text.contains("U\n%_2 ") && text.contains(" 0 0 Go\n%_/ArtDictionary :\n"), "{what}: the tag comes before the series' name: {text}");
+        // Tagged on no axis, or on the right one.
+        let named = [0, 4].iter().any(|axis| text.contains(&format!(" 0 {axis} Go\n%_/ArtDictionary :\n")));
+        assert!(text.contains("U\n%_2 ") && named, "{what}: the tag comes before the series' name: {text}");
         let written = sample::graphs(&doc);
-        let graphs = sample::graphs(&read_back(&doc));
+        let read = read_back(&doc);
+        let graphs = sample::graphs(&read);
         assert_eq!(graphs.len(), 1, "{what}");
         assert!(sample::same(&written[0].0, &graphs[0].0), "{what}: {:#?}\n{:#?}", written[0].0, graphs[0].0);
         assert_eq!(graphs[0].1, written[0].1, "{what}: the members and their series");
+        assert_eq!(sample::designs(&read), sample::designs(&doc), "{what}: the graph designs");
+        assert_eq!(read.patterns.len(), 0, "{what}: a design is no pattern");
     }
     let doc = sample::document(sample::spec(vectorcraft_doc::GraphKind::Column));
     let (p, _) = private_data(&doc, &opts()).unwrap();
@@ -26845,6 +26872,171 @@ fn graphs_the_records_cant_keep_are_written_as_their_art() {
     }
 }
 
+/// The reader takes no axis stroke from a see-through group, so a graph whose painted axis lines are in one
+/// is written as its art, which keeps the group's opacity.
+#[test]
+fn a_graph_with_painted_axis_lines_in_a_see_through_group_is_written_as_its_art() {
+    use crate::ai_graph::sample;
+    let doc = sample::faded_axes();
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::GRAPHS), "{:?}", out.warnings);
+    assert!(!program(&doc).contains("%_Gs"));
+    let read = read_back(&doc);
+    assert!(sample::graphs(&read).is_empty());
+    let mut faded = 0;
+    read.walk(|n| faded += usize::from(n.opacity == 0.5 && matches!(n.kind, NodeKind::Group { .. })));
+    assert_eq!(faded, 1, "the group of the axis lines");
+}
+
+/// Type with a stroke of its own in a graph is written as its outlines, and those of an E are level and
+/// upright lines, as axis lines are: the reader would find two strokes for painted axis lines, so the graph
+/// is written as its art. The outlines of an O are curves, and the graph stays live.
+#[test]
+fn a_graph_with_painted_axis_lines_beside_stroked_type_is_live_only_when_it_reads_back_so() {
+    use crate::ai_graph::sample;
+    for (text, live) in [("E", false), ("O", true)] {
+        let mut doc = sample_graph("painted axis lines");
+        let mut n = label(&mut doc, 150.0, 200.0, text);
+        n.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(solid(Color::BLACK), 1.0))];
+        let axes = doc.layers[0].children().unwrap()[0].children().unwrap()[0].id;
+        doc.insert(Some(axes), usize::MAX, n).unwrap();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{text}: {:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::GRAPHS), !live, "{text}: {:?}", out.warnings);
+        assert_eq!(program(&doc).contains("%_Gs"), live, "{text}");
+        assert_eq!(sample::graphs(&read_back(&doc)).len(), usize::from(live), "{text}");
+    }
+}
+
+/// An inline graphic in a graph's type is written as its art, and one with a level line would read as an
+/// axis line in another stroke: a graph that keeps a stroke for its axis lines is then written as its
+/// art, as it is beside an instance of that symbol that is written as its art, and beside a path with a
+/// level line among its parts. The same type without the graphic keeps it live, and so do an instance that
+/// stays one and a symbol of filled art or a curve, which can't read as an axis line.
+#[test]
+fn a_graph_with_painted_axis_lines_is_written_as_its_art_beside_art_that_adds_a_line() {
+    use crate::ai_graph::sample;
+    let stroke = || Appearance::basic(Paint::None, solid(Color::BLACK), 1.0);
+    let bar = || shapes::line(craft_geom::Point::new(0.0, 0.0), craft_geom::Point::new(10.0, 0.0));
+    let square = || shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let ring = || shapes::ellipse(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let ring_and_bar = || {
+        let mut p = ring();
+        p.subpaths.extend(bar().subpaths);
+        p
+    };
+    for (what, path, ap, live) in [
+        ("type alone", bar(), stroke(), true),
+        ("an inline graphic of a line", bar(), stroke(), false),
+        ("an inline graphic of a ring and a line", ring_and_bar(), stroke(), false),
+        ("an inline graphic of a ring", ring(), stroke(), true),
+        ("an inline graphic of a filled square", square(), Appearance::basic(solid(LEAF), Paint::None, 0.0), true),
+        ("an inline graphic of a filled square with a stroke", square(), Appearance::basic(solid(LEAF), solid(Color::BLACK), 1.0), true),
+        ("a symbol instance of a line", bar(), stroke(), true),
+        ("a symbol instance with a knockout shape", bar(), stroke(), false),
+        ("a path of a ring and a line", ring_and_bar(), stroke(), false),
+        ("a path of a ring", ring(), stroke(), true),
+        ("a path of a square with a gradient", square(), Appearance::basic(gradient_paint(sunset(), None, None), solid(LEAF), 1.0), true),
+    ] {
+        let mut doc = sample_graph("painted axis lines");
+        let mut art = Node::path(doc.alloc_id(), path, ap);
+        doc.symbols.push(Symbol { dynamic: false, name: "Line".into(), art: Arc::new(art.clone()) });
+        let mut n = label(&mut doc, 150.0, 200.0, "A");
+        if what.contains("inline graphic") {
+            let NodeKind::Text(t) = &mut n.kind else { panic!("{what}: type") };
+            let style = t.runs[0].style.clone();
+            t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Line"), style));
+        } else if what.contains("symbol instance") {
+            n.kind = NodeKind::SymbolInstance { symbol: "Line".into(), xf: Affine::translate((150.0, 200.0)) };
+            n.knockout_shape = what.contains("knockout");
+        } else if what.contains("a path") {
+            art.transform(Affine::translate((150.0, 200.0)), false);
+            art.id = n.id;
+            n = art;
+        }
+        let axes = doc.layers[0].children().unwrap()[0].children().unwrap()[0].id;
+        doc.insert(Some(axes), usize::MAX, n).unwrap();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::GRAPHS), !live, "{what}: {:?}", out.warnings);
+        assert_eq!(program(&doc).contains("%_Gs"), live, "{what}");
+        assert_eq!(sample::graphs(&read_back(&doc)).len(), usize::from(live), "{what}");
+    }
+}
+
+/// The symbol of an instance beside a graph's painted axis lines takes no room from the art before the
+/// instance: at each limit the file has the paths the same drawing without a graph has.
+#[test]
+fn art_of_a_graph_is_not_left_out_for_a_symbol_beside_its_axis_lines() {
+    let mut doc = sample_graph("painted axis lines");
+    let bar = shapes::line(craft_geom::Point::new(0.0, 0.0), craft_geom::Point::new(10.0, 0.0));
+    let art = Node::path(doc.alloc_id(), bar, Appearance::basic(Paint::None, solid(Color::BLACK), 1.0));
+    doc.symbols.push(Symbol { dynamic: false, name: "Line".into(), art: Arc::new(art) });
+    let instance = NodeKind::SymbolInstance { symbol: "Line".into(), xf: Affine::translate((150.0, 200.0)) };
+    let instance = Node::new(doc.alloc_id(), instance);
+    let axes = doc.layers[0].children().unwrap()[0].children().unwrap()[0].id;
+    doc.insert(Some(axes), usize::MAX, instance).unwrap();
+    let mut drawing = doc.clone();
+    Arc::make_mut(&mut Arc::make_mut(&mut drawing.layers[0]).children_mut().unwrap()[0]).extras_mut().graph = None;
+    let paths = |doc: &Document, max: usize| {
+        let out = export_within(doc, &opts(), max).unwrap();
+        let mut found = vec![];
+        for layer in &crate::ai_alone(&out.program).unwrap().0.layers {
+            layer.walk(&mut |n| {
+                if matches!(n.kind, NodeKind::Path { .. }) {
+                    found.push(format!("{:?}", n.geometric_bounds()));
+                }
+            });
+        }
+        found
+    };
+    let all = crate::import::objects_read(&export_ai_editing(&drawing, &opts()).unwrap().program).unwrap();
+    for max in 3..=all {
+        assert_eq!(paths(&doc, max), paths(&drawing, max), "room for {max} of {all}");
+    }
+    assert!(program(&doc).contains("%_Gs"), "with room for all of it, the graph is live");
+}
+
+/// Where the definitions of a graph's designs leave no room for the art after the graph, an opacity mask
+/// among it, the graph is written as its art and the art after it whole: art is left out only when the
+/// limit leaves art out of the same drawing without a graph.
+#[test]
+fn art_after_a_graph_is_not_left_out_for_the_definitions_of_its_designs() {
+    let mut doc = sample_graph("vertically scaled columns");
+    let layer = doc.layers[0].id;
+    let mask =
+        Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(320.0, 10.0, 340.0, 60.0)), Appearance::basic(solid(Color::WHITE), Paint::None, 0.0));
+    let mask = OpacityMask::new(mask, true);
+    for i in 0..4 {
+        let x = 320.0 + 10.0 * f64::from(i);
+        let mut after = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(x, 10.0, x + 8.0, 60.0)),
+            Appearance::basic(solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0),
+        );
+        if i == 3 {
+            after.extras_mut().mask = Some(Box::new(mask.clone()));
+        }
+        doc.insert(Some(layer), usize::MAX, after).unwrap();
+    }
+    let mut drawing = doc.clone();
+    Arc::make_mut(&mut Arc::make_mut(&mut drawing.layers[0]).children_mut().unwrap()[0]).extras_mut().graph = None;
+    let read = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
+    let (all, art) = (read(&doc), read(&drawing));
+    let cut = |doc: &Document, max: usize| {
+        let out = export_within(doc, &opts(), max).unwrap();
+        let warned = |w: &str| out.warnings.iter().any(|o| o == w);
+        (warned(writer::OBJECT_LIMIT), warned(writer::GRAPHS))
+    };
+    let mut whole_art = 0;
+    for max in art - 2..all {
+        let (out, graphs) = cut(&doc, max);
+        assert_eq!(out, cut(&drawing, max).0, "{max}: the art is {art}, with the definitions {all}");
+        whole_art += usize::from(!out && graphs);
+    }
+    assert!(whole_art > 0, "some limits have room for the art alone: {art} to {all}");
+    assert_eq!(cut(&doc, all + 8), (false, false), "room for both");
+}
+
 /// A graph with art left out for the object limit is written as the art there is room for, without
 /// records or tags, with the warning; with room for all of it, it is written with its records.
 #[test]
@@ -26864,6 +27056,139 @@ fn a_graph_with_art_left_out_is_written_without_records() {
             out.warnings
         );
         assert!(!text.contains("%_Gs") && !text.contains(" Go\n") && !text.contains("%_GS"), "{max}: {text}");
+    }
+}
+
+/// The kept graph named `case` of [`crate::ai_graph::sample`].
+fn sample_graph(case: &str) -> Document {
+    crate::ai_graph::sample::kept().into_iter().find(|(what, _)| *what == case).unwrap_or_else(|| panic!("{case}")).1
+}
+
+/// A series color that only copies of a design would cover isn't in the records: the export says so, and
+/// the graph is still written live.
+#[test]
+fn a_series_paint_under_a_design_is_left_out_with_a_warning() {
+    let mut doc = sample_graph("vertically scaled columns");
+    let notes = |doc: &Document| export_ai_editing(doc, &opts()).unwrap().warnings.iter().filter(|w| *w == writer::SERIES_PAINT).count();
+    assert_eq!(notes(&doc), 0);
+    let graph = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
+    let red = vectorcraft_doc::SeriesPaint { fill: Some(solid(Color::rgb(1.0, 0.0, 0.0))), ..Default::default() };
+    graph.extras_mut().graph.as_mut().unwrap().series_paints = vec![red];
+    assert_eq!(notes(&doc), 1);
+    assert_eq!(crate::ai_graph::sample::graphs(&read_back(&doc)).len(), 1);
+}
+
+/// A graph design's definition counts towards the object limit: near it, the program never holds more
+/// objects than the limit, and a graph is written with its records and the definition, or as its art
+/// with the warning and without a definition.
+#[test]
+fn a_graph_designs_definition_counts_towards_the_object_limit() {
+    let doc = sample_graph("vertically scaled columns");
+    let all = export_ai_editing(&doc, &opts()).unwrap();
+    let read = crate::import::objects_read(&all.program).unwrap();
+    let room = export_within(&doc, &opts(), read + 8).unwrap();
+    assert_eq!(room.program, all.program);
+    let mut plain = 0;
+    for max in read - 8..read + 8 {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        assert!(crate::import::objects_read(&out.program).unwrap() <= max, "{max}");
+        let text = String::from_utf8_lossy(&out.program).into_owned();
+        let live = !out.warnings.iter().any(|w| w == writer::GRAPHS);
+        assert_eq!((text.contains("%_Gs"), text.contains("%AI3_BeginPattern: (Star")), (live, live), "{max}: {:?}", out.warnings);
+        plain += usize::from(!live);
+    }
+    assert!(plain >= 8, "below the count there is no room: {plain}");
+}
+
+/// A graph whose art has room but not the definition of its design beside it is written as all of its
+/// art: near the object limit, art is left out of it only when the limit leaves art out of the same
+/// drawing without a graph.
+#[test]
+fn a_graph_loses_no_art_to_the_definition_of_its_design() {
+    let doc = sample_graph("vertically scaled columns");
+    let mut drawing = doc.clone();
+    Arc::make_mut(&mut Arc::make_mut(&mut drawing.layers[0]).children_mut().unwrap()[0]).extras_mut().graph = None;
+    let read = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
+    let (all, art) = (read(&doc), read(&drawing));
+    let mut whole_art = 0;
+    for max in art - 2..=all {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        let cut = |warnings: &[String]| warnings.iter().any(|w| w == writer::OBJECT_LIMIT);
+        assert_eq!(cut(&out.warnings), cut(&export_within(&drawing, &opts(), max).unwrap().warnings), "{max}: {:?}", out.warnings);
+        whole_art += usize::from(!cut(&out.warnings) && out.warnings.iter().any(|w| w == writer::GRAPHS));
+    }
+    assert!(whole_art > 0, "some limits have room for the art alone: {art} to {all}");
+}
+
+/// A graph written as its art, because a string of its design's definition would be too long, takes none
+/// of the copies a file's graphs may draw: a graph after it is still written live.
+#[test]
+fn a_graph_written_as_its_art_takes_no_copies() {
+    let out = program(&crate::ai_graph::sample::refused_before_a_kept_graph());
+    assert_eq!(out.matches("%_Gs").count(), 1);
+}
+
+/// Adds a pattern `name`, a black dot, to `doc`, and a rectangle filled with it at the bottom of its layer.
+fn fill_with_pattern(doc: &mut Document, name: &str) {
+    let dot = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(1.0, 1.0, 5.0, 5.0)), Appearance::basic(solid(Color::BLACK), Paint::None, 0.0));
+    doc.patterns.push(vectorcraft_doc::PatternDef::new(name, vec![Arc::new(dot)]));
+    let fill = Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+    let filled = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(320.0, 10.0, 380.0, 60.0)), Appearance::basic(fill, Paint::None, 0.0));
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, filled).unwrap();
+}
+
+/// A graph with a graph design is written as its art on a large canvas, and when a pattern of the
+/// document has the design's name: the file's definitions are looked up by name. The pattern keeps its
+/// name and its art.
+#[test]
+fn a_graph_whose_design_cant_be_defined_is_written_as_its_art() {
+    use crate::ai_graph::sample;
+    let mut large = sample_graph("markers");
+    large.artboards[0].rect = Rect::new(0.0, 0.0, 20_000.0, 400.0);
+    let mut clash = sample_graph("markers");
+    let name = clash.graph_designs[0].name.clone();
+    fill_with_pattern(&mut clash, &name);
+    for (what, doc) in [("a large canvas", large), ("a pattern's name", clash)] {
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::GRAPHS), "{what}: {:?}", out.warnings);
+        assert!(!program(&doc).contains("%_Gs"), "{what}");
+        let read = read_back(&doc);
+        assert_eq!((sample::graphs(&read).len(), read.graph_designs.len()), (0, 0), "{what}");
+        let names = |d: &Document| d.patterns.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&read), names(&doc), "{what}");
+    }
+}
+
+/// A pattern the art uses and a design a graph uses are defined side by side: the pattern comes back as
+/// a pattern alone, and the design as a graph design alone.
+#[test]
+fn a_pattern_beside_a_graph_design_keeps_its_own_definition() {
+    use crate::ai_graph::sample;
+    let mut doc = sample_graph("markers");
+    fill_with_pattern(&mut doc, "Dots");
+    let read = read_back(&doc);
+    assert_eq!(sample::graphs(&read).len(), 1);
+    assert_eq!(sample::designs(&read), sample::designs(&doc));
+    assert_eq!(read.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Dots"]);
+}
+
+/// The reader reads 4,096 pattern definitions, and a graph design's is one of them. Beside as many
+/// patterns, which the art below the graph uses, a graph with a design is written as its art with the
+/// warning; with one pattern fewer it opens live. The art keeps every pattern either way.
+#[test]
+fn a_graph_design_past_the_readers_pattern_count_is_written_as_art() {
+    use crate::ai_graph::sample;
+    for (patterns, live) in [(crate::import::MAX_PATTERNS - 1, true), (crate::import::MAX_PATTERNS, false)] {
+        let mut doc = sample_graph("vertically scaled columns");
+        for i in 0..patterns {
+            fill_with_pattern(&mut doc, &format!("P{i}"));
+        }
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(!out.warnings.iter().any(|w| w == writer::GRAPHS), live, "{patterns}: {:?}", out.warnings);
+        assert_eq!(String::from_utf8_lossy(&out.program).contains("%_Gs"), live, "{patterns}");
+        let read = read_back(&doc);
+        assert_eq!((sample::graphs(&read).len(), read.patterns.len()), (usize::from(live), patterns), "{patterns}");
     }
 }
 

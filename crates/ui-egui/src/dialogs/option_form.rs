@@ -420,6 +420,8 @@ impl StackDialog for OptionForm {
         Some(Value::Object(fields))
     }
 
+    super::batch::sets_all_or_none!(values, preview);
+
     /// Sets a field as its row does: a key the dialog has, whose row takes input now, to a value of the kind the
     /// field holds. A colour is checked at OK, as the dialog's OK does.
     fn set_json_field(&mut self, _: &Context, field: &str, value: Value) -> Result<(), String> {
