@@ -59,10 +59,11 @@ use craft_geom::{Affine, BezPath, FillRule, Line, PathData, PathEl, Point, Rect,
 use vectorcraft_doc::appearance::FillLayer;
 use vectorcraft_doc::hit::placed_within;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, BlendOrientation, Document, Effect, Node, NodeId, NodeKind, OrientedBox, RepeatKind, Selection, StrokeLayer,
+    Appearance, AppearanceItem, BlendOrientation, Document, Effect, Node, NodeId, NodeKind, OrientedBox, RepeatKind, Scaling, Selection, StrokeLayer,
     SymbolBoxes,
 };
 
+use crate::geometry::Budget;
 use crate::group::has_own_paint;
 use crate::raster::drawn_rasterize;
 use crate::reshape::{geometry_effects, leaf_geometry};
@@ -2464,14 +2465,18 @@ impl<'s, 'd> Drawn<'s, 'd> {
             let g = if let Some(item) = item { apply_geometry_with(item.effects(), &g, g.bounds().unwrap_or_default(), &ctx.item(item)) } else { g };
             return Some(g.to_bezpath());
         }
-        // The images that a [`placed_image_group`] with one member, which has the group's id, places
-        // are the outline of the group. The copies of art that each carry raster effects have that id
-        // as well.
-        if let Some([member]) = n.children().map(|c| &c[..])
-            && member.id == n.id
-            && let Some(images) = self.image_outline(member)
-        {
-            return Some(images);
+        // The images that a [`placed_image_group`] places, whose members have the group's id, are the
+        // outline of the group. The copies of art that each carry raster effects have that id as well.
+        let places = |c: &Arc<Node>| self.raster_stage(c).is_some() || self.placed_group(c).is_some();
+        let images = match n.children().map(|c| &c[..]) {
+            Some([member]) if member.id == n.id => self.image_outline(member),
+            Some(members) if members.iter().all(|c| c.id == n.id) && members.iter().any(places) => {
+                self.images_together(n).map(|(outline, _)| outline)
+            }
+            _ => None,
+        };
+        if images.is_some() {
+            return images;
         }
         let art = self.art_of(n);
         crate::clip_outline(art.as_deref().unwrap_or(n)).map(|(g, _)| g)
@@ -2483,6 +2488,16 @@ impl<'s, 'd> Drawn<'s, 'd> {
     fn image_outline(&self, n: &Node) -> Option<BezPath> {
         let ((outline, _), maps) = self.image_places(n)?;
         Some(crate::outline_in_places(&outline, &maps))
+    }
+
+    /// The outline, with its fill rule, of the images and paths of several fills and strokes in `group`
+    /// ([`placed_image_group`]) as one area: each image in the places its effects put it
+    /// ([`Self::image_places`]), and the art of the others.
+    fn images_together(&self, group: &Node) -> Option<(BezPath, FillRule)> {
+        crate::members_outline(group, &|c| match self.image_places(c) {
+            Some((outline, maps)) => Some(crate::placed_outline(&outline, &maps)),
+            None => crate::clip_outline(self.art_of(c).as_deref().unwrap_or(c)),
+        })
     }
 
     /// The outline, with its fill rule, of the image that a Rasterize effect made of `n`, a path,
@@ -2503,8 +2518,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if let Some(group) = self.placed_group(n) {
             return white(&group).or_else(|| match group.children().map(|c| &c[..])? {
                 [image] => self.image_places(image),
-                // The images and paths of several fills and strokes, each where its effects put it.
-                _ => Some((crate::clip_outline(self.art_of(&group).as_deref().unwrap_or(&group))?, vec![Affine::IDENTITY])),
+                _ => Some((self.images_together(&group)?, vec![Affine::IDENTITY])),
             });
         }
         if let Some(RasterStage { node, maps }) = self.raster_stage(n).as_deref() {
@@ -2822,7 +2836,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if let Some(Projected { art, .. }) = self.projected_art(n) {
             return Some((art, false));
         }
-        if let Some(art) = self.item_image_art(n) {
+        if let Some(art) = self.item_image_art(n).or_else(|| self.shrunk_image_art(n)) {
             return Some((art, false));
         }
         let inner = |trim| n.children().is_some_and(|ch| ch.iter().any(|c| self.needs_drawn_art(c, false, trim)));
@@ -2883,6 +2897,49 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let group = crate::item_image_group(n)?;
         let shape = |c: &Arc<Node>| Some(Arc::new(self.own_art(c).map(|(art, _)| art).or_else(|| path_art(c))?));
         Some(Node::group(n.id, group.children()?.iter().filter_map(shape).collect()))
+    }
+
+    /// The shape of path or compound path `n` where Transform effects make the image of its Rasterize
+    /// effect smaller ([`Self::raster_stage`]), with or without raster effects after them: the art in the
+    /// image in each place, its strokes as wide as in the image. Where a place scales the image unevenly, a
+    /// stroke is as wide as its widest part there, so that the shape covers all that is drawn. Without the
+    /// image those effects leave the strokes as wide as they are. `None` when `n` paints no stroke, when no
+    /// place is smaller in every direction or one is flattened, for art drawn in 3D, and past
+    /// [`Budget::EFFECTS`].
+    fn shrunk_image_art(&self, n: &Node) -> Option<Node> {
+        let ap = &n.appearance;
+        let leaf = matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. });
+        if !leaf
+            || !ap.effects.iter().any(|e| e.visible && e.id == crate::RASTERIZE)
+            || !ap.items.iter().any(|i| !i.is_fill() && paints(i))
+            || has_transform_art(n)
+            || has_solid(n)
+            || has_revolve(n)
+        {
+            return None;
+        }
+        let stage = self.raster_stage(n).or_else(|| match self.placed_group(n)?.children().map(|c| &c[..])? {
+            [image] => self.raster_stage(image),
+            _ => None,
+        })?;
+        // Strokes in a larger image keep their width, as without the image.
+        let scales: Vec<f64> = stage.maps.iter().map(|m| vectorcraft_doc::image_quad::max_stretch(*m).min(1.0)).collect();
+        let flat = |m: &Affine| !m.determinant().is_finite() || m.determinant().abs() < 1e-12;
+        if stage.maps.iter().any(flat) || !scales.iter().any(|k| *k < 1.0 - 1e-9) {
+            return None;
+        }
+        let art = self.own_art(&stage.node).map(|(art, _)| art).or_else(|| path_art(&stage.node))?;
+        let mut cost = Budget { anchors: 0, lines: 0 };
+        art.walk(&mut |c| cost = c.path_data().map_or(cost, |p| cost.plus(Budget::of(p))));
+        if !Budget::EFFECTS.shared_by(stage.maps.len()).fits(cost) {
+            return None;
+        }
+        let place = |(m, k): (&Affine, &f64)| {
+            let mut placed = art.clone();
+            placed.transform(*m, Scaling { strokes: true, stroke_scale: Some(*k), ..Default::default() });
+            Arc::new(placed)
+        };
+        Some(Node::group(n.id, stage.maps.iter().zip(&scales).map(place).collect()))
     }
 
     /// Text with its painted type path measured separately, applying the frame's geometry effects.

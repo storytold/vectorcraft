@@ -1891,6 +1891,86 @@ fn the_image_of_one_fill_moves_over_the_other() {
     }
 }
 
+/// An object's Inner Glow and Create Clipping Mask follow the edges of the image on white that one of
+/// its two fills places, as they do with one fill.
+#[test]
+fn effects_around_two_fills_follow_a_placed_image_on_white() {
+    let glow = ("stylize.innerGlow", json!({"mode": "normal", "opacity": 100, "blur": 2, "color": "#0000ff", "source": "edge"}));
+    let two = |own: (&str, Value)| {
+        // The image over 38..62 × 8..32 pt, of a triangle whose long side runs from 60, 10 to 40, 30.
+        let image = [("rasterize", hard(json!({"background": "white", "addAround": 2}))), ("distort.transform", json!({"moveH": 30}))];
+        let mut d = on_item(doc(triangle(), &image, 72.0), &[own]);
+        let l = d.layers[0].id;
+        let green = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0))));
+        Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]).appearance.items.insert(0, green);
+        d
+    };
+    let r = draw(&two(glow), 10.0, 700);
+    let (edge, inside) = (pixel(&r, 618, 280), pixel(&r, 560, 260));
+    assert!(edge[3] == 255 && edge[0] < 200, "the right edge of the image glows: {edge:?}");
+    assert!(inside[3] == 255 && inside[0] >= 250, "white, away from the edges: {inside:?}");
+    let d = two(("rasterize", hard(json!({"background": "transparent", "clippingMask": true}))));
+    let b = crate::effects::preview::bounds_of(&d, &[first(&d).id], true).unwrap();
+    assert!(b.x1 > 61.0 && b.y1 > 31.0, "the mask leaves the white around the art: {b:?}");
+}
+
+/// The outline an object's effects follow around two fills, one with a moved image on white, keeps the
+/// Offset Path of the other fill when the object also has a Transform effect.
+#[test]
+fn effects_around_two_fills_keep_the_offset_of_the_plain_fill() {
+    let image = [("rasterize", hard(json!({"background": "white"}))), ("distort.transform", json!({"moveH": 60}))];
+    let mask = ("rasterize", hard(json!({"background": "transparent", "clippingMask": true})));
+    let mut d = on_item(doc(shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)), &image, 72.0), &[("distort.transform", json!({"moveH": 5})), mask]);
+    let l = d.layers[0].id;
+    let mut green = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0))));
+    green.effects_mut().push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 10}), visible: true });
+    Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]).appearance.items.insert(0, green);
+    let r = draw(&d, 10.0, 1200);
+    // The fill moved by 5 pt covers 25..45 × 20..40 pt, and its offset 10 pt more on each side.
+    let ring = pixel(&r, 200, 300);
+    assert!(ring[3] == 255 && ring[1] >= 250 && ring[0] <= 5, "the offset ring of the plain fill: {ring:?}");
+}
+
+/// Use Preview Bounds measures a stroke as wide as it is in the image that a Transform effect after
+/// Rasterize makes smaller, for the stroke's own effects and for the object's. An uneven scale is measured at
+/// the stroke's widest part.
+#[test]
+fn preview_bounds_shrink_a_stroke_with_its_image() {
+    let raster = || ("rasterize", hard(json!({"background": "transparent"})));
+    let shadow = || ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 0, "y": 0, "blur": 0, "color": "#00ff00"}));
+    // The 2 pt stroke around 10..30 × 10..26 pt covers 9..31 × 9..27 pt.
+    // At 50% by 25%, the image is 5.5 pt to each side of the center and 2.25 pt above and below it. Its
+    // stroke is 1 pt wide at the left and right and 0.5 pt at the top and bottom, measured as 1 pt there.
+    for (scale, want) in [((50, 50), Rect::new(14.5, 13.5, 25.5, 22.5)), ((50, 25), Rect::new(14.5, 15.5, 25.5, 20.5))] {
+        let shrink = || ("distort.transform", json!({"scaleH": scale.0, "scaleV": scale.1}));
+        let cases = [
+            ("the stroke's effects", on_item(stroked(&[raster(), shrink()]), &[])),
+            ("the object's Transform", on_item(stroked(&[raster()]), &[shrink()])),
+            ("the object's effects", stroked(&[raster(), shrink()])),
+            ("a later shadow", stroked(&[raster(), shrink(), shadow()])),
+        ];
+        for (what, d) in cases {
+            let b = crate::effects::preview::bounds_of(&d, &[first(&d).id], true).unwrap();
+            // The stroke at its full width would reach 0.5 pt further.
+            let off = [b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1].iter().filter(|d| d.abs() > 0.2).count();
+            assert_eq!(off, 0, "{what}, {scale:?}: {b:?}, not {want:?}");
+        }
+    }
+    // A guide paints nothing, so it has no such art.
+    let mut d = stroked(&[raster(), ("distort.transform", json!({"scaleH": 50, "scaleV": 50}))]);
+    let l = d.layers[0].id;
+    if let vectorcraft_doc::NodeKind::Path { guide, .. } = &mut Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]).kind {
+        *guide = true;
+    }
+    let art = |n: &Node| crate::effects::preview::drawn_own_art(&d.symbol_boxes(), n);
+    let mut path = first(&d);
+    assert!(art(&path).is_none());
+    if let vectorcraft_doc::NodeKind::Path { guide, .. } = &mut path.kind {
+        *guide = false;
+    }
+    assert!(art(&path).is_some());
+}
+
 /// Copies that a Transform effect after Rasterize scales to nothing leave nothing to draw or
 /// measure; the original, which the effect leaves where it is, is still drawn and measured.
 #[test]

@@ -214,7 +214,8 @@ pub(super) fn image_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath,
 type Outline = (BezPath, FillRule);
 
 /// The member of `group` ([`effects::placed_image_group`]) that places an image, when it is the only
-/// one. The images and the paths of several fills and strokes are measured together.
+/// one. The images and the paths of several fills and strokes are taken together
+/// ([`images_together`]).
 fn one_image(group: &Node) -> Option<&Arc<Node>> {
     match &group.children()?[..] {
         [image] => Some(image),
@@ -223,12 +224,21 @@ fn one_image(group: &Node) -> Option<&Arc<Node>> {
 }
 
 /// The outline of what the raster effects of `group` ([`effects::placed_image_group`]) paint around:
-/// [`image_outline`] of the image in it, or the outline of the art of its members.
+/// [`image_outline`] of the image in it, or [`images_together`].
 pub(super) fn group_outline(symbols: &SymbolBoxes, group: &Node) -> Option<Outline> {
     match one_image(group) {
         Some(image) => image_outline(symbols, image),
-        None => art_outline(symbols, group),
+        None => images_together(symbols, group),
     }
+}
+
+/// The outline of the images and paths of several fills and strokes in `group` as one area:
+/// [`image_outline`] of each image, and the outline of the art of the others, with the geometry effects
+/// of the fill or stroke itself as well as the object's.
+fn images_together(symbols: &SymbolBoxes, group: &Node) -> Option<Outline> {
+    // For a path alone, `art_outline` leaves out the effects on its fills and strokes.
+    let art = |c: &Node| art_outline(symbols, &Node::group(c.id, vec![Arc::new(c.clone())]));
+    effects::members_outline(group, &|c| image_outline(symbols, c).or_else(|| art(c)))
 }
 
 /// The outline [`image_outline`] places and its places, those of the images around it included.
@@ -243,7 +253,7 @@ fn image_places(symbols: &SymbolBoxes, n: &Node) -> Option<(Outline, Vec<Affine>
     if let Some(group) = effects::placed_image_group(n) {
         return white(&group).or_else(|| match one_image(&group) {
             Some(image) => image_places(symbols, image),
-            None => Some((art_outline(symbols, &group)?, vec![Affine::IDENTITY])),
+            None => Some((images_together(symbols, &group)?, vec![Affine::IDENTITY])),
         });
     }
     if let Some((stage, maps)) = rasterize_stage(doc, n) {

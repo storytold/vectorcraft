@@ -1309,6 +1309,20 @@ fn a_shadow_in_a_moved_image_follows_the_objects_earlier_transform() {
     assert!((offset - 20.0).abs() < 1e-9 && (blur - 8.0).abs() < 1e-9, "{offset} {blur}");
 }
 
+/// A Transform effect that keeps its reference point for the image of a fill reflects about the same point
+/// as before, also when the room of a shadow puts that point more than 1,000,000,000 pt from the origin.
+#[test]
+fn a_kept_reference_point_past_the_reach_of_copies_stays_where_it_is() {
+    let b = Rect::new(999_999_900.0, 0.0, 999_999_950.0, 50.0);
+    let mut e = transform(json!({"reflectX": true}));
+    e.params[vectorcraft_doc::random_transform::RASTER_BEFORE] = json!([shadow(300.0, 0.0, 0.0)]);
+    let map = |e: &Effect| crate::distort::transform_map(b, &crate::merged_params(&e.id, &e.params), 1).0;
+    let listed = map(&e);
+    assert!(listed.as_coeffs()[4] > 2.0e9, "the point lies past the reach of copies: {listed:?}");
+    crate::distort::fix_reference(&mut e, 1, |a| Some(a.transform_rect_bbox(b))).unwrap();
+    assert_eq!(map(&e), listed);
+}
+
 /// A stroke of no weight whose Rasterize paints on white keeps its place over a fill with a moved image;
 /// one without effects draws nothing and takes none.
 #[test]

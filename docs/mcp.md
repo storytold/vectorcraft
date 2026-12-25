@@ -19408,10 +19408,14 @@ images in perspective, and for type whose frame has effects, a brush, transparen
 a hidden one. The Transform effects turn and scale type about the box of its letters and its painted frame, without
 its inline graphics.
 On a path or a compound path, Transform effects after Rasterize in the effects of a fill or stroke (`item`) move the
-image that Rasterize makes of that fill or stroke alone. The object's own Transform effects come after those of its
-fills and strokes, so they move that image too, with the reference point they have on the object. A
-fill or stroke without a moved image takes the object's Transform effects before its own. The fills and strokes of
-one object share the limits on places and draws. One past the limits is drawn as an image of its moved art, and so is
+image that Rasterize makes of that fill or stroke alone. When a geometry effect such as Roughen follows them in that
+list, they move the art instead, and Rasterize makes its image of the result. The object's own Transform effects
+listed after its last other geometry effect, such as Offset Path, come after the effects of its fills and strokes, so
+they move that image too, with the reference point they have on the object. The object's geometry effects up to that
+one apply first, to the art the image is made of. A fill or stroke without a moved image takes the object's Transform
+effects before its own. Each image can have up to 1,001 places, and the fills and strokes of one object share the
+4,004 draws. The object's Feather, Inner Glow and `clippingMask` follow the edges of each placed image on white and the
+outline of the rest of the art, as one area. One past the limits is drawn as an image of its moved art, and so is
 each fill and stroke of an object that has a live-effect plug-in, has Outline Stroke on the object or on a fill, or
 has more than one fill or stroke that its own Transform effect copies. A fill's or stroke's own Rasterize on type, an
 image, a symbol instance, a group or a layer makes its image of the moved art.

@@ -484,9 +484,13 @@ pub(crate) fn fix_reference(e: &mut Effect, seed: u64, measure: impl Fn(Affine) 
     Some(())
 }
 
-/// The point [`pin_reference`] found for params `p`, at most [`MAX_REACH`] along each axis.
+/// The furthest (pt) from the origin that a stored reference point is used at, along each axis. Art within
+/// [`MAX_REACH`] and the room of its raster effects have their reference points well inside it.
+const MAX_REFERENCE: f64 = 1000.0 * MAX_REACH;
+
+/// The point [`pin_reference`] found for params `p`, at most [`MAX_REFERENCE`] along each axis.
 fn pinned_reference(p: &Value) -> Option<Point> {
-    let [x, y] = numbers(p.get(REFERENCE_POINT)?)?.map(|v| v.clamp(-MAX_REACH, MAX_REACH));
+    let [x, y] = numbers(p.get(REFERENCE_POINT)?)?.map(|v| v.clamp(-MAX_REFERENCE, MAX_REFERENCE));
     Some(Point::new(x, y))
 }
 
