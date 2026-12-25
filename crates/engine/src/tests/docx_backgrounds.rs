@@ -53,13 +53,18 @@ fn a_plain_white_page_background_has_no_warning() {
         (vml(r#"fillcolor="white""#, r#"<v:fill color="red"/>"#), true),
         ("<w:background/>".to_string(), false),
         (r#"<w:background w:color="auto"/>"#.to_string(), false),
-        (r#"<w:background w:color="ffffff" w:themeColor="accent5"/>"#.to_string(), false),
+        // The theme's color goes before the one written beside it.
+        (r#"<w:background w:color="ffffff" w:themeColor="accent5"/>"#.to_string(), true),
+        (r#"<w:background w:color="ffffff" w:themeColor="light1"/>"#.to_string(), false),
+        (r#"<w:background w:color="ffffff" w:themeColor="none"/>"#.to_string(), false),
+        // This theme's light color wasn't white when the document was saved.
+        (r#"<w:background w:color="FFF2CC" w:themeColor="light1"/>"#.to_string(), true),
         (r#"<w:background w:themeColor="background1"/>"#.to_string(), false),
         // The theme's white is grey when it is shaded.
         (r#"<w:background w:themeColor="light1" w:themeShade="80"/>"#.to_string(), true),
         (r#"<w:background w:themeColor="background1" w:themeShade="F2"/>"#.to_string(), true),
         (r#"<w:background w:themeColor="light1" w:themeShade="FF"/>"#.to_string(), false),
-        (r#"<w:background w:color="FFFFFF" w:themeColor="light1" w:themeShade="80"/>"#.to_string(), false),
+        (r#"<w:background w:color="FFFFFF" w:themeColor="light1" w:themeShade="80"/>"#.to_string(), true),
         (vml(r#"fillcolor="white [3212]""#, "<v:fill/>"), false),
         (vml(r##"fillcolor="#FFF""##, r#"<v:fill type="solid"/>"#), false),
         (vml(r#"fill="f""#, picture), false),

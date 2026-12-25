@@ -15,7 +15,7 @@
 //! - Merged cells ([`merged`]): the text of cells merged into one is that of the first. A cell that
 //!   continues one to its left has no tab, and one that continues one above it is blank. What a covered
 //!   cell holds is left out as deleted text is: its pictures, text boxes, tables and notes with it, and
-//!   its paragraphs don't count in lists.
+//!   its paragraphs don't count in lists. The complex fields that begin or end in it still do.
 //! - Character formatting: the font (`w:rFonts`: `w:asciiTheme`, `w:ascii`, `w:hAnsiTheme`, then
 //!   `w:hAnsi`; a theme font is the theme's major or minor Latin font), the size, bold, italic,
 //!   underline (every style but `none`), strikethrough and double strikethrough, all caps, small
@@ -922,7 +922,7 @@ impl<'a> Reader<'a> {
     /// first one.
     fn rows<'e>(&mut self, rows: merged::Rows<'e>, blank: (Para, Chars), read: impl Fn(&mut Self, &'e El)) {
         for row in rows {
-            for cell in row {
+            for merged::Place { cell, covered } in row {
                 if self.full {
                     return;
                 }
@@ -935,6 +935,9 @@ impl<'a> Reader<'a> {
                         let (para, mark) = self.cell_end.unwrap_or(blank);
                         self.pending = Some((para, Chars { underline: false, strike: false, dstrike: false, ..mark }));
                     }
+                }
+                for cell in covered {
+                    self.field_characters(cell, 0);
                 }
                 // The cell's last paragraph goes on in the next cell, after a tab, whether or not
                 // its mark is hidden.
@@ -1055,6 +1058,10 @@ impl<'a> Reader<'a> {
                 m.list = None;
             } else {
                 picture = self.pictures.bullet(bullet, characters);
+                if picture.is_none() {
+                    // The characters are placed after all.
+                    self.lists.tell(m.changed);
+                }
             }
             if picture.is_some() {
                 // How wide a picture is isn't known here, so its marker starts where the first line
@@ -1176,20 +1183,7 @@ impl<'a> Reader<'a> {
                 Some("softHyphen") => self.put('\u{AD}', chars),
                 Some("br") if matches!(attr(c, "type"), None | Some("textWrapping")) => self.line_break(chars),
                 Some("cr") => self.line_break(chars),
-                Some("fldChar") => match attr(c, "fldCharType") {
-                    Some("begin") if self.fields.len() < MAX_DEPTH => self.fields.push(true),
-                    Some("begin") => self.field_overflow += 1,
-                    Some("separate") if self.field_overflow == 0 => {
-                        if let Some(instructions) = self.fields.last_mut() {
-                            *instructions = false;
-                        }
-                    }
-                    Some("end") if self.field_overflow > 0 => self.field_overflow -= 1,
-                    Some("end") => {
-                        self.fields.pop();
-                    }
-                    _ => {}
-                },
+                Some("fldChar") => self.field_character(c),
                 Some("footnoteReference" | "endnoteReference" | "footnoteRef" | "endnoteRef") if !self.skipped(&chars) => {
                     for ch in self.notes.number(c).unwrap_or_default().chars() {
                         self.put(ch, chars);
@@ -1204,6 +1198,55 @@ impl<'a> Reader<'a> {
                     self.box_count += found.boxes.len();
                     self.full |= self.box_count > MAX_BOXES;
                     self.boxes.extend(found.boxes);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The field character `n` (`w:fldChar`) begins a field, ends its instructions or ends it.
+    fn field_character(&mut self, n: &El) {
+        match attr(n, "fldCharType") {
+            Some("begin") if self.fields.len() < MAX_DEPTH => self.fields.push(true),
+            Some("begin") => self.field_overflow += 1,
+            Some("separate") if self.field_overflow == 0 => {
+                if let Some(instructions) = self.fields.last_mut() {
+                    *instructions = false;
+                }
+            }
+            Some("end") if self.field_overflow > 0 => self.field_overflow -= 1,
+            Some("end") => {
+                self.fields.pop();
+            }
+            _ => {}
+        }
+    }
+
+    /// The field characters in `n`, a covered cell or a part of one, whose text isn't read: a field can
+    /// begin in one cell and end in another. The ones in deleted text and in drawings aren't read, as in
+    /// a cell that is.
+    fn field_characters(&mut self, n: &El, depth: usize) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        for c in n.elements() {
+            match local(c) {
+                Some("fldChar") => self.field_character(c),
+                Some("r") => self.field_characters(c, depth),
+                Some("p" | "hyperlink" | "ins" | "moveTo" | "smartTag" | "customXml" | "fldSimple" | "dir" | "bdo") => {
+                    self.field_characters(c, depth + 1);
+                }
+                Some("sdt") => {
+                    if let Some(content) = child(c, "sdtContent") {
+                        self.field_characters(content, depth + 1);
+                    }
+                }
+                Some("tbl") => {
+                    for merged::Place { cell, covered } in merged::word_rows(c, depth).into_iter().flatten() {
+                        for cell in cell.into_iter().chain(covered) {
+                            self.field_characters(cell, depth + 1);
+                        }
+                    }
                 }
                 _ => {}
             }

@@ -154,6 +154,35 @@ fn the_contents_of_a_covered_cell_are_left_out() {
     assert_eq!(warnings, [BOXES, FOOTNOTES]);
 }
 
+/// A complex field can begin or end in a covered cell: the text after its end is placed, and its
+/// instructions aren't.
+#[test]
+fn a_field_can_begin_or_end_in_a_covered_cell() {
+    let mark = |kind: &str| run(&format!(r#"<w:fldChar w:fldCharType="{kind}"/>"#));
+    let shows = |rows: &[String], text: &str| assert_places(2, &[rows, &[row(&[("", "After"), ("", "z")])]].concat(), text);
+    let cells = |cells: [(&str, String); 2]| format!("<w:tr>{}</w:tr>", cells.map(|(props, runs)| cell(props, &paragraph(&runs))).concat());
+    let begun = [words("a"), mark("begin"), words("X")].concat();
+    let ended = [mark("separate"), words("x"), mark("end")].concat();
+    // Ended in a cell merged down, and in one merged across.
+    let last = [cells([(DOWN, words("a")), ("", begun.clone())]), cells([(BELOW, ended.clone()), ("", words("b"))])];
+    shows(&last, "a\ta\n\tb\nAfter\tz");
+    shows(&[cells([(ACROSS, begun.clone()), (AFTER, ended.clone())])], "a\nAfter\tz");
+    // In a table in the covered cell, some of whose cells are covered too.
+    let nested = table(1, &[row(&[(DOWN, "y")]), format!("<w:tr>{}</w:tr>", cell(BELOW, &paragraph(&ended)))]);
+    let nested = format!("<w:tr>{}{}</w:tr>", cell(ACROSS, &paragraph(&begun)), cell(AFTER, &nested));
+    shows(&[nested], "a\nAfter\tz");
+    // Begun in a covered cell: the text of the next cell is still in its instructions.
+    let first = [
+        cells([(DOWN, words("a")), ("", words("b"))]),
+        cells([(BELOW, mark("begin")), ("", [words("X"), mark("separate"), words("c"), mark("end")].concat())]),
+    ];
+    shows(&first, "a\tb\n\tc\nAfter\tz");
+    // A field character that is deleted, or in a text box, says nothing of this field.
+    let other = [format!("<w:del>{}</w:del>", mark("separate")), run(&boxed(&paragraph(&mark("separate"))))].concat();
+    let still = [cells([(ACROSS, begun), (AFTER, other)]), cells([("", [words("X"), ended].concat()), ("", words("b"))])];
+    shows(&still, "a\nx\tb\nAfter\tz");
+}
+
 /// The merged cells of a table in a cell are its own.
 #[test]
 fn a_table_in_a_cell_has_merged_cells_of_its_own() {

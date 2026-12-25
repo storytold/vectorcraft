@@ -172,6 +172,25 @@ fn a_picture_bullet_that_cannot_be_placed_is_the_levels_character() {
     assert_eq!(warnings, [as_characters(DAMAGED)]);
 }
 
+/// The characters placed instead of a picture bullet have the warning of any other marker's: an arrow of
+/// a symbol font placed as a dot, and a number in a format that lists don't have. There is none when the
+/// picture is placed, nor for an empty paragraph, which has no marker.
+#[test]
+fn the_characters_placed_for_a_picture_bullet_tell_what_they_changed() {
+    let dots = "the Word document's list bullets from a symbol font that no list bullet is like were placed as dots";
+    let digits = "the Word document's list numbers in a format VectorCraft doesn't have were written in Arabic digits";
+    let arrow = level(0, "\u{F0AE}", 0, "");
+    let number = level(0, "%1.", 0, r#"<w:start w:val="1"/><w:numFmt w:val="hebrew1"/>"#);
+    let one = item(0, &words("One"));
+    let warned = |body: &str, rel: &str, levels: &str| place(&mut session(), &document(body, &bullet(0, rel), levels)).1;
+    for (levels, changed) in [(&arrow, dots), (&number, digits)] {
+        assert_eq!(warned(&one, "rIdBad", levels), [changed.to_string(), as_characters(DAMAGED)]);
+        assert_eq!(warned(&one, "rId1", levels), Vec::<String>::new());
+        let empty = [item(0, ""), format!("<w:p>{}</w:p>", words("One"))].concat();
+        assert_eq!(warned(&empty, "rIdBad", levels), Vec::<String>::new());
+    }
+}
+
 /// The picture of a bullet is the first of its drawing that can be placed. The ones before it that can't
 /// be have no warning, and the ones after it aren't placed.
 #[test]

@@ -97,10 +97,17 @@ pub(super) struct Lists {
     story: u32,
     /// The bytes `definitions` and `nums` take.
     kept: usize,
-    /// A marker's number is in Arabic digits instead of its own format ([`Format::Other`]).
-    other_numbers: bool,
+    /// What the markers placed changed.
+    changed: Changed,
+}
+
+/// What the text of a marker changed.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Changed {
+    /// A number is in Arabic digits instead of its own format ([`Format::Other`]).
+    number: bool,
     /// A symbol font's bullet that no list bullet is like is a dot.
-    other_bullets: bool,
+    bullet: bool,
 }
 
 /// The marker of a paragraph of a list.
@@ -112,6 +119,9 @@ pub(super) struct Marker {
     /// The number of the picture bullet that replaces the marker's characters, and how many it
     /// replaces.
     pub(super) picture: Option<(u32, usize)>,
+    /// What `text` changed. A marker with a picture bullet has the text placed, and a warning of this
+    /// ([`Lists::tell`]), only when the picture isn't.
+    pub(super) changed: Changed,
     /// What is between the marker and the paragraph's text.
     pub(super) suffix: &'static str,
     /// The marker ends at the first line's start instead of starting there.
@@ -139,11 +149,17 @@ impl Lists {
         self.story = self.story.saturating_add(1);
     }
 
+    /// A marker is placed whose text `changed` something.
+    pub(super) fn tell(&mut self, changed: Changed) {
+        self.changed.number |= changed.number;
+        self.changed.bullet |= changed.bullet;
+    }
+
     /// What the markers written changed.
     pub(super) fn warnings(&self) -> Vec<String> {
         let numbers = "the Word document's list numbers in a format VectorCraft doesn't have were written in Arabic digits";
         let bullets = "the Word document's list bullets from a symbol font that no list bullet is like were placed as dots";
-        [(self.other_numbers, numbers), (self.other_bullets, bullets)].into_iter().filter(|(told, _)| *told).map(|(_, w)| w.to_string()).collect()
+        [(self.changed.number, numbers), (self.changed.bullet, bullets)].into_iter().filter(|(told, _)| *told).map(|(_, w)| w.to_string()).collect()
     }
 
     /// Level `index` of list instance `num`.
@@ -215,11 +231,12 @@ impl Lists {
         let mut run = level.run;
         if run.hidden == Some(true) {
             let (suffix, text) = (level.suffix, String::new());
-            return Some(Marker { list: None, text, picture: None, suffix, right: false, run, not_in_mark_font: false });
+            let changed = Changed::default();
+            return Some(Marker { list: None, text, picture: None, changed, suffix, right: false, run, not_in_mark_font: false });
         }
         let replaced = |text: &str| level.picture.zip(Some(text.chars().count())).filter(|(_, n)| *n > 0);
         let list_level = u8::try_from(index + 1).ok()?;
-        let (mut other_number, mut other_bullet) = (false, false);
+        let mut changed = Changed::default();
         let name = |font: Option<usize>| font.and_then(|i| fonts.get(i)).map_or("", String::as_str);
         let picture;
         let (list, text) = if level.format == Format::Bullet {
@@ -229,14 +246,14 @@ impl Lists {
                 Some((b, alike)) => {
                     // The bullet's own character is in the text's font.
                     run.font = None;
-                    other_bullet = !alike;
+                    changed.bullet = !alike;
                     (Some(ParaList::bulleted(b)), b.character().to_string())
                 }
                 None => (None, level.text.clone()),
             }
         } else {
             let (text, other) = self.number_text(num, level, index, number);
-            other_number = other;
+            changed.number = other;
             picture = replaced(&text);
             let style = match level.format {
                 Format::Number(style) if !level.legal => style,
@@ -251,10 +268,10 @@ impl Lists {
         let symbols = text.chars().all(|c| matches!(c, '\0'..='\u{FF}' | '\u{F000}'..='\u{F0FF}'));
         run.font = run.font.filter(|_| symbols || symbol_font(name(run.font)).is_none());
         let not_in_mark_font = !symbols && symbol_font(name(mark)).is_some();
-        let marker = Marker { list, text, picture, suffix: level.suffix, right: level.right, run, not_in_mark_font };
-        // The characters that a picture replaces are placed only with a warning of their own.
-        self.other_numbers |= other_number && picture.is_none();
-        self.other_bullets |= other_bullet && picture.is_none();
+        let marker = Marker { list, text, picture, changed, suffix: level.suffix, right: level.right, run, not_in_mark_font };
+        if picture.is_none() {
+            self.tell(changed);
+        }
         Some(marker)
     }
 

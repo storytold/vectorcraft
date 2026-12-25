@@ -60,7 +60,7 @@ pub(super) fn has_text(body: &El) -> bool {
 
 /// Does the table `table` (`a:tbl`) have a cell with more than blank paragraphs?
 pub(super) fn table_has_text(table: &El) -> bool {
-    shape_rows(table).into_iter().flatten().flatten().filter_map(|cell| get(cell, "a:txBody")).any(has_text)
+    shape_rows(table).into_iter().flatten().filter_map(|place| get(place.cell?, "a:txBody")).any(has_text)
 }
 
 /// The formatting of text that nothing formats.

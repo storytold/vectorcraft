@@ -18797,7 +18797,8 @@ justified with `both` has none. Table cells
 are separated by tabs and each row is a paragraph. Of cells merged into one, only the first gives its text: one that
 `w:hMerge` merges into the cell to its left adds no tab, and one that `w:vMerge` merges into the cell above it is blank.
 What such a cell holds is left out without a warning, its pictures, text boxes, tables and note references included, and
-its paragraphs don't count in lists. A cell that says it is merged but follows no merged cell, in its row or in the same
+its paragraphs don't count in lists. A complex field that begins or ends in one still does, so that the text after the
+field is placed. A cell that says it is merged but follows no merged cell, in its row or in the same
 grid columns of the row above, keeps its text. A paragraph in a list, or in a style that puts it in one, takes the
 list level's indents and its number. Numbers written with a period after them in Arabic digits, letters, roman numerals
 or two or three digits, and bullets that are a dot, circle, square or dash, place as a list (`list`, with its `start`
@@ -18825,7 +18826,7 @@ can be placed: nothing is read of the drawing after it, and the ones before it h
 drawing isn't placed, and a form of the drawing (`mc:AlternateContent`) with only text is passed over. When no picture of the
 bullet can be placed, since each one is linked to a file outside the document, missing, damaged, hidden, in another
 format or past the limits, the marker is the one the level's text gives, and `warnings` says so once, with the reason for
-the first one. A paragraph
+the first one, and names the two changes above when that marker has them. A paragraph
 whose mark is hidden or deleted goes on in the next one; the next one's marker is left out when it would be text in the
 middle of that line. A level that a list skips counts as used once: after `1` and `1.1.1`, the next number of the second
 level is `1.2`, and in a list that starts at `1.1`, the next number of the first level is `2`. Hidden and deleted text,
@@ -18901,10 +18902,11 @@ parts before it (the main text's, the notes', the document's settings and the ot
 
 The page background of a Word document (`w:background`), a color, a picture or another fill, is left out, since placed
 type has no pages. A plain white background, or one without a color or another fill, has no warning, and the document's
-settings aren't read for it. For any other one, `warnings` says that it was left out when the settings show it on the
-pages (`w:displayBackgroundShape`), and also when the settings can't be read, such as when they don't fit in what the
-other parts leave of the 16 MiB. Unless a section has a header or footer for even pages, the settings come after the
-headers and footers in that.
+settings aren't read for it. A theme color goes before the color written beside it: one other than `light1` and
+`background1`, or a darker shade of these (`w:themeShade`), isn't plain white. For any background that has a warning,
+`warnings` says that it was left out when the settings show it on the pages (`w:displayBackgroundShape`), and also when
+the settings can't be read, such as when they don't fit in what the other parts leave of the 16 MiB. Unless a section
+has a header or footer for even pages, the settings come after the headers and footers in that.
 
 Each picture in a Word document, inline or anchored, is an inline graphic (see
 [Inline graphics in type](#inline-graphics-in-type)) where the picture or its anchor is in the text, and shows a symbol

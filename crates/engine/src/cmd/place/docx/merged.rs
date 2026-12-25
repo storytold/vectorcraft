@@ -11,7 +11,7 @@
 //!   one column.
 //! - The contents of a set are those of its first cell. The other cells are covered: [MS-DOC] says of their
 //!   counterparts in a binary Word document (`horzMerge` in §2.9.317, and §2.9.342) that their own contents
-//!   are not rendered.
+//!   are not rendered. The rows keep them, for the fields that begin or end in them.
 //! - A cell that continues a set to its left is no cell of its own, as with `w:gridSpan`, and a covered cell
 //!   below another is blank.
 //! - A cell that continues no set keeps its contents, and the cells after it can continue the set that it
@@ -34,8 +34,17 @@ use super::pictures::number;
 use super::shape_text::is_on;
 use super::{El, attr, child, items, local};
 
-/// The rows of a table, each its cells. None: the cell is covered by the one above it.
-pub(super) type Rows<'a> = Vec<Vec<Option<&'a El>>>;
+/// The rows of a table, each the places of its cells.
+pub(super) type Rows<'a> = Vec<Vec<Place<'a>>>;
+
+/// A place in a row, which has one cell's text.
+pub(super) struct Place<'a> {
+    /// The cell. None: it is covered by the one above it.
+    pub(super) cell: Option<&'a El>,
+    /// The covered cells here, in their order: the one that isn't in `cell`, and the ones merged across
+    /// into it.
+    pub(super) covered: Vec<&'a El>,
+}
 
 /// A cell's place in a set of cells merged in one direction.
 #[derive(Clone, Copy, PartialEq)]
@@ -56,6 +65,8 @@ struct Cell<'a> {
     down: Merge,
     /// It is left out, and only takes its columns.
     deleted: bool,
+    /// The cells merged across into it, without the deleted ones.
+    rest: Vec<&'a El>,
 }
 
 /// The first column of a cell and the one after its last.
@@ -84,9 +95,10 @@ impl<'a> Table<'a> {
             column = start.saturating_add(u64::from(cell.columns.max(1)));
             if in_set
                 && cell.across == Merge::Next
-                && let Some((_, (_, end))) = merged.last_mut()
+                && let Some((first, (_, end))) = merged.last_mut()
             {
                 *end = column;
+                first.rest.extend((!cell.deleted).then_some(cell.el));
                 continue;
             }
             in_set = cell.across != Merge::No && !cell.deleted;
@@ -102,7 +114,8 @@ impl<'a> Table<'a> {
                 sets.push(columns);
             }
             if !cell.deleted {
-                row.push((!covered).then_some(cell.el));
+                let own = covered.then_some(cell.el);
+                row.push(Place { cell: (!covered).then_some(cell.el), covered: own.into_iter().chain(cell.rest).collect() });
             }
         }
         if !row.is_empty() {
@@ -142,6 +155,7 @@ pub(super) fn word_rows(tbl: &El, depth: usize) -> Rows<'_> {
                 across: merge("hMerge"),
                 down: merge("vMerge"),
                 deleted: prop("cellDel").is_some(),
+                rest: vec![],
             }
         });
         table.row(skipped, cells);
@@ -163,7 +177,7 @@ pub(super) fn shape_rows(tbl: &El) -> Rows<'_> {
             let down = merge(spans("rowSpan"), "vMerge");
             // A covered cell may leave out how many columns the set above it has.
             let across = merge(spans("gridSpan") || down == Merge::Next, "hMerge");
-            Cell { el, columns: 1, across, down, deleted: false }
+            Cell { el, columns: 1, across, down, deleted: false, rest: vec![] }
         });
         table.row(0, cells);
     }

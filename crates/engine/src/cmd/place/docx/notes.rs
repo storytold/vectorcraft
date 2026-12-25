@@ -339,6 +339,11 @@ mod tests {
     fn references_in_text_that_is_not_read_do_not_open_a_notes_part() {
         let run = |props: &str| format!(r#"<w:r>{props}<w:footnoteReference w:id="1"/></w:r>"#);
         let table = |row: &str, cell: &str| format!("<w:tbl><w:tr>{row}<w:tc>{cell}<w:p>{}</w:p></w:tc></w:tr></w:tbl>", run(""));
+        // A reference in the second of two cells, which `next` can put in a row of its own.
+        let merged = |first: &str, next: &str, second: &str| {
+            let cell = |props: &str, runs: &str| format!("<w:tc><w:tcPr>{props}</w:tcPr><w:p>{runs}</w:p></w:tc>");
+            format!("<w:tbl><w:tr>{}{next}{}</w:tr></w:tbl>", cell(first, ""), cell(second, &run("")))
+        };
         let hidden = |vanish: &str| format!("<w:p>{}</w:p>", run(&format!("<w:rPr>{vanish}</w:rPr>")));
         let field = |kind: &str| format!(r#"<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>"#);
         let boxed = |props: &str, p: &str| format!("<w:p><w:r>{props}<w:pict><w:txbxContent>{p}</w:txbxContent></w:pict></w:r></w:p>");
@@ -371,6 +376,8 @@ mod tests {
             format!("<w:p><w:moveFrom>{}</w:moveFrom></w:p>", run("")),
             table("<w:trPr><w:del/></w:trPr>", ""),
             table("", "<w:tcPr><w:cellDel/></w:tcPr>"),
+            merged(r#"<w:hMerge w:val="restart"/>"#, "", "<w:hMerge/>"),
+            merged(r#"<w:vMerge w:val="restart"/>"#, "</w:tr><w:tr>", "<w:vMerge/>"),
             hidden("<w:vanish/>"),
             hidden(r#"<w:vanish w:val="0"/><w:vanish/>"#),
             hidden(r#"<w:rStyle w:val="Hidden"/>"#),
@@ -387,6 +394,7 @@ mod tests {
             format!("<w:p>{}</w:p>", run("")),
             format!("<w:p><w:ins>{}</w:ins></w:p>", run("")),
             table("<w:trPr/>", "<w:tcPr/>"),
+            merged("", "", "<w:hMerge/>"),
             hidden(r#"<w:vanish w:val="0"/>"#),
             hidden(r#"<w:vanish/><w:vanish w:val="false"/>"#),
             hidden(r#"<w:rStyle w:val="Hidden"/><w:vanish w:val="0"/>"#),
