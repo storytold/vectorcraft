@@ -58,6 +58,14 @@ const HIDDEN_GLYPHS: [(&str, &str); 7] =
 const RESERVE: usize = 1 << 20;
 const RESERVE_VALUES: usize = 1 << 16;
 
+/// Does the reader read a text document of `bytes` bytes and `values` values, with that room kept?
+/// ASCII85 writes five characters for every four bytes, and the reader takes a quarter of
+/// [`crate::import::MAX_TEXT_DOCUMENT`] of them.
+fn within_document(bytes: usize, values: usize) -> bool {
+    bytes.saturating_add(RESERVE).saturating_mul(5) / 4 <= crate::import::MAX_TEXT_DOCUMENT / 4
+        && values.saturating_add(RESERVE_VALUES) <= crate::import::MAX_TEXT_VALUES
+}
+
 /// A value of the text document.
 enum V {
     Int(i64),
@@ -922,6 +930,71 @@ fn held_para(p: &ParaStyle, hangul: bool, style_name: Option<String>) -> ParaSty
     }
 }
 
+/// Character attributes `s` as the sheet of a character style holds them, painted `fill` and `stroke`
+/// and in the character style `style_name`: every other attribute at its default. A run holds its
+/// language and all its kerning besides ([`loses`]). `scripts` are the proportions the text settings
+/// hold.
+fn held_char(s: &CharStyle, [fill, stroke]: [Paint; 2], style_name: Option<String>, scripts: Scripts) -> CharStyle {
+    drawn(CharStyle {
+        font_family: s.font_family.clone(),
+        font_style: s.font_style.clone(),
+        // The font record's version (`/5`) names the face; whether it comes back is `font_kept`'s.
+        font_version: s.font_version.clone(),
+        // A kept PostScript name is the font record's name, which the reader keeps again.
+        font_postscript: s.font_postscript.clone(),
+        style_name,
+        size: s.size,
+        leading: s.leading,
+        tracking: s.tracking.round(),
+        baseline_shift: s.baseline_shift,
+        rotation: held_turn(s.rotation),
+        // Manual kerning is left out, except 0, which key 11 holds as no automatic kerning, in
+        // place of the optical kerning.
+        kerning: s.kerning.filter(|k| *k == 0.0),
+        optical_kerning: s.optical_kerning && s.kerning.is_none(),
+        h_scale: s.h_scale,
+        v_scale: s.v_scale,
+        fill,
+        stroke,
+        stroke_width: s.stroke_width,
+        stroke_cap: s.stroke_cap,
+        stroke_join: s.stroke_join,
+        stroke_miter_limit: miter_limit(s.stroke_miter_limit),
+        overprint_stroke: s.overprint_stroke,
+        all_caps: s.all_caps,
+        // Small capitals and a position are read back at the text settings' proportions.
+        small_caps: s.small_caps.filter(|v| *v == scripts.small_caps),
+        position: match s.position {
+            p @ CharPosition::Superscript(m) if m == scripts.superscript => p,
+            p @ CharPosition::Subscript(m) if m == scripts.subscript => p,
+            _ => CharPosition::Normal,
+        },
+        tate_chu_yoko: s.tate_chu_yoko,
+        // Key 35 holds one of the two: a Tate-chu-yoko run is read back without the other.
+        standard_vertical_roman: s.standard_vertical_roman && !s.tate_chu_yoko,
+        aki_left: held_aki(s.aki_left),
+        aki_right: held_aki(s.aki_right),
+        ..CharStyle::default()
+    })
+}
+
+/// Character attributes `s` as type draws them: without a stroke, its weight, cap, join, miter limit
+/// and overprint draw nothing, and are at their defaults.
+fn drawn(s: CharStyle) -> CharStyle {
+    if !s.stroke.is_none() {
+        return s;
+    }
+    let unstroked = CharStyle::default();
+    CharStyle {
+        stroke_width: unstroked.stroke_width,
+        stroke_cap: unstroked.stroke_cap,
+        stroke_join: unstroked.stroke_join,
+        stroke_miter_limit: unstroked.stroke_miter_limit,
+        overprint_stroke: unstroked.overprint_stroke,
+        ..s
+    }
+}
+
 /// Has type `t` attributes the text document leaves out ([`TYPE_ATTRIBUTES`])? `fonts` holds the
 /// fonts already resolved; `scripts` are the proportions the text settings hold;
 /// `char_styles` and `para_styles` the styles written; `canvas_scale` is [`TextDoc::canvas_scale`].
@@ -936,76 +1009,25 @@ fn loses(
     let t = &*block_spaced(t);
     // Is paint `p` held with its swatch link, by an art style ([`TextDoc::link`])?
     let linked = |p: &Paint| link_key(p).is_some_and(|k| matches!(links.get(&k), Some(Some(_))));
-    // A run's style as the text document holds it: every other attribute at its default. A color
-    // is held without its swatch link, unless an art style holds the link.
-    let held_char = |s: &CharStyle| {
-        let unlinked = |p: &Paint| match p {
-            Paint::Solid { color, .. } if !linked(p) => Paint::solid(*color),
-            other => other.clone(),
-        };
-        let stroked = !s.stroke.is_none();
-        CharStyle {
-            font_family: s.font_family.clone(),
-            font_style: s.font_style.clone(),
-            // The font record's version (`/5`) names the face; whether it comes back is `font_kept`'s.
-            font_version: s.font_version.clone(),
-            // A kept PostScript name is the font record's name, which the reader keeps again.
-            font_postscript: s.font_postscript.clone(),
-            style_name: s.style_name.clone().filter(|name| char_styles.holds(name)),
-            size: s.size,
-            leading: s.leading,
-            tracking: s.tracking.round(),
-            baseline_shift: s.baseline_shift,
-            rotation: held_turn(s.rotation),
-            // Key 11 holds a kerning of 0 without optical kerning, key 8 of the story the others.
-            kerning: s.kerning.filter(|k| *k == 0.0 || held_kerning(s).is_some()),
-            optical_kerning: s.optical_kerning,
-            language: s.language.clone().filter(|l| crate::import::dictionary_language_code(l).is_some()),
-            h_scale: s.h_scale,
-            v_scale: s.v_scale,
-            fill: unlinked(&s.fill),
-            stroke: unlinked(&s.stroke),
-            stroke_width: if stroked { s.stroke_width } else { CharStyle::default().stroke_width },
-            stroke_cap: if stroked { s.stroke_cap } else { CharStyle::default().stroke_cap },
-            stroke_join: if stroked { s.stroke_join } else { CharStyle::default().stroke_join },
-            stroke_miter_limit: if stroked { miter_limit(s.stroke_miter_limit) } else { CharStyle::default().stroke_miter_limit },
-            overprint_stroke: stroked && s.overprint_stroke,
-            all_caps: s.all_caps,
-            // Small capitals and a position are read back at the text settings' proportions.
-            small_caps: s.small_caps.filter(|v| *v == scripts.small_caps),
-            position: match s.position {
-                p @ CharPosition::Superscript(m) if m == scripts.superscript => p,
-                p @ CharPosition::Subscript(m) if m == scripts.subscript => p,
-                _ => CharPosition::Normal,
-            },
-            tate_chu_yoko: s.tate_chu_yoko,
-            // Key 35 holds one of the two: a Tate-chu-yoko run is read back without the other.
-            standard_vertical_roman: s.standard_vertical_roman && !s.tate_chu_yoko,
-            aki_left: held_aki(s.aki_left),
-            aki_right: held_aki(s.aki_right),
-            ..CharStyle::default()
-        }
+    // A color is held without its swatch link, unless an art style holds the link.
+    let unlinked = |p: &Paint| match p {
+        Paint::Solid { color, .. } if !linked(p) => Paint::solid(*color),
+        other => other.clone(),
     };
     let mut run_lost = |s: &CharStyle| {
-        let stroked = !s.stroke.is_none();
-        // Without a stroke, its weight, cap, join, miter limit and overprint draw nothing: nothing
-        // is lost.
-        let unstroked = CharStyle::default();
-        let s = if stroked {
-            s.clone()
-        } else {
-            CharStyle {
-                stroke_width: unstroked.stroke_width,
-                stroke_cap: unstroked.stroke_cap,
-                stroke_join: unstroked.stroke_join,
-                stroke_miter_limit: unstroked.stroke_miter_limit,
-                overprint_stroke: unstroked.overprint_stroke,
-                ..s.clone()
-            }
-        };
+        // What draws nothing isn't lost.
+        let s = drawn(s.clone());
+        let style_name = s.style_name.clone().filter(|name| char_styles.holds(name));
         // A Lab color is written as RGB, unless an art style holds it with its link.
         let lab = |p: &Paint| matches!(p, Paint::Solid { color: Color::Lab { .. }, .. }) && !linked(p);
-        s != held_char(&s) || lab(&s.fill) || lab(&s.stroke) || !fonts.kept(&s)
+        let held = CharStyle {
+            // Key 11 holds a kerning of 0 without optical kerning, key 8 of the story the others.
+            kerning: s.kerning.filter(|k| *k == 0.0 || held_kerning(&s).is_some()),
+            optical_kerning: s.optical_kerning,
+            language: s.language.clone().filter(|l| crate::import::dictionary_language_code(l).is_some()),
+            ..held_char(&s, [unlinked(&s.fill), unlinked(&s.stroke)], style_name, scripts)
+        };
+        s != held || lab(&s.fill) || lab(&s.stroke) || !fonts.kept(&s)
     };
     let scale = story_scale(t);
     // What a paragraph loses by its text: aligned to the start of its direction (Auto) without a
@@ -1020,12 +1042,13 @@ fn loses(
     };
     // Does paragraph style `p`, whatever its text, differ from what the text document holds of it?
     let para_lost = |p: &ParaStyle| {
+        let style_name = p.style_name.clone().filter(|name| para_styles.holds(name));
         let held = ParaStyle {
             hyphenation: held_hyphenation(&p.hyphenation, scale),
             justification: if justification_held(&p.justification) { p.justification.clone() } else { held_justification(&p.justification) },
             tabs: held_tabs(&p.tabs, scale),
             // Korean Line Break Anywhere is lost only by a paragraph with Hangul in it (`text_lost`).
-            ..held_para(p, false, p.style_name.clone().filter(|name| para_styles.holds(name)))
+            ..held_para(p, false, style_name)
         };
         *p != held
     };
@@ -1084,6 +1107,15 @@ struct FontRecord {
     /// the reader another installed copy (two copies of one font, see the reader's
     /// `document_font`); else empty.
     version: String,
+}
+
+impl FontRecord {
+    /// The bytes it takes in the font set: its name and version in UTF-16 with their escapes
+    /// ([`V::write`]), its design vector's numbers and the dictionary round them.
+    fn bytes(&self) -> usize {
+        let text = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).map(|b| if matches!(b, b'(' | b')' | b'\\') { 2 } else { 1 }).sum::<usize>();
+        text(&self.name) + 64 + self.design.len() * 12 + text(&self.version)
+    }
 }
 
 /// The font the font set names for style `st`: the PostScript name the style keeps
@@ -1388,6 +1420,8 @@ pub(in crate::ai_editing) struct TextDoc {
     /// reader counts in them.
     doc_bytes: usize,
     doc_values: usize,
+    /// The bytes of the fonts that the styles added to the font set ([`Self::style_room`]).
+    style_fonts: usize,
     /// The bytes and values of those that are attributes the stories can do without
     /// ([`story_options`]).
     options: (usize, usize),
@@ -1453,18 +1487,25 @@ impl TextDoc {
     pub(in crate::ai_editing) fn set_para_styles(&mut self, doc: &Document, canvas_scale: f64) {
         self.canvas_scale = canvas_scale;
         let scales = StyleScales::of(doc, canvas_scale, false);
-        self.para_sheets = ParaSheets::of(&doc.para_styles, |name| scales.scale(name));
-        self.count_sheets(&self.para_sheets.resources());
+        let fonts = self.fonts.len();
+        self.para_sheets = ParaSheets::of(&doc.para_styles, |name| scales.scale(name), |sheet| self.style_room(sheet, fonts));
     }
 
-    /// Count style sheets into the size of the text document.
-    fn count_sheets(&mut self, sheets: &[V]) {
-        for v in sheets {
-            let mut out = vec![];
-            v.write(&mut out);
-            self.doc_bytes += out.len() + 1;
-            self.doc_values += v.count();
+    /// Whether the text document has room for the sheet `sheet` of a style and the fonts from
+    /// `fonts` on, which the style added: the styles take no more than half of what the reader reads
+    /// ([`within_document`]), and type has the rest. The sheet is counted into the size of the text
+    /// document, or its fonts are taken out again.
+    fn style_room(&mut self, sheet: &V, fonts: usize) -> bool {
+        let mut out = vec![];
+        sheet.write(&mut out);
+        let (bytes, values) = (self.doc_bytes + out.len() + 1, self.doc_values + sheet.count());
+        let font_bytes = self.style_fonts + self.fonts.iter().skip(fonts).map(FontRecord::bytes).sum::<usize>();
+        if !within_document(bytes.saturating_add(font_bytes).saturating_mul(2), values.saturating_mul(2)) {
+            self.fonts.truncate(fonts);
+            return false;
         }
+        (self.doc_bytes, self.doc_values, self.style_fonts) = (bytes, values, font_bytes);
+        true
     }
 
     /// Whether the document's paragraph styles have something the text document leaves out
@@ -1587,14 +1628,14 @@ impl TextDoc {
             (9, real(num(st.baseline_shift, 0.0) / scale)),
         ]);
         // Character Rotation in degrees, counter-clockwise, as the reader reads key 10. No key is
-        // upright: neither the stories' character attributes nor `[Normal Character Style]` set one.
+        // upright, except where the run's style sets one ([`char_sheets::unset`]).
         let turn = held_turn(st.rotation);
         if turn != 0.0 {
             d.push((10, real(turn)));
         }
         // The automatic kerning, as the reader reads key 11: 0 none, 2 optical. No key is the
-        // font's own: neither the stories' character attributes nor `[Normal Character Style]` set one.
-        // Manual kerning is in key 8 of the story's text ([`kern_runs`]).
+        // font's own, except where the run's style sets one ([`char_sheets::unset`]). Manual kerning is
+        // in key 8 of the story's text ([`kern_runs`]).
         match st.kerning {
             _ if st.optical_kerning => d.push((11, V::Int(2))),
             Some(0.0) => d.push((11, V::Int(0))),
@@ -1617,13 +1658,13 @@ impl TextDoc {
         d.push((13, V::Int(position)));
         d.push((35, V::Int(baseline_direction(st))));
         // The dictionary language, as the reader's `dictionary_language` numbers them. No key is
-        // type without a language of its own: neither the stories' character attributes nor
-        // `[Normal Character Style]` set one.
+        // type without a language of its own: neither the stories' character attributes nor the
+        // sheets of the character styles set one.
         if let Some(code) = st.language.as_deref().and_then(crate::import::dictionary_language_code) {
             d.push((38, V::Int(i64::from(code))));
         }
         // Insert Aki Left and Right in 1/1000 em, as the reader reads keys 49 and 50. No key is no
-        // space added: neither the stories' character attributes nor `[Normal Character Style]` set one.
+        // space added, except where the run's style sets one ([`char_sheets::unset`]).
         for (key, v) in [(49, st.aki_left), (50, st.aki_right)] {
             let v = held_aki(v);
             if v > 0.0 {
@@ -1643,7 +1684,8 @@ impl TextDoc {
         }
         d.extend([(56, V::Bool(fill.is_some())), (57, V::Bool(stroke.is_some()))]);
         if stroke.is_some() {
-            // Overprint Stroke, as the reader reads key 60.
+            // Overprint Stroke, as the reader reads key 60. No key is off, except where the run's
+            // style sets one ([`char_sheets::unset`]).
             if st.overprint_stroke {
                 d.push((60, V::Bool(true)));
             }
@@ -1790,7 +1832,7 @@ impl TextDoc {
             Some(last) => last.1 += 1,
             None => {
                 let features = self.char_features(&CharStyle::default(), scale);
-                char_runs.push(((features, 0), 1));
+                char_runs.push((self.char_sheets.run(None, features), 1));
             }
         }
         // A story whose stops the document has no room for ([`MAX_DOC_TABS`]) is written without any.
@@ -2010,15 +2052,8 @@ impl TextDoc {
         }
         let total = bytes.saturating_add(added);
         let total_values = self.doc_values.saturating_add(values);
-        // The font set: each name in UTF-16 with its dictionary round it.
-        // A design vector's numbers and a version string add to it.
-        let fonts: usize =
-            self.fonts.iter().map(|f| f.name.encode_utf16().count() * 2 + 64 + f.design.len() * 12 + f.version.encode_utf16().count() * 2).sum();
-        // ASCII85 writes five characters for every four bytes.
-        let within = |bytes: usize, values: usize| {
-            bytes.saturating_add(RESERVE).saturating_add(fonts).saturating_mul(5) / 4 <= crate::import::MAX_TEXT_DOCUMENT / 4
-                && values.saturating_add(RESERVE_VALUES) <= crate::import::MAX_TEXT_VALUES
-        };
+        let fonts: usize = self.fonts.iter().map(FontRecord::bytes).sum();
+        let within = |bytes: usize, values: usize| within_document(bytes.saturating_add(fonts), values);
         // What the attributes the stories can do without take, in the stories before and in the new.
         let before = self.options;
         let mut new = (0, 0);
