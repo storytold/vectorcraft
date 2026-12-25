@@ -877,28 +877,10 @@ fn cmyk_raster(
     img: &vectorcraft_render::Rendered,
 ) -> Result<(vectorcraft_doc::ImageBlob, Option<Vec<u8>>)> {
     let inks = vectorcraft_render::Renderer::new().render_region_inks(doc, region, scale, opts);
-    let alpha: Vec<u8> = img.pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
-    // Partly covered pixels carry that much ink: divided back out, as straight colour is, since
-    // the mask applies the coverage.
-    let straight = |v: u8, a: u8| if a == 0 { 0 } else { ((u32::from(v) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8 };
-    let data = inks.as_chunks::<4>().0.iter().zip(&alpha).flat_map(|(p, &a)| p.map(|v| straight(v, a))).collect();
-    let blob = vectorcraft_doc::cmyk::Inks::new(img.width, img.height, data)
-        .and_then(|i| vectorcraft_doc::ImageBlob::cmyk_tiff(&i))
-        .ok_or_else(|| EngineError::Other("the CMYK image couldn't be written".into()))?;
-    if alpha.iter().all(|&a| a == 255) {
-        return Ok((blob, None));
-    }
-    let mask = craft_image_codecs::Image::from_raw(
-        img.width,
-        img.height,
-        craft_image_codecs::ChannelLayout::Gray,
-        craft_image_codecs::SampleType::U8,
-        alpha,
-    )
-    .map_err(|_| EngineError::Other("the image's transparency doesn't fit it".into()))?;
-    let png = craft_image_codecs::encode(&mask, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
-        .map_err(|e| EngineError::Other(e.to_string()))?;
-    Ok((blob, Some(png)))
+    let alpha = img.pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+    let pixels = super::rasterfx::InkPixels::new(img.width, img.height, inks, alpha);
+    let blob = pixels.image().ok_or_else(|| EngineError::Other("the CMYK image couldn't be written".into()))?;
+    Ok((blob, pixels.mask(Default::default()).map_err(EngineError::Other)?))
 }
 
 /// The image Object › Rasterize makes of some art, before it goes in a document
@@ -910,7 +892,7 @@ pub(crate) struct Rasterized {
     /// ([`cmyk_raster`]).
     pub(super) blob: vectorcraft_doc::ImageBlob,
     /// A CMYK image's transparency, a greyscale PNG: it becomes the image's opacity mask.
-    alpha: Option<Vec<u8>>,
+    pub(super) alpha: Option<Vec<u8>>,
     width: u32,
     height: u32,
     /// Image pixels → document.

@@ -15,6 +15,8 @@ use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, Node, NodeKind, OpacityMask, RasterColorModel};
 use vectorcraft_render::effects::{self, PixelFx, RasterFx};
 
+use super::inks::{InkPixels, divided};
+
 /// The spot inks some art is painted with.
 pub(super) struct Spots {
     /// Their swatches' names: at least one, at most [`MAX_PLATES`].
@@ -266,22 +268,57 @@ pub(super) fn coverage(plate: &[u8]) -> Vec<u8> {
     plate.as_chunks::<4>().0.iter().map(|p| p[3].saturating_sub(p[0])).collect()
 }
 
-/// The images of raster effects that keep spot inks, as a group: the process colors (`pixels`,
-/// straight RGBA8, `width` pixels a row) at the bottom, then each ink of `plates` (its name and
-/// [`coverage`]) multiplied over them. Art in one solid ink only needs that ink's image. Where the
-/// art is see-through, the images are opaque and an opacity mask holds the art's alpha: multiplied
-/// over the process colors alone, an ink leaves what is below the art as it is. `place` makes the
-/// image node of the pixels it is given. `None` when no plate holds any ink or an image can't be
-/// made.
+/// The process colors under the spot inks of [`group`].
+pub(super) enum Process {
+    /// Straight RGBA8, with the number of pixels a row.
+    Rgba(Vec<u8>, u32),
+    /// Ink amounts, in a CMYK document.
+    Inks(InkPixels),
+}
+
+impl Process {
+    /// Width and height; `None` for a size that isn't one.
+    fn size(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::Rgba(px, width) => Some((*width, u32::try_from(px.len() / 4).ok()?.checked_div(*width)?)),
+            Self::Inks(px) => Some(px.size()),
+        }
+    }
+
+    fn alpha(&self) -> Vec<u8> {
+        match self {
+            Self::Rgba(px, _) => px.as_chunks::<4>().0.iter().map(|p| p[3]).collect(),
+            Self::Inks(px) => px.alpha().to_vec(),
+        }
+    }
+
+    /// Do they leave no process ink, but for a rounding error?
+    fn is_blank(&self) -> bool {
+        match self {
+            Self::Rgba(px, _) => px.as_chunks::<4>().0.iter().all(|p| {
+                let a = u32::from(p[3]);
+                p[..3].iter().all(|v| u32::from(*v) * a / 255 + 2 >= a)
+            }),
+            Self::Inks(px) => px.is_blank(),
+        }
+    }
+}
+
+/// The images of raster effects that keep spot inks, as a group: the process colors at the bottom,
+/// then each ink of `plates` (its name and [`coverage`]) multiplied over them. Art in one solid ink
+/// only needs that ink's image. Where the art is see-through, the images are opaque and an opacity
+/// mask holds the art's alpha: multiplied over the process colors alone, an ink leaves what is below
+/// the art as it is. `place` makes the image node of the pixels it is given. `None` when no plate
+/// holds any ink or an image can't be made.
 pub(super) fn group(
     d: &mut Document,
-    (pixels, width): (&[u8], u32),
+    process: &Process,
     mut plates: Vec<(String, Vec<u8>)>,
     place: &dyn Fn(&mut Document, ImageBlob) -> Node,
 ) -> Option<Node> {
     plates.retain(|(_, cover)| cover.iter().any(|c| *c > 0));
-    let px = pixels.as_chunks::<4>().0;
-    let height = u32::try_from(px.len()).ok()?.checked_div(width)?;
+    let (width, height) = process.size()?;
+    let alpha = process.alpha();
     let image = |layout: ChannelLayout, data: Vec<u8>| -> Option<ImageBlob> {
         let img = craft_image_codecs::Image::from_raw(width, height, layout, SampleType::U8, data).ok()?;
         craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok().map(ImageBlob::png)
@@ -290,22 +327,25 @@ pub(super) fn group(
         [] => return None,
         // Nothing but that ink, solid wherever the art is: no process ink, and no paper white to
         // knock out what is below.
-        [(_, cover)] => px.iter().zip(cover).all(|(p, c)| {
-            let a = u32::from(p[3]);
-            p[..3].iter().all(|v| u32::from(*v) * a / 255 + 2 >= a) && u32::from(*c) + 2 >= a
-        }),
+        [(_, cover)] => process.is_blank() && alpha.iter().zip(cover).all(|(a, c)| u32::from(*c) + 2 >= u32::from(*a)),
         _ => false,
     };
     let mut children = vec![];
     if !alone {
-        // Where there is no art the mask shows nothing; white keeps the edges of a smoothed image
-        // free of color.
-        let process = px.iter().flat_map(|p| if p[3] == 0 { [255; 3] } else { [p[0], p[1], p[2]] }).collect();
-        children.push(Arc::new(place(d, image(ChannelLayout::Rgb, process)?)));
+        // Where there is no art the mask shows nothing; paper white there keeps the edges of a
+        // smoothed image free of color.
+        let blob = match process {
+            Process::Rgba(px, _) => {
+                let opaque = px.as_chunks::<4>().0.iter().flat_map(|p| if p[3] == 0 { [255; 3] } else { [p[0], p[1], p[2]] }).collect();
+                image(ChannelLayout::Rgb, opaque)?
+            }
+            Process::Inks(px) => px.image()?,
+        };
+        children.push(Arc::new(place(d, blob)));
     }
     for (name, cover) in plates {
         let color = spot_color(d, &name)?;
-        let data = cover.iter().zip(px).flat_map(|(c, p)| [0, if alone { *c } else { share(*c, p[3]) }]).collect();
+        let data = cover.iter().zip(&alpha).flat_map(|(c, a)| [0, if alone { *c } else { divided(*c, *a) }]).collect();
         let mut node = place(d, image(ChannelLayout::GrayA, data)?);
         colorize(&mut node, &Paint::Solid { color, swatch: Some(name), tint: 1.0 });
         if !alone {
@@ -314,19 +354,13 @@ pub(super) fn group(
         children.push(Arc::new(node));
     }
     let mut images = Node::group(d.alloc_id(), children);
-    if !alone && px.iter().any(|p| p[3] < 255) {
-        let mask = place(d, image(ChannelLayout::Gray, px.iter().map(|p| p[3]).collect())?);
+    if !alone && alpha.iter().any(|a| *a < 255) {
+        let mask = place(d, image(ChannelLayout::Gray, alpha)?);
         images.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
         // The object that takes the group's members keeps a mask of its own.
         images = Node::group(d.alloc_id(), vec![Arc::new(images)]);
     }
     Some(images)
-}
-
-/// How much of `cover` the part of a pixel that `alpha` covers holds.
-fn share(cover: u8, alpha: u8) -> u8 {
-    let (c, a) = (u32::from(cover), u32::from(alpha));
-    (c * 255 + a / 2).checked_div(a).map_or(0, |v| v.min(255) as u8)
 }
 
 /// Colorize `n`, an image or a clip group of one, with `paint`.

@@ -549,9 +549,9 @@ pub(crate) struct Scene<'a> {
     plate: bool,
     /// The output device separates the page into inks ([`Self::in_rip`]).
     in_rip: bool,
-    /// That page's CMYK images are separated again ([`Self::separating_cmyk_images`]).
+    /// CMYK images are separated again ([`Self::separating_cmyk_images`]).
     separates_cmyk_images: bool,
-    /// The ink amounts of that page's CMYK images, made for the first one.
+    /// The ink amounts of the CMYK images ([`Self::cmyk_samples`]), made for the first one.
     cmyk_images: OnceCell<CmykImages>,
     /// The job was canceled while the plates of an image were read: nothing more is drawn, and
     /// [`crate::print::print`] discards the page.
@@ -2776,11 +2776,12 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// CMYK image `blob` on a page that the output device separates, as the pixels of
-    /// [`Self::encode_inks`] with their width and height. `None` on other pages, and for images that
-    /// hold no ink amounts or are too large, which [`Self::decode_image`] reads or reports.
+    /// CMYK image `blob` in CMYK output, as the pixels of [`Self::encode_inks`] with their width and
+    /// height: as screen colors, its inks would be separated again, black into all four. `None` in
+    /// RGB output, and for images that hold no ink amounts or are too large, which
+    /// [`Self::decode_image`] reads or reports.
     fn cmyk_samples(&mut self, blob: &ImageBlob) -> Option<(Vec<u8>, u32, u32)> {
-        let (w, h) = if self.in_rip { blob.header_size()? } else { return None };
+        let (w, h) = if self.cmyk { blob.header_size()? } else { return None };
         if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
             return None;
         }

@@ -9,6 +9,7 @@ use serde_json::Value;
 use vectorcraft_doc::Document;
 use vectorcraft_metafile::Kind;
 
+use super::super::rasterfx::flatten_raster_effects_in_rgb;
 use super::super::{Result, bad};
 use super::{ArtboardPick, Encoded, FormatOption};
 
@@ -20,7 +21,7 @@ pub(super) const OPTIONS: &[FormatOption] = &[super::ARTBOARD, super::ARTBOARDS,
 /// Encode `doc` as `kind`: the chosen artboard (default the first), or with `use_artboards` one
 /// picture per chosen artboard (default all).
 pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>, kind: Kind) -> Result<Encoded> {
-    encode_flattening(doc, p, use_artboards, kind, crate::flatten_raster_effects)
+    encode_flattening(doc, p, use_artboards, kind, flatten_raster_effects_in_rgb)
 }
 
 /// [`encode`] with `flatten` turning raster effects into images. The chosen artboards are checked
@@ -63,7 +64,7 @@ pub(super) fn encode_flattening(
             super::export::HiddenArtwork::Omitted,
             || flatten(doc),
             |_| None,
-            crate::flatten_raster_effects,
+            flatten_raster_effects_in_rgb,
         );
         band = warning;
         vectorcraft_metafile::export_regions(flat.as_ref().unwrap_or(doc), &rects, kind)

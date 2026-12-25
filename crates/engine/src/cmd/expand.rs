@@ -1335,12 +1335,13 @@ fn blended(n: &Node) -> bool {
 
 /// Whether visible tile art `n` needs flattening: image pixel alpha or colorization, transparent
 /// painted shapes, or pattern fills containing such art down to `levels` patterns. `on` carries
-/// object and group opacity and blending into the art they contain. Hidden art doesn't count.
+/// object and group opacity, blending and opacity masks into the art they contain. Hidden art
+/// doesn't count.
 fn transparent_image(d: &Document, n: &Node, keys: &BTreeSet<String>, colorize: &dyn Fn(&Document, &Node) -> bool, on: bool, levels: u32) -> bool {
     if !n.visible {
         return false;
     }
-    let on = on || blended(n);
+    let on = on || blended(n) || n.extras().mask.as_ref().is_some_and(|m| !m.disabled);
     match &n.kind {
         NodeKind::Image(im) => {
             let shown = d.shown_image(n, im);

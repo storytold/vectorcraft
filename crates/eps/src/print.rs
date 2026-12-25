@@ -219,7 +219,7 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
     // The output device makes the plates of a page it separates.
     let composite = p.ink.is_none() && !in_rip;
     let scene = Scene::new(p.doc, &art_opts).on_plate(p.ink.is_some()).on_composite(composite).in_rip(in_rip);
-    let art = scene.separating_cmyk_images(job.separate_cmyk_images).with_fonts(fonts).run();
+    let art = scene.separating_cmyk_images(in_rip && job.separate_cmyk_images).with_fonts(fonts).run();
     // The marks' area: the drawing space the page shows (within the tile).
     let paper = Rect::new(0.0, 0.0, w, h);
     let shown = if p.view.determinant().abs() > 1e-12 { p.view.inverse().transform_rect_bbox(paper) } else { paper };
