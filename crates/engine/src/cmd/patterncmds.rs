@@ -1406,6 +1406,12 @@ impl<'a> RepeatExpansion<'a> {
     /// a Repeat in its keys becomes its steps first, and an envelope with one in its content becomes
     /// the art it draws. `label` starts the error of an expansion past the limit.
     pub(super) fn expand_nested(&mut self, d: &mut Document, art: &mut Node, label: &str) -> Result<()> {
+        self.expand_nested_at(d, art, false, label)
+    }
+
+    /// [`Self::expand_nested`] of `art`, which is a clipping path or in one with `clipping`. The
+    /// copies have new ids, so the document does not tell their place.
+    fn expand_nested_at(&mut self, d: &mut Document, art: &mut Node, clipping: bool, label: &str) -> Result<()> {
         if !holds_repeat(art) {
             return Ok(());
         }
@@ -1425,7 +1431,7 @@ impl<'a> RepeatExpansion<'a> {
             }
             NodeKind::Envelope { content, .. } if holds(content) => {
                 let left = &mut self.copies_left;
-                *art = super::live::envelope_art(d, art, |d, n| {
+                *art = super::live::envelope_art(d, art, clipping, |d, n| {
                     let expanded = vectorcraft_render::effects::expanded_live_group_charged(Some(d), n, left);
                     expanded.map(|(group, _)| group).ok_or_else(|| past_expansion_limit(label))
                 })?;
@@ -1433,10 +1439,12 @@ impl<'a> RepeatExpansion<'a> {
             _ => {}
         }
         if let Some(mask) = art.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
-            self.expand_nested(d, Arc::make_mut(&mut mask.art), label)?;
+            self.expand_nested_at(d, Arc::make_mut(&mut mask.art), false, label)?;
         }
-        for child in art.children_mut().into_iter().flatten() {
-            self.expand_nested(d, Arc::make_mut(child), label)?;
+        // The art that a clip group clips is in no clipping path, as in `settle_object_pieces`.
+        let clips = art.clips();
+        for (index, child) in art.children_mut().into_iter().flatten().enumerate() {
+            self.expand_nested_at(d, Arc::make_mut(child), if clips { index == 0 } else { clipping }, label)?;
         }
         Ok(())
     }
@@ -1843,6 +1851,54 @@ mod expansion_tests {
         let mut plain = square.clone();
         work.expand_nested(&mut doc, &mut plain, "Test").unwrap();
         assert_eq!(plain, square);
+    }
+
+    /// The envelope around a nested Repeat becomes its art. Type in it that is a clipping path, which
+    /// clips by flat characters, loses its Pathfinder effect there, also in the copies of a Repeat,
+    /// which the document does not hold. Elsewhere the effect stays and combines the 3D faces.
+    #[test]
+    fn a_nested_repeat_leaves_the_effect_of_type_off_a_clipping_path() {
+        for (clips, repeated) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+            let r = s.execute("text.create", &json!({"text": "Hi", "x": 20, "y": 60})).unwrap();
+            let mut doc = (*s.doc().unwrap().doc).clone();
+            let mut text = doc.node(NodeId(r["id"].as_u64().unwrap())).unwrap().clone();
+            let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+            text.appearance.effects =
+                vec![effect("threeD.extrude", json!({"depth": 20, "position": "isometricTop"})), effect("pathfinder.intersect", json!({}))];
+            let square = |doc: &mut Document| {
+                let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+                Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look))
+            };
+            let grid = |doc: &mut Document, source: Arc<Node>| {
+                Arc::new(Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![source], 2.0, 2.0))))
+            };
+            let source = square(&mut doc);
+            let envelope = NodeKind::Envelope {
+                content: vec![grid(&mut doc, source), Arc::new(text)],
+                kind: Box::new(vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+                fidelity: 50.0,
+                editing: false,
+                options: Default::default(),
+                frame: Box::new(Affine::IDENTITY),
+            };
+            let envelope = Arc::new(Node::new(doc.alloc_id(), envelope));
+            let clipped = square(&mut doc);
+            let mut art = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![envelope, clipped], clip: clips });
+            if repeated {
+                art = Node::clone(&grid(&mut doc, Arc::new(art)));
+            }
+            RepeatExpansion::new(&mut HashSet::new()).expand_nested(&mut doc, &mut art, "Test").unwrap();
+            assert!(!holds_repeat(&art));
+            let (mut solids, mut combining) = (0, 0);
+            art.walk(&mut |n| {
+                solids += n.appearance.effects.iter().filter(|e| e.id == "threeD.extrude").count();
+                combining += n.appearance.effects.iter().filter(|e| e.id == "pathfinder.intersect").count();
+            });
+            assert!(solids > 0);
+            assert_eq!(combining, if clips { 0 } else { solids }, "clips: {clips}, repeated: {repeated}");
+        }
     }
 
     /// Each copy of an Objects on Path group in a nested Repeat names its own path and objects.
