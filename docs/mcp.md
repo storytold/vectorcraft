@@ -13114,6 +13114,11 @@ such place, and `ids` lists them back to front. A trap between art inside such a
 both, follows only what the clipping path shows, and has the opacity of the groups around the shape it spreads from. That
 shape's own opacity does not change the trap.
 
+A trap only adds ink. Where the color it lies on has as much of one of its inks, the trap is a process color with the
+most of each ink that either has. An edge where that adds nothing gets no trap: one with paper white, or between yellow
+and a red with as much yellow. RGB and Lab colors keep all their inks, because their plates depend on the conversion.
+When the command finds no other edge, it fails with "no edges of different colours meet".
+
 Some groups get no traps inside them, because the group would draw a trap wrongly, lose it at the next redraw or change
 its own shape: compound shapes, graphs and other live or generated art, and groups that are locked, have Knockout on,
 have a Pathfinder, 3D or other effect that reshapes their members, or have fills or strokes of their own and no clipping

@@ -98,6 +98,33 @@ fn reverse_traps_spread_the_darker_colour_into_the_lighter() {
     assert_eq!(t[0].appearance.fill_paint().color(), Some(BLUE));
 }
 
+/// No trap where it would take ink away or add none: at white, and between yellow and a red with as much
+/// yellow, also from a global swatch. The yellow of a spot swatch is another ink.
+#[test]
+fn a_trap_that_adds_no_ink_is_not_made() {
+    let red = Color::Cmyk { c: 0.0, m: 1.0, y: 1.0, k: 0.0 };
+    let linked = Paint::Solid { color: YELLOW, swatch: Some("Sun".into()), tint: 1.0 };
+    for (what, fill, beside, spot, made) in [
+        ("white and blue", Paint::solid(Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 0.0 }), BLUE, false, false),
+        ("yellow and red", Paint::solid(YELLOW), red, false, false),
+        ("a global yellow and red", linked.clone(), red, false, false),
+        ("a spot yellow and red", linked, red, true, true),
+    ] {
+        let (mut s, a, b) = abutting();
+        s.edit("colors", |d, _| {
+            d.swatches.push(vectorcraft_color::Swatch { name: "Sun".into(), paint: Paint::solid(YELLOW), global: true, spot });
+            d.node_mut(a).unwrap().appearance.set_fill(fill.clone());
+            d.node_mut(b).unwrap().appearance.set_fill(Paint::solid(beside));
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let r = s.execute("object.pathfinder.trap", &json!({"thickness": 2}));
+        assert_eq!(r.is_ok(), made, "{what}: {r:?}");
+        assert_eq!(s.doc().unwrap().doc != before, made, "{what}");
+    }
+}
+
 #[test]
 fn no_adjoining_edges_is_a_clear_error_that_changes_nothing() {
     let (mut s, a, b) = abutting();

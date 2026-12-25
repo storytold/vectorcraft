@@ -12,7 +12,7 @@ use super::history;
 use crate::*;
 
 const YELLOW: Color = Color::Cmyk { c: 0.0, m: 0.0, y: 1.0, k: 0.0 };
-const RED: Color = Color::Cmyk { c: 0.0, m: 1.0, y: 1.0, k: 0.0 };
+const RED: Color = Color::Cmyk { c: 0.0, m: 1.0, y: 0.2, k: 0.0 };
 const BLUE: Color = Color::Cmyk { c: 1.0, m: 0.6, y: 0.0, k: 0.0 };
 
 /// How far the tests' traps reach, in points.

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use craft_geom::{FillRule, PathData};
 use vectorcraft_doc::{Document, Effect, Knockout, Node, NodeId, NodeKind};
 use vectorcraft_render::effects;
-use vectorcraft_render::effects::trap::{TrapFailure, TrapOptions, TrapPiece, TrapSource, trap_appearance, try_traps_between};
+use vectorcraft_render::effects::trap::{TrapFailure, TrapOptions, TrapPiece, TrapSource, is_spot, trap_appearance, try_traps_between};
 
 use super::{
     Clip, EngineError, Result, UNITE_RUN_PRECISION, add_clip_paint, changes_members_look, clip_region, clipped, leaves, node_path,
@@ -243,7 +243,7 @@ impl TrapArt {
     /// A clip group shows only what is inside its clipping path, but it clips the traps inside it as
     /// well, so those are made from the whole shapes in it, whatever else is selected. Shapes that
     /// don't show at all are left out.
-    pub(super) fn scopes(&self) -> Result<Vec<Scope>> {
+    pub(super) fn scopes(&self, d: &Document) -> Result<Vec<Scope>> {
         let new = |clip| (clip, Scope { clip, sources: vec![], shapes: vec![] });
         // In paint order, what any two shapes share is what two neighbors between them share.
         let mut scopes: BTreeMap<Option<usize>, Scope> = (1..self.shapes.len()).map(|i| new(self.clip_around(i - 1, i))).collect();
@@ -259,7 +259,10 @@ impl TrapArt {
                 let Some(scope) = scopes.get_mut(&clip) else { continue };
                 let (path, rule) = self.cut(whole.clone(), place.get(below..).unwrap_or_default(), &mut regions)?;
                 if !path.is_empty() {
-                    scope.sources.push(TrapSource { path, rule, fill: style_of(shape).appearance.fill_paint() });
+                    let style = style_of(shape);
+                    let fill = style.appearance.fill_paint();
+                    let overprint = style.appearance.fill().is_some_and(|f| f.overprint);
+                    scope.sources.push(TrapSource { path, rule, overprint, spot: is_spot(Some(d), &fill), fill });
                     scope.shapes.push(i);
                 }
             }
