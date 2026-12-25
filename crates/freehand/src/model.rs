@@ -610,7 +610,8 @@ impl<'a> Builder<'a> {
                     };
                     partial |= self.lost != lost && has_art(&items);
                     ends[end] = items;
-                    moved[end] = self.page_text.len() > texts;
+                    // Text that a tile leaves out does not get to the page.
+                    moved[end] = self.corner.is_some() && self.page_text.len() > texts;
                 }
                 // The other lists repeat the paths of the objects at the two ends. They stand in
                 // for an end that was left out.

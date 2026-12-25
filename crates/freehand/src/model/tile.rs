@@ -466,6 +466,27 @@ mod tests {
     }
 
     #[test]
+    fn the_stored_paths_stand_in_for_text_that_a_tile_leaves_out_of_a_blend() {
+        let text = crate::records::TextRec { xform: 0, text: 12, attrs: 0, props: vec![] };
+        // Blend 18 goes from text 13 to square 5, and list 16 holds the path of the text.
+        let mut file = tile_file(vec![
+            Rec::Str("Ink".into()),
+            Rec::Paragraph(crate::records::ParaRec { block: 10, runs: vec![] }),
+            Rec::Story { paras: vec![11] },
+            Rec::Text(text),
+            rect(3, [10.0, 10.0, 20.0, 20.0]),
+            Rec::List { ids: vec![13, 5] },
+            Rec::List { ids: vec![14] },
+            Rec::List { ids: vec![5] },
+            Rec::Blend { lists: [15, 16, 17], steps: Some(3) },
+        ]);
+        file.names[12] = "TFOnPath".into();
+        let mut builder = Builder::new(&file, &Limits::default());
+        let (tile, _) = filled(&mut builder, rec(18), false).expect("a tile");
+        assert_eq!(tile.bounds, [10.0, -44.0, 34.0, -10.0], "both squares: {:?}", tile.items);
+    }
+
+    #[test]
     fn art_left_out_of_a_tile_does_not_count_for_the_shapes_filled_with_it() {
         let file = tile_file(vec![
             // 12 is a tile that lacks a movie, and square 15 is filled with it.
