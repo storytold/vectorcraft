@@ -20,10 +20,16 @@ pub static CURSOR_ICONS: AppIcons = AppIcons::new(
         ("cursor-anchor-point", include_bytes!("../../../assets/cursors/cursor-anchor-point.svg")),
         ("cursor-loaded-text", include_bytes!("../../../assets/cursors/cursor-loaded-text.svg")),
         ("cursor-loaded-text-link", include_bytes!("../../../assets/cursors/cursor-loaded-text-link.svg")),
+        ("cursor-mark-arc", include_bytes!("../../../assets/cursors/cursor-mark-arc.svg")),
         ("cursor-mark-bracket", include_bytes!("../../../assets/cursors/cursor-mark-bracket.svg")),
         ("cursor-mark-edge", include_bytes!("../../../assets/cursors/cursor-mark-edge.svg")),
         ("cursor-magic-wand", include_bytes!("../../../assets/cursors/cursor-magic-wand.svg")),
+        ("cursor-mark-line-segment", include_bytes!("../../../assets/cursors/cursor-mark-line-segment.svg")),
+        ("cursor-mark-polar-grid", include_bytes!("../../../assets/cursors/cursor-mark-polar-grid.svg")),
+        ("cursor-mark-rectangular-grid", include_bytes!("../../../assets/cursors/cursor-mark-rectangular-grid.svg")),
+        ("cursor-mark-spiral", include_bytes!("../../../assets/cursors/cursor-mark-spiral.svg")),
         ("cursor-mark-square", include_bytes!("../../../assets/cursors/cursor-mark-square.svg")),
+        ("cursor-mark-three-point-arc", include_bytes!("../../../assets/cursors/cursor-mark-three-point-arc.svg")),
         ("cursor-move", include_bytes!("../../../assets/cursors/cursor-move.svg")),
         ("cursor-not-allowed", include_bytes!("../../../assets/cursors/cursor-not-allowed.svg")),
         ("cursor-paintbrush", include_bytes!("../../../assets/cursors/cursor-paintbrush.svg")),
@@ -110,9 +116,10 @@ fn turn_toward(octant: u8) -> cb::Cursor {
 
 /// The cursor service's cursor for the tools' cursor `c`. A tool whose glyph has a point of its own (a pencil's lead,
 /// a brush's bristles) is that glyph with the point on the pointer; a tool that aims at an exact spot and has none is
-/// a crosshair with a mark beside it: the tool's icon, or a simpler shape where that says what a press does (Slice,
-/// Blend, the Shape Builder). The marks do not follow Preferences › User Interface › Tool Icons, since Classic shows
-/// one icon for several of these tools.
+/// a crosshair with a mark beside it: the tool's icon, a simpler shape where that says what a press does (Slice,
+/// Blend, the Shape Builder), or a small picture of what the tool draws (the line, arc, spiral and grid tools).
+/// The marks do not follow Preferences › User Interface › Tool Icons, since Classic shows one icon for several of these
+/// tools.
 pub fn tool_cursor(c: Cursor) -> cb::Cursor {
     use PointerGlyph::{Arrow, Crosshair};
     match c {
@@ -151,8 +158,7 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
         Cursor::TypeArea => PaintedCursor::type_on(false).into(),
         Cursor::TypeOnPath => PaintedCursor::type_on(true).into(),
         Cursor::Hand => PaintedCursor::Hand.into(),
-        // The framework draws the hand closed while the primary button is down.
-        Cursor::HandGrab => PaintedCursor::Hand.into(),
+        Cursor::HandGrab => PaintedCursor::Grabbing.into(),
         Cursor::ZoomIn => PaintedCursor::zoom(false).into(),
         Cursor::ZoomOut => PaintedCursor::zoom(true).into(),
         Cursor::Eyedropper => tool("pipette", HELD_TIP, None),
@@ -212,6 +218,12 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
         Cursor::ParametricShape => marked(Crosshair, "dc-parametric-shape"),
         Cursor::CornerTool => marked(Crosshair, "dc-corner-tool"),
         Cursor::SlideAnchor => marked(Crosshair, "dc-slide-anchor"),
+        Cursor::LineSegment => marked(Crosshair, "cursor-mark-line-segment"),
+        Cursor::Arc => marked(Crosshair, "cursor-mark-arc"),
+        Cursor::ThreePointArc => marked(Crosshair, "cursor-mark-three-point-arc"),
+        Cursor::Spiral => marked(Crosshair, "cursor-mark-spiral"),
+        Cursor::RectangularGrid => marked(Crosshair, "cursor-mark-rectangular-grid"),
+        Cursor::PolarGrid => marked(Crosshair, "cursor-mark-polar-grid"),
         // Only the centre: the tool draws the tip's outline round it, at the zoom.
         Cursor::BlobBrush | Cursor::Eraser => PaintedCursor::circle(1.25).into(),
         Cursor::Knife => tool("dc-knife", BLADE_POINT, None),
@@ -303,7 +315,7 @@ pub(crate) fn trimmed_image(image: &egui::CustomCursorImage) -> Option<egui::Cus
 
 /// The cursors the tools show on the canvas.
 #[cfg(test)]
-const GLYPHS: [Cursor; 102] = [
+const GLYPHS: [Cursor; 108] = [
     Cursor::Hand,
     Cursor::HandGrab,
     Cursor::ZoomIn,
@@ -406,6 +418,12 @@ const GLYPHS: [Cursor; 102] = [
     Cursor::SlideAnchor,
     Cursor::SharedEdge,
     Cursor::SmartPen,
+    Cursor::LineSegment,
+    Cursor::Arc,
+    Cursor::ThreePointArc,
+    Cursor::Spiral,
+    Cursor::RectangularGrid,
+    Cursor::PolarGrid,
 ];
 
 #[cfg(test)]

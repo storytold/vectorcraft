@@ -39,6 +39,7 @@ use vectorcraft_color::{Color, Paint, Swatch, SwatchGroup};
 pub use vectorcraft_doc::inks::{Inks, Link, Plate, inks, map_document_colors, map_node_colors, plates, spot_color};
 use vectorcraft_doc::inks::{StopPlates, map_node_inks, stop_inks};
 use vectorcraft_doc::overprint::{DiscardWhite, darken_overprints};
+use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 use vectorcraft_doc::symbol_overrides::changed_parts;
 use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, Node, NodeId, NodeKind, Shared};
 use vello_cpu::Pixmap;
@@ -80,6 +81,8 @@ pub(crate) fn colored_plate(opts: &RenderOptions) -> Option<&str> {
 }
 
 /// Whether an effect raster can reuse editing marks without painting them in the current frame.
+/// `node` and the art of each symbol in it count as drawn whatever their own visibility, as
+/// [`crate::Renderer::draw_forced_arc`] draws them. The objects inside keep theirs.
 pub(crate) fn raster_can_hold_editor_marks(f: &crate::frame::Frame, node: &Node) -> bool {
     f.opts.outline || node_holds_marks(f, node, &mut MarkScan::new())
 }
@@ -123,25 +126,30 @@ fn symbol_holds_marks(f: &crate::frame::Frame, name: &str, seen: &mut MarkScan) 
     seen.definition(format!("symbol:{name}"), |seen| f.symbols.symbol(name).is_some_and(|s| node_holds_marks(f, &s.art, seen)))
 }
 
-/// A missing pattern, and one nested too deep to draw, paint a gray placeholder.
+/// A missing pattern, and one nested past [`MAX_TILE_DEPTH`] whose art gives no color, paint a gray
+/// placeholder.
 fn paint_holds_marks(f: &crate::frame::Frame, paint: &Paint, seen: &mut MarkScan) -> bool {
     let Paint::Pattern { pattern, .. } = paint else { return false };
     let Some(def) = f.doc.pattern(pattern) else { return true };
-    if seen.tiles >= crate::pattern::MAX_TILE_DEPTH {
-        return !def.art.is_empty();
+    if seen.tiles >= MAX_TILE_DEPTH {
+        return crate::pattern::stand_in(def, f).is_none();
     }
     seen.definition(format!("pattern:{pattern}"), |seen| {
         seen.tiles += 1;
-        let marks = def.art.iter().any(|art| node_holds_marks(f, art, seen));
+        let marks = def.art.iter().any(|art| member_holds_marks(f, art, seen));
         seen.tiles -= 1;
         marks
     })
 }
 
+/// Whether `node`, a member of a container or of pattern art, holds marks. One left out of the frame
+/// holds none.
+fn member_holds_marks(f: &crate::frame::Frame, node: &Node, seen: &mut MarkScan) -> bool {
+    !crate::node_checks::left_out(f.opts, f.doc, node) && node_holds_marks(f, node, seen)
+}
+
+/// Whether `node`, drawn whatever its own visibility, holds marks.
 fn node_holds_marks(f: &crate::frame::Frame, node: &Node, seen: &mut MarkScan) -> bool {
-    if crate::node_checks::left_out(f.opts, f.doc, node) {
-        return false;
-    }
     let own = match &node.kind {
         NodeKind::Path { guide: true, .. } => f.opts.guide.0 != [255; 3],
         NodeKind::Layer { preview: false, template: false, .. } if f.opts.dim_templates && !f.opts.skip_templates => true,
@@ -149,7 +157,7 @@ fn node_holds_marks(f: &crate::frame::Frame, node: &Node, seen: &mut MarkScan) -
         NodeKind::PlacedDocument(_) => true,
         NodeKind::Text(_) if f.opts.highlight_substitutions => true,
         NodeKind::SymbolInstance { symbol: name, .. } => symbol_holds_marks(f, name, seen) || overrides_hold_marks(f, name, node, seen),
-        _ => f.opts.trace_views && node.extras().trace.is_some() || node.drawn_children().any(|child| node_holds_marks(f, child, seen)),
+        _ => f.opts.trace_views && node.extras().trace.is_some() || node.drawn_children().any(|child| member_holds_marks(f, child, seen)),
     };
     own || paints_hold_marks(f, node, seen)
 }
@@ -325,7 +333,7 @@ pub(crate) fn generated_black(doc: &Document, proof: &ProofSetup, art: &Arc<Node
         }
     });
     if changed {
-        // Opaque images and Bitmap inputs retain their source colors until the pixels are made.
+        // Opaque images and the inputs of effects that read whole colors retain their source colors until the pixels are made.
         restore_raster_sources(&mut made, art);
         Arc::new(made)
     } else {
@@ -333,23 +341,47 @@ pub(crate) fn generated_black(doc: &Document, proof: &ProofSetup, art: &Arc<Node
     }
 }
 
-/// Restore image and Bitmap source paints after mapping generated art without changing its structure.
+/// Restore image paints and the source paints of effects that read whole colors after mapping
+/// generated art without changing its structure.
 fn restore_raster_sources(mapped: &mut Node, source: &Node) {
-    if crate::fx::draws_transparent_bitmap(&source.appearance.effects) {
+    if crate::fx::draws_from_whole_color(&source.appearance.effects) {
         *mapped = source.clone();
         return;
     }
     if source.colorize_opaque() {
         mapped.extras_mut().colorize = source.extras().colorize.clone();
     }
-    for (mapped, source) in mapped.appearance.items.iter_mut().zip(&source.appearance.items) {
-        if crate::fx::draws_transparent_bitmap(source.effects()) {
-            *mapped = source.clone();
-        }
+    restore_source_items(&mut mapped.appearance, &source.appearance);
+    if let NodeKind::Text(t) = &source.kind {
+        restore_type_path_source(mapped, t.type_path_paint.as_deref());
     }
     if let (Some(mapped), Some(source)) = (mapped.children_mut(), source.children()) {
         for (mapped, source) in mapped.iter_mut().zip(source) {
             restore_raster_sources(Arc::make_mut(mapped), source);
+        }
+    }
+}
+
+/// Restore the fills and strokes of `source` whose effects read whole colors.
+fn restore_source_items(mapped: &mut vectorcraft_doc::Appearance, source: &vectorcraft_doc::Appearance) {
+    for (mapped, source) in mapped.items.iter_mut().zip(&source.items) {
+        if crate::fx::draws_from_whole_color(source.effects()) {
+            *mapped = source.clone();
+        }
+    }
+}
+
+/// Restore the paint of the area type frame or type path of type `mapped` from `source` where its
+/// effects, or those of one of its fills and strokes, read whole colors.
+fn restore_type_path_source(mapped: &mut Node, source: Option<&vectorcraft_doc::Appearance>) {
+    let Some(source) = source else { return };
+    if let NodeKind::Text(t) = &mut mapped.kind
+        && let Some(paint) = t.type_path_paint.as_deref_mut()
+    {
+        if crate::fx::draws_from_whole_color(&source.effects) {
+            *paint = source.clone();
+        } else {
+            restore_source_items(paint, source);
         }
     }
 }
@@ -430,6 +462,30 @@ impl PlateLut {
             (px.r, px.g, px.b) = (r, g, b);
         }
     }
+
+    /// Show art drawn in its ink planes `cmy` and `k` ([`crate::ink::Ink::planes`]) in `cmy`: each
+    /// pixel's own inks, as a placed CMYK image shows its own.
+    pub(crate) fn show_ink_planes(&self, cmy: &mut Pixmap, k: &Pixmap) {
+        let t = self.ink_table();
+        for (p, q) in cmy.data_mut().iter_mut().zip(k.data()).filter(|(p, _)| p.a > 0) {
+            let a = f32::from(p.a);
+            // A plane holds the complement of its inks.
+            let ink = |v: u8, a: u8| if a == 0 { 0.0 } else { 1.0 - (f32::from(v) / f32::from(a)).min(1.0) };
+            let [x, y, z, _] = t.apply([ink(p.r, p.a), ink(p.g, p.a), ink(p.b, p.a), ink(q.r, q.a)]);
+            let [r, g, b] = lab::xyz_to_srgb([x, y, z]).map(|v| (v.clamp(0.0, 1.0) * a).round() as u8);
+            (p.r, p.g, p.b) = (r, g, b);
+        }
+    }
+
+    /// The table of what process inks show as, in XYZ.
+    fn ink_table(&self) -> &CmykLut {
+        self.cmyk.get_or_init(|| {
+            CmykLut::build(|inks| {
+                let [x, y, z] = lab::srgb_to_xyz(self.shown(inks));
+                [x, y, z, 0.0]
+            })
+        })
+    }
 }
 
 /// The tables [`plate_lut`] handed out last, the newest last: a few, so renderers drawing with
@@ -507,12 +563,7 @@ pub(crate) fn plate_image(lut: &PlateLut, key: &ImageKey, pm: &Pixmap, blob: Opt
     let mut out = pm.clone();
     match raw {
         Some(inks) => {
-            let t = lut.cmyk.get_or_init(|| {
-                CmykLut::build(|inks| {
-                    let [x, y, z] = lab::srgb_to_xyz(lut.shown(inks));
-                    [x, y, z, 0.0]
-                })
-            });
+            let t = lut.ink_table();
             for (o, p) in out.data_mut().iter_mut().zip(inks.data.as_chunks::<4>().0) {
                 let [x, y, z, _] = t.apply(p.map(|v| f32::from(v) / 255.0));
                 let a = o.a;
@@ -562,12 +613,7 @@ fn plates_shown(lut: &PlateLut, s: &vectorcraft_doc::separated::Separated, pm: &
             (p.data.as_slice(), inks)
         })
         .collect();
-    let t = lut.cmyk.get_or_init(|| {
-        CmykLut::build(|inks| {
-            let [x, y, z] = lab::srgb_to_xyz(lut.shown(inks));
-            [x, y, z, 0.0]
-        })
-    });
+    let t = lut.ink_table();
     let mut out = pm.clone();
     for (at, o) in out.data_mut().iter_mut().enumerate() {
         let ink = |data: &[u8]| fit.ink(data, at);
@@ -764,18 +810,28 @@ impl How<'_> {
     /// darkens the others.
     fn apply(&self, a: &mut Arc<Node>) {
         darken_overprints(a, self.discard_white, &self.doc.images);
-        // A transparent Bitmap's cutoff uses the source paint, before mapping it to visible plates.
+        // A transparent Bitmap's cutoff and the filters that redraw the art from its tones use the
+        // source paint, before mapping it to visible plates.
         // Keep the overprint blend that has just been prepared along with that paint.
-        let bitmap_items: Vec<_> = if self.plates.is_some() {
+        let whole_color_items: Vec<_> = if self.plates.is_some() {
             a.appearance
                 .items
                 .iter()
                 .enumerate()
-                .filter(|(_, item)| crate::fx::draws_transparent_bitmap(item.effects()))
+                .filter(|(_, item)| crate::fx::draws_from_whole_color(item.effects()))
                 .map(|(i, item)| (i, item.clone()))
                 .collect()
         } else {
             Vec::new()
+        };
+        let type_path = match &a.kind {
+            NodeKind::Text(t) if self.plates.is_some() => {
+                let whole = |ap: &vectorcraft_doc::Appearance| {
+                    crate::fx::draws_from_whole_color(&ap.effects) || ap.items.iter().any(|i| crate::fx::draws_from_whole_color(i.effects()))
+                };
+                t.type_path_paint.clone().filter(|ap| whole(ap))
+            }
+            _ => None,
         };
         if self.white_characters(a)
             && let NodeKind::Text(t) = &mut Arc::make_mut(a).kind
@@ -793,9 +849,10 @@ impl How<'_> {
             if let Some(colorize) = colorize {
                 node.extras_mut().colorize = Some(colorize);
             }
-            for (i, item) in bitmap_items {
+            for (i, item) in whole_color_items {
                 node.appearance.items[i] = item;
             }
+            restore_type_path_source(node, type_path.as_deref());
         }
     }
 }
@@ -898,9 +955,10 @@ fn prepare_node(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &
     {
         return made.clone();
     }
-    // An object-level transparent Bitmap first draws this whole subtree in its own source colors.
-    // The resulting image is separated after the cutoff, just as Object › Rasterize is.
-    if how.plates.is_some() && crate::fx::draws_transparent_bitmap(&n.appearance.effects) {
+    // An object-level transparent Bitmap, or a filter that redraws the art from its tones, first
+    // draws this whole subtree in its own source colors. The resulting image is separated
+    // afterward, just as Object › Rasterize's is.
+    if how.plates.is_some() && crate::fx::draws_from_whole_color(&n.appearance.effects) {
         // The prepared frame keeps a separate identity from the source node, even when its paints agree.
         let mut source = Arc::new(Node::clone(n));
         darken_overprints(&mut source, how.discard_white, &how.doc.images);

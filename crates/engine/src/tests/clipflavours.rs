@@ -6,8 +6,12 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{NodeKind, TextObject};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
-use crate::cmd::clipboard::{AI, BITMAP, EMF, EPS, FILE_HEAD, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour};
+use crate::cmd::clipboard::{
+    AI, BITMAP, EMF, EPS, FILE_HEAD, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour, put_metafile_after_picture, table_before_picture,
+};
 use crate::*;
+
+use crate::cmd::clipboard::{AICB, FREEHAND_8, FREEHAND_9, art_command, read_art, types_after};
 
 fn session() -> Session {
     let mut s = Session::new();
@@ -50,6 +54,22 @@ fn text_of(n: &vectorcraft_doc::Node) -> &TextObject {
         NodeKind::Text(t) => t,
         k => panic!("not type: {k:?}"),
     }
+}
+
+/// Each import has a number of its own, larger than the last one's; a failed import leaves it, and
+/// a Copy has none.
+#[test]
+fn an_import_is_numbered_until_a_copy_replaces_it() {
+    let mut s = session();
+    let number = |s: &Session| s.clipboard.import.number();
+    run(&mut s, "clipboard.importText", json!({"text": "Words"}));
+    let first = number(&s).expect("an import");
+    s.execute("clipboard.importText", &json!({"text": "  "})).unwrap_err();
+    assert_eq!(number(&s), Some(first));
+    run(&mut s, "clipboard.importSvg", json!({"svg": "<svg xmlns='http://www.w3.org/2000/svg'><rect width='5' height='5'/></svg>"}));
+    assert!(number(&s).is_some_and(|second| second > first));
+    copy_red_square(&mut s);
+    assert_eq!(number(&s), None);
 }
 
 #[test]
@@ -132,7 +152,7 @@ fn the_png_and_pdf_say_when_an_image_or_a_font_is_missing() {
     assert!(pdf.iter().any(|w| w.contains("Nonexistent Sans Probe")), "{pdf:?}");
     // Copy's formats carry the notes of both, each once.
     let (flavours, notes) = s.clipboard.flavours_with_warnings(false, true, false);
-    assert_eq!(flavours.iter().map(|f| f.mime).collect::<Vec<_>>(), [TEXT, PDF, PNG]);
+    assert_eq!(flavours.iter().map(|f| f.mime).collect::<Vec<_>>(), [PDF, PNG, TEXT]);
     for w in png.iter().chain(&pdf) {
         assert_eq!(notes.iter().filter(|n| *n == w).count(), 1, "{w} in {notes:?}");
     }
@@ -223,6 +243,135 @@ fn an_image_read_apart_loads_as_import_image_loads_it() {
     let svg = apart.import_image_read(read, &json!({"mime": SVG})).unwrap_err();
     assert!(svg.to_string().contains("isn't a bitmap"), "{svg}");
     assert!(apart.image_hand_off.is_none() && apart.clipboard == at_once.clipboard, "nothing loaded");
+}
+
+/// An EPS whose program the reader doesn't know, with an EPSI preview of 4 by 2 pixels.
+const PREVIEW_EPS: &[u8] = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n\
+    %%BeginPreview: 4 2 1 2\n% C0\n% C0\n%%EndPreview\nfrobnicate\n";
+
+/// The paths of a legacy `.ai` program whose header names the operators' prolog without including
+/// it, as clipboard data of type [`AICB`].
+const LEGACY_PATHS: &[u8] = b"%!PS-Adobe-3.0\n%%Creator: a drawing app\n%%BoundingBox: 0 0 200 100\n\
+    %AI3_TemplateBox: 288 384 288 384\n%%EndComments\n%%BeginProlog\n%%IncludeResource: procset Legacy_Paths 1.0 0\n%%EndProlog\n\
+    %%BeginSetup\nLegacy_Paths /initialize get exec\n%%EndSetup\n\
+    0 0 0 1 K\n1 w\n10 10 m\n90 10 L\n90 90 L\n10 10 L\nS\n%%Trailer\nLegacy_Paths /terminate get exec\n%%EOF\n";
+
+/// Art read on another thread loads what its command loads from the same bytes, with the same reply
+/// and the same error, and leaves nothing handed over.
+#[test]
+fn art_read_apart_loads_as_its_command_does() {
+    let mut other = session();
+    copy_red_square(&mut other);
+    let emf = decode(&run(&mut other, "document.export", json!({"format": "emf"})));
+    let eps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 40\n%%EndComments\n1 0 0 setrgbcolor 0 0 30 30 rectfill\nshowpage\n".to_vec();
+    let cases = [
+        (FREEHAND_9, vectorcraft_freehand::synth::demo_at(9)),
+        (FREEHAND_8, vectorcraft_freehand::synth::demo_at(8)),
+        (AICB, LEGACY_PATHS.to_vec()),
+        (EPS, eps),
+        (EPS, PREVIEW_EPS.to_vec()),
+        (EMF, emf),
+    ];
+    for (mime, bytes) in cases {
+        let cmd = art_command(mime).unwrap();
+        let (mut at_once, mut apart) = (session(), session());
+        let r = run(&mut at_once, cmd, json!({"dataBase64": vectorcraft_format::base64_encode(&bytes), "center": [100, 80]}));
+        let read = read_art(mime, &bytes).unwrap_or_else(|e| panic!("{mime}: {e}"));
+        assert_eq!(read.is_preview(), r["preview"] == true, "{mime}: {r}");
+        assert_eq!(apart.import_art_read(read, &json!({"center": [100, 80]})).unwrap(), r, "{mime}");
+        assert!(r["count"].as_u64().unwrap() > 0, "{mime}: {r}");
+        assert_eq!(apart.clipboard, at_once.clipboard, "{mime}");
+        assert!(apart.art_hand_off.is_none(), "{mime}");
+        // Bytes of another form are the command's error, and the clipboard keeps what it held.
+        let refused = at_once.execute(cmd, &json!({"dataBase64": vectorcraft_format::base64_encode(b"hello")})).unwrap_err();
+        assert_eq!(read_art(mime, b"hello").err().map(|e| e.to_string()), Some(refused.to_string()), "{mime}");
+        assert_eq!(apart.clipboard, at_once.clipboard, "{mime}: the clipboard changed");
+    }
+    // A type with its own reader elsewhere is not read as art.
+    assert!(read_art(SVG, b"<svg/>").is_err() && art_command(SVG).is_none() && art_command(BITMAP).is_none());
+}
+
+/// Without a document the command is refused, and the art handed over is dropped.
+#[test]
+fn art_handed_to_a_refused_command_is_dropped() {
+    let mut s = Session::new();
+    let read = read_art(AICB, LEGACY_PATHS).unwrap();
+    assert!(s.import_art_read(read, &json!({})).is_err());
+    assert!(s.art_hand_off.is_none() && s.clipboard.is_empty());
+}
+
+/// An EPS that could only be read as its preview says so, and only art made of pictures alone is a
+/// picture.
+#[test]
+fn a_read_tells_a_preview_and_a_picture_from_art() {
+    let preview = read_art(EPS, PREVIEW_EPS).unwrap();
+    assert!(preview.is_preview() && preview.is_picture());
+    assert!(preview.warnings().iter().any(|w| w.contains("frobnicate")), "{:?}", preview.warnings());
+    let paths = read_art(AICB, LEGACY_PATHS).unwrap();
+    assert!(!paths.is_preview() && !paths.is_picture());
+    let drawing = read_art(FREEHAND_9, &vectorcraft_freehand::synth::demo()).unwrap();
+    assert!(!drawing.is_preview() && !drawing.is_picture());
+}
+
+/// FreeHand clipboard data and legacy `.ai` paths paste as paths.
+#[test]
+fn freehand_data_and_legacy_paths_paste_as_paths() {
+    for (mime, bytes) in [(FREEHAND_9, vectorcraft_freehand::synth::demo()), (AICB, LEGACY_PATHS.to_vec())] {
+        let mut s = session();
+        let r = run(&mut s, art_command(mime).unwrap(), json!({"dataBase64": vectorcraft_format::base64_encode(&bytes)}));
+        run(&mut s, "edit.paste", json!({}));
+        let (mut paths, mut images) = (0, 0);
+        for n in pasted(&s) {
+            n.walk(&mut |n| match &n.kind {
+                NodeKind::Path { .. } => paths += 1,
+                NodeKind::Image(_) => images += 1,
+                _ => {}
+            });
+        }
+        assert!(paths > 0 && images == 0, "{mime}: {paths} paths, {images} images: {r}");
+    }
+}
+
+/// The filled path of one anchor that marks an ellipse's center in a legacy `.ai` program paints
+/// nothing and isn't pasted, nor is a group of such marks. A closed one stroked with a round cap
+/// is a dot, and stays; an open one draws nothing. A program of marks alone has nothing to paste.
+#[test]
+fn center_marks_in_legacy_paths_are_not_pasted() {
+    let program = |art: &str| {
+        format!(
+            "%!PS-Adobe-3.0\n%%BoundingBox: 0 0 100 100\n%AI3_TemplateBox: 50 50 50 50\n%%EndComments\n%%BeginSetup\n%%EndSetup\n0 0 0 1 k\n0 0 0 1 K\n{art}%%Trailer\n%%EOF\n"
+        )
+    };
+    let triangle = "10 10 m\n90 10 L\n90 90 L\nf\n";
+    let mark = "50 50 m\nF\n";
+    let anchors = |art: &str| {
+        let mut s = session();
+        run(&mut s, "clipboard.importEps", json!({"dataBase64": vectorcraft_format::base64_encode(program(art).as_bytes())}));
+        run(&mut s, "edit.paste", json!({}));
+        let mut anchors = vec![];
+        for n in pasted(&s) {
+            n.walk(&mut |n| anchors.extend(n.path_data().map(|p| p.anchor_count())));
+        }
+        (anchors, pasted(&s).len())
+    };
+    assert_eq!(anchors(&format!("u\n{triangle}{mark}U\nu\n{mark}U\n")), (vec![3], 1));
+    assert_eq!(anchors(&format!("{triangle}1 J\n8 w\n50 50 m\ns\n")), (vec![3, 1], 2));
+    assert_eq!(anchors(&format!("{triangle}1 J\n8 w\n50 50 m\nS\n")), (vec![3], 1));
+    assert!(read_art(AICB, program(mark).as_bytes()).err().unwrap().to_string().contains("no objects"));
+}
+
+/// After FreeHand's own data its paths come ahead of its EPS. For any other app the types keep
+/// their order, and the paths come after every vector format that was read before them.
+#[test]
+fn the_types_asked_for_next_follow_the_format_passed_over() {
+    let after = types_after(&PASTE_ORDER, FREEHAND_9);
+    assert_eq!(after, [FREEHAND_8, SVG, PDF, AICB, EPS, EMF, TEXT, BITMAP]);
+    // Passed over in turn, each type is asked for once.
+    let after = types_after(&after, FREEHAND_8);
+    assert_eq!(after, [SVG, PDF, AICB, EPS, EMF, TEXT, BITMAP]);
+    assert_eq!(types_after(&after, AICB), [EPS, EMF, TEXT, BITMAP]);
+    assert_eq!(types_after(&PASTE_ORDER, EPS), [EMF, AICB, TEXT, BITMAP]);
+    assert!(types_after(&PASTE_ORDER, BITMAP).is_empty() && types_after(&PASTE_ORDER, "image/png").is_empty());
 }
 
 /// A pasted PNG cut to half its length (a copied file still downloading) has a header but not
@@ -435,6 +584,31 @@ fn copied_ai_files_paste_as_the_pdf_or_postscript_inside() {
     assert_eq!(r["count"], 1, "{r}");
 }
 
+/// `clipboard.importSvg` says what reading the SVG left out, and so does each paste of its objects,
+/// with formatting or without. A Copy of the pasted objects has nothing to say.
+#[test]
+fn a_paste_lists_what_reading_the_svg_left_out() {
+    let mut s = session();
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="20" height="10" fill="lab(50% 40 60)"/></svg>"#;
+    let read = run(&mut s, "clipboard.importSvg", json!({ "svg": svg }))["warnings"].clone();
+    assert!(read[0].as_str().is_some_and(|w| w.contains("lab(50% 40 60)")), "{read}");
+    for paste in ["edit.paste", "edit.pasteInPlace", "edit.pasteWithoutFormatting"] {
+        assert_eq!(run(&mut s, paste, json!({}))["warnings"], read, "{paste}");
+    }
+    run(&mut s, "edit.copy", json!({}));
+    assert_eq!(run(&mut s, "edit.paste", json!({}))["warnings"], json!([]));
+}
+
+/// A paste lists the warnings the import of another format gave: here a plot whose label is left out.
+#[test]
+fn a_paste_lists_the_warnings_of_a_picture() {
+    let mut s = session();
+    let plot = vectorcraft_format::base64_encode(b"IN;SP1;PA0,0;PD1016,0;PU;LBwords\x03;");
+    let read = run(&mut s, "clipboard.importCad", json!({"dataBase64": plot, "format": "hpgl"}))["warnings"].clone();
+    assert!(read[0].as_str().is_some_and(|w| w.contains("labels")), "{read}");
+    assert_eq!(run(&mut s, "edit.paste", json!({}))["warnings"], read);
+}
+
 #[test]
 fn import_text_then_paste_gives_point_text() {
     let mut s = session();
@@ -485,6 +659,38 @@ fn spreadsheet_cells_paste_as_a_table_of_type_over_gridlines() {
         assert_eq!((p.len(), text_of(&p[0]).plain_text()), (1, text.to_string()), "{text:?}");
     }
     assert!(s.execute("clipboard.importText", &json!({"text": "a\tb", "table": "yes"})).is_err());
+}
+
+/// The check Paste makes before it takes text in place of a picture agrees with what
+/// `clipboard.importText` makes of the text: a table of two or more rows goes before the picture. One
+/// row is still a table to `clipboard.importText`.
+#[test]
+fn table_before_picture_counts_the_rows_import_text_makes_of_the_text() {
+    let mut s = session();
+    let over_the_cell_limit = vec![vec!["c"; 100].join("\t"); 201].join("\n");
+    for (text, rows) in [
+        ("Fruit\tQty\r\nApples\t3\r\n", Some(2)),
+        ("Fruit\tQty\rApples\t3\r\r", Some(2)),
+        ("\"Two\r\nlines\"\t2\r\nApples\t3", Some(2)),
+        ("Fruit\tQty", Some(1)),
+        ("Fruit\tQty\r\n", Some(1)),
+        ("Fruit\tQty\n\n", Some(1)),
+        ("\"Two\r\nlines\"\t2\r\n", Some(1)),
+        ("one\r\ntwo\r\n", None),
+        ("\tindented\r\n\tcode", None),
+        ("a\tb\r\nc", None),
+        (over_the_cell_limit.as_str(), None),
+    ] {
+        let imported = run(&mut s, "clipboard.importText", json!({ "text": text }));
+        let start = &text[..text.len().min(20)];
+        assert_eq!(imported["rows"].as_u64(), rows, "importText: {start:?}");
+        assert_eq!(table_before_picture(text), rows >= Some(2), "table_before_picture: {start:?}");
+    }
+    // Text importText refuses is no table either: nothing in it, or more than it takes.
+    for text in ["\t\r\n\t".to_string(), format!("a\tb\nc\t{}", "x".repeat(1 << 20))] {
+        assert!(s.execute("clipboard.importText", &json!({ "text": text })).is_err());
+        assert!(!table_before_picture(&text));
+    }
 }
 
 #[test]
@@ -549,23 +755,23 @@ fn copy_offers_flavours_by_the_preferences() {
     copy_red_square(&mut s);
     let mimes = |s: &Session| s.clipboard_flavours().iter().map(|f| f.mime).collect::<Vec<_>>();
     // Defaults: Include SVG Code on, PDF on.
-    assert_eq!(mimes(&s), [TEXT, SVG, PDF, PNG]);
-    assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!([TEXT, SVG, PDF, PNG]));
+    assert_eq!(mimes(&s), [SVG, PDF, PNG, TEXT]);
+    assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!([SVG, PDF, PNG, TEXT]));
     let f = s.clipboard_flavours();
-    assert!(String::from_utf8_lossy(&f[0].data).contains("<svg") && f[0].data == f[1].data);
-    assert!(f[2].data.starts_with(b"%PDF"));
-    assert!(f[3].data.starts_with(b"\x89PNG"));
+    assert!(String::from_utf8_lossy(&f[0].data).contains("<svg") && f[0].data == f[3].data);
+    assert!(f[1].data.starts_with(b"%PDF"));
+    assert!(f[2].data.starts_with(b"\x89PNG"));
     run(&mut s, "prefs.set", json!({"key": "copyAsPdf", "value": false}));
-    assert_eq!(mimes(&s), [TEXT, SVG, PNG]);
+    assert_eq!(mimes(&s), [SVG, PNG, TEXT]);
     run(&mut s, "prefs.set", json!({"values": {"copyAsSvg": false, "copyAsPdf": false}}));
     assert_eq!(mimes(&s), [PNG]);
     // Type only: its text is the plain text, even without SVG.
     copy_text(&mut s, &["Words"]);
-    assert_eq!(mimes(&s), [TEXT, PNG]);
-    assert_eq!(s.clipboard_flavours()[0].data, b"Words");
+    assert_eq!(mimes(&s), [PNG, TEXT]);
+    assert_eq!(s.clipboard_flavours()[1].data, b"Words");
     run(&mut s, "prefs.set", json!({"key": "copyAsSvg", "value": true}));
     let f = s.clipboard_flavours();
-    assert_eq!((f[0].data.as_slice(), f[1].mime), (b"Words".as_slice(), SVG));
+    assert_eq!((f[0].mime, f[2].data.as_slice()), (SVG, b"Words".as_slice()));
 }
 
 /// Where the system clipboard carries enhanced metafiles, Copy offers an EMF of the copied objects
@@ -578,8 +784,8 @@ fn copy_offers_a_metafile_where_the_system_clipboard_carries_one() {
     assert!(!mimes(&s).contains(&EMF), "off by default");
     s.clipboard_metafile = true;
     run(&mut s, "prefs.set", json!({"key": "copyAsPdf", "value": true}));
-    assert_eq!(mimes(&s), [TEXT, SVG, PDF, EMF, PNG]);
-    assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!([TEXT, SVG, PDF, EMF, PNG]));
+    assert_eq!(mimes(&s), [SVG, PDF, EMF, PNG, TEXT]);
+    assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!([SVG, PDF, EMF, PNG, TEXT]));
     let emf = s.clipboard_flavours().into_iter().find(|f| f.mime == EMF).expect("an EMF");
     let r = run(&mut s, "clipboard.importEmf", json!({"dataBase64": vectorcraft_format::base64_encode(&emf.data), "center": [200, 150]}));
     assert_eq!(r["count"], 1);
@@ -596,6 +802,37 @@ fn copy_offers_a_metafile_where_the_system_clipboard_carries_one() {
     assert_eq!((paths, images), (1, 0), "a path, not a picture");
     let b = node.geometric_bounds().unwrap();
     assert!((b.width() - 40.0).abs() < 0.05 && (b.height() - 40.0).abs() < 0.05, "{b:?}");
+}
+
+/// The EMF of a transparent square is opaque, so `clipboard.flavours` and the formats Copy makes
+/// both put it after the PNG; back at full opacity it is before the PNG again.
+#[test]
+fn a_metafile_that_changes_the_look_is_offered_after_the_png() {
+    let mut s = session();
+    s.clipboard_metafile = true;
+    copy_red_square(&mut s);
+    for (opacity, order) in [(50, [SVG, PDF, PNG, EMF, TEXT]), (100, [SVG, PDF, EMF, PNG, TEXT])] {
+        run(&mut s, "transparency.set", json!({"opacity": opacity}));
+        run(&mut s, "edit.copy", json!({}));
+        assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!(order), "{opacity}%");
+        assert_eq!(s.clipboard_flavours().iter().map(|f| f.mime).collect::<Vec<_>>(), order, "{opacity}%");
+    }
+}
+
+/// Moving the metafile leaves the other formats in their order, and does nothing without a PNG or
+/// when the metafile is already after it.
+#[test]
+fn the_metafile_moves_to_right_after_the_png_only_from_before_it() {
+    for (types, moved) in [
+        (vec![SVG, EMF, PDF, PNG, TEXT], vec![SVG, PDF, PNG, EMF, TEXT]),
+        (vec![PNG, EMF, TEXT], vec![PNG, EMF, TEXT]),
+        (vec![PNG, TEXT, EMF], vec![PNG, TEXT, EMF]),
+        (vec![EMF, TEXT], vec![EMF, TEXT]),
+    ] {
+        let mut order = types.clone();
+        put_metafile_after_picture(&mut order, |mime| mime);
+        assert_eq!(order, moved, "{types:?}");
+    }
 }
 
 /// A PNG of `side` × `side` noise pixels: noise keeps it about `side² × 3` bytes, as a photo.
@@ -661,7 +898,7 @@ fn a_copy_with_a_large_image_offers_no_svg_text() {
         run(&mut s, "clipboard.importImage", json!({"dataBase64": vectorcraft_format::base64_encode(&png)}));
         run(&mut s, "edit.paste", json!({}));
         run(&mut s, "edit.copy", json!({}));
-        let want: &[&str] = if text { &[TEXT, SVG, PDF, PNG] } else { &[SVG, PDF, PNG] };
+        let want: &[&str] = if text { &[SVG, PDF, PNG, TEXT] } else { &[SVG, PDF, PNG] };
         assert_eq!(mimes(&s), want, "{side} px");
         assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!(want), "{side} px");
         // The SVG still embeds the picture, for apps that read it.
@@ -676,7 +913,8 @@ fn a_copy_with_a_large_image_offers_no_svg_text() {
     run(&mut s, "edit.paste", json!({}));
     run(&mut s, "edit.copy", json!({}));
     let f = s.clipboard_flavours();
-    assert!(f[0].mime == TEXT && f[0].data.len() > 1 << 20, "{} bytes of text", f[0].data.len());
+    let last = f.last().expect("a format");
+    assert!(last.mime == TEXT && last.data.len() > 1 << 20, "{} bytes of {}", last.data.len(), last.mime);
 }
 
 /// The Type tool pastes the text it copied with its formatting, unless pasted text is kept plain.

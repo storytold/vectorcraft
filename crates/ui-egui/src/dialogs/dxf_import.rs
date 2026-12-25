@@ -724,9 +724,10 @@ fn show(
     let can_pick = !io::is_web(app) && file_asks::can(app, PickKind::Open);
     let dialog = DxfImportDialog::new(place.is_some(), file.clone(), info, choices, path.clone(), can_pick);
     let source = Source { place: place.map(|p| other_place_params(p, &["dxf"])), name: name.to_string(), path, file, converted };
-    // OK reads the references in the file access scope the previews read them in.
+    // OK reads the references in the file access scope the previews read them in, narrowed to that of the caller that
+    // gives it.
     let scope = dialog.scope.clone();
-    open_held(app, dialog, move |app, choices| scope.clone().run(|| confirm(app, &source, choices))).is_some()
+    open_held(app, dialog, move |app, choices| scope.clone().within_current().run(|| confirm(app, &source, choices))).is_some()
 }
 
 /// `file.place` with params `p` asks first (true) when they name a `.dxf`, `.dwg`, `.dws` or `.dwt`
@@ -1871,6 +1872,21 @@ mod tests {
             host::confirm(&mut app, KIND).unwrap();
             assert!(app.session.active().unwrap().doc.symbols.is_empty(), "OK leaves out what the preview could not read");
         }
+    }
+
+    /// OK given inside automation roots on a dialog the person opened reads no reference outside those roots.
+    #[test]
+    fn ok_reads_references_in_the_scope_of_the_caller_that_gives_it() {
+        let (host_path, moved, _gone) = missing_reference("scope-ok");
+        let allowed = std::path::Path::new(&host_path).parent().unwrap().join("allowed");
+        std::fs::create_dir_all(&allowed).unwrap();
+        let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&allowed], &[]).unwrap().unwrap();
+        let mut app = host::app();
+        let bytes = std::fs::read(&host_path).unwrap();
+        io::open_bytes(&mut app, &host_path, &bytes, Some(host_path.clone())).unwrap();
+        set(&app, "xrefPaths", json!({"Plan": moved}));
+        vectorcraft_engine::file_access::confine(Some(&roots), || host::confirm(&mut app, KIND)).unwrap();
+        assert!(app.session.active().unwrap().doc.symbols.is_empty(), "OK leaves out the reference outside the roots");
     }
 
     #[test]

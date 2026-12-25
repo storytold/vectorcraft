@@ -3,10 +3,10 @@
 //! one opens its Brush Options. F2 renames a brush in its row in List View, and opens its Brush
 //! Options in Thumbnail View. Shift-click selects a range of brushes, Cmd/Ctrl-click adds or
 //! removes one, and the panel menu's Select All Unused selects the brushes no stroke paints with,
-//! for Delete Brush and Duplicate Brush. A scatter, art or pattern brush dragged onto an empty part
-//! of the canvas places a copy of its art there, and art from the canvas Alt-dragged (Option-dragged
-//! on macOS) onto such a brush replaces its art. Brush libraries open in library panels
-//! ([`BrushLibraries`]).
+//! for Delete Brush and Duplicate Brush. A brush dragged onto the New Brush button is duplicated. A
+//! scatter, art or pattern brush dragged onto an empty part of the canvas places a copy of its art
+//! there, and art from the canvas Alt-dragged (Option-dragged on macOS) onto such a brush replaces
+//! its art. Brush libraries open in library panels ([`BrushLibraries`]).
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -35,7 +35,7 @@ use craft::ui::tile_grid::GroupHeads;
 use egui::{Rect, Ui};
 use serde_json::{Value, json};
 use vectorcraft_brush::Brush;
-use vectorcraft_doc::{AngleProfile, Appearance, AppearanceItem, Document, Node, PressureProfile, color::Color, color::Paint};
+use vectorcraft_doc::{AngleProfile, Appearance, AppearanceItem, Document, Node, PressureProfile, StrokeLayer, color::Color, color::Paint};
 use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::brushlib::{self, BrushLibrary};
 use vectorcraft_engine::cmd::clipboard::{ArtResources, art_resources};
@@ -254,9 +254,6 @@ pub(crate) fn sample_definition(doc: &Document, def: &Value, rect: Rect, at: egu
 /// rotation, and from one end of an airbrush pen's finger wheel to the other and back, so brushes
 /// that vary with the pen show how they vary.
 fn preview_doc(resources: &Document, def: &Value, w: f64, h: f64) -> Option<Document> {
-    let mut doc = resources.clone();
-    let layer = doc.alloc_id();
-    doc.layers = vec![Arc::new(Node::layer(layer, "Preview", vectorcraft_doc::LayerColor::Preset(0)))];
     let brush = Brush::from_json(def.clone()).ok()?;
     let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
     let st = ap.stroke_mut()?;
@@ -271,16 +268,29 @@ fn preview_doc(resources: &Document, def: &Value, w: f64, h: f64) -> Option<Docu
     let (x0, x1) = (margin, w - margin);
     bp.move_to((x0, h * 0.5));
     bp.curve_to((x0 + (x1 - x0) * 0.35, h * 0.1), (x0 + (x1 - x0) * 0.65, h * 0.9), (x1, h * 0.5));
+    art_page(resources, &brushed_art(resources, &brush, &bp, st))
+}
+
+/// What path `bp`, stroked with `stroke` and `brush`, paints with the patterns, symbols and brushes of `resources`.
+pub(crate) fn brushed_art(resources: &Document, brush: &Brush, bp: &craft_geom::BezPath, stroke: &StrokeLayer) -> Node {
     // Expand directly with the original resources. A temporary library entry could shadow
     // a brush name in the source artwork, including one that is intentionally unresolved.
-    let mut pieces = vectorcraft_brush::stroke_pieces(&doc, &brush, &bp, st);
+    let mut pieces = vectorcraft_brush::stroke_pieces(resources, brush, bp, stroke);
     // The renderer forces generated roots to draw. Ordinary group children must be visible here,
     // while each root's descendants keep their own visibility.
     for piece in &mut pieces {
         piece.visible = true;
     }
-    let art = Node::group(vectorcraft_doc::NodeId(0), pieces.into_iter().map(Arc::new).collect());
-    let art = doc.reid(&art);
+    Node::group(vectorcraft_doc::NodeId(0), pieces.into_iter().map(Arc::new).collect())
+}
+
+/// A copy of `resources` (a document whose patterns, symbols, swatches and images `art` may use) with `art` in place of
+/// its own art.
+pub(crate) fn art_page(resources: &Document, art: &Node) -> Option<Document> {
+    let mut doc = resources.clone();
+    let layer = doc.alloc_id();
+    doc.layers = vec![Arc::new(Node::layer(layer, "Preview", vectorcraft_doc::LayerColor::Preset(0)))];
+    let art = doc.reid(art);
     doc.insert(Some(layer), 0, art).ok()?;
     Some(doc)
 }
@@ -350,8 +360,8 @@ fn run_on(app: &mut VectorcraftApp, id: &str, names: &[String]) {
     app.run(id, p).ok();
 }
 
-/// Delete `names` after asking: Yes or No when none of them is in use, else Remove Strokes or
-/// Cancel. With `now` (Alt-click on the bottom button), brushes that are not in use go at once.
+/// Delete `names` after asking: Yes or No when none of them is in use, else Remove Strokes,
+/// Expand Strokes or Cancel. With `now` (Alt-click on the bottom button), brushes that are not in use go at once.
 fn delete(app: &mut VectorcraftApp, names: &[String], now: bool) {
     let Some(used) = crate::dialogs::brush_delete::used(app, names) else {
         return;
@@ -563,16 +573,17 @@ struct FooterOn {
     targets: bool,
 }
 
-/// The footer: Libraries (its menu), Remove Brush Stroke and Expand Brush Strokes, then New Brush and Delete Brush.
-fn footer(app: &mut VectorcraftApp, ui: &mut Ui, on: FooterOn) -> FooterOutput {
+/// The footer: Libraries (its menu), Remove Brush Stroke and Expand Brush Strokes, then New Brush and Delete Brush. A
+/// brush drag that `ours` accepts drops on New Brush.
+fn footer(app: &mut VectorcraftApp, ui: &mut Ui, on: FooterOn, ours: impl Fn(&ListDrag<BrushKey>) -> bool + Send + Sync + 'static) -> FooterOutput {
     let action = |icon: &'static str, label: &'static str| FooterAction::new(IconSpec::svg(IconId::new(icon)), label);
     let actions = [
         action("library", BrushLibraries::MENU).popup(PopupKind::Menu).pressed(on.libraries_open),
         action("dc-remove-brush", tl!("Remove Brush Stroke")).enabled(on.remove),
         action("dc-options", tl!("Expand Brush Strokes")).enabled(on.expand),
         action("trash-2", tl!("Delete Brush")).enabled(on.targets),
-        // New Brush asks for the type, then opens that type's Brush Options.
-        action("dc-new-item", tl!("New Brush")).enabled(on.document),
+        // New Brush asks for the type, then opens that type's Brush Options. A brush dropped here is duplicated.
+        action("dc-new-item", tl!("New Brush")).enabled(on.document).accepts_drops(ours),
     ];
     let out = FooterBar::actions(actions).at_start(EXPAND + 1).show_footer(ui);
     if let Some(opener) = out.responses.get(LIBRARY) {
@@ -597,6 +608,22 @@ fn run_footer(app: &mut VectorcraftApp, out: &FooterOutput, targets: &[String]) 
         _ => Ok(Value::Null),
     };
     if let Err(e) = done {
+        app.status(e);
+    }
+}
+
+/// Duplicates the brush `grabbed`, dropped on New Brush, as Duplicate Brush copies it: alone, or with the other
+/// brushes of the multi-selection when it is one of them, those of a type the panel hides included. The copies follow
+/// the order of `rows`, the rows of every type. A brush deleted while it was dragged is left out.
+fn duplicate_dropped(app: &mut VectorcraftApp, rows: &[PresetRow<BrushKey>], grabbed: &BrushKey, multi: Option<&Selection<String>>) {
+    let dropped = item_targets(grabbed, multi);
+    let names: Vec<&str> = rows.iter().filter(|row| !row.key.group && dropped.contains(&row.key.name)).map(|row| row.key.name.as_str()).collect();
+    let params = match names.as_slice() {
+        [] => return,
+        [name] => json!({ "name": name }),
+        _ => json!({ "names": names }),
+    };
+    if let Err(e) = app.run("brush.duplicate", params) {
         app.status(e);
     }
 }
@@ -661,9 +688,9 @@ pub(crate) fn renamed(app: &mut VectorcraftApp, from: &str, to: &str) {
 
 /// The Brushes panel: the document's brushes, by type between rules, over the footer's actions. A plain click applies
 /// a brush or makes it current, a double click opens its Brush Options, Shift and Cmd/Ctrl clicks select several for
-/// Delete and Duplicate, a drag moves a brush among those of its type, art dropped on the list opens New Brush for it
-/// (with Alt on a scatter, art or pattern brush it replaces that brush's art), and a library brush dropped on it is
-/// added. F2 renames the brush with the keyboard cursor.
+/// Delete and Duplicate, a drag moves a brush among those of its type or, onto New Brush, duplicates it, art dropped on
+/// the list opens New Brush for it (with Alt on a scatter, art or pattern brush it replaces that brush's art), and a
+/// library brush dropped on it is added. F2 renames the brush with the keyboard cursor.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (list, current) = brushes(app);
     let doc = app.session.active().map(|st| st.doc.clone());
@@ -689,6 +716,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let in_place = app.ui.brushes_view.list;
     let view = if in_place { PresetView::List } else { PresetView::Grid };
     let browser_id = ui.make_persistent_id(("brushes-browser", in_place));
+    // A brush dragged from this panel's list, of the contents of the document it shows.
+    let brush_list = PresetBrowser::<BrushKey>::list_id(browser_id);
+    let ours =
+        move |drag: &ListDrag<BrushKey>| drag.list == brush_list && !drag.grabbed.group && (drag.grabbed.doc, drag.grabbed.reverts) == (uid, reverts);
     // The footer acts on the same selection the panel started this pass with.
     let targets = match &multi {
         Some(sel) => sel.items.as_slice(),
@@ -735,7 +766,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             .events
     };
     let mut footed = None;
-    let shown = Stack::new().label(tl!("Brushes")).fill().footer(|ui, _| footed = Some(footer(app, ui, on))).show(ui, |ui, _| {
+    let shown = Stack::new().label(tl!("Brushes")).fill().footer(|ui, _| footed = Some(footer(app, ui, on, ours))).show(ui, |ui, _| {
         let library = DropAction::<ListDrag<LibraryKey>>::new(|drag| library_brush(drag).is_some()).sizing(Sizing::Fill).show(ui, |ui, _| {
             let art = DropAction::<PanelDrag>::new(move |payload| payload.artwork_for(uid, reverts).is_some())
                 .sizing(Sizing::Fill)
@@ -804,7 +835,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         add(app, json!({"library": library, "name": name}));
     }
     if let Some(out) = footed {
-        run_footer(app, &out, &targets);
+        match &out.dropped {
+            Some(dropped) => {
+                if let Some(drag) = dropped.payload::<ListDrag<BrushKey>>().filter(|drag| dropped.index == NEW && ours(drag)) {
+                    duplicate_dropped(app, &rows((uid, reverts), &memo, first, &[]), &drag.grabbed, multi.as_ref());
+                }
+            }
+            None => run_footer(app, &out, &targets),
+        }
     }
 }
 
@@ -1107,8 +1145,7 @@ pub(crate) fn open_library(app: &mut VectorcraftApp, p: &Value) -> Result<Value,
 
 /// `brush.loadLibrary` params, then open the library in its panel.
 pub(crate) fn load_library(app: &mut VectorcraftApp, params: Value) -> Result<Value, String> {
-    let r = app.run("brush.loadLibrary", params)?;
-    open_library(app, &json!({ "library": r["library"] }))
+    library_panel::load_and_open::<BrushLibraries>(app, params)
 }
 
 /// Other Library…: load the brushes of the document at `path`, else of one picked in an open

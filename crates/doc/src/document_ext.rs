@@ -1,9 +1,12 @@
+use std::collections::{HashMap, HashSet};
+
 use super::graphic_style::GraphicStyle;
 use super::limits::MAX_NEXT_ID;
 use super::records::{ImageBlob, SavedSelection, SavedView, Symbol};
+use super::repeater_template::template_name_in;
 use super::{
-    Arc, Document, EnvelopeKind, ImageObject, LiveShape, Node, NodeKind, Point, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, SYMBOL_REGISTRATION,
-    SymbolExportType, SymbolNineSlice, SymbolRegistration, placed_document,
+    Appearance, Arc, Document, EnvelopeKind, ImageObject, LiveShape, Node, NodeKind, Point, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
+    SYMBOL_REGISTRATION, SymbolBoxes, SymbolExportType, SymbolNineSlice, SymbolRegistration, placed_document,
 };
 
 impl Document {
@@ -79,6 +82,14 @@ impl Document {
         self.saved_selections = kept.into();
     }
 
+    /// Make saved selections, assets and variable bindings forget the objects that reading a file
+    /// removed, by [`Document::limit_depth`] or [`Document::drop_beyond_canvas`].
+    pub fn forget_removed_objects(&mut self) {
+        self.tidy_saved_selections();
+        self.prune_assets();
+        self.prune_variable_bindings();
+    }
+
     /// Saved views as a file gives them, made safe to list and go to: at most [`SavedView::MAX`],
     /// each with a clean, unique name, a finite centre and a finite, positive zoom (a rotation
     /// that isn't finite becomes 0°).
@@ -131,23 +142,168 @@ impl Document {
     /// group, blend, envelope, repeat or Intertwine object with a visible fill, stroke or effect of its
     /// own, at any depth, is hidden and emptied, and has no appearance and opacity mask. A container's
     /// own fills, strokes and effects read the art of its sublayers, so this comes before they are
-    /// evaluated. The emptied layers stay in their places. Borrowed when there are none; other template
-    /// layers stay as they are.
+    /// evaluated. The art of an opacity mask is a tree of its own. The template layers in a symbol's
+    /// art are emptied too when such an appearance reads the art through an instance
+    /// ([`Self::appearance_symbols`]). In the art of a symbol with 9-slice guides, which cut the box of
+    /// all of it, they are hidden only if they were before, and hold a guide path round the art they
+    /// held, which counts as all of that art where the guides' box is measured
+    /// ([`crate::NodeExtras::slicing_box`]) and where a repeat lays out its copies
+    /// ([`crate::NodeExtras::layout_box`]). A symbol without guides keeps its template layers for the
+    /// instances that no appearance reads when the box of one of them places other art
+    /// ([`Self::with_read_symbols_apart`]). The emptied layers stay in their places. Borrowed when there
+    /// are none. Other template layers keep their art, and one with an appearance of its own has the
+    /// template layers inside it emptied in the same way.
     pub fn without_template_sublayers(&self) -> std::borrow::Cow<'_, Document> {
-        self.with_templates_emptied(false)
+        use std::borrow::Cow;
+        match self.with_read_symbols_apart() {
+            Cow::Borrowed(_) => self.with_templates_emptied(false, false),
+            Cow::Owned(apart) => {
+                let emptied = match apart.with_templates_emptied(false, false) {
+                    Cow::Owned(emptied) => Some(emptied),
+                    Cow::Borrowed(_) => None,
+                };
+                Cow::Owned(emptied.unwrap_or(apart))
+            }
+        }
+    }
+
+    /// The document with a copy of each symbol that is shown both by instances whose art an appearance
+    /// reads and by others whose boxes place the copies of a repeat, the steps of a blend or the art of
+    /// an envelope, when [`Self::without_template_sublayers`] empties template layers in the art that is
+    /// read: the instances that are read show the copy, and the box of the symbol stays as it is for the
+    /// other instances. The copies come after the document's symbols, and template layers keep their
+    /// art. Borrowed when there is no such symbol. The symbols with 9-slice guides, and those in their
+    /// art, keep their boxes without a copy.
+    pub fn with_read_symbols_apart(&self) -> std::borrow::Cow<'_, Document> {
+        let (read, sliced) = self.appearance_symbols();
+        if read.is_empty() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let first = self.layers.len();
+        let symbol_of = |i: usize| i.checked_sub(first).and_then(|i| self.symbols.get(i)).map(|s| s.name.as_str());
+        // The symbols that instances show unread, and those whose boxes place art there.
+        let arts = self.arts_by_name();
+        let mut found = vec![];
+        for (i, root) in self.art_roots().enumerate() {
+            if symbol_of(i).is_none() {
+                symbols_unread_in(root, false, &mut found);
+            }
+        }
+        let (mut unread, mut placing) = (HashSet::new(), HashSet::new());
+        while let Some((name, places)) = found.pop() {
+            let new = if places { placing.insert(name) } else { !placing.contains(name) && !unread.contains(name) };
+            unread.insert(name);
+            if new && let Some(art) = arts.get(name) {
+                symbols_unread_in(art, places, &mut found);
+            }
+        }
+        // An instance shows the first symbol of its name.
+        let mut seen = HashSet::new();
+        let shared: Vec<&Symbol> = self
+            .symbols
+            .iter()
+            .filter(|s| {
+                let name = s.name.as_str();
+                seen.insert(name) && read.contains(name) && unread.contains(name) && !sliced.contains(name)
+            })
+            .collect();
+        let mut apart: HashSet<&str> =
+            shared.iter().filter(|s| placing.contains(s.name.as_str()) && emptied_when_read(&s.art)).map(|s| s.name.as_str()).collect();
+        if apart.is_empty() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        // A symbol that shows one of these shows the copy only where it is read itself.
+        loop {
+            let found = apart.len();
+            for s in &shared {
+                let mut shown = vec![];
+                symbols_shown_in(&s.art, &mut shown);
+                if shown.iter().any(|name| apart.contains(name)) {
+                    apart.insert(&s.name);
+                }
+            }
+            if apart.len() == found {
+                break;
+            }
+        }
+        let mut names = symbol_names(self);
+        let mut copies: HashMap<&str, String> = HashMap::new();
+        let mut d = self.clone();
+        for s in shared.iter().filter(|s| apart.contains(s.name.as_str())) {
+            let copy = free_name(format!("{} read", s.name), &mut names);
+            d.copy_symbol_options(&s.name, &copy);
+            copies.insert(&s.name, copy);
+        }
+        let inside = Reads { effect: true, ..Reads::default() };
+        for (i, (root, whole)) in d.art_roots_mut().zip(self.art_roots()).enumerate() {
+            let is_read = symbol_of(i).is_some_and(|name| read.contains(name) && !copies.contains_key(name));
+            if let Some(new) = with_read_instances_apart(whole, if is_read { inside } else { Reads::default() }, &copies, self) {
+                *root = new;
+            }
+        }
+        for s in shared {
+            if let Some(copy) = copies.get(s.name.as_str()) {
+                let art = with_read_instances_apart(&s.art, inside, &copies, self).unwrap_or_else(|| s.art.clone());
+                d.symbols.push(Symbol { name: copy.clone(), art, dynamic: s.dynamic });
+            }
+        }
+        std::borrow::Cow::Owned(d)
+    }
+
+    /// Give the symbol `copy` the Symbol Options and the size stored for the symbol `name`, but for its
+    /// 9-slice guides.
+    fn copy_symbol_options(&mut self, name: &str, copy: &str) {
+        for key in [SYMBOL_REGISTRATION, SYMBOL_EXPORT_TYPE, crate::SYMBOL_PIXEL_ALIGNED, crate::SYMBOL_SIZES] {
+            if let Some(options) = self.unknown.get_mut(key).and_then(|m| m.as_object_mut())
+                && let Some(value) = options.get(name).cloned()
+            {
+                options.insert(copy.into(), value);
+            }
+        }
+    }
+
+    /// The art that the instances of each symbol name show: that of the first symbol of the name.
+    fn arts_by_name(&self) -> HashMap<&str, &Node> {
+        let mut arts: HashMap<&str, &Node> = HashMap::new();
+        for s in &self.symbols {
+            arts.entry(s.name.as_str()).or_insert(&s.art);
+        }
+        arts
     }
 
     /// The document with every template layer hidden and emptied, whether or not a layer or group
     /// that holds it has an appearance, as [`Self::without_template_sublayers`] empties them. A blend,
     /// envelope or repeat that holds other art too is as that document has it, since the boxes of all
-    /// its objects place what it draws. For a caller that measures or counts the art, where no writer
-    /// skips the template layers.
+    /// its objects place what it draws. Other emptied layers hold no guide path, also in the art of a
+    /// symbol with 9-slice guides. For a caller that measures or counts the art, where no writer skips
+    /// the template layers.
     pub fn without_template_layers(&self) -> std::borrow::Cow<'_, Document> {
-        self.with_templates_emptied(true)
+        self.with_templates_emptied(true, false)
     }
 
-    fn with_templates_emptied(&self, all: bool) -> std::borrow::Cow<'_, Document> {
-        let changed: Vec<Option<Arc<Node>>> = self.art_roots().map(|n| with_template_sublayers_emptied(n, false, all)).collect();
+    /// [`Self::without_template_layers`] for a caller that writes or draws the art: in the art of a
+    /// symbol whose box decides where other art is drawn ([`Self::symbols_that_place`]), the emptied
+    /// layers hold a guide path that keeps the box, as [`Self::without_template_sublayers`] leaves it in
+    /// a symbol with 9-slice guides.
+    pub fn without_template_layers_for_output(&self) -> std::borrow::Cow<'_, Document> {
+        self.with_templates_emptied(true, true)
+    }
+
+    /// `all`: every template layer is to be emptied. `keeps_boxes`: those in the art of a symbol whose
+    /// box decides where other art is drawn hold a guide path for `all` too.
+    fn with_templates_emptied(&self, all: bool, keeps_boxes: bool) -> std::borrow::Cow<'_, Document> {
+        let (read, mut sliced) = self.appearance_symbols();
+        if keeps_boxes {
+            sliced.extend(self.symbols_that_place());
+        }
+        let boxes = self.symbol_boxes();
+        let first = self.layers.len();
+        let emptied = |(i, n): (usize, &Arc<Node>)| {
+            let symbol = i.checked_sub(first).and_then(|i| self.symbols.get(i)).map(|s| s.name.as_str());
+            let is_in = |names: &HashSet<&str>| symbol.is_some_and(|name| names.contains(name));
+            with_template_sublayers_emptied(n, is_in(&read), all, is_in(&sliced).then_some(Sliced { boxes: &boxes, always: keeps_boxes }))
+        };
+        let changed: Vec<Option<Arc<Node>>> = self.art_roots().enumerate().map(emptied).collect();
         if changed.iter().all(Option::is_none) {
             return std::borrow::Cow::Borrowed(self);
         }
@@ -167,13 +323,16 @@ impl Document {
     /// other art, and every instance of a symbol with 9-slice guides, is measured with the art that
     /// picture places by it ([`Self::with_placing_art_of`]).
     pub fn art_bounds_without_template_layers(&self) -> Option<craft_geom::Rect> {
-        let d = self.without_template_layers();
+        use std::borrow::Cow;
+        // Emptied further, so that both have the same symbols.
+        let drawn = self.without_template_sublayers();
+        let d = drawn.without_template_layers();
         let (changed, painted): (Vec<Option<Arc<Node>>>, Vec<Symbol>) = {
             let symbols = d.symbol_boxes();
             let mut artless = ArtlessObjects::new(&symbols);
             (d.art_roots().map(|n| artless.emptied(n, false, None)).collect(), artless.painted_symbols())
         };
-        if matches!(d, std::borrow::Cow::Borrowed(_)) && changed.iter().all(Option::is_none) {
+        if matches!((&drawn, &d), (Cow::Borrowed(_), Cow::Borrowed(_))) && changed.iter().all(Option::is_none) {
             return self.art_bounds();
         }
         let mut d = d.into_owned();
@@ -183,15 +342,43 @@ impl Document {
             }
         }
         d.symbols.extend(painted);
-        d.with_placing_art_of(&self.without_template_sublayers()).art_bounds()
+        d.with_placing_art_of(&drawn, true).art_bounds()
     }
 
-    /// This document, which is `drawn` with more of the art in its layers and symbols emptied, with
-    /// the symbols of `drawn` where their boxes decide where other art is drawn
-    /// ([`Self::symbols_that_place`]). A symbol with 9-slice guides gets its art back. An instance of
-    /// another symbol in a blend, envelope or repeat, or in the art of a symbol placed there, shows a
-    /// copy of the symbol with that art, so the symbol's other instances keep the emptied art.
-    fn with_placing_art_of(mut self, drawn: &Document) -> Document {
+    /// The document for measuring what a page without template layers paints: the layers of
+    /// [`Self::without_template_layers`] with their artless objects emptied
+    /// ([`Self::empty_artless_objects`]), and symbols whose undrawn objects are hidden
+    /// ([`with_undrawn_objects_hidden`]). The guides of a symbol with 9-slice guides cut the box of
+    /// all its art, hidden objects included, so its instances are placed as the page places them and
+    /// measured by what they paint there. An instance in a blend, envelope or repeat keeps the art
+    /// that places it ([`Self::with_placing_art_of`]).
+    pub fn measuring_without_template_layers(&self) -> Document {
+        // Emptied further, so that both have the same symbols.
+        let drawn = self.without_template_sublayers();
+        let bare = drawn.without_template_layers();
+        let hidden: Vec<Option<Arc<Node>>> = {
+            let (symbols, mut known) = (bare.symbol_boxes(), std::collections::HashMap::new());
+            let arts = drawn.symbols.iter().zip(&bare.symbols);
+            arts.map(|(whole, bare)| with_undrawn_objects_hidden(&symbols, &whole.art, &bare.art, &mut known)).collect()
+        };
+        let mut d = Document::clone(&drawn);
+        d.layers.clone_from(&bare.layers);
+        bare.empty_artless_objects(&mut d.layers);
+        for (symbol, art) in d.symbols.iter_mut().zip(hidden) {
+            if let Some(art) = art {
+                symbol.art = art;
+            }
+        }
+        d.with_placing_art_of(&drawn, false)
+    }
+
+    /// This document, which is `drawn` with more of the art in its layers and symbols emptied or
+    /// hidden, with the symbols of `drawn` where their boxes decide where other art is drawn
+    /// ([`Self::symbols_that_place`]). For `sliced`, a symbol with 9-slice guides gets its art back.
+    /// An instance of any other symbol in a blend, envelope or repeat, or in the art of a symbol placed
+    /// there, shows a copy of the symbol with that art and its guides, so the symbol's other instances
+    /// keep the changed art.
+    fn with_placing_art_of(mut self, drawn: &Document, sliced: bool) -> Document {
         let placing = drawn.symbols_that_place();
         let mut names = symbol_names(drawn);
         // The symbols after those of `drawn` are copies too ([`ArtlessObjects::painted_symbols`]).
@@ -201,29 +388,34 @@ impl Document {
         for symbol in &drawn.symbols {
             let name = symbol.name.as_str();
             // An instance shows the first symbol of its name.
-            if !placing.contains(name) || copies.contains_key(name) || drawn.symbol_nine_slice(name).is_some() {
+            let guides = drawn.symbol_nine_slice(name);
+            if !placing.contains(name) || copies.contains_key(name) || sliced && guides.is_some() {
                 continue;
             }
             let copy = free_name(format!("{name} placed"), &mut names);
+            if guides.is_some() {
+                self.set_symbol_nine_slice(&copy, guides);
+                self.copy_symbol_natural_size(drawn, name, &copy);
+            }
             copies.insert(name, copy.clone());
             added.push(Symbol { name: copy, ..symbol.clone() });
         }
         for (symbol, whole) in self.symbols.iter_mut().zip(&drawn.symbols) {
-            if drawn.symbol_nine_slice(&whole.name).is_some() {
+            if sliced && drawn.symbol_nine_slice(&whole.name).is_some() {
                 symbol.art = whole.art.clone();
-                show_placing_copies(&mut symbol.art, true, &copies);
+                show_placing_copies(&mut symbol.art, true, &copies, drawn);
             } else {
-                show_placing_copies(&mut symbol.art, false, &copies);
+                show_placing_copies(&mut symbol.art, false, &copies, drawn);
             }
         }
         for symbol in self.symbols.iter_mut().skip(drawn.symbols.len()) {
-            show_placing_copies(&mut symbol.art, false, &copies);
+            show_placing_copies(&mut symbol.art, false, &copies, drawn);
         }
         for symbol in &mut added {
-            show_placing_copies(&mut symbol.art, true, &copies);
+            show_placing_copies(&mut symbol.art, true, &copies, drawn);
         }
         for layer in &mut self.layers {
-            show_placing_copies(layer, false, &copies);
+            show_placing_copies(layer, false, &copies, drawn);
         }
         self.symbols.extend(added);
         self
@@ -263,7 +455,7 @@ impl Document {
     /// Hide and empty the template layers in `layers` as [`Self::without_template_sublayers`] does.
     pub fn empty_template_sublayers(layers: &mut [Arc<Node>]) {
         for layer in layers {
-            if let Some(new) = with_template_sublayers_emptied(layer, false, false) {
+            if let Some(new) = with_template_sublayers_emptied(layer, false, false, None) {
                 *layer = new;
             }
         }
@@ -285,6 +477,28 @@ impl Document {
                 *layer = new;
             }
         }
+    }
+
+    /// The symbols whose art the appearance of an object reads through an instance ([`Reads`]), at
+    /// any depth of symbols, and the symbols with 9-slice guides, with the symbols in their art. The
+    /// guides cut the box of the whole art. Both are empty when no symbol's art holds a template layer.
+    fn appearance_symbols(&self) -> (HashSet<&str>, HashSet<&str>) {
+        let mut template = false;
+        for s in &self.symbols {
+            crate::swatches::walk_with_masks(&s.art, &mut |n| template |= n.is_template());
+        }
+        if !template {
+            return (HashSet::new(), HashSet::new());
+        }
+        let arts = self.arts_by_name();
+        let mut found = vec![];
+        for root in self.art_roots() {
+            symbols_read_in(root, Reads::default(), &mut found);
+        }
+        let read_inside = |n, names: &mut _| symbols_read_in(n, Reads { effect: true, ..Reads::default() }, names);
+        let read = with_symbols_inside(&arts, found, read_inside);
+        let sliced = arts.keys().copied().filter(|name| self.symbol_nine_slice(name).is_some()).collect();
+        (read, with_symbols_inside(&arts, sliced, symbols_shown_in))
     }
 
     /// The roots of every tree of the document's art: the layers, symbol definitions, graph designs,
@@ -447,16 +661,180 @@ fn json_stars_to_paths(v: &mut serde_json::Value) {
     }
 }
 
+/// Has `n` a visible fill or stroke, and has it a visible effect?
+fn visible_appearance(n: &Node) -> (bool, bool) {
+    (n.appearance.items.iter().any(|i| i.visible()), n.appearance.effects.iter().any(|e| e.visible))
+}
+
+/// What the objects around a symbol instance have. An effect reads the art of every instance in the
+/// object it is on; a fill or stroke of a layer or group reads the art of the instances in its
+/// compound shapes.
+#[derive(Clone, Copy, Default)]
+struct Reads {
+    paint: bool,
+    effect: bool,
+    compound_shape: bool,
+    /// A blend, envelope or repeat, which places art by the boxes of its objects ([`places_by_boxes`]).
+    placed: bool,
+}
+
+impl Reads {
+    /// Does an appearance read the art of the symbol instance `n`, with `self` for the objects that hold
+    /// it? An instance with a visible fill, stroke or effect of its own reads its art.
+    fn instance(self, n: &Node) -> bool {
+        let (paint, effect) = visible_appearance(n);
+        paint || effect || self.effect || (self.paint && self.compound_shape)
+    }
+
+    /// For the objects in `n`, with `self` for the objects that hold `n`.
+    fn inside(self, n: &Node) -> Self {
+        let (paint, effect) = visible_appearance(n);
+        Self {
+            paint: self.paint || paint,
+            effect: self.effect || effect,
+            compound_shape: self.compound_shape || n.is_compound_shape(),
+            placed: self.placed || places_by_boxes(n),
+        }
+    }
+}
+
+/// Call `f` with the symbol of every instance in `n`, whether an appearance reads its art and whether
+/// its box places other art ([`Reads::placed`]), with `around` for the objects that hold `n`. An
+/// object's appearance does not read its opacity mask.
+fn each_instance<'a>(n: &'a Node, around: Reads, f: &mut dyn FnMut(&'a str, bool, bool)) {
+    if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+        f(symbol, around.instance(n), around.placed);
+    }
+    if let Some(mask) = n.extras().mask.as_deref() {
+        each_instance(&mask.art, Reads::default(), f);
+    }
+    let around = around.inside(n);
+    for c in n.children().into_iter().flatten() {
+        each_instance(c, around, f);
+    }
+}
+
+/// Add to `found` the symbols of the instances in `n` whose art an appearance reads
+/// ([`each_instance`]).
+fn symbols_read_in<'a>(n: &'a Node, around: Reads, found: &mut Vec<&'a str>) {
+    each_instance(n, around, &mut |symbol, read, _| {
+        if read {
+            found.push(symbol);
+        }
+    });
+}
+
+/// Add to `found` the symbols of the instances in `n` whose art no appearance in `n` reads, each with
+/// whether the box of the instance places other art: `n` is placed by boxes itself (`places`), or a
+/// blend, envelope or repeat in it holds the instance.
+fn symbols_unread_in<'a>(n: &'a Node, places: bool, found: &mut Vec<(&'a str, bool)>) {
+    each_instance(n, Reads { placed: places, ..Reads::default() }, &mut |symbol, read, placed| {
+        if !read {
+            found.push((symbol, placed));
+        }
+    });
+}
+
+/// `n` with the instances whose art an appearance reads ([`each_instance`]) showing the copies of their
+/// symbols that `copies` gives by name, or `None` when nothing changes. `doc`: the document of `n`.
+fn with_read_instances_apart(n: &Arc<Node>, around: Reads, copies: &HashMap<&str, String>, doc: &Document) -> Option<Arc<Node>> {
+    let mut new: Option<Node> = None;
+    if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+        && around.instance(n)
+        && let Some(copy) = copies.get(symbol.as_str())
+        && let NodeKind::SymbolInstance { symbol, .. } = &mut new.get_or_insert_with(|| Node::clone(n)).kind
+    {
+        symbol.clone_from(copy);
+    }
+    if let Some(art) = n.extras().mask.as_deref().and_then(|m| with_read_instances_apart(&m.art, Reads::default(), copies, doc))
+        && let Some(mask) = new.get_or_insert_with(|| Node::clone(n)).extras_if_any().and_then(|e| e.mask.as_mut())
+    {
+        mask.art = art;
+    }
+    let inside = around.inside(n);
+    for (i, c) in n.children().into_iter().flatten().enumerate() {
+        let Some(mut changed) = with_read_instances_apart(c, inside, copies, doc) else { continue };
+        if matches!(n.kind, NodeKind::Repeat(_)) {
+            keep_template_name(&mut changed, template_name_in(c, Some(doc)), doc);
+        }
+        if let Some(slot) = new.get_or_insert_with(|| Node::clone(n)).children_mut().and_then(|children| children.get_mut(i)) {
+            *slot = changed;
+        }
+    }
+    new.map(Arc::new)
+}
+
+/// Name `n`, a source of a repeat of `doc` that may show another symbol now, `name`, by which a
+/// Template Repeater finds the area it fills.
+fn keep_template_name(n: &mut Arc<Node>, name: Option<&str>, doc: &Document) {
+    if template_name_in(n, Some(doc)) != name {
+        Arc::make_mut(n).name = name.map(Into::into);
+    }
+}
+
+/// Whether [`Document::without_template_sublayers`] empties more of the symbol art `art` when an
+/// appearance around an instance reads it.
+fn emptied_when_read(art: &Arc<Node>) -> bool {
+    let unread = with_template_sublayers_emptied(art, false, false, None);
+    with_template_sublayers_emptied(unread.as_ref().unwrap_or(art), true, false, None).is_some()
+}
+
+/// Add to `found` the symbol of every instance in `n`, the art of opacity masks included.
+fn symbols_shown_in<'a>(n: &'a Node, found: &mut Vec<&'a str>) {
+    crate::swatches::walk_with_masks(n, &mut |n| {
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            found.push(symbol);
+        }
+    });
+}
+
+/// The symbols `names` and those that `inside` finds in their art, in `arts` by name, at any depth.
+fn with_symbols_inside<'a>(
+    arts: &HashMap<&str, &'a Node>,
+    mut names: Vec<&'a str>,
+    inside: impl Fn(&'a Node, &mut Vec<&'a str>),
+) -> HashSet<&'a str> {
+    let mut all = HashSet::new();
+    while let Some(name) = names.pop() {
+        if all.insert(name)
+            && let Some(art) = arts.get(name)
+        {
+            inside(art, &mut names);
+        }
+    }
+    all
+}
+
+/// The boxes of the symbols, for art whose box 9-slice guides cut or, with `always`, whose box places
+/// other art. `always`: an emptied template layer keeps its box when every template layer is emptied too.
+#[derive(Clone, Copy)]
+struct Sliced<'s, 'd> {
+    boxes: &'s SymbolBoxes<'d>,
+    always: bool,
+}
+
 /// `n` with the template layers in it emptied as [`Document::without_template_sublayers`] does, or
 /// `None` when nothing changes. `read`: an object that holds `n` has a visible fill, stroke or
 /// effect. `all`: every template layer is to be emptied, except in a blend, envelope or repeat that
 /// holds other art, where the boxes of all its objects place what it draws. It looks in layers,
 /// groups, blends, envelopes, repeats and Intertwine objects, and in the art of every object's opacity
 /// mask, which the objects around the masked one don't read. The clipping path of a clipping layer or
-/// group and the boundary of a Repeater stay as they are, but for the art of their opacity masks.
-fn with_template_sublayers_emptied(n: &Arc<Node>, read: bool, all: bool) -> Option<Arc<Node>> {
-    let new = match with_template_members_emptied(n, read, all) {
-        Some(bare) if all && places_by_boxes(n) && holds_objects(&bare) => with_template_members_emptied(n, read, false),
+/// group and the boundary of a Repeater stay as they are, but for the art of the opacity masks on them
+/// and on the objects in them.
+/// `sliced`, the boxes of the symbols: 9-slice guides cut the box of the art `n` is in, which counts
+/// the hidden members of a group, so without `all`, or with [`Sliced::always`], a template layer keeps
+/// its box, as a guide in place of its art.
+fn with_template_sublayers_emptied(n: &Arc<Node>, read: bool, all: bool, sliced: Option<Sliced>) -> Option<Arc<Node>> {
+    // The guide paths left in emptied layers are not other art.
+    let holds_other_art = |bare: &Node| {
+        if sliced.is_some_and(|s| s.always) {
+            with_template_members_emptied(n, read, true, None).is_some_and(|bare| holds_objects(&bare))
+        } else {
+            holds_objects(bare)
+        }
+    };
+    let new = match with_template_members_emptied(n, read, all, sliced) {
+        Some(bare) if all && places_by_boxes(n) && holds_other_art(&bare) => with_template_members_emptied(n, read, false, sliced),
         new => new,
     };
     with_mask_templates_emptied(n, new, all)
@@ -465,7 +843,7 @@ fn with_template_sublayers_emptied(n: &Arc<Node>, read: bool, all: bool) -> Opti
 /// `new`, which is `n` changed or `None` for `n` as it is, with the template layers in the art of the
 /// opacity mask of `n` emptied, or `None` when nothing changes.
 fn with_mask_templates_emptied(n: &Arc<Node>, new: Option<Arc<Node>>, all: bool) -> Option<Arc<Node>> {
-    let Some(art) = n.extras().mask.as_deref().and_then(|m| with_template_sublayers_emptied(&m.art, false, all)) else {
+    let Some(art) = n.extras().mask.as_deref().and_then(|m| with_template_sublayers_emptied(&m.art, false, all, None)) else {
         return new;
     };
     let mut masked = Arc::unwrap_or_clone(new.unwrap_or_else(|| n.clone()));
@@ -482,11 +860,54 @@ fn places_by_boxes(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_))
 }
 
+/// `n`, in the art of a symbol, with the objects in it hidden that a page without template layers does
+/// not draw: template layers, and the symbol instances, blends, envelopes and repeats that hold no
+/// other art. Each hidden object is in a group that is not hidden, because the box of a layer leaves
+/// out its hidden members and that of a group does not. `None` when nothing changes. `bare` is `n` as
+/// [`Document::without_template_layers`] has it, and `symbols` and `known` are those of that document,
+/// for [`crate::SymbolBoxes::holds_art`]. A clipping path stays as it is.
+fn with_undrawn_objects_hidden<'a>(
+    symbols: &crate::SymbolBoxes<'a>,
+    n: &Arc<Node>,
+    bare: &'a Arc<Node>,
+    known: &mut std::collections::HashMap<&'a str, bool>,
+) -> Option<Arc<Node>> {
+    let undrawn = match &n.kind {
+        NodeKind::SymbolInstance { .. } | NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => !symbols.holds_art(bare, known),
+        NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Intertwine { .. } => n.is_template(),
+        _ => return None,
+    };
+    if undrawn {
+        return n.visible.then(|| {
+            let hidden = Node { visible: false, ..Node::clone(n) };
+            Arc::new(Node::group(n.id, vec![Arc::new(hidden)]))
+        });
+    }
+    if places_by_boxes(n) {
+        return None;
+    }
+    let (children, bares) = (n.children()?, bare.children()?);
+    let mut changed: Option<Vec<Arc<Node>>> = None;
+    for (i, (c, bare)) in children.iter().zip(bares).enumerate().skip(usize::from(has_clipping_path(n))) {
+        if let Some(new) = with_undrawn_objects_hidden(symbols, c, bare, known)
+            && let Some(slot) = changed.get_or_insert_with(|| children.clone()).get_mut(i)
+        {
+            *slot = new;
+        }
+    }
+    let changed = changed?;
+    let mut new = Node::clone(n);
+    if let Some(held) = new.children_mut() {
+        *held = changed;
+    }
+    Some(Arc::new(new))
+}
+
 /// Make the symbol instances in `n` whose boxes place other art show the copies of their symbols that
 /// `copies` gives by name, for [`Document::with_placing_art_of`]. `places`: an object that holds `n`,
 /// or the symbol it is the art of, is placed by boxes. Only the branches that hold such an instance
-/// are copied out of the art they share.
-fn show_placing_copies(n: &mut Arc<Node>, places: bool, copies: &std::collections::HashMap<&str, String>) {
+/// are copied out of the art they share. `drawn`: the document the symbols are of.
+fn show_placing_copies(n: &mut Arc<Node>, places: bool, copies: &std::collections::HashMap<&str, String>, drawn: &Document) {
     fn holds(n: &Node, places: bool, copies: &std::collections::HashMap<&str, String>) -> bool {
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
             return places && copies.contains_key(symbol.as_str());
@@ -504,8 +925,13 @@ fn show_placing_copies(n: &mut Arc<Node>, places: bool, copies: &std::collection
     {
         symbol.clone_from(copy);
     }
+    let named = matches!(node.kind, NodeKind::Repeat(_));
     for c in node.children_mut().into_iter().flatten() {
-        show_placing_copies(c, places, copies);
+        let name = if named { template_name_in(c, Some(drawn)).map(str::to_owned) } else { None };
+        show_placing_copies(c, places, copies, drawn);
+        if named {
+            keep_template_name(c, name.as_deref(), drawn);
+        }
     }
 }
 
@@ -520,7 +946,7 @@ fn holds_objects(n: &Node) -> bool {
 
 /// [`with_template_sublayers_emptied`], with every template layer in a blend, envelope or repeat `n`
 /// emptied for `all`.
-fn with_template_members_emptied(n: &Arc<Node>, read: bool, all: bool) -> Option<Arc<Node>> {
+fn with_template_members_emptied(n: &Arc<Node>, read: bool, all: bool, sliced: Option<Sliced>) -> Option<Arc<Node>> {
     let children = match &n.kind {
         NodeKind::Compound { .. } => return None,
         _ => n.children()?,
@@ -532,20 +958,67 @@ fn with_template_members_emptied(n: &Arc<Node>, read: bool, all: bool) -> Option
     };
     // A template layer that nothing around it reads keeps its art, but a layer in it can read others.
     if n.is_template() && (read || all) {
-        if !n.visible && children.is_empty() {
+        let bare = n.appearance.items.is_empty() && n.appearance.effects.is_empty() && n.extras().mask.is_none();
+        if !n.visible && children.is_empty() && bare {
             return None;
         }
-        let mut empty = Node { visible: false, ..Node::new(n.id, n.kind.clone()) };
+        let mut guide = None;
+        if let Some(Sliced { boxes, always }) = sliced
+            && (always || !all)
+            && let Some(first) = children.first()
+        {
+            if children.len() == 1 && first.is_guide() {
+                return None;
+            }
+            guide = n.geometric_bounds_with(boxes).map(|b| {
+                let mut outline = Node::path(first.id, craft_geom::shapes::rectangle(b), Appearance::default());
+                if let NodeKind::Path { guide, .. } = &mut outline.kind {
+                    *guide = true;
+                }
+                // The art that the symbols in the layer hide draws nothing, but the 9-slice guides
+                // cut the box of it too.
+                if let Some(cut) = boxes.slicing_box(n).filter(|cut| *cut != b) {
+                    outline.extras_mut().slicing_box = Some(cut);
+                }
+                // A repeat lays out its copies by the squares that stand for symbol instances.
+                if let Some(square) = n.geometric_bounds().filter(|square| *square != b) {
+                    outline.extras_mut().layout_box = Some(square);
+                }
+                Arc::new(outline)
+            });
+        }
+        let mut empty = Node { visible: n.visible && guide.is_some(), ..Node::new(n.id, n.kind.clone()) };
         if let Some(held) = empty.children_mut() {
             held.clear();
+            held.extend(guide);
+        }
+        // A guide as the clipping path has no box.
+        if let NodeKind::Layer { clip, .. } = &mut empty.kind {
+            *clip = false;
         }
         return Some(Arc::new(empty));
     }
-    let read = read || n.appearance.items.iter().any(|i| i.visible()) || n.appearance.effects.iter().any(|e| e.visible);
+    let (paint, effect) = visible_appearance(n);
+    let read = read || paint || effect;
+    with_changed_children(n, |i, c| {
+        if members.contains(&i) { with_template_sublayers_emptied(c, read, all, sliced) } else { with_templates_emptied_in_masks_alone(c, all) }
+    })
+}
+
+/// `n`, a clipping path or a boundary, with the template layers in the art of its opacity mask and
+/// of those of the objects in it emptied, or `None` when nothing changes.
+fn with_templates_emptied_in_masks_alone(n: &Arc<Node>, all: bool) -> Option<Arc<Node>> {
+    let new = with_changed_children(n, |_, c| with_templates_emptied_in_masks_alone(c, all));
+    with_mask_templates_emptied(n, new, all)
+}
+
+/// `n` with each child that `change` gives a new node for, by its index, replaced by that node, or
+/// `None` when nothing changes.
+fn with_changed_children(n: &Arc<Node>, change: impl Fn(usize, &Arc<Node>) -> Option<Arc<Node>>) -> Option<Arc<Node>> {
+    let children = n.children()?;
     let mut changed: Option<Vec<Arc<Node>>> = None;
     for (i, c) in children.iter().enumerate() {
-        let new = if members.contains(&i) { with_template_sublayers_emptied(c, read, all) } else { with_mask_templates_emptied(c, None, all) };
-        if let Some(new) = new
+        if let Some(new) = change(i, c)
             && let Some(slot) = changed.get_or_insert_with(|| children.clone()).get_mut(i)
         {
             *slot = new;
@@ -733,18 +1206,24 @@ fn members_with_own_boxes(n: &Node) -> Option<&Vec<Arc<Node>>> {
 }
 
 /// The names of the symbols of `d` and of those that its instances show, which may be missing.
-fn symbol_names(d: &Document) -> std::collections::HashSet<String> {
+pub(crate) fn symbol_names(d: &Document) -> std::collections::HashSet<String> {
     let mut names: std::collections::HashSet<String> = d.symbols.iter().map(|s| s.name.clone()).collect();
     for root in d.art_roots() {
-        crate::swatches::walk_with_masks(root, &mut |n| {
-            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-                && !names.contains(symbol)
-            {
-                names.insert(symbol.clone());
-            }
-        });
+        add_shown_symbol_names(root, &mut names);
     }
     names
+}
+
+/// Adds to `names` the names of the symbols that the instances in `root` (its opacity masks
+/// included) show, which may be missing.
+pub(crate) fn add_shown_symbol_names(root: &Node, names: &mut std::collections::HashSet<String>) {
+    crate::swatches::walk_with_masks(root, &mut |n| {
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && !names.contains(symbol)
+        {
+            names.insert(symbol.clone());
+        }
+    });
 }
 
 /// `name`, with as many `+` after it as make it new in `names`, which takes it.
@@ -1028,8 +1507,12 @@ impl Document {
         self.set_symbol_export_type(to, kind);
     }
 
-    /// Symbol Options › 9-slice guides for `name`: `None` when 9-slice scaling is off (default).
+    /// Symbol Options › 9-slice guides for `name`: `None` when 9-slice scaling is off (default). A
+    /// symbol of a placed document has the guides its file gives it.
     pub fn symbol_nine_slice(&self, name: &str) -> Option<SymbolNineSlice> {
+        if let Some(guides) = self.placed_reads.symbol_guides.get(name) {
+            return Some(*guides);
+        }
         self.unknown.get(SYMBOL_NINE_SLICE).and_then(|m| m.get(name)).and_then(SymbolNineSlice::from_value)
     }
 

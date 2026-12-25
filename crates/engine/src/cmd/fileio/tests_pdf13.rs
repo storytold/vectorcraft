@@ -21,7 +21,7 @@ fn session() -> Session {
     run(&mut s, "transparency.set", json!({"opacity": 50}));
     run(&mut s, "shape.ellipse", json!({"x": 90, "y": 20, "width": 80, "height": 80}));
     run(&mut s, "paint.setFill", json!({"color": "#20c040"}));
-    run(&mut s, "transparency.set", json!({"blendMode": "multiply"}));
+    run(&mut s, "transparency.set", json!({"blend": "multiply"}));
     let shadowed = run(&mut s, "shape.rectangle", json!({"x": 20, "y": 100, "width": 50, "height": 40}))["id"].clone();
     run(&mut s, "paint.setFill", json!({"color": "#e0c020"}));
     run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "ids": [shadowed]}));
@@ -645,7 +645,7 @@ fn pdf_1_3_files_are_encrypted_with_40_bit_rc4_and_can_be_linearised() {
     let text = String::from_utf8_lossy(&pdf);
     assert!(text.contains("/V 1/R 2/Length 40") && text.contains("/Linearized 1") && text.contains("/Thumb "));
     for password in ["open", "owner"] {
-        s.execute("document.close", &json!({"force": true})).ok();
+        s.execute("file.close", &json!({})).unwrap();
         s.execute("document.open", &json!({"dataBase64": vectorcraft_format::base64_encode(&pdf), "name": "old.pdf", "password": password})).unwrap();
         assert_eq!(s.doc().unwrap().doc.artboards.len(), 1, "{password}");
     }

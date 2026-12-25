@@ -36,12 +36,19 @@
 //! The import's own style cascade (`css::Styles`) keeps the declarations of the rules that match
 //! each element, once per element, and reads selectors usvg drops (`:not()`). What it keeps and the
 //! tests it makes count toward the same limits, measured before it runs.
+//!
+//! An SVG whose style sheets, or one `style` attribute, have more than [`MAX_STYLE_PARTS`] parts is
+//! refused before any of that: reading a style sheet keeps something for each part. So is one whose
+//! style sheets have more declarations than that, each counted for every selector of its rule: usvg
+//! gives each selector a copy of them. The bytes a rule's declarations copy are added up once, not for
+//! each element it matches.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use usvg::roxmltree;
 
+use super::circles::Listed;
 use super::{MAX_NODES, SVG_NS, XNode, css};
 use crate::{MAX_ELEMENT_DEPTH, SvgError};
 
@@ -51,7 +58,7 @@ pub(crate) const MAX_SVG_ELEMENTS: usize = if MAX_NODES < 999_999 { MAX_NODES } 
 
 /// Memory an element takes, about, from reading the SVG to drawing what is made of it (bytes): a
 /// 400,000-path SVG converted to PNG peaked at about 4.4 KB a path (#10165), with room to spare.
-const ELEMENT_BYTES: u64 = 8 << 10;
+pub(super) const ELEMENT_BYTES: u64 = 8 << 10;
 
 /// Most elements usvg may make of an SVG on this machine: [`MAX_SVG_ELEMENTS`], fewer when the
 /// installed memory (or the process's cgroup limit) has room for fewer, so a large SVG is refused
@@ -74,6 +81,16 @@ fn too_many_elements() -> SvgError {
         _ => SvgError::TooLarge(MAX_SVG_ELEMENTS),
     }
 }
+
+/// Most elements usvg may make converting the patterns, masks, clip paths, filters and markers of
+/// an SVG and the SVG images it shows, all together, one converted at each use counted each time:
+/// [`MAX_NODES`], the most objects the import makes.
+const MAX_CONVERTED: u64 = MAX_NODES as u64;
+
+/// Most elements usvg may read in the patterns, masks, clip paths, filters and markers of an SVG
+/// and the SVG images it shows, all together, each at every use, with what counts as reading
+/// elements (`circles`): VectorCraft's own limit, the same as [`MAX_SELECTOR_TESTS`].
+pub(super) const MAX_WALKED: u64 = MAX_SELECTOR_TESTS;
 
 /// Most bytes of style values usvg may copy into the elements of an SVG and the SVG images it
 /// shows, all together: VectorCraft's own limit.
@@ -103,7 +120,7 @@ const RESET_VALUE: u64 = 6;
 /// The longhands a `font` shorthand sets from its own text.
 const FONT_PARTS: u64 = 6;
 
-const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
+pub(super) const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 
 /// The elements usvg reads (`EId` in usvg's `parser/svgtree/names.rs`); it skips the others with
 /// everything inside them.
@@ -165,9 +182,31 @@ const ELEMENTS: [&str; 53] = [
 
 /// The name of element `n` when usvg reads it: in the SVG namespace or none, and one of
 /// [`ELEMENTS`].
-fn svg_name<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+pub(super) fn svg_name<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
     let name = n.tag_name();
     (n.is_element() && matches!(name.namespace(), None | Some(SVG_NS)) && ELEMENTS.contains(&name.name())).then(|| name.name())
+}
+
+/// Does usvg take `n` for a part of the element it stands in? It skips the elements it doesn't
+/// read with all they hold, and a `<style>` is part of the whole document.
+pub(super) fn is_part(n: &XNode) -> bool {
+    svg_name(*n).is_some_and(|name| name != "style")
+}
+
+/// The link of `n`, as usvg reads it: its `href`, else its `xlink:href`, whichever comes first.
+pub(super) fn link_of<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+    let given = |ns: Option<&str>| n.attributes().find(|a| a.name() == "href" && a.namespace() == ns);
+    given(None).or_else(|| given(Some(XLINK_NS))).map(|a| a.value())
+}
+
+/// The id `<use>` `u` refers to, as usvg reads it.
+pub(super) fn shown_id<'a>(u: XNode<'a, '_>) -> Option<&'a str> {
+    Some(svgtypes::IRI::from_str(link_of(u)?).ok()?.0)
+}
+
+/// The element `<use>` `u` refers to, as usvg resolves it: `ids` holds the first element of each id.
+pub(super) fn link_target<'a, 'i>(u: XNode<'a, 'i>, ids: &HashMap<&'a str, XNode<'a, 'i>>) -> Option<XNode<'a, 'i>> {
+    ids.get(shown_id(u)?).copied()
 }
 
 #[cfg(test)]
@@ -264,6 +303,12 @@ impl simplecss::Element for Element<'_, '_, '_> {
     }
 }
 
+/// Does usvg apply `rule` to `n`? For an SVG [`check`] passed, which bounds the tests this makes.
+pub(super) fn rule_matches(rule: &simplecss::Rule, n: XNode) -> bool {
+    let tests = Tests { most_rules: u64::MAX, most_steps: u64::MAX, ..Tests::default() };
+    rule.selector.matches(&Element { node: n, tests: &tests, subject: true })
+}
+
 /// The bytes usvg copies for one declaration: three markers for `marker`, the resets and longhands
 /// for `font`, its value for any other. Counted for every declaration, the ones usvg then drops (a
 /// property it doesn't read, a value an earlier one overrides) too.
@@ -286,12 +331,32 @@ pub(crate) struct Cost {
     pub(crate) tests: u64,
     /// The tests of each rule against the element it is tested on.
     pub(crate) rule_tests: u64,
+    /// The elements made converting patterns, masks, clip paths, filters and markers
+    /// ([`circles`](super::circles)).
+    pub(crate) converted: u64,
+    /// The elements read in them, at each use.
+    pub(crate) walked: u64,
+    /// The elements read searching the SVG for resources that use themselves, before anything is
+    /// converted.
+    pub(crate) searched: u64,
+    /// The patterns, gradients, clip paths, masks and filters usvg lists, which count as elements
+    /// read once all are known.
+    pub(crate) listed: Listed,
 }
 
 impl Cost {
     /// The most an SVG and the SVG images it shows may cost together.
     pub(crate) fn limits() -> Cost {
-        Cost { elements: max_elements(), bytes: MAX_COPIED_STYLES, tests: MAX_SELECTOR_TESTS, rule_tests: MAX_RULE_TESTS }
+        Cost {
+            elements: max_elements(),
+            bytes: MAX_COPIED_STYLES,
+            tests: MAX_SELECTOR_TESTS,
+            rule_tests: MAX_RULE_TESTS,
+            converted: MAX_CONVERTED,
+            walked: MAX_WALKED,
+            searched: MAX_WALKED,
+            listed: Listed::MOST,
+        }
     }
 
     pub(crate) fn add(self, other: Cost) -> Cost {
@@ -300,16 +365,48 @@ impl Cost {
             bytes: self.bytes.saturating_add(other.bytes),
             tests: self.tests.saturating_add(other.tests),
             rule_tests: self.rule_tests.saturating_add(other.rule_tests),
+            converted: self.converted.saturating_add(other.converted),
+            walked: self.walked.saturating_add(other.walked),
+            searched: self.searched.saturating_add(other.searched),
+            listed: self.listed.with(other.listed),
         }
     }
 
-    /// What is left of `self` after `spent`.
+    /// What is left of `self` after `spent`: `listed`, which has no limit of its own, stays.
     pub(crate) fn less(self, spent: Cost) -> Cost {
         Cost {
             elements: self.elements.saturating_sub(spent.elements),
             bytes: self.bytes.saturating_sub(spent.bytes),
             tests: self.tests.saturating_sub(spent.tests),
             rule_tests: self.rule_tests.saturating_sub(spent.rule_tests),
+            converted: self.converted.saturating_sub(spent.converted),
+            walked: self.walked.saturating_sub(spent.walked),
+            searched: self.searched.saturating_sub(spent.searched),
+            listed: self.listed,
+        }
+    }
+
+    /// `self`, of an SVG image in `svgs` SVGs, one inside the other: usvg goes over the resources in
+    /// the tree of each of them too, to list them.
+    pub(super) fn inside(self, svgs: u64) -> Cost {
+        Cost { walked: self.walked.saturating_mul(svgs), listed: self.listed.inside(svgs), ..self }
+    }
+
+    /// `self`, all that was spent, when what usvg makes of patterns, masks, clip paths, filters and
+    /// markers is within the limits, and `memory` bytes (`None` or 0: not known) have room for that
+    /// with the elements.
+    pub(super) fn conversions_within(self, memory: Option<u64>) -> Result<Cost, SvgError> {
+        if self.converted > MAX_CONVERTED {
+            return Err(SvgError::TooLarge(MAX_CONVERTED as usize));
+        }
+        if self.walked.saturating_add(self.searched).saturating_add(self.listed.compared()) > MAX_WALKED {
+            return Err(SvgError::TooLarge(MAX_WALKED as usize));
+        }
+        match memory.filter(|&m| m > 0) {
+            Some(memory) if self.converted > 0 && self.elements.saturating_add(self.converted) > memory / ELEMENT_BYTES => {
+                Err(SvgError::TooLargeForMemory((memory / ELEMENT_BYTES) as usize, memory >> 20))
+            }
+            _ => Ok(self),
         }
     }
 
@@ -321,23 +418,25 @@ impl Cost {
 
 /// What a `<use>` shows: nothing, the element it refers to with all it holds, or only that
 /// element (a `<use>` whose own reference leads back to the `<use>` showing it).
-enum Shows<'a, 'i> {
+pub(super) enum Shows<'a, 'i> {
     Nothing,
     All(XNode<'a, 'i>),
     Bare(XNode<'a, 'i>),
 }
 
-struct Measure<'a, 'i> {
+pub(super) struct Measure<'a, 'i> {
     /// The first element of each id.
     ids: HashMap<&'a str, XNode<'a, 'i>>,
     sheet: simplecss::StyleSheet<'a>,
+    /// The bytes usvg copies for the declarations of each rule of `sheet` ([`copied`]).
+    rule_bytes: Vec<u64>,
     /// The selector tests made of `sheet` so far, each element once, and the most of them that are
     /// left: matching stops past them.
     tests: Tests,
     /// The selector tests the import's own cascade made ([`Measure::cascade`]).
     cascade_tests: Cell<u64>,
     /// The import's own style cascade of the same style sheets.
-    cascade: css::Styles,
+    pub(super) cascade: css::Styles,
     /// The elements that hold a `<use>` of themselves.
     holds_use_of_itself: HashSet<roxmltree::NodeId>,
     /// The `<use>`s of each element, by the element.
@@ -350,7 +449,7 @@ struct Measure<'a, 'i> {
 }
 
 impl<'a, 'i> Measure<'a, 'i> {
-    fn new(xml: &'a roxmltree::Document<'i>) -> Self {
+    pub(super) fn new(xml: &'a roxmltree::Document<'i>) -> Self {
         #[cfg(test)]
         USVG_TESTS.set((0, 0));
         let mut ids = HashMap::new();
@@ -369,8 +468,10 @@ impl<'a, 'i> Measure<'a, 'i> {
                 sheet.parse_more(text);
             }
         }
+        let bytes = |rule: &simplecss::Rule| css::counted(rule.declarations.iter()).map(copied).fold(0, u64::saturating_add);
         let mut m = Measure {
             ids,
+            rule_bytes: sheet.rules.iter().map(bytes).collect(),
             sheet,
             tests: Tests { most_rules: MAX_RULE_TESTS, most_steps: MAX_SELECTOR_TESTS, ..Tests::default() },
             cascade_tests: Cell::new(0),
@@ -390,20 +491,21 @@ impl<'a, 'i> Measure<'a, 'i> {
         m
     }
 
+    /// The style sheets' rules, in the order usvg applies them.
+    pub(super) fn rules(&self) -> &[simplecss::Rule<'a>] {
+        &self.sheet.rules
+    }
+
     /// The element `<use>` `u` refers to, as usvg resolves it.
-    fn target(&self, u: XNode<'a, 'i>) -> Option<XNode<'a, 'i>> {
-        let link = u
-            .attributes()
-            .find(|a| a.name() == "href" && a.namespace().is_none())
-            .or_else(|| u.attributes().find(|a| a.name() == "href" && a.namespace() == Some(XLINK_NS)))?;
-        let id = svgtypes::IRI::from_str(link.value()).ok()?.0;
-        self.ids.get(id).copied()
+    pub(super) fn target(&self, u: XNode<'a, 'i>) -> Option<XNode<'a, 'i>> {
+        link_target(u, &self.ids)
     }
 
     /// What `<use>` `u` shows: see the module docs.
-    fn shows(&self, u: XNode<'a, 'i>) -> Shows<'a, 'i> {
+    pub(super) fn shows(&self, u: XNode<'a, 'i>) -> Shows<'a, 'i> {
         let Some(link) = self.target(u) else { return Shows::Nothing };
-        if link == u || svg_name(link).is_none() {
+        // usvg skips a `<style>` it links to, with all it holds.
+        if link == u || !is_part(&link) {
             return Shows::Nothing;
         }
         let inside = |v: &XNode| v.ancestors().skip(1).any(|a| a == link);
@@ -422,7 +524,7 @@ impl<'a, 'i> Measure<'a, 'i> {
     fn own(&self, n: XNode) -> Cost {
         let (rules, steps) = (self.tests.rules.get(), self.tests.steps.get());
         let mut bytes = 0u64;
-        for rule in &self.sheet.rules {
+        for (rule, rule_bytes) in self.sheet.rules.iter().zip(&self.rule_bytes) {
             if !self.matching || self.tests.past() {
                 break;
             }
@@ -430,13 +532,14 @@ impl<'a, 'i> Measure<'a, 'i> {
             #[cfg(test)]
             USVG_TESTS.set((self.tests.rules.get(), self.tests.steps.get()));
             if rule.selector.matches(&Element { node: n, tests: &self.tests, subject: true }) {
-                bytes = rule.declarations.iter().map(copied).fold(bytes, u64::saturating_add);
+                bytes = bytes.saturating_add(*rule_bytes);
             }
         }
         if let Some(style) = n.attribute("style") {
             bytes = simplecss::DeclarationTokenizer::from(style).map(|d| copied(&d)).fold(bytes, u64::saturating_add);
         }
-        Cost { elements: 1, bytes, tests: self.tests.steps.get().saturating_sub(steps), rule_tests: self.tests.rules.get().saturating_sub(rules) }
+        let (tests, rule_tests) = (self.tests.steps.get().saturating_sub(steps), self.tests.rules.get().saturating_sub(rules));
+        Cost { elements: 1, bytes, tests, rule_tests, ..Cost::default() }
     }
 
     /// What the import's own style cascade keeps for the elements of `xml`, each once, up to
@@ -490,6 +593,21 @@ impl<'a, 'i> Measure<'a, 'i> {
             target.descendants().filter(|n| n.is_text()).filter_map(|n| n.text()).map(|t| t.len() as u64).fold(0, u64::saturating_add)
         })
     }
+
+    /// The rules usvg reads with a declaration `picked` picks.
+    pub(super) fn rules_setting(&self, picked: impl Fn(&simplecss::Declaration) -> bool) -> Vec<&simplecss::Rule<'a>> {
+        self.sheet.rules.iter().filter(|rule| rule.declarations.iter().any(&picked)).collect()
+    }
+
+    /// Have the tests [`Measure::applies`] made passed a limit? No rule applied from there on.
+    pub(super) fn tests_past(&self) -> bool {
+        self.tests.past()
+    }
+
+    /// Does usvg use `rule` for element `n`? [`Measure::tests_past`] says whether to rely on it.
+    pub(super) fn applies(&self, rule: &simplecss::Rule, n: XNode) -> bool {
+        rule.selector.matches(&Element { node: n, tests: &self.tests, subject: true })
+    }
 }
 
 /// What usvg would make of `xml`, with what the import's own style cascade keeps of it and the
@@ -508,6 +626,7 @@ pub(super) fn check_spending(xml: &roxmltree::Document, left: Cost, depth: usize
         Past::Bytes => SvgError::StylesTooLarge((MAX_COPIED_STYLES >> 20) as usize),
         Past::Tests => SvgError::StylesTooComplex,
         Past::Depth => SvgError::TooDeep(MAX_ELEMENT_DEPTH),
+        Past::Parts => SvgError::TooManyStyles(MAX_STYLE_PARTS),
     });
     (result, tests)
 }
@@ -519,6 +638,223 @@ enum Past {
     Bytes,
     Tests,
     Depth,
+    /// [`MAX_STYLE_PARTS`].
+    Parts,
+}
+
+/// Most parts ([`sheet_parts`]) the style sheets of an SVG may have in all, most parts
+/// ([`attribute_parts`]) a `style` attribute may have, and most declarations the style sheets may have,
+/// each counted for every selector of its rule: VectorCraft's own limit. An SVG image is counted alone:
+/// what is kept for the styles of one goes before the next is read.
+pub(super) const MAX_STYLE_PARTS: usize = 4_000_000;
+
+/// The parts of style sheet `css`: a bound on the rules, selectors, pieces of a selector and
+/// declarations that reading it can keep, from the characters that start or end one, those in strings and
+/// comments too. A run of white space counts as one: it parts the elements a selector names.
+fn sheet_parts(css: &str) -> usize {
+    let mut after_space = false;
+    let starts = |c: &char| {
+        let space = c.is_whitespace();
+        let first = !std::mem::replace(&mut after_space, space);
+        if space { first } else { matches!(*c, ':' | ';' | ',' | '{' | '}' | '.' | '#' | '[' | '>' | '+' | '~') }
+    };
+    css.chars().filter(starts).count()
+}
+
+/// The parts of a `style` attribute: what its `;`s and braces end, empty parts included, and what follows
+/// the last of them. Those in a string, a comment or a function end none. The cascade, the search for
+/// colors and `simplecss` find the end of some of these in different places (a string with a line break or
+/// a `\`, a function in a function): from one of those on, every `;` and brace counts.
+fn attribute_parts(style: &str) -> usize {
+    const ENDS: [char; 3] = [';', '{', '}'];
+    // Do all find the end of a function that holds `inside` at the first `)`? It is one string, or has none.
+    let plain = |inside: &str| {
+        let text = inside.trim();
+        let string = ['"', '\''].iter().find_map(|q| text.strip_prefix(*q)?.strip_suffix(*q).filter(|s| !s.contains([*q, '\n'])));
+        !inside.contains(['(', '\\', '{', '}']) && (string.is_some() || !inside.contains(['"', '\'']) && !inside.contains("/*"))
+    };
+    let mut count = 0usize;
+    let (mut rest, mut last) = (style, style);
+    while let Some((opener, after)) =
+        rest.find([';', '{', '}', '"', '\'', '(', '/', '\\']).and_then(|at| Some((rest.get(at..=at)?, rest.get(at + 1..)?)))
+    {
+        let past = match opener {
+            ";" | "{" | "}" => {
+                count += 1;
+                last = after;
+                Some(after)
+            }
+            "(" => after.split_once(')').filter(|(inside, _)| plain(inside)).map(|(_, after)| after),
+            "/" => match after.strip_prefix('*') {
+                Some(comment) => comment.split_once("*/").map(|(_, after)| after),
+                None => Some(after),
+            },
+            "\\" => None,
+            quote => after.split_once(quote).filter(|(string, _)| !string.contains(['\\', '\n'])).map(|(_, after)| after),
+        };
+        let Some(past) = past else { return count + after.matches(ENDS).count() + 1 };
+        rest = past;
+    }
+    count + usize::from(!last.trim().is_empty())
+}
+
+/// A brace that usvg's style sheets may read as part of a string, a comment or a function.
+struct Hidden;
+
+/// Where the first brace of `css` is, outside strings, comments and functions as `simplecss` reads them.
+fn first_brace(css: &str) -> Result<Option<usize>, Hidden> {
+    let mut rest = css;
+    while let Some((before, opener, after)) =
+        rest.find(['{', '}', '"', '\'', '(', '/']).and_then(|at| Some((rest.get(..at)?, rest.get(at..=at)?, rest.get(at + 1..)?)))
+    {
+        // How much of `after` belongs to what `opener` starts, all of it when nothing ends it.
+        let len = match opener {
+            "{" | "}" => return Ok(Some(css.len() - rest.len() + before.len())),
+            "(" => after.find(')').map(|at| at + 1),
+            "/" if after.starts_with('*') => after.get(1..).and_then(|text| text.find("*/")).map(|at| at + 3),
+            "/" => Some(0),
+            quote => after.match_indices(quote).map(|(at, _)| at).find(|at| !after.get(..*at).is_some_and(|s| s.ends_with('\\'))).map(|at| at + 1),
+        };
+        let (inside, left) = after.split_at_checked(len.unwrap_or(after.len())).unwrap_or((after, ""));
+        if inside.contains(['{', '}']) {
+            return Err(Hidden);
+        }
+        rest = left;
+    }
+    Ok(None)
+}
+
+/// What follows the `}` that closes the block whose content `css` starts in, any braces in it matched.
+fn after_block(css: &str) -> &str {
+    let mut depth = 0usize;
+    let closes = |(_, brace): &(usize, &str)| {
+        if *brace == "{" {
+            depth += 1;
+            return false;
+        }
+        let closes = depth == 0;
+        depth = depth.saturating_sub(1);
+        closes
+    };
+    css.match_indices(['{', '}']).find(closes).and_then(|(at, _)| css.get(at + 1..)).unwrap_or("")
+}
+
+/// How many declarations the block whose content `css` starts in has, read as `simplecss` reads them, and
+/// what follows the block. For a block with a [`Hidden`] brace, which may hold another where a declaration
+/// can't be read.
+fn declarations(css: &str) -> Result<(usize, &str), Hidden> {
+    fn past_comments(css: &str) -> &str {
+        let mut left = css;
+        loop {
+            left = left.trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
+            let Some(comment) = left.strip_prefix("/*") else { return left };
+            left = comment.split_once("*/").map_or("", |(_, after)| after);
+        }
+    }
+    let (mut count, mut last) = (0usize, None);
+    for declaration in simplecss::DeclarationTokenizer::from(css) {
+        count += 1;
+        last = Some(declaration.value);
+    }
+    let mut left = past_comments(css);
+    if let Some(value) = last {
+        // Past the last value, its `!important` and the `;`s after it.
+        let end = (value.as_ptr() as usize + value.len()).saturating_sub(css.as_ptr() as usize);
+        left = past_comments(css.get(end..).unwrap_or(""));
+        if let Some(priority) = left.strip_prefix('!') {
+            let priority = past_comments(priority);
+            left = past_comments(priority.strip_prefix("important").unwrap_or(priority));
+        }
+        while let Some(more) = left.strip_prefix(';') {
+            left = past_comments(more);
+        }
+    }
+    let end = first_brace(left)?;
+    Ok((count, end.and_then(|at| left.get(at..)).map_or("", after_block)))
+}
+
+/// Does `css` start with something `simplecss` finds no selector in? It then skips to the next `{`,
+/// whatever holds it, and keeps nothing of the rule. What is left of an `@import` it ends at a `;` in its
+/// address starts so.
+fn starts_no_selector(css: &str) -> bool {
+    let named = css.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let rest = if named { css.trim_start_matches(is_name) } else { css };
+    rest.starts_with(|c: char| matches!(c, '0'..='9' | '"' | '\'' | '&' | '=' | '%' | '?' | '(' | ')' | ';' | '@' | '!' | '}'))
+}
+
+/// At least as many declarations as usvg's style sheets keep of style sheet `css`: those of a rule for
+/// each of its selectors, as they give each a copy (`simplecss` 0.2). The commas before a block bound its
+/// selectors and the `:`s in it its declarations. The rules are told apart as `simplecss` does; from one it
+/// may read otherwise, the rest of the sheet counts as one rule.
+fn sheet_copies(css: &str) -> usize {
+    let copies = |head: &str, declarations: usize| head.matches(',').count().saturating_add(1).saturating_mul(declarations);
+    let mut total = 0usize;
+    let mut left = css;
+    loop {
+        left = left.trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
+        if let Some(comment) = left.strip_prefix("/*") {
+            left = comment.split_once("*/").map_or("", |(_, after)| after);
+            continue;
+        }
+        if left.is_empty() {
+            return total;
+        }
+        if let Some(rule) = left.strip_prefix('@') {
+            // An at-rule is skipped, up to its `;` or with its block.
+            if !rule.strip_prefix('-').unwrap_or(rule).starts_with(|c: char| c.is_ascii_alphabetic()) {
+                return total.saturating_add(copies(left, left.matches(':').count()));
+            }
+            let end = rule.find([';', '{']).and_then(|at| rule.get(at..)).unwrap_or("");
+            left = end.strip_prefix('{').map_or_else(|| end.strip_prefix(';').unwrap_or(""), after_block);
+            continue;
+        }
+        let brace = if starts_no_selector(left) { Ok(Some(0)) } else { first_brace(left) };
+        let Ok(brace) = brace else { return total.saturating_add(copies(left, left.matches(':').count())) };
+        // A `}` before the block ends the selectors, which take the next block all the same.
+        let open = brace.and_then(|at| Some(at + left.get(at..)?.find('{')?));
+        let Some((head, block)) = open.and_then(|at| Some((left.get(..at)?, left.get(at + 1..)?))) else { return total };
+        let (count, after) = match first_brace(block) {
+            Ok(end) => {
+                let (inside, after) = end.and_then(|at| block.split_at_checked(at)).unwrap_or((block, ""));
+                (inside.matches(':').count(), after_block(after))
+            }
+            Err(Hidden) => match declarations(block) {
+                Ok(read) => read,
+                Err(Hidden) => return total.saturating_add(copies(left, left.matches(':').count())),
+            },
+        };
+        if !starts_no_selector(head) {
+            total = total.saturating_add(copies(head, count));
+        }
+        left = after;
+    }
+}
+
+/// Refuses `xml` when its styles have more than [`MAX_STYLE_PARTS`] parts, as [`check`] does first.
+pub(super) fn check_parts(xml: &roxmltree::Document) -> Result<(), SvgError> {
+    if has_too_many_parts(xml, MAX_STYLE_PARTS) { Err(SvgError::TooManyStyles(MAX_STYLE_PARTS)) } else { Ok(()) }
+}
+
+/// Do the style sheets of `xml` have more than `most` [`sheet_parts`] or [`sheet_copies`] in all, or one
+/// of its `style` attributes more than `most` [`attribute_parts`]? It counts and keeps nothing for what
+/// it counts, so that it can run before anything reads the styles. The parts of the XML comments in a
+/// `<style>` count too: the colors are looked for in them ([`colors`](super::colors)).
+fn has_too_many_parts(xml: &roxmltree::Document, most: usize) -> bool {
+    let (mut parts, mut copies) = (0usize, 0usize);
+    xml.descendants().filter(XNode::is_element).any(|n| {
+        if n.tag_name().name() == "style" {
+            parts = n.children().filter_map(|c| c.text()).map(sheet_parts).fold(parts, usize::saturating_add);
+            // usvg reads the first text alone, and the import's edits all of them as one
+            // ([`prepass`](super::prepass)).
+            let mut texts = n.children().filter(XNode::is_text).filter_map(|c| c.text());
+            let (first, second) = (texts.next().unwrap_or(""), texts.next());
+            let of_all = second.map_or(0, |second| sheet_copies(&[first, second].into_iter().chain(texts).collect::<String>()));
+            copies = copies.saturating_add(sheet_copies(first).max(of_all));
+        }
+        let past = |style: &str| style.len() > most && attribute_parts(style) > most;
+        parts.max(copies) > most || n.attributes().any(|a| a.name() == "style" && past(a.value()))
+    })
 }
 
 /// What usvg makes of `xml` with what the import's own style cascade keeps of it and its tests,
@@ -531,6 +867,9 @@ fn measure(xml: &roxmltree::Document, left: Cost, depth: usize) -> Result<Cost, 
 
 /// [`measure`], with the selector tests it made, as far as it got ([`check_spending`]).
 fn measure_spending(xml: &roxmltree::Document, left: Cost, depth: usize) -> (Result<Cost, Past>, Cost) {
+    if has_too_many_parts(xml, MAX_STYLE_PARTS) {
+        return (Err(Past::Parts), Cost::default());
+    }
     let mut m = Measure::new(xml);
     let result = walk(&mut m, xml, left, depth);
     let tests = m.cascade_tests.get().saturating_add(m.tests.steps.get());
@@ -604,7 +943,7 @@ fn walk<'a, 'i>(m: &mut Measure<'a, 'i>, xml: &'a roxmltree::Document<'i>, left:
                         Shows::Bare(link) => (vec![], Some(link)),
                         Shows::Nothing => (vec![], None),
                     },
-                    _ => (n.children().filter(|c| svg_name(*c).is_some_and(|name| name != "style")).collect(), None),
+                    _ => (n.children().filter(is_part).collect(), None),
                 };
                 stack.push(Step::Leave(n, parts.clone(), bare));
                 stack.extend(parts.into_iter().map(Step::Enter));
@@ -649,7 +988,16 @@ mod tests {
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10">{body}</svg>"#)
     }
 
-    const NO_LIMITS: Cost = Cost { elements: u64::MAX, bytes: u64::MAX, tests: u64::MAX, rule_tests: u64::MAX };
+    const NO_LIMITS: Cost = Cost {
+        elements: u64::MAX,
+        bytes: u64::MAX,
+        tests: u64::MAX,
+        rule_tests: u64::MAX,
+        converted: u64::MAX,
+        walked: u64::MAX,
+        searched: u64::MAX,
+        listed: Listed::MOST,
+    };
 
     /// What [`measure`] makes of `text` with no limits, as (elements, bytes).
     fn cost(text: &str) -> (u64, u64) {
@@ -704,6 +1052,19 @@ mod tests {
     }
 
     #[test]
+    fn what_conversions_make_shares_the_memory_with_the_elements() {
+        let spent = |converted: u64, walked: u64| Cost { elements: 1000, converted, walked, ..Cost::default() };
+        let room = |elements: u64| Some(elements * ELEMENT_BYTES);
+        assert!(spent(MAX_CONVERTED, MAX_WALKED).conversions_within(None).is_ok());
+        assert!(matches!(spent(MAX_CONVERTED + 1, 0).conversions_within(None), Err(SvgError::TooLarge(n)) if n == MAX_NODES));
+        assert!(matches!(spent(0, MAX_WALKED + 1).conversions_within(None), Err(SvgError::TooLarge(50_000_000))));
+        assert!(spent(500, 500).conversions_within(room(1500)).is_ok());
+        assert!(matches!(spent(501, 501).conversions_within(room(1500)), Err(SvgError::TooLargeForMemory(1500, _))));
+        // The elements alone have their own limit.
+        assert!(spent(0, 500).conversions_within(room(10)).is_ok());
+    }
+
+    #[test]
     fn style_sheet_rules_count_where_they_match() {
         let groups = "<g class='a'/>".repeat(4);
         // `g` matches the four groups (16 + 3 each), `.b` none, `svg` the root (16 + 4); the
@@ -734,6 +1095,143 @@ mod tests {
         // The unprefixed href wins, and an id names its first element.
         let first = svg("<g id='a'><rect/><rect/></g><g id='a'/><rect id='b'/><use xlink:href='#a' href='#b'/><use href='#a'/>");
         assert_eq!(cost(&first).0, 1 + 3 + 1 + 1 + 2 + 4);
+    }
+
+    /// The parts of all style sheets count together, those in XML comments too, and the declarations of
+    /// each `style` attribute alone, whether or not a `;` ends the last. A `;` in a value ends none.
+    #[test]
+    fn style_parts_count_up_to_the_limit() {
+        assert_eq!(sheet_parts("a,b{fill:red;stroke:blue}"), 6);
+        assert_eq!(sheet_parts("a b.c#d[e]  >\n f+g~h{}"), 11);
+        let fits = |body: &str, most: usize| {
+            let text = svg(body);
+            !has_too_many_parts(&roxmltree::Document::parse(&text).unwrap(), most)
+        };
+        let sheets = "<style>a{b:c}</style><style>d{e:f}<!--g{h:i}--></style>";
+        assert!(fits(sheets, 9) && !fits(sheets, 8));
+        for (attributes, parts) in [
+            ("<rect style='a:b;c:d; '/><rect style='e:f;g:h'/>", 2),
+            ("<rect style='a:b;c:d;'/><rect style='e:f;g:h;i:j'/>", 3),
+            ("<rect style='a:b;;;c:d;'/>", 4),
+            (r#"<rect style='font-family:"a;b;c;d";fill:url(e;f;g)/*;;;*/'/>"#, 2),
+        ] {
+            assert!(fits(attributes, parts) && !fits(attributes, parts - 1), "{attributes}");
+        }
+        // Where one reader of a `style` finds an end and another doesn't, all count.
+        for (style, parts) in [
+            ("", 0),
+            ("a:b{c:d}", 2),
+            ("{{{{", 4),
+            ("a:'b;c'/d;e:f", 2),
+            ("a:url(\"b;c'd\");e:url( 'f;g' )", 2),
+            ("a:'\n;;;;", 5),
+            ("a:b(();c:d;e:f", 3),
+            ("a:b(');c:d;e:f", 3),
+            ("a:url('b;)c');d:e", 3),
+            ("a:'b\\';c:d;'", 3),
+            ("a:b\\';c:d;e:f", 3),
+            ("a:b(/*);c:d;e:f", 3),
+            ("a:/*;b", 2),
+        ] {
+            assert_eq!(attribute_parts(style), parts, "{style}");
+            assert!(css::parse_decls(style).len().max(simplecss::DeclarationTokenizer::from(style).count()) <= parts, "{style}");
+        }
+        // 16 parts, and 1 + 4 × 4 copies in what the import's edits read as one sheet.
+        let split = "<style>a{b:c}<!-- -->d,e,f,g{h:i;h:i;h:i;h:i}</style>";
+        assert!(fits(split, 17) && !fits(split, 16));
+    }
+
+    /// Styles with too many parts are refused with an error that says so, in an SVG and in an SVG image
+    /// it shows.
+    #[test]
+    fn styles_of_too_many_parts_are_refused() {
+        let many = |part: &str| part.repeat(MAX_STYLE_PARTS + 1);
+        let sheet = svg(&format!("<style>{}b{{fill:red}}</style><rect/>", many("a,")));
+        let style = svg(&format!("<rect style='{}'/>", many(";")));
+        let image = svg(&format!(r#"<image href="data:image/svg+xml;base64,{}" width="10" height="10"/>"#, crate::base64_encode(sheet.as_bytes())));
+        for text in [sheet, style, image] {
+            let err = super::super::import(&text, &crate::ImportOptions::default(), MAX_NODES).err();
+            assert!(matches!(err, Some(SvgError::TooManyStyles(MAX_STYLE_PARTS))), "{err:?}");
+        }
+    }
+
+    /// Declarations count for each selector of their rule, whether or not the import's own cascade reads
+    /// them: a short list of selectors on a short block can come to more than usvg's style sheets may
+    /// keep.
+    #[test]
+    fn declarations_count_for_each_selector_of_their_rule() {
+        let text = |selectors: usize, declaration: &str| {
+            let (list, block) = (vec!["a"; selectors].join(","), declaration.repeat(2000));
+            svg(&format!("<style>{list}{{{block}}}</style><rect/>"))
+        };
+        for declaration in ["c:d;", "c:var(x);", "font:x;"] {
+            assert_eq!(past(&text(3, declaration), u64::MAX, u64::MAX), None);
+            assert_eq!(past(&text(MAX_STYLE_PARTS / 2000 + 1, declaration), u64::MAX, u64::MAX), Some(Past::Parts));
+        }
+    }
+
+    /// The copies counted are those usvg's style sheets keep in an ordinary sheet, at-rules, comments,
+    /// strings and nested blocks included.
+    #[test]
+    fn the_copies_of_an_ordinary_sheet_are_counted_one_by_one() {
+        for (css, copies) in [
+            ("a,b{c:d;e:f}g{h:i}", 5),
+            ("/* a,b{c:d} it's */ a,b{c:d}", 2),
+            ("@import url(x,y); @media print{a,b{c:d}} a,b{c:d}", 2),
+            ("@-x-y z{a{b:c}}a,b{c:d}", 2),
+            ("a[b='c,d']{e:'f;g'}", 2),
+            ("a,b{c:url(x);d:'it\\'s'}e{f:g}", 5),
+            ("a,b{c:d; e{f:g} h:i} j{k:l}", 3),
+            ("a,b{/* c{d:e} */f:g}h{i:rgb(1,2,3)}", 3),
+            ("a,b{c:'}' /*{*/ ! important ;/*}*/; d:e/*}*/}h,i{j:k}", 6),
+            (r#"@import url("https://a.test/css2?family=B:wght@400;700&display=swap"); a,b{c:d} e,f{g:h}"#, 2),
+            (r#"@import url("https://a.test/css2?a;family=B:c"); a,b{c:d} e,f{g:h}"#, 2),
+            ("a,b{c:d", 2),
+            ("a,b", 0),
+            ("", 0),
+        ] {
+            assert_eq!(sheet_copies(css), copies, "{css}");
+        }
+    }
+
+    /// A sheet that reads otherwise than it looks counts no fewer copies than usvg's style sheets keep.
+    #[test]
+    fn the_copies_of_an_odd_sheet_are_not_undercounted() {
+        for css in [
+            "@,a,a,a{b:c;d:e}",
+            "a,a,a[b='}'],a{c:d;e:f}",
+            "a{!'}a,a,a,a[b='}']{c:d;e:f}",
+            "a{!/*}a,a,a,a[b='*/}']{c:d;e:f}",
+            "a{! {} @x '}a,a,a;{c:d;e:f}",
+            "a,a,a}{b:c;d:e}",
+            "a,a,a/*{*/,a{b:c;d:e}",
+            "a,a,a{b:'}';c:url(});d:e}",
+            "a,a,a{b:c!d:e!f:g}",
+            "a,a,a{*b:c*d:e}",
+            "a,a,a{b:c/**/;;d:e",
+            "a{b:'}';!'}a,a,a,a[b='}']{c:d;e:f}",
+            "a{b:'}';c /*}*/ x}a,a,a{c:d;e:f}",
+        ] {
+            let kept: usize = simplecss::StyleSheet::parse(css).rules.iter().map(|rule| rule.declarations.len()).sum();
+            assert!(kept > 0 && sheet_copies(css) >= kept, "{css}: {} of {kept}", sheet_copies(css));
+        }
+    }
+
+    /// The declarations of a rule that only usvg's style sheets match are read as often for twice the
+    /// elements, and what each element copies of them still counts.
+    #[test]
+    fn a_rule_is_read_once_for_all_the_elements_it_matches() {
+        let measured = |elements: usize| {
+            let text = svg(&format!("<style>rect + rect{{{}}}</style>{}", "fill:red;".repeat(100), "<rect/>".repeat(elements)));
+            let xml = roxmltree::Document::parse(&text).unwrap();
+            let before = css::declarations_read();
+            let bytes = measure(&xml, NO_LIMITS, usize::MAX).unwrap_or_else(|p| panic!("{p:?}")).bytes;
+            (bytes, css::declarations_read() - before)
+        };
+        let ((once, read), (twice, read_twice)) = (measured(50), measured(100));
+        // Every rectangle but the first copies `red` 100 times.
+        assert_eq!((once, twice), (49 * 100 * (COPY + 3), 99 * 100 * (COPY + 3)));
+        assert_eq!(read, read_twice);
     }
 
     #[test]

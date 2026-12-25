@@ -559,7 +559,7 @@ font-technology	Variable	Variables
 	Cmd	Cmd
 	CMYK	CMJN
 	CMYK Color	Couleur CMJN
-	CMYK colours print with their own values; off, they go through the colour settings too.	Les couleurs CMJN s’impriment avec leurs propres valeurs ; si l’option est désactivée, elles passent aussi par les paramètres de couleur.
+	CMYK colors print with their own values; off, they go through the color settings too.	Les couleurs CMJN s’impriment avec leurs propres valeurs ; si l’option est désactivée, elles passent aussi par les paramètres de couleur.
 	Collapse Panels to Icons	Réduire les panneaux en icônes
 	Collapse to Icons	Réduire en icônes
 	Collate	Assembler
@@ -647,7 +647,7 @@ font-technology	Variable	Variables
 	Compatible Gradient and Gradient Mesh Printing	Impression compatible des dégradés et des filets de dégradé
 	Complement	Complémentaire
 	Complexity:	Complexité :
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Les couleurs composites sont converties vers ce profil ; les séparations l’utilisent lorsqu’il s’agit d’un profil CMJN.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Les couleurs composites sont converties vers ce profil ; les séparations l’utilisent lorsqu’il s’agit d’un profil CMJN.
 	Compound Path	Tracé transparent
 	Compound Shape	Forme composée
 	Compress (RLE)	Compresser (RLE)
@@ -1502,6 +1502,186 @@ font-technology	Variable	Variables
 	Variable Font	Police variable
 	Font:	Police :
 	Fonts	Polices
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	Appliquer {style}
+	Available to all apps	Disponible pour toutes les apps
+	Cancel the download	Annuler le téléchargement
+	Cancel the download of {style}	Annuler le téléchargement de {style}
+	Couldn't save where this family should be available: {error}	Impossible d’enregistrer où cette famille doit être disponible : {error}
+	Left in your system's fonts folder because the copies changed: {files}	Laissés dans le dossier de polices de votre système, car les copies ont été modifiées : {files}
+	Couldn't copy to your system's fonts folder: {error}	Copie dans le dossier de polices de votre système impossible : {error}
+	Not copied to your system's fonts folder: {file} is in the way	Non copiée dans le dossier de polices de votre système : un fichier {file} s’y trouve déjà
+	Not copied to your system's fonts folder: {file} already has the font name {name}	Non copiée dans le dossier de polices de votre système : {file} porte déjà le nom de police {name}
+	Couldn't download	Téléchargement impossible
+	Couldn't install	Installation impossible
+	Couldn't remove	Suppression impossible
+	Couldn't update system fonts	Mise à jour des polices système impossible
+	Designed by {designer}	Créée par {designer}
+	Downloading	Téléchargement
+	Install All	Tout installer
+	Install for All Apps	Installer pour toutes les apps
+	More Install All options	Plus d’options pour Tout installer
+	Install for Craft Apps Only	Installer pour les apps Craft uniquement
+	Install {style}	Installer {style}
+	Installed on this system	Installée sur ce système
+	Installing	Installation
+	Keep in Craft apps only	Garder dans les apps Craft uniquement
+	Kept in Craft apps only	Gardée dans les apps Craft uniquement
+	Languages · {n}	Langues · {n}
+	{list} and {n} more	{list} et {n} de plus
+	License	Licence
+	License text	Texte de la licence
+	Loading…	Chargement…
+	Make available to all apps	Rendre disponible pour toutes les apps
+	No styles	Aucun style
+	Not curated	Non vérifiée
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	Cette famille provient d’une source que vous avez ajoutée ({url}). Craft ne vérifie ni ses polices ni leurs licences.
+	Select a font to see its styles.	Sélectionnez une police pour voir ses styles.
+	Notice	Mentions légales
+	Only in Craft apps: {reason}	Seulement dans les apps Craft : {reason}
+	Preview downloads this font ({size}) for this session without installing it.	L’aperçu télécharge cette police ({size}) pour cette session sans l’installer.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	Tout supprimer
+	Remove {style}	Supprimer {style}
+	Removing	Suppression
+	Retry	Réessayer
+	Show License Text	Afficher le texte de la licence
+	Show Notice	Afficher les mentions légales
+@plural	{n} style|{n} styles	{n} style|{n} styles
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	{n} style installé|{n} styles installés
+	Some styles haven't been copied to your system's fonts folder yet	Certains styles n’ont pas encore été copiés dans le dossier de polices de votre système
+	System fonts are removed with your system's own font tools.	Les polices système se suppriment avec les outils de polices de votre système.
+	Remove it with your system's font tools	Supprimez-la avec les outils de polices de votre système
+	Updating system fonts	Mise à jour des polices système
+	Upstream: {url}	Projet d’origine : {url}
+	Couldn't remove copies from your system's fonts folder: {error}	Impossible de supprimer les copies du dossier de polices de votre système : {error}
+	Preview of {family} unavailable	Aperçu de {family} indisponible
+	Unavailable	Indisponible
+	Add a source	Ajouter une source
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	Une source que vous ajoutez n’est pas vérifiée : n’ajoutez que des index auxquels vous faites confiance. Chaque police est tout de même contrôlée par rapport à son index avant d’être utilisée.
+	Added. It downloads once downloads are allowed.	Source ajoutée. Elle sera téléchargée une fois les téléchargements autorisés.
+	Allow downloads to update	Autorisez les téléchargements pour mettre à jour
+	Changed since added	Modifiée depuis l’ajout
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	L’index à cette adresse n’est plus celui qui y a été téléchargé la première fois. Vérifiez la source avant d’installer des polices qui en proviennent.
+	The source couldn't be added: {error}	La source n’a pas pu être ajoutée : {error}
+	The source couldn't be removed: {error}	La source n’a pas pu être supprimée : {error}
+	Downloading the sources…	Téléchargement des sources…
+@plural	{n} family|{n} families	{n} famille|{n} familles
+	Index address	Adresse de l’index
+	Font list from {date}	Liste de polices du {date}
+	Remove {source}	Supprimer {source}
+	Font sources	Sources de polices
+	Update sources	Mettre à jour les sources
+	All categories	Toutes les catégories
+	All sources	Toutes les sources
+	Allow Downloads	Autoriser les téléchargements
+	Allow font downloads	Autoriser le téléchargement de polices
+	Alphabet	Alphabet
+	Answer the question about downloads first.	Répondez d’abord à la question sur les téléchargements.
+	Any language	N’importe quelle langue
+	Any script	N’importe quelle écriture
+	Apply {family}	Appliquer {family}
+	Cancel the download of {family}	Annuler le téléchargement de {family}
+	Families	Familles
+	Clear Filters	Effacer les filtres
+	Clear Search	Effacer la recherche
+	Keep fonts in Craft apps only	Garder les polices dans les apps Craft uniquement
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	Désactivé : Installer copie aussi les polices dans le dossier de polices de votre système, pour toutes les apps. Les polices déjà installées gardent leur propre réglage.
+	From each font's source, only when you install or preview a font.	Depuis la source de chaque police, seulement quand vous installez une police ou en affichez l’aperçu.
+	Downloads are off	Les téléchargements sont désactivés
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	Les polices qui ne sont pas installées affichent un exemple dès que vous en demandez l’aperçu. Rien n’est téléchargé tant que vous ne l’autorisez pas.
+	{what}: {error}	{what} : {error}
+	Filters are narrowing the list. Clear them to search every font.	Des filtres restreignent la liste. Effacez-les pour rechercher parmi toutes les polices.
+@plural	Filters: {n} on|Filters: {n} on	Filtres : {n} activé|Filtres : {n} activés
+	Hide installed fonts	Masquer les polices installées
+	The font indexes can't be read: {error}	Les index de polices sont illisibles : {error}
+	Install {family}	Installer {family}
+	Fonts you install from Browse go here, for every Craft app.	Les polices que vous installez depuis Parcourir arrivent ici, pour toutes les apps Craft.
+	Installed from {source}	Installée depuis {source}
+	The {source} family of this name is installed. Install offers to replace it.	La famille de ce nom provenant de {source} est installée. Installer propose de la remplacer.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	Toutes les apps Craft utilisent les polices du magasin de polices. Les polices système s’ajoutent et se suppriment avec les outils de polices de votre système.
+	Nothing is installed until you allow downloads.	Rien n’est installé tant que vous n’autorisez pas les téléchargements.
+	Can't open the font list	Impossible d’ouvrir la liste de polices
+	The list on this computer is damaged. Your installed fonts still work.	La liste présente sur cet ordinateur est endommagée. Vos polices installées fonctionnent toujours.
+	A newer font list couldn't be used in full, so the list in use stays.	Une liste de polices plus récente n’a pas pu être utilisée en entier ; la liste actuelle est donc conservée.
+	A newer font list needs an app update.	Une liste de polices plus récente nécessite une mise à jour de l’app.
+	A newer font list failed its check, so it wasn't used.	Une liste de polices plus récente n’a pas passé la vérification ; elle n’a donc pas été utilisée.
+	The font list offered is older than the one in use, so it wasn't used.	La liste de polices proposée est plus ancienne que la liste actuelle ; elle n’a donc pas été utilisée.
+	Couldn't check for a newer font list. Showing the built-in list.	Impossible de rechercher une liste de polices plus récente. La liste intégrée est affichée.
+	Couldn't check for a newer font list. Showing the list from {date}.	Impossible de rechercher une liste de polices plus récente. La liste du {date} est affichée.
+	Loading fonts…	Chargement des polices…
+	Looking for installed fonts…	Recherche des polices installées…
+	More options for {family}	Plus d’options pour {family}
+	{shown} of {total} families	Familles : {shown} sur {total}
+	No installed fonts match	Aucune police installée ne correspond
+	No fonts match	Aucune police ne correspond
+	No fonts match “{text}”	Aucune police ne correspond à « {text} »
+	This family comes from a source you added. Craft doesn't review it.	Cette famille provient d’une source que vous avez ajoutée. Craft ne la vérifie pas.
+	You're offline	Vous êtes hors ligne
+	Samples load when you reconnect.	Les exemples se chargeront quand vous serez de nouveau en ligne.
+	Font previews are unavailable	Les aperçus de polices ne sont pas disponibles
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	Impossible de joindre le serveur d’aperçus {server} : {error}. Vérifiez l’adresse dans Réglages → Avancé.
+	{what} {percent} %	{what} {percent} %
+	{what}, {percent}% of {size}	{what}, {percent} % de {size}
+	Remove…	Supprimer…
+	Try {family} again	Réessayer avec {family}
+	Same name installed	Même nom déjà installé
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Une police installée hors du magasin de polices porte ce nom. Supprimez-la avec les outils de polices de votre système pour installer celle-ci.
+	Sample Text	Texte d’exemple
+@id	fontsBrowse.script	Écriture
+	Browse	Parcourir
+	Category	Catégorie
+	Install	Installer
+	Installed	Installée
+@id	fontsBrowse.tabInstalled	Installées
+	Source	Source
+	Sample	Exemple
+@id	fontsPanel.display	Titrage
+@id	fontPicker.scriptFilter	Écriture
+@id	fontPicker.classScript	Scripte
+	Search fonts	Rechercher des polices
+	Search installed fonts	Rechercher des polices installées
+	Selected text	Texte sélectionné
+	Sentence	Phrase
+	Show Details	Afficher les détails
+	Show Installed	Afficher les polices installées
+	{source}: {error}	{source} : {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	{n} source de polices n’a pas pu être chargée|{n} sources de polices n’ont pas pu être chargées
+	Try Again	Réessayer
+	Try another name.	Essayez un autre nom.
+	Your text	Votre texte
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	{family} : {size} à télécharger depuis {source}. Votre réponse s’applique à toutes les apps ArtCraft.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	{family} : {size} à télécharger depuis {host}, le serveur de {source}, une source que vous avez ajoutée. Votre réponse s’applique à toutes les apps ArtCraft.
+	Allow font downloads?	Autoriser le téléchargement de polices ?
+	Downloads stay allowed until you turn them off.	Les téléchargements restent autorisés jusqu’à ce que vous les désactiviez.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager télécharge {family} ({size}) depuis {source} et vérifie chaque fichier avant de l’utiliser.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager télécharge {family} ({size}) depuis {host}, le serveur de {source}, une source que vous avez ajoutée, et vérifie chaque fichier avant de l’utiliser.
+	Download from {source}?	Télécharger depuis {source} ?
+	The Craft apps only setting couldn't be applied: {error}	Le réglage « apps Craft uniquement » n’a pas pu être appliqué : {error}
+	Download canceled.	Téléchargement annulé.
+	{family} is installed.	La police {family} est installée.
+	Font store	Magasin de polices
+	Handwriting	Écriture manuscrite
+	Monospace	Chasse fixe
+	There are no font files to remove.	Il n’y a aucun fichier de police à supprimer.
+	Not Now	Pas maintenant
+	Only you can make this change, with your own click or key press. An automation client can't.	Cette modification ne peut être faite que par vous, d’un clic ou d’une touche. Un client d’automatisation ne peut pas la faire.
+	{family} couldn't be removed: {error}	La police {family} n’a pas pu être supprimée : {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Les apps Craft cesseront d’utiliser cette police. Les documents qui l’utilisent afficheront une autre police à la place.
+	Remove {family}?	Supprimer {family} ?
+	{family} is already installed from {installed}. Replace it with the {source} version?	La police {family} est déjà installée depuis {installed}. La remplacer par la version de {source} ?
+	Replace {family}?	Remplacer {family} ?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	La police {family} de {installed} est en cours d’installation. Une fois l’installation terminée, vous pourrez la remplacer par la version de {source}.
+	A font from {installed} is being removed. Try again when that finishes.	Une police de {installed} est en cours de suppression. Réessayez une fois la suppression terminée.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	Une police installée hors du magasin de polices porte déjà le nom de {family} ou de l’un de ses styles, et le magasin de polices ne peut pas la remplacer. Pour installer la version de {source}, supprimez d’abord cette police avec les outils de polices de votre système.
+	{family} can't be installed	Impossible d’installer {family}
+	Sans serif	Sans empattement
+	Serif	Avec empattement
+	The download setting couldn't be saved: {error}	Le réglage de téléchargement n’a pas pu être enregistré : {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	Les polices de {families} n’ont pas pu être mises à jour dans le dossier de polices de votre système. Ouvrez une famille pour savoir pourquoi.
+	Your system's fonts folder couldn't be updated: {error}	Le dossier de polices de votre système n’a pas pu être mis à jour : {error}
 	Fonts in Document	Polices du document
 	Fonts in Document: {count}	Polices du document : {count}
 	Fonts whose licence doesn't allow embedding are not copied.	Les polices dont la licence n’autorise pas l’incorporation ne sont pas copiées.
@@ -1882,7 +2062,7 @@ font-technology	Variable	Variables
 	Horizontal Plane	Plan horizontal
 	Horizontal Scale %	% de mise à l’échelle horizontale
 	Horizontal:	Horizontal :
-	How colours outside the press's gamut are separated.	Comment séparer les couleurs hors de la gamme de la presse.
+	How colors outside the press's gamut are separated.	Comment séparer les couleurs hors de la gamme de la presse.
 	Hue	Teinte
 	Hue/Saturation…	Teinte/saturation…
 	Hyphenate	Césure

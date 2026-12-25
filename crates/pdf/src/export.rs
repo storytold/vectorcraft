@@ -35,14 +35,15 @@ mod entry;
 mod exporter;
 mod images;
 mod links;
+mod long_stroke;
 mod nodes;
 mod paint;
 mod text;
 mod transparency;
 mod writer;
 
-pub use entry::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas};
-pub(crate) use entry::{RgbInCmyk, leaving_out_undecodable};
+pub use entry::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas, writes_hidden_layers};
+pub(crate) use entry::{RgbInCmyk, grouping_masked_pages, leaving_out_undecodable};
 #[cfg(test)]
 use exporter::{MAX_COORD, writable, xf};
 #[cfg(test)]
@@ -70,7 +71,8 @@ pub(crate) struct Exporter<'a> {
     /// ([`SymbolBoxes::with_brush_art`]).
     symbols: SymbolBoxes<'a>,
     warnings: Vec<String>,
-    images: HashMap<String, Option<Image>>,
+    /// The images made so far (`None`: left out), by what they were made from.
+    images: HashMap<images::ImageKey, Option<Image>>,
     /// `Some` while opacity mask art is written: whether an image in it was left out.
     image_left_out: Option<bool>,
     /// While a part a clipping path paints is drawn: the opacity masks its parts share
@@ -82,14 +84,21 @@ pub(crate) struct Exporter<'a> {
     piece_image: Option<images::PieceImage>,
     /// Soft masks for seam checks on distorted images, keyed by the cached image. An opaque mask
     /// has a `None` entry.
-    mask_alphas: HashMap<String, crate::images::WrittenAlpha>,
+    mask_alphas: HashMap<images::ImageKey, crate::images::WrittenAlpha>,
     /// While the pieces of a mesh-warped image are written: the size its pixels are resampled for
     /// ([`Exporter::warp_image_size`]).
     warp_size: Option<images::SharedSize>,
+    /// The placement of the pattern tile (written as an instance or as the cell of a tiling pattern)
+    /// and of the linked file being written, which places the art in it: images are resampled,
+    /// distorted images are cut and strokes are outlined for their size under it.
+    tile_placement: craft_geom::Affine,
     /// Brush definitions resolved as they are used.
     brushes: vectorcraft_brush::BrushLookup,
     /// Separates brush colors after evaluating the stroke, outside opacity masks.
     brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
+    /// Converts the colors of brush art on a composite page printed for In-RIP Separations, outside
+    /// opacity masks. The art overprints as it does on other composite pages.
+    pub(crate) brush_colors: Option<&'a vectorcraft_doc::BrushPlate>,
     /// Source offset removed from the geometry of the current linked file.
     mounted_origin: craft_geom::Vec2,
     /// Whether the group being written is a knockout group (what its neutral children inherit).
@@ -102,6 +111,13 @@ pub(crate) struct Exporter<'a> {
     interpolate: bool,
     /// PDF 1.3 page images must be opaque. Raster edge coverage uses a clipping path.
     pdf13: bool,
+    /// The transparency flattener ran on the document: a long path is not written through a soft mask of
+    /// its parts, which would put transparency back in the file ([`Self::masks_parts`]). While
+    /// [`Writer::page`] draws art, this is false on a page the flattener left some transparency on.
+    pub flattened: bool,
+    /// Whether a long path was drawn through a soft mask of its parts since [`Writer::page`] started
+    /// drawing the art of a page.
+    masked: bool,
     translucent_contour: bool,
     /// Conic gradients may be written as sweep shadings, whose PostScript calculator functions
     /// PDF/A forbids; otherwise they are drawn as images ([`Self::area_paint`]).
@@ -121,10 +137,21 @@ pub(crate) struct Exporter<'a> {
     /// Whether each image looked at for [`Self::clipped_in_parts`] is opaque, by the address of its
     /// bytes, which the kept image holds.
     opaque_images: HashMap<usize, (vectorcraft_doc::ImageBlob, bool)>,
+    /// While [`Self::clipped_in_parts`] draws art for each part of a clipping path: how many more
+    /// objects the clipping paths in that art may draw for their parts.
+    repeats_left: Option<usize>,
     /// How colours are written (the Output settings; print writes them as they are).
     pub out: Arc<ColorOut>,
     /// Colours are converted to the destination (printer's marks aren't).
     convert: bool,
+    /// The file goes to a route that draws it in RGB: spot and Registration colors are written as
+    /// plain colors of the RGB destination, and printer's marks are converted to it too.
+    pub plain_rgb: bool,
+    /// With [`Self::plain_rgb`], pure CMYK black is written as RGB black.
+    pub rich_black: bool,
+    /// Every color is separated into the document's inks before it is converted or tagged, as the
+    /// canvas draws a CMYK document: grays are black ink.
+    pub ink_colors: bool,
     /// RGB colours and images of a CMYK document drawn so far.
     rgb_in_cmyk: RgbInCmyk,
     /// Text as glyph outlines; else the characters' fills are real text in embedded fonts.
@@ -142,6 +169,9 @@ pub(crate) struct Exporter<'a> {
     /// The paper of the page being drawn, in its drawing space: the box of each layer's form
     /// covers it ([`crate::forms::layer_form`]).
     paper: Rect,
+    /// A box around the parts of the document that the copies on the page being drawn show
+    /// ([`writer::Sheet::shown`]). `None`: the page's whole area counts.
+    shown: Option<Rect>,
     /// The size in points of a unit of the page being drawn ([`writer::Sheet::unit`]).
     page_unit: f64,
     /// The height of the page being drawn, in its units.
@@ -166,7 +196,7 @@ pub(crate) struct Exporter<'a> {
     /// Inline graphics being drawn inside inline graphics (text in a symbol shown inline in
     /// text…): deeper ones are left out.
     inline_depth: u32,
-    /// Tiling patterns being drawn inside tiling patterns ([`Self::tiling`]).
+    /// Pattern tiles being drawn inside pattern tiles ([`Self::tile_instances`]).
     pattern_depth: u32,
     /// Keys of the images left out because the writer couldn't decode them
     /// ([`leaving_out_undecodable`]).

@@ -152,8 +152,9 @@ proptest::proptest! {
     #[test]
     fn mutated_demo_never_panics(
         edits in proptest::collection::vec((0usize..4000, proptest::prelude::any::<u8>()), 0..12),
+        macbinary in proptest::prelude::any::<bool>(),
     ) {
-        let mut bytes = synth::demo();
+        let mut bytes = if macbinary { synth::macbinary(b"Drawing", &synth::demo()) } else { synth::demo() };
         let n = bytes.len().max(1);
         for (at, b) in edits {
             if let Some(slot) = bytes.get_mut(at % n) {
@@ -273,8 +274,9 @@ fn count_cubics(items: &[Item]) -> usize {
         .map(|item| match item {
             Item::Group(kids) => count_cubics(kids),
             Item::ClipGroup { clip, children } => path_cubics(clip) + count_cubics(children),
+            Item::Blend { ends, .. } => count_cubics(&ends[..]),
             Item::Path(path) | Item::Compound(path) => path_cubics(path),
-            Item::Text(_) => 0,
+            Item::Text(_) | Item::Image(_) => 0,
         })
         .sum()
 }
@@ -285,7 +287,8 @@ fn count_paths(items: &[Item]) -> usize {
         .map(|item| match item {
             Item::Path(_) => 1,
             Item::Group(kids) | Item::ClipGroup { children: kids, .. } => count_paths(kids),
-            Item::Compound(_) | Item::Text(_) => 0,
+            Item::Blend { ends, .. } => count_paths(&ends[..]),
+            Item::Compound(_) | Item::Text(_) | Item::Image(_) => 0,
         })
         .sum()
 }
@@ -298,6 +301,15 @@ fn supported_versions_open_to_the_same_drawing() {
         assert_eq!(doc.pages, base.pages, "v{version} pages");
         assert_eq!(doc.layers, base.layers, "v{version} layer contents");
         assert!(doc.warnings.is_empty(), "v{version} {:?}", doc.warnings);
+    }
+}
+
+#[test]
+fn a_file_whose_layer_list_is_not_found_opens_with_a_warning() {
+    for version in [9u8, 10] {
+        let doc = read(&synth::without_layer_list(version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        assert!(doc.layers.is_empty(), "v{version}");
+        assert_eq!(doc.warnings, ["no layers were found, so no art was read (1)"], "v{version}");
     }
 }
 
@@ -334,6 +346,69 @@ fn a_wrapped_header_is_visible_before_the_whole_chunk_arrives() {
     assert!(crate::has_header(&wrapped[..13]));
     assert!(is_freehand(&wrapped));
     assert!(read(&wrapped, Limits::default()).is_err(), "a truncated wrapper must still be rejected");
+}
+
+fn chunk_wrapped(drawing: &[u8]) -> Vec<u8> {
+    let mut file = vec![0x1C, 0x08, 0x0A, 0x80, 0x04];
+    file.extend(u32::try_from(drawing.len()).unwrap().to_be_bytes());
+    file.extend(drawing);
+    file
+}
+
+#[test]
+fn a_drawing_in_a_macbinary_file_opens_like_the_drawing_itself() {
+    // Version 8 stores its records raw and later versions compress them.
+    for version in [8, 11] {
+        let drawing = synth::demo_at(version);
+        let bare = read(&drawing, Limits::default()).unwrap();
+        for inner in [chunk_wrapped(&drawing), drawing] {
+            let file = synth::macbinary(b"Drawing", &inner);
+            assert!(is_freehand(&file) && crate::has_header(&file), "v{version}");
+            assert!(has_drawing_structure(&file) && may_be_drawing(&file), "v{version}");
+            let doc = read(&file, Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+            assert_eq!((&doc.pages, &doc.layers, &doc.warnings), (&bare.pages, &bare.layers, &bare.warnings), "v{version}");
+        }
+    }
+}
+
+#[test]
+fn a_macbinary_file_reports_what_is_wrong_with_its_data_fork() {
+    let drawing = synth::demo_at(11);
+    let file = synth::macbinary(b"Drawing", &drawing);
+    let cut = &file[..128 + 40];
+    assert!(is_freehand(cut) && may_be_drawing(cut) && !has_drawing_structure(cut));
+    assert_eq!(message(cut), "the FreeHand file's data block runs past the end of the file");
+    assert_eq!(message(&file[..128]), "the FreeHand file is cut off in the header");
+    assert!(message(&synth::macbinary(b"Drawing", b"AGD2")).starts_with("unsupported FreeHand version 7:"));
+
+    // The drawing is looked for at the start of the data fork only.
+    let mut later = vec![0; 16];
+    later.extend(&drawing);
+    let later = synth::macbinary(b"Drawing", &later);
+    assert!(!is_freehand(&later) && !may_be_drawing(&later));
+    assert_eq!(message(&later), "not a FreeHand file");
+    // Nor does a damaged header lead to it.
+    let mut damaged = file;
+    damaged[2] ^= 1;
+    assert!(!is_freehand(&damaged));
+    assert_eq!(message(&damaged), "not a FreeHand file");
+}
+
+#[test]
+fn a_macbinary_file_named_after_freehand_is_not_a_drawing() {
+    let file = synth::macbinary(b"FreeHand11 notes", b"plain text");
+    assert!(!is_freehand(&file));
+    assert_eq!(message(&file), "not a FreeHand file");
+    assert!(is_freehand(&synth::macbinary(b"Drawing", b"FreeHand11")), "the product text of the data fork still counts");
+
+    // The name does not count either when the rest of the header is invalid.
+    let empty = synth::macbinary(b"FreeHand11 notes", b"");
+    let mut damaged = file;
+    damaged[124] ^= 1;
+    for (case, file) in [("an empty data fork", empty), ("a wrong checksum", damaged)] {
+        assert!(!is_freehand(&file), "{case}");
+        assert_eq!(message(&file), "not a FreeHand file", "{case}");
+    }
 }
 
 #[test]
@@ -453,8 +528,20 @@ fn structural_damage_is_a_short_error() {
     body.extend([0xFF, 0xFF, 0x00, 0x00]);
     assert_eq!(message(&synth::envelope(9, &body, &names)), "a FreeHand record id points past the end of the file");
 
-    let err = read(&synth::demo(), Limits { max_decompressed: 32, ..Limits::default() }).unwrap_err().to_string();
-    assert_eq!(err, "the FreeHand file decompresses past the safety limit");
+    for version in [8, 11] {
+        let err = read(&synth::demo_at(version), Limits { max_decompressed: 32, max_stream: 32, ..Limits::default() }).unwrap_err().to_string();
+        assert_eq!(err, "the FreeHand file decompresses past the safety limit", "v{version}");
+    }
+
+    // A short file cannot ask for the long stream that a large file may have.
+    let bomb = synth::envelope(9, &[0; 200_000], &[0, 0, 0, 0]);
+    assert_eq!(
+        read(&bomb, Limits { max_decompressed: 1_000, ..Limits::default() }).unwrap_err().to_string(),
+        "the FreeHand file decompresses past the safety limit"
+    );
+
+    let err = read(&synth::compound_children(8, 4), Limits { max_entries: 4, ..Limits::default() }).unwrap_err().to_string();
+    assert_eq!(err, "the FreeHand file claims more list entries than can be read");
 
     let err = read(&synth::demo(), Limits { max_input: 8, ..Limits::default() }).unwrap_err().to_string();
     assert_eq!(err, "the FreeHand file is larger than can be read");
@@ -492,7 +579,8 @@ fn has_path(items: &[Item]) -> bool {
     items.iter().any(|item| match item {
         Item::Path(_) => true,
         Item::Group(kids) | Item::ClipGroup { children: kids, .. } => has_path(kids),
-        Item::Compound(_) | Item::Text(_) => false,
+        Item::Blend { ends, .. } => has_path(&ends[..]),
+        Item::Compound(_) | Item::Text(_) | Item::Image(_) => false,
     })
 }
 
@@ -645,7 +733,8 @@ fn text_of(doc: &crate::Document) -> String {
                     }
                 }
                 Item::Group(kids) | Item::ClipGroup { children: kids, .. } => walk(kids, out),
-                Item::Path(_) | Item::Compound(_) => {}
+                Item::Blend { ends, .. } => walk(&ends[..], out),
+                Item::Path(_) | Item::Compound(_) | Item::Image(_) => {}
             }
         }
     }
@@ -653,6 +742,155 @@ fn text_of(doc: &crate::Document) -> String {
         walk(&layer.items, &mut out);
     }
     out
+}
+
+/// The triangle is stored after the letter placement, so it only comes back right when the
+/// reader took the whole placement record.
+#[test]
+fn text_on_a_path_opens_with_the_art_stored_after_it() {
+    for version in 9..=11u8 {
+        let doc = read(&synth::text_on_path("Curved", version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        assert_eq!(text_of(&doc), "Curved", "v{version}");
+        let paths: Vec<_> = doc.layers.iter().flat_map(|layer| &layer.items).filter(|item| matches!(item, Item::Path(_))).collect();
+        let [Item::Path(triangle)] = paths.as_slice() else { panic!("v{version}: {paths:?}") };
+        let start = triangle.subpaths[0].start;
+        assert!(near(start[0], 0.0) && near(start[1], 200.0), "v{version}: {start:?}");
+        assert!(doc.warnings.iter().any(|w| w.starts_with("text on a path was laid out again")), "v{version}: {:?}", doc.warnings);
+        assert!(!doc.warnings.iter().any(|w| w.starts_with("text whose path could not be read")), "v{version}: {:?}", doc.warnings);
+    }
+}
+
+fn only_text(doc: &crate::Document) -> &Text {
+    let mut texts = doc.layers.iter().flat_map(|layer| &layer.items).filter_map(|item| match item {
+        Item::Text(text) => Some(text),
+        _ => None,
+    });
+    let text = texts.next().expect("a text");
+    assert!(texts.next().is_none(), "one text");
+    text
+}
+
+/// The path runs from (20, 50) to (120, 50) up from the bottom of a 200 point page, and the text's
+/// transform moves it by (30, 40).
+#[test]
+fn text_on_a_path_follows_its_path_through_its_own_transform() {
+    for version in 9..=11u8 {
+        let doc = read(&synth::text_on_path("Curved", version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        let text = only_text(&doc);
+        assert!(near(text.x, 50.0) && near(text.y, 110.0), "v{version}: {} {}", text.x, text.y);
+        let line = text.path.as_ref().unwrap_or_else(|| panic!("v{version}: no path"));
+        assert!(!line.closed && line.start == [0.0, 0.0], "v{version}: {line:?}");
+        let [.., end] = line.cubics.last().expect("a segment");
+        assert!(near(end[0], 100.0) && near(end[1], 0.0), "v{version}: {end:?}");
+        assert_eq!(text.axes, [1.0, 0.0, 0.0, 1.0], "v{version}");
+    }
+}
+
+#[test]
+fn text_that_lost_its_path_stays_on_the_page_with_a_warning() {
+    let doc = read(&synth::text_off_its_path("Curved"), Limits::default()).expect("opens");
+    let text = only_text(&doc);
+    assert_eq!(text_of(&doc), "Curved");
+    assert!(text.path.is_none());
+    let page = doc.pages[0];
+    assert!(text.x >= page.x && text.x < page.x + page.width && text.y > page.y && text.y < page.y + page.height, "{} {}", text.x, text.y);
+    let lost = |w: &&String| w.starts_with("text whose path could not be read");
+    assert_eq!(doc.warnings.iter().filter(lost).count(), 1, "{:?}", doc.warnings);
+    assert!(!doc.warnings.iter().any(|w| w.starts_with("text on a path was laid out again")), "{:?}", doc.warnings);
+}
+
+#[test]
+fn text_on_a_path_in_freehand_8_is_refused_by_name() {
+    assert_eq!(message(&synth::text_on_path("Curved", 8)), "the FreeHand file has text on a path, which cannot be read from this FreeHand version");
+}
+
+/// The triangle is stored after the image, so it only comes back right when the reader took the
+/// whole image record.
+#[test]
+fn a_placed_image_keeps_its_file_and_its_place_in_every_version() {
+    let file: Vec<u8> = (0..=99).collect();
+    for version in 8..=11u8 {
+        let doc = read(&synth::placed_image(&file, version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        assert!(doc.warnings.is_empty(), "v{version}: {:?}", doc.warnings);
+        let [Item::Image(image), Item::Group(kids), Item::Path(triangle)] = doc.layers[0].items.as_slice() else {
+            panic!("v{version}: {:?}", doc.layers)
+        };
+        assert_eq!(*image.file, *file, "v{version}: the pieces are joined in the order of the list");
+        let corners = |image: &Image| [image.origin, image.right, image.down];
+        assert_eq!(corners(image), [[50.0, 170.0], [0.0, -40.0], [30.0, 0.0]], "v{version}");
+        let [Item::Image(again)] = kids.as_slice() else { panic!("v{version}: {kids:?}") };
+        assert_eq!(corners(again), [[110.0, 170.0], [0.0, -40.0], [30.0, 0.0]], "v{version}");
+        assert!(std::sync::Arc::ptr_eq(&image.file, &again.file), "v{version}: both share the file");
+        assert_eq!(triangle.subpaths[0].start, [0.0, 200.0], "v{version}");
+    }
+}
+
+/// A data list counts its pieces in 16 bits, so a file of 65,536 pieces of 32 bytes takes longer ones.
+#[test]
+fn a_synthetic_drawing_keeps_a_placed_file_of_more_pieces_than_a_list_can_count() {
+    for size in [32 * 65_535, 32 * 65_535 + 1, 32 * 65_536] {
+        let file: Vec<u8> = (0..=250).cycle().take(size).collect();
+        let doc = read(&synth::placed_image(&file, 8), Limits::default()).unwrap_or_else(|e| panic!("{size}: {e}"));
+        let [Item::Image(image), Item::Group(_), Item::Path(_)] = doc.layers[0].items.as_slice() else {
+            panic!("{size}: {} items, {:?}", doc.layers[0].items.len(), doc.warnings)
+        };
+        assert!(*image.file == file, "{size}: {} bytes came back", image.file.len());
+    }
+}
+
+/// The drawing is the same wherever its records are in the file: with plain ids, with ids past
+/// 0xFF00 and with ids past 0x1FF00.
+#[test]
+fn a_drawing_with_many_records_reads_its_far_ids() {
+    for (filler, version) in [(0, 8), (0, 9), (0, 10), (0, 11), (65_300, 8), (65_300, 9), (65_300, 10), (65_300, 11), (131_000, 9), (131_000, 10)] {
+        let doc = read(&synth::far_ids(filler, version), Limits::default()).unwrap_or_else(|e| panic!("{filler} v{version}: {e}"));
+        assert!(doc.warnings.is_empty(), "{filler} v{version}: {:?}", doc.warnings);
+        let [Item::Compound(path)] = doc.layers[0].items.as_slice() else { panic!("{filler} v{version}: {:?}", doc.layers) };
+        let starts: Vec<_> = path.subpaths.iter().map(|sub| sub.start).collect();
+        assert_eq!(starts, [[10.0, 90.0], [50.0, 50.0]], "{filler} v{version}: the nested compound path keeps its square");
+        let Fill::Solid(color) = path.fill else { panic!("{filler} v{version}: {:?}", path.fill) };
+        assert_eq!([color.r, color.g, color.b], [1.0, 0.0, 0.0], "{filler} v{version}");
+    }
+}
+
+/// The triangle is stored after the blend, so it only comes back right when the reader took the
+/// whole blend record.
+#[test]
+fn a_blend_of_groups_opens_with_the_art_stored_after_it() {
+    for version in 8..=11u8 {
+        let doc = read(&synth::blend_of_groups(version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        let start = |item: &Item| match item {
+            Item::Path(path) => path.subpaths[0].start,
+            other => panic!("v{version}: {other:?}"),
+        };
+        let [Item::Blend { ends, steps: 3 }, triangle] = doc.layers[0].items.as_slice() else { panic!("v{version}: {:?}", doc.layers) };
+        let [Item::Group(first), Item::Group(second)] = &**ends else { panic!("v{version}: {ends:?}") };
+        let starts = |items: &[Item]| items.iter().map(start).collect::<Vec<_>>();
+        assert_eq!(starts(first), [[10.0, 80.0], [10.0, 60.0]], "v{version}");
+        assert_eq!(starts(second), [[100.0, 80.0], [100.0, 60.0]], "v{version}");
+        assert_eq!(start(triangle), [0.0, 100.0], "v{version}");
+        assert!(doc.warnings.is_empty(), "v{version}: {:?}", doc.warnings);
+    }
+}
+
+/// Path nodes have a limit of their own. A drawing can hold more of them than the reader may
+/// visit objects.
+#[test]
+fn path_nodes_do_not_spend_the_object_budget() {
+    let bytes = synth::many_paths(4, 32);
+    let limits = Limits { max_nodes: 128, max_items: 64, ..Limits::default() };
+    let doc = read(&bytes, limits).expect("128 nodes in four paths");
+    assert_eq!(count_cubics(&doc.layers[0].items), 128);
+    let err = read(&bytes, Limits { max_nodes: 127, ..limits }).expect_err("one node past the limit");
+    assert_eq!(err.to_string(), "the FreeHand file claims more path nodes than can be read");
+}
+
+#[test]
+fn a_compound_path_that_names_itself_keeps_its_own_paths() {
+    let doc = read(&synth::cyclic_compound(), Limits::default()).expect("a drawing");
+    let [Item::Compound(path)] = doc.layers[0].items.as_slice() else { panic!("{:?}", doc.layers) };
+    assert_eq!(path.subpaths.len(), 1);
+    assert!(doc.warnings.iter().any(|w| w.contains("cyclic")), "{:?}", doc.warnings);
 }
 
 /// FreeHand 8 stores the record stream raw. Its length is the data block after the 12-byte header.
@@ -665,7 +903,9 @@ fn raw_stream_len(bytes: &[u8]) -> usize {
 #[test]
 fn fuzz_seeds_have_complete_drawing_containers() {
     let seeds = synth::fuzz_seeds();
-    assert_eq!(seeds.len(), 11);
+    for version in 8..=11 {
+        assert!(seeds.iter().any(|(name, _)| *name == format!("demo-v{version}.fh")), "version {version}");
+    }
     for (name, bytes) in seeds {
         assert!(has_drawing_structure(&bytes), "{name}");
     }

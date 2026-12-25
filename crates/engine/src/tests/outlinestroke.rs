@@ -227,7 +227,7 @@ fn outlined_art_keeps_the_hidden_locked_and_knockout_shape_states() {
     assert_eq!(ch.len(), 2);
     let (sq, ln) = (&ch[0], &ch[1]);
     assert!(!sq.visible && !sq.locked, "the square's art stays hidden: {sq:?}");
-    assert_eq!(sq.children().map(|c| c.len()), Some(2), "a fill copy and the outline");
+    assert_eq!(sq.children().unwrap().len(), 2, "a fill copy and the outline");
     assert!(sq.children().unwrap().iter().all(|c| c.visible && !c.locked), "showing it shows all of it: {sq:?}");
     assert!(ln.visible && ln.locked && ln.knockout_shape, "the line's outline stays locked: {ln:?}");
 }
@@ -685,16 +685,58 @@ fn expand_appearance_skips_hidden_members_of_an_envelope_in_a_blurred_group() {
     assert!(matches!(s.doc().unwrap().doc.node(NodeId(group)).unwrap().kind, NodeKind::Image(_)));
 }
 
+/// Expanding a Transform effect on an envelope with Distort Appearance reports a stroke in it that
+/// cannot be outlined, and leaves the envelope as it was; a hidden one does not stop it and stays a
+/// stroke.
+#[test]
+fn expand_appearance_checks_the_visible_strokes_of_an_envelope_with_a_transform_effect() {
+    let (mut s, envelope) = envelope_with_hidden_complex_stroke();
+    s.execute("effect.apply", &json!({"ids": [envelope], "effect": "distort.transform", "item": null, "params": {"moveH": 10}})).unwrap();
+    s.execute("effect.expandAppearance", &json!({"ids": [envelope]})).unwrap();
+    let mut hidden_strokes = 0;
+    s.doc().unwrap().doc.node(NodeId(envelope)).unwrap().walk(&mut |n| {
+        hidden_strokes += usize::from(!n.visible && n.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(_))));
+    });
+    assert_eq!(hidden_strokes, 1, "the hidden stroke stays a stroke");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.edit("Show the complex path", |d, _| {
+        fn show(n: &mut Node) {
+            n.visible = true;
+            n.children_mut().into_iter().flatten().for_each(|c| show(Arc::make_mut(c)));
+        }
+        show(d.node_mut(NodeId(envelope)).unwrap());
+        Ok(())
+    })
+    .unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    let error = s.execute("effect.expandAppearance", &json!({"ids": [envelope]})).unwrap_err();
+    assert_eq!(error.to_string(), "Expand Appearance: the stroke is too complex to outline");
+    assert_eq!(s.doc().unwrap().doc, doc);
+
+    // In a hidden group the envelope does not draw, though it is visible itself.
+    s.execute("select.set", &json!({"ids": [envelope]})).unwrap();
+    let hidden = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("effect.apply", &json!({"ids": [group], "effect": "distort.transform", "item": null, "params": {"moveH": 10}})).unwrap();
+    s.edit("Hide the inner group", |d, _| {
+        d.node_mut(NodeId(hidden)).unwrap().visible = false;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("effect.expandAppearance", &json!({"ids": [group]})).unwrap();
+}
+
 #[test]
 fn expand_appearance_refuses_incomplete_pattern_renders() {
     for (effect, params) in [("blur.gaussian", json!({"radius": 3})), ("addon.color.halftone", json!({"frequency": 6, "clip": false}))] {
         let mut s = session();
         let id = NodeId(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 72, "height": 72})).unwrap()["id"].as_u64().unwrap());
-        s.edit("Create four nested pattern tiles", |d, _| {
+        s.edit("Create five nested pattern tiles", |d, _| {
             let pattern = |depth| Paint::Pattern { pattern: format!("Tile {depth}"), xf: craft_geom::Affine::IDENTITY };
             let tile = Rect::new(0.0, 0.0, 12.0, 12.0);
-            for depth in (1..=4).rev() {
-                let paint = if depth == 4 { Paint::solid(Color::BLACK) } else { pattern(depth + 1) };
+            for depth in (1..=5).rev() {
+                let paint = if depth == 5 { Paint::solid(Color::BLACK) } else { pattern(depth + 1) };
                 let member = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(tile), Appearance::basic(paint, Paint::None, 0.0));
                 d.patterns.push(PatternDef::new(&format!("Tile {depth}"), vec![Arc::new(member)]));
             }
@@ -1039,6 +1081,36 @@ fn flatten_transparency_checks_failed_strokes_inside_their_clip() {
     assert_eq!(error.to_string(), crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
 }
 
+/// The command leaves out a failed stroke that the clipping path around it hides, in a group it
+/// flattens and in an opaque one it keeps with its strokes outlined.
+#[test]
+fn flatten_transparency_ignores_an_outline_failure_that_a_clipping_path_hides() {
+    for (opacity, strokes_to_outlines) in [(100, true), (50, false)] {
+        for hidden in [true, false] {
+            let (mut s, stroke) = filled_path_with_complex_stroke();
+            let rectangle = translucent_rectangle(&mut s);
+            s.execute("transparency.set", &json!({"ids": [rectangle], "opacity": 100})).unwrap();
+            let clip = s.execute("shape.rectangle", &json!({"x": 90, "y": 90, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
+            if !hidden {
+                s.execute("object.move", &json!({"ids": [clip], "dx": -110, "dy": -110})).unwrap();
+            }
+            s.execute("select.set", &json!({"ids": [stroke.0, rectangle, clip]})).unwrap();
+            let group = s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+            s.execute("transparency.set", &json!({"ids": [group], "opacity": opacity})).unwrap();
+            let apart = translucent_rectangle(&mut s);
+            s.execute("object.move", &json!({"ids": [apart], "dx": 100, "dy": 100})).unwrap();
+            let params = json!({"ids": [group, apart], "strokesToOutlines": strokes_to_outlines});
+
+            if hidden {
+                let out = s.execute("object.flattenTransparency", &params).unwrap();
+                assert!(out["vector"].as_u64().unwrap() > 0, "group opacity {opacity}");
+            } else {
+                assert_flatten_reports_outline_failure(&mut s, params);
+            }
+        }
+    }
+}
+
 #[test]
 fn eps_keeps_a_fully_clipped_failed_stroke_outside_the_layer_blur() {
     let (mut s, stroke) = filled_path_with_complex_stroke();
@@ -1198,6 +1270,41 @@ fn flatten_transparency_reports_an_outline_failure_when_converting_disjoint_opaq
     let rect = translucent_rectangle(&mut s);
 
     assert_flatten_reports_outline_failure(&mut s, json!({"ids": [id.0, rect], "strokesToOutlines": true}));
+}
+
+/// The Flattener Preview gives the error of Flatten Transparency for opaque art it keeps, and only
+/// when the options outline that art where it shows.
+#[test]
+fn flattener_preview_reports_the_outline_failure_of_kept_art() {
+    let (mut s, id) = filled_path_with_complex_stroke();
+    let rect = translucent_rectangle(&mut s);
+    let ids = [id.0, rect];
+    assert_flatten_reports_outline_failure(&mut s, json!({"ids": ids, "strokesToOutlines": true}));
+    let before = s.doc().unwrap().doc.clone();
+
+    // Those objects, and the whole document.
+    for params in [json!({"ids": ids, "strokesToOutlines": true}), json!({"strokesToOutlines": true})] {
+        let error = s.execute("flattener.preview", &params).unwrap_err();
+        assert_eq!(error.to_string(), crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
+    }
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    // One object by `id` leaves the others out.
+    let one = s.execute("flattener.preview", &json!({"id": rect, "strokesToOutlines": true})).unwrap();
+    assert_eq!(one["counts"]["allAffected"], 1);
+
+    let kept = s.execute("flattener.preview", &json!({"ids": ids, "strokesToOutlines": false})).unwrap();
+    assert_eq!((&kept["counts"]["allAffected"], &kept["counts"]["outlinedStrokes"]), (&json!(1), &json!(0)));
+
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.edit("Hide the complex stroke", |d, _| {
+        d.node_mut(id).unwrap().visible = false;
+        Ok(())
+    })
+    .unwrap();
+    let hidden = s.execute("flattener.preview", &json!({"ids": [group, rect], "strokesToOutlines": true})).unwrap();
+    assert_eq!(hidden["counts"]["outlinedStrokes"], 0);
 }
 
 #[test]

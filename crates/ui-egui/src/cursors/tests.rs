@@ -162,6 +162,13 @@ fn a_tools_move_resize_grab_and_not_allowed_cursors_are_drawn_like_its_own() {
     assert!(matches!(tool_cursor(Cursor::Busy), cb::Cursor::System(_)), "the wait pointer stays the system's");
 }
 
+/// The Hand cursor is an open hand and the grabbing one a closed hand, with no button held.
+#[test]
+fn the_grabbing_hand_is_closed() {
+    let (open, closed) = (app_image(Cursor::Hand, 2.0, false), app_image(Cursor::HandGrab, 2.0, false));
+    assert_ne!(open.rgba, closed.rgba);
+}
+
 /// The Selection and Direct Selection arrows, the Hand, the drawing crosshair and a tool cursor draw in black and
 /// white only, in the Modern and Classic color schemes and in light and dark interfaces: no pixel takes the accent or
 /// another hue over the artwork.
@@ -303,6 +310,40 @@ fn tools_are_told_apart_by_their_pointer() {
     for (i, tool) in tools.iter().enumerate() {
         assert!(tool.rgba != crosshair.rgba, "tool {i} is the plain crosshair");
         assert!(tools[..i].iter().all(|other| other.rgba != tool.rgba), "tool {i} looks like one before it");
+    }
+}
+
+/// The line, arc, spiral and grid tools keep the plain crosshair where it is, in one image with their mark: every pixel
+/// of the crosshair is the same at 100% and 200% display scale, its middle stays clear, and the mark is drawn below and
+/// right of the arms, different for each tool.
+#[test]
+fn the_line_tools_add_their_mark_to_the_same_crosshair() {
+    let window = |c: Cursor, scale: f32| {
+        let b = app_image(c, scale, false);
+        drawn_pixels(&egui::CustomCursorImage { rgba: b.rgba.clone(), size: b.size, hotspot: b.hotspot })
+    };
+    for scale in [1.0, 2.0] {
+        let crosshair = window(Cursor::Crosshair, scale);
+        let reach = crosshair.iter().map(|(x, y, _)| (*x).max(*y)).max().unwrap_or_default();
+        let mut marks: Vec<Vec<(isize, isize, [u8; 4])>> = Vec::new();
+        for c in [Cursor::LineSegment, Cursor::Arc, Cursor::ThreePointArc, Cursor::Spiral, Cursor::RectangularGrid, Cursor::PolarGrid] {
+            let (mark, arms): (Vec<_>, Vec<_>) = window(c, scale).into_iter().partition(|pixel| !crosshair.contains(pixel));
+            assert_eq!(arms, crosshair, "{c:?} at {scale}: the crosshair's own pixels");
+            assert!(mark.iter().any(|(_, _, px)| px[3] >= 200 && px[..3].iter().all(|v| *v < 128)), "{c:?} at {scale}: the mark has ink");
+            assert!(mark.iter().all(|(x, y, _)| *x > 0 && *y > 0), "{c:?} at {scale}: the mark is below and right of the middle");
+            assert!(mark.iter().any(|(x, y, _)| *x > reach && *y > reach), "{c:?} at {scale}: the mark reaches past the arms");
+            if matches!(c, Cursor::RectangularGrid | Cursor::PolarGrid) {
+                // White between two dark pixels of one row: the grid's cells are not filled with ink.
+                let dark = |(_, _, px): &(isize, isize, [u8; 4])| px[..3].iter().all(|v| *v < 128);
+                let cell = mark.iter().any(|(x, y, px)| {
+                    let row = || mark.iter().filter(|p| p.1 == *y && dark(p));
+                    px.iter().all(|v| *v > 200) && row().any(|p| p.0 < *x) && row().any(|p| p.0 > *x)
+                });
+                assert!(cell, "{c:?} at {scale}: the grid's cells are white");
+            }
+            assert!(!marks.contains(&mark), "{c:?} at {scale} looks like one before it");
+            marks.push(mark);
+        }
     }
 }
 
