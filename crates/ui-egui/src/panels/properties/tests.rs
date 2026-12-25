@@ -2593,6 +2593,35 @@ fn the_flip_buttons_mirror_about_the_reference_point() {
     }
 }
 
+/// While the bounding box is turned, the flip buttons mirror the selection along the page's axes about
+/// the reference point of the box square to the page, which X and Y show, and the bounding box flips
+/// with it. The Transform panel's flips mirror along the bounding box, which keeps its angle.
+#[test]
+fn the_flip_buttons_follow_the_page_while_the_box_is_turned() {
+    let turned = || reference_setup(&[("object.rotate", json!({"angle": 30}))]);
+    let before = turned().selection_page_box().unwrap();
+    let (at, c) = (before.reference_point(0), before.center());
+    for (button, want) in [
+        ("Flip Along Horizontal Axis", craft_geom::Point::new(2.0 * at.x - c.x, c.y)),
+        ("Flip Along Vertical Axis", craft_geom::Point::new(c.x, 2.0 * at.y - c.y)),
+    ] {
+        let mut panel = Panel::new(turned(), transform_section);
+        panel.click(button);
+        let b = panel.app().selection_box().unwrap();
+        assert!(near(b.center(), want) && (b.angle + 30.0).abs() < 1e-6, "{button}: {b:?}, want the center at {want:?}");
+    }
+    for flip in ["ui.transform.flipHorizontal", "ui.transform.flipVertical"] {
+        let mut app = turned();
+        for params in [json!({}), json!({"basis": null})] {
+            let was = app.selection_box().unwrap().center();
+            app.run(flip, params).unwrap();
+            let b = app.selection_box().unwrap();
+            assert!(!near(b.center(), was) && (b.angle - 30.0).abs() < 1e-6, "{flip}: {b:?}");
+        }
+        assert!(app.run(flip, json!({"basis": "turned"})).is_err(), "{flip} with an unknown basis");
+    }
+}
+
 /// With Use Registration Point for Symbol on, one symbol instance turns about its symbol's
 /// registration point (here the bottom-right one) whatever the locator shows: the locator
 /// follows the registration point.

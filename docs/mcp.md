@@ -15354,17 +15354,22 @@ The native file saves the scale with the instance
 
 ## Scale and Reflect on a turned bounding box
 
-`object.scale` and `object.reflect` with a named axis act along the selection's bounding box: after a rotation, `sx`
-stretches along the box's own width and `sy` along its height, and `"vertical"` and `"horizontal"` are the box's own
-axes, until Object › Transform › Reset Bounding Box squares the box to the page. Both take `basis?: "box"|"page"`:
-`"box"` is the default, and `"page"` acts along the page's axes. Any other `basis` is an error, and nothing changes.
-`origin` is still a page point, and a numeric `axis` is still a line on the page at that angle. Selections whose
-objects stand at different angles, and anchors selected with Direct Selection, use the page's axes; with `copy` or
-with `objects: false`, the whole objects or their pattern tiles transform, along the box. The journal entry
-records the `basis` used, so a recorded action replays in the same frame; a saved step without `basis` (an action or
-journal entry recorded before it) plays along the page's axes, as it did when it was recorded. `object.transformAgain` repeats the transform's page matrix, also after Reset Bounding Box. The Scale
-and Reflect dialogs, the Transform and Properties panels' flips, the Scale tool and the Reflect tool's default axis
-and Shift steps follow the box the same way; a Reflect axis drawn with the tool is the line drawn on the page.
+`object.scale` and `object.reflect` with a named axis act along the page's axes, also while the selection's bounding box
+is turned after a rotation: `sx` stretches horizontally and `sy` vertically on the page, and a reflection flips the
+turned box with the object. Both take `basis?: "page"|"box"`. `"page"` is the default. With `"box"`, `sx` stretches along
+the box's own width and `sy` along its height, and `"vertical"` and `"horizontal"` are the box's own axes, until
+Object › Transform › Reset Bounding Box squares the box to the page. Any other `basis` is an error, and nothing changes.
+`origin` is a page point and a numeric `axis` is a line on the page at that angle, with either `basis`. Without `origin`,
+`"page"` acts about the center of the selection's bounds square to the page, which X, Y, W and H measure, so a flip
+leaves those bounds in place, and `"box"` acts about the center of the turned box. With `"box"`,
+selections whose objects stand at different angles, and anchors selected with Direct Selection, use the page's axes; with
+`copy` or with `objects: false`, the whole objects or their pattern tiles transform, along the box. The journal entry
+records the `basis` used, so a recorded action replays in the same frame; a saved step without `basis` plays along the
+page's axes. `object.transformAgain` repeats the transform's page matrix, also after Reset Bounding Box. The Scale and
+Reflect dialogs, the Properties panel's flips and the `transform` tool act along the page's axes. The Properties panel's
+flips and the Transform panel's Scale by Percentage use the reference point of the bounds square to the page. The
+Transform panel's flips, the Scale tool and the Reflect tool's default axis and Shift steps follow the box; a Reflect axis drawn with the
+tool is the line drawn on the page.
 
 A Shear tool drag also acts along the box: it slides the art along the box's width or its height, whichever is nearer
 the direction of the drag. Selections whose objects stand at different angles, and anchors selected with Direct
@@ -15428,7 +15433,7 @@ snapped point is within 3 screen pixels of the first point's snapped point does 
 
 ```json
 {"name":"run_command","arguments":{"command":"object.scale","params":{"sx":200,"sy":100}}}
-{"name":"run_command","arguments":{"command":"object.reflect","params":{"axis":"vertical","basis":"page"}}}
+{"name":"run_command","arguments":{"command":"object.reflect","params":{"axis":"vertical","basis":"box"}}}
 ```
 
 ## Shear along an angled axis

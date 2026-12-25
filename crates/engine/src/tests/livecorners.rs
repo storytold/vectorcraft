@@ -1153,7 +1153,7 @@ fn shape_edits_take_a_linked_mask_and_placed_gradient_along() {
             // Scaled unevenly and turned first, so Make Sides Equal has a shear and an uneven scale to drop.
             s.execute("object.scale", &json!({"ids": [polygon.0], "sx": 200, "sy": 100})).unwrap();
             s.execute("object.rotate", &json!({"ids": [polygon.0], "angle": 30})).unwrap();
-            s.execute("object.scale", &json!({"ids": [polygon.0], "sx": 100, "sy": 150})).unwrap();
+            s.execute("object.scale", &json!({"ids": [polygon.0], "sx": 100, "sy": 150, "basis": "box"})).unwrap();
         }
         let angle = s.doc().unwrap().doc.node(id).unwrap().bbox_angle;
         let (was, _) = local(&s, id);

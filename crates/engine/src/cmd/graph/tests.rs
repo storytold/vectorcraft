@@ -8910,7 +8910,7 @@ fn a_rotated_graph_keeps_its_rotation_when_drawn_again() {
     same(&moved, &columns(&s, id), "after a move");
     // A scale along the graph's own axes scales its plot along them (the scaled labels may take another share of it).
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
-    s.execute("object.scale", &json!({"sx": 150, "sy": 100})).unwrap();
+    s.execute("object.scale", &json!({"sx": 150, "sy": 100, "basis": "box"})).unwrap();
     s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
     let scaled = spec(&s, id).rect;
     assert!((scaled.width() - 1.5 * rect.width()).abs() < 1e-6 && (scaled.height() - rect.height()).abs() < 1e-6, "{rect:?} became {scaled:?}");

@@ -92,11 +92,11 @@ fn the_built_in_delete_unused_is_one_undo_step() {
     assert_eq!(undo_steps(&app), before + 1, "nothing unused is left");
 }
 
-/// The built-in Reflect Horizontal reflects a rotated object across its bounding box's own axis,
-/// as the Reflect dialog does, so the box keeps its angle; a saved step without a basis, recorded
-/// before Reflect followed the box, still reflects across the page's axis.
+/// The built-in Reflect Horizontal reflects a rotated object across the page's axis, as the Reflect
+/// dialog does, so its box turns the other way, and so does a saved step without a basis. A saved step
+/// that names the box still reflects across the box's own axis, and the box keeps its angle.
 #[test]
-fn the_built_in_reflect_follows_the_turned_box() {
+fn the_built_in_reflect_follows_the_page() {
     let mut app = new_app();
     app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
     let id =
@@ -107,11 +107,14 @@ fn the_built_in_reflect_follows_the_turned_box() {
     let reflect = default_sets().actions.iter().position(|a| a.name == "Reflect Horizontal").unwrap();
     app.ui.actions = default_list();
     play(&mut app, 0, reflect).unwrap();
-    assert!((angle(&app) - 30.0).abs() < 1e-6, "{}", angle(&app));
-    app.ui.actions = ActionList::new();
-    push_set(&mut app, "Old", vec![action("Reflect", &[("object.reflect", json!({"axis": "vertical"}))])]);
-    play(&mut app, 0, 0).unwrap();
     assert!((angle(&app) + 30.0).abs() < 1e-6, "{}", angle(&app));
+    let step = |params: Value| action("Reflect", &[("object.reflect", params)]);
+    app.ui.actions = ActionList::new();
+    push_set(&mut app, "Old", vec![step(json!({"axis": "vertical", "basis": "box"})), step(json!({"axis": "vertical"}))]);
+    play(&mut app, 0, 0).unwrap();
+    assert!((angle(&app) + 30.0).abs() < 1e-6, "along the box: {}", angle(&app));
+    play(&mut app, 0, 1).unwrap();
+    assert!((angle(&app) - 30.0).abs() < 1e-6, "without a basis: {}", angle(&app));
 }
 
 /// A set file saved by an older version, whose step gives an optional switch as null, still plays:

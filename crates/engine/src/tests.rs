@@ -1556,7 +1556,7 @@ fn a_transform_that_moves_nothing_records_no_undo_step() {
             recorded["guideLines"] = json!(true);
         }
         if id == "object.scale" {
-            recorded["basis"] = json!("box");
+            recorded["basis"] = json!("page");
         }
         if id == "object.rotate" {
             recorded["pivot"] = json!("shape");

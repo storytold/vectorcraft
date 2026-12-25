@@ -1494,6 +1494,24 @@ fn percentage_scaling_uses_the_reference_point_before_the_replaced_preview() {
     assert_eq!(scaled.width(), 1.5 * original.width());
 }
 
+/// Scale by Percentage of a turned selection scales along the page's axes about the reference point of
+/// the box square to the page, which X and Y show.
+#[test]
+fn percentage_scaling_of_a_turned_selection_keeps_the_page_reference_point() {
+    let mut app = new_app();
+    app.adopt_context(&crate::testing::ui_context());
+    app.run("shape.rectangle", json!({"x": 20, "y": 30, "width": 100, "height": 50})).unwrap();
+    app.run("object.rotate", json!({"angle": 30})).unwrap();
+    app.ui.transform_panel.reference_point = 0;
+    let before = app.selection_page_box().unwrap().rect;
+    app.run(SCALE_PERCENTAGE, json!({})).unwrap();
+    set_dialog_field(&mut app, "sx", json!(200));
+    confirm_dialog(&mut app);
+    let after = app.selection_page_box().unwrap().rect;
+    assert!((after.x0 - before.x0).abs() < 1e-6 && (after.y0 - before.y0).abs() < 1e-6, "{before:?} became {after:?}");
+    assert!((after.width() - 2.0 * before.width()).abs() < 1e-6, "{before:?} became {after:?}");
+}
+
 /// The icon that draws the mirror line flip command `cmd` used on the page for the selected path:
 /// `flip-vertical-2` when it mirrored the path left to right, `flip-horizontal-2` top to bottom. The
 /// flip is undone afterwards.
@@ -1531,10 +1549,9 @@ fn turned_triangle(angle: f64) -> (VectorcraftApp, [IconId; 2]) {
     (app, icons)
 }
 
-/// #11207: the flips mirror along the selection's turned box, so each flip button shows the icon of
-/// the mirror it makes on the page, upright, a half turn and a quarter turn either way. A box turned
-/// in between shows the icons of the nearer of those. The Properties panel's flip buttons read the
-/// same [`flip_icons`].
+/// #11207: the panel's flips mirror along the selection's turned box, so each flip button shows the
+/// icon of the mirror it makes on the page, upright, a half turn and a quarter turn either way. A box
+/// turned in between shows the icons of the nearer of those.
 #[test]
 fn flip_icons_show_the_mirror_on_the_page() {
     for angle in [0.0, -90.0, 90.0, 180.0] {

@@ -1372,7 +1372,7 @@ fn an_anchor_edit_makes_it_a_plain_path_and_transforms_keep_it_editable() {
     assert_eq!((path(&s, id).anchor_count(), steps(&s)), (12, n + 1));
     assert!((shape_of(&s, id).unwrap().rotation + 30.0).abs() < 1e-6, "the turn stays");
     // Stretched along its turned bounding box: still the shape, wider along its own axis.
-    s.execute("object.scale", &json!({"sx": 150, "sy": 100, "origin": [220, 140]})).unwrap();
+    s.execute("object.scale", &json!({"sx": 150, "sy": 100, "origin": [220, 140], "basis": "box"})).unwrap();
     let r = shape_of(&s, id).unwrap();
     assert!((r.width - 300.0).abs() < 1e-6 && (r.height - 200.0).abs() < 1e-6 && (r.rotation + 30.0).abs() < 1e-6, "{r:?}");
     s.execute("edit.undo", &json!({})).unwrap();

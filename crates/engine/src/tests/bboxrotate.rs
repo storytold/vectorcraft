@@ -2287,10 +2287,11 @@ fn page_flips_keep_an_upright_box_upright() {
     s.execute("object.reflect", &json!({"axis": "horizontal"})).unwrap();
     assert_eq!(angle(&s, a), 0.0);
     s.execute("object.rotate", &json!({"angle": 30})).unwrap();
-    // A named axis is the turned box's own: the box keeps its angle.
-    s.execute("object.reflect", &json!({"axis": "vertical"})).unwrap();
+    // Along the box's own axis the box keeps its angle; along the page's axis it flips with the object
+    // (-30° stands as 150° does).
+    s.execute("object.reflect", &json!({"axis": "vertical", "basis": "box"})).unwrap();
     assert!(near(angle(&s, a), 30.0));
-    s.execute("object.reflect", &json!({"axis": "vertical", "basis": "page"})).unwrap();
+    s.execute("object.reflect", &json!({"axis": "vertical"})).unwrap();
     assert!(near(angle(&s, a), -30.0));
 }
 
@@ -2298,9 +2299,8 @@ fn same_matrix(a: Affine, b: Affine) -> bool {
     a.as_coeffs().iter().zip(b.as_coeffs()).all(|(x, y)| near(*x, y))
 }
 
-/// After a rotation, Scale and a named Reflect act along the turned bounding box until Reset
-/// Bounding Box; `basis: "page"` keeps the page's axes, and Transform Again repeats the matrix the
-/// transform applied on the page.
+/// After a rotation, Scale and a named Reflect with `basis: "box"` act along the turned bounding box
+/// until Reset Bounding Box, and Transform Again repeats the matrix the transform applied on the page.
 #[test]
 fn scale_and_reflect_follow_the_turned_box() {
     let mut s = session();
@@ -2308,7 +2308,7 @@ fn scale_and_reflect_follow_the_turned_box() {
     let page = |s: &Session, ids: &[NodeId]| s.doc().unwrap().doc.bounds_of(ids, false).unwrap();
     let c = Point::new(200.0, 200.0);
     let frame = OrientedBox { angle: 45.0, rect: Rect::ZERO };
-    s.execute("object.scale", &json!({"sx": 200, "sy": 100})).unwrap();
+    s.execute("object.scale", &json!({"sx": 200, "sy": 100, "basis": "box"})).unwrap();
     let b = selection_box(&s);
     assert!(near(b.angle, 45.0) && near(angle(&s, a), 45.0), "{b:?}");
     assert!(near(b.rect.width(), 200.0) && near(b.rect.height(), 50.0), "{b:?}");
@@ -2323,13 +2323,13 @@ fn scale_and_reflect_follow_the_turned_box() {
     // Reflected across the box's vertical axis through its left side: the box keeps its angle and
     // size, and its centre moves a width to the left along the box.
     let left = b.reference_point(3);
-    s.execute("object.reflect", &json!({"axis": "vertical", "origin": [left.x, left.y]})).unwrap();
+    s.execute("object.reflect", &json!({"axis": "vertical", "origin": [left.x, left.y], "basis": "box"})).unwrap();
     let r = selection_box(&s);
     let moved = c + (frame.to_doc() * Point::new(-200.0, 0.0)).to_vec2();
     assert!(near(r.angle, 45.0) && near(r.rect.width(), 200.0) && near(r.rect.height(), 50.0), "{r:?}");
     assert!(r.center().distance(moved) < 1e-6, "{r:?}");
     // Across its horizontal axis through its centre: the box stays where it is.
-    s.execute("object.reflect", &json!({"axis": "horizontal"})).unwrap();
+    s.execute("object.reflect", &json!({"axis": "horizontal", "basis": "box"})).unwrap();
     assert!(selection_box(&s).center().distance(moved) < 1e-6 && near(angle(&s, a), 45.0));
 
     // Unknown bases are errors and change nothing.
@@ -2343,7 +2343,7 @@ fn scale_and_reflect_follow_the_turned_box() {
     s.execute("object.scale", &json!({"sx": 50, "sy": 100, "basis": "page"})).unwrap();
     assert!(!near(angle(&s, a), 45.0));
     // Transform Again repeats the page matrix after Reset Bounding Box too.
-    s.execute("object.scale", &json!({"sx": 200, "sy": 100})).unwrap();
+    s.execute("object.scale", &json!({"sx": 200, "sy": 100, "basis": "box"})).unwrap();
     let Some(LastTransform::Matrix(m, _)) = s.doc().unwrap().last_transform.clone() else { panic!("no transform to repeat") };
     s.execute("object.resetBoundingBox", &json!({})).unwrap();
     let before = s.doc().unwrap().doc.node(a).unwrap().clone();
@@ -2354,12 +2354,11 @@ fn scale_and_reflect_follow_the_turned_box() {
     assert!([got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].iter().all(|d| d.abs() < 1e-6), "{got:?} {want:?}");
 }
 
-/// A saved step without `basis` was recorded before Scale and Reflect followed the turned box, so a
-/// replay of it acts along the page's axes, as it did then, and its new journal entry says so. A
-/// step recorded now names its basis and replays along the box. A call without `basis` that is not
-/// a replay acts along the box.
+/// Without `basis`, Scale and a named Reflect of a turned object act along the page's axes, run or
+/// replayed, and the journal entry says so. A saved step that names the box still replays along the
+/// turned box.
 #[test]
-fn saved_steps_without_a_basis_replay_on_the_page() {
+fn scale_and_reflect_follow_the_page_unless_a_step_names_the_box() {
     // The turned rectangle after `run` runs on it: its page bounds and its box's angle.
     let after = |run: &dyn Fn(&mut Session)| {
         let mut s = session();
@@ -2369,32 +2368,73 @@ fn saved_steps_without_a_basis_replay_on_the_page() {
         (st, s.journal.last().unwrap().clone())
     };
     let same = |(r, a): (Rect, f64), (q, b): (Rect, f64)| [r.x0 - q.x0, r.y0 - q.y0, r.x1 - q.x1, r.y1 - q.y1, a - b].iter().all(|d| d.abs() < 1e-6);
-    for (id, p) in [("object.scale", json!({"sx": 200, "sy": 100})), ("object.reflect", json!({"axis": "vertical"}))] {
-        let mut on_page = p.clone();
-        on_page["basis"] = json!("page");
-        let (page, _) = after(&|s| {
-            s.execute(id, &on_page).unwrap();
-        });
-        let (old, (_, noted)) = after(&|s| {
-            s.replay(id, &p).unwrap();
-        });
-        assert!(same(old, page), "{id}: {old:?} {page:?}");
-        assert_eq!(noted["basis"], "page", "{id}");
-
-        let (boxed, (recorded_id, recorded)) = after(&|s| {
+    // The 100 × 50 pt rectangle turned by 45° about (200, 200) is 75√2 pt wide and tall on the page.
+    let half = 37.5 * 2f64.sqrt();
+    let page_box = |w: f64| Rect::new(200.0 - w, 200.0 - half, 200.0 + w, 200.0 + half);
+    for (id, p, want) in [
+        // Twice as wide on the page, the box's x axis runs along (2, 1).
+        ("object.scale", json!({"sx": 200, "sy": 100}), (page_box(2.0 * half), 0.5f64.atan().to_degrees())),
+        // Mirrored left to right the square bounds stay, and the box turns the other way.
+        ("object.reflect", json!({"axis": "vertical"}), (page_box(half), -45.0)),
+    ] {
+        let (run, (_, noted)) = after(&|s| {
             s.execute(id, &p).unwrap();
         });
-        assert!(!same(boxed, page) && near(boxed.1, 45.0), "{id}: {boxed:?}");
-        assert_eq!(recorded["basis"], "box", "{id}");
-        let (replayed, _) = after(&|s| {
-            s.replay(&recorded_id, &recorded).unwrap();
+        assert!(same(run, want), "{id}: {run:?} {want:?}");
+        assert_eq!(noted["basis"], "page", "{id}");
+        let (replayed, (_, noted)) = after(&|s| {
+            s.replay(id, &p).unwrap();
         });
-        assert!(same(replayed, boxed), "{id}: {replayed:?} {boxed:?}");
+        assert!(same(replayed, want), "{id} replayed: {replayed:?} {want:?}");
+        assert_eq!(noted["basis"], "page", "{id} replayed");
+
+        let mut in_box = p.clone();
+        in_box["basis"] = json!("box");
+        let (boxed, (_, noted)) = after(&|s| {
+            s.replay(id, &in_box).unwrap();
+        });
+        assert!(near(boxed.1, 45.0), "{id} along the box: {boxed:?}");
+        assert_eq!(noted["basis"], "box", "{id} along the box");
     }
 }
 
-/// Once Reset Bounding Box squares the box, and for objects standing at different angles, Scale
-/// acts along the page's axes.
+/// Along the page's axes and without `origin`, Scale and Reflect act about the center of the page
+/// bounds, which is not the center of the turned box when the art fills that box unevenly: a flip
+/// leaves the page bounds where they are, at a named axis and at an angle. Along the box they act
+/// about the center of the box.
+#[test]
+fn page_scales_and_flips_of_a_turned_triangle_keep_the_center_of_its_page_bounds() {
+    let turned = || {
+        let mut s = session();
+        let a = id_of(&s.execute("path.create", &json!({"d": "M0 0 L100 0 L0 50 Z"})).unwrap());
+        sel(&mut s, &[a]);
+        s.execute("object.rotate", &json!({"angle": 45})).unwrap();
+        (s, a)
+    };
+    let page = |s: &Session, a: NodeId| s.doc().unwrap().doc.bounds_of(&[a], false).unwrap();
+    for p in [json!({"axis": "vertical"}), json!({"axis": "horizontal"}), json!({"axis": 90})] {
+        let (mut s, a) = turned();
+        let before = page(&s, a);
+        assert!(!near(before.center().x, selection_box(&s).center().x), "the two centers differ: {before:?}");
+        s.execute("object.reflect", &p).unwrap();
+        assert!(near_rect(page(&s, a), before), "{p}: {before:?} became {:?}", page(&s, a));
+        // -45° and 135° are the same box.
+        assert!(near_deg(2.0 * angle(&s, a), -90.0), "{p}: the box stands at {}", angle(&s, a));
+    }
+    let (mut s, a) = turned();
+    let before = page(&s, a);
+    s.execute("object.scale", &json!({"sx": 200, "sy": 100})).unwrap();
+    let wide = page(&s, a);
+    assert!(near(wide.width(), 2.0 * before.width()) && wide.center().distance(before.center()) < 1e-6, "{before:?} became {wide:?}");
+
+    let (mut s, _) = turned();
+    let center = selection_box(&s).center();
+    s.execute("object.reflect", &json!({"axis": "vertical", "basis": "box"})).unwrap();
+    assert!(selection_box(&s).center().distance(center) < 1e-6);
+}
+
+/// Once Reset Bounding Box squares the box, and for objects standing at different angles, Scale with
+/// `basis: "box"` acts along the page's axes.
 #[test]
 fn scale_follows_the_page_after_a_reset_and_for_mixed_angles() {
     let mut s = session();
@@ -2402,7 +2442,7 @@ fn scale_follows_the_page_after_a_reset_and_for_mixed_angles() {
     s.execute("object.resetBoundingBox", &json!({})).unwrap();
     let page = |s: &Session, ids: &[NodeId]| s.doc().unwrap().doc.bounds_of(ids, false).unwrap();
     let w = page(&s, &[a]);
-    s.execute("object.scale", &json!({"sx": 200, "sy": 100})).unwrap();
+    s.execute("object.scale", &json!({"sx": 200, "sy": 100, "basis": "box"})).unwrap();
     let r = page(&s, &[a]);
     assert!(near(r.width(), 2.0 * w.width()) && near(r.height(), w.height()), "{w:?} {r:?}");
     assert_eq!(angle(&s, a), 0.0);
@@ -2411,13 +2451,14 @@ fn scale_follows_the_page_after_a_reset_and_for_mixed_angles() {
     let u = rect(&mut s, 400.0, 100.0, 50.0, 50.0);
     sel(&mut s, &[b, u]);
     let w = page(&s, &[b, u]);
-    s.execute("object.scale", &json!({"sx": 100, "sy": 200})).unwrap();
+    s.execute("object.scale", &json!({"sx": 100, "sy": 200, "basis": "box"})).unwrap();
     let r = page(&s, &[b, u]);
     assert!(near(r.width(), w.width()) && near(r.height(), 2.0 * w.height()), "{w:?} {r:?}");
 }
 
-/// With anchors selected, Scale and a named Reflect move the anchors along the page's axes, but
-/// with Transform Objects off they move the whole objects' pattern tiles, along the turned box.
+/// With anchors selected, Scale and a named Reflect with `basis: "box"` move the anchors along the
+/// page's axes, but with Transform Objects off they move the whole objects' pattern tiles, along the
+/// turned box.
 #[test]
 fn pattern_only_transforms_of_selected_anchors_follow_the_turned_box() {
     let c = Point::new(200.0, 200.0);
@@ -2444,6 +2485,7 @@ fn pattern_only_transforms_of_selected_anchors_follow_the_turned_box() {
             s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 0]], "mode": "set"})).unwrap();
             let mut p = p.clone();
             p["origin"] = json!([c.x, c.y]);
+            p["basis"] = json!("box");
             p["objects"] = json!(objects);
             p["patterns"] = json!(true);
             s.execute(cmd, &p).unwrap();
