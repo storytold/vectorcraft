@@ -568,7 +568,11 @@ impl Exporter<'_> {
                         // Without spot inks in the file, two of them side by side are drawn as the
                         // canvas shows them, printed over each other.
                         let shown = if self.plain_rgb { vectorcraft_doc::inks::shown_gradient(self.doc, &g.gradient) } else { None };
-                        let mut stops = shown.as_ref().unwrap_or(&g.gradient).expanded_stops();
+                        let shown = shown.as_ref().unwrap_or(&g.gradient);
+                        // The canvas masks with the colors on screen, so mask art keeps its stops.
+                        let in_mask = self.image_left_out.is_some();
+                        let black = if in_mask { None } else { shown.with_black_midpoints() };
+                        let mut stops = black.as_ref().unwrap_or(shown).expanded_stops();
                         if self.ink_colors {
                             for (_, c, _) in &mut stops {
                                 *c = self.ink_color(c);
@@ -576,7 +580,8 @@ impl Exporter<'_> {
                         }
                         // The PDF writer needs every stop in one colour space: stops of mixed
                         // models (midpoints sample in RGB) go through RGB, or stay CMYK in a CMYK
-                        // document, where `col` separates the rest.
+                        // document, where `col` separates the rest and a gray is black ink alone
+                        // when all the others are written in inks.
                         let mixed = stops.windows(2).any(|w| w[0].1.model() != w[1].1.model());
                         let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
                         let one = |c: Color| match c {
@@ -585,7 +590,16 @@ impl Exporter<'_> {
                             _ => c,
                         };
                         let stops = if self.plain_rgb { ink_mixed_stops(stops, g.gradient.kind) } else { stops };
-                        stops.into_iter().map(|(o, c, a)| (o, self.col(&one(c)), a)).collect()
+                        let gray = |c: &Color| matches!(c, Color::Gray { .. });
+                        let in_inks = cmyk_doc
+                            && mixed
+                            && !in_mask
+                            && stops.iter().all(|(_, c, _)| gray(c) || matches!(self.page_color(&one(*c)), Color::Cmyk { .. }));
+                        let mut written = |c: Color| match c {
+                            Color::Gray { k } if in_inks => color(&Color::cmyk(0.0, 0.0, 0.0, k)),
+                            c => self.col(&one(c)),
+                        };
+                        stops.into_iter().map(|(o, c, a)| (o, written(c), a)).collect()
                     }
                 };
                 let mut stops: Vec<Stop> = Vec::new();
