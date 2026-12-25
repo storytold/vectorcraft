@@ -173,6 +173,12 @@ pub struct HoverTarget {
 pub trait Tool: Send {
     fn id(&self) -> &'static str;
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action>;
+    /// The press `ev`, made on the document `shown` while an edit the press entered (a length typed in a panel) has
+    /// already made it `now`. The selection tools, Free Transform, Magic Wand and Eyedropper pick from `shown`, where the
+    /// press was aimed, and drag the art as it is `now`. Other tools press on the document as it is now.
+    fn press_shown(&mut self, _shown: &ToolContext, now: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        self.pointer(now, ev)
+    }
     /// Cmd/Ctrl was released during the current press.
     fn pointer_cmd_released(&mut self) {}
     fn key(&mut self, _cx: &ToolContext, _key: ToolKey, _mods: Mods) -> Vec<Action> {

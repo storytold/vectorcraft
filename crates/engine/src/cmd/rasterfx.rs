@@ -691,7 +691,7 @@ pub(crate) fn raster_pixels(d: &Document, n: &Node, below: bool, members: bool) 
         let side = f64::from(vectorcraft_render::MAX_RASTER_SIDE);
         let size = vectorcraft_render::rasterize_bounds(d, &art).map(|b| {
             let b = b.inflate(r.add_around, r.add_around);
-            ((b.width() * scale).ceil().max(1.0), (b.height() * scale).ceil().max(1.0))
+            (effects::Rasterize::whole_pixels(b.width() * scale), effects::Rasterize::whole_pixels(b.height() * scale))
         });
         // Past Object › Rasterize's limits that image is not made, and the effect's image is.
         if let Some((w, h)) = size
@@ -719,7 +719,8 @@ fn draws_view_items_alone(d: &Document, whole: &Node) -> bool {
 /// without that effect and without its transparency, which stays on the object. When Transform
 /// effects after the Rasterize effect move or copy its image ([`vectorcraft_render::rasterize_stage`]),
 /// the image is made of the art before them once and placed by each of their maps, as the canvas
-/// draws it: with copies, a group of the placements with the lowest first. An empty group when `n`
+/// draws it: with copies, a group of the placements with the lowest first. A Rasterize effect right
+/// after such Transform effects makes its image of what they place. An empty group when `n`
 /// holds only guides and template layers, which no image shows. `None` otherwise, when
 /// those Transform effects flatten every placement, or when the image can't be made.
 fn rasterize_effect_image(d: &mut Document, n: &Node, report: Option<&mut FlattenReport>) -> Option<Node> {
@@ -762,6 +763,7 @@ fn rasterize_effect_image(d: &mut Document, n: &Node, report: Option<&mut Flatte
     };
     if let Some(report) = report {
         report.record_svg_previews(d, &whole, std::slice::from_ref(&image));
+        report.keep_resolution(&image);
     }
     Some(image)
 }
@@ -798,10 +800,18 @@ fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value) -> Option<Node>
 /// What [`rasterize_effect_image`] makes its image of: `n`, or the art before the Transform effects
 /// that move or copy the image, without the Rasterize effect and without its transparency; that
 /// effect's options; and the maps those Transform effects place the image by, the lowest first,
-/// without those that flatten it. `None` when `n` has another raster effect, when the Rasterize
-/// effect is not its own, or when those Transform effects flatten every placement.
+/// without those that flatten it. A Rasterize effect that makes its image of what Transform effects
+/// place of an earlier one's keeps the raster effects listed before it in the art. `None` when `n`
+/// has other raster effects, when the last one is not a Rasterize effect of its own, or when those
+/// Transform effects flatten every placement.
 fn rasterize_effect_art(d: &Document, n: &Node) -> Option<(Node, effects::Rasterize, Option<Vec<Affine>>)> {
-    let [RasterFx::Rasterize(r)] = raster_fx(n)[..] else { return None };
+    let fx = raster_fx(n);
+    let [before @ .., RasterFx::Rasterize(r)] = &fx[..] else { return None };
+    let r = *r;
+    // Those of the fills and strokes are listed after its own.
+    if !before.is_empty() && raster_fx_below(n, 0).len() != fx.len() {
+        return None;
+    }
     let (stage, maps) = match vectorcraft_render::rasterize_stage(d, n) {
         Some((stage, maps)) => {
             let maps: Vec<Affine> = maps.into_iter().filter(|m| places(*m)).collect();
@@ -810,12 +820,21 @@ fn rasterize_effect_art(d: &Document, n: &Node) -> Option<(Node, effects::Raster
             }
             (Some(stage), Some(maps))
         }
+        // Past the limits on placed images, the art is copied and the last image holds the copies.
+        None if !before.is_empty() && effects::placed_image_group(n).is_none() => return None,
         None => (None, None),
     };
     let n = stage.as_ref().unwrap_or(n);
-    let at = n.appearance.effects.iter().position(|e| e.visible && e.id == effects::RASTERIZE)?;
+    let at = n.appearance.effects.iter().rposition(|e| e.visible && e.id == effects::RASTERIZE)?;
     let mut whole = effect_source(n);
+    if !before.is_empty() {
+        // The limits on placed images count this effect, so they apply before it is taken out.
+        whole.appearance.effects = effects::staged_effects(&whole.appearance.effects, &[], n.id.0);
+    }
     whole.appearance.effects.remove(at);
+    if !before.is_empty() && vectorcraft_render::rasterize_stage(d, &whole).is_none() {
+        return None;
+    }
     Some((whole, r, maps))
 }
 
@@ -841,14 +860,12 @@ pub(crate) fn replace_with_image(mut v: Node, image: Node) -> Node {
             // color.
             e.image_quad = None;
             (e.colorize, e.colorize_overprint) = (None, false);
-            if matches!(image.kind, NodeKind::Group { .. }) {
-                // A group of images is none of the kinds of group `v` may have been.
-                (e.graph, e.shaper, e.dimension, e.flare, e.trace) = (None, None, None, None, None);
-                (e.live_paint_gaps, e.objects_on_path, e.generated) = (None, None, None);
-                (e.compound_shape, e.type_outlines) = (false, false);
-                // Nor does it clip by its members' overlap or come apart on Release.
-                (e.clip_intersect, e.clip_wrapper) = (false, false);
-            }
+            // An image or a group of images is none of the kinds of group `v` may have been.
+            (e.graph, e.shaper, e.dimension, e.flare, e.trace) = (None, None, None, None, None);
+            (e.live_paint_gaps, e.objects_on_path, e.generated) = (None, None, None);
+            (e.compound_shape, e.type_outlines) = (false, false);
+            // Nor does it clip by its members' overlap or come apart on Release.
+            (e.clip_intersect, e.clip_wrapper) = (false, false);
         }
         if matches!(image.kind, NodeKind::Group { .. }) {
             // Its images don't knock each other out.
@@ -1182,7 +1199,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         return Some(prepared);
     }
     if n.type_path_shape().is_some_and(|shape| needs(&shape, which))
-        && let Some(group) = n.separate_type_path()
+        && let Some(group) = effects::separate_type_path(out, n)
     {
         let mut prepared = walk(out, &group, report).unwrap_or(group);
         // A retained vector part can still carry ID-seeded geometry for its writer.
@@ -1274,7 +1291,7 @@ fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<No
     }
     if n.visible
         && n.type_path_shape().is_some_and(|shape| needs(&shape, report.which))
-        && let Some(group) = n.separate_type_path()
+        && let Some(group) = effects::separate_type_path(out, n)
     {
         let mut prepared = staged(out, &group, report).unwrap_or(group);
         // Ordinary geometry may still be pending here, including ID-seeded effects.

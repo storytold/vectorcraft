@@ -555,7 +555,8 @@ impl IccProfile {
     /// not through sRGB, so colours outside sRGB keep their place in a wider space. With `bpc`
     /// (and an intent other than absolute), this profile's black maps onto the destination's
     /// black (black-point compensation, the inks of [`Self::black_device`] and darker ones becoming
-    /// RGB 0 rather than a dark grey). `None` when `dest` isn't RGB or no transform can be built.
+    /// RGB 0 rather than a dark grey). A `dest` that converts through tables gets no compensation.
+    /// `None` when `dest` isn't RGB or no transform can be built.
     pub fn to_rgb_of(&self, dest: &IccProfile, v: &[f32], intent: Intent, bpc: bool) -> Option<[f32; 3]> {
         self.to_rgb_of_with_status(dest, v, intent, bpc).map(|(rgb, _)| rgb)
     }

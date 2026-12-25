@@ -38,6 +38,24 @@ pub fn effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     effect_bounds_with(symbols, n, None, None)
 }
 
+/// [`effect_bounds`] of `n` for an export's crop: type in it, in the symbols and live objects it
+/// shows too, is measured by the outlines of its letters and their strokes. [`effect_bounds`] keeps
+/// the layout box of type with room for the longest miters its strokes can have. `None` when `n`
+/// draws only blank type.
+pub fn export_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    if !fx::export_measures_letters(symbols, n) {
+        return effect_bounds(symbols, n);
+    }
+    match &n.kind {
+        NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false }
+            if !fx::has_object_fx(n) && !crate::effects::has_pathfinder(n) && n.extras().shaper.is_none() =>
+        {
+            children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, export_bounds(symbols, c)))
+        }
+        _ => fx::export_cull_bounds(symbols, n),
+    }
+}
+
 /// [`effect_bounds`] of `n` without any brush art, in live objects, symbol art, placed documents and
 /// under effects too: each brushed stroke is measured by its width. The dots of a Vector Halftone
 /// still count where the brush art they are made from puts them.
@@ -47,11 +65,11 @@ pub fn effect_bounds_without_brush_art(symbols: &SymbolBoxes, n: &Node) -> Optio
     brush_fx::without_brush_art(|| effect_bounds(&symbols, n))
 }
 
-/// [`effect_bounds`] of `n` grown to the brush art its brushed strokes draw, and to that of the
+/// [`export_bounds`] of `n` grown to the brush art its brushed strokes draw, and to that of the
 /// objects, symbol instances and placed documents in it: what an export crops to so that it holds
 /// all of `n`.
 pub fn output_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    craft_geom::union_opt(effect_bounds(symbols, n), fx::brush_art_bounds(symbols, n))
+    craft_geom::union_opt(export_bounds(symbols, n), fx::brush_art_bounds(symbols, n))
 }
 
 impl crate::Renderer {
@@ -114,7 +132,7 @@ pub(crate) fn effect_bounds_with(
                     None => return fx::plain_cull_bounds(symbols, n),
                 },
             };
-            clipping_result_bounds_with(symbols, n, &items, |c| {
+            clipping_result_bounds_with(symbols, n, &items, fx::plain_cull_bounds(symbols, n), |c| {
                 let painted = painted_result_held(symbols.document(), c, renderer.as_deref_mut());
                 effect_bounds_with(symbols, &painted, Some(&painted), renderer.as_deref_mut())
             })
@@ -138,16 +156,16 @@ pub(crate) fn effect_bounds_with(
     }
 }
 
-/// Bounds of the region a clipping layer shows and the art its Pathfinder result draws past it.
+/// Bounds of `shown`, the region a clipping layer shows, and the art its Pathfinder result draws past it.
 /// Kept members use `member_bounds`, which omits blank result descendants. Geometry that
 /// clips or supplies container paint or a Rasterize image remains intact.
 pub(crate) fn clipping_result_bounds_with(
     symbols: &SymbolBoxes,
     n: &Node,
     items: &[Arc<Node>],
+    shown: Option<Rect>,
     mut member_bounds: impl FnMut(&Arc<Node>) -> Option<Rect>,
 ) -> Option<Rect> {
-    let shown = fx::plain_cull_bounds(symbols, n);
     let retained: std::collections::HashSet<*const Node> = n.children().into_iter().flatten().map(Arc::as_ptr).collect();
     container_result_pieces(n, items).filter(|c| result_piece_paints(c)).fold(shown, |acc, c| {
         let bounds = if retained.contains(&Arc::as_ptr(c)) {
@@ -397,10 +415,10 @@ pub fn drawn_bounds_with_brush_art(doc: &Document, n: &Node) -> Option<Rect> {
     as_drawn(doc, n, |symbols, n| craft_geom::union_opt(drawn_bounds_with(symbols, n), fx::brush_art_bounds(symbols, n)))
 }
 
-/// For a path or compound path whose own Rasterize effect is followed by Transform effects that
-/// move or copy the art ([`crate::effects::rasterize_stage`]): `n` with those Transform effects
-/// hidden, which the image is made of, and the maps they place the image by, the lowest first
-/// (one per copy, the original's last). The canvas draws the image on its own pixel grid and
+/// For a path, compound path, type or image whose own Rasterize effect is followed by Transform
+/// effects that move or copy the art ([`crate::effects::rasterize_stage`]): `n` with those Transform
+/// effects hidden, which the image is made of, and the maps they place the image by, the lowest
+/// first (one per copy, the original's last). The canvas draws the image on its own pixel grid and
 /// places it, and the room around the art, through each map. `None` for other objects.
 pub fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<craft_geom::Affine>)> {
     fx::rasterize_stage(doc, n)
