@@ -64,6 +64,8 @@ pub struct View {
     pub shade: bool,
     /// The surface's Roughness and Metallic, as Revolve's.
     pub material: crate::Material,
+    /// The surroundings the surface reflects, as Revolve's.
+    pub environment: crate::Environment,
 }
 
 impl Default for View {
@@ -84,6 +86,7 @@ impl Default for View {
             ambient: r.ambient,
             shade: r.shade,
             material: r.material,
+            environment: r.environment,
         }
     }
 }
@@ -100,10 +103,10 @@ impl View {
         self.revolve().active_lights()
     }
 
-    /// Whether the view shades with a material other than [`crate::Material::DEFAULT`], which also
-    /// needs RGB shading: its highlight ([`Facet::highlight`]) and a metal's tint.
+    /// Whether the view shades with its material and environment, which also needs RGB shading
+    /// ([`Revolve::shades_material`]).
     pub fn shades_material(self) -> bool {
-        crate::material::shades(&self.revolve())
+        self.revolve().shades_material()
     }
 
     /// The same rotation, projection and lighting maths as Revolve's.
@@ -123,6 +126,7 @@ impl View {
             ambient: self.ambient,
             shade: self.shade,
             material: self.material,
+            environment: self.environment,
             ..Revolve::default()
         }
         .sanitized()

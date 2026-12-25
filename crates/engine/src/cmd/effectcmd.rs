@@ -1437,7 +1437,8 @@ fn check_envelope_outlines(d: &Document, n: &Node, parent_knockout: bool) {
 /// resolution or a Rasterize effect's finer one, with whether they all paint below it (shadows
 /// and outer glows: the image then holds just them, and paints with their blend mode when they
 /// all use one). A group's or layer's image leaves out its members' raster effects, which are
-/// expanded with them. `None` when it has none.
+/// expanded with them, but its shadows and glows fall from what those effects paint too. `None`
+/// when it has none.
 /// `Err` when that image would take `budget` past its limits: the object then stays as it is.
 fn raster_image(d: &mut Document, n: &Node, row: usize, budget: &mut RasterBudget) -> std::result::Result<Option<(Node, bool)>, OverBudget> {
     let fx = rasterfx::raster_fx_below(n, row);
@@ -1586,6 +1587,12 @@ struct AppearanceSkip {
 impl AppearanceSkip {
     fn contains(&self, id: &NodeId) -> bool {
         self.other.contains(id) || self.sampled.contains(id)
+    }
+
+    /// Does `n` stay as it is? A sampled symbol does while it is an instance: the art that a group's
+    /// effects make of it has its id, and expands.
+    fn keeps(&self, n: &Node) -> bool {
+        self.other.contains(&n.id) || matches!(n.kind, NodeKind::SymbolInstance { .. }) && self.sampled.contains(&n.id)
     }
 
     fn copied(&mut self, old: NodeId, new: NodeId) {
@@ -1975,6 +1982,10 @@ fn expand_node_except(
     if let Some(mut m) = m {
         // Art made from type takes its emoji's pixels into the document.
         d.adopt_pixels(&mut m);
+        // Bent type that becomes one object repeats its group's id on the path in it.
+        if effects::settle_object_pieces(d, &mut m, super::flatten::in_clipping_path(d, at)) {
+            fresh_ids_listed(d, &mut m, &mut HashSet::new(), &mut [], skip);
+        }
         if let Some(slot) = d.node_mut(at) {
             *slot = m;
         }
@@ -2129,13 +2140,13 @@ fn expanded_node(
         skip.clip_reservations.insert(id, (images, pixels));
         return result;
     }
-    if skip.contains(&id) && skip.clip_trial {
+    if skip.keeps(&n) && skip.clip_trial {
         skip.clip_trial_remaining.insert(id, (raster.images, raster.pixels));
     }
-    if skip.contains(&id) || !expandable(&n) {
+    if skip.keeps(&n) || !expandable(&n) {
         return None;
     }
-    let Some(parts) = raster.try_complete(|_| separate_expandable_parts(&n, skip)) else {
+    let Some(parts) = raster.try_complete(|_| separate_expandable_parts(d, &n, skip)) else {
         let clip = n.children().filter(|_| n.clips())?.first()?.id;
         skip.other.insert(clip);
         let result = expanded_node(d, n, brushes, skip, out, raster);
@@ -2245,11 +2256,12 @@ fn has_seeded_frame(n: &Node) -> bool {
 
 /// `n` with an object in it that expands differently from the rest made into parts that expand as
 /// ordinary artwork do: type whose frame expands becomes a group of the frame and the characters,
-/// and the clipping path of a clip group ([`expanded_clipping`]) its region and the art of what it
-/// paints. With the id of that clipping path.
-fn separate_expandable_parts(n: &Node, skip: &AppearanceSkip) -> Option<(Node, Option<NodeId>)> {
+/// unless a 3D effect draws it as one object ([`effects::separate_type_path`]), and the clipping
+/// path of a clip group ([`expanded_clipping`]) its region and the art of what it paints. With the
+/// id of that clipping path.
+fn separate_expandable_parts(d: &Document, n: &Node, skip: &AppearanceSkip) -> Option<(Node, Option<NodeId>)> {
     if n.type_path_shape().is_some_and(|frame| expandable(&frame)) {
-        return Some((n.separate_type_path()?, None));
+        return Some((effects::separate_type_path(d, n)?, None));
     }
     let clip = n.children()?.first()?.id;
     Some((expanded_clipping(n, skip)?, Some(clip)))
@@ -2301,7 +2313,7 @@ fn expand_crop_marks(
 
 /// Does the canvas draw solids for `n`, from the 3D effects it has? The shaded faces are tried first,
 /// since the image that Render Settings › Rendered draws in their place takes longer to make.
-fn draws_solids(d: &Document, n: &Node) -> bool {
+pub(super) fn draws_solids(d: &Document, n: &Node) -> bool {
     (effects::has_revolve(n) && (effects::revolve_art_in(Some(d), n).is_some() || effects::revolve_art_drawn_in(Some(d), n).is_some()))
         || (effects::has_solid(n) && (effects::solid_art_in(Some(d), n).is_some() || effects::solid_art_drawn_in(Some(d), n).is_some()))
 }

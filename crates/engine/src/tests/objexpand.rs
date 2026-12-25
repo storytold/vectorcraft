@@ -349,6 +349,26 @@ fn each_copys_shadow_on_a_group_expands_as_the_canvas_draws_it() {
     }
 }
 
+/// A group's shadow falls from its member's shadow too, and Expand Appearance keeps that part: the
+/// square (20..40) has its shadow 20 pt to its right, and the group's shadow is 15 pt below both.
+#[test]
+fn a_groups_shadow_falls_from_its_members_shadow_when_expanded() {
+    let green = |x: f64, y: f64| json!({"x": x, "y": y, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 20, "height": 20}));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": green(20.0, 0.0)}));
+    let id = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": green(0.0, 15.0), "ids": [id], "item": null}));
+    let before = render(&s);
+    assert_eq!(before.pixel(50, 47), [0, 255, 0, 255], "the shadow of the member's shadow");
+    run(&mut s, "effect.expandAppearance", json!({"ids": [id]}));
+    let after = render(&s);
+    let diff = differing(&before, &after, 64);
+    assert_eq!(diff, 0, "{diff} pixels differ");
+}
+
 /// Each copy of the Transform effect of a group, a symbol instance or an image draws the shadow of
 /// the object's own fill under itself, moved and scaled with it, and Expand Appearance keeps those
 /// shadows. The square (20..40) has its shadow 20 pt to its right. Its copy scaled 200 % and moved
@@ -507,8 +527,8 @@ fn each_copys_shadow_on_a_shaper_group_expands_as_the_canvas_draws_it() {
 
 /// A member's random Transform effect takes its seed from the member's id, and the canvas draws
 /// every copy of the group with that id: Expand Appearance of a group with a stroke of its own, a
-/// shadow and a copying Transform effect gives each copy's symbol instance the same random move, so
-/// the copies, 60 pt apart, still draw alike.
+/// shadow and a copying Transform effect gives each copy's symbol instance, whose effect stays live for
+/// its mask, the same random move, so the copies, 60 pt apart, still draw alike.
 #[test]
 fn each_copys_random_member_expands_as_the_canvas_draws_it() {
     let mut s = session();
@@ -520,6 +540,7 @@ fn each_copys_random_member_expands_as_the_canvas_draws_it() {
     }
     run(&mut s, "select.set", json!({"ids": [ids[0]]}));
     ids[0] = run(&mut s, "symbol.new", json!({"name": "Box"}))["id"].as_u64().unwrap();
+    crate::cmd::effectcmd::tests::mask_with_an_instance(&mut s, NodeId(ids[0]));
     run(&mut s, "select.set", json!({"ids": [ids[0]]}));
     run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveH": 16, "moveV": 16, "random": true}}));
     run(&mut s, "select.set", json!({"ids": ids}));
@@ -637,6 +658,61 @@ fn a_groups_effects_after_its_members_own_expand_as_the_canvas_draws_them() {
     let doc = &s.doc().unwrap().doc;
     let w = doc.node(doc.layers[0].id).and_then(|l| l.geometric_bounds()).unwrap().width();
     assert!((w - 60.0).abs() < 1e-6, "{w}");
+}
+
+/// A group's Transform effect runs after the own Offset Path of an image in it in Expand Appearance
+/// as on the canvas: the 100 pt image cut to 80 pt and scaled by half shows 40 pt.
+#[test]
+fn a_groups_effects_after_its_images_own_expand_as_the_canvas_draws_them() {
+    let mut s = session();
+    let red = [255, 0, 0, 255].repeat(100 * 100);
+    let pixels =
+        craft_image_codecs::Image::from_raw(100, 100, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, red).unwrap();
+    let png = craft_image_codecs::encode(&pixels, craft_image_codecs::Format::Png, &Default::default()).unwrap();
+    run(&mut s, "file.place", json!({"name": "red.png", "dataBase64": vectorcraft_format::base64_encode(&png), "at": [100, 100]}));
+    run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": -10}}));
+    run(&mut s, "object.group", json!({}));
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 50, "scaleV": 50}}));
+    let before = render(&s);
+    // The image shows from 80 to 120 pt.
+    let shown: Vec<bool> = [70, 85, 100, 115, 130].map(|x| before.pixel(x, 100) == [255, 0, 0, 255]).to_vec();
+    assert_eq!(shown, [false, true, true, true, false]);
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let after = render(&s);
+    let diff = differing(&before, &after, 64);
+    assert_eq!(diff, 0, "{diff} pixels differ");
+    let doc = &s.doc().unwrap().doc;
+    let w = doc.node(doc.layers[0].id).and_then(|l| l.geometric_bounds()).unwrap().width();
+    assert!((w - 40.0).abs() < 1e-6, "{w}");
+}
+
+/// A group's Transform effect runs after the own Offset Path of a symbol instance in it in Expand
+/// Appearance as on the canvas: the 100 pt square offset to 120 pt and scaled by half is 60 pt wide.
+/// The symbol keeps its art.
+#[test]
+fn a_groups_effects_after_its_symbol_instances_own_expand_as_the_canvas_draws_them() {
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100}));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    run(&mut s, "symbol.new", json!({"name": "Square"}));
+    let symbol_art = |s: &Session| s.doc().unwrap().doc.symbols.iter().find(|symbol| symbol.name == "Square").unwrap().art.clone();
+    let art = symbol_art(&s);
+    run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": 10}}));
+    run(&mut s, "object.group", json!({}));
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 50, "scaleV": 50}}));
+    let before = render(&s);
+    // The square shows from 70 to 130 pt.
+    let shown: Vec<bool> = [66, 73, 100, 127, 134].map(|x| before.pixel(x, 100) == [255, 0, 0, 255]).to_vec();
+    assert_eq!(shown, [false, true, true, true, false]);
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let after = render(&s);
+    let diff = differing(&before, &after, 64);
+    assert_eq!(diff, 0, "{diff} pixels differ");
+    let doc = &s.doc().unwrap().doc;
+    let w = doc.node(doc.layers[0].id).and_then(|l| l.geometric_bounds()).unwrap().width();
+    assert!((w - 60.0).abs() < 1e-6, "{w}");
+    assert_eq!(symbol_art(&s), art, "the symbol keeps its art");
 }
 
 /// A group's Transform effect runs after the own Offset Path of a member with a linked opacity mask
@@ -1451,6 +1527,97 @@ fn a_freeform_gradient_expands_to_a_mesh_shaped_like_the_object() {
     assert!((b.x0 - 20.0).abs() < 1e-6 && (b.y0 - 20.0).abs() < 1e-6 && (b.x1 - 180.0).abs() < 1e-6 && (b.y1 - 180.0).abs() < 1e-6, "{b:?}");
     let after = render(&s);
     assert!(mean_diff(&before, &after) < 2.5, "{}", mean_diff(&before, &after));
+}
+
+/// The tiles of an overprinting pattern fill overprint in a group that is not isolated, since an
+/// isolated group knocks out. Tiles with art that blends, and those of another fill, stay as they are
+/// in an isolated group.
+#[test]
+fn the_tiles_of_an_overprinting_pattern_fill_overprint() {
+    for (overprint, blends) in [(true, false), (true, true), (false, false)] {
+        let marked = overprint && !blends;
+        let mut s = session();
+        let id = pattern_rect(&mut s, Rect::new(25.0, 25.0, 85.0, 65.0), false);
+        run(&mut s, "attributes.set", json!({"ids": [id.0], "overprintFill": overprint}));
+        if blends {
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let dots = d.patterns.iter_mut().find(|p| p.name == "Dots").unwrap();
+            std::sync::Arc::make_mut(&mut dots.art[0]).blend = BlendMode::Multiply;
+        }
+        run(&mut s, "object.expand", json!({"stroke": false}));
+        let g = selected(&s);
+        let (clip, tiles) = clip_parts(&g);
+        let painted: Vec<bool> = tiles.iter().filter_map(|t| t.appearance.fill()).map(|f| f.overprint).collect();
+        assert!(!painted.is_empty() && painted.iter().all(|o| *o == marked), "overprint {overprint}, blends {blends}: {painted:?}");
+        // A clipping path keeps a fill and a stroke row of None.
+        let clip_paints = clip.appearance.items.iter().filter(|i| !i.paint().is_none()).count();
+        assert_eq!(clip_paints, 0, "the clipping path paints nothing");
+        assert_eq!(g.isolate, !marked, "overprint {overprint}, blends {blends}");
+    }
+}
+
+/// A pattern fill overprints as one: the colors of its tiles don't mix with each other in the
+/// expanded art, in every tile alike. The tile is 20 points wide and high.
+#[test]
+fn the_colors_of_overprinting_tiles_do_not_mix() {
+    let cyan = [1.0, 0.0, 0.0, 0.0];
+    let yellow = [0.0, 0.0, 1.0, 0.0];
+    let blue = [1.0, 0.5, 0.0, 0.0];
+    let apart = vec![
+        (Rect::new(2.0, 2.0, 12.0, 12.0), cyan, true),
+        // Yellow over cyan would print green; a blue with all of the cyan in it looks the same.
+        (Rect::new(4.0, 4.0, 6.0, 6.0), yellow, false),
+        (Rect::new(8.0, 4.0, 10.0, 6.0), blue, true),
+        (Rect::new(14.0, 14.0, 18.0, 18.0), yellow, true),
+    ];
+    // The cyan of a tile lies over the yellow of the next one.
+    let across = vec![(Rect::new(0.0, 2.0, 8.0, 8.0), yellow, false), (Rect::new(10.0, 2.0, 28.0, 8.0), cyan, false)];
+    let one_color = vec![(Rect::new(10.0, 2.0, 28.0, 8.0), cyan, true)];
+    for art in [apart, across, one_color] {
+        let mut s = session();
+        let id = pattern_rect(&mut s, Rect::new(25.0, 25.0, 85.0, 65.0), false);
+        run(&mut s, "attributes.set", json!({"ids": [id.0], "overprintFill": true}));
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let dots = d.patterns.iter_mut().find(|p| p.name == "Dots").unwrap();
+        let origin = dots.tile.origin().to_vec2();
+        let path = |(r, [c, m, y, k], _): &(Rect, [f32; 4], bool)| {
+            let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::cmyk(*c, *m, *y, *k)), Paint::None, 0.0);
+            std::sync::Arc::new(Node::path(NodeId(0), craft_geom::shapes::rectangle(*r + origin), look))
+        };
+        dots.art = art.iter().map(path).collect();
+        run(&mut s, "object.expand", json!({"stroke": false}));
+        let g = selected(&s);
+        let (_, tiles) = clip_parts(&g);
+        assert!(tiles.len() > art.len() && tiles.len() % art.len() == 0, "several whole tiles: {}", tiles.len());
+        let expected: Vec<bool> = art.iter().map(|a| a.2).collect();
+        for tile in tiles.chunks(art.len()) {
+            let overprints: Vec<bool> = tile.iter().map(|t| t.appearance.fill().unwrap().overprint).collect();
+            assert_eq!(overprints, expected);
+        }
+    }
+}
+
+/// What the art of a symbol in a tile blends with is not known, so its tiles stay isolated.
+#[test]
+fn overprinting_tiles_with_a_symbol_stay_isolated() {
+    let mut s = session();
+    let id = pattern_rect(&mut s, Rect::new(25.0, 25.0, 85.0, 65.0), false);
+    run(&mut s, "attributes.set", json!({"ids": [id.0], "overprintFill": true}));
+    let mark = run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 6, "height": 6}))["id"].as_u64().unwrap();
+    // New art takes the pattern fill, and a pattern can't hold a symbol that is filled with the same pattern.
+    run(&mut s, "paint.setFill", json!({"ids": [mark], "color": "#00ff00"}));
+    run(&mut s, "transparency.set", json!({"ids": [mark], "blend": "multiply"}));
+    run(&mut s, "symbol.new", json!({"ids": [mark], "name": "Mark"}));
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    assert!(d.symbols.iter().any(|s| s.name == "Mark"), "the symbol was made");
+    let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Default::default() });
+    d.patterns.iter_mut().find(|p| p.name == "Dots").unwrap().art = vec![std::sync::Arc::new(instance)];
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "object.expand", json!({"object": false, "stroke": false}));
+    let g = selected(&s);
+    let (_, tiles) = clip_parts(&g);
+    assert!(!tiles.is_empty() && tiles.iter().all(|t| matches!(t.kind, NodeKind::SymbolInstance { .. })), "the tiles hold the symbol");
+    assert!(g.isolate);
 }
 
 #[test]

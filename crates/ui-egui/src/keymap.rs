@@ -681,6 +681,20 @@ mod tests {
         }
     }
 
+    /// The Layers panel takes its lock key from the window while its rows have the keys, so no command has it by default
+    /// and no platform reserves it.
+    #[test]
+    fn the_layers_panels_lock_key_is_no_default_shortcut() {
+        let key = crate::panels::layers::LOCK_KEY;
+        let snapshot = shortcut_editor::snapshot();
+        for p in [Platform::Windows, Platform::Linux, Platform::Mac] {
+            let taken = |b: &Binding| b.trigger.chord().is_some_and(|chord| chord.effective(p) == key.effective(p));
+            let commands: Vec<_> = snapshot.entries.iter().filter(|e| defaults_of(&e.key, p).iter().any(taken)).map(|e| &e.key).collect();
+            assert!(commands.is_empty(), "{p:?}: {} also runs {commands:?}", key.portable());
+            assert!(craft::keymap::reserved::system(p).iter().all(|r| r.effective(p) != key.effective(p)), "{p:?} reserves it");
+        }
+    }
+
     /// The alias rule of the loader: Cut, Copy and Paste carry F2, F3 and F4 off macOS, unless a
     /// saved assignment gives the key to another command without touching them.
     #[test]

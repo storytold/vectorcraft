@@ -8,6 +8,7 @@ use std::sync::{Arc, Weak};
 use craft_geom::{FillRule, PathData, Rect, shapes, union_opt};
 
 use super::{TextKind, TextObject, WrapShape};
+use crate::hit::LIVE_KEPT_SIZE;
 use crate::{Document, Node, NodeId, NodeKind};
 
 #[cfg(test)]
@@ -43,6 +44,12 @@ pub(super) const MAX_OVERLAP_ANCHORS: usize = 4096;
 /// edit of one layer.
 pub(super) const MAX_OVERLAP_WORK: usize = 300_000;
 
+/// The most objects and anchors that the live objects which clip only in part ([`Node::clips_in_part`])
+/// hold and make when they are evaluated for one stack of wrap objects. One such object holds and
+/// makes [`LIVE_KEPT_SIZE`] each at most, so the first one always has room. This is a limit of its own
+/// and no part of the wrap work, so it never refuses a document or an edit.
+const MAX_EVALUATION_WORK: usize = 2 * LIVE_KEPT_SIZE;
+
 /// The [`overlap_work`] of any overlap, however simple its members are.
 const OVERLAP_BASE_WORK: usize = 64;
 
@@ -54,15 +61,15 @@ pub(super) fn overlap_work(anchors: usize) -> usize {
 
 /// The box of an object that clips and how many anchors its shape has, measured without copying the
 /// shape: those of a path or of every path of a compound path, and the four corners of the frame or
-/// bounds of any other object.
-fn overlap_measure(n: &Node) -> (Option<Rect>, usize) {
+/// box ([`OverlapBudget::clip_object_box`]) of any other object.
+fn overlap_measure(n: &Node, budget: &mut OverlapBudget) -> (Option<Rect>, usize) {
     match &n.kind {
         NodeKind::Path { path, .. } => (path.bounds(), path.anchor_count()),
         NodeKind::Compound { children, .. } => children
             .iter()
             .filter_map(|c| c.path_data())
             .fold((None, 0usize), |(bounds, anchors), path| (union_opt(bounds, path.bounds()), anchors.saturating_add(path.anchor_count()))),
-        _ => (n.geometric_bounds(), 4),
+        _ => (budget.clip_object_box(n), 4),
     }
 }
 
@@ -72,13 +79,13 @@ struct OverlapMembers<'a> {
     shared: Rect,
     /// The anchors of all the members together.
     anchors: usize,
-    /// The objects of each member that clip.
-    sources: Vec<Vec<&'a Node>>,
+    /// The objects of each member that clip, with their boxes ([`overlap_measure`]).
+    sources: Vec<Vec<(&'a Node, Option<Rect>)>>,
 }
 
 /// The members whose overlap `clip` clips to. None when no member is visible or their boxes share no
 /// area, as the clip group then hides its art.
-fn overlap_members(clip: &Node) -> Option<OverlapMembers<'_>> {
+fn overlap_members<'a>(clip: &'a Node, budget: &mut OverlapBudget) -> Option<OverlapMembers<'a>> {
     let mut shared: Option<Rect> = None;
     let mut anchors = 0usize;
     let mut sources = vec![];
@@ -89,35 +96,37 @@ fn overlap_members(clip: &Node) -> Option<OverlapMembers<'_>> {
             None => vec![],
         };
         let mut bounds = None;
-        for n in &objects {
-            let (b, a) = overlap_measure(n);
+        let mut measured = Vec::with_capacity(objects.len());
+        for n in objects {
+            let (b, a) = overlap_measure(n, budget);
             bounds = union_opt(bounds, b);
             anchors = anchors.saturating_add(a);
+            measured.push((n, b));
         }
         shared = Some(bounds.map(|b| shared.map_or(b, |s| s.intersect(b))).filter(|b| b.width() > 0.0 && b.height() > 0.0)?);
-        sources.push(objects);
+        sources.push(measured);
     }
     shared.map(|shared| OverlapMembers { shared, anchors, sources })
 }
 
 /// The area that every one of `members` covers, in document coordinates, as contours that do not
 /// cross. A member covers the union of the objects in it that clip: a path or compound path by its
-/// shape, an image or placed document by its frame and any other object by its geometric bounds.
-/// Live effects are left out, as they are for a wrap object that is a path. It is the box that the
-/// members' boxes share when they can't be intersected or the area has more than
-/// [`MAX_OVERLAP_ANCHORS`] anchors.
+/// shape, an image or placed document by its frame and any other object by its box
+/// ([`OverlapBudget::clip_object_box`]). Live effects are left out, as they are for a wrap object that
+/// is a path. It is the box that the members' boxes share when they can't be intersected or the area
+/// has more than [`MAX_OVERLAP_ANCHORS`] anchors.
 fn overlap_area(members: OverlapMembers<'_>) -> PathData {
     let OverlapMembers { shared, sources, .. } = members;
     // The shapes of every member, each with the place of its member, member by member.
     let (mut filled, mut owners): (Vec<(PathData, FillRule)>, Vec<usize>) = (vec![], vec![]);
     let members = sources.len();
     for (member, objects) in sources.into_iter().enumerate() {
-        for n in objects {
+        for (n, bounds) in objects {
             let own = match &n.kind {
                 NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::PlacedDocument(_) => {
                     n.clip_shapes(None).iter().map(|(path, rule)| (PathData::from_bezpath(path), *rule)).collect()
                 }
-                _ => n.geometric_bounds().map(|b| (shapes::rectangle(b), FillRule::NonZero)).into_iter().collect::<Vec<_>>(),
+                _ => bounds.map(|b| (shapes::rectangle(b), FillRule::NonZero)).into_iter().collect::<Vec<_>>(),
             };
             owners.resize(owners.len() + own.len(), member);
             filled.extend(own);
@@ -195,23 +204,55 @@ struct OverlapBudget {
     left: usize,
     /// The [`overlap_work`] charged so far.
     spent: usize,
-    /// An overlap that the whole budget has room for did not fit in what was left of it.
+    /// What is left of [`MAX_EVALUATION_WORK`]. It is charged for kept evaluations too.
+    evaluations_left: usize,
+    /// An overlap or a live object that the whole budget has room for did not fit in what was left of
+    /// it.
     exceeded: bool,
-    /// The count is past [`MAX_WRAP_WORK`]: [`Self::size`] measures no more overlaps.
+    /// The count is past [`MAX_WRAP_WORK`]: [`Self::size`] measures no more overlaps, and
+    /// [`Self::clip_object_box`] evaluates no more live objects.
     stopped: bool,
     /// Overlaps are charged and not measured: [`Self::area`] gives the box that the members' boxes
-    /// share.
+    /// share. Live objects are not evaluated and count by their whole boxes, so an overlap can be
+    /// charged here that has no area.
     charge_only: bool,
 }
 
 impl OverlapBudget {
     fn new() -> Self {
-        Self { left: MAX_OVERLAP_WORK, spent: 0, exceeded: false, stopped: false, charge_only: false }
+        Self { left: MAX_OVERLAP_WORK, spent: 0, evaluations_left: MAX_EVALUATION_WORK, exceeded: false, stopped: false, charge_only: false }
     }
 
     /// Charge no more than `most` in all, with what is charged already.
     fn limit(&mut self, most: usize) {
         self.left = self.left.min(most.saturating_sub(self.spent));
+    }
+
+    /// The box that an object in a clipping path counts by when its shape is not used: its geometric
+    /// bounds, or the box of what clips for a live object that clips only in part
+    /// ([`Node::clips_in_part`]). Such an object counts by its geometric bounds too when it is too
+    /// large to evaluate or has no room in what is left of [`MAX_EVALUATION_WORK`]. What an evaluation
+    /// makes shows only after it, so one that turns out to have no room takes all that is left.
+    fn clip_object_box(&mut self, n: &Node) -> Option<Rect> {
+        if self.stopped || self.charge_only || !n.clips_in_part() {
+            return n.geometric_bounds();
+        }
+        // Too large: it is not evaluated.
+        let Some(own) = n.clip_evaluation_size() else { return n.geometric_bounds() };
+        if own > self.evaluations_left {
+            self.exceeded = true;
+            return n.geometric_bounds();
+        }
+        let shapes = n.evaluated_clip();
+        // An evaluation that gives nothing can have made as much as its limit.
+        let work = own.saturating_add(shapes.as_ref().map_or(LIVE_KEPT_SIZE, |shapes| shapes.made.min(LIVE_KEPT_SIZE)));
+        let Some(left) = self.evaluations_left.checked_sub(work) else {
+            self.exceeded = true;
+            self.evaluations_left = 0;
+            return n.geometric_bounds();
+        };
+        self.evaluations_left = left;
+        shapes.map_or_else(|| n.geometric_bounds(), |shapes| shapes.bounds)
     }
 
     /// The area text wraps around for a clip group with the clipping path `clip`, or for `clip` with
@@ -221,7 +262,7 @@ impl OverlapBudget {
     /// budget has no room for them. Invert Wrap gets that box too, since an empty area would leave no
     /// room for its text.
     fn area(&mut self, clip: &Arc<Node>) -> Rc<PathData> {
-        let Some(members) = overlap_members(clip) else { return Rc::default() };
+        let Some(members) = overlap_members(clip, self) else { return Rc::default() };
         if members.anchors > MAX_OVERLAP_ANCHORS {
             return Rc::new(shapes::rectangle(members.shared));
         }
@@ -274,7 +315,7 @@ fn outline(n: &Node, budget: &mut OverlapBudget, out: &mut PathData) {
             Some(clip) => out.subpaths.extend(budget.area(clip).subpaths.iter().cloned()),
             None => {
                 for c in children.first().into_iter().flat_map(|c| c.clip_objects()) {
-                    outline(c, budget, out);
+                    clip_object_outline(c, budget, out);
                 }
             }
         },
@@ -286,11 +327,29 @@ fn outline(n: &Node, budget: &mut OverlapBudget, out: &mut PathData) {
     }
 }
 
+/// [`outline`] of an object in the clipping path of a clip group. A live object that clips only in
+/// part ([`Node::clips_in_part`]) gives the box of what clips ([`OverlapBudget::clip_object_box`]).
+fn clip_object_outline(n: &Node, budget: &mut OverlapBudget, out: &mut PathData) {
+    if !n.clips_in_part() {
+        outline(n, budget, out);
+    } else if let Some(b) = budget.clip_object_box(n) {
+        out.subpaths.extend(shapes::rectangle(b).subpaths);
+    }
+}
+
 /// Keep the contours of each group member together, so a member's holes remain holes
 /// but overlapping members can be united before measuring the text's line bands. The members
 /// of a clip group are the objects in its clipping path that clip. The area where they overlap is
 /// one member when it clips to that.
 fn member_outline(n: &Node, budget: &mut OverlapBudget, out: &mut PathData, ends: &mut Vec<usize>) {
+    let push =
+        |budget: &mut OverlapBudget, out: &mut PathData, ends: &mut Vec<usize>, outline: fn(&Node, &mut OverlapBudget, &mut PathData), n: &Node| {
+            let start = out.subpaths.len();
+            outline(n, budget, out);
+            if out.subpaths.len() > start {
+                ends.push(out.subpaths.len());
+            }
+        };
     match &n.kind {
         NodeKind::Group { children, clip: false } => {
             for child in children.iter().filter(|child| child.visible) {
@@ -299,16 +358,14 @@ fn member_outline(n: &Node, budget: &mut OverlapBudget, out: &mut PathData, ends
         }
         NodeKind::Group { children, clip: true } if overlapping(children).is_none() => {
             for c in children.first().into_iter().flat_map(|c| c.clip_objects()) {
-                member_outline(c, budget, out, ends);
+                if matches!(c.kind, NodeKind::Group { .. }) {
+                    member_outline(c, budget, out, ends);
+                } else {
+                    push(budget, out, ends, clip_object_outline, c);
+                }
             }
         }
-        _ => {
-            let start = out.subpaths.len();
-            outline(n, budget, out);
-            if out.subpaths.len() > start {
-                ends.push(out.subpaths.len());
-            }
-        }
+        _ => push(budget, out, ends, outline, n),
     }
 }
 
@@ -453,7 +510,11 @@ fn outline_size(n: &Node, budget: &mut OverlapBudget) -> (usize, usize) {
                 .first()
                 .into_iter()
                 .flat_map(|c| c.clip_objects())
-                .map(|c| outline_size(c, budget))
+                .map(|c| match c.clips_in_part() {
+                    // A rectangle of the box of what clips, as in [`clip_object_outline`].
+                    true => budget.clip_object_box(c).map_or((0, 0), |_| (4, 1)),
+                    false => outline_size(c, budget),
+                })
                 .fold((0, 0), |(a, s), (ca, cs)| (a.saturating_add(ca), s.saturating_add(cs))),
         },
         // A rectangle of the object's bounds.

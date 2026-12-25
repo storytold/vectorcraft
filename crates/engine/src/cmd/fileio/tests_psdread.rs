@@ -3,7 +3,7 @@
 //! refused without a panic.
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, NodeId, NodeKind};
+use vectorcraft_doc::{Document, ImageBlob, NodeId, NodeKind};
 
 use super::psdread::{clipping_path, decode, is_psd, resolution};
 use super::*;
@@ -880,6 +880,76 @@ fn triangle_resources() -> Vec<u8> {
     [resource(2000, b"Other", &other), resource(2001, b"Outline", &outline), clipping_name(b"Outline")].concat()
 }
 
+/// A 100 × 50 pixel PSD document that names a triangle as its clipping path.
+pub(crate) fn clipped_psd() -> Vec<u8> {
+    red_psd(&triangle_resources())
+}
+
+/// `parent` puts the clip group a PSD file comes in as, whole, on top of the layer or group it
+/// names, whatever the current layer; one that takes no art, and `parent` with `replace` or
+/// `template`, are refused with nothing changed.
+#[test]
+fn place_with_parent_puts_a_clipped_psd_whole_in_the_layer_or_group() {
+    let data = vectorcraft_format::base64_encode(&clipped_psd());
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let made = |v: Value| NodeId(v["id"].as_u64().unwrap());
+    let rect = made(s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap());
+    let group = made(s.execute("object.newGroup", &json!({"parent": layer.0})).unwrap());
+    let other = made(s.execute("layer.new", &json!({})).unwrap());
+    for parent in [group, layer] {
+        let r = s.execute("file.place", &json!({"name": "cut.psd", "dataBase64": data, "parent": parent.0})).unwrap();
+        let id = NodeId(r["ids"][0].as_u64().unwrap());
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(r["image"], clip_group(d, id).2.0, "{r}");
+        assert_eq!(d.node(parent).unwrap().children().unwrap().last().unwrap().id, id);
+        assert_eq!(d.node(other).unwrap().children().unwrap().len(), 0);
+    }
+    let layers = |s: &Session| format!("{:?}", s.doc().unwrap().doc.layers);
+    s.execute("layer.setProps", &json!({"id": other.0, "locked": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [rect.0]})).unwrap();
+    let before = layers(&s);
+    for (more, says) in [
+        (json!({"parent": rect.0}), "is not a layer or group"),
+        (json!({"parent": 999_999}), "no layer or group 999999"),
+        (json!({"parent": "x"}), "`parent` must be a whole number"),
+        (json!({"parent": other.0}), "the layer or group is hidden or locked"),
+        (json!({"parent": layer.0, "replace": true}), "drop parent"),
+        (json!({"parent": layer.0, "template": true}), "drop parent"),
+    ] {
+        let e = s.execute("file.place", &merge(json!({"name": "cut.psd", "dataBase64": data}), more.clone())).unwrap_err().to_string();
+        assert!(e.contains(says), "{more}: {e}");
+        assert_eq!(layers(&s), before, "{more}");
+    }
+}
+
+/// `file.place` with `parent` refuses an image that would go first in an ordinary group named as a
+/// tracing, which would make the group one. A clip group goes in, and then so does the image.
+#[test]
+fn place_with_parent_never_makes_a_group_a_tracing() {
+    let plain = vectorcraft_format::base64_encode(&red_psd(&[]));
+    let clipped = vectorcraft_format::base64_encode(&clipped_psd());
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let group = NodeId(s.execute("object.newGroup", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("object.setProps", &json!({"ids": [group.0], "name": crate::cmd::TRACE_NAME})).unwrap();
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (format!("{:?}", st.doc.layers), st.history.undo.len())
+    };
+    let before = state(&s);
+    let e = s.execute("file.place", &json!({"name": "plain.psd", "dataBase64": plain, "parent": group.0})).unwrap_err().to_string();
+    assert!(e.contains("Only Image Trace can make a tracing"), "{e}");
+    assert_eq!(state(&s), before);
+    for (name, data) in [("cut.psd", &clipped), ("plain.psd", &plain)] {
+        let r = s.execute("file.place", &json!({"name": name, "dataBase64": data, "parent": group.0})).unwrap();
+        let g = s.doc().unwrap().doc.node(group).unwrap();
+        assert_eq!(g.children().unwrap().last().unwrap().id.0, r["ids"][0], "{name}");
+        assert!(!crate::cmd::is_trace_group(g), "{name}");
+    }
+}
+
 /// The clip group a PSD file comes in as: its clipping path's anchors (pt), whether that path
 /// uses the even-odd rule, and the image it clips.
 fn clip_group(d: &Document, id: NodeId) -> (Vec<[f64; 2]>, bool, NodeId) {
@@ -1526,6 +1596,241 @@ fn damaged_clipping_paths_are_read_without_a_panic() {
     extra.splice(26..26, stray);
     let path = clipping_path(&red_psd(&[resource(2000, b"P", &extra), clipping_name(b"P")].concat())).unwrap();
     assert_eq!(path.subpaths.iter().map(|s| s.anchors.len()).collect::<Vec<_>>(), [2]);
+}
+
+/// An RGB profile of sRGB's curves with its red and green primaries swapped: the numbers (200, 40,
+/// 90) are the sRGB color (40, 200, 90).
+pub(super) fn swapped_rgb_profile() -> Vec<u8> {
+    let mut icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::SRGB).unwrap().to_vec();
+    let tags = u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize;
+    let mut swapped = 0;
+    for tag in icc[132..132 + tags * 12].as_chunks_mut::<12>().0 {
+        let to: &[u8; 4] = match &tag[..4] {
+            b"rXYZ" => b"gXYZ",
+            b"gXYZ" => b"rXYZ",
+            _ => continue,
+        };
+        tag[..4].copy_from_slice(to);
+        swapped += 1;
+    }
+    assert_eq!(swapped, 2);
+    icc
+}
+
+/// An 8-bit ICC lookup table from `inputs` to `outputs` channels with two grid points each, `clut`
+/// the output of every corner, the last input channel varying fastest.
+fn lookup_table(inputs: u8, outputs: u8, clut: Vec<u8>) -> Vec<u8> {
+    let mut lut = [b"mft1\0\0\0\0".as_slice(), &[inputs, outputs, 2, 0]].concat();
+    for v in [1u32, 0, 0, 0, 1, 0, 0, 0, 1] {
+        lut.extend((v << 16).to_be_bytes());
+    }
+    let ramp: Vec<u8> = (0..=255).collect();
+    lut.extend(ramp.repeat(usize::from(inputs)));
+    assert_eq!(clut.len(), (1 << inputs) * usize::from(outputs));
+    lut.extend(clut);
+    lut.extend(ramp.repeat(usize::from(outputs)));
+    lut.resize(lut.len().next_multiple_of(4), 0);
+    lut
+}
+
+/// A profile whose header names `spaces` (class, color space, connection space) and whose
+/// `tables`, each under its two tags, stand before a D50 white point.
+fn table_profile(spaces: &[u8; 12], tables: &[([&[u8; 4]; 2], Vec<u8>)]) -> Vec<u8> {
+    let d50 = [0x0000_F6D6u32, 0x0001_0000, 0x0000_D32D].map(u32::to_be_bytes).concat();
+    let mut icc = vec![0; 128];
+    icc[8..12].copy_from_slice(&[2, 0x10, 0, 0]);
+    icc[12..24].copy_from_slice(spaces);
+    icc[36..40].copy_from_slice(b"acsp");
+    icc[68..80].copy_from_slice(&d50);
+    let tags = tables.len() * 2 + 1;
+    icc.extend((tags as u32).to_be_bytes());
+    let mut at = 132 + tags * 12;
+    let mut data = vec![];
+    let mut tag = |sig: &[u8; 4], at: usize, len: usize| {
+        icc.extend(sig);
+        icc.extend((at as u32).to_be_bytes());
+        icc.extend((len as u32).to_be_bytes());
+    };
+    for (sigs, table) in tables {
+        for sig in sigs {
+            tag(sig, at, table.len());
+        }
+        at += table.len();
+        data.extend_from_slice(table);
+    }
+    tag(b"wtpt", at, 20);
+    icc.extend([data, b"XYZ \0\0\0\0".to_vec(), d50].concat());
+    let len = icc.len() as u32;
+    icc[..4].copy_from_slice(&len.to_be_bytes());
+    icc
+}
+
+/// A CMYK profile of 8-bit lookup tables whose lightness is 100 × (1 − K), neutral, whatever the
+/// other inks are; from Lab, it prints 1 − L / 100 of black ink alone.
+pub(super) fn black_ink_only_profile() -> Vec<u8> {
+    // L, a and b of no black ink, then of all of it.
+    let to_lab = lookup_table(4, 3, [255, 128, 128, 0, 128, 128].repeat(8));
+    // C, M, Y and K of L 0 (each a and b), then of L 100.
+    let to_inks = lookup_table(3, 4, [[0, 0, 0, 255].repeat(4), vec![0; 16]].concat());
+    table_profile(b"prtrCMYKLab ", &[([b"A2B0", b"A2B1"], to_lab), ([b"B2A0", b"B2A1"], to_inks)])
+}
+
+/// A scanner's RGB profile whose lightness is 100 × red, neutral, whatever green and blue are. It
+/// has no table from Lab, so nothing converts into it.
+pub(in crate::cmd) fn one_way_rgb_profile() -> Vec<u8> {
+    let to_lab = lookup_table(3, 3, [[0, 128, 128].repeat(4), [255, 128, 128].repeat(4)].concat());
+    table_profile(b"scnrRGB Lab ", &[([b"A2B0", b"A2B1"], to_lab)])
+}
+
+/// A scanner's RGB profile whose eight corners show as sRGB numbers from 0.3 to 1.0, so each of its
+/// numbers shows a color of its own. It has no table from Lab, so nothing converts into it.
+pub(in crate::cmd) fn one_way_color_profile() -> Vec<u8> {
+    let corner = |i: u8| {
+        let rgb = [4, 2, 1].map(|bit| if i & bit == 0 { 0.3 } else { 1.0 });
+        let lab = vectorcraft_color::cms::lab::srgb_to_lab(rgb);
+        [lab.l * 2.55, lab.a + 128.0, lab.b + 128.0].map(|v| v.round() as u8)
+    };
+    let to_lab = lookup_table(3, 3, (0..8).flat_map(corner).collect());
+    table_profile(b"scnrRGB Lab ", &[([b"A2B0", b"A2B1"], to_lab)])
+}
+
+/// The image resource that embeds `icc`.
+pub(super) fn icc_resource(icc: &[u8]) -> Vec<u8> {
+    resource(1039, b"", icc)
+}
+
+/// The ICC profile and the pixels of the PNG `blob` holds.
+pub(super) fn tagged_png(blob: &ImageBlob) -> (Option<Vec<u8>>, image::RgbaImage) {
+    use image::ImageDecoder as _;
+    assert_eq!(blob.mime, "image/png");
+    let mut d = image::codecs::png::PngDecoder::new(std::io::Cursor::new(blob.bytes.as_slice())).unwrap();
+    let icc = d.icc_profile().unwrap();
+    (icc, image::DynamicImage::from_decoder(d).unwrap().to_rgba8())
+}
+
+/// Whether each channel of `a` is within `by` of the same channel of `b`.
+pub(super) fn near(a: [u8; 4], b: [u8; 4], by: u8) -> bool {
+    a[0].abs_diff(b[0]) <= by && a[1].abs_diff(b[1]) <= by && a[2].abs_diff(b[2]) <= by && a[3].abs_diff(b[3]) <= by
+}
+
+/// The merged image of an RGB file, PSD and PSB, 8 and 16 bits, with and without transparency, and
+/// of an Indexed one keeps the file's color numbers and carries the profile the file embeds.
+#[test]
+fn rgb_merged_images_carry_the_embedded_profile() {
+    let icc = swapped_rgb_profile();
+    let r = icc_resource(&icc);
+    let flat: [&[u8]; 3] = [&[200], &[40], &[90]];
+    let wide: [&[u8]; 3] = [&[200, 200], &[40, 40], &[90, 90]];
+    let clear: [&[u8]; 4] = [&[200], &[40], &[90], &[255]];
+    let mut palette = vec![0; 768];
+    (palette[1], palette[257], palette[513]) = (200, 40, 90);
+    let files = [
+        ("PSD", psd(1, 3, (1, 1), 8, 3, &[], &r, &[], &raw(&flat))),
+        ("PSB", psd(2, 3, (1, 1), 8, 3, &[], &r, &[], &raw(&flat))),
+        ("16 bits", psd(1, 3, (1, 1), 16, 3, &[], &r, &[], &raw(&wide))),
+        ("transparency", psd(1, 4, (1, 1), 8, 3, &[], &r, &layer_count(-1, false), &raw(&clear))),
+        ("Indexed", psd(1, 1, (1, 1), 8, 2, &palette, &r, &[], &raw(&[&[1]]))),
+    ];
+    for (what, f) in files {
+        let (stored, px) = tagged_png(&raster_image(&f).unwrap().blob);
+        assert!(stored.as_ref() == Some(&icc), "{what}: carries the profile");
+        assert_eq!(px.get_pixel(0, 0).0, [200, 40, 90, 255], "{what}: keeps the numbers");
+    }
+}
+
+/// A profile that is cut short, of another class or color space, without its signature or too large
+/// is left out, as are a grayscale file's RGB profile and the profile of a 32-bit file: the image
+/// comes in as it does without a profile.
+#[test]
+fn unusable_profiles_leave_the_merged_image_untagged() {
+    let icc = swapped_rgb_profile();
+    let with = |at: usize, v: &[u8]| {
+        let mut p = icc.clone();
+        p[at..at + v.len()].copy_from_slice(v);
+        p
+    };
+    let sized = |len: usize| {
+        let mut p = icc.clone();
+        p.resize(len, 0);
+        p[..4].copy_from_slice(&(len as u32).to_be_bytes());
+        p
+    };
+    let flat: [&[u8]; 3] = [&[200], &[40], &[90]];
+    let rgb = |r: &[u8]| psd(1, 3, (1, 1), 8, 3, &[], r, &[], &raw(&flat));
+    let bad = [
+        ("cut short", icc[..icc.len() - 1].to_vec()),
+        ("header only", icc[..100].to_vec()),
+        ("empty", vec![]),
+        ("device link", with(12, b"link")),
+        ("abstract", with(12, b"abst")),
+        ("CMYK", with(16, b"CMYK")),
+        ("GRAY", with(16, b"GRAY")),
+        ("no signature", with(36, b"none")),
+        ("no tags", with(128, &[0; 4])),
+        ("10 MiB", sized(10 << 20)),
+        ("over 16 MiB", sized((16 << 20) + 1)),
+    ];
+    let plain = raster_image(&rgb(&[])).unwrap().blob;
+    for (what, p) in bad {
+        let blob = raster_image(&rgb(&icc_resource(&p))).unwrap_or_else(|e| panic!("{what}: {e}")).blob;
+        assert!(blob.bytes == plain.bytes, "{what}: the image without a profile");
+    }
+    let half = 0.5f32.to_be_bytes();
+    for (what, make) in [
+        ("grayscale", &(|r: &[u8]| psd(1, 1, (1, 1), 8, 1, &[], r, &[], &raw(&[&[90]]))) as &dyn Fn(&[u8]) -> Vec<u8>),
+        ("32 bits", &|r: &[u8]| psd(1, 3, (1, 1), 32, 3, &[], r, &[], &raw(&[&half, &half, &half]))),
+    ] {
+        let [tagged, plain] = [icc_resource(&icc), vec![]].map(|r| raster_image(&make(&r)).unwrap().blob);
+        assert!(tagged.bytes == plain.bytes, "{what}: the image without a profile");
+    }
+}
+
+/// An opened PSD tagged with a profile exports its colors converted from it, and its native file
+/// keeps the profile and the numbers.
+#[test]
+fn a_tagged_psd_exports_its_own_colors_and_saves_its_profile() {
+    let icc = swapped_rgb_profile();
+    let f = psd(1, 3, (4, 4), 8, 3, &[], &icc_resource(&icc), &[], &raw(&[&[200; 16], &[40; 16], &[90; 16]]));
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "tagged.psd", "dataBase64": vectorcraft_format::base64_encode(&f)})).unwrap();
+    let shown = |s: &mut Session| image::load_from_memory(&exported(s, json!({"format": "png"}))).unwrap().to_rgba8().get_pixel(2, 2).0;
+    let before = shown(&mut s);
+    assert!(near(before, [40, 200, 90, 255], 1), "{before:?}");
+    let dir = vectorcraft_testkit::TempDir::new("psd-tagged");
+    let path = dir.join("tagged.vectorcraft").to_string_lossy().into_owned();
+    s.execute("document.save", &json!({"path": path})).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": path})).unwrap();
+    let blobs: Vec<_> = s.doc().unwrap().doc.images.values().map(tagged_png).collect();
+    assert_eq!(blobs.len(), 1);
+    assert!(blobs[0].0.as_ref() == Some(&icc), "the profile is saved");
+    assert_eq!(blobs[0].1.get_pixel(2, 2).0, [200, 40, 90, 255]);
+    let after = shown(&mut s);
+    assert!(near(after, [40, 200, 90, 255], 1), "{after:?}");
+}
+
+/// The merged image of a CMYK file with transparency converts its inks through the CMYK profile the
+/// file embeds, and through the active color settings with a damaged one or none.
+#[test]
+fn cmyk_with_transparency_converts_through_the_embedded_profile() {
+    let icc = black_ink_only_profile();
+    // All cyan, then black ink at 128 of 255 (L 49.8, sRGB gray 118), then nothing.
+    let planes: [&[u8]; 5] = [&[0, 255, 255], &[255; 3], &[255; 3], &[255, 127, 255], &[255, 255, 0]];
+    let make = |r: &[u8]| psd(1, 5, (3, 1), 8, 4, &[], r, &layer_count(-1, false), &raw(&planes));
+    let read = |r: &[u8]| tagged_png(&raster_image(&make(r)).unwrap().blob);
+    let (stored, px) = read(&icc_resource(&icc));
+    assert_eq!(stored, None, "the pixels are sRGB");
+    let [cyan, gray, clear] = [0, 1, 2].map(|x| px.get_pixel(x, 0).0);
+    assert!(near(cyan, [255; 4], 1), "the profile's cyan prints nothing: {cyan:?}");
+    assert!(near(gray, [118, 118, 118, 255], 2), "{gray:?}");
+    assert_eq!(clear[3], 0);
+    let (_, active) = read(&[]);
+    assert!(active.get_pixel(0, 0).0[0] < 128, "cyan in the active settings: {:?}", active.get_pixel(0, 0));
+    let mut broken = icc.clone();
+    broken[36] = b'x';
+    for (what, bad) in [("no signature", broken), ("cut short", icc[..icc.len() - 1].to_vec()), ("RGB", swapped_rgb_profile())] {
+        assert!(read(&icc_resource(&bad)).1 == active, "{what}: the active settings");
+    }
 }
 
 #[test]
