@@ -368,6 +368,7 @@ impl Exporter<'_> {
     fn element_masks(&mut self, s: &mut Surface, elements: &[(&Node, Measured)], page: Rect) -> Option<Vec<Option<krilla::mask::Mask>>> {
         let search = || BrushSearch {
             overprints: self.overprint || self.darken_overprints,
+            ungrouped: !self.groups_overprints(),
             plate: self.brush_plate.is_some(),
             pattern_depth: self.pattern_depth,
             ..BrushSearch::new(&self.symbols, &self.brushes)
@@ -2075,13 +2076,17 @@ struct BrushSearch<'a, 'd> {
     /// art, from outside opacity-mask art and isolated groups, which keep it to themselves.
     mixes: bool,
     /// Whether something it looked through can blend with what is below the art, as [`Self::mixes`]
-    /// but for overprinting: an object that isolates and is not a container opens a group only then.
+    /// but for overprinting: with [`Self::ungrouped`], an object that isolates and is not a container
+    /// opens a group only then.
     blends: bool,
     /// The pattern tiles the art looked through is drawn in, which decides whether a pattern is
     /// written as one paint ([`vectorcraft_doc::PatternDef::nests_too_deep`]).
     pattern_depth: u32,
     /// Whether overprinting fills, strokes and characters mix with what is below them in the file.
     overprints: bool,
+    /// Whether overprinting in an object that isolates blending opens no group for the object
+    /// ([`Exporter::groups_overprints`]).
+    ungrouped: bool,
     /// Whether a plate is drawn, where Discard White Overprint was applied to characters before.
     plate: bool,
     /// Discard White Overprint as the document sets it, once a white is found overprinting.
@@ -2105,6 +2110,7 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
             blends: false,
             pattern_depth: 0,
             overprints: false,
+            ungrouped: false,
             plate: false,
             discard_white: None,
             left: MAX_KNOCKOUT_MASK_OBJECTS,
@@ -2128,6 +2134,16 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
     /// [`Self::overprinted`] for a character's fill or stroke ([`Exporter::char_overprinting`]).
     fn overprinted_character(&mut self, p: &Paint) -> bool {
         (self.plate && self.overprints && !p.is_none()) || self.overprinted(p)
+    }
+
+    /// Whether `n` is an image that overprints as a whole, which it does with what is below it also
+    /// where it isolates ([`Exporter::isolates_paints`]).
+    fn overprints_whole(&mut self, n: &Node) -> bool {
+        let doc = self.doc;
+        self.overprints && n.colorize_overprints() && {
+            let discard_white = self.discard_white.get_or_insert_with(|| vectorcraft_doc::overprint::DiscardWhite::of(doc));
+            vectorcraft_doc::overprint::image_overprints_whole(n, discard_white, &doc.images)
+        }
     }
 
     /// Takes `n` objects from [`Self::left`]; false, and the search exhausted, when fewer are left.
@@ -2165,7 +2181,7 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
         }
         let depth = depth + 1;
         let (outside, outside_blends) = (self.mixes, std::mem::take(&mut self.blends));
-        self.mixes |= n.blend != BlendMode::Normal;
+        self.mixes |= n.blend != BlendMode::Normal || (n.opacity >= 1.0 && self.overprints_whole(n));
         let mixes = self.mixes;
         self.mixes |= n.colorize_overprints() && n.extras().colorize.as_deref().is_some_and(|p| self.overprinted(p));
         if self.overprints
@@ -2179,9 +2195,12 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
         // A fill is drawn when it is visible and paints, and a stroke when it also has a width (as
         // `Exporter::shape` draws them).
         let frame = n.type_path_shape();
-        // A symbol instance's fill stains its art and is not drawn.
+        // A symbol instance's fill stains its art and is not drawn. An image draws the rows that have a
+        // shape of their own.
         let own = if matches!(n.kind, NodeKind::SymbolInstance { .. }) { &[][..] } else { &n.appearance.items[..] };
-        for item in own.iter().chain(frame.iter().flat_map(|shape| shape.appearance.items.iter())).filter(|i| i.visible()) {
+        let image = matches!(n.kind, NodeKind::Image(_));
+        let own = own.iter().filter(|i| !image || vectorcraft_doc::overprint::image_row_draws(i));
+        for item in own.chain(frame.iter().flat_map(|shape| shape.appearance.items.iter())).filter(|i| i.visible()) {
             let paint = match item {
                 AppearanceItem::Fill(f) if f.paint.is_none() => continue,
                 AppearanceItem::Fill(f) => &f.paint,
@@ -2225,7 +2244,8 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
         }
         // What the objects that [`transparency`] draws in an isolated group hold does not mix.
         let isolates = isolates(n);
-        if isolates && !mixes && (n.opacity < 1.0 || draws_members(n) || self.blends) {
+        let grouped = n.opacity < 1.0 || draws_members(n) || self.blends || !self.overprints || !self.ungrouped;
+        if isolates && !mixes && grouped {
             self.mixes = false;
         }
         self.blends = (self.blends && !isolates) || n.blend != BlendMode::Normal;
@@ -2679,8 +2699,9 @@ mod tests {
         }
     }
 
-    /// An object that isolates blending mixes with the art below it only where it is written without
-    /// a group: when something in it overprints and nothing blends.
+    /// An object that isolates blending is written in a group when something in it blends, or overprints
+    /// in the file, and then does not mix with the art below it. An image that overprints as a whole
+    /// gets no group and mixes.
     #[test]
     fn an_object_mixes_unless_it_is_written_in_an_isolated_group() {
         use vectorcraft_color::Color;
@@ -2718,34 +2739,89 @@ mod tests {
             n.appearance.items.push(AppearanceItem::Stroke(stroke));
             n
         };
-        // What the object draws, and whether it opens a group when it isolates blending.
+        let mut image = Node::new(
+            NodeId(0),
+            NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
+                key: "gray".into(),
+                width: 20,
+                height: 20,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            })),
+        );
+        image.extras_mut().colorize = Some(Box::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
+        image.extras_mut().colorize_overprint = true;
+        // The same image with a blending fill, which an image draws only in a shape of its own.
+        let filled = |shaped: bool| {
+            let mut n = image.clone();
+            let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+            fill.blend = BlendMode::Multiply;
+            if shaped {
+                fill.effects.push(vectorcraft_doc::Effect { id: "convertToShape.rectangle".into(), params: serde_json::json!({}), visible: true });
+            }
+            n.appearance.items.push(AppearanceItem::Fill(fill));
+            n
+        };
+        // What the object draws, whether it blends, and whether it keeps what mixes in it inside when it
+        // isolates blending.
         let cases = [
-            ("a blending stroke", stroked(2.0), true),
-            ("a blending stroke without a width", stroked(0.0), false),
-            ("a stained symbol that overprints", stained, false),
-            ("tiles that blend", tiled(0.0, 1.0), true),
-            ("translucent tiles that blend", tiled(0.0, 0.5), true),
-            ("tiles that blend, one by one", tiled(far, 1.0), true),
-            ("translucent tiles that blend, one by one", tiled(far, 0.5), false),
-            ("a blending fill", square(BlendMode::Multiply, false), true),
-            ("an overprinting fill", square(BlendMode::Normal, true), false),
-            ("a blending fill that overprints", square(BlendMode::Multiply, true), true),
-            ("a symbol that blends", instance("Art"), true),
-            ("a symbol that overprints", instance("Inks"), false),
+            ("an image with a fill it does not draw", filled(false), false, false),
+            ("an image with a blending fill in a shape", filled(true), true, true),
+            ("a blending stroke", stroked(2.0), true, true),
+            ("a blending stroke without a width", stroked(0.0), false, true),
+            ("a blending fill", square(BlendMode::Multiply, false), true, true),
+            ("an overprinting fill", square(BlendMode::Normal, true), false, true),
+            ("a blending fill that overprints", square(BlendMode::Multiply, true), true, true),
+            ("a symbol that blends", instance("Art"), true, true),
+            ("a symbol that overprints", instance("Inks"), false, true),
+            ("a stained symbol that overprints", stained, false, true),
+            ("tiles that blend", tiled(0.0, 1.0), true, true),
+            ("translucent tiles that blend", tiled(0.0, 0.5), true, true),
+            ("tiles that blend, one by one", tiled(far, 1.0), true, true),
+            ("an image that overprints as a whole", image.clone(), false, false),
         ];
+        // Translucent tiles written one by one are in a group of their own, which keeps their blending.
+        // The object opens one for its overprint.
+        let mut translucent = tiled(far, 0.5);
+        translucent.isolate = true;
         let settings = crate::PdfSettings::default();
-        let exporter = Exporter::new(&d, &settings);
         let symbols = d.symbol_boxes();
         let brushes = vectorcraft_brush::BrushLookup::default();
-        let mut search = BrushSearch { overprints: true, ..BrushSearch::new(&symbols, &brushes) };
-        for (case, mut n, grouped) in cases {
-            for isolate in [false, true] {
-                n.isolate = isolate;
-                assert_eq!(exporter.isolates_paints(&n), isolate && grouped, "{case}, isolate {isolate}");
-                search.mixes = false;
-                assert!(!search.node(&n, true, 0), "{case}, isolate {isolate}");
-                assert_eq!(search.mixes, !(isolate && grouped), "{case}, isolate {isolate}");
+        for overprints in [false, true] {
+            let mut exporter = Exporter::new(&d, &settings);
+            exporter.overprint = overprints;
+            let mut search = BrushSearch { overprints, ..BrushSearch::new(&symbols, &brushes) };
+            for (case, n, blends, inside) in &cases {
+                let mut n = n.clone();
+                for isolate in [false, true] {
+                    n.isolate = isolate;
+                    let (mixes, grouped) = (*blends || overprints, isolate && *inside);
+                    let case = format!("{case}, overprints {overprints}, isolate {isolate}");
+                    assert_eq!(exporter.isolates_paints(&n), mixes && grouped, "{case}");
+                    search.mixes = false;
+                    assert!(!search.node(&n, true, 0), "{case}");
+                    assert_eq!(search.mixes, mixes && !grouped, "{case}");
+                }
             }
+            assert_eq!(exporter.isolates_paints(&translucent), overprints);
+            search.mixes = false;
+            assert!(!search.node(&translucent, true, 0), "overprints {overprints}");
+            assert!(!search.mixes, "overprints {overprints}");
+        }
+        // A flattened page that keeps overprinting as a setting of the paint opens no group for it, so it
+        // mixes with what is below it.
+        let mut exporter = Exporter::new(&d, &settings);
+        (exporter.overprint, exporter.flattened) = (true, true);
+        let ungrouped = !exporter.groups_overprints();
+        let mut search = BrushSearch { overprints: true, ungrouped, ..BrushSearch::new(&symbols, &brushes) };
+        for mut n in [square(BlendMode::Normal, true), instance("Inks"), translucent] {
+            n.isolate = true;
+            assert!(!exporter.isolates_paints(&n));
+            search.mixes = false;
+            assert!(!search.node(&n, true, 0));
+            assert!(search.mixes);
         }
     }
 
@@ -2788,7 +2864,9 @@ mod tests {
 
         let symbols = d.symbol_boxes();
         let brushes = vectorcraft_brush::BrushLookup::default();
-        let mut search = BrushSearch { overprints: true, pattern_depth: MAX_TILE_DEPTH - 1, ..BrushSearch::new(&symbols, &brushes) };
+        // Where overprinting opens no group for an isolating object, as with this exporter.
+        assert!(!exporter.groups_overprints());
+        let mut search = BrushSearch { overprints: true, ungrouped: true, pattern_depth: MAX_TILE_DEPTH - 1, ..BrushSearch::new(&symbols, &brushes) };
         // Tiles placed too far away for a tiling pattern are written one by one.
         for (case, n, mixes) in [
             ("the symbol", instance, false),
