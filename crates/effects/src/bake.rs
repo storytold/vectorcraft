@@ -1360,7 +1360,8 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         }
         return Some(baked);
     }
-    // Crop marks: the object and its marks.
+    // Crop marks: the object and its marks. The effects around it leave its 3D effect as it is
+    // ([`crate::has_paths_only_effects_around`]), so `faces` is not for it, nor for a Vector Halftone.
     if let Some(m) = crop_marks_art(n) {
         // The group of the two takes the place of the object.
         let _around = AtPlace::at(place.0);

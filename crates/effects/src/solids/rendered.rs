@@ -53,7 +53,8 @@ pub fn rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<Str
 /// faces for the effects of `n` or of the groups and layers around it ([`rendered_warning`]). `None` when
 /// none does. A hidden member, and one in a hidden group or layer, draws nothing and does not count. An
 /// object in the linked opacity mask of a member counts as well: every geometry effect of a group or layer
-/// around the member has the mask show its faces.
+/// around the member has the mask show its faces. So does one in the mask of `n` itself, an object of any
+/// kind, for the groups and layers around `n`.
 pub fn members_rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<String> {
     fn draws_faces(doc: &vectorcraft_doc::Document, n: &Node) -> bool {
         let mut shown = n.children().into_iter().flatten().filter(|c| c.visible);
@@ -64,7 +65,8 @@ pub fn members_rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Op
         })
     }
     let holds_members = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-    (holds_members && doc.is_visible(n.id) && draws_faces(doc, n)).then(|| PATHS_ONLY.into())
+    let faces = || crate::group::mask_shows_faces(doc, n, renders) || holds_members && draws_faces(doc, n);
+    (doc.is_visible(n.id) && faces()).then(|| PATHS_ONLY.into())
 }
 
 /// Does `n` or a visible fill or stroke of it have a visible 3D effect in rendered mode?
