@@ -116,7 +116,14 @@ fn use_artboards_writes_one_drawing_per_artboard() {
     assert!(e.contains("useArtboards"), "{e}");
 }
 
-fn clipped_board() -> vectorcraft_doc::Document {
+/// Where the clipping path of [`clipped_board`] starts, and how many of the members of its layer a
+/// drawing cropped to the artboard holds: the one on the artboard when the clipping path is on the
+/// artboard too, and none when it is right of it.
+const CLIPPED_BOARDS: [(f64, usize); 2] = [(5.0, 1), (150.0, 0)];
+
+/// A 100 × 100 pt document whose layer has an unpainted clipping path, 10 pt wide from `left`, and
+/// two black rectangles, the first on the artboard and the second right of it.
+fn clipped_board(left: f64) -> vectorcraft_doc::Document {
     use std::sync::Arc;
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, Document, Node, NodeKind};
@@ -128,7 +135,7 @@ fn clipped_board() -> vectorcraft_doc::Document {
             Appearance::basic(fill, Paint::None, 0.0),
         )
     };
-    let mut clip = rectangle(150.0, Paint::None);
+    let mut clip = rectangle(left, Paint::None);
     if let NodeKind::Path { clipping, .. } = &mut clip.kind {
         *clipping = true;
     }
@@ -141,33 +148,36 @@ fn clipped_board() -> vectorcraft_doc::Document {
 }
 
 #[test]
-fn cropped_cad_export_keeps_members_of_an_offboard_clipping_layer() {
+fn cropped_cad_export_writes_a_clipping_layer_s_members_only_with_its_path_on_the_artboard() {
     use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
 
-    let doc = clipped_board();
     let p = json!({"version": "2000", "includeHatches": false});
-    for trim in [false, true] {
-        let files = with_trim_inner_lobes(trim, || dxf::encode(&doc, &p, Some(true), false)).unwrap().files;
-        let bytes = &files[0].1;
-        assert_eq!(entities(std::str::from_utf8(bytes).unwrap()), ["LWPOLYLINE"], "DXF with trimming {trim}");
+    for (left, members) in CLIPPED_BOARDS {
+        let doc = clipped_board(left);
+        let expected = vec!["LWPOLYLINE"; members];
+        for trim in [false, true] {
+            let files = with_trim_inner_lobes(trim, || dxf::encode(&doc, &p, Some(true), false)).unwrap().files;
+            let bytes = &files[0].1;
+            assert_eq!(entities(std::str::from_utf8(bytes).unwrap()), expected, "DXF, path from {left}, trimming {trim}");
 
-        #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
-        {
-            vectorcraft_cad::dwg::allow_in_process();
-            let files = with_trim_inner_lobes(trim, || dxf::encode(&doc, &p, Some(true), true)).unwrap().files;
-            let (decoded, _) = craft_dwg::decode(&files[0].1, craft_dwg::Limits::DEFAULT).unwrap();
-            assert_eq!(entities(std::str::from_utf8(&decoded).unwrap()), ["LWPOLYLINE"], "DWG with trimming {trim}");
+            #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+            {
+                vectorcraft_cad::dwg::allow_in_process();
+                let files = with_trim_inner_lobes(trim, || dxf::encode(&doc, &p, Some(true), true)).unwrap().files;
+                let (decoded, _) = craft_dwg::decode(&files[0].1, craft_dwg::Limits::DEFAULT).unwrap();
+                assert_eq!(entities(std::str::from_utf8(&decoded).unwrap()), expected, "DWG, path from {left}, trimming {trim}");
+            }
         }
     }
 }
 
 #[test]
-fn cropped_wmf_keeps_members_of_an_offboard_clipping_layer() {
+fn cropped_wmf_writes_a_clipping_layer_s_members_only_with_its_path_on_the_artboard() {
     check_metafile_members(vectorcraft_metafile::Kind::Wmf);
 }
 
 #[test]
-fn cropped_pict_keeps_members_of_an_offboard_clipping_layer() {
+fn cropped_pict_writes_a_clipping_layer_s_members_only_with_its_path_on_the_artboard() {
     check_metafile_members(vectorcraft_metafile::Kind::Pict);
 }
 
@@ -175,18 +185,21 @@ fn check_metafile_members(kind: vectorcraft_metafile::Kind) {
     use vectorcraft_metafile::Kind;
     use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
 
-    let doc = clipped_board();
-    for trim in [false, true] {
-        let files = with_trim_inner_lobes(trim, || super::metafile::encode(&doc, &json!({}), Some(true), kind)).unwrap().files;
-        let bytes = &files[0].1;
-        let imported = if kind == Kind::Pict {
-            vectorcraft_metafile::import_pict(bytes).unwrap().document
-        } else {
-            vectorcraft_metafile::import(bytes).unwrap().document
-        };
-        let mut paths = 0;
-        imported.walk(|n| paths += usize::from(n.path_data().is_some()));
-        assert_eq!(paths, 1, "{kind:?} with trimming {trim}");
+    for (left, members) in CLIPPED_BOARDS {
+        let doc = clipped_board(left);
+        for trim in [false, true] {
+            let files = with_trim_inner_lobes(trim, || super::metafile::encode(&doc, &json!({}), Some(true), kind)).unwrap().files;
+            let bytes = &files[0].1;
+            // A picture without art opens as an empty document.
+            let imported = if kind == Kind::Pict {
+                vectorcraft_metafile::import_pict(bytes).unwrap().document
+            } else {
+                vectorcraft_metafile::import(bytes).unwrap().document
+            };
+            let mut paths = 0;
+            imported.walk(|n| paths += usize::from(n.path_data().is_some()));
+            assert_eq!(paths, members, "{kind:?}, path from {left}, trimming {trim}");
+        }
     }
 }
 
