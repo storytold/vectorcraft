@@ -305,19 +305,19 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "view.grid.forceSnap",
         "Force Snap to Grid",
         "",
-        "{} toggle the forceSnapToGrid preference, as Grid Options does: while view.snapToGrid is on, points always go to the nearest gridline; off, only within two pixels on screen → true when on",
+        "{} toggle the forceSnapToGrid preference, as Grid Options does: while view.snapToGrid and Allow Snapping are on, points always go to the nearest gridline; off, only within two pixels on screen → true when on",
     ),
     (
         "view.grid.preferSnapTargets",
         "Prioritize Snap Targets Over Grid",
         "",
-        "{} toggle the preferSnapTargetsOverGrid preference, as Grid Options does: while view.snapToGrid is on, a Snap to Point or Smart Guides target within reach wins over the grid → true when on",
+        "{} toggle the preferSnapTargetsOverGrid preference, as Grid Options does: while view.snapToGrid and Allow Snapping are on, a Snap to Point or Smart Guides target within reach wins over the grid → true when on",
     ),
     (
         "view.grid.snapNudges",
         "Snap Keyboard Nudges to Grid",
         "",
-        "{} toggle the snapKeyboardNudgesToGrid preference, as Grid Options does: while view.snapToGrid is on, a plain arrow key moves selected artwork or anchors to the next gridline → true when on",
+        "{} toggle the snapKeyboardNudgesToGrid preference, as Grid Options does: while view.snapToGrid and Allow Snapping are on and Constrain Angle is 0, a plain arrow key moves selected artwork or anchors to the next gridline → true when on",
     ),
     (
         "imageTrace.preview",

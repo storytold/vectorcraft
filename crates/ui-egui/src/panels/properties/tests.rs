@@ -627,6 +627,39 @@ fn global_edit_starting_closes_the_quick_action_options() {
     assert!(!panel.app().ui.properties_panel.global_edit_open && !panel.shows(&results), "the options stay closed once Global Edit stops");
 }
 
+/// More Options and the Global Edit Options close when the artwork is deselected or the Artboard tool is chosen, and stay
+/// closed when their buttons show again. The Global Edit Options also close for artwork that has no Global Edit.
+#[test]
+fn a_selections_popovers_close_when_their_buttons_are_gone() {
+    let mut app = new_app();
+    let path = rect(&mut app, 20.0, 20.0, 40.0, 40.0);
+    let text = app.run("text.create", json!({"x": 50, "y": 200, "text": "Hi"})).unwrap()["id"].clone();
+    let open = |panel: &Panel| {
+        let app = panel.app();
+        (app.ui.properties_panel.more_options_open, app.ui.properties_panel.global_edit_open)
+    };
+    app.run("select.set", json!({"ids": [path]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let set_open = |panel: &mut Panel| {
+        panel.app().ui.properties_panel.more_options_open = true;
+        panel.app().ui.properties_panel.global_edit_open = true;
+    };
+    set_open(&mut panel);
+    panel.app().run("select.none", json!({})).unwrap();
+    panel.frame();
+    assert_eq!(open(&panel), (false, false), "nothing is selected");
+    panel.app().run("select.set", json!({"ids": [path]})).unwrap();
+    set_open(&mut panel);
+    panel.app().select_tool("artboard");
+    panel.frame();
+    assert_eq!(open(&panel), (false, false), "the Artboard tool shows the artboard's sections");
+    panel.app().select_tool("selection");
+    panel.app().run("select.set", json!({"ids": [text]})).unwrap();
+    panel.app().ui.properties_panel.global_edit_open = true;
+    panel.frame();
+    assert!(!open(&panel).1, "type has no Global Edit");
+}
+
 /// The Quick Actions panel has a Global Edit Options popover of its own, which closes with that panel and not with
 /// Properties; closing Quick Actions leaves the popover of Properties open.
 #[test]

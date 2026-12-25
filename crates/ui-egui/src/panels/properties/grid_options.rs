@@ -57,7 +57,8 @@ fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
     Stack::new().gap(Gap::Section).show(ui, |ui, _| {
         FieldGroup::new(tl!("Grid")).show(ui, |ui, _| {
             caption(ui, tl!("Grid"));
-            // The ranges of both numbers are the preferences' own (`prefscmds.rs`): a value outside them is an error.
+            // The ranges of both numbers are the preferences' own (`prefscmds.rs`), where `prefs.set` refuses a value
+            // outside them.
             let every = Field::new(tl!("Gridline Every")).show(ui, |ui, _| {
                 let lengths = crate::canvas::rulers::general_lengths(shown);
                 let field = NumberField::length(tl!("Gridline Every"), Bind::given(Some(grid.spacing)), lengths);

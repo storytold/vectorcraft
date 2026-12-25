@@ -216,6 +216,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(key) = target_key(app) else {
         close_paint_popovers(app, ui);
         close_grid_options(app, ui);
+        close_selection_popovers(app, ui);
         // The panel's own empty state, inside the roomy pad: the inspector's notice has no pad of its own.
         inspector.target("no-document").show(ui, |ui, _| {
             super::empty_state(ui, "settings", tl!("No document open"), tl!("Open a document to see its properties."));
@@ -235,6 +236,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // The document's sections, which hold the Grid Options button, show with nothing selected.
     if editing_artboards || first.is_some() || guides.is_some() {
         close_grid_options(app, ui);
+    }
+    if editing_artboards || first.is_none() {
+        close_selection_popovers(app, ui);
     }
     let header = heading(first.as_deref(), n_sel, editing_artboards, guides.is_some());
     let content = content_key(app);
@@ -304,6 +308,14 @@ fn close_paint_popovers(app: &mut VectorcraftApp, ui: &Ui) {
 fn close_grid_options(app: &mut VectorcraftApp, ui: &Ui) {
     if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
         app.ui.properties_panel.grid_options_open = false;
+    }
+}
+
+/// Closes More Options and the Global Edit Options when no artwork's sections show their buttons.
+fn close_selection_popovers(app: &mut VectorcraftApp, ui: &Ui) {
+    if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+        app.ui.properties_panel.more_options_open = false;
+        app.ui.properties_panel.global_edit_open = false;
     }
 }
 

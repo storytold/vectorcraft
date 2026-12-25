@@ -60,20 +60,34 @@ fn grid_options_stays_closed_after_properties_was_hidden() {
 }
 
 /// Properties also shows in the flyout of a collapsed dock, and on the window edge that a peek reveals while Tab hides
-/// the panels. Grid Options stays open there.
+/// the panels. Grid Options stays open there, and closes with the flyout or the peek.
 #[test]
 fn grid_options_stays_open_in_a_flyout_and_on_a_revealed_edge() {
+    let flyout = |h: &mut Harness| h.app.run("window.panel", json!({"panel": "properties"})).unwrap();
     let mut h = Harness::new();
     h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
-    h.app.run("window.panel", json!({"panel": "properties"})).unwrap();
+    flyout(&mut h);
     h.frames(3);
     open_grid_options(&mut h);
+    flyout(&mut h);
+    settle(&mut h);
+    assert_eq!(h.app.ui.open_panel, None, "the command puts the flyout away");
+    flyout(&mut h);
+    settle(&mut h);
+    assert!(h.node_named("Grid Options").is_some() && !grid_options_open(&h), "the flyout shows without the popover");
 
+    let peek = |h: &mut Harness, side: Value| h.app.run("window.panels.peek", json!({"side": side})).unwrap();
     let mut h = Harness::new();
     h.hide_panels(ChromeToggle::Panels);
-    h.app.run("window.panels.peek", json!({"side": "right"})).unwrap();
+    peek(&mut h, json!("right"));
     h.frames(3);
     open_grid_options(&mut h);
+    peek(&mut h, Value::Null);
+    settle(&mut h);
+    assert!(h.node_named("Grid Options").is_none(), "the peek ends");
+    peek(&mut h, json!("right"));
+    settle(&mut h);
+    assert!(h.node_named("Grid Options").is_some() && !grid_options_open(&h), "the next peek shows without the popover");
 }
 
 /// The popovers for a selection close with the panel too: More Options, the Global Edit Options, the Stroke link's and
