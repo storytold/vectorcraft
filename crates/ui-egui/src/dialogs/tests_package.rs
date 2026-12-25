@@ -865,6 +865,30 @@ fn a_failed_save_as_leaves_the_changed_file_question_open() {
     }
 }
 
+/// A Save As to a given path that fails while the write of the package's save waits for it in the queue leaves that write
+/// there, and the package follows it.
+#[test]
+fn a_failed_save_as_leaves_the_queued_save_of_a_package() {
+    let dir = Folder::new("failed-save-as-queued");
+    let gate = Gate::default();
+    let mut app = saved(&dir);
+    let held = gate.clone();
+    app.services.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| {
+        held.wait();
+        std::fs::write(p, b).map_err(|e| e.to_string())
+    }));
+    let (second, out) = (dir.path("missing/second.vectorcraft"), dir.path("out"));
+    package_over_a_changed_file(&mut app, &dir, &out);
+    assert_eq!(app.run("file.saveAs", json!({"path": second})).unwrap()["background"], true);
+    answer_changed_file(&mut app, Some("proceed"));
+    assert_eq!(app.background.queued_labels().collect::<Vec<_>>(), ["Saving card.vectorcraft"]);
+    gate.open();
+    background::wait_all(&mut app);
+    assert!(!std::path::Path::new(&second).exists(), "the folder is missing");
+    assert_ne!(std::fs::read(dir.path("card.vectorcraft")).unwrap(), OTHER, "Replace writes the document");
+    assert!(std::path::Path::new(&out).join("card Folder/card.vectorcraft").is_file(), "{}", app.ui.status);
+}
+
 /// The question about a changed file goes with its window's graphics context: the save ends without writing, no package
 /// waits for it, and the next save asks again.
 #[test]
@@ -1090,9 +1114,9 @@ fn packages_queued_together_follow_one_comparing_save() {
     }
 }
 
-/// A second package asked for behind an export, while the save of the first one still compares the file, is not lost: the
-/// write of that save goes before it in the queue, and then the packages are written in the order they were asked for,
-/// the second one with the later edit.
+/// Packages asked for behind an export, while the save of the first one still compares the file, are not lost: the write of
+/// that save goes before them in the queue, and then the packages are written in the order they were asked for, each with
+/// the edits made before its OK.
 #[test]
 fn a_package_queued_during_the_comparison_follows_that_save() {
     let dir = Folder::new("queued-comparing");
@@ -1106,16 +1130,18 @@ fn a_package_queued_during_the_comparison_follows_that_save() {
     app.saves.hold_answers = true;
     assert!(press_ok(&mut app), "OK closes the dialog");
     crate::io::export(&mut app, Some("svg"), Some(dir.path("first.svg")), &json!({})).unwrap();
-    app.run("shape.rectangle", rect).unwrap();
-    package_dialog(&mut app, &dir.path("b"));
-    // OK without a pump, which would take the comparison's answer first.
-    assert_eq!(reply(&mut app).unwrap()["queued"], true);
-    close_all(&app);
+    for out in ["b", "c"] {
+        app.run("shape.rectangle", rect.clone()).unwrap();
+        package_dialog(&mut app, &dir.path(out));
+        // OK without a pump, which would take the comparison's answer first.
+        assert_eq!(reply(&mut app).unwrap()["queued"], true);
+        close_all(&app);
+    }
     let uid = app.session.active().unwrap().uid;
     assert!(crate::io::save::checking(&app, uid), "the first package's save still compares the file");
     crate::io::save::wait_for_checks(&mut app);
     let queued: Vec<String> = app.background.queued_labels().map(str::to_string).collect();
-    assert_eq!(queued.len(), 2, "{queued:?}");
+    assert_eq!(queued.len(), 3, "{queued:?}");
     assert_eq!(queued[0], "Saving card.vectorcraft", "the first package's save goes first");
     gate.open();
     background::wait_all(&mut app);
@@ -1126,9 +1152,10 @@ fn a_package_queued_during_the_comparison_follows_that_save() {
         let file = package.get("card.vectorcraft").unwrap_or_else(|| panic!("no package in {out}: {}", app.ui.status));
         vectorcraft_format::load(file).unwrap().node_count()
     };
-    assert_eq!(nodes("b"), nodes("a") + 1, "{}", app.ui.status);
+    assert_eq!([nodes("b"), nodes("c")], [nodes("a") + 1, nodes("a") + 2], "{}", app.ui.status);
     let first_written = |out: &str| written(&files).iter().position(|path| std::path::Path::new(path).starts_with(dir.0.join(out)));
-    assert!(first_written("a") < first_written("b"), "the first package is written first: {:?}", written(&files));
+    let order = ["a", "b", "c"].map(first_written);
+    assert!(order.is_sorted(), "the packages are written in order: {:?}", written(&files));
 }
 
 /// Package follows an earlier File › Save that still compares the file. When the write finds a location that refuses

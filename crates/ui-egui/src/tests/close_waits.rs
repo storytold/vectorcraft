@@ -1049,9 +1049,10 @@ fn the_write_of_a_save_goes_before_the_saves_that_waited_for_it() {
     start_save(&mut app, A);
     let (waits, kind) = (background::Waits::Document, background::Kind::Save);
     let save = |app: &mut VectorcraftApp, label: &str| {
-        background::queue_once(app, waits, kind, label.into(), "file.save".into(), |_| Ok(Value::Null)).unwrap();
+        background::queue_once(app, waits, kind, label.into(), label.into(), |_| Ok(Value::Null)).unwrap();
     };
     save(&mut app, "Next save");
+    save(&mut app, "Last save");
     background::queue(&mut app, waits, kind, "Copy".into(), |_| Ok(Value::Null)).unwrap();
     app.background.queued_copy();
     app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
@@ -1059,7 +1060,7 @@ fn the_write_of_a_save_goes_before_the_saves_that_waited_for_it() {
     app.session.set_active(0);
     background::queue(&mut app, waits, kind, "Write".into(), |_| Ok(Value::Null)).unwrap();
     app.background.queued_flow();
-    assert_eq!(app.background.queued_labels().collect::<Vec<_>>(), ["Copy", "Other document", "Write", "Next save"]);
+    assert_eq!(app.background.queued_labels().collect::<Vec<_>>(), ["Copy", "Other document", "Write", "Next save", "Last save"]);
     gate.open();
 }
 

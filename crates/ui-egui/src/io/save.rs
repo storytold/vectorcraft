@@ -661,10 +661,6 @@ pub(crate) fn run_followed(
         follow
     };
     let queued = matches!(&r, Some(Ok(v)) if v["queued"] == true);
-    if queued {
-        // Also when the flow ended with a picked file, whose write is not the flow's.
-        app.background.goes_first();
-    }
     match &r {
         Some(Ok(v)) if v["pending"] == file_asks::REPLACE_FILE => app.file_asks.follow_replace(uid, follow),
         Some(r) if !queued && !matches!(r, Ok(v) if v.get("pending").is_some()) => follow(app, r.clone()),
@@ -784,12 +780,14 @@ fn finish(
         }
         return;
     }
+    // The write of another save's flow still waits in the queue. A save that wrote nothing leaves that one there.
+    let flow_waits = !own_write && !wrote_file && app.background.has_flow(uid);
     // A queued save that asks about files it would replace ends there: that question's OK is a save of its own.
-    let follow = if retargets { take_follow(app, uid, true).filter(|_| !asks) } else { None };
+    let follow = if retargets && !flow_waits { take_follow(app, uid, true).filter(|_| !asks) } else { None };
     // The changed-on-disk question of another save of the document. A save that wrote nothing leaves it open, and that
     // save's comparison or save panel too, unless the write was that flow's own.
     let question = app.saves.done.get(&uid).and_then(|d| d.question);
-    let goes_on = question.is_some() || !own_write && flow_asks(app, uid);
+    let goes_on = question.is_some() || flow_waits || !own_write && flow_asks(app, uid);
     if !asks && (wrote_file || !goes_on) {
         // A comparison still pending belongs to the save this one ends (a save with an explicit path
         // ran meanwhile): it is dropped and its flow freed, since its answer would ask about the file
@@ -1223,7 +1221,14 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
         let folder = Path::new(&answered).parent().map(Path::to_path_buf);
         return ask_again(app, mode, &params, ask, target, retrying, (name, folder));
     }
-    replaces_unasked(app, &answered, &path, move |app, path| finish_picked(app, mode, &params, ask, &path, retrying, false))
+    replaces_unasked(app, &answered, &path, move |app, path| {
+        let r = finish_picked(app, mode, &params, ask, &path, retrying, false)?;
+        // The write of the picked file is not the flow's, which ended above, but the work in the queue waited for it too.
+        if r["queued"] == true {
+            app.background.goes_first();
+        }
+        Ok(r)
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
