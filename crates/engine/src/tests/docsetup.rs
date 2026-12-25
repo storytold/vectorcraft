@@ -385,6 +385,21 @@ fn a_typed_letter_that_was_copied_is_no_paste() {
     assert_eq!(pasted.runs.last().unwrap().style.size, 60.0);
 }
 
+/// A selection past the end of the text counts as one at the end: the letter typed there makes the
+/// quote before it an apostrophe, and the quote is replaced.
+#[test]
+fn a_letter_typed_past_the_end_makes_the_quote_before_it_an_apostrophe() {
+    let mut s = session();
+    s.execute("document.setup", &json!({"language": "French"})).unwrap();
+    let id = create_text(&mut s, "l›");
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": id.0, "start": "l›".len() + 3, "end": "l›".len() + 3}));
+    s.tool_typed_text("e", v).unwrap();
+    s.keep_typing().unwrap();
+    assert_eq!(text(&s, id).plain_text(), "l’e");
+}
+
 /// Ruby that ends with a closing quote stays on it when a letter typed after it makes the quote an
 /// apostrophe, whatever the quote's length in bytes, and one undo step takes the typing back.
 #[test]

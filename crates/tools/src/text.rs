@@ -540,9 +540,12 @@ impl TypeTool {
         if !setup.quotes.closed_as_apostrophe(before, quote, s.chars().next()) {
             return None;
         }
-        let (start, end) = self.sel();
-        let at = start.checked_sub(quote.len_utf8())?;
         let t = self.current(cx)?;
+        // An edit from elsewhere can leave the selection past the end of a text that is now shorter.
+        let len = edit::runs_len(&t.runs);
+        let (start, end) = self.sel();
+        let (start, end) = (start.min(len), end.min(len));
+        let at = start.checked_sub(quote.len_utf8())?;
         let look = |from| edit::typed_style(&t, from, end, || TypeStyles::of(cx.doc));
         (look(at) == look(start)).then_some(at)
     }
