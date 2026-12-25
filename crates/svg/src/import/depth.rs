@@ -203,25 +203,27 @@ fn past_tag(b: &[u8], at: usize) -> (usize, bool) {
 /// What the entities of a document type hold.
 #[derive(Default)]
 struct Entities<'s> {
-    /// How deep the elements of the deepest value nest.
-    deepest: usize,
     /// The names declared or referred to.
     names: scan::Names<'s>,
     /// The entity of each name, by the name's number.
     named: HashMap<usize, Entity>,
-    /// Whether any entity leaves an element open.
-    any_open: bool,
 }
 
 /// An entity of a document type, by its name.
 #[derive(Default)]
 struct Entity {
     declared: bool,
-    /// Whether it leaves an element open. The XML reader nests what follows a reference to it in that
-    /// element, so each reference nests the rest one deeper.
-    open: bool,
+    /// How deep the elements of its value nest, and once [`Entities::follow_references`] has run the
+    /// deepest of the values it leads to. [`Entity::OPEN`] when one of them leaves an element open.
+    deepest: usize,
     /// The entities whose values refer to it, each once.
     referrers: Vec<usize>,
+}
+
+impl Entity {
+    /// Past any depth: the XML reader nests what follows a reference to an entity that leaves an
+    /// element open in that element, so each reference nests the rest one deeper.
+    const OPEN: usize = usize::MAX;
 }
 
 impl<'s> Entities<'s> {
@@ -230,7 +232,6 @@ impl<'s> Entities<'s> {
     fn add(&mut self, before: &'s [u8], value: &'s [u8]) {
         let mut refers_to = vec![];
         let nested = measure_entity(value, |text| refers_to.extend(references(text)));
-        self.deepest = self.deepest.max(nested.deepest);
         // XML reads the first of the declarations of a name.
         let Some(name) = entity_name(before) else { return };
         let number = self.names.number(name);
@@ -238,9 +239,7 @@ impl<'s> Entities<'s> {
         if std::mem::replace(&mut entity.declared, true) {
             return;
         }
-        let open = nested.now > 0;
-        entity.open = open;
-        self.any_open |= open;
+        entity.deepest = if nested.now > 0 { Entity::OPEN } else { nested.deepest };
         for to in refers_to {
             let to = self.names.number(to);
             let referrers = &mut self.entity(to).referrers;
@@ -256,23 +255,32 @@ impl<'s> Entities<'s> {
         self.named.entry(number).or_default()
     }
 
-    /// Adds to the open entities those that refer to one, by way of others too. For when every value
-    /// is added.
+    /// Gives each entity the depth of the deepest value it leads to, by way of others too. For when
+    /// every value is added.
     fn follow_references(&mut self) {
-        let mut todo: Vec<usize> = self.named.iter().filter(|(_, entity)| entity.open).map(|(number, _)| *number).collect();
-        while let Some(number) = todo.pop() {
-            for by in std::mem::take(&mut self.entity(number).referrers) {
-                if !std::mem::replace(&mut self.entity(by).open, true) {
+        let mut holding: Vec<(usize, usize)> =
+            self.named.iter().filter(|(_, entity)| entity.deepest > 0).map(|(number, entity)| (entity.deepest, *number)).collect();
+        // The deepest first: what leads to one has its depth then, and is not gone through again.
+        holding.sort_unstable();
+        while let Some((deepest, number)) = holding.pop() {
+            let mut todo = vec![number];
+            while let Some(number) = todo.pop() {
+                for by in std::mem::take(&mut self.entity(number).referrers) {
+                    let entity = self.entity(by);
+                    entity.deepest = entity.deepest.max(deepest);
                     todo.push(by);
                 }
             }
         }
     }
 
-    /// Does `text`, between two tags, refer to an entity that leaves an element open?
-    fn opened_by(&self, text: &[u8]) -> bool {
-        let open = |name| self.names.known(name).and_then(|number| self.named.get(&number)).is_some_and(|entity| entity.open);
-        self.any_open && references(text).any(open)
+    /// The deepest value that `text`, between two tags, leads to.
+    fn deepest_in(&self, text: &[u8]) -> usize {
+        if self.named.is_empty() {
+            return 0;
+        }
+        let named = |name| self.names.known(name).and_then(|number| self.named.get(&number));
+        references(text).filter_map(named).map(|entity| entity.deepest).max().unwrap_or(0)
     }
 }
 
@@ -402,7 +410,7 @@ fn measure_entity<'s>(value: &'s [u8], mut text: impl FnMut(&'s [u8])) -> Nested
 }
 
 /// The one pass, with elements allowed to nest `most` deep: tags are counted as the text has
-/// them; markup in the values of a document type's entities counts ten times (how deep entities
+/// them; markup in the values of the entities the text leads to counts ten times (how deep entities
 /// may refer to one another), on top of the deepest element. That holds while each value ends the
 /// elements it starts, as XML asks of it (<https://www.w3.org/TR/xml/#wf-entities>), so a file that
 /// uses an entity that doesn't is too deep at any depth. Past the cap the pass stops, and the
@@ -460,11 +468,14 @@ fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
     };
     let (mut elements, mut entities) = (Nested::default(), Entities::default());
     let mut doctype_read = false;
+    // The deepest value of the entities the text so far leads to.
+    let mut in_entities = 0;
     let mut i = 0;
     loop {
         // The text after the last tag counts too: the root's end tag may be in an entity.
         let (text, tag) = up_to_tag(b, i);
-        if entities.opened_by(text) {
+        in_entities = in_entities.max(entities.deepest_in(text));
+        if elements.deepest.saturating_add(in_entities.saturating_mul(10)) > most {
             return Prescan { too_deep: true, markers: Cow::Borrowed(svg) };
         }
         let Some(at) = tag else { break };
@@ -491,9 +502,6 @@ fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
             elements.open(empty);
             end
         };
-        if elements.deepest + 10 * entities.deepest > most {
-            return Prescan { too_deep: true, markers: Cow::Borrowed(svg) };
-        }
     }
     let markers = if data_values.is_empty() {
         Cow::Borrowed(svg)
@@ -649,6 +657,27 @@ mod tests {
             let file = format!("<!DOCTYPE svg [ {declared} ]><svg>&lt;&used;</svg>");
             assert_eq!((groups_read(&file), depth_read(&file)), (1, 2), "{declared}");
             assert!(!xml_too_deep(&file), "{declared}");
+        }
+    }
+
+    /// An entity's markup counts where the text leads to it, by way of other entities too, and not
+    /// where nothing uses it.
+    #[test]
+    fn an_entity_is_as_deep_as_what_it_leads_to_once_it_is_used() {
+        let tenth = MAX_ELEMENT_DEPTH / 10 + 1;
+        for start in ["<g>", "<g a='/>'>"] {
+            let deep = format!("{}{}", start.repeat(tenth), "</g>".repeat(tenth));
+            let declared =
+                format!("<!ENTITY far \"<g></g>&near;\"><!ENTITY near \"<g><g></g></g>&deep;\"><!ENTITY deep \"{deep}\"><!ENTITY flat \"<g></g>\">");
+            let file = |used: &str| format!("<!DOCTYPE svg [ {declared} ]><svg>{used}</svg>");
+            for (used, groups) in [("&flat;", 1), ("<rect/>", 0), ("<!-- &deep; -->", 0)] {
+                assert_eq!(groups_read(&file(used)), groups, "{used}");
+                assert!(!xml_too_deep(&file(used)), "{start} {used}");
+            }
+            for (used, groups) in [("&deep;", tenth), ("&near;", tenth + 2), ("&flat;<rect/>&far;", tenth + 4)] {
+                assert_eq!(groups_read(&file(used)), groups, "{used}");
+                assert!(xml_too_deep(&file(used)), "{start} {used}");
+            }
         }
     }
 
