@@ -837,7 +837,7 @@ fn clips_its_group(d: &Document, id: NodeId) -> bool {
 }
 
 /// Whether [`replace_cut_pieces`] keeps the pieces of object `id` in one path.
-pub(super) fn keeps_pieces_in_one_path(d: &Document, id: NodeId) -> bool {
+pub(in super::super) fn keeps_pieces_in_one_path(d: &Document, id: NodeId) -> bool {
     clips_its_group(d, id) || is_blend_key(d, id)
 }
 

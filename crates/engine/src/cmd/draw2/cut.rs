@@ -518,7 +518,7 @@ fn crosses_a_sibling_hole(doc: &Document, id: NodeId, area: &PathData, line: &Pa
 
 /// The separate areas that `pd` fills, as outlines that do not cross themselves and run the way `pd` does. With
 /// `keep_apart`, areas that share an edge, as the pieces of an earlier cut in a clipping path do, stay separate.
-fn filled_areas(pd: &PathData, rule: FillRule, keep_apart: bool) -> std::result::Result<Vec<PathData>, String> {
+pub(in super::super) fn filled_areas(pd: &PathData, rule: FillRule, keep_apart: bool) -> std::result::Result<Vec<PathData>, String> {
     let simple = |pd: &PathData| {
         po::try_boolean(pd, rule, &PathData::default(), FillRule::NonZero, BoolOp::Difference, po::DEFAULT_PRECISION)
             .map(|area| running_like(area, pd))
@@ -596,7 +596,7 @@ fn pieces_along(whole: &PathData, line: &PathData) -> std::result::Result<Vec<Pa
 }
 
 /// `path`, reversed when it runs the other way than `like`.
-fn running_like(mut path: PathData, like: &PathData) -> PathData {
+pub(in super::super) fn running_like(mut path: PathData, like: &PathData) -> PathData {
     if signed_area(&path) * signed_area(like) < 0.0 {
         path.reverse();
     }
