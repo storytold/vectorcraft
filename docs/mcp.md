@@ -5918,13 +5918,14 @@ through `$`:
   `Cannot add an object to a Live Paint group` from their `add()` and the shape methods, and nothing is made; a Live
   Paint group that is hidden or locked, or that is in a hidden or locked layer or group, throws the hidden-or-locked
   error above instead. A `PathItem` (https://ai-scripting.docsforadobe.dev/jsobjref/PathItem/) adds to the page item
-  members `pathPoints`, `closed`, `evenodd`, `area` (negative for a path that runs counterclockwise), `length`,
+  members `pathPoints`, `closed`, `evenodd`, `area` (negative for a path that runs counterclockwise),
+  `polarity` (a `PolarityValues` value; https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/), `length`,
   `guides`, `clipping`, `selectedPathPoints`, `setEntirePath(points)`, `filled`, `fillColor`, `fillOverprint`,
   `stroked`, `strokeColor`, `strokeOverprint`, `strokeWidth`, `strokeCap`, `strokeJoin`, `strokeMiterLimit` (1 to
   500), `strokeDashes` and `strokeDashOffset`, and takes the page item transforms above. The
   geometry changes through `path.setAnchors`, the fill and stroke through `paint.setFill` and `paint.setStroke`, the
   stroke options through `stroke.set`, the fill rule through `path.setFillRule`, overprint through
-  `object.setOverprint`.
+  `object.setOverprint`, and the direction through `path.reverse`.
   Script path paint and stroke edits pass `objectOnly: true` with explicit `ids` to keep new-art paint, the active proxy
   and remembered colors during execution and replay. `paint.setFill`, `paint.setStroke` and `stroke.set` accept
   this option with `ids` or `id`; it cannot be combined with `defaultsOnly: true`. Changes to the
@@ -5963,7 +5964,13 @@ through `$`:
   and `Transformation` hold strings such as `"StrokeCap.ROUNDENDCAP"`.
   VectorCraft's own rules: a point's index counts across the path's subpaths; `closed` is true when every subpath is
   closed, and assigning it opens or closes them all. An empty path keeps an assigned closure state for its first
-  subpath. `setEntirePath` takes at most 100,000 points and gives corner
+  subpath. `polarity` is `PolarityValues.NEGATIVE` while `area` is negative and `PolarityValues.POSITIVE` otherwise.
+  Assigning the other value reverses every subpath of the path, so holes in it stay holes; its selected anchors and
+  segments stay selected, and points read before throw `Stale path point`. A path with no area always reads `POSITIVE`
+  and is reversed each time `NEGATIVE` is assigned. Assigning the value the path has, or any value on a path that is
+  the same reversed (such as one with no points or one corner point), runs no command. Assigning a guide the value it does not have
+  throws an error that says it is not available yet or, while guides are locked, a `Cannot edit` error that ends in
+  `guides are locked`. `setEntirePath` takes at most 100,000 points and gives corner
   points with no handles, keeping the path closed when it was; moving `anchor` leaves its handles where they are, and
   `pointType` changes only the type; `PathPoints.add()` adds a corner point at the last point, or at `[0, 0]`; a point
   whose index is past the end of its path throws `Stale path point`, and so does a point read before the script removed
@@ -6025,7 +6032,7 @@ through `$`:
   the origin, 1,000,000,000 pt on an infinite canvas) throws a range
   error when it is given, and the path keeps its points. A path in a compound path or compound shape reads the fill, stroke and overprint of that compound path or
   shape, which the paint commands paint in its place. A change to a path's paint or stroke leaves the paint for new
-  art, the active Fill or Stroke proxy and Recent Colors as they were. `transform` and `polarity` are not available
+  art, the active Fill or Stroke proxy and Recent Colors as they were. `transform` and `resolution` are not available
   yet.
 - A `Document`'s default paint members (https://ai-scripting.docsforadobe.dev/jsobjref/Document/) read and set what
   the next object drawn gets, as `appearance.newArt` reports it, the same for every open document: `defaultFillColor`,
