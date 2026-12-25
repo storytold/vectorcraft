@@ -174,6 +174,8 @@ const KAPPA: f64 = 0.5522847498307936;
 const DEPTH: u8 = 64;
 /// Most steps the blends of one drawing make in all. One live blend draws at most this many (`MAX_BLEND_STEPS` in the document crate).
 const MAX_STEPS: usize = 100_000;
+/// The warning for text on a path that has no usable path and no place of its own.
+const PATHLESS_TEXT: &str = "text whose path could not be read was placed at the top left of the first page";
 
 /// Read a FreeHand drawing. `limits` caps the sizes an untrusted file may ask for.
 pub fn read(bytes: &[u8], limits: Limits) -> Result<Document, Error> {
@@ -639,7 +641,10 @@ impl<'a> Builder<'a> {
         self.envelopes -= 1;
         let mut items = items?;
         if self.envelopes == 0 {
-            items.append(&mut self.page_text);
+            for text in std::mem::take(&mut self.page_text) {
+                self.note(PATHLESS_TEXT);
+                items.push(text);
+            }
         }
         Ok(items)
     }
@@ -690,15 +695,20 @@ impl<'a> Builder<'a> {
         self.spend_work(ids.len())?;
         let Some((&first, rest)) = ids.split_first() else { return Ok(vec![Item::Group(Vec::new())]) };
         let was_mask = self.mask_only;
+        let texts = self.page_text.len();
         self.mask_only = true;
         let mask = self.one(first, matrix);
         self.mask_only = was_mask;
+        // A mask that holds text cannot be imported. Its text is not drawn, so it does not go to the
+        // page either.
+        let has_text = self.page_text.len() > texts;
+        self.page_text.truncate(texts);
         let mut mask = mask?;
         let mut children = Vec::new();
         for &id in rest {
             children.extend(self.one(id, matrix)?);
         }
-        if matches!(mask.as_slice(), [Item::Path(_) | Item::Compound(_)]) {
+        if !has_text && matches!(mask.as_slice(), [Item::Path(_) | Item::Compound(_)]) {
             mask.extend(children);
             Ok(self.clip(mask))
         } else {
@@ -844,11 +854,13 @@ impl<'a> Builder<'a> {
             return Ok(plain(path));
         }
         let before = (self.lost, self.blends, self.added);
+        let texts = self.page_text.len();
         let art = self.one(content, matrix)?;
         if !has_drawable(&art) {
             // Only the fill is missing. The shape itself is whole, and what the fill held does not
-            // count. The work it took stays spent.
+            // count. Its text does not go to the page. The work it took stays spent.
             (self.lost, self.blends, self.added) = before;
+            self.page_text.truncate(texts);
             self.note("content fills were left unfilled");
             return Ok(plain(path));
         }
@@ -1055,16 +1067,17 @@ impl<'a> Builder<'a> {
         if runs.iter().all(|r| r.text.is_empty()) {
             return None;
         }
-        self.note("text whose path could not be read was placed at the top left of the first page");
         let size = runs.iter().map(|r| r.size).fold(0.0, f64::max);
         let [x, y] = self.corner;
         let item = Item::Text(Text { x, y: y + size, width: 0.0, height: 0.0, axes: [1.0, 0.0, 0.0, 1.0], runs, path: None });
         if self.envelopes > 0 {
-            // The envelope would move the text off this place.
+            // The envelope would move the text off this place. The outermost envelope adds it to the
+            // page with its warning, unless the art that holds it is not drawn.
             self.page_text.push(item);
             self.lost += 1;
             return None;
         }
+        self.note(PATHLESS_TEXT);
         Some(item)
     }
 
@@ -3114,6 +3127,42 @@ mod tests {
             }
             assert!(matches!(items.as_slice(), [Item::Group(_) | Item::Path(_)]), "{id}: {items:?}");
             assert_eq!(builder.notes.contains_key(fitted), warns, "{id}: {:?}", builder.notes);
+        }
+    }
+
+    #[test]
+    fn text_of_a_fill_or_mask_that_is_not_drawn_does_not_reach_the_page() {
+        let corners = Some([[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]]);
+        let envelope = |art| Rec::Perspective(PerspectiveRec { style: 0, art, corners, plain: true });
+        let square = |style| {
+            let nodes = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]].map(|a| Node3 { a, cin: a, cout: a }).to_vec();
+            Rec::Path { style, closed: true, even_odd: false, nodes }
+        };
+        let mut file = path_text_file(Rec::Str("contents".into()));
+        file.names[0] = "MName".into();
+        // Record 5 is text that lost its path. It is the fill of the square 7, the mask of the group
+        // 11, and a part of the blend that is the mask of the group 15.
+        file.recs.extend([
+            Rec::Text(on_line(vec![])),
+            Rec::Pairs { parent: 0, pairs: vec![(1, 5)] },
+            square(6),
+            envelope(7),
+            square(0),
+            Rec::List { ids: vec![5, 9] },
+            Rec::Group { style: 0, elements: 10, xform: 0, clip: true },
+            envelope(11),
+            Rec::Blend { lists: [10, 0, 0], steps: Some(3) },
+            Rec::List { ids: vec![13, 9] },
+            Rec::Group { style: 0, elements: 14, xform: 0, clip: true },
+            envelope(15),
+        ]);
+        let mask = "a clipping mask could not be imported";
+        for (id, warning) in [(8, "content fills were left unfilled"), (12, mask), (16, mask)] {
+            let mut builder = Builder::new(&file, &Limits::default());
+            let items = builder.one(id, IDENTITY).unwrap();
+            assert!(matches!(items.as_slice(), [Item::Path(_) | Item::Group(_)]), "{id}: {items:?}");
+            assert!(builder.notes.contains_key(warning), "{id}: {:?}", builder.notes);
+            assert!(!builder.notes.contains_key(PATHLESS_TEXT), "{id}: {:?}", builder.notes);
         }
     }
 

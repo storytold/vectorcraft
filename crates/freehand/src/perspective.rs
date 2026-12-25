@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::slice::from_ref;
 
-use kurbo::{Affine, CubicBez, ParamCurve, Point, Rect, Vec2};
+use kurbo::{Affine, CubicBez, ParamCurve, Point, Rect, Shape, Vec2};
 
 use crate::model::{Fill, Image, Item, Path, Subpath, Text, gradient_angle, outline_bounds, step_size, unslanted};
 use crate::records::Matrix;
@@ -82,6 +82,14 @@ impl Projection {
         let [x, y, w] = self.rows_at(p);
         let to = Point::new(x / w, y / w);
         (w >= self.least && to.is_finite()).then_some((to, w))
+    }
+
+    /// Whether no part of `curve` is near the horizon or behind it. The third row along a curve is a
+    /// curve of the third rows of its four points.
+    fn holds(&self, curve: CubicBez) -> bool {
+        let third = |p: Point| Point::new(0.0, self.rows_at(p)[2]);
+        let row = CubicBez::new(third(curve.p0), third(curve.p1), third(curve.p2), third(curve.p3));
+        [row.p0, row.p1, row.p2, row.p3].iter().all(|p| p.y >= self.least) || row.bounding_box().y0 >= self.least
     }
 
     /// The transform that agrees with the projection at `p`, in place, slant and size.
@@ -302,7 +310,9 @@ impl<'a> Bend<'a> {
         for cubic in &sub.cubics {
             let [a, b, end] = cubic.map(point);
             let curve = CubicBez::new(from, a, b, end);
-            if !self.curve(curve, HALVINGS, &mut cubics) {
+            // The halvings can run out before a piece ends near the horizon, so the whole curve is
+            // checked first.
+            if !self.map.holds(curve) || !self.curve(curve, HALVINGS, &mut cubics) {
                 return None;
             }
             from = curve.p3;
@@ -596,6 +606,31 @@ mod tests {
         let (items, notes) = bend(&map, vec![Item::Path(square(0.0, 25.0, 5.0)), Item::Path(square(4.0, 25.0, 10.0)), inside]);
         assert_eq!(items.len(), 1, "{items:?}");
         assert_eq!(notes, ["art too far outside its perspective envelope was left out"]);
+    }
+
+    #[test]
+    fn a_curve_that_crosses_the_horizon_is_left_out_also_when_no_halvings_are_left() {
+        // The horizon is at x = 5.6.
+        let map = Projection::new(BOX, [[0.0, 100.0], [100.0, 55.0], [100.0, 45.0], [0.0, 0.0]]).expect("a convex shape");
+        let curved = |a: f64, b: f64| {
+            let cubics = vec![[[a, 25.0], [b, 25.0], [40.0, 25.0]]];
+            Item::Path(Path { subpaths: vec![Subpath { start: [12.0, 25.0], cubics, closed: false }], ..square(0.0, 0.0, 1.0) })
+        };
+        let run = |item: Item, mut halvings: usize| {
+            let mut step_art = 0;
+            let mut bend = Bend::new(&map, &mut halvings, &mut step_art);
+            let kept = bend.items(vec![item]).len();
+            (kept, bend.notes.into_iter().collect::<Vec<_>>())
+        };
+        let left_out = "art too far outside its perspective envelope was left out";
+        let spent = "curves in perspective past the safety limit were approximated";
+        // It is behind the horizon only close to its start: at a tenth, but not at a quarter.
+        for halvings in [0, 1000] {
+            assert_eq!(run(curved(-70.0, 300.0), halvings), (0, vec![left_out]), "{halvings}");
+        }
+        // Only a handle of this one is behind the horizon.
+        assert_eq!(run(curved(4.0, 20.0), 1000), (1, vec![]));
+        assert_eq!(run(curved(4.0, 20.0), 0), (1, vec![spent]));
     }
 
     #[test]
