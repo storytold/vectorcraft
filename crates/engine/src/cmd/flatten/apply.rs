@@ -1418,12 +1418,17 @@ fn clip_ancestors(d: &Document, id: NodeId) -> Vec<NodeId> {
     a.into_iter().rev().filter(|a| d.node(*a).is_some_and(Node::clips)).collect()
 }
 
-/// Whether `n` shows art, itself or inside, that fades by an image as its opacity mask, as the
-/// images of raster effects that hold ink amounts do: they keep no alpha of their own.
+/// Whether `n` shows an image, itself or inside, that fades by an image as its opacity mask or that
+/// of a group around it. The images of raster effects do when they hold ink amounts or keep spot
+/// inks: they have no alpha of their own.
 fn fades_by_image(n: &Node) -> bool {
-    n.visible
-        && (n.extras().mask.as_ref().is_some_and(|m| !m.disabled && matches!(m.art.kind, NodeKind::Image(_)))
-            || n.children().is_some_and(|children| children.iter().any(|c| fades_by_image(c))))
+    let masked = || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && matches!(m.art.kind, NodeKind::Image(_)));
+    n.visible && ((masked() && shows_image(n)) || n.children().is_some_and(|children| children.iter().any(|c| fades_by_image(c))))
+}
+
+/// Whether `n` shows an image, itself or inside.
+fn shows_image(n: &Node) -> bool {
+    n.visible && (matches!(n.kind, NodeKind::Image(_)) || n.children().is_some_and(|children| children.iter().any(|c| shows_image(c))))
 }
 
 /// Whether `n` is a clip group or clipping layer whose clipping path has fills or strokes.
@@ -7936,6 +7941,49 @@ mod tests {
             let flat: Vec<Vec<NodeId>> = p.flat.iter().map(|f| f.roots.clone()).collect();
             let want = if joins { (vec![], vec![vec![d, a, t]]) } else { (vec![d], vec![vec![a, t]]) };
             assert_eq!((p.kept, flat), want, "{mode}, alpha {preserve_alpha}");
+        }
+    }
+
+    /// With Anti-alias off, an image that fades by an image as its opacity mask still fades, as one
+    /// with its own alpha does. A path with such a mask gets hard edges.
+    #[test]
+    fn only_an_image_fades_by_an_image_mask_without_anti_aliasing() {
+        for (mode, fades) in [(ColorMode::Cmyk, true), (ColorMode::Cmyk, false), (ColorMode::Rgb, true), (ColorMode::Rgb, false)] {
+            let mut d = Document::new(100.0, 20.0);
+            d.color_mode = mode;
+            // An image over the whole page.
+            let placed = |d: &mut Document, key: &str, blob: ImageBlob, (width, height): (u32, u32)| {
+                d.images.insert(key.into(), blob);
+                let xf = Affine::scale_non_uniform(100.0 / f64::from(width), 20.0 / f64::from(height));
+                let object = ImageObject { key: key.into(), width, height, xf, link: None, placement: Default::default(), pixels: None };
+                Node::new(d.alloc_id(), NodeKind::Image(Box::new(object)))
+            };
+            let mut mask = std::io::Cursor::new(vec![]);
+            let steps = image::GrayImage::from_raw(4, 1, vec![255, 170, 85, 0]).unwrap();
+            steps.write_to(&mut mask, image::ImageFormat::Png).unwrap();
+            let mask = placed(&mut d, "mask", ImageBlob::png(mask.into_inner()), (4, 1));
+            let mut art = if fades {
+                let inks = Inks::new(1, 1, vec![0, 0, 0, 255]).unwrap();
+                placed(&mut d, "art", ImageBlob::cmyk_tiff(&inks).unwrap(), (1, 1))
+            } else {
+                let look = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0);
+                Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 20.0)), look)
+            };
+            art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+            let layer = d.layers[0].id;
+            let id = d.insert(Some(layer), 0, art).unwrap();
+            let o = FlattenOptions { ink_images: true, anti_alias: false, ..Default::default() };
+            let p = plan(&d, &[id], &o, true, None).unwrap();
+            let blob = &p.flat[0].raster.as_ref().unwrap().blob;
+            // How much of each pixel the art covers.
+            let pixels = match blob.cmyk() {
+                Some(inks) => inks.data,
+                None => image::load_from_memory_with_format(&blob.bytes, image::ImageFormat::Png).unwrap().to_rgba8().into_raw(),
+            };
+            let covers: Vec<u8> = pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+            assert_eq!(blob.is_cmyk(), mode == ColorMode::Cmyk, "{mode:?}, image {fades}");
+            assert!(covers.iter().any(|k| *k >= 250) && covers.iter().any(|k| *k <= 5), "{mode:?}, image {fades}: art and paper");
+            assert_eq!(covers.iter().any(|k| (30..=225).contains(k)), fades, "{mode:?}, image {fades}");
         }
     }
 }
