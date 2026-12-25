@@ -285,7 +285,7 @@ impl<'a> CharacterOutlines<'a> {
         let symbols = std::mem::take(&mut placed.symbols);
         let mut roots: Vec<_> = placed.art_roots().cloned().collect();
         for root in &mut roots {
-            self.replace(root, &mut placed, MAX_DRAWN_DEPTH)?;
+            self.replace(root, &mut placed, MAX_DRAWN_DEPTH, false)?;
         }
         for (root, outlined) in placed.art_roots_mut().zip(roots) {
             *root = outlined;
@@ -404,7 +404,9 @@ impl<'a> CharacterOutlines<'a> {
         Ok(reaches)
     }
 
-    fn replace(&self, node: &mut Arc<Node>, placed: &mut Document, depth: usize) -> Result<()> {
+    /// Replace the type and symbol instances under `node` that draw simulated ink with their outlines.
+    /// `in_envelope` says whether an envelope around `node` bends them later.
+    fn replace(&self, node: &mut Arc<Node>, placed: &mut Document, depth: usize, in_envelope: bool) -> Result<()> {
         cancel::check()?;
         if depth == 0 || !paints(node) {
             return Ok(());
@@ -412,36 +414,41 @@ impl<'a> CharacterOutlines<'a> {
         if matches!(node.kind, NodeKind::Blend { .. }) {
             if let Some(mut art) = self.expand_character_blend(node, depth, 0)? {
                 super::live::fix_ids(placed, &mut art);
-                self.replace_children(&mut art, placed, depth - 1)?;
+                self.replace_children(&mut art, placed, depth - 1, in_envelope)?;
                 *node = Arc::new(art);
             }
             return Ok(());
         }
         if let Some(clip) = clipping_text(node)
             && self.reaches_characters(clip, depth - 1, 0, CharacterScan::Ink)?
-            && let Some(mut separated) =
-                effects::try_separate_type_clip_reserving(node, |nodes| self.charge(nodes), |child| self.replace(child, placed, depth - 1))?
+            && let Some(mut separated) = effects::try_separate_type_clip_reserving(
+                node,
+                |nodes| self.charge(nodes),
+                |child| self.replace(child, placed, depth - 1, in_envelope),
+            )?
         {
             effects::fresh_ids(placed, &mut separated, &mut Default::default());
             *node = Arc::new(separated);
         } else if matches!(node.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })
             && self.reaches_characters(node, depth, 0, CharacterScan::Ink)?
         {
-            let depth = OutlineDepth { remaining: depth, slice_levels: 0, clip_groups: None, in_envelope: false, in_live: false };
+            // The envelope maps from the bounds of the art that replaces its contents, so that art is on its plane.
+            let depth = OutlineDepth { remaining: depth, slice_levels: 0, clip_groups: None, in_envelope, in_live: in_envelope };
             self.outline(node, depth, 0, &effects::InstanceRowEffects::default())?;
             darken_overprints(node, &self.white, &placed.images);
             clear_overprints(node);
             *node = Arc::new(placed.reid(node));
         } else if node.children().is_some() {
-            self.replace_children(Arc::make_mut(node), placed, depth - 1)?;
+            self.replace_children(Arc::make_mut(node), placed, depth - 1, in_envelope)?;
         }
         Ok(())
     }
 
-    fn replace_children(&self, node: &mut Node, placed: &mut Document, depth: usize) -> Result<()> {
+    fn replace_children(&self, node: &mut Node, placed: &mut Document, depth: usize, in_envelope: bool) -> Result<()> {
+        let in_envelope = in_envelope || matches!(node.kind, NodeKind::Envelope { .. });
         let skip = usize::from(node.clips());
         for child in node.children_mut().into_iter().flatten().skip(skip) {
-            self.replace(child, placed, depth)?;
+            self.replace(child, placed, depth, in_envelope)?;
         }
         Ok(())
     }
@@ -519,6 +526,7 @@ impl<'a> CharacterOutlines<'a> {
         }
         // Live objects are made from art that is on its plane.
         depth.in_live |= live::is_live(node);
+        depth.in_envelope |= matches!(node.kind, NodeKind::Envelope { .. });
         let art = match &node.kind {
             NodeKind::Text(_) => effects::outline_text_with_inlines(
                 self.symbols,
@@ -539,7 +547,8 @@ impl<'a> CharacterOutlines<'a> {
             _ => return self.outline_children(node, depth, inline_depth, rows),
         };
         if let Some(mut art) = art {
-            let projection = node.projection();
+            // An object with a 3D effect draws the solid of its flat art.
+            let projection = node.projection().filter(|_| !(effects::has_solid(node) || effects::has_revolve(node)));
             let flat = depth.in_envelope && !depth.in_live;
             if let Some(projection) = projection.filter(|_| !flat) {
                 let _fitted = effects::FittedGradients::enter(depth.in_envelope);
@@ -559,8 +568,7 @@ impl<'a> CharacterOutlines<'a> {
             let mut art = super::flatten::carry(node, art);
             art.knockout = Knockout::Off;
             art.visible = node.visible;
-            // An object with a 3D effect draws the solid of its flat art.
-            if let Some(projection) = projection.filter(|_| flat && !(effects::has_solid(node) || effects::has_revolve(node))) {
+            if let Some(projection) = projection.filter(|_| flat) {
                 art.extras_mut().flat_of = Some(Box::new(projection));
             }
             *node = Arc::new(art);

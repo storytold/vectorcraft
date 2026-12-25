@@ -331,9 +331,9 @@ impl Resolver<'_> {
                 }
                 let mut placed = doc.place_symbol_art(symbol, &art, *xf).ok_or_else(missing)?;
                 // A member in perspective shows on its plane, its own geometry effects applied first
-                // ([`Self::list`] leaves them out). An instance with the 3D effect itself has the solid
-                // of its flat art.
-                if let Some(h) = n.projection().filter(|_| depth > 0) {
+                // ([`Self::list`] leaves them out). An instance with a 3D effect of its own, a member or
+                // the one the solid is made for, has the solid of its flat art.
+                if let Some(h) = n.projection().filter(|_| depth > 0 && !crate::live::makes_solid(n)) {
                     let mut member = Node::group(n.id, vec![Arc::new(placed)]);
                     member.appearance.effects = crate::reshape::geometry_effects(n).into_iter().cloned().collect();
                     self.draw_on_plane(&mut member, h)?;
@@ -425,7 +425,7 @@ impl Resolver<'_> {
             if resolves(c) {
                 let kids = self.inside(c, |r| r.content(c, depth))?;
                 let mut shown = with_effects(wrap(c, kids), c);
-                if c.projection().is_some() {
+                if c.projection().is_some() && !crate::live::makes_solid(c) {
                     // Its art is on its plane, with its geometry effects applied.
                     shown.appearance.effects.retain(|e| !is_geometry(&e.id));
                 }

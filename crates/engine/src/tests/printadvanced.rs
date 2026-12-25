@@ -2157,6 +2157,74 @@ fn simulated_character_outlines_bend_a_projected_instance_where_the_canvas_does(
     }
 }
 
+/// A symbol instance in perspective straight in an envelope on the page: print fits its gradients to the
+/// bent art, as the canvas does.
+#[test]
+fn simulated_character_outlines_fit_the_gradients_of_a_projected_instance_to_the_bent_art() {
+    use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+    let mut doc = Document::new(300.0, 100.0);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let mut chip = patch(&mut doc, "Gradient chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+    chip.appearance = Appearance::basic(paint, Paint::None, 0.0).into();
+    let glyph = text(&mut doc, true, &[]);
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(chip)]);
+    define(&mut doc, "Chip", art);
+    let mut placed = instance(&mut doc, "Chip instance", "Chip", Affine::IDENTITY);
+    attach_projection(&mut placed, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]]).to_array());
+    // The frame holds the box of the instance and its art, so both give the envelope the same bounds.
+    let anchor = patch(&mut doc, "Warp bounds", Color::BLACK, Rect::new(-200.0, -200.0, 300.0, 300.0));
+    let envelope = print_envelope(&mut doc, vec![Arc::new(anchor), Arc::new(placed)], 55.0);
+    insert(&mut doc, envelope);
+
+    // Where the gradient starts and ends in what the envelope draws.
+    let ends = |doc: &Document| {
+        let envelope = &doc.layers[0].children().unwrap()[0];
+        let drawn = vectorcraft_render::effects::expanded_live_group(Some(doc), envelope);
+        let chip = named(&drawn, "Gradient chip").expect("the symbol art");
+        let bounds = chip.geometric_bounds().unwrap();
+        let Some(Paint::Gradient(gradient)) = chip.appearance.fill().map(|fill| &fill.paint) else { panic!("a gradient") };
+        let geom = gradient.resolve(bounds);
+        (bounds, geom.start, geom.end)
+    };
+    let (shown, start, end) = ends(&doc);
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+    assert!(named(&doc.layers[0], "Gradient chip").is_some(), "print replaces the instance with its art");
+    let (printed, from, to) = ends(&doc);
+    assert!((printed.x0 - shown.x0).abs() < 0.05 && (printed.y1 - shown.y1).abs() < 0.05, "{printed:?} in print, {shown:?} on the canvas");
+    assert!(from.distance(start) < 0.05 && to.distance(end) < 0.05, "{from:?} to {to:?} in print, {start:?} to {end:?} on the canvas");
+}
+
+/// A symbol instance in perspective with a 3D effect draws the solid of its flat art, so print keeps the
+/// art flat, on the page and in an envelope.
+#[test]
+fn simulated_character_outlines_keep_the_art_of_a_projected_solid_flat() {
+    use vectorcraft_render::effects::{EXTRUDE, new_effect};
+
+    for (bent, solid) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut doc = Document::new(300.0, 100.0);
+        let chip = patch(&mut doc, "Solid chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+        let glyph = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(chip)]);
+        define(&mut doc, "Chip", art);
+        let mut placed = instance(&mut doc, "Chip instance", "Chip", Affine::IDENTITY);
+        attach_projection(&mut placed, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]]).to_array());
+        if solid {
+            placed.appearance.effects.push(new_effect(EXTRUDE, &json!({})).unwrap());
+        }
+        if bent {
+            placed = print_envelope(&mut doc, vec![Arc::new(placed)], 55.0);
+        }
+        insert(&mut doc, placed);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let chip = named(&doc.layers[0], "Solid chip").expect("the symbol art").geometric_bounds().unwrap();
+        // The plane takes the right side to 60 / 1.3.
+        let right = if solid { 60.0 } else { 60.0 / 1.3 };
+        assert!((chip.x1 - right).abs() < 0.05, "bent: {bent}, solid: {solid}: {chip:?}");
+    }
+}
+
 #[test]
 fn simulated_character_outlines_distort_envelope_appearance() {
     let fixture = |distort| {
