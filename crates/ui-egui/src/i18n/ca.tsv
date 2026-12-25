@@ -801,7 +801,7 @@ arrowhead	Target	Diana
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	Color CMYK
-	CMYK colours print with their own values; off, they go through the colour settings too.	Els colors CMYK s’imprimeixen amb els seus propis valors; si es desactiva, també passen per la configuració de color.
+	CMYK colors print with their own values; off, they go through the color settings too.	Els colors CMYK s’imprimeixen amb els seus propis valors; si es desactiva, també passen per la configuració de color.
 	CMYK Equivalents	Equivalents CMYK
 	CMYK profile in effect	Perfil CMYK en vigor
 	CMYK:	CMYK:
@@ -942,7 +942,7 @@ arrowhead	Target	Diana
 	Complete	Complet
 	Complexity:	Complexitat:
 	Composite	Compost
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Els colors compostos s’hi converteixen; les separacions se separen amb aquest perfil quan és un perfil CMYK.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Els colors compostos s’hi converteixen; les separacions se separen amb aquest perfil quan és un perfil CMYK.
 	Compound	Compost
 	Compound 2	Compost 2
 	Compound Path	Traçat compost
@@ -1981,6 +1981,176 @@ digits	Malayalam	Malaiàlam
 	Font Technology	Tecnologia del tipus de lletra
 	Font:	Tipus de lletra:
 	Fonts	Tipus de lletra
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	Aplica {style}
+	Available to all apps	Disponible per a totes les aplicacions
+	Cancel the download	Cancel·la la baixada
+	Cancel the download of {style}	Cancel·la la baixada de {style}
+	Couldn't save where this family should be available: {error}	No s’ha pogut desar on ha d’estar disponible aquesta família: {error}
+	Left in your system's fonts folder because the copies changed: {files}	S’han deixat a la carpeta de tipus de lletra del sistema perquè les còpies han canviat: {files}
+	Couldn't copy to your system's fonts folder: {error}	No s’ha pogut copiar a la carpeta de tipus de lletra del sistema: {error}
+	Not copied to your system's fonts folder: {file} is in the way	No s’ha copiat a la carpeta de tipus de lletra del sistema: ja hi ha un fitxer {file}
+	Not copied to your system's fonts folder: {file} already has the font name {name}	No s’ha copiat a la carpeta de tipus de lletra del sistema: {file} ja té el nom de tipus de lletra {name}
+	Couldn't download	No s’ha pogut baixar
+	Couldn't install	No s’ha pogut instal·lar
+	Couldn't remove	No s’ha pogut eliminar
+	Couldn't update system fonts	No s’han pogut actualitzar els tipus de lletra del sistema
+	Designed by {designer}	Disseny de {designer}
+	Downloading	S’està baixant
+	Install All	Instal·la-ho tot
+	Install for All Apps	Instal·la per a totes les aplicacions
+	More Install All options	Més opcions d’Instal·la-ho tot
+	Install for Craft Apps Only	Instal·la només per a les aplicacions de Craft
+	Install {style}	Instal·la {style}
+	Installed on this system	Instal·lat en aquest sistema
+	Installing	S’està instal·lant
+	Keep in Craft apps only	Mantén només a les aplicacions de Craft
+	Kept in Craft apps only	Es manté només a les aplicacions de Craft
+	Languages · {n}	Llengües · {n}
+	{list} and {n} more	{list} i {n} més
+	License	Llicència
+	License text	Text de la llicència
+	Loading…	Carregant…
+	Make available to all apps	Fes que estigui disponible per a totes les aplicacions
+	No styles	Cap estil
+	Not curated	Sense revisar
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	Aquesta família prové d’un origen que has afegit ({url}). Craft no en revisa els tipus de lletra ni les llicències.
+	Select a font to see its styles.	Selecciona un tipus de lletra per veure’n els estils.
+	Notice	Avís legal
+	Only in Craft apps: {reason}	Només a les aplicacions de Craft: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	La previsualització baixa aquest tipus de lletra ({size}) per a aquesta sessió sense instal·lar-lo.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	Elimina-ho tot
+	Remove {style}	Elimina {style}
+	Removing	S’està eliminant
+	Retry	Torna-ho a provar
+	Show License Text	Mostra el text de la llicència
+	Show Notice	Mostra l’avís legal
+@plural	{n} style|{n} styles	{n} estil|{n} estils
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	{n} estil instal·lat|{n} estils instal·lats
+	Some styles haven't been copied to your system's fonts folder yet	Alguns estils encara no s’han copiat a la carpeta de tipus de lletra del sistema
+	System fonts are removed with your system's own font tools.	Els tipus de lletra del sistema s’eliminen amb les eines de tipus de lletra del mateix sistema.
+	Remove it with your system's font tools	Elimina’l amb les eines de tipus de lletra del sistema
+	Updating system fonts	S’estan actualitzant els tipus de lletra del sistema
+	Upstream: {url}	Projecte original: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	No s’han pogut eliminar les còpies de la carpeta de tipus de lletra del sistema: {error}
+	Preview of {family} unavailable	La previsualització de {family} no està disponible
+	Unavailable	No disponible
+	Add a source	Afegeix un origen
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	Els orígens que afegeixes no estan revisats: afegeix només índexs en què confiïs. Tot i això, cada tipus de lletra es comprova amb el seu índex abans d’usar-lo.
+	Added. It downloads once downloads are allowed.	S’ha afegit l’origen. Es baixarà quan es permetin les baixades.
+	Allow downloads to update	Permet les baixades per actualitzar
+	Changed since added	Ha canviat des que es va afegir
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	L’índex d’aquesta adreça no és el que se’n va baixar la primera vegada. Comprova l’origen abans d’instal·lar-ne res.
+	The source couldn't be added: {error}	No s’ha pogut afegir l’origen: {error}
+	The source couldn't be removed: {error}	No s’ha pogut eliminar l’origen: {error}
+	Downloading the sources…	S’estan baixant els orígens…
+@plural	{n} family|{n} families	{n} família|{n} famílies
+	Index address	Adreça de l’índex
+	Font list from {date}	Llista de tipus de lletra del {date}
+	Remove {source}	Elimina {source}
+	Font sources	Orígens de tipus de lletra
+	Update sources	Actualitza els orígens
+	All categories	Totes les categories
+	All sources	Tots els orígens
+	Allow Downloads	Permet les baixades
+	Allow font downloads	Permet baixar tipus de lletra
+	Alphabet	Alfabet
+	Answer the question about downloads first.	Respon primer a la pregunta sobre les baixades.
+	Any language	Qualsevol llengua
+	Any script	Qualsevol escriptura
+	Apply {family}	Aplica {family}
+	Cancel the download of {family}	Cancel·la la baixada de {family}
+	Families	Famílies
+	Clear Filters	Esborra els filtres
+	Clear Search	Esborra la cerca
+	Keep fonts in Craft apps only	Mantén els tipus de lletra només a les aplicacions de Craft
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	Desactivat: Instal·la també copia els tipus de lletra a la carpeta de tipus de lletra del sistema, per a totes les aplicacions. Els tipus de lletra ja instal·lats conserven la seva pròpia configuració.
+	From each font's source, only when you install or preview a font.	Des de l’origen de cada tipus de lletra, només quan n’instal·les o en previsualitzes un.
+	Downloads are off	Les baixades estan desactivades
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	Els tipus de lletra que no estan instal·lats mostren una mostra quan els previsualitzes. No es baixa res fins que ho permetis.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	Els filtres estan limitant la llista. Esborra’ls per cercar entre tots els tipus de lletra.
+@plural	Filters: {n} on|Filters: {n} on	Filtres: {n} activat|Filtres: {n} activats
+	Hide installed fonts	Amaga els tipus de lletra instal·lats
+	The font indexes can't be read: {error}	No es poden llegir els índexs de tipus de lletra: {error}
+	Install {family}	Instal·la {family}
+	Fonts you install from Browse go here, for every Craft app.	Els tipus de lletra que instal·les des d’Explora apareixen aquí, per a totes les aplicacions de Craft.
+	Installed from {source}	Instal·lada des de {source}
+	The {source} family of this name is installed. Install offers to replace it.	La família amb aquest nom de {source} està instal·lada. Instal·la t’ofereix substituir-la.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	Totes les aplicacions de Craft utilitzen els tipus de lletra del magatzem de tipus de lletra. Els tipus de lletra del sistema s’afegeixen i s’eliminen amb les eines de tipus de lletra del mateix sistema.
+	Nothing is installed until you allow downloads.	No s’instal·la res fins que permetis les baixades.
+	Can't open the font list	No es pot obrir la llista de tipus de lletra
+	The list on this computer is damaged. Your installed fonts still work.	La llista d’aquest ordinador està malmesa. Els tipus de lletra instal·lats continuen funcionant.
+	A newer font list couldn't be used in full, so the list in use stays.	No s’ha pogut utilitzar sencera una llista de tipus de lletra més recent; per això es manté la llista en ús.
+	A newer font list needs an app update.	Una llista de tipus de lletra més recent requereix actualitzar l’aplicació.
+	A newer font list failed its check, so it wasn't used.	Una llista de tipus de lletra més recent no ha superat la comprovació; per això no s’ha utilitzat.
+	The font list offered is older than the one in use, so it wasn't used.	La llista de tipus de lletra oferta és més antiga que la que està en ús; per això no s’ha utilitzat.
+	Couldn't check for a newer font list. Showing the built-in list.	No s’ha pogut comprovar si hi ha una llista de tipus de lletra més recent. Es mostra la llista integrada.
+	Couldn't check for a newer font list. Showing the list from {date}.	No s’ha pogut comprovar si hi ha una llista de tipus de lletra més recent. Es mostra la llista del {date}.
+	Loading fonts…	Carregant tipus de lletra…
+	Looking for installed fonts…	S’estan cercant els tipus de lletra instal·lats…
+	More options for {family}	Més opcions per a {family}
+	{shown} of {total} families	Famílies: {shown} de {total}
+	No installed fonts match	Cap tipus de lletra instal·lat no coincideix
+	No fonts match	Cap tipus de lletra no coincideix
+	No fonts match “{text}”	Cap tipus de lletra no coincideix amb «{text}»
+	This family comes from a source you added. Craft doesn't review it.	Aquesta família prové d’un origen que has afegit. Craft no la revisa.
+	You're offline	No tens connexió
+	Samples load when you reconnect.	Les mostres es carregaran quan et tornis a connectar.
+	Font previews are unavailable	Les previsualitzacions de tipus de lletra no estan disponibles
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	No es pot accedir al servidor de previsualitzacions {server}: {error}. Comprova l’adreça a Configuració → Avançat.
+	{what} {percent} %	{what} {percent} %
+	{what}, {percent}% of {size}	{what}, {percent} % de {size}
+	Remove…	Elimina…
+	Try {family} again	Torna-ho a provar amb {family}
+	Same name installed	Mateix nom ja instal·lat
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Un tipus de lletra instal·lat fora del magatzem de tipus de lletra té aquest nom. Elimina’l amb les eines de tipus de lletra del sistema per instal·lar aquest.
+	Sample Text	Text de mostra
+@id	fontsBrowse.script	Escriptura
+	Search fonts	Cerca tipus de lletra
+	Search installed fonts	Cerca tipus de lletra instal·lats
+	Selected text	Text seleccionat
+	Sentence	Frase
+	Show Details	Mostra els detalls
+	Show Installed	Mostra els instal·lats
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	No s’ha pogut carregar {n} origen de tipus de lletra|No s’han pogut carregar {n} orígens de tipus de lletra
+	Try Again	Torna-ho a provar
+	Try another name.	Prova un altre nom.
+	Your text	El teu text
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	{family} ocupa {size} i es baixa des de {source}. La teva resposta s’aplica a totes les aplicacions d’ArtCraft.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	{family} ocupa {size} i es baixa des de {host}, el servidor de {source}, un origen que has afegit. La teva resposta s’aplica a totes les aplicacions d’ArtCraft.
+	Allow font downloads?	Vols permetre la baixada de tipus de lletra?
+	Downloads stay allowed until you turn them off.	Les baixades continuen permeses fins que les desactivis.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager baixa {family} ({size}) des de {source} i comprova cada fitxer abans d’utilitzar-lo.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager baixa {family} ({size}) des de {host}, el servidor de {source}, un origen que has afegit, i comprova cada fitxer abans d’utilitzar-lo.
+	Download from {source}?	Vols baixar des de {source}?
+	The Craft apps only setting couldn't be applied: {error}	No s’ha pogut aplicar l’opció «només a les aplicacions de Craft»: {error}
+	Download canceled.	S’ha cancel·lat la baixada.
+	{family} is installed.	S’ha instal·lat {family}.
+	Font store	Magatzem de tipus de lletra
+	Handwriting	Manuscrit
+	Monospace	Monoespaiat
+	There are no font files to remove.	No hi ha cap fitxer de tipus de lletra per eliminar.
+	Not Now	Ara no
+	Only you can make this change, with your own click or key press. An automation client can't.	Només tu pots fer aquest canvi, amb un clic o prement una tecla. Un client d’automatització no pot fer-lo.
+	{family} couldn't be removed: {error}	No s’ha pogut eliminar {family}: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Les aplicacions de Craft deixaran d’utilitzar aquest tipus de lletra. Els documents que l’utilitzen mostraran un altre tipus de lletra al seu lloc.
+	Remove {family}?	Vols eliminar {family}?
+	{family} is already installed from {installed}. Replace it with the {source} version?	El tipus de lletra {family} ja està instal·lat des de {installed}. Vols substituir-lo per la versió de {source}?
+	Replace {family}?	Vols substituir {family}?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	S’està instal·lant {family} des de {installed}. Quan acabi, podràs substituir aquest tipus de lletra per la versió de {source}.
+	A font from {installed} is being removed. Try again when that finishes.	S’està eliminant un tipus de lletra de {installed}. Torna-ho a provar quan acabi.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	Un tipus de lletra instal·lat fora del magatzem de tipus de lletra ja té el nom de {family} o d’un dels seus estils, i el magatzem de tipus de lletra no el pot substituir. Per instal·lar la versió de {source}, elimina primer aquell tipus de lletra amb les eines de tipus de lletra del sistema.
+	{family} can't be installed	No es pot instal·lar {family}
+	Sans serif	Sense serifa
+	Serif	Amb serifa
+	The download setting couldn't be saved: {error}	No s’ha pogut desar la configuració de baixades: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	No s’han pogut actualitzar els tipus de lletra de {families} a la carpeta de tipus de lletra del sistema. Obre una família per veure’n el motiu.
+	Your system's fonts folder couldn't be updated: {error}	No s’ha pogut actualitzar la carpeta de tipus de lletra del sistema: {error}
 	Fonts in Document	Tipus de lletra del document
 	Fonts in Document: {count}	Tipus de lletra del document: {count}
 	fonts not copied: {fonts}	tipus de lletra no copiats: {fonts}
@@ -2322,7 +2492,7 @@ digits	Malayalam	Malaiàlam
 	Horizontal Plane	Pla horitzontal
 	Horizontal Scale %	Escala horitzontal %
 	Horizontal:	Horitzontal:
-	How colours outside the press's gamut are separated.	Com se separen els colors fora de la gamma de la premsa.
+	How colors outside the press's gamut are separated.	Com se separen els colors fora de la gamma de la premsa.
 	HTML and Images	HTML i imatges
 	Hue	To
 	Hue Shift	Desplaçament de to

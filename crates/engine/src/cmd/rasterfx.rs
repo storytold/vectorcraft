@@ -223,6 +223,21 @@ pub(crate) fn rasterize_band_warning(before: u64) -> Option<&'static str> {
     (vectorcraft_render::rasterize_band_fallbacks() != before).then_some(RASTERIZE_BAND_FALLBACK)
 }
 
+/// [`effects::GROUP_EFFECTS_LEFT_OUT`] when baking has left out the effects of a group or layer since
+/// [`effects::group_effects_left_out`] stood at `before`, unless one of the warnings `given` says that
+/// they can be missing.
+pub(crate) fn group_effects_warning<'a>(before: u64, mut given: impl Iterator<Item = &'a str>) -> Option<&'static str> {
+    let left_out = effects::group_effects_left_out() != before;
+    let told = given.any(|w| w == effects::REPEATER_UNDISTORTED || w == effects::GROUP_EFFECTS_LEFT_OUT);
+    (left_out && !told).then_some(effects::GROUP_EFFECTS_LEFT_OUT)
+}
+
+/// Add [`group_effects_warning`] to `warnings`.
+pub(crate) fn note_group_effects(before: u64, warnings: &mut Vec<String>) {
+    let warning = group_effects_warning(before, warnings.iter().map(String::as_str));
+    warnings.extend(warning.map(str::to_owned));
+}
+
 /// What `draw` returns, with the notes a raster export gives for the pixels it draws on this thread,
 /// in a PNG export's order: an image that couldn't be decoded ([`undecoded_warning`]), then a
 /// Rasterize image made at the surrounding drawing's resolution, then white strokes left in halftone dots.
@@ -666,16 +681,17 @@ pub(crate) fn images_made(n: &Node) -> u32 {
 /// art of the object's own Rasterize effect when that is its only one ([`rasterize_effect_image`]);
 /// 0 when it paints nothing.
 pub(crate) fn raster_pixels(d: &Document, n: &Node, below: bool, members: bool) -> u64 {
-    if !below && let Some((art, r, _)) = rasterize_effect_art(d, n) {
+    if !below && let Some((mut art, r, _)) = rasterize_effect_art(d, n) {
+        // Measured as Object › Rasterize measures it, hidden art as if shown.
+        art.visible = true;
         if draws_view_items_alone(d, &art) {
             return 0;
         }
-        // Measured as Object › Rasterize measures it.
         let scale = r.ppi.unwrap_or(d.raster_effects_ppi) / 72.0;
         let side = f64::from(vectorcraft_render::MAX_RASTER_SIDE);
         let size = vectorcraft_render::rasterize_bounds(d, &art).map(|b| {
             let b = b.inflate(r.add_around, r.add_around);
-            ((b.width() * scale).ceil().max(1.0), (b.height() * scale).ceil().max(1.0))
+            (effects::Rasterize::whole_pixels(b.width() * scale), effects::Rasterize::whole_pixels(b.height() * scale))
         });
         // Past Object › Rasterize's limits that image is not made, and the effect's image is.
         if let Some((w, h)) = size
@@ -825,14 +841,12 @@ pub(crate) fn replace_with_image(mut v: Node, image: Node) -> Node {
             // color.
             e.image_quad = None;
             (e.colorize, e.colorize_overprint) = (None, false);
-            if matches!(image.kind, NodeKind::Group { .. }) {
-                // A group of images is none of the kinds of group `v` may have been.
-                (e.graph, e.shaper, e.dimension, e.flare, e.trace) = (None, None, None, None, None);
-                (e.live_paint_gaps, e.objects_on_path, e.generated) = (None, None, None);
-                (e.compound_shape, e.type_outlines) = (false, false);
-                // Nor does it clip by its members' overlap or come apart on Release.
-                (e.clip_intersect, e.clip_wrapper) = (false, false);
-            }
+            // An image or a group of images is none of the kinds of group `v` may have been.
+            (e.graph, e.shaper, e.dimension, e.flare, e.trace) = (None, None, None, None, None);
+            (e.live_paint_gaps, e.objects_on_path, e.generated) = (None, None, None);
+            (e.compound_shape, e.type_outlines) = (false, false);
+            // Nor does it clip by its members' overlap or come apart on Release.
+            (e.clip_intersect, e.clip_wrapper) = (false, false);
         }
         if matches!(image.kind, NodeKind::Group { .. }) {
             // Its images don't knock each other out.
@@ -1166,7 +1180,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         return Some(prepared);
     }
     if n.type_path_shape().is_some_and(|shape| needs(&shape, which))
-        && let Some(group) = n.separate_type_path()
+        && let Some(group) = effects::separate_type_path(out, n)
     {
         let mut prepared = walk(out, &group, report).unwrap_or(group);
         // A retained vector part can still carry ID-seeded geometry for its writer.
@@ -1242,9 +1256,11 @@ fn walk_all(out: &mut Document, nodes: &[Arc<Node>], report: &mut FlattenReport)
 /// group of that image's placements when they copy it ([`vectorcraft_render::rasterize_stage`]):
 /// the image is made of the art before those Transform effects and placed by them, as the canvas
 /// draws it, which baking the geometry effects first would lose. Maps that flatten every placement
-/// leave an empty group, as the canvas draws nothing. Inside groups, layers and opacity masks, the
-/// members are looked at the same way. `None` when nothing in `n` changes; hidden objects and
-/// template layers stay as they are.
+/// leave an empty group, as the canvas draws nothing. With shadows and outer glows after those
+/// Transform effects, it is a group of that with them as its effects
+/// ([`effects::placed_image_group`]), and with other raster effects there, one image. Inside groups,
+/// layers and opacity masks, the members are looked at the same way. `None` when nothing in `n`
+/// changes; hidden objects and template layers stay as they are.
 fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
     if let Some(group) = separate_raster_type_clip(n, report.which) {
         let mut prepared = staged(out, &group, report).unwrap_or(group);
@@ -1256,7 +1272,7 @@ fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<No
     }
     if n.visible
         && n.type_path_shape().is_some_and(|shape| needs(&shape, report.which))
-        && let Some(group) = n.separate_type_path()
+        && let Some(group) = effects::separate_type_path(out, n)
     {
         let mut prepared = staged(out, &group, report).unwrap_or(group);
         // Ordinary geometry may still be pending here, including ID-seeded effects.
@@ -1268,33 +1284,26 @@ fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<No
     if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
         return None;
     }
+    if let Some(group) = effects::placed_image_group(n) {
+        // Shadows and outer glows stay effects of the group, around the images in it.
+        if below_only(&group) {
+            return staged(out, &group, report);
+        }
+        // What changes the art of the group, such as a blur, changes all its images together.
+        let mut v = n.clone();
+        strip_raster(&mut v, false);
+        if effects::stroke::without_lobe_fallback(|| vectorcraft_render::painted_bounds(out, n)).is_none() {
+            return Some(without_art(v));
+        }
+        return staged_image(out, n, v, report);
+    }
     if let Some((_, maps)) = effects::stroke::without_lobe_fallback(|| vectorcraft_render::rasterize_stage(out, n)) {
         let mut v = n.clone();
         strip_raster(&mut v, false);
         if !maps.iter().any(|m| places(*m)) {
-            v.appearance = Default::default();
-            v.kind = NodeKind::Group { children: vec![], clip: false };
-            return Some(v);
+            return Some(without_art(v));
         }
-        let undecoded = vectorcraft_render::decode_failures();
-        let image = raster_image_with_compression(out, n, false, false, report.png_compression, None, Some(report))?;
-        report.record_lost(n, undecoded);
-        // The placements share one image: its resolution is the first one's.
-        let first = match &image.kind {
-            NodeKind::Group { children, clip: false } => children.first().map_or(&image, |c| &**c),
-            _ => &image,
-        };
-        report.record(n, first);
-        vectorcraft_doc::swatches::walk_with_masks(&image, &mut |n| {
-            if let NodeKind::Image(im) = &n.kind
-                && let Some(blob) = out.image_blob(im)
-            {
-                report.staged_images.push(blob.clone());
-            }
-        });
-        let mut m = replace_with_image(v, image);
-        staged_mask(out, &mut m, report);
-        return Some(m);
+        return staged_image(out, n, v, report);
     }
     let mut m = n.clone();
     let mut changed = staged_mask(out, &mut m, report);
@@ -1306,6 +1315,37 @@ fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<No
         changed = true;
     }
     changed.then_some(m)
+}
+
+/// `n` as an empty group, which draws nothing.
+fn without_art(mut n: Node) -> Node {
+    n.appearance = Default::default();
+    n.kind = NodeKind::Group { children: vec![], clip: false };
+    n
+}
+
+/// `v`, `n` without its raster effects, with the image of `n`, or the group of images its
+/// placements make, in place of its art. `None` when the image cannot be made.
+fn staged_image(out: &mut Document, n: &Node, v: Node, report: &mut FlattenReport) -> Option<Node> {
+    let undecoded = vectorcraft_render::decode_failures();
+    let image = raster_image_with_compression(out, n, false, false, report.png_compression, None, Some(report))?;
+    report.record_lost(n, undecoded);
+    // The placements share one image: its resolution is the first one's.
+    let first = match &image.kind {
+        NodeKind::Group { children, clip: false } => children.first().map_or(&image, |c| &**c),
+        _ => &image,
+    };
+    report.record(n, first);
+    vectorcraft_doc::swatches::walk_with_masks(&image, &mut |n| {
+        if let NodeKind::Image(im) = &n.kind
+            && let Some(blob) = out.image_blob(im)
+        {
+            report.staged_images.push(blob.clone());
+        }
+    });
+    let mut m = replace_with_image(v, image);
+    staged_mask(out, &mut m, report);
+    Some(m)
 }
 
 /// The art of `n`'s opacity mask with [`staged`] applied; `true` when it changed. A disabled mask
@@ -1322,9 +1362,11 @@ fn staged_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> 
 }
 
 /// Does `n`, its drawable type path, or anything inside it or its enabled opacity mask, list a Rasterize effect whose
-/// image the Transform effects after it move ([`effects::rasterize_stage`])?
+/// image the Transform effects after it move ([`effects::rasterize_stage`]), with or without raster
+/// effects after those ([`effects::placed_image_group`])?
 fn holds_stage(n: &Node) -> bool {
     effects::rasterize_stage(&n.appearance.effects, n.id.0).is_some()
+        || effects::placed_image_group(n).is_some()
         || n.type_path_shape().is_some_and(|shape| holds_stage(&shape))
         || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && holds_stage(&m.art))
         || n.children().is_some_and(|ch| ch.iter().any(|c| holds_stage(c)))

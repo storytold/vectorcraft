@@ -759,14 +759,18 @@ impl Disk {
     /// writing, whose bytes the run's end would write over the saved file.
     pub(crate) fn save_target(&self, path: &str) -> Result<std::path::PathBuf, &'static str> {
         let real = self.target(path, true)?;
-        if self.open.values().any(|o| o.target.as_deref() == Some(real.as_path())) {
-            return Err(OPEN_FOR_WRITING);
-        }
+        self.closed_for_writing(&real)?;
         match std::fs::metadata(&real) {
             Ok(m) if !m.is_file() => Err(NOT_REGULAR),
             Ok(m) if m.permissions().readonly() => Err(READ_ONLY),
             _ => Ok(real),
         }
+    }
+
+    /// Refuses the real path `real` while a `File` object holds it open for writing: what the object
+    /// wrote is not in the file until it closes.
+    pub(crate) fn closed_for_writing(&self, real: &Path) -> Result<(), &'static str> {
+        if self.open.values().any(|o| o.target.as_deref() == Some(real)) { Err(OPEN_FOR_WRITING) } else { Ok(()) }
     }
 
     /// The real path of the folder `path` that an export writes its files into, as a `File`

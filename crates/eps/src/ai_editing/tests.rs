@@ -12,6 +12,7 @@ use vectorcraft_doc::{
 
 use super::*;
 
+mod copies;
 mod on_path;
 mod v14;
 
@@ -719,17 +720,21 @@ fn averages_lab_spot_stops_and_lab_type_strokes_read_back_as_the_same_color_in_a
         let (a, b) = (a.to_rgb(), b.to_rgb());
         [0, 1, 2].map(|i| (a[i] + b[i]) / 2.0)
     };
-    // Every solid paint of the art read back, in order.
+    // Every solid paint of the art read back, in order. A compound path's members hold its paint
+    // again, so they aren't counted.
+    fn paints(n: &Node, out: &mut Vec<Color>) {
+        if let NodeKind::Path { .. } | NodeKind::Compound { .. } = n.kind {
+            out.extend(n.appearance.items.iter().filter_map(|i| match i.paint() {
+                Paint::Solid { color, .. } => Some(*color),
+                _ => None,
+            }));
+            return;
+        }
+        n.children().into_iter().flatten().for_each(|c| paints(c, out));
+    }
     let solids = |doc: &Document| {
         let mut out = vec![];
-        read_back(doc).walk(|n| {
-            if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-                out.extend(n.appearance.items.iter().filter_map(|i| match i.paint() {
-                    Paint::Solid { color, .. } => Some(*color),
-                    _ => None,
-                }));
-            }
-        });
+        read_back(doc).layers.iter().for_each(|l| paints(l, &mut out));
         out
     };
     // A gradient along a stroke whose brush the document doesn't have: the stroke's outline in its
@@ -5820,7 +5825,7 @@ fn a_gradient_too_dense_for_a_piece_beside_a_bend_is_written_as_its_average_colo
 
 /// A freeform gradient's mesh and the pieces of a stroke are written only when all of them fit
 /// within the object limit, in art cut to a clipping object too: with less room, the shape or the
-/// stroke's outline is painted whole in the gradient's average color.
+/// stroke's outline is painted whole in the gradient's average color. The mesh counts as its patches.
 #[test]
 fn a_gradient_past_the_object_limit_is_written_as_its_average_color() {
     let red_to_blue = [(0.0, Color::rgb(1.0, 0.0, 0.0), 1.0, 0.5), (1.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5)];
@@ -5851,10 +5856,18 @@ fn a_gradient_past_the_object_limit_is_written_as_its_average_color() {
         assert!(all.warnings.iter().any(|w| w == writer::GRADIENT_ART), "{what}: {:?}", all.warnings);
         let read = crate::import::objects_read(&all.program).unwrap();
         assert!(read > around + 2, "{what}: {read} objects");
-        for max in around + 1..read {
+        // The reader counts a mesh as one object, the writer the gradient's as its patches.
+        let meshes = meshes_in(&crate::ai_alone(&all.program).unwrap().0);
+        let need = meshes.iter().fold(read, |need, n| match &n.kind {
+            NodeKind::Mesh(m) => need - 1 + (m.rows * m.cols) as usize,
+            _ => need,
+        });
+        let whole = export_within(&doc, &opts(), need).unwrap();
+        assert_eq!(whole.warnings, all.warnings, "{what}, room for {need}");
+        for max in around + 1..need {
             let out = export_within(&doc, &opts(), max).unwrap();
             for w in [writer::OBJECT_LIMIT, writer::GRADIENTS] {
-                assert!(out.warnings.iter().any(|x| x == w), "{what}, room for {max} of {read}: {:?}", out.warnings);
+                assert!(out.warnings.iter().any(|x| x == w), "{what}, room for {max} of {need}: {:?}", out.warnings);
             }
             let (back, mut paints) = (crate::ai_alone(&out.program).unwrap().0, vec![]);
             for layer in &back.layers {
@@ -5864,7 +5877,7 @@ fn a_gradient_past_the_object_limit_is_written_as_its_average_color() {
                     }
                 });
             }
-            assert!(matches!(paints.as_slice(), [Paint::Solid { .. }]), "{what}, room for {max} of {read}: {paints:?}");
+            assert!(matches!(paints.as_slice(), [Paint::Solid { .. }]), "{what}, room for {max} of {need}: {paints:?}");
         }
     }
 }
@@ -9560,6 +9573,22 @@ fn text_document(text: &str) -> String {
     String::from_utf8_lossy(&text_document_bytes(text)).replace('\0', "")
 }
 
+/// The words of the story that each text object of program `text` names, one of `words`, with whether
+/// the text object is in a symbol's definition. Each story of the text document is named once.
+fn named_stories<'a>(text: &str, words: &[&'a str], what: &str) -> Vec<(&'a str, bool)> {
+    let decoded = text_document(text);
+    let mut stories: Vec<(usize, &str)> = words.iter().flat_map(|w| decoded.match_indices(w).map(|(at, _)| (at, *w))).collect();
+    stories.sort_unstable();
+    let stubs: Vec<(usize, usize)> =
+        text.match_indices(" /StoryIndex ,").map(|(at, _)| (at, text[..at].rsplit(['\n', '_']).next().unwrap().parse().unwrap())).collect();
+    assert_eq!(stubs.len(), text.matches("/AI11Text :").count(), "{what}");
+    let mut named: Vec<usize> = stubs.iter().map(|(_, story)| *story).collect();
+    named.sort_unstable();
+    assert_eq!(named, (0..stories.len()).collect::<Vec<_>>(), "{what}: {decoded}");
+    let in_symbol = |at: usize| text[..at].rfind("%AI14_BeginSymbol\n") > text[..at].rfind("%AI10_EndSymbol\n");
+    stubs.into_iter().map(|(at, story)| (stories[story].1, in_symbol(at))).collect()
+}
+
 /// The text document: its section after the document data, ASCII85 on comment lines none of which
 /// is a `%_` line; a stub for each text object, area type and type on a path with their paths.
 #[test]
@@ -9688,7 +9717,7 @@ fn in_paragraph_styles(size: (f64, f64), styles: &[(&str, serde_json::Value)], p
     let mut doc = Document::new(size.0, size.1);
     doc.para_styles = styles
         .iter()
-        .map(|(name, attrs)| vectorcraft_doc::TextStyleDef { name: name.to_string(), attrs: attrs.as_object().unwrap().clone() })
+        .map(|(name, attrs)| vectorcraft_doc::TextStyleDef::new(name.to_string(), attrs.as_object().unwrap().clone()))
         .collect::<Vec<_>>()
         .into();
     let lines: Vec<String> = (0..paras.len()).map(|i| format!("Line {i}")).collect();
@@ -9715,6 +9744,33 @@ fn paragraph_style_names(doc: &Document) -> Vec<&str> {
 /// Attribute `key` of `doc`'s paragraph style `name`.
 fn paragraph_style_attr(doc: &Document, name: &str, key: &str) -> serde_json::Value {
     doc.para_styles.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{name}")).attrs[key].clone()
+}
+
+/// The attributes the style `name` of `styles` sets, their numbers as [`numbers`] gives them.
+fn set_attributes(styles: &[vectorcraft_doc::TextStyleDef], name: &str) -> serde_json::Value {
+    let style = styles.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{name}"));
+    numbers(&serde_json::Value::Object(style.attrs.clone()))
+}
+
+/// `v` with each number in it as [`r3`] writes it.
+fn numbers(v: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match v {
+        Value::Number(n) => Value::String(r3(n.as_f64().unwrap())),
+        Value::Array(all) => Value::Array(all.iter().map(numbers).collect()),
+        Value::Object(all) => Value::Object(all.iter().map(|(k, v)| (k.clone(), numbers(v))).collect()),
+        other => other.clone(),
+    }
+}
+
+/// `doc`, a page of 200 by 100 points, as its editing data gives it each way the data is read:
+/// alone, beside the art of its page, which `page` holds, and on the size of its page.
+fn read_every_way(doc: &Document, page: Document) -> [(&'static str, Document); 3] {
+    let (p, _) = private_data(doc, &opts()).unwrap();
+    let (beside, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, true, 1.0).unwrap();
+    assert!(layers, "{notes:?}");
+    let (on_page, _) = crate::ai_alone_on_page(&p.data, (200.0, 100.0), 1.0, crate::NameEncoding::default()).unwrap();
+    [("alone", read_back(doc)), ("beside its page", beside), ("on its page's size", on_page)]
 }
 
 /// Named paragraph styles come back with the attributes they set, those no type uses too, names
@@ -9762,7 +9818,8 @@ fn named_paragraph_styles_come_back_with_their_links_and_overrides() {
             assert_eq!(paragraph_style_attr(&back, name, key), *value, "{name}: {key}");
         }
     }
-    assert_eq!(paragraph_style_attr(&back, "heading", "space_after"), json!(0.0), "the attributes of another case's style stay its own");
+    let set = json!({"left_indent": 12.0, "right_indent": 3.0, "kinsoku": Kinsoku::Soft, "kinsoku_set": null});
+    assert_eq!(set_attributes(&back.para_styles, "heading"), numbers(&set), "the attributes of another case's style stay its own");
     let held = |p: &ParaStyle| {
         let lengths = [p.left_indent, p.right_indent, p.first_line_indent, p.space_before, p.space_after].map(r3);
         (p.style_name.clone(), p.justify, lengths, p.hyphenate, p.kinsoku)
@@ -9814,23 +9871,63 @@ fn paragraph_styles_the_reader_would_not_take_are_reported() {
 }
 
 /// Attributes of a paragraph style that the text document doesn't hold, and values it can't read,
-/// are reported, and the style's other attributes come back.
+/// are reported and left out, and the style's other attributes come back.
 #[test]
 fn paragraph_style_attributes_the_data_cant_hold_are_reported() {
     use serde_json::json;
     use vectorcraft_doc::{ParaDirection, ParaStyle};
-    for (attrs, left_indent) in [
-        (json!({"roman_hanging": true, "left_indent": 7.0, "space_after": 4.0}), 7.0),
-        (json!({"direction": ParaDirection::LeftToRight, "left_indent": 7.0, "space_after": 4.0}), 7.0),
-        (json!({"left_indent": "wide", "space_after": 4.0}), 0.0),
-        (json!({"left_indent": 1e9, "space_after": 4.0}), 0.0),
-        (json!({"left_indent": 7.0, "no_such_attribute": 1, "space_after": 4.0}), 7.0),
+    for (attrs, set) in [
+        (json!({"roman_hanging": true, "left_indent": 7.0, "space_after": 4.0}), json!({"left_indent": 7.0, "space_after": 4.0})),
+        (
+            json!({"direction": ParaDirection::LeftToRight, "left_indent": 7.0, "space_after": 4.0}),
+            json!({"direction": null, "justify": "Left", "left_indent": 7.0, "space_after": 4.0}),
+        ),
+        (json!({"left_indent": "wide", "space_after": 4.0}), json!({"space_after": 4.0})),
+        (json!({"left_indent": 1e9, "space_after": 4.0}), json!({"space_after": 4.0})),
+        (json!({"left_indent": 7.0, "no_such_attribute": 1, "space_after": 4.0}), json!({"left_indent": 7.0, "space_after": 4.0})),
     ] {
         let doc = in_paragraph_styles((200.0, 100.0), &[("Body", attrs.clone())], &[ParaStyle::default()]);
         assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::PARAGRAPH_STYLES], "{attrs}");
-        let back = read_back(&doc);
-        let read = |key: &str| paragraph_style_attr(&back, "Body", key);
-        assert_eq!((read("left_indent"), read("space_after")), (json!(left_indent), json!(4.0)), "{attrs}");
+        assert_eq!(set_attributes(&read_back(&doc).para_styles, "Body"), numbers(&set), "{attrs}");
+    }
+}
+
+/// A paragraph style comes back with the attributes it sets and no others, each alone, so that
+/// paragraphs in it follow Normal for the rest: in the editing data read alone, beside the page and
+/// on the size of its page. The data holds a direction with the alignment.
+#[test]
+fn a_paragraph_style_comes_back_setting_only_what_it_sets() {
+    use serde_json::json;
+    use vectorcraft_doc::{Burasagari, Kinsoku, KinsokuShoriType, ParaDirection};
+    let styles = [
+        ("Justify", json!({"justify": "Center"}), json!({"justify": "Center"})),
+        ("First", json!({"first_line_indent": 5.0}), json!({"first_line_indent": 5.0})),
+        ("Left", json!({"left_indent": 6.0}), json!({"left_indent": 6.0})),
+        ("Right", json!({"right_indent": 7.0}), json!({"right_indent": 7.0})),
+        ("Before", json!({"space_before": 8.0}), json!({"space_before": 8.0})),
+        ("After", json!({"space_after": 0.0}), json!({"space_after": 0.0})),
+        ("Hyphenate", json!({"hyphenate": true}), json!({"hyphenate": true})),
+        ("Bunri", json!({"bunri_kinshi": true}), json!({"bunri_kinshi": true})),
+        ("Burasagari", json!({"burasagari": Burasagari::Forced}), json!({"burasagari": Burasagari::Forced})),
+        ("Type", json!({"kinsoku_type": KinsokuShoriType::PushInFirst}), json!({"kinsoku_type": KinsokuShoriType::PushInFirst})),
+        ("Kinsoku", json!({"kinsoku": Kinsoku::Soft}), json!({"kinsoku": Kinsoku::Soft, "kinsoku_set": null})),
+        ("Direction", json!({"direction": ParaDirection::RightToLeft}), json!({"direction": ParaDirection::RightToLeft, "justify": "Left"})),
+        ("None", json!({}), json!({})),
+    ];
+    let mut defs: Vec<_> = styles.iter().map(|(name, set, _)| (*name, set.clone())).collect();
+    // Normal's own space after differs from the 0 that After sets.
+    defs.push((NORMAL_PARAGRAPH, json!({"space_after": 9.0})));
+    let mut doc = Document::new(200.0, 100.0);
+    add_rect(&mut doc, Rect::new(10.0, 10.0, 50.0, 50.0));
+    let page = doc.clone();
+    doc.para_styles = in_paragraph_styles((200.0, 100.0), &defs, &[]).para_styles;
+    let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    for (form, back) in read_every_way(&doc, page) {
+        for (name, _, set) in &styles {
+            assert_eq!(set_attributes(&back.para_styles, name), numbers(set), "{form}: {name}");
+        }
+        assert_eq!(paragraph_style_attr(&back, NORMAL_PARAGRAPH, "space_after"), json!(9.0), "{form}");
     }
 }
 
@@ -9862,15 +9959,15 @@ fn a_right_to_left_normal_paragraph_style_comes_back() {
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
     let back = read_back(&doc);
     assert_eq!(paragraph_style_names(&back), [NORMAL_PARAGRAPH, "Arabic", "Latin", "Indented"]);
-    let defined: Vec<_> = back.para_styles.iter().map(|s| ["direction", "justify", "space_before"].map(|key| s.attrs[key].clone())).collect();
-    let right_to_left = json!(ParaDirection::RightToLeft);
+    let defined: Vec<_> = back.para_styles.iter().map(|s| ["direction", "justify", "space_before"].map(|key| s.attrs.get(key).cloned())).collect();
+    let right_to_left = Some(json!(ParaDirection::RightToLeft));
     assert_eq!(
         defined,
         [
-            [right_to_left.clone(), json!(Justify::Left), json!(3.0)],
-            [right_to_left.clone(), json!(Justify::Right), json!(3.0)],
-            [json!(null), json!(Justify::Left), json!(3.0)],
-            [right_to_left, json!(Justify::Left), json!(3.0)],
+            [right_to_left.clone(), Some(json!(Justify::Left)), Some(json!(3.0))],
+            [right_to_left, Some(json!(Justify::Right)), None],
+            [Some(json!(null)), Some(json!(Justify::Left)), None],
+            [None, None, None],
         ]
     );
     let held = |p: &ParaStyle| (p.style_name.clone(), p.direction, p.justify, r3(p.space_before), r3(p.left_indent));
@@ -10076,11 +10173,32 @@ fn character_styles_the_reader_would_not_take_are_reported() {
     let read: Vec<_> = first_type(&back).runs.iter().map(|r| (r.style.style_name.clone(), r3(r.style.size))).collect();
     assert_eq!(read, [(Some(longest), r3(2.0)), (None, r3(3.0)), (Some("Twice".into()), r3(5.0))]);
 
-    let lab = solid(Color::Lab { l: 80.0, a: -40.0, b: 10.0 });
+    let (lab, red) = (solid(Color::Lab { l: 80.0, a: -40.0, b: 10.0 }), solid(Color::rgb(1.0, 0.0, 0.0)));
     for (attrs, set) in [
         (json!({"underline": true}), vec![]),
-        (json!({"leading": 30.0}), vec![]),
+        // Leading that type can't have.
+        (json!({"leading": -30.0}), vec![]),
+        // Manual kerning, whichever automatic kerning is beside it.
+        (json!({"kerning": 50.0}), vec![]),
+        (json!({"kerning": 50.0, "opticalKerning": true}), vec![]),
+        // Small caps, superscript and subscript at other proportions than Document Setup's.
+        (json!({"small_caps": 60.0}), vec![]),
+        (json!({"position": {"kind": "superscript", "size": 50.0, "position": 40.0}}), vec![]),
+        (json!({"position": {"kind": "subscript", "size": 50.0, "position": 40.0}}), vec![]),
+        // All Caps and small caps, which one key holds.
+        (json!({"all_caps": true, "small_caps": 70.0}), vec!["all_caps", "small_caps"]),
+        (json!({"tateChuYoko": true, "standardVerticalRoman": true}), vec!["standardVerticalRoman", "tateChuYoko"]),
+        // Written without its whole turn.
+        (json!({"rotation": 400.0}), vec!["rotation"]),
+        (json!({"akiLeft": 5000.0, "akiRight": 20.0}), vec!["akiRight"]),
+        // A stroke's attributes without a stroke.
         (json!({"stroke_width": 2.0}), vec![]),
+        (json!({"stroke_cap": "Round"}), vec![]),
+        (json!({"stroke_join": "Bevel"}), vec![]),
+        (json!({"stroke_miter_limit": 3.0}), vec![]),
+        (json!({"overprint_stroke": true}), vec![]),
+        (json!({"stroke": Paint::None, "stroke_width": 2.0, "stroke_cap": "Round"}), vec!["stroke", "stroke_width"]),
+        (json!({"stroke": red, "stroke_miter_limit": 0.5}), vec!["stroke", "stroke_width"]),
         // Written as an RGB color.
         (json!({"fill": lab}), vec!["fill"]),
         (json!({"size": 1e9}), vec![]),
@@ -10093,12 +10211,142 @@ fn character_styles_the_reader_would_not_take_are_reported() {
     }
 
     // Attributes the sheets don't hold, set to the values type has without them, are left out without
-    // a warning: type in the style looks the same.
-    let attrs = json!({"tracking": 5.0, "leading": null, "stroke_dash": null, "features": [], "warichuLines": 2, "noBreak": false});
+    // a warning: type in the style looks the same. So are a stroke's attributes without a stroke.
+    let attrs = json!({
+        "tracking": 5.0, "stroke_dash": null, "features": [], "warichuLines": 2, "noBreak": false,
+        "stroke_width": 0.0, "stroke_cap": "Butt", "overprint_stroke": false,
+    });
     let doc = in_character_styles((200.0, 100.0), &[("Body", attrs)], vec![]);
     let warned = warnings(&doc);
     assert!(warned.is_empty(), "{warned:?}");
     assert_eq!(character_style_attributes(&read_back(&doc), "Body"), ["tracking"]);
+
+    // Optical kerning over a Normal style without automatic kerning, which one key holds.
+    let styles = [("Body", json!({"tracking": 5.0, "opticalKerning": true})), (NORMAL_CHARACTER, json!({"kerning": 0.0}))];
+    let doc = in_character_styles((200.0, 100.0), &styles, vec![]);
+    assert_eq!(warnings(&doc), [writer::CHARACTER_STYLES]);
+    assert_eq!(character_style_attributes(&read_back(&doc), "Body"), ["tracking"]);
+
+    // The data has no Standard Vertical Roman Alignment of the Normal style's own.
+    let doc = in_character_styles((200.0, 100.0), &[(NORMAL_CHARACTER, json!({"standardVerticalRoman": true}))], vec![]);
+    assert_eq!(warnings(&doc), [writer::CHARACTER_STYLES]);
+    assert!(!character_style_attributes(&read_back(&doc), NORMAL_CHARACTER).contains(&"standardVerticalRoman"));
+}
+
+/// A character style comes back with the attributes it sets and no others, each alone, over a Normal
+/// style that has other values for them: in the editing data read alone, beside the page and on the
+/// size of its page. The data holds the two kinds of kerning, of capitals and of baseline direction
+/// together, so a style that sets one comes back setting both.
+#[test]
+fn a_character_style_comes_back_setting_only_what_it_sets() {
+    use serde_json::json;
+    use vectorcraft_doc::{CharPosition, LineCap, LineJoin};
+    let red = solid(Color::rgb(1.0, 0.0, 0.0));
+    let setup = Document::new(200.0, 100.0).setup;
+    let same = |attrs: serde_json::Value| (attrs.clone(), attrs);
+    let styles = [
+        same(json!({"leading": 30.5})),
+        same(json!({"leading": null})),
+        same(json!({"rotation": -15.0})),
+        same(json!({"rotation": 0.0})),
+        (json!({"kerning": 0.0}), json!({"kerning": 0.0, "opticalKerning": false})),
+        (json!({"opticalKerning": true}), json!({"kerning": null, "opticalKerning": true})),
+        (json!({"opticalKerning": false}), json!({"kerning": null, "opticalKerning": false})),
+        (json!({"all_caps": true}), json!({"all_caps": true, "small_caps": null})),
+        (json!({"small_caps": setup.small_caps_size}), json!({"all_caps": false, "small_caps": setup.small_caps_size})),
+        same(json!({"position": CharPosition::Superscript(setup.superscript)})),
+        same(json!({"position": CharPosition::Subscript(setup.subscript)})),
+        same(json!({"position": CharPosition::Normal})),
+        (json!({"tateChuYoko": true}), json!({"tateChuYoko": true, "standardVerticalRoman": false})),
+        (json!({"standardVerticalRoman": true}), json!({"tateChuYoko": false, "standardVerticalRoman": true})),
+        (json!({"tateChuYoko": false}), json!({"tateChuYoko": false, "standardVerticalRoman": false})),
+        same(json!({"akiLeft": 0.0})),
+        same(json!({"akiRight": 500.0})),
+        same(json!({"stroke_width": 3.0})),
+        same(json!({"stroke_cap": LineCap::Square})),
+        same(json!({"stroke_join": LineJoin::Bevel})),
+        same(json!({"stroke_miter_limit": 4.0})),
+        same(json!({"overprint_stroke": false})),
+    ];
+    let normal = json!({
+        "leading": 20.0, "rotation": 30.0, "opticalKerning": true, "akiLeft": 100.0, "stroke": red, "stroke_width": 2.0,
+        "stroke_cap": LineCap::Round, "overprint_stroke": true,
+    });
+    let names: Vec<String> = (0..styles.len()).map(|i| format!("Style {i}")).collect();
+    let mut defs: Vec<_> = names.iter().zip(&styles).map(|(name, (set, _))| (name.as_str(), set.clone())).collect();
+    defs.push((NORMAL_CHARACTER, normal.clone()));
+    let mut doc = Document::new(200.0, 100.0);
+    add_rect(&mut doc, Rect::new(10.0, 10.0, 50.0, 50.0));
+    let page = doc.clone();
+    doc.char_styles = in_character_styles((200.0, 100.0), &defs, vec![]).char_styles;
+    let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    for (form, back) in read_every_way(&doc, page) {
+        for (name, (set, read)) in names.iter().zip(&styles) {
+            assert_eq!(set_attributes(&back.char_styles, name), numbers(read), "{form}: {set}");
+        }
+        let read = set_attributes(&back.char_styles, NORMAL_CHARACTER);
+        for (key, value) in normal.as_object().unwrap() {
+            assert_eq!(read[key], numbers(value), "{form}: Normal's {key}");
+        }
+    }
+}
+
+/// Type at the values it has without a style's rotation, kerning, aki and overprint keeps them in a
+/// style that sets others, in one that follows a Normal style which does, and under that Normal style
+/// alone. Type at its style's values writes none of its own.
+#[test]
+fn type_keeps_its_attributes_over_a_character_style_that_sets_others() {
+    use serde_json::json;
+    use vectorcraft_doc::{CharStyle, LineCap, LineJoin};
+    let red = solid(Color::rgb(1.0, 0.0, 0.0));
+    let turned = CharStyle {
+        leading: Some(20.5),
+        rotation: 30.0,
+        kerning: Some(0.0),
+        aki_left: 100.0,
+        aki_right: 50.0,
+        stroke: red.clone(),
+        stroke_width: 2.0,
+        stroke_cap: LineCap::Round,
+        stroke_join: LineJoin::Bevel,
+        stroke_miter_limit: 4.0,
+        overprint_stroke: true,
+        ..CharStyle::default()
+    };
+    let upright = CharStyle { stroke: red.clone(), stroke_width: 2.0, ..CharStyle::default() };
+    let set = json!({
+        "leading": 20.5, "rotation": 30.0, "kerning": 0.0, "akiLeft": 100.0, "akiRight": 50.0, "stroke": red, "stroke_width": 2.0,
+        "stroke_cap": LineCap::Round, "stroke_join": LineJoin::Bevel, "stroke_miter_limit": 4.0, "overprint_stroke": true,
+    });
+    let held = |s: &CharStyle| {
+        let numbers = [s.leading.unwrap_or(-1.0), s.rotation, s.kerning.unwrap_or(-1.0), s.aki_left, s.aki_right, s.stroke_width].map(r3);
+        (s.style_name.clone(), numbers, s.stroke_cap, s.stroke_join, r3(s.stroke_miter_limit), s.overprint_stroke, paint(&s.stroke))
+    };
+    let linked = |st: &CharStyle| CharStyle { style_name: Some("Body".into()), ..st.clone() };
+    let tracked = |st: &CharStyle| CharStyle { tracking: 5.0, ..st.clone() };
+    for (styles, runs) in [
+        // The style sets them.
+        (vec![("Body", set.clone())], vec![linked(&turned), linked(&upright), upright.clone(), linked(&CharStyle::default())]),
+        // Normal sets them, and the style follows it.
+        (
+            vec![(NORMAL_CHARACTER, set), ("Body", json!({"tracking": 5.0}))],
+            vec![linked(&tracked(&turned)), linked(&tracked(&upright)), upright.clone(), turned.clone(), CharStyle::default()],
+        ),
+    ] {
+        let normal = styles[0].0;
+        let doc = in_character_styles((400.0, 100.0), &styles, runs.clone());
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        assert!(warnings.is_empty(), "{normal}: {warnings:?}");
+        let read: Vec<_> = first_type(&read_back(&doc)).runs.iter().map(|r| held(&r.style)).collect();
+        assert_eq!(read, runs.iter().map(held).collect::<Vec<_>>(), "{normal}");
+        // The sheet that sets them writes them, and so does the type at the same values in no style.
+        let decoded = text_document(&program(&doc));
+        let writers = 1 + runs.iter().filter(|r| r.rotation == 30.0 && r.style_name.is_none()).count();
+        for key in ["/10 30.0 ", "/49 100.0 ", "/50 50.0 ", "/60 true "] {
+            assert_eq!(decoded.matches(key).count(), writers, "{normal}: {key}: {decoded}");
+        }
+    }
 }
 
 /// A character style that sets a font of its own keeps it where Normal's font is one that isn't
@@ -10111,6 +10359,29 @@ fn a_character_style_keeps_its_font_over_a_missing_normal_one() {
     let back = read_back(&in_character_styles((200.0, 100.0), &styles, vec![]));
     let font = |key: &str| character_style_attr(&back, "Body", key);
     assert_eq!((font("font_family"), font("font_style"), font("font_postscript")), (json!("Source Sans 3"), json!("Bold"), json!(null)));
+}
+
+/// The Variable Font settings of the Normal character style are in the font that new type starts in and
+/// in the font of a style that names the same one, and a Normal style that sets nothing else is
+/// written. The reader takes no such setting back, so the save reports them, as it does for type.
+#[test]
+fn normals_variable_font_settings_are_in_the_fonts_of_the_styles() {
+    use serde_json::json;
+    use vectorcraft_text::test_fonts::{VARIABLE_FAMILY, variable_font};
+    vectorcraft_text::FontDb::global().add_font(variable_font().unwrap());
+    let normal = json!({"font_family": VARIABLE_FAMILY, "font_style": "Bold", "fontAxes": {"wght": 650.0}});
+    let styles = [(NORMAL_CHARACTER, normal), ("Body", json!({"font_family": VARIABLE_FAMILY}))];
+    let doc = in_character_styles((200.0, 100.0), &styles, vec![]);
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::CHARACTER_STYLES]);
+    let decoded = text_document(&program(&doc));
+    // 650 × 65536, and not Bold's own 700 × 65536.
+    assert!(decoded.contains("VaritestSans-Bold) /2 1 /4 [ 42598400 ]"), "{decoded}");
+    assert!(!decoded.contains("[ 45875200 ]"), "no style is in Bold's own weight: {decoded}");
+
+    let doc = in_character_styles((200.0, 100.0), &[(NORMAL_CHARACTER, json!({"fontAxes": {"wght": 650.0}}))], vec![]);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(out.warnings, [writer::CHARACTER_STYLES]);
+    assert!(String::from_utf8_lossy(&out.program).contains("%AI11_BeginTextDocument"), "a Normal style of the document's own is written");
 }
 
 /// Type of a large canvas document in the canvas's units, drawn larger by its matrix, as it is once
@@ -10182,7 +10453,7 @@ fn patterned_type_in_a_patterned_character_style_keeps_its_pattern_and_style() {
     let dots = patterned("Dots", Affine::translate((3.0, 7.0)));
     let mut doc = named_patterns(&["Dots"], vec![]);
     let attrs = json!({"fill": dots, "stroke": dots, "tracking": 5.0});
-    doc.char_styles = vec![vectorcraft_doc::TextStyleDef { name: "Body".into(), attrs: attrs.as_object().unwrap().clone() }].into();
+    doc.char_styles = vec![vectorcraft_doc::TextStyleDef::new("Body", attrs.as_object().unwrap().clone())].into();
     let run =
         vectorcraft_doc::CharStyle { style_name: Some("Body".into()), fill: dots.clone(), stroke: dots, tracking: 5.0, ..style(24.0, Color::BLACK) };
     let n = text_node(&mut doc, vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 80.0), "Dots", run));
@@ -10253,6 +10524,53 @@ fn character_styles_come_back_without_type() {
         assert_eq!(character_style_number(&read_back(&doc), NORMAL_CHARACTER, "size"), r3(12.0));
     }
     assert_eq!(text_document(&program(&in_character_styles((200.0, 100.0), &[], vec![]))), "");
+}
+
+/// Character styles past the size the text document has for styles, by one font name or by several
+/// together, are left out and reported, and the other styles and the type come back.
+#[test]
+fn styles_too_large_for_the_text_document_are_left_out() {
+    use serde_json::json;
+    let font = |letter: &str, len: usize| json!({"font_family": "Gone", "font_postscript": letter.repeat(len)});
+    let small = json!({"size": 30.0});
+    let paragraphs = in_paragraph_styles((200.0, 100.0), &[("Lead", json!({"left_indent": 4.0}))], &[]).para_styles;
+    let read = |styles: &[(&str, serde_json::Value)], runs: Vec<vectorcraft_doc::CharStyle>| {
+        let mut doc = in_character_styles((200.0, 100.0), styles, runs);
+        doc.para_styles = paragraphs.clone();
+        (export_ai_editing(&doc, &opts()).unwrap().warnings, read_back(&doc))
+    };
+    // Eight million characters are 16 MB of UTF-16, more than the reader reads.
+    let (warnings, back) = read(&[("Huge", font("H", 8_000_000)), ("Small", small.clone())], vec![]);
+    assert_eq!(warnings, [writer::CHARACTER_STYLES]);
+    assert_eq!(character_style_names(&back), [NORMAL_CHARACTER, "Small"]);
+    assert_eq!(character_style_number(&back, "Small", "size"), r3(30.0));
+    assert_eq!(paragraph_style_names(&back), [NORMAL_PARAGRAPH, "Lead"]);
+
+    // Of two names of 4 MB or more the first alone has room, unless its escapes put it past the
+    // size by itself: a parenthesis takes three bytes, another letter two.
+    for (letter, written) in [("H", "First"), ("(", "Second")] {
+        let styles = [("First", font(letter, 2_200_000)), ("Second", font("S", 2_000_000)), ("Small", small.clone())];
+        let (warnings, back) = read(&styles, vec![]);
+        assert_eq!(warnings, [writer::CHARACTER_STYLES], "{letter}");
+        assert_eq!(character_style_names(&back), [NORMAL_CHARACTER, written, "Small"], "{letter}");
+    }
+
+    // Of two styles named alike the app applies the first. Without room for it the second isn't written
+    // in its place, and type in the style keeps its look without a style, which is reported too.
+    let run = vectorcraft_doc::CharStyle { style_name: Some("Body".into()), size: 24.0, ..style(12.0, Color::BLACK) };
+    let (warnings, back) = read(&[("Body", font("H", 8_000_000)), ("Body", small.clone()), ("Small", small.clone())], vec![run]);
+    assert_eq!(warnings, [writer::CHARACTER_STYLES, writer::TYPE_ATTRIBUTES]);
+    assert_eq!(character_style_names(&back), [NORMAL_CHARACTER, "Small"]);
+    let run = &first_type(&back).runs[0].style;
+    assert_eq!((run.style_name.as_deref(), r3(run.size)), (None, r3(24.0)));
+
+    // Type beside them is written as type, and a Normal style without room for its font is the app's.
+    let run = vectorcraft_doc::CharStyle { style_name: Some("Small".into()), size: 30.0, ..style(12.0, Color::BLACK) };
+    let (warnings, back) = read(&[(NORMAL_CHARACTER, font("H", 8_000_000)), ("Small", small)], vec![run]);
+    assert_eq!(warnings, [writer::CHARACTER_STYLES]);
+    assert_eq!(character_style_names(&back), [NORMAL_CHARACTER, "Small"]);
+    assert_eq!(character_style_number(&back, NORMAL_CHARACTER, "size"), r3(12.0));
+    assert_eq!(first_type(&back).runs[0].style.style_name.as_deref(), Some("Small"));
 }
 
 /// A story longer than the reader reads is written as its outlines.
@@ -11251,23 +11569,373 @@ fn type_aligned_to_the_start_of_its_direction_keeps_its_side() {
     assert_eq!(sides, [Justify::Right, Justify::Left]);
 }
 
-/// Type in an opacity mask is written as its outlines; the type beside it as text.
+/// Type in an opacity mask is written as type, as the type beside it is, and is the mask's art again.
 #[test]
-fn type_in_opacity_masks_is_written_as_its_outlines() {
+fn type_in_opacity_masks_is_written_as_type() {
     let mut doc = Document::new(200.0, 100.0);
-    let layer = doc.layers[0].id;
-    let label = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 40.0), "Mask", style(18.0, Color::BLACK));
-    let label = text_node(&mut doc, label);
-    let mut square = square(&mut doc, Rect::new(0.0, 0.0, 100.0, 100.0), Color::rgb(1.0, 0.0, 0.0));
-    square.extras_mut().mask = Some(Box::new(OpacityMask::new(label, false)));
-    doc.insert(Some(layer), usize::MAX, square).unwrap();
+    let label = black_type(&mut doc, (12.0, 40.0), "Mask");
+    let masked = masked_square(&mut doc, label);
+    put(&mut doc, masked);
     let plain = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 90.0), "Plain", style(18.0, Color::BLACK));
     let plain = text_node(&mut doc, plain);
-    doc.insert(Some(layer), usize::MAX, plain).unwrap();
+    put(&mut doc, plain);
     let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert_eq!(out.warnings, [writer::TYPE]);
-    let text = program(&doc);
-    assert_eq!(text.matches("/AI11Text :").count(), 1);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert_eq!(program(&doc).matches("/AI11Text :").count(), 2);
+    let back = read_back(&doc);
+    let art = mask_art_in(&back.layers[0]).unwrap();
+    let NodeKind::Text(t) = &art.kind else { panic!("{:?}", art.kind) };
+    assert_eq!(t.plain_text(), "Mask");
+}
+
+/// Black point type `text` at `at`, 18 points: in a mask, it hides what is under it.
+fn black_type(doc: &mut Document, at: (f64, f64), text: &str) -> Node {
+    let t = vectorcraft_doc::TextObject::point(at.into(), text, style(18.0, Color::BLACK));
+    text_node(doc, t)
+}
+
+/// The words of each text object in the opacity masks of `n`, with its box.
+fn type_in_masks(n: &Node) -> Vec<(String, Rect)> {
+    let mut out = vec![];
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+        if let Some(m) = n.extras().mask.as_deref() {
+            m.art.walk(&mut |n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    out.push((t.plain_text(), n.geometric_bounds().unwrap()));
+                }
+            });
+        }
+    });
+    out
+}
+
+/// `got` and `want` hold the same words in the same order, with their boxes in the same places.
+#[track_caller]
+fn same_type(got: &[(String, Rect)], want: &[(String, Rect)], what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}: {got:?}, want {want:?}");
+    for ((words, at), (want_words, want_at)) in got.iter().zip(want) {
+        assert_eq!(words, want_words, "{what}");
+        let apart = [at.x0 - want_at.x0, at.y0 - want_at.y0, at.x1 - want_at.x1, at.y1 - want_at.y1];
+        assert!(apart.iter().all(|d| d.abs() < 0.01), "{what}: {at:?}, want {want_at:?}");
+    }
+}
+
+/// `a` and `b` draw alike.
+#[track_caller]
+fn same_picture(a: &Document, b: &Document, what: &str) {
+    let (a, b) = (vectorcraft_testkit::raster::render_artboard(a), vectorcraft_testkit::raster::render_artboard(b));
+    let st = vectorcraft_testkit::raster::perceptual_diff(&a, &b, 8.0);
+    assert!((st.bad_pixels as f64) < 0.002 * st.pixels as f64, "{what}: {} of {} pixels differ", st.bad_pixels, st.pixels);
+}
+
+/// Point, vertical, area and path type in an opacity mask, alone, in a group and in a mask of the
+/// mask's art, comes back as type in its place, and the object draws as it did.
+#[test]
+fn every_kind_of_type_in_an_opacity_mask_comes_back_in_its_place() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    let point = TextObject::point((12.0, 40.0).into(), "Mask", style(18.0, Color::BLACK));
+    let mut down = TextObject::point((40.0, 14.0).into(), "Dn", style(14.0, Color::BLACK));
+    down.vertical = true;
+    let mut area = TextObject::point((0.0, 0.0).into(), "Two short lines", style(12.0, Color::BLACK));
+    (area.kind, area.xf) = (TextKind::Area { frame: shapes::rectangle(Rect::new(12.0, 12.0, 66.0, 48.0)) }, Affine::IDENTITY);
+    let mut on_path = TextObject::point((0.0, 0.0).into(), "Along", style(12.0, Color::BLACK));
+    let line = shapes::line((14.0, 40.0).into(), (66.0, 30.0).into());
+    (on_path.kind, on_path.xf) = (TextKind::OnPath { path: line, start: 0.1, end: None }, Affine::IDENTITY);
+    for (kind, t) in [("point", point), ("vertical", down), ("area", area), ("path", on_path)] {
+        for place in ["alone", "in a group", "in a mask's mask"] {
+            let what = format!("{kind} type {place}");
+            let mut doc = Document::new(200.0, 100.0);
+            let n = text_node(&mut doc, t.clone());
+            let art = match place {
+                "alone" => n,
+                "in a group" => {
+                    let dot = square(&mut doc, Rect::new(60.0, 40.0, 68.0, 48.0), Color::BLACK);
+                    group(&mut doc, vec![dot, n], false)
+                }
+                _ => {
+                    let cover = square(&mut doc, Rect::new(5.0, 5.0, 75.0, 55.0), Color::BLACK);
+                    with_mask(cover, n)
+                }
+            };
+            let masked = masked_square(&mut doc, art);
+            put(&mut doc, masked);
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            assert!(out.warnings.is_empty(), "{what}: {:?}", out.warnings);
+            let back = read_back(&doc);
+            let want = type_in_masks(&doc.layers[0]);
+            assert_eq!(want.len(), 1, "{what}");
+            same_type(&type_in_masks(&back.layers[0]), &want, &what);
+            same_picture(&back, &doc, &what);
+            if place == "alone" {
+                // The type shows: without the mask that is all of it, the object draws otherwise.
+                let mut bare = back.clone();
+                let id = bare.layers[0].children().unwrap()[0].id;
+                bare.node_mut(id).unwrap().extras_mut().mask = None;
+                assert!(pixels_apart(&back, &bare) > 20, "{what}");
+            }
+        }
+    }
+}
+
+/// Type of a large canvas's opacity masks, linked and unlinked, comes back at its size and place.
+#[test]
+fn type_in_opacity_masks_of_a_large_canvas_keeps_its_place() {
+    for linked in [true, false] {
+        let mut doc = on_large_canvas(Document::new(200.0, 100.0));
+        let label = black_type(&mut doc, (12.0, 40.0), "Mask");
+        let mut masked = masked_square(&mut doc, label);
+        masked.extras_mut().mask.as_mut().unwrap().linked = linked;
+        put(&mut doc, masked);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "linked {linked}: {:?}", out.warnings);
+        same_type(&type_in_masks(&read_back(&doc).layers[0]), &type_in_masks(&doc.layers[0]), &format!("linked {linked}"));
+    }
+}
+
+/// Threaded type in an opacity mask, and type in the masks of a symbol's art, is written as its
+/// outlines with a warning, and the symbol opens live. An envelope whose contents hold type in a mask
+/// is written as its art, with a warning of its own.
+#[test]
+fn type_the_reader_doesnt_make_in_opacity_masks_is_written_as_its_outlines() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let outlined = |doc: &Document, what: &str| -> Document {
+        let out = export_ai_editing(doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{what}: {:?}", out.warnings);
+        assert_eq!(program(doc).matches("/AI11Text :").count(), 0, "{what}");
+        read_back(doc)
+    };
+    let mut threaded = Document::new(200.0, 100.0);
+    let mut first = vectorcraft_doc::TextObject::point((0.0, 0.0).into(), "Flows on", style(12.0, Color::WHITE));
+    first.xf = Affine::IDENTITY;
+    let mut second = first.clone();
+    second.runs = vec![vectorcraft_doc::TextRun::new("", style(12.0, Color::WHITE))];
+    let area = |r| vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(r) };
+    first.kind = area(Rect::new(12.0, 12.0, 60.0, 28.0));
+    second.kind = area(Rect::new(12.0, 30.0, 60.0, 48.0));
+    let (first, second) = (text_node(&mut threaded, first), text_node(&mut threaded, second));
+    threaded.text_threads.push(vec![first.id, second.id]);
+    let art = group(&mut threaded, vec![first, second], false);
+    let masked = masked_square(&mut threaded, art);
+    put(&mut threaded, masked);
+    assert!(mask_art_in(&outlined(&threaded, "a thread").layers[0]).is_some());
+
+    let mut symbol = Document::new(200.0, 100.0);
+    let label = black_type(&mut symbol, (12.0, 40.0), "Mask");
+    let art = masked_square(&mut symbol, label);
+    symbol.symbols.push(Symbol { dynamic: false, name: "Masked".into(), art: Arc::new(art) });
+    let one = instance(&mut symbol, "Masked", Affine::translate((20.0, 20.0)));
+    put(&mut symbol, one);
+    let back = outlined(&symbol, "a symbol");
+    assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
+    assert!(mask_art_in(&back.symbols[0].art).is_some());
+
+    let kind = EnvelopeKind::Mesh { rows: 2, cols: 3, points: envelope_points(2, 3), handles: vec![] };
+    let mut bent = Document::new(200.0, 100.0);
+    let mut envelope = envelope_node(&mut bent, kind, 50.0, false, EnvelopeOptions::NEW);
+    let label = black_type(&mut bent, (45.0, 60.0), "Mask");
+    let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+    let first = Arc::make_mut(&mut content[0]);
+    first.extras_mut().mask = Some(Box::new(OpacityMask::new(label, false)));
+    put(&mut bent, envelope);
+    let out = export_ai_editing(&bent, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::ENVELOPES), "{:?}", out.warnings);
+    assert!(!matches!(read_back(&bent).layers[0].children().unwrap()[0].kind, NodeKind::Envelope { .. }));
+}
+
+/// Area type with a painted frame in an opacity mask is written as its outlines, as the text document
+/// doesn't hold the frame's paint: the mask hides the same part of the object.
+#[test]
+fn type_with_a_painted_frame_in_an_opacity_mask_is_written_as_its_outlines() {
+    let mut doc = Document::new(200.0, 100.0);
+    let mut area = vectorcraft_doc::TextObject::point((0.0, 0.0).into(), "Two short lines", style(12.0, Color::WHITE));
+    (area.kind, area.xf) = (vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(12.0, 12.0, 66.0, 48.0)) }, Affine::IDENTITY);
+    area.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+    let area = text_node(&mut doc, area);
+    let masked = masked_square(&mut doc, area);
+    put(&mut doc, masked);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    assert_eq!(program(&doc).matches("/AI11Text :").count(), 0);
+    let back = read_back(&doc);
+    assert!(mask_art_in(&back.layers[0]).is_some());
+    same_picture(&back, &doc, "a painted frame");
+}
+
+/// An envelope whose opacity mask holds type opens live, with the type in its mask.
+#[test]
+fn an_envelope_with_type_in_its_opacity_mask_is_read_back_live() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let kind = EnvelopeKind::Mesh { rows: 2, cols: 3, points: envelope_points(2, 3), handles: vec![] };
+    let mut doc = Document::new(200.0, 100.0);
+    let envelope = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
+    let label = black_type(&mut doc, (60.0, 55.0), "Mask");
+    let mut envelope = with_mask(envelope, label);
+    // A mask that clips hides the envelope outside its art.
+    envelope.extras_mut().mask.as_mut().unwrap().clip = true;
+    put(&mut doc, envelope);
+    let (back, warnings, notes) = envelope_back(&doc);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(matches!(back.kind, NodeKind::Envelope { .. }), "{back:#?} {notes:?}");
+    same_type(&type_in_masks(&back), &type_in_masks(&doc.layers[0]), "the envelope's mask");
+}
+
+/// The symbol `Box`, of the type "Badge" when `typed` and of a black rectangle otherwise, in `doc`, and
+/// an instance of it.
+fn boxed_instance(doc: &mut Document, typed: bool) -> Node {
+    let art = if typed { black_type(doc, (0.0, 6.0), "Badge") } else { square(doc, Rect::new(0.0, 0.0, 8.0, 6.0), Color::BLACK) };
+    doc.symbols.push(Symbol { dynamic: false, name: "Box".into(), art: Arc::new(art) });
+    instance(doc, "Box", Affine::translate((60.0, 42.0)))
+}
+
+/// A line stroked with the Scatter brush `Scattered` of `doc`, whose art is a square and `placed`.
+fn scattered_line(doc: &mut Document, placed: Node) -> Node {
+    let dot = square(doc, Rect::new(50.0, 42.0, 68.0, 48.0), Color::BLACK);
+    let kind = vectorcraft_brush::BrushKind::Scatter(vectorcraft_brush::Scatter {
+        art: group(doc, vec![dot, placed], false),
+        size: (100.0, 100.0),
+        spacing: (100.0, 100.0),
+        scatter: (0.0, 0.0),
+        rotation: (0.0, 0.0),
+        colorization: vectorcraft_brush::Colorization::None,
+        ..Default::default()
+    });
+    vectorcraft_brush::store(doc, &[vectorcraft_brush::Brush { name: "Scattered".into(), kind }]);
+    let line = shapes::line((10.0, 50.0).into(), (40.0, 50.0).into());
+    let mut line = Node::path(doc.alloc_id(), line, Appearance::basic(Paint::None, solid(Color::BLACK), 1.0));
+    line.appearance.stroke_mut().unwrap().brush = Some("Scattered".into());
+    line
+}
+
+/// A mask that doesn't fit within the object limit takes the story of its type out of the text
+/// document with it: the document holds the story at most once, and only with a stub that names it.
+/// So does a mask that is the first to use a symbol, whose definition stays with the story of its own
+/// type: an instance of it in the mask, in a symbol written as its art there, or in the art of a brush
+/// on a path or on type's frame.
+#[test]
+fn a_mask_left_out_for_the_object_limit_leaves_no_story() {
+    let cases = [
+        ("no symbol", false),
+        ("an instance", false),
+        ("an instance in an isolated one", false),
+        ("an instance in an isolated one", true),
+        ("a tiny instance in an enlarged isolated one", true),
+        ("a stained instance in an isolated one that takes the stain away", true),
+        ("an instance in a brush", false),
+        ("an instance in a brush", true),
+        ("an instance in the brush of a frame", true),
+    ];
+    for (what, typed) in cases {
+        let symbol = what != "no symbol";
+        let mut doc = Document::new(200.0, 100.0);
+        let mut art = vec![black_type(&mut doc, (12.0, 40.0), "Masked words")];
+        if symbol {
+            let placed = boxed_instance(&mut doc, typed);
+            art.push(match what {
+                "an instance in an isolated one" => {
+                    // An instance with isolation of its own is written as its symbol's art.
+                    doc.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(placed) });
+                    let mut isolated = instance(&mut doc, "Holder", Affine::IDENTITY);
+                    isolated.isolate = true;
+                    isolated
+                }
+                "a tiny instance in an enlarged isolated one" => {
+                    // Too small for an instance by its own matrix, and written about as large as it is
+                    // in the other cases.
+                    let tiny = instance(&mut doc, "Box", Affine::scale(1e-7) * Affine::translate((60.0, 42.0)));
+                    doc.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(tiny) });
+                    let mut isolated = instance(&mut doc, "Holder", Affine::scale(1e7));
+                    isolated.isolate = true;
+                    isolated
+                }
+                "a stained instance in an isolated one that takes the stain away" => {
+                    let mut stained = placed;
+                    stained.appearance = Appearance::basic(solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+                    doc.symbols.push(Symbol { dynamic: true, name: "Holder".into(), art: Arc::new(stained) });
+                    let mut isolated = instance(&mut doc, "Holder", Affine::IDENTITY);
+                    isolated.isolate = true;
+                    isolated.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { fill: Some(Paint::None), ..Default::default() }];
+                    isolated
+                }
+                "an instance in a brush" => scattered_line(&mut doc, placed),
+                "an instance in the brush of a frame" => {
+                    // Type with a painted frame is written as its outlines and the frame.
+                    let line = scattered_line(&mut doc, placed);
+                    let mut area = vectorcraft_doc::TextObject::point((0.0, 0.0).into(), "Hi", style(8.0, Color::BLACK));
+                    let frame = shapes::rectangle(Rect::new(12.0, 52.0, 42.0, 72.0));
+                    (area.kind, area.xf) = (vectorcraft_doc::TextKind::Area { frame }, Affine::IDENTITY);
+                    area.type_path_paint = Some(Box::new((*line.appearance).clone()));
+                    text_node(&mut doc, area)
+                }
+                _ => placed,
+            });
+        }
+        for i in 0..6 {
+            let x = f64::from(i) * 10.0;
+            art.push(square(&mut doc, Rect::new(x, 42.0, x + 8.0, 48.0), Color::BLACK));
+        }
+        let art = group(&mut doc, art, false);
+        let masked = masked_square(&mut doc, art);
+        put(&mut doc, masked);
+        let all = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(text_document(&String::from_utf8_lossy(&all.program).replace("\r\n", "\n")).contains("Masked words"));
+        let read = crate::import::objects_read(&all.program).unwrap();
+        let (mut limited, mut defined_alone) = (0, 0);
+        for max in 1..read {
+            let out = export_within(&doc, &opts(), max).unwrap();
+            limited += usize::from(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT));
+            let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+            // Each text object names a story of its own, that of the symbol's type included.
+            let stories = named_stories(&text, &["Masked words", "Badge"], &format!("{what}, typed {typed}, room for {max}"));
+            let masked = stories.iter().filter(|(words, _)| *words == "Masked words").count();
+            defined_alone += usize::from(masked == 0 && text.contains("%AI14_BeginSymbol\n(Box)"));
+            assert!(masked <= 1, "{what}, typed {typed}, room for {max}: {stories:?}");
+            assert!(!stories.contains(&("Masked words", true)), "{what}, typed {typed}, room for {max}: {stories:?}");
+        }
+        assert!(limited > 0, "{what}, typed {typed}");
+        assert_eq!(defined_alone > 0, symbol, "{what}, typed {typed}: a mask left out after its symbol is defined");
+    }
+}
+
+/// An envelope of type that doesn't fit within the object limit takes the story of its type out of the
+/// text document with it, also when it is the first to use a symbol of type, whose definition stays:
+/// one that the brush of a stroke in its contents places, or one in the envelope's own opacity mask.
+#[test]
+fn an_envelope_left_out_for_the_object_limit_leaves_no_story() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    for what in ["a brush", "the envelope's mask"] {
+        let mut doc = Document::new(200.0, 100.0);
+        let kind = EnvelopeKind::Mesh { rows: 2, cols: 3, points: envelope_points(2, 3), handles: vec![] };
+        let mut envelope = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
+        let words = black_type(&mut doc, (60.0, 62.0), "Bent words");
+        let placed = boxed_instance(&mut doc, true);
+        let line = if what == "a brush" {
+            Some(scattered_line(&mut doc, placed))
+        } else {
+            let square = square(&mut doc, Rect::new(0.0, 0.0, 200.0, 100.0), Color::rgb(1.0, 1.0, 1.0));
+            let art = group(&mut doc, vec![square, placed], false);
+            envelope.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
+            None
+        };
+        let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+        content.push(Arc::new(words));
+        content.extend(line.map(Arc::new));
+        put(&mut doc, envelope);
+        let all = export_ai_editing(&doc, &opts()).unwrap();
+        let text = String::from_utf8_lossy(&all.program).replace("\r\n", "\n");
+        assert!(text.contains("AIDeformOptionsKey") && text_document(&text).contains("Bent words"), "{what}: {:?}", all.warnings);
+        let read = crate::import::objects_read(&all.program).unwrap();
+        let mut defined_alone = 0;
+        for max in 1..read {
+            let out = export_within(&doc, &opts(), max).unwrap();
+            let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+            let stories = named_stories(&text, &["Bent words", "Badge"], &format!("{what}, room for {max}"));
+            let bent = stories.iter().filter(|(words, _)| *words == "Bent words").count();
+            defined_alone += usize::from(!text.contains("AIDeformOptionsKey") && text.contains("%AI14_BeginSymbol\n(Box)"));
+            assert_eq!(bent, usize::from(text.contains("AIDeformOptionsKey")), "{what}, room for {max}: {stories:?}");
+            assert!(!stories.contains(&("Bent words", true)), "{what}, room for {max}: {stories:?}");
+        }
+        assert!(defined_alone > 0, "{what}: an envelope left out after the symbol is defined");
+    }
 }
 
 /// Gives each text object on `doc`'s layers an opacity mask of a white rectangle: each its own
@@ -14648,9 +15316,9 @@ fn the_effects_beside_an_applied_pathfinder_effect_stay_live() {
     let operations = [
         ("pathfinder.divide", json!({}), false),
         ("pathfinder.outline", json!({}), false),
-        ("pathfinder.trim", json!({}), true),
-        ("pathfinder.merge", json!({}), true),
-        ("pathfinder.crop", json!({}), true),
+        ("pathfinder.trim", json!({"precision": 1.0}), true),
+        ("pathfinder.merge", json!({"precision": 1.0}), true),
+        ("pathfinder.crop", json!({"precision": 1.0}), true),
         ("pathfinder.add", json!({"precision": 1.0}), true),
         ("pathfinder.divide", json!({"precision": 1.0}), true),
         // Written with its traps beside the members.
@@ -14823,6 +15491,42 @@ fn an_applied_pathfinder_group_that_does_not_fit_twice_keeps_its_pieces() {
     }
 }
 
+/// A Pathfinder group with a shadow that doesn't fit within the object limit with its style takes the
+/// story of the type in its hidden member's opacity mask out of the text document, also when that mask
+/// is the first to use a symbol, whose definition stays: the pieces alone add the story again.
+#[test]
+fn an_applied_pathfinder_group_written_again_as_its_pieces_adds_a_masks_story_once() {
+    for symbol in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let label = ann(&mut doc);
+        let mut n = with_member(&mut doc, label, vec![fx("pathfinder.trim", serde_json::json!({})), drop_shadow()]);
+        let mut art = vec![black_type(&mut doc, (12.0, 40.0), "Masked words")];
+        if symbol {
+            art.push(boxed_instance(&mut doc, false));
+        }
+        let art = group(&mut doc, art, false);
+        let mut hidden = masked_square(&mut doc, art);
+        hidden.visible = false;
+        n.children_mut().unwrap().push(Arc::new(hidden));
+        // The group's own mask is written after its members.
+        let squares = (0..4).map(|i| square(&mut doc, Rect::new(f64::from(i) * 10.0, 10.0, f64::from(i) * 10.0 + 8.0, 60.0), Color::WHITE)).collect();
+        let squares = group(&mut doc, squares, false);
+        put(&mut doc, with_mask(n, squares));
+        let all = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(String::from_utf8_lossy(&all.program).contains("1 (Anon 1) XW"), "symbol {symbol}: the group with its style");
+        let read = crate::import::objects_read(&all.program).unwrap();
+        let mut again = 0;
+        for max in 1..read {
+            let out = export_within(&doc, &opts(), max).unwrap();
+            let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+            // Each story is named by one text object.
+            let stories = named_stories(&text, &["Masked words"], &format!("symbol {symbol}, room for {max}"));
+            again += usize::from(!stories.is_empty() && !text.contains("1 (Anon 1) XW"));
+        }
+        assert!(again > 0, "symbol {symbol}: the pieces alone with the type in the mask");
+    }
+}
+
 /// The group at the root of an opacity mask's art whose shadow no style can hold is written as its
 /// members, with no object of its own.
 #[test]
@@ -14872,7 +15576,8 @@ fn an_applied_pathfinder_group_a_style_cannot_hold_is_warned_about() {
 #[test]
 fn hidden_members_stay_beside_the_pieces_of_a_pathfinder_effect() {
     use serde_json::json;
-    for (id, params) in [("pathfinder.trim", json!({})), ("pathfinder.merge", json!({})), ("pathfinder.add", json!({"precision": 1.0}))] {
+    let params = json!({"precision": 1.0});
+    for id in ["pathfinder.trim", "pathfinder.merge", "pathfinder.add"] {
         for shadow in [false, true] {
             let mut effects = vec![fx(id, params.clone())];
             effects.extend(shadow.then(drop_shadow));
@@ -15026,7 +15731,7 @@ fn an_applied_pathfinder_group_with_a_variable_keeps_its_binding() {
     use vectorcraft_doc::{Variable, VariableKind};
     for member in [false, true] {
         let mut doc = Document::new(200.0, 100.0);
-        let g = stroked_with(&mut doc, true, vec![fx("pathfinder.trim", serde_json::json!({})), drop_shadow()]);
+        let g = stroked_with(&mut doc, true, vec![fx("pathfinder.trim", serde_json::json!({"precision": 1.0})), drop_shadow()]);
         let g = with_hidden(&mut doc, g, "Unseen", false);
         let id = if member { g.children().unwrap().last().unwrap().id } else { g.id };
         put(&mut doc, g);
@@ -19098,6 +19803,135 @@ fn a_graph_bound_to_variables_is_read_back() {
     assert_eq!(library_notes(&doc), Vec::<String>::new());
 }
 
+/// `doc` with a data set for each of `values`, named `Row 0` and up, holding the value for `chart` and
+/// its own name as the text for `name`.
+fn with_graph_values(mut doc: Document, values: &[String]) -> Document {
+    use vectorcraft_doc::{DataSet, DataValue};
+    let row = |(i, csv): (usize, &String)| {
+        let name = format!("Row {i}");
+        DataSet { values: [("name".into(), DataValue::Text(name.clone())), ("chart".into(), DataValue::Graph(csv.clone()))].into(), name }
+    };
+    doc.variables.datasets = values.iter().enumerate().map(row).collect();
+    doc.variables.active_dataset = None;
+    doc
+}
+
+/// The rows of `doc`'s data sets that have a value for `name`, by their place.
+fn rows_with(doc: &Document, name: &str) -> Vec<usize> {
+    doc.variables.datasets.iter().enumerate().filter(|(_, d)| d.values.contains_key(name)).map(|(i, _)| i).collect()
+}
+
+/// The data sets' graph values come back as they were, for a graph variable bound to a graph and one
+/// that isn't bound: labels with separators, quotes, line breaks, markup and accents, labels that are
+/// blank or read as numbers, blanks, no categories, no rows, more columns in one data set than in
+/// another, and the largest and smallest numbers. The document read back is written the same way.
+#[test]
+fn graph_values_are_read_back() {
+    use crate::ai_graph::sample;
+    use vectorcraft_doc::{DataValue, Variable, VariableKind};
+    let values = [
+        ",Sales,Costs\nNorth,1,2.5\nSouth,,-3\n".to_string(),
+        ",\"A \"\"b\"\", c\",\"x\ty\"\n\"line\nbreak\r\n(one) \\\",1,2\n<&> é 日本,3,4\n".to_string(),
+        ",2024,2025,2026,2027\n\"1\",1,2,3,4\n\"\",5,,,\n\" two \",,,,8\n".to_string(),
+        ",\n\"\",1\n\"\",2\n".to_string(),
+        ",,\n1,2\n3,4\n".to_string(),
+        ",\n5\n-6\n".to_string(),
+        ",Sales,Costs\n".to_string(),
+        format!(",Limits\nMost,{}\nLeast,{}\n", f64::MAX, f64::MIN_POSITIVE),
+    ];
+    let mut bound = bound_graph(sample::document(sample::spec(vectorcraft_doc::GraphKind::Column)));
+    bound.variables.variables.push(Variable { name: "name".into(), kind: VariableKind::Text });
+    for doc in [variables_doc(), bound] {
+        let mut doc = with_graph_values(doc, &values);
+        // A data set without a value for the graph keeps none.
+        doc.variables.datasets[4].values.remove("name");
+        doc.variables.datasets.push(vectorcraft_doc::DataSet { name: "Without".into(), values: Default::default() });
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::VALUES || w == writer::LIMITS), "{:?}", out.warnings);
+        assert_eq!(library_notes(&doc), Vec::<String>::new());
+        let back = read_back(&doc);
+        assert_eq!(back.variables.datasets, doc.variables.datasets);
+        assert_eq!(rows_with(&back, "chart"), (0..values.len()).collect::<Vec<_>>());
+        // From the data sets' element to the end of the library.
+        let data_sets = |p: String| p[p.find("(v:sampleDataSets)").unwrap()..p.rfind("(#document)").unwrap()].to_string();
+        let written = data_sets(program_shown(&doc));
+        assert!(written.contains("(data) /String (xmlnode-nodename)"), "{written}");
+        assert_eq!(data_sets(program_shown(&back)), written);
+    }
+    // A value typed another way comes back as the CSV a graph with that data gives, without the blank
+    // series names at the end and the blank rows, which a graph doesn't keep.
+    let doc = with_graph_values(variables_doc(), &["a;,b\r\n1,2".to_string(), ",A,,\nX,1\n\"\",\nY,\n".to_string()]);
+    let back = read_back(&doc);
+    for (row, csv) in back.variables.datasets.iter().zip([",b,\n1,2\n", ",A\nX,1\nY,\n"]) {
+        assert_eq!(row.values.get("chart"), Some(&DataValue::Graph(csv.into())), "{}", row.name);
+    }
+    assert_eq!(back.variables.datasets.len(), 2);
+}
+
+/// A graph value is the `data` element of a saved variable library, as nodes: its number of columns,
+/// a `propertyRow` with a blank corner cell and the series names, and a `row` with its name and its
+/// numbers. Labels that aren't numbers are marked as text.
+#[test]
+fn a_graph_value_is_written_as_the_librarys_data_element() {
+    let mut doc = with_graph_values(variables_doc(), &[",Sales,2025\nNorth,1,\n".to_string()]);
+    doc.variables.datasets[0].values.remove("name");
+    let program = program_shown(&doc);
+    let (_, written) = program.split_once("(chart) /String (xmlnode-nodename)").unwrap();
+    let written = written.split("(#document)").next().unwrap();
+    let names = |name: &str| written.matches(&format!("%_({name}) /String (xmlnode-nodename)")).count();
+    assert_eq!([names("data"), names("propertyRow"), names("values"), names("row"), names("value")], [1, 1, 1, 1, 6]);
+    let attribute = |value: &str| written.matches(&format!("%_({value}) /String (xmlnode-nodevalue)")).count();
+    // Three columns of labels and numbers; the names of the header row and of the row; two labels.
+    assert_eq!([attribute("3"), attribute("name"), attribute("string")], [1, 2, 2]);
+    let label = |value: &str| written.matches(&format!("%_({value}) /UnicodeString (xmlnode-nodevalue)")).count();
+    assert_eq!([label("Sales"), label("2025"), label("North"), label("1")], [1; 4]);
+}
+
+/// A graph value with more rows, series or bytes than a graph value holds is left out with the
+/// warning, and one with as many of each is read back. What is read has no note.
+#[test]
+fn graph_values_past_what_a_graph_holds_are_left_out() {
+    let label = |len: usize| format!(",\n{},1\n", "x".repeat(len));
+    let row = |cells: usize| format!("{}\n{}\n", ",".repeat(cells), vec!["1"; cells].join(","));
+    let values = [
+        format!(",\n{}", "1\n".repeat(10_000)),
+        format!(",\n{}", "1\n".repeat(10_001)),
+        row(256),
+        row(257),
+        // 262,144 bytes, and one more.
+        label(262_139),
+        label(262_140),
+        // A few bytes a number, and more than that when they are written out.
+        format!(",\n{}", "1e308\n".repeat(900)),
+    ];
+    let doc = with_graph_values(variables_doc(), &values);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::LIMITS), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::VALUES), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!(rows_with(&back, "chart"), [0, 2, 4]);
+    assert_eq!(rows_with(&back, "name").len(), values.len());
+    for i in [0, 2, 4] {
+        assert_eq!(back.variables.datasets[i], doc.variables.datasets[i], "{i}");
+    }
+    assert_eq!(library_notes(&doc), Vec::<String>::new());
+}
+
+/// The graph values of all data sets have a byte cap of their own: the one past it is left out with
+/// the warning, and every text value stays.
+#[test]
+fn graph_values_take_no_room_from_the_other_values() {
+    // 32 values of 262,144 bytes are 8,388,608.
+    let values = vec![format!(",\n{},1\n", "x".repeat(262_139)); 33];
+    let doc = with_graph_values(variables_doc(), &values);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::LIMITS), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!(rows_with(&back, "chart"), (0..32).collect::<Vec<_>>());
+    assert_eq!(rows_with(&back, "name").len(), 33);
+    assert_eq!(library_notes(&doc), Vec::<String>::new());
+}
+
 /// Type, with and without an effect, a linked image and a graph at the top level, hidden and locked,
 /// are each written in a layer of their own: the layer keeps the visibility variable, the hidden
 /// state and the lock, and the object in it the text, image or graph variable.
@@ -19285,7 +20119,7 @@ fn bindings_and_values_the_reader_cant_take_are_left_out() {
     doc.variables.bind(text_id, "name");
     doc.variables.variables.push(vectorcraft_doc::Variable { name: "a:b".into(), kind: VariableKind::Text });
     let first = &mut doc.variables.datasets[0].values;
-    first.insert("chart".into(), DataValue::Graph("a,b\n1,2".into()));
+    first.insert("chart".into(), DataValue::Graph(",\n".into()));
     first.insert("a:b".into(), DataValue::Text("lost".into()));
     first.insert("picture".into(), DataValue::Image("/a:b/pic.png".into()));
     let second = &mut doc.variables.datasets[1].values;
@@ -24243,6 +25077,136 @@ fn with_own(mut n: Node, change: impl FnOnce(&mut Node)) -> Node {
     n
 }
 
+/// Three steps between a clipping group on the left, with fills and strokes `own` of its own, and a
+/// square with paint `look`, each in a group of its own when `grouped`. The first step is the
+/// clipping group with the square's paint as its own. What the clipping group clips has a fill and
+/// no stroke row.
+fn blend_with_a_painted_step(doc: &mut Document, own: &[AppearanceItem], look: &Appearance, grouped: bool) -> Node {
+    let mut clip = clipping(doc, shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)));
+    clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    let red = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(solid(Color::rgb(1.0, 0.0, 0.0))))], ..Appearance::default() };
+    let inside = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(15.0, 15.0, 45.0, 45.0)), red);
+    let mut window = group(doc, vec![clip, inside], true);
+    window.appearance = Appearance { items: own.to_vec(), ..Appearance::default() }.into();
+    let square = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(120.0, 20.0, 140.0, 40.0)), look.clone());
+    let mut keys = vec![Arc::new(window), Arc::new(square)];
+    if grouped {
+        keys = keys.into_iter().map(|k| Arc::new(Node::group(doc.alloc_id(), vec![k]))).collect();
+    }
+    blend_of(doc, keys, BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() })
+}
+
+/// The fill and stroke that a step of a blend between a clipping group and a path has of its own are
+/// written as art in the clipping group, so the steps draw as on the canvas: a fill, a stroke, both,
+/// and two fills of which one is at half opacity in Multiply (the step has both when the clipping
+/// group has two fills of no paint, else the top one). That holds on a layer, in a symbol and in an
+/// opacity mask, and on a layer with each key in a group. On a layer, the blend comes back live when
+/// its step has a stroke alone.
+#[test]
+fn a_step_that_is_a_clipping_group_keeps_the_fill_and_stroke_of_its_own() {
+    let yellow = || Color::rgb(1.0, 1.0, 0.0);
+    let stroke = |c: Color| AppearanceItem::Stroke(StrokeLayer::new(solid(c), 12.0));
+    let half = FillLayer { opacity: 0.5, blend: BlendMode::Multiply, ..FillLayer::new(solid(Color::rgb(0.0, 1.0, 1.0))) };
+    let rows = |items: Vec<AppearanceItem>| Appearance { items, ..Appearance::default() };
+    let two = rows(vec![AppearanceItem::Fill(FillLayer::new(solid(yellow()))), AppearanceItem::Fill(half)]);
+    let unpainted = || AppearanceItem::Fill(FillLayer::new(Paint::None));
+    // The rows of the clipping group, the paint of the square, the rows of the step that paint, and
+    // whether the blend comes back live.
+    let looks = [
+        ("fill", vec![], Appearance::basic(solid(yellow()), Paint::None, 0.0), 1, false),
+        ("stroke", vec![], rows(vec![stroke(yellow())]), 1, true),
+        ("fill and stroke", vec![], Appearance::basic(solid(yellow()), solid(Color::rgb(0.0, 0.0, 1.0)), 12.0), 2, false),
+        ("the top one of two fills", vec![], two.clone(), 1, false),
+        ("two fills", vec![unpainted(), unpainted()], two, 2, false),
+    ];
+    for (what, own, look, painted, live) in &looks {
+        for (context, grouped) in [("layer", false), ("layer", true), ("symbol", false), ("opacity mask", false)] {
+            let what = format!("{what} on a {context}, grouped {grouped}");
+            let mut doc = Document::new(400.0, 200.0);
+            let blend = blend_with_a_painted_step(&mut doc, own, look, grouped);
+            let steps = vectorcraft_effects::expand_live_deep(Some(&doc), &blend);
+            let first = &steps.children().unwrap()[1];
+            let step = if grouped { &first.children().unwrap()[0] } else { first };
+            assert_eq!(step.appearance.items.iter().filter(|i| vectorcraft_effects::paints(i)).count(), *painted, "{what}");
+            let n = match context {
+                "symbol" => {
+                    doc.symbols.push(Symbol { dynamic: false, name: "Fade".into(), art: Arc::new(blend) });
+                    instance(&mut doc, "Fade", Affine::translate((20.0, 20.0)))
+                }
+                "opacity mask" => {
+                    let mut n = square(&mut doc, Rect::new(0.0, 0.0, 200.0, 100.0), Color::BLACK);
+                    n.extras_mut().mask = Some(Box::new(OpacityMask::new(blend, false)));
+                    n
+                }
+                _ => blend,
+            };
+            put(&mut doc, n);
+            let back = read_back(&doc);
+            assert_eq!(drawn_apart(&doc, &back), 0, "{what}");
+            if context == "layer" {
+                let first = &back.layers[0].children().unwrap()[0];
+                assert_eq!(matches!(first.kind, NodeKind::Blend { .. }), *live, "{what}: {:?}", first.kind);
+            }
+        }
+    }
+}
+
+/// On a curved spine, a blend whose first step holds a clipping group with a fill of its own, drawn
+/// as art in it, is written as its steps with a warning: the reader can't tell from them which way
+/// they are turned. One whose step has a stroke alone comes back live, turned as it was. Both draw as
+/// on the canvas.
+#[test]
+fn a_blend_with_a_painted_step_on_a_curved_spine_opens_turned_as_drawn() {
+    let yellow = || solid(Color::rgb(1.0, 1.0, 0.0));
+    let stroke = Appearance { items: vec![AppearanceItem::Stroke(StrokeLayer::new(yellow(), 6.0))], ..Appearance::default() };
+    let curve = PathData::from_bezpath(&kurbo::BezPath::from_vec(vec![
+        kurbo::PathEl::MoveTo((30.0, 30.0).into()),
+        kurbo::PathEl::CurveTo((60.0, 110.0).into(), (100.0, 110.0).into(), (130.0, 30.0).into()),
+    ]));
+    for (what, look, live) in [("fill", Appearance::basic(yellow(), Paint::None, 0.0), false), ("stroke", stroke, true)] {
+        for orientation in [BlendOrientation::AlignToPage, BlendOrientation::AlignToPath] {
+            let what = format!("{what}, {orientation:?}");
+            let mut doc = Document::new(400.0, 200.0);
+            let mut n = blend_with_a_painted_step(&mut doc, &[], &look, true);
+            let NodeKind::Blend { spec, .. } = &mut n.kind else { panic!("a blend") };
+            (spec.spacing, spec.spine, spec.orientation) = (BlendSpacing::Steps(2), Some(curve.clone()), orientation);
+            put(&mut doc, n);
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            assert_eq!(out.warnings.iter().any(|w| w == writer::BLENDS), !live, "{what}: {:?}", out.warnings);
+            let back = read_back(&doc);
+            let blends = blends_in(&back);
+            let read: Vec<BlendOrientation> =
+                blends.iter().filter_map(|b| if let NodeKind::Blend { spec, .. } = &b.kind { Some(spec.orientation) } else { None }).collect();
+            assert_eq!(read, if live { vec![orientation] } else { vec![] }, "{what}");
+            assert_eq!(drawn_apart(&doc, &back), 0, "{what}");
+        }
+    }
+}
+
+/// The art of a step's own fill counts toward the object limit: with room for as many objects as the
+/// reader reads, the file is written whole and draws as the canvas; with less, art is left out with
+/// a warning, and no more objects are written than there is room for.
+#[test]
+fn the_paint_of_a_blends_steps_counts_toward_the_object_limit() {
+    let mut doc = Document::new(400.0, 200.0);
+    let look = Appearance::basic(solid(Color::rgb(1.0, 1.0, 0.0)), Paint::None, 0.0);
+    let n = blend_with_a_painted_step(&mut doc, &[], &look, false);
+    put(&mut doc, n);
+    let limited = |out: &AiEditingOutput| out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT);
+    let all = export_ai_editing(&doc, &opts()).unwrap();
+    let read = crate::import::objects_read(&all.program).unwrap();
+    let room = export_within(&doc, &opts(), read).unwrap();
+    assert!(!limited(&room), "{:?}", room.warnings);
+    assert_eq!(room.program, all.program);
+    assert_eq!(drawn_apart(&doc, &crate::ai_alone(&room.program).unwrap().0), 0);
+    for max in 1..read {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        assert!(limited(&out), "room for {max} of {read}: {:?}", out.warnings);
+        let objects = crate::import::objects_read(&out.program).unwrap();
+        assert!(objects <= max, "{objects} objects read with room for {max}");
+    }
+}
+
 /// Two keys, red and blue squares, the red one changed by `change`.
 fn changed_key(doc: &mut Document, change: impl FnOnce(&mut Node)) -> Vec<Arc<Node>> {
     let mut a = (*key_square(doc, 20.0, 20.0, 20.0, Color::rgb(1.0, 0.0, 0.0))).clone();
@@ -25493,6 +26457,160 @@ fn dynamic_symbols_and_their_instance_changes_survive_a_round_trip() {
     assert_eq!(got, want);
     assert_ne!(got[0], got[1]);
     assert!(got[2].is_empty());
+}
+
+/// A document with symbols "Dot", "Star" and dynamic "Card" (a group of an empty path when `empty`,
+/// an instance of Dot and a square), and "Card variant", Card with Star in Dot's place, which its
+/// one instance draws.
+fn variant_doc(empty: bool) -> Document {
+    variant_doc_at(empty, Affine::translate((-20.0, 0.0)))
+}
+
+/// [`variant_doc`] with the instance of Dot placed by `xf`.
+fn variant_doc_at(empty: bool, xf: Affine) -> Document {
+    let path = |doc: &mut Document| empty.then(|| Node::path(doc.alloc_id(), PathData::default(), Appearance::basic(solid(LEAF), Paint::None, 1.0)));
+    variant_doc_with(path, false, xf)
+}
+
+/// [`variant_doc_at`] with Card a group of the object that `first` makes, when it makes one, the
+/// instance of Dot and the square: a clipping group when `clip`.
+fn variant_doc_with(first: impl FnOnce(&mut Document) -> Option<Node>, clip: bool, xf: Affine) -> Document {
+    let mut doc = Document::new(200.0, 100.0);
+    for (name, r) in [("Dot", Rect::new(-10.0, -10.0, 10.0, 10.0)), ("Star", Rect::new(-5.0, -5.0, 5.0, 5.0))] {
+        let art = square(&mut doc, r, LEAF);
+        doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+    }
+    let nested = instance(&mut doc, "Dot", xf);
+    let beside = square(&mut doc, Rect::new(0.0, -10.0, 20.0, 10.0), LEAF);
+    let mut kids: Vec<Node> = first(&mut doc).into_iter().collect();
+    let at = vec![kids.len() as u32];
+    kids.extend([nested, beside]);
+    let art = Arc::new(group(&mut doc, kids, clip));
+    let swaps = vec![vectorcraft_doc::SymbolSwap { path: at, symbol: "Star".into(), scale: [0.5, 0.5] }];
+    let own = doc.art_with_swaps(&art, &swaps);
+    let own = Arc::new(doc.reid(&own));
+    doc.symbols.push(Symbol { dynamic: true, name: "Card".into(), art });
+    doc.symbols.push(Symbol { dynamic: true, name: "Card variant".into(), art: own });
+    doc.set_symbol_variant("Card variant", Some(&vectorcraft_doc::SymbolVariant { of: "Card".into(), swaps }));
+    let layer = doc.layers[0].id;
+    let i = instance(&mut doc, "Card variant", Affine::translate((50.0, 50.0)));
+    doc.insert(Some(layer), usize::MAX, i).unwrap();
+    doc
+}
+
+/// An instance whose nested symbol is replaced comes back so: it draws the variant, which still
+/// belongs to its base symbol.
+#[test]
+fn a_replaced_nested_symbol_survives_a_round_trip() {
+    let doc = variant_doc(false);
+    let back = read_back(&doc);
+    assert_eq!(doc.symbol_variants().len(), 1);
+    assert_eq!(back.symbol_variants(), doc.symbol_variants());
+    assert_eq!(back.listed_symbols().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Dot", "Star", "Card"]);
+    let kids = back.layers[0].children().unwrap();
+    assert!(matches!(&kids[0].kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Card variant"));
+    // The art worked out again from the record places Star as the art that was read does.
+    let art = |name: &str| back.symbols.iter().find(|s| s.name == name).unwrap().art.clone();
+    let star = |art: &Node| match &art.children().unwrap()[0].kind {
+        NodeKind::SymbolInstance { symbol, xf } => (symbol.clone(), xf.as_coeffs()),
+        _ => panic!("an instance"),
+    };
+    let again = star(&back.art_with_swaps(&art("Card"), &back.symbol_variant("Card variant").unwrap().swaps));
+    assert_eq!(again, star(&art("Card variant")));
+    assert_eq!(again, ("Star".to_string(), [0.5, 0.0, 0.0, 0.5, -20.0, 0.0]));
+}
+
+/// A replacement stays linked where its matrix takes more decimals than the file keeps.
+#[test]
+fn a_replacement_at_a_rounded_place_survives_a_round_trip() {
+    let doc = variant_doc_at(false, Affine::translate((-20.0 / 3.0, 1.0 / 7.0)) * Affine::rotate(0.3) * Affine::scale(1.0 / 3.0));
+    assert_eq!(doc.symbol_variants().len(), 1);
+    assert_eq!(read_back(&doc).symbol_variants(), doc.symbol_variants());
+}
+
+/// A record that would place the replacement elsewhere than the variant's art does leaves an
+/// ordinary symbol, which draws as the file does.
+#[test]
+fn a_record_that_does_not_match_the_art_leaves_an_ordinary_symbol() {
+    let mut doc = variant_doc(false);
+    let mut v = doc.symbol_variant("Card variant").unwrap();
+    v.swaps[0].scale = [1.0, 1.0];
+    doc.set_symbol_variant("Card variant", Some(&v));
+    assert!(program(&doc).contains("VectorCraftSymbolVariant"));
+    let back = read_back(&doc);
+    assert!(back.symbol_variants().is_empty());
+    let own = back.listed_symbols().find(|s| s.name == "Card variant").unwrap();
+    match &own.art.children().unwrap()[0].kind {
+        NodeKind::SymbolInstance { symbol, xf } => assert_eq!((symbol.as_str(), xf.as_coeffs()), ("Star", [0.5, 0.0, 0.0, 0.5, -20.0, 0.0])),
+        _ => panic!("an instance"),
+    }
+}
+
+/// A record whose base symbol is static in the file leaves an ordinary symbol, which draws as the
+/// file does.
+#[test]
+fn a_record_of_a_static_symbol_leaves_an_ordinary_symbol() {
+    let mut doc = variant_doc(false);
+    doc.symbols.iter_mut().find(|s| s.name == "Card").unwrap().dynamic = false;
+    assert!(program(&doc).contains("VectorCraftSymbolVariant"));
+    let back = read_back(&doc);
+    assert!(back.symbol_variants().is_empty());
+    let own = back.listed_symbols().find(|s| s.name == "Card variant").unwrap();
+    assert!(matches!(&own.art.children().unwrap()[0].kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Star"));
+}
+
+/// The record is the symbol's only in the dictionary after its whole art: one after the first of two
+/// objects leaves an ordinary symbol.
+#[test]
+fn a_record_after_one_of_two_objects_is_not_the_symbols() {
+    let doc = variant_doc(false);
+    let p = program(&doc);
+    let start = p.find("%AI14_BeginSymbol\n(Card variant)\n").unwrap();
+    let start = start + p[start..].find("\nu\n").unwrap() + 1;
+    let end = start + p[start..].find("%AI10_EndSymbol").unwrap();
+    // The art's group goes, and its dictionary moves behind the instance, the group's first object.
+    let (objects, record) = p[start + "u\n".len()..end].rsplit_once("U\n%_/ArtDictionary :\n").unwrap();
+    assert!(record.contains("VectorCraftSymbolVariant"), "{record}");
+    let (instance, beside) = objects.split_once("9 () XW\n").unwrap();
+    let moved = format!("{}{instance}%_/ArtDictionary :\n{record}{beside}{}", &p[..start], &p[end..]);
+    let (back, _) = crate::ai_alone(moved.as_bytes()).unwrap();
+    assert!(back.symbol_variants().is_empty());
+    let own = back.listed_symbols().find(|s| s.name == "Card variant").unwrap();
+    let kids = own.art.children().unwrap();
+    assert_eq!(kids.len(), 2);
+    assert!(matches!(&kids[0].kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Star"));
+}
+
+/// The reader leaves empty paths out of a symbol's art, so a replacement after one would name
+/// another object: the variant is written as an ordinary symbol, which draws the same.
+#[test]
+fn a_replacement_whose_path_would_move_leaves_an_ordinary_symbol() {
+    let doc = variant_doc(true);
+    assert_eq!(doc.symbol_variants().len(), 1);
+    assert!(!program(&doc).contains("VectorCraftSymbolVariant"));
+    let back = read_back(&doc);
+    assert!(back.symbol_variants().is_empty());
+    assert!(back.listed_symbols().any(|s| s.name == "Card variant"));
+}
+
+/// The two fills of a clipping path are written as paths before the other objects of its group, so a
+/// replacement in the group would name another object: the variant is written as an ordinary symbol.
+/// Under an unpainted clipping path it keeps its record.
+#[test]
+fn a_replacement_in_a_clipping_group_keeps_its_record_only_in_its_place() {
+    for (fills, kept) in [(0, true), (2, false)] {
+        let clip = |doc: &mut Document| {
+            let mut clip = clipping(doc, shapes::rectangle(Rect::new(-30.0, -10.0, 20.0, 10.0)));
+            let fill = Appearance::basic(solid(LEAF), Paint::None, 0.0).items[0].clone();
+            clip.appearance = Appearance { items: vec![fill; fills], ..Appearance::default() }.into();
+            Some(clip)
+        };
+        let doc = variant_doc_with(clip, true, Affine::translate((-20.0, 0.0)));
+        assert_eq!(doc.symbol_variants().len(), 1);
+        let p = program(&doc);
+        assert!(p.contains("(Card variant)"), "{fills} fills: {p}");
+        assert_eq!(p.contains("VectorCraftSymbolVariant"), kept, "{fills} fills: {p}");
+    }
 }
 
 /// A document with one instance of dynamic symbol "Leaf", whose art is `art`, with changes `overrides`.
