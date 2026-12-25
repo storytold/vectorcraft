@@ -406,6 +406,91 @@ fn the_held_tool_chosen_again_stays_when_the_key_is_let_go() {
     assert_eq!(app.session.tool_id(), "scale");
 }
 
+/// Scale's Tools button or menu row, chosen while S is held, keeps Scale when S is let go.
+#[test]
+fn the_held_tools_own_button_keeps_it_when_the_key_is_let_go() {
+    let mut app = pen_app();
+    let keys = Keyboard::new();
+    keys.press_s(&mut app, 0.0);
+    let click = Fired::new(craft::keymap::CommandRef::new("tool:scale"), FireSource::Menu, FirePhase::Press, 0.3);
+    choose(&mut app, &keys.ctx, &click);
+    keys.release_s(&mut app, 0.5);
+    assert_eq!(app.session.tool_id(), "scale");
+}
+
+/// [`pen_app`] with hold shortcuts on: L chooses Rectangle, and holding L chooses `held`.
+fn hold_l_app(held: &str) -> VectorcraftApp {
+    let mut app = pen_app();
+    app.run("prefs.set", json!({"values": {"holdShortcuts": true, "holdToolKeys": true}})).unwrap();
+    app.run("shortcuts.set", json!({"id": "tool:rectangle", "shortcut": "L", "force": true})).unwrap();
+    app.run("shortcuts.set", json!({"id": format!("tool:{held}"), "hold": "L"})).unwrap();
+    app
+}
+
+/// Another key pressed after the delay, before any pass saw the delay end, runs L's Hold shortcut: the tool it
+/// chooses stays when L is let go.
+#[test]
+fn a_hold_shortcut_run_by_another_keys_press_keeps_its_tool() {
+    let mut app = hold_l_app("ellipse");
+    app.run("shortcuts.set", json!({"id": "select.none", "shortcut": "K", "force": true})).unwrap();
+    let keys = Keyboard::new();
+    keys.frame(&mut app, 0.0, vec![]);
+    keys.press(&mut app, 0.1, Key::L, "l");
+    assert_eq!(app.session.tool_id(), "pen", "L waits for its release or its delay");
+    keys.press(&mut app, 2.0, Key::K, "k");
+    assert_eq!(app.session.tool_id(), "ellipse", "K's press ends the wait past the delay");
+    keys.release(&mut app, 2.5, Key::K);
+    keys.release(&mut app, 3.0, Key::L);
+    assert_eq!(app.session.tool_id(), "ellipse", "the Hold shortcut's tool stays");
+}
+
+/// Alt pressed before the delay runs L's ordinary shortcut: its tool is a held key's, and the Pen comes back when L is
+/// let go.
+#[test]
+fn an_ordinary_shortcut_run_by_alt_returns_when_its_key_is_let_go() {
+    let mut app = hold_l_app("ellipse");
+    let keys = Keyboard::new();
+    keys.frame(&mut app, 0.0, vec![]);
+    keys.press(&mut app, 0.1, Key::L, "l");
+    keys.frame(&mut app, 0.15, vec![egui::Event::ModifiersChanged(egui::Modifiers::ALT)]);
+    assert_eq!(app.session.tool_id(), "rectangle", "Alt ends the wait before the delay");
+    keys.frame(&mut app, 0.2, vec![]);
+    keys.release(&mut app, 2.0, Key::L);
+    assert_eq!(app.session.tool_id(), "pen", "the held key's tool goes back");
+}
+
+/// Scale, held with S, chosen again by a Hold shortcut stays chosen when S is let go.
+#[test]
+fn a_hold_shortcut_for_the_held_tool_keeps_it() {
+    let mut app = hold_l_app("scale");
+    let keys = Keyboard::new();
+    keys.frame(&mut app, 0.0, vec![]);
+    keys.press_s(&mut app, 0.1);
+    assert_eq!(app.session.tool_id(), "scale");
+    keys.press(&mut app, 0.2, Key::L, "l");
+    keys.frame(&mut app, 2.0, vec![]);
+    keys.release(&mut app, 2.5, Key::L);
+    keys.release_s(&mut app, 3.0);
+    assert_eq!(app.session.tool_id(), "scale", "neither release goes back to the Pen");
+}
+
+/// L let go after its Hold shortcut chose Scale does not end S's own hold of Scale.
+#[test]
+fn a_hold_shortcuts_release_leaves_another_keys_hold_of_the_same_tool() {
+    let mut app = hold_l_app("scale");
+    let keys = Keyboard::new();
+    keys.frame(&mut app, 0.0, vec![]);
+    keys.press(&mut app, 0.1, Key::L, "l");
+    keys.frame(&mut app, 1.0, vec![]);
+    assert_eq!(app.session.tool_id(), "scale", "the Hold shortcut chooses Scale");
+    app.select_tool("ellipse");
+    keys.press_s(&mut app, 1.5);
+    keys.release(&mut app, 2.5, Key::L);
+    assert_eq!(app.session.tool_id(), "scale", "S is still down");
+    keys.release_s(&mut app, 3.0);
+    assert_eq!(app.session.tool_id(), "ellipse", "S goes back once it is let go");
+}
+
 /// The window losing the keyboard while S is held, also during a drag, ends the hold: Scale stays.
 #[test]
 fn losing_the_keyboard_ends_the_hold() {

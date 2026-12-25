@@ -50,6 +50,7 @@ mod reshaped;
 mod rgb_spot;
 mod settings;
 mod spread;
+mod stretched_strokes;
 pub(super) mod stroke;
 mod strokeout;
 mod tagged;

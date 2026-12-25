@@ -9,6 +9,7 @@ use super::{
     Affine, Appearance, AppearanceItem, Arc, Color, FillLayer, ImageObject, Node, NodeId, NodeKind, Paint, PathData, Point, Rect, SubPath, Vec2,
 };
 use crate::pattern::MaskScope;
+use vectorcraft_color::BlendMode;
 
 /// Optional hook that converts nodes the pure evaluation can't map (text) to outlines.
 pub type Outliner<'a> = Option<&'a dyn Fn(&Node) -> Option<Node>>;
@@ -54,7 +55,8 @@ pub struct Hooks<'a> {
     pub outline_clip: Outliner<'a>,
     /// Outline the node at its drawing depth when evaluating print artwork.
     pub outline_at_depth: Option<DepthOutliner<'a>>,
-    /// The art being evaluated supplies clipping geometry, where symbol instances add nothing.
+    /// The art being evaluated supplies clipping geometry, where symbol instances add nothing and
+    /// a placed document gives its frame instead of its art.
     pub clipping: bool,
     /// Distort Appearance: a path's strokes and geometry effects baked into filled art, or a
     /// group's or layer's geometry effects, Pathfinder effects, fills and strokes into art its
@@ -79,10 +81,10 @@ pub struct Hooks<'a> {
     pub geometry_only: bool,
     /// Distort Pattern Fills: the tiles a pattern fill lays (see [`PatternTiles`]).
     pub pattern: Option<PatternTiles<'a>>,
-    /// In a clipping path, the `appearance` and `pattern` hooks of painted art, which the linked
-    /// opacity masks in it bend with.
+    /// In a clipping path, the `appearance`, `pattern` and `outline_clip` hooks of painted art, which
+    /// the linked opacity masks in it bend with.
     #[doc(hidden)]
-    pub painted_hooks: Option<(Outliner<'a>, Option<PatternTiles<'a>>)>,
+    pub painted_hooks: Option<(Outliner<'a>, Option<PatternTiles<'a>>, Outliner<'a>)>,
     /// The document whose symbols' art counts toward the instance budget of a Repeat of their
     /// instances ([`crate::RepeatSpec::expand`]).
     pub symbols: Option<&'a crate::Document>,
@@ -99,6 +101,10 @@ pub struct Hooks<'a> {
     /// Mark the groups that hold the copies of distorted Repeaters
     /// ([`crate::NodeExtras::repeater_copies`]).
     pub mark_repeater_copies: bool,
+    /// Distort Pattern Fills: mark the clip groups that hold the tiles of a pattern fill outside
+    /// opacity masks ([`crate::NodeExtras::pattern_tiles`]). A group has no overprint of its own,
+    /// so that of an overprinting fill darkens what is under it ([`crate::overprint::darken_overprints`]).
+    pub mark_pattern_tiles: bool,
     /// For [`expand_deep_hooks`] and [`expand_deep_mounted_hooks`]: whether the members of the group
     /// around the object knock each other out. Each live object then becomes one element of the group
     /// around it, as the canvas draws it: a blend object's group knocks out where its steps do, and
@@ -106,6 +112,15 @@ pub struct Hooks<'a> {
     pub in_knockout: Option<bool>,
     /// A placed document's art evaluated in its file's coordinates, then placed.
     pub placed_art: Option<crate::placed_document::FileArtHook<'a>>,
+    /// An envelope gives each placed document in it as a clip group of its art, clipped to its frame
+    /// ([`Node::with_framed_placed_art`]): Expand in a clipping path. Art that a clip group in the
+    /// envelope clips adds nothing to the region, so it is given as elsewhere.
+    pub frame_placed: bool,
+    /// The art being evaluated is what a clip group clips, in Expand of an envelope that supplies a
+    /// clipping region: a placed document gives its painted art instead of its frame, and type keeps
+    /// its painted frame, also with [`Self::clipping`] set.
+    #[doc(hidden)]
+    pub clipped_art: bool,
     /// A visible live object inside the art that [`expand_deep_hooks`] evaluates, as the plain art
     /// it draws with effects of its own (`None` when it has none). It is not asked for the object
     /// that call is given, whose effects stay with the caller, nor in a clipping path, nor for the
@@ -114,7 +129,8 @@ pub struct Hooks<'a> {
     /// that hook).
     pub live_member: Option<LiveMemberHook<'a>>,
     /// The effects that a live object or placed document in the contents of an envelope draws with,
-    /// of those it has (without this hook, all of them).
+    /// of those it has (without this hook, those that go on its art,
+    /// [`crate::Effect::goes_on_art`]).
     pub live_effects: Option<LiveEffectsHook<'a>>,
     /// Asked about each object that is or holds a live object inside the art that
     /// [`expand_deep_hooks`] evaluates, but not about the object that call is given or one that
@@ -133,6 +149,14 @@ impl Hooks<'_> {
         Self { outline_at_depth: self.outline_at_depth.map(|o| DepthOutliner { level: o.level + 1, ..o }), ..self }
     }
 
+    /// The hooks for art that is part of a clipping path evaluated apart from its container, when
+    /// `clipping` is set: type gives only its glyph outlines, clip groups only their region, strokes
+    /// and pattern fills stay paint, symbol instances stay, and placed documents give their frames. The
+    /// linked opacity masks that bend with that art are evaluated as painted art.
+    pub fn in_clipping_path(self, clipping: bool) -> Self {
+        if clipping { self.with_clipping(|_| true).keeping_paint() } else { self }
+    }
+
     fn with_clipping(self, clipping: impl FnOnce(bool) -> bool) -> Self {
         let clipping = clipping(self.clipping);
         Self { outline_at_depth: self.outline_at_depth.map(|o| DepthOutliner { clipping, ..o }), clipping, ..self }
@@ -142,22 +166,26 @@ impl Hooks<'_> {
     /// supply a region, so strokes stay strokes and pattern fills stay paint there.
     fn member(self, is_clip: bool) -> Self {
         let hooks = self.child().with_clipping(|clipping| clipping || is_clip);
-        if is_clip {
-            Self {
-                painted_hooks: hooks.painted_hooks.or(Some((hooks.appearance, hooks.pattern))),
-                appearance: hooks.clip_appearance,
-                pattern: None,
-                ..hooks
-            }
-        } else {
-            hooks
-        }
+        if is_clip { Self { clipped_art: false, ..hooks.keeping_paint() } } else { hooks }
+    }
+
+    /// The hooks of a clipping path in place of those of painted art, which
+    /// [`Self::painted_hooks`] keeps for the linked opacity masks in it.
+    fn keeping_paint(self) -> Self {
+        let painted = (self.appearance, self.pattern, self.outline_clip);
+        Self { painted_hooks: self.painted_hooks.or(Some(painted)), appearance: self.clip_appearance, pattern: None, ..self }
     }
 
     /// The hooks for the art of a linked opacity mask, which is painted art also in a clipping path.
     fn mask_art(self) -> Self {
-        let hooks = self.child().with_clipping(|_| false);
-        if let Some((appearance, pattern)) = hooks.painted_hooks { Self { appearance, pattern, painted_hooks: None, ..hooks } } else { hooks }
+        Self { mark_pattern_tiles: false, ..self.child().painted_art() }
+    }
+
+    /// The hooks for painted art, in a clipping path too: those that [`Self::painted_hooks`] keeps.
+    fn painted_art(self) -> Self {
+        let hooks = Self { frame_placed: false, clipped_art: false, ..self.with_clipping(|_| false) };
+        let Some((appearance, pattern, outline_clip)) = hooks.painted_hooks else { return hooks };
+        Self { appearance, pattern, outline_clip, painted_hooks: None, ..hooks }
     }
 
     /// Is `n` left unevaluated because it does not draw ([`Self::visible_appearance_only`])? The art
@@ -181,7 +209,7 @@ impl Hooks<'_> {
         match self.outline_at_depth {
             Some(o) => (o.outline)(n, o.level, o.clipping),
             None => {
-                let clip = self.outline_clip.filter(|_| self.clipping && matches!(n.kind, NodeKind::Text(_)));
+                let clip = self.outline_clip.filter(|_| self.clipping && !self.clipped_art && matches!(n.kind, NodeKind::Text(_)));
                 clip.or(self.outline).and_then(|h| h(n))
             }
         }
@@ -307,7 +335,8 @@ impl Warper<'_> {
 }
 
 /// `to` (art standing in for `from`: its outlines, its art) with `from`'s name, visibility,
-/// transparency, opacity mask, mark of a graph's copy of a design and effects.
+/// transparency, opacity mask, mark of a graph's copy of a design and the effects that go on its art
+/// ([`crate::Effect::goes_on_art`]).
 fn carry_look(from: &Node, mut to: Node) -> Node {
     to.name = from.name.clone();
     to.visible = from.visible;
@@ -321,18 +350,19 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     if from.extras().graph_design_art {
         to.extras_mut().graph_design_art = true;
     }
-    to.appearance.effects = from.appearance.effects.clone();
+    to.appearance.effects = from.appearance.effects_on_art();
     to
 }
 
 /// The plain art of `n`, a live object or placed document that an envelope bends
-/// ([`expanded_group_hooks`]), with `n`'s own effects, which apply as those of type and symbol
-/// instances do ([`carry_look`]). They follow the distortion effects that a Repeater's group keeps
-/// from its boundary. In a clipping path the art has only its shape, without `n`'s effects.
+/// ([`expanded_group_hooks`]), with `n`'s own effects that go on its art ([`Hooks::live_effects`]),
+/// which apply as those of type and symbol instances do ([`carry_look`]). They follow the distortion
+/// effects that a Repeater's group keeps from its boundary. In a clipping path the art has only its
+/// shape, without `n`'s effects, except in art that a clip group there clips ([`Hooks::clipped_art`]).
 fn expanded_member(n: &Node, hooks: Hooks) -> Node {
     let mut group = expanded_group_hooks(n, hooks);
-    if !hooks.clipping && !n.appearance.effects.is_empty() {
-        let own = hooks.live_effects.map_or_else(|| n.appearance.effects.clone(), |h| h(n));
+    if (!hooks.clipping || hooks.clipped_art) && !n.appearance.effects.is_empty() {
+        let own = hooks.live_effects.map_or_else(|| n.appearance.effects_on_art(), |h| h(n));
         group.appearance.effects.extend(own);
     }
     group
@@ -485,6 +515,17 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     } else {
         w
     };
+    // Before the hooks below bake the effects of a group that holds placed documents.
+    let framed = if w.hooks.frame_placed { n.with_framed_placed_art() } else { None };
+    let n = framed.as_ref().unwrap_or(n);
+    // Only the clipping path of a clip group adds to a region, and it gives placed documents as frames.
+    let unframed;
+    let w = if w.hooks.frame_placed && n.clips() {
+        unframed = Warper { hooks: Hooks { frame_placed: false, clipped_art: true, ..w.hooks }, ..*w };
+        &unframed
+    } else {
+        w
+    };
     // The clip outline would replace clipping type with its unpainted glyphs, so its fills,
     // strokes, frame and inline art are kept apart from the region first. A clip group in a
     // clipping path gives only its region, which the separate art would widen.
@@ -523,7 +564,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     let before = PlacementBudget::left();
     if w.options.patterns()
         && let Some(d) = &deeper
-        && let Some(o) = w.hooks.pattern.and_then(|p| pattern_art(n, p))
+        && let Some(o) = w.hooks.pattern.and_then(|p| pattern_art(n, p, w.hooks.mark_pattern_tiles))
     {
         let inner = Warper { options: EnvelopeOptions { distort_pattern_fills: false, ..d.options }, ..*d };
         return inner.map_generated(&o, before);
@@ -553,11 +594,12 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         }
         // Its art is plain, so it warps at this depth.
         NodeKind::PlacedDocument(_) => {
-            let mut art = expanded_member(n, w.hooks);
+            let hooks = if w.hooks.clipped_art { w.hooks.painted_art() } else { w.hooks };
+            let mut art = expanded_member(n, hooks);
             if w.type_outlines {
-                unmark_stored_outlines(n, w.hooks.symbols, &mut art);
+                unmark_stored_outlines(n, hooks.symbols, &mut art);
             }
-            return w.map_generated(&art, before);
+            return Warper { hooks, ..*w }.map_generated(&art, before);
         }
         _ => {}
     }
@@ -816,10 +858,12 @@ fn grown_triangle(t: [Point; 3], g: f64) -> Vec<Point> {
 }
 
 /// Distort Pattern Fills: path or compound path `n` with each visible pattern fill turned into the
-/// tiles it paints in a clip group shaped like `n` (with the fill's opacity and blend mode), its
-/// other fills and strokes on copies of it, in paint order, under `n`'s transparency. `None`
-/// without a pattern fill whose definition `pattern` finds.
-fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
+/// tiles it paints in a clip group shaped like `n` (with the fill's opacity, blend mode and effects), its
+/// other fills and strokes on copies of it, in paint order, under `n`'s transparency and the effects
+/// of `n` that go on its art ([`crate::Effect::goes_on_art`]). `None` without a pattern fill whose
+/// definition `tiles` finds. `mark` marks the clip groups ([`crate::NodeExtras::pattern_tiles`]),
+/// those of an outlined text stroke as such too.
+fn pattern_art(n: &Node, tiles: PatternTiles, mark: bool) -> Option<Node> {
     let (path, rule, _) = crate::blend::node_path(n)?;
     let pattern_fill = |i: &AppearanceItem| matches!(i, AppearanceItem::Fill(f) if f.visible && matches!(f.paint, Paint::Pattern { .. }));
     if !n.appearance.items.iter().any(pattern_fill) {
@@ -879,6 +923,15 @@ fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
         let mut g = Node::new(n.id, NodeKind::Group { children, clip: true });
         g.opacity = opacity;
         g.blend = blend;
+        g.appearance.effects = i.effects().to_vec();
+        if mark {
+            if blend == BlendMode::Normal && matches!(i, AppearanceItem::Fill(f) if f.overprint) {
+                g.blend = BlendMode::Darken;
+            }
+            let mut e = g.extras_mut();
+            e.pattern_tiles = true;
+            e.outlined_text_stroke = n.extras().outlined_text_stroke;
+        }
         pieces.push(Arc::new(g));
     }
     if !rest.is_empty() {
@@ -886,7 +939,7 @@ fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
     }
     Some(Node {
         kind: NodeKind::Group { children: pieces, clip: false },
-        appearance: Appearance { effects: n.appearance.effects.clone(), ..Default::default() }.into(),
+        appearance: Appearance { effects: n.appearance.effects_on_art(), ..Default::default() }.into(),
         ..n.clone()
     })
 }
@@ -1023,6 +1076,14 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
                 }
             }
             art
+        }
+        // A clipping path clips by the frame, whether or not the file can be read. The frame has
+        // the object's effects, as a path in the same place has its own.
+        NodeKind::PlacedDocument(p) if hooks.clipping => {
+            if !reserve(1) {
+                return vec![];
+            }
+            vec![Node::path(n.id, p.frame(), Appearance { effects: n.appearance.effects.clone(), ..Default::default() })]
         }
         NodeKind::PlacedDocument(p) => p.art_in_budget(n, hooks.symbols, hooks.reserve, hooks.placed_art).into_iter().collect(),
         NodeKind::Intertwine { children } if PlacementBudget::active() => {
@@ -1316,6 +1377,29 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
         }
     }
     out
+}
+
+/// Live object `n`, a clipping path or art in one, evaluated one level with its own effects and its
+/// mode in a compound shape, and the placed documents among its art as their frames
+/// ([`Node::with_placed_frames`]), with `region_only` those that add to the region alone. Live art
+/// without placed documents stays live. Past the limits of [`expanded_clip_group`] it is empty.
+pub(crate) fn expanded_with_placed_frames(n: &Node, text: Outliner, region_only: bool) -> Node {
+    let _generating = Generating::enter();
+    let Some(mut art) = expanded_clip_group(n, Hooks { outline: text, clipping: true, ..Default::default() }) else {
+        return Node::group(n.id, vec![]);
+    };
+    if let Some(framed) = art.placed_frames_pass(text, region_only) {
+        art = framed;
+    }
+    // The effects of a distorted Repeater's boundary run before its own. A Pathfinder effect acts on
+    // the members of a group or layer and leaves a live object as it is, so the group drops it.
+    art.appearance.effects.extend(n.appearance.effects.iter().filter(|e| !e.id.starts_with("pathfinder.")).cloned());
+    art.set_clipping_path(n.is_clipping_path());
+    let mode = n.extras().shape_mode;
+    if mode != Default::default() {
+        art.extras_mut().shape_mode = mode;
+    }
+    art
 }
 
 /// The art [`Hooks::live_member`] gives for `n`, a member of the art being evaluated. The objects
@@ -2139,7 +2223,8 @@ mod tests {
 
     /// The art an envelope draws for a live object or placed document in it has that object's
     /// effects, after the ones a distorted Repeater's group has from its boundary. In a clipping
-    /// path it has none of the object's own.
+    /// path it has none of the object's own, except where a clip group there clips it. A Pathfinder
+    /// effect, which does nothing on such an object, stays off the art.
     #[test]
     fn envelopes_keep_the_effects_of_the_live_objects_in_them() {
         let square =
@@ -2189,18 +2274,84 @@ mod tests {
         ];
         for (kind, boundary) in kinds {
             let mut inner = Node::new(NodeId(10), kind);
-            inner.appearance.effects.push(effect("stylize.dropShadow"));
+            inner.appearance.effects.extend([effect("pathfinder.add"), effect("stylize.dropShadow")]);
             let name = format!("{:?}", inner.kind).chars().take(20).collect::<String>();
             let envelope = warp(inner);
-            for clipping in [false, true] {
-                let art = expand_live_hooks(&envelope, Hooks { clipping, ..Default::default() });
+            for (clipping, clipped_art) in [(false, false), (true, false), (true, true)] {
+                let art = expand_live_hooks(&envelope, Hooks { clipping, clipped_art, ..Default::default() });
                 assert_eq!(art.len(), 1, "{name}");
                 assert_eq!(art[0].id, NodeId(10), "{name}");
                 let ids: Vec<&str> = art[0].appearance.effects.iter().map(|e| e.id.as_str()).collect();
-                let own: &[&str] = if clipping { &[] } else { &["stylize.dropShadow"] };
-                assert_eq!(ids, [boundary, own].concat(), "{name}, clipping: {clipping}");
+                let own: &[&str] = if clipping && !clipped_art { &[] } else { &["stylize.dropShadow"] };
+                assert_eq!(ids, [boundary, own].concat(), "{name}, clipping: {clipping}, clipped art: {clipped_art}");
             }
         }
+    }
+
+    #[test]
+    fn pattern_tiles_keep_the_fills_effects_and_are_marked_when_asked() {
+        let square = |id, fill| {
+            let look = Appearance::basic(fill, Paint::None, 0.0);
+            Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)
+        };
+        let tiles = |_: &str, _: Affine, _: Rect| Some(vec![square(1, Paint::solid(Color::BLACK))]);
+        for (mark, stroke) in [(false, false), (true, false), (true, true)] {
+            let mut n = square(2, crate::pattern::pattern_paint("Tiles"));
+            n.extras_mut().outlined_text_stroke = stroke;
+            let shadow = crate::Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({}), visible: true };
+            n.appearance.fill_mut().unwrap().effects.push(shadow.clone());
+            let blend = |blend, overprint, mark| {
+                let mut n = n.clone();
+                let fill = n.appearance.fill_mut().unwrap();
+                (fill.blend, fill.overprint) = (blend, overprint);
+                pattern_art(&n, &tiles, mark).unwrap().children().unwrap()[0].blend
+            };
+            assert_eq!(blend(BlendMode::Normal, true, mark), if mark { BlendMode::Darken } else { BlendMode::Normal });
+            assert_eq!(blend(BlendMode::Normal, false, mark), BlendMode::Normal);
+            assert_eq!(blend(BlendMode::Screen, true, mark), BlendMode::Screen);
+            let art = pattern_art(&n, &tiles, mark).unwrap();
+            let group = &art.children().unwrap()[0];
+            assert!(group.clips() && group.children().unwrap().len() == 2, "the shape and its tile: {group:?}");
+            assert_eq!(group.appearance.effects, [shadow], "the fill's shadow falls from its tiles together");
+            assert_eq!((group.extras().pattern_tiles, group.extras().outlined_text_stroke), (mark, stroke));
+        }
+    }
+
+    #[test]
+    fn bent_opacity_mask_pattern_tiles_keep_normal_blend() {
+        let square = |id, fill| {
+            Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0))
+        };
+        let tile = square(1, Paint::solid(Color::WHITE));
+        let tiles = |_: &str, _: Affine, _: Rect| Some(vec![tile.clone()]);
+        let mut mask = square(2, crate::pattern::pattern_paint("Tiles"));
+        mask.appearance.fill_mut().unwrap().overprint = true;
+        let content = square(3, Paint::solid(Color::BLACK)).with_mask(Some(Box::new(crate::OpacityMask::new(mask, true))));
+        let envelope = Node::new(
+            NodeId(4),
+            NodeKind::Envelope {
+                content: vec![Arc::new(content)],
+                kind: Box::new(crate::EnvelopeKind::Warp {
+                    style: "arc".into(),
+                    bend: 35.0,
+                    h: 0.0,
+                    v: 0.0,
+                    horizontal: true,
+                    version: crate::live::WARP_NET,
+                }),
+                fidelity: 100.0,
+                options: EnvelopeOptions { distort_pattern_fills: true, ..EnvelopeOptions::NEW },
+                frame: Box::new(Affine::IDENTITY),
+                editing: false,
+            },
+        );
+        let art = expand_live_hooks(&envelope, Hooks { pattern: Some(&tiles), mark_pattern_tiles: true, ..Default::default() });
+        let mask = &art[0].extras().mask.as_ref().unwrap().art;
+        let group = &mask.children().unwrap()[0];
+        assert!(group.clips());
+        assert_eq!(group.blend, BlendMode::Normal);
+        assert!(!group.extras().pattern_tiles);
+        assert_ne!(group.children().unwrap()[1].kind, tile.kind, "the mask's tile bends with the art");
     }
 
     #[test]

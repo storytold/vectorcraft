@@ -234,7 +234,8 @@ pub enum PrinterLookup<T> {
 /// A paper size a printer's driver offers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Paper {
-    /// The driver's keyword for it (`Letter`, `CR80`), or its form name on Windows (the number when unnamed).
+    /// The driver's keyword for it (`Letter`, `CR80`), or its name on Windows (with its size when another
+    /// size has the same name).
     pub key: String,
     /// What the driver calls it (`US Letter`); the keyword when it gives no name.
     pub label: String,
@@ -291,19 +292,23 @@ pub fn ppd_papers(ppd: &str) -> Vec<Paper> {
     papers
 }
 
-/// The paper sizes in tab-separated lines of number, name, width and height (hundredths of an inch), as Windows'
-/// printer settings list them (`PrinterSettings.PaperSizes`). The same limits as [`ppd_papers`] apply. A name
+/// A paper side of `um` micrometers in hundredths of an inch. The side is cut to tenths of a millimeter before it is
+/// rounded, as Windows' own printer settings give it: 104775 µm (4⅛ in) is 412, not 413.
+fn paper_hundredths(um: u32) -> u32 {
+    (um / 100 * 100).saturating_add(127) / 254
+}
+
+/// The paper sizes a Windows printer's driver lists (`craft::print::windows_paper_sizes`), in hundredths of an inch
+/// ([`paper_hundredths`]). The same limits as [`ppd_papers`] apply. A name
 /// listed again with another size stays in the list, keyed by its name and size, and every size of that name
 /// shows its size in inches after the name; one listed again with the same size is left out.
-pub fn windows_papers(out: &str) -> Vec<Paper> {
+pub fn windows_papers(sizes: &[craft::print::WindowsPaperSize]) -> Vec<Paper> {
     let mut papers: Vec<Paper> = Vec::new();
-    for line in out.lines() {
-        let fields: Vec<&str> = line.trim_end_matches('\r').split('\t').map(str::trim).collect();
-        let [key, label, w, h] = fields[..] else { continue };
-        let (Ok(w), Ok(h)) = (w.parse::<f64>(), h.parse::<f64>()) else { continue };
-        if !key.is_empty() {
-            let label = if label.is_empty() { key } else { label };
-            let (width, height) = (w * 0.72, h * 0.72);
+    for size in sizes {
+        let label = size.name.trim();
+        if !label.is_empty() {
+            let (w, h) = (paper_hundredths(size.width), paper_hundredths(size.height));
+            let (width, height) = (f64::from(w) * 0.72, f64::from(h) * 0.72);
             let key = format!("{label}\t{w}x{h}");
             push_paper(&mut papers, Paper { key, label: label.into(), width, height });
         }
