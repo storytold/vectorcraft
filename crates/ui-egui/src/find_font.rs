@@ -629,6 +629,8 @@ impl StackDialog for FindFontDialog {
         }))
     }
 
+    crate::dialogs::batch::sets_all_or_none!(selected, family, style, selection_only, find_in, pending);
+
     fn set_json_field(&mut self, _ctx: &Context, field: &str, value: Value) -> Result<(), String> {
         let refuse = || FieldRefusal::Rejects(&value).message(field);
         match field {
@@ -688,6 +690,16 @@ mod tests {
     /// A copy of the open Find Font dialog.
     fn opened(app: &VectorcraftApp) -> FindFontDialog {
         edit(app, |d| d.clone())
+    }
+
+    /// A refused batch leaves no new Replace With Font From list waiting for the pump.
+    #[test]
+    fn a_refused_batch_does_not_change_the_font_source() {
+        let mut app = new_app();
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        open(&mut app);
+        crate::dialogs::batch::refused_in::<FindFontDialog>(&app, &[("replaceFrom", json!("document")), ("selectionOnly", json!("yes"))]);
+        assert!(edit(&app, |d| d.pending.is_none()));
     }
 
     /// One pass of [`pump`].
