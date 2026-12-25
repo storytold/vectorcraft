@@ -345,7 +345,7 @@ fn the_box_in_properties_shows_the_setting_of_the_running_trace() {
 /// setting.
 #[test]
 fn the_box_in_properties_keeps_the_preset_that_is_traced() {
-    let (mut app, _) = app(20, true, Does::Takes);
+    let (mut app, _) = app(20, true, Does::Enlarges);
     app.run("imageTrace.make", json!({"preset": "Default", "params": {"enlarge": false}})).unwrap();
     app.run("imageTrace.presets.save", json!({"name": "Mine", "params": {"enlarge": true}})).unwrap();
     app.trace_runs.off_the_ui_thread = true;

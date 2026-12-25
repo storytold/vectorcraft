@@ -1,7 +1,7 @@
 //! Preferences › ArtCraft Account, over a stand-in for the account service and one for the shared sign-in. Nothing here
 //! asks the live service, the browser or this computer's password storage.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex;
@@ -445,14 +445,23 @@ impl Rig {
     }
 }
 
-/// The names on screen and where each is.
+/// The names on screen and where each is, in the order they were drawn: a container's children are in that order, and
+/// the tree's list of nodes is in none.
 fn named(tree: &TreeUpdate) -> Vec<(String, Pos2)> {
     let of = |node: &egui::accesskit::Node| {
         let bounds = node.bounds()?;
         let name = node.label().or_else(|| node.value())?.trim().to_owned();
         Some((name, Pos2::new((bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5)))
     };
-    tree.nodes.iter().filter_map(|(_, node)| of(node)).collect()
+    let nodes: HashMap<_, _> = tree.nodes.iter().map(|(id, node)| (*id, node)).collect();
+    let mut next = vec![tree.tree.as_ref().expect("a tree").root];
+    let mut names = Vec::new();
+    while let Some(id) = next.pop() {
+        let Some(node) = nodes.get(&id) else { continue };
+        names.extend(of(node));
+        next.extend(node.children().iter().rev());
+    }
+    names
 }
 
 /// The preferences with `artcraft` set to `value` (left out for `None`), read as at a start.
