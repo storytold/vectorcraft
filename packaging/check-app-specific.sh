@@ -14,6 +14,17 @@ for name in ("ai.storyteller.vectorcraft.yml", "ai.storyteller.vectorcraft.bundl
 for key in ("runtime", "runtime-version", "sdk", "finish-args"):
     assert manifests[0][key] == manifests[1][key], f"Flatpak manifests disagree on {key}"
 print("VectorCraft package identity ok")
+
+# The macOS bundle's AppleScript dictionary. scripting.sh checks it in the bundle against the system's DTD.
+import plistlib
+import xml.etree.ElementTree
+with open("packaging/macos/Info.plist.in", "rb") as source:
+    plist = plistlib.load(source)
+assert plist.get("NSAppleScriptEnabled") is True, "Info.plist.in does not turn AppleScript on"
+dictionary = plist["OSAScriptingDefinition"]
+root = xml.etree.ElementTree.parse("crates/ui-egui/src/apple_events/" + dictionary).getroot()
+assert root.tag == "dictionary" and root.find("suite/command") is not None, f"{dictionary} has no commands"
+print("VectorCraft scripting dictionary ok")
 PYEOF
 
 # The AppImage entry point: POSIX sh, and its CLI and GUI dispatch against stand-in binaries.

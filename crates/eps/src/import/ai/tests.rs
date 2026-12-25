@@ -2915,6 +2915,122 @@ fn a_text_s_slot_holds_the_paint_of_its_frame() {
     assert!((x(second) - x(first) - 20.0).abs() < 1e-6, "each where its own text is");
 }
 
+/// The slots of text objects in an opacity mask, whose art is on `%_` lines, hold the paint of their
+/// frames as those on the layers do, and the art after them goes on from it. So do those in the mask
+/// of an object in the mask.
+#[test]
+fn a_text_s_slot_in_an_opacity_mask_holds_the_paint_of_its_frame() {
+    let mask = |art: &str| {
+        let start = "/ArtDictionary :\n/Mask :\nX=\n";
+        format!("{start}{art}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n")
+    };
+    let mask_art = |n: &Node| -> Vec<Arc<Node>> { n.extras().mask.as_ref().unwrap().art.children().unwrap().clone() };
+    let inner = mask(&format!("{}{}f\n", framed_text(1, 0.0, RED, "f"), rect_path(40.0, 0.0, 50.0, 10.0)));
+    let outer = mask(&format!("{}{}f\n{inner}", framed_text(0, 0.0, RED, "f"), rect_path(20.0, 0.0, 30.0, 10.0)));
+    let body = format!("0 0 1 0 0 0 1 Xa\n{}f\n{}", rect_path(0.0, 0.0, 80.0, 80.0), on_hidden_lines(&outer));
+    let a = art(&read_ok(&layer(&body)).doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    let outer = mask_art(&a[0]);
+    assert_eq!(outer.len(), 2, "{outer:#?}");
+    let inner = mask_art(&outer[1]);
+    assert_eq!(inner.len(), 2, "{inner:#?}");
+    for in_mask in [outer, inner] {
+        let frames = frame_paints(&in_mask);
+        let [Some(frame)] = frames.as_slice() else { panic!("{frames:#?}") };
+        assert_eq!(fill(frame).color(), Some(Color::rgb(1.0, 0.0, 0.0)));
+        assert_eq!(in_mask[1].appearance.items, frame.appearance.items, "the next object");
+    }
+}
+
+/// In an opacity mask the drawn look of a text object is on `%_` lines as the object is. Where the
+/// look stays, it draws the frame, so the object's slot doesn't hold the frame's paint as well. A look
+/// that holds no copy of the type is told by the `1 (…) XW` after the object, and one that draws
+/// nothing leaves the frame its paint.
+#[test]
+fn a_text_s_slot_after_its_look_in_an_opacity_mask_does_not_paint_its_frame_again() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let typed = format!("u\n{RED}{square}f\n/AI11Text :\n1 /FreeUndo ,\n;\nU\n");
+    let paths = format!("u\n{RED}{square}f\nU\n");
+    // An effect that rasterizes leaves the look as one image.
+    let image = raster7("() 1 XG\n/DeviceRGB XN\n", "[ 10 0 0 10 0 10 ]", (1, 1), "XI", "%FF0000\n") + "N\n";
+    let unpainted = format!("u\n{square}n\nU\n");
+    let object = framed_text(0, 0.0, RED, "f");
+    let cases = [
+        (&typed, "", true),
+        (&typed, "6 () XW\n", false),
+        (&typed, "1 () XW\n", false),
+        (&typed, "1 (Unlisted) XW\n", false),
+        (&paths, "", true),
+        (&paths, "6 () XW\n", true),
+        (&paths, "1 () XW\n", false),
+        (&paths, "1 (Unlisted) XW\n", false),
+        (&image, "", true),
+        (&image, "1 () XW\n", false),
+        (&unpainted, "1 () XW\n", true),
+    ];
+    for (look, style, painted) in cases {
+        let mask = format!("/ArtDictionary :\n/Mask :\nX=\n{look}{object}{style}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n");
+        let a = art(&read_ok(&layer(&format!("{RED}{}f\n{}", rect_path(0.0, 0.0, 80.0, 80.0), on_hidden_lines(&mask)))).doc);
+        let in_mask = a[0].extras().mask.as_ref().unwrap().art.children().unwrap().clone();
+        assert_eq!(in_mask.len(), 2, "{look}{style:?}: {in_mask:#?}");
+        let frames = frame_paints(&in_mask);
+        assert_eq!(frames.iter().map(Option::is_some).collect::<Vec<_>>(), [painted], "{look}{style:?}: {frames:#?}");
+    }
+}
+
+/// The opacity mask of an object among an envelope's contents holds the paint of its text frames too,
+/// and so does the copy of a clipping path's mask on the path that keeps its fill.
+#[test]
+fn copied_and_enveloped_opacity_masks_hold_the_paint_of_their_text_frames() {
+    let mask_art = format!("{}{}f\n", framed_text(0, 0.0, RED, "f"), rect_path(20.0, 0.0, 30.0, 10.0));
+    let mask = format!("/ArtDictionary :\n/Mask :\nX=\n{mask_art}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n");
+    // A disabled mask, which leaves the envelope as its drawn art shows it.
+    let content = format!("{}{}", envelope_content(), mask.replace("1 /Bool (Clipping) ,\n", "1 /Bool (Clipping) ,\n1 /Bool (Disabled) ,\n"));
+    let mesh = straight_mesh(1, 1, (120.0, 60.0));
+    let envelope = envelope_of(&mesh, ENVELOPE_KEYS, &content, 2, &envelope_content());
+    // With the mask in effect the envelope can't be compared before the type is made.
+    let shaped = envelope_of(&mesh, ENVELOPE_KEYS, &format!("{}{mask}", envelope_content()), 2, &envelope_content());
+    let shaped = read_ok(&layer(&shaped)).doc;
+    assert!(!art(&shaped).iter().any(|n| matches!(n.kind, NodeKind::Envelope { .. })), "{:#?}", art(&shaped));
+    let (a, b) = (rect_path(20.0, 20.0, 60.0, 60.0), rect_path(25.0, 25.0, 70.0, 55.0));
+    let clips = format!("0 Ae\nq\n*u\n{RED}{a}h\nW\nf\n{}0 0 1 0 0 0 1 Xa\n{b}h\nW\nf\n*U\n{RED}{a}f\nQ\n", on_hidden_lines(&mask));
+    // The clipping path's mask is on it and on its fill.
+    for (body, masks) in [(envelope, 1), (clips, 2)] {
+        let doc = read_ok(&layer(&body)).doc;
+        let mut found = vec![];
+        doc.walk(|n| found.extend(n.extras().mask.as_deref().map(|m| frame_paints(m.art.children().unwrap()))));
+        assert_eq!(found.len(), masks, "{found:#?}");
+        for frames in found {
+            let [Some(frame)] = frames.as_slice() else { panic!("{frames:#?}") };
+            assert_eq!(fill(frame).color(), Some(Color::rgb(1.0, 0.0, 0.0)));
+        }
+    }
+}
+
+/// Type in an opacity mask that comes in without its art style is noted in each copy the reader makes
+/// of the mask: the one on the path that keeps a clipping path's fill, and those of a multi-layer mask.
+#[test]
+fn copied_opacity_masks_note_the_type_that_lost_its_style() {
+    let look = "u\n/AI11Text :\n1 /FreeUndo ,\n;\nU\n";
+    let mask_art = format!("{look}{}1 (Unlisted) XW\n{RED}{}f\n", slot_object(0), rect_path(20.0, 0.0, 30.0, 10.0));
+    let mask = on_hidden_lines(&format!("/ArtDictionary :\n/Mask :\nX=\n{mask_art}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n"));
+    let (a, b) = (rect_path(20.0, 20.0, 60.0, 60.0), rect_path(25.0, 25.0, 70.0, 55.0));
+    let filled = layer(&format!("0 Ae\nq\n*u\n{RED}{a}h\nW\nf\n{mask}0 0 1 0 0 0 1 Xa\n{b}h\nW\nf\n*U\n{RED}{a}f\nQ\n"));
+    let layers = layer(&format!("0 Ae\nMb\n{a}h\nW\nn\n{mask}Md\n{RED}{b}f\n")) + &layer(&format!("{RED}{b}f\nMB"));
+    for (what, body) in [("a clipping path's fill", filled), ("a multi-layer mask", layers)] {
+        let r = read_ok(&body);
+        let mut slots = vec![];
+        for l in &r.doc.layers {
+            vectorcraft_doc::swatches::walk_with_masks(l, &mut |n| slots.extend(slot_of(n.name.as_deref()).map(|_| n.id)));
+        }
+        assert_eq!(slots.len(), 2, "{what}: {:#?}", r.doc.layers);
+        assert_ne!(slots[0], slots[1], "{what}");
+        for slot in slots {
+            assert!(r.type_left_plain.iter().any(|t| t.slot == slot && t.beside.is_empty()), "{what}: {slot:?}");
+        }
+    }
+}
+
 #[test]
 fn a_text_s_frame_takes_the_transparency_of_its_text_object() {
     // GUARDS: half-opaque each on its own, the frame would show through the text in front of it; and
@@ -3524,6 +3640,27 @@ fn the_header_gives_the_author_and_custom_colors() {
     let plain = read_ok(&square).doc;
     assert_eq!(plain.metadata.author, "");
     assert!(plain.swatches.iter().all(|s| !s.name.starts_with("Ink")));
+}
+
+/// A long name of a custom color in the header is shortened as a paint's is, so that the two share
+/// one swatch, with one warning.
+#[test]
+fn long_names_of_the_headers_custom_colors_are_shortened() {
+    let long = "n".repeat(1025);
+    let short = short_swatch_name(&long).unwrap();
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let unlinked = layer(&format!("{RED}{square}f\n"));
+    let linked = layer(&format!("0 1 0 0 ({long}) 0 x\n{square}f\n"));
+    let (cmyk, rgb) = (Color::cmyk(0.0, 1.0, 0.0, 0.0), Color::rgb(1.0, 0.5, 0.0));
+    let (cmyk_header, rgb_header) = (format!("%%CMYKCustomColor: 0 1 0 0 ({long})\n"), format!("%%RGBCustomColor: 1 0.5 0 ({long})\n"));
+    for (case, header, body, color) in
+        [("CMYK", &cmyk_header, &unlinked, cmyk), ("RGB", &rgb_header, &unlinked, rgb), ("linked", &cmyk_header, &linked, cmyk)]
+    {
+        let r = read(stream_with_header(header, body).as_bytes()).unwrap();
+        let named: Vec<_> = r.doc.swatches.iter().filter(|s| s.name.starts_with("nnn")).map(|s| (s.name.as_str(), s.paint.color(), s.spot)).collect();
+        assert_eq!(named, [(short.as_str(), Some(color), true)], "{case}");
+        assert_eq!(r.warnings, [SWATCH_NAMES_SHORTENED], "{case}");
+    }
 }
 
 #[test]
@@ -4365,6 +4502,36 @@ fn separation_images_are_colorized_with_their_ink() {
         assert!(art(&doc)[0].extras().colorize.is_none(), "{xc}");
         assert_eq!(pixels(&doc).0.get_pixel(1, 0).0, [200, 200, 200, 255], "{xc}");
     }
+}
+
+/// A long name of an image's ink is shortened as a paint's is: the image links to the ink's spot
+/// swatch by the short name, with one warning.
+#[test]
+fn a_long_name_of_an_images_ink_is_shortened() {
+    let long = "n".repeat(1025);
+    let short = short_swatch_name(&long).unwrap();
+    let r = read(&ink_image(&format!("1 [0 0 0 1 /DeviceCMYK ({long}) /Separation]"), 8, 0, 3, 3, &[0, 128, 255])).unwrap();
+    let a = art(&r.doc);
+    let Some(Paint::Solid { swatch: Some(swatch), .. }) = a[0].extras().colorize.as_deref() else { panic!("{:?}", a[0].extras().colorize) };
+    assert_eq!(*swatch, short);
+    let named: Vec<_> = r.doc.swatches.iter().filter(|s| s.name.starts_with("nnn")).map(|s| (s.name.as_str(), s.spot)).collect();
+    assert_eq!(named, [(short.as_str(), true)]);
+    assert_eq!(r.warnings, [SWATCH_NAMES_SHORTENED]);
+}
+
+/// In a CMYK document an image and a mesh in an ink given in RGB find its CMYK values also when its
+/// name is long and its swatch has the short one.
+#[test]
+fn a_long_ink_name_finds_its_cmyk_values_in_a_cmyk_document() {
+    let long = "n".repeat(1025);
+    let short = short_swatch_name(&long).unwrap();
+    let form = RGB_FORM.replace("Ink Red", &long);
+    let used = format!("{} 0 1 Xx\n{}f\n", RGB_INK.replace("Ink Red", &long), rect_path(0.0, 0.0, 10.0, 10.0));
+    let r = read_image_in(&form, CMYK_MODEL, "", &layer(&(mesh_in(&format!("[{form} /Spot]"), "1") + &used)));
+    assert_eq!(image_ink(&r), Some(INK_CMYK), "the image");
+    assert_eq!(mesh_colors(&r.doc.layers[1].children().unwrap()[0]), [INK_CMYK; 4], "the mesh");
+    assert_eq!(r.doc.swatch(&short).unwrap().paint.color(), Some(INK_CMYK), "the swatch");
+    assert_eq!(r.warnings, [SWATCH_NAMES_SHORTENED]);
 }
 
 /// Saved files write 2 after bin-ascii for most images in an ink: their samples are the gray the
@@ -6544,6 +6711,71 @@ fn a_re_encoded_fonts_own_encoding_pairs_decode_only_its_strings() {
     assert_eq!(texts[0].runs[0].style.font_family, "Courier");
 }
 
+/// A font's name is read up to 256 bytes, in `Tf`, `TZ` and the comment that begins an encoding. A
+/// re-encoded font with a longer name is still the font it was made from, with its own encoding.
+#[test]
+fn legacy_font_names_are_read_up_to_256_bytes() {
+    let (new, old) = (format!("_{}", "n".repeat(1000)), "x".repeat(1000));
+    // The `_` that starts a re-encoded font's name is not part of the font's.
+    let unlisted = legacy_texts(&point_type("", "A").replace("_Helvetica", &format!("_{old}")));
+    assert_eq!(unlisted[0].runs[0].style.font_family, "x".repeat(255));
+    for (original, family) in [(old.as_str(), "x".repeat(256)), ("Courier", "Courier".to_string())] {
+        for comment in [format!("%AI3_BeginEncoding: {new} {original}"), "%AI3_BeginEncoding:".to_string()] {
+            let setup = format!("{comment}\n[ 65/eacute\n/{new}/{original} 0 0 1 TZ\n%AI3_EndEncoding AdobeType\n");
+            let data = type_stream7(&point_type("", "A").replace("_Helvetica", &new))
+                .replace("%%BeginSetup\n%%EndSetup", &format!("%%BeginSetup\n{setup}%%EndSetup"));
+            let texts = art_texts(&read(data.as_bytes()).unwrap().doc);
+            assert_eq!((texts[0].plain_text().as_str(), &texts[0].runs[0].style.font_family), ("é", &family));
+        }
+    }
+}
+
+/// A composite font whose CMap comes after the 256 bytes read of a font's name still decodes by it,
+/// also when it is the font a re-encoded one was made from, and its base name is read up to 256
+/// bytes. A name that ends in a CMap only where it is cut names no composite font.
+#[test]
+fn a_composite_font_with_a_long_name_keeps_its_cmap() {
+    let base = "n".repeat(300);
+    let long = format!("{base}-UniJIS-UTF8-H");
+    let comment = format!("%AI3_BeginEncoding: _R {long}\n%AI3_EndEncoding AdobeType\n");
+    let tz = format!("[/_R/{long} 0 0 1 TZ\n");
+    // With encoding pairs, the font is no composite font.
+    let pairs = format!("[ 65/eacute\n/_R/{long} 0 0 1 TZ\n");
+    // 253 letters, the `_` before them and `-H` are 256 bytes.
+    let cut = format!("_{}-Hx", "n".repeat(253));
+    for (setup, font, chars, text, letters, style) in [
+        ("", format!("_{long}"), "\\343\\201\\202", "あ", 256, "Regular"),
+        (comment.as_str(), "_R".to_string(), "\\343\\201\\202", "あ", 256, "Regular"),
+        (tz.as_str(), "_R".to_string(), "\\343\\201\\202", "あ", 256, "Regular"),
+        (pairs.as_str(), "_R".to_string(), "A", "é", 256, "Regular"),
+        ("", cut, "F|", "F|", 253, "H"),
+    ] {
+        let data = type_stream7(&point_type("", chars).replace("_Helvetica", &font))
+            .replace("%%BeginSetup\n%%EndSetup", &format!("%%BeginSetup\n{setup}%%EndSetup"));
+        let texts = art_texts(&read(data.as_bytes()).unwrap().doc);
+        let kept = &texts[0].runs[0].style;
+        let got = (texts[0].plain_text(), kept.font_family.clone(), kept.font_style.clone());
+        assert_eq!(got, (text.to_string(), "n".repeat(letters), style.to_string()), "{setup}{font}");
+    }
+}
+
+/// Two re-encoded fonts whose names differ only past the 256 bytes read of a font's name keep an
+/// encoding and an original font each.
+#[test]
+fn re_encoded_fonts_with_long_names_alike_keep_their_own_encodings() {
+    let names = ["a", "b"].map(|end| format!("_{}{end}", "n".repeat(300)));
+    let [a, b] = &names;
+    let setup = format!(
+        "%AI3_BeginEncoding: {a} Courier\n[ 65/eacute\n/{a}/Courier 0 0 1 TZ\n%AI3_EndEncoding AdobeType\n\
+         %AI3_BeginEncoding: {b} Orig\n[ 65/ntilde\n/{b}/Orig 0 0 1 TZ\n%AI3_EndEncoding AdobeType\n"
+    );
+    let art: String = names.iter().map(|n| point_type("", "A").replace("_Helvetica", n)).collect();
+    let data = type_stream7(&art).replace("%%BeginSetup\n%%EndSetup", &format!("%%BeginSetup\n{setup}%%EndSetup"));
+    let texts = art_texts(&read(data.as_bytes()).unwrap().doc);
+    let got: Vec<_> = texts.iter().map(|t| (t.plain_text(), t.runs[0].style.font_family.clone())).collect();
+    assert_eq!(got, [("é".to_string(), "Courier".to_string()), ("ñ".to_string(), "Orig".to_string())]);
+}
+
 /// The reader does not use the pairs of a `TZ` whose font names aren't the last two operands, or
 /// are followed by other values. The first `TZ` for a font is used, also when it has no pairs.
 #[test]
@@ -6684,6 +6916,12 @@ fn legacy_type_in_a_chinese_font_without_its_own_encoding_decodes_byte_by_byte()
     let fonts = ["_SimHei", "_KaiTi", "_SimSun-ExtB", "_SimSun-ExtG,Bold", "_SimSun-Identity-H", "_SimSun-Identity-V", "_SimSun"];
     let got = legacy_chars(&setup, &fonts, "\\326\\320\\316\\304");
     assert_eq!(got, ["ÖÐÎÄ", "ÖÐÎÄ", "ÖÐÎÄ", "ÖÐÎÄ", "ÖÐÎÄ", "ÖÐÎÄ", "中文"]);
+    // The end of a name past the 256 bytes that are kept still says which font has no encoding.
+    let long = format!("SimSun{}", "n".repeat(300));
+    let cmap = format!("{long}-Identity-H");
+    let setup = [&long, &cmap].map(|f| declared(f, 0)).concat();
+    let fonts = [format!("_{long}"), format!("_{cmap}")];
+    assert_eq!(legacy_chars(&setup, &[&fonts[0], &fonts[1]], "\\326\\320\\316\\304"), ["中文", "ÖÐÎÄ"]);
 }
 
 /// A font whose `TZ` gives encoding pairs is not a composite font, even when its name ends in a
@@ -7133,6 +7371,45 @@ fn legacy_type_keeps_its_binding_punctuation() {
     assert_eq!(texts[0].para_at(0).burasagari, Burasagari::Forced, "area type");
 }
 
+/// `Tg` (§15.3.4) turns the repeat character on (2 and 3) or off (0 and 1), which VectorCraft opens
+/// as Kurikaeshi Moji Shori: with it on, a repeat mark that starts a line is laid out as the character
+/// it repeats. Each paragraph keeps the value in force at its first character, and it lasts into
+/// the next text object.
+#[test]
+fn legacy_type_keeps_its_repeat_character() {
+    let repeats = |attrs: &str| legacy_texts(&point_type(attrs, "Hi"))[0].para_at(0).kurikaeshi_moji_shori;
+    assert!(!repeats(""), "off without a `Tg`");
+    for on in ["2", "3"] {
+        assert!(repeats(&format!("0 Tg\n{on} Tg")), "{on} Tg");
+    }
+    for off in ["0", "1"] {
+        assert!(!repeats(&format!("3 Tg\n{off} Tg")), "{off} Tg");
+    }
+    for bad in ["4 Tg", "-1 Tg", "2.5 Tg", "/x Tg", "(0) Tg", "Tg"] {
+        assert!(repeats(&format!("2 Tg\n{bad}")), "{bad} leaves it on");
+        assert!(!repeats(&format!("1 Tg\n{bad}")), "{bad} leaves it off");
+    }
+    let two_paragraphs = point_type("2 Tg", "One\\r").replace("TO\n", "1 Tg\n(Two) Tx\nTO\n");
+    let texts = legacy_texts(&format!("{two_paragraphs}{}{}", point_type("3 Tg", "Three"), point_type("", "Four")));
+    let each = [texts[0].para_at(0), texts[0].para_at(1), texts[1].para_at(0), texts[2].para_at(0)].map(|p| p.kurikaeshi_moji_shori);
+    assert_eq!(each, [true, false, true, true], "the last text object keeps the one before it");
+    // 時々 in Shift-JIS, laid out with a line break between the two characters in a test font that
+    // has both.
+    let marks = |attrs: &str| {
+        let art = point_type(attrs, "\\216\\236\\201\\130").replace("/_Helvetica", "/Test-W3-83pv-RKSJ-H");
+        let mut text = legacy_texts(&art).remove(0);
+        assert_eq!(text.plain_text(), "時々", "{attrs}");
+        let family = vectorcraft_text::test_fonts::REPEAT_MARK_FAMILY.to_string();
+        let style = vectorcraft_doc::CharStyle { font_family: family, font_style: "Regular".into(), ..Default::default() };
+        text.runs = vec![vectorcraft_doc::TextRun::new("時\u{2028}々", style)];
+        let db = vectorcraft_text::FontDb::with_font_dirs(vec![]);
+        db.add_font(vectorcraft_text::test_fonts::repeat_mark_font().unwrap());
+        vectorcraft_text::layout(&db, &text).repeat_marks
+    };
+    assert_eq!(marks("2 Tg"), [("時\u{2028}".len(), '時')]);
+    assert!(marks("1 Tg").is_empty());
+}
+
 /// `TV` (§15.3.4) sets the writing direction of point type, area type, type on a path and linked
 /// areas, and lasts into the next text object until it changes.
 #[test]
@@ -7154,18 +7431,10 @@ fn legacy_type_keeps_its_writing_direction() {
     assert!(bounds.height() > bounds.width(), "{bounds:?}");
     assert!(bounds.x0 < 10.0 && bounds.x1 > 10.0, "{bounds:?}");
     assert!((bounds.y0 - 50.0).abs() < 1.0 && bounds.y1 > 60.0, "{bounds:?}");
-    // A text object keeps the direction in force at its first character, with a warning when a later
-    // character has another; the mode lasts into the next text object.
+    // A direction that changes inside a text object lasts into the next one.
     let changed = point_type("1 TV", "First").replace("TO\n", "0 TV\n(Second) Tx\nTO\n");
-    let r = legacy_read(&format!("{changed}{}", point_type("", "Next")));
-    let changed = art_texts(&r.doc);
-    assert!(changed[0].vertical);
-    assert_eq!(changed[0].plain_text(), "FirstSecond");
-    assert!(!changed[1].vertical);
-    assert_eq!(r.warnings, [DIRECTION_CHANGE_LEFT_OUT]);
-    // A direction that changes and changes back also warns.
-    let back = point_type("", "a").replace("TO\n", "1 TV\n(b) Tx\n0 TV\n(c) Tx\nTO\n");
-    assert_eq!(legacy_read(&back).warnings, [DIRECTION_CHANGE_LEFT_OUT]);
+    let texts = legacy_texts(&format!("{changed}{}", point_type("", "Next")));
+    assert_eq!((texts.len(), texts[0].vertical, texts[1].vertical), (2, true, false));
     // A `TV` that no character follows does not warn, and an object with no characters opens no
     // type, while its `TV` lasts into the next object.
     let trailing = point_type("", "a").replace("TO\n", "1 TV\nTO\n");
@@ -7178,16 +7447,392 @@ fn legacy_type_keeps_its_writing_direction() {
     let after = point_type("", "Hi").replace("TO\n", "1 TV\nTO\n");
     let after = legacy_texts(&format!("{after}{}", point_type("", "Next")));
     assert_eq!((after[0].vertical, after[1].vertical), (false, true));
-    // An overflow break (`(\r) TX`) keeps the direction in force where it was read: at the start of
-    // the story it sets the object's direction, and later it warns when that differs.
-    let leading = legacy_read(&point_type("1 TV\n(\\r) TX\n0 TV", "Body"));
-    let leading = (art_texts(&leading.doc), leading.warnings);
-    assert_eq!((leading.0[0].vertical, leading.0[0].plain_text().as_str()), (true, "\nBody"));
-    assert_eq!(leading.1, [DIRECTION_CHANGE_LEFT_OUT]);
-    let inside = legacy_read(&point_type("", "a").replace("TO\n", "1 TV\n(\\r) TX\n0 TV\n(b) Tx\nTO\n"));
-    let inside = (art_texts(&inside.doc), inside.warnings);
-    assert_eq!((inside.0[0].vertical, inside.0[0].plain_text().as_str()), (false, "a\nb"));
-    assert_eq!(inside.1, [DIRECTION_CHANGE_LEFT_OUT]);
+    // The type opens in the direction of the characters that show: a paragraph break or a space set
+    // in the other direction changes nothing, wherever it is.
+    let inside = point_type("", "a").replace("TO\n", "1 TV\n(\\r) TX\n( ) Tx\n0 TV\n(b) Tx\nTO\n");
+    for (art, text) in [(point_type("1 TV\n(\\r) TX\n0 TV", "Body"), "\nBody"), (inside, "a\n b")] {
+        let r = legacy_read(&art);
+        let texts = art_texts(&r.doc);
+        assert_eq!((texts[0].vertical, texts[0].plain_text().as_str()), (false, text), "{art}");
+        assert_eq!(texts[0].runs.iter().filter(|r| r.style.tate_chu_yoko).count(), 0, "{art}");
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    }
+    // So does a control character.
+    let (control, _) = mixed_directions("(Body) Tx\n1 TV", "\\003", false);
+    assert!(!control.vertical);
+    // Type with no character that shows opens in the direction of its first one.
+    let spaces = legacy_texts(&point_type("1 TV\n( ) Tx\n0 TV", " "));
+    assert_eq!((spaces.len(), spaces[0].vertical), (1, true));
+}
+
+/// The text object of [`point_type`] with `attrs` and `text`, and its runs' characters, each with
+/// whether it is marked Tate-chu-yoko. `warns`: reading it gives [`DIRECTION_CHANGE_LEFT_OUT`]
+/// and no other warning; else it gives none.
+fn mixed_directions(attrs: &str, text: &str, warns: bool) -> (vectorcraft_doc::TextObject, Vec<(String, bool)>) {
+    let r = legacy_read(&point_type(attrs, text));
+    let expected: &[&str] = if warns { &[DIRECTION_CHANGE_LEFT_OUT] } else { &[] };
+    assert_eq!(r.warnings, expected, "{attrs}");
+    let mut texts = art_texts(&r.doc);
+    assert_eq!(texts.len(), 1, "{attrs}");
+    let t = texts.remove(0);
+    let runs = t.runs.iter().map(|r| (r.text.clone(), r.style.tate_chu_yoko)).collect();
+    (t, runs)
+}
+
+/// A text object whose writing direction (`TV`, §15.3.4) changes opens vertical, with its short
+/// horizontal blocks set across the column as a Kumi block (`Ty`) is.
+#[test]
+fn legacy_type_with_both_writing_directions_opens_vertical_with_horizontal_blocks() {
+    let run = |text: &str, kumi: bool| (text.to_string(), kumi);
+    // The block is laid out as the same characters in a Kumi block are.
+    let (mixed, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV\n(1998) Tx\n1 TV", "B", false);
+    assert!(mixed.vertical);
+    assert_eq!(runs, [run("A", false), run("1998", true), run("B", false)]);
+    let (kumi, _) = mixed_directions("1 TV\n(A) Tx\n1 Ty\n(1998) Tx\n0 Ty", "B", false);
+    assert_eq!(legacy_origins(&mixed), legacy_origins(&kumi));
+    // Horizontal type first: the object is vertical all the same.
+    let (first, runs) = mixed_directions("0 TV\n(12) Tx\n1 TV\n(A\\r) Tx\n0 TV\n(34) Tx\n1 TV", "B", false);
+    assert!(first.vertical);
+    assert_eq!(runs, [run("12", true), run("A\n", false), run("34", true), run("B", false)]);
+    // The spaces around a block and the break that ends its paragraph stay in the column, and the
+    // spaces inside it are part of it. A multibyte character counts once.
+    let (_, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV\n( No. \\351 \\r ) Tx\n1 TV", "B", false);
+    assert_eq!(runs, [run("A ", false), run("No. \u{e9}", true), run(" \n B", false)]);
+    // The characters of a block keep their own styles, and linked areas and type on a path open
+    // the same way.
+    let area = |x: f64| format!("1 0 0 1 {x} 0 0 Tp\n{}n\nTP\n", rect_path(x, 0.0, x + 50.0, 40.0));
+    let story = "0 Tr\n1 TV\n(A) Tx\n0 TV\n/_Helvetica 12 Tf\n(1) Tx\n/_Helvetica 9 Tf\n(2) Tx\n1 TV\nTO\n";
+    let on_path = "2 To\n1 0 0 1 0 0 0 Tp\n10 10 m\n110 10 L\nN\nTP\n";
+    let texts = legacy_texts(&format!("1 To\n{}{}{story}{on_path}{story}", area(0.0), area(60.0)));
+    assert_eq!(texts.iter().map(|t| t.vertical).collect::<Vec<_>>(), [true, true, true]);
+    // One frame of the linked areas holds their story.
+    let stories: Vec<_> = texts.iter().filter(|t| t.plain_text() == "A12").collect();
+    assert_eq!(stories.len(), 2);
+    for t in stories {
+        let runs: Vec<_> = t.runs.iter().map(|r| (r.text.as_str(), r.style.size, r.style.tate_chu_yoko)).collect();
+        assert_eq!(runs.get(1..), Some(&[("1", 12.0, true), ("2", 9.0, true)][..]), "{runs:?}");
+    }
+}
+
+/// A horizontal block longer than eight half-width characters, a paragraph of horizontal type alone
+/// and more blocks than the reader marks in a file stay unmarked: the text object opens in the
+/// direction of its first character, with a warning.
+#[test]
+fn legacy_type_keeps_its_first_direction_when_a_horizontal_block_does_not_fit() {
+    let run = |text: &str, kumi: bool| (text.to_string(), kumi);
+    let (eight, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV", "12/31/98", false);
+    assert!(eight.vertical);
+    assert_eq!(runs, [run("A", false), run("12/31/98", true)]);
+    // The short blocks of vertical type are marked all the same.
+    let (nine, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV\n(12) Tx\n1 TV\n(B) Tx\n0 TV", "nine char", true);
+    assert!(nine.vertical);
+    assert_eq!(runs, [run("A", false), run("12", true), run("Bnine char", false)]);
+    let (nine, runs) = mixed_directions("0 TV\n(nine char) Tx\n1 TV\n(A) Tx\n0 TV", "12", true);
+    assert!(!nine.vertical);
+    assert_eq!(runs, [run("nine charA12", false)]);
+    // A full-width character counts as two, and a variation selector (which this font's code for
+    // U+9375 is read with) counts as none.
+    let cjk = "1 TV\n(A) Tx\n0 TV\n/_HeiseiMin-W3-83pv-RKSJ-H 12 Tf";
+    for (code, count, kumi) in [("\\202\\240", 4, true), ("\\202\\240", 5, false), ("\\214\\256", 4, true)] {
+        let (_, runs) = mixed_directions(cjk, &code.repeat(count), !kumi);
+        assert_eq!(runs.iter().map(|(_, k)| *k).collect::<Vec<_>>(), [false, kumi], "{code} {count}");
+    }
+    // Lines of horizontal type, marked as a Kumi block or not.
+    for (begin, kumi) in [("0 TV", false), ("0 TV\n1 Ty", true), ("0 TV\n1 TY", true)] {
+        let (lines, runs) = mixed_directions(&format!("{begin}\n(Name\\rPhone) Tx\n0 Ty\n0 TY\n(\\r) Tx\n1 TV"), "A", true);
+        assert!(!lines.vertical, "{begin}");
+        let expected = if kumi { vec![run("Name\nPhone", true), run("\nA", false)] } else { vec![run("Name\nPhone\nA", false)] };
+        assert_eq!(runs, expected, "{begin}");
+        // After vertical type the line isn't set across the column.
+        let (after, runs) = mixed_directions(&format!("1 TV\n(A\\r) Tx\n{begin}"), "Phone", true);
+        assert!(after.vertical, "{begin}");
+        assert_eq!(runs, [run("A\nPhone", false)], "{begin}");
+    }
+    let (_, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV", &"1\\t".repeat((1 << 16) + 1), true);
+    assert_eq!(runs.len(), 1);
+}
+
+/// [`super::read`] of `body` with room for `left` bytes of the styles of legacy type.
+fn read_with_styles_left(body: &str, left: usize) -> Structure {
+    match super::read::read_with_styles_left(stream(body).as_bytes(), left) {
+        Ok(r) => *r,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// A fill in a spot color with a name of 1,000 bytes, more than the font names of a run hold.
+fn long_spot() -> String {
+    format!("1 0 0 0 ({}) 0 x", "n".repeat(1000))
+}
+
+/// The runs of `t`: the characters, the size, whether the fill has a swatch, and the kerning.
+fn runs_of(t: &vectorcraft_doc::TextObject) -> Vec<(&str, f64, bool, Option<f64>)> {
+    let linked = |p: &Paint| matches!(p, Paint::Solid { swatch: Some(_), .. });
+    t.runs.iter().map(|r| (r.text.as_str(), r.style.size, linked(&r.style.fill), r.style.kerning)).collect()
+}
+
+/// The runs of type in a file share one total for the bytes of their styles: past it a run keeps its
+/// characters, size and color, and loses its swatch, with one warning. Characters that go on in the
+/// style before them count nothing, and what was read before the total was reached stays whole.
+#[test]
+fn legacy_type_past_the_total_of_styles_keeps_its_characters_in_plain_colors() {
+    let sizes = "(a) Tx\n(b) Tx\n/_Helvetica 9 Tf\n(c) Tx\n/_Helvetica 10 Tf\n(d) Tx\n/_Helvetica 11 Tf";
+    let body = layer(&(point_type(&format!("{}\n{sizes}", long_spot()), "e") + &point_type("", "f")));
+    let ordinary = read_ok(&body);
+    assert_eq!(ordinary.warnings, Vec::<String>::new());
+    let texts = art_texts(&ordinary.doc);
+    let whole = [("ab", 12.0, true, None), ("c", 9.0, true, None), ("d", 10.0, true, None), ("e", 11.0, true, None)];
+    assert_eq!(texts.len(), 2);
+    assert_eq!(runs_of(&texts[0]), whole);
+    // Room for two of the names.
+    let r = read_with_styles_left(&body, 2500);
+    assert_eq!(r.warnings, [STYLES_LEFT_OUT]);
+    let limited = art_texts(&r.doc);
+    assert_eq!(limited.len(), 2);
+    assert_eq!(runs_of(&limited[0]), [whole[0], whole[1], ("d", 10.0, false, None), ("e", 11.0, false, None)]);
+    let color = |t: &vectorcraft_doc::TextObject, run: usize| t.runs[run].style.fill.color();
+    assert_eq!((color(&limited[0], 2), color(&limited[0], 3)), (color(&texts[0], 2), color(&texts[0], 3)));
+    assert!(color(&limited[0], 2).is_some());
+    // Type after it with an ordinary paint still fits.
+    assert_eq!(limited[1].runs, texts[1].runs);
+}
+
+/// The type in a file's symbols counts toward the same total as that on its layers.
+#[test]
+fn legacy_type_in_symbols_shares_the_total_of_styles() {
+    let object = point_type(&long_spot(), "a");
+    let defs = symbols(&(symbol("One", &object, 5) + &symbol("Two", &object, 5)));
+    let r = read_with_styles_left(&(defs + &layer(&object)), 1500);
+    fn texts(n: &Node) -> Vec<&vectorcraft_doc::TextObject> {
+        match &n.kind {
+            NodeKind::Text(t) => vec![&**t],
+            _ => n.children().into_iter().flatten().flat_map(|c| texts(c)).collect(),
+        }
+    }
+    let on_page = art(&r.doc);
+    let runs: Vec<_> = r.doc.symbols.iter().map(|s| &s.art).chain(&on_page).flat_map(|n| texts(n)).flat_map(runs_of).collect();
+    assert_eq!(runs, [("a", 12.0, true, None), ("a", 12.0, false, None), ("a", 12.0, false, None)]);
+    assert_eq!(r.warnings, [STYLES_LEFT_OUT]);
+}
+
+/// Manual kerning puts a character in a run of its own, and the frames of linked areas after the
+/// first hold the story's last style: past the total of styles the kerning is left out, and the
+/// frames stay, in plain colors.
+#[test]
+fn legacy_kerning_and_linked_frames_count_toward_the_total_of_styles() {
+    let kerned = layer(&point_type(&format!("{}\n(AB) Tx\n0 100 Tk", long_spot()), "C"));
+    let split = [("A", 12.0, true, None), ("B", 12.0, true, Some(100.0)), ("C", 12.0, true, None)];
+    for (left, warnings, expected) in [(3500, &[][..], &split[..]), (1500, &[STYLES_LEFT_OUT][..], &[("ABC", 12.0, true, None)][..])] {
+        let r = read_with_styles_left(&kerned, left);
+        let texts = art_texts(&r.doc);
+        assert_eq!(texts.len(), 1, "{left}");
+        assert_eq!(runs_of(&texts[0]), expected, "{left}");
+        assert_eq!(r.warnings, warnings, "{left}");
+    }
+    let area = |x: f64| format!("1 0 0 1 {x} 0 0 Tp\n{}n\nTP\n", rect_path(x, 0.0, x + 50.0, 40.0));
+    let style = format!("0 Tr\n{}\n/_Helvetica 12 Tf", long_spot());
+    let linked = layer(&format!("1 To\n{}{}{}{style}\n(a) Tx\nTO\n", area(0.0), area(60.0), area(120.0)));
+    for (left, warnings, swatches) in [(3500, &[][..], [true, true, true]), (2500, &[STYLES_LEFT_OUT][..], [true, true, false])] {
+        let r = read_with_styles_left(&linked, left);
+        let frames = art_frames(&r.doc);
+        let threads: Vec<usize> = r.doc.text_threads.iter().map(Vec::len).collect();
+        assert_eq!((frames.len(), threads), (3, vec![3]), "{left}");
+        let runs: Vec<_> = frames.iter().map(|(_, t)| runs_of(t)).collect();
+        let expected = ["a", "", ""].iter().zip(swatches).map(|(c, s)| vec![(*c, 12.0, s, None)]);
+        assert_eq!(runs, expected.collect::<Vec<_>>(), "{left}");
+        assert_eq!(r.warnings, warnings, "{left}");
+    }
+}
+
+/// A file whose every character is a run of its own opens whole.
+#[test]
+fn legacy_type_with_many_runs_keeps_every_style() {
+    let sizes = [8.0, 9.5];
+    let chars: String = (0..2000).map(|i| format!("/_Helvetica {} Tf\n(a) Tx\n", sizes[i % 2])).collect();
+    let r = legacy_read(&point_type(&format!("0 1 1 0 (Brick Red) 0 x\n{chars}/_Helvetica 8 Tf"), "a"));
+    assert_eq!(r.warnings, Vec::<String>::new());
+    let texts = art_texts(&r.doc);
+    assert_eq!(texts.len(), 1);
+    let runs = runs_of(&texts[0]);
+    assert_eq!(runs.len(), 2001);
+    for (i, run) in runs.iter().enumerate() {
+        assert_eq!(*run, ("a", sizes[i % 2], true, None), "{i}");
+    }
+}
+
+/// The horizontal blocks of all the text objects in a file count the copies of their styles toward
+/// the file's total: past it a text object's blocks stay unmarked, with a warning, and an object with
+/// short names after it is still marked. Type in symbols counts as well.
+#[test]
+fn legacy_horizontal_blocks_share_a_total_of_copied_styles() {
+    // Each of the 100 blocks cuts the run twice, and each cut copies the name of the fill's swatch.
+    let object = |fill: &str| point_type(&format!("{fill}\n1 TV\n(A) Tx\n0 TV"), &"1\\t".repeat(100));
+    let long = object(&long_spot());
+    // Room for the blocks of one object with the long name, and of one with a short name after it.
+    let left = 350_000;
+    let defs = symbols(&(symbol("One", &long, 5) + &symbol("Two", &long, 5)));
+    let doc = read_with_styles_left(&(defs + &layer(&long)), left).doc;
+    fn marked_in(n: &Node) -> usize {
+        match &n.kind {
+            NodeKind::Text(t) => t.runs.iter().filter(|r| r.style.tate_chu_yoko).count(),
+            _ => n.children().map_or(0, |c| c.iter().map(|c| marked_in(c)).sum()),
+        }
+    }
+    let marked: Vec<_> = doc.symbols.iter().map(|s| marked_in(&s.art)).chain(art(&doc).iter().map(|n| marked_in(n))).collect();
+    assert_eq!(marked, [100, 0, 0], "the two symbols, then the page");
+    let r = read_with_styles_left(&layer(&format!("{long}{long}{}", object("1 0 0 0 (Short) 0 x"))), left);
+    let texts = art_texts(&r.doc);
+    assert_eq!(texts.iter().map(|t| t.vertical).collect::<Vec<_>>(), [true, true, true]);
+    let marked = |t: &vectorcraft_doc::TextObject| t.runs.iter().filter(|r| r.style.tate_chu_yoko).count();
+    assert_eq!(texts.iter().map(marked).collect::<Vec<_>>(), [100, 0, 100]);
+    assert_eq!(r.warnings, [DIRECTION_CHANGE_LEFT_OUT]);
+}
+
+/// A discretionary hyphen (`T+`) set in the other direction is no horizontal block and changes no
+/// direction, and one inside a block doesn't make it wider.
+#[test]
+fn legacy_discretionary_hyphens_set_no_writing_direction() {
+    let run = |text: &str, kumi: bool| (text.to_string(), kumi);
+    let (alone, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV\nT+\n1 TV", "B", false);
+    assert!(alone.vertical);
+    assert_eq!(runs, [run("A\u{ad}B", false)]);
+    let (horizontal, runs) = mixed_directions("0 TV\n(co) Tx\n1 TV\nT+\n0 TV", "op", false);
+    assert!(!horizontal.vertical);
+    assert_eq!(runs, [run("co\u{ad}op", false)]);
+    let (_, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV\n(12/3) Tx\nT+", "1/98", false);
+    assert_eq!(runs, [run("A", false), run("12/3\u{ad}1/98", true)]);
+}
+
+/// A control character other than a tab or a break ends no horizontal block, whichever direction it
+/// is set in, and one after a Kumi block parts it from the block after it.
+#[test]
+fn legacy_control_characters_end_no_horizontal_block() {
+    let run = |text: &str, kumi: bool| (text.to_string(), kumi);
+    for (code, c) in [("\\003", '\u{3}'), ("\\013", '\u{b}')] {
+        for tv in ["0 TV", "1 TV"] {
+            // The digits on both sides are one block, nine half-width characters with the control.
+            let (long, runs) = mixed_directions(&format!("0 TV\n(1234) Tx\n{tv}\n({code}) Tx\n0 TV\n(5678) Tx\n1 TV"), "A", true);
+            assert!(!long.vertical, "{code} {tv}");
+            assert_eq!(runs, [run(&format!("1234{c}5678A"), false)], "{code} {tv}");
+            let (short, runs) = mixed_directions(&format!("1 TV\n(A) Tx\n0 TV\n(12) Tx\n{tv}\n({code}) Tx\n0 TV\n(34) Tx\n1 TV"), "B", false);
+            assert!(short.vertical, "{code} {tv}");
+            assert_eq!(runs, [run("A", false), run(&format!("12{c}34"), true), run("B", false)], "{code} {tv}");
+            let kumi = format!("1 TV\n1 Ty\n(1234) Tx\n0 Ty\n{tv}\n({code}) Tx\n0 TV\n(56789) Tx\n1 TV");
+            let (_, runs) = mixed_directions(&kumi, "B", false);
+            assert_eq!(runs, [run("1234", true), run(&c.to_string(), false), run("56789", true), run("B", false)], "{code} {tv}");
+        }
+    }
+}
+
+/// A space set vertically is in the column and parts the horizontal blocks beside it. One set
+/// horizontally between their characters is part of one block and counts toward its length.
+#[test]
+fn a_vertical_space_parts_legacy_horizontal_blocks() {
+    let run = |text: &str, kumi: bool| (text.to_string(), kumi);
+    let spaced = |tv: &str, a: &str, b: &str, warns| {
+        let (t, runs) = mixed_directions(&format!("0 TV\n({a}) Tx\n{tv}\n( ) Tx\n0 TV\n({b}) Tx\n1 TV"), "A", warns);
+        (t.vertical, runs)
+    };
+    let parted = |a: &str, b: &str| (true, vec![run(a, true), run(" ", false), run(b, true), run("A", false)]);
+    assert_eq!(spaced("1 TV", "1234", "5678", false), parted("1234", "5678"));
+    assert_eq!(spaced("1 TV", "12", "34", false), parted("12", "34"));
+    // Nine half-width characters with the space.
+    assert_eq!(spaced("0 TV", "1234", "5678", true), (false, vec![run("1234 5678A", false)]));
+    assert_eq!(spaced("0 TV", "12", "34", false), (true, vec![run("12 34", true), run("A", false)]));
+}
+
+/// A tab ends a horizontal block, also when it is marked as part of a Kumi block (`Ty`): it opens
+/// without the mark, so the layout doesn't set the characters on both sides as one block.
+#[test]
+fn a_kumi_tab_parts_legacy_horizontal_blocks() {
+    let run = |text: &str, kumi: bool| (text.to_string(), kumi);
+    let parted = |tab: &str| vec![run("12", true), run(tab, false), run("34", true), run("A", false)];
+    for tv in ["0 TV", "1 TV"] {
+        for ty in ["0 Ty", "1 Ty"] {
+            for (code, tab) in [("\\t", "\t"), ("\\t\\t", "\t\t")] {
+                let attrs = format!("0 TV\n(12) Tx\n{tv}\n{ty}\n({code}) Tx\n0 Ty\n0 TV\n(34) Tx\n1 TV");
+                let (t, runs) = mixed_directions(&attrs, "A", false);
+                assert!(t.vertical, "{tv} {ty}");
+                assert_eq!(runs, parted(tab), "{tv} {ty}");
+            }
+        }
+    }
+    // The tab in the same Kumi block as the characters after it.
+    let (_, runs) = mixed_directions("0 TV\n(12) Tx\n1 TV\n1 Ty\n(\\t34) Tx\n0 Ty", "A", false);
+    assert_eq!(runs, parted("\t"));
+    // Marked spaces around it stay in the column with it.
+    let (_, runs) = mixed_directions("0 TV\n(12) Tx\n1 TV\n1 Ty\n( \\t ) Tx\n0 Ty\n0 TV\n(34) Tx\n1 TV", "A", false);
+    assert_eq!(runs, parted(" \t "));
+    let (_, runs) = mixed_directions("0 TV\n(12) Tx\n1 TV\n1 Ty\n(\\t ) Tx\n0 Ty", "A", false);
+    assert_eq!(runs, [run("12", true), run("\t A", false)]);
+    // A Kumi block that no horizontal block touches keeps its tab.
+    let (_, runs) = mixed_directions("1 TV\n1 Ty\n(12\\t34) Tx\n0 Ty\n(A) Tx\n0 TV\n(5) Tx\n1 TV", "B", false);
+    assert_eq!(runs, [run("12\t34", true), run("A", false), run("5", true), run("B", false)]);
+}
+
+/// A forced line break (U+2028) ends a horizontal block, as the layout sets no block across one.
+#[test]
+fn legacy_forced_line_breaks_end_a_horizontal_block() {
+    let run = |text: &str, kumi: bool| (text.to_string(), kumi);
+    // U+2028 in UTF-8.
+    let (font, brk) = ("/_HeiseiMin-W3-UniJIS-UTF8-H 12 Tf", "\\342\\200\\250");
+    for tv in ["0 TV", "1 TV"] {
+        let attrs = format!("{font}\n1 TV\n(A) Tx\n0 TV\n(1234) Tx\n{tv}\n({brk}) Tx\n0 TV\n(5678) Tx\n1 TV");
+        let (column, runs) = mixed_directions(&attrs, "B", false);
+        assert!(column.vertical, "{tv}");
+        assert_eq!(runs, [run("A", false), run("1234", true), run("\u{2028}", false), run("5678", true), run("B", false)], "{tv}");
+    }
+    // A break marked as part of a Kumi block ends that block as well.
+    let attrs = format!("{font}\n1 TV\n1 Ty\n(1234{brk}) Tx\n0 Ty\n0 TV\n(56789) Tx\n1 TV");
+    let (_, runs) = mixed_directions(&attrs, "B", false);
+    assert_eq!(runs, [run("1234\u{2028}56789", true), run("B", false)]);
+}
+
+/// A horizontal block that touches a Kumi block is one block with it, as the layout sets them, and
+/// one across a space is not. A Kumi block of horizontal type (`TY`) is a block of any length.
+#[test]
+fn legacy_horizontal_blocks_join_the_kumi_blocks_they_touch() {
+    let run = |text: &str, kumi: bool| (text.to_string(), kumi);
+    let (_, runs) = mixed_directions("1 TV\n1 Ty\n(1234) Tx\n0 Ty\n0 TV\n(5678) Tx\n1 TV", "B", false);
+    assert_eq!(runs, [run("12345678", true), run("B", false)]);
+    let (_, runs) = mixed_directions("1 TV\n1 Ty\n(1234) Tx\n0 Ty\n0 TV\n(56789) Tx\n1 TV", "B", true);
+    assert_eq!(runs, [run("1234", true), run("56789B", false)]);
+    let (_, runs) = mixed_directions("1 TV\n1 Ty\n(1234) Tx\n0 Ty\n0 TV\n( 56789) Tx\n1 TV", "B", false);
+    assert_eq!(runs, [run("1234", true), run(" ", false), run("56789", true), run("B", false)]);
+    let (_, runs) = mixed_directions("0 TV\n(7 ) Tx\n1 TV\n1 Ty\n(12345678) Tx\n0 Ty", "B", false);
+    assert_eq!(runs, [run("7", true), run(" ", false), run("12345678", true), run("B", false)]);
+    // A discretionary hyphen outside the Kumi block parts the two as a space does.
+    let (_, runs) = mixed_directions("1 TV\n1 Ty\n(1234) Tx\n0 Ty\nT+\n0 TV\n(56789) Tx\n1 TV", "B", false);
+    assert_eq!(runs, [run("1234", true), run("\u{ad}", false), run("56789", true), run("B", false)]);
+    // Horizontal type whose only vertical characters are a Kumi block is a line, not a column,
+    // whichever comes first.
+    let (line, runs) = mixed_directions("0 TV\n(Body) Tx\n1 TV\n1 Ty", "12", true);
+    assert!(!line.vertical);
+    assert_eq!(runs, [run("Body", false), run("12", true)]);
+    let (line, runs) = mixed_directions("1 TV\n1 Ty\n(12) Tx\n0 Ty\n0 TV", " Body", true);
+    assert!(!line.vertical);
+    assert_eq!(runs, [run("12", true), run(" Body", false)]);
+    // The horizontal type can be in a Kumi block as well.
+    let (line, runs) = mixed_directions("0 TV\n1 Ty\n(Body) Tx\n1 TV", "12", true);
+    assert!(!line.vertical);
+    assert_eq!(runs, [run("Body12", true)]);
+    let (line, runs) = mixed_directions("1 TV\n1 Ty\n(12) Tx\n0 TV", " Body", true);
+    assert!(!line.vertical);
+    assert_eq!(runs, [run("12 Body", true)]);
+    // Kumi blocks of vertical type alone stay vertical, whatever direction a space around them has.
+    let (blocks, runs) = mixed_directions("1 TV\n1 Ty\n(12) Tx\n0 TV\n( ) Tx\n1 TV", "34", false);
+    assert!(blocks.vertical);
+    assert_eq!(runs, [run("12 34", true)]);
+    // With vertical type in another paragraph, it is a column.
+    let (column, runs) = mixed_directions("0 TV\n(10) Tx\n1 TV\n1 Ty\n(12) Tx\n0 Ty\n(\\r) Tx", "A", false);
+    assert!(column.vertical);
+    assert_eq!(runs, [run("1012", true), run("\nA", false)]);
+    let (alone, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV\n(1) Tx\n1 TV\n(\\r) Tx\n1 Ty", "1998", false);
+    assert!(alone.vertical);
+    assert_eq!(runs, [run("A", false), run("1", true), run("\n", false), run("1998", true)]);
+    let (recorded, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV\n1 TY\n(eleven char) Tx\n0 TY\n1 TV", "B", false);
+    assert!(recorded.vertical);
+    assert_eq!(runs, [run("A", false), run("eleven char", true), run("B", false)]);
 }
 
 /// An overflow break (`(\r) TX`) that type follows ends a paragraph as `(\r) Tx` does: an empty
@@ -7502,8 +8147,9 @@ fn legacy_hyphenation_language_is_kept() {
 }
 
 /// The line breaking value (`TG`) and the Japanese layout rules (`Xu`, `Tu`, §22.6) are not kept:
-/// a visible text object read while one is set gives a warning, once for each in a file. A copy of
-/// a text object on `%_` lines gives none, and the final-form positions (§15.4.7) give none.
+/// a visible text object read while the value is set, or with characters set while the rules are on,
+/// gives a warning, once for each in a file. A copy of a text object on `%_` lines gives none, and
+/// the final-form positions (§15.4.7) give none.
 #[test]
 fn legacy_line_breaking_and_japanese_layout_rules_are_warned_once() {
     const LINE_BREAKING: &str = "the Line Breaking setting of legacy type was left out";
@@ -7517,6 +8163,41 @@ fn legacy_line_breaking_and_japanese_layout_rules_are_warned_once() {
     let r = legacy_read(&final_form);
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
     assert_eq!(art_texts(&r.doc)[0].plain_text(), "Hi");
+}
+
+/// The Japanese layout rules are off when both flags of `Xu` or `Tu` are 0, whatever the spacing
+/// values after them, and type set with them off gives no warning. A text object with any
+/// characters set while a flag was 1 gives it, and a flag other than 0 and 1 beside a 0 changes
+/// nothing.
+#[test]
+fn legacy_japanese_layout_rules_that_are_off_are_not_warned() {
+    const JAPANESE_LAYOUT: &str = "the Japanese layout rules of legacy type were left out";
+    let object = |attrs: &str| point_type(attrs, "a");
+    let off = ["0 0 100 100 Xu", "0 0 120 150 Tu", "0 1 120 150 Xu\n0 0 120 150 Xu", "2 0 100 100 Xu", "0 0.5 100 100 Xu"];
+    for attrs in off {
+        assert_eq!(legacy_read(&object(attrs)).warnings, Vec::<String>::new(), "{attrs}");
+    }
+    let on = [
+        "1 0 100 100 Xu",
+        "0 1 100 100 Tu",
+        "2 1 120 150 Xu",
+        "1 2 120 150 Xu",
+        "0 1 120 150 Xu\n2 0 100 100 Xu",
+        "0 1 120 150 Xu\n(b) Tx\n0 0 100 100 Xu",
+        // An overflow break that type follows was set with the rules it was read with.
+        "0 1 120 150 Xu\n(\\r) TX\n0 0 100 100 Xu",
+    ];
+    for attrs in on {
+        assert_eq!(legacy_read(&object(attrs)).warnings, [JAPANESE_LAYOUT], "{attrs}");
+    }
+    // The rules last into the next text object, and set after an object's last characters they
+    // are not that object's.
+    let hidden: String = object("0 1 120 150 Xu").lines().map(|l| format!("%_{l}\n")).collect();
+    assert_eq!(legacy_read(&format!("{hidden}{}", object(""))).warnings, [JAPANESE_LAYOUT]);
+    // Nor is an overflow break that ends the object, which is left out.
+    for after in ["0 1 120 150 Xu\nTO\n", "0 1 120 150 Xu\n(\\r) TX\nTO\n"] {
+        assert_eq!(legacy_read(&object("").replace("TO\n", after)).warnings, Vec::<String>::new(), "{after}");
+    }
 }
 
 /// `TG`, `Xu` and `Tu` with missing or non-numeric operands set nothing, so they give no warning.
@@ -8052,6 +8733,7 @@ fn legacy_linked_area_frames_cap_their_copied_tab_stops() {
 
 /// The warning when linked areas are left out.
 const LINKED_AREAS_LEFT_OUT: &str = "linked type areas past VectorCraft's limits were left out";
+const STYLES_LEFT_OUT: &str = "fonts, kerning, dashes, patterns and swatch links of type past VectorCraft's limits were left out";
 const DIRECTION_CHANGE_LEFT_OUT: &str = "type that changes writing direction inside a text object opens in the direction of its first character";
 
 /// The frames of linked areas times the characters of their story are kept to the reader's
@@ -14256,7 +14938,8 @@ fn a_left_out_dictionarys_state_leaves_the_preceding_group_unchanged() {
 }
 
 /// The state block after non-native art is its own, not the group's before it: one with no `Xy`
-/// keeps the current transparency, as a group's does. The layer's after it is the layer's.
+/// keeps the current transparency, as a group's does. The layer's after it is the layer's, and the
+/// art keeps the transparency set before it.
 #[test]
 fn non_native_art_whose_state_has_no_transparency_takes_the_current_one() {
     let foreign = format!(
@@ -14266,7 +14949,7 @@ fn non_native_art_whose_state_has_no_transparency_takes_the_current_one() {
     let current = "0 0.6 0 0 0 Xy\n";
     let ended = format!("u\n{RED}{}f\n{current}U\n", rect_path(10.0, 10.0, 30.0, 30.0));
     for (what, before, objects) in [("first in its layer", current, 1), ("after a group's end", ended.as_str(), 2)] {
-        for (end, own, of_layer) in [("6 () XW\n", 0.6, 1.0), ("7 () XW\n", 1.0, 0.6)] {
+        for (end, own, of_layer) in [("6 () XW\n", 0.6, 1.0), ("7 () XW\n", 0.6, 0.6)] {
             let doc = read_ok(&layer(&format!("{before}{foreign}0 0 Xd\n{end}"))).doc;
             let a = art(&doc);
             assert_eq!(a.len(), objects, "{what}: {a:#?}");
