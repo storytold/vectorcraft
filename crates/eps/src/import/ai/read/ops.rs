@@ -1326,7 +1326,8 @@ fn placed_paints(look: &Node, out: &mut HashMap<String, Paint>, moved: &mut Hash
 
 /// Do placed gradients `a` and `b` lie at the same place, within what the file's numbers round to (a
 /// hundredth of a point and a ten-thousandth of the longer gradient's length)? Radial ones may give the
-/// same ellipse by different points of it.
+/// same ellipse by different points of it. Linear ones must also run the same way, to a few degrees,
+/// however short they are: past its ends, a ramp paints everything on either side of it.
 fn same_place(a: &vectorcraft_color::gradient::GradientPaint, b: &vectorcraft_color::gradient::GradientPaint) -> bool {
     let radial = a.gradient.kind != vectorcraft_color::gradient::GradientKind::Linear;
     let (Some(a), Some(b)) = (a.geom, b.geom) else { return a.geom.is_none() && b.geom.is_none() };
@@ -1348,7 +1349,8 @@ fn same_place(a: &vectorcraft_color::gradient::GradientPaint, b: &vectorcraft_co
             (0..4).map(|q| Vec2::from_angle(axis + f64::from(q) * std::f64::consts::FRAC_PI_4)).all(|d| (reach(&a, d) - reach(&b, d)).abs() <= within)
         })
     } else {
-        near(a.end, b.end)
+        let (u, v) = (a.end - a.start, b.end - b.start);
+        near(a.end, b.end) && u.cross(v).abs() <= 0.1 * u.dot(v)
     };
     focal && near(a.start, b.start) && shape
 }
@@ -2335,7 +2337,7 @@ mod tests {
 
     /// Radial gradients lie at the same place when their ellipses do, whichever of its points or axes
     /// each gives, and not when the ellipses are further apart than the numbers round to; the same
-    /// whichever comes first.
+    /// whichever comes first. Linear ones, however short, must run the same way.
     #[test]
     fn radial_gradients_lie_at_the_same_place_when_their_ellipses_do() {
         use vectorcraft_color::gradient::{GradientGeom, GradientKind, GradientPaint};
@@ -2356,6 +2358,9 @@ mod tests {
             (radial(100.0, 0.0, 1.0), radial(100.5, 0.0, 1.0), false, "longer"),
             (placed(GradientKind::Linear, 100.0, 0.0, 1.0), placed(GradientKind::Linear, -100.0, 0.0, 1.0), false, "a line back"),
             (placed(GradientKind::Linear, 100.0, 0.0, 1.0), placed(GradientKind::Linear, 100.0, 0.005, 1.0), true, "a line rounded"),
+            (placed(GradientKind::Linear, 0.004, 0.0, 1.0), placed(GradientKind::Linear, -0.004, 0.0, 1.0), false, "a short line back"),
+            (placed(GradientKind::Linear, 0.004, 0.0, 1.0), placed(GradientKind::Linear, 0.0, 0.004, 1.0), false, "a short line turned"),
+            (placed(GradientKind::Linear, 0.004, 0.0, 1.0), placed(GradientKind::Linear, 0.0075, 0.0, 1.0), true, "a short line rounded"),
         ] {
             assert_eq!((same_place(&a, &b), same_place(&b, &a)), (same, same), "{what}: {a:?} {b:?}");
         }
