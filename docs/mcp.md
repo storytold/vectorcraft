@@ -18872,7 +18872,7 @@ footer and with none of its own, and one in a group, which has no anchor of its 
 footers of a section whose text is hidden or deleted are placed like those of any other section. Table cells are separated by tabs and each row is a paragraph, and a field, a page number included,
 places as its result. Hidden and deleted text, field instructions, floating pictures and shapes, shapes drawn in the
 text, symbols that name their own font and comments are left out, and so are a text box anchored in text that is left out, a note referred to in
-such text, and text boxes, notes, headers and footers that can't be read (one damaged text box leaves out every text box of the main text, or every one of the headers and footers, one damaged note every note of its kind, and one damaged header or footer all headers and footers); the text boxes of headers and footers that
+such text or at the start of a field with no result, and text boxes, notes, headers and footers that can't be read (one damaged text box leaves out every text box of the main text, or every one of the headers and footers, one damaged note every note of its kind, and one damaged header or footer all headers and footers); the text boxes of headers and footers that
 can't be read are left out with them, and so are the headers and footers of a document with more than 100,000 sections.
 A text box whose anchor can't be read is placed after the text boxes with an anchor, among the ones in a group in the
 order the document lists them all, even when it is anchored in hidden or deleted text or in a header that is not placed,
@@ -18880,7 +18880,7 @@ and a warning says that such text boxes were placed. That holds for every text b
 size, or is missing or empty though the main text has anchors, and otherwise for the text boxes whose own entry gives a
 position that holds no anchor; the text boxes of headers and footers have a list of their own. Anchors in placed text
 that no text box takes count as floating pictures. A text box, note, header or footer with only blank text places nothing, and no
-warning says that it was placed.
+warning says that it was placed; an automatic number that shows in a note's own text is not blank.
 `warnings` names the kinds of content left out or changed (floating pictures and drawn shapes, symbols, fields, tracked
 changes, tables, text boxes, footnotes, endnotes, headers and footers, and comments), each warning once; content of one kind
 that was partly placed and partly left out has a warning for each, except the text boxes left out with a header or
