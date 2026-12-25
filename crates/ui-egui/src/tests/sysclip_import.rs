@@ -501,7 +501,7 @@ fn a_picture_that_does_not_arrive_in_time_is_not_a_new_copy() {
 /// The status bar shows what reading an SVG another app copied left out, once the paste is done:
 /// one note as it is, and the first of several with their count and all of them in the hover, from a
 /// batch too. The next paste without notes, also one in a batch, clears the message, and leaves a
-/// message shown since. A batch that discards its paste clears nothing.
+/// message shown since. A batch that discards its paste clears nothing and shows no notes of it.
 #[test]
 fn pasting_another_apps_svg_shows_what_reading_it_left_out() {
     let (mut app, board) = app();
@@ -511,7 +511,7 @@ fn pasting_another_apps_svg_shows_what_reading_it_left_out() {
     assert!(app.ui.status.starts_with("colors") && app.ui.status.contains("lab(50% 40 60)"), "{}", app.ui.status);
 
     let svg = lab.replace("<rect", r#"<rect style="stroke:var(--no)""#);
-    copy_elsewhere(&board, vec![(SVG, svg.into_bytes())]);
+    copy_elsewhere(&board, vec![(SVG, svg.clone().into_bytes())]);
     assert_eq!(paste(&mut app), ["path"]);
     let (status, notes) = app.ui.status_notes.clone().expect("the notes are kept");
     assert_eq!(app.ui.status, status);
@@ -535,6 +535,9 @@ fn pasting_another_apps_svg_shows_what_reading_it_left_out() {
         run(&mut app, "edit.pasteInPlace", json!({}));
         let warning = app.ui.status.clone();
         assert!(warning.contains("lab(50% 40 60)"), "{warning}");
+        run(&mut app, "clipboard.importSvg", json!({"svg": svg}));
+        run(&mut app, "command.batch", discarded.clone());
+        assert_eq!(app.ui.status, warning, "a discarded paste with notes leaves the message");
         import_square(&mut app);
         run(&mut app, "command.batch", discarded.clone());
         assert_eq!(app.ui.status, warning, "a discarded paste leaves the message");

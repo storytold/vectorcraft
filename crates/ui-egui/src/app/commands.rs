@@ -62,6 +62,7 @@ const FONT_RESELECTION: &str = "The selected characters moved to another frame w
 
 /// The status bar shows warnings from the reply itself or from the first step that has warnings.
 /// A later font refresh can end the Type edit, so also keep its warning asking for a new selection.
+/// A batch that discards its steps gives no other warning of its pastes.
 /// Batch results follow the order of the commands in `params`. Return the warnings with their first command ID.
 fn command_status_warning<'a, 'b>(id: &'a str, params: &'a Value, v: &'b Value) -> Option<(Vec<&'b str>, &'a str)> {
     match id {
@@ -77,6 +78,12 @@ fn command_status_warning<'a, 'b>(id: &'a str, params: &'a Value, v: &'b Value) 
             for (result, step) in results.iter().zip(steps) {
                 let source_id = step["command"].as_str().unwrap_or_default();
                 match &mut first {
+                    // What the art of a paste that the batch undid lost is no news. A lost selection still is.
+                    None if params["discard"] == true && pastes(source_id, &Value::Null) => {
+                        let mut warnings = reply_warnings(source_id, result).unwrap_or_default();
+                        warnings.retain(|note| *note == FONT_RESELECTION);
+                        first = (!warnings.is_empty()).then_some((warnings, id));
+                    }
                     None => first = reply_warnings(source_id, result).map(|warnings| (warnings, source_id)),
                     Some((warnings, _)) if vectorcraft_engine::refreshes_fonts(source_id) => {
                         for note in reply_warnings(source_id, result).into_iter().flatten() {
