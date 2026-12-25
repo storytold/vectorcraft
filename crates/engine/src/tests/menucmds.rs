@@ -1491,6 +1491,58 @@ fn rasterize_replaces_selection_with_image() {
     assert_eq!(selected(&s), vec![img]);
 }
 
+/// Object › Rasterize draws no guides, so the image of a group ends at the group's other art.
+#[test]
+fn rasterize_leaves_the_guides_of_a_group_out_of_its_image() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0, 20.0, 40.0, 30.0), rect(&mut s, 400.0, 20.0, 40.0, 30.0));
+    let shown = s.doc().unwrap().doc.bounds_of(&[a], true).unwrap();
+    sel(&mut s, &[a, b]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    s.edit("Fixture", |d, _| {
+        let NodeKind::Path { guide, .. } = &mut d.node_mut(b).unwrap().kind else { panic!("a path") };
+        *guide = true;
+        Ok(())
+    })
+    .unwrap();
+    sel(&mut s, &[group]);
+    let img = id_of(&s.execute("object.rasterize", &json!({"ppi": 72, "background": "white"})).unwrap());
+    let NodeKind::Image(im) = &node(&s, img).kind else { panic!("an image") };
+    assert_eq!((im.width as f64, im.height as f64), (shown.width().ceil(), shown.height().ceil()));
+}
+
+/// Expand Appearance of a white Rasterize effect makes no image of a group that holds only a guide, as
+/// the canvas and exports draw none. It makes one of the dots that an inverted Vector Halftone fills
+/// the blank paper with.
+#[test]
+fn expanding_rasterize_makes_no_image_of_a_guide_alone() {
+    for (inverted, expected) in [(false, 0), (true, 1)] {
+        let mut s = session();
+        let a = rect(&mut s, 10.0, 20.0, 40.0, 30.0);
+        sel(&mut s, &[a]);
+        if inverted {
+            let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+            let dots = json!({"effect": "addon.color.halftone","params": {"invert": true, "clip": false}});
+            s.execute("effect.apply", &dots).unwrap();
+            sel(&mut s, &[group]);
+        }
+        let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": {"background": "white"}})).unwrap();
+        s.edit("Fixture", |d, _| {
+            let NodeKind::Path { guide, .. } = &mut d.node_mut(a).unwrap().kind else { panic!("a path") };
+            *guide = true;
+            Ok(())
+        })
+        .unwrap();
+        let doc = &s.doc().unwrap().doc;
+        assert!(doc.node(group).unwrap().appearance.effects.iter().any(|e| e.id == "rasterize"), "the group has the effect");
+        let flat = crate::cmd::rasterfx::flatten_raster_effects(doc).unwrap();
+        let mut images = 0;
+        flat.layers.iter().for_each(|l| l.walk(&mut |n| images += usize::from(matches!(n.kind, NodeKind::Image(_)))));
+        assert_eq!(images, expected, "inverted dots: {inverted}");
+    }
+}
+
 /// Rasterize refuses art that would be longer than the renderer draws (32,768 pixels a side), and
 /// the art stays as it was; at a resolution that fits, the image covers all of it.
 #[test]
@@ -4262,6 +4314,38 @@ fn change_case_refuses_a_range_that_splits_a_character() {
     let done = s.execute("type.changeCase", &json!({"case": "upper", "id": t.0, "start": 0, "end": 2})).unwrap();
     assert_eq!(plain(&s, t), "Stop");
     assert_eq!(done["end"], json!(1), "where the changed characters end");
+}
+
+/// Ruby stays over its characters when a case takes more or fewer bytes than the text had, in one
+/// run or several, and when only some characters change.
+#[test]
+fn change_case_keeps_ruby_over_its_characters() {
+    let spans = |s: &Session, t: NodeId| match node(s, t).kind {
+        NodeKind::Text(o) => o.ruby.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>(),
+        _ => panic!("not text"),
+    };
+    for (params, want, ruby) in [
+        (json!({"case": "upper"}), "SX SY", [(1, 2), (3, 5)]),
+        (json!({"case": "title"}), "Sx Sy", [(1, 2), (3, 5)]),
+        (json!({"case": "lower"}), "ſx ſy", [(2, 3), (4, 7)]),
+        (json!({"case": "upper", "start": 0, "end": 2}), "Sx ſy", [(1, 2), (3, 6)]),
+        (json!({"case": "upper", "start": 4, "end": 7}), "ſx SY", [(2, 3), (4, 6)]),
+    ] {
+        for split in [false, true] {
+            let mut s = session();
+            let t = text(&mut s, "ſx ſy");
+            for (start, end) in [(2, 3), (4, 7)] {
+                s.execute("type.ruby", &json!({"id": t.0, "text": "r", "start": start, "end": end})).unwrap();
+            }
+            if split {
+                s.execute("text.setRangeStyle", &json!({"id": t.0, "start": 2, "end": 4, "size": 30})).unwrap();
+            }
+            let mut params = params.clone();
+            params["id"] = json!(t.0);
+            s.execute("type.changeCase", &params).unwrap();
+            assert_eq!((plain(&s, t).as_str(), spans(&s, t)), (want, ruby.to_vec()), "{params} split: {split}");
+        }
+    }
 }
 
 /// #8521: the frames of a threaded story, given in thread order, change case as one text: sentence

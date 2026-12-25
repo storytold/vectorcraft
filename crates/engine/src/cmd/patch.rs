@@ -24,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Patch Document",
         [],
         None,
-        "{uid, revision, identity (the document the caller's copy came from, as document.inspect or the last patch returned them: another document, or the same one after a revert, is an error, and a later revision too unless the patch carries keep), label?: undo step name (default \"Edit\"), extend?: step (the `step` an earlier patch reported: the patch adds to that undo step while it is the newest one, also once the edits after it are undone; otherwise it records its own), editLocked?: true lets the patch change locked art (for a client acting for the user, as a script does), remove?: [ids] (the last layer stays, unless the patch inserts another), replace?: [object JSON with its id (a container sent without its children keeps them; one sent with them holds only objects it held, in any order)], insert?: [{parent: id|null|{new: k} (null: the layer list; {new: k}: the k-th insert, an earlier one), index?: position among the parent's children (bottom first; default: on top), node: object JSON as document.node returns it (its ids are replaced with new ones)}], order?: [{parent: id|null|{new: k}, children: [id|{new: k}]}] (the parent's children become exactly these, bottom first; listed objects from elsewhere move here; {new: k} places the k-th insert), threads?: [[id|{new: k}]] (each list of frames, area type or type on a path, becomes one thread, in that order, which the threads they were in lose; a list of one frame takes it out of its thread; the stories flow again), keep?: {objects: [ids], lists: [parent id|null], patterns?: [names], symbols?: [names]} (what changed since the caller's copy of the document, which the patch leaves out, with the removes and the containers sent with their children that hold any of it), patterns?: [{name, tile?: [x, y, width, height], art?: [object JSON], tileType?: {type: grid|brickByRow|brickByColumn|hexByColumn|hexByRow, offset?: brick offset}, overlap?: {rightInFront?: bool, bottomInFront?: bool}, hSpacing?, vSpacing?, sizeTileToArt?: bool}] (a new pattern swatch, or an existing one's with what's given replaced and its other options kept; a tile given turns Size Tile to Art off), symbols?: [{name, art: object JSON}] (a new symbol, or an existing one's art, in the symbol's space, replaced: its instances keep their transforms), images?: [{mime: image/…, dataBase64}] (encoded images the objects show, each kept under its content key, img and the 64-bit FNV-1a hash of its bytes in 16 hex digits, which an image object's key names)} applied in that order, the images, patterns and symbols first, as one undo step; art locked when the patch starts (a locked layer, group or object with all it holds) stays as it was but for its Lock and Show flags: a patch that changes it, moves it out of its layer or group, removes it, puts anything in it or changes a thread through it is an error and changes nothing (but with editLocked); what follows other art or a definition still does: an instance shows its symbol's new art, and a dimension of removed art loses its link; during an interaction (a drag) it applies beneath it, with no undo step of its own (label and extend don't apply), leaving out the objects, patterns and symbols the interaction changed too → {uid, revision, identity (the base of the next patch), ids: [the new id of each insert, null for one left out], step?: the undo step the patch recorded or added to (left out when it changed nothing, and during an interaction), skipped?: [the objects left out, and the parents whose order it left out], skippedLayers?: true (it left out the layer list's order), skippedInserts?: [the inserts left out, by index: those into a container only the interaction's preview has, and in it], skippedPatterns?: [names], skippedSymbols?: [names]}",
+        "{uid, revision, identity (the document the caller's copy came from, as document.inspect or the last patch returned them: another document, or the same one after a revert, is an error, and a later revision too unless the patch carries keep), label?: undo step name (default \"Edit\"), extend?: step (the `step` an earlier patch reported: the patch adds to that undo step while it is the newest one, also once the edits after it are undone; otherwise it records its own), editLocked?: true lets the patch change locked art (for a client acting for the user, as a script does), remove?: [ids] (the last layer stays, unless the patch inserts another), replace?: [object JSON with its id (a container sent without its children keeps them; one sent with them holds only objects it held, in any order)], insert?: [{parent: id|null|{new: k} (null: the layer list; {new: k}: the k-th insert, an earlier one), index?: position among the parent's children (bottom first; default: on top), node: object JSON as document.node returns it (its ids are replaced with new ones)}], order?: [{parent: id|null|{new: k}, children: [id|{new: k}]}] (the parent's children become exactly these, bottom first; listed objects from elsewhere move here; {new: k} places the k-th insert), threads?: [[id|{new: k}]] (each list of frames, area type or type on a path, becomes one thread, in that order, which the threads they were in lose; a list of one frame takes it out of its thread; the stories flow again), keep?: {objects: [ids], lists: [parent id|null], patterns?: [names], symbols?: [names]} (what changed since the caller's copy of the document, which the patch leaves out, with the removes and the containers sent with their children that hold any of it), patterns?: [{name, tile?: [x, y, width, height], art?: [object JSON], tileType?: {type: grid|brickByRow|brickByColumn|hexByColumn|hexByRow, offset?: brick offset}, overlap?: {rightInFront?: bool, bottomInFront?: bool}, hSpacing?, vSpacing?, sizeTileToArt?: bool}] (a new pattern swatch, or an existing one's with what's given replaced and its other options kept; a tile given turns Size Tile to Art off), symbols?: [{name, art: object JSON}] (a new symbol, or an existing one's art, in the symbol's space, replaced: its instances keep their transforms; ruler guides in the art of a symbol or pattern are left out), images?: [{mime: image/…, dataBase64}] (encoded images the objects show, each kept under its content key, img and the 64-bit FNV-1a hash of its bytes in 16 hex digits, which an image object's key names)} applied in that order, the images, patterns and symbols first, as one undo step; art locked when the patch starts (a locked layer, group or object with all it holds) stays as it was but for its Lock and Show flags: a patch that changes it, moves it out of its layer or group, removes it, puts anything in it or changes a thread through it is an error and changes nothing (but with editLocked); what follows other art or a definition still does: an instance shows its symbol's new art, and a dimension of removed art loses its link; during an interaction (a drag) it applies beneath it, with no undo step of its own (label and extend don't apply), leaving out the objects, patterns and symbols the interaction changed too → {uid, revision, identity (the base of the next patch), ids: [the new id of each insert, null for one left out], step?: the undo step the patch recorded or added to (left out when it changed nothing, and during an interaction), skipped?: [the objects left out, and the parents whose order it left out], skippedLayers?: true (it left out the layer list's order), skippedInserts?: [the inserts left out, by index: those into a container only the interaction's preview has, and in it], skippedPatterns?: [names], skippedSymbols?: [names]}",
         has_doc,
         patch
     )]
@@ -297,18 +297,24 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     for node in sent {
         doc.tidy_tags_of(node);
     }
-    // Images, patterns and symbols first, so the objects can use the new ones:
+    // Images, symbols and patterns first, so the objects can use the new ones. The symbols come before
+    // the patterns: a tile sized to its art measures type that can show a symbol inline.
     for image in &ops.images {
         doc.images.entry(image.content_key()).or_insert_with(|| image.clone());
-    }
-    for PatternEntry { name, tile, art, options } in &ops.patterns {
-        super::patterncmds::set_pattern(doc, name, *tile, art.as_deref(), options).map_err(|e| bad(CMD, format!("patterns: {e}")))?;
     }
     for (name, art) in &ops.symbols {
         super::brushsym::set_symbol(doc, name, art).map_err(|e| bad(CMD, format!("symbols: {e}")))?;
     }
+    // A symbol sent before one that its type shows inline was laid out without that symbol's size.
+    let sized = (!ops.symbols.is_empty() && ops.patterns.iter().any(|p| p.art.is_some())).then(|| super::inline::symbols_sized(doc));
+    for PatternEntry { name, tile, art, options } in &ops.patterns {
+        let set = super::patterncmds::set_pattern(doc, name, *tile, art.as_deref(), options, sized.as_ref());
+        set.map_err(|e| bad(CMD, format!("patterns: {e}")))?;
+    }
     doc.remove_many(&ops.remove).map_err(|e| bad(CMD, format!("remove: {e}")))?;
-    // Before the inserts, so a container sent with its children keeps the new ones put in it.
+    // Before the inserts, so a container sent with its children keeps the new ones put in it. An
+    // object sent with another file has a new link.
+    let files = ops.replaces.iter().any(|(node, _)| super::links::holds_link(node)).then(|| super::links::shown_files(doc));
     for (node, keep) in &ops.replaces {
         replace(doc, node.clone(), *keep)?;
     }
@@ -316,6 +322,9 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     // ones, as a file's do. Inserts, symbols and patterns get new ids anyway.
     if ops.replaces.iter().any(|(node, _)| holds_mask_art(node)) {
         doc.fix_next_id();
+    }
+    if let Some(files) = files {
+        super::links::note_given(doc, files, |_, _| false);
     }
     // New objects get new ids and go in at once, an order list then puts them in their place.
     let mut fresh = Vec::with_capacity(ops.inserts.len());
@@ -528,6 +537,8 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
         if apply(Arc::make_mut(&mut preview), ops)? != ids {
             return Err(bad(CMD, "the interaction's preview gave the new objects other ids"));
         }
+        // The same links in both documents too, so that a canceled interaction keeps them.
+        super::links::share_new_links(Arc::make_mut(&mut preview), &base, &it.doc);
         let selection = settle(&mut preview, &st.doc, &st.selection)?;
         (preview, selection)
     };
@@ -535,6 +546,8 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     // edits along:
     let swatch_edits = crate::swatch_state::changes(&it.doc, &base, None);
     it.doc = base;
+    // What was gathered from the base, such as the snap targets of a drag, is gathered again.
+    it.revision = st.revision + 1;
     st.history.join_swatch_edits(swatch_edits);
     // The same snapshot while it's unchanged: a canceled interaction is known by it.
     if *it.selection != base_selection {

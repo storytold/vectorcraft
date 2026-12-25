@@ -291,8 +291,8 @@ At `api` 2 a command's `menu` may also list it in the canvas context menu and in
 `"menu": {"context": [{"menu": "canvas", "when": "typeObject"}, {"menu": "layers"}]}`. The command stays where `path`
 puts it (or in its plug-in's submenu) as well.
 
-- The canvas context menu lists the command while objects are selected, after Export Selection…, in a **Plug-ins**
-  submenu that holds a submenu named after each plug-in, in plug-in id order. Its items are the commands in manifest
+- The canvas context menu lists the command while objects are selected, after Export Selection as Multiple Assets…, in a
+  **Plug-ins** submenu that holds a submenu named after each plug-in, in plug-in id order. Its items are the commands in manifest
   order, under their own labels, with an ellipsis for a command with parameters. A row's menu in the Layers panel lists
   the same way after Collect for Export. Guide rows and blend spine rows list no plug-in commands. With no command
   listed there, the menu has no Plug-ins submenu.
@@ -381,8 +381,8 @@ own.
   plug-in may call at all ([command calls](#command-calls)): none that reads or writes a file or folder, changes the
   preferences (such as `object.blend.options` with nothing selected), uses the clipboard, opens or switches documents,
   runs a plug-in, a script or an action, or undoes. A manifest that names one is refused when it is installed. An
-  answer whose commands include one its list doesn't name, or whose arguments name a file, a folder or a plug-in, runs
-  none of them. The commands run as one `command.batch` with `fileAccess: false`: one undo step, and when one fails
+  answer whose commands include one its list doesn't name, or whose arguments name a file, a folder or a plug-in, or add a
+  new swatch to a library, runs none of them. The commands run as one `command.batch` with `fileAccess: false`: one undo step, and when one fails
   all of them are rolled back, with what they changed outside the documents (paint defaults, a command's options for
   its next run), and the panel keeps what it kept. The batch is journaled, not the event, so replaying the
   journal needs no plug-in, and its entry keeps `fileAccess: false`, so the replay reads no file either. The app passes the view's active artboard with each event, so a command that
@@ -410,9 +410,9 @@ own.
   with the document the dialog was opened from in front again; when that document closed or was reverted meanwhile,
   nothing is sent.
 - **Selection.** A panel whose manifest asks for them (`"panelEvents": ["selection"]`) is also sent `{"type":
-  "selection"}` when the selection changed since its last event: another document came to the front, or other objects
-  were selected (not edits to them). It is sent while the panel shows, once a drag or typing ends, and at most every
-  quarter of a second. Its answer runs no commands: one with commands is refused, as they could change the selection
+  "selection"}` when the selection changed since its last event: another document came to the front, or other objects, or
+  other anchors or segments of them, were selected (not edits to them). It is sent while the panel shows, once a drag or
+  typing ends, and at most every quarter of a second. Its answer runs no commands: one with commands is refused, as they could change the selection
   again.
 - **Document.** A panel that explicitly asks for `"panelEvents": ["document"]` is sent `{"type": "document"}`
   when the active document's settled persistent content changes, another document becomes active, or there is
@@ -529,8 +529,8 @@ tool's options and `"_context": {"mode": "tool"}`; `input` is:
 - `state`: what the tool returned as `state` last, `null` at first. The host keeps it for one document while the tool is
   chosen and its plug-in isn't replaced; it is not saved.
 - `objects`: with `doc.read`, the paths and compound paths whose bounds are within 8 times `tolerance` of the press or
-  the pointer, bottom first, as a [filter](#input) gets them and as they were at the press. Hidden and locked objects,
-  guides, clipping paths, objects on a locked artboard and, in isolation mode, objects outside the isolated one are left
+  the pointer, bottom first, as a [filter](#input) gets them and as they were at the press, with the anchors and
+  segments picked then in `selected`. Hidden and locked objects, guides, clipping paths, objects on a locked artboard and, in isolation mode, objects outside the isolated one are left
   out. `objectsOmitted` is true when some did not fit the limits below; the topmost ones are kept, and the tool can't
   change the others. Without `doc.read` both keys are left out.
 
@@ -657,9 +657,11 @@ how much there is only once the run has ended.
 - **It runs in the background.** Its dialog has no Preview. OK (or the menu item, without parameters) runs it on a
   thread of its own while editing goes on, shown in the status bar and, after a moment, in a progress window with
   Cancel (also Esc) and Continue in Background (`plugin.cancelRuns`, `plugin.hideRuns`). When it is done its result is
-  applied as `plugin.run` with the same parameters and objects, as one undo step, unless the document or the plug-in
-  changed meanwhile: then nothing changes, and the status bar says to run it again. On the web it runs in a worker of
-  its own, under the same instruction budget and 300 s limit ([The web build](#the-web-build)).
+  applied as `plugin.run` with the same parameters and objects, as one undo step, unless the document, its
+  selection (the picked anchors and segments included) or the plug-in changed meanwhile: then nothing changes, and the
+  status bar says to run it again. A result that is ready while a tool press is held on the canvas waits for the
+  release, and is dropped in the same way if the press or drag changed the document or its selection. On the web it
+  runs in a worker of its own, under the same instruction budget and 300 s limit ([The web build](#the-web-build)).
 - `plugin.run` itself runs a heavy filter where it is called, as it runs any filter: an MCP client waits for it, and
   its `notifications/cancelled` stops it. A script waits for it too: the app draws no frame and
   the script can't be stopped in it until the filter ends.
@@ -675,7 +677,8 @@ one worker for each check and each run (`vectorcraft_plugins::worker` describes 
 - **Installing.** Install Plug-in… and File › Open send the module to a worker, which loads it as the desktop app
   does: its start function, `vc_abi_version` and `vc_manifest` run there. The page then makes the checks that run
   none of the module's code and installs it with the manifest the worker read. A module that fails in the worker is
-  not installed, and the status bar says why. `ui.installPlugin` with module bytes that no worker has checked yet
+  not installed, and the status bar says why. While a tool press is held on the canvas, the install, or the report of
+  its failure, waits for the release, since either may open a dialog. `ui.installPlugin` with module bytes that no worker has checked yet
   returns `{"pending": true}` while the worker checks them, before it is known whether the install needs approval.
   The install then goes on in the app: an approval question, if one is needed, shows in its dialog, and the reply
   to that `ui.installPlugin` does not report it.
@@ -1183,7 +1186,8 @@ handler, or after a call in the run failed).
 - A call whose arguments hold a file or folder key (`path`, `paths`, `file`, `files`, `folder`, `folders`, `dir`,
   `directory`, `destinationFolder`, `sourceFolder` or `url`) at any depth, such as an effect's `textureImage.path`,
   returns `-6`; only a key that names part of the document in that command, as its own param, is let through. A
-  command a plug-in calls can't read or write any file or folder.
+  command a plug-in calls can't read or write any file or folder. A `swatch.new` call that asks for a library
+  (`addToLibrary` or `newLibrary`) returns `-6` too.
 - An id in `commandAllowlist` that no command has installs, so a plug-in can list a command a later version adds;
   `plugin.install` and `plugin.inspect` list such ids as `unknownCommands`, and calling one returns `-5` (`-6` without
   `doc.read`).
@@ -1210,7 +1214,7 @@ exports `vc_event`, and VectorCraft calls it after each change of those kinds:
 |---|---|---|
 | `selection.changed` | The selection in a document changed: other objects, anchors or segments, or nothing (`count` 0). | `{"type", "document", "count", "ids", "truncated"}`: `ids` lists the selected objects, at most 2,048 of them (`truncated` is then `true`), and is `null` without `doc.read`. |
 | `document.opened` | A file opened as a document (File › Open, Open Recent, New from Template). A new blank document is not one. | `{"type", "document"}` |
-| `document.saved` | Save or Save As wrote the document's own file. Save a Copy, a template and an export are not. | `{"type", "document"}` |
+| `document.saved` | Save or Save As wrote the document's own file, or Save put an edited library graphic back into its library. Save a Copy, a template and an export are not. | `{"type", "document"}` |
 | `layer.changed` | The current layer changed, or a layer or sublayer was added, deleted, moved or given other options. | `{"type", "document", "layer", "reasons"}`: `layer` is the current layer's id (`null` when there is none), `reasons` lists any of `current`, `added`, `deleted`, `reordered` and `options`. `reordered` means a layer's or sublayer's place among the rows beside it changed, also when an object moved past it. |
 | `document.changed` | Settled persistent content of any open document changed, as defined by `DocState::same_content`: artwork, resources and document settings, including Undo and Redo that change content. Transient selection, view, active-layer state and save timestamps do not count. | `{"type", "document"}` |
 | `document.activated` | A different document became active, including a new document or the document revealed by closing the current one. | `{"type", "document"}` |
@@ -1526,6 +1530,27 @@ An **importer** gets the bytes of the file being opened, as they are (not JSON),
 - `effects` (filters): the object's own effects in order, as its effect records: `id` (as `effect.list` lists it, or
   `plugin.<id>` for a live-effect plug-in), `params` and `visible`. Its fills' and strokes' own effects aren't listed.
 - `bounds`: `[x0, y0, x1, y1]`, the geometric bounds (read only).
+- `selected` (filters, panels and tools): what is picked on the object with Direct Selection, as
+  `{"anchors": [[subpath, anchor], …], "segments": [[subpath, segment], …]}`. Both lists are always there and may be
+  empty. The numbers count from 0 in the object's `path`: `[0, 2]` in `anchors` is `path.subpaths[0].anchors[2]`, and
+  `[0, 2]` in `segments` is the segment from that anchor to the next one (in a closed subpath, the last segment goes back
+  to anchor 0). An anchor at either end of a picked segment is not listed in `anchors`. An object without `selected` has
+  no picked anchors or segments: it is selected whole, or was given to the plug-in in another way, such as `ids` or an
+  input scope. `selected` is read only, and an output may leave it out or return it. Hosts from before `selected` never
+  give it. When the objects, or the pixels and text of the ones among them, fit the input limit only without the
+  picks, no object has `selected`, and the input has `"selectedOmitted": true` next to `objects`, which counts
+  toward the limit too.
+
+  After a filter's run or a tool's gesture, the anchors and segments picked on a returned path stay picked while the
+  path has as many subpaths as before, each still open or closed and with as many anchors, so the next run or gesture
+  is given them again. A path with other anchors, or with the same points in another order (a reversed path, or two
+  subpaths that traded places), is selected whole. The picked members of a compound path, and its members selected
+  whole beside them, stay selected in the same way while all its members keep their anchors. The host goes by the
+  numbers: a path returned both moved and with its anchors in another order keeps the picks at their old numbers.
+
+  Picking an anchor on a compound path's member selects the member, which a filter is not given on its own. When a
+  filter is given the compound path, through `ids` or an input scope for example, its `selected` lists the picks on its
+  members.
 
 ### Reading type, images and symbols
 
@@ -1565,7 +1590,8 @@ every attribute:
   perspective at the middle of its pixels. Corners that make a parallelogram are described by `transform` alone. An
   embedded image whose pixels take at most 1 MiB in base64 (443 × 443
   pixels fit) has them in `pixelsBase64`: straight RGBA, 8 bits a channel, row by row from the top, and
-  `pixelsOmitted: false`. A CMYK image's pixels are its inks through the working CMYK profile, as sRGB. The pixels of
+  `pixelsOmitted: false`. A CMYK image's pixels are its inks through the working CMYK profile, as sRGB. The pixels
+  of a gray or RGB image that embeds an ICC profile are converted from it to sRGB. The pixels of
   all the images in one input take at most 16 MiB in base64, and an image the host starts to decode takes its size
   from those 16 MiB even when decoding fails. A larger image, one whose pixels don't fit what the images before
   it in paint order left, and a linked image (`linked: true`) have `pixelsOmitted: true` and no pixels; the host checks
@@ -1589,8 +1615,8 @@ object was left out`. The field is named with control and bidirectional characte
 characters. New objects listed after one of them go just above it.
 
 Every object in the input counts toward the half of the memory cap that the input and the parameters share, in paint
-order, with its id, bounds, transform and name. Type whose runs and paragraphs don't fit what is left comes with
-`truncated: true`, and an image whose pixels don't fit comes with `pixelsOmitted: true`. When the other fields of one
+order, with its id, bounds, transform, name and picked anchors and segments. Type whose runs and
+paragraphs don't fit what is left comes with `truncated: true`, and an image whose pixels don't fit comes with `pixelsOmitted: true`. When the other fields of one
 of these objects don't fit what is left, the run fails before the plug-in starts, naming the object and the bytes it
 needs: `plug-in exceeded its memory budget (object 17 needs 4200 bytes of input, 1000 left)`. A path or compound path
 that doesn't fit fails it with `plug-in exceeded its memory budget (the selection is too large to hand over)` before
@@ -2160,8 +2186,9 @@ The realm has no `$`, `File`, `Folder`, `app`, `#include` or other part of the s
 command access, and no clock: `Date.now()` is `NaN`. A run gets a filter's instruction budget (one budget for the top
 level and the call, plus the budget per byte of input) and wall-clock budget, checked between slices of 1,000,000
 instructions, where Cancel stops it too; its heap is at most the interpreter's default heap and the plug-in's memory cap (512 MiB), whichever is smaller, and
-an input and parameters larger than an eighth of the heap fail the run with the memory-budget error for a selection
-too large to hand over. A thrown error, a limit, a missing `run`, a result that is not an object JSON can write, or an
+the input and the parameters share an eighth of the heap, as they share [half the memory
+cap](#reading-type-images-and-symbols) of a WebAssembly filter: past it, pixels, text and picks are left out, and paths
+that still don't fit fail the run with the memory-budget error for a selection too large to hand over. A thrown error, a limit, a missing `run`, a result that is not an object JSON can write, or an
 output larger than 64 MiB fails the run, and the document and undo history stay as they were. The error names the
 plug-in, its script and, for an error in the script, the line and column, for example `plug-in exceeded its
 instruction budget (org.example.tint, tint.js line 3, column 5)`.

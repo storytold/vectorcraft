@@ -449,6 +449,43 @@ fn a_resized_window_fits_its_document_again_unless_it_was_zoomed() {
     assert_eq!(app.views[1].zoom, zoomed, "a zoomed document keeps its zoom");
 }
 
+/// The windows keep their size on the screen at every UI Scaling and have another number of interface points: a
+/// document that is not current fits the points its window has now, not those of the scaling before, and one that was
+/// zoomed keeps its zoom.
+#[test]
+fn a_document_that_is_not_current_fits_its_window_at_each_ui_scaling() {
+    let _host = native_host();
+    let ctx = crate::testing::ui_context();
+    ctx.set_embed_viewports(false);
+    let mut app = app_with(3);
+    if !WindowHost::of(&ctx).viewports_available() {
+        // Wayland: the windows are inside the main window and keep their size in points.
+        return;
+    }
+    frame(&mut app, &ctx, vec![]);
+    for i in [0, 1] {
+        app.run("window.arrange.floatInWindow", json!({"index": i})).unwrap();
+    }
+    app.run("document.activate", json!({"index": 2})).unwrap();
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![]);
+    app.views[1].zoom *= 2.0;
+    let zoomed = app.views[1].zoom;
+    for scaling in [1.5, 0.75, 1.0] {
+        app.run("prefs.set", json!({"key": "uiScaling", "value": scaling})).unwrap();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.session.active_index(), Some(2), "the floating documents are not current");
+        let v = app.views[0];
+        // Fit Artboard leaves 30 points around the 400 × 300 artboard on the side it fills.
+        let room = v.rect.size() - vec2(60.0, 60.0);
+        let shown = v.canvas(app.ui_scaling(), v.rect).extent(craft_geom::Rect::new(0.0, 0.0, 400.0, 300.0));
+        let filled = (shown.x / room.x).max(shown.y / room.y);
+        assert!((filled - 1.0).abs() < 1e-3, "UI Scaling {scaling}: the artboard takes {filled} of the room in {:?}", v.rect);
+        assert!((app.views[1].zoom - zoomed).abs() < 1e-6, "UI Scaling {scaling}: the zoomed document keeps its zoom");
+    }
+}
+
 #[test]
 fn cascade_floats_every_document_and_stacks_the_windows() {
     let mut app = app_with(3);
@@ -670,7 +707,8 @@ fn a_document_made_current_in_presentation_mode_comes_to_the_front_after_it() {
 
 /// A stand-in for the window system of the documents' OS windows: it runs each one's frame and asks
 /// each to close while `close` is set. Each
-/// window is 500 × 400 points with its top-left corner at `origin` on the screen, and its next
+/// window is 500 × 400 points of the screen (fewer or more interface points at another UI Scaling)
+/// with its top-left corner at `origin` on the screen, and its next
 /// frame takes `events`. `commands` gathers the commands the windows' frames sent, `strip` and `tab` are where the
 /// last window drew its tab strip and its first tab, in its own points, and `last` is that window's viewport.
 #[derive(Default)]
@@ -693,7 +731,7 @@ fn native_host() -> std::rc::Rc<std::cell::RefCell<Host>> {
     egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
         let id = viewport.ids.this;
         let close = if shared.borrow().close { vec![egui::ViewportEvent::Close] } else { vec![] };
-        let size = vec2(500.0, 400.0);
+        let size = vec2(500.0, 400.0) / ctx.zoom_factor();
         let rect = egui::Rect::from_min_size(Pos2::ZERO, size);
         let on_screen = egui::Rect::from_min_size(shared.borrow().origin, size);
         let info = egui::ViewportInfo {
@@ -1008,6 +1046,187 @@ fn the_update_prompt_takes_the_keyboard_from_a_document_window() {
     app.ui.floating[0].focused = false;
     crate::updates_ui::open_prompt_for_test(&mut app);
     assert_eq!(focus_commands(&mut app), 0, "no document window has the keyboard");
+}
+
+/// Turning the Application Frame off and on moves the main window over the screen and back. A document's window stays
+/// where it is on the desktop.
+#[test]
+fn a_document_window_stays_put_while_the_application_frame_goes_and_comes_back() {
+    let _host = native_host();
+    let ctx = crate::testing::ui_context();
+    ctx.set_embed_viewports(false);
+    let mut app = app_with(1);
+    if !WindowHost::of(&ctx).viewports_available() {
+        // Wayland: the windows are inside the main window.
+        return;
+    }
+    app.support_frame_off();
+    app.run("window.arrange.floatInWindow", json!({})).unwrap();
+    let (framed, covering) = (pos2(300.0, 200.0), pos2(0.0, 25.0));
+    // The host's report of a pass: where the main window is, in the OS's points, and whether that is over the screen.
+    // Returns where the document's window is, in the OS's points.
+    let pass = |app: &mut VectorcraftApp, at: Pos2, over: bool| {
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        // Measured before the pass, whose UI Scaling can be a new one.
+        let main = screen.translate(at.to_vec2()) / ctx.zoom_factor();
+        let viewports = std::iter::once((egui::ViewportId::ROOT, main_window(main))).collect();
+        let mut raw = egui::RawInput { screen_rect: Some(screen), viewports, ..Default::default() };
+        app.raw_input(&ctx, &mut raw);
+        let mut out = ctx.run_ui(raw, |ui| {
+            app.follow_frame(ui.ctx(), false, over);
+        });
+        out.textures_delta.clear();
+        app.ui.floating.first().map(|w| (w.place * ctx.zoom_factor()).translate(at.to_vec2()))
+    };
+    let place = pass(&mut app, framed, false);
+    assert!(place.is_some());
+    app.ui.application_frame = false;
+    assert_eq!(pass(&mut app, framed, false), place);
+    assert_eq!(pass(&mut app, covering, true), place, "the frame is off");
+    // UI Scaling changes the points the places are given in, and moves nothing.
+    for scaling in [2.0, 1.0] {
+        ctx.set_zoom_factor(scaling);
+        assert_eq!(pass(&mut app, covering, true), place, "in the frame that UI Scaling becomes {scaling}");
+        assert_eq!(pass(&mut app, covering, true), place, "after it");
+    }
+    app.ui.application_frame = true;
+    assert_eq!(pass(&mut app, framed, false), place, "the frame is back");
+}
+
+/// A stand-in for a window system that shows the main window and one document's window, both in the OS's points. It
+/// moves the document's window as the app's commands say, and lists the windows in points of the interface, as they
+/// were when it last measured them.
+struct Desktop {
+    main: egui::Rect,
+    document: Option<(egui::ViewportId, egui::Rect)>,
+    listed: egui::ViewportIdMap<egui::ViewportInfo>,
+}
+
+impl Desktop {
+    fn new(main: egui::Rect) -> std::rc::Rc<std::cell::RefCell<Desktop>> {
+        let desktop = std::rc::Rc::new(std::cell::RefCell::new(Desktop { main, document: None, listed: Default::default() }));
+        let shared = desktop.clone();
+        egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+            let (id, zoom) = (viewport.ids.this, ctx.zoom_factor());
+            let raw = {
+                let mut desktop = shared.borrow_mut();
+                let (at, size) = (viewport.builder.position.unwrap_or_default(), viewport.builder.inner_size.unwrap_or(MIN_SIZE));
+                let (_, window) = *desktop.document.get_or_insert((id, egui::Rect::from_min_size(at, size) * zoom));
+                desktop.measure_document(zoom);
+                let screen = egui::Rect::from_min_size(Pos2::ZERO, window.size() / zoom);
+                egui::RawInput { viewport_id: id, viewports: desktop.listed.clone(), screen_rect: Some(screen), ..Default::default() }
+            };
+            let mut out = ctx.run_ui(raw, |ui| (viewport.viewport_ui_cb)(ui));
+            out.textures_delta.clear();
+            shared.borrow_mut().obey(&out, zoom);
+        });
+        desktop
+    }
+
+    fn measure_document(&mut self, zoom: f32) {
+        if let Some((id, window)) = self.document {
+            self.listed.insert(id, egui::ViewportInfo { focused: Some(false), ..main_window(window / zoom) });
+        }
+    }
+
+    fn obey(&mut self, out: &egui::FullOutput, zoom: f32) {
+        let Some((id, window)) = &mut self.document else { return };
+        for command in out.viewport_output.get(id).iter().flat_map(|out| &out.commands) {
+            match command {
+                egui::ViewportCommand::OuterPosition(at) => *window = egui::Rect::from_min_size(*at * zoom, window.size()),
+                egui::ViewportCommand::InnerSize(size) => *window = egui::Rect::from_min_size(window.min, *size * zoom),
+                _ => {}
+            }
+        }
+    }
+
+    /// Frames of the main window's canvas and the document's window, until both rest.
+    fn settle(desktop: &std::cell::RefCell<Desktop>, app: &mut VectorcraftApp, ctx: &egui::Context) {
+        for _ in 0..4 {
+            let raw = {
+                let mut desktop = desktop.borrow_mut();
+                let (main, zoom) = (desktop.main, ctx.zoom_factor());
+                desktop.listed.insert(egui::ViewportId::ROOT, main_window(main / zoom));
+                desktop.measure_document(zoom);
+                let screen = egui::Rect::from_min_size(Pos2::ZERO, main.size() / zoom);
+                egui::RawInput { screen_rect: Some(screen), max_texture_side: Some(8192), viewports: desktop.listed.clone(), ..Default::default() }
+            };
+            let out = crate::testing::part_frame(app, ctx, raw, |app, ui| {
+                app.canvas_area(ui);
+                show(app, ui);
+            });
+            desktop.borrow_mut().obey(&out, ctx.zoom_factor());
+        }
+    }
+
+    /// Where the document's window is.
+    fn window(&self) -> egui::Rect {
+        self.document.expect("the document has an OS window").1
+    }
+}
+
+/// UI Scaling changes the size of a point. A document's OS window keeps its place and size on the desktop, and still
+/// goes where the user drags it.
+#[test]
+fn a_document_window_keeps_its_place_on_the_desktop_when_ui_scaling_changes() {
+    let main = egui::Rect::from_min_size(pos2(60.0, 40.0), vec2(1200.0, 800.0));
+    let desktop = Desktop::new(main);
+    let ctx = crate::testing::ui_context();
+    ctx.set_embed_viewports(false);
+    let mut app = app_with(1);
+    if !WindowHost::of(&ctx).viewports_available() {
+        // Wayland: the windows are inside the main window.
+        return;
+    }
+    let same = |a: egui::Rect, b: egui::Rect| (a.min - b.min).length() < 0.1 && (a.max - b.max).length() < 0.1;
+    // Where the app has the window, in the OS's points.
+    let known = |app: &VectorcraftApp| (app.ui.floating[0].place * ctx.zoom_factor()).translate(main.min.to_vec2());
+    app.run("window.arrange.floatInWindow", json!({})).unwrap();
+    Desktop::settle(&desktop, &mut app, &ctx);
+    let mut at = desktop.borrow().window();
+    assert!(same(known(&app), at), "{:?} is at {at:?}", known(&app));
+    for scaling in [1.5, 0.75, 1.0, 2.0] {
+        app.session.prefs.ui_scaling = f64::from(scaling);
+        Desktop::settle(&desktop, &mut app, &ctx);
+        assert_eq!(ctx.zoom_factor(), scaling);
+        let now = desktop.borrow().window();
+        assert!(same(now, at), "UI Scaling {scaling} moved the window from {at:?} to {now:?}");
+        assert!(same(known(&app), at), "UI Scaling {scaling}: the app has it at {:?}, not {at:?}", known(&app));
+        // The user drags it.
+        at = at.translate(vec2(30.0, 20.0));
+        if let Some((_, window)) = &mut desktop.borrow_mut().document {
+            *window = at;
+        }
+        Desktop::settle(&desktop, &mut app, &ctx);
+        let now = desktop.borrow().window();
+        assert!(same(now, at) && same(known(&app), at), "UI Scaling {scaling}: dragged to {at:?}, it is at {now:?}");
+    }
+}
+
+/// A minimized main window reports no place. The document windows, which are placed from it, count from its last one.
+#[test]
+fn a_main_window_without_a_place_leaves_the_document_windows_where_they_are() {
+    let ctx = crate::testing::ui_context();
+    ctx.set_embed_viewports(false);
+    let mut app = app_with(1);
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+    let at = vec2(0.0, 39.0);
+    let mut origin = |inner_rect: Option<egui::Rect>| {
+        let root = egui::ViewportInfo { inner_rect, ..main_window(screen) };
+        let raw =
+            egui::RawInput { screen_rect: Some(screen), viewports: std::iter::once((egui::ViewportId::ROOT, root)).collect(), ..Default::default() };
+        let mut found = egui::Vec2::ZERO;
+        let mut out = ctx.run_ui(raw, |ui| found = last_desktop_origin(&mut app, ui.ctx()));
+        out.textures_delta.clear();
+        (found, WindowHost::of(&ctx).viewports_available())
+    };
+    let (shown, os_windows) = origin(Some(screen.translate(at)));
+    if !os_windows {
+        // Wayland: the windows are inside the main window.
+        return;
+    }
+    assert_eq!(shown, at);
+    assert_eq!(origin(None).0, at, "minimized");
 }
 
 /// Where the last frame drew the title of `title`'s tab in the tab strip.

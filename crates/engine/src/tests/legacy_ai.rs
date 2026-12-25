@@ -139,25 +139,48 @@ fn version_14_is_a_pdf_with_the_older_editing_copy() {
     assert!(!is_14(&base64(&r)));
 }
 
-/// Version 14 is the form of the editing copy: options that leave the copy out are refused, and so
-/// are templates and versions that aren't written.
+/// `aiVersion: "15"` and `16` write the editing copy in the form of that version, which holds the
+/// artboards' names; a save that names no version writes the last one again.
 #[test]
-fn version_14_needs_the_editing_copy() {
+fn versions_15_and_16_keep_the_artboard_names() {
+    let dir = Folder::new("ai15");
+    let mut s = three_boards();
+    let version_of = |bytes: &[u8]| {
+        let (copy, program) = editing_copy(bytes);
+        let names: Vec<&str> = copy.artboards.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["A", "B", "C"]);
+        program.lines().find_map(|l| l.strip_prefix("%%AI8_CreatorVersion: ")).unwrap().to_string()
+    };
+    let path = dir.file("Poster.ai");
+    let r = s.execute("file.saveAs", &json!({"path": path, "format": "ai", "aiVersion": "15"})).unwrap();
+    assert!(!warnings(&r).iter().any(|w| w.contains("artboard names")), "{r}");
+    assert_eq!(version_of(&std::fs::read(&path).unwrap()), "15.0.0");
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 50, "width": 30, "height": 30})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+    assert_eq!(version_of(&std::fs::read(&path).unwrap()), "15.0.0");
+    let r = s.execute("file.saveCopy", &json!({"format": "ai", "aiVersion": 16})).unwrap();
+    assert_eq!(version_of(&base64(&r)), "16.0.0");
+}
+
+/// An older version is the form of the editing copy: options that leave the copy out are refused,
+/// and so are templates and versions that aren't written. The errors name the version asked for.
+#[test]
+fn older_versions_need_the_editing_copy() {
     let mut s = three_boards();
     for (p, why) in [
-        (json!({"editingData": false}), "editingData can't be false"),
-        (json!({"useArtboards": false}), "needs the artboards"),
-        (json!({"range": "2"}), "needs every artboard"),
+        (json!({"aiVersion": "14", "editingData": false}), "aiVersion 14 is the form of the editing data: editingData can't be false"),
+        (json!({"aiVersion": "15", "useArtboards": false}), "aiVersion 15 needs the artboards"),
+        (json!({"aiVersion": "16", "range": "2"}), "aiVersion 16 needs every artboard"),
     ] {
-        let mut params = json!({"format": "ai", "aiVersion": "14"});
+        let mut params = json!({"format": "ai"});
         params.as_object_mut().unwrap().extend(p.as_object().unwrap().clone());
         let e = s.execute("document.export", &params).unwrap_err().to_string();
         assert!(e.contains(why), "{params}: {e}");
     }
-    let e = s.execute("file.saveAsTemplate", &json!({"format": "ait", "aiVersion": "14"})).unwrap_err().to_string();
-    assert!(e.contains("aiVersion 14 writes .ai files"), "{e}");
+    let e = s.execute("file.saveAsTemplate", &json!({"format": "ait", "aiVersion": "15"})).unwrap_err().to_string();
+    assert!(e.contains("aiVersion 15 writes .ai files"), "{e}");
     let e = s.execute("file.saveCopy", &json!({"format": "ai", "aiVersion": "13"})).unwrap_err().to_string();
-    assert!(e.contains("\"14\"") && e.contains("\"7\""), "{e}");
+    assert!(e.contains("\"16\", \"15\" or \"14\"") && e.contains("\"7\""), "{e}");
 }
 
 /// Artboards that version 14 can't hold are refused with the save's options, before its job starts.
@@ -1349,6 +1372,22 @@ fn flattening_that_keeps_colorize_leaves_colorized_pattern_tile_images_alone() {
     assert!(crate::cmd::flatten::flatten_document(d, &crate::cmd::FlattenOptions::default()).unwrap().is_some());
     let o = crate::cmd::FlattenOptions { keeps_colorize: true, ..Default::default() };
     assert!(crate::cmd::flatten::flatten_document(d, &o).unwrap().is_none(), "the pattern isn't expanded for a colorize paint alone");
+}
+
+/// A colorized grayscale tile image that fades out stays in its pattern too: EPS writes it in its
+/// ink. Without the color it is expanded.
+#[test]
+fn flattening_over_white_leaves_fading_colorized_pattern_tile_images_alone() {
+    let layout = craft_image_codecs::ChannelLayout::GrayA;
+    let half = craft_image_codecs::Image::from_raw(32, 32, layout, craft_image_codecs::SampleType::U8, [0, 128].repeat(32 * 32)).unwrap();
+    let half = craft_image_codecs::encode(&half, craft_image_codecs::Format::Png, &Default::default()).unwrap();
+    for (mut s, expands) in [(colorized_pattern_over_blue(), false), (pattern_over_blue(&half, 1.0), true)] {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.images.values_mut().for_each(|b| *b = vectorcraft_doc::ImageBlob::png(half.clone()));
+        let over_white = Some(crate::cmd::flatten::OverWhite::of(d, true).unwrap());
+        let o = crate::cmd::FlattenOptions { keeps_colorize: true, over_white, ..Default::default() };
+        assert_eq!(crate::cmd::flatten::has_transparent_tile_images(d, &o), expands);
+    }
 }
 
 /// EPS export expands pattern tile images once: flattening the expanded
