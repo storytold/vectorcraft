@@ -290,7 +290,8 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
                 let clipping_path = usize::from(n.clips());
                 for c in children.iter().take(clipping_path) {
                     let framed = c.with_placed_frames(Some(&crate::clip::glyph_runs));
-                    leaves(doc, framed.as_ref().unwrap_or(c), hook.is_some().then_some(&region as OutlineHook), nodes, out);
+                    let hook = hook.is_some().then_some(&region as OutlineHook);
+                    in_region(true, || leaves(doc, framed.as_ref().unwrap_or(c), hook, nodes, out));
                 }
                 // The original shapes of a Shaper group are not drawn, so they take no part.
                 for c in children.iter().skip(usize::from(n.clips() || n.extras().shaper.is_some())) {
@@ -407,16 +408,18 @@ fn instance_as_drawn(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes:
 /// groups and layers of `n` by the art they draw ([`instance_as_drawn`]): those whose effects run
 /// after the ones of the group or instance around them. Each is drawn inside the art of the symbols
 /// that it names ([`vectorcraft_doc::NodeExtras::inside_symbols`]), and one without art draws nothing.
-/// A group or layer with geometry effects that holds one is reshaped by them first.
+/// A group or layer with geometry effects that holds one is reshaped by them first. Those in a
+/// clipping path stay: they add nothing to the region, which their art would widen.
 fn draw_left_instances(doc: Option<&Document>, n: &mut Node, hook: OutlineHook, nodes: &SymbolNodes) {
     fn holds_left(n: &Node) -> bool {
-        let mut members = n.children().into_iter().flatten().filter(|c| c.visible);
+        let mut members = n.children().into_iter().flatten().skip(usize::from(n.clips())).filter(|c| c.visible);
         is_container(n) && members.any(|c| crate::reshape::has_instance_geometry(c) || holds_left(c))
     }
     if !is_container(n) {
         return;
     }
-    for c in n.children_mut().into_iter().flatten().filter(|c| c.visible) {
+    let clipping_path = usize::from(n.clips());
+    for c in n.children_mut().into_iter().flatten().skip(clipping_path).filter(|c| c.visible) {
         if is_container(c)
             && !c.is_compound_shape()
             && !crate::reshape::geometry_effects(c).is_empty()
@@ -741,8 +744,8 @@ pub(crate) fn transparency_onto_members(n: &mut Node) {
 /// the art are given as their art by `hook` (without one, type is outlined and symbol instances stay
 /// as they are); [`outline_object`](crate::outline_object) gives a symbol instance its symbol's art. The art
 /// keeps the effects of `n` other than its geometry effects and, for a symbol instance, its visible
-/// Pathfinder effects ([`vectorcraft_doc::Effect::goes_on_art`]). The groups inside it pass their
-/// opacity and blend mode to the objects they hold. `None` when `n` is none of these, for images,
+/// Pathfinder effects ([`vectorcraft_doc::symbol_overrides::art_effects`]). The groups inside it pass
+/// their opacity and blend mode to the objects they hold. `None` when `n` is none of these, for images,
 /// for symbol instances without geometry effects, and for one without art from `hook`. A
 /// live-effect plug-in that paints its pieces makes a path, and each path of a group's or symbol's
 /// art, a group of its pieces, whose swatches and patterns must be in `doc` (without one, pieces
@@ -2186,7 +2189,8 @@ pub fn pinned_container_appearance(doc: &Document, n: &Node) -> Option<Appearanc
 /// a limit leaves with an effect this applies ([`is_undrawn`]) in an inline graphic makes that graphic
 /// incomplete ([`crate::reshape::note_inline_art_left`]). An image or symbol instance that stays by
 /// rule, without `doc` or for a mask or the effects of an instance around it ([`DrawnPlaced::stays`],
-/// [`drawn_instance`]), does not: its effects run after those of `n`. A limit on the work
+/// [`drawn_instance`]), does not: its effects run after those of `n`. Nor does an instance in a
+/// clipping path, which adds nothing to the region ([`in_region`]). A limit on the work
 /// ([`vectorcraft_doc::live::counts_work`]) also takes the objects that each replacement adds, those in
 /// a mask included, and making it did not reserve.
 pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
@@ -2233,7 +2237,7 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
         }
         let image = matches!(c.kind, NodeKind::Image(_)) && crate::reshape::has_own_effects_art(c);
         let instance = matches!(c.kind, NodeKind::SymbolInstance { .. }) && crate::reshape::has_own_effects_art(c);
-        if (image || instance) && (doc.is_none() || DrawnPlaced::stays(c)) {
+        if (image || instance) && (doc.is_none() || instance && instances_stay() || DrawnPlaced::stays(c)) {
             continue;
         }
         if instance {
@@ -2467,7 +2471,7 @@ fn drawn_mask(doc: Option<&Document>, mask: &vectorcraft_doc::OpacityMask) -> Op
     let shown = if mask.disabled { mask.art.clone() } else { mask.drawn_art() };
     let outlined = crate::reshape::outlined_mask_art(doc, &shown, None);
     let mut holder = Node::group(outlined.id, vec![Arc::new(outlined)]);
-    crate::bake::with_clipping_path(false, || members_as_drawn(doc, &mut holder));
+    as_painted(|| members_as_drawn(doc, &mut holder));
     if DrawnFrame::spent() && holds_undrawn(&holder) {
         return None;
     }
@@ -2536,6 +2540,30 @@ thread_local! {
     /// The names of the symbols whose art is being made, outermost first ([`in_symbols`]). An instance
     /// of one of them shows the symbol inside itself, which no art made of it ends.
     static SHOWN: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(vec![]) };
+
+    /// Whether the art being made is part of a clipping path ([`in_region`]).
+    static IN_REGION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` for art that is part of a clipping path (`region`) or not. [`members_as_drawn`] leaves the
+/// symbol instances in a clipping path as they are, because they add nothing to its region.
+pub(crate) fn in_region<T>(region: bool, f: impl FnOnce() -> T) -> T {
+    let around = IN_REGION.replace(region);
+    let out = f();
+    IN_REGION.set(around);
+    out
+}
+
+/// Run `f` for painted art, such as that of an opacity mask, also inside a clipping path that an export
+/// bakes ([`crate::bake::with_clipping_path`]) or that other art is made for ([`in_region`]).
+pub(crate) fn as_painted<T>(f: impl FnOnce() -> T) -> T {
+    in_region(false, || crate::bake::with_clipping_path(false, f))
+}
+
+/// Is the art being made part of a clipping path, here ([`in_region`]) or in an export
+/// ([`crate::bake::baking_clipping_path`])?
+fn instances_stay() -> bool {
+    IN_REGION.get() || crate::bake::baking_clipping_path()
 }
 
 /// Run `f`, which calls [`members_as_drawn`], with the art counted in `nodes` so far counted toward the

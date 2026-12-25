@@ -2384,6 +2384,31 @@ fn an_envelope_in_a_clipping_path_bends_the_instances_in_a_linked_mask() {
     assert_eq!(instances, 0, "the mask holds the instance's art");
 }
 
+/// The instance with an effect of its own in an envelope that has an effect too stays as it is in a
+/// clipping path.
+#[test]
+fn an_envelope_with_an_effect_in_a_clipping_path_keeps_an_instance_with_its_own() {
+    let square = Node::path(NodeId(700), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let mut envelope = Node::new(
+        NodeId(703),
+        NodeKind::Envelope {
+            content: vec![Arc::new(square), Arc::new(offset_instance(701, "Plain"))],
+            kind: Box::new(vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+            options: Default::default(),
+            fidelity: 50.0,
+            editing: false,
+        },
+    );
+    envelope.appearance.effects.push(fx("distort.transform", json!({"moveH": 100.0})));
+    let mut d = Document::new(400.0, 400.0);
+    add_symbol(&mut d, "Plain", Node::path(NodeId(801), shapes::rectangle(Rect::new(2.0, 2.0, 8.0, 8.0)), Appearance::default_art()));
+    let art = with_clipping_path(true, || crate::reshape::reshape(Some(&d), &envelope, None)).expect("the envelope's art");
+    let mut instances = 0;
+    art.walk(&mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+    assert_eq!(instances, 1, "the clipping path keeps the instance");
+}
+
 /// An instance baked inside another instance's art counts the art it bakes to, the copies its
 /// symbol's effects make included: art that fits exactly takes the last of the budget, and art
 /// whose symbol fits but whose baked art does not leaves the instance as it is and still counts.

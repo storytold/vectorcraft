@@ -2396,15 +2396,14 @@ pub const SYMBOL_ART_MAX_NODES: u64 = 4 * crate::group::PATHFINDER_MAX_SEGMENTS 
 #[derive(Debug, Default)]
 pub(crate) struct SymbolNodes {
     count: Cell<u64>,
+    /// Is the art that is evaluated now part of a clipping path ([`Self::in_region`])?
+    region: Cell<bool>,
     /// The outline hook of the art gives a symbol instance with the geometry effects of its own
     /// applied ([`Self::with_drawn_instances`]). Without it, evaluation leaves those effects to the
     /// caller ([`InstanceEffects`]).
     drawn_instances: bool,
     /// Is the art that the hook gives now for an envelope to map ([`Self::in_envelope`])?
     in_envelope: Cell<bool>,
-    /// Is the art being expanded part of a clipping path, where symbol instances stay
-    /// ([`Self::in_region`])?
-    region: Cell<bool>,
 }
 
 /// What [`resolved`] does with the geometry effects of the visible symbol instances
@@ -2449,7 +2448,7 @@ impl SymbolNodes {
     /// other masks are.
     fn in_region<T>(&self, region: bool, f: impl FnOnce() -> T) -> T {
         let around = self.region.replace(region);
-        let out = f();
+        let out = crate::group::in_region(region, f);
         self.region.set(around);
         out
     }
@@ -2513,9 +2512,9 @@ impl SymbolNodes {
 /// them ([`SymbolNodes::with_drawn_instances`]). When `n` is a live object, and inside an envelope,
 /// its art carries them, for the caller to apply as those of the other objects in it. Type in the
 /// clipping path of a clip group that an envelope maps is outlined without its frame and inline
-/// graphics, laid out with the room they take, so the group clips to its letters. What clipping
-/// type paints becomes art beside that region ([`separate_clipping_text_paint`]). The symbols of
-/// the art come from `doc`, and the swatches and patterns of painted pieces from `paint_doc`.
+/// graphics, laid out with the room they take, so the group clips to its letters. What clipping type
+/// paints becomes art beside that region ([`separate_clipping_text_paint`]). The symbols of the art
+/// come from `doc`, and the swatches and patterns of painted pieces from `paint_doc`.
 pub(crate) fn evaluated_with(doc: Option<&Document>, paint_doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &SymbolNodes) -> Node {
     resolved(doc, paint_doc, n, outline, nodes, &[], None)
 }
@@ -2784,7 +2783,7 @@ fn art_of(
         return None;
     }
     let past_depth = INSTANCES_PAST_DEPTH.get();
-    let art = outline(n).filter(|art| nodes.charge_with_masks(art))?;
+    let art = nodes.in_region(false, || outline(n)).filter(|art| nodes.charge_with_masks(art))?;
     let mut inside = shown.to_vec();
     inside.push(symbol.clone());
     if INSTANCES_PAST_DEPTH.get() != past_depth {
@@ -2864,7 +2863,7 @@ fn instances_as_art(
                     crate::group::transparency_onto_members(&mut art);
                 }
                 if matches!(effects, InstanceEffects::Carry) && !geometry_effects(c).is_empty() {
-                    art.appearance.effects = c.appearance.effects_on_art();
+                    art.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(c);
                 }
                 *c = Arc::new(art);
             }
@@ -4407,9 +4406,9 @@ fn project_placed_mask(art: &mut Node, h: &craft_geom::Homography, reserve: Opti
 /// object with effects of its own ([`live_member_art`]) itself.
 /// With `reserve`, live art is charged while it is evaluated, also that of live objects with
 /// effects, and outlined type and what effects add when they are made.
-/// The mask is painted art, also that of an object in a clipping path an export bakes.
+/// The mask is painted art, also that of an object in a clipping path.
 pub(crate) fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<ReserveArtwork<'_>>) -> Node {
-    crate::bake::with_clipping_path(false, || outlined_painted_art(doc, art, reserve))
+    crate::group::as_painted(|| outlined_painted_art(doc, art, reserve))
 }
 
 fn outlined_painted_art(doc: Option<&Document>, art: &Node, reserve: Option<ReserveArtwork<'_>>) -> Node {
