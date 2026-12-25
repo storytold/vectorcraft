@@ -731,6 +731,24 @@ fn lines_filled_with_a_tiling_pattern_stay_lines() {
     assert_eq!(t.iter().filter(|t| matches!(t.first_style().fill, Paint::Pattern { .. })).count(), 2);
 }
 
+/// See-through letters filled and stroked with a tiling pattern, whose cell is read for each fill and
+/// each stroke: the strokes are a line over the fills that takes no letter filled after them.
+#[test]
+fn see_through_strokes_over_letters_filled_with_a_tiling_pattern_are_a_line_of_their_own() {
+    let p = first_extra(1);
+    let cell = crate::tests_import_fidelity::stream(
+        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>",
+        "1 0 0 rg 0 0 5 5 re f",
+    );
+    let content = "/G0 gs 0.5 w BT /Pattern cs /P0 scn /Pattern CS /P0 SCN /F1 10 Tf 20 60 Td 2 Tr (HH) Tj 0 Tr (H) Tj ET";
+    let resources = format!("/ExtGState << /G0 << /ca 0.5 /CA 0.5 >> >> /Pattern << /P0 {p} 0 R >> {SOURCE_SANS_H}");
+    let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, content) };
+    let t = texts(&import(&vectorcraft_testkit::pdf::pdf_with(&[page], &[&cell], None)).unwrap());
+    let drawn: Vec<_> = t.iter().flat_map(|t| &t.runs).map(|r| (r.text.as_str(), !r.style.fill.is_none(), !r.style.stroke.is_none())).collect();
+    assert_eq!(drawn, [("HH", true, false), ("HH", false, true), ("H", true, false)]);
+    assert_eq!(plain(&t), ["HH", "HH", "H"]);
+}
+
 /// The cell read for the second letter of a line leaves the object that the line itself needs.
 #[test]
 fn a_pattern_cell_leaves_the_open_line_its_object() {

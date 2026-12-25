@@ -446,6 +446,7 @@ pub(super) struct OpenType {
     parked: Vec<(TextLine, Vec<GlyphRun>)>,
     held: Vec<HeldStroke>,
     lost: Option<crate::import_text::LostFills>,
+    fill_pass: crate::import_text::FillPass,
     /// The glyphs of a span that wait for its end.
     waiting: Vec<SpanGlyph>,
     /// How many of the import's objects are set aside for all of it.
@@ -467,6 +468,7 @@ impl Builder<'_> {
             parked: std::mem::take(&mut self.parked),
             held: std::mem::take(&mut self.held),
             lost: self.lost.take(),
+            fill_pass: std::mem::take(&mut self.fill_pass),
         }
     }
 
@@ -485,7 +487,8 @@ impl Builder<'_> {
     pub(super) fn give_back_type(&mut self, t: OpenType) {
         self.objects_left += t.objects;
         self.actual.give_back_waiting(t.waiting);
-        (self.glyphs, self.text, self.text_glyphs, self.parked, self.held, self.lost) = (t.glyphs, t.text, t.text_glyphs, t.parked, t.held, t.lost);
+        (self.glyphs, self.text, self.text_glyphs, self.parked, self.held, self.lost, self.fill_pass) =
+            (t.glyphs, t.text, t.text_glyphs, t.parked, t.held, t.lost, t.fill_pass);
     }
 }
 
