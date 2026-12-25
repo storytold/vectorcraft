@@ -797,8 +797,19 @@ impl Brush {
     }
 
     /// Keep every value of the definition within its range (definitions come from files and
-    /// commands, so they are untrusted): numbers are clamped, non-numbers take the default.
+    /// commands, so they are untrusted): the brush's own numbers are clamped, non-numbers take the
+    /// default, and the values of the type and graphs in its art are kept as a document keeps those
+    /// of its other art ([`Node::keep_values_in_range`]).
     pub fn sanitize(&mut self) {
+        self.keep_settings_in_range();
+        for art in self.art_mut() {
+            art.keep_values_in_range();
+        }
+    }
+
+    /// [`Self::sanitize`] without the art, which stays shared with the brush this one was cloned
+    /// from.
+    fn keep_settings_in_range(&mut self) {
         match &mut self.kind {
             BrushKind::Calligraphic(c) => {
                 let d = Calligraphic::default();
@@ -1020,10 +1031,10 @@ pub fn keep_items(new: &serde_json::Value, current: &serde_json::Value) -> serde
 impl Brush {
     /// The brush as a stroke whose own settings are `options` draws it: each field of
     /// [`BrushKind::stroke_option_keys`] in `options` replaces the brush's value (a `colorization`
-    /// object changes only the fields it gives), and the values are kept within their ranges
-    /// ([`Brush::sanitize`]). A `null` item of an array keeps the brush's item there
-    /// ([`keep_items`]). Fields the type does not take are passed over. An error when a value is of
-    /// the wrong kind.
+    /// object changes only the fields it gives), and the settings are kept within their ranges, as
+    /// [`Brush::sanitize`] keeps them; the art stays as it is. A `null` item of an array keeps the
+    /// brush's item there ([`keep_items`]). Fields the type does not take are passed over. An error
+    /// when a value is of the wrong kind.
     pub fn with_stroke_options(&self, options: &serde_json::Map<String, serde_json::Value>) -> Result<Brush, String> {
         let keys = self.kind.stroke_option_keys();
         let mut values = self.kind.option_values();
@@ -1062,7 +1073,7 @@ impl Brush {
             // A null item keeps the mode the brush with the other settings has: modes it leaves to
             // its values follow the stroke's values, as they are kept within their ranges. Modes
             // equal to those are left as the brush has them, so they keep following the values.
-            b.sanitize();
+            b.keep_settings_in_range();
             let current = match &b.kind {
                 BrushKind::Calligraphic(c) => serde_json::to_value(c.modes()).unwrap_or_default(),
                 BrushKind::Scatter(s) => serde_json::to_value(s.modes()).unwrap_or_default(),
@@ -1077,7 +1088,7 @@ impl Brush {
                 b.kind.set_option_values(values).map_err(|e| e.to_string())?;
             }
         }
-        b.sanitize();
+        b.keep_settings_in_range();
         Ok(b)
     }
 
