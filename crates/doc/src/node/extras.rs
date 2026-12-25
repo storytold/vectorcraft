@@ -3,7 +3,7 @@ use super::kind::NodeKind;
 use super::live_shape::LiveShape;
 use super::opacity::OpacityMask;
 use super::{Node, NodeId, PathData};
-use craft_geom::{Affine, Point};
+use craft_geom::{Affine, Point, Rect};
 
 /// The clipping child and separated paint excluded from its parent's geometry effects.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -64,6 +64,11 @@ pub struct NodeExtras {
     /// copies of the art of the object's opacity mask copy it whole, read before the first effect.
     /// Copies keep it. Documents do not save it.
     pub mask_copied_whole: Option<bool>,
+    /// While an effect runs on the art of a group: this group is what one path draws with its own
+    /// geometry effects. A Transform effect treats it as that path: it copies one with a linked
+    /// opacity mask whole, mask included, and without copies it scales its raster effects and moves
+    /// its SVG filters. Copies keep it. Documents do not save it.
+    pub drawn_object: bool,
     /// The shared Global Edit grid token and this mesh's current linear frame.
     /// Undo snapshots keep them until the grid changes or loses its affine frame. Files omit them.
     pub mesh_grid: Option<(u64, Affine)>,
@@ -103,8 +108,10 @@ pub struct NodeExtras {
     /// outlines that effects make of the live type draw filled. The renderer sets it on the copy
     /// it draws; documents do not save it.
     pub converted_type: bool,
-    /// A filled text stroke on the temporary print copy. Inherited symbol effects still use
-    /// the stroke row after an Envelope maps this path. Documents do not save this flag.
+    /// A filled path that was a stroke, in temporary art: a text stroke on the print copy, or a
+    /// stroke that an Envelope with Distort Appearance outlines in a symbol's art. Inherited symbol
+    /// effects still use the stroke row after an Envelope maps this path. Documents do not save
+    /// this flag.
     pub outlined_text_stroke: bool,
     /// An image drawn without smoothing: each pixel of the picture takes the color of the image
     /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off).
@@ -245,6 +252,16 @@ pub struct NodeExtras {
     /// art expanded with [`crate::live::Hooks::mark_repeater_copies`] has the mark; documents do not
     /// save it.
     pub repeater_copies: bool,
+    /// The box that a path stands for where the box that 9-slice guides cut is measured, when it is
+    /// not the box of the path: the guide path that [`crate::Document::without_template_sublayers`]
+    /// leaves in a template layer has it for the art that is hidden in the symbols the layer showed.
+    /// Documents do not save it.
+    pub slicing_box: Option<Rect>,
+    /// The box that a path stands for where a repeat measures its source to lay out its copies, when
+    /// it is not the box of the path. A repeat measures a symbol instance as a square, not by its art
+    /// ([`Node::geometric_bounds`]), so the guide path that stands for a template layer has the box
+    /// with those squares here. Documents do not save it.
+    pub layout_box: Option<Rect>,
 }
 
 /// No extras: what [`Node::extras`] gives for a node without any.
@@ -254,6 +271,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     baked_stroke_lobes: false,
     design_mask_link: None,
     mask_copied_whole: None,
+    drawn_object: false,
     mesh_grid: None,
     expanded_mesh_session: None,
     mask: None,
@@ -311,6 +329,8 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     generated: None,
     clipping: false,
     repeater_copies: false,
+    slicing_box: None,
+    layout_box: None,
 };
 
 /// A node's [`NodeExtras`], if it has any ([`Node::extras`]). Extras that are all unset equal

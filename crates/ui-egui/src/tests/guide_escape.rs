@@ -257,6 +257,7 @@ fn escape_clears_existing_guide_shift_press() {
 }
 
 #[test]
+// test-lint: allow no-assertion GuideDrag::finish_commit asserts the guides, the undo step and the tool
 fn existing_guide_release_without_escape_control() {
     for tool in SELECTION_TOOLS {
         for vertical in [false, true] {

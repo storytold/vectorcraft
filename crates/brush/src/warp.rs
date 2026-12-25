@@ -531,7 +531,7 @@ impl AlongMap {
         (0..3).find_map(|i| {
             let ((x0, x1), (s0, s1)) = ((self.xs[i], self.xs[i + 1]), (self.ss[i], self.ss[i + 1]));
             let spans = x1 - x0 > 1e-12 && (s1 - s0).abs() > 1e-12 && s0.min(s1) <= s && s <= s0.max(s1);
-            spans.then(|| x0 + (s - s0) / (s1 - s0) * (x1 - x0))
+            spans.then_some(x0 + (s - s0) / (s1 - s0) * (x1 - x0))
         })
     }
 }
@@ -682,7 +682,7 @@ impl WidthVariation<'_> {
 
 /// Sample authored knots explicitly, including both limits of steps and the closed profile seam, on
 /// a subpath `l` long.
-fn profile_marks(stroke: &StrokeLayer, (l, closed): (f64, bool), profile: &WidthProfile) -> Vec<f64> {
+pub(crate) fn profile_marks(stroke: &StrokeLayer, (l, closed): (f64, bool), profile: &WidthProfile) -> Vec<f64> {
     let mut marks = Vec::new();
     let mut add = |p: f64| {
         let s = p * l;
@@ -711,12 +711,13 @@ fn profile_marks(stroke: &StrokeLayer, (l, closed): (f64, bool), profile: &Width
     marks
 }
 
-fn active_profile(stroke: &StrokeLayer) -> Option<&WidthProfile> {
+/// The width profile the stroke's brush takes its size from.
+pub(crate) fn active_profile(stroke: &StrokeLayer) -> Option<&WidthProfile> {
     stroke.profile.as_ref().filter(|_| stroke.brush_uses_width_profile)
 }
 
 /// The width factors of `profile` at the share `fraction` of a subpath's length.
-fn profile_sides(stroke: &StrokeLayer, closed: bool, profile: &WidthProfile, fraction: f64) -> (f64, f64) {
+pub(crate) fn profile_sides(stroke: &StrokeLayer, closed: bool, profile: &WidthProfile, fraction: f64) -> (f64, f64) {
     let at = if closed { fraction.rem_euclid(1.0) } else { fraction.clamp(0.0, 1.0) };
     if closed && (at - stroke.profile_start_norm()).abs() <= 1e-12 {
         let (before, after) = profile.seam_limits();
@@ -1060,6 +1061,7 @@ fn outline_profile_art(
                 visible: st.visible,
                 effects: vec![],
                 overprint: st.overprint,
+                open: Default::default(),
             };
             Node::path(NodeId(0), region, Appearance { items: vec![AppearanceItem::Fill(fill)], ..Appearance::default() })
         } else {

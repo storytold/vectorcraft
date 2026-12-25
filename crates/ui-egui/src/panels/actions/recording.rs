@@ -5,7 +5,7 @@ use craft::automation::ui::actions::ActionSelection;
 use serde_json::{Value, json};
 
 use super::model::{self, recorded_steps_fit, recording_room, steps_that_fit};
-use super::playback::close_stop_message;
+use super::playback::{close_step_dialog, close_stop_message};
 use crate::VectorcraftApp;
 
 /// The command that begins a plain recording ([`record`]).
@@ -96,15 +96,18 @@ fn record_into(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
 /// `ui.action.stop {}`: ends the recording in progress and keeps its steps, in the action New
 /// Action or [`record`] made for it, or the action [`record`] named, at the place it named, as the
 /// bottom bar's Stop Playing/Recording does. It also ends a playback at Step by Step or Pause For, or one that
-/// waits at a stop, whose message box closes: the steps already played stay, and the rest do not
-/// run. With nothing recording or playing it changes nothing. Recorded steps past the limits of an
-/// action set file are left out ([`stop_recording`]). → {stopped}
+/// waits at a stop or a step's dialog, whose message box or dialog closes: the steps already played
+/// stay, and the rest do not run. With nothing recording or playing it changes nothing. Recorded
+/// steps past the limits of an action set file are left out ([`stop_recording`]). → {stopped}
 pub fn stop(app: &mut VectorcraftApp, _: &Value) -> Result<Value, String> {
-    let playing = app.ui.action_playing.take().is_some();
+    let playing = app.ui.action_playing.take();
+    if let Some(playing) = &playing {
+        close_step_dialog(app, playing);
+    }
     close_stop_message(app);
     let recording = app.ui.recording.is_some();
     stop_recording(app);
-    Ok(json!({ "stopped": recording || playing }))
+    Ok(json!({ "stopped": recording || playing.is_some() }))
 }
 
 /// The journal entry the recording in progress records from.
@@ -316,7 +319,7 @@ impl WrittenStep {
     /// journaled, and while an action records the status bar says why. The recording's limits are
     /// checked as for a dialog's commit ([`after_journaled_edit`]).
     pub(crate) fn journal(self, app: &mut VectorcraftApp) {
-        if recording_id(app) != self.recording {
+        if recording_id(app) != self.recording || app.background.unrecorded {
             return;
         }
         let changed = self.made_at.is_some_and(|snapshot| snapshot.changed(app));

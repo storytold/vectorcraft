@@ -467,7 +467,9 @@ fn check_member_keys(id: &str, params: &Value) -> Result<()> {
 /// the effect reads ([`check_effect_types`]), a `color` the effect can draw ([`check_effect_color`])
 /// a Levels or Curves `channel` the effect has ([`check_effect_channel`]) and a Drop Shadow's or
 /// glow's `mode` that names a blend mode ([`check_effect_blend`]). A stored `_textureBasis`
-/// for Angled Strokes or Texturizer must have four finite coefficients and a finite inverse.
+/// for Angled Strokes or Texturizer must have four finite coefficients and a finite inverse, a
+/// stored `_scaled` for Mosaic Tiles or Patchwork must hold only their sizes, as numbers, and a
+/// stored `_rasterEffects` for Transform must be a list of raster and Transform effects.
 /// Except for Halftone's `minDot`, `spread` and `seed`, numbers out of range pass: the effect clamps
 /// them when it draws. An installed effect plug-in's parameters are checked against its manifest,
 /// and an unknown effect is the command's to report.
@@ -493,6 +495,15 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
         && vectorcraft_render::effects::pixel::valid_texture_basis(basis).is_none()
     {
         return Err(bad(id, "`_textureBasis` must be four finite coefficients [a, b, c, d] with a finite inverse"));
+    }
+    if given.get("_scaled").is_some_and(|v| vectorcraft_render::effects::pixel::valid_scaled(effect, v) == Some(false)) {
+        return Err(bad(id, "`_scaled` must be an object of the effect's sizes as numbers"));
+    }
+    if effect == "distort.transform"
+        && let Some(stored) = given.get("_rasterEffects")
+        && !vectorcraft_render::effects::valid_stored_raster_effects(stored)
+    {
+        return Err(bad(id, "`_rasterEffects` must be a list of raster effects and Transform effects {id, params, visible}"));
     }
     check_effect_blend(id, effect, params)?;
     check_effect_types(id, effect, params)?;
@@ -642,8 +653,8 @@ fn check_effect_types(id: &str, effect: &str, params: &Value) -> Result<()> {
 /// and a Gaussian Blur's `linear` is true or false. A Pathfinder effect's `precision` is a number and
 /// its `removeRedundantPoints` and `removeUnpainted` are true or false. A Glass, Texturizer or Rough
 /// Pastels `textureImage`, an SVG filter's `name` and `xml`, a Warp's `version`, the `style` of Crop
-/// Marks and an Extrude & Bevel's custom `bevelName` and `bevelProfile` have checks of their own;
-/// they aren't listed.
+/// Marks, Mosaic Tiles' and Patchwork's `_scaled` and an Extrude & Bevel's custom `bevelName` and
+/// `bevelProfile` have checks of their own; they aren't listed.
 pub(crate) fn undefaulted_type(effect: &str, key: &str) -> Option<Value> {
     use vectorcraft_render::effects;
     let number = || Some(Value::from(0.0));
@@ -784,6 +795,7 @@ pub const UNCHECKED: &[&str] = &[
     "edit.colors.adjustBalance",
     "edit.colors.invert",
     "edit.colors.saturate",
+    "edit.colors.toCMY",
     "edit.colors.toCMYK",
     "edit.colors.toGrayscale",
     "edit.colors.toRGB",
@@ -969,9 +981,10 @@ fn screen_option_keys() -> Vec<&'static str> {
     keys
 }
 
-/// A format row of Export for Screens, or the settings of a format, without the keys the export
-/// refuses in it ([`check_screen_rows`]), inside `marks`, `svg` and the other object options too:
-/// a saved row or preset that holds a key that is no longer read loads without it.
+/// A format row of Export for Screens without the keys the export refuses in it
+/// ([`check_screen_rows`]), inside `marks`, `svg` and the other object options too: a saved row
+/// that holds a key that is no longer read loads without it. The settings of a format go through
+/// [`drop_unread_format_settings`].
 pub fn drop_unread_row_options(row: &mut serde_json::Map<String, Value>) {
     fn retain_tree(o: &mut serde_json::Map<String, Value>, schema: &serde_json::Map<String, Value>) {
         o.retain(|k, _| schema.contains_key(k));
@@ -989,6 +1002,14 @@ pub fn drop_unread_row_options(row: &mut serde_json::Map<String, Value>) {
             retain_tree(v, schema);
         }
     }
+}
+
+/// The settings of a format in Export for Screens without the keys the export refuses in them
+/// ([`drop_unread_row_options`]) and without a row's own keys (`ppi`, `scale`, `suffix`…), which
+/// only a row of `formats` sets.
+pub fn drop_unread_format_settings(settings: &mut serde_json::Map<String, Value>) {
+    settings.retain(|k, _| !super::fileio::SCREEN_ROW_KEYS.contains(&k.as_str()));
+    drop_unread_row_options(settings);
 }
 
 /// [`option_trees`] of Export for Screens: its remembered settings mark PDF security whose
