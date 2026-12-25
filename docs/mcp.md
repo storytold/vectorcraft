@@ -4746,8 +4746,8 @@ control character, in the first 8 KiB) or `tooLarge` (over 8 MiB). For a script,
   every function inherits (`call`, `apply`, `bind`, `prototype`, `valueOf`, `constructor` and the other
   `Object.prototype` members)) counts as native code; reading another of its members by name, such as
   `ExternalObject.search` or `ExternalObject['AdobeXMPScript']`, does not.
-- `directives` lists the `#include`, `#includepath`, `#script`, `#strict`, `#target` and `#targetengine` lines,
-  and `targets` splits each `#target` line's application specifier into `app`, `instance`, `version` and
+- `directives` lists the `#engine`, `#include`, `#includepath`, `#script`, `#strict`, `#target` and `#targetengine`
+  lines, and `targets` splits each `#target` line's application specifier into `app`, `instance`, `version` and
   `locale`. A directive is read where it starts a line, written `#name` or `//@name`.
 - `features` lists the platform features the script uses by id (such as `file.write`, `scriptui.dialog`,
   `menuCommand` or `e4x`), each with a count and its lines.
@@ -6498,8 +6498,18 @@ VectorCraft reads them by these rules of its own:
   the line: the engine it names lasts for the application session, and a later script that names it sees the globals
   and functions earlier ones left. A script without the line, and `#targetengine main`, get a new engine for each
   run, as before. The rest are VectorCraft's own rules, described under Script engines below.
-- `#engine` ends the run with an unsupported-directive error, and any other `#name` with an unknown-directive error.
-  A `//@` line with another name is a comment.
+- `#engine name` and `//@engine name` name the engine as `#targetengine` does, with the same place and length rules, and
+  a script has one of the two lines. A `//@engine` line in an included file, or after the script's first code, ends the
+  run as a `//@targetengine` line there does. In a file `$.evalFile` runs, either line makes that call throw a
+  `SyntaxError`, which the script can catch. An earlier scripting reference describes the line on page 321
+  (https://web.archive.org/web/20211230134545/https://www.adobe.com/content/dam/acom/en/devnet/illustrator/pdf/AICS2-JavaScriptGuide.pdf):
+  it names the engine that runs the script, with a name written as a JavaScript identifier. So the name, quoted or
+  not, starts with a letter of any script, `_` or `$`, and holds only the characters an identifier may hold: those,
+  digits and combining marks among them (`#engine library`, `#engine "$lib"`, `#engine größe`). They are written
+  without `\u` escapes, which an identifier in the script's code may have. The `export` and
+  `import` statements that reference describes for sharing names between engines are syntax errors in a script; a
+  later script reads what an engine holds by naming that engine.
+- Any other `#name` ends the run with an unknown-directive error. A `//@` line with another name is a comment.
 - A script run from a file reads its included files and the files `$.evalFile` runs only in that file's folder and
   the folders below it. A path with a `..` name, a path that leads out of the folder through a link or a junction, a
   Windows device name or stream, and a computer on the network are refused, and so is every path for a script given as
@@ -6522,7 +6532,7 @@ VectorCraft's own, and `vc.api.has("dollar")` is true where they are available:
 | `build`, `version` | VectorCraft's version |
 | `buildDate` | `null` |
 | `decimalPoint` | `","` for a locale whose language writes a decimal comma (such as `de`, `fr`, `ru`), otherwise `"."` |
-| `engineName` | the name `#targetengine` gave the engine the script runs in, or `"VectorCraft"` without that line |
+| `engineName` | the name `#targetengine` or `#engine` gave the engine the script runs in, or `"VectorCraft"` without either line |
 | `error` | the last `Error` object the run threw, caught or not, or `null` before one |
 | `flags` | `0`, or `512` while localization is on; only `0` and `512` can be set, and setting `512` turns `$.localize` on |
 | `gc()` | does nothing; the interpreter collects its own garbage |
@@ -6667,13 +6677,17 @@ This example creates up to 1,000 labels in one run. Make more room between large
 
 ### Script engines
 
-A named engine (`#targetengine`) keeps its globals and functions between the runs that name it, until it is dropped
-or the session ends. Engines stay on the thread that made them: a session used on another thread starts there with
+A named engine (`#targetengine` or `#engine`) keeps its globals and functions between the runs that name it, until it
+is dropped or the session ends. Engines stay on the thread that made them: a session used on another thread starts there with
 no engines, and the engines it left are dropped when their own thread next uses engines. These are VectorCraft's own rules:
 
-- The name is either a name of ASCII letters, digits and `_` that does not start with a digit, or a name in single or
-  double quotes of 1 to 64 bytes of UTF-8 without control characters. Names are matched as written: `Session` and
-  `session` are two engines. `main` is the engine of a script without the line, which is new for each run.
+- The name in a `#targetengine` line is either a name of ASCII letters, digits and `_` that does not start with a digit,
+  or a name in single or double quotes of 1 to 64 bytes of UTF-8 without control characters. The name in an `#engine`
+  line has at most 64 bytes too, and with or without quotes it is written as a JavaScript identifier, letters of any
+  script included, but without `\u` escapes: `#engine $lib` names an engine, and `#engine "my lib"` and
+  `#engine \u0061` end the run with an error. Names are matched as
+  written: `Session` and `session` are two engines. `main` is the engine of a script without either line, which is new
+  for each run.
 - Only the script itself has the line, once, before its code and its `#include` lines; blanks, comments and the other
   preprocessor lines may come before it. A second line, a late line, a bad name, or the line in an included file ends
   the run at that line before any of it runs, and makes no engine. In a file `$.evalFile` runs, the line makes that
@@ -7021,9 +7035,9 @@ A palette is a ScriptUI window that stays open beside the documents after the sc
 that the person can use while they work (the window-object help page above). A script builds it like a dialog, with
 the same controls, handlers and limits:
 
-- A palette needs a named engine, which keeps its controls and handlers after the run. In a script without
-  `#targetengine`, or with `#targetengine main`, `new Window("palette")` throws an `Error` that says to add a
-  `#targetengine` line (see [Script engines](#script-engines)).
+- A palette needs a named engine, which keeps its controls and handlers after the run. In a script without a
+  `#targetengine` or `#engine` line, or whose line names `main`, `new Window("palette")` throws an `Error` that says to
+  add a `#targetengine` line (see [Script engines](#script-engines)).
 - `show()` runs `onShow` and returns `undefined` at once. `hide()` hides the palette, and `show()` shows it again.
   While a palette is hidden, `script.palettes` lists its controls as they were when it was hidden; `show()` gives
   the controls as they are then. `close()` runs `onClose` and closes the palette unless `onClose` returns `false`; the close box does the same.
