@@ -515,6 +515,8 @@ impl StackDialog for DxfImportDialog {
         }))
     }
 
+    super::batch::sets_all_or_none!(choices);
+
     /// The layout is kept as typed: a layout the file lacks is refused when OK imports, with the
     /// dialog still open.
     fn set_json_field(&mut self, ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
@@ -1923,6 +1925,24 @@ mod tests {
             host::confirm(&mut app, KIND).unwrap();
             assert!(app.session.active().unwrap().doc.symbols.is_empty(), "OK does not read it either");
         }
+    }
+
+    /// A refused batch keeps the located references, also for a request that may not locate them itself.
+    #[test]
+    fn a_refused_batch_from_a_narrower_request_keeps_located_references() {
+        let (host_path, moved, _gone) = missing_reference("refused-batch");
+        let mut app = host::app();
+        let bytes = std::fs::read(&host_path).unwrap();
+        io::open_bytes(&mut app, &host_path, &bytes, Some(host_path.clone())).unwrap();
+        host::set(&app, KIND, "xrefPaths", json!({"Plan": moved}));
+        let located = host::fields(&app, KIND)["xrefPaths"].clone();
+        assert!(located.get("Plan").is_some(), "{located}");
+        let allowed = std::path::Path::new(&host_path).with_file_name("moved");
+        let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&allowed], &[]).unwrap().unwrap();
+        vectorcraft_engine::file_access::confine(Some(&roots), || {
+            crate::dialogs::batch::refused_in::<DxfImportDialog>(&app, &[("xrefPaths", json!({})), ("fit", json!("yes"))]);
+        });
+        assert_eq!(host::fields(&app, KIND)["xrefPaths"], located);
     }
 
     #[test]

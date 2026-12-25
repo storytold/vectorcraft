@@ -24,6 +24,7 @@
 //! graphics with the back.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -338,6 +339,35 @@ fn blank(n: &Node) -> bool {
         }
 }
 
+/// What reading or outlining one anchor or object of a graphic's art counts as, where cutting one
+/// point at a face counts as 1 ([`graphics_work`]).
+const ANCHOR_WORK: usize = 16;
+
+/// The bytes of a paint that take as long to copy as one point takes to cut.
+const COPIED_BYTES: usize = 16;
+
+thread_local! {
+    static GRAPHICS_WORK: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The work done on this thread so far to read the art of mapped graphics and Map Art and to cut
+/// graphics at the faces of Revolve's, Extrude & Bevel's and Inflate's surfaces, in points cut. It
+/// only grows: a caller that checks many 3D effects compares it before and after each to bound them
+/// together. Each effect alone has the limits of its own art and cuts.
+pub fn graphics_work() -> u64 {
+    GRAPHICS_WORK.get()
+}
+
+/// Adds `steps` to [`graphics_work`].
+fn worked(steps: usize) {
+    GRAPHICS_WORK.set(GRAPHICS_WORK.get().saturating_add(u64::try_from(steps).unwrap_or(u64::MAX)));
+}
+
+/// The anchors of `path`.
+fn anchors(path: &PathData) -> usize {
+    path.subpaths.iter().map(|s| s.anchors.len()).sum()
+}
+
 /// Cached symbol reads for one effect evaluation, or for the texture pictures of one 3D export
 /// ([`mesh_graphics_art`]). All reads share a work budget, and a read that exhausts it leaves later
 /// uncached reads without capacity.
@@ -372,9 +402,12 @@ impl<'a> SymbolArt<'a> {
             return Some(read.clone());
         }
         let (doc, boxes, inline_bounds) = (self.doc?, self.boxes.as_ref()?, self.inline_bounds.as_ref()?);
+        worked(doc.symbols.len());
         let symbol = doc.symbols.iter().find(|s| s.name == name)?;
+        let before = self.work;
         // Keep the work spent even when the read fails. Exceeding the limit exhausts the budget.
         let read = pieces_in(doc, symbol, &mut Reading::new(&mut self.work, boxes, inline_bounds, &mut self.measured)).map(Arc::new);
+        worked(self.work.saturating_sub(before).saturating_mul(ANCHOR_WORK));
         self.read.insert(symbol.name.as_str(), read.clone());
         Some(read)
     }
@@ -569,6 +602,7 @@ fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Resul
         // Symbol art keeps its strokes' widths as drawn while its geometry is scaled to the
         // symbol's square, so a stroke is outlined after the art takes its size.
         let path = path.transformed(xf);
+        worked(anchors(&path).saturating_mul(ANCHOR_WORK));
         for item in n.appearance.items.iter().filter(|i| i.visible()) {
             let (area, rule, paint, item_opacity, blend) = match item {
                 AppearanceItem::Fill(f) => (path.clone(), rule, f.paint.clone(), f.opacity, f.blend),
@@ -577,6 +611,7 @@ fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Resul
                 }
                 AppearanceItem::Stroke(_) => continue,
             };
+            worked(anchors(&area).saturating_mul(ANCHOR_WORK).saturating_add(crate::revolve::paint_bytes(&paint) / COPIED_BYTES));
             if matches!(paint, Paint::None) || area.bounds().is_none() {
                 continue;
             }
@@ -978,6 +1013,7 @@ fn unrolled(symbols: &mut SymbolArt<'_>, graphics: &[MappedGraphic], face: Plana
             let boxes: Vec<Rect> =
                 polygons.iter().filter_map(|polygon| polygon.iter().map(|p| Rect::from_points(*p, *p)).reduce(|a, b| a.union(b))).collect();
             let Some(bounds) = boxes.iter().copied().reduce(|a, b| a.union(b)) else { continue };
+            worked(crate::revolve::paint_bytes(&piece.paint) / COPIED_BYTES);
             pieces.push(Unrolled {
                 polygons,
                 boxes,
@@ -1040,6 +1076,7 @@ fn straight_pieces(path: &BezPath, points: &mut usize) -> Option<Vec<Vec<Point>>
         }
     }
     polygons.push(current);
+    worked(polygons.iter().map(Vec::len).sum());
     (*points <= MAX_ELEMENTS).then_some(polygons)
 }
 
@@ -1177,6 +1214,9 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
     let mut seen = vec![usize::MAX; pieces.len()];
     let mut drawn = 0usize;
     let mut cut_points = 0usize;
+    // The pieces looked at to find those near each face.
+    let mut looked = 0usize;
+    let copied = *copies;
     let mut triangle_id = 0usize;
     for (face, parts) in faces.iter().zip(out.iter_mut()) {
         let Some(cell) = face.outer_cell() else { continue };
@@ -1204,6 +1244,7 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
             // The pieces near the triangle, each once, in the graphics' drawing order.
             let mut near = vec![];
             for b in buckets.get(bucket(reach.x0)..=bucket(reach.x1)).into_iter().flatten() {
+                looked = looked.saturating_add(b.len());
                 for &k in b {
                     let Some(slot) = seen.get_mut(k) else { continue };
                     if *slot != triangle_id {
@@ -1285,6 +1326,8 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
             }
         }
     }
+    let copied = copies.saturating_sub(copied) / COPIED_BYTES;
+    worked(faces.len().saturating_add(looked).saturating_add(cut_points).saturating_add(drawn).saturating_add(copied));
     Some(out)
 }
 

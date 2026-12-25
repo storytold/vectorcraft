@@ -3,13 +3,14 @@ use std::collections::HashMap;
 use super::super::brush;
 use super::art::{four, sane, two};
 use super::containers::{depth, drop_commented_copies};
-use super::ops::{Dictionaries, show_members};
+use super::ops::Dictionaries;
 use super::raster::{end_hex, push_hex};
 use super::types::{
-    FLIP, GState, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS,
-    PatternHead, Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
+    FLIP, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS, PatternHead,
+    Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
 };
 use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj, paint};
+use crate::import::ai::envelope::show_members;
 use vectorcraft_doc::{NodeId, Symbol, SymbolExportType, SymbolRegistration, cancel};
 use vectorcraft_effects::preview::{Measure, bounds_in_with};
 
@@ -152,6 +153,9 @@ impl<'a> Reader<'a> {
             // GUARDS: a definition's art takes the file's art styles and hands them back, so a
             // section inside it would replace the file's own.
             if self.subreader_depth == 0 {
+                // Art read so far may paint with the patterns of the styles this section replaces.
+                let painted: Vec<String> = self.style_patterns().cloned().collect();
+                self.painted_patterns.extend(painted);
                 self.styles = crate::import::ai::style::art_styles_in(section, &mut self.names, self.styles_ppi);
                 self.read_arrowheads();
             }
@@ -284,8 +288,10 @@ impl<'a> Reader<'a> {
             self.template = four(v).or(self.template);
         } else if let Some(v) = line.strip_prefix("AI24_LargeCanvasScale:") {
             self.large_canvas_scale(v);
-        } else if let Some(cmyk) = super::cmyk_model(line) {
-            self.color_model = Some(cmyk);
+        } else if let model @ Some(_) = super::cmyk_model(line) {
+            // The data is read again in the mode given.
+            self.done |= self.mode_assumed && self.color_model != model;
+            self.set_color_model(model);
         }
         Ok(())
     }
@@ -429,6 +435,7 @@ impl<'a> Reader<'a> {
         }
         let mut sub = Reader::new(section);
         sub.names = self.names.part();
+        sub.set_color_model(self.color_model);
         sub.subreader_depth = self.subreader_depth + 1;
         sub.pattern = Some(PatternHead::default());
         sub.tile_images_about_canvas = self.illustrator_creator || (self.symbols_own_size && self.pattern_raster_canvas);
@@ -465,6 +472,7 @@ impl<'a> Reader<'a> {
     fn define_legacy_pattern(&mut self, def: &LegacyPattern) {
         let mut sub = Reader::new(b"");
         sub.names = self.names.part();
+        sub.set_color_model(self.color_model);
         sub.subreader_depth = self.subreader_depth + 1;
         sub.pattern = Some(PatternHead { taken: true, name: self.names.paint_bytes(&def.name), tile: Some(def.tile) });
         sub.gradients = std::mem::take(&mut self.gradients);
@@ -499,7 +507,7 @@ impl<'a> Reader<'a> {
 
     /// One layer of a definition in the version 7 form, read into the definition's group.
     fn pattern_layer(&mut self, layer: &'a LegacyLayer, tile: Rect) -> Result<(), String> {
-        self.gs = GState::default();
+        self.gs = self.fresh_state();
         self.pending_fill = None;
         self.pending_stroke = None;
         self.pending_unread_fill = false;
@@ -565,6 +573,10 @@ impl<'a> Reader<'a> {
         // Both open rasters and images dropped earlier leave the tile incomplete.
         let whole = whole && sub.raster.is_none() && !sub.images_incomplete && !without_foreign;
         let Some(head) = sub.pattern.take() else { return };
+        // A graph after this one that names it as its design takes the design this one defines.
+        self.graph_designs.remove(&head.name);
+        self.design_art.remove(&head.name);
+        self.built_designs.remove(&head.name);
         let tile = head.tile.filter(|t| whole && sane(*t) && t.width() > 0.0 && t.height() > 0.0);
         let Some((tile, frame)) = tile.zip(sub.frames.pop()).filter(|(_, frame)| !frame.children.is_empty()) else {
             // A later definition owns the name even when its artwork cannot be kept.
@@ -601,6 +613,8 @@ impl<'a> Reader<'a> {
         // Fills and the tables look the pattern up by its name in the file; the document has it by
         // the name it shows.
         let tile = FLIP.transform_rect_bbox(tile);
+        // A graph's design draws what reaches past the tile too.
+        self.design_art.insert(head.name.clone(), (art.clone(), tile));
         let art = self.cut_to_tile(art, tile);
         let mut def = PatternDef::new(&self.global_names.define(Global::Pattern, &head.name), art);
         def.tile = tile;
@@ -659,6 +673,7 @@ impl<'a> Reader<'a> {
             return art;
         }
         if self.nodes > MAX_NODES - 2 {
+            self.refused_nodes = self.refused_nodes.min(self.nodes.saturating_add(2).saturating_sub(self.design_objects));
             self.warn("a pattern's tile could not clip its art within the object limit");
             return art;
         }
@@ -693,6 +708,7 @@ impl<'a> Reader<'a> {
         };
         let mut sub = Reader::new(section);
         sub.names = self.names.part();
+        sub.set_color_model(self.color_model);
         sub.subreader_depth = self.subreader_depth + 1;
         sub.symbol = Some(SymbolHead::default());
         sub.template = self.template;
@@ -969,6 +985,7 @@ impl<'a> Reader<'a> {
         let name = self.names.bytes(&name);
         let mut sub = Reader::new(lex.slice(lex.offset(), section.len()));
         sub.names = self.names.part();
+        sub.set_color_model(self.color_model);
         // In a space of its own (y down), with no head to take.
         sub.pattern = Some(PatternHead { taken: true, ..PatternHead::default() });
         sub.in_brush_art = true;
@@ -1055,9 +1072,9 @@ impl<'a> Reader<'a> {
     }
 
     /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends,
-    /// checking envelopes, aligned dashes, the colors of drawn looks and groups with drawn looks put
-    /// back in them, listing the type beside type that lost its look, keeping placed PDFs in
-    /// symbols, cutting type into horizontal blocks and the styles of its runs
+    /// checking envelopes, aligned dashes, Transform's copies, the colors of drawn looks and groups
+    /// with drawn looks put back in them, listing the type beside type that lost its look, keeping
+    /// placed PDFs in symbols, cutting type into horizontal blocks and the styles of its runs
     /// ([`Reader::take_back_budgets`] takes back what is left).
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
         sub.type_state.totals = self.type_state.totals;
@@ -1066,19 +1083,31 @@ impl<'a> Reader<'a> {
         sub.envelope_checks = self.envelope_checks;
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);
         sub.dash_checks = self.dash_checks;
+        sub.copy_checks = self.copy_checks;
         sub.look_comparisons = self.look_comparisons;
         sub.member_looks.left = self.member_looks.left;
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
     }
 
-    /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent.
+    /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent, with the names of
+    /// the patterns its art paints with, whether it left out a paint that waited for the color mode,
+    /// which blacks it set and in which modes the definitions left out for their clipping paths can be
+    /// read.
     fn take_back_budgets(&mut self, sub: &mut Reader<'_>) {
+        self.painted_patterns.extend(std::mem::take(&mut sub.painted_patterns));
+        // The objects `sub` counted go on from this reader's, its designs among them.
+        self.refused_nodes = self.refused_nodes.min(sub.refused_nodes.saturating_sub(self.design_objects));
+        self.unset_black_dropped |= sub.unset_black_dropped;
+        self.left_out_shared.merge(sub.left_out_shared);
+        self.cmyk_black_set |= sub.cmyk_black_set;
+        self.rgb_black_set |= sub.rgb_black_set;
         self.type_state.totals = sub.type_state.totals;
         self.type_beside = sub.type_beside;
         self.blend_budget = sub.blend_budget;
         self.envelope_checks = sub.envelope_checks;
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);
         self.dash_checks = sub.dash_checks;
+        self.copy_checks = sub.copy_checks;
         self.look_comparisons = sub.look_comparisons;
         self.member_looks.left = sub.member_looks.left;
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
@@ -1773,6 +1802,30 @@ mod tests {
         let mut reader = Reader::new(b"");
         reader.define_brush_art(format!("(A)\n0 A\n{}", blend()).as_bytes());
         assert!(reader.blend_budget < super::super::types::BLEND_BUDGET, "a brush's blend");
+    }
+
+    /// Transform's copies in symbols' definitions are checked within what one import may draw.
+    #[test]
+    fn copies_in_symbol_definitions_spend_the_imports_checks() {
+        use crate::import::ai::CopyChecks;
+        use crate::import::ai::tests::{copied_once, copied_once_style};
+        // How many objects with a live Transform symbol `One` holds when it is read with `checks`
+        // left, and what is left after it.
+        let read = |checks: CopyChecks| {
+            let mut reader = Reader::new(b"");
+            reader.styles = crate::import::ai::style::art_styles(copied_once_style().as_bytes());
+            reader.copy_checks = checks;
+            reader.define_symbol(symbol_section("One", &copied_once()).as_bytes());
+            let mut live = 0;
+            for s in &reader.doc.symbols {
+                s.art.walk(&mut |n| live += usize::from(n.appearance.effects.iter().any(|e| e.id == "distort.transform")));
+            }
+            (live, reader.copy_checks)
+        };
+        let (live, left) = read(CopyChecks::ALL);
+        assert_eq!(live, 1);
+        assert_ne!(left, CopyChecks::ALL, "the definition's object took a check");
+        assert_eq!(read(CopyChecks::default()), (0, CopyChecks::default()), "with none left, it keeps its look");
     }
 
     /// Envelopes in symbols' definitions are checked within the import's one count of checks.
