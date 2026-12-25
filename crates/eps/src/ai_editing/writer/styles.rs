@@ -24,7 +24,7 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, Knockout, Node, NodeId, NodeKind, PatternDef, StrokeLayer, TextObject,
 };
 
-use super::copies::long_text;
+use super::copies::{MAX_TRIES, long_text};
 use super::folds::TileForm;
 use super::paints::{StylePatterns, writable_gradient};
 use super::{Writer, Xy, blend_code, compound_path, hide, texts};
@@ -1647,15 +1647,20 @@ impl Writer<'_> {
     /// again (false), and the group is written as its pieces alone from here on, without its other
     /// effects: the reader would take a copy with pieces missing for the whole group. Its opacity mask
     /// is such a part, because the pieces alone may leave room for it. Groups in one another's masks
-    /// aren't each tried again.
+    /// aren't each tried again. A group whose Transform's copies the reader's checks have no room for
+    /// ([`Self::copies_after`]) is written as its pieces alone too.
     fn with_applied_style(&mut self, n: &Node, applied: &Node, name: &str) -> bool {
         // The definitions that the group's masks ask for stay when it is taken out again, so they are
         // written before the marks: the stories of type in those masks go with the group.
         self.define_asked_symbols(n);
+        let Some(copies_left) = self.copies_after(applied) else {
+            self.applied_groups.remove(&n.id);
+            return false;
+        };
         let (charges, body, state, gs) = (self.charges(), self.body.len(), self.state, self.gs);
         let (bound, assets) = (self.bound.len(), self.asset_order.len());
         let (texts, typed) = (self.texts.written(), self.typed_definitions);
-        if self.styled_object(&pieces(n), applied, name, None) == Styling::Written {
+        if self.styled_object(&pieces(n), applied, name, None, copies_left) == Styling::Written {
             return true;
         }
         let lines = self.body.split_off(body);
@@ -1986,21 +1991,36 @@ impl Writer<'_> {
         }
     }
 
+    /// What is left of the reader's checks of Transform's copies ([`crate::import::CopyChecks`]) once
+    /// `orig`, which isn't type (the reader checks none of type's copies) and has a style the reader
+    /// reads, is written with it. `None` when its copies don't fit, or the reader would keep its
+    /// drawn look because its last copy doesn't show ([`crate::import::last_copy_shows`]; so too once
+    /// drawing objects to see that has taken [`Self::copy_draws`]): it is written as its drawn look,
+    /// and its link to a graphic style counts as left out ([`STYLE_LINKS`]).
+    fn copies_after(&mut self, orig: &Node) -> Option<crate::import::CopyChecks> {
+        if crate::import::transform_copies(&orig.appearance) == 0 {
+            return Some(self.copies_left);
+        }
+        let left = self.copies_left.after_written(orig)?;
+        self.copy_draws = self.copy_draws.after_written(orig)?;
+        crate::import::last_copy_shows(orig, self.doc).then_some(left)
+    }
+
     /// Writes object `n` (as baking left it; `orig` before baking) with an art style, when there is
-    /// one that the reader reads as its appearance ([`Self::object_style`]). False, writing nothing,
-    /// when there isn't, or the type's look or stub is cut short at the object limit
-    /// ([`Styling::Cut`]); another object cut short so is written here as its drawn look. The look of
-    /// a group with Pathfinder effects is its [`pieces`]. Type is
-    /// written with a style on the layers only, outside symbols' art, opacity masks and the art
-    /// of a graph written as a graph, and only when the text document holds its story
-    /// ([`Self::styled_type`]), which is taken out again when it isn't written with a style, or that
-    /// of its thread ([`Self::styled_frame`]). A style is looked for once: the outlines the type is
-    /// written as without one have its id. Type that baking made into its outlines warns here when
-    /// it is written as them, and type whose own fills and strokes, shown or hidden, need the style it
-    /// didn't get is written as its outlines ([`Self::unheld_type`]). Other objects of a graph written
-    /// as a graph have no style either, outside its opacity masks' art. A path or compound path with a
-    /// Warp, or an effect on a fill or stroke ([`loses_warp`]), has one only where the reader keeps it
-    /// live ([`Self::path_reads`]), and warns when it is written without.
+    /// one that the reader reads as its appearance ([`Self::object_style`]) with its copies
+    /// ([`Self::copies_after`]). False, writing nothing, when there isn't, or the type's look or stub is
+    /// cut short at the object limit ([`Styling::Cut`]); another object cut short so is written here
+    /// as its drawn look, and a frame of a thread is left out. The look of a group with Pathfinder
+    /// effects is its [`pieces`]. Type is written with a style on the layers only, outside symbols'
+    /// art, opacity masks and the art of a graph written as a graph, and only when the text document
+    /// holds its story ([`Self::styled_type`]), which is taken out again when it isn't written with a
+    /// style, or that of its thread ([`Self::styled_frame`]). A style is looked for once: the outlines
+    /// the type is written as without one have its id. Type that baking made into its outlines warns
+    /// here when it is written as them, and type whose own fills and strokes, shown or hidden, need the
+    /// style it didn't get is written as its outlines ([`Self::unheld_type`]). Other objects of a graph
+    /// written as a graph have no style either, outside its opacity masks' art. A path or compound path
+    /// with a Warp, or an effect on a fill or stroke ([`loses_warp`]), has one only where the reader
+    /// keeps it live ([`Self::path_reads`]), and warns when it is written without.
     pub(super) fn with_style(&mut self, n: &Node, orig: &Node) -> bool {
         let NodeKind::Text(t) = &orig.kind else {
             let warped = loses_warp(orig);
@@ -2023,10 +2043,19 @@ impl Writer<'_> {
             };
             let told = self.warnings.get(warned..).unwrap_or_default().to_vec();
             // The definitions that its opacity masks and those in its brushes' art ask for stay when it
-            // is taken out again; the stories of type in those masks go with it.
+            // is taken out again; the stories of type in those masks go with it. They take their checks
+            // of copies before the object does.
             self.define_mask_symbols(orig);
+            let Some(copies_left) = self.copies_after(orig) else {
+                self.path_check_back(check, spent);
+                self.style_taken_back(mark, &told);
+                if warped {
+                    self.warn(WARPED_PATHS);
+                }
+                return false;
+            };
             let look = if vectorcraft_effects::has_pathfinder(orig) { pieces(n) } else { Cow::Borrowed(n) };
-            let styling = self.styled_object(&look, orig, &name, None);
+            let styling = self.styled_object(&look, orig, &name, None, copies_left);
             if styling != Styling::Written {
                 self.path_check_back(check, spent);
                 self.style_taken_back(mark, &told);
@@ -2047,9 +2076,7 @@ impl Writer<'_> {
             return true;
         };
         let on_layers = self.hidden == 0 && self.nest == 0 && !self.in_symbol && !self.in_graph;
-        let doc = self.doc;
-        let thread = doc.text_threads.iter().find(|th| th.contains(&orig.id));
-        if let Some(thread) = thread.filter(|_| on_layers) {
+        if on_layers && let Some(thread) = self.thread_of(orig.id) {
             return self.styled_frame(n, orig, t, thread);
         }
         self.styled.remove(&orig.id);
@@ -2079,7 +2106,7 @@ impl Writer<'_> {
             let check = usize::from(name.is_some() && crate::import::warps(&orig.appearance));
             self.checks_left = self.checks_left.saturating_sub(check);
             let styling = match (&name, &typed) {
-                (Some(name), Some(typed)) => Some(self.styled_object(n, orig, name, Some(typed))),
+                (Some(name), Some(typed)) => Some(self.styled_object(n, orig, name, Some(typed), self.copies_left)),
                 _ => None,
             };
             if styling == Some(Styling::Written) {
@@ -2133,12 +2160,11 @@ impl Writer<'_> {
     /// [`Self::with_style`] for `orig`, type `t` on the layers and a frame of `thread`: written with
     /// the style [`Self::plan_thread`] found for it, its text object naming its own frame of the
     /// thread's one story. Room for its drawn look's group and its text object is kept before the
-    /// thread's story is written, so the frame the story is written for always names it; without
-    /// room, the frame is left out and the thread is looked at for the next one. False when the
-    /// frame has no style: its thread is written as its outlines, or the frame has nothing to draw
-    /// but its characters and [`Self::text`] writes it, without a style for effects that are all hidden
-    /// where only its text object fits. A frame cut short at the object limit ([`Styling::Cut`]) has
-    /// none either, and is written as its outlines.
+    /// thread's story is written; without room, for them or for all of its look, the frame is left
+    /// out, and the story written for it is taken out again: the thread is looked at for the next
+    /// frame, [`MAX_TRIES`] times at most. False when the frame has no style: its thread is written
+    /// as its outlines, or the frame has nothing to draw but its characters and [`Self::text`]
+    /// writes it, without a style for effects that are all hidden where its look doesn't fit.
     fn styled_frame(&mut self, n: &Node, orig: &Node, t: &TextObject, thread: &[NodeId]) -> bool {
         // As in [`Self::with_style`], before the thread's story.
         self.define_mask_symbols(orig);
@@ -2146,16 +2172,24 @@ impl Writer<'_> {
         let stub = texts::stub_objects(t);
         // A frame that shows only its characters is written without its style where only its text
         // object fits.
-        let look = self.has_room(1 + stub) || !texts::plain(orig) || painted_type(orig);
+        let bare = texts::plain(orig) && !painted_type(orig);
+        let look = !bare || self.has_room(1 + stub);
         let own = stub + usize::from(look);
         if !self.take_objects(own) {
             return true;
         }
-        let placed = self.placed_in_thread(thread, orig.id);
+        let first = self.texts.thread_held(thread).is_none();
+        let (before, definitions) = (self.texts.written(), self.typed_definitions);
+        let given_up = first && !bare && self.texts.times_cut(thread) >= MAX_TRIES;
+        let placed = if given_up { None } else { self.placed_in_thread(thread, orig.id) };
         // [`Self::styled_object`] and [`Self::text`] count them again.
         self.objects -= own;
         self.painted -= own;
-        self.styled.remove(&orig.id);
+        if given_up {
+            self.leave_out(false);
+            return true;
+        }
+        let entry = self.styled.remove(&orig.id);
         let Some(((story, frame), lost)) = placed else {
             if !holds_type(n) {
                 self.warn(super::TYPE);
@@ -2173,18 +2207,25 @@ impl Writer<'_> {
         }
         let told = self.warnings.get(warned..).unwrap_or_default().to_vec();
         let typed = StyledType { text: Cow::Borrowed(t), fitted: t.dynamic_text, story, frame };
-        let styling = self.styled_object(n, orig, &style.name, Some(&typed));
+        let styling = self.styled_object(n, orig, &style.name, Some(&typed), self.copies_left);
         if styling != Styling::Written {
             self.style_taken_back(mark, &told);
         }
-        if styling != Styling::Cut {
-            return true;
+        if styling == Styling::Cut {
+            if bare {
+                return false;
+            }
+            // Nothing is written in its place.
+            self.leave_out(false);
         }
-        self.unheld_type = painted_type(orig).then_some(orig.id);
-        if !holds_type(n) {
-            self.warn(super::TYPE);
+        if styling != Styling::Written {
+            // The thread may be looked at again, as the frame was before baking.
+            self.styled.extend(entry.map(|e| (orig.id, e)));
+            if first && self.typed_definitions == definitions {
+                self.texts.thread_back(thread, before);
+            }
         }
-        false
+        true
     }
 
     /// The story and frame that `id`, a frame of `thread`, is written as, and whether the thread has
@@ -2295,8 +2336,9 @@ impl Writer<'_> {
     /// nor as written with a brush on its stroke. So too when some of the look's art, of the object or
     /// of its opacity mask's art is left out for a limit after that ([`Styling::Cut`]): what was written
     /// is taken out again, with what it counted. An image written as an image takes one of the reader's checks
-    /// ([`Self::check_left`]).
-    fn styled_object(&mut self, n: &Node, orig: &Node, name: &str, typed: Option<&StyledType>) -> Styling {
+    /// ([`Self::check_left`]), and an object written leaves `copies_left` of those of Transform's
+    /// copies ([`Self::copies_after`]).
+    fn styled_object(&mut self, n: &Node, orig: &Node, name: &str, typed: Option<&StyledType>, copies_left: crate::import::CopyChecks) -> Styling {
         let own = match &orig.kind {
             NodeKind::Path { path, .. } => super::object_count(path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
             NodeKind::Compound { .. } => super::object_count(compound_path(orig).subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
@@ -2314,6 +2356,7 @@ impl Writer<'_> {
         if !self.take_art(1 + own, long_text(name.len())) {
             return Styling::NoRoom;
         }
+        self.copies_left = copies_left;
         let start = self.body.len();
         let (state, gs, block_start, block_end) = (self.state, self.gs, self.block_start, self.block_end);
         let (bound_before, assets) = (self.bound.len(), self.asset_order.len());
@@ -2539,7 +2582,8 @@ enum Styling {
     /// ([`Writer::take_art`]), or for the pixels of all its copies ([`Writer::payload_bytes`]).
     NoRoom,
     /// Taken out again, as some of its look, of the object or of its opacity mask had no room: it is
-    /// written as its drawn look, without its style.
+    /// written as its drawn look, without its style; a frame of a thread is left out
+    /// ([`Writer::styled_frame`]).
     Cut,
 }
 
