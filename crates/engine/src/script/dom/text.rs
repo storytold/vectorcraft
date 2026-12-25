@@ -1993,16 +1993,9 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     range.extend(styles::range_members(l));
     range.extend(lists::members(l));
     range.extend(
-        [
-            "kerning",
-            "textSelection",
-            "select",
-            "deSelect",
-            "getLocalCharOverridesJSON",
-            "getLocalParaOverridesJSON",
-        ]
-        .into_iter()
-        .map(|m| super::later(l, "TextRange", m)),
+        ["kerning", "textSelection", "select", "deSelect", "getLocalCharOverridesJSON", "getLocalParaOverridesJSON"]
+            .into_iter()
+            .map(|m| super::later(l, "TextRange", m)),
     );
     let part = |name: &'static str| {
         let members = named(vec![

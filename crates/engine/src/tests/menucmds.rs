@@ -4316,6 +4316,38 @@ fn change_case_refuses_a_range_that_splits_a_character() {
     assert_eq!(done["end"], json!(1), "where the changed characters end");
 }
 
+/// Ruby stays over its characters when a case takes more or fewer bytes than the text had, in one
+/// run or several, and when only some characters change.
+#[test]
+fn change_case_keeps_ruby_over_its_characters() {
+    let spans = |s: &Session, t: NodeId| match node(s, t).kind {
+        NodeKind::Text(o) => o.ruby.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>(),
+        _ => panic!("not text"),
+    };
+    for (params, want, ruby) in [
+        (json!({"case": "upper"}), "SX SY", [(1, 2), (3, 5)]),
+        (json!({"case": "title"}), "Sx Sy", [(1, 2), (3, 5)]),
+        (json!({"case": "lower"}), "ſx ſy", [(2, 3), (4, 7)]),
+        (json!({"case": "upper", "start": 0, "end": 2}), "Sx ſy", [(1, 2), (3, 6)]),
+        (json!({"case": "upper", "start": 4, "end": 7}), "ſx SY", [(2, 3), (4, 6)]),
+    ] {
+        for split in [false, true] {
+            let mut s = session();
+            let t = text(&mut s, "ſx ſy");
+            for (start, end) in [(2, 3), (4, 7)] {
+                s.execute("type.ruby", &json!({"id": t.0, "text": "r", "start": start, "end": end})).unwrap();
+            }
+            if split {
+                s.execute("text.setRangeStyle", &json!({"id": t.0, "start": 2, "end": 4, "size": 30})).unwrap();
+            }
+            let mut params = params.clone();
+            params["id"] = json!(t.0);
+            s.execute("type.changeCase", &params).unwrap();
+            assert_eq!((plain(&s, t).as_str(), spans(&s, t)), (want, ruby.to_vec()), "{params} split: {split}");
+        }
+    }
+}
+
 /// #8521: the frames of a threaded story, given in thread order, change case as one text: sentence
 /// case leaves the first word of a frame that starts mid-sentence in lower case.
 #[test]
