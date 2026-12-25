@@ -913,6 +913,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     let filled = include_fill.then(|| full.with_artboard_fills(0..full.artboards.len())).flatten();
     let warning_art = filled.as_ref().unwrap_or(&full);
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let effects_left_out = vectorcraft_render::effects::group_effects_left_out();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     // Raster effects print as images at the document's raster effects resolution.
     let undecoded = vectorcraft_render::decode_failures();
@@ -970,6 +971,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         warnings.extend(r.warnings.into_iter().filter(|w| !prepared_losses.contains(w)));
         warnings.extend(printed_strokes_warning(warning_art, &printed_areas, uncut_before));
         warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened, bitmap));
+        super::rasterfx::note_group_effects(effects_left_out, &mut warnings);
         warnings.extend(typed);
         warnings.extend(bristle_strokes::warning(&state.doc).map(str::to_owned));
         warnings.extend(r.setting_notes);
@@ -1061,6 +1063,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
             warnings.push(w.clone());
         }
     }
+    super::rasterfx::note_group_effects(effects_left_out, &mut warnings);
     warnings.extend(typed);
     warnings.extend(bristle_strokes::warning(&state.doc).map(str::to_owned));
     for w in plan.setting_notes.iter().chain(&out.setting_notes) {

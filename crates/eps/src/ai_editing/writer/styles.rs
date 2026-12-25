@@ -20,6 +20,7 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, Knockout, Node, NodeId, NodeKind, StrokeLayer, TextObject,
 };
 
+use super::copies::long_text;
 use super::{Writer, Xy, blend_code, compound_path, hide, texts};
 use crate::ai_ops;
 use crate::ps;
@@ -1159,7 +1160,7 @@ impl Writer<'_> {
         }
         let lines = self.body.split_off(body);
         self.give_back(charges, &lines);
-        (self.left_out, self.undefined) = (charges.left_out, charges.undefined);
+        self.forget_left_out(charges);
         self.bound.truncate(bound);
         self.assets_back(assets);
         // A definition written since may name some of the stories.
@@ -1277,16 +1278,15 @@ impl Writer<'_> {
         if on_layers && type_style_reads(orig) {
             #[cfg(test)]
             TYPE_STYLES_TRIED.set(TYPE_STYLES_TRIED.get() + 1);
-            let (before, defined) = (self.texts.written(), self.defined_symbols.len());
+            let (before, typed_definitions) = (self.texts.written(), self.typed_definitions);
             let typed = self.styled_type(orig.id, t);
             name = typed.as_ref().and_then(|_| self.object_style(n, orig));
             let styling = match (&name, &typed) {
                 (Some(name), Some(typed)) => Some(self.styled_object(n, orig, name, Some(typed))),
                 _ => None,
             };
-            // A symbol defined for the look stays, and may name stories written after the type's.
-            if styling != Some(Styling::Written) && self.defined_symbols.len() == defined {
-                self.texts.take_back(before);
+            if styling != Some(Styling::Written) {
+                self.texts_back(before, typed_definitions);
             }
             if styling == Some(Styling::Cut) {
                 name = None;
@@ -1337,13 +1337,14 @@ impl Writer<'_> {
     /// a placed file with its path, folder and preview; type as the text object of its story,
     /// `typed`), its name, opacity mask and visibility variables and, for type, text variables; then
     /// `1 (name) XW`.
-    /// The look's group and the object itself are counted first ([`Self::take_objects`]), and an
-    /// image written before is checked against the limit on image data after writing: without room
-    /// for the objects or for all the image's pixels, nothing is written ([`Styling::NoRoom`]), and
-    /// the object counts neither as written with its graphic style nor as written with a brush on its
-    /// stroke. So too when some of the look's art or of the object is left out for a limit after that
-    /// ([`Styling::Cut`]): what was written is taken out again, with what it counted. An image
-    /// written as an image takes one of the reader's checks ([`Self::check_left`]).
+    /// The look's group, the object itself and in a copy of art the style's name are counted first
+    /// ([`Self::take_art`]), and an image written before is checked against the limit on image data
+    /// after writing: without room for the objects, the name or all the image's pixels, nothing is
+    /// written ([`Styling::NoRoom`]), and the object counts neither as written with its graphic style
+    /// nor as written with a brush on its stroke. So too when some of the look's art or of the object
+    /// is left out for a limit after that ([`Styling::Cut`]): what was written is taken out again, with
+    /// what it counted. An image written as an image takes one of the reader's checks
+    /// ([`Self::check_left`]).
     fn styled_object(&mut self, n: &Node, orig: &Node, name: &str, typed: Option<&StyledType>) -> Styling {
         let own = match &orig.kind {
             NodeKind::Path { path, .. } => super::object_count(path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
@@ -1359,7 +1360,7 @@ impl Writer<'_> {
             false
         };
         let charges = self.charges();
-        if !self.take_objects(1 + own) {
+        if !self.take_art(1 + own, long_text(name.len())) {
             return Styling::NoRoom;
         }
         let start = self.body.len();
@@ -1486,10 +1487,11 @@ impl Writer<'_> {
         }
         if cut {
             // What has no room when it is written without its style is counted then.
-            self.leave_undefined(charges);
+            self.replaced_since(charges);
             return Styling::Cut;
         }
-        (self.left_out, self.undefined) = (charges.left_out + 1, charges.undefined);
+        self.forget_left_out(charges);
+        self.left_out += 1;
         self.warn(super::images::IMAGE_DATA);
         Styling::NoRoom
     }
@@ -1582,8 +1584,8 @@ const MAX_RETRY_NEST: u32 = 2;
 enum Styling {
     /// Written with its style.
     Written,
-    /// Left out: no room for its look's group and the object ([`Writer::take_objects`]), or for the
-    /// pixels of all its copies ([`Writer::payload_bytes`]).
+    /// Left out: no room for its look's group, the object and in a copy of art the style's name
+    /// ([`Writer::take_art`]), or for the pixels of all its copies ([`Writer::payload_bytes`]).
     NoRoom,
     /// Taken out again, as some of its look or of the object had no room: it is written as its drawn
     /// look, without its style.
