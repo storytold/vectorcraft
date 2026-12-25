@@ -219,16 +219,19 @@ pub fn is_intertwine(n: &Node) -> bool {
 /// Repeat, a graph or a Live Paint group (the help page's limits).
 pub fn refused_member(n: &Node) -> Option<&'static str> {
     let mut why = None;
-    n.walk(&mut |c| {
-        why = why.or(match &c.kind {
-            NodeKind::Intertwine { .. } => Some("an Intertwine group"),
-            NodeKind::Repeat(_) => Some("a Repeat"),
-            NodeKind::Group { .. } if c.extras().graph.is_some() => Some("a graph"),
-            NodeKind::Group { .. } if crate::builder::is_live_paint(c) => Some("a Live Paint group"),
-            _ => None,
-        });
-    });
+    n.walk(&mut |c| why = why.or_else(|| refused_kind(c)));
     why
+}
+
+/// What `n` itself is, without the objects in it, when it can't be in an Intertwine group.
+pub fn refused_kind(n: &Node) -> Option<&'static str> {
+    match &n.kind {
+        NodeKind::Intertwine { .. } => Some("an Intertwine group"),
+        NodeKind::Repeat(_) => Some("a Repeat"),
+        NodeKind::Group { .. } if n.extras().graph.is_some() => Some("a graph"),
+        NodeKind::Group { .. } if crate::builder::is_live_paint(n) => Some("a Live Paint group"),
+        _ => None,
+    }
 }
 
 /// Whether `id` is an Intertwine group or lies inside one.

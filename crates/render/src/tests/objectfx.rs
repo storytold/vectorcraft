@@ -661,6 +661,30 @@ fn an_envelope_draws_the_shadow_of_a_live_object_in_it() {
     }
 }
 
+/// An envelope makes a 4 point square 80 points wide and high, from 20 to 100 points. A zoom Radial
+/// Blur on the square paints past the bent square, farther than it would past the 4 point one, and
+/// draws in a view that holds only that part.
+#[test]
+fn an_envelope_draws_the_zoom_blur_of_the_art_it_enlarges() {
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut square = Node::path(NodeId(1), shapes::rectangle(Rect::new(58.0, 58.0, 62.0, 62.0)), black);
+    square.appearance.effects.push(fx("blur.radial", json!({"method": "zoom", "amount": 100})));
+    let points = vectorcraft_doc::live::grid_points(Rect::new(20.0, 20.0, 100.0, 100.0), 1, 1);
+    let envelope = NodeKind::Envelope {
+        content: vec![Arc::new(square)],
+        kind: Box::new(vectorcraft_doc::EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] }),
+        fidelity: 50.0,
+        editing: false,
+        options: Default::default(),
+        frame: Box::new(Affine::IDENTITY),
+    };
+    let d = doc_with(Document::new(100.0, 100.0), Node::new(NodeId(0), envelope));
+    assert!(lum(render(&d).pixel(10, 60)) < 700, "the blur paints 10 points past the bent square");
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let part = Renderer::new().render(&d, 4, 4, Affine::translate((-8.0, -58.0)), &opts);
+    assert!(lum(part.pixel(2, 2)) < 700, "it is drawn in a view of it alone");
+}
+
 /// The shadow of an Intertwine group deeper in an envelope draws in a view that holds only the
 /// shadow: in a group, in a repeat and in a symbol's art. With a second shadow 40 points down on the
 /// object around the Intertwine group, the shadow's own shadow draws there too.
@@ -708,6 +732,275 @@ fn an_outline_view_draws_the_shadow_of_an_intertwine_group_in_an_envelopes_templ
     assert!(lum(whole.pixel(70, 30)) < 100, "the shadow is drawn");
     let part = Renderer::new().render(&d, 10, 10, Affine::translate((-65.0, -25.0)), &opts);
     assert!(lum(part.pixel(5, 5)) < 100, "the shadow is drawn in a view of it alone");
+}
+
+/// `member` after a clipping path that covers x 0 to 50 and y 0 to 100.
+fn after_clipping_path(member: Node) -> Vec<Arc<Node>> {
+    let clip = Node::path(NodeId(700), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+    vec![Arc::new(clip), Arc::new(member)]
+}
+
+/// A clip group whose clipping path covers x 0 to 50 and whose black rectangle covers x 500 to 600.
+fn far_clip_group() -> Node {
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let far = Node::path(NodeId(701), shapes::rectangle(Rect::new(500.0, 0.0, 600.0, 100.0)), black);
+    Node::new(NodeId(702), NodeKind::Group { children: after_clipping_path(far), clip: true })
+}
+
+/// The members of [`far_clip_group`] in a clipping layer whose Preview is off.
+fn far_outlined_layer() -> Node {
+    let mut layer = Node::layer(NodeId(703), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+    let NodeKind::Layer { children, clip, preview, .. } = &mut layer.kind else { panic!("a layer") };
+    *children = far_clip_group().children().unwrap().to_vec();
+    (*clip, *preview) = (true, false);
+    layer
+}
+
+/// `content`, art of [`far_clip_group`], in each kind of live object, with an x where the object
+/// draws a left edge of the rectangle past the clip.
+fn live_with_far_art(content: &Node) -> [(&'static str, Node, f64); 5] {
+    let envelope = |distort| envelope_doc(content.clone(), distort).layers[0].children().unwrap()[0].kind.clone();
+    // The copies are 55 points apart, so the rectangle in the third one starts at x 610.
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(content.clone())], 5.0, 5.0);
+    let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a grid repeat") };
+    (*rows, *cols) = (1, 3);
+    [
+        ("envelope", envelope(false), 500.0),
+        ("envelope with Distort Appearance", envelope(true), 500.0),
+        ("blend", NodeKind::Blend { children: vec![Arc::new(content.clone())], spec: Default::default() }, 500.0),
+        ("repeat", NodeKind::Repeat(grid), 610.0),
+        ("intertwine", NodeKind::Intertwine { children: vec![Arc::new(content.clone())] }, 500.0),
+    ]
+    .map(|(name, kind, x)| (name, Node::new(NodeId(500), kind), x))
+}
+
+/// Whether `d` draws an upright edge at `x`, around y 50: in a frame of the whole document, and in a
+/// view 20 points wide and high around that point alone.
+fn draws_edge_at(d: &Document, x: f64, outline: bool) -> (bool, bool) {
+    let opts = RenderOptions { background: None, outline, dim_templates: true, ..Default::default() };
+    let whole = Renderer::new().render(d, 800, 100, Affine::IDENTITY, &opts);
+    let part = Renderer::new().render(d, 20, 20, Affine::translate((10.0 - x, -40.0)), &opts);
+    let edge = x as u32;
+    ((edge - 2..=edge + 1).any(|x| whole.pixel(x, 50)[3] > 0), (8..=11).any(|x| part.pixel(x, 10)[3] > 0))
+}
+
+/// Outline view draws the members of a clip group in a live object whole, past the clip that the
+/// object's own box stops at, so a view that holds only a member past the clip draws it.
+#[test]
+fn a_narrow_outline_view_draws_a_live_objects_clipped_member_past_the_clip() {
+    for (name, live, x) in live_with_far_art(&far_clip_group()) {
+        let d = doc_with(Document::new(800.0, 100.0), live);
+        assert_eq!(draws_edge_at(&d, x, true), (true, true), "{name}: the whole frame and the view at x {x} draw the rectangle's edge");
+        assert_eq!(draws_edge_at(&d, x, false), (false, false), "{name}: Preview clips it");
+    }
+}
+
+/// The same in Preview for a clipping layer whose own Preview is off, in a live object with and
+/// without a Transform effect that moves the object 20 points right.
+#[test]
+fn a_narrow_view_draws_a_live_objects_outlined_layer_past_its_clip() {
+    for (name, live, x) in live_with_far_art(&far_outlined_layer()) {
+        let d = doc_with(Document::new(800.0, 100.0), live.clone());
+        assert_eq!(draws_edge_at(&d, x, false), (true, true), "{name}: the rectangle's edge at x {x}");
+        let mut moved = live;
+        moved.appearance.effects.push(fx("distort.transform", json!({"moveH": 20})));
+        let d = doc_with(Document::new(800.0, 100.0), moved);
+        assert_eq!(draws_edge_at(&d, x + 20.0, false), (true, true), "{name}: the moved rectangle's edge at x {}", x + 20.0);
+    }
+}
+
+/// The same for a symbol instance whose art has no effects and holds the clipping layer.
+#[test]
+fn a_narrow_view_draws_a_symbols_outlined_layer_past_its_clip() {
+    let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Outlined".into(), xf: Affine::IDENTITY });
+    let mut d = doc_with(Document::new(800.0, 100.0), instance);
+    let art = Node::group(NodeId(704), vec![Arc::new(far_outlined_layer())]);
+    d.symbols.push(Symbol { dynamic: false, name: "Outlined".into(), art: Arc::new(art) });
+    assert_eq!(draws_edge_at(&d, 500.0, false), (true, true), "the rectangle's edge at x 500");
+}
+
+/// The same with a Rasterize effect on the object that holds the clipping layer, a group, a layer or a
+/// live object, alone and after a Transform effect: its image on screen holds the art past the clip. A
+/// frame without the Layer Options, as an export draws, clips it.
+#[test]
+fn a_rasterize_effect_holds_an_outlined_layers_art_past_its_clip() {
+    let content = Arc::new(far_outlined_layer());
+    let mut layer = Node::layer(NodeId(500), "Holder", vectorcraft_doc::LayerColor::Preset(1));
+    let NodeKind::Layer { children, .. } = &mut layer.kind else { panic!("a layer") };
+    children.push(content.clone());
+    let containers = [("group", Node::group(NodeId(500), vec![content.clone()]), 500.0), ("layer", layer, 500.0)];
+    for (name, holder, x) in containers.into_iter().chain(live_with_far_art(&content)) {
+        for moved in [0.0, 20.0] {
+            let (mut holder, x) = (holder.clone(), x + moved);
+            if moved > 0.0 {
+                holder.appearance.effects.push(fx("distort.transform", json!({"moveH": moved})));
+            }
+            holder.appearance.effects.push(fx("rasterize", json!({})));
+            let d = doc_with(Document::new(800.0, 100.0), holder);
+            assert_eq!(draws_edge_at(&d, x, false), (true, true), "{name}, moved {moved}: the rectangle's edge at x {x}");
+            let opts = RenderOptions { background: None, skip_templates: true, ..Default::default() };
+            let exported = Renderer::new().render(&d, 800, 100, Affine::IDENTITY, &opts);
+            assert!((400..800).all(|x| exported.pixel(x, 50)[3] == 0), "{name}, moved {moved}: an export clips the rectangle");
+        }
+    }
+}
+
+/// The white image of a Rasterize effect ends at what the frame draws: with View › Hide Guides, View ›
+/// Hide Template or an export, the guide or the template layer in the object does not make it wider,
+/// whether the object is a group or an instance of a symbol that holds the group. An object that holds
+/// nothing else draws no image. The same renderer draws every view of a document.
+#[test]
+fn a_rasterize_image_leaves_out_the_guides_and_template_layers_its_view_hides() {
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let square = |id, x: f64| Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 100.0)), black.clone());
+    let mut guide = square(730, 500.0);
+    let NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("a path") };
+    *is_guide = true;
+    let mut template = Node::layer(NodeId(731), "Template", vectorcraft_doc::LayerColor::Preset(0));
+    let NodeKind::Layer { template: is_template, children, .. } = &mut template.kind else { panic!("a layer") };
+    (*is_template, *children) = (true, vec![Arc::new(square(732, 500.0))]);
+    let plain = RenderOptions { background: None, ..Default::default() };
+    let no_guides = RenderOptions { hide_guides: true, ..plain.clone() };
+    let no_templates = RenderOptions { hide_templates: true, ..plain.clone() };
+    let export = RenderOptions { skip_templates: true, ..plain.clone() };
+    for (what, item, hidden, other) in [("guide", guide, &no_guides, &no_templates), ("template", template, &no_templates, &no_guides)] {
+        let group = Node::group(NodeId(733), vec![Arc::new(square(734, 0.0)), Arc::new(item.clone())]);
+        let instance = Node::new(NodeId(735), NodeKind::SymbolInstance { symbol: "Held".into(), xf: Affine::IDENTITY });
+        let alone = Node::group(NodeId(736), vec![Arc::new(item)]);
+        for (name, mut holder) in [("group", group.clone()), ("instance", instance), ("alone", alone)] {
+            holder.appearance.effects.push(fx("rasterize", json!({"background": "white"})));
+            let mut d = doc_with(Document::new(800.0, 100.0), holder);
+            d.symbols.push(Symbol { dynamic: false, name: "Held".into(), art: Arc::new(group.clone()) });
+            let mut renderer = Renderer::new();
+            for (view, opts, wide) in [("shown", &plain, true), ("hidden", hidden, false), ("other hidden", other, true), ("export", &export, false)]
+            {
+                let drawn = renderer.render(&d, 800, 100, Affine::IDENTITY, opts);
+                // Between the square and the item there is only the image, and in the item alone too.
+                let x = if name == "alone" { 525 } else { 300 };
+                assert_eq!(drawn.pixel(x, 50)[3] > 0, wide, "{what}, {name}, {view}: the image at x {x}");
+                assert_eq!(drawn.pixel(25, 50)[3] > 0, name != "alone", "{what}, {name}, {view}: the square");
+            }
+            // The export measured the image last: the same view again uses that box, and the view that
+            // hides the item alone measures its own.
+            let measured = renderer.shown_measured;
+            renderer.render(&d, 800, 100, Affine::translate((-3.0, 0.0)), &export);
+            assert_eq!(renderer.shown_measured, measured, "{what}, {name}: the box is kept from frame to frame");
+            renderer.render(&d, 800, 100, Affine::IDENTITY, hidden);
+            assert_eq!(renderer.shown_measured, measured + 1, "{what}, {name}: another view measures its box");
+        }
+    }
+}
+
+/// An envelope with Distort Appearance bakes the effects in the art of the symbol instances in it:
+/// Outline view draws the art of an instance in a clip group where its Transform effect moves it,
+/// past the clip, in a view of it alone too. The instance is 300 points from the clip's left side
+/// and its effect moves the art 200 more, so the effect's reach past the clip ends at x 250.
+#[test]
+fn a_narrow_outline_view_draws_moved_symbol_art_past_the_clip_of_an_envelopes_clip_group() {
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut art = Node::path(NodeId(710), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 100.0)), black);
+    art.appearance.effects.push(fx("distort.transform", json!({"moveH": 200})));
+    let instance = Node::new(NodeId(711), NodeKind::SymbolInstance { symbol: "Moved".into(), xf: Affine::translate((300.0, 0.0)) });
+    let group = Node::new(NodeId(712), NodeKind::Group { children: after_clipping_path(instance), clip: true });
+    let mut d = envelope_doc(group, true);
+    d.symbols.push(Symbol { dynamic: false, name: "Moved".into(), art: Arc::new(Node::group(NodeId(713), vec![Arc::new(art)])) });
+    assert_eq!(draws_edge_at(&d, 500.0, true), (true, true), "the moved art's edge at x 500");
+}
+
+/// A clipped Repeater draws its copies in a clip group: Outline view draws a copy on the boundary
+/// whole, past the boundary. The boundary ends at x 50, and the copy on its right side at x 77.5.
+#[test]
+fn a_narrow_outline_view_draws_a_clipped_repeaters_copy_past_the_boundary() {
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let square = |id, side: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), black.clone()));
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![square(720, 30.0)], square(721, 50.0));
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.clipped = true;
+    let d = doc_with(Document::new(100.0, 100.0), Node::new(NodeId(0), NodeKind::Repeat(spec)));
+    let drawn = |outline: bool| {
+        let opts = RenderOptions { background: None, outline, ..Default::default() };
+        let part = Renderer::new().render(&d, 20, 20, Affine::translate((-68.0, -15.0)), &opts);
+        (7..=11).any(|x| part.pixel(x, 10)[3] > 0)
+    };
+    assert!(drawn(true), "Outline view draws the copy's right edge");
+    assert!(!drawn(false), "Preview clips the copy to the boundary");
+}
+
+/// In Preview a live object that holds a clip group is measured by its clip box, and in Outline view
+/// by the members past the clip, whichever is measured first.
+#[test]
+fn a_live_objects_box_takes_in_clipped_members_only_where_they_draw() {
+    for (name, live, x) in live_with_far_art(&far_clip_group()) {
+        let d = doc_with(Document::new(800.0, 100.0), live);
+        let n = &d.layers[0].children().unwrap()[0];
+        let symbols = d.symbol_boxes();
+        for outline in [true, false, true] {
+            let _mode = crate::placed_document::LayerMode { options: true, outline, images: false }.enter();
+            let b = crate::fx::cull_bounds(&symbols, n).unwrap();
+            assert_eq!(b.x1 > x, outline, "{name}: Outline view {outline}, {b:?}");
+        }
+    }
+}
+
+/// The outline box of a Grid Repeat grows only on the sides where its copies draw past their clip,
+/// which Flip Column makes both the left and the right: the copies' rectangles then lie to the left
+/// of the second copy as well.
+#[test]
+fn a_grid_repeats_outline_box_grows_on_the_sides_its_copies_draw_past() {
+    let [_, _, _, (_, repeat, _), _] = live_with_far_art(&far_clip_group());
+    for flipped in [false, true] {
+        let mut n = repeat.clone();
+        let NodeKind::Repeat(spec) = &mut n.kind else { panic!("a repeat") };
+        let vectorcraft_doc::RepeatKind::Grid { flip_cols, .. } = &mut spec.kind else { panic!("a grid repeat") };
+        *flip_cols = flipped;
+        let d = Document::new(800.0, 100.0);
+        let symbols = d.symbol_boxes();
+        let _mode = crate::placed_document::LayerMode { options: true, outline: true, images: false }.enter();
+        let b = crate::fx::cull_bounds(&symbols, &n).unwrap();
+        assert!(b.x1 >= 710.0 && b.y0 > -50.0 && b.y1 < 150.0, "flipped {flipped}: {b:?} reaches right, not up or down");
+        assert_eq!(b.x0 < -400.0, flipped, "flipped {flipped}: {b:?} reaches left only with flipped copies");
+    }
+}
+
+/// Outline view draws the copies of a Grid Repeat whose clip group has an empty clipping group, so
+/// its box holds them although the Repeat has no visual bounds.
+#[test]
+fn a_grid_repeat_whose_clip_has_no_region_is_measured_in_outline_view() {
+    let mut clipped = far_clip_group();
+    clipped.children_mut().unwrap()[0] = Arc::new(Node::group(NodeId(705), vec![]));
+    let [_, _, _, (_, repeat, _), _] = live_with_far_art(&clipped);
+    let d = Document::new(800.0, 100.0);
+    let symbols = d.symbol_boxes();
+    assert!(repeat.visual_bounds_with(&symbols).is_none(), "the clip leaves no visual bounds");
+    let _mode = crate::placed_document::LayerMode { options: true, outline: true, images: false }.enter();
+    let b = crate::fx::cull_bounds(&symbols, &repeat);
+    assert!(b.is_some_and(|b| b.x0 <= 500.0 && b.x1 >= 600.0), "{b:?} holds the first copy's rectangle");
+}
+
+/// A flipped copy of a Grid Repeat lays out the Repeat in it again. Here a Radial Repeat turns its
+/// second copy 90 degrees, so its far rectangle lies below the first tile and above the flipped
+/// second one, and the outline box holds both.
+#[test]
+fn a_grid_repeats_outline_box_holds_the_repeats_its_flipped_copies_lay_out_again() {
+    let kind = vectorcraft_doc::RepeatKind::Radial {
+        instances: 2,
+        radius: 100.0,
+        center: Point::new(25.0, 150.0),
+        reverse_overlap: false,
+        start_angle: 0.0,
+        end_angle: 90.0,
+    };
+    let radial = vectorcraft_doc::RepeatSpec { kind, source: vec![Arc::new(far_clip_group())] };
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(Node::new(NodeId(706), NodeKind::Repeat(radial)))], 5.0, 5.0);
+    let vectorcraft_doc::RepeatKind::Grid { rows, cols, flip_cols, .. } = &mut grid.kind else { panic!("a grid repeat") };
+    (*rows, *cols, *flip_cols) = (1, 2, true);
+    let n = Node::new(NodeId(500), NodeKind::Repeat(grid));
+    let d = Document::new(800.0, 100.0);
+    let symbols = d.symbol_boxes();
+    let _mode = crate::placed_document::LayerMode { options: true, outline: true, images: false }.enter();
+    let b = crate::fx::cull_bounds(&symbols, &n).unwrap();
+    assert!(b.y1 > 500.0, "{b:?} reaches down to the first tile's turned copy");
+    assert!(b.y0 < -200.0, "{b:?} reaches up to the flipped tile's turned copy");
 }
 
 /// The effects of an Intertwine group in the art of a symbol with 9-slice guides reach as far as the
@@ -1845,9 +2138,9 @@ fn a_groups_shadow_is_cast_by_the_whole_width_of_its_members_brush_art() {
 
 /// Each copy of the area that a compound shape or a Pathfinder effect makes draws the drop shadow
 /// listed before the Transform effect under itself: red squares 10..30 and 20..40 across intersect
-/// in 20..30, whose green shadow is 20 pt to its right, and the copy scaled 200 % and moved 60 pt
-/// down (15..35 across, 60..100 down) has its own 40 pt to its right. The bounds reach as far as the
-/// copy's shadow, and no further.
+/// in 20..30, whose green shadow is 20 pt to its right, and the copy scaled 200 % about the center
+/// of the intersection with its shadow and moved 60 pt down (5..25 across, 60..100 down) has its own
+/// 40 pt to its right. The bounds reach as far as the copy's shadow, and no further.
 #[test]
 fn each_copy_of_an_intersection_draws_its_own_shadow() {
     let shadow = fx("stylize.dropShadow", json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
@@ -1879,22 +2172,25 @@ fn each_copy_of_an_intersection_draws_its_own_shadow() {
         assert_eq!(img.pixel(25, 20), [255, 0, 0, 255], "compound {compound}: the intersection");
         assert_eq!(img.pixel(15, 20), [255, 255, 255, 255], "compound {compound}: outside the intersection");
         assert_eq!(img.pixel(45, 20), [0, 255, 0, 255], "compound {compound}: its shadow");
-        assert_eq!(img.pixel(25, 80), [255, 0, 0, 255], "compound {compound}: the copy");
-        assert_eq!(img.pixel(65, 80), [0, 255, 0, 255], "compound {compound}: the copy's shadow, 40 pt to its right");
-        assert_eq!(img.pixel(85, 80), [255, 255, 255, 255], "compound {compound}: past the copy's shadow");
+        assert_eq!(img.pixel(15, 80), [255, 0, 0, 255], "compound {compound}: the copy");
+        assert_eq!(img.pixel(30, 80), [255, 255, 255, 255], "compound {compound}: between the copy and its shadow");
+        assert_eq!(img.pixel(55, 80), [0, 255, 0, 255], "compound {compound}: the copy's shadow, 40 pt to its right");
+        assert_eq!(img.pixel(75, 80), [255, 255, 255, 255], "compound {compound}: past the copy's shadow");
         let n = &d.layers[0].children().unwrap()[0];
         let b = crate::brush_fx::cull_bounds(&d.symbol_boxes(), n).unwrap();
-        assert!((b.x1 - 75.0).abs() < 0.1, "compound {compound}: {b:?}");
+        assert!((b.x1 - 65.0).abs() < 0.1, "compound {compound}: {b:?}");
         let b = crate::drawn_bounds(&d, n).unwrap();
-        assert!((74.9..80.0).contains(&b.x1), "compound {compound}: the shadow's reach is added once: {b:?}");
+        assert!((64.9..70.0).contains(&b.x1), "compound {compound}: the shadow's reach is added once: {b:?}");
     }
 }
 
 /// Each copy of a Shaper group's Transform effect draws the drop shadow listed before the effect
 /// under itself, and its original shapes draw nothing: two red faces side by side (10..30 together)
-/// have one green shadow 20 pt to their right, and their copy scaled 200 % and moved 60 pt down
-/// (0..40 across, 60..100 down) has its own 40 pt to its right. The bounds take in the lowest copy
-/// and leave out the original shape, 60..90 across, with the shadow and without it.
+/// have one green shadow 20 pt to their right, and their copy scaled 200 % about the center of the
+/// faces with their shadow and moved 60 pt down (-10..30 across, 60..100 down) has its own 40 pt to
+/// its right. Without the shadow, the copy is scaled about the center of the faces (0..40 across).
+/// The bounds take in the lowest copy and leave out the original shape, 60..90 across, with the
+/// shadow and without it.
 #[test]
 fn each_copy_of_a_shaper_group_draws_its_own_shadow() {
     let shadow = fx("stylize.dropShadow", json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
@@ -1917,10 +2213,12 @@ fn each_copy_of_a_shaper_group_draws_its_own_shadow() {
         assert_eq!(img.pixel(45, 20), green, "shadowed {shadowed}: the faces' shadow");
         assert_eq!(img.pixel(75, 20), [255, 255, 255, 255], "shadowed {shadowed}: the original shape");
         assert_eq!(img.pixel(20, 80), [255, 0, 0, 255], "shadowed {shadowed}: the copy");
-        assert_eq!(img.pixel(70, 80), green, "shadowed {shadowed}: the copy's shadow, 40 pt to its right");
-        assert_eq!(img.pixel(85, 80), [255, 255, 255, 255], "shadowed {shadowed}: past the copy's shadow");
+        let right_end = if shadowed { green } else { [255, 0, 0, 255] };
+        assert_eq!(img.pixel(35, 80), right_end, "shadowed {shadowed}: the copy is scaled about the faces with their shadow");
+        assert_eq!(img.pixel(60, 80), green, "shadowed {shadowed}: the copy's shadow, 40 pt to its right");
+        assert_eq!(img.pixel(75, 80), [255, 255, 255, 255], "shadowed {shadowed}: past the copy's shadow");
         let n = &d.layers[0].children().unwrap()[0];
-        let right = if shadowed { 80.0 } else { 40.0 };
+        let right = if shadowed { 70.0 } else { 40.0 };
         for (what, b) in [
             ("on the canvas", crate::brush_fx::cull_bounds(&d.symbol_boxes(), n)),
             ("drawn", crate::drawn_bounds(&d, n)),

@@ -1662,6 +1662,14 @@ pub fn extra_samples_tiff_rgba(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3])
     Ok(pixels.and_then(|(w, h, rgba, _)| image::RgbaImage::from_raw(w, h, rgba)))
 }
 
+/// [`extra_samples_tiff_rgba`] with CMYK converted through the CMYK profile the TIFF embeds, or
+/// the active color settings when it has no usable one ([`crate::source_icc::cmyk_source`]). The
+/// profile is read only for a TIFF with CMYK pixels to convert.
+pub fn extra_samples_tiff_srgb(bytes: &[u8]) -> Result<Option<image::RgbaImage>, TooLarge> {
+    let cms = std::cell::LazyCell::new(|| crate::source_icc::cmyk_source(tiff_icc_profile(bytes).as_deref()));
+    extra_samples_tiff_rgba(bytes, |c| cms.cmyk_to_srgb(c, false))
+}
+
 /// CMYK TIFF extra samples decoded as straight 8-bit inks and a separate alpha plane.
 /// Uses the same alpha selection, unpremultiplication and allocation limits as the RGBA reader.
 /// Returns `Ok(None)` for images without CMYK alpha and an error when named alpha cannot be read,
