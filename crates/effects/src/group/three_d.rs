@@ -187,6 +187,26 @@ pub(super) fn under_effects<T>(effects: &[vectorcraft_doc::Effect], f: impl FnOn
     with_state(|s| s.paths_only |= crate::rendered::reshapes_paths_only(effects), f)
 }
 
+/// Run `f`, which draws objects taken out of the groups and layers around them. `faces` is whether the
+/// effects of those reshape paths and leave images unchanged ([`crate::rendered::reshapes_paths_only`]).
+pub(crate) fn taken_from_around<T>(faces: bool, f: impl FnOnce() -> T) -> T {
+    with_state(|s| s.paths_only = faces, f)
+}
+
+/// Is `n` drawn under effects that reshape paths and leave images unchanged, and do the objects in it
+/// keep their 3D effects past those ([`keeps_members_three_d`])?
+pub(crate) fn ends_paths_only(n: &Node) -> bool {
+    STATE.get().paths_only && keeps_members_three_d(n)
+}
+
+/// Do the objects in `n` keep their 3D effects past the geometry effects of the groups and layers around
+/// `n`? They do in a group or layer whose members' 3D art does not follow ([`reshapes_three_d_members`])
+/// and in a symbol instance that those effects leave live ([`crate::reshape::has_own_effects_art`]).
+pub fn keeps_members_three_d(n: &Node) -> bool {
+    let live = matches!(n.kind, NodeKind::SymbolInstance { .. }) && !crate::reshape::has_own_effects_art(n);
+    live || is_container(n) && !reshapes_three_d_members(n)
+}
+
 /// Start the count of the objects in 3D art again, unless a group or layer around is being evaluated.
 pub(super) fn start_count() {
     let state = STATE.get();
@@ -208,7 +228,7 @@ pub(super) fn note_members_left() {
 /// Pathfinder effect or a fill or stroke of its own that paints (they take the geometry of the
 /// members, not their faces), and one with crop marks around its whole art, a Vector Halftone or a 3D
 /// effect of its own.
-pub(crate) fn reshapes_three_d_members(n: &Node) -> bool {
+pub fn reshapes_three_d_members(n: &Node) -> bool {
     is_container(n) && !n.is_compound_shape() && !has_pathfinder(n) && !has_own_paint(n) && !is_marked(n) && !has_three_d(n)
 }
 
@@ -466,7 +486,7 @@ pub(crate) fn with_three_d_members_drawn<T>(doc: Option<&Document>, n: &Node, ev
 
 /// Does `n`, a member with a 3D effect, draw its shaded faces for the effects of a group or layer around it
 /// in `doc`, which reshape paths and leave images unchanged?
-pub(crate) fn has_paths_only_effects_around(doc: &Document, n: &Node) -> bool {
+pub fn has_paths_only_effects_around(doc: &Document, n: &Node) -> bool {
     reshaped_around(doc, n, |p| crate::rendered::reshapes_paths_only(&p.appearance.effects))
 }
 
