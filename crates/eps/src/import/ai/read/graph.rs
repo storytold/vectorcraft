@@ -25,7 +25,7 @@ use super::legacy_object::only_kept;
 use super::types::{GRAPH_OPS, GRAPH_PLAIN, GRAPH_UNENDED, Kind};
 use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
 use crate::ai_graph::{
-    Line, band_outline, columns_per_series, dashed, default_strokes, drawn_line_style, draws_lines, one_stroke, pie_layout, square,
+    Line, band_outline, columns_per_series, default_strokes, drawn_line_style, draws_lines, one_stroke, pie_layout, square,
 };
 
 /// Most cells of a graph's table, its label row and column included.
@@ -512,7 +512,7 @@ fn as_drawn(n: &Node) -> bool {
 /// default ([`default_strokes`], [`drawn_line_style`]), and a series with a band and no stroke on its other
 /// paths, keep no stroke at all: the graph draws their lines in its own color and 1 pt wide, and their
 /// marks without a stroke, unless [`keep_empty_lines`] keeps the line of a series of marks alone empty.
-/// `None` when the strokes differ otherwise, a band has another outline or dashes, or the group, its own
+/// `None` when the strokes differ otherwise, a band has another outline or line style, or the group, its own
 /// appearance or a path is drawn otherwise than [`as_drawn`].
 fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, line: bool, bands: bool) -> Option<Vec<SeriesPaint>> {
     let mut paints = vec![SeriesPaint::default(); tags.len()];
@@ -528,8 +528,8 @@ fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, line: bool, bands: boo
             let outline = shown(p, false).ok()?;
             if bands && filled.is_some() && band_outline(outline.as_ref()) {
                 // A band, or a mark outlined as one: the graph keeps no stroke for a series that draws bands, and
-                // draws their outline again without dashes.
-                (!dashed(outline.as_ref())).then_some(())?;
+                // draws their outline again with its own caps and joins and without dashes.
+                drawn_line_style(p).then_some(())?;
                 banded = true;
             } else if bands && filled.is_some() && !square(p) {
                 // A band outlined otherwise: the graph draws it again with the thin black outline only.
@@ -969,6 +969,22 @@ mod tests {
         assert!(series_paints(&stroked_marks(&[Some(outline.clone())]), &tags, true, true).is_some(), "a solid outline");
         let dash = Some(Dash { pattern: vec![1.0], offset: 0.0, align_corners: false });
         assert!(series_paints(&stroked_marks(&[Some(StrokeLayer { dash, ..outline })]), &tags, true, true).is_none(), "a dashed outline");
+    }
+
+    /// Nor is a series whose band has caps, joins or a miter limit that the graph wouldn't draw its outline with. A
+    /// limit that cuts off no corner of the band is no difference.
+    #[test]
+    fn a_filled_line_band_outlined_in_another_line_style_has_no_series_paint() {
+        let tags = HashMap::from([(NodeId(2), 0)]);
+        let outline = StrokeLayer::new(Paint::solid(Color::BLACK), FILLED_LINE_OUTLINE_WIDTH);
+        for (what, style, held) in [
+            ("round caps", StrokeLayer { cap: LineCap::Round, ..outline.clone() }, false),
+            ("bevel joins", StrokeLayer { join: LineJoin::Bevel, ..outline.clone() }, false),
+            ("a miter limit of 1", StrokeLayer { miter_limit: 1.0, ..outline.clone() }, false),
+            ("a miter limit of 4", StrokeLayer { miter_limit: 4.0, ..outline }, true),
+        ] {
+            assert_eq!(series_paints(&stroked_marks(&[Some(style)]), &tags, true, true).is_some(), held, "{what}");
+        }
     }
 
     /// A series group that is hidden, see-through or in another blending mode is not drawn again so.

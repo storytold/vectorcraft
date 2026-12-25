@@ -18748,6 +18748,9 @@ fn pie_graphs_the_model_cant_keep_stay_plain_art() {
         ("a value without its wedge", pies.replace(&wedge_ops(200.0, 30.0, 2, 2), "")),
         ("a value with two wedges", pies.replace(&half, &half.repeat(2))),
         ("a wedge of another size than its pie", pies.replace(&half, &wedge_ops(200.0, 28.0, 0, 2))),
+        // Half the second pie, its arc once around too much: the same ends, but it fills the whole circle.
+        ("a wedge that goes around once too often",pies.replace(&wedge_ops(200.0, 30.0, 2, 2), &wedge_ops(200.0, 30.0, 2, 6))),
+        ("a triangle beside the wedges", pies.replace(&half, &format!("{half}310 180 m\n318 180 L\n314 188 L\nf\n"))),
         ("a wedge of three sides", pies.replace(&half, &half.replacen("200 150 m\n", "200 150 m\n205 160 L\n", 1))),
         ("a wedge of two paths", pies.replace(&half, &half.replacen("200 150 m\n", "190 140 m\n195 145 L\n200 150 m\n", 1))),
     ];
