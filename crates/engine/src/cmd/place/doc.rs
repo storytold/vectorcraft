@@ -10,7 +10,7 @@
 //!   (`fComplex`) included; older ones and encrypted or obfuscated ones are refused.
 //! - Text: the main document's `ccpText` characters, from the pieces the Clx's PlcPcd lists
 //!   (§2.9.38, §2.8.35) in their order, each in 16-bit Unicode or in compressed 8-bit text with the
-//!   mapping §2.9.73 gives; 16-bit text with half of a surrogate pair is refused. Text no
+//!   mapping §2.9.73 gives; a document with half of a surrogate pair in this text is refused. Text no
 //!   piece lists, which a fast save can leave in the stream, is not read. A paragraph mark
 //!   (U+000D) ends a paragraph, and so does a page or section break (U+000C) at the end of a
 //!   paragraph's properties (PapxFkp); a line break
@@ -22,7 +22,8 @@
 //!   box in the order of their anchors, each from a new paragraph and without blank paragraphs at
 //!   its end ([`boxes`]). A text box anchored in hidden or deleted text or in a field's
 //!   instructions is left out with them; one in a group has no anchor of its own and is always
-//!   placed. A text box whose anchor can't be read is placed after those with one, with a warning.
+//!   placed. A text box whose anchor can't be read is placed after those with one, among those in a
+//!   group in the order the document lists them all, with a warning.
 //!   When the text boxes can't be read, the main text is placed without them. These rules are
 //!   VectorCraft's own.
 //! - Notes: the text of the footnotes and then of the endnotes is placed after the text boxes, each
@@ -88,7 +89,10 @@
 //! more than [`MAX_PARAGRAPHS`] paragraphs (hidden and deleted ones and those in field
 //! instructions included), and placed type of more than [`MAX_RUNS`] runs are refused, and so are
 //! a structure that lies outside its stream, property pages whose runs are listed twice or
-//! overlap, and styles based on each other in a loop.
+//! overlap, and styles based on each other in a loop. Text boxes or notes of one kind, or headers
+//! and footers, whose own structures or text are damaged are left out instead, and ones whose lists
+//! are missing or damaged don't count toward the characters. A header or footer that no section uses
+//! does.
 
 use std::borrow::Cow;
 
@@ -177,13 +181,13 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     let (pieces, modifiers) = pieces(clx, &mut prl_left, cmd)?;
     let mut text = main_text(&wd, &pieces, fib.ccp_text, cmd)?;
     let main = text.len();
-    let anchors = boxes::anchor_places(&text);
-    let boxes = boxes::append(&mut text, (boxes::Owner::MainText, &anchors), (&wd, &table), &pieces, &fib, cmd)?;
+    let anchors = boxes::anchor_places(&text, boxes::Owner::MainText, &fib);
+    let boxes = boxes::append(&mut text, (boxes::Owner::MainText, &anchors, 0), (&wd, &table), &pieces, &fib, cmd)?;
     let notes = notes::append(&mut text, main, (&wd, &table), &pieces, &fib, cmd)?;
     let headers = headers::append(&mut text, (&wd, &table), &pieces, &fib, &mut prl_left, cmd)?;
     // Without the headers and footers, their text boxes are left out with them.
     let header_boxes = match &headers {
-        Some(h) => boxes::append(&mut text, (boxes::Owner::Headers, &h.anchors), (&wd, &table), &pieces, &fib, cmd)?,
+        Some(h) => boxes::append(&mut text, (boxes::Owner::Headers, &h.anchors, h.left_out), (&wd, &table), &pieces, &fib, cmd)?,
         None => Some(vec![]),
     };
     let chpx = match fib.part(&table, PLCF_BTE_CHPX, cmd)? {
@@ -1367,6 +1371,8 @@ struct StoryStart {
     /// The runs before it, and the bytes of text in the last of them.
     spans: usize,
     last: usize,
+    /// The bytes of text before it.
+    len: usize,
     /// The paragraphs before it, and the one that has ended with its break not yet written.
     paras: usize,
     pending: Option<(Para, Chars)>,
@@ -1664,9 +1670,12 @@ impl<'a> Reader<'a> {
             Part::Header if !blank => self.seen.headers = true,
             _ => {}
         }
+        // The stories read so far, without the blank paragraphs dropped at their ends.
+        self.full |= self.len > text::MAX_TEXT || self.spans.len() > MAX_RUNS;
         self.story = StoryStart {
             spans: self.spans.len(),
             last: self.spans.last().map_or(0, |(s, _)| s.len()),
+            len: self.len,
             paras: self.paras.len(),
             pending: self.pending,
         };
@@ -1871,14 +1880,16 @@ impl<'a> Reader<'a> {
         self.push('\n', mark);
     }
 
-    /// Adds `c` to the text in formatting `chars`.
+    /// Adds `c` to the text in formatting `chars`. The limits hold for the story being read alone:
+    /// [`Self::end_story`] checks it with the ones before it, once the blank paragraphs at its end
+    /// are dropped.
     fn push(&mut self, c: char, chars: Chars) {
         self.len += c.len_utf8();
-        if self.len > text::MAX_TEXT {
+        if self.len.saturating_sub(self.story.len) > text::MAX_TEXT {
             self.full = true;
             return;
         }
-        let runs = self.spans.len();
+        let runs = self.spans.len().saturating_sub(self.story.spans);
         match self.spans.last_mut() {
             Some((s, f)) if *f == chars => s.push(c),
             _ if runs >= MAX_RUNS => self.full = true,
@@ -2015,7 +2026,7 @@ impl<'a> Reader<'a> {
             }
         }
         let paras = self.paras.iter().map(Para::style).collect();
-        Ok(Story { runs, paras, right_markers: vec![] })
+        Ok(Story { runs, paras, right_markers: vec![], pictures: Default::default() })
     }
 }
 
@@ -2071,5 +2082,32 @@ mod tests {
         assert_eq!((r.spans.len(), r.len, r.full), (2, 2 + 3 * most, false));
         r.character('(', symbol, false);
         assert!(r.full);
+    }
+
+    #[test]
+    fn a_blank_story_past_the_limits_is_dropped_and_text_past_them_is_refused() {
+        let sheet = Sheet::default();
+        let (plain, bold) = (Chars::default(), Chars { bold: true, ..Chars::default() });
+        // Main texts two bytes and one run short of a limit, the last run bold.
+        let text = vec![("a".repeat(text::MAX_TEXT - 2), bold)];
+        let runs = (1..MAX_RUNS).map(|i| ("a".to_string(), if i % 2 == 0 { plain } else { bold })).collect();
+        for (limit, main) in [("text", text), ("runs", runs)] {
+            let mut r = Reader::new(&sheet, &[], &[]);
+            r.len = main.iter().map(|(s, _)| s.len()).sum();
+            r.spans = main;
+            let before = (r.len, r.spans.len());
+            // The end of the main text, a blank story past the limit, one that ends at it, one past it.
+            let mut full = vec![];
+            let mut blank = None;
+            for story in [&[('\r', bold)][..], &[('\u{3000}', plain), (' ', bold), ('\r', plain)], &[('b', plain), ('\r', bold)], &[('c', plain)]] {
+                story.iter().for_each(|&(c, chars)| r.character(c, chars, false));
+                r.end_story();
+                full.push(r.full);
+                if full.len() == 2 {
+                    blank = Some((r.len, r.spans.len()));
+                }
+            }
+            assert_eq!((blank, full), (Some(before), vec![false, false, false, true]), "{limit}");
+        }
     }
 }

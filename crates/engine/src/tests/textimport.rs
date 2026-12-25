@@ -881,6 +881,18 @@ fn docx_hidden_and_deleted_paragraph_marks_and_line_ends_in_the_xml_keep_lists_i
     assert_eq!(t.plain_text(), "1.\tx\n2.\tx\n3.\tx\n4.\tx");
 }
 
+/// A list goes on in the document's text boxes, whose text comes after its own.
+#[test]
+fn docx_lists_go_on_in_text_boxes() {
+    let boxed = |text: &str| format!("<w:r><w:pict><w:txbxContent>{}</w:txbxContent></w:pict></w:r>", list_para(1, 0, "", &word_run(text)));
+    let first = [word_run("one"), boxed("three"), boxed("four")].concat();
+    let body = [list_para(1, 0, "", &first), list_para(1, 0, "", &word_run("two"))].concat();
+    let (t, _) = placed_lists(&body, "", &list_definition(1, &lvl(0, "decimal", "%1.", "")));
+    assert_eq!(t.plain_text(), "one\ntwo\nthree\nfour");
+    let markers: Vec<_> = list_markers(&t).into_iter().flatten().collect();
+    assert_eq!(markers, ["1.", "2.", "3.", "4."]);
+}
+
 #[test]
 fn docx_deleted_table_rows_and_cells_are_left_out_and_not_counted() {
     let numbered = format!("<w:tc>{}</w:tc>", list_para(1, 0, "", ""));
@@ -1135,7 +1147,7 @@ struct Word97 {
     boxes: Vec<(u16, u32)>,
     /// The PlcfSpa: each shape's anchor and identifier.
     anchors: Vec<(u32, u32)>,
-    /// Bytes written at the end of the PlcfSpa.
+    /// Bytes written at the end of the PlcfSpa, which is these bytes alone when there are no anchors.
     anchors_tail: Vec<u8>,
     /// The references of the footnotes and of the endnotes (PlcffndRef, PlcfendRef): their CPs, and
     /// whether each is numbered automatically (aFtnIdx, aEndIdx).
@@ -1220,8 +1232,10 @@ impl Word97 {
         });
         let none = vec![];
         let anchors = [(40, &self.anchors, ccp_text, &self.anchors_tail), (41, &self.header_anchors, self.stories[1], &none)];
-        let anchors = anchors.into_iter().filter(|(_, anchors, ..)| !anchors.is_empty()).map(|(index, anchors, end, tail)| {
-            let mut part: Vec<u8> = anchors.iter().map(|a| a.0).chain([end]).flat_map(u32::to_le_bytes).collect();
+        let anchors = anchors.into_iter().filter(|(_, anchors, _, tail)| !anchors.is_empty() || !tail.is_empty());
+        let anchors = anchors.map(|(index, anchors, end, tail)| {
+            let last = (!anchors.is_empty()).then_some(end);
+            let mut part: Vec<u8> = anchors.iter().map(|a| a.0).chain(last).flat_map(u32::to_le_bytes).collect();
             for (_, shape) in anchors {
                 part.extend([&shape.to_le_bytes()[..], &[0; 22]].concat());
             }
@@ -1889,9 +1903,15 @@ fn a_doc_text_box_takes_its_first_anchor_and_none_from_a_damaged_list_of_anchors
     // Such an entry of a shape that is no text box changes nothing for the text boxes.
     assert_eq!(place(&doc(vec![(1, 2), (2, 3), (3, 1)], vec![])), ("ab\nq".into(), json!([after, hidden])));
     // A main text with no anchors: a list that names one for shape 1 is damaged, no list is not.
-    let plain = |anchors| Word97 { pieces: vec![("a-b-\rp\rq\r\r", true)], chpx: vec![], ..doc(anchors, vec![]) };
-    assert_eq!(place(&plain(vec![(1, 1)])), ("a-b-\np\nq".into(), json!([after, unread])));
-    assert_eq!(place(&plain(vec![])), ("a-b-\np\nq".into(), json!([after])));
+    let plain = |anchors, tail| Word97 { pieces: vec![("a-b-\rp\rq\r\r", true)], chpx: vec![], ..doc(anchors, tail) };
+    assert_eq!(place(&plain(vec![(1, 1)], vec![])), ("a-b-\np\nq".into(), json!([after, unread])));
+    assert_eq!(place(&plain(vec![], vec![])), ("a-b-\np\nq".into(), json!([after])));
+    // A list of four bytes has no entries. A shorter one has a wrong size, so it is damaged.
+    assert_eq!(place(&plain(vec![], vec![0; 4])), ("a-b-\np\nq".into(), json!([after])));
+    assert_eq!(place(&doc(vec![], vec![0; 4])), ("ab\np\nq".into(), json!([pictures, after, unread])));
+    for len in 1..4 {
+        assert_eq!(place(&plain(vec![], vec![0; len])), ("a-b-\np\nq".into(), json!([after, unread])), "{len} bytes");
+    }
     // A blank text box whose anchor can't be read places nothing, so no warning says it was placed.
     let blank = Word97 { pieces: vec![("a\u{8}b\u{8}\r \r \r\r", true)], ..doc(vec![], vec![]) };
     assert_eq!(place(&blank), ("ab".into(), json!([pictures])));
@@ -1925,6 +1945,16 @@ fn a_doc_whose_text_boxes_are_damaged_places_its_main_text() {
         ("text boxes past the last piece", Word97 { stories: [0, 0, 0, 0, 60, 0], ..doc() }, boxes),
         ("lengths that overflow", Word97 { stories: [0, 0, 0, u32::MAX, 6, 0], ..doc() }, "endnotes and text boxes"),
         ("half of a surrogate pair", Word97 { pieces: vec![("Main\r", true), ("Bo\u{FFFF}\r\r\r", false)], ..doc() }, boxes),
+        (
+            "half of a surrogate pair in the second text box",
+            Word97 {
+                pieces: vec![("Main\r", true), ("Bo\rx\u{FFFF}\r", false)],
+                box_cps: vec![0, 3, 5, 6],
+                boxes: vec![(0, 9), (0, 8), (1, 0)],
+                ..doc()
+            },
+            boxes,
+        ),
         ("text boxes of headers alone", Word97 { stories: [0, 0, 0, 0, 0, 6], ..doc() }, "text boxes in headers and footers"),
     ] {
         assert_eq!(place(&doc), ("Main".into(), json!([format!("the Word document's {left_out} were left out")])), "{case}");
@@ -2509,7 +2539,11 @@ fn text_boxes_of_doc_headers_place_after_them_in_the_order_of_their_anchors() {
     let damaged = Word97 { header_box_cps: vec![1, 3, 6, 9, 12, 15, 16], ..doc() };
     let left_out = "the Word document's text boxes in headers and footers were left out";
     let warnings = json!([pictures, shown, HEADERS_PLACED, HEADERS_UNUSED, left_out]);
-    assert_eq!(place_doc(&mut s, &damaged), Ok(("Main\nM\no\nOh".into(), warnings)));
+    assert_eq!(place_doc(&mut s, &damaged), Ok(("Main\nM\no\nOh".into(), warnings.clone())));
+    // So does damage in the text of B4, which is anchored in the header that is not used.
+    let mut unused = doc();
+    *unused.pieces.last_mut().unwrap() = ("M\r\rB3\rB1\rB2\rB\u{FFFF}\rB5\r\r", false);
+    assert_eq!(place_doc(&mut s, &unused), Ok(("Main\nM\no\nOh".into(), warnings)));
     // Damaged headers and footers take their text boxes with them.
     let no_headers = Word97 { header_cps: vec![], ..doc() };
     let warnings = json!([shown, "the Word document's headers and footers were left out"]);
@@ -2581,6 +2615,28 @@ fn doc_headers_count_toward_the_limits_of_the_main_text() {
     let left_out = json!(["the Word document's headers and footers were left out"]);
     let within = place_doc(&mut s, &long(most - 5));
     assert_eq!(within, Ok(("Main".into(), left_out)), "one character less is within the limit, and this header can't be read");
+    // A header that no section uses counts too, and so does the footnotes' separator: 12 characters
+    // of a header document that places nothing, then a text box of `len` in it, whose piece lies
+    // outside the stream.
+    let boxed = |len: u32| {
+        let doc = with_headers("Main\r", &[["", "", "", "", "First\r", ""]]);
+        let ends = [0, 18, 18 + len + 1].map(u32::to_le_bytes).concat();
+        let pcd = |fc: u32| [&[0, 0][..], &fc.to_le_bytes(), &[0, 0]].concat();
+        // The builder stores the first piece at 900, in 16-bit text.
+        let plc = [ends, pcd(900), pcd(0x00FF_0000)].concat();
+        Word97 {
+            stories: [0, 13, 0, 0, 0, len + 1],
+            header_box_cps: vec![0, len, len + 1],
+            header_boxes: vec![(0, 9), (1, 0)],
+            clx: Some([&[0x02][..], &(plc.len() as u32).to_le_bytes(), &plc].concat()),
+            ..doc
+        }
+    };
+    let e = place_doc(&mut s, &boxed(most - 16)).unwrap_err();
+    assert!(e.contains("too much text to place as type (at most 4 MB)"), "{e}");
+    let left_out = json!([HEADERS_UNUSED, "the Word document's text boxes in headers and footers were left out"]);
+    let within = place_doc(&mut s, &boxed(most - 17));
+    assert_eq!(within, Ok(("Main".into(), left_out)), "one character less is within the limit, and this text box can't be read");
     // 60,000 paragraphs in the main text and 40,000 or 40,001 in a header, all but the last of each
     // hidden. The mark that guards the header is not a paragraph of it, and it ends the last one when
     // that has no mark of its own.

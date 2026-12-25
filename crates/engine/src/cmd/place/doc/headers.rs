@@ -13,7 +13,7 @@
 //!   a section's first page when the section does (`sprmSFTitlePage`, §2.6.4). The PlcfSed (§2.8.26)
 //!   locates the sections' properties.
 
-use super::boxes::{anchor_places, clipped, entries};
+use super::boxes::{Owner, anchor_places, clipped, entries};
 use super::notes::places;
 use super::{Char, Fib, Piece, Result, bytes_at, each_prl, main_text, spend, text, too_long, u16_at, u32_at};
 
@@ -43,10 +43,14 @@ pub(super) struct Headers {
     /// Where each one's text starts; it ends where the next one or the text does.
     pub(super) starts: Vec<usize>,
     /// The shape anchors of the header document: each one's CP there and its place in the text, or
-    /// None when it is in a story that is not placed.
+    /// None when it is in a story that is not placed. Empty when the document has no text boxes in
+    /// headers and footers.
     pub(super) anchors: Vec<(u32, Option<usize>)>,
-    /// The document holds headers or footers that no section uses.
+    /// The document holds headers or footers with text that no section uses.
     pub(super) unused: bool,
+    /// The characters (UTF-16 code units) of the header document that are not in the text, which
+    /// count toward [`text::MAX_TEXT`] all the same.
+    pub(super) left_out: usize,
 }
 
 /// Adds the text of each header and footer the sections use to `text`, once: section after section,
@@ -87,7 +91,7 @@ pub(super) fn append(
     let Ok(chars) = main_text(wd, &clipped(pieces, &(start..start + end)), end, cmd) else { return Ok(None) };
     let Some(stories) = stories(&chars, &cps) else { return Ok(None) };
 
-    let mut out = Headers::default();
+    let mut out = Headers { left_out: end as usize, ..Headers::default() };
     // The stories placed: where each starts in the header document and in the text, and its length.
     let mut placed: Vec<(usize, usize, usize)> = vec![];
     let shown = shown(&stories, &title_pages, facing);
@@ -98,6 +102,7 @@ pub(super) fn append(
             if shown.get(i) == Some(&true) {
                 placed.push((stories.get(i).map_or(0, |s| s.0), text.len(), story.len()));
                 out.starts.push(text.len());
+                out.left_out -= story.iter().map(|c| c.0.len_utf16()).sum::<usize>();
                 text.extend_from_slice(story);
             } else {
                 out.unused |= story.iter().any(|c| !c.0.is_whitespace());
@@ -105,7 +110,7 @@ pub(super) fn append(
         }
     }
     placed.sort_unstable();
-    out.anchors = anchor_places(&chars);
+    out.anchors = anchor_places(&chars, Owner::Headers, fib);
     for (_, place) in &mut out.anchors {
         *place = place.and_then(|at| {
             let story = placed.partition_point(|p| p.0 <= at).checked_sub(1)?;

@@ -517,7 +517,10 @@ fn shows_shape(d: &Document, n: &Node) -> bool {
         return false;
     }
     match &n.kind {
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| shows_shape(d, c)),
+        // The original shapes of a Shaper group are not drawn.
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            children.iter().skip(usize::from(n.extras().shaper.is_some() && !n.clips())).any(|c| shows_shape(d, c))
+        }
         _ => {
             let hook = |c: &Node| effects::outline_object(Some(d), c);
             effects::member_leaves(Some(d), n, Some(&hook)).iter().any(|l| node_path(l).is_some_and(|(p, _)| !p.is_empty()))
@@ -969,6 +972,7 @@ pub const TRIM_PARAM_COMMANDS: &[&str] = &[
     "addon.cleanup.fix",
     "addon.cutting.bridges",
     "addon.cutting.weed",
+    "brush.delete",
     "effect.expandAppearance",
     "object.compoundShape.expand",
     "object.envelope.expand",
