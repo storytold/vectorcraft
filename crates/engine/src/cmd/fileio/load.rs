@@ -50,6 +50,9 @@ pub struct Loaded {
     pub(crate) native_editable_eps: bool,
     /// [`RasterImage::icc_left_out`] of the image a raster image file opened as.
     pub(crate) icc_left_out: bool,
+    /// The placeholders SVG import made for linked images it didn't read, whose warnings
+    /// [`Self::clear_resolved_link_warnings`] drops once their files are read.
+    pub(crate) svg_placeholders: Vec<vectorcraft_svg::LinkPlaceholder>,
 }
 
 impl Loaded {
@@ -97,7 +100,8 @@ pub struct RasterImage {
     /// [`psdread::clipping_path`]).
     pub clip: Option<(craft_geom::PathData, craft_geom::FillRule)>,
     /// What the image leaves out of its file, for Open, Place and the Links commands to warn of: a
-    /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]).
+    /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]), or the ink plates of
+    /// a Multichannel PSD or PSB file ([`psdread::MULTICHANNEL_NOTE`]).
     pub note: Option<String>,
     /// An image of RGB or CMYK samples whose file embeds an ICC profile that `blob`, written again
     /// from those samples, doesn't carry: it is damaged, or a profile of other colors
@@ -227,7 +231,7 @@ fn image_format(f: craft_image_codecs::Format) -> Option<&'static Format> {
 
 /// The image's size and the bytes a pixel of it takes decoded, from its header
 /// ([`vectorcraft_doc::decode::decoded_layout`]), for bytes in a format craft-image-codecs tells.
-fn header_layout(bytes: &[u8]) -> Option<(craft_image_codecs::Format, u32, u32, u64)> {
+pub(super) fn header_layout(bytes: &[u8]) -> Option<(craft_image_codecs::Format, u32, u32, u64)> {
     let format = craft_image_codecs::detect(bytes)?;
     let (w, h, per_pixel) = vectorcraft_doc::decode::decoded_layout(bytes, format)?;
     Some((format, w, h, per_pixel))
@@ -872,6 +876,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     let mut native_pdf_compatible = None;
     let mut native_has_preview = false;
     let mut svg_physical_size = false;
+    let mut svg_placeholders = vec![];
     let (mut doc, mut warnings, restored) = match format.id {
         // EPS, .ps and PostScript .ai: the document our EPS files carry, else the PostScript read.
         _ if matches!(format.id, "eps" | "ps") || vectorcraft_pdf::is_postscript(bytes) => {
@@ -911,7 +916,11 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 .map(|f| f.to_string_lossy())
                 .filter(|f| !f.is_empty())
                 .map(|f| absolute_path(&f));
-            let (mut doc, warnings, restored) = restore_or_import(editing, || open_svg(&text, folder.as_deref(), opts.svg_sizing))?;
+            let (mut doc, warnings, restored) = restore_or_import(editing, || {
+                let read = open_svg(&text, folder.as_deref(), opts.svg_sizing)?;
+                svg_placeholders = read.placeholders;
+                Ok((read.document, read.warnings))
+            })?;
             // A point-sized root also establishes provenance for older embedded documents.
             // Responsive roots have no size, so retain the provenance the document carries.
             doc.svg_size_in_points |= size_in_points;
@@ -1171,7 +1180,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             let comp = super::psdcomps::chosen(bytes, opts.layer_comp.as_ref()).map_err(|e| bad("document.open", e))?;
             match super::psdlayers::import_active(bytes, opts.hidden_layers, comp.as_ref()) {
                 Ok(Some((doc, warnings))) => (doc, warnings, false),
-                Ok(None) => (raster_doc(&title, bytes)?, vec![], false),
+                Ok(None) => {
+                    let (doc, note) = noted_raster_doc(&title, bytes)?;
+                    (doc, note.into_iter().collect(), false)
+                }
                 // The merged image shows the layers as the file stores them, not as the comp does.
                 Err(e) if comp.is_some() => {
                     return Err(bad("document.open", format!("the layers can't be read ({e}), so the layer comp can't be applied")));
@@ -1209,9 +1221,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             (doc, warnings, false)
         }
         _ if format.raster => {
-            let img = raster_image(bytes)?;
+            let mut img = raster_image(bytes)?;
+            let note = img.note.take();
             icc_left_out = img.icc_left_out;
-            (image_doc(&title, img)?, vec![], false)
+            (image_doc(&title, img)?, note.into_iter().collect(), false)
         }
         _ => return Err(err(format!("{} files can't be opened yet", format.label))),
     };
@@ -1275,6 +1288,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         svg_physical_size,
         native_editable_eps,
         icc_left_out,
+        svg_placeholders,
     })
 }
 
@@ -1283,31 +1297,32 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
 /// [`vectorcraft_svg::ImportOptions`]).
 pub(crate) fn import_svg(text: &str, folder: Option<&str>) -> Result<(Document, Vec<String>)> {
     import_svg_finding(text, folder, &std::collections::HashSet::new(), vectorcraft_svg::ImportSizing::Legacy)
-        .map(|(doc, warnings, _)| (doc, warnings))
+        .map(|read| (read.document, read.warnings))
 }
 
 /// [`import_svg`] for a document opened from an SVG: with the variable data the file carries (SVG
 /// Options › Include Variable Data), read as [`crate::cmd::variablecmds::svg_library`] says. Variable
 /// data that can't be read is left out with a warning; the art opens either way.
-fn open_svg(text: &str, folder: Option<&str>, sizing: vectorcraft_svg::ImportSizing) -> Result<(Document, Vec<String>)> {
+fn open_svg(text: &str, folder: Option<&str>, sizing: vectorcraft_svg::ImportSizing) -> Result<vectorcraft_svg::Imported> {
     let library = crate::cmd::variablecmds::svg_library(text);
     let ids = library.as_ref().and_then(|library| library.as_ref().ok()).map(|library| library.elements()).unwrap_or_default();
-    let (mut doc, mut warnings, found) = import_svg_finding(text, folder, &ids, sizing)?;
+    let mut read = import_svg_finding(text, folder, &ids, sizing)?;
     match library {
-        Some(Ok(library)) => warnings.extend(crate::cmd::variablecmds::give_svg_library(&mut doc, library, &found)),
-        Some(Err(error)) => warnings.push(format!("the file's variable data wasn't read: {error}")),
+        Some(Ok(library)) => read.warnings.extend(crate::cmd::variablecmds::give_svg_library(&mut read.document, library, &read.found)),
+        Some(Err(error)) => read.warnings.push(format!("the file's variable data wasn't read: {error}")),
         None => {}
     }
-    Ok((doc, warnings))
+    Ok(read)
 }
 
-/// [`import_svg`], also returning the object made of each element whose id `ids` lists.
+/// [`import_svg`], also returning the object made of each element whose id `ids` lists and the
+/// placeholders of the linked images SVG import didn't read.
 fn import_svg_finding(
     text: &str,
     folder: Option<&str>,
     ids: &std::collections::HashSet<String>,
     sizing: vectorcraft_svg::ImportSizing,
-) -> Result<(Document, Vec<String>, vectorcraft_svg::Found)> {
+) -> Result<vectorcraft_svg::Imported> {
     let _fonts = own_fonts_only();
     // The importer reads on a thread of its own (for its stack): what may be read is what may be
     // read here.
@@ -1324,7 +1339,7 @@ fn import_svg_finding(
             Some((bytes, link))
         })
     };
-    vectorcraft_svg::import_finding_with_sizing(text, &vectorcraft_svg::ImportOptions { folder, read: Some(&read) }, ids, sizing).map_err(err)
+    vectorcraft_svg::import_noting_placeholders(text, &vectorcraft_svg::ImportOptions { folder, read: Some(&read) }, ids, sizing).map_err(err)
 }
 
 /// Open a file's bytes as the new active document (what `document.open` does) →
@@ -1468,19 +1483,46 @@ struct Rest {
     color_mode: Option<vectorcraft_doc::ColorMode>,
 }
 
-/// Import reads linked previews and placeholders before resolving their files. Keep each notice
-/// only while some linked artwork still shows that kind of preview, after the files have been read.
-fn clear_resolved_link_warnings(loaded: &mut Loaded) {
+/// Import reads linked previews and placeholders before resolving their files. Keep each notice of
+/// `warnings` only while some linked artwork of `doc` still shows that kind of preview, after the
+/// files have been read.
+pub(crate) fn clear_resolved_preview_notices(doc: &Document, warnings: &mut Vec<String>) {
     use vectorcraft_eps::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS};
-    if !loaded.warnings.iter().any(|w| matches!(w.as_str(), LINKED_PLACEHOLDERS | LINKED_PREVIEWS)) {
+    if !warnings.iter().any(|w| matches!(w.as_str(), LINKED_PLACEHOLDERS | LINKED_PREVIEWS)) {
         return;
     }
-    let (shows_placeholder, shows_preview) = crate::cmd::links::linked_import_previews(&loaded.doc);
-    loaded.warnings.retain(|w| match w.as_str() {
+    let (shows_placeholder, shows_preview) = crate::cmd::links::linked_import_previews(doc);
+    warnings.retain(|w| match w.as_str() {
         LINKED_PLACEHOLDERS => shows_placeholder,
         LINKED_PREVIEWS => shows_preview,
         _ => true,
     });
+}
+
+impl Loaded {
+    /// Drops the warnings of linked images whose files [`crate::cmd::links::resolve`] has read
+    /// since the import: the notices of [`clear_resolved_preview_notices`], and the warning of each
+    /// SVG placeholder no linked image shows any more.
+    pub(crate) fn clear_resolved_link_warnings(&mut self) {
+        clear_resolved_preview_notices(&self.doc, &mut self.warnings);
+        if self.svg_placeholders.is_empty() {
+            return;
+        }
+        let shown = crate::cmd::links::previewed_images(&self.doc);
+        // Two files of one name in different folders have the same warning: as many are dropped as
+        // files were read.
+        let mut read: HashMap<String, usize> = HashMap::new();
+        for p in self.svg_placeholders.extract_if(.., |p| !shown.contains(&p.key)) {
+            *read.entry(p.warning).or_default() += 1;
+        }
+        self.warnings.retain(|w| match read.get_mut(w) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                false
+            }
+            _ => true,
+        });
+    }
 }
 
 /// The policies of the working settings `working` for the images of `loaded`, a raster image file,
@@ -1530,6 +1572,7 @@ fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Resu
         svg_physical_size: false,
         native_editable_eps: false,
         icc_left_out: false,
+        svg_placeholders: vec![],
     })
 }
 
@@ -1807,7 +1850,7 @@ impl ReadFile {
         let notes = [left.shown_notes, notes].concat();
         self.taken = left.images.map(|policies| TakenImages { policies, doc: read, notes, policy_changed: self.policy_changed });
         self.policy_changed |= changed;
-        clear_resolved_link_warnings(&mut self.loaded);
+        self.loaded.clear_resolved_link_warnings();
         if matches!(self.loaded.format.id, "dxf" | "dwg") {
             self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
         }
@@ -1936,6 +1979,7 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
         svg_physical_size: false,
         native_editable_eps: false,
         icc_left_out: false,
+        svg_placeholders: vec![],
     })
 }
 
@@ -2281,6 +2325,17 @@ pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
 /// Photoshop layer when that layer reproduces its stored composite over white.
 /// A `.pcraft` document is read by [`super::pcraftread::image`].
 pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
+    read_raster(bytes, None)
+}
+
+/// [`raster_image`] of `file`. A PNG, JPEG, GIF or WebP image that keeps its own bytes shares
+/// `file` instead of copying it.
+pub(super) fn raster_image_shared(file: &std::sync::Arc<Vec<u8>>) -> Result<RasterImage> {
+    read_raster(file, Some(file))
+}
+
+/// [`raster_image`] of `bytes`, which `shared` holds when the image may keep them without a copy.
+fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result<RasterImage> {
     if super::pcraftread::is_pcraft(bytes) {
         return super::pcraftread::image(bytes);
     }
@@ -2303,7 +2358,8 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
             return Ok(img);
         }
         let cms = vectorcraft_color::cms::active();
-        let img = as_png(psdread::decode(bytes, MAX_RASTER_ALLOC, |c| cms.cmyk_to_srgb(c, false)).map_err(err)?, None, ppi)?;
+        let mut img = as_png(psdread::decode(bytes, MAX_RASTER_ALLOC, |c| cms.cmyk_to_srgb(c, false)).map_err(err)?, None, ppi)?;
+        img.note = psdread::is_multichannel(bytes).then(|| psdread::MULTICHANNEL_NOTE.into());
         return Ok(png_with_clip(img, psdread::clipping_path(bytes)));
     }
     if jxlread::is_jxl(bytes) {
@@ -2349,8 +2405,8 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
     }
     let kept = match f.id {
         _ if turned => None,
-        "png" | "jpg" | "gif" | "webp" => Some(bytes.to_vec()),
-        "tiff" => vectorcraft_doc::cmyk::stored_cmyk_tiff(bytes, ppi),
+        "png" | "jpg" | "gif" | "webp" => Some(shared.cloned().unwrap_or_else(|| bytes.to_vec().into())),
+        "tiff" => vectorcraft_doc::cmyk::stored_cmyk_tiff(bytes, ppi).map(Into::into),
         _ => None,
     };
     if let Some(kept) = kept {
@@ -2511,11 +2567,16 @@ pub fn texture_image(bytes: &[u8]) -> Result<String> {
 
 /// An image's encoded `bytes`, `width` × `height` pixels, ready to embed, with the clipping path a
 /// PNG or TIFF made from a PSD or PSB file keeps ([`image_clip`]).
-pub(super) fn stored(bytes: Vec<u8>, mime: &'static str, (width, height): (u32, u32), ppi: Option<(f64, f64)>) -> Result<RasterImage> {
+pub(super) fn stored(
+    bytes: impl Into<std::sync::Arc<Vec<u8>>>,
+    mime: &'static str,
+    (width, height): (u32, u32),
+    ppi: Option<(f64, f64)>,
+) -> Result<RasterImage> {
     if width == 0 || height == 0 {
         return Err(err("the image is empty"));
     }
-    let blob = ImageBlob::new(mime, bytes);
+    let blob = ImageBlob { bytes: bytes.into(), ..ImageBlob::new(mime, Vec::new()) };
     let clip = image_clip(&blob).map(|path| (path, craft_geom::FillRule::EvenOdd));
     Ok(RasterImage { key: blob.content_key(), blob, width, height, ppi, clip, note: None, icc_left_out: false })
 }
@@ -2673,6 +2734,13 @@ pub(super) fn raster_doc(name: &str, bytes: &[u8]) -> Result<Document> {
     image_doc(name, raster_image(bytes)?)
 }
 
+/// [`raster_doc`], with what the image leaves out of its file ([`RasterImage::note`]).
+fn noted_raster_doc(name: &str, bytes: &[u8]) -> Result<(Document, Option<String>)> {
+    let mut img = raster_image(bytes)?;
+    let note = img.note.take();
+    Ok((image_doc(name, img)?, note))
+}
+
 /// [`raster_doc`] of an image already read.
 fn image_doc(name: &str, img: RasterImage) -> Result<Document> {
     let RasterImage { key, blob, width, height, ppi, clip, .. } = img;
@@ -2709,7 +2777,7 @@ pub(crate) fn file_clipped(d: &mut Document, image: Node, clip: Option<craft_geo
 
 /// Does this import note say that the file has something the document doesn't?
 fn is_loss(note: &str) -> bool {
-    note == vectorcraft_pdf::OFF_ARTBOARD_NOTE || vectorcraft_eps::is_loss(note)
+    note == vectorcraft_pdf::OFF_ARTBOARD_NOTE || note == psdread::MULTICHANNEL_NOTE || vectorcraft_eps::is_loss(note)
 }
 
 /// Writing the file `target` for document `st`: not over the file `st` was read from when reading

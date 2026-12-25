@@ -33,9 +33,10 @@ pub use craft_objects::{Report, model::Feature};
 pub use flavours::OBJECTS;
 pub use flavours::{
     AI, BITMAP, COPIES, DWG, DXF, EMF, EPS, FILE_HEAD, Flavour, HPGL, PASTE_ORDER, PDF, PNG, PUBLIC_ORDER, SVG, TEXT, file_flavour, is_address,
-    names_a_picture,
+    names_a_picture, table_before_picture,
 };
 pub use flavours::{ImageRead, ImageWork, ImportedImage, read_image, read_pixels};
+pub use flavours::{MadeFlavour, put_metafile_after_picture};
 pub use private::PRIVATE;
 pub(crate) use resources::SwatchChoices;
 pub use resources::{ArtResources, SymbolOptions, art_resources};
@@ -177,6 +178,34 @@ pub struct Clipboard {
     /// The canvas of the document the objects came from: its coordinate limit bounds the Auto Size
     /// frames measured again here.
     pub source_canvas: vectorcraft_doc::CanvasKind,
+    /// The `clipboard.import*` command that put the objects here; none for a copy.
+    pub import: ImportStamp,
+}
+
+/// Names the `clipboard.import*` command that filled a [`Clipboard`], so a host with a system
+/// clipboard can tell a new import from the last one it saw. Each import in the process gets a
+/// larger number. A note about the clipboard, not its content: two clipboards are equal whatever
+/// it holds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ImportStamp(u64);
+
+impl ImportStamp {
+    /// A stamp for the import running now.
+    fn next() -> Self {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self(LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
+    }
+
+    /// The import's number; `None` when no import filled the clipboard.
+    pub fn number(self) -> Option<u64> {
+        (self.0 != 0).then_some(self.0)
+    }
+}
+
+impl PartialEq for ImportStamp {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// The layer an object was copied from, as Paste Remembers Layers finds it again: the top-level
@@ -596,6 +625,7 @@ impl Clipboard {
             imported: self.imported.clone(),
             type_measured: self.type_measured.clone(),
             source_canvas: self.source_canvas,
+            import: self.import,
         }
     }
 

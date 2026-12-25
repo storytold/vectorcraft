@@ -389,7 +389,8 @@ pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, bytes: Vec<u
             let _ = tx.send((bytes, info));
         }),
     );
-    let label = format!("Converting {}", fileio::file_name(name));
+    // Named `{name}`, whose value `i18n::message` shows as it is, also when a file is named like a message.
+    let label = format!("Converting {name}", name = fileio::file_name(name));
     app.status(format!("{label}…"));
     let started = crate::export_progress::now(app);
     app.opening.converting.push(Converting { label, path, name: name.to_string(), place, placed_in, done, scope, hidden: false, started });
@@ -399,7 +400,8 @@ pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, bytes: Vec<u
 /// counts, and tells the status bar → `{background: true, status}`.
 fn track(app: &mut VectorcraftApp, path: &str, reading: Reading, scope: ScopeHandle, template: bool, hidden: bool, then: Option<Then>) -> Value {
     let Reading { done, token, pages } = reading;
-    let label = format!("Opening {}", fileio::file_name(path));
+    // Named `{name}`, as in `convert_drawing`.
+    let label = format!("Opening {name}", name = fileio::file_name(path));
     let started = crate::export_progress::now(app);
     app.opening.pending.push(Pending { path: path.to_string(), label: label.clone(), template, done, scope, token, hidden, started, then, pages });
     let status = format!("{label}…");

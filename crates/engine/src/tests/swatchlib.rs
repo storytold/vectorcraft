@@ -130,6 +130,42 @@ fn reset_defaults_restores_missing_swatches_or_replaces_them() {
     assert_eq!(s.paint.fill, Paint::solid(Color::from_hex("#abcdef").unwrap()), "the default fill is unlinked too");
 }
 
+/// Default Swatches with replace unlinks the art and the fill for new art painted with a gradient
+/// swatch it removes, and keeps the links to the default gradient swatches.
+#[test]
+fn reset_defaults_with_replace_unlinks_the_gradients_of_removed_swatches() {
+    let mut s = session();
+    let ramp = json!({"kind": "linear", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]});
+    run(&mut s, "swatch.new", json!({"name": "Dawn", "gradient": ramp}));
+    let mut painted = |swatch: &str| {
+        let id = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 5, "height": 5}))["id"].as_u64().unwrap();
+        run(&mut s, "paint.setFill", json!({"ids": [id], "swatch": swatch}));
+        vectorcraft_doc::NodeId(id)
+    };
+    let (mine, default) = (painted("Dawn"), painted("Sunset"));
+    run(&mut s, "select.set", json!({"ids": []}));
+    run(&mut s, "paint.setFill", json!({"swatch": "Dawn"}));
+    let fill = |s: &Session, id| doc(s).node(id).unwrap().appearance.fill_paint();
+    let link = |p: &Paint| match p {
+        Paint::Gradient(g) => g.swatch.clone(),
+        _ => panic!("a gradient: {p:?}"),
+    };
+    let stops = |p: &Paint| match p {
+        Paint::Gradient(g) => g.gradient.stops.clone(),
+        _ => panic!("a gradient: {p:?}"),
+    };
+    let (before, sunset, new_art) = (fill(&s, mine), fill(&s, default), s.paint.fill.clone());
+    assert_eq!((link(&before).as_deref(), link(&sunset).as_deref(), link(&new_art).as_deref()), (Some("Dawn"), Some("Sunset"), Some("Dawn")));
+    run(&mut s, "swatch.resetDefaults", json!({"replace": true}));
+    assert!(doc(&s).swatch("Dawn").is_none());
+    let after = fill(&s, mine);
+    assert_eq!((link(&after), link(&s.paint.fill)), (None, None));
+    assert_eq!((stops(&after), stops(&s.paint.fill)), (stops(&before), stops(&new_art)));
+    assert_eq!(fill(&s, default), sunset);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((fill(&s, mine), s.paint.fill.clone()), (before, new_art));
+}
+
 /// A fresh scratch folder for one test, removed when the returned value is dropped.
 fn temp_dir(name: &str) -> vectorcraft_testkit::TempDir {
     vectorcraft_testkit::TempDir::new(&format!("swatchlib-{name}"))
