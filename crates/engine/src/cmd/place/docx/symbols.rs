@@ -10,7 +10,8 @@
 //!   character set (`w:charset` 02). A code already at U+F000 to U+F0FF is placed as it is in any
 //!   font, since fonts without that character set can have characters of their own there.
 //! - The font table part is read at the first symbol or list number that needs it. When it can't be
-//!   read, the document is placed without it, with a warning.
+//!   read, the document is placed without it, with a warning if a symbol placed or a list number
+//!   needed it.
 //! - A symbol without a font, or whose code isn't one to four hexadecimal digits or is a control
 //!   character or half of a surrogate pair, is left out with a warning.
 //! - The number of a list paragraph whose line starts with a character at U+F000 to U+F0FF, or with
@@ -37,6 +38,8 @@ pub(super) struct Symbols<'a> {
     fonts: HashSet<String>,
     /// Why the font table part can't be read.
     unread: Option<String>,
+    /// A symbol or a list number that needed the font table has been placed without it.
+    without_table: bool,
     /// A symbol has been left out.
     left_out: bool,
 }
@@ -60,8 +63,8 @@ impl<'a> Symbols<'a> {
 
     /// What has been left out.
     pub(super) fn warnings(&self) -> Vec<String> {
-        let unread =
-            self.unread.as_ref().map(|why| format!("the Word document was placed without its font table, which marks its symbol fonts: {why}"));
+        let why = self.unread.as_ref().filter(|_| self.without_table);
+        let unread = why.map(|why| format!("the Word document was placed without its font table, which marks its symbol fonts: {why}"));
         let left_out = self.left_out.then(|| "the Word document's symbols whose font or character can't be read were left out".to_string());
         unread.into_iter().chain(left_out).collect()
     }
@@ -110,9 +113,13 @@ impl Reader<'_> {
         let font = attr(n, "font").map(font_name).filter(|f| !f.is_empty())?;
         let digits = attr(n, "char").map(str::trim).filter(|v| v.len() <= 4 && v.bytes().all(|b| b.is_ascii_hexdigit()))?;
         let code = u32::from_str_radix(digits, 16).ok()?;
-        let shifted = (0x20..=0xFF).contains(&code) && (symbol_font(&font).is_some() || self.symbols.marked(&font));
+        let low = (0x20..=0xFF).contains(&code);
+        let known = symbol_font(&font).is_some();
+        let shifted = low && (known || self.symbols.marked(&font));
         let c = char::from_u32(if shifted { 0xF000 | code } else { code }).filter(|c| !c.is_control())?;
-        Some((self.font_number(font)?, c))
+        let font = self.font_number(font)?;
+        self.symbols.without_table |= low && !known && self.symbols.unread.is_some();
+        Some((font, c))
     }
 
     /// Are font numbers `a` and `b` one font, whose name can be in other capitals?
@@ -124,8 +131,16 @@ impl Reader<'_> {
     /// Has the font of the character `c`, font number `font`, other characters in place of digits and
     /// letters? It is a symbol font, or `c` is a symbol font's.
     pub(super) fn in_symbol_font(&mut self, c: char, font: Option<usize>) -> bool {
-        matches!(c, '\u{F000}'..='\u{F0FF}')
-            || font.and_then(|f| self.fonts.get(f)).is_some_and(|name| symbol_font(name).is_some() || self.symbols.marked(name))
+        if matches!(c, '\u{F000}'..='\u{F0FF}') {
+            return true;
+        }
+        let Some(name) = font.and_then(|f| self.fonts.get(f)) else { return false };
+        if symbol_font(name).is_some() {
+            return true;
+        }
+        let marked = self.symbols.marked(name);
+        self.symbols.without_table |= self.symbols.unread.is_some();
+        marked
     }
 }
 

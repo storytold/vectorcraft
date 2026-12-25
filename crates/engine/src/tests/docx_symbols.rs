@@ -85,6 +85,9 @@ fn a_font_table_that_cannot_be_read_leaves_symbols_at_their_codes() {
     let (t, warnings) = placed(&run(&[sym("Marks", "F061"), sym("Wingdings", "61")].concat()), &[(table, b"<w:fonts")]);
     assert_eq!(t.plain_text(), "\u{F061}\u{F061}");
     assert!(warnings.is_empty(), "{warnings:?}");
+    // The only symbol that needs it is left out.
+    let (t, warnings) = placed(&run(&[sym("Marks", "0085"), sym("Wingdings", "61")].concat()), &[(table, b"<w:fonts")]);
+    assert_eq!((t.plain_text().as_str(), warnings), ("\u{F061}", vec![LEFT_OUT.to_string()]));
 }
 
 /// The font table part is the one the main part's relationships name.
