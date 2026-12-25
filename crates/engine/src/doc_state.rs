@@ -185,9 +185,9 @@ pub struct DocState {
     /// Advances when Undo, Redo or a canceled undo group restores an older document snapshot. The same node ID can name different objects
     /// across that boundary.
     pub history_restores: u64,
-    /// The next free node ID left each time leaving symbol editing with no change took back the step
-    /// that entered it: what that step made had this ID or a later one, which new nodes can take.
-    pub(crate) symbol_entries_taken_back: Vec<u64>,
+    /// The node IDs freed each time leaving symbol editing with no change took back the step that
+    /// entered it: what that step made had one of these, which new nodes can take.
+    pub(crate) symbol_entries_taken_back: Vec<std::ops::Range<u64>>,
     /// Identity stamps for recorded SVG Source targets, kept through ordinary deletion for Undo.
     pub(crate) svg_source_targets: std::collections::BTreeMap<NodeId, u64>,
     /// `Weak`s to the selection snapshots of canceled interactions ([`crate::Session::cancel_interaction`]) that
@@ -1198,6 +1198,15 @@ impl DocState {
             self.canceled_interactions.push((Arc::downgrade(&it.selection), it.paint.fill.clone(), it.paint.stroke.clone()));
         }
         Some(it)
+    }
+
+    /// Notes that a failed command put back the preview on show when [`DocState::rollbacks`] was `before`:
+    /// what that preview made kept its IDs through the advances since.
+    pub(crate) fn note_preview_put_back(&mut self, before: u64) {
+        let advanced = self.rollbacks.saturating_sub(before);
+        if let Some(it) = &mut self.interaction {
+            it.resumed_rollbacks += advanced;
+        }
     }
 
     /// End the interaction in progress, undoing what it changed.

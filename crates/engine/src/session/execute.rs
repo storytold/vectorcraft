@@ -923,7 +923,8 @@ impl Session {
             .iter()
             .map(|d| {
                 let history = (!in_run).then(|| d.history.clone());
-                (d.uid, d.doc.clone(), d.selection.clone(), d.interaction.clone(), history, d.svg_source_targets.clone(), d.draw_inside_left)
+                let preview = (d.interaction.clone(), d.rollbacks);
+                (d.uid, d.doc.clone(), d.selection.clone(), preview, history, d.svg_source_targets.clone(), d.draw_inside_left)
             })
             .collect();
         let active = self.active().map(|d| d.uid);
@@ -950,7 +951,7 @@ impl Session {
                         st.draw_inside_left = None;
                     }
                 }
-                for (uid, doc, selection, interaction, history, svg_source_targets, draw_inside_left) in snapshot {
+                for (uid, doc, selection, (interaction, rollbacks), history, svg_source_targets, draw_inside_left) in snapshot {
                     // A document the command closed stays closed.
                     let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { continue };
                     if !std::sync::Arc::ptr_eq(&st.doc, &doc) {
@@ -962,6 +963,7 @@ impl Session {
                     // A batch can lock or hide guides and slices before a later step panics.
                     crate::deselect_hidden(&self.menu, &st.doc, &mut st.selection);
                     st.interaction = interaction;
+                    st.note_preview_put_back(rollbacks);
                     st.draw_inside_left = draw_inside_left;
                     st.effect_step = None;
                     if let Some(history) = history {
