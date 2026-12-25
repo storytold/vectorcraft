@@ -310,6 +310,7 @@ fn wrong_on_top(faces: &[(Facet, bool)]) -> Vec<Point> {
         polygons.iter().flat_map(|f| f.contours.iter().flatten()).fold(Rect::new(f64::MAX, f64::MAX, f64::MIN, f64::MIN), |r, p| r.union_pt(*p));
     let mut wrong = vec![];
     let mut y = extent.y0.floor() + 0.5;
+    #[allow(clippy::while_float, reason = "1 pt steps across the small solids of these tests")]
     while y < extent.y1 {
         let mut x = extent.x0.floor() + 0.5;
         while x < extent.x1 {
@@ -345,6 +346,7 @@ fn misdrawn(faces: &[(Facet, usize, bool)]) -> Vec<Point> {
         faces.iter().flat_map(|(f, ..)| f.contours.iter().flatten()).fold(Rect::new(f64::MAX, f64::MAX, f64::MIN, f64::MIN), |r, p| r.union_pt(*p));
     let mut wrong = vec![];
     let mut y = extent.y0.floor() + 0.5;
+    #[allow(clippy::while_float, reason = "1 pt steps across the small solids of these tests")]
     while y < extent.y1 {
         let mut x = extent.x0.floor() + 0.5;
         while x < extent.x1 {

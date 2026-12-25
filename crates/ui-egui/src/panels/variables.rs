@@ -479,9 +479,10 @@ fn data_set_bar(ui: &mut Ui, sets: &[SetRow], doc: (u64, u64), acts: &mut Vec<Ac
         Field::new(tl!("Data Set")).show(ui, |ui, _| {
             let typed = TextField::new(
                 tl!("Data Set"),
-                Bind::given(current.unwrap_or_default().to_owned()).check(|name| {
-                    // An empty or blank name is the box's to refuse; the engine refuses a taken one.
-                    if name.trim().is_empty() { Validity::Refuse(Message::new(tl!("A data set needs a name"))) } else { Validity::Ok }
+                Bind::given(current.unwrap_or_default().to_owned()).check_with(current.is_some(), |has_set, name| {
+                    // An empty or blank name is the box's to refuse; the engine refuses a taken one. With no current
+                    // data set the disabled box is empty, which is no error.
+                    if *has_set && name.trim().is_empty() { Validity::Refuse(Message::new(tl!("A data set needs a name"))) } else { Validity::Ok }
                 }),
             )
             .enabled(current.is_some())
@@ -1235,6 +1236,32 @@ mod tests {
         panel.click_role(tl!("Data Set"), craft::ui::contract::Role::TEXT_INPUT);
         panel.key(egui::Key::A, egui::Modifiers::COMMAND);
         panel.type_text(text);
+    }
+
+    /// With no current data set the Data Set box is empty and disabled, and shows no error. A blank
+    /// name typed over a data set's shows the error, and Escape takes the error away with the name.
+    #[test]
+    fn the_data_set_box_shows_its_error_only_for_a_typed_blank_name() {
+        use crate::tests::panel_harness::Panel;
+        let field = craft::ui::contract::Role::TEXT_INPUT;
+        let error = tl!("A data set needs a name");
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        assert!(!panel.enabled_role(tl!("Data Set"), field), "there is no data set to rename");
+        assert!(panel.painted(error).is_empty(), "no error before any input: {:?}", panel.texts());
+        add_spring(&mut panel.app());
+        panel.frame();
+        panel.frame();
+        assert!(panel.painted(error).is_empty(), "a named data set is no error: {:?}", panel.texts());
+        start_typing(&mut panel, "  ");
+        panel.frame();
+        assert!(!panel.painted(error).is_empty(), "a typed blank name shows why it is refused: {:?}", panel.texts());
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        panel.frame();
+        assert!(panel.painted(error).is_empty(), "Escape puts the name back: {:?}", panel.texts());
+        assert_eq!(set_names(&mut panel.app()), ["Spring"], "nothing was renamed");
     }
 
     /// A name typed into the Data Set box renames nothing until it is committed, and it is dropped

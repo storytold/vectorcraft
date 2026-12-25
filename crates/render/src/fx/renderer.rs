@@ -1564,6 +1564,11 @@ impl Renderer {
     fn make_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Arc<Node> {
         #[cfg(test)]
         FX_ARTS_MADE.set(FX_ARTS_MADE.get() + 1);
+        effects::drawing_three_d_members(self.three_d_draft, || self.built_fx_art(symbols, a))
+    }
+
+    /// [`Self::make_fx_art`], with the 3D art of a group's members as it is drawn.
+    fn built_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Arc<Node> {
         let placed = crate::placed_document::shown_resources(symbols, a);
         let placed_symbols = placed.as_deref().map(|d| d.symbol_boxes().quick());
         let symbols = placed_symbols.as_ref().unwrap_or(symbols);

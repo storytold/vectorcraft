@@ -102,7 +102,7 @@ impl Importer {
     }
 
     /// The own setting to isolate blending that our export recorded on `g`, a part of a knockout
-    /// group, which SVG always isolates.
+    /// group, which export can isolate in the file without that setting.
     fn marked_isolation(&self, g: &usvg::Group) -> Option<bool> {
         match self.knockout_mark(g)? {
             KnockoutMark::Group { isolate } => Some(isolate),
@@ -135,17 +135,22 @@ impl Importer {
     }
 
     /// The children of `g`, in order. In a knockout group ([`Self::knocks_out`]), those of the
-    /// groups around its elements ([`Self::wraps_elements`]) take their place.
-    fn members<'g>(&self, g: &'g usvg::Group) -> Vec<&'g usvg::Node> {
+    /// groups around its elements ([`Self::wraps_elements`]) take their place, each with the blend
+    /// mode that its group has instead of it (Normal for none): such a group holds one element.
+    fn members<'g>(&self, g: &'g usvg::Group) -> Vec<(&'g usvg::Node, BlendMode)> {
         if !self.knocks_out(g) {
-            return g.children().iter().collect();
+            return g.children().iter().map(|c| (c, BlendMode::Normal)).collect();
         }
         let mut out = vec![];
-        let mut open: Vec<&usvg::Node> = g.children().iter().rev().collect();
-        while let Some(n) = open.pop() {
+        let mut open: Vec<(&usvg::Node, BlendMode)> = g.children().iter().rev().map(|c| (c, BlendMode::Normal)).collect();
+        while let Some((n, outer)) = open.pop() {
             match n {
-                usvg::Node::Group(w) if self.wraps_elements(w) => open.extend(w.children().iter().rev()),
-                _ => out.push(n),
+                usvg::Node::Group(w) if self.wraps_elements(w) => {
+                    let own = blend(w.blend_mode());
+                    let mode = if own == BlendMode::Normal { outer } else { own };
+                    open.extend(w.children().iter().rev().map(|c| (c, mode)));
+                }
+                _ => out.push((n, outer)),
             }
         }
         out
@@ -160,11 +165,19 @@ impl Importer {
         }
         let knockout = self.knocks_out(g);
         let mut out = Vec::new();
-        for c in self.members(g) {
+        for (c, mode) in self.members(g) {
             if self.error.is_some() {
                 break;
             }
             if let Some(mut node) = self.node(c, acc) {
+                if mode != BlendMode::Normal {
+                    // A group with one member came as that member, which keeps a blend mode of its own.
+                    if node.blend != BlendMode::Normal {
+                        let Some(group) = self.named("", NodeKind::Group { children: vec![Arc::new(node)], clip: false }) else { break };
+                        node = group;
+                    }
+                    node.blend = mode;
+                }
                 // A neutral group would knock out too, and a plain one pass its members through as
                 // elements: each child of `g` is one element, its members drawn as the file does.
                 if knockout && matches!(node.kind, NodeKind::Group { .. }) && node.knockout == Knockout::Neutral {
@@ -361,7 +374,7 @@ impl Importer {
         if depth >= max_depth {
             return;
         }
-        for child in self.members(parent) {
+        for (child, _) in self.members(parent) {
             let usvg::Node::Group(g) = child else { continue };
             let Some((g, _)) = self.exposed_sublayer(g, names) else { continue };
             // A container at the depth cap is replaced by its children when nonempty.
@@ -811,12 +824,12 @@ impl Importer {
     /// `<mask>` → opacity mask. An alpha mask's art comes in white with its opacity kept, so its
     /// luminance is its alpha (images in it keep their colours, with a warning). A mask our export wrote gets its
     /// options back ([`mask_flags`]) and its art without what stands for them: the inverting
-    /// filter group and the backdrop rectangle.
+    /// filter group, the backdrop rectangle and the isolated group over it.
     fn opacity_mask(&mut self, m: &usvg::Mask, ts: Affine, label: &str) -> Option<Box<vectorcraft_doc::OpacityMask>> {
         if m.mask().is_some() {
             self.warn(format!("nested mask on {label} ignored"));
         }
-        let (clip, invert) = self.mask_flags.get(m.id()).map_or((true, false), |f| (f.clip, f.invert));
+        let (clip, invert, isolated) = self.mask_flags.get(m.id()).map_or((true, false, false), |f| (f.clip, f.invert, f.isolated));
         let user = ts;
         let (mut nodes, mut ts) = (m.root().children(), ts);
         if invert
@@ -829,6 +842,16 @@ impl Importer {
             && let [usvg::Node::Path(_), rest @ ..] = nodes
         {
             nodes = rest;
+            // A group that another app named or gave a look or attributes of its own stays. One whose
+            // attributes import keeps ([`Self::node`]) has a made-up id.
+            if isolated
+                && let [usvg::Node::Group(g)] = nodes
+                && g.isolate()
+                && self.is_plain(g)
+                && g.id().is_empty()
+            {
+                (nodes, ts) = (g.children(), ts * aff(g.transform()));
+            }
         }
         let outer = std::mem::replace(&mut self.in_mask, true);
         let mut children: Vec<Arc<Node>> = nodes.iter().filter_map(|c| self.node(c, ts)).map(Arc::new).collect();

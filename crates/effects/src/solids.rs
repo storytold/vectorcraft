@@ -38,7 +38,7 @@ pub use graphics::{
 };
 pub use graphics::{
     MAX_OFFSET as GRAPHIC_MAX_OFFSET, NOT_TAKEN as GRAPHICS_NOT_TAKEN, SCALE_RANGE as GRAPHIC_SCALE_RANGE, appearance_graphic_symbols,
-    fitting as graphic_fitting_scale, rename_appearance_graphic_symbol,
+    fitting as graphic_fitting_scale, graphics_work, rename_appearance_graphic_symbol,
 };
 pub use vectorcraft_three_d::SurfaceKind;
 
@@ -772,9 +772,10 @@ pub(crate) struct Profile {
     /// color ([`vectorcraft_doc::NodeExtras::mesh_one_color`]). The copies of a Transform effect are
     /// shapes of their own for them too, as they are on the canvas.
     pub(crate) one_color: Adrift,
-    /// For type whose fills and strokes hold gradients, the box of its layout, which they fit, until
-    /// a geometry effect moves them.
-    pub(crate) layout: Option<Rect>,
+    /// The box its gradients fit where it is not the box of its outline, until a geometry effect
+    /// moves them: that of type ([`mesh_paint::type_box`]), and of the shape a clipping path cut the
+    /// outline from ([`vectorcraft_doc::NodeExtras::gradient_box`]).
+    pub(crate) fit: Option<Rect>,
     /// How many shapes the copies of its object make, itself included. They share the budget of
     /// geometry effects.
     pub(crate) share: usize,
@@ -786,7 +787,14 @@ impl Profile {
     /// The outline `path` of an object of its own, filled under `rule` and painted with `items`.
     pub(crate) fn new(path: PathData, rule: FillRule, items: Vec<AppearanceItem>) -> Self {
         let (adrift, one_color) = (Adrift::default(), Adrift::default());
-        Self { path, rule, items, opacity: 1.0, scopes: vec![], adrift, one_color, layout: None, share: 1, is_copy: false }
+        Self { path, rule, items, opacity: 1.0, scopes: vec![], adrift, one_color, fit: None, share: 1, is_copy: false }
+    }
+
+    /// The box its gradients fit; `None` for an outline without bounds. It is the box of the outline
+    /// once an effect reshaped that: a gradient without a place then fits the new outline, and a
+    /// freeform one is [`carried::Adrift`].
+    pub(crate) fn gradient_box(&self) -> Option<Rect> {
+        self.fit.filter(|_| !self.adrift.freeform()).or_else(|| self.path.bounds())
     }
 }
 
@@ -897,10 +905,9 @@ fn members_apart(n: &Node, label: &str, room: Room) -> Result<Vec<Profile>, Stri
         walk(n, 1.0, &[], &mut w)?;
         Ok(w.out)
     };
-    let shapes = build(room)?;
     // The objects after separate copies can take the shapes past the limit: the copies of each are
     // one outline then.
-    if shapes.len() > MAX_MEMBERS { build(room.none()) } else { Ok(shapes) }
+    carried::apart_or_whole(room, build, |made| made.as_ref().is_ok_and(|shapes| shapes.len() > MAX_MEMBERS))
 }
 
 /// Can 3D effect `id` (Revolve included, [`is_three_d`]) with parameters `p` draw `n`? Checked
@@ -2201,7 +2208,7 @@ fn art_for(
                     None => lighting,
                 };
                 match build {
-                    Build::Bounds => rendered::bounds_art(doc, n.id, &lighting, &meshes, settings, apart).map(|art| art.map(|art| (vec![], art))),
+                    Build::Bounds => rendered::bounds_art_apart(doc, n.id, &lighting, &meshes, settings, apart).map(Some),
                     Build::Draw | Build::Draft => rendered::art_apart(doc, n.id, &lighting, &meshes, settings, apart).map(Some),
                     _ => rendered::art(doc, n.id, &lighting, &meshes, settings, apart, true).map(|art| art.map(|art| (vec![], art))),
                 }
@@ -3123,6 +3130,8 @@ pub(crate) fn built_group(n: &Node, index: usize, children: Vec<Arc<Node>>) -> N
     if let Some(extras) = art.extras_if_any() {
         extras.object_pieces = false;
         extras.bent_type = None;
+        // Combined as the members of a compound shape, the faces would become one area without paint.
+        extras.compound_shape = false;
     }
     art
 }
@@ -3798,7 +3807,7 @@ fn meshes_for(
             let bare = maps.as_ref().is_some_and(|m| m.bare) && part.graphics.as_ref().is_some_and(|g| g.unrolled);
             let shown = surface.is_none() && !bare;
             let paint =
-                if shown { MeshPaint::of(item, shape.path.bounds(), shape.in_one_color(), opacity, || art_of(&part.mesh, bounds)) } else { None };
+                if shown { MeshPaint::of(item, shape.gradient_box(), shape.in_one_color(), opacity, || art_of(&part.mesh, bounds)) } else { None };
             let averaged = shown && paint.is_none() && is_picture(item.paint());
             // On an end the picture draws the paint itself, with the opacity of its own stops.
             if let Some(g) = part.graphics.as_mut().filter(|g| g.map.is_some() && !g.unrolled && paint.is_some()) {
