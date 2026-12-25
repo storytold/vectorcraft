@@ -254,6 +254,7 @@ mod tests {
         let alpha = image::imageops::thumbnail(&image::GrayImage::from_raw(2, 1, vec![255, 0]).unwrap(), 1, 1).into_raw();
         unpremultiply(&mut out, &alpha);
         let want = [40, 80, 120, 160];
+        assert_eq!(out.len(), 4);
         assert!(out.iter().zip(want).all(|(&c, w)| times_alpha(c, alpha[0]).abs_diff(times_alpha(w, alpha[0])) <= 1), "{out:?} {alpha:?}");
     }
 }

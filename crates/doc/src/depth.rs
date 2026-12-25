@@ -112,6 +112,10 @@ fn nested_deeper(now: &[Arc<Node>], depth: usize) -> bool {
     deeper(now, None, depth, &|_, _| false)
 }
 
+/// Bring `nodes` within the cap. An object that only its opacity mask takes past it stays without
+/// the mask, and a compound path of paths at the cap becomes one path of the contours it draws,
+/// with its paint. Other art is merged as follows.
+///
 /// Merge what is deeper than [`MAX_DEPTH`] in `nodes` (each `depth` deep) into the group around
 /// it: a container at the cap is replaced by what it holds (a clipping group's clipping path and
 /// an opacity mask too deep are left out); what it held stays hidden or locked as it was. Returns
@@ -134,6 +138,25 @@ fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize) -> bool {
         let n = Arc::make_mut(&mut a);
         if n.extras().mask.as_ref().is_some_and(|m| nested_deeper(std::slice::from_ref(&m.art), depth + 1)) {
             n.extras_mut().mask = None;
+        }
+        // Only the mask was too deep: the object holds nothing that could take its place.
+        if n.children().is_none_or(Vec::is_empty) {
+            out.push(a);
+            continue;
+        }
+        // The members of a compound path have no paint of their own, so it becomes one path of the
+        // contours it draws, painted as it was (members made into guides are drawn too). One from a
+        // damaged file that holds anything but paths is merged like a group, so nothing is lost.
+        if depth == MAX_DEPTH
+            && let NodeKind::Compound { children, .. } = &n.kind
+            && children.iter().all(|c| c.path_data().is_some())
+            && let Some((path, rule, _)) = crate::blend::node_path(n)
+        {
+            let clipping = n.is_clipping_path();
+            n.kind = NodeKind::Path { path, rule, live: None, clipping: false, guide: false };
+            n.set_clipping_path(clipping);
+            out.push(a);
+            continue;
         }
         if depth < MAX_DEPTH {
             if let Some(ch) = n.children_mut() {
@@ -184,7 +207,7 @@ fn limit_one(art: &mut Arc<Node>) -> bool {
 
 /// A symbol (`false`) or a pattern (`true`) of the document, by name: what art draws by name, an
 /// instance its symbol's art and a pattern paint its tile's.
-type Def<'a> = (bool, &'a str);
+pub(crate) type Def<'a> = (bool, &'a str);
 
 /// How deep each symbol's and pattern's art is drawn, the art of the symbols and patterns it uses
 /// included (drawn under the object that uses them): `None` for one that uses itself, in its art
@@ -192,16 +215,20 @@ type Def<'a> = (bool, &'a str);
 type Heights<'a> = HashMap<Def<'a>, Option<usize>>;
 
 /// What `n` itself draws by name: the symbol it is an instance of, the patterns that paint it.
-fn uses(n: &Node) -> impl Iterator<Item = Def<'_>> {
+pub(crate) fn uses(n: &Node) -> impl Iterator<Item = Def<'_>> {
     let symbol = match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => Some((false, symbol.as_str())),
         _ => None,
     };
-    let patterns = crate::swatches::node_paints(n).filter_map(|p| match p {
+    symbol.into_iter().chain(crate::swatches::node_paints(n).filter_map(pattern_used))
+}
+
+/// The pattern `p` paints with.
+pub(crate) fn pattern_used(p: &Paint) -> Option<Def<'_>> {
+    match p {
         Paint::Pattern { pattern, .. } => Some((true, pattern.as_str())),
         _ => None,
-    });
-    symbol.into_iter().chain(patterns)
+    }
 }
 
 /// [`Heights`] of a document's `symbols` and `patterns`. Without recursion: they may use one
@@ -578,6 +605,81 @@ mod tests {
         });
         assert_eq!(leaves, [false], "the clipping path is gone, what it clipped is still hidden");
         assert!(d.node(NodeId(8000)).is_some_and(|n| n.extras().mask.is_none()));
+    }
+
+    /// A path at the cap whose opacity mask is too deep stays, painted as it was, without the mask.
+    /// One object less deep, it keeps the mask.
+    #[test]
+    fn an_object_at_the_cap_loses_only_its_mask() {
+        let mut masked = (*painted(700, "none")).clone();
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new((*nested(0)).clone(), true)));
+        // The layer, the groups and the path in them.
+        let mut fits = doc(in_groups(MAX_DEPTH - 3, Arc::new(masked.clone())));
+        assert!(!fits.limit_depth());
+        assert!(fits.node(NodeId(700)).is_some_and(|n| n.extras().mask.is_some()));
+
+        let mut d = doc(in_groups(MAX_DEPTH - 2, Arc::new(masked.clone())));
+        let objects = d.node_count();
+        assert!(d.too_deep(None) && d.limit_depth() && !d.too_deep(None));
+        assert_eq!(d.node_count(), objects, "no object is lost");
+        let kept = d.node(NodeId(700)).expect("the path stays");
+        assert!(kept.extras().mask.is_none());
+        assert_eq!((&kept.kind, &kept.appearance), (&masked.kind, &masked.appearance));
+    }
+
+    /// A compound path at the cap becomes one path with the contours, fill rule and paint it drew
+    /// with, hidden members included, and still clips the group it is the clipping path of.
+    #[test]
+    fn a_compound_path_at_the_cap_becomes_one_path() {
+        let square = |id, side| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, side, side));
+            Node::path(NodeId(id), path, Default::default())
+        };
+        let mut hole = square(702, 4.0);
+        hole.visible = false;
+        let members = vec![Arc::new(square(701, 10.0)), Arc::new(hole)];
+        let mut compound = Node::new(NodeId(700), NodeKind::Compound { children: members, rule: craft_geom::FillRule::EvenOdd });
+        compound.appearance = painted(1, "none").appearance.clone();
+        compound.set_clipping_path(true);
+        compound.extras_mut().mask = Some(Box::new(OpacityMask::new((*nested(0)).clone(), true)));
+
+        let clip = Node::new(NodeId(703), NodeKind::Group { children: vec![Arc::new(compound.clone()), Arc::new(square(704, 20.0))], clip: true });
+        let mut d = doc(in_groups(MAX_DEPTH - 3, Arc::new(clip)));
+        assert!(d.too_deep(None) && d.limit_depth() && !d.too_deep(None));
+        let held: Vec<_> = d.node(NodeId(703)).and_then(Node::children).into_iter().flatten().map(|n| n.id).collect();
+        assert_eq!(held, [NodeId(700), NodeId(704)], "the whole compound path is still the clipping path");
+        let kept = d.node(NodeId(700)).expect("the compound path stays");
+        assert!(matches!(kept.kind, NodeKind::Path { rule: craft_geom::FillRule::EvenOdd, .. }), "{:?}", kept.kind);
+        assert_eq!(kept.stroke_path(), compound.stroke_path());
+        assert_eq!(kept.appearance, compound.appearance);
+        assert!(kept.is_clipping_path() && kept.extras().mask.is_none());
+    }
+
+    /// A compound path paints and clips with members made into guides, so the path made of it at the
+    /// cap is not a guide, which would do neither.
+    #[test]
+    fn a_compound_path_of_guides_at_the_cap_still_paints() {
+        let mut member = Node::path(NodeId(701), Default::default(), Default::default());
+        if let NodeKind::Path { guide, .. } = &mut member.kind {
+            *guide = true;
+        }
+        let compound = Node::new(NodeId(700), NodeKind::Compound { children: vec![Arc::new(member)], rule: Default::default() });
+        let mut d = doc(in_groups(MAX_DEPTH - 2, Arc::new(compound)));
+        assert!(d.limit_depth());
+        let kept = d.node(NodeId(700)).expect("the compound path stays");
+        assert!(kept.path_data().is_some() && !kept.is_guide());
+    }
+
+    /// A compound path of a damaged file that holds a group is merged like a group: the paths in
+    /// it are all kept.
+    #[test]
+    fn a_compound_path_holding_a_group_at_the_cap_keeps_its_paths() {
+        let path = |id| Arc::new(Node::path(NodeId(id), Default::default(), Default::default()));
+        let members = vec![path(701), Arc::new(Node::group(NodeId(702), vec![path(703)]))];
+        let compound = Node::new(NodeId(700), NodeKind::Compound { children: members, rule: Default::default() });
+        let mut d = doc(in_groups(MAX_DEPTH - 2, Arc::new(compound)));
+        assert!(d.limit_depth() && !d.too_deep(None));
+        assert!(d.node(NodeId(701)).is_some() && d.node(NodeId(703)).is_some());
     }
 
     #[test]

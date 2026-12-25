@@ -64,6 +64,11 @@ pub struct NodeExtras {
     /// copies of the art of the object's opacity mask copy it whole, read before the first effect.
     /// Copies keep it. Documents do not save it.
     pub mask_copied_whole: Option<bool>,
+    /// While an effect runs on the art of a group: this group is what one path draws with its own
+    /// geometry effects. A Transform effect treats it as that path: it copies one with a linked
+    /// opacity mask whole, mask included, and without copies it scales its raster effects and moves
+    /// its SVG filters. Copies keep it. Documents do not save it.
+    pub drawn_object: bool,
     /// The shared Global Edit grid token and this mesh's current linear frame.
     /// Undo snapshots keep them until the grid changes or loses its affine frame. Files omit them.
     pub mesh_grid: Option<(u64, Affine)>,
@@ -75,6 +80,10 @@ pub struct NodeExtras {
     /// During AI import, this is the root art of an unlinked mask in the layer's reduced units.
     /// Documents do not save this flag.
     pub compact_unlinked_mask: bool,
+    /// During AI import, the id that the linked image of a placed file was read under. Copies keep it, also
+    /// those with ids of their own, so what the import knows of the placed file goes for them too.
+    /// Documents do not save it.
+    pub placed_image: Option<NodeId>,
     /// Image Trace object: `{preset, params, view?, split?}` it was traced with (the Image Trace
     /// panel shows them; `view` is its [`crate::TraceView`] id, absent for the tracing result, and
     /// `split` the Split view's divider, [`crate::TraceView::split_of`]).
@@ -266,10 +275,12 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     baked_stroke_lobes: false,
     design_mask_link: None,
     mask_copied_whole: None,
+    drawn_object: false,
     mesh_grid: None,
     expanded_mesh_session: None,
     mask: None,
     compact_unlinked_mask: false,
+    placed_image: None,
     trace: None,
     wrap: None,
     auto_layer_name: None,
