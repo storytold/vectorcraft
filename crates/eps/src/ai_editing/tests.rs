@@ -23269,9 +23269,10 @@ fn copies_of_a_mesh_count_as_their_patches() {
 /// Each copy of a mesh of 256 patches counts as 256 objects against the object limit, and the
 /// document's own mesh as one, on a canvas of the usual size. An instance with isolation of its own
 /// is written as its art, whose mesh is a copy of the symbol's. A Transform effect on a group makes
-/// copies of a member with its opacity mask, whose art holds a mesh. With room for the copies' patches
-/// everything is written; with one less, art is left out, with the warning. No record is built for a
-/// copy there is no room for.
+/// copies of a member with its opacity mask, whose art holds a mesh. The mask is not linked, so each
+/// copy has it as it is: the effect reshapes a linked one, and draws a mesh in it as paths first. With
+/// room for the copies' patches everything is written; with one less, art is left out, with the
+/// warning. No record is built for a copy there is no room for.
 #[test]
 fn copies_of_a_large_mesh_stay_within_the_object_limit() {
     // GUARDS: a mesh in an instance's art or in an effect's copies counted as one object, however large.
@@ -23289,7 +23290,7 @@ fn copies_of_a_large_mesh_stay_within_the_object_limit() {
     }
     let mut effect = Document::new(400.0, 100.0);
     let mut masked = square(&mut effect, Rect::new(0.0, 0.0, 40.0, 30.0), Color::BLACK);
-    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(large(&mut effect), false)));
+    masked.extras_mut().mask = Some(Box::new(OpacityMask { linked: false, ..OpacityMask::new(large(&mut effect), false) }));
     let beside = square(&mut effect, Rect::new(0.0, 40.0, 40.0, 60.0), Color::gray(0.5));
     let mut copied = group(&mut effect, vec![masked, beside], false);
     // An object whose opacity defines the knockout shape is written without an art style.
