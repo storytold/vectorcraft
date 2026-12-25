@@ -1419,10 +1419,10 @@ impl Writer<'_> {
 
     /// Writes object `n` (as baking left it; `orig` before baking) with an art style, when there is
     /// one that the reader reads as its appearance ([`Self::object_style`]). False, writing nothing,
-    /// when there isn't, or type, a symbol instance, a gradient mesh, a blend, an envelope or a member
-    /// of a group being written with an art style is cut short at the object limit ([`Styling::Cut`]);
-    /// another object cut short so is written here as its drawn look. Type is written with a style on
-    /// the layers only (in a group being written with an art style too), outside symbols' art, opacity masks and the art of a graph
+    /// when there isn't, or type or a member of a group being written with an art style is cut short at
+    /// the object limit ([`Styling::Cut`]); another object cut short so is written here without the
+    /// style ([`Self::without_style`]). Type is written with a style on the layers only (in a group
+    /// being written with an art style too), outside symbols' art, opacity masks and the art of a graph
     /// written as a graph, and only when the text document holds its story ([`Self::styled_type`]),
     /// which is taken out again when it isn't written with a style. A style is looked for once outside
     /// such a group: the outlines the type is written as without one have its id. Type that baking made
@@ -1442,15 +1442,16 @@ impl Writer<'_> {
                 let budget = self.blend_budget;
                 let Some(live) = self.live_art(n) else { return false };
                 let charges = self.charges();
-                let name = self.object_style(n, orig);
-                let written = name.is_some_and(|name| self.styled_object(n, orig, &name, None, Some(&live)) == Styling::Written);
-                if !written {
-                    // Its style took comparisons for its own brush.
-                    self.compare_back(charges);
-                    // Without a style, the blend takes its share again.
-                    self.blend_budget = budget;
+                let entry = self.styled.get(&orig.id).cloned();
+                let styling = self.object_style(n, orig).map(|name| self.styled_object(n, orig, &name, None, Some(&live)));
+                if styling == Some(Styling::Written) {
+                    return true;
                 }
-                return written;
+                // Its style took comparisons for its own brush.
+                self.compare_back(charges);
+                // Without a style, the blend takes its share again.
+                self.blend_budget = budget;
+                return styling.is_some() && self.without_style(n, orig, entry);
             }
             if matches!(orig.kind, NodeKind::Group { .. }) {
                 let hidden_live = |n: &Node| matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. });
@@ -1472,6 +1473,7 @@ impl Writer<'_> {
                 if !self.styled_instance(orig, symbol, *xf) {
                     return false;
                 }
+                let entry = self.styled.get(&orig.id).cloned();
                 let styling = self.object_style(n, orig).map(|name| self.styled_object(n, orig, &name, None, None));
                 if styling == Some(Styling::Written) {
                     return true;
@@ -1480,7 +1482,7 @@ impl Writer<'_> {
                 // charged, which the instance written without a style charges itself.
                 self.instance_entries = None;
                 self.give_back(charges, "");
-                return styling == Some(Styling::NoRoom);
+                return styling == Some(Styling::NoRoom) || (styling == Some(Styling::Cut) && self.without_style(n, orig, entry));
             }
             let charges = self.charges();
             let Some(name) = self.object_style(n, orig) else { return false };
@@ -1490,21 +1492,7 @@ impl Writer<'_> {
                 // Its style took comparisons for its own brush.
                 self.compare_back(charges);
             }
-            // The group around a member looks at whether it can do without the member's style.
-            if styling == Styling::Lost || (styling == Styling::Cut && self.at_group()) {
-                return false;
-            }
-            if styling == Styling::Cut {
-                // Its drawn look, which may hold an object with its id, has no style.
-                self.styled.remove(&orig.id);
-                self.node(n);
-                // A styled group around the mask it is in may be cut too and write it once more, with
-                // more room. Each mask deeper would double the work.
-                if self.nest <= MAX_RETRY_NEST {
-                    self.styled.extend(entry.map(|e| (orig.id, e)));
-                }
-            }
-            return true;
+            return styling != Styling::Cut || self.without_style(n, orig, entry);
         };
         // In a group that is written again without its style, the type is looked at again.
         let at_group = self.at_group();
@@ -1559,6 +1547,25 @@ impl Writer<'_> {
         let mut ids = HashSet::new();
         type_in(n, &mut ids);
         !ids.is_empty() && threads.iter().any(|t| t.iter().any(|id| ids.contains(id)) && !t.iter().all(|id| ids.contains(id)))
+    }
+
+    /// Write object `n` (as baking left it; `orig` before baking), whose style was taken out again
+    /// ([`Styling::Cut`]), without it. `entry` is the object's in [`Self::styled`]. False, writing
+    /// nothing, for a member of a group being written with an art style, which looks at whether it can
+    /// do without the member's ([`Self::member_lost`]).
+    fn without_style(&mut self, n: &Node, orig: &Node, entry: Option<Arc<Node>>) -> bool {
+        if self.at_group() {
+            return false;
+        }
+        // Its drawn look, which may hold an object with its id, has no style.
+        self.styled.remove(&orig.id);
+        self.node(n);
+        // A styled group around the mask it is in may be cut too and write it once more, with
+        // more room. Each mask deeper would double the work.
+        if self.nest <= MAX_RETRY_NEST {
+            self.styled.extend(entry.map(|e| (orig.id, e)));
+        }
+        true
     }
 
     /// Whether `orig`, an instance of `symbol` placed by `xf`, is written as an instance
@@ -1653,10 +1660,10 @@ impl Writer<'_> {
     /// written with its graphic style nor as written with a brush on its stroke. So too when some of the
     /// look's art, of the object or of its opacity mask's art is left out for a limit after that
     /// ([`Styling::Cut`]), or the opacity mask of a group, symbol instance or live art has a gradient
-    /// without room for it ([`Self::gradients_flat`]; [`Styling::Cut`]), or `live` isn't written live or
-    /// a group holds a member that isn't written as itself ([`Self::member_lost`]; [`Styling::Lost`]):
-    /// what was written is taken out again, with what it counted. An image written as an image takes
-    /// one of the reader's checks ([`Self::check_left`]).
+    /// without room for it ([`Self::gradients_flat`]), or `live` isn't written live or a group holds a
+    /// member that isn't written as itself ([`Self::member_lost`]): what was written is taken out again,
+    /// with what it counted. An image written as an image takes one of the reader's checks
+    /// ([`Self::check_left`]).
     fn styled_object(&mut self, n: &Node, orig: &Node, name: &str, typed: Option<&StyledType>, live: Option<&LiveArt>) -> Styling {
         let own = match &orig.kind {
             NodeKind::Path { path, .. } => super::object_count(path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
@@ -1854,7 +1861,7 @@ impl Writer<'_> {
             self.windowed = windowed;
         }
         if undone {
-            return if lost { Styling::Lost } else { Styling::Cut };
+            return Styling::Cut;
         }
         if cut {
             // What has no room when it is written without its style is counted then.
@@ -2094,12 +2101,9 @@ enum Styling {
     /// Left out: no room for its look's group, the object and in a copy of art the style's name
     /// ([`Writer::take_art`]), or for the pixels of all its copies ([`Writer::payload_bytes`]).
     NoRoom,
-    /// Taken out again, as some of its look, of the object or of its opacity mask had no room: it is
-    /// written as its drawn look, without its style.
+    /// Taken out again, as some of its look, of the object or of its opacity mask had no room, or the
+    /// object itself or a member of the group isn't written live: it is written without its style.
     Cut,
-    /// Taken out again, as the object itself or a member of the group isn't written live: it is
-    /// written without its style.
-    Lost,
 }
 
 /// What the drawn look of `n`, a group as baking its Pathfinder effects left it, holds: `n` without
