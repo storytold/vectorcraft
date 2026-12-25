@@ -510,7 +510,8 @@ impl Renderer {
     /// it drew: `c` composited with the backdrop at a shape of 1, times its knockout shape
     /// (ISO 32000-1 §11.4.6). That is `c` drawn over the backdrop, less (1 − shape) × backdrop.
     /// `c` over the backdrop and its shape are drawn offscreen over `c`'s bounds, and `c` is drawn
-    /// as in the other knockout passes (groups in it can't copy their backdrop).
+    /// as in the other knockout passes (groups in it can't copy their backdrop), except when it has
+    /// an opacity mask and something inside it blends with the art below it.
     pub(crate) fn knockout_over(&mut self, ctx: &mut RenderContext, f: &Frame, c: &Arc<Node>, backdrop: &Arc<Pixmap>) {
         let bounds = self.offscreen_bounds_of(f, c);
         if f.patch_rejected() {
@@ -522,7 +523,12 @@ impl Renderer {
         let sub = Frame { mt: false, exact_pans: true, view, visible, ..*f };
         let whole = (r.x, r.y, r.w, r.h) == (0, 0, backdrop.width(), backdrop.height());
         let below = if whole { backdrop.clone() } else { Arc::new(cropped(backdrop, r)) };
-        let over = self.offscreen(r, &sub, Some(below.clone()), &mut |s, cx, fr| s.inside_layer(|s| s.draw_arc(cx, fr, c)));
+        // The mask's own group must copy the backdrop for a blend mode inside `c` to reach it.
+        let masked = !f.opts.outline && c.extras().mask.as_deref().is_some_and(|m| !m.disabled);
+        let copies = masked && !c.isolate && self.blends_through(c);
+        let over = self.offscreen(r, &sub, Some(below.clone()), &mut |s, cx, fr| {
+            if copies { s.draw_arc(cx, fr, c) } else { s.inside_layer(|s| s.draw_arc(cx, fr, c)) }
+        });
         let shape = self.offscreen(r, &sub, None, &mut |s, cx, fr| s.knockout_pass(cx, fr, c, Compose::SrcOver));
         ctx.set_transform(Affine::IDENTITY);
         ctx.push_layer(None, Some(BlendMode::new(Mix::Normal, Compose::Plus)), None, None, None);
@@ -543,9 +549,8 @@ impl Renderer {
     pub(crate) fn knockout_once(&mut self, ctx: &mut RenderContext, f: &Frame, c: &Arc<Node>, backdrop: Option<&Arc<Pixmap>>) {
         let (opacity, blend) = if self.outline_for(f, c) { (1.0, Blend::Normal) } else { self.object_composite(f, c) };
         let mask = c.extras().mask.as_deref().filter(|m| !m.disabled && !f.opts.outline);
-        // Inside a layer a masked object is an isolated group in Normal mode ([`Self::group`]).
-        // Editor visibility probes also composite elements that can hold editor marks in Normal mode.
-        let blend = if mask.is_some() || f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, c) {
+        // Editor visibility probes composite elements that can hold editor marks in Normal mode.
+        let blend = if f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, c) {
             Blend::Normal
         } else {
             blend

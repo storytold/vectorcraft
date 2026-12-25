@@ -611,23 +611,124 @@ fn members_of_deeply_nested_masked_elements_blend_with_each_other() {
 }
 
 /// A Multiply element of a deeply nested knockout group drawn over a copy of its backdrop
-/// multiplies with that backdrop and knocks out the element below it. Through an opacity mask it
-/// shows over the backdrop in Normal mode, as any masked object inside a layer does.
+/// multiplies with that backdrop and knocks out the element below it. An opacity mask fades it as its
+/// opacity does.
 #[test]
 fn deeply_nested_knockout_elements_blend_with_the_backdrop() {
     let multiplied = [0, 1, 2].map(|i| ORANGE[i] * VIOLET[i]);
     let half: Tweak = |_, g| g.opacity = 0.5;
-    for (what, tweak, want) in [
-        ("opaque", (|_, _| {}) as Tweak, multiplied),
-        ("half opaque", half, [0, 1, 2].map(|i| (ORANGE[i] + multiplied[i]) / 2.0)),
-        ("masked", half_mask, [0, 1, 2].map(|i| (ORANGE[i] + VIOLET[i]) / 2.0)),
-    ] {
+    let faded = [0, 1, 2].map(|i| (ORANGE[i] + multiplied[i]) / 2.0);
+    for (what, tweak, want) in [("opaque", (|_, _| {}) as Tweak, multiplied), ("half opaque", half, faded), ("masked", half_mask, faded)] {
         let want = want.map(|v| (v * 255.0).round() as i32);
         for levels in [0, 7] {
             let px = draw_new(|d| blending_knockouts(d, levels, tweak)).0.pixel(50, 50);
             assert_eq!(channels_near(px, want), 3, "{what}, {levels} around: {px:?}, want {want:?}");
         }
     }
+}
+
+/// The top element of a knockout group blends with the art below the group, and not with the element
+/// below it, where its opacity mask shows it: with nothing when the group is isolated. A leaf and a
+/// group do, whether the blend mode is on the masked object, on its fill or on a member, in a whole
+/// draw and in one of the part of the page around it. ISO 32000-1, 11.3.5 and 11.4.6.
+#[test]
+fn masked_elements_blend_with_the_art_below_their_knockout_group() {
+    type Make = fn(&mut Document, Blend, Option<bool>) -> Node;
+    const CELL: Rect = Rect::new(40.0, 40.0, 60.0, 60.0);
+    /// Give `n` a mask that shows half of its left half; its right half is hidden when the mask
+    /// clips and shown when it does not. `None` is no mask.
+    fn mask_left(d: &mut Document, n: &mut Node, clip: Option<bool>) {
+        let Some(clip) = clip else { return };
+        let gray = square(d, Rect::new(0.0, 0.0, 50.0, 100.0), [0.5; 3]);
+        n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(gray, clip)));
+    }
+    let leaf: Make = |d, blend, clip| {
+        let mut n = square(d, CELL, VIOLET);
+        n.blend = blend;
+        mask_left(d, &mut n, clip);
+        n
+    };
+    let fill: Make = |d, blend, clip| {
+        let mut n = square(d, CELL, VIOLET);
+        n.appearance.fill_mut().unwrap().blend = blend;
+        mask_left(d, &mut n, clip);
+        n
+    };
+    let group: Make = |d, blend, clip| {
+        let violet = square(d, CELL, VIOLET);
+        let mut n = group_of(d, Knockout::Off, vec![violet]);
+        n.blend = blend;
+        mask_left(d, &mut n, clip);
+        n
+    };
+    let member: Make = |d, blend, clip| {
+        let mut violet = square(d, CELL, VIOLET);
+        violet.blend = blend;
+        let mut n = group_of(d, Knockout::Off, vec![violet]);
+        mask_left(d, &mut n, clip);
+        n
+    };
+    let masked_member: Make = |d, blend, clip| {
+        let mut violet = square(d, CELL, VIOLET);
+        violet.blend = blend;
+        mask_left(d, &mut violet, clip);
+        group_of(d, Knockout::Off, vec![violet])
+    };
+    let elements = [("leaf", leaf), ("fill", fill), ("group", group), ("member", member), ("masked member", masked_member)];
+    for (what, element) in elements {
+        for blend in [Blend::Multiply, Blend::Screen] {
+            for isolate in [false, true] {
+                for clip in [None, Some(true), Some(false)] {
+                    let mut d = Document::new(100.0, 100.0);
+                    let (orange, red) = (square(&mut d, CELL, ORANGE), square(&mut d, CELL, [1.0, 0.0, 0.0]));
+                    // A mask on a member lessens the knockout shape of the element, so the element
+                    // below shows through it: it has the color of the art below the group.
+                    let below = if what == "masked member" { square(&mut d, CELL, ORANGE) } else { red };
+                    let top = element(&mut d, blend, clip);
+                    let mut knockout = group_of(&mut d, Knockout::On, vec![below, top]);
+                    knockout.isolate = isolate;
+                    let layer = d.layers[0].id;
+                    d.insert(Some(layer), 0, orange).unwrap();
+                    d.insert(Some(layer), 1, knockout).unwrap();
+                    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+                    let mut r = Renderer::new();
+                    let whole = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+                    let part = r.render(&d, 24, 24, Affine::translate((-38.0, -38.0)), &opts);
+                    let mixed = if isolate { VIOLET } else { vectorcraft_color::blend::blend_rgb(blend, ORANGE, VIOLET) };
+                    let right = if clip == Some(true) { 0.0 } else { 1.0 };
+                    for (x, shown) in [(45, if clip.is_some() { 0.5 } else { 1.0 }), (55, right)] {
+                        let want = [0, 1, 2].map(|i| ((ORANGE[i] * (1.0 - shown) + mixed[i] * shown) * 255.0).round() as i32);
+                        for (drawn, px) in [("whole", whole.pixel(x, 50)), ("part", part.pixel(x - 38, 12))] {
+                            assert_eq!(
+                                channels_near(px, want),
+                                3,
+                                "{what}, {blend:?}, isolated {isolate}, clip {clip:?}, {drawn} at {x}: {px:?}, want {want:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A masked Multiply element whose mask defines its knockout shape leaves the element below it where
+/// the mask fades it, and multiplies with the art below the group elsewhere.
+#[test]
+fn a_mask_that_defines_the_knockout_shape_keeps_the_blend_mode() {
+    let (r, _) = draw_new(|d| {
+        let cell = Rect::new(40.0, 40.0, 60.0, 60.0);
+        let (orange, red) = (square(d, cell, ORANGE), square(d, cell, [1.0, 0.0, 0.0]));
+        let mut violet = square(d, cell, VIOLET);
+        (violet.blend, violet.knockout_shape) = (Blend::Multiply, true);
+        half_mask(d, &mut violet);
+        let knockout = group_of(d, Knockout::On, vec![red, violet]);
+        group_of(d, Knockout::Off, vec![orange, knockout])
+    });
+    let red = [1.0, 0.0, 0.0];
+    let want = [0, 1, 2].map(|i| ((red[i] + ORANGE[i] * VIOLET[i]) / 2.0 * 255.0).round() as i32);
+    let px = r.pixel(50, 50);
+    assert_eq!(channels_near(px, want), 3, "{px:?}, want {want:?}");
 }
 
 /// Type with a Multiply fill and a path with a Multiply shadow, as elements of a deeply nested
