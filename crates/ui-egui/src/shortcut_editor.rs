@@ -927,10 +927,10 @@ pub(crate) const UI_ANSWERS: [&str; 15] = [
 /// Colors, Adjust Color Balance… and Export Cut File (Cut…) open their dialogs; Symbol Options…
 /// opens on the Symbols panel's current symbol; Export Document, Export DXF and Export EPS open
 /// Export As, the last two on their format; Export CSS asks where to write the CSS; Save Document
-/// runs File › Save; Eyedropper Options opens the Eyedropper tool's options; Set Workspace Units
-/// opens Workspace Options; Toolbar: Show Controls opens the All Tools drawer, whose Show section
-/// has the controls; and the settings of the Layers, Color, Color Wheel and Retype panels show their
-/// panel.
+/// runs File › Save; and Eyedropper Options opens the Eyedropper tool's options. The rest can't be
+/// given a shortcut, and stand in on a saved toolbar button: Set Workspace Units opens Workspace
+/// Options; Toolbar: Show Controls opens the All Tools drawer, whose Show section has the controls;
+/// and the settings of the Layers, Color, Color Wheel and Retype panels show their panel.
 pub(crate) fn stand_in(id: &str) -> Option<craft::keymap::CommandRef> {
     let (command, params) = match id {
         "swatch.library.save" => ("ui.saveSwatchLibrary", Value::Null),
@@ -983,12 +983,8 @@ pub(crate) fn stand_in(id: &str) -> Option<craft::keymap::CommandRef> {
 /// What a key press that gives no params runs for command `id`: its [`stand_in`], or, for another
 /// command of [`NEEDS_A_PARAM`], the reason the press runs nothing. `None` for any other command,
 /// and for one that a Command Palette pick runs with no params ([`crate::palette::PICK_RUNS`]),
-/// which the press runs as it is. Toolbar: Show Controls opens the All Tools drawer and leaves an
-/// open one open, where Edit Toolbar, its stand-in on a saved toolbar button, closes it.
+/// which the press runs as it is.
 pub(crate) fn key_press_target(id: &str) -> Option<Result<craft::keymap::CommandRef, String>> {
-    if id == "toolbar.show" {
-        return Some(Ok(craft::keymap::CommandRef::with_params("window.editToolbar", json!({"open": true}))));
-    }
     if let Some(command) = stand_in(id) {
         return Some(Ok(command));
     }
@@ -3199,6 +3195,11 @@ mod tests {
             let e = entry(id).unwrap_or_else(|| panic!("{id} has an entry"));
             assert!(!listed(&none, &e), "{id}");
             assert_eq!(default_of(id), None, "{id}");
+        }
+        // The settings that only a toolbar button stands in for can't be given a shortcut at all.
+        for id in ["window.workspace.setUnits", "toolbar.show", "ui.layersFilter", "ui.colorPanel", "ui.colorWheel", "retype.preview"] {
+            assert!(entry(id).is_none(), "{id}");
+            assert!(stand_in(id).is_some(), "{id}");
         }
         let saved = keymap_with(overrides(json!({"transparency.set": "Cmd+Alt+Shift+F10"})));
         assert!(entry("transparency.set").is_some_and(|e| listed(&saved, &e)));
