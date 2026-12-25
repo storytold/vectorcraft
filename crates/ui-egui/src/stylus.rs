@@ -53,9 +53,20 @@ pub fn pen_feed(pen: PenSource) -> impl Fn(Option<craft::tablet::Sample>) + Send
     move |sample| pen.set(sample.map(reading))
 }
 
-/// What decides whether the active tool reads an airbrush pen's finger wheel ([`sync_wheel_use`]):
-/// the active document's uid and revision, its current brush, and the tool with its options.
-type WheelKey = (Option<(u64, u64)>, Option<String>, &'static str, serde_json::Value);
+/// What the active tool takes from a pen, as the host is told ([`Services::pen_use`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PenUse {
+    /// Any of its readings: the pressure, tilt, bearing, rotation or finger wheel. Also while the
+    /// eraser end stands in for a tool, whose tip then has to be seen coming back.
+    pub pen: bool,
+    /// An airbrush pen's finger wheel.
+    pub wheel: bool,
+}
+
+/// What decides what the active tool takes from a pen ([`sync_pen_use`]): the active document's uid
+/// and revision, its current brush, the tool with its options, and whether the eraser end stands in
+/// for another tool.
+type PenUseKey = (Option<(u64, u64)>, Option<String>, &'static str, serde_json::Value, bool);
 
 /// The end of the pen the canvas saw last, and the tool the eraser end stands in for
 /// ([`sync_eraser_tool`]).
@@ -65,8 +76,8 @@ pub(crate) struct PenEnd {
     end: Option<bool>,
     /// The tool that was active when the eraser end selected the Eraser.
     before: Option<&'static str>,
-    /// What the host was last told about the finger wheel, and for which state ([`sync_wheel_use`]).
-    wheel: Option<(WheelKey, bool)>,
+    /// What the host was last told the tool takes, and for which state ([`sync_pen_use`]).
+    told: Option<(PenUseKey, PenUse)>,
 }
 
 impl PenEnd {
@@ -116,28 +127,37 @@ pub(crate) fn sync_eraser_tool(app: &mut VectorcraftApp) -> bool {
     }
 }
 
-/// Tells the host whether the active tool reads an airbrush pen's finger wheel
-/// ([`crate::Services::stylus_wheel`]): the Paintbrush with a brush on Stylus Wheel, or
-/// the Blob Brush or the Eraser with a value on it. The host is told at the first call and then each time the answer
-/// changes; the tool is asked again only when the document, its current brush, the tool or its
-/// options change.
+/// Tells the host what the active tool takes from a pen ([`crate::Services::pen_use`]): any of its
+/// readings, as the Paintbrush, the Blob Brush or the Eraser with a value that varies with the pen
+/// and a tool with its pen pressure option on do, and an airbrush pen's finger wheel, as the
+/// Paintbrush with a brush on Stylus Wheel and the Blob Brush or the Eraser with a value on it do.
+/// The host is told at the first call and then each time the answer changes; the tool is asked again
+/// only when the document, its current brush, the tool, its options or whether the eraser end stands
+/// in for a tool change.
 ///
 /// [`VectorcraftApp::tick`] calls this once a frame, with no document open too, and the canvas
 /// calls it again when the pen's end changes the tool ([`sync_eraser_tool`]).
-pub(crate) fn sync_wheel_use(app: &mut VectorcraftApp) {
-    if app.services.stylus_wheel.is_none() {
+pub(crate) fn sync_pen_use(app: &mut VectorcraftApp) {
+    if app.services.pen_use.is_none() {
         return;
     }
     let st = app.session.active();
-    let key =
-        (st.map(|s| (s.uid, s.revision)), st.and_then(|s| vectorcraft_brush::current(&s.doc)), app.session.tool_id(), app.session.tool_options());
-    if app.pen_end.wheel.as_ref().is_some_and(|(k, _)| *k == key) {
+    // With no document open there is nothing to draw on, and the tool comes back with the next one.
+    let stands_in = st.is_some() && app.pen_end.before.is_some();
+    let key = (
+        st.map(|s| (s.uid, s.revision)),
+        st.and_then(|s| vectorcraft_brush::current(&s.doc)),
+        app.session.tool_id(),
+        app.session.tool_options(),
+        stands_in,
+    );
+    if app.pen_end.told.as_ref().is_some_and(|(k, _)| *k == key) {
         return;
     }
-    let used = app.session.tool_reads_wheel(app.view_info());
-    let told = app.pen_end.wheel.replace((key, used)).map(|(_, u)| u);
+    let used = PenUse { pen: stands_in || app.session.tool_reads_pen(), wheel: app.session.tool_reads_wheel(app.view_info()) };
+    let told = app.pen_end.told.replace((key, used)).map(|(_, u)| u);
     if told != Some(used)
-        && let Some(tell) = app.services.stylus_wheel.as_mut()
+        && let Some(tell) = app.services.pen_use.as_mut()
     {
         tell(used);
     }
@@ -235,11 +255,16 @@ mod tests {
         let told = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         let tell = told.clone();
-        app.services.stylus_wheel = Some(Box::new(move |used| tell.borrow_mut().push(used)));
+        app.services.pen_use = Some(Box::new(move |used: PenUse| {
+            let mut told: std::cell::RefMut<Vec<bool>> = tell.borrow_mut();
+            if told.last() != Some(&used.wheel) {
+                told.push(used.wheel);
+            }
+        }));
         app.session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
         app.select_tool("paintbrush");
         let frame = |app: &mut VectorcraftApp| {
-            sync_wheel_use(app);
+            sync_pen_use(app);
             told.borrow().clone()
         };
         assert_eq!(frame(&mut app), [false], "told at the first frame");
@@ -256,5 +281,39 @@ mod tests {
         app.session.set_tool_option("sizeMode", &json!("stylusWheel"));
         app.session.set_tool_option("sizeVariation", &json!(4));
         assert_eq!(frame(&mut app), [false, true, false, true], "its size on Stylus Wheel");
+    }
+
+    #[test]
+    fn the_host_is_told_when_the_tool_starts_and_stops_taking_the_pen() {
+        use serde_json::json;
+        let told = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let tell = told.clone();
+        app.services.pen_use = Some(Box::new(move |used: PenUse| tell.borrow_mut().push(used.pen)));
+        let frame = |app: &mut VectorcraftApp| {
+            sync_pen_use(app);
+            told.borrow().clone()
+        };
+        app.select_tool("paintbrush");
+        assert_eq!(frame(&mut app), [false], "no document to draw in");
+        app.session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+        assert_eq!(frame(&mut app), [false, true], "the Paintbrush records the pen");
+        assert_eq!(frame(&mut app), [false, true], "told once");
+
+        // The Eraser at its defaults takes nothing from the pen, but the tip has to be seen coming back.
+        let pen = PenSource::default();
+        app.services.pen = Some(pen.clone());
+        pen.set(reading(true));
+        assert!(sync_eraser_tool(&mut app));
+        assert_eq!(frame(&mut app), [false, true], "while the eraser end stands in for the Paintbrush");
+        app.session.execute("file.close", &json!({})).unwrap();
+        assert_eq!(frame(&mut app), [false, true, false], "no document is open");
+        app.session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+        assert_eq!(frame(&mut app), [false, true, false, true], "it still stands in");
+        app.select_tool(ERASER);
+        assert_eq!(frame(&mut app), [false, true, false, true, false], "the Eraser chosen as a tool");
+        app.session.set_tool_option("sizeMode", &json!("pressure"));
+        app.session.set_tool_option("sizeVariation", &json!(4));
+        assert_eq!(frame(&mut app), [false, true, false, true, false, true], "its size on Pressure");
     }
 }

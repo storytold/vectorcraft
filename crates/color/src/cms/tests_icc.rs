@@ -844,8 +844,11 @@ fn inks_stay_as_they_are_between_spaces_with_one_profile() {
     for gamma in [0.8, 1.3] {
         let mut profile = parse(&icc_bytes(GENERIC_CMYK).unwrap());
         profile.description = "Bent".into();
-        let [l, a, b] = [gamma, 1.0, 1.0].map(craft_cms::Curve::Gamma);
-        profile.b2a[1].as_mut().unwrap().stages.insert(0, craft_cms::pipeline::Stage::Curves(vec![l, a, b]));
+        // Bent in the table's own input curves: a file has no room for curves before them.
+        let table = profile.b2a[1].as_mut().unwrap();
+        let Some(craft_cms::pipeline::Stage::Curves(curves)) = table.stages.first_mut() else { panic!("{:?}", table.kind) };
+        let lightness = curves[0].clone();
+        curves[0] = craft_cms::Curve::Table((0..4096).map(|i| lightness.eval((i as f32 / 4095.0).powf(gamma))).collect());
         let bytes = IccProfile::from_profile(None, profile.with_encoded_bytes()).unwrap().bytes().unwrap();
         let loaded = || Cms::new(&ColorSettings { bpc: true, ..ColorSettings::default() }).unwrap().with_cmyk_icc(&bytes).unwrap();
         let (source, dest) = (loaded(), loaded());

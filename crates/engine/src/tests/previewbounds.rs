@@ -641,6 +641,23 @@ fn reflected_group_copies_carry_their_own_shadows() {
 }
 
 #[test]
+fn reflected_group_copies_carry_their_fills_shadows() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0, 100.0, 0.0);
+    let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "appearance.addFill", json!({"ids": [g.0]}));
+    run(&mut s, "paint.setFill", json!({"ids": [g.0], "item": 0, "color": "#000000"}));
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow(30.0, 0.0, 0.0), "ids": [g.0], "item": 0}));
+    let copies = json!({"moveH": 200, "reflectX": true, "copies": 1});
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": copies, "ids": [g.0], "item": null}));
+    preview(&mut s, true);
+    // The reflected copy's shadow falls to its left, inside the box.
+    let art = geometric(&s, id).union(geometric(&s, id) + craft_geom::Vec2::new(200.0, 0.0));
+    let v = s.transform_bounds(&[g]).unwrap();
+    assert!(near(v, art, 1e-6), "{v:?}");
+}
+
+#[test]
 fn a_group_fill_shadow_follows_the_group_transform_and_its_own_offset_path() {
     let mut s = session();
     rect(&mut s, 100.0, 100.0, 0.0);

@@ -21569,6 +21569,18 @@ fn type_key(doc: &mut Document, mut t: vectorcraft_doc::TextObject) -> Arc<Node>
     Arc::new(text_node(doc, t))
 }
 
+/// `n` with the type in it measured as the canvas measures type: a step whose type has a size of
+/// its own is not measured yet.
+fn measured(mut n: Node) -> Node {
+    if let NodeKind::Text(t) = &mut n.kind {
+        t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        *child = Arc::new(measured((**child).clone()));
+    }
+    n
+}
+
 /// Area type "Some words" in a 90 × 40 frame, or type on a flat curve, moved by `by` and colored `c`.
 fn framed_type(on_path: bool, by: (f64, f64), c: Color) -> vectorcraft_doc::TextObject {
     use vectorcraft_doc::{TextKind, TextObject};
@@ -21652,7 +21664,7 @@ fn blends_of_type_are_read_back_live() {
                 let steps = vectorcraft_doc::blend::blend_expand(children, got);
                 assert_eq!(steps.len(), laid.len(), "{what}");
                 for (i, (g, w)) in steps.iter().zip(&laid).enumerate() {
-                    let center = |n: &Node| n.geometric_bounds().map(|b| b.center()).unwrap();
+                    let center = |n: &Node| measured(n.clone()).geometric_bounds().map(|b| b.center()).unwrap();
                     assert!((center(g) - center(w)).hypot() <= 0.5, "{what}, step {i}: {:?} for {:?}", center(g), center(w));
                 }
                 blend = (**back).clone();

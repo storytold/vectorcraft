@@ -188,8 +188,8 @@ pub(super) struct ActualGlyph {
     /// Its stroke when it is kept as an outline, as for [`Builder::keep_glyph`]. Its look has the
     /// paint: none for an invisible glyph, which does not take part in replacement matching.
     pub(super) stroke: Option<StrokeProps>,
-    /// The stroke scale, as for [`Builder::keep_glyph`].
-    pub(super) scale: f64,
+    /// The matrix its stroke is drawn under, as for [`Builder::keep_glyph`].
+    pub(super) ctm: Affine,
     /// Whether it overprints, as for [`Builder::keep_glyph`].
     pub(super) overprint: bool,
     /// Whether the file places the glyph upright in a vertical column.
@@ -218,7 +218,7 @@ struct SpanOutline {
     glyph: craft::pdf::interpret::font::OutlineGlyph,
     m: Affine,
     stroke: Option<StrokeProps>,
-    scale: f64,
+    ctm: Affine,
     overprint: bool,
     width: Option<f32>,
     /// The horizontal center of a glyph set upright (thousandths of an em).
@@ -327,13 +327,13 @@ impl Builder<'_> {
         opacity: f32,
         glyph: ActualGlyph,
     ) {
-        let ActualGlyph { own, stroke, scale, overprint, upright } = glyph;
+        let ActualGlyph { own, stroke, ctm, overprint, upright } = glyph;
         let font = o.font_cache_key();
         let width = o.advance_width().filter(|w| w.is_finite());
         let vx = upright.then(|| self.fonts.get(&font).and_then(|f| f.vertical.as_ref()).map_or(500.0, |v| v.centre(o.glyph_id().to_u32())));
         let advance = width.map_or(at.size * 0.5, |w| w as f64 / 1000.0 * at.size * at.h_scale / 100.0);
         let top = vx.map(|vx| Upright { top: m * kurbo::Point::new(vx, 880.0) });
-        let outline = SpanOutline { glyph: o.clone(), m, stroke, scale, overprint, width, vx };
+        let outline = SpanOutline { glyph: o.clone(), m, stroke, ctm, overprint, width, vx };
         self.span_glyph(SpanGlyph { font, at, look: Arc::new(look), opacity, advance, top, own, outline: Some(Box::new(outline)) });
     }
 
@@ -476,7 +476,7 @@ impl Builder<'_> {
     }
 
     /// Place glyph `g` of an outline font, which draws `spaces` ([`Self::place_span_glyph`]).
-    /// Like any other glyph, it is kept as the outline its line may come in as (`stroke`, `scale`
+    /// Like any other glyph, it is kept as the outline its line may come in as (`stroke`, `ctm`
     /// and `overprint` as for [`Builder::keep_glyph`]).
     fn place_span_outline(&mut self, g: &SpanGlyph, outline: SpanOutline, spaces: Option<usize>) {
         // A fill and stroke callback for the same glyph consumes its text only once: the stroke
@@ -494,7 +494,7 @@ impl Builder<'_> {
                 text: String::new(),
                 stroke: stroke.clone(),
                 overprint: g.look.overprint_stroke,
-                glyph: glyph_run(&o.glyph, o.m, g.paint().cloned().map(|paint| (paint, o.stroke.clone())), g.opacity, o.scale, o.overprint),
+                glyph: glyph_run(&o.glyph, o.m, g.paint().cloned().map(|paint| (paint, o.stroke.clone())), g.opacity, o.ctm, o.overprint),
                 actual: true,
                 first: (0, 0),
             };
@@ -559,7 +559,7 @@ impl Builder<'_> {
     /// a painted glyph with ink whose characters are not in the part of the replacement on its line.
     /// A matched glyph marks where the file put the characters it draws.
     fn keep_span_outline(&mut self, g: &SpanGlyph, o: SpanOutline) {
-        let SpanOutline { glyph, m, stroke, scale, overprint, width, vx } = o;
+        let SpanOutline { glyph, m, stroke, ctm, overprint, width, vx } = o;
         let drawn = g.paint().cloned().map(|paint| (paint, stroke));
         let outline = glyph.outline();
         // A font the file carries for a family that isn't available draws the replacement's
@@ -603,7 +603,7 @@ impl Builder<'_> {
             }
         }
         let painted = drawn.is_some();
-        self.keep_glyph(&glyph, m, drawn, g.opacity, scale, overprint);
+        self.keep_glyph(&glyph, m, drawn, g.opacity, ctm, overprint);
         let mut ink = outline;
         if let Some(line) = &mut self.text
             && !ink.elements().is_empty()
