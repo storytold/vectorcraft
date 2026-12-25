@@ -57,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Scale Text Attributes",
             ["Type"],
             None,
-            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), its paragraphs' indents, tab stops and spacing, and its area or path options, leaving rotation and position in the affine. Vertical type, type on a path, area type with an inset and type with inline graphics take the vertical scale into their sizes and keep any uneven stretch in the affine. The strokes, pattern tiles and placed gradients of characters keep the size they are drawn at; under an uneven scale a stroke takes the mean of the two scales, and a placed conic, diamond or freeform gradient takes the nearest placement, as object.scale gives an object's own. Under an uneven scale a gradient fitted to the type gets a placement of its own where it is drawn if fitting it again would reshape it, and later text edits do not refit it; on type that draws nothing, such as empty type, it stays fitted. A bake that cannot preserve a character contour is refused for that object. An error when no selected type has a scale its attributes can take → {ids, changed, skipped?: [{id, reason}], warning?}",
+            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), its paragraphs' indents, tab stops and spacing, and its area or path options, leaving rotation and position in the affine. Vertical type, type on a path, area type with an inset and type with inline graphics take the vertical scale into their sizes and keep any uneven stretch in the affine. Whole-point advances (Fractional Widths off, System Layout) keep the width they are drawn at. The strokes, pattern tiles and placed gradients of characters keep the size they are drawn at; under an uneven scale a stroke takes the mean of the two scales, and a placed conic, diamond or freeform gradient takes the nearest placement, as object.scale gives an object's own. Under an uneven scale a gradient fitted to the type gets a placement of its own where it is drawn if fitting it again would reshape it, and later text edits do not refit it; on type that draws nothing, such as empty type, it stays fitted. A bake that cannot preserve a character contour is refused for that object. An error when no selected type has a scale its attributes can take → {ids, changed, skipped?: [{id, reason}], warning?}",
             scale_text_attributes_enabled,
             scale_text_attributes
         ),
@@ -234,7 +234,7 @@ fn system_layout(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else {
                 continue;
             };
-            t.system_layout = on;
+            t.set_whole_widths(on, t.fractional_widths);
             refresh_bounds(t);
             changed = true;
         }
@@ -261,7 +261,7 @@ fn fractional_widths(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(EngineError::NoNode(*id));
             };
             if t.fractional_widths != on {
-                t.fractional_widths = on;
+                t.set_whole_widths(t.system_layout, on);
                 refresh_bounds(t);
                 changed = true;
             }

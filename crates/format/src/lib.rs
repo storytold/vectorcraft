@@ -1388,6 +1388,24 @@ mod tests {
     }
 
     #[test]
+    fn native_load_keeps_the_width_of_whole_point_advances_in_range() {
+        use vectorcraft_doc::{CharStyle, MAX_COORD, TextObject};
+
+        for (saved, opened) in [(1.5, 1.5), (0.0, 1.0), (-2.0, 1.0), (1e308, MAX_COORD)] {
+            let mut doc = Document::new(200.0, 200.0);
+            let layer = doc.layers[0].id;
+            let id = doc.alloc_id();
+            let mut text = TextObject::point(craft_geom::Point::new(20.0, 20.0), "abc", CharStyle::default());
+            text.set_whole_widths(false, false);
+            text.whole_width = saved;
+            doc.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+            let loaded = load_with_type_checks(&doc);
+            let NodeKind::Text(text) = &loaded.node(id).unwrap().kind else { panic!("text") };
+            assert_eq!(text.whole_width, opened, "saved as {saved}");
+        }
+    }
+
+    #[test]
     fn native_load_still_normalizes_graph_labels_and_style_definitions_without_text_nodes() {
         use vectorcraft_doc::{CharStyle, GraphSpec, TextStyleDef};
 

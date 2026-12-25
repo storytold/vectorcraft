@@ -749,6 +749,12 @@ fn type_layer_keeps_fractional_widths_off() {
     let Item::Raw(engine) = item(&t.text, "EngineData") else { panic!("EngineData") };
     let needle = b"/UseFractionalGlyphWidths false";
     assert!(engine.windows(needle.len()).any(|w| w == needle), "whole-point advances, as the pixels are drawn");
+    // A type layer has no place for another width than 1 pt.
+    let mut b = DocBuilder::new(100.0, 60.0);
+    let t = type_node(&mut b, (10.0, 30.0), "Whole", |t| (t.fractional_widths, t.whole_width) = (false, 1.5));
+    b.add(t);
+    let file = export(&b.build(), &opts(PsdOptions { preserve_text: true, ..PsdOptions::default() }));
+    assert!(parse(&file).records.iter().all(|r| r.type_tool.is_none()));
 }
 
 #[test]

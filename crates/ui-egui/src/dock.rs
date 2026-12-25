@@ -757,6 +757,7 @@ impl ObjectStyle {
             anti_alias: t.anti_alias,
             system_layout: t.system_layout,
             fractional_widths: t.fractional_widths,
+            whole_width: t.whole_width,
             list_count: t.list_count,
             file_fonts: t.file_fonts.clone(),
             list_level_counts: t.list_level_counts.clone(),

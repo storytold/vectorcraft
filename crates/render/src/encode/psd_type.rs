@@ -13,7 +13,8 @@ use vectorcraft_doc::{CharStyle, Composer, Justify, Node, NodeKind, ParaStyle, T
 /// whose characters use only the attributes a type layer carries ([`carried`]) in solid colours
 /// with whole-number tracking, each drawn with its own font (no fallback font), without strokes or
 /// inline graphics, whose paragraphs set only an alignment ([`flat`]) and run left to right, and
-/// without System Layout, Optical Margin Alignment, ruby, an appearance of its own, effects or an
+/// without System Layout, whole-point advances counted in another width than 1 pt
+/// ([`TextObject::whole_width`]), Optical Margin Alignment, ruby, an appearance of its own, effects or an
 /// opacity mask. Other type stays pixels.
 pub(super) fn editable(n: &Node) -> Option<&TextObject> {
     let NodeKind::Text(t) = &n.kind else { return None };
@@ -23,6 +24,7 @@ pub(super) fn editable(n: &Node) -> Option<&TextObject> {
     let plain = matches!(t.kind, TextKind::Point)
         && !text.is_empty()
         && !t.system_layout
+        && t.whole_widths().is_none_or(|width| width == 1.0)
         && !t.optical_margin
         && t.ruby.is_empty()
         && !t.stacks_warichu()

@@ -329,6 +329,36 @@ fn fractional_widths_is_set_per_object_and_saved_only_when_off() {
     assert!(serde_json::from_value::<TextObject>(old).unwrap().fractional_widths);
 }
 
+/// Scale Text Attributes keeps whole-point advances as wide as they are drawn, also in the saved
+/// file, and turning Fractional Widths on and off again makes them whole points of the new size.
+#[test]
+fn whole_point_advances_keep_their_width_through_scale_text_attributes() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 40, "size": 13, "text": "Office"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("type.fractionalWidths", &json!({"on": false})).unwrap();
+    s.execute("object.scale", &json!({"sx": 150, "sy": 150})).unwrap();
+    let read = |d: &vectorcraft_doc::Document| match &d.node(NodeId(id)).unwrap().kind {
+        NodeKind::Text(t) => (**t).clone(),
+        _ => panic!("text"),
+    };
+    let pens = |t: &TextObject| {
+        let l = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        l.glyphs.iter().map(|g| (t.xf * g.origin).x).collect::<Vec<_>>()
+    };
+    let near = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+    let before = pens(&read(&s.doc().unwrap().doc));
+    s.execute("type.scaleTextAttributes", &json!({})).unwrap();
+    let after = pens(&read(&s.doc().unwrap().doc));
+    assert!(near(&before, &after), "{before:?} became {after:?}");
+    let back = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    assert!(near(&before, &pens(&read(&back))), "reopened");
+    for on in [true, false] {
+        s.execute("type.fractionalWidths", &json!({"on": on})).unwrap();
+    }
+    assert!(!near(&before, &pens(&read(&s.doc().unwrap().doc))), "whole points of the new size");
+}
+
 /// Paragraph panel menu › Hyphenation…: `text.setFormat` sets each paragraph's hyphenation
 /// options, rounded and clamped, in one undo step; they are saved only when not the defaults,
 /// and paragraph styles carry them.

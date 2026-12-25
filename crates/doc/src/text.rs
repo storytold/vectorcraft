@@ -141,6 +141,12 @@ pub struct TextObject {
     /// <https://helpx.adobe.com/illustrator/desktop/design-with-text/edit-format-text/turn-fractional-character-widths-off-or-on.html>
     #[serde(default = "yes", rename = "fractionalWidths", skip_serializing_if = "crate::skip::is_true")]
     pub fractional_widths: bool,
+    /// What the whole-point advances of [`Self::system_layout`] and [`Self::fractional_widths`] are
+    /// multiples of, in text space: 1 pt, or the scale that Scale Text Attributes took out of the
+    /// object along its lines, which keeps the advances it was drawn with. Saved only when not 1.
+    /// The layout reads it through [`Self::whole_widths`].
+    #[serde(default = "one_point", rename = "wholeWidth", skip_serializing_if = "is_one_point")]
+    pub whole_width: f64,
     /// Threaded text: the numbered list paragraphs the story's earlier frames count before this
     /// frame's first paragraph ([`ParaList::next_marker`]), so one count runs through the story.
     /// The engine sets it whenever it re-flows a thread. Type that is not threaded has 0, and the
@@ -187,6 +193,14 @@ pub struct TextObject {
 pub struct TextStyleScale {
     pub points: f64,
     pub horizontal: f64,
+}
+
+fn one_point() -> f64 {
+    1.0
+}
+
+fn is_one_point(v: &f64) -> bool {
+    *v == 1.0
 }
 
 #[cfg(test)]

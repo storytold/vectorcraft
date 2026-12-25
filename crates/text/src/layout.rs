@@ -204,10 +204,9 @@ struct Ctx<'a> {
     /// a quarter turn back (see [`stands_upright`]); [`TextLayout::line_xf`] then stands the lines
     /// up as columns.
     vertical: bool,
-    /// Character panel menu › System Layout. On: positive advances are whole points.
-    system_layout: bool,
-    /// Character panel menu › Fractional Widths. Off, positive advances are whole points.
-    fractional_widths: bool,
+    /// System Layout on or Fractional Widths off (Character panel menu): what positive advances are
+    /// multiples of ([`TextObject::whole_widths`]).
+    whole_widths: Option<f64>,
     /// Vertical type: the upright glyph [`Self::emit`] placed last, as (its byte, the index the
     /// next glyph of its cluster would take, the turn it got, the line-space x that next glyph is
     /// set after), so that a combining mark shaped into the same cluster turns with it.
@@ -290,7 +289,7 @@ impl Ctx<'_> {
     /// Layout on or Fractional Widths off, whole-point advances.
     fn finish_shaping<'s>(&self, v: &mut [SGlyph], style: impl Fn(&SGlyph) -> &'s CharStyle) {
         if self.vertical {
-            tate_chu_yoko(v, self.system_layout || !self.fractional_widths, |g| {
+            tate_chu_yoko(v, self.whole_widths, |g| {
                 let st = style(g);
                 // Type on a path sets warichu characters as they are, its digits included.
                 let warichu = st.warichu && !self.on_path;
@@ -350,12 +349,12 @@ impl Ctx<'_> {
         // tate-chu-yoko and the upright cells have set the glyphs' lengths along it. Type on a path
         // sets them as they are.
         if !self.on_path {
-            warichu::warichu(v, self.text, (self.vertical, self.system_layout || !self.fractional_widths), |g| warichu::WariStyle::of(style(g)));
+            warichu::warichu(v, self.text, (self.vertical, self.whole_widths), |g| warichu::WariStyle::of(style(g)));
         }
         // System Layout or Fractional Widths off: whole-point advances, after tate-chu-yoko and the
         // upright cell have set the widths the line breaker will use. A zero advance stays zero.
-        if self.system_layout || !self.fractional_widths {
-            whole_character_widths(v);
+        if let Some(unit) = self.whole_widths {
+            whole_character_widths(v, unit);
         }
     }
 
@@ -879,8 +878,7 @@ mod emit_kashida_mark_last {
             default: letter.clone(),
             opts: &opts,
             vertical: false,
-            system_layout: false,
-            fractional_widths: true,
+            whole_widths: None,
             upright_cluster: None,
             tcy_block: None,
             out: TextLayout::default(),
@@ -954,8 +952,7 @@ mod emit_kashida_mark_last {
             default: letter.clone(),
             opts: &opts,
             vertical: false,
-            system_layout: false,
-            fractional_widths: true,
+            whole_widths: None,
             upright_cluster: None,
             tcy_block: None,
             out: TextLayout::default(),
