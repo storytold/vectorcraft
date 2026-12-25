@@ -6864,6 +6864,15 @@ lighting	Light	光源
 @msg	Sent “{title}” to {to}	已将 “{title}” 发送到 {to}
 @msg	Sent “{title}” to {to}. The spooler replied: {note}	已将 “{title}” 发送到 {to}。打印队列的回复：{note}
 @msg	the default printer	默认打印机
+@msg	Printing {title}	正在打印 {title}
+@msg	Printing from a script	正在从脚本打印
+@msg	Printing from a script…	正在从脚本打印…
+@msg	Printing from scripts is not available here: the script's print jobs were not sent	此处无法从脚本打印：未发送脚本的打印作业
+@msg	Printing to a printer is not available here: set jobOptions.file to print to a file	此处无法使用打印机打印：请设置 jobOptions.file 以打印到文件
+@msg	Printing “{title}”: pick the printer in the browser's print dialog	正在打印“{title}”：请在浏览器的打印对话框中选择打印机
+@msg	{e} ({sent} of {_1} print jobs were sent)	{e} (已发送 {sent} 个打印作业，共 {_1} 个)
+@msg	The printer {_1} is no longer installed: the script's print jobs were not sent	打印机 {_1} 已不再安装：未发送脚本的打印作业
+@msg	Choose a printer before applying driver options.	请先选择打印机，然后再应用驱动程序选项。
 @msg	raster effects on object {object}: requested {requested} ppi, achieved {achieved} ppi due to the 64 million pixel cap	对象 {object} 上的栅格效果：请求 {requested} ppi，受 6400 万像素上限限制，实际为 {achieved} ppi
 @msg	unknown parameter `{key}`; the command takes: {keys}	未知参数 `{key}`；该命令接受：{keys}
 @msg	the params must be an object, not {got}	参数必须是对象，而不是 {got}
@@ -7075,6 +7084,11 @@ lighting	Light	光源
 	Artboard {n} of {total}	画板 {n} / {total}
 	File {n} of {total}	文件 {n} / {total}
 	Encoding and writing the file…	正在编码并写入文件…
+@msg	Opening {name}	正在打开 {name}
+@msg	Converting {name}	正在转换 {name}
+	Reading the file…	正在读取文件…
+	Page {n} of {total}	页面 {n} / {total}
+@plural	{n} more file waiting|{n} more files waiting	另有 {n} 个文件等待中
 @plural	{n} more export waiting|{n} more exports waiting	另有 {n} 个导出等待中
 	Continue in Background	在后台继续
 	Cancel Export	取消导出

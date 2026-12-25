@@ -1,7 +1,7 @@
 //! The program's art and swatches (see [`super`] for the form).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -9,7 +9,7 @@ use craft_geom::{Affine, FillRule, PathData, Shape, SubPath, shapes};
 use craft_pathops::BoolOp;
 use vectorcraft_color::cms::Cms;
 use vectorcraft_color::swatch::{REGISTRATION, Swatch};
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, StrokeLayer, TextWrap};
 use vectorcraft_effects::stroke;
 
@@ -20,8 +20,11 @@ mod assets;
 mod blends;
 mod brushes;
 mod envelopes;
+mod folds;
+mod gradient_art;
 mod images;
 mod meshes;
+mod on_path;
 mod paints;
 mod styles;
 mod symbols;
@@ -36,11 +39,20 @@ pub(super) use brushes::BRUSHES;
 #[cfg(test)]
 pub(super) use envelopes::ENVELOPES;
 #[cfg(test)]
-pub(super) use meshes::MESHES;
-pub(super) use styles::{LARGE_CANVAS_STYLES, style_links, styled_definitions, styled_objects};
+pub(super) use folds::FOLD_LIMIT;
 #[cfg(test)]
-pub(super) use styles::{PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS, WARPED_IMAGES, same_appearance};
-pub(super) use texts::wraps_held;
+pub(super) use gradient_art::GRADIENT_ART;
+pub(super) use meshes::own_meshes;
+#[cfg(test)]
+pub(super) use meshes::{MESH_RECORDS, MESHES};
+#[cfg(test)]
+pub(super) use on_path::ON_PATH;
+pub(super) use on_path::unbaked_on_path;
+pub(super) use styles::{LARGE_CANVAS_STYLES, StyledMap, applied_groups, style_links, styled_definitions, styled_objects};
+#[cfg(test)]
+pub(super) use styles::{OUTLINES_READ, PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS, TYPE_STYLES_TRIED, WARPED_IMAGES, same_appearance};
+pub(super) use texts::{CHARACTER_STYLES, PARAGRAPH_STYLES, in_styles, wraps_held};
+pub(super) use variables::marked_objects;
 
 #[cfg(test)]
 pub(super) use assets::{ASSET_LIMITS, ASSETS};
@@ -48,19 +60,22 @@ pub(crate) use images::OPAQUE_INK_KEY;
 pub(super) use images::PAYLOAD;
 #[cfg(test)]
 pub(super) use images::{
-    COLORIZED, COLORIZED_LINKS, COLORIZED_OVERPRINT, IMAGE_DEPTH, IMAGES, LAST_SAMPLES_ONLY, LINKS_EMBEDDED, SAMPLE_LIMITS, SAMPLE_READS,
-    SAMPLES_KEPT,
+    COLORIZED, COLORIZED_LINKS, COLORIZED_OVERPRINT, IMAGE_DATA, IMAGE_DATA_LIMIT, IMAGE_DEPTH, IMAGES, LAST_SAMPLES_ONLY, LINKS_EMBEDDED,
+    LINKS_EMBEDDED_14, SAMPLE_LIMITS, SAMPLE_READS, SAMPLES_KEPT,
 };
 #[cfg(test)]
 pub(super) use paints::{
-    GRADIENT_COMPARISONS, GRADIENT_DITHER, GRADIENT_HUE, GRADIENT_PERCEPTUAL, GRADIENT_SHAPES, GRADIENTS, MAX_NAME, SCANNED_DEFINITIONS, STOP_LINKS,
-    SWATCH_PLACEMENT, free_gradient_name, written_name,
+    GRADIENT_COMPARISONS, GRADIENT_DITHER, GRADIENT_HUE, GRADIENT_PERCEPTUAL, GRADIENT_SHAPES, GRADIENTS, GRADIENTS_UNDONE, MAX_NAME,
+    SCANNED_DEFINITIONS, STOP_LINKS, SWATCH_PLACEMENT, free_gradient_name, written_name,
 };
+#[cfg(test)]
+pub(super) use styles::EARLIER_WARPS;
+pub(super) use symbols::redrawn;
 pub(crate) use symbols::{DYNAMIC_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_decode};
 #[cfg(test)]
 pub(super) use symbols::{MISSING_SYMBOL, OVERRIDE_SERIALIZATIONS, SYMBOL_ART, SYMBOL_CHANGES, SYMBOL_COUNT, SYMBOL_OPTIONS};
 #[cfg(test)]
-pub(super) use texts::{FONT_RESOLVES, RESOLVE_EACH_RUN, TYPE_ATTRIBUTES};
+pub(super) use texts::{FONT_RESOLVES, MAX_DOC_TABS, RESOLVE_EACH_RUN, TYPE_ATTRIBUTES};
 #[cfg(test)]
 pub(super) use variables::{ACTIVE, BINDINGS, LIMITS, VALUES};
 
@@ -69,31 +84,30 @@ pub(super) use variables::{ACTIVE, BINDINGS, LIMITS, VALUES};
 /// [`vectorcraft_doc::MAX_DEPTH`].
 pub(super) const MAX_NEST: u32 = 8;
 
-pub(super) const TYPE: &str = "type in opacity masks, pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), and type with inline graphics, ruby, gradient or pattern paint, or fills, strokes, effects or an opacity mask of the object's own, is written as its outlines in the editing data for other apps";
-pub(super) const PATTERNS: &str = "pattern fills whose tiles aren't a grid or whose art reaches past the tile, pattern fills in another pattern's tile or in a large canvas's symbol, and pattern fills nested more than 8 deep are written as their tiles cut to the shape in the editing data for other apps";
+pub(super) const PATTERNS: &str = "pattern fills in another pattern's tile or in a large canvas's symbol, pattern fills nested more than 8 deep, and pattern fills whose tiles aren't a grid or whose art reaches past the tile when one repeat of them is empty, holds more than 20,000 objects or nests too deep, are written as their tiles cut to the shape in the editing data for other apps";
+pub(super) const PATTERN_FOLDED: &str = "patterns whose tiles aren't a grid or whose art reaches past the tile are written as one repeat of their tiles, cut at its edge, in the editing data for other apps";
+pub(super) const TYPE: &str = "type in opacity masks, pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), type painted with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a thread, a graph, an envelope, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
 pub(super) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written filled gray in the editing data for other apps";
 pub(super) const PATTERN_PLACEMENT: &str =
     "pattern fills and strokes whose placement cannot be read are written gray in the editing data for other apps";
 pub(super) const CLIPPING: &str = "clipping groups and clipping layers whose clipping object isn't a path, and the clipping groups inside them, are written as their art cut to that object in the editing data for other apps";
 pub(super) const CLIP_PAINT: &str = "the fills and strokes of clipping paths that a plain fill and line can't draw are written as paths of their own inside the clipping (fills under the clipped art, strokes over it) in the editing data for other apps";
-pub(super) const CLIP_PAINT_MASKS: &str = "the opacity masks of clipping paths whose fills and strokes are written as paths of their own stay on the clipping path, not on those paths, in the editing data for other apps";
 pub(super) const LIVE: &str =
     "repeats, placed documents, intertwines and distorted images are written as their art in the editing data for other apps";
 pub(super) const DEEP_DISTORTED: &str = "images changed by Perspective Distort or Free Distort nested 8 deep in opacity masks, symbols, live objects and pattern tiles are written as the nearest parallelogram in the editing data for other apps";
 pub(super) const GRAPHS: &str = "graphs are written as their art, without their data or settings, in the editing data for other apps";
 pub(super) const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, dots, dashes fitted to corners, gradients, patterns, arrowheads) are written as filled outlines, and brushed strokes as their brush's art, in the editing data for other apps";
-pub(super) const ITEM_TRANSPARENCY: &str =
-    "the opacity and blending modes of single fills and strokes are left out of the editing data for other apps";
 pub(super) const LAYER_MASKS: &str = "opacity masks on layers are left out of the editing data for other apps";
 pub(super) const DEEP_MASKS: &str =
     "opacity masks more than 8 deep in opacity masks, symbols, live objects and pattern tiles are left out of the editing data for other apps";
 const GROUPED_LAYER: &str =
     "the transparency and opacity masks of layers that an effect made into a group are left out of the editing data for other apps";
 pub(super) const EFFECTS: &str = "live effects other than geometry effects are left out of the editing data for other apps";
+pub(super) const HIDDEN_EFFECTS: &str = "hidden objects in a group, layer or compound shape with a Pathfinder operation are written without the effects that change its shape or place, and those other than plain paths are left out of symbols and patterns, in the editing data for other apps";
 pub(super) const SWATCHES: &str = "freeform gradient swatches, gradient swatches of more than 256 stops, and pattern swatches whose patterns the data can't define, are left out of the editing data for other apps";
 pub(super) const SYMBOL_LIMIT: &str = "symbol instances past 16,000,000 objects of symbol art in all are left out of the editing data for other apps";
 pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all is left out of the editing data for other apps";
-pub(super) const DYNAMIC_TEXT: &str = "Dynamic Text is written as the sizes the type is drawn at in the editing data for other apps";
+pub(super) const DYNAMIC_TEXT: &str = "Dynamic Text is written as the sizes and word spacing the type is drawn at in the editing data for other apps";
 
 /// The transparency `mode opacity isolate knockout shape Xy` sets: the blending mode ([`blend_code`]),
 /// the opacity, Isolate Blending, Knockout Group (0 off, 1 on, 2 neutral) and Opacity & Mask Define
@@ -116,14 +130,34 @@ impl Xy {
 
     /// `n`'s transparency.
     fn of(n: &Node) -> Xy {
-        let opacity = if n.opacity.is_finite() { n.opacity.clamp(0.0, 1.0) } else { 1.0 };
-        Xy { blend: n.blend, opacity, isolate: n.isolate, knockout: n.knockout, shape: n.knockout_shape }
+        Xy { blend: n.blend, opacity: opacity(n.opacity), isolate: n.isolate, knockout: n.knockout, shape: n.knockout_shape }
+    }
+
+    /// Fill or stroke `i`'s own transparency.
+    fn of_item(i: &AppearanceItem) -> Xy {
+        Xy { blend: i.blend(), opacity: opacity(i.opacity()), ..Self::PLAIN }
+    }
+
+    /// Does a single object draw the same with and without this transparency (knockout is among
+    /// several)?
+    fn draws_plain(self) -> bool {
+        Xy { knockout: Knockout::Neutral, ..self } == Self::PLAIN
     }
 
     /// As a path's own: isolation and knockout are a group's.
     fn object(self) -> Xy {
         Xy { isolate: false, knockout: Knockout::Off, ..self }
     }
+}
+
+/// Opacity `v` as `Xy` holds it: 0 to 1, and 1 for a value that is not a number.
+fn opacity(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 }
+}
+
+/// Does fill or stroke `i` have an opacity or a blending mode of its own?
+fn translucent(i: &AppearanceItem) -> bool {
+    i.opacity() < 1.0 || i.blend() != BlendMode::Normal
 }
 
 /// The number `Xy` gives blending mode `b`.
@@ -165,6 +199,14 @@ struct Charges {
     painted: usize,
     undistorted: usize,
     kept_undistorted: usize,
+    /// [`Writer::freeform_patches`] and [`Writer::piece_stops`], and those the definitions written
+    /// used.
+    freeform_patches: usize,
+    kept_freeform_patches: usize,
+    piece_stops: usize,
+    kept_piece_stops: usize,
+    /// The length of [`Writer::mesh_order`].
+    meshes: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -180,6 +222,8 @@ pub(super) struct Writer<'a> {
     doc: &'a Document,
     /// The document → art space.
     to_art: Affine,
+    /// The data is version 14's ([`super::AiVersion::V14`]).
+    pub(super) v14: bool,
     cms: Arc<Cms>,
     /// Reduction applied to the document canvas; definitions keep their coordinate spaces.
     pub(super) mask_canvas_scale: f64,
@@ -221,7 +265,8 @@ pub(super) struct Writer<'a> {
     /// The art being written has the copies of distorted Repeaters in groups
     /// ([`vectorcraft_effects::UndistortedCopies::Groups`]).
     undistorted_groups: bool,
-    /// How many times art was left out for [`Self::max_objects`].
+    /// How many times art was left out for [`Self::max_objects`], or a copy of an image for the
+    /// limit on image data ([`Self::image_data_fits`]).
     left_out: usize,
     /// The objects of the pattern and symbol definitions written so far, which stay written when
     /// the art that first used them is not ([`Self::give_back`]).
@@ -232,6 +277,10 @@ pub(super) struct Writer<'a> {
     definition_links: usize,
     /// The Repeaters in those definitions written without their distortion ([`Self::undistorted`]).
     definition_undistorted: usize,
+    /// The mesh patches and piece stops of the gradients in those definitions
+    /// ([`Self::freeform_patches`], [`Self::piece_stops`]).
+    definition_freeform_patches: usize,
+    definition_piece_stops: usize,
     /// The most objects written ([`Self::take_objects`]): the most the reader reads,
     /// [`crate::import::MAX_EDITING_OBJECTS`].
     pub(super) max_objects: usize,
@@ -250,9 +299,10 @@ pub(super) struct Writer<'a> {
     next_gradient: u64,
     /// The pattern definitions written, each after those its art uses.
     patterns: paints::PatternDefs,
-    /// Whether each pattern has a grid tile that holds its art, by document and pattern name.
-    /// Symbol definitions can temporarily use a different document ([`Self::define_symbol`]).
-    pattern_tiles_fit: RefCell<HashMap<*const Document, HashMap<String, bool>>>,
+    /// What each pattern's definition holds, by document and pattern name (`None`: it can't be
+    /// defined). Symbol definitions can temporarily use a different document
+    /// ([`Self::define_symbol`]).
+    pattern_forms: RefCell<HashMap<*const Document, HashMap<String, Option<folds::TileForm>>>>,
     /// The patterns whose definitions are being written.
     defining: Vec<String>,
     /// Writing the palette: the definitions it adds are for its swatches only.
@@ -262,6 +312,8 @@ pub(super) struct Writer<'a> {
     /// The binary parts of the program (images' samples, placed files' previews), each in the
     /// text as a mark ([`PAYLOAD`], its index, [`PAYLOAD`]).
     pub(super) payloads: Vec<Vec<u8>>,
+    /// How many bytes [`Self::payloads`] holds.
+    payload_bytes: usize,
     /// How many parts of the data written on `%_` lines (opacity masks' art, patterns' tiles) the
     /// art being written is in.
     hidden: u32,
@@ -271,22 +323,50 @@ pub(super) struct Writer<'a> {
     /// The envelope contents currently being written ([`Self::envelope`]). Its level allows text
     /// objects to keep their type, and only the direct member can keep a text-variable binding.
     contents_level: Option<EnvelopeContents>,
+    /// The `hidden` and `nest` values at which a live blend's key objects are written
+    /// ([`Self::blend`]): text objects there keep their type.
+    blend_level: Option<(u32, u32)>,
     /// How many text objects were written as their outlines ([`Self::text`]).
     outlined: usize,
     /// The image just written was written as a placed file.
     placed: bool,
+    /// RGB samples were written as numbers of another space than the working RGB space
+    /// ([`Self::raster`]).
+    pub(super) other_rgb: bool,
     /// The image being written is the copy of a styled object on the layers, on `%_` lines: linked,
     /// it is written as a placed file there ([`Self::styled_object`]).
     styled_copy: bool,
+    /// The images being written are those of a styled image, checked against the limit on image
+    /// data as a whole after writing ([`Self::styled_object`]).
+    images_fit: bool,
+    /// The art being written is that of a piece of a warped or distorted image
+    /// ([`vectorcraft_doc::NodeExtras::warp_piece`]).
+    in_piece: bool,
     /// The type just written was written as type, not as its outlines.
     typed: bool,
-    /// The objects bound to variables so far, in the order they are written: each one's id, its XML
-    /// id and the variables it is bound to ([`Self::bound_variables`]).
+    /// The group just written is a graph's art, which its records go with ([`Self::graph_end`]).
+    graphed: bool,
+    /// The type of the document's own tree whose dictionary is being written on `%_` lines, after
+    /// its art style's drawn look ([`Self::styled_object`]).
+    bound_type: Option<NodeId>,
+    /// The object at the top level that is being written in a layer of its own ([`Self::layer`]):
+    /// the layer has its visibility variables, and its copy in the layer the others
+    /// ([`Self::bound_variables`]).
+    layered: Option<NodeId>,
+    /// The layers and objects bound to variables so far, in the order they are written: each one's
+    /// id ([`Self::bound_id`]), its XML id and the variables it is bound to
+    /// ([`Self::bound_variables`]).
     bound: Vec<(vectorcraft_doc::NodeId, String, Vec<String>)>,
+    /// The objects in the group that their Crop Marks make, each with the id the group took from it
+    /// ([`variables::marked_objects`]).
+    pub(super) marked: HashMap<NodeId, NodeId>,
     /// The text document: the stories of the type written as text.
     pub(super) texts: texts::TextDoc,
     /// The area type with wrap shapes that may be written as type ([`texts::wraps_held`]).
     pub(super) wraps_held: HashSet<NodeId>,
+    /// The containers whose hidden members are kept without the geometry effects of the others, or
+    /// left out of a definition ([`super::moved_from_hidden`]).
+    pub(super) hidden_moved: HashSet<NodeId>,
     /// Area type with wrap shapes was written as type.
     wrapped_typed: bool,
     /// Symbol instances on the layers may be written as instances ([`Self::live_instance`]); false
@@ -342,8 +422,11 @@ pub(super) struct Writer<'a> {
     /// may be written with an art style, by the symbol's or pattern's name
     /// ([`styles::styled_definitions`]). [`Self::define_symbol`] and [`Self::define_pattern`] write
     /// a definition's art with its own as [`Self::styled`].
-    pub(super) symbol_styled: HashMap<String, styles::StyledMap>,
-    pub(super) pattern_styled: HashMap<String, styles::StyledMap>,
+    pub(super) symbol_styled: BTreeMap<String, styles::StyledMap>,
+    pub(super) pattern_styled: BTreeMap<String, styles::StyledMap>,
+    /// The groups whose pieces may be written with a style of the effects beside their Pathfinder effects
+    /// ([`styles::applied_groups`]).
+    pub(super) applied_groups: HashSet<NodeId>,
     /// The art styles written ([`styles`]).
     styles: styles::Styles,
     /// An object's drawn look is being written: no object in it is written with a style, and its
@@ -361,9 +444,36 @@ pub(super) struct Writer<'a> {
     brush_set: brushes::Brushes,
     /// Brushes may be written; false on a large canvas, where they are left out.
     pub(super) brushes_live: bool,
-    /// Gradient meshes may be written as meshes; false on a large canvas, where they are written as
-    /// their drawn look.
+    /// Freeform gradients may be written as gradient meshes; false on a large canvas, where they are
+    /// their average color.
     pub(super) meshes_live: bool,
+    /// The art of a live envelope or blend or a pattern's tile is being written, or the paint of a
+    /// clipping path with an opacity mask (which only the path itself keeps), where freeform
+    /// gradients and gradients along or across strokes are their average color: the reader compares
+    /// what an envelope's contents draw, their patterns included, with its drawn art, and reads a
+    /// blend's keys as the objects it blends.
+    flat_gradients: bool,
+    /// A freeform gradient, or one along or across a stroke, was written in the art being written
+    /// ([`Self::define_symbol`] starts it over for each symbol's art).
+    wrote_gradient_art: bool,
+    /// The symbols whose definitions hold such gradients, nested symbols' included.
+    gradient_symbols: HashSet<String>,
+    /// [`Self::wrote_gradient_art`] and [`Self::gradient_symbols`] for freeform gradients alone.
+    wrote_freeform: bool,
+    freeform_symbols: HashSet<String>,
+    /// How many more patches the meshes of freeform gradients may have, and how many more gradient
+    /// stops the pieces of strokes may show between them.
+    freeform_patches: usize,
+    piece_stops: usize,
+    /// How many of the saved document's gradient meshes are not written yet, by id, from before
+    /// baking, which copies them ([`meshes::own_meshes`]), in each place one is written
+    /// ([`Self::mesh_place`]). Each counts as one object, and every other mesh as its patches
+    /// ([`Self::write_mesh`]).
+    pub(super) own_meshes: HashMap<NodeId, [usize; 4]>,
+    /// The meshes taken from [`Self::own_meshes`], in the order written, so art taken back out puts
+    /// them back ([`Self::give_back`]). Those of a definition that stays are not among them
+    /// ([`Self::keep_since`]).
+    mesh_order: Vec<(NodeId, usize)>,
     /// The object just written is an envelope's distorted art, which the plugin's `XP` follows
     /// ([`Self::envelope`]).
     deform: bool,
@@ -377,8 +487,11 @@ pub(super) struct Writer<'a> {
     /// written ([`Self::colorized`]).
     last_colorized: Option<(images::Read, images::Colorize, images::Read)>,
     /// The images written whole so far, by the address of their data (which each entry keeps), each
-    /// with the index of its samples in [`Self::payloads`].
-    whole_images: HashMap<usize, (Arc<Vec<u8>>, usize)>,
+    /// with the indices of its copies' samples in [`Self::payloads`].
+    whole_images: images::Written,
+    /// The images written as placed files so far, in the same way, each with the indices of its
+    /// previews.
+    placed_images: images::Written,
     /// The outlines of the clipping groups the art being written is in, in the document (empty in
     /// a definition, an opacity mask's art and a brush's art, which are written apart from them).
     shown: Vec<craft_geom::BezPath>,
@@ -395,10 +508,30 @@ pub(super) struct Writer<'a> {
     pub(super) blends_live: bool,
     /// How many more objects the reader's blends may lay out ([`crate::import::BLEND_BUDGET`]).
     blend_budget: usize,
+    /// How many blends with type in their key objects were written live, and how many text objects
+    /// those key objects hold: the reader makes so many of each live
+    /// ([`crate::import::MAX_TYPED_BLENDS`], [`crate::import::MAX_KEY_SLOTS`]).
+    typed_blends: (usize, usize),
+    /// Has an object of the document text wrap options? Looked for with the first blend of area type.
+    has_text_wrap: Option<bool>,
+    /// The blends that area type wraps around. Looked for with the first blend of type.
+    wrapped_blends: Option<HashSet<NodeId>>,
+    /// The place in the document's text threads of the thread each threaded frame is in
+    /// ([`Self::thread_of`]). Collected with the first text object looked for.
+    threaded_frames: Option<HashMap<NodeId, usize>>,
     /// The entries naming a blend's key object in its dictionary, and the key's id.
     blend_role: Option<(NodeId, String)>,
+    /// The visibility variables that the dictionary of the object of this id is written with: of an
+    /// object whose dictionary is on `%_` lines ([`Self::styled_object`]), or of a clipping path, for
+    /// its paint written apart ([`Self::clip_paint_part`]).
+    lent_bound: Option<(NodeId, Vec<String>)>,
     /// The blends baking left as they are ([`blends::unbaked_blends`]); only these are written live.
     pub(super) unbaked_blends: HashSet<NodeId>,
+    /// The Objects on Path groups whose path baking left as it is, and the objects in them that it
+    /// left as they are ([`on_path::unbaked_on_path`]); only these groups are written live.
+    pub(super) unbaked_on_path: HashSet<NodeId>,
+    /// The Objects on Path groups written ([`on_path`]).
+    on_path: on_path::OnPath,
     /// The id each object an asset holds is written with ([`assets`]).
     asset_ids: HashMap<NodeId, u64>,
     /// The objects of assets written with their id, and the same in the order they were written,
@@ -416,6 +549,7 @@ impl<'a> Writer<'a> {
             template_settings: false,
             doc,
             to_art,
+            v14: false,
             mask_canvas_scale: 1.0,
             expanded_mask_art: false,
             pattern_mask_art: false,
@@ -425,25 +559,35 @@ impl<'a> Writer<'a> {
             gradients: paints::GradientDefs::default(),
             next_gradient: 1,
             patterns: paints::PatternDefs::default(),
-            pattern_tiles_fit: RefCell::default(),
+            pattern_forms: RefCell::default(),
             defining: vec![],
             in_palette: false,
             canvas_origin: origin,
             payloads: vec![],
+            payload_bytes: 0,
             hidden: 0,
             mask_level: None,
             contents_level: None,
+            blend_level: None,
             outlined: 0,
             placed: false,
+            other_rgb: false,
             styled_copy: false,
+            images_fit: false,
+            in_piece: false,
             typed: false,
+            graphed: false,
+            bound_type: None,
+            layered: None,
             bound: vec![],
+            marked: HashMap::new(),
             asset_ids: assets::art_ids(doc),
             asset_written: HashSet::new(),
             asset_order: vec![],
             asset_refused: HashSet::new(),
             texts: texts::TextDoc::for_setup(&doc.setup),
             wraps_held: HashSet::new(),
+            hidden_moved: HashSet::new(),
             wrapped_typed: false,
             cms: vectorcraft_color::cms::active(),
             body: String::new(),
@@ -477,8 +621,9 @@ impl<'a> Writer<'a> {
             root_entries: None,
             instance_entries: None,
             styled: HashMap::new(),
-            symbol_styled: HashMap::new(),
-            pattern_styled: HashMap::new(),
+            symbol_styled: BTreeMap::new(),
+            pattern_styled: BTreeMap::new(),
+            applied_groups: HashSet::new(),
             styles: styles::Styles::default(),
             in_look: false,
             drawn: 0,
@@ -486,6 +631,15 @@ impl<'a> Writer<'a> {
             brush_set: brushes::Brushes::default(),
             brushes_live: true,
             meshes_live: true,
+            flat_gradients: false,
+            wrote_gradient_art: false,
+            gradient_symbols: HashSet::new(),
+            wrote_freeform: false,
+            freeform_symbols: HashSet::new(),
+            freeform_patches: gradient_art::MAX_FREEFORM_PATCHES,
+            piece_stops: gradient_art::MAX_FILE_STOPS,
+            own_meshes: HashMap::new(),
+            mesh_order: vec![],
             deform: false,
             checks_left: crate::import::ENVELOPE_CHECKS,
             objects: 0,
@@ -497,10 +651,13 @@ impl<'a> Writer<'a> {
             definition_links: 0,
             definition_undistorted: 0,
             definition_symbol_nodes: 0,
+            definition_freeform_patches: 0,
+            definition_piece_stops: 0,
             max_objects: crate::import::MAX_EDITING_OBJECTS,
             read_samples: images::SampleCache::default(),
             last_colorized: None,
             whole_images: HashMap::new(),
+            placed_images: HashMap::new(),
             shown: vec![],
             windowed: None,
             in_graph: false,
@@ -508,8 +665,15 @@ impl<'a> Writer<'a> {
             graph_tags: vec![],
             blends_live: true,
             blend_budget: crate::import::BLEND_BUDGET,
+            typed_blends: (0, 0),
+            has_text_wrap: None,
+            wrapped_blends: None,
+            threaded_frames: None,
             blend_role: None,
+            lent_bound: None,
             unbaked_blends: HashSet::new(),
+            unbaked_on_path: HashSet::new(),
+            on_path: on_path::OnPath::default(),
         }
     }
 
@@ -519,17 +683,22 @@ impl<'a> Writer<'a> {
         self.wrapped_typed && self.left_out > 0
     }
 
+    /// Whether `count` more objects stay within [`Self::max_objects`]. It counts nothing
+    /// ([`Self::take_objects`]).
+    fn has_room(&self, count: usize) -> bool {
+        self.objects.saturating_add(count) <= self.max_objects
+    }
+
     /// Whether `count` more objects may be written: the objects written so far, counted as the
-    /// reader counts them ([`object_count`]), stay within [`Self::max_objects`]. Past it the art is
-    /// left out, with a warning.
+    /// reader counts them ([`object_count`]; a copy of a gradient mesh counts as its patches), stay
+    /// within [`Self::max_objects`]. Past it the art is left out, with a warning.
     fn take_objects(&mut self, count: usize) -> bool {
-        let total = self.objects.saturating_add(count);
-        if total > self.max_objects {
+        if !self.has_room(count) {
             self.warn(OBJECT_LIMIT);
             self.left_out += 1;
             return false;
         }
-        self.objects = total;
+        self.objects += count;
         self.painted += count;
         true
     }
@@ -573,6 +742,11 @@ impl<'a> Writer<'a> {
             painted: self.painted,
             undistorted: self.undistorted,
             kept_undistorted: self.definition_undistorted,
+            freeform_patches: self.freeform_patches,
+            kept_freeform_patches: self.definition_freeform_patches,
+            piece_stops: self.piece_stops,
+            kept_piece_stops: self.definition_piece_stops,
+            meshes: self.mesh_order.len(),
         }
     }
 
@@ -588,33 +762,50 @@ impl<'a> Writer<'a> {
         self.definition_symbol_nodes = c.kept_symbol_nodes + (self.symbol_nodes - c.symbol_nodes);
         self.definition_links = c.kept_links + (self.styles.links_written - c.links);
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
+        self.definition_freeform_patches = c.kept_freeform_patches + (c.freeform_patches - self.freeform_patches);
+        self.definition_piece_stops = c.kept_piece_stops + (c.piece_stops - self.piece_stops);
         self.painted = c.painted;
+        self.mesh_order.truncate(c.meshes);
     }
 
-    /// Art written since `c` as `lines` is not used: the objects and symbol art charged since, and
-    /// the objects counted as written with their graphic style, are given back, except those of the
-    /// definitions written since, and the images `lines` marks
-    /// are emptied (the others keep their indices). An image whose whole copy is among them is no
-    /// longer written whole ([`Self::whole_images`]). The warning of [`Self::note_undistorted`] goes
-    /// when no Repeater it is about is left.
+    /// Art written since `c` as `lines` is not used: the objects and symbol art charged since, the
+    /// mesh patches and piece stops its gradients used, the objects counted as written with their
+    /// graphic style, and the document's own meshes ([`Self::own_meshes`]) are given back, except
+    /// those of the definitions written since, and the images `lines` marks are emptied (the others
+    /// keep their indices) and no longer count in [`Self::payload_bytes`]. An image whose whole
+    /// copies are all among them is no longer written whole ([`Self::whole_images`]), nor one whose
+    /// previews are as a placed file ([`Self::placed_images`]). The warning of
+    /// [`Self::note_undistorted`] goes when no Repeater it is about is left.
     fn give_back(&mut self, c: Charges, lines: &str) {
         self.objects = c.objects + (self.definition_objects - c.kept_objects);
         self.symbol_nodes = c.symbol_nodes + (self.definition_symbol_nodes - c.kept_symbol_nodes);
         self.styles.links_written = c.links + (self.definition_links - c.kept_links);
         self.undistorted = c.undistorted + (self.definition_undistorted - c.kept_undistorted);
+        self.freeform_patches = c.freeform_patches - (self.definition_freeform_patches - c.kept_freeform_patches);
+        self.piece_stops = c.piece_stops - (self.definition_piece_stops - c.kept_piece_stops);
         self.painted = c.painted;
+        for (id, place) in self.mesh_order.drain(c.meshes.min(self.mesh_order.len())..) {
+            if let Some(left) = self.own_meshes.get_mut(&id).and_then(|l| l.get_mut(place)) {
+                *left += 1;
+            }
+        }
         if self.undistorted == 0 {
             self.warnings.retain(|w| w != vectorcraft_effects::REPEATER_UNDISTORTED);
         }
         let mut emptied = HashSet::new();
         for index in lines.split(PAYLOAD).skip(1).step_by(2) {
             if let Some((i, p)) = index.parse::<usize>().ok().and_then(|i| Some((i, self.payloads.get_mut(i)?))) {
-                *p = Vec::new();
+                self.payload_bytes -= std::mem::take(p).len();
                 emptied.insert(i);
             }
         }
         if !emptied.is_empty() {
-            self.whole_images.retain(|_, (_, i)| !emptied.contains(i));
+            for written in [&mut self.whole_images, &mut self.placed_images] {
+                written.retain(|_, (_, copies)| {
+                    copies.retain(|i| !emptied.contains(i));
+                    !copies.is_empty()
+                });
+            }
         }
     }
 
@@ -661,14 +852,22 @@ impl<'a> Writer<'a> {
         self.body.push('\n');
     }
 
+    /// The `0 Ae` line before a blend's parts, which version 14 data doesn't have.
+    fn blend_state(&mut self) {
+        if !self.v14 {
+            self.line("0 Ae");
+        }
+    }
+
     // ---------- layers and objects ----------
 
     /// A top-level layer. A layer that baking its effects made a group of the layer and the art an
     /// effect adds (Crop Marks) is written as that layer holding the added art too, and any other
-    /// object at the top level in a layer of its own.
+    /// object at the top level in a layer of its own. The layer written has the variables that `n`,
+    /// which has the document layer's id, is bound to.
     pub(super) fn layer(&mut self, n: &Node) {
         if n.is_layer() {
-            return self.write_layer(n, &[]);
+            return self.write_layer(n, n, &[]);
         }
         let members = n.children().map(Vec::as_slice).unwrap_or_default();
         self.effects(n);
@@ -677,23 +876,34 @@ impl<'a> Writer<'a> {
                 if Xy::of(n) != Xy::PLAIN || n.extras().mask.is_some() {
                     self.warn(GROUPED_LAYER);
                 }
-                // The group took the layer's name. The added art is outside the layer's clipping.
-                let layer = Node { name: l.name.clone().or_else(|| n.name.clone()), ..(**l).clone() };
+                // The group took the layer's name and hidden state. The added art is outside the
+                // layer's clipping.
+                let layer = Node { name: l.name.clone().or_else(|| n.name.clone()), visible: n.visible && l.visible, ..(**l).clone() };
                 let added: Vec<Arc<Node>> = members.iter().filter(|c| !c.is_layer()).cloned().collect();
-                self.write_layer(&layer, &added);
+                self.write_layer(&layer, n, &added);
             }
             None => {
                 let mut layer = Node::layer(n.id, n.name.as_deref().unwrap_or("Layer"), LayerColor::Preset(0));
                 (layer.visible, layer.locked) = (n.visible, n.locked);
-                self.write_layer(&layer, &[Arc::new(n.clone())]);
+                // The layer hides and locks the object, so showing or unlocking the layer again is
+                // enough, also when the object is written with an art style.
+                let object = Node { visible: true, locked: false, ..n.clone() };
+                if let Some(orig) = self.styled.get_mut(&n.id) {
+                    let orig = Arc::make_mut(orig);
+                    (orig.visible, orig.locked) = (true, false);
+                }
+                self.layered = Some(n.id);
+                self.write_layer(&layer, n, &[Arc::new(object)]);
+                self.layered = None;
             }
         }
     }
 
     /// A layer or sublayer: `%AI5_BeginLayer`, its options `Lb`, its name `Ln` and as an XML id, its art (its
     /// clipping path last, with `W`, when it clips), `after` (outside the clipping path), its transparency
-    /// (`Xy`, `0 0 Xd`, `7 () XW`) when it has any, `LB`, `%AI5_EndLayer--`.
-    fn write_layer(&mut self, n: &Node, after: &[Arc<Node>]) {
+    /// (`Xy`, `0 0 Xd`, `7 () XW`) when it has any, `LB`, `%AI5_EndLayer--`. `whole` is the
+    /// document's object that `n` is written for: its variables are bound to the layer.
+    fn write_layer(&mut self, n: &Node, whole: &Node, after: &[Arc<Node>]) {
         let NodeKind::Layer { color, template, printable, children, clip, preview, dim_images } = &n.kind else { return };
         let (index, [r, g, b]) = ai_ops::layer_color(*color);
         self.effects(n);
@@ -725,7 +935,11 @@ impl<'a> Writer<'a> {
             flag(clips),
             ps::bytes(name.as_bytes()),
         );
-        self.xml_id(if name.is_empty() { "Layer" } else { name });
+        let id = self.xml_id(if name.is_empty() { "Layer" } else { name });
+        let bound = self.bound_variables(whole, false, false, false);
+        if !bound.is_empty() {
+            self.bound.push((whole.id, id, bound));
+        }
         self.state = None;
         if clips {
             self.clipped(children);
@@ -817,22 +1031,44 @@ impl<'a> Writer<'a> {
         self.block_end = self.body.len();
     }
 
-    /// Warn when `n` has effects the data leaves out.
+    /// Warn when hidden members of `n` are written without the geometry effects of its others, or
+    /// left out of the definition `n` is in.
+    fn hidden_effects(&mut self, n: &Node) {
+        if self.hidden_moved.contains(&n.id) {
+            self.warn(HIDDEN_EFFECTS);
+        }
+    }
+
+    /// Warn when `n` has effects the data leaves out, also on its hidden members alone.
     fn effects(&mut self, n: &Node) {
         if self.in_look {
             return;
         }
+        self.hidden_effects(n);
         let items = n.appearance.items.iter().filter(|i| i.visible()).flat_map(|i| i.effects());
         if n.appearance.effects.iter().chain(items).any(|e| e.visible) {
             self.warn(EFFECTS);
         }
     }
 
+    /// The members `children` of group `n`: of an Objects on Path group with their part in it
+    /// ([`on_path`]), or of a graph written with the records `graph`, each series' group with its tag.
+    fn members(&mut self, n: &Node, children: &[Arc<Node>], graph: Option<&crate::ai_graph::Records>) {
+        self.in_graph |= graph.is_some();
+        if !self.on_path_members(n, children) {
+            for c in children {
+                self.series_tag = graph.and_then(|g| g.tags.get(&c.id).cloned());
+                self.node(c);
+            }
+        }
+        self.in_graph &= graph.is_none();
+    }
+
     /// One object: its state before it, its transparency, and its name and opacity mask after it.
     fn node(&mut self, n: &Node) {
         let tag = self.series_tag.take();
         if let NodeKind::Layer { .. } = n.kind {
-            return self.write_layer(n, &[]);
+            return self.write_layer(n, n, &[]);
         }
         // Ruler guides are kept in the document's native copy only: no object, state or style.
         if n.is_ruler_guide() {
@@ -846,20 +1082,19 @@ impl<'a> Writer<'a> {
             self.warn(GRAPHS);
         }
         // On the layers or in an opacity mask's art (a symbol's and a pattern tile's included),
-        // outside art cut to a clipping object: with its art style, when it has one.
+        // outside art cut to a clipping object: with its art style, when it has one (type on the
+        // layers only, and nothing of a graph written as a graph but its opacity masks' art).
         if !self.in_look
             && ((self.hidden == 0 && self.nest == 0 && !self.in_symbol) || self.mask_level == Some((self.hidden, self.nest)))
             && self.clip.is_none()
-            && let Some(orig) = self.styled.get(&n.id).cloned()
-            && self.check_left(&orig)
-            && let Some(name) = self.object_style(n, &orig)
+            && self.with_any_style(n, graph.is_some() || (self.in_graph && self.mask_level.is_none()))
         {
-            return self.styled_object(n, &orig, &name);
+            return;
         }
         self.effects(n);
         // A gradient mesh the reader reads as it is; else it is written as its drawn look.
-        let mut mesh = match &n.kind {
-            NodeKind::Mesh(m) => self.mesh_record(m),
+        let mesh = match &n.kind {
+            NodeKind::Mesh(m) => self.mesh_art(n.id, m),
             _ => None,
         };
         self.state(n.locked, !n.visible);
@@ -874,23 +1109,20 @@ impl<'a> Writer<'a> {
         let start = self.body.len();
         // An image's copy written as the part that its opacity mask, among other regions, shows.
         let mut mask_window = None;
-        let charged = self.charges();
+        // The clipping group a gradient mesh cut to a region is in.
+        let mut mesh_cut = None;
+        let (charged, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
         match &n.kind {
             NodeKind::Layer { .. } => {}
-            NodeKind::Mesh(_) if mesh.is_some() => {
-                if let Some(record) = mesh.take() {
-                    self.write_mesh(&record, xy);
-                }
+            NodeKind::Mesh(_) if mesh.is_some() => mesh_cut = self.write_mesh(n.id, mesh, xy),
+            NodeKind::Group { children, clip: true } => {
+                let in_piece = std::mem::replace(&mut self.in_piece, n.extras().warp_piece);
+                self.clip_group(children, xy);
+                self.in_piece = in_piece;
             }
-            NodeKind::Group { children, clip: true } => self.clip_group(children, xy),
             NodeKind::Group { children, clip: false } => {
                 if self.open_group("u") {
-                    self.in_graph |= graph.is_some();
-                    for c in children {
-                        self.series_tag = graph.as_ref().and_then(|g| g.tags.get(&c.id).cloned());
-                        self.node(c);
-                    }
-                    self.in_graph &= graph.is_none();
+                    self.members(n, children, graph.as_ref());
                     self.end_group("U", xy);
                 }
             }
@@ -987,7 +1219,7 @@ impl<'a> Writer<'a> {
             }
             NodeKind::Envelope { .. } if self.envelope(n, xy) => {}
             NodeKind::Envelope { .. } => self.drawn_art(n, xy, Some(envelopes::ENVELOPES), true),
-            NodeKind::Mesh(_) => self.drawn_art(n, xy, Some(meshes::MESHES), true),
+            NodeKind::Mesh(m) => self.drawn_art(n, xy, Some(self.mesh_drawn_why(m)), true),
             NodeKind::Blend { .. } if self.blend(n, xy) => {}
             NodeKind::Blend { .. } => self.drawn_art(n, xy, Some(blends::BLENDS), true),
             NodeKind::Repeat(_) | NodeKind::PlacedDocument(_) | NodeKind::Intertwine { .. } => {
@@ -1008,30 +1240,42 @@ impl<'a> Writer<'a> {
                 self.graph_tags.push(self.body.len());
                 self.line(&t);
             }
+            self.graphed = graph.is_some();
             let mask_written = self.dictionary(n);
             if let Some(b) = block {
                 self.body.push_str(&b);
             }
-            // Without its opacity mask, the image shows whole.
-            if let Some(w) = mask_window.filter(|_| !mask_written) {
-                self.write_whole(w);
+            // Without its opacity mask, the image shows whole; without room for that, it is left out.
+            if let Some(w) = mask_window.filter(|_| !mask_written)
+                && !self.write_whole(w)
+            {
+                let lines = self.body.split_off(start);
+                self.give_back(charged, &lines);
+                self.bound.truncate(bound);
+                self.assets_back(assets);
+                self.gs = None;
             }
         }
+        // After the mesh's own dictionary, so its name and opacity mask are the mesh's.
+        self.end_mesh_cut(mesh_cut);
         // An envelope's plugin `XP` follows its distorted art, after the art's state block.
         if deform {
             self.line(&envelopes::plugin_line());
         }
         if let Some(g) = graph {
-            self.graph_end(g, start, charged);
+            self.graph_end(self.bound_id(n), g, start, charged);
         }
     }
 
     /// The records of graph `n` ([`crate::ai_graph::records`]) when it is written as a graph: on the
     /// layers, outside art cut to a clipping object, symbols' art, live objects' art and another
-    /// graph, and without an art style anywhere in it. `None` when it is written as its art.
+    /// graph, and without an art style anywhere in it but on type and on objects whose style only
+    /// holds their fills and strokes ([`styles::only_stacked`]): both are written without one there
+    /// ([`Self::with_style`]). `None` when it is written as its art.
     fn graph_records(&self, n: &Node) -> Option<crate::ai_graph::Records> {
         fn has_style(n: &Node, styled: &HashMap<NodeId, Arc<Node>>) -> bool {
-            styled.contains_key(&n.id) || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled)))
+            styled.get(&n.id).is_some_and(|orig| !matches!(orig.kind, NodeKind::Text(_)) && !styles::only_stacked(orig))
+                || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled)))
         }
         let placed = self.hidden == 0 && self.nest == 0 && self.drawn == 0 && self.clip.is_none() && !self.in_symbol && !self.in_graph;
         if !placed || has_style(n, &self.styled) {
@@ -1040,10 +1284,11 @@ impl<'a> Writer<'a> {
         crate::ai_graph::records(n, self.to_art)
     }
 
-    /// The graph whose art was written from `start` on, charged from `charged`, ends: its records go
-    /// before the art and `%_GS` after it, or, when art in it was left out ([`Self::take_objects`]),
-    /// its `Go` lines are taken out and it stays its art, with a warning.
-    fn graph_end(&mut self, records: crate::ai_graph::Records, start: usize, charged: Charges) {
+    /// The graph bound by `id` ([`Self::bound_id`]), whose art was written from `start` on, charged
+    /// from `charged`, ends: its records go before the art and `%_GS` after it, or, when art in it
+    /// was left out ([`Self::take_objects`]), its `Go` lines are taken out and it stays its art,
+    /// with a warning, bound to no graph variable.
+    fn graph_end(&mut self, id: NodeId, records: crate::ai_graph::Records, start: usize, charged: Charges) {
         let tags = std::mem::take(&mut self.graph_tags);
         if self.body.len() > start && !self.left_out_since(charged) {
             self.body.insert_str(start, &records.head);
@@ -1055,6 +1300,7 @@ impl<'a> Writer<'a> {
                 self.body.replace_range(at..=at + len, "");
             }
         }
+        self.unbind_graph(id);
         self.warn(GRAPHS);
     }
 
@@ -1077,6 +1323,7 @@ impl<'a> Writer<'a> {
         if !self.open_group("u") {
             return;
         }
+        self.rebound();
         let state = self.state;
         if let Some(w) = warning {
             self.warn(w);
@@ -1118,6 +1365,8 @@ impl<'a> Writer<'a> {
             return false;
         }
         self.wrap_bounds(n, w);
+        // An instance's rectangle isn't the bounds of its symbol's art.
+        self.rebound();
         if let Some((locked, hidden)) = state {
             self.state(locked, hidden);
         }
@@ -1125,19 +1374,23 @@ impl<'a> Writer<'a> {
     }
 
     /// `n`'s `/ArtDictionary`, after it, when it has a name (`AI10_ArtUID`, see [`Self::take_id`]),
-    /// is bound to variables ([`Self::bound_variables`]; without a name, it gets an XML id and an
-    /// empty `AIArtName`), has text wrap options ([`Self::text_wrap`]), has an opacity mask
-    /// (`AI9_Mask`, see [`Self::mask`]), is a symbol's art (its symbol's entries first, see
-    /// [`Self::define_symbol`]), or is a blend's key object (its part and id after the name, see
-    /// [`blends`]). False when `n` has an opacity mask that is left out: nested too deep, or its art
-    /// doesn't fit.
+    /// is bound to variables ([`Self::lent_bound`], else [`Self::bound_variables`]; without a name, it
+    /// gets an XML id and an empty `AIArtName`), has text wrap options ([`Self::text_wrap`]), has an
+    /// opacity mask (`AI9_Mask`, see [`Self::mask`]), is a symbol's art (its symbol's entries first,
+    /// see [`Self::define_symbol`]), or is a blend's key object (its part and id after the name, see
+    /// [`blends`]) or a member of an Objects on Path group ([`on_path`]). False when `n` has an
+    /// opacity mask that is left out: nested too deep, or its art doesn't fit.
     fn dictionary(&mut self, n: &Node) -> bool {
         let name = n.name.as_deref().filter(|s| !s.is_empty());
         let moved = std::mem::take(&mut self.wrap_moved);
         let wrap = n.extras().wrap.filter(|_| self.drawn == 0 && !self.in_look && !moved);
         let placed = std::mem::take(&mut self.placed);
         let typed = std::mem::take(&mut self.typed);
-        let bound = self.bound_variables(n, placed, typed);
+        let graphed = std::mem::take(&mut self.graphed);
+        let bound = match self.lent_bound.take_if(|(id, _)| *id == n.id) {
+            Some((_, names)) => names,
+            None => self.bound_variables(n, placed, typed, graphed),
+        };
         let mut mask = n.extras().mask.as_deref();
         let mut mask_written = true;
         // Masks nested too deep are left out (an empty mask would hide the object).
@@ -1157,7 +1410,7 @@ impl<'a> Writer<'a> {
         };
         let role = match &self.blend_role {
             Some((id, _)) if *id == n.id => self.blend_role.take().map(|(_, e)| e),
-            _ => None,
+            _ => self.on_path_role(n.id),
         };
         let art_id = self.asset_id(n.id);
         if name.is_none() && mask.is_none() && bound.is_empty() && entries.is_none() && wrap.is_none() && role.is_none() && art_id.is_none() {
@@ -1178,7 +1431,7 @@ impl<'a> Writer<'a> {
                 self.body.push_str("%_() /String (AIArtName) ,\n");
             }
             if !bound.is_empty() {
-                self.bound.push((n.id, id, bound));
+                self.bound.push((self.bound_id(n), id, bound));
             }
         }
         if let Some(id) = art_id {
@@ -1220,10 +1473,11 @@ impl<'a> Writer<'a> {
         let _ = writeln!(self.body, " /Real (AI11TextWrapOffset) ,\n%_{} /Bool (AI11TextWrapInvert) ,", u8::from(w.invert));
     }
 
-    /// An `/ArtDictionary` whose `AI10_ArtUID` is `name` as an XML id.
-    fn xml_id(&mut self, name: &str) {
+    /// An `/ArtDictionary` whose `AI10_ArtUID` is `name` as an XML id, which it returns.
+    fn xml_id(&mut self, name: &str) -> String {
         let id = self.take_id(name);
         let _ = writeln!(self.body, "%_/ArtDictionary :\n%_/XMLUID : {} ; (AI10_ArtUID) ,\n%_;\n%_", ps::bytes(id.as_bytes()));
+        id
     }
 
     /// `name` as an XML id no layer or object has yet, numbered (`_` and 20 digits, `_`) when one
@@ -1282,7 +1536,8 @@ impl<'a> Writer<'a> {
         }
         // A plain group of two or more objects, or of none, is the group the art is read into. A group
         // of one object is written as a group, because the reader makes one shown object the art.
-        // A group that may be written with its art style is written as one object.
+        // A group that may be written with its art style is written as one object, and so is one that
+        // is written with the style of what its applied Pathfinder effects leave.
         let plain = matches!(art.kind, NodeKind::Group { clip: false, .. })
             && Xy::of(&art) == Xy::PLAIN
             && art.visible
@@ -1290,8 +1545,14 @@ impl<'a> Writer<'a> {
             && art.name.as_deref().is_none_or(str::is_empty)
             && art.extras().mask.is_none()
             && !self.styled.contains_key(&art.id);
+        let applied = plain && !self.in_look && self.applied_style(&art).is_some();
+        let plain = plain && !applied;
         let members = match art.children() {
-            Some(c) if plain && c.len() != 1 => c.as_slice(),
+            Some(c) if plain && c.len() != 1 => {
+                // What the group itself loses: it isn't written as an object, which warns about it.
+                self.effects(&art);
+                c.as_slice()
+            }
             _ => std::slice::from_ref(&art),
         };
         self.nest += 1;
@@ -1299,9 +1560,11 @@ impl<'a> Writer<'a> {
         // The art's objects (not those inside its symbols, live objects or pattern tiles, which are
         // deeper) may be written with their art styles.
         let level = self.mask_level.replace((self.hidden, self.nest));
+        let rebound = self.on_path.rebound;
         for c in members {
             self.node(c);
         }
+        self.on_path.rebound = rebound;
         self.mask_level = level;
         self.hidden -= 1;
         self.nest -= 1;
@@ -1313,6 +1576,12 @@ impl<'a> Writer<'a> {
             self.bound.truncate(bound);
             self.assets_back(assets);
             (self.state, self.gs, self.clip, self.block_end) = (state, gs, clip, usize::MAX);
+            // Without its style ([`Self::with_applied_style`]) the group may fit as its members,
+            // which take one object less than the group.
+            if applied && !self.applied_groups.contains(&art.id) {
+                self.left_out = charges.left_out;
+                return self.mask(m);
+            }
             return false;
         }
         self.painted = charges.painted;
@@ -1341,8 +1610,10 @@ impl<'a> Writer<'a> {
 
     /// A clipping group: `q`, its members, its clipping path or compound path last (the top object:
     /// a mask shows the objects beneath it, §5.6.2) with `W`, `Q`, then the group's transparency.
-    /// `Q` sets back the state at `q`. A clipping object of another kind cuts the members instead,
-    /// in a group ([`Self::clip_contents`]). A clipping group without members is an empty group.
+    /// `Q` sets back the locked and hidden state at `q`, but not the transparency: the last `Xy` in
+    /// the group stays in force after it, as the reader reads it. A clipping object of another kind
+    /// cuts the members instead, in a group ([`Self::clip_contents`]). A clipping group without
+    /// members is an empty group.
     fn clip_group(&mut self, children: &[Arc<Node>], xy: Xy) {
         if self.clip.is_some() || children.first().is_none_or(|c| clip_path(c).is_none()) {
             self.warn_cut(children.first());
@@ -1350,18 +1621,19 @@ impl<'a> Writer<'a> {
             if self.clip.is_some() && !children.is_empty() {
                 self.warn(CLIPPING);
             }
+            self.rebound();
             if self.open_group("u") {
                 self.clip_contents(children);
                 self.end_group("U", xy);
             }
             return;
         }
-        let at_q = (self.state, self.gs);
+        let at_q = self.state;
         if !self.open_group("q") {
             return;
         }
         self.clipped(children);
-        (self.state, self.gs) = at_q;
+        self.state = at_q;
         self.end_group("Q", xy);
     }
 
@@ -1376,11 +1648,15 @@ impl<'a> Writer<'a> {
             self.warn_cut(Some(first));
             return self.clip_contents(children);
         };
+        // Only the clipping path itself holds its opacity mask.
+        let masked = self.flat_gradients || first.extras().mask.is_some();
+        let flat = std::mem::replace(&mut self.flat_gradients, masked);
         let items = self.items(first, &path.to_bezpath());
-        let painted = self.plain_paint(&items);
+        self.flat_gradients = flat;
+        let painted = self.plain_paint(&items, Xy::of(first));
         // The clipping path goes after the others, so its objects are counted first.
         let subpaths: Vec<&SubPath> = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
-        let (fill, stroke) = painted.unwrap_or_default();
+        let (fill, stroke, xy) = painted.unwrap_or((None, None, Xy::of(first)));
         let painted_before = self.painted;
         if !self.take_objects(clip_object_count(&subpaths, fill, stroke)) {
             return;
@@ -1388,17 +1664,11 @@ impl<'a> Writer<'a> {
         if fill.is_none() && stroke.is_none() {
             self.painted = painted_before;
         }
-        if items.iter().any(|i| i.opacity() < 1.0 || i.blend() != BlendMode::Normal) {
-            self.warn(ITEM_TRANSPARENCY);
-        }
         // Paint the clipping path can't carry: its fills under the others, its strokes over them.
         let (fills, strokes): (Vec<&AppearanceItem>, Vec<&AppearanceItem>) =
             if painted.is_none() { items.iter().partition(|i| matches!(i, AppearanceItem::Fill(_))) } else { (vec![], vec![]) };
         if painted.is_none() {
             self.warn(CLIP_PAINT);
-            if first.extras().mask.is_some() && !items.is_empty() {
-                self.warn(CLIP_PAINT_MASKS);
-            }
         }
         self.clip_paint_part(first, &path, rule, &fills);
         self.shown.push(path.to_bezpath());
@@ -1409,7 +1679,7 @@ impl<'a> Writer<'a> {
         self.clip_paint_part(first, &path, rule, &strokes);
         self.state(first.locked, !first.visible);
         let start = self.body.len();
-        self.paint_state(fill, stroke, Xy::of(first).object(), rule);
+        self.paint_state(fill, stroke, xy.object(), rule);
         let op = paint_op(fill.is_some(), stroke.is_some());
         let several = subpaths.len() > 1;
         if several {
@@ -1432,24 +1702,33 @@ impl<'a> Writer<'a> {
     }
 
     /// The fills or the strokes `items` of clipping path `first` (outline `path`) that it can't paint
-    /// itself, locked and hidden as it is, with its transparency once for all of them: one object,
-    /// or a group of an object for each (as the canvas draws them, [`Node::clip_paint`]).
+    /// itself, locked and hidden as it is, with its transparency once for all of them, as the canvas
+    /// draws them ([`Node::clip_paint`], [`Self::paint_items`]), and with its opacity mask and
+    /// visibility variables, which show and hide them as they do the clipping path.
     fn clip_paint_part(&mut self, first: &Node, path: &PathData, rule: FillRule, items: &[&AppearanceItem]) {
         if items.is_empty() {
             return;
         }
         self.state(first.locked, !first.visible);
-        let xy = Xy::of(first);
-        if let [one] = items {
-            return self.item(path, rule, one, xy);
-        }
-        if !self.open_group("u") {
+        let objects = self.objects;
+        let start = self.body.len();
+        self.paint_items(path, rule, items, Xy::of(first));
+        let bound = self.bound_variables(first, false, false, false);
+        if self.objects == objects || (bound.is_empty() && first.extras().mask.is_none()) {
             return;
         }
-        for i in items {
-            self.item(path, rule, i, Xy::PLAIN);
+        // Between a group's end and its state block, as an object's own dictionary.
+        let block = (self.block_end == self.body.len() && self.block_start >= start).then(|| self.body.split_off(self.block_start));
+        self.block_end = usize::MAX;
+        let mut held = Node::group(NodeId(0), vec![]);
+        if let Some(mask) = &first.extras().mask {
+            held.extras_mut().mask = Some(mask.clone());
         }
-        self.end_group("U", xy);
+        self.lent_bound = Some((held.id, bound));
+        self.dictionary(&held);
+        if let Some(block) = block {
+            self.body.push_str(&block);
+        }
     }
 
     /// A container's members, the first one's outline cutting the others: its fills painted
@@ -1460,6 +1739,8 @@ impl<'a> Writer<'a> {
     fn clip_contents(&mut self, children: &[Arc<Node>]) {
         let Some((first, rest)) = children.split_first() else { return };
         self.object_carrier(first);
+        // Its fills and strokes have its id: an art style would write the whole object for each part.
+        self.styled.remove(&first.id);
         // Nothing to clip by hides the clipped art.
         let mut paint = first.clip_paint();
         for part in [&mut paint.background, &mut paint.fill, &mut paint.stroke].into_iter().flatten() {
@@ -1489,20 +1770,20 @@ impl<'a> Writer<'a> {
     /// variables, text wrap options and opacity mask), when it has one, on an unpainted path (a
     /// compound path for several subpaths), uncut, locked and hidden as `first` is. The path is the
     /// outline area type wraps around when `first` has text wrap options, or a group of a path for
-    /// each member of that outline when it has several ([`vectorcraft_doc::text::wrap_members`]), so
-    /// where two members overlap no hole is left for type; else, and without the options when that
-    /// outline is empty, `first`'s clipping outline, or the rectangle of its bounds when it has
-    /// none. Nothing is written without such a path, or without room for the path or the whole group
-    /// ([`Self::take_objects`]), or when the dictionary would be empty (an opacity mask left out with
-    /// nothing else in it).
-    fn object_carrier(&mut self, first: &Node) {
+    /// each member of that outline when it has several
+    /// ([`vectorcraft_doc::text::clipping_wrap_members`]), so where two members overlap no hole is
+    /// left for type; else, and without the options when that outline is empty, `first`'s clipping
+    /// outline, or the rectangle of its bounds when it has none. Nothing is written without such a
+    /// path, or without room for the path or the whole group ([`Self::take_objects`]), or when the
+    /// dictionary would be empty (an opacity mask left out with nothing else in it).
+    fn object_carrier(&mut self, first: &Arc<Node>) {
         let points = |p: &PathData| p.subpaths.iter().any(|sp| !sp.anchors.is_empty());
         let wrap = first.extras().wrap.filter(|_| self.drawn == 0 && !self.in_look);
-        let mut members = wrap.map(|_| vectorcraft_doc::text::wrap_members(first)).unwrap_or_default();
+        let mut members = wrap.map(|_| vectorcraft_doc::text::clipping_wrap_members(first)).unwrap_or_default();
         members.retain(points);
         let wrapped = !members.is_empty();
         let named = first.name.as_deref().is_some_and(|s| !s.is_empty());
-        let bound = !self.bound_variables(first, false, false).is_empty();
+        let bound = !self.bound_variables(first, false, false, false).is_empty();
         if !wrapped && !named && !bound && first.extras().mask.is_none() {
             return;
         }
@@ -1579,26 +1860,37 @@ impl<'a> Writer<'a> {
     // ---------- paths ----------
 
     /// A path's fills and strokes, with the path's transparency `xy`: one object with one fill and
-    /// a plain stroke over it where it can be, else a group of an object for each (in paint order).
+    /// a plain stroke over it where it can be, else [`Self::paint_items`].
     fn shape(&mut self, n: &Node, path: &PathData, rule: FillRule, xy: Xy) {
         if path.is_empty() {
             return;
         }
         let items = self.items(n, &path.to_bezpath());
-        if items.iter().any(|i| i.opacity() < 1.0 || i.blend() != BlendMode::Normal) {
-            self.warn(ITEM_TRANSPARENCY);
+        match self.plain_paint(&items, xy) {
+            Some((fill, stroke, xy)) => self.path_object(path, rule, fill, stroke, xy),
+            None => self.paint_items(path, rule, &items.iter().collect::<Vec<_>>(), xy),
         }
-        match (self.plain_paint(&items), items.as_slice()) {
-            (Some((fill, stroke)), _) => self.path_object(path, rule, fill, stroke, xy),
-            (None, [one]) => self.item(path, rule, one, xy),
-            (None, items) => {
-                if self.open_group("u") {
-                    for i in items {
-                        self.item(path, rule, i, Xy::PLAIN);
-                    }
-                    self.end_group("U", xy);
-                }
+    }
+
+    /// The fills and strokes `items` of a path of transparency `xy`, each with its own opacity and
+    /// blending mode: a single one as one object where one transparency holds both, else a group of
+    /// an object for each (in paint order), of transparency `xy`. In a group of translucent ones none
+    /// knocks out those below it, also inside a knockout group: they are one object's paint.
+    fn paint_items(&mut self, path: &PathData, rule: FillRule, items: &[&AppearanceItem], mut xy: Xy) {
+        match items {
+            [] => return,
+            [one] if !translucent(one) => return self.item(path, rule, one, xy),
+            [one] if xy.draws_plain() => return self.item(path, rule, one, Xy::of_item(one)),
+            _ => {}
+        }
+        if items.len() > 1 && items.iter().any(|i| translucent(i)) {
+            xy.knockout = Knockout::Off;
+        }
+        if self.open_group("u") {
+            for i in items {
+                self.item(path, rule, i, Xy::of_item(i));
             }
+            self.end_group("U", xy);
         }
     }
 
@@ -1616,11 +1908,22 @@ impl<'a> Writer<'a> {
                     self.warn(STROKES);
                 }
                 self.wrote_fixed = true;
+                self.rebound();
                 if self.brush_art(path, s, xy) {
                     return;
                 }
                 let outline = stroke::outline_region(path, rule, s);
-                let fill = FillLayer { overprint: s.overprint, ..FillLayer::new(s.paint.clone()) };
+                if self.stroke_gradient_art(path, rule, s, &outline, xy) {
+                    return;
+                }
+                let paint = match s.path_gradient() {
+                    Some(g) => {
+                        self.warn(paints::GRADIENTS);
+                        Paint::solid(ai_ops::average(&g.gradient))
+                    }
+                    None => s.paint.clone(),
+                };
+                let fill = FillLayer { overprint: s.overprint, ..FillLayer::new(paint) };
                 self.fill_object(&outline, FillRule::NonZero, &fill, xy);
             }
         }
@@ -1656,12 +1959,14 @@ impl<'a> Writer<'a> {
     }
 
     /// A fill as an object of its own, of transparency `xy`: a color, a placed gradient or a
-    /// pattern the data can define as the path's fill, another pattern as its tiles cut to the path.
+    /// pattern the data can define as the path's fill, another pattern as its tiles cut to the path,
+    /// a freeform gradient as a gradient mesh clipped to it ([`Self::freeform_art`]).
     fn fill_object(&mut self, path: &PathData, rule: FillRule, f: &FillLayer, xy: Xy) {
         if !matches!(f.paint, Paint::None) && self.direct(&f.paint) {
             return self.path_object(path, rule, Some(f), None, xy);
         }
         match &f.paint {
+            Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform && self.freeform_art(path, rule, g, xy) => {}
             // A gradient not placed yet: placed on the path, or its average color.
             Paint::Solid { .. } | Paint::Gradient(_) => {
                 let flat = self.placed(&f.paint, path.to_bezpath().bounding_box());
@@ -1688,6 +1993,7 @@ impl<'a> Writer<'a> {
                     return;
                 }
                 self.wrote_pattern = true;
+                self.rebound();
                 let outer = self.clip.clone();
                 let mut region = self.cut(path, rule);
                 region.transform(inverse);
@@ -1712,9 +2018,11 @@ impl<'a> Writer<'a> {
                 self.nest += 1;
                 self.drawn += 1;
                 let pattern_mask_art = std::mem::replace(&mut self.pattern_mask_art, true);
+                let flat = std::mem::replace(&mut self.flat_gradients, true);
                 for t in &tiles {
                     self.node(t);
                 }
+                self.flat_gradients = flat;
                 self.pattern_mask_art = pattern_mask_art;
                 self.drawn -= 1;
                 if let Some((locked, hidden)) = state {
@@ -1811,24 +2119,53 @@ impl<'a> Writer<'a> {
 
     // ---------- type ----------
 
+    /// The thread that text frame `id` is in (its frames in order), if it is in one.
+    fn thread_of(&mut self, id: NodeId) -> Option<&'a Vec<NodeId>> {
+        let threads = &self.doc.text_threads;
+        let frames = self.threaded_frames.get_or_insert_with(|| {
+            let mut frames = HashMap::new();
+            for (i, thread) in threads.iter().enumerate() {
+                for id in thread {
+                    frames.entry(*id).or_insert(i);
+                }
+            }
+            frames
+        });
+        threads.get(*frames.get(&id)?)
+    }
+
+    /// Reports the attributes the stories lose to make room for one another
+    /// ([`texts::TextDoc::options_dropped`]), once all the type is written.
+    pub(super) fn lost_type_options(&mut self) {
+        if self.texts.options_dropped() {
+            self.warn(texts::TYPE_ATTRIBUTES);
+        }
+    }
+
     /// Type `n`: a text object stub naming its story in the text document ([`texts`]) when the
-    /// text document can hold it, on the layers or in an envelope's contents, outside opacity
-    /// masks, pattern tiles, envelopes in symbols' art and art cut to a clipping object; else its outlines
-    /// ([`Self::outlined_text`]). A frame of threaded area type names the story of its thread,
-    /// which its first frame holds.
+    /// text document can hold it, on the layers, in an envelope's contents or in a live blend's key
+    /// objects, outside opacity masks, pattern tiles, envelopes in symbols' art and art cut to a
+    /// clipping object; else its outlines ([`Self::outlined_text`]). A frame of threaded area type
+    /// names the story of its thread, which its first frame holds. In a drawn look, type is its
+    /// outlines: the type itself follows the look ([`Self::styled_object`]).
     fn text(&mut self, n: &Node, xy: Xy) {
         let NodeKind::Text(t) = &n.kind else { return };
-        // Dynamic Text is written as the sizes its layout draws the type at.
+        if self.in_look {
+            return self.outlined_text(n, xy);
+        }
+        // Dynamic Text is written as the sizes its layout draws the type at, and area type's as its
+        // word spacing too (the text document's `block_spaced`).
         let fitted = t.dynamic_text.then(|| vectorcraft_text::drawn(t));
         let t = fitted.as_deref().unwrap_or(&**t);
         let doc = self.doc;
         // A symbol definition is read as self-contained, single-frame stories.
-        let thread = (!self.in_symbol).then(|| doc.text_threads.iter().find(|th| th.contains(&n.id))).flatten();
+        let thread = if self.in_symbol { None } else { self.thread_of(n.id) };
         let contents = self.contents_level.filter(|contents| contents.level == (self.hidden, self.nest));
         // Type that can't be a stub is written as its outlines, which count their own objects. The
         // reader doesn't open a symbol whose art holds an envelope of type: such type is written as
         // its outlines, which writes the envelope as its art.
-        if (self.hidden > 0 && contents.is_none())
+        let blend_key = self.blend_level == Some((self.hidden, self.nest));
+        if (self.hidden > 0 && contents.is_none() && !blend_key)
             || self.clip.is_some()
             || (self.in_symbol && (!self.symbols_live || contents.is_some()))
             || (thread.is_none() && !texts::holds(n, t, self.wraps_held.contains(&n.id)))
@@ -1843,24 +2180,35 @@ impl<'a> Writer<'a> {
         if !self.take_objects(stub) {
             return;
         }
-        // The art styles that hold the swatch links of its colors, its thread's too.
-        let members: Vec<&vectorcraft_doc::TextObject> = match thread {
-            Some(thread) => thread
-                .iter()
-                .filter_map(|id| match &doc.node(*id)?.kind {
-                    NodeKind::Text(t) => Some(t.as_ref()),
-                    _ => None,
-                })
-                .collect(),
-            None => vec![t],
-        };
-        self.link_type_colors(&members);
-        let placed = if let Some(thread) = thread {
+        // The art styles that hold the swatch links of its colors and its patterns, those of a whole
+        // thread with the first of its frames written. Type with a pattern that no style holds is
+        // written as its outlines.
+        let held = thread.and_then(|thread| self.texts.thread_held(thread)).unwrap_or_else(|| {
+            let members: Vec<&vectorcraft_doc::TextObject> = match thread {
+                Some(thread) => thread
+                    .iter()
+                    .filter_map(|id| match &doc.node(*id)?.kind {
+                        NodeKind::Text(t) => Some(t.as_ref()),
+                        _ => None,
+                    })
+                    .collect(),
+                None => vec![t],
+            };
+            self.link_type_paints(&members);
+            let held = self.texts.patterns_held(&members);
+            if let Some(thread) = thread {
+                self.texts.set_thread_held(thread, held);
+            }
+            held
+        });
+        let placed = if !held {
+            None
+        } else if let Some(thread) = thread {
             // A thread is checked for what it loses, in every frame, when its story is written.
             let placed = self.texts.thread(doc, thread, n.id, self.canvas, &|id| !cut_to_clipping_object(doc, id), &self.wraps_held);
             placed.map(|p| (p, self.texts.take_lost()))
         } else {
-            self.texts.add(t, self.canvas).map(|story| ((story, 0), self.texts.loses(t)))
+            self.texts.add(t, self.canvas).map(|story| ((story, 0), self.texts.take_lost() || self.texts.loses(t)))
         };
         let Some(((story, frame), lost)) = placed else {
             // The text document can't hold it: the outlines count their own objects.
@@ -1880,7 +2228,7 @@ impl<'a> Writer<'a> {
         // The stub takes the transparency set before it, as a path does. Its isolation and knockout
         // are read only from a state block after it, as a group's are.
         self.set_object_xy(xy.object());
-        texts::stub(&mut self.body, story, frame, t, self.to_art);
+        texts::stub(&mut self.body, story, frame, t, self.to_art, !self.v14);
         if xy.isolate || xy.knockout != Knockout::Neutral {
             self.state_block(xy);
         }
@@ -1896,10 +2244,13 @@ impl<'a> Writer<'a> {
         if !self.open_group("u") {
             return;
         }
-        self.warn(TYPE);
-        // The outlines keep the sizes Dynamic Text draws the type at, but not the setting.
-        if matches!(&n.kind, NodeKind::Text(t) if t.dynamic_text) {
-            self.warn(DYNAMIC_TEXT);
+        self.rebound();
+        if !self.in_look {
+            self.warn(TYPE);
+            // The outlines keep the sizes Dynamic Text draws the type at, but not the setting.
+            if matches!(&n.kind, NodeKind::Text(t) if t.dynamic_text) {
+                self.warn(DYNAMIC_TEXT);
+            }
         }
         let doc = self.doc;
         let resolved = match &n.kind {
@@ -1935,7 +2286,7 @@ impl<'a> Writer<'a> {
                 self.warn(LIVE);
                 let mut art_node = (*sym.art).clone();
                 // Strokes scale with the art, as on the canvas.
-                art_node.transform(t.xf * ig.xf * doc.symbol_natural_xf(&art.symbol), true);
+                doc.inline_placement(&art.symbol, t.xf * ig.xf).place(&mut art_node);
                 (art_node.visible, art_node.locked, art_node.name) = (true, false, None);
                 self.nest += 1;
                 self.drawn += 1;
@@ -2164,6 +2515,24 @@ fn gradient(p: Option<&Paint>) -> Option<&vectorcraft_color::GradientPaint> {
     }
 }
 
+/// Are `n`'s fills and strokes a group of objects in its drawn look, whatever their paint
+/// ([`Writer::paint_items`]): all of several but an opaque fill under an opaque stroke, and a single
+/// one with an opacity or a blending mode of its own on an object with transparency of its own?
+fn splits(n: &Node) -> bool {
+    match visible_items(n).as_slice() {
+        [] => false,
+        [one] => translucent(one) && !Xy::of(n).draws_plain(),
+        items @ [AppearanceItem::Fill(_), AppearanceItem::Stroke(_)] => items.iter().any(|i| translucent(i)),
+        _ => true,
+    }
+}
+
+/// Does `n`'s drawn look have its one shown fill or stroke on a path in a group ([`splits`])? The
+/// group, not the path, has `n`'s text wrap options.
+fn one_in_group(n: &Node) -> bool {
+    visible_items(n).len() == 1 && splits(n)
+}
+
 /// `n`'s fills and strokes that paint.
 fn visible_items(n: &Node) -> Vec<&AppearanceItem> {
     n.appearance
@@ -2201,7 +2570,8 @@ fn object_count(subpaths: usize) -> usize {
 /// `fill` and `stroke` ([`Writer::clipped`]). Its last subpath carries a gradient fill's or
 /// stroke's gradient, so the subpaths of a filled compound clipping path with a gradient paint
 /// differently, and the reader reads their fills apart from it: a compound path of a copy of each,
-/// which counts the copy and its points ([`object_count`] for the clipping path itself).
+/// which counts the copy and its points but no gradient stops ([`object_count`] for the clipping
+/// path itself).
 fn clip_object_count(subpaths: &[&SubPath], fill: Option<&FillLayer>, stroke: Option<&StrokeLayer>) -> usize {
     let own = object_count(subpaths.len());
     let apart = subpaths.len() > 1 && fill.is_some() && (gradient(fill.map(|f| &f.paint)).is_some() || gradient(stroke.map(|s| &s.paint)).is_some());
@@ -2276,6 +2646,12 @@ pub(super) fn hide(text: &str, out: &mut String) {
         }
         out.push('\n');
     }
+}
+
+/// The ICC profile the image `bytes` embeds, if any.
+fn icc_profile(bytes: &[u8]) -> Option<Vec<u8>> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    image::ImageDecoder::icc_profile(&mut reader.into_decoder().ok()?).ok().flatten()
 }
 
 /// The image `bytes` decoded, when its header gives at most `max` pixels; the decoder may allocate

@@ -92,10 +92,17 @@ pub(super) fn has_mesh(s: &Session) -> std::result::Result<(), String> {
 }
 
 /// Wrap `roots` (paint order) into a new node built by `make`, placed where the topmost root was.
-pub(super) fn wrap(d: &mut Document, sel: &mut Selection, roots: &[NodeId], make: impl FnOnce(NodeId, Vec<Arc<Node>>) -> Node) -> Result<NodeId> {
+pub(super) fn wrap(
+    d: &mut Document,
+    sel: &mut Selection,
+    roots: &[NodeId],
+    cmd: &str,
+    make: impl FnOnce(NodeId, Vec<Arc<Node>>) -> Node,
+) -> Result<NodeId> {
     if roots.is_empty() {
         return Err(EngineError::Other("nothing to wrap".into()));
     }
+    crate::cmd::intertwine::check_joining(d, roots, cmd)?;
     let id = d.alloc_id();
     d.wrap(roots, |nodes| make(id, nodes))?;
     sel.set([id]);
@@ -129,7 +136,7 @@ pub(in super::super) fn keep_own_look(n: &Node, g: &mut Node) {
 /// Fresh ids for any id-0 (generated) node in `n`'s subtree; keeps real ids.
 pub(in super::super) fn fix_ids(d: &mut Document, n: &mut Node) {
     if n.id == NodeId(0) {
-        n.id = d.alloc_id();
+        d.set_fresh_id(n);
     }
     n.remap_blend_child_ids(|n| {
         for c in n.children_mut().into_iter().flatten() {

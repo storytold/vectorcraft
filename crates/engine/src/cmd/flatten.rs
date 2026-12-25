@@ -6,7 +6,8 @@
 //! that overlap only others without it stay as they are (their type and strokes are outlined on
 //! request), as do groups without transparency. The others are
 //! cut into atomic regions: the faces of the planar arrangement of every fill, outlined stroke and
-//! clipping path in them ([`po::regions`]). Where the paints are solid, one exact color represents
+//! clipping path in them ([`po::regions`]) but those that lie wholly under an opaque fill
+//! ([`compose::Builder::leave_out_hidden`]). Where the paints are solid, one exact color represents
 //! the region: those paints composited as the renderer composites them ([`Composer`], blend modes by
 //! [`composite`]; a placed document's are those of the art it shows), with white under the finished art (or nothing with Preserve Alpha); in CMYK documents their inks
 //! composite, plane by plane ([`cmyk_planes`]), and the color is CMYK. Each constant region becomes a path
@@ -43,24 +44,30 @@ use vectorcraft_render::effects;
 
 use super::edit::roots_of;
 use super::menucmds::{MAX_PIXELS, isolated_doc, unique_key};
-use super::pathops::{leaves, node_path, separate, shape_node, try_outline_strokes_with_retry};
+use super::pathops::{leaves, node_path, separate, shape_node, stroke_brush, try_outline_strokes_with_retry};
 use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, targets, unique_name};
 
 mod analysis;
 mod apply;
 mod commands;
 mod compose;
+mod files;
 mod options;
 mod presets;
+mod reach;
 mod report;
 mod underlap;
 
-pub(crate) use analysis::{Clips, carry, clips_by, in_clipping_path, outline_text_in_place, see_through_images, separate_clipping_type};
+pub(crate) use analysis::{
+    Clips, LiveClipWork, carry, clips_by, in_clipping_path, instance_group_as_drawn, outline_text_in_place, see_through_images,
+    separate_clipping_type,
+};
 #[cfg(feature = "craft-objects")]
-pub(crate) use analysis::{instance_group, outlined_text};
+pub(crate) use analysis::{instance_group, outlined_text, outlined_text_with_graphics};
 pub(crate) use apply::{
-    OutputNotes, expand_transparent_tile_images, flatten_document_noting_in, flatten_document_noting_undecoded, flatten_expanded_noting_in,
-    has_transparent_tile_images, mask_drops_on, placed_art_shows_transparency, raster_scale, symbol_art_shows_transparency,
+    OutputNotes, brush_art_shows_transparency, expand_transparent_tile_images, flatten_document_noting_in, flatten_document_noting_undecoded,
+    flatten_expanded_noting_in, has_transparent_tile_images, mask_drops_on, placed_art_shows_transparency, raster_scale,
+    symbol_art_shows_transparency,
 };
 #[cfg(test)]
 pub(crate) use apply::{flatten_document, flatten_expanded};
@@ -74,7 +81,7 @@ pub(crate) fn scratch_constructions() -> usize {
 pub use commands::specs;
 #[cfg(test)]
 pub(crate) use compose::with_source_preparations;
-pub use options::FlattenOptions;
+pub use options::{FlattenOptions, OverWhite};
 pub use presets::{FlattenerPreset, PRESET_EXTS, PRESET_FORMAT};
 pub use report::{FlattenReport, Highlight, Overprints, report};
 

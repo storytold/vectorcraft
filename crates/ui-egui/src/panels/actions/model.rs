@@ -155,6 +155,7 @@ pub fn default_sets() -> ActionsFile {
             action("Outline Text", vec![("type.createOutlines", json!({}))]),
             action("Rotate 90° CW", vec![("object.rotate", json!({"angle": -90}))]),
             action("Reflect Horizontal", vec![("object.reflect", json!({"axis": "vertical", "basis": "box"}))]),
+            action("Delete Unused Panel Items", vec![("document.deleteUnused", json!({}))]),
         ],
         vec![],
     )
@@ -384,6 +385,9 @@ pub mod prefs {
         if !action.disabled.is_empty() {
             out.insert("excluded_steps".into(), json!(action.disabled));
         }
+        if !action.dialogs.is_empty() {
+            out.insert("dialog_steps".into(), json!(action.dialogs));
+        }
         if let Some(key) = function_key(action).and_then(|k| serde_json::to_value(k).ok()) {
             out.insert("key".into(), key);
         }
@@ -444,6 +448,8 @@ pub mod prefs {
         action.set = Some(set.to_string());
         action.disabled =
             value.get("excluded_steps").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).map(|n| n as usize).collect();
+        let dialogs = value.get("dialog_steps").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64);
+        action.dialogs = dialogs.filter_map(|n| usize::try_from(n).ok()).filter(|&n| n < action.steps.len()).collect();
         action.color = value.get("color").and_then(Value::as_str).map_or(ActionColor::None, ActionColor::from_name);
         set_function_key(&mut action, value.get("key").and_then(function_key_from));
         set_automatic_align_to(&mut action, value.get("automaticAlignTo").and_then(Value::as_bool).unwrap_or(false));
