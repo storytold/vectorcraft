@@ -54,7 +54,7 @@ fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
         };
         row.show(ui).events.committed().map(|_| (option.id, json!({})))
     };
-    Stack::new().gap(Gap::Stack).show(ui, |ui, _| {
+    Stack::new().gap(Gap::Section).show(ui, |ui, _| {
         FieldGroup::new(tl!("Grid")).show(ui, |ui, _| {
             caption(ui, tl!("Grid"));
             // The ranges of both numbers are the preferences' own (`prefscmds.rs`): a value outside them is an error.
