@@ -354,7 +354,7 @@ pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value) -> Result<Option<(D
     // The bounds leave template sublayers out of a layer's own fills, strokes and effects, so the
     // page, which carries no editing data, does too.
     let left_out = |l: &Node| !keeps && matches!(l.kind, NodeKind::Layer { printable: false, .. });
-    super::encode::art_page(cmd, &doc.without_template_sublayers(), p, false, left_out)
+    super::encode::art_page(cmd, "pdf", &doc.without_template_sublayers(), p, false, left_out)
 }
 
 /// The warning for a PDF/X file that leaves out the document's bleed
@@ -369,7 +369,8 @@ const EDGE_TOLERANCE: f64 = 0.5;
 /// one of `artboards` (`None`: all of them) on a side where `bleed` (`[top, bottom, left, right]`
 /// in points) is set, but end before that side's bleed edge. The objects are the members of the
 /// visible layers and sublayers, a group counted as one, measured as [`drawn_bounds`] measures them
-/// and cut to the clipping paths of the layers they are on. Template layers, layers with an opacity
+/// and cut to the clipping paths of the layers they are on. Template layers, also those in groups and
+/// symbol art ([`Document::measuring_without_template_layers`]), layers with an opacity
 /// mask and, unless `non_printing`, layers whose Print option is off are left out. A side whose
 /// bleed is [`EDGE_TOLERANCE`] or less counts as having none. Each object counts once.
 pub fn short_of_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non_printing: bool) -> usize {
@@ -385,8 +386,8 @@ fn check_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non
     if !check_short && !check_neighbours {
         return (0, false);
     }
-    // As the pages draw the art.
-    let doc = &*doc.without_template_sublayers();
+    // The pages draw no template layers, and nothing for the instances of symbols without other art.
+    let doc = &doc.measuring_without_template_layers();
     let trims: Vec<craft_geom::Rect> = match artboards {
         Some(picked) => picked.iter().filter_map(|&i| doc.artboards.get(i)).map(|a| a.rect).collect(),
         None => doc.artboards.iter().map(|a| a.rect).collect(),

@@ -3052,9 +3052,9 @@ digits	Malayalam	Malajalam
 	Auto-Rotate (turn the paper to each artboard)	Automaattinen kierto (käännä paperi kunkin piirtoalustan mukaan)
 	Automatic flatness	Automaattinen tasaisuus
 	Can't print these settings: see the Summary	Näillä asetuksilla ei voi tulostaa: katso Yhteenveto
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK-värit tulostetaan omilla arvoillaan; pois päältä ne kulkevat myös väriasetusten kautta.
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK-värit tulostetaan omilla arvoillaan; pois päältä ne kulkevat myös väriasetusten kautta.
 	Collate	Lajittele
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Yhdistelmävärit muunnetaan siihen; erottelut tehdään sen mukaan, kun se on CMYK-profiili.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Yhdistelmävärit muunnetaan siihen; erottelut tehdään sen mukaan, kun se on CMYK-profiili.
 	Convert All Spot Colors to Process	Muunna kaikki spottivärit prosessiväreiksi
 	Convert {name} to process	Muunna {name} prosessiväriksi
 	Keep {name} as spot	Säilytä {name} spottivärinä
@@ -3069,7 +3069,7 @@ digits	Malayalam	Malajalam
 	Flatness:	Tasaisuus:
 	Frequencies and angles are the output device's to apply.	Tulostuslaite määrittää taajuudet ja kulmat.
 	General › Placement › X	Yleiset › Sijoittelu › X
-	How colours outside the press's gamut are separated.	Miten painokoneen väriavaruuden ulkopuoliset värit erotellaan.
+	How colors outside the press's gamut are separated.	Miten painokoneen väriavaruuden ulkopuoliset värit erotellaan.
 	Ignore Artboards (all the art as one page)	Ohita piirtoalustat (koko kuvitus yhtenä sivuna)
 	Image:	Kuva:
 	Marks and Bleed	Merkit ja leikkuuvara

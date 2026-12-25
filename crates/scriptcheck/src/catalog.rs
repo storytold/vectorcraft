@@ -91,7 +91,12 @@ pub(crate) const DOM_ROOTS: [&str; 4] = ["app", "activeDocument", "documents", "
 // Document methods that write the file they are given, or files in the folder they are given:
 // https://ai-scripting.docsforadobe.dev/jsobjref/Document/ and
 // https://www.indesignjs.de/indesignapi/illustrator/Document.html (exportForScreens)
-pub(crate) const DOM_FILE_WRITES: &[&str] = &["exportFile", "exportVariables", "imageCapture", "saveAs", "exportForScreens"];
+pub(crate) const DOM_FILE_WRITES: &[&str] =
+    &["exportFile", "exportVariables", "imageCapture", "saveAs", "exportForScreens", "exportPerspectiveGridPreset"];
+// The document method that adds the perspective grid presets of a file to the saved ones, which are kept
+// with the preferences. A call of any object's method with this name counts:
+// https://web.archive.org/web/20160410101607/https://wwwimages.adobe.com/content/dam/Adobe/en/devnet/illustrator/sdk/CC2014/Illustrator%20Scripting%20Reference%20-%20JavaScript.pdf
+pub(crate) const DOM_PRESET_IMPORT: &str = "importPerspectiveGridPreset";
 // Application methods that read the file they are given: https://ai-scripting.docsforadobe.dev/jsobjref/Application/
 pub(crate) const DOM_FILE_READS: &[&str] = &["open"];
 
