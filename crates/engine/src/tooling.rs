@@ -77,6 +77,8 @@ pub const TEXT_EDIT_OUTSIDE_ONE_FRAME: &str =
 pub struct ViewInfo {
     pub zoom: f64,
     pub outline: bool,
+    /// View → Show Artboards: the canvas draws the artboard backgrounds.
+    pub show_artboards: bool,
     pub smart_guides: bool,
     /// View → Show Guides: the ruler guides show (and, unlocked, can be picked).
     pub guides: bool,
@@ -117,6 +119,7 @@ impl Default for ViewInfo {
         Self {
             zoom: 1.0,
             outline: false,
+            show_artboards: true,
             smart_guides: true,
             guides: true,
             hide_templates: false,
@@ -824,7 +827,11 @@ impl Session {
             zoom: view.zoom,
             isolation: st.isolation,
             paint: &self.paint,
+            new_art_basic: self.prefs.new_art_basic,
             outline: view.outline,
+            show_artboards: view.show_artboards,
+            show_transparency_grid: st.transparency_grid && st.doc.setup.background == vectorcraft_doc::Background::Transparent,
+            mask_view: st.shown_mask().is_some(),
             smart_guides,
             snap_size_reference: if allow_snapping && self.prefs.snap_to_size_reference && !view.pixel_preview {
                 st.snap_size_reference
@@ -871,7 +878,6 @@ impl Session {
             slices_locked: self.menu.slices_locked,
             auto_add_delete: !self.prefs.disable_auto_add_delete,
             select_new_art: self.prefs.select_newly_drawn_objects,
-            scissors_cut_width_profile: self.prefs.scissors_cut_width_profile,
             select_width_edited_paths: self.prefs.select_width_edited_paths,
             width_start_arrow: self.prefs.width_tool_start_arrow,
             selection_tolerance: self.prefs.selection_tolerance,
@@ -896,6 +902,8 @@ impl Session {
             snap_tolerance: self.prefs.snap_to_point_tolerance,
             handles_multiple: self.prefs.show_handles_multiple_anchors,
             cmd_drag_scales_handles: self.prefs.cmd_drag_scales_handles,
+            alt_drag_keeps_copy: self.prefs.alt_drag_keeps_copy,
+            copy_shown: st.interaction.as_ref().is_some_and(|it| it.copy_shown),
             corner_widget_max_angle: self.prefs.hide_corner_widget_above,
             move_locked_with_artboard: self.prefs.move_locked_with_artboard,
             pen_rubber_band: self.prefs.pen_rubber_band,
@@ -944,6 +952,7 @@ impl Session {
             precise_cursors: view.precise,
             global_edit: st.global_edit.as_ref().map_or(&[], |g| g.members.as_slice()),
             interaction_doc: st.interaction.as_ref().map(|it| &*it.doc),
+            interaction_base: st.interaction.as_ref().map(|it| (&*it.selection, it.revision)),
         };
         let tool = if lender {
             let Some(tool) = &mut self.lender else { return R::default() };
@@ -1035,6 +1044,8 @@ impl Session {
     /// the selection ([`Self::tool_moves_selection`]): only the last preview of the run is applied.
     /// The drag that opens the move or copy is recognized as soon as it is fed, so later drags
     /// in the batch hold their previews. The decision is made again after each event that is not a drag.
+    /// Applied or held, a preview of the batch is not on show until the batch ends, so a copy that Alt
+    /// asked for and let go of within it is not kept ([`ToolContext::copy_shown`]).
     /// Feeding stops after a sample that fails, that asks the frontend for more than a status
     /// message, or that leaves the tool computing an edit on another thread, so the frontend acts
     /// on it before the samples after it.
@@ -1046,6 +1057,7 @@ impl Session {
         let mut fed = 0;
         let mut holds = self.holds_previews || self.sampled_previews_held();
         let outer = std::mem::replace(&mut self.holds_previews, holds);
+        self.feeds_samples = true;
         for ev in evs {
             fed += 1;
             if ev.kind != PointerKind::Drag && !outer {
@@ -1082,6 +1094,11 @@ impl Session {
         }
         self.holds_previews = outer;
         let held = if outer { Ok(vec![]) } else { self.apply_sampled_preview() };
+        self.feeds_samples = false;
+        if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+            it.copy_shown |= it.preview_copied;
+        }
+        self.measure_queued_copy();
         let r = match (failed, held) {
             (Some(e), _) | (None, Err(e)) => Err(e),
             (None, Ok(more)) => {
@@ -2911,6 +2928,9 @@ impl Session {
                         && !nine_slice_guide_preview(&cmd, &p)
                     {
                         self.queue_tool_preview(cmd, p)?;
+                        if !self.feeds_samples {
+                            self.measure_queued_copy();
+                        }
                         continue;
                     }
                     if holds {
@@ -3029,6 +3049,20 @@ impl Session {
         Ok(ui)
     }
 
+    /// With Alt-Drag Keeps the Copy When Alt Is Released First on, whether a drag can show a copy decides
+    /// what its next move without Alt does ([`ToolContext::copy_shown`]). With Real-time Drawing off, a
+    /// queued copy is therefore measured here until one has shown: after each move, or once for a batch
+    /// of samples. The canvas reuses the measurement for its outlines.
+    fn measure_queued_copy(&mut self) {
+        if !self.prefs.alt_drag_keeps_copy {
+            return;
+        }
+        let queued = self.active().and_then(|st| st.interaction.as_ref()).filter(|it| it.preview_queued && !it.copy_shown);
+        if let Some((cmd, p)) = queued.and_then(|it| it.preview.clone()).filter(|(cmd, p)| crate::session::previews_copy(cmd, p)) {
+            self.deferred_feedback(&cmd, &p);
+        }
+    }
+
     /// Replaces the shown preview with a command to apply when the tool commits.
     fn queue_tool_preview(&mut self, cmd: String, p: Value) -> Result<()> {
         self.clear_deferred_overlay_cache();
@@ -3055,6 +3089,7 @@ impl Session {
             it.preview = Some((cmd, p));
             it.preview_warn_on_snap = false;
             it.preview_queued = true;
+            it.preview_copied = false;
             it.clear_preview_commands();
             it.repeater_last = None;
             crate::deselect_hidden(&menu, &st.doc, &mut st.selection);

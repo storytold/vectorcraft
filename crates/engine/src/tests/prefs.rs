@@ -4,7 +4,10 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
-use crate::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PREFS_FORMAT, import_for_build, list_for_build, set_for_build, validate};
+use crate::cmd::prefscmds::{
+    PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PREFS_FORMAT, ROWLESS_SAMPLES, import_for_build, list_for_build, list_row, set_for_build, spec,
+    unread_warning, validate,
+};
 use crate::*;
 
 #[test]
@@ -115,6 +118,7 @@ fn marquee_selection_preference_drives_the_selection_tool() {
 }
 
 #[test]
+// test-lint: allow census the test is that the spec table, the Prefs fields and the categories list each other, so it reads every entry
 fn every_spec_matches_a_prefs_field_and_back() {
     let all = Prefs::default().to_json();
     let obj = all.as_object().unwrap();
@@ -675,6 +679,57 @@ fn list_describes_every_pref() {
     let a = l.as_array().unwrap();
     assert_eq!(a.len(), PREF_SPECS.len());
     assert!(a.iter().any(|e| e["key"] == "renderThreads" && e["kind"] == "integer" && e["min"] == -1));
+}
+
+/// `prefs.list` names the control or gesture that stands in for a preference's row in the Preferences window and keeps
+/// the rest of the row; a preference with a row has no `control`.
+#[test]
+fn list_names_the_control_of_a_preference_without_a_row() {
+    let [at, always] = &ROWLESS_SAMPLES;
+    assert_eq!(
+        list_row(at, &json!(true)),
+        json!({
+            "key": "showToolTips", "category": "General", "section": "Options", "label": "Show Tool Tips",
+            "kind": "bool", "value": true, "control": "Layers panel menu",
+        })
+    );
+    let row = list_row(always, &json!(12.0));
+    assert_eq!(row["control"], json!("Shift+Click with the Pen tool"));
+    assert_eq!((&row["kind"], &row["max"], &row["measure"]), (&json!("number"), &json!(1296.0), &json!("general")));
+
+    let list = Session::new().execute("prefs.list", &json!({})).unwrap();
+    let row = list.as_array().unwrap().iter().find(|r| r["key"] == "keyboardIncrement").expect("listed");
+    assert_eq!(row.get("control"), None);
+}
+
+/// Only a preference that nothing reads warns that it has no effect: one with a row or another control does not.
+#[test]
+fn only_a_preference_replaced_by_a_gesture_warns_that_it_has_no_effect() {
+    let [at, always] = &ROWLESS_SAMPLES;
+    assert_eq!(unread_warning(always).unwrap(), "cornerRadius is stored but has no effect: Shift+Click with the Pen tool always works.");
+    assert_eq!(unread_warning(at), None);
+    assert_eq!(unread_warning(spec("cornerRadius").expect("listed")), None);
+}
+
+/// The Scissors tool's Shift+Alt cut replaced `scissorsCutWidthProfile`: `prefs.set` stores the value and warns,
+/// `prefs.import` stores it without a warning, and `prefs.list` names the gesture.
+#[test]
+fn the_replaced_scissors_preference_is_stored_and_warns_only_when_set() {
+    let mut s = Session::new();
+    let key = "scissorsCutWidthProfile";
+    let reply = set_for_build(&mut s, &json!({"values": {(key): true, "showToolTips": false}}), true, false).unwrap();
+    let warning = "scissorsCutWidthProfile is stored but has no effect: Shift+Alt+Click with the Scissors tool always works.";
+    assert_eq!(reply, json!({(key): true, "showToolTips": false, "warnings": [warning]}));
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(true));
+
+    let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {(key): false}});
+    let reply = import_for_build(&mut s, &json!({"data": file.to_string()}), true, false).unwrap();
+    assert_eq!(reply, json!({"imported": 1}));
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
+
+    let list = s.execute("prefs.list", &json!({})).unwrap();
+    let row = list.as_array().unwrap().iter().find(|r| r["key"] == key).expect("listed");
+    assert_eq!(row["control"], json!("Shift+Alt+Click with the Scissors tool"));
 }
 
 #[test]
@@ -3684,6 +3739,7 @@ fn a_straight_segment_dragged_by_direct_selection_lands_on_a_ruler_guide() {
         gesture(&mut s, v, &[(Down, x, 175.0), (Drag, (x + to) / 2.0, 175.0), (Drag, to, 175.0), (Up, to, 175.0)]);
         let mut xs: Vec<f64> = s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors.iter().map(|a| a.p.x).collect();
         xs.sort_by(f64::total_cmp);
+        assert_eq!(xs.len(), 4);
         assert!(
             xs[..2].iter().all(|x| (x - g).abs() < 1e-9),
             "whole: {whole}, the side's anchors are {:?} pt off the guide",
@@ -3787,6 +3843,19 @@ fn the_embedded_fonts_preference_reaches_the_import_options() {
     let own = s.prefs.with_pdf_font_choice(&json!({"embeddedFonts": true}));
     assert!(LoadOptions::from_params("x", &own).unwrap().embedded_fonts);
     assert!(LoadOptions::from_params("x", &json!({"embeddedFonts": "yes"})).is_err());
+}
+
+/// Type › Load fonts from the document's Fonts folder (`loadDocumentFonts`, off by default) reaches
+/// Open as the `loadDocumentFonts` choice, unless a call gives its own.
+#[test]
+fn the_document_fonts_preference_reaches_the_open_options() {
+    use crate::cmd::fileio::LoadOptions;
+    let mut s = Session::new();
+    let loads = |s: &Session, p: &Value| LoadOptions::from_params("x", &s.prefs.with_open_import_choices(p)).unwrap().load_document_fonts;
+    assert!(!loads(&s, &json!({})), "off by default");
+    s.execute("prefs.set", &json!({"key": "loadDocumentFonts", "value": true})).unwrap();
+    assert!(loads(&s, &json!({"page": 2})) && loads(&s, &Value::Null));
+    assert!(!loads(&s, &json!({"loadDocumentFonts": false})), "the call's own choice wins");
 }
 
 /// Pixel Snapping Options: `view.snapToPixel.options` reads and sets While Drawing, While Moving

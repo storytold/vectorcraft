@@ -195,6 +195,7 @@ fn backgrounds_are_opaque_or_transparent() {
     assert_eq!(transparent.get_pixel(0, 0)[3], 0);
     for (bg, want) in [([255, 255, 255], [255, 255, 255, 255]), ([0, 0, 0], [0, 0, 0, 255]), ([30, 120, 200], [30, 120, 200, 255])] {
         let img = export(&d, RasterFormat::Png, &RasterExportOptions { background: Some(bg), ..Default::default() });
+        assert_eq!(img.pixels().len(), 40 * 30);
         assert!(img.pixels().all(|p| p[3] == 255), "no alpha below 255 on {bg:?}");
         assert_eq!(img.get_pixel(0, 0).0, want);
     }
@@ -263,6 +264,40 @@ fn webp_embeds_the_srgb_profile_unless_told_not_to() {
         let off = RasterExportOptions { webp_embed_icc: false, ..o };
         let file = Renderer::new().export_region(&d, d.artboards[0].rect, RasterFormat::WebP, &off).unwrap();
         assert!(!webp_chunks(&file).contains(b"ICCP"), "lossless {lossless}");
+    }
+}
+
+/// JPEG, TIFF and WebP exports store the XMP packet in every color model and coding, the ones drawn
+/// as ink amounts included, and a WebP flags it in its `VP8X` header. Without one they hold none.
+#[test]
+fn raster_exports_store_the_xmp_packet() {
+    let d = circle_doc();
+    let packet = "<x>Zo\u{eb}</x>";
+    let cmyk = RasterExportOptions {
+        jpeg: jpeg::JpegOptions { color_model: jpeg::ColorModel::Cmyk, ..Default::default() },
+        tiff: tiff::TiffOptions { color_model: jpeg::ColorModel::Cmyk, ..Default::default() },
+        ..Default::default()
+    };
+    let rgb = RasterExportOptions::default();
+    let bare = RasterExportOptions { webp_embed_icc: false, ..Default::default() };
+    let lossy = RasterExportOptions { webp_lossless: false, ..Default::default() };
+    for (format, o) in [
+        (RasterFormat::Jpeg, &rgb),
+        (RasterFormat::Jpeg, &cmyk),
+        (RasterFormat::Tiff, &rgb),
+        (RasterFormat::Tiff, &cmyk),
+        (RasterFormat::WebP, &rgb),
+        (RasterFormat::WebP, &bare),
+        (RasterFormat::WebP, &lossy),
+    ] {
+        for xmp in [None, Some(packet.to_string())] {
+            let o = RasterExportOptions { xmp: xmp.clone(), ..o.clone() };
+            let file = Renderer::new().export_region(&d, d.artboards[0].rect, format, &o).unwrap();
+            assert_eq!(craft_image_codecs::decode(&file).unwrap().meta.xmp, xmp, "{format:?}");
+            if format == RasterFormat::WebP && xmp.is_some() {
+                assert_ne!(webp_chunk(&file, b"VP8X")[0] & 0x04, 0, "the VP8X XMP flag");
+            }
+        }
     }
 }
 
@@ -362,6 +397,7 @@ fn translucent_edges_over_opaque_art_stay_opaque() {
     }
     // The inside is half white over black.
     let img = export(&only_over, RasterFormat::Png, &RasterExportOptions { background: Some([0, 0, 0]), ..Default::default() });
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(img.get_pixel(50, 50).0[..3].iter().all(|c| (127..=128).contains(c)), "{:?}", img.get_pixel(50, 50));
 }
 
@@ -421,6 +457,7 @@ fn anti_alias_none_is_the_same_on_every_thread_count() {
     };
     let (st, mt) = (render(0), render(3));
     for img in [&st, &mt] {
+        assert_eq!(img.to_straight().as_chunks::<4>().0.len(), 80 * 80);
         assert!(img.to_straight().as_chunks::<4>().0.iter().all(|p| p[3] == 0 || p[3] == 255), "hard edges");
     }
     let worst = st.pixels.iter().zip(&mt.pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap();

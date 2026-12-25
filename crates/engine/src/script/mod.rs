@@ -56,6 +56,10 @@
 //! `Document.print` to a printer prepares its job in memory; the session holds the jobs of a run
 //! only after the run's changes are kept, for the frontend to send once the person approves them
 //! ([`printing`]).
+//!
+//! `app.saveWorkspace` and the other workspace methods change the run's copy of the frontend's
+//! workspaces; the session holds the changes of a run that is kept, for the frontend to make
+//! ([`workspaces`]).
 
 pub mod actions;
 pub mod console;
@@ -66,6 +70,7 @@ pub mod include;
 pub mod palettes;
 pub mod printing;
 pub mod scriptui;
+pub mod workspaces;
 
 pub use dialogs::{DialogAnswer, DialogKind, ScriptDialog};
 pub use palettes::{ScriptPalette, Waiting};
@@ -191,6 +196,9 @@ pub fn refused_to_scripts(id: &str) -> bool {
         "text.addFontFiles",
         "text.findFontFiles",
         "text.rescanFonts",
+        "text.useDocumentFonts",
+        "document.installFont",
+        "document.removeInstalledFont",
         "links.findFiles",
         "file.place.queue",
         "color.loadProfile",
@@ -1663,7 +1671,8 @@ pub(crate) type StyleLists =
 /// ([`note_style_lists`]): each open document's lists as the last step left them, the styles a step
 /// removed or renamed (a document's uid, whether it is a paragraph style, and the name), and the
 /// documents a step reverted. It also holds each open document as the last step left it, and the
-/// swatches, symbols, graphic styles and brushes a step removed or renamed.
+/// swatches, symbols, graphic styles and brushes a step removed or renamed, and the gradient
+/// swatches whose stops it changed.
 #[derive(Clone, Default)]
 pub(crate) struct StyleTrail {
     lists: Vec<StyleLists>,
@@ -1672,7 +1681,11 @@ pub(crate) struct StyleTrail {
     /// Whether the run holds resource objects, so that the steps note what they remove.
     watch_resources: bool,
     docs: Vec<(u64, Arc<crate::Document>)>,
-    pub(in crate::script) resources_gone: std::collections::HashSet<(u64, dom::ResourceKind, String)>,
+    /// Whether the step now running is a `swatch.merge`, an undo or a redo, which can end the link of
+    /// a gradient stop in another way than by removing the swatch it names. Taken by
+    /// [`note_resources`].
+    pub(crate) relinked: bool,
+    pub(in crate::script) resources_gone: std::collections::HashSet<(u64, dom::ResourceGone, String)>,
     /// The resource names the steps compared, charged to the run with the check that follows.
     pub(crate) resources_scanned: u64,
 }
@@ -1721,10 +1734,12 @@ pub(crate) fn note_style_lists(s: &mut Session) {
 }
 
 /// After a step of a batch a script runs, and after each command it runs: notes the swatches,
-/// symbols, styles and brushes the documents no longer have, when the run holds objects for them
-/// ([`dom::after_kept_command`]). A document the trail already compared is not compared again.
+/// symbols, styles and brushes the documents no longer have, and the gradient swatches whose stops
+/// changed, when the run holds objects for them ([`dom::after_kept_command`]). A document the trail
+/// already compared is not compared again.
 fn note_resources(s: &mut Session) {
     let trail = &mut s.script_style_trail;
+    let relinked = std::mem::take(&mut trail.relinked);
     if !trail.watch_resources {
         return;
     }
@@ -1735,10 +1750,10 @@ fn note_resources(s: &mut Session) {
             continue;
         };
         if !Arc::ptr_eq(&last.1, &st.doc) {
-            let (gone, scanned) = dom::resources_gone(&last.1, &st.doc);
+            let (gone, scanned) = dom::resources_gone(&last.1, &st.doc, relinked);
             trail.resources_scanned = trail.resources_scanned.saturating_add(scanned);
-            for (kind, name) in gone {
-                trail.resources_gone.insert((st.uid, kind, name));
+            for (what, name) in gone {
+                trail.resources_gone.insert((st.uid, what, name));
             }
             last.1 = st.doc.clone();
         }
@@ -2233,6 +2248,20 @@ impl Session {
         std::mem::take(&mut self.script_prints)
     }
 
+    /// The changes to the workspaces the kept runs made, in order, which the session no longer
+    /// holds: the frontend makes them ([`workspaces`]).
+    pub fn take_script_workspace_changes(&mut self) -> Vec<workspaces::WorkspaceChange> {
+        std::mem::take(&mut self.script_workspace_changes)
+    }
+
+    /// Adds to the last run's report (`workspaceError`) why the frontend left out changes the run
+    /// made to the workspaces.
+    pub fn report_script_workspace_error(&mut self, error: &str) {
+        if let Some(report) = self.script_report.as_mut().and_then(Value::as_object_mut) {
+            report.insert("workspaceError".into(), json!(error));
+        }
+    }
+
     /// The Script Console: the lines of this session's runs, oldest first.
     pub fn script_console(&self) -> &console::Console {
         &self.script_console
@@ -2632,6 +2661,7 @@ impl Session {
         // The printers the frontend listed are this run's alone, and a run may not print while
         // jobs an earlier run prepared still wait for the person.
         host.dom.start_printing(self.script_printers.take(), !self.script_prints.is_empty());
+        host.dom.workspaces.start(self.script_workspaces.take());
         *link.borrow_mut() = Some(host.clone());
         let args = match to_data(&Value::Object(request.args), &DataLimits::default(), 0, &mut (0, 0)) {
             Ok(args) => args,
@@ -3010,6 +3040,7 @@ impl Session {
             report["prints"] = json!(prints.len());
             self.script_prints = prints;
         }
+        self.script_workspace_changes.extend(host.dom.workspaces.take_changes());
         let rejections = rejections_report(host, &job.realm);
         if let (false, Some(o)) = (rejections.is_empty(), report.as_object_mut()) {
             o.insert("unhandledRejections".into(), Value::Array(rejections));
