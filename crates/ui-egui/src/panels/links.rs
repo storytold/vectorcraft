@@ -424,7 +424,7 @@ pub(crate) fn update_reply_status(reply: &Value) -> String {
 }
 
 /// The status bar's line `status` with the `warnings` of a command's reply after it.
-fn with_warnings(status: String, reply: &Value) -> String {
+pub(crate) fn with_warnings(status: String, reply: &Value) -> String {
     // Some warnings end with a period of their own.
     let warnings = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
     let warnings = warnings.map(|w| w.strip_suffix('.').unwrap_or(w)).collect::<Vec<_>>().join(". ");

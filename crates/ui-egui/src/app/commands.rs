@@ -28,7 +28,8 @@ fn pastes(id: &str, params: &Value) -> bool {
 /// lists its encoding's warnings, which a cut file written once the replace question is answered reports here, and Use
 /// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. Engine open,
 /// template, library graphic and Revert replies list import and color-policy warnings, and so do the replies of
-/// the commands that embed linked images and replace embedded ones. Link updates list image warnings, and paste
+/// the commands that embed linked images and replace embedded ones. Choosing or stepping to a data set and relinking
+/// list the image files whose embedded CMYK profile can't be used. Link updates list image warnings, and paste
 /// commands list those of the import that loaded the art, its images and its swatches. `prefs.import` warns when the
 /// build cannot show the imported Regular-Width Tab Titles setting. Direct saves include warnings from the save and
 /// any omitted draft.
@@ -37,6 +38,9 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
     if matches!(
         id,
         "cut.export"
+            | "dataset.next"
+            | "dataset.prev"
+            | "dataset.select"
             | "document.open"
             | "document.save"
             | "file.newFromTemplate"
@@ -44,6 +48,7 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
             | "file.revert"
             | "library.editGraphic"
             | "links.embed"
+            | "links.relink"
             | "links.replaceEmbedded"
             | "links.update"
             | "prefs.import"
@@ -117,8 +122,12 @@ fn command_status_warning_keeps_preview_and_listed_warnings() {
     let reply = serde_json::json!({"warning": "Preview warning", "warnings": ["Profile warning", "Font warning"]});
     for id in [
         "cut.export",
+        "dataset.next",
+        "dataset.prev",
+        "dataset.select",
         "file.newProfiles.applyDefaults",
         "links.embed",
+        "links.relink",
         "links.replaceEmbedded",
         "links.update",
         "edit.paste",

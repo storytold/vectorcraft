@@ -563,13 +563,14 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// Relink: each row's file, one `links.relink` each (copied into the document's folder with
-/// `copy`). The status line names the first file that fails to relink, and the other files still
-/// relink. From Linked File Not Found, the rows left without a file and the rows that failed to
-/// relink go back to it, then the modified files are offered for update.
+/// `copy`). The status line names the first file that fails to relink, or gives what the relinked
+/// files warn of when none fails, and the other files still relink. From Linked File Not Found, the
+/// rows left without a file and the rows that failed to relink go back to it, then the modified
+/// files are offered for update.
 fn relink(app: &mut VectorcraftApp, d: &Fields) -> Result<Value, String> {
     activate(app, d)?;
     let picks = rows(d, "picks");
-    let (mut relinked, mut failed, mut rest) = (vec![], vec![], vec![]);
+    let (mut relinked, mut warnings, mut failed, mut rest) = (vec![], vec![], vec![], vec![]);
     for (i, row) in rows(d, "missing").into_iter().enumerate() {
         let Some(path) = picks.get(i).and_then(Value::as_str) else {
             rest.push(row);
@@ -581,7 +582,10 @@ fn relink(app: &mut VectorcraftApp, d: &Fields) -> Result<Value, String> {
             params["copy"] = json!(true);
         }
         match app.run("links.relink", params) {
-            Ok(r) => relinked.extend(r["relinked"].as_array().cloned().unwrap_or_default()),
+            Ok(r) => {
+                relinked.extend(r["relinked"].as_array().cloned().unwrap_or_default());
+                warnings.extend(r["warnings"].as_array().cloned().unwrap_or_default());
+            }
             Err(e) => {
                 failed.push(json!({ "name": row["name"], "error": e }));
                 rest.push(row);
@@ -599,7 +603,10 @@ fn relink(app: &mut VectorcraftApp, d: &Fields) -> Result<Value, String> {
                 &[("name", name), ("reason", reason)],
             ));
         }
-        None if n > 0 => app.status(crate::panels::links::relinked_status(n)),
+        None if n > 0 => {
+            let status = crate::panels::links::relinked_status(n);
+            app.status(crate::panels::links::with_warnings(status, &json!({ "warnings": warnings })));
+        }
         None => {}
     }
     if flag(d, "back") {
