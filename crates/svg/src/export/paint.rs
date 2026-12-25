@@ -353,6 +353,9 @@ impl Writer<'_> {
         if self.pattern_nest > 4 {
             return None;
         }
+        if self.tiny() {
+            self.warn("SVG Tiny 1.2 has no patterns: viewers limited to it leave out pattern fills and strokes");
+        }
         let id = self.fresh_id("pattern");
         self.patterns.insert(key, id.clone());
         let (pw, ph) = def.period();
@@ -600,7 +603,7 @@ impl Writer<'_> {
         match side {
             None | Some(StrokeAlign::Center) => String::new(),
             Some(StrokeAlign::Inside) => {
-                let cid = self.fresh_id("clip-path");
+                let cid = self.clip_path_id();
                 let r = if rule == FillRule::EvenOdd { " clip-rule=\"evenodd\"" } else { "" };
                 self.def(1, &format!("<clipPath id=\"{cid}\">"));
                 self.def(2, &format!("<path d=\"{d}\"{r}/>"));
@@ -609,7 +612,7 @@ impl Writer<'_> {
             }
             Some(StrokeAlign::Outside) if self.tiny() => {
                 // No masks: clipped by everything around the shape instead.
-                let cid = self.fresh_id("clip-path");
+                let cid = self.clip_path_id();
                 let b = self.xf.transform_rect_bbox(reach).inflate(1.0, 1.0);
                 let (x0, y0, x1, y1) = (self.num(b.x0), self.num(b.y0), self.num(b.x1), self.num(b.y1));
                 self.def(1, &format!("<clipPath id=\"{cid}\">"));
@@ -736,7 +739,7 @@ impl Writer<'_> {
         };
         // Written as an image or as wedges: the gradient's colors reach the file in sRGB.
         self.note_gradient_paint(g);
-        let cid = self.fresh_id("clip-path");
+        let cid = self.clip_path_id();
         let r = if rule == FillRule::EvenOdd { " clip-rule=\"evenodd\"" } else { "" };
         self.def(1, &format!("<clipPath id=\"{cid}\">"));
         for d in clip {
@@ -903,6 +906,8 @@ impl Writer<'_> {
     /// like them.
     pub(super) fn filtered(&mut self, n: &Node) {
         let mut inner = n.clone();
+        // The Transform effects left keep the reference points they have with the raster effects.
+        vectorcraft_effects::pin_transforms(&mut inner);
         inner.appearance.effects.retain(|e| !vectorcraft_effects::is_raster(&e.id));
         // An SVG filter's user-space coordinates are the document's from the effect's origin: the
         // object is written in them, in a group that moves it where the rest of the art goes. A

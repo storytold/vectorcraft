@@ -223,7 +223,9 @@ const RESHAPING_EFFECTS: [&str; 12] = [
 /// Any other effect (a shadow, a glow, a raster effect, a color adjustment, a plug-in effect)
 /// paints colors of its own.
 pub fn reshapes_only(id: &str) -> bool {
-    ["warp.", "convertToShape.", "addon.path."].iter().any(|p| id.starts_with(p)) || RESHAPING_EFFECTS.contains(&id)
+    ["warp.", "convertToShape.", "addon.path."].iter().any(|p| id.starts_with(p))
+        || RESHAPING_EFFECTS.contains(&id)
+        || crate::open_fills::is_part_effect(id)
 }
 
 /// Whether `n` is an image with no pixels of its own and a colorize paint.
@@ -389,6 +391,45 @@ impl Document {
     /// The names of the spot swatches.
     pub fn spot_names(&self) -> Vec<String> {
         self.swatches_iter().filter(|s| s.spot).map(|s| s.name.clone()).collect()
+    }
+
+    /// Whether any fill, stroke, character or image color of the layers, and of the symbols and
+    /// patterns their art uses, is set to overprint, whether or not it is drawn. The art of placed
+    /// documents counts once it is read ([`Document::with_placed_art`]); that of brushes and
+    /// opacity masks isn't looked at.
+    pub fn has_overprint(&self) -> bool {
+        // Art, with what comes before the names it uses in this document: the art of a placed
+        // document has the names its own file gives them.
+        let mut waiting: Vec<(&Arc<Node>, String)> = self.layers.iter().map(|l| (l, String::new())).collect();
+        let (mut used, mut read) = (BTreeSet::new(), BTreeSet::new());
+        while let Some((art, prefix)) = waiting.pop() {
+            if overprints_anywhere(art, true, true) || art.has_overprint() {
+                return true;
+            }
+            art.walk(&mut |n| {
+                if let NodeKind::PlacedDocument(p) = &n.kind {
+                    let key = format!("{prefix}{}", p.key);
+                    waiting.extend(self.mounted_art(&key).filter(|_| read.insert(key.clone())));
+                }
+                let runs = match &n.kind {
+                    NodeKind::Text(t) => t.runs.as_slice(),
+                    _ => &[],
+                };
+                let inline = runs.iter().filter_map(|r| r.inline.as_ref()).map(|a| (false, a.symbol.as_str()));
+                let overrides = crate::swatches::override_paints(n).filter_map(crate::depth::pattern_used);
+                for (pattern, name) in crate::depth::uses(n).chain(inline).chain(overrides) {
+                    let name = format!("{prefix}{name}");
+                    if pattern {
+                        let def = self.pattern(&name).filter(|_| used.insert((pattern, name.clone())));
+                        waiting.extend(def.into_iter().flat_map(|p| &p.art).map(|a| (a, String::new())));
+                    } else {
+                        let def = self.symbol(&name).filter(|_| used.insert((pattern, name.clone())));
+                        waiting.extend(def.map(|s| (&s.art, String::new())));
+                    }
+                }
+            });
+        }
+        false
     }
 
     /// Files from before per-fill/stroke overprint listed the objects marked Overprint Black

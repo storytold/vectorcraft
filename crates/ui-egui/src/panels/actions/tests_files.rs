@@ -74,6 +74,24 @@ fn built_in_actions_play_and_edit_the_drawing() {
     }
 }
 
+/// The built-in Delete Unused Panel Items deletes the unused swatches, brushes, symbols and graphic
+/// styles in one undo step, and played again records none.
+#[test]
+fn the_built_in_delete_unused_is_one_undo_step() {
+    let mut app = new_app();
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.ui.actions = default_list();
+    let idx = default_sets().actions.iter().position(|a| a.name == "Delete Unused Panel Items").unwrap();
+    let has_orange = |app: &VectorcraftApp| app.session.doc().unwrap().doc.swatches_iter().any(|w| w.name == "Orange");
+    assert!(has_orange(&app));
+    let before = undo_steps(&app);
+    play(&mut app, 0, idx).unwrap();
+    assert!(!has_orange(&app));
+    assert_eq!(undo_steps(&app), before + 1);
+    play(&mut app, 0, idx).unwrap();
+    assert_eq!(undo_steps(&app), before + 1, "nothing unused is left");
+}
+
 /// The built-in Reflect Horizontal reflects a rotated object across its bounding box's own axis,
 /// as the Reflect dialog does, so the box keeps its angle; a saved step without a basis, recorded
 /// before Reflect followed the box, still reflects across the page's axis.
@@ -168,7 +186,7 @@ fn a_recording_after_a_restart_goes_into_the_set_current_before_it() {
     app.run(START_RECORDING, json!({})).unwrap();
     app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
     app.run(STOP_RECORDING, json!({})).unwrap();
-    assert_eq!(counts(&app), [6, 2, 1], "recorded into Other");
+    assert_eq!(counts(&app), [7, 2, 1], "recorded into Other");
 }
 
 /// A saved current set that is not a set name (an earlier version's index) leaves no set current,
@@ -190,7 +208,7 @@ fn a_saved_current_set_that_is_gone_falls_back_to_the_first_set() {
     assert_eq!(app.ui.action_set.as_deref(), Some("Default Actions"), "the set recorded into is current");
     app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
     app.run(STOP_RECORDING, json!({})).unwrap();
-    assert_eq!(counts(&app), [7, 2, 0], "recorded into Default Actions");
+    assert_eq!(counts(&app), [8, 2, 0], "recorded into Default Actions");
 }
 
 /// `ui.actionSet.replace` makes the file's set current and selected, clears the panel's selected
@@ -479,7 +497,7 @@ fn load_actions_refuses_a_file_that_is_not_an_action_set() {
         (json!(long.to_string()), "an action in the action set file has more than 10,000 steps"),
         (json!(" ".repeat(files::MAX_SET_FILE + 1)), "the action set file is larger than 8 MiB"),
         (
-            json!("{\"format\": \"vcactions\", \"version\": 11, \"name\": \"S\", \"actions\": []}"),
+            json!("{\"format\": \"vcactions\", \"version\": 12, \"name\": \"S\", \"actions\": []}"),
             "the action set file needs a later version of VectorCraft",
         ),
     ] {
@@ -1120,7 +1138,7 @@ fn a_saved_stop_survives_and_older_files_still_load() {
             json!({"format": "vcactions", "version": version, "name": "Old", "actions": [{"name": "A", "steps": [{"command": "object.move"}]}]});
         assert_eq!(files::read_set(&old.to_string(), "Test").unwrap().1[0].steps.len(), 1, "version {version}");
     }
-    let later = json!({"format": "vcactions", "version": 11, "name": "New", "actions": []});
+    let later = json!({"format": "vcactions", "version": 12, "name": "New", "actions": []});
     assert_eq!(files::read_set(&later.to_string(), "Test").unwrap_err(), "the action set file needs a later version of VectorCraft");
     for params in [json!({"message": 5}), json!({"allowContinue": "yes"}), json!(42)] {
         let stop = json!({"command": "action.stop", "params": params});

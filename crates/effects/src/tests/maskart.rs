@@ -230,7 +230,7 @@ fn copies_past_the_reach_of_a_document_are_not_charged() {
 
 /// An object at 0% opacity in a mask keeps its geometry effects and takes nothing from the budget,
 /// except where it still gives shape: in a knockout group, in a compound shape and in a group with a
-/// fill of its own.
+/// fill of its own. So do an object at 0% opacity in the mask of a member, and a disabled mask.
 #[test]
 fn members_that_draw_nothing_keep_their_effects_and_take_nothing() {
     let d = Document::new(100.0, 100.0);
@@ -243,7 +243,11 @@ fn members_that_draw_nothing_keep_their_effects_and_take_nothing() {
     shape.extras_mut().compound_shape = true;
     let mut filled = group(5, vec![clear.clone()]);
     filled.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0).into();
+    let mut disabled = masked(6, Node { opacity: 1.0, ..(*clear).clone() });
+    disabled.extras_mut().mask.as_mut().unwrap().disabled = true;
     let cases = [
+        ("a member of a member's mask", Arc::new(masked(6, group(7, vec![clear.clone()]))), Knockout::Neutral, true),
+        ("a member's disabled mask", Arc::new(disabled), Knockout::Neutral, true),
         ("a member", clear.clone(), Knockout::Neutral, true),
         ("a member of a group", Arc::new(group(5, vec![clear.clone()])), Knockout::Neutral, true),
         ("a member of a knockout group", clear.clone(), Knockout::On, false),
