@@ -9,7 +9,7 @@ description = "VectorCraft engine: sessions, history, selection, the command reg
 workspace = true
 
 [features]
-default = ["bundled-fonts", "heif", "craft-objects", "material-archives"]
+default = ["bundled-fonts", "heif", "avif", "craft-objects", "material-archives"]
 # The fonts vectorcraft-text bundles (see its `bundled-fonts`). Embedders that supply every font at
 # run time (`vectorcraft_text::FontDb::add_font`) build with `default-features = false`.
 bundled-fonts = ["vectorcraft-text/bundled-fonts"]
@@ -17,6 +17,10 @@ bundled-fonts = ["vectorcraft-text/bundled-fonts"]
 # feature still recognizes the files and refuses them with a message. The apps list it beside
 # `bundled-fonts`.
 heif = ["dep:heic-rs", "dep:rayon"]
+# AVIF images open and place, decoded by craft-image-codecs's `avif-decode` (craft-video's pure-Rust
+# AV1 decoder). The decoder is built for native targets only, so the web build refuses AVIF files as
+# a build without this feature does, with a message. The apps list it beside `heif`.
+avif = ["craft-image-codecs/avif-decode"]
 # Copy and paste with the other Craft apps through the craft-objects clipboard format
 # (`cmd::clipboard::objects`). Its bundles are zip files, and zip picks getrandom's wasm source, so
 # the feature belongs to the apps, not to a library build of the engine. vectorcraft-ui-egui turns it
@@ -97,6 +101,8 @@ chrono = { workspace = true }
 craft-xml = { workspace = true }
 # The compound file that holds a Word 97-2003 document placed as type (place/doc.rs).
 craft-cfb = { workspace = true }
+# The code pages of an RTF file's 8-bit text (place/rtf.rs).
+craft-rtf = { workspace = true }
 # The Text Import Options character sets other than Unicode and ANSI (place/text.rs). Already in
 # Cargo.lock (vectorcraft-eps), so this adds no new crate.
 encoding_rs = { workspace = true }
@@ -125,8 +131,9 @@ rustix = { workspace = true, features = ["std", "process", "fs"] }
 # (walkdir), so this adds no new crate.
 [target.'cfg(windows)'.dependencies]
 same-file = "1.0.6"
-# The volume and index of a file, to tell two names of one file (`fileio::same_file`), and how many
-# names a file has (`cmd::plugin_files`). Already in Cargo.lock (same-file), so this adds no new crate.
+# The volume and index of a file, to tell two names of one file (`fileio::same_file`) and to
+# recognize a file that a batch wrote (`file_access`), and how many names a file has
+# (`cmd::plugin_files`). Already in Cargo.lock (same-file), so this adds no new crate.
 winapi-util = "0.1.11"
 # Credential Manager, the system key store of grant_keys.rs on Windows (see keyring-core below).
 windows-native-keyring-store = "1.1"
@@ -188,9 +195,9 @@ vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 # The work `.ai` blends take to be checked and made live, and how many included EPS open checks
 # an open performs.
 vectorcraft-eps = { workspace = true, features = ["work-count"] }
-# How many times the symbol list is read to find symbols by name, and how many objects are
-# measured against locked artboards.
-vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count"] }
+# How many times the symbol list is read to find symbols by name, how many objects are measured
+# against locked artboards, and images read with little memory.
+vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count", "image-room"] }
 wat = { workspace = true }
 # Zstandard streams for the Illustrator editing data fuzz tests.
 ruzstd = { workspace = true }
