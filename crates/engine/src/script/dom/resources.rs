@@ -26,7 +26,8 @@
 //!   resource takes the name.
 //! - `swatches` lists the swatches in the Swatches panel's order: None, Registration, the other
 //!   ungrouped swatches, then each color group's. `spots` lists Registration and the spot colors in
-//!   the same order. `swatchGroups` lists the color groups only.
+//!   the same order, and `gradients` the gradient swatches (the `gradients` module).
+//!   `swatchGroups` lists the color groups only.
 //! - `swatches.add()` saves the current fill (a color, gradient or pattern) as a swatch, or black
 //!   when the fill is None; `spots.add()` saves the current fill, in the document's color space
 //!   unless it is Lab, or black when it is not a solid color, as a spot color. `getSelected()` throws
@@ -45,6 +46,10 @@
 //!   `ColorModel.REGISTRATION` for Registration, and takes only that value. `spotKind` reads
 //!   `SpotColorKind.SPOTCMYK` for a gray spot. `getInternalColor()` gives the components on the
 //!   scale of the color classes (0 to 255 for RGB, 0 to 100 for CMYK and gray, L*a*b* as is).
+//! - Assigning `Swatch.color` a `SpotColor` makes the swatch a tint swatch linked to that spot, also
+//!   at a `tint` of 100. A `GradientColor` gives the swatch a copy of its gradient, and any color
+//!   assigned to a swatch that holds a tint, a gradient or a pattern replaces it. A swatch that
+//!   stops being a spot or global color unlinks the art that used it, which keeps its color.
 //! - A `SpotColor` assigned to a path's `fillColor` or `strokeColor` links the paint to its `spot`,
 //!   a Spot of the path's document, at its `tint` (VectorCraft's own defaults: 100 from
 //!   `new SpotColor()`, 0 for a color object without a `tint`);
@@ -65,14 +70,14 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_color::swatch::{self, Swatch};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::Shared;
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref};
 
 use super::{
     Answer, CROSS_DOCUMENT, Described, Doc, Host, Item, Link, NOT_FOUND, arg, class, colors, command, command_value, current, data_size, doc_of,
-    doc_ref, editable, find_doc, float, given, handle_of, item_of, item_ref, later, named, num, on_doc, page_items, returns, text, this_doc, typed,
-    typename_of, whole, with_doc,
+    doc_ref, editable, find_doc, float, given, gradients, handle_of, item_of, item_ref, later, named, num, on_doc, page_items, returns, text,
+    this_doc, typed, typename_of, whole, with_doc,
 };
 use crate::{DocState, Document, NodeId, NodeKind};
 
@@ -95,6 +100,7 @@ fn max_slots() -> usize {
 pub(in crate::script) enum Kind {
     Swatch,
     Spot,
+    Gradient,
     Group,
     Symbol,
     Style,
@@ -106,6 +112,7 @@ impl Kind {
         match self {
             Kind::Swatch => "Swatch",
             Kind::Spot => "Spot",
+            Kind::Gradient => "Gradient",
             Kind::Group => "SwatchGroup",
             Kind::Symbol => "Symbol",
             Kind::Style => "GraphicStyle",
@@ -117,6 +124,7 @@ impl Kind {
         match self {
             Kind::Swatch => "Swatches",
             Kind::Spot => "Spots",
+            Kind::Gradient => "Gradients",
             Kind::Group => "SwatchGroups",
             Kind::Symbol => "Symbols",
             Kind::Style => "GraphicStyles",
@@ -124,10 +132,10 @@ impl Kind {
         }
     }
 
-    /// The kinds that name the same records: a spot is also a swatch.
+    /// The kinds that name the same records: a spot or a gradient is also a swatch.
     fn family(self) -> &'static [Kind] {
         match self {
-            Kind::Swatch | Kind::Spot => &[Kind::Swatch, Kind::Spot],
+            Kind::Swatch | Kind::Spot | Kind::Gradient => &[Kind::Swatch, Kind::Spot, Kind::Gradient],
             Kind::Group => &[Kind::Group],
             Kind::Symbol => &[Kind::Symbol],
             Kind::Style => &[Kind::Style],
@@ -135,12 +143,21 @@ impl Kind {
         }
     }
 
-    fn stale(self) -> HostError {
+    /// Whether the collection of this kind of swatch lists `w`.
+    fn lists(self, w: &Swatch) -> bool {
+        match self {
+            Kind::Spot => is_spot(w),
+            Kind::Gradient => matches!(w.paint, Paint::Gradient(_)),
+            _ => true,
+        }
+    }
+
+    pub(super) fn stale(self) -> HostError {
         HostError::Error(format!("Stale {}", self.class()))
     }
 }
 
-const KINDS: [Kind; 6] = [Kind::Swatch, Kind::Spot, Kind::Group, Kind::Symbol, Kind::Style, Kind::Brush];
+const KINDS: [Kind; 7] = [Kind::Swatch, Kind::Spot, Kind::Gradient, Kind::Group, Kind::Symbol, Kind::Style, Kind::Brush];
 
 /// The resources a run's objects name: each slot holds a document's uid, a kind and the
 /// resource's name, or `None` once it was removed.
@@ -157,6 +174,11 @@ pub(super) struct Table {
     /// The names a collection read by index last listed, so reading every member by index lists
     /// them once ([`coll_at`]).
     listed: Option<Listed>,
+    /// For the slot of each Gradient whose stops the run read, the id of each stop
+    /// ([`Table::stop_ids`]).
+    stops: HashMap<usize, Vec<u64>>,
+    /// The last stop id given out.
+    last_stop: u64,
 }
 
 /// The names of a collection: the document's uid, the kind, the document they were listed from
@@ -261,10 +283,46 @@ impl Table {
         }
     }
 
-    /// The resource `name` of `kind` is gone: for a spot, the spot objects alone, since a swatch
-    /// that stops being a spot is still a swatch; for any other kind its whole family.
+    /// The ids of the `count` stops of the Gradient of slot `slot`: new ones when it has none, as
+    /// after a change that [`stops_changed`] lists, so that objects for the stops it had are stale.
+    pub(super) fn stop_ids(&mut self, slot: usize, count: usize) -> Vec<u64> {
+        if let Some(ids) = self.stops.get(&slot)
+            && ids.len() == count
+        {
+            return ids.clone();
+        }
+        let ids: Vec<u64> = (0..count).map(|_| self.new_stop()).collect();
+        self.stops.insert(slot, ids.clone());
+        ids
+    }
+
+    /// Gives the stops of the Gradient of slot `slot` these ids.
+    pub(super) fn keep_stop_ids(&mut self, slot: usize, ids: Vec<u64>) {
+        self.stops.insert(slot, ids);
+    }
+
+    /// Applies what a command's step did to the resource `name` of the document `uid`.
+    fn apply(&mut self, uid: u64, what: Gone, name: &str) {
+        match what {
+            Gone::Resource(kind) => self.remove_kind(uid, kind, name),
+            Gone::Stops => {
+                if let Some(slot) = self.index.get(&uid).and_then(|held| held.get(&(Kind::Gradient, name.to_string()))) {
+                    self.stops.remove(slot);
+                }
+            }
+        }
+    }
+
+    /// An id for a new gradient stop.
+    pub(super) fn new_stop(&mut self) -> u64 {
+        self.last_stop += 1;
+        self.last_stop
+    }
+
+    /// The resource `name` of `kind` is gone: for a spot or gradient, its objects alone, since a
+    /// swatch that stops being one is still a swatch; for any other kind its whole family.
     fn remove_kind(&mut self, uid: u64, kind: Kind, name: &str) {
-        if kind != Kind::Spot {
+        if !matches!(kind, Kind::Spot | Kind::Gradient) {
             return self.remove(uid, kind, name);
         }
         let Some(held) = self.index.get_mut(&uid) else { return };
@@ -274,12 +332,76 @@ impl Table {
     }
 }
 
-/// The swatches, spots, color groups, symbols, graphic styles and brushes `old` has and `new` does
-/// not, each with its kind, and how many names were compared. Only the lists that changed are
-/// compared. A swatch that stops being a spot is listed as a spot alone.
-pub(in crate::script) fn gone(old: &Document, new: &Document) -> (Vec<(Kind, String)>, u64) {
+/// What a step of a command did that leaves objects stale ([`gone`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::script) enum Gone {
+    /// It removed or renamed a resource of this kind.
+    Resource(Kind),
+    /// It changed the stops of a gradient ([`stops_changed`]).
+    Stops,
+}
+
+/// The gradient swatches of `d`, each with its gradient.
+fn gradient_paints(d: &Document) -> impl Iterator<Item = (&str, &GradientPaint)> {
+    swatches_in_order(d).filter_map(|(w, _)| if let Paint::Gradient(g) = &w.paint { Some((w.name.as_str(), &**g)) } else { None })
+}
+
+/// The gradient swatches `old` and `new` both have whose stops the step from `old` to `new`
+/// changed, and how many stops and swatches were compared. The changes that follow the swatch a
+/// stop is linked to do not count: the color of a stop that keeps its link and inks, the new name
+/// in the link when the step renamed that swatch, which keeps its place in the panel's order, and
+/// the end of the link, the color kept, when the step deleted it or made it a swatch that art does
+/// not link to. With `relinked` the end of a link counts too: a merge into a swatch that art does
+/// not link to can leave the same stops as deleting the spot does.
+fn stops_changed(old: &Document, new: &Document, relinked: bool) -> (Vec<String>, u64) {
+    // The first swatch of a name is the one the name stands for.
+    let first = |d| {
+        let mut by_name: HashMap<&str, &GradientPaint> = HashMap::new();
+        gradient_paints(d).for_each(|(n, g)| _ = by_name.entry(n).or_insert(g));
+        by_name
+    };
+    let (was, now) = (first(old), first(new));
+    let mut work: usize = was.values().chain(now.values()).map(|g| g.gradient.stops.len()).sum();
+    let changed: Vec<_> = now.into_iter().filter_map(|(n, b)| was.get(n).filter(|a| **a != b).map(|a| (n, *a, b))).collect();
+    if changed.is_empty() {
+        return (Vec::new(), work as u64);
+    }
+    // Each swatch art can link to, with its place in the panel's order.
+    let linkable = |d| {
+        let places = swatches_in_order(d).enumerate().filter(|(_, (w, _))| w.global || w.spot);
+        places.map(|(i, (w, _))| (w.name.as_str(), i)).collect::<HashMap<&str, usize>>()
+    };
+    let (before, after) = (linkable(old), linkable(new));
+    work += before.len() + after.len();
+    let ended = |n: &str| before.contains_key(n) && !after.contains_key(n);
+    let renamed = |from: &str, to: &str| ended(from) && !before.contains_key(to) && before.get(from) == after.get(to);
+    let follows = |a: &GradientStop, b: &GradientStop| match (a.swatch.as_deref(), b.swatch.as_deref()) {
+        (Some(from), Some(to)) => (a.tint, a.plates) == (b.tint, b.plates) && (from == to || renamed(from, to)),
+        (Some(from), None) => !relinked && a.color == b.color && ended(from),
+        _ => false,
+    };
+    let same =
+        |a: &GradientStop, b: &GradientStop| a == b || ((a.offset, a.opacity, a.midpoint) == (b.offset, b.opacity, b.midpoint) && follows(a, b));
+    let mut out = Vec::new();
+    for (name, a, b) in changed {
+        let (a, b) = (gradients::listed_stops(a).0, gradients::listed_stops(b).0);
+        if a.len() != b.len() || !a.iter().zip(&b).all(|(a, b)| same(a, b)) {
+            out.push(name.to_string());
+        }
+    }
+    (out, work as u64)
+}
+
+/// The swatches, spots, gradients, color groups, symbols, graphic styles and brushes `old` has and
+/// `new` does not, each with its kind, the gradients whose stops changed ([`stops_changed`]), and
+/// how many names and stops were compared. Only the lists that changed are compared. A swatch that
+/// stops being a spot or a gradient is listed as that alone. `relinked` tells that the step was a
+/// `swatch.merge`, an undo or a redo.
+pub(in crate::script) fn gone(old: &Document, new: &Document, relinked: bool) -> (Vec<(Gone, String)>, u64) {
     let changed = |kind: Kind| match kind {
-        Kind::Swatch | Kind::Spot => !Shared::ptr_eq(&old.swatches, &new.swatches) || !Shared::ptr_eq(&old.swatch_groups, &new.swatch_groups),
+        Kind::Swatch | Kind::Spot | Kind::Gradient => {
+            !Shared::ptr_eq(&old.swatches, &new.swatches) || !Shared::ptr_eq(&old.swatch_groups, &new.swatch_groups)
+        }
         Kind::Group => !Shared::ptr_eq(&old.swatch_groups, &new.swatch_groups),
         Kind::Symbol => old.symbols.len() != new.symbols.len() || old.symbols.iter().zip(&new.symbols).any(|(a, b)| a.name != b.name),
         Kind::Style => !Shared::ptr_eq(&old.graphic_styles, &new.graphic_styles),
@@ -294,7 +416,12 @@ pub(in crate::script) fn gone(old: &Document, new: &Document) -> (Vec<(Kind, Str
         let now: HashSet<String> = names(new, kind).into_iter().collect();
         let was = names(old, kind);
         work += scanned(Some(new), kind, now.len()) + scanned(Some(old), kind, was.len());
-        out.extend(was.into_iter().filter(|n| !now.contains(n)).map(|n| (kind, n)));
+        out.extend(was.into_iter().filter(|n| !now.contains(n)).map(|n| (Gone::Resource(kind), n)));
+    }
+    if changed(Kind::Gradient) {
+        let (stops, compared) = stops_changed(old, new, relinked);
+        work += compared;
+        out.extend(stops.into_iter().map(|n| (Gone::Stops, n)));
     }
     (out, work)
 }
@@ -313,8 +440,8 @@ pub(super) fn forget_removed(h: &Host) -> std::result::Result<(), HostError> {
     let work = {
         let s = h.session.borrow();
         let mut table = h.dom.resources.borrow_mut();
-        for (uid, kind, name) in &gone {
-            table.remove_kind(*uid, *kind, name);
+        for (uid, what, name) in &gone {
+            table.apply(*uid, *what, name);
         }
         table.forget(s.documents()) + gone.len() as u64 + scanned
     };
@@ -324,17 +451,18 @@ pub(super) fn forget_removed(h: &Host) -> std::result::Result<(), HostError> {
     Ok(())
 }
 
-/// The objects whose resource a kept command removed or renamed go stale: an `app.undo()` that
-/// removes a swatch, for one, so that a later swatch given its name is not theirs. The object model
-/// applies these before it looks up an object and before each change it makes as one step.
+/// The objects whose resource a kept command removed or renamed go stale, and the objects for the
+/// stops of a gradient whose stops it changed: after an `app.undo()` that removes a swatch, for
+/// one, a later swatch given its name is not theirs. The object model applies these before it looks
+/// up an object and before each change it makes as one step.
 pub(super) fn settle_removed(h: &Host) {
     let gone = std::mem::take(&mut h.dom.resources_gone.borrow_mut().0);
     if gone.is_empty() {
         return;
     }
     let mut table = h.dom.resources.borrow_mut();
-    for (uid, kind, name) in &gone {
-        table.remove_kind(*uid, *kind, name);
+    for (uid, what, name) in &gone {
+        table.apply(*uid, *what, name);
     }
 }
 
@@ -416,8 +544,9 @@ fn is_spot(w: &Swatch) -> bool {
 /// The names of the resources of `kind` in `d`, in their panel's order.
 fn names(d: &Document, kind: Kind) -> Vec<String> {
     match kind {
-        Kind::Swatch => all_swatches(d).into_iter().map(|(w, _)| w.name.clone()).collect(),
-        Kind::Spot => all_swatches(d).into_iter().filter(|(w, _)| is_spot(w)).map(|(w, _)| w.name.clone()).collect(),
+        Kind::Swatch | Kind::Spot | Kind::Gradient => {
+            all_swatches(d).into_iter().filter(|(w, _)| kind.lists(w)).map(|(w, _)| w.name.clone()).collect()
+        }
         Kind::Group => d.swatch_groups.iter().map(|g| g.name.clone()).collect(),
         Kind::Symbol => d.symbols.iter().map(|s| s.name.clone()).collect(),
         Kind::Style => d.graphic_styles.iter().map(|g| g.name.clone()).collect(),
@@ -428,8 +557,7 @@ fn names(d: &Document, kind: Kind) -> Vec<String> {
 /// Whether `d` has the resource `name` of `kind`.
 fn exists(d: &Document, kind: Kind, name: &str) -> bool {
     match kind {
-        Kind::Swatch => find_swatch(d, name).is_some(),
-        Kind::Spot => find_swatch(d, name).is_some_and(|(w, _)| is_spot(w)),
+        Kind::Swatch | Kind::Spot | Kind::Gradient => find_swatch(d, name).is_some_and(|(w, _)| kind.lists(w)),
         Kind::Group => d.swatch_groups.iter().any(|g| g.name == name),
         Kind::Symbol => d.symbols.iter().any(|s| s.name == name),
         Kind::Style => d.graphic_style(name).is_some(),
@@ -444,32 +572,38 @@ fn resource_ref(h: &Host, uid: u64, kind: Kind, name: &str) -> Answer {
     Ok(host_ref(kind.class(), &[float(h.run), float(uid), float(slot as u64)]))
 }
 
-/// A resource an object names: its document and its name now.
-struct Res {
-    doc: Doc,
-    name: String,
+/// A resource an object names: its document, its name now and its slot in the [`Table`].
+pub(super) struct Res {
+    pub(super) doc: Doc,
+    pub(super) name: String,
+    pub(super) slot: usize,
 }
 
 /// The resource `d` names, which must be an object of `kind` that is not stale.
 fn resource_of(h: &Host, d: &Data, kind: Kind) -> std::result::Result<Res, HostError> {
     let Some(handle) = handle_of(d, kind.class()) else { return Err(HostError::Type(format!("this is not a {}", kind.class()))) };
-    let [run, uid, slot] = handle.as_slice() else { return Err(HostError::Type(format!("this is not a {}", kind.class()))) };
-    let doc = find_doc(h, *run, *uid).ok_or_else(|| kind.stale())?;
+    let &[run, uid, slot] = handle.as_slice() else { return Err(HostError::Type(format!("this is not a {}", kind.class()))) };
+    resource_at(h, kind, [run, uid, slot])
+}
+
+/// The resource of `kind` that the handle of its object names, unless it is stale.
+pub(super) fn resource_at(h: &Host, kind: Kind, [run, uid, slot]: [f64; 3]) -> std::result::Result<Res, HostError> {
+    let doc = find_doc(h, run, uid).ok_or_else(|| kind.stale())?;
     settle(h, doc.uid);
-    let slot = whole(*slot).and_then(|s| usize::try_from(s).ok()).ok_or_else(|| kind.stale())?;
+    let slot = whole(slot).and_then(|s| usize::try_from(s).ok()).ok_or_else(|| kind.stale())?;
     let name = h.dom.resources.borrow().name(slot, doc.uid, kind).map(str::to_string).ok_or_else(|| kind.stale())?;
     if !with_doc(h, doc, |_, st| exists(&st.doc, kind, &name)) {
         return Err(kind.stale());
     }
-    Ok(Res { doc, name })
+    Ok(Res { doc, name, slot })
 }
 
-fn this_res(h: &Host, a: &[Data], kind: Kind) -> std::result::Result<Res, HostError> {
+pub(super) fn this_res(h: &Host, a: &[Data], kind: Kind) -> std::result::Result<Res, HostError> {
     resource_of(h, arg(a, 0), kind)
 }
 
 /// Runs `id` with `params` on the document `doc`, its selection kept.
-fn run_on(h: &Host, doc: Doc, id: &str, params: &Value) -> Answer {
+pub(super) fn run_on(h: &Host, doc: Doc, id: &str, params: &Value) -> Answer {
     on_doc(h, doc.uid, true, |h| command(h, id, params))
 }
 
@@ -513,10 +647,10 @@ fn coll_names(h: &Host, a: &[Data], kind: Kind) -> std::result::Result<(Doc, Vec
 }
 
 /// How many records listing the `found` names of `kind` in `d` looked at: every swatch for the
-/// spots, which are picked out of the swatches, and the names themselves otherwise.
+/// spots and gradients, which are picked out of the swatches, and the names themselves otherwise.
 fn scanned(d: Option<&Document>, kind: Kind, found: usize) -> u64 {
     let n = match (kind, d) {
-        (Kind::Spot, Some(d)) => swatches_in_order(d).count().max(found),
+        (Kind::Spot | Kind::Gradient, Some(d)) => swatches_in_order(d).count().max(found),
         _ => found,
     };
     n as u64
@@ -583,12 +717,16 @@ fn coll_index(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     }
 }
 
+/// `collection[key]`: a position, or a name as `getByName` reads it.
+fn coll_key(h: &Host, kind: Kind, a: &[Data]) -> Answer {
+    super::at_key(a, |a| coll_at(h, kind, a), |a| coll_by_name(h, kind, a))
+}
+
 /// The names `removeAll()` deletes from the collection of `kind`.
 fn removable(d: &Document, kind: Kind) -> Vec<String> {
     match kind {
-        Kind::Swatch | Kind::Spot => {
-            let only_spots = kind == Kind::Spot;
-            all_swatches(d).into_iter().filter(|(w, _)| !w.is_reserved() && (!only_spots || w.spot)).map(|(w, _)| w.name.clone()).collect()
+        Kind::Swatch | Kind::Spot | Kind::Gradient => {
+            all_swatches(d).into_iter().filter(|(w, _)| !w.is_reserved() && kind.lists(w)).map(|(w, _)| w.name.clone()).collect()
         }
         Kind::Style => d.graphic_styles.iter().filter(|g| g.name != crate::doc::DEFAULT_GRAPHIC_STYLE).map(|g| g.name.clone()).collect(),
         _ => names(d, kind),
@@ -604,10 +742,10 @@ fn coll_remove_all(h: &Host, kind: Kind, a: &[Data]) -> Answer {
             Kind::Group => st.doc.swatch_groups.iter().flat_map(|g| g.swatches.iter().map(|w| w.name.clone())).collect(),
             _ => Vec::new(),
         };
-        // Picking out the names looks at every swatch for the swatches and spots, and at every
-        // style for the graphic styles.
+        // Picking out the names looks at every swatch for the swatches, spots and gradients, and at
+        // every style for the graphic styles.
         let visited = match kind {
-            Kind::Swatch | Kind::Spot => swatches_in_order(&st.doc).count(),
+            Kind::Swatch | Kind::Spot | Kind::Gradient => swatches_in_order(&st.doc).count(),
             Kind::Style => st.doc.graphic_styles.len(),
             _ => list.len(),
         };
@@ -619,7 +757,7 @@ fn coll_remove_all(h: &Host, kind: Kind, a: &[Data]) -> Answer {
         return Ok(Data::Undefined);
     }
     let (id, params) = match kind {
-        Kind::Swatch | Kind::Spot | Kind::Group => ("swatch.delete", json!({"names": list, "unlink": true})),
+        Kind::Swatch | Kind::Spot | Kind::Gradient | Kind::Group => ("swatch.delete", json!({"names": list, "unlink": true})),
         Kind::Symbol => ("symbol.delete", json!({"names": list})),
         Kind::Style => ("graphicStyle.delete", json!({"names": list})),
         Kind::Brush => return Err(HostError::Error("Brushes.removeAll is not available".into())),
@@ -653,13 +791,19 @@ fn swatches_add(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     create(h, doc, Kind::Swatch, "swatch.new", &params)
 }
 
+/// `gradients.add()`: a new linear gradient from white to black, as a swatch.
+fn gradients_add(h: &Host, kind: Kind, a: &[Data]) -> Answer {
+    let doc = coll_doc(h, a, kind)?;
+    create(h, doc, Kind::Gradient, "swatch.new", &gradients::default_paint())
+}
+
 /// Black in the color space of `doc`.
 fn black_in(h: &Host, doc: Doc) -> Color {
     if is_cmyk(h, doc) { Color::cmyk(0.0, 0.0, 0.0, 1.0) } else { Color::BLACK }
 }
 
 /// Whether the document `doc` is in CMYK.
-fn is_cmyk(h: &Host, doc: Doc) -> bool {
+pub(super) fn is_cmyk(h: &Host, doc: Doc) -> bool {
     with_doc(h, doc, |_, st| st.doc.color_mode == crate::doc::ColorMode::Cmyk)
 }
 
@@ -765,7 +909,7 @@ fn res_set_name(h: &Host, kind: Kind, a: &[Data]) -> Answer {
         return Ok(Data::Undefined);
     }
     let (id, params, key) = match kind {
-        Kind::Swatch | Kind::Spot => {
+        Kind::Swatch | Kind::Spot | Kind::Gradient => {
             if swatch_now(h, &r, kind)?.is_reserved() {
                 return Err(reserved(&r.name));
             }
@@ -779,7 +923,7 @@ fn res_set_name(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     };
     // Swatches, spots and color groups share one set of names.
     let (taken, what) = with_doc(h, r.doc, |_, st| match kind {
-        Kind::Swatch | Kind::Spot | Kind::Group => {
+        Kind::Swatch | Kind::Spot | Kind::Gradient | Kind::Group => {
             (exists(&st.doc, Kind::Swatch, &new) || exists(&st.doc, Kind::Group, &new), "a swatch or color group")
         }
         _ => (exists(&st.doc, kind, &new), if kind == Kind::Symbol { "a Symbol" } else { "a GraphicStyle" }),
@@ -798,7 +942,7 @@ fn res_remove(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     let r = this_res(h, a, kind)?;
     let mut members = Vec::new();
     let (id, params) = match kind {
-        Kind::Swatch | Kind::Spot => {
+        Kind::Swatch | Kind::Spot | Kind::Gradient => {
             if swatch_now(h, &r, kind)?.is_reserved() {
                 return Err(reserved(&r.name));
             }
@@ -823,10 +967,15 @@ fn res_remove(h: &Host, kind: Kind, a: &[Data]) -> Answer {
 }
 
 /// `Swatch.color`: a new color object. A spot swatch or Registration gives a `SpotColor` of that
-/// Spot at 100%, and a tint of a spot a `SpotColor` of that spot at the tint.
+/// Spot at 100%, a tint of a spot a `SpotColor` of that spot at the tint, and a gradient swatch a
+/// `GradientColor` of its Gradient.
 fn swatch_color(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     let r = this_res(h, a, kind)?;
     let w = swatch_now(h, &r, kind)?;
+    if Kind::Gradient.lists(&w) {
+        let gradient = resource_ref(h, r.doc.uid, Kind::Gradient, &w.name)?;
+        return Ok(Data::Object(vec![("typename".into(), text("GradientColor")), ("gradient".into(), gradient)]));
+    }
     if is_spot(&w) && w.tint_of().is_none() {
         let spot = resource_ref(h, r.doc.uid, Kind::Spot, &w.name)?;
         return Ok(Data::Object(vec![("typename".into(), text("SpotColor")), ("spot".into(), spot), ("tint".into(), num(100.0))]));
@@ -835,30 +984,32 @@ fn swatch_color(h: &Host, kind: Kind, a: &[Data]) -> Answer {
 }
 
 /// What reading `paint` in the document `doc` gives: a new color object, whose `spot` names the
-/// Spot when `paint` is linked to one.
+/// Spot and whose `gradient` names the Gradient that `paint` is linked to.
 pub(super) fn paint_color(h: &Host, doc: Doc, paint: &Paint) -> Answer {
     let color = colors::of_paint(paint);
-    let base = match paint {
-        Paint::Solid { swatch: Some(base), .. } => is_spot_of(h, doc, base).then(|| base.clone()),
+    let link = match paint {
+        Paint::Solid { swatch: Some(base), .. } => Some(("spot", Kind::Spot, base)),
+        Paint::Gradient(g) => g.swatch.as_ref().map(|name| ("gradient", Kind::Gradient, name)),
         _ => None,
     };
-    match (color, base) {
-        (Data::Object(mut o), Some(base)) => {
-            o.insert(1, ("spot".into(), resource_ref(h, doc.uid, Kind::Spot, &base)?));
+    let link = link.filter(|(_, kind, name)| with_doc(h, doc, |_, st| exists(&st.doc, *kind, name)));
+    match (color, link) {
+        (Data::Object(mut o), Some((key, kind, name))) => {
+            o.retain(|(k, _)| k != key);
+            o.insert(1, (key.into(), resource_ref(h, doc.uid, kind, name)?));
             Ok(Data::Object(o))
         }
         (color, _) => Ok(color),
     }
 }
 
-/// Whether the document `doc` has a Spot named `name`.
-pub(super) fn is_spot_of(h: &Host, doc: Doc, name: &str) -> bool {
-    with_doc(h, doc, |_, st| exists(&st.doc, Kind::Spot, name))
-}
-
-/// The name of the Spot that the `spot` of a `SpotColor` assigned to a page item of the document
-/// `doc` names.
+/// The name of the Spot that the `spot` of a `SpotColor` assigned to an object of the document `doc`
+/// names. A `SpotColor` without a `spot`, as a color linked to a global process swatch reads,
+/// throws: it does not name the swatch it was read from.
 pub(super) fn assigned_spot(h: &Host, spot: &Data, doc: Doc) -> std::result::Result<String, HostError> {
+    if matches!(spot, Data::Undefined) {
+        return Err(HostError::Error("SpotColor.spot must be a Spot; a color read from a global process swatch cannot be assigned yet".into()));
+    }
     if handle_of(spot, Kind::Spot.class()).is_none() {
         return Err(HostError::Type("SpotColor.spot must be a Spot".into()));
     }
@@ -869,25 +1020,91 @@ pub(super) fn assigned_spot(h: &Host, spot: &Data, doc: Doc) -> std::result::Res
     Ok(r.name)
 }
 
+/// The name of the Gradient that the `gradient` of a `GradientColor` assigned to an object of the
+/// document `doc` names, or `None` for a `GradientColor` that was given none, which stands for the
+/// default gradient. The null `gradient` of a color read from a paint that no Gradient of the
+/// document holds throws, so that assigning it back does not replace the paint.
+pub(super) fn assigned_gradient(h: &Host, gradient: &Data, doc: Doc) -> std::result::Result<Option<String>, HostError> {
+    match gradient {
+        Data::Undefined => return Ok(None),
+        Data::Null => return Err(HostError::Error("GradientColor.gradient is null; give it a Gradient of the document".into())),
+        d if handle_of(d, Kind::Gradient.class()).is_none() => {
+            return Err(HostError::Type("GradientColor.gradient must be a Gradient".into()));
+        }
+        _ => {}
+    }
+    let r = resource_of(h, gradient, Kind::Gradient)?;
+    if r.doc.uid != doc.uid {
+        return Err(HostError::Error(CROSS_DOCUMENT.into()));
+    }
+    Ok(Some(r.name))
+}
+
 /// `Spot.color`: the spot's own color, as a new color object.
 fn spot_color(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     let r = this_res(h, a, kind)?;
     Ok(colors::of_paint(&swatch_now(h, &r, kind)?.paint))
 }
 
-/// Gives the swatch `this` names the solid color `color`, with `swatch.edit`.
-fn set_swatch_color(h: &Host, kind: Kind, a: &[Data]) -> Answer {
-    let what = if kind == Kind::Spot { "Spot.color" } else { "Swatch.color" };
-    let color = colors::assigned(arg(a, 1), what)?.ok_or_else(|| HostError::Error(format!("{what} cannot be NoColor")))?;
+/// The swatch `this` names, which must not be a built-in one.
+fn own_swatch(h: &Host, kind: Kind, a: &[Data]) -> std::result::Result<(Res, Swatch), HostError> {
     let r = this_res(h, a, kind)?;
     let w = swatch_now(h, &r, kind)?;
-    if w.is_reserved() {
-        return Err(reserved(&r.name));
+    if w.is_reserved() { Err(reserved(&r.name)) } else { Ok((r, w)) }
+}
+
+/// Puts `paint`, given as `paint.setFill` takes it, in the swatch `r`, whatever kind it was.
+fn set_swatch_paint(h: &Host, r: &Res, paint: &Value) -> Answer {
+    run_on(h, r.doc, "swatch.edit", &json!({"name": r.name, "paint": paint, "anyKind": true}))?;
+    Ok(Data::Undefined)
+}
+
+/// `Swatch.color = SpotColor`: makes the swatch a tint swatch of `spot` at `tint` (0 to 100),
+/// unless it is that already. A spot swatch keeps its own Spot at 100, and takes no other tint of
+/// itself.
+fn set_swatch_spot(h: &Host, a: &[Data], spot: &Data, tint: f64) -> Answer {
+    let (r, w) = own_swatch(h, Kind::Swatch, a)?;
+    let name = assigned_spot(h, spot, r.doc)?;
+    let at = colors::unit(tint, 100.0);
+    #[allow(clippy::float_cmp)]
+    let same = if name == r.name { at == 1.0 } else { w.tint_of() == Some((name.as_str(), at)) };
+    if same {
+        return Ok(Data::Undefined);
     }
-    let now = match &w.paint {
-        Paint::Solid { color, swatch: None, .. } => *color,
-        Paint::Solid { .. } => return Err(HostError::Error(format!("{} is a tint of another swatch; change that swatch's color", r.name))),
-        _ => return Err(HostError::Error(format!("{} is not a solid color", r.name))),
+    if name == r.name {
+        return Err(HostError::Error(format!("{name} cannot be a tint of itself")));
+    }
+    set_swatch_paint(h, &r, &json!({"swatch": name, "tint": tint}))
+}
+
+/// `Swatch.color = GradientColor`: gives the swatch the gradient of `gradient`, or the default one
+/// when the color names none, unless the swatch holds it already.
+fn set_swatch_gradient(h: &Host, a: &[Data], gradient: &Data) -> Answer {
+    let (r, w) = own_swatch(h, Kind::Swatch, a)?;
+    let given = assigned_gradient(h, gradient, r.doc)?;
+    if gradients::holds(h, r.doc, given.as_deref(), &w.paint) {
+        return Ok(Data::Undefined);
+    }
+    let paint = given.map_or_else(gradients::default_paint, |name| json!({"swatch": name}));
+    set_swatch_paint(h, &r, &paint)
+}
+
+/// Gives the swatch `this` names the color of argument 1, with `swatch.edit`.
+fn set_swatch_color(h: &Host, kind: Kind, a: &[Data]) -> Answer {
+    if kind == Kind::Swatch {
+        if let Some((spot, tint)) = colors::spot_parts(arg(a, 1))? {
+            return set_swatch_spot(h, a, spot, tint);
+        }
+        if let Some(gradient) = colors::gradient_part(arg(a, 1)) {
+            return set_swatch_gradient(h, a, gradient);
+        }
+    }
+    let what = if kind == Kind::Spot { "Spot.color" } else { "Swatch.color" };
+    let color = colors::assigned(arg(a, 1), what)?.ok_or_else(|| HostError::Error(format!("{what} cannot be NoColor")))?;
+    let (r, w) = own_swatch(h, kind, a)?;
+    let Paint::Solid { color: now, swatch: None, .. } = w.paint else {
+        // A tint of another swatch, a gradient or a pattern becomes a process color.
+        return set_swatch_paint(h, &r, &json!({"color": colors::param(&color)}));
     };
     if w.spot && matches!(color, Color::Gray { .. }) {
         return Err(HostError::Error("a spot's color must be an RGBColor, a CMYKColor or a LabColor".into()));
@@ -910,7 +1127,7 @@ fn set_swatch_color(h: &Host, kind: Kind, a: &[Data]) -> Answer {
 /// `color` as `swatch.edit` stores it in the document `doc` without `keepModel`: an RGB color in a
 /// CMYK document becomes CMYK through the color settings with the profiles `doc` is assigned,
 /// whichever document is in front.
-fn stored_in(h: &Host, doc: Doc, color: Color) -> Color {
+pub(super) fn stored_in(h: &Host, doc: Doc, color: Color) -> Color {
     with_doc(h, doc, |_, st| match color {
         Color::Rgb { .. } if st.doc.color_mode != crate::doc::ColorMode::Rgb => {
             let cms = crate::cmd::colormgmt::doc_cms(&st.doc);
@@ -1103,19 +1320,32 @@ fn sitems_add(h: &Host, _: Kind, a: &[Data]) -> Answer {
     Ok(with_doc(h, doc, |_, st| item_ref(h, st, NodeId(id))))
 }
 
-/// `symbolItems.removeAll()`: deletes every instance in one command; a hidden or locked one stops
-/// it before anything is deleted. The symbols stay.
+/// `symbolItems.removeAll()`: deletes every instance in one command. A hidden or locked one, one in
+/// a hidden or locked layer or group, or one on a locked artboard stops it before anything is
+/// deleted, and so does an image that would be left first in an ordinary group named as a tracing.
+/// The symbols stay.
 fn sitems_remove_all(h: &Host, _: Kind, a: &[Data]) -> Answer {
     let (doc, ids) = instances_of(h, a)?;
-    let refused: Vec<u64> = with_doc(h, doc, |_, st| ids.iter().filter(|i| !editable(&st.doc, **i)).map(|i| i.0).take(20).collect());
+    let (refused, on_locked) = with_doc(h, doc, |_, st| {
+        let refused: Vec<u64> = ids.iter().filter(|i| !editable(&st.doc, **i)).map(|i| i.0).take(20).collect();
+        let locks = st.doc.locked_artboards();
+        let on_locked: Vec<u64> = ids.iter().filter(|i| locks.holds_id(**i)).map(|i| i.0).take(20).collect();
+        (refused, on_locked)
+    });
     if !refused.is_empty() {
         let list = refused.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
         return Err(HostError::Error(format!("cannot delete hidden or locked symbol instances: {list}")));
     }
-    if !ids.is_empty() {
-        run_on(h, doc, "edit.clear", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()}))?;
+    if !on_locked.is_empty() {
+        let list = on_locked.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        return Err(HostError::Error(format!("{}: {list}", super::ON_LOCKED_ARTBOARD)));
     }
-    Ok(Data::Undefined)
+    super::delete_items(h, doc, &ids)
+}
+
+/// `symbolItems[key]`: a position, or a name as `getByName` reads it.
+fn sitems_key(h: &Host, kind: Kind, a: &[Data]) -> Answer {
+    super::at_key(a, |a| sitems_at(h, kind, a), |a| sitems_by_name(h, kind, a))
 }
 
 /// The symbol instance `this` names and its symbol's name.
@@ -1229,6 +1459,7 @@ fn brush_apply_to(h: &Host, kind: Kind, a: &[Data]) -> Answer {
 const ENUMS: &[(&str, &[&str])] = &[
     ("SymbolRegistrationPoint", &REGISTRATION),
     ("ColorModel", &["PROCESS", "REGISTRATION", "SPOT"]),
+    ("GradientType", &["LINEAR", "RADIAL"]),
     ("SpotColorKind", &["SPOTCMYK", "SPOTLAB", "SPOTRGB"]),
 ];
 
@@ -1250,19 +1481,20 @@ fn doc_symbol_items(h: &Host, _: Kind, a: &[Data]) -> Answer {
     Ok(host_ref("SymbolItems", &[float(h.run), float(doc.uid)]))
 }
 
-/// The members `Document` gets: one collection for each kind, `symbolItems`, and `gradients` and
-/// `patterns`, which are not available yet.
+/// The members `Document` gets: one collection for each kind, `symbolItems`, and `patterns`, which
+/// is not available yet.
 pub(super) fn document_members(l: &Link) -> Vec<Described> {
     let mut m = named(vec![
         ("swatches", kget(l, Kind::Swatch, doc_collection), collection("Swatches")),
         ("spots", kget(l, Kind::Spot, doc_collection), collection("Spots")),
+        ("gradients", kget(l, Kind::Gradient, doc_collection), collection("Gradients")),
         ("swatchGroups", kget(l, Kind::Group, doc_collection), collection("SwatchGroups")),
         ("symbols", kget(l, Kind::Symbol, doc_collection), collection("Symbols")),
         ("graphicStyles", kget(l, Kind::Style, doc_collection), collection("GraphicStyles")),
         ("brushes", kget(l, Kind::Brush, doc_collection), collection("Brushes")),
         ("symbolItems", kget(l, Kind::Symbol, doc_symbol_items), collection("SymbolItems")),
     ]);
-    m.extend(["gradients", "patterns"].into_iter().map(|n| later(l, "Document", n)));
+    m.push(later(l, "Document", "patterns"));
     m
 }
 
@@ -1298,6 +1530,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                 m.push(later(l, "Swatches", "getSelected"));
             }
             Kind::Spot => m.push(("add".into(), kmethod(l, kind, spots_add), returns(one, &[]))),
+            Kind::Gradient => m.push(("add".into(), kmethod(l, kind, gradients_add), returns(one, &[]))),
             Kind::Group => m.push(("add".into(), kmethod(l, kind, groups_add), returns(one, &[]))),
             Kind::Symbol => m.push((
                 "add".into(),
@@ -1306,7 +1539,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             )),
             Kind::Style | Kind::Brush => {}
         }
-        out.push(class(kind.collection(), None, m, Some(kfunction(l, kind, coll_at))));
+        out.push(class(kind.collection(), None, m, Some(kfunction(l, kind, coll_key))));
 
         let mut m = named(vec![("typename", kget(l, kind, res_typename), typed("string")), ("parent", kget(l, kind, res_parent), typed("*"))]);
         if kind == Kind::Brush {
@@ -1323,6 +1556,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                 ("spotKind", kget(l, kind, spot_kind), typed("SpotColorKind")),
                 ("getInternalColor", kmethod(l, kind, spot_internal), returns("Array", &[])),
             ],
+            Kind::Gradient => gradients::gradient_members(l),
             Kind::Group => vec![
                 ("addSwatch", kmethod(l, kind, group_add_swatch), returns("undefined", &[("swatch", "Swatch")])),
                 ("addSpot", kmethod(l, kind, group_add_spot), returns("undefined", &[("spot", "Spot")])),
@@ -1352,8 +1586,9 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             ("add", kmethod(l, k, sitems_add), returns("SymbolItem", &[("symbol", "Symbol")])),
             ("removeAll", kmethod(l, k, sitems_remove_all), returns("undefined", &[])),
         ]),
-        Some(kfunction(l, k, sitems_at)),
+        Some(kfunction(l, k, sitems_key)),
     ));
+    out.extend(gradients::stop_classes(l));
     out
 }
 

@@ -500,6 +500,35 @@ fn dropped_on_its_ruler_the_guide_is_deleted() {
     assert_eq!(g.pointer(&c, &ev(PointerKind::Up, 50.0, -6.0, m)), Some(vec![Action::Commit]));
 }
 
+/// Alt let go before the mouse button turns a guide's copy back into a move, unless
+/// [`ToolContext::alt_drag_keeps_copy`] is on: the copy stays one then, and dropping it on its
+/// ruler leaves the guide itself in place.
+#[test]
+fn a_guide_keeps_its_copy_with_the_preference_on() {
+    let d = guides_doc();
+    let p = paint();
+    let mut s = Selection::default();
+    s.set_guides([gid(&d, 1)]);
+    let screen = ScreenFrame { origin: Point::ZERO, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (800.0, 600.0), bars: (0.0, 0.0) };
+    let (none, alt) = (Mods::default(), Mods { alt: true, ..Default::default() });
+    for keeps in [false, true] {
+        let c = ToolContext { screen: Some(screen), alt_drag_keeps_copy: keeps, ..cx(&d, &s, &p) };
+        let mut g = GuideEdit::default();
+        g.press(&c, &ev(PointerKind::Down, 50.0, 400.0, none));
+        g.pointer(&c, &ev(PointerKind::Drag, 50.0, 380.0, alt));
+        let out = g.pointer(&c, &ev(PointerKind::Drag, 50.0, -6.0, none)).unwrap();
+        assert!(matches!(out.as_slice(), [Action::Preview(c, v)] if c == "guide.move" && v["copy"] == keeps), "{keeps}: {out:?}");
+        let mut want = vec![Action::Cancel];
+        if !keeps {
+            want.push(Action::Exec("guide.remove".into(), json!({"index": 1})));
+        }
+        assert_eq!(g.pointer(&c, &ev(PointerKind::Up, 50.0, -6.0, none)), Some(want), "{keeps}");
+        g.press(&c, &ev(PointerKind::Down, 50.0, 400.0, none));
+        let out = g.pointer(&c, &ev(PointerKind::Drag, 50.0, 420.0, none)).unwrap();
+        assert_eq!(out[0], Action::Begin("Move Guide".into()), "{keeps}: the next drag");
+    }
+}
+
 // Tick positions are explicit fixtures in each unit, independent of the snap implementation.
 fn origin_tick_cases() -> Vec<(vectorcraft_doc::Unit, f64, Point, Point, Point, f64)> {
     use vectorcraft_doc::Unit;
