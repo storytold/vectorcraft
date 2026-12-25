@@ -597,11 +597,14 @@ fn live_sources() -> Vec<(&'static str, Node)> {
     ]
 }
 
-/// The boxes of the shapes in `n`, in their order.
+/// The boxes of the shapes `n` draws, in their order.
 fn faces(n: &Node) -> Vec<Rect> {
     let mut out = vec![];
     n.walk(&mut |c| {
-        if let NodeKind::Path { path, .. } = &c.kind {
+        let drawn = c.appearance.has_drawn_fill() || c.appearance.has_drawn_stroke();
+        if let NodeKind::Path { path, .. } = &c.kind
+            && drawn
+        {
             out.extend(path.bounds());
         }
     });
