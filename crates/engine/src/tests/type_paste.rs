@@ -429,18 +429,24 @@ fn the_style_of_a_paragraph_that_joins_another_is_not_added() {
     assert!(names.contains(&"Body") && !names.contains(&"Head"), "{names:?}");
 }
 
-/// Two threaded frames, the first one line high, with a story of one paragraph that is in both.
-fn threaded(s: &mut Session) -> (NodeId, NodeId) {
+/// Two threaded frames, the first one line high, with the story `story`.
+fn threaded_with(s: &mut Session, story: &str) -> (NodeId, NodeId) {
     let mut area = |x: f64, width: f64, height: f64, text: &str| {
         let params = json!({"x": x, "y": 10, "text": text, "size": 12, "area": {"width": width, "height": height}});
         NodeId(s.execute("text.create", &params).unwrap()["id"].as_u64().unwrap())
     };
-    // One of these words fits in the first frame.
-    let a = area(10.0, 90.0, 18.0, "understanding understanding understanding");
+    let a = area(10.0, 90.0, 18.0, story);
     let b = area(150.0, 200.0, 200.0, "");
     run(s, "select.set", json!({"ids": [a.0, b.0]}));
     run(s, "text.thread.create", json!({}));
     run(s, "select.none", json!({}));
+    (a, b)
+}
+
+/// [`threaded_with`] a story of one paragraph that is in both frames.
+fn threaded(s: &mut Session) -> (NodeId, NodeId) {
+    // One of these words fits in the first frame.
+    let (a, b) = threaded_with(s, "understanding understanding understanding");
     assert_eq!(text_of(s, a).plain_text().trim_end(), "understanding");
     assert!(text_of(s, b).first_para_continues && !text_of(s, b).plain_text().is_empty());
     (a, b)
@@ -477,6 +483,42 @@ fn a_paragraph_joins_the_next_frames_only_while_they_keep_their_text() {
         if own {
             assert_eq!(text_of(&s, a).plain_text(), "Hi", "{case}: the text starts in the first frame");
             assert_eq!(text_of(&s, a).para_at(0).style_name.as_deref(), Some("Head"), "{case}");
+        }
+    }
+}
+
+/// Characters pasted over all the text of a frame, its last paragraph break included, join the
+/// paragraph the next frame starts with, and join none when the frames after it hold no text. The
+/// Type tool's paste and `text.paste` do the same.
+#[test]
+fn a_paste_over_a_frame_joins_the_text_that_comes_after_it() {
+    for (story, first, after, own) in [("one\ntwo", "one\n", "Hitwo", false), ("word", "word", "Hi", true)] {
+        for tool in [false, true] {
+            let case = format!("{story:?}, Type tool: {tool}");
+            let mut s = Session::new();
+            new_doc(&mut s);
+            let (a, b) = threaded_with(&mut s, story);
+            assert_eq!(text_of(&s, a).plain_text(), first, "{case}");
+            assert_eq!(text_of(&s, b).first_para_continues, own, "{case}: a frame without text is marked as one that goes on");
+            let from = text(&mut s, "Hi");
+            run(&mut s, "paraStyle.new", json!({"name": "Head", "attrs": {"space_after": 8.0}}));
+            run(&mut s, "paraStyle.apply", json!({"name": "Head", "id": from.0, "start": 0, "end": 2}));
+            copy_type(&mut s, from);
+            if tool {
+                run(&mut s, "select.set", json!({"ids": [a.0]}));
+                s.select_tool("type", ViewInfo::default()).unwrap();
+                s.set_tool_option("textSelection", &json!({"editing": a.0, "anchor": 0, "caret": first.len()}));
+                let mut copy = json!(**s.clipboard.type_range.as_ref().unwrap());
+                copy["clipboard"] = json!(true);
+                s.set_tool_option("copy", &copy);
+                s.tool_text("Hi", ViewInfo::default()).unwrap();
+                s.keep_typing().unwrap();
+            } else {
+                run(&mut s, "text.paste", json!({"id": a.0, "start": 0, "end": first.len()}));
+            }
+            let t = text_of(&s, a);
+            assert_eq!(t.plain_text() + &text_of(&s, b).plain_text(), after, "{case}");
+            assert_eq!(t.para_at(0).style_name.as_deref() == Some("Head"), own, "{case}");
         }
     }
 }
@@ -654,7 +696,7 @@ fn a_paste_that_changes_nothing_makes_no_step_with_clear() {
     let from = text(&mut s, &story);
     run(&mut s, "text.setStyle", json!({"ids": [from.0], "size": 12}));
     let (empty, other) = (text(&mut s, "x"), text(&mut s, "cd"));
-    run(&mut s, "text.editRange", json!({"id": empty.0, "start": 0, "end": 1, "text": ""}));
+    run(&mut s, "text.editRange", json!({"id": empty.0, "start": 0, "end": 1, "insert": ""}));
     copy_type(&mut s, from);
     let mut paste = |clear: &[NodeId]| {
         let steps = undo_steps(&s);

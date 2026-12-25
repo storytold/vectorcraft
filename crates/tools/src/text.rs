@@ -711,10 +711,10 @@ impl TypeTool {
         let caret = match styled {
             Some(f) => {
                 ty.pasted = true;
-                // The last paragraph goes on in the next frame of the story, unless the session
-                // removes that frame's text.
-                let next = if ty.clear.is_empty() { cx.doc.story_of(id).into_iter().skip_while(|f| *f != id).nth(1) } else { None };
-                let continues = next.and_then(|f| Self::text(cx, f)).is_some_and(|n| n.first_para_continues);
+                // The last paragraph goes on in the later frames of the story whose text the
+                // session does not remove.
+                let later = cx.doc.story_of(id).into_iter().skip_while(|f| *f != id).skip(1).filter(|f| !ty.clear.contains(f));
+                let continues = vectorcraft_text::thread::joins_later(later.filter_map(|f| Self::text(cx, f)));
                 edit::paste_range(&mut after, a, b, &f, continues)
             }
             None => edit::replace_text(&mut after, a, b, insert, None),

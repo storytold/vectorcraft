@@ -402,9 +402,7 @@ fn paste_type(s: &mut Session, p: &Value) -> Result<Value> {
             let texts: Vec<&TextObject> = earlier.iter().filter(stays).filter_map(text).chain([&t]).collect();
             vectorcraft_text::thread::continued(&texts).last() == Some(&true)
         };
-        let goes_on = later.first().and_then(text).is_some_and(|n| n.first_para_continues);
-        let holds_text = |f: &NodeId| text(f).is_some_and(|t| edit::runs_len(&t.runs) > 0);
-        (first, goes_on && (later.iter().all(|f| stays(&f)) || later.iter().filter(stays).any(holds_text)))
+        (first, vectorcraft_text::thread::joins_later(later.iter().filter(stays).filter_map(text)))
     };
     t.first_para_continues = first_continues;
     let joined = edit::joined_paragraphs(&t, a, b, &copied.text(), continues);
