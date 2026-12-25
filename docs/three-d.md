@@ -850,8 +850,9 @@ These rules are VectorCraft's own:
 - The symbol's fills and strokes are drawn as filled areas, a stroke as its outline, and their gradients and
   patterns are placed with the graphic. Images, hidden objects,
   guides and clipping paths in the symbol are left out, and clipping groups draw their art unclipped. Instances
-  of other symbols in it are drawn. Symbols may nest in its art up to 8 levels deep, and its objects may be nested
-  up to 128 levels deep; commands refuse a graphic past either limit, and a loaded file draws the object without it.
+  of other symbols in it are drawn, and so are the inline graphics in its type. Symbols may nest in its art up to
+  8 levels deep, and its objects may be nested up to 128 levels deep; commands refuse a graphic past either limit,
+  and a loaded file draws the object without it.
   Reading the art of one 3D effect's graphics and maps visits, copies or measures for 9-slice guides up to 262,144
   objects together, hidden objects included, and each symbol is read and measured once however many graphics,
   members or exported textures use it. Commands refuse a graphic past that limit, and a loaded file draws the

@@ -32,7 +32,9 @@ use craft_geom::kurbo::{CubicBez, ParamCurve, PathEl, Shape};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::color::{BlendMode, GradientPaint, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Symbol, SymbolBoxes};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, Document, FillLayer, InlineBounds, InlinePlacement, Node, NodeId, NodeKind, Scaling, Symbol, SymbolBoxes,
+};
 use vectorcraft_three_d::{DepthPlane, FaceMap, Facet, PlanarFace};
 
 use map_art::{MeshMap, SurfaceMap};
@@ -368,27 +370,26 @@ impl<'a> SymbolArt<'a> {
         let (doc, boxes) = (self.doc?, self.boxes.as_ref()?);
         let symbol = doc.symbols.iter().find(|s| s.name == name)?;
         // Keep the work spent even when the read fails. Exceeding the limit exhausts the budget.
-        let mut reading = Reading { work: &mut self.work, boxes, measured: &mut self.measured, blanks: HashMap::new() };
-        let read = pieces_in(doc, symbol, &mut reading).map(Arc::new);
+        let read = pieces_in(doc, symbol, &mut Reading::new(doc, &mut self.work, boxes, &mut self.measured)).map(Arc::new);
         self.read.insert(symbol.name.as_str(), read.clone());
         Some(read)
     }
 }
 
 /// The areas the art of `symbol` paints, back to front, at the symbol's natural size: the fills of
-/// its paths, compound paths and type (as outlines), and its strokes' outlines, through the symbol
-/// instances it holds (with their changes to dynamic symbols, and through 9-slice guides). Hidden
-/// objects in the art, the original shapes of its Shaper groups, guides, clipping paths and images
-/// are left out, and clipping groups draw their art unclipped. The root of a symbol's art counts as
-/// visible, as an instance draws it.
+/// its paths, compound paths and type (as outlines, with the art of its inline graphics), and its
+/// strokes' outlines, through the symbol instances it holds (with their changes to dynamic symbols,
+/// and through 9-slice guides). Hidden objects in the art, the original shapes of its Shaper groups,
+/// guides, clipping paths and images are left out, and clipping groups draw their art unclipped. The
+/// root of a symbol's art counts as visible, as an instance draws it.
 ///
 /// The work of `cx` counts the objects visited so far, hidden ones included, the members of each
-/// compound path, and for each symbol instance the objects of the symbol's art, counted before that
-/// art is copied, plus the estimated objects created by 9-slice placement. The first instance of a
-/// symbol with 9-slice guides also counts the objects of every symbol art its guides are measured
-/// from, hidden ones included, once for all reads that share `cx`'s boxes. Callers that read several
-/// graphics share the count. Exceeding [`MAX_WORK`] exhausts the budget and returns an error,
-/// whether or not the art paints anything.
+/// compound path, and for each symbol instance and inline graphic the objects of the symbol's art,
+/// counted before that art is copied, plus the estimated objects created by 9-slice placement. The
+/// first instance of a symbol with 9-slice guides also counts the objects of every symbol art its
+/// guides are measured from, hidden ones included, once for all reads that share `cx`'s boxes.
+/// Callers that read several graphics share the count. Exceeding [`MAX_WORK`] exhausts the budget
+/// and returns an error, whether or not the art paints anything.
 fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Result<Vec<Piece>, String> {
     fn spend(work: &mut usize, steps: u64) -> Result<(), String> {
         let total = u64::try_from(*work).unwrap_or(u64::MAX).saturating_add(steps);
@@ -476,11 +477,41 @@ fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Resul
                 Some((PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect()), *rule))
             }
             NodeKind::Text(_) => {
-                if let Some(mut outlined) = crate::outline_text(n) {
+                // The type is placed before it is outlined: the strokes of its characters and of its
+                // inline graphics scale with it, and those of the object keep their width.
+                let mut placed = n.clone();
+                // The outlines do not use the type's opacity mask, whose art would be placed too.
+                if placed.extras().mask.is_some() {
+                    placed.extras_mut().mask = None;
+                }
+                placed.transform(xf, Scaling { patterns: true, ..Default::default() });
+                // Each inline graphic that the type lays out is its symbol's art, charged before it
+                // is copied, whose symbol instances and type are read where the walk meets them.
+                // Graphics nested deeper than type draws them are left out, and so are those of a
+                // clipping path without a fill or stroke of its own, as on the canvas.
+                let left_out = cx.only_clips || cx.inlines >= vectorcraft_doc::MAX_INLINE_DEPTH;
+                let place = |art: &Node, placement: InlinePlacement| -> Result<Option<Arc<Node>>, String> {
+                    if left_out {
+                        return Ok(None);
+                    }
+                    spend_on_art(cx.work, art, &mut |_| {})?;
+                    let mut art = art.clone();
+                    // The canvas draws an inline graphic whatever the visibility of its symbol's art.
+                    art.visible = true;
+                    // Its patterns are placed with it, as those of all the art here are.
+                    art.transform(placement.xf, Scaling { patterns: true, ..placement.scaling() });
+                    let mut graphic = Node::group(n.id, vec![Arc::new(art)]);
+                    graphic.extras_mut().inline_art = true;
+                    Ok(Some(Arc::new(graphic)))
+                };
+                let rows = crate::InstanceRowEffects::default();
+                if let Some(mut outlined) =
+                    crate::outline_text_with_inlines(cx.boxes, &cx.inline_bounds, &placed, &rows, |_| Ok::<_, String>(()), place)?
+                {
                     // The outlines take the type's place, with its opacity.
                     outlined.visible = true;
                     outlined.opacity = n.opacity;
-                    walk(doc, &outlined, outer, xf, (depth, level + 1), out, cx)?;
+                    walk(doc, &outlined, outer, Affine::IDENTITY, (depth, level + 1), out, cx)?;
                 }
                 None
             }
@@ -512,9 +543,17 @@ fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Resul
                 None
             }
             _ => {
-                for c in n.editing_children() {
+                let (inlines, only_clips) = (cx.inlines, cx.only_clips);
+                cx.inlines += u32::from(n.extras().inline_art);
+                for (i, c) in n.editing_children().iter().enumerate() {
+                    if i == 0 && n.clips() && !only_clips {
+                        let paint = c.clip_paint();
+                        cx.only_clips = paint.fill.is_none() && paint.stroke.is_none();
+                    }
                     walk(doc, c, opacity, xf, (depth, level + 1), out, cx)?;
+                    cx.only_clips = only_clips;
                 }
+                cx.inlines = inlines;
                 None
             }
         };
@@ -563,6 +602,19 @@ struct Reading<'r, 'a> {
     measured: &'r mut HashSet<String>,
     /// Whether the tile of each pattern met so far is [`blank`].
     blanks: HashMap<String, bool>,
+    /// The bounds that type lays its inline graphics out with.
+    inline_bounds: InlineBounds<'a>,
+    /// How many inline graphics, one inside another, hold the art being read.
+    inlines: u32,
+    /// Whether the art being read is a clipping path that paints no fill or stroke.
+    only_clips: bool,
+}
+
+impl<'r, 'a> Reading<'r, 'a> {
+    /// Start a read of one symbol of `doc` that charges `work`.
+    fn new(doc: &'a Document, work: &'r mut usize, boxes: &'r SymbolBoxes<'a>, measured: &'r mut HashSet<String>) -> Self {
+        Self { work, boxes, measured, blanks: HashMap::new(), inline_bounds: doc.inline_bounds(), inlines: 0, only_clips: false }
+    }
 }
 
 /// `path` through `map`: exactly for an affine map, otherwise with each curve cut into

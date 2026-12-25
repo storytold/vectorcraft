@@ -1,7 +1,7 @@
 use craft_geom::shapes;
 use serde_json::json;
 use vectorcraft_doc::color::Color;
-use vectorcraft_doc::{StrokeLayer, Symbol};
+use vectorcraft_doc::{CharStyle, InlineArt, StrokeLayer, Symbol, TextKind, TextObject, TextRun};
 
 use super::super::{EXTRUDE, INFLATE, ROTATE, graphic_frame, solid_art_in, three_d_params_as, validate_three_d_in, validate_three_d_params};
 use super::*;
@@ -13,7 +13,7 @@ fn red() -> Color {
 /// [`pieces_in`] for `symbol` with boxes of its own, charging `work`.
 fn pieces_of(d: &Document, symbol: &Symbol, work: &mut usize) -> Result<Vec<Piece>, String> {
     let boxes = d.symbol_boxes().quick();
-    pieces_in(d, symbol, &mut Reading { work, boxes: &boxes, measured: &mut HashSet::new(), blanks: HashMap::new() })
+    pieces_in(d, symbol, &mut Reading::new(d, work, &boxes, &mut HashSet::new()))
 }
 
 fn square(id: u64, r: Rect, paint: Paint) -> Node {
@@ -1254,6 +1254,174 @@ fn a_graphic_leaves_out_the_original_shapes_of_a_shaper_group_in_its_symbol() {
     assert!(close(art_bounds(&d, "Shaped").unwrap(), natural), "{:?} {natural:?}", art_bounds(&d, "Shaped"));
     // The first member of a group that is no Shaper group is drawn.
     assert_eq!(symbols.pieces("Unmarked").unwrap().map(|p| p.len()), Ok(2));
+}
+
+/// Black type "H", 24 pt, at (20, 40), followed by an inline graphic of `symbol`.
+fn type_showing(symbol: &str) -> Node {
+    let style = CharStyle { size: 24.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+    let mut text = TextObject::point(Point::new(20.0, 40.0), "H", style.clone());
+    text.runs.push(TextRun::inline(InlineArt::new(symbol), style));
+    Node::new(NodeId(30), NodeKind::Text(Box::new(text)))
+}
+
+/// The bounds of the pieces of symbol `name` that `paint` fills.
+fn painted(d: &Document, name: &str, paint: &Paint) -> Vec<Rect> {
+    let symbol = d.symbols.iter().find(|s| s.name == name).unwrap();
+    pieces_of(d, symbol, &mut 0).unwrap().iter().filter(|p| p.paint == *paint).filter_map(|p| p.path.bounds()).collect()
+}
+
+/// Type in a mapped symbol draws its inline graphics after its letters, at the size the type gives
+/// them, directly and through an instance in another symbol.
+#[test]
+fn type_in_a_mapped_symbol_draws_its_inline_graphics() {
+    let mut d = document();
+    d.symbols.push(Symbol { dynamic: false, name: "Label".into(), art: Arc::new(type_showing("Mark")) });
+    let instance = Node::new(NodeId(31), NodeKind::SymbolInstance { symbol: "Label".into(), xf: Affine::IDENTITY });
+    d.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(instance) });
+    for name in ["Label", "Holder"] {
+        let (letters, marks) = (painted(&d, name, &Paint::solid(Color::BLACK)), painted(&d, name, &Paint::solid(red())));
+        let ([letter], [mark]) = (&letters[..], &marks[..]) else { panic!("{name}: {letters:?} {marks:?}") };
+        assert!(mark.x0 >= letter.x1, "{name}: {mark:?} after {letter:?}");
+        assert!((mark.height() - 24.0).abs() < 1e-3 && (mark.width() - 24.0).abs() < 1e-3, "{name}: {mark:?}");
+    }
+    let n = object(EXTRUDE, json!({"graphics": [{"symbol": "Label"}]}));
+    let found = graphics_in(&solid_art_in(Some(&d), &n).unwrap());
+    assert_eq!(found.iter().map(Vec::len).collect::<Vec<_>>(), [2], "the letter and its graphic are on the cap");
+}
+
+/// The strokes of type's characters and of its inline graphics scale with the symbol, as they do in
+/// type of that size.
+#[test]
+fn the_strokes_of_type_in_a_mapped_symbol_scale_with_it() {
+    let mut d = document();
+    let mut ring = square(0, Rect::new(0.0, 0.0, 10.0, 10.0), Paint::None);
+    ring.appearance = Appearance { items: vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red()), 2.0))], ..Default::default() }.into();
+    d.symbols.push(Symbol { dynamic: false, name: "Ring".into(), art: Arc::new(ring) });
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let mut small = type_showing("Ring");
+    let NodeKind::Text(text) = &mut small.kind else { panic!("type") };
+    (text.runs[0].style.stroke, text.runs[0].style.stroke_width) = (blue.clone(), 1.0);
+    let mut large = small.clone();
+    large.transform(Affine::scale(5.0), false);
+    d.symbols.push(Symbol { dynamic: false, name: "Sized".into(), art: Arc::new(small) });
+    d.symbols.push(Symbol { dynamic: false, name: "Large".into(), art: Arc::new(large) });
+    // The art of "Sized" is kept in a 20 × 20 square and drawn five times as large.
+    d.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), json!({"Sized": [100.0, 100.0]}));
+    for paint in [blue, Paint::solid(red())] {
+        let (sized, large) = (painted(&d, "Sized", &paint), painted(&d, "Large", &paint));
+        let ([sized], [large]) = (&sized[..], &large[..]) else { panic!("one stroke each: {sized:?} {large:?}") };
+        assert!(close(*sized, *large), "{sized:?} {large:?}");
+    }
+}
+
+/// The pattern in an inline graphic's art is placed with the art.
+#[test]
+fn the_pattern_of_an_inline_graphic_in_a_mapped_symbol_is_placed_with_it() {
+    let mut d = document();
+    let tiles = |xf| Paint::Pattern { pattern: "Dots".into(), xf };
+    let square_at_origin = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let art = square(0, square_at_origin, tiles(Affine::IDENTITY));
+    d.symbols.push(Symbol { dynamic: false, name: "Tiled".into(), art: Arc::new(art) });
+    let label = Symbol { dynamic: false, name: "Label".into(), art: Arc::new(type_showing("Tiled")) };
+    d.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), json!({"Label": [100.0, 100.0]}));
+    let pieces = pieces_of(&d, &label, &mut 0).unwrap();
+    let tiled: Vec<_> =
+        pieces.iter().filter_map(|p| if let Paint::Pattern { xf, .. } = &p.paint { Some((*xf, p.path.bounds()?)) } else { None }).collect();
+    let [(xf, drawn)] = tiled[..] else { panic!("{tiled:?}") };
+    assert!((drawn.width() - 120.0).abs() < 1e-3, "{drawn:?}");
+    assert!(close(xf.transform_rect_bbox(square_at_origin), drawn), "{xf:?} {drawn:?}");
+}
+
+/// The inline graphics of a clipping path of type are drawn only when the type has a fill or stroke,
+/// whether the type or a group of it clips and whether or not its frame is painted.
+#[test]
+fn type_that_only_clips_in_a_mapped_symbol_leaves_its_inline_graphics_out() {
+    let mut d = document();
+    let clip_group = |clip: Node| {
+        let blue = square(50, Rect::new(0.0, 0.0, 80.0, 80.0), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        Node::new(NodeId(51), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(blue)], clip: true })
+    };
+    let painted_type = type_showing("Mark");
+    let mut bare = painted_type.clone();
+    let NodeKind::Text(text) = &mut bare.kind else { panic!("type") };
+    text.runs.iter_mut().for_each(|r| r.style.fill = Paint::None);
+    // The same type in a frame filled green.
+    let mut framed = bare.clone();
+    let NodeKind::Text(text) = &mut framed.kind else { panic!("type") };
+    text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)) };
+    text.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0)));
+    let grouped = Node::group(NodeId(52), vec![Arc::new(bare.clone())]);
+    // Each type draws its graphic when it is not a clipping path. The square is a piece of each clip group.
+    let cases = [
+        ("Bare", bare.clone(), 1, 1),
+        ("Bare clipping", clip_group(bare), 1, 0),
+        ("Grouped clipping", clip_group(grouped), 1, 0),
+        ("Framed", framed.clone(), 2, 1),
+        ("Framed clipping", clip_group(framed), 2, 0),
+        ("Painted clipping", clip_group(painted_type), 3, 1),
+    ];
+    for (name, art, pieces, marks) in cases {
+        let symbol = Symbol { dynamic: false, name: name.into(), art: Arc::new(art) };
+        assert_eq!(pieces_of(&d, &symbol, &mut 0).map(|p| p.len()), Ok(pieces), "{name}");
+        d.symbols.push(symbol);
+        assert_eq!(painted(&d, name, &Paint::solid(red())).len(), marks, "{name}");
+    }
+}
+
+/// Inline graphics nested in one another are drawn as deep as type draws them, and type that shows
+/// its own symbol draws only its letters.
+#[test]
+fn nested_and_cyclic_inline_graphics_in_a_mapped_symbol() {
+    let mut d = document();
+    let most = vectorcraft_doc::MAX_INLINE_DEPTH;
+    // The type of "T1" shows "Mark", and that of each "T{k}" shows "T{k-1}".
+    for k in 1..=most + 1 {
+        let shown = if k == 1 { "Mark".to_owned() } else { format!("T{}", k - 1) };
+        d.symbols.push(Symbol { dynamic: false, name: format!("T{k}"), art: Arc::new(type_showing(&shown)) });
+    }
+    for (k, marks) in [(most, 1), (most + 1, 0)] {
+        let name = format!("T{k}");
+        let (letters, drawn) = (painted(&d, &name, &Paint::solid(Color::BLACK)), painted(&d, &name, &Paint::solid(red())));
+        assert_eq!((letters.len(), drawn.len()), (k as usize, marks), "{name}");
+        // The same type on the canvas draws as many paths.
+        let mut paths = 0;
+        let outlined = crate::outline_text_with_graphics(&d, &type_showing(&format!("T{}", k - 1))).unwrap();
+        outlined.walk(&mut |n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+        assert_eq!(paths, letters.len() + drawn.len(), "{name}");
+    }
+    d.symbols.push(Symbol { dynamic: false, name: "Loop".into(), art: Arc::new(type_showing("Loop")) });
+    assert_eq!(painted(&d, "Loop", &Paint::solid(Color::BLACK)).len(), 1);
+    assert_eq!(painted(&d, "T1", &Paint::solid(red())).len(), 1, "a cycle leaves the other symbols as they are");
+}
+
+/// The hidden objects in the art of an inline graphic count, as those of a symbol instance do, in
+/// the art itself and in a symbol it places. Art of a graphic that the type does not draw does not
+/// count.
+#[test]
+fn copying_the_art_of_an_inline_graphic_charges_for_all_of_it() {
+    let hidden = 100;
+    let mut d = document();
+    let blank = Arc::new(square(40, Rect::new(0.0, 0.0, 1.0, 1.0), Paint::None));
+    let mut bulk = Node::group(NodeId(41), vec![blank; hidden]);
+    bulk.visible = false;
+    let shown = square(42, Rect::new(0.0, 0.0, 10.0, 10.0), Paint::solid(red()));
+    let bulk = Arc::new(bulk);
+    let bulky = Node::group(NodeId(43), vec![bulk.clone(), Arc::new(shown)]);
+    d.symbols.push(Symbol { dynamic: false, name: "Bulky".into(), art: Arc::new(bulky) });
+    let placed = Node::new(NodeId(44), NodeKind::SymbolInstance { symbol: "Bulky".into(), xf: Affine::IDENTITY });
+    d.symbols.push(Symbol { dynamic: false, name: "Placing".into(), art: Arc::new(placed) });
+    for shown in ["Bulky", "Placing"] {
+        let label = Symbol { dynamic: false, name: "Label".into(), art: Arc::new(type_showing(shown)) };
+        assert_eq!(pieces_of(&d, &label, &mut 0).map(|p| p.len()), Ok(2), "{shown}");
+        let mut work = MAX_WORK - hidden;
+        let Err(e) = pieces_of(&d, &label, &mut work) else { panic!("the hidden objects of {shown} were not charged") };
+        assert_eq!((e.as_str(), work), (TOO_MANY_OBJECTS, MAX_WORK), "{shown}");
+    }
+    // Type leaves out a graphic of the symbol that holds the type.
+    let own = Node::group(NodeId(45), vec![bulk, Arc::new(type_showing("Own"))]);
+    d.symbols.push(Symbol { dynamic: false, name: "Own".into(), art: Arc::new(own) });
+    let own = d.symbols.iter().find(|s| s.name == "Own").unwrap();
+    assert_eq!(pieces_of(&d, own, &mut (MAX_WORK - hidden)).map(|p| p.len()), Ok(1));
 }
 
 /// A document whose symbol "Frame", with 9-slice guides, holds a hidden instance of "Bulk"
