@@ -1853,6 +1853,28 @@ fn a_missing_pattern_puts_no_ink_on_separations() {
     assert_eq!(missing_pattern_warnings(&plates), (true, false), "{:?}", plates.warnings);
 }
 
+/// A missing pattern in the tile of a scaled pattern is left out of plates too, whether the scaled
+/// one is written as a tiling pattern or as tile instances.
+#[test]
+fn a_missing_pattern_in_a_tile_puts_no_ink_on_separations() {
+    let missing = Paint::Pattern { pattern: "gone".into(), xf: craft_geom::Affine::IDENTITY };
+    let square = |side: f64, fill: Paint| {
+        Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::basic(fill, Paint::None, 0.0))
+    };
+    // The second placement is past the PDF number limits, a whole number of tiles away.
+    for at in [0.0, 2e9] {
+        let xf = craft_geom::Affine::translate((at, 0.0)) * craft_geom::Affine::scale(4.0);
+        let mut d = over_cyan(vec![square(80.0, Paint::Pattern { pattern: "Tile".into(), xf })]);
+        let mut tile = vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(square(5.0, missing.clone()))]);
+        tile.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        d.patterns.push(tile);
+        for (settings, expected) in [(json!({}), (false, true)), (json!({"output": {"mode": "separations"}}), (true, false))] {
+            let r = job(&d, settings);
+            assert_eq!(missing_pattern_warnings(&r), expected, "placed at {at}: {:?}", r.warnings);
+        }
+    }
+}
+
 /// A color glyph paints itself, so it prints on every plate when its characters' fill is a missing
 /// pattern.
 #[test]

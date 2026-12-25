@@ -28,7 +28,7 @@ pub(super) fn is_heif(bytes: &[u8]) -> bool {
 
 /// Without the `heif` feature every HEIF file is refused.
 #[cfg(not(feature = "heif"))]
-pub(super) fn decode(_bytes: &[u8], _max_alloc: u64) -> Result<image::RgbaImage, String> {
+pub(super) fn decode(_bytes: &[u8], _max_alloc: u64) -> Result<(image::RgbaImage, Option<Vec<u8>>), String> {
     Err("HEIC and HEIF images can't be opened in this build".into())
 }
 
@@ -57,10 +57,12 @@ mod decoder {
 
     /// Decode the primary image within `max_alloc` bytes, counting the decoder's planes, the RGBA
     /// output and the copy that rotating or cropping makes, with the container's rotation, mirror
-    /// and crop applied. An embedded RGB ICC profile, or `nclx` Display P3 primaries with the sRGB
-    /// curve, is converted to sRGB; other `nclx` values are read as sRGB. A panic inside the
-    /// decoder is reported as an unreadable file.
-    pub(in super::super) fn decode(bytes: &[u8], max_alloc: u64) -> Result<image::RgbaImage, String> {
+    /// and crop applied. An image with an embedded RGB ICC profile keeps its own numbers, with the
+    /// profile beside them ([`vectorcraft_doc::source_icc::carries_rgb`]). One whose profile can't
+    /// be stored so, or whose `nclx` names Display P3 primaries with the sRGB curve, is converted
+    /// to sRGB; other `nclx` values are read as sRGB. A panic inside the decoder is reported as an
+    /// unreadable file.
+    pub(in super::super) fn decode(bytes: &[u8], max_alloc: u64) -> Result<(image::RgbaImage, Option<Vec<u8>>), String> {
         crate::guard::catch_panic(|| decode_unguarded(bytes, max_alloc)).unwrap_or_else(|_| Err(UNREADABLE.into()))
     }
 
@@ -86,7 +88,7 @@ mod decoder {
         crate::guard::catch_panic(find).ok().flatten().and_then(read)
     }
 
-    fn decode_unguarded(bytes: &[u8], max_alloc: u64) -> Result<image::RgbaImage, String> {
+    fn decode_unguarded(bytes: &[u8], max_alloc: u64) -> Result<(image::RgbaImage, Option<Vec<u8>>), String> {
         let refused = |e: Error| match e {
             Error::Unsupported(_) | Error::MissingBox("hvcC" | "meta") => UNSUPPORTED.to_string(),
             _ => UNREADABLE.to_string(),
@@ -126,7 +128,10 @@ mod decoder {
             e => refused(e),
         })?;
         let mut img = image::RgbaImage::from_raw(decoded.width, decoded.height, decoded.data).ok_or(UNREADABLE)?;
-        if let Some(profile) = source_profile(&ctx) {
+        if let Some((profile, icc)) = source_profile(&ctx) {
+            if let Some(icc) = icc.filter(|icc| vectorcraft_doc::source_icc::carries_rgb(icc, &profile)) {
+                return Ok((img, Some(icc.to_vec())));
+            }
             for pixel in img.pixels_mut() {
                 let [r, g, b, a] = pixel.0;
                 let device = [r, g, b].map(|v| f32::from(v) / 255.0);
@@ -136,7 +141,7 @@ mod decoder {
                 }
             }
         }
-        Ok(img)
+        Ok((img, None))
     }
 
     /// The primary image and its alpha image, when it has one.
@@ -602,12 +607,13 @@ mod decoder {
     const P3_PRIMARIES: u16 = 12;
     const SRGB_TRANSFER: u16 = 13;
 
-    /// The profile the decoded RGB values are in when it isn't sRGB: the primary item's RGB ICC
-    /// profile, else Display P3 when its `nclx` names P3 primaries with the sRGB curve. A grid
-    /// without its own `colr` takes its first tile's, as cameras write it on the tiles. A profile
-    /// that can't be read, or isn't RGB, is left out and the values are read as sRGB. Without any
-    /// `colr`, the HEVC stream's color description ([`stream_nclx`]) is read the same way.
-    fn source_profile(ctx: &Context<'_>) -> Option<vectorcraft_color::cms::IccProfile> {
+    /// The profile the decoded RGB values are in when the file names one, with its bytes when it is
+    /// an ICC profile the file embeds: the primary item's RGB ICC profile, else Display P3 when its
+    /// `nclx` names P3 primaries with the sRGB curve. A grid without its own `colr` takes its first
+    /// tile's, as cameras write it on the tiles. A profile that can't be read, or isn't RGB, is
+    /// left out and the values are read as sRGB. Without any `colr`, the HEVC stream's color
+    /// description ([`stream_nclx`]) is read the same way.
+    fn source_profile<'a>(ctx: &Context<'a>) -> Option<(vectorcraft_color::cms::IccProfile, Option<&'a [u8]>)> {
         use vectorcraft_color::cms::{self, IccProfile, ProfileKind};
 
         let id = ctx.meta.primary;
@@ -616,12 +622,13 @@ mod decoder {
         let tile = || ctx.grid(id).ok().flatten().and_then(|(_, tiles)| tiles.first().and_then(|&t| ctx.props(t).ok())).filter(described);
         let props = if described(&own) { Some(own) } else { tile() };
         if let Some(icc) = props.as_ref().and_then(|p| p.icc) {
-            return IccProfile::from_bytes(None, icc).ok().filter(|p| p.kind == ProfileKind::Rgb);
+            return IccProfile::from_bytes(None, icc).ok().filter(|p| p.kind == ProfileKind::Rgb).map(|p| (p, Some(icc)));
         }
         let nclx = match props {
             Some(props) => props.nclx?,
             None => stream_nclx(ctx)?,
         };
-        (nclx.primaries == P3_PRIMARIES && nclx.transfer == SRGB_TRANSFER).then(|| cms::icc::builtin_rgb(cms::DISPLAY_P3)).flatten()
+        let p3 = (nclx.primaries == P3_PRIMARIES && nclx.transfer == SRGB_TRANSFER).then(|| cms::icc::builtin_rgb(cms::DISPLAY_P3));
+        p3.flatten().map(|p| (p, None))
     }
 }

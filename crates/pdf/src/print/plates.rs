@@ -756,6 +756,10 @@ impl<'a> Separator<'a> {
                 AppearanceItem::Stroke(l) => l.blend == BlendMode::Normal,
             };
             if normal && inkless(it.overprint(), it.paint()) {
+                // In a pattern, a gradient that shows on no plate isn't counted on this one either.
+                if tile && matches!(it.paint(), Paint::Gradient(g) if !vectorcraft_doc::coverage::gradient_has_positive_opacity(g)) {
+                    *it.overprint_mut() = false;
+                }
                 *it.paint_mut() = Paint::None;
             } else if normal && it.overprint() {
                 self.clear_inkless_stops(plate, it.paint_mut());
@@ -1959,9 +1963,67 @@ mod mask_tests {
         d.patterns
             .push(PatternDef::new("Tile", vec![square(901, Paint::None, true), square(902, ink(1.0, 0.0), true), square(903, ink(0.0, 1.0), false)]));
         let separator = Separator::new(&d, &PrintSettings::default(), false);
-        let stand_in = |plate: &str| separator.plate(plate).pattern("Tile").unwrap().stand_in_paint(true);
-        assert!(matches!(stand_in("Cyan"), Some((Paint::Solid { .. }, true))), "{:?}", stand_in("Cyan"));
-        assert_eq!(stand_in("Magenta"), Some((Paint::None, true)));
+        let stand_in = |plate: &str| separator.plate(plate).pattern("Tile").unwrap().stand_in_paint(true, &|_| false);
+        let cyan = stand_in("Cyan").unwrap();
+        assert!(cyan.overprint && matches!(cyan.paint, Paint::Solid { .. }), "{cyan:?}");
+        let magenta = stand_in("Magenta").unwrap();
+        assert!(magenta.overprint && magenta.paint.is_none(), "{magenta:?}");
+    }
+
+    /// The overprinting fill of a clipping path counts on the plates it puts no ink on too, before the
+    /// art it clips.
+    #[test]
+    fn plates_take_the_stand_in_paint_of_a_clipping_path_from_one_row() {
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        let square = |id: u64, color: Color, overprint: bool| {
+            let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mut n = Node::path(NodeId(id), shape, Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+            n.appearance.fill_mut().unwrap().overprint = overprint;
+            Arc::new(n)
+        };
+        let children = vec![square(901, Color::cmyk(1.0, 0.0, 0.0, 0.0), true), square(902, Color::cmyk(0.0, 1.0, 0.0, 0.0), false)];
+        let mut d = Document::new(100.0, 100.0);
+        d.color_mode = ColorMode::Cmyk;
+        d.patterns.push(PatternDef::new("Tile", vec![Arc::new(Node::new(NodeId(903), NodeKind::Group { children, clip: true }))]));
+        let separator = Separator::new(&d, &PrintSettings::default(), false);
+        let stand_in = |plate: &str| separator.plate(plate).pattern("Tile").unwrap().stand_in_paint(true, &|_| false).unwrap();
+        assert!(matches!(stand_in("Cyan").paint, Paint::Solid { .. }));
+        let magenta = stand_in("Magenta");
+        assert!(magenta.overprint && magenta.paint.is_none(), "{magenta:?}");
+    }
+
+    /// An overprinting gradient whose stops are all at 0% opacity shows on no plate, so each plate
+    /// takes a dense pattern's color from the row after it. In a symbol, whose instances can give the
+    /// row a paint, it keeps its overprint.
+    #[test]
+    fn plates_skip_a_clear_gradient_for_the_stand_in_paint_of_a_pattern() {
+        use vectorcraft_color::{Gradient, GradientPaint};
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        let square = |id: u64, paint: Paint| {
+            let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mut n = Node::path(NodeId(id), shape, Appearance::basic(paint, Paint::None, 0.0));
+            n.appearance.fill_mut().unwrap().overprint = true;
+            Arc::new(n)
+        };
+        let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+        for opacity in [0.0, 1.0] {
+            let stops = [0.0, 1.0].map(|at| GradientStop { opacity, ..GradientStop::new(at, cyan) }).to_vec();
+            let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+            let mut d = Document::new(100.0, 100.0);
+            d.color_mode = ColorMode::Cmyk;
+            let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Ramp".into(), art: square(903, ramp.clone()), dynamic: true });
+            d.patterns.push(PatternDef::new("Tile", vec![square(901, ramp), square(902, magenta)]));
+            let separator = Separator::new(&d, &PrintSettings::default(), false);
+            let plate = separator.plate("Black");
+            let fill = plate.symbols[0].art.appearance.fill().unwrap();
+            assert!(fill.overprint && fill.paint.is_none(), "the symbol's fill at {opacity}: {fill:?}");
+            let blank = |plate: &str| separator.plate(plate).pattern("Tile").unwrap().stand_in_paint(true, &|_| false).unwrap().paint.is_none();
+            // The magenta square puts no ink on the cyan plate, and the visible gradient none on the magenta one.
+            assert_eq!([blank("Cyan"), blank("Magenta")], [opacity == 0.0, opacity > 0.0], "at {opacity}");
+        }
     }
 
     /// A symbol instance can give a paint to a fill, a stroke or a brushed stroke that has none in the

@@ -4912,8 +4912,11 @@ fn paragraph_styles_follow_the_scale_of_a_masks_type() {
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
     let texts = mask_texts(&r.document);
     assert_eq!(texts.len(), 1, "{:?}", r.warnings);
+    let para = &texts[0].para;
+    assert_eq!(para.style_name.as_deref(), Some("Heading"));
+    assert_eq!((para.left_indent, para.space_before), (16.0, 6.0));
     let heading = r.document.para_styles.iter().find(|s| s.name == "Heading").expect("Heading is in the catalog");
-    assert_eq!((texts[0].para.left_indent, heading.attrs == texts[0].para.style_attrs()), (16.0, true));
+    assert_eq!(heading.attrs, set_by_heading(16.0), "the linked paragraph has no overrides");
 }
 
 /// Type stored with a frame matrix that scales it takes that scale on its paragraphs' indents and
@@ -12123,6 +12126,94 @@ fn warped_type_that_draws_apart_from_its_look_comes_in_as_the_look() {
         let noted: Vec<&String> = notes.iter().filter(|w| w.starts_with(crate::import::ai::WARPED_TYPE_DRAWN)).collect();
         assert_eq!(noted, ["warped text objects that came in as drawn art, not as editable type: 2"], "{notes:?}");
         assert!(crate::is_loss(noted[0]));
+    }
+}
+
+/// A look that doesn't draw as the live warp of [`plain_warped_look`].
+const APART_LOOK: &str = "0 1 1 0 1 0 0 Xa\n54 56 m\n100 56 L\n100 80 L\n54 80 L\nf\n";
+
+/// A text object of story `story` under style `Warped` with the look `drawing`, as mask art has it:
+/// with an opacity mask of the art `mask` where that isn't empty.
+fn warped_in_mask(story: u32, drawing: &str, mask: &str) -> String {
+    let mask = match mask {
+        "" => String::new(),
+        art => format!("/ArtDictionary :\n/Mask :\nX=\n{art}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n"),
+    };
+    format!("u\n{drawing}U\n9 () XW\n{}{mask}1 (Warped) XW\n", text_object(story))
+}
+
+/// The document of a file with two stories `TILT` and a layer of `art`, the art of each opacity mask in
+/// it, and the notes on warped type.
+fn warped_masks(art: &str) -> (Vec<Arc<Node>>, Vec<String>) {
+    let doc = text_document(&[("TILT\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0); 2]);
+    let file = native_with_text(&(warped_style(40.0, WarpOn::Object) + &layer("Art", true, art)), &doc);
+    let (d, mut notes) = crate::ai_alone(&private(&file)).unwrap();
+    let mut masks = vec![];
+    for l in &d.layers {
+        vectorcraft_doc::swatches::walk_with_masks(l, &mut |n| masks.extend(n.extras().mask.as_deref().map(|m| m.art.clone())));
+    }
+    notes.retain(|n| n.starts_with(crate::import::ai::WARPED_TYPE_DRAWN));
+    (masks, notes)
+}
+
+/// The note that `n` warped text objects came in as their looks.
+fn looks_noted(n: usize) -> Vec<String> {
+    if n == 0 { vec![] } else { vec![format!("{}: {n}", crate::import::ai::WARPED_TYPE_DRAWN)] }
+}
+
+/// Warped type in the opacity mask of an object or a group stays live where its warp draws as its
+/// look, and comes in as the look, with the note, where it doesn't.
+#[test]
+fn warped_type_in_an_opacity_mask_is_compared_with_its_look() {
+    let alike = plain_warped_look();
+    for (drawing, live) in [(alike.as_str(), true), (APART_LOOK, false)] {
+        let object = masked_by(&warped_in_mask(0, drawing, ""));
+        let group = object.replacen(&square(20, 20), &format!("u\n{}\nU", square(20, 20)), 1);
+        for art in [object, group] {
+            let (masks, notes) = warped_masks(&art);
+            let [mask] = masks.as_slice() else { panic!("{masks:#?}") };
+            assert_eq!(matches!(mask.kind, NodeKind::Text(_)), live, "{mask:#?}");
+            assert!(mask.visual_bounds().is_some(), "{mask:#?}");
+            assert_eq!(notes, looks_noted(usize::from(!live)));
+        }
+    }
+}
+
+/// Warped type in the mask of warped type in a mask is compared too, and the look that takes the outer
+/// type's place has the outer type's mask.
+#[test]
+fn warped_type_in_a_mask_of_masked_type_is_compared_with_its_look() {
+    let alike = plain_warped_look();
+    let looks = [(alike.as_str(), true), (APART_LOOK, false)];
+    for (outer, outer_live) in looks {
+        for (inner, inner_live) in looks {
+            let (masks, notes) = warped_masks(&masked_by(&warped_in_mask(0, outer, &warped_in_mask(1, inner, ""))));
+            let live: Vec<bool> = masks.iter().map(|m| matches!(m.kind, NodeKind::Text(_))).collect();
+            assert_eq!(live, [outer_live, inner_live], "{masks:#?}");
+            assert_eq!(notes, looks_noted(live.iter().filter(|l| !**l).count()));
+        }
+    }
+}
+
+/// The copy of a clipping path's mask, on the path that keeps its fill, has the looks of its warped
+/// type: both masks come in alike, and their objects have ids of their own.
+#[test]
+fn warped_type_in_a_copied_opacity_mask_is_compared_with_its_look() {
+    let alike = plain_warped_look();
+    let (a, b) = ("20 20 m\n20 60 L\n60 60 L\n60 20 L\n", "25 25 m\n25 55 L\n70 55 L\n70 25 L\n");
+    let red = "0 1 1 0 1 0 0 Xa\n";
+    for (drawing, live) in [(alike.as_str(), true), (APART_LOOK, false)] {
+        let masked = masked_by(&warped_in_mask(0, drawing, ""));
+        let mask = masked.strip_prefix(&format!("{}\n", square(20, 20))).unwrap();
+        let (masks, notes) = warped_masks(&format!("0 Ae\nq\n*u\n{red}{a}h\nW\nf\n{mask}{b}h\nW\nf\n*U\n{red}{a}f\nQ\n"));
+        assert_eq!(masks.iter().map(|m| matches!(m.kind, NodeKind::Text(_))).collect::<Vec<_>>(), [live; 2], "{masks:#?}");
+        assert_eq!(notes, looks_noted(if live { 0 } else { 2 }));
+        let mut ids = vec![];
+        masks.iter().for_each(|m| vectorcraft_doc::swatches::walk_with_masks(m, &mut |n| ids.push(n.id)));
+        let count = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), count, "{masks:#?}");
     }
 }
 

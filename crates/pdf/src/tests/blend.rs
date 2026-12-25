@@ -794,6 +794,31 @@ fn the_steps_of_a_live_blend_knock_out_as_on_the_canvas() {
     }
 }
 
+/// The first of three steps between a clipping group and a path is the clipping group painted with
+/// the path's fill, which covers its red member on the canvas and in the file.
+#[test]
+fn a_step_of_a_blend_that_is_a_group_with_a_fill_of_its_own_is_painted() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeKind};
+
+    let mut d = Document::new(100.0, 20.0);
+    let left = Rect::new(0.0, 0.0, 10.0, 20.0);
+    let mut clip = rect(left, (0.0, 0.0, 0.0));
+    clip.id = d.alloc_id();
+    clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+        *clipping = true;
+    }
+    let mut member = rect(left, (200.0 / 255.0, 0.0, 0.0));
+    member.id = d.alloc_id();
+    let window = Node::new(d.alloc_id(), NodeKind::Group { children: vec![clip.into(), member.into()], clip: true });
+    let mut last = rect(Rect::new(80.0, 0.0, 90.0, 20.0), (0.0, 0.0, 200.0 / 255.0));
+    last.id = d.alloc_id();
+    let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() };
+    add(&mut d, Node::new(NodeId(0), NodeKind::Blend { children: vec![window.into(), last.into()], spec: Box::new(spec) }));
+    assert_drawn(&d, 5, [200, 0, 0]);
+    assert_drawn(&d, 25, [0, 0, 200]);
+}
+
 /// A blend that is neutral to knockout knocks out inside a knockout group. The blend is one element
 /// of that group: the art below shows through as much as the steps let it.
 #[test]
