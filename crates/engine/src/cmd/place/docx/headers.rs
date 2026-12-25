@@ -11,16 +11,15 @@
 //!
 //! The rest is VectorCraft's own. The headers and footers go after the notes, each from a new
 //! paragraph: section after section, first the headers and then the footers, of the first page, of odd
-//! pages and of even pages. A part is placed once, at the first reference to it that a page shows,
-//! however many sections refer to it or take it from the section before. A reference is in the section
-//! that has it, also when the first page that shows it is one of a later section that takes it from
-//! there. The text boxes anchored in the headers and footers come after all of them. The lists start
-//! again in each header or footer, and in the text boxes of each one. One that no page shows is left
-//! out with its text boxes. Of two references in a section for the same pages, the first is read. A
-//! `w:type` that §17.18.36 doesn't list, or none, is read as `default`. A `w:sectPr` in a table, a
-//! text box, a note, a header or a footer ends no section, and neither does one whose paragraph mark
-//! was deleted or moved away with Track Changes: its text belongs to the next section, which takes its
-//! headers and footers where it has none of its own.
+//! pages and of even pages. A part is placed once, with the first section whose pages show it, however
+//! many sections refer to it or take it from the section before. The text boxes anchored in
+//! the headers and footers come after all of them. The lists start again in each header or footer, and
+//! in the text boxes of each one. One that no page shows is left out with its text boxes. Of two
+//! references in a section for the same pages, the first is read. A `w:type` that §17.18.36 doesn't
+//! list, or none, is read as `default`. A `w:sectPr` in a table, a text box, a note, a header or a
+//! footer ends no section, and neither does one whose paragraph mark was deleted or moved away with
+//! Track Changes: its text belongs to the next section, which takes its headers and footers where it
+//! has none of its own.
 
 use std::collections::HashSet;
 
@@ -61,14 +60,15 @@ struct Reference<'a> {
     id: &'a str,
     /// It is for odd pages, which every section has.
     odd: bool,
-    /// A page of the document shows it.
-    shown: bool,
+    /// How many others a page of the document shows before the first page that shows it. None: no page
+    /// shows it.
+    shown: Option<usize>,
 }
 
 impl<'a> Reference<'a> {
     /// The reference to `id` in the place `slot` among [`SLOTS`], before a page shows it.
     fn new(id: &'a str, slot: usize) -> Self {
-        Self { id, odd: !matches!(slot % PAGES, FIRST | EVEN), shown: false }
+        Self { id, odd: !matches!(slot % PAGES, FIRST | EVEN), shown: None }
     }
 }
 
@@ -131,6 +131,8 @@ pub(super) fn read(zip: &Archive, (main, doc): (&str, &El), drawings: &Drawings,
         }
     }
     let mut references: Vec<Reference> = vec![];
+    // The number of references that a page shows.
+    let mut count = 0;
     // The references of the section being read, its own or taken from the sections before it.
     let mut current: [Option<usize>; SLOTS] = [None; SLOTS];
     // The ids that deleted section breaks give the next section, for the ones it has none of its own for.
@@ -165,18 +167,25 @@ pub(super) fn read(zip: &Archive, (main, doc): (&str, &El), drawings: &Drawings,
                 EVEN => even_pages,
                 _ => true,
             };
-            if shown && let Some(reference) = current.and_then(|i| references.get_mut(i)) {
-                reference.shown = true;
+            if shown
+                && let Some(reference) = current.and_then(|i| references.get_mut(i))
+                && reference.shown.is_none()
+            {
+                reference.shown = Some(count);
+                count += 1;
             }
         }
     }
+    // One that a section takes from the section before it can be shown there first, after the others of
+    // the section before.
+    references.sort_by_key(|r| r.shown.unwrap_or(usize::MAX));
     // The relationships looked at, each one once: the names of their parts can be long. At most as many
     // are looked at as a package can hold files.
     let mut looked_at: HashSet<&str> = HashSet::new();
     // The package's parts found, in lowercase: it matches names in any ASCII case.
     let mut seen: HashSet<String> = HashSet::new();
     for shown in [true, false] {
-        for reference in references.iter().filter(|r| r.shown == shown) {
+        for reference in references.iter().filter(|r| r.shown.is_some() == shown) {
             let found = if reference.odd { out.deleted } else { out.unused };
             if found || !looked_at.insert(reference.id) {
                 continue;

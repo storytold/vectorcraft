@@ -1083,6 +1083,53 @@ fn a_symbol_library_in_a_ai_file_without_layers_loads_its_symbols() {
     assert_eq!(names, ["Star", "Leaf", "Arrow"], "{r}");
 }
 
+/// An Image Trace object in the editing data is one the Image Trace commands take: Release gives
+/// its source image back, Expand its paths, and its saved settings trace it again.
+#[test]
+fn an_image_trace_object_in_a_ai_file_is_released_expanded_and_traced_again() {
+    let art = format!(
+        "%_0 Ae\n%_u\n%_%AI5_File:\n%_%AI5_BeginRaster\n%_() 1 XG\n%_/DeviceRGB XN\n%_[ 10 0 0 10 20 60 ] 2 2 0 Xh\n\
+         %_[ 10 0 0 10 20 60 ] 0 0 2 2 2 2 8 3 0 0 0 0 4 4 0 0\n%_%%BeginData: 24\nXI\n%FF00000000FFFF00000000FF\n%_%%EndData\n%_XH\n%_%AI5_EndRaster\n%_N\n%_U\n\
+         %_/ArtDictionary :\n%_/Dictionary :\n%_0 /Int (adobe/vectorize/visualize) ,\n%_0 /Int (adobe/vectorize/mode) ,\n\
+         %_1 /Int (adobe/vectorize/ip/typecolor) ,\n%_2 /Int (adobe/vectorize/ip/Limitedcolors) ,\n%_0 /Int (adobe/vectorize/ip/NoiseFidelity) ,\n\
+         %_; (adobe/vectorize/options) ,\n%_;\n%_9 () XW\n\
+         0 Ae\nu\nu\n0 0 0 0 1 0 0 Xa\n{}f\n0 0 0 0 0 0 1 Xa\n{}f\nU\n6 () XW\nU\n9 () XW\n(Adobe Vectorized Object) 1 0 0 XP\n9 () XW\n",
+        ai::rect(20.0, 40.0, 30.0, 60.0),
+        ai::rect(30.0, 40.0, 40.0, 60.0)
+    );
+    let data = ai::editing_data(200.0, 100.0, &ai::layer("Art", &art));
+    let file = ai::ai(&compressed(data.as_bytes()), "1 0 0 rg 20 40 10 20 re f 0 0 1 rg 30 40 10 20 re f");
+    let opened = || {
+        let mut s = Session::new();
+        let r = open(&mut s, "trace.ai", &file, json!({})).unwrap();
+        let art = s.doc().unwrap().doc.layers[0].children().unwrap().clone();
+        let [trace] = art.as_slice() else { panic!("one object: {r} {art:#?}") };
+        assert_eq!(names(&art), ["Image Trace"], "{r}");
+        let params = trace.extras().trace.as_deref().unwrap()["params"].clone();
+        (s, trace.id.0, params)
+    };
+    let art = |s: &Session| s.doc().unwrap().doc.layers[0].children().unwrap().clone();
+
+    let (mut s, id, _) = opened();
+    s.execute("imageTrace.release", &json!({"ids": [id]})).unwrap();
+    let released = art(&s);
+    assert!(matches!(released.as_slice(), [n] if matches!(n.kind, NodeKind::Image(_)) && n.visible), "{released:#?}");
+
+    let (mut s, id, _) = opened();
+    s.execute("imageTrace.expand", &json!({"ids": [id]})).unwrap();
+    let expanded = art(&s);
+    let paths = expanded[0].children().unwrap();
+    assert!(expanded.len() == 1 && paths.len() == 2 && paths.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })), "{expanded:#?}");
+
+    let (mut s, id, params) = opened();
+    s.execute("imageTrace.make", &json!({"ids": [id], "params": params})).unwrap();
+    let again = art(&s);
+    assert_eq!(names(&again), ["Image Trace"], "{again:#?}");
+    let record = again[0].extras().trace.as_deref().unwrap();
+    assert_eq!((&record["preset"], &record["params"]), (&json!("Custom"), &params));
+    assert!(matches!(again[0].children().unwrap()[0].kind, NodeKind::Image(_)), "{again:#?}");
+}
+
 /// A 1-bit RGB image opens from the editing data in the colors its PDF part shows.
 #[test]
 fn a_one_bit_rgb_image_opens_from_the_editing_data_in_its_colors() {
@@ -3613,6 +3660,32 @@ fn an_imported_thread_keeps_its_carried_font_when_wrap_shapes_change_after_measu
         assert!(laid.glyphs.iter().all(|g| db.is_file_font(g.font_id)), "{:?}", t.plain_text());
     }
     assert_eq!(format!("{}{}", imported_frame(&doc, a).plain_text(), imported_frame(&doc, b).plain_text()), story);
+}
+
+/// Frames in a carried font leave their thread when they are placed, which keeps their text and font;
+/// in an installed font they stay threaded.
+#[test]
+fn placed_threads_in_a_carried_font_become_separate_frames() {
+    let story = "wide letters fill the frame long before the stand in font would ".repeat(4);
+    let (mut doc, a, b) = thread_with_carried_font(&story);
+    load::initialize_file_threads(&mut doc, false, true);
+    assert!(!imported_frame(&doc, a).file_fonts_in_use().is_empty());
+    let nodes: Vec<_> = doc.layers[0].children().unwrap().iter().map(|n| (**n).clone()).collect();
+
+    assert!(imported_frame(&doc, b).first_para_continues, "the second frame starts inside the paragraph");
+
+    let (copies, threads) = crate::cmd::place::copies(&mut Document::new(600.0, 300.0), &nodes, &doc.text_threads);
+    assert!(threads.is_empty(), "{threads:?}");
+    let continues = |node: &Node| matches!(&node.kind, NodeKind::Text(t) if t.first_para_continues);
+    assert!(!copies.iter().any(|copy| continues(copy)), "each separate frame starts a paragraph");
+
+    let mut installed = nodes;
+    for node in &mut installed {
+        let NodeKind::Text(t) = &mut node.kind else { panic!("not text") };
+        t.file_fonts = None;
+    }
+    let (copies, threads) = crate::cmd::place::copies(&mut Document::new(600.0, 300.0), &installed, &[vec![a, b]]);
+    assert_eq!(threads, [copies.iter().map(|n| n.id).collect::<Vec<_>>()]);
 }
 
 /// A thread in a carried font whose frames did not change is left as it is by a reflow.

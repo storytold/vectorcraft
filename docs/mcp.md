@@ -485,6 +485,50 @@ If a browser save fails, the panel shows the error. Automation can set
 `format` to `web` in `document.exportFont`; the result lists the archive's
 file names in `files`.
 
+### Install the font
+
+On the desktop, click **Install** beside **Export** in **Create Font** to build the font with the checks of an
+export and install it in the font store the Craft apps share. The font is in VectorCraft's font lists at once, and
+in the other apps that read the store. It is a TTF, or an OTF when the drawing keeps CFF bearings from an import.
+**Install** then becomes **Update**, which replaces the installed font with the drawing as it is now.
+
+- **Keep installed font up to date** installs the font again one second after the last change of the settings or
+  the drawing. It is off when a drawing opens and is not saved. Updates need worker threads, and run while Create
+  Font is open and shows the drawing. They wait while a dialog previews a change. A newer change cancels an update
+  that has not written the font yet. The checkbox belongs to one family name and style: after a change of either it is
+  off. An update replaces only the build that Create Font installed for this drawing since the drawing was opened: when
+  another drawing or app has replaced or removed the font since, the checkbox turns off and the store stays as it is.
+  Click **Update** before the checkbox for a font that was replaced, or that Create Font has not installed for this
+  drawing since it was opened. Builds are compared by their contents, apart from the times in the file, so a font that
+  another drawing or app removed and installed again unchanged still counts as this drawing's.
+- The updates follow every change of the drawing, also one that a script or automation makes, with automation roots
+  too. After you turned the checkbox on, they install the font as your own click on **Update** does, the copies for
+  other programs included. Turn the checkbox off before you let automation change a drawing whose installed font must
+  stay as it is.
+- **Remove Installed Font** takes the font out of the store.
+- Quit waits for an install or a removal that you asked for. **Quit Without Waiting** gives it 2 seconds. One that has
+  not begun to change the store by then is stopped, and the store stays as it is. The app waits up to 10 more seconds
+  for one that has begun.
+- Type set in the font is laid out again after an install, an update or a removal, without an undo step and without
+  marking the document as changed.
+- A change that a dialog previews is left out until you confirm it.
+- A font that does not pass the checks is not installed, and the font installed before stays.
+- A family name that another installed font has is refused.
+- Each drawing installs one style of its family, and the family's other installed styles stay. After a change of
+  the family name or the style, **Install** adds another font, and the first one stays until you remove it.
+
+`document.installFont {family?, sequence?, baseline?, pairs?, autoSpace?, margin?, features?}` does the same for the
+active drawing and saves no settings. In a `command.batch` it installs the drawing as the earlier steps left it,
+and the font stays installed when a later step fails. In a batch with `discard: true` it installs the drawing as it
+was before the batch, and the font stays installed too. It returns `family`, `style`, `format`, `glyphs` and `changed`,
+which is false when the installed font already matches, and `families` and `faces` when it scanned the fonts again.
+`document.removeInstalledFont {family?, style?}` removes one style and returns `installed: false`. Both fail under
+automation roots, because the store is outside them, and neither runs in a script. A font that you made available to
+other programs can only be removed by your own click in Create Font, and an install by automation leaves those
+programs' copy as it was: the result then has a `warning`, and your own click on **Update** brings the copy up to
+date.
+Neither command needs a download setting: nothing is fetched or sent.
+
 ### Import font outlines
 
 Open **Type > Create Font** with or without a drawing. Under
@@ -1194,7 +1238,11 @@ the suite) keep the agent to the folders you give it:
   objects' document) when that document names a file outside the read roots: a linked image or placed file, the
   relative path kept of one (taken from the document's folder), or a data set's image, in every symbol,
   pattern, graph design and brush, used or not. A stored brush entry that does not read as a brush is refused
-  too, since its links cannot be checked. Files that carry no native document are written as before, and the
+  too, since its links cannot be checked. A file that also holds the art of placed documents is refused when a
+  linked image in that art, in the art of their brushes, symbols and patterns included, is outside the read
+  roots: a `.ai` or `.ait` file unless `editingData` is `false` or `aiVersion` is 14, an EPS file with
+  `editableEps`, a PDF with Preserve Editing whose art reaches past the artboards, and a native file or template
+  in a `version` before 4. Files that carry no native document are written as before, and the
   document keeps every link and data set.
 - The document these outputs carry (an SVG or SVGZ with `preserveEditing`, a native file or template, an EPS
   file, a `.ai` or `.ait` file, a PDF with Preserve Editing, and the document `file.package` writes and the
@@ -1402,7 +1450,8 @@ undo step:
 - `threads` links type frames, `patterns` and `symbols` add or replace definitions the objects use, and `images` adds
   image data. To give an image object other data, also `replace` it with the new content key as its `key`.
 - What a patch sends is kept within the ranges a file's is: type values out of range are put back in it, and tags
-  and opacity-mask art whose ids are missing or taken get ids of their own.
+  and opacity-mask art whose ids are missing or taken get ids of their own. Ruler guides in the art of a symbol or
+  pattern are left out, as they are when a file is opened.
 
 Every patch names the document its client's copy came from: `uid`, `revision` and `identity`, as `document.inspect`
 returns them, and each patch's reply returns them for the next one. A patch from another document, or from before
@@ -1709,8 +1758,19 @@ display-sRGB input once on the next draw, which removes the key.
 When the opening color context changes, Artboard Options refreshes the background swatches. Reopen the dialog to
 edit Background Color or save the draft.
 Raster export options that offer an output color model use that model for the background swatch and its Color Picker.
-`ui.colorPanel` selects the panel mode. A rejected conversion leaves
-the previous mode selected, and
+`ui.colorPanel` selects the panel mode. The mode chooses the values the panel shows, converted through the document's
+color settings; the color, its swatch link and the undo history stay as they are until a value is edited. The picked
+mode shows this color, and what Invert and Complement make of it, until the selection changes, also when the same
+objects are selected again afterwards. Another object of the same symbol instance or Objects on Path group is another
+selection, and so is the type path of the same type object. A `command.batch` counts as one command: it ends the mode
+only when it leaves another selection. Each step of the `command_batch` tool is a command of its own, also with
+`atomic`, so a step that leaves another selection ends the mode although a later step selects the same objects again.
+An event of a `ui.pointer` request that leaves another selection ends it in the same way. A gradient stop, a freeform
+point or the other proxy of the same selection shows in the picked mode too when it has this color. With objects
+selected, a color set another way shows in its own color model, in the mode picked last when that mode has this model
+(`hsb` and `websafe` have the RGB one). With nothing selected, the color for new art shows in the mode picked last,
+whatever its model. In both cases a tint of a global or spot swatch shows the Tint row instead (`shown` is `tint`)
+until a mode is picked for it.
 `ui.colorPicker` opens the picker through `run_command` with the remote backend. Edit › Keyboard Shortcuts lists `ui.colorPicker` as
 Color Picker… with no default key; a key assigned there opens the picker for the proxy in front, as `{}` does. With no
 document open, `ui.colorPicker` returns `no document open` and opens nothing.
@@ -1885,7 +1945,7 @@ ends the wait, so the sampler can be shown again. The BSDs and headless sessions
 | `pathfinder` | `{operation, ids?}` | `unite`, `minusFront`, `intersect`, `exclude`, `divide`, `trim`, `merge`, `crop`, `outline`, `minusBack`. The Pathfinder panel's Unite button also combines overlapping contours of a single path or compound path in one Undo step. For a live version, apply the `pathfinder.*` effect to a group (`effect.apply` groups several loose selected objects first). In remote desktop mode, `run_command` and `invoke_menu` can both call `pathfinder.repeat` with `{}`. Successful panel operations, direct `object.pathfinder.*` commands, and `command.batch` steps (including Actions panel playback) set its history. Repeat applies it to the current selection using current Pathfinder Options. Trap, compound-shape edits, live effects and `action.batch` do not set history. With no history it returns "no Pathfinder operation applied yet". |
 | `transform` | `{ids?, dx?, dy?, rotate?, scale?, scaleX?, scaleY?, reflect?, shear?, origin?, copy?}` | Runs move, rotate, scale, reflect, shear in that order. `rotate` is in degrees counter-clockwise; a positive `shear` moves the top to the right. Returns `applied`, the steps run in order. With `copy: true`, the first step duplicates once and the result also includes the copied object `ids` (not ruler guide IDs; selected ruler guides may be copied too when `ids` is omitted). With `copy: true` and no transform steps, copies in place and returns an empty `applied` list. A `scale`, `reflect` or `shear` that its command would refuse returns that error before any step runs; nothing changes and no undo step is recorded. The same holds for a step that is neither a number nor null, a `reflect` that is not a string, a `copy` that is not true or false, and an `origin` that is not two numbers. A null `rotate`, `scale`, `scaleX`, `scaleY`, `shear`, `reflect`, `copy` or `origin` is left out; a null `dx` or `dy` counts as 0, so it still runs the move. |
 | `create_graph` | `{type?, x, y, width, height, csv? \| series?, categories?, rows?}` | The nine Illustrator graph types: column, stacked column, bar, stacked bar, line, area, scatter, pie and radar. An empty CSV cell or a `null` in `rows` is a blank value; a number in straight quotes is a label. Edit later with `graph.setData` / `graph.setType` via `run_command`. `graph.column {design, columnType: vertical\|uniform\|repeating\|sliding, each, fractions: chop\|scale}` draws the columns or bars of the series picked with Group Selection (or `seriesIndexes`, or all of them) with a graph design saved by `graph.design`; with no `design` it returns the series' current design and options. Type in the design that holds a `%` followed by two digits shows each column's value, with at least the first digit's places before the decimal point and the second digit's places after it. |
-| `text_wrap` | `{ids?, offset?, invert?, release?}` | Area type below the objects (same layer) flows around them. A type object in `ids` with another of them above it in its layer is the text to wrap, not a wrap object, so the objects and the type can be selected together. The reply has a `warning` when no area type lies below any of the wrap objects. `offset` is in points, from -1000 to 1000 (default 6). An offset outside that range or not a number, or an `invert` or `release` that is not true or false, is an error and changes nothing; `object.textWrap.make` and `object.textWrap.options` refuse the same values. |
+| `text_wrap` | `{ids?, offset?, invert?, release?}` | Area type below the objects (same layer) flows around them. A type object in `ids` with another of them above it in its layer is the text to wrap, not a wrap object, so the objects and the type can be selected together. The reply has a `warning` when no area type lies below any of the wrap objects or the objects have no area for text to wrap around. `offset` is in points, from -1000 to 1000 (default 6). An offset outside that range or not a number, or an `invert` or `release` that is not true or false, is an error and changes nothing; `object.textWrap.make` and `object.textWrap.options` refuse the same values. |
 | `undo` / `redo` | `{}` | Many calls that change nothing record no undo step, for example `object.align` with nothing to move, `object.move` by 0 without `copy`, `path.moveAnchors` by 0, `layer.setProps` with every row already as given and `object.showAll` with nothing hidden. A save records no undo step in the saved document, also as a `command.batch` step, in a played action or in a script. Other open documents that place the saved file may refresh and record an Update Links step; a script includes that refresh in its Run Script step. `undo` (`edit.undo`) after such a call undoes the step before it. Settings that change without an undo step stay as they are when `undo` or `redo` brings back a step that did not change them: the perspective grid's view options and active plane, the grid preferences (`gridlineEvery`, `gridSubdivisions`), the export settings (`assets.settings.set`), and the current brush and symbol. A step that changed one of them, such as a perspective grid preset that shows the grid, takes that change back. The point Automatic Plane Positioning holds comes back with the step, and is let go when the active plane kept is another one. `inspect_document` lists the undo steps as `history`. `run_command` with `edit.clearHistory` removes every undo and redo step of the active document and returns `{cleared}`, the number of steps removed; the document stays as it is, and the command records no undo step. `run_command` with `edit.newDocumentFromState` and `{index?, created?}` makes a new document holding the art as it was at that state and makes it the active document, and returns `{index, title}`. `index` is a row of the History panel, with 0 the oldest state kept, and an omitted `index` uses the current state. The current row uses the confirmed art while a dialog previews, whether the caller gives its index or omits it. An `index` that names no state fails with `no history state N`, one that is not a whole number (null included) with `` `index` must be a whole number ``, and either changes nothing. `created` is File Info's created date in Unix seconds or null, and defaults to now. The new document takes the next `Untitled-N` name, is marked unsaved, has nothing selected and has no steps to undo or redo. It is out of symbol, opacity-mask and pattern editing, and the art drawn in a pattern's tile is stored in the pattern, as `object.pattern.done` stores it. The source document and its steps stay as they are, except that typing or a drag in progress is first kept as a step. `run_command` with `history.addBookmark` and `{index?, name?, note?}` puts a bookmark on a state of the History panel and returns `{id, index, name, note}`; the panel's row for that state then shows the bookmark's name, its note and a picture of the document at that state. `index` is a row as for `edit.newDocumentFromState`, and an omitted `index` uses the current state. `name` defaults to the trimmed name of the row's step cut to 256 characters, `Bookmark` if the step name is blank after trimming, or `Open` for row 0. A supplied name must be 1 to 256 characters after trimming, and `note` is preserved as entered, with a limit of 4,096 characters including whitespace. A state holds one bookmark. A bookmark is not an undo step, does not change the document and is not saved with it: `undo` and `redo` keep it, a change recorded without an undo step keeps the current state's bookmark on it, and a bookmark is removed when its state leaves the history (the History States limit, the memory budget, `edit.clearHistory`, or a new edit that clears the steps to redo). A bookmark on a redo state that entering symbol editing set aside is kept while the step that entered symbol editing is still in the history, unless the memory budget, or the limit of 32 symbol editing entries kept at once, removes that redo state after the entering step is undone, and is listed again when leaving symbol editing without a change brings that redo state back. A bookmark on a redo state that an open undo group sets aside stays in the history while the group is open. It is absent from the list while set aside. Canceling the group restores its redo state and lists it again. Each bookmark counts its name, its note and a picture of at most 128 by 128 pixels against the history's memory budget. `history.editBookmark` with `{id, name?, note?}` renames a bookmark or changes its note (an empty note removes it) and returns `{id, name, note, changed}`; `history.removeBookmark` with `{id}` removes it and returns `{removed}`; `history.bookmarks` returns `{current, bookmarks: [{id, index, name, note}]}`, with `current` the current state's row. During an interaction preview that row refers to the committed state. Bookmark changes are excluded from actions and the journal. `history.addBookmark`, `history.editBookmark`, and `history.removeBookmark` are refused as `command.batch` steps. Before running `history.addBookmark`, keep or cancel any typing, drag, dialog preview, or pending tool edit. Adding or changing a bookmark while a script is running or an undo group is open in any document returns an error and leaves every history unchanged. Adding or editing a bookmark can trim the oldest steps in open documents to meet the shared history memory budget. The add result's `index` is the row after trimming. If trimming would remove the added or edited bookmark's state, the command returns an error and leaves every history unchanged. The History panel's `ui.history.addBookmark` keeps pending tool edits and typing first. If keeping a pending edit fails or trims the requested state, adding the bookmark returns an error. An `index` that names no state, a state that already has a bookmark, an unknown `id`, an empty name, or a name or note that is not a string or is too long are errors that change nothing. To go to a bookmarked state, run `undo` or `redo` until `current` equals its `index`. When a command keeps a drag whose preview Real-time Drawing off had not applied yet (`edit.undo`, `edit.redo`, `edit.clearHistory`, `edit.newDocumentFromState` and the other commands that end a drag first), and applying that preview gives a warning, the command's result carries it as `previewWarning`, and as `warning` too when the command gives no warning of its own; the app's status bar shows `warning`. Any other command that changes the document during a tool's drag, from `run_command`, a panel or a menu, records its own undo step before the drag's. The command acts on the document without the drag's preview, and the drag then continues from the command's result: with Real-time Drawing on, the drag's preview is applied again at once, and with it off, the release applies it as before. The release records the drag's step after the command's, `undo` takes back the drag first and the command next, and Escape cancels only the drag. The drag acts on the objects it started with, so a selection the command makes (`select.all`, `edit.duplicate`) does not change what the drag moves, and the drag's release and Escape set the selection as they do without the command (with Real-time Drawing on, so does each move of the drag); a command that records no undo step, such as `select.none`, adds no step. When the command deletes or changes the art being dragged, the drag continues with the art the command left, and a drag left with nothing to change records no step. A warning or an error from the drag's preview applied again after the command is in the command's result as `previewWarning`. Typing in progress is kept as a step of its own before the command. Two cases run the command inside the drag, which then keeps the command's edit as part of its own step: a press of the Quick Pen (an edit to its path ends the path), and `object.transform` with `copy` during an Alt-drag, which copies the art as the drag's move left it. While any dialog previews, `undo`, `redo`, `edit.clearHistory`, `command.batch` and the other commands that keep a drag first cancel the dialog's preview instead of keeping it: only the dialog's OK records its values, so `undo` takes back the step before the dialog and `redo` never brings the preview back. The journal keeps a copy made on the preview so a later Paste replays with the copied art. A save (`document.save`, `file.saveAs`, `file.saveCopy`, `file.saveAsTemplate`) writes the document without the preview as a step of its own in the journal. An engine save during an unmarked dialog preview leaves the preview and edits made inside it on show. For either kind of dialog preview, the journal replays earlier buffered print, export, package, and metadata template writes before the save, including when the preview is later canceled or kept. Replaying those writes restores the clipboard and remembered settings before the next journal entry. Committing an unmarked preview keeps the full export and its destination in a recorded action. An unconfirmed Export for Screens replacement request inside a preview leaves export settings alone and is omitted from replay. Cancel takes the tentative edits back and keeps the saved document and its written dates. A dialog that runs outside commands as steps of their own previews again after an engine save. A save through the File menu or the frontend's `document.save` validates the confirmed document, cancels the preview, then applies any pending SVG Source draft. The journal keeps copies made on the preview. A validation error leaves the preview in place. After a save takes the preview off, the dialog previews again on its next frame. If a background save finishes during a later preview, Cancel keeps the written File Info dates. A preview that leaves the drawing unchanged keeps the document clean when the write finishes. A confirmed edit made during the write stays unsaved. A press on the canvas, or a tool's edit that begins during the preview (a drag or typing with the Type tool), cancels the preview first and acts on the confirmed document. The tool uses the shown selection restricted to the confirmed document and loads its inherited paints. The dialog waits to preview again or accept confirmation until the gesture and any edit it starts finish, including a cut that runs on release. A failed preview is canceled the same way. Typing at the caret such a click placed also waits. After a click that starts no edit, choosing another tool lets a later dialog keep typing in progress before it previews. Canvas Place and other edits that run directly on release get their own undo steps. Outside edits during that drag get their own undo steps as described above. Apart from the commands above that cancel or set aside a dialog's preview, a command run while a dialog's or a panel's preview is open runs inside that preview, except during the Color Picker's preview or an add-on dialog's preview (Object › Plug-ins, other than Edit Points Only): there a command that changes the document records its own undo step, acts on the document without the preview using the shown selection restricted to objects present in that document, and stays after the dialog's Cancel or OK. A shown selection containing only preview objects becomes empty for the command. A path whose selected anchors or segments the preview renumbered (Set Corners recut it) is left out of that selection, so Clear does not delete its points. A command that is refused leaves the dialog's selection as it was. The dialog previews again from the command's result and selection, including after a failed preview when only the selection changed. An outside selection command's selection and paint defaults stay together after Cancel or OK. `edit.copy` and the `file.*` commands other than `file.documentColorMode` and `file.place` still run on the document as the preview shows it, except that a save during a dialog live preview writes the confirmed drawing. Save As, Save a Copy and Save as Template during a panel field gesture write the drawing on show. When a command from outside the dialog then changes the document, the journal records those commands with the preview they read, before that command, as a `command.batch` that a replay runs on the preview and then takes off the document again; the copy or the written file stays. A later OK or Cancel does not record them again, and an action recorded from the journal leaves that batch out. When that command cancels an undo group holding earlier edits to the dialog's document, or a later cancel takes back the undo group the batch joined, the journal leaves the batch out, and a replay skips the copy and file writes from that batch. An undo group canceled in another document leaves the batch in the journal. The journal records a command run inside a panel's preview with that preview: OK records them together in one `command.batch`, and when Cancel or the next preview drops the command, the journal records a `command.batch` with `discard: true`, the command as its step and the preview as `preview`. A print, export, package or metadata template that the journal already wrote before a save is left out of that entry. A replay of that entry runs the step on the preview and then cancels both, so the document is put back and what the step changed outside it, such as the clipboard, stays, as in the live session. Such a batch refuses a `shape.drawTrail` or `plugin.panelEvent` step, and a preview or step that ends the preview it runs in. An action recording leaves that entry out. Canceling an undo group that has an edit drops the entry with the group's other commands, as it drops a Copy run in the group. An `edit.undoGroup.*` command run inside a panel's preview is journaled where it runs, not with the preview. A preview, or a step of a `command.batch` preview, cannot begin or end an undo group. A `discard: true` batch checks its `preview` (only `command` and `params`, and the keys its command takes) before it ends a preview that is open. The keys of a few commands, such as `flattener.preview`, are not checked, so an unknown key in their params is not refused. The batch also refuses, before it ends the open preview, a command id that no command has, in `preview`, in the steps of a `command.batch` preview or in `commands`, unless a `plugin.*` command runs before it, and a `fileAccess`, `requireSavePath` or `standalonePaints` that is not true or false, on the batch or on a step in `commands` (a `fileAccess` of `null` reads as left out). A batch refused by these checks, for a step it does not accept or for `artboard`, leaves the open preview as it was. A failure when the preview or a step runs comes after the batch has ended the open preview: a preview or a step that fails, ends the preview it runs in (such as `edit.clearHistory`) or switches documents, and an unknown command id after a `plugin.*` command. The batch has then already kept that preview as a step, or canceled it when it was a dialog's live preview or could not be applied again, and the failure does not reopen it. During an add-on dialog's preview, `file.place` adds its art to the document without the preview, as a step of its own that stays after Cancel. While the Type tool edits type, `undo` and `redo` put its caret, with no characters selected, at the end of the text the step changed: after the text it puts back or retypes, or where the text it takes out was. A step that changes no characters, such as a formatting change, leaves the caret and the selection where they are. A `pointer_gesture` held between its `down` and its `up` whose tool edits only on the release (the Blob Brush, the Eraser, the Knife, the Shape Builder) is dropped by a successful `undo` or `redo`, also one inside `command.batch`: its release edits nothing, so the steps to redo stay. This also applies to a Type frame dragged on blank canvas while typing in another text object. Selection-only drags, including Selection, Direct Selection, and Group Selection marquees, and drags that only update a readout or crop box can finish after the history step. A drag that previews its edit is kept as its own step and undone first, as before. Each result also has `name`, the step's English name as History shows it. |
 | `agent_folders` | `{}` | Where VectorCraft opens and saves files for this session: `{read_folder, write_folder}`, each a path or `null`. In the open window, the agent folders the window enforces: those of Preferences › AI Integrations (`Documents/ArtCraft/Agents/VectorCraft` for an empty one), or `null` for both when a saved folder can't be used (a deleted folder, a file) and the window refuses every file (a window from before `agent.folders` was added answers with the saved folders, even one it can't use); in a headless session started for agents, the folders it was confined to (`read_folders` / `write_folders` list them all when a kind has several); a session started without automation roots answers `unrestricted: true`. An app reached with the deprecated `--connect` answers an error: its own `--automation-*-root` flags, if any, confine it. |
 
@@ -1938,8 +1998,11 @@ mode: "set"|"add"|"toggle"|"subtract"}`:
 
 A click with Direct Selection or Group Selection on the frame of area type that is not selected, or with Direct
 Selection on an anchor of type on a path that is not selected, selects the type path: `select.typePath {ids, mode?:
-"set"|"add"|"toggle"}` (Shift adds it or removes an already selected type path on a click). With Direct Selection,
-a drag reshapes it. Point type has no type path, and `select.typePath` refuses it, type in
+"set"|"add"|"toggle"}` (Shift adds it or removes an already selected type path on a click). `add` and `toggle` keep
+the selected ruler guides, the key guide while a type path stays selected, and the key object while it stays selected
+together with another object or a ruler guide; `set` starts a new selection. When `toggle` takes the last type path away,
+the guides stay selected and none is the key.
+With Direct Selection, a drag reshapes it. Point type has no type path, and `select.typePath` refuses it, type in
 perspective, other objects and targets that are hidden, locked or outside the isolated object. A rejected request
 leaves the previous selection unchanged. Attaching selected type to perspective ends type path mode and keeps the
 object selection. While only type paths are selected, `paint.setFill`, `paint.setStroke`, `paint.none`,
@@ -2494,12 +2557,17 @@ Errors (unknown tool, bad arguments, a disabled or failing command) come back as
 `isError: true` and a message. The model can read the message and retry.
 
 Swatches go through `run_command`: `swatch.list` lists every swatch with its colour group, kind and colour;
-`swatch.edit {name, newName?, color?, mode?, global?, spot?, paint?}` edits one (fills, strokes and text linked to a
+`swatch.edit {name, newName?, color?, mode?, global?, spot?, paint?, anyKind?}` edits one (fills, strokes and text linked to a
 global or spot swatch follow its colour and name, as one undo step, in the art, opacity masks, symbols, graph
-designs, pattern tiles, graphic styles and the art of brushes). A replacement colour, gradient or pattern given as
-`paint` (`{color}`, `{gradient}`, `{swatch}` or `{pattern: name}`) is stored as `swatch.new` stores it;
+designs, pattern tiles, graphic styles and the art of brushes, and paints given a gradient swatch's gradient follow its
+name). A replacement colour, gradient or pattern given as
+`paint` (`{color}`, `{gradient}`, `{swatch}` or `{pattern: name}`) is stored as `swatch.new` stores it. It must be of the
+swatch's own kind unless `anyKind: true` is given, which goes with `paint` and without `mode`, `global` and `spot`: a
+gradient or pattern (refused for a swatch in a color group), `{swatch, tint?}` of another global or spot color (a tint
+swatch linked to it, also at 100%), or any paint for a tint swatch then replaces the swatch's paint, the swatch is
+neither global nor spot, and art linked to it keeps its color or gradient, unlinked;
 `swatch.delete {names, unlink?}` deletes
-swatches and colour groups in one undo step (art using a deleted global swatch keeps its colour, unlinked).
+swatches and colour groups in one undo step (art using a deleted global or gradient swatch keeps its colour or gradient, unlinked).
 `swatch.new {color?, mode?, spot?, global?, group?, paint?}` saves a colour (into a colour group with `group`), gradient
 or pattern (a gradient swatch keeps the gradient's aspect, with or without `start` and `end`, and holds no link to
 the swatch its gradient came from, and a pattern swatch holds the pattern untransformed). It takes the paint from its
@@ -2671,8 +2739,9 @@ with a warning. A font used from a document's own Fonts folder that can only be 
 warning when its file is outside the automation read roots. Type drawn in a font only the document carries (kept from an opened file and not installed) is
 written as outlines with a warning, since viewers can't find that font by name. With `embedFonts: true` it is
 written as type in an installed font is, with its font embedded, unless the font's license forbids embedding, the
-type uses color glyphs, or ligatures or combined characters of a font embedded as a subset, or `profile` is
-`tiny12`; the warning then names the reason. Type that is written as outlines anyway (vertical type, small caps,
+font can only be embedded whole and its file is outside the automation read roots, the type uses color glyphs, or ligatures or combined characters of a font embedded as a subset, or `profile` is
+`tiny12`; the warning then names the reason. Some right-to-left and mixed-direction type is written as outlines with
+`embedFonts: true` only (Character Direction, below, lists it). Type that is written as outlines anyway (vertical type, small caps,
 `outlineText`) gives no warning about the font. Type names its faces by numeric `font-weight` (600 for Semibold and for a Japanese face's W6, 300 for
 Light, `bold` for 700), embedded or not. When another face of the family fits the weight, slant and width as well or
 better (Skinny beside Bulky), `font-family` lists the face's legacy family name and its PostScript name before the
@@ -2829,7 +2898,8 @@ filters are listed in `warnings`. Undisplayed objects (`display:none`) come back
 and reflected or repeated gradients (`spreadMethod`) import as gradients that repeat or reflect (see Spread under Examples). `<image>` files (relative links are
 found in the SVG's folder; only files on this computer or the SVG's network share are read, and pasted SVG reads only
 absolute paths) stay linked images (see Linked images); SVG files and `data:` SVGs become art; a file that
-can't be read becomes a placeholder in its box, named in `warnings` and `missingLinks`. A color import can't read
+can't be read becomes a placeholder in its box, named in `warnings` and, in `document.open`'s reply, in `missingLinks`.
+A color import can't read
 (`color()`, `lab()`, `oklch()`) is passed over, as CSS does: the declaration or attribute before it applies
 (`fill:#f00;fill:color(display-p3 1 0 0)` is red), else the inherited or initial color, and then `warnings` names it.
 An attribute stays as it is written when changing it would change what a style sheet's attribute selector
@@ -3246,10 +3316,14 @@ files saved with only a placeholder page are excluded from the comparison.
 
 When a PDF uses `ActualText` to specify replacement text, editable import keeps a line as outlines and reports a glyph
 conflict if a retained embedded font cannot draw the glyphs shown in that line. This includes a painted ligature that
-the retained font can draw only as separate letters. A glyph with ink in a retained embedded font stays as outlines
-on a later line of an `ActualText` span when its replacement text went to an earlier line. If the conflicting line has
-no painted ink, the importer reports the conflict and adds no artwork for the line. A line that also contains a Type 3
-glyph keeps its existing text import behavior and does not report a retained-font glyph conflict.
+the retained font can draw only as separate letters. The replacement of a span that covers several lines or styles is
+divided over them by VectorCraft's own rule: where the glyphs draw its characters, each line and style takes those its
+glyphs draw, and otherwise each takes a share of its whole words, or lines alone take whole characters when there are
+fewer words than lines. A replacement that can't be divided goes to the first line or style that shows something. Where
+other art, a clip or a transparency change comes between its glyphs, only the glyphs before that share the replacement.
+A glyph with ink in a retained embedded font stays as outlines on a line that doesn't hold its characters. If the
+conflicting line has no painted ink, the importer reports the conflict and adds no artwork for the line. A line that also
+contains a Type 3 glyph keeps its existing text import behavior and does not report a retained-font glyph conflict.
 
 Type in a font a PDF embeds and this machine lacks is drawn in glyphs built from the file's own, kept with the document (#4568); `embeddedFonts: false` (default `true`) sets it in the fallback font with the missing-font warning instead, as before. A PDF-compatible `.ai` read through its editing data draws its type in the embedded fonts the PDF import keeps from the PDF part for editable text, when the embedded copy has a glyph for each character drawn, other than whitespace: for All Caps type and the lowercase letters of Small Caps type, the capitals instead of the letters as typed. A threaded story uses one only when a single kept subset covers all of the story's text in that font. Type stays in the substitute font when two embedded fonts the PDF import keeps for editable text have different names that map to the same family and style. Preferences › File Handling › Use Fonts Embedded in Imported PDFs (`pdfImportEmbeddedFonts`, on by default) is the choice `document.open` and `file.place` take when they give none; a call's own `embeddedFonts` wins. With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
 With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
@@ -3388,7 +3462,18 @@ reader (see EPS and PostScript import). An `.ai` saved without PDF compatibility
 page) opens from its editing data alone: its type is made from the file's text document where it can be (point type,
 area type and type on a path), and what can't be is left out with a warning. Non-native art (the content of a placed
 PDF, which Illustrator shows but doesn't edit and keeps as a PDF inside the editing data) is drawn by the PDF importer,
-as a group named "Non-native art" fitted to the object's box; one whose PDF can't be read is left out with a warning.
+as a group named "Non-native art" fitted to the object's box, turned, slanted or mirrored as the object is placed; one
+whose PDF can't be read, or whose objects take the file past the 4,000,000 that one read of the editing data allows, is
+left out with a warning, and a pattern that holds it isn't kept in a file with page art. A symbol that holds such
+content isn't kept when the PDF can't be read whole or placed, has more than one page, draws nothing or past its page
+(its strokes included), holds type, a pattern or a spot ink, or takes more than the limit for symbols. Its instances
+then come in as the page draws them; a file saved without PDF compatibility has no page art to take their place, and
+one with such an instance doesn't open. A PDF that passes these checks doesn't keep every instance live: one with
+appearance changes of its own, for example, still comes in as the page draws it, as for any other symbol. The limit is
+about a million objects (an eighth of that in the web build) and 256 MB of images for all the symbols in one read of the
+editing data. Each PDF, also one that draws nothing or can't be read, counts as at least a 64th of the objects, so one
+read opens 64 of them at most. An import can read the editing data more than once, such as when its layers can't be
+used, each time with this limit.
 Without editing data it says it can't be opened. `pages` that name every page of a file saved without PDF compatibility
 also open it from its editing data. `file.place` reads it from its editing data too and places the art of the layers
 that show on artboard `page`, clipped to that artboard unless `crop` is `bounding`. This also works for VectorCraft's
@@ -3455,7 +3540,7 @@ paints under its layers, which isn't art). `layers: false` gives one layer per p
 Preserve Editing (`preserveEditing`, on in the `VectorCraft Default` preset) embeds the native document in the PDF as
 an embedded file (`vectorcraft-editing.vectorcraft`; files named `drawcraft-editing.drawcraft` are read too) with a
 hash of the pages it was written with. `open_file` / `document.open` of such a PDF, `.ai` or `.ait` (no `pages` picked) restores the
-document exactly (`restored: true`); when another app changed the pages, or the data can't be read, the artwork is
+document exactly (`restored: true`), its type as type also with `textAs: "outlines"`; when another app changed the pages, or the data can't be read, the artwork is
 imported instead and the first warning says why. The native document, in an embedded file stream compressed with Flate, LZW or
 run-length and no decode parameters (as the PDF export writes it), may decode to more than the 256 MB that streams other than images are held to: up to the size the embedded file declares (or 256 MB, if more), at most 2 GB (1 GB on the web), and up
 to that most when it declares none (stored without compression, it is read whole); past that the artwork is
@@ -3695,9 +3780,10 @@ space or an underscore for the hyphen, or without it.
 
 ### Contour gradients
 
-Enable **Show Contour Gradient Type** in Preferences › General › Gradients, or set
-`showContourGradient` with `prefs.set`, to choose the Contour type. Contour gradients remain
-visible in documents when the preference is off.
+**Show Contour Gradient Type** in Preferences › General › Gradients (`showContourGradient` with
+`prefs.set`, off by default) adds the Contour type to the Gradient and Properties panels. While
+it is off, the panels show the type only for a paint that is a contour gradient. The paint
+commands take contour gradients either way.
 
 `paint.setFill` and `paint.setStroke` accept a paint with `gradient.kind` set to `contour`
 and optional `gradient.contour` settings. `paint.editGradient` can change either setting
@@ -3714,7 +3800,6 @@ selected first. The Gradient panel can show a contour gradient when the selectio
 has no editable gradient with an annotator.
 
 ```json
-{"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"showContourGradient","value":true}}}
 {"name":"run_command","arguments":{"command":"paint.editGradient","params":{"kind":"contour","contour":{"direction":"outward","distance":18}}}}
 ```
 
@@ -3862,9 +3947,37 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   RGB raster exports through the CMYK ICC profile the file embeds: the inks, the profile and the CMYK output stay as the
   file has them, the document is not assigned the profile, and the choice is saved with the image. An embedded
   profile that can't convert leaves the working CMYK profile in use, with a warning; Place and other policies use
-  the working CMYK profile. A CMYK TIFF with an alpha channel is stored as RGB when it is read. In a CMYK
-  document's normal view, with or without transparency, ink composition uses the active CMYK profile, or the
-  proof profile when proofing preserves numbers, instead of the image's embedded profile.
+  the working CMYK profile. The policies also apply when a document takes in an RGB or CMYK image as an embedded one
+  (`file.place` without a link, `clipboard.importImage`, `links.replaceEmbedded` and `links.embed`) and its file embeds
+  a profile other than the document's (the profile it is assigned, else the working space). `off` and
+  `preserveNumbers` keep the image's color numbers and leave its profile out, so they show through the document's
+  profile. An image whose profile is unusable (see `convert`) keeps that profile under both, without a warning.
+  `convert` converts the pixels into the document's profile with the intent and black point compensation, at the 8 or
+  16 bits, resolution, transparency and clipping path the image has. `preserveEmbedded` keeps the image as its
+  file has it. In a document whose RGB profile is not sRGB, an RGB image that a policy changed is tagged with that
+  profile. `convert` leaves an image whose profile is unusable (damaged, or of other colors than the image's) as it is,
+  and so does each policy an image that is too large to change; the reply's `warnings` say so. They also say when inks
+  converted without the black point compensation asked for, because a profile's black point can't be measured. RGB
+  pixels take no compensation in a document whose RGB profile converts through lookup tables. The status bar shows
+  the warnings of `links.embed` and `links.replaceEmbedded`; of a batch, it shows the warnings of the first
+  step that has any. Images without a profile, gray images and DCS plates stay as they are. The opaque layers of a
+  CMYK PSD or PSB file placed with `layers: true` follow the policies too, unless they are merged. Its other layers,
+  and a CMYK PSD, PSB or TIFF image with transparency, are stored as RGB without a profile when they are read, their
+  inks converted through the color settings and not through the profile the file embeds. An RGB PSD or
+  PSB file is read without its profile. A JPEG 2000 or HEIC file is converted to sRGB through its own ICC profile when
+  it is read, and stored without a profile. A HEIC file whose ICC profile can't be read or is not of RGB colors is read
+  as sRGB. One without an ICC profile is converted when its `nclx` color description names the Display P3 primaries
+  with the sRGB curve, and its numbers are read as sRGB with any other description. A JPEG 2000 file whose ICC profile
+  can't be read or can't convert its pixels is refused with an error. In one without an ICC profile, RGB and gray
+  numbers are read as sRGB, and inks are converted through the color settings. An AVIF file is converted to sRGB when it
+  is read, through its RGB ICC profile or else its `nclx` color description, and stored without a profile.
+  The policies leave all of these as they are. A bitmap `clipboard.importImage` loaded follows them for the document it
+  is pasted into. A linked image
+  keeps its file's pixels: `file.place` warns when a policy would change it, and `links.embed` applies the policy
+  in force, also to the colors its color mask hides. The mask's `tolerance` stays, so a pixel that is near a hidden
+  color without being it can show after the conversion. In a CMYK document's normal view, with or
+  without transparency, ink composition uses the active CMYK profile, or the proof profile when proofing preserves
+  numbers, instead of the image's embedded profile.
   `edit.assignProfile` tags the document only: colors show and convert through the profiles it assigns, and the
   working spaces and the file stay as they are. The profiles in use are those of the document in front, after
   `file.new`, `document.open`, `document.activate`, `file.close`, `file.revert`, `edit.undo`, `edit.redo` and a
@@ -4060,7 +4173,7 @@ type and change nothing: `view.setZoom` (`zoom`, `center`), `view.screenMode` (`
 control channel's `ui.key`, `ui.move`, `ui.wheel`, `ui.click`, `ui.drag`, `ui.pointer`, `ui.resize`, `ui.screenshot`,
 `ui.render` and `ui.set` for their numbers, switches and `mods`, and the headless session's key, pointer and screenshot
 calls. Omitting a param or giving null keeps its default, with two exceptions: `ui.click`'s `count` and `ui.drag`'s
-`count` and `steps` refuse null, and a headless pointer event needs its `x` and `y`. A pointer event's `pressure`,
+`count` and `steps` refuse null, and a pointer event needs its `x` and `y`. A pointer event's `pressure`,
 `holdMs`, `tiltX`, `tiltY`, `rotation` and `wheel` must be numbers and its `space` must be `doc` or `screen`. A pointer packet
 with one malformed event sends none of its events:
 
@@ -4292,6 +4405,13 @@ the item last. A text `start` or `end` is past the end of the text. `object.slic
 For `object.setBounds`, `reference` accepts whole numbers of 0 or more, including floating-point representations
 such as `0.0`. Negative, fractional and null values are errors. An omitted `reference` uses the center point, 4.
 These rules apply to both whole objects and directly selected anchors.
+A level or upright line has one side to scale. With `basis` `page`, and for directly selected anchors, that is the
+`width` of a level line and the `height` of an upright one; with `basis` `box` it is a side of the line's own box, so a
+level line turned by 90 degrees still scales by its `width`. In a box that `object.rotateBoundingBox` turned to an
+angle at which no side follows the line, such as 45 degrees, the line has two sides, and a size for either one changes
+it. With Use Preview Bounds off, a size given for a side with no length leaves the line as it is, with `proportional`
+too, and adds no undo step. With `copy: true` it still makes the copy, in one undo step. This is VectorCraft's own
+rule.
 The Transform box for a selected group uses its visible members, including when it holds elements
 placed from SVG with `display:none`. Hidden members stay editable and move and scale with the group.
 An unclipped group with all art hidden can still be sized when selected through Layers, and so can a clip group whose
@@ -5715,7 +5835,7 @@ through `$`:
   `printAsBitmap`, `bitmapResolution` (`advanced.bitmapResolution`: 0 for the document's raster effects resolution,
   or 1 to 9600 ppi; `print` throws for a value between 0 and 1) and `file` of the job; `colorProfileMode`
   (`SOURCEPROFILE` and `CUSTOMPROFILE`), `intent` and `name` (an RGB or CMYK profile) of color management;
-  `colorSeparationMode` (`COMPOSITE` and `HOSTBASEDSEPARATION`), `convertSpotColors` and `overPrintBlack`; `emulsion`, `fitToPage`, `horizontalScale` and
+  `colorSeparationMode` (`COMPOSITE`, `HOSTBASEDSEPARATION` and `INRIPSEPARATION`), `convertSpotColors` and `overPrintBlack`; `emulsion`, `fitToPage`, `horizontalScale` and
   `verticalScale` (1 to 1000), `orientation`, `position` and `tiling`; `overprint` of the flattener; `colorBars`,
   `pageInfoMarks`, `registrationMarks`, `trimMarks`, `pageMarksType` and `trimMarksWeight`; `name`, `width`,
   `height` and `transverse` of the paper; and `negativePrinting` and `postScriptLevel` (`PSLEVEL2` and `PSLEVEL3`).
@@ -5773,7 +5893,7 @@ through `$`:
   the base settings; otherwise `print` throws before writing. An assigned name that is empty or only spaces, or holds `/`, `\` or
   a control character (also at either end), throws too, and each checked name is sent without the spaces around it.
   `PPDName` takes only `""`. A listed option that is not mapped, or a value that is not mapped such as
-  `PrintingBounds.ARTWORKBOUNDS`, `INRIPSEPARATION`, `PSLEVEL1` or a scale above 1000 with `fitToPage` not true,
+  `PrintingBounds.ARTWORKBOUNDS`, `PSLEVEL1` or a scale above 1000 with `fitToPage` not true,
   throws an error that says it is not available yet. Paper `width` and `height` take 0 (not assigned) or 3 to
   14,400 pt. Each value is checked when it is assigned: a wrong type, a number that is not finite or is
   out of range, a string longer than 4,096 bytes, an option object of the wrong class or from an earlier run, and a
@@ -5810,13 +5930,14 @@ through `$`:
   `Cannot add an object to a Live Paint group` from their `add()` and the shape methods, and nothing is made; a Live
   Paint group that is hidden or locked, or that is in a hidden or locked layer or group, throws the hidden-or-locked
   error above instead. A `PathItem` (https://ai-scripting.docsforadobe.dev/jsobjref/PathItem/) adds to the page item
-  members `pathPoints`, `closed`, `evenodd`, `area` (negative for a path that runs counterclockwise), `length`,
+  members `pathPoints`, `closed`, `evenodd`, `area` (negative for a path that runs counterclockwise),
+  `polarity` (a `PolarityValues` value; https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/), `length`,
   `guides`, `clipping`, `selectedPathPoints`, `setEntirePath(points)`, `filled`, `fillColor`, `fillOverprint`,
   `stroked`, `strokeColor`, `strokeOverprint`, `strokeWidth`, `strokeCap`, `strokeJoin`, `strokeMiterLimit` (1 to
   500), `strokeDashes` and `strokeDashOffset`, and takes the page item transforms above. The
   geometry changes through `path.setAnchors`, the fill and stroke through `paint.setFill` and `paint.setStroke`, the
   stroke options through `stroke.set`, the fill rule through `path.setFillRule`, overprint through
-  `object.setOverprint`.
+  `object.setOverprint`, and the direction through `path.reverse`.
   Script path paint and stroke edits pass `objectOnly: true` with explicit `ids` to keep new-art paint, the active proxy
   and remembered colors during execution and replay. `paint.setFill`, `paint.setStroke` and `stroke.set` accept
   this option with `ids` or `id`; it cannot be combined with `defaultsOnly: true`. Changes to the
@@ -5855,7 +5976,13 @@ through `$`:
   and `Transformation` hold strings such as `"StrokeCap.ROUNDENDCAP"`.
   VectorCraft's own rules: a point's index counts across the path's subpaths; `closed` is true when every subpath is
   closed, and assigning it opens or closes them all. An empty path keeps an assigned closure state for its first
-  subpath. `setEntirePath` takes at most 100,000 points and gives corner
+  subpath. `polarity` is `PolarityValues.NEGATIVE` while `area` is negative and `PolarityValues.POSITIVE` otherwise.
+  Assigning the other value reverses every subpath of the path, so holes in it stay holes; its selected anchors and
+  segments stay selected, and points read before throw `Stale path point`. A path with no area always reads `POSITIVE`
+  and is reversed each time `NEGATIVE` is assigned. Assigning the value the path has, or any value on a path that is
+  the same reversed (such as one with no points or one corner point), runs no command. Assigning a guide the value it does not have
+  throws an error that says it is not available yet or, while guides are locked, a `Cannot edit` error that ends in
+  `guides are locked`. `setEntirePath` takes at most 100,000 points and gives corner
   points with no handles, keeping the path closed when it was; moving `anchor` leaves its handles where they are, and
   `pointType` changes only the type; `PathPoints.add()` adds a corner point at the last point, or at `[0, 0]`; a point
   whose index is past the end of its path throws `Stale path point`, and so does a point read before the script removed
@@ -5891,7 +6018,12 @@ through `$`:
   stroke to its `spot`, a `Spot` of the path's document, at its `tint` (0 to 100; VectorCraft's own defaults are 100
   for `new SpotColor()` and 0 for a color object without a `tint`), with `paint.setFill` or `paint.setStroke`. A `SpotColor` read from a color linked to a global process
   swatch has no `spot` and does not name the swatch, so assigning it, or a `SpotColor` whose `spot` was never set,
-  throws an error that says `SpotColor.spot` must be a Spot, and the path keeps its paint. Assigning a `GradientColor` or `PatternColor` throws an error that says it is not available yet. `filled = true` on a path without a fill gives it the fill new
+  throws an error that says `SpotColor.spot` must be a Spot, and the path keeps its paint. Assigning a `GradientColor` (https://ai-scripting.docsforadobe.dev/jsobjref/GradientColor/) paints
+  the fill or stroke with its `gradient`, a `Gradient` of the path's document, or with a linear gradient from white to black when the
+  color was never given one. The `gradient` of a `GradientColor` read from a path names the gradient swatch the path was painted with,
+  and is null when the document does not have it; a gradient on text and in a document's default colors always reads with a null `gradient`.
+  Assigning a color whose `gradient` is null throws an error. The angle, origin, length and matrix of a `GradientColor`
+  are not read or written, and a path that draws the gradient already keeps it at the angle and place it has. Assigning a `PatternColor` throws an error that says it is not available yet. `filled = true` on a path without a fill gives it the fill new
   art gets (a color, gradient or pattern), or black when new art has none, and `stroked = true` does the same with the
   stroke. A copied solid new-art color keeps its color model. A new-art gradient goes on the bounds of the path, or of the compound path or compound shape whose paint
   it shows, and a new-art pattern with a placement of its own, or one missing from the document, throws an error.
@@ -5912,8 +6044,8 @@ through `$`:
   the origin, 1,000,000,000 pt on an infinite canvas) throws a range
   error when it is given, and the path keeps its points. A path in a compound path or compound shape reads the fill, stroke and overprint of that compound path or
   shape, which the paint commands paint in its place. A change to a path's paint or stroke leaves the paint for new
-  art, the active Fill or Stroke proxy and Recent Colors as they were. `transform`, `polarity` and the gradient stops
-  are not available yet.
+  art, the active Fill or Stroke proxy and Recent Colors as they were. `transform` and `resolution` are not available
+  yet.
 - A `Document`'s default paint members (https://ai-scripting.docsforadobe.dev/jsobjref/Document/) read and set what
   the next object drawn gets, as `appearance.newArt` reports it, the same for every open document: `defaultFillColor`,
   `defaultFilled`, `defaultFillOverprint`, `defaultStrokeColor`, `defaultStroked`, `defaultStrokeOverprint`,
@@ -5929,17 +6061,23 @@ through `$`:
   a default throws an error, since new art then takes that object's appearance. `scaleFactor`
   (https://www.indesignjs.de/indesignapi/illustrator/illustrator.d.ts lists it as read-only) is always 1, since
   VectorCraft draws every document at its own size; after an assignment it still reads 1.
-- A `Document` also has `swatches`, `spots`, `swatchGroups`, `symbols`, `symbolItems`, `graphicStyles` and `brushes`
+- A `Document` also has `swatches`, `spots`, `gradients`, `swatchGroups`, `symbols`, `symbolItems`, `graphicStyles` and `brushes`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Swatches/, https://ai-scripting.docsforadobe.dev/jsobjref/Spots/,
+  https://ai-scripting.docsforadobe.dev/jsobjref/Gradients/,
   https://ai-scripting.docsforadobe.dev/jsobjref/SwatchGroups/, https://ai-scripting.docsforadobe.dev/jsobjref/Symbols/,
   https://ai-scripting.docsforadobe.dev/jsobjref/SymbolItems/, https://ai-scripting.docsforadobe.dev/jsobjref/GraphicStyles/
   and https://ai-scripting.docsforadobe.dev/jsobjref/Brushes/). Each has `length`, `parent`, `[i]`, `index(key)` and
-  `getByName(name)`; all but `brushes` have `removeAll()`. `swatches.add()` and `spots.add()` run `swatch.new`,
+  `getByName(name)`; all but `brushes` have `removeAll()`. `swatches.add()`, `spots.add()` and `gradients.add()` run `swatch.new`,
   `swatchGroups.add()` runs `swatch.newGroup`, `symbols.add(sourceArt, registrationPoint?)` runs `symbol.new` with
   `keepArt: true` (the default point is `SymbolRegistrationPoint.SYMBOLCENTERPOINT`), and `symbolItems.add(symbol)`
   runs `symbol.place`. `swatches.getSelected()` throws that it is not available yet. A `Swatch` (https://ai-scripting.docsforadobe.dev/jsobjref/Swatch/)
   has `name` and `color` (`swatch.edit`) and `remove()` (`swatch.delete`); the `color` of a spot swatch or of Registration reads as a
-  `SpotColor` with its `spot` and a `tint` of 100, and a tint of a spot as that `spot` at its `tint`. A `Spot` (https://ai-scripting.docsforadobe.dev/jsobjref/Spot/) has
+  `SpotColor` with its `spot` and a `tint` of 100, and a tint of a spot as that `spot` at its `tint`;
+  the `color` of a gradient swatch reads as a `GradientColor` with its `gradient`. `Swatch.color` also takes a `SpotColor` and a `GradientColor`.
+  A `Gradient` (https://ai-scripting.docsforadobe.dev/jsobjref/Gradient/) has `name`, `type` (`GradientType.LINEAR` or `GradientType.RADIAL`),
+  `gradientStops` and `remove()`. `gradientStops` (https://ai-scripting.docsforadobe.dev/jsobjref/GradientStops/) is a collection like the others,
+  with `add()`, and a `GradientStop` (https://ai-scripting.docsforadobe.dev/jsobjref/GradientStop/) has `color`, `rampPoint` (0 to 100),
+  `midPoint` (13 to 87), `opacity` (0 to 100) and `remove()`; a value out of range throws a `RangeError`. These run `swatch.edit`. A `Spot` (https://ai-scripting.docsforadobe.dev/jsobjref/Spot/) has
   `name`, `color`, `colorType`, `spotKind`, `getInternalColor()` and `remove()`. A `SwatchGroup`
   (https://ai-scripting.docsforadobe.dev/jsobjref/SwatchGroup/) has `name` (`swatch.renameGroup`), `addSwatch(swatch)`
   and `addSpot(spot)` (`swatch.move`), `getAllSwatches()`, `remove()` and `removeAll()`. A `Symbol`
@@ -5951,8 +6089,8 @@ through `$`:
   `symbol.replace` changes. A `GraphicStyle` (https://ai-scripting.docsforadobe.dev/jsobjref/GraphicStyle/) has `name`
   (`graphicStyle.rename`), `applyTo(item)` and `mergeTo(item)` (`graphicStyle.apply`, with `add: true` for `mergeTo`)
   and `remove()` (`graphicStyle.delete`). A `Brush` (https://ai-scripting.docsforadobe.dev/jsobjref/Brush/) has a
-  read-only `name` and `applyTo(item)` (`brush.apply`). The enumerations `SymbolRegistrationPoint`, `ColorModel` and
-  `SpotColorKind` hold strings such as `"ColorModel.SPOT"`.
+  read-only `name` and `applyTo(item)` (`brush.apply`). The enumerations `SymbolRegistrationPoint`, `ColorModel`,
+  `GradientType` and `SpotColorKind` hold strings such as `"ColorModel.SPOT"`.
   VectorCraft's own rules: `swatches` lists None, Registration, the other ungrouped swatches and then each color
   group's, and `swatchGroups` lists the color groups. `swatches.add()` saves the current fill (a color, gradient or
   pattern) or black when the fill is None, and `spots.add()` the current fill, converted to the document's color
@@ -5969,8 +6107,23 @@ through `$`:
   document's gives an error, and `spots.add()` follows the page by converting the fill. A process swatch's
   `Swatch.color` stores a new `RGBColor` in a CMYK document as CMYK, through the profiles that document is assigned. A
   process swatch that holds an RGB color in a CMYK document (one made with `keepModel: true`) and is given that same
-  color back stays RGB, and no undo step is recorded. A spot's `colorType` reads
-  and takes only `ColorModel.SPOT` (`ColorModel.REGISTRATION` for Registration), a gray spot's `spotKind` is
+  color back stays RGB, and no undo step is recorded. A `SpotColor` assigned to `Swatch.color` makes the swatch a
+  tint swatch linked to that spot, also at a `tint` of 100, and a spot swatch refuses a tint of itself. A
+  `GradientColor` gives the swatch a copy of its gradient, and a swatch in a color group refuses one. Any color
+  assigned to a swatch that holds a tint, a gradient or a pattern replaces it, and art linked to a spot or global
+  swatch that takes another kind of color keeps its color, unlinked. `Spot.color` takes neither of the two.
+  A `Gradient` is a gradient swatch and shares its name with the `Swatch`; a new one is linear, from white to black.
+  Changing a `Gradient` changes its swatch, and art painted with it keeps the gradient it was given until it is
+  assigned again. `type` reads `undefined` for a conic, diamond, freeform or contour gradient, and assigning it keeps
+  the stops. `gradientStops` lists the stops by `rampPoint`; `add()` puts a stop halfway between the last two with the
+  color and opacity the gradient has there. A gradient keeps at least two stops: removing one of two throws, and
+  `gradientStops.removeAll()` keeps the first and the last. Stops have no names, so `getByName` throws `Not found`. A
+  stop's `color` takes a solid color or a `SpotColor`, which links the stop to the spot at its `tint`. The stops of a
+  freeform gradient can be read and not changed. A `GradientStop` object follows its stop through changes made with
+  these objects, and when a spot that any stop of the gradient is linked to is recolored, renamed or removed. After any
+  other change to the gradient's stops, such as a stop linked to another spot in its place, a `swatch.merge` of a linked
+  spot into another swatch, or an undo or redo that ends a stop's link, every `GradientStop` object of the gradient
+  throws `Stale GradientStop`, also when a later command puts the stops back. A spot's `colorType` reads and takes only `ColorModel.SPOT` (`ColorModel.REGISTRATION` for Registration), a gray spot's `spotKind` is
   `SpotColorKind.SPOTCMYK`, and `getInternalColor()` gives the
   components on the color classes' scales. `symbols.add` leaves the source art as it is, and removing a symbol turns
   its instances into plain art. `applyTo` and `mergeTo` take one page item of the same document that can be edited,
@@ -5980,11 +6133,11 @@ through `$`:
   A name is 1 to 1,024 bytes, not blank, with no control characters, and a name a
   swatch, spot or color group already has throws for any of the three. Renaming a resource through these objects keeps
   the object. After it is removed, renamed or deleted with `vc.run`, removed by `app.undo()` or `app.redo()`, or its
-  document is reverted, every member throws `Stale Swatch` (`Stale Spot`, `Stale SwatchGroup`, `Stale Symbol`,
+  document is reverted, every member throws `Stale Swatch` (`Stale Spot`, `Stale Gradient`, `Stale SwatchGroup`, `Stale Symbol`,
   `Stale GraphicStyle`, `Stale Brush`), also when a later resource takes its name. A run holds at most 100,000 of
   these objects, and a call that would make one more throws with nothing changed. An object of
-  another document throws `Cross-document placement is not available`. `Document.gradients`, `Document.patterns` and
-  assigning a `SpotColor` to a swatch's or spot's `color` are not available yet.
+  another document throws `Cross-document placement is not available`. `Document.patterns` and assigning a
+  `PatternColor` are not available yet.
 - `Document.textFrames` (https://ai-scripting.docsforadobe.dev/jsobjref/TextFrameItems/) lists the document's type
   objects topmost first, as `pageItems` lists them, those inside groups included, with `length`, `[i]`, `index(key)`, `getByName(name)` and
   `removeAll()`. `add()` makes empty point type at the origin and `pointText(anchor, orientation?)` at `anchor`, both
@@ -6126,7 +6279,8 @@ through `$`:
   text of that frame. Text added where one frame's text ends and the next one's starts goes into the first of the two,
   or into the second after a paragraph break, and takes the character attributes of the character before it. When
   the break ends the story's text and its frame is hidden or locked, text goes into the empty frame that follows if
-  the frame with the break has no room for it, and otherwise throws `Cannot edit`. An edit of a
+  that frame can be edited (it is not hidden or locked, in a hidden or locked layer or group, or on a locked artboard)
+  and the frame with the break has no room for the text, and otherwise throws `Cannot edit`. An edit of a
   longer story's text makes the ranges read from its frames themselves stale. A range of the story keeps its place
   through edits made through the story's ranges and throws `Stale text range` after any other change to the story's
   text and after `file.revert`.
@@ -6488,8 +6642,8 @@ change anything outside the documents: `script.*` except `script.check`, `plugin
 ([object filters in scripts](plugins.md#object-filters-in-scripts)), `prefs.*`, `actionSet.*`,
 `shortcutSet.*`, `help.*`, `print.*`, `library.*`, `importMatches.*`, `edit.undoGroup.*`, `file.recovery.*`,
 `stroke.widthProfile.*`, `proof.*` (Language packs), `history.*` (History panel bookmarks), saving, importing or deleting a preset, `text.addFontFiles`, `text.findFontFiles`,
-`text.rescanFonts`, `text.useDocumentFonts`, `links.findFiles`, `file.place.queue`, `color.loadProfile`, `color.removeProfile`, `file.print`,
-`view.proofSetup`, `view.proofSetup.save`, `view.proofSetup.load`, `view.proofColors`, `view.overprintPreview` and
+`text.rescanFonts`, `text.useDocumentFonts`, `document.installFont`, `document.removeInstalledFont`, `links.findFiles`, `file.place.queue`,
+`color.loadProfile`, `color.removeProfile`, `file.print`, `view.proofSetup`, `view.proofSetup.save`, `view.proofSetup.load`, `view.proofColors`, `view.overprintPreview` and
 `view.separationsPreview`. It also cannot run
 `edit.clearHistory`: a run keeps each document's undo steps from before it and adds one. Calling one of these throws
 an error. With Data Recovery off for complex documents, a run in the web build does not start while a complex document
@@ -7224,8 +7378,10 @@ rules for these objects:
   `iterator()` ran. A property with more parts than can be reached is
   given whole: `skipSubtree()` or the next property follows it, and a `next()` that goes into it throws `… the XMP data
   is too large`, after which the walk goes on with the next property. Every prefix in a path
-  is the one registered when `next()` runs. A path names a property by its prefix or alias, so when that prefix or alias
-  is deleted and registered again for something else, a later lookup finds what it stands for then. After `deleteNamespace`, `next()` throws `… the metadata uses a namespace that
+  is the one registered when `next()` runs. A later lookup uses the prefixes and aliases registered
+  then. An alias, or the prefix of a field or qualifier, that was deleted and registered again for something else leads
+  to what it stands for at the lookup. The first prefix in a path must still stand for the `namespace`, or the lookup
+  throws. After `deleteNamespace`, `next()` throws `… the metadata uses a namespace that
   is not registered` for a property, field or qualifier in that namespace, and the walk goes on with the next property.
 - `XMPMeta.registerAlias` makes a name stand for a property, or for the first or `x-default` item of an array, and every
   member that takes a path follows it. Metadata that already has a property with the alias's own name keeps it, and
@@ -7936,6 +8092,26 @@ placed in a group that is a member becomes part of that member and is drawn with
 becomes a plain group of that member when the group has an opacity, blending, appearance, opacity mask, lock or hidden
 state of its own. A group left with none is removed. Each of these happens in the move's undo step.
 
+Commands that would put other art in an Intertwine group, or in a group inside it, refuse the same objects with the same
+error, and leave the document and its undo history as they were:
+
+- Pasting (`edit.paste` and the other paste commands), `graph.create`, `graph.design {paste}`, `pattern.placeArt` and
+  `brush.placeArt`.
+- `links.embed`, for the art of a placed document, also in an Intertwine group in the art of a symbol, graph design,
+  pattern, brush or opacity mask; `symbol.breakLink` and `symbol.delete`, for the art of an instance; and
+  `transparency.releaseOpacityMask`, for the mask's art. `object.expand` makes the Repeats and Intertwine groups in the
+  art of a placed document or an instance plain groups, so it refuses only art that holds a graph or a Live Paint
+  group, except one that a raster effect such as a blur makes an image. It refuses the tiles of a pattern fill that hold
+  any of these objects. With the Intertwine group itself selected and Object on, `object.expand` makes that a plain
+  group too and refuses none of them.
+- `object.repeat.grid`, `object.repeat.radial`, `object.repeat.mirror`, `object.repeater.make` and `livePaint.make`, when
+  the topmost object they take is a member.
+- `object.group`, `object.clippingMask.make`, `object.compoundShape.make`, `object.blend.make`,
+  `object.envelope.makeWithWarp`, `object.envelope.makeWithMesh`, `object.envelope.makeWithTopObject`,
+  `transparency.makeOpacityMask`, `object.stepAndRepeat` and a Pathfinder effect applied to several objects, when the
+  group they make goes in an Intertwine group and takes in such an object from outside it. They put it where the
+  topmost of the objects in it was.
+
 ## Global Edit
 
 Select › Start Global Edit is `select.globalEdit {appearance?, size?, artboards?, includeCanvas?}`. With one path,
@@ -8096,8 +8272,10 @@ and use an estimate. `readout` is included when the tool has its own value to sh
 - `{kind: "rotate", center, angle}` and `{kind: "reflect", center, angle}` during a Rotate or Reflect tool drag.
   `angle` is the angle turned, as `object.rotate` takes it, or the angle of the reflection axis, as `object.reflect`
   takes its `axis`. Both are in degrees counter-clockwise.
-- `{kind: "shear", center, axis, angle}` during a Shear tool drag. `axis` is 0 for a horizontal shear and 90 for a
-  vertical one, and `angle` is the shear angle in degrees, as `object.shear` takes it.
+- `{kind: "shear", center, axis, angle}` during a Shear tool drag. `axis` is the line the art slides along, in
+  degrees counter-clockwise on the page: 0 for a horizontal shear and 90 for a vertical one, plus the angle of a turned
+  bounding box. With anchors selected with Direct Selection it is 0 or 90 whatever the box's angle, unless Alt or the
+  backquote key is held. `angle` is the shear angle in degrees. Both are as `object.shear` takes them.
 - `{kind: "brush", brush}` while the Paintbrush is the tool. `brush` is the brush it paints with, or null.
 
 Lengths are in points. A drag's `angle` is in degrees counter-clockwise from the x axis. `center` is the center of the
@@ -8484,7 +8662,10 @@ square to their line; `copy` leaves them and selects the moved copies), and `gui
 index given twice counts once; a hidden or locked guide among them is an error and nothing is deleted) or the
 selected ones → `{count}`; each is one undo step. An `indexes` list of `guide.select`, `guide.remove` or
 `guide.setLayer` holds at most 10,000 entries; a longer one is an error. With guides selected, `edit.clear` (Delete) deletes them and `object.nudge` (the
-arrow keys) nudges them. Object › Lock › Selection (`object.lock`) and Object › Hide › Selection (`object.hide`) lock
+arrow keys) nudges them. A nudge moves them along the page's axes, also beside art or anchors that General › Constrain
+Angle moves along turned axes, or by `gridDelta` when it is given. Transform Again repeats the guides' step after a
+nudge of art or path anchors with them. A nudge of guides alone, or with a curved segment among the selected segments, does
+not change what Transform Again repeats. Object › Lock › Selection (`object.lock`) and Object › Hide › Selection (`object.hide`) lock
 or hide the selected guides on their own, with the selected art, in one undo step, except in isolation mode.
 `object.unlockAll` and `object.showAll` with the default scope, outside isolation mode, also unlock or show the
 guides locked or hidden on their own and select them as guides.
@@ -8635,7 +8816,8 @@ already walks Image Trace. Short agent entry points:
   symbol, the symbols it nests and the resources they use are added as `edit.dropSelection` adds them, in the same
   undo step, and a symbol with the same name but other art or Symbol Options is added under a free name; an error
   when that document is no longer open; plug-ins cannot call it), `symbol.breakLink {ids?}` (the art keeps the instance's opacity mask and its bounding box, square after
-  `object.resetBoundingBox`; a hidden or locked instance's
+  `object.resetBoundingBox`; it keeps the effects on the whole instance except a visible Pathfinder effect, which an instance
+  does not draw, and leaves out the effects on the instance's own fill or stroke; a hidden or locked instance's
   art stays hidden or locked and is not selected), `symbol.replace` (instances that already show the symbol do not
   change the document or its revision, and add no undo step),
   `symbol.update {name, ids?|id?, keepArt?: false}` (Redefine Symbol: the selection, or `ids`, becomes the symbol's art and an instance
@@ -8649,9 +8831,13 @@ already walks Image Trace. Short agent entry points:
   `symbol.edit {id?, ids?, name?, x?, y?, artboard?, viewCenter?}` (symbol editing mode: the symbol's art on a temporary
   isolated layer, where the instance `id` shows it or centered on (x, y), by default on the center of artboard
   `artboard`, the active one the app passes, or in a document without artboards on `viewCenter`, the view's center the
-  app passes; every instance follows each edit and stays linked; while another symbol is edited, that edit ends first,
+  app passes; every instance follows each edit and stays linked; ruler guides on that layer and on its sublayers are not
+  part of the symbol, and they stay in the document when the mode ends; while another symbol is edited, that edit ends first,
   and a call that fails leaves it open), `symbol.exitEditing`
-  (leaves the mode; without an edit it adds no undo step), `symbol.duplicate`,
+  (leaves the mode; with nothing changed since the mode was entered it adds no undo step; it keeps ruler guides changed or
+  reordered since then, also in the undo group or batch that entered the mode, and is then an undo step of its own; in an
+  open undo group or a batch it is part of that group's or batch's step instead, and undoing that step takes back
+  everything in it, the changes to the guides included), `symbol.duplicate`,
   `symbol.selectInstances {name}`, `symbol.delete {name | names, expandInstances?}` (`names` deletes several in one
   undo step). `symbol.new` and `symbol.duplicate {name, newName?}` trim the white space around the
   name they are given, as `symbol.options` trims `newName`; a blank one gives "New Symbol" or "<name> copy".
@@ -8877,14 +9063,17 @@ already walks Image Trace. Short agent entry points:
   Expanding a brushed compound shape makes the brush art around the area its members make, and the group that replaces
   the shape keeps it, still editable, when it has a painted fill or a painted stroke without a brush, even when
   that row is hidden. Hidden rows stay hidden. When a visible raster effect such as Drop Shadow is listed before a
-  visible Transform effect of the shape that makes copies, each copy carries that effect and the shape is not kept:
+  visible Transform effect of the shape that makes copies, or is on such a shape's painted fill or painted stroke
+  without a brush, each copy carries that effect and the shape is not kept:
   the replacement holds one group per copy, with its effects, its painted paths, its brush art, and hidden paths
   for its hidden fills and hidden strokes without a brush. Hidden brushed strokes are removed, and so are rows
   without a paint and strokes without a width. When the hidden paths leave room for fewer copies in the effects
   budget, the command is refused: delete the hidden rows first. Copies carry no raster effect when
-  none is visible before the Transform effect, when a visible Rasterize or SVG filter is listed before it, or on a
+  none is visible before the Transform effect or on a painted row, when a visible Rasterize or SVG filter is listed before it, or on a
   shape with a linked opacity mask, a 3D effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints, a
-  perspective, or a painted row with geometry effects of its own. A brushed stroke that draws brush art on such copies
+  perspective, or a painted row with geometry effects of its own. The brush art then goes
+  around all of such copies at once, and the shape stays editable. When Transform Patterns or Scale Strokes & Effects
+  is on in the Transform effect, such copies are objects of their own, and a brushed stroke that draws brush art on them
   is refused before any edit: hide or delete the Transform effect first. When no brushed stroke draws brush art, for
   want of a paint, a width, an opacity above 0 or painted art in its brush, no copies are made and the brushed strokes
   are removed: a shape with a fill or a stroke without a brush, as above, stays editable, and one without either leaves
@@ -9056,10 +9245,10 @@ already walks Image Trace. Short agent entry points:
   way. Brush Options offers Stylus Wheel for a Calligraphic or Scatter brush's Size and an Art brush's Width. The
   desktop app reads the wheel from XInput2 (`Abs Wheel`) under X11, from AppKit (`tangentialPressure`) on macOS, and
   on Windows from the tablet driver's Wintab interface (`pkTangentPressure`) of an airbrush pen, when `Wintab32.dll`
-  is installed; without it a Windows pen reads no wheel. Windows opens the Wintab context only while the active tool
-  uses the wheel (the Paintbrush with a brush on Stylus Wheel whose range the wheel can change, or the Blob Brush or
-  the Eraser with a value on it and a variation above 0), so there a Paintbrush stroke drawn with another brush keeps
-  no wheel. The web build does not read it. `.ai` brush definitions read and write the wheel as variation code 3.
+  is installed; without it a Windows pen reads no wheel. With Windows Ink, Windows opens the Wintab context only while
+  the active tool uses the wheel (the Paintbrush with a brush on Stylus Wheel whose range the wheel can change, or the
+  Blob Brush or the Eraser with a value on it and a variation above 0), so there a Paintbrush stroke drawn with another
+  brush keeps no wheel. The web build does not read it. `.ai` brush definitions read and write the wheel as variation code 3.
 - Pattern brush scale from the pen: a pattern brush's `scale_mode` (`brush.new`, `brush.options`,
   `brush.objectOptions`; `null` for Fixed) takes `pressure`, `tilt`, `bearing`, `rotation` and
   `stylusWheel`, and `scale_max` (1..10000%) is the second scale. `brush.new` without a `scale_mode` makes a
@@ -9103,16 +9292,17 @@ already walks Image Trace. Short agent entry points:
   `variable.bind`, `variable.unbind` and the `dataset.*` commands still run (except a `dataset.import` whose header
   would define a variable, below), and `variable.list` reports `locked`. A variable that an opened `.ai` declares
   without a kind VectorCraft reads is listed with `kind: "unknown"`: it takes no values, and `variable.bind`
-  refuses it. When an opened `.ai`'s layers are read, the objects it binds to its text, visibility and image
-  variables come in bound when they are of the variable's kind, locked and hidden objects included, and
-  `variable.list` counts them in `bindings`. `variable.sort {by: name|object|type|none, descending?}` sorts the
-  Variables panel's list, as a click on its Variables, Objects or type column header does (a second click on the
-  same header sends `descending: true`): by variable name, by the name of the bound object, or by type in
-  VectorCraft's order (text, image, graph, visibility, then unknown); `none` is the order the variables were
-  defined in. Names compare without regard to case; by object, unbound variables come first and variables bound
-  to several objects last, and ties go by name. Another `by` value, or a `descending` that is not true or false,
-  is an error. The sort is panel state, not saved and not an undo step; `variable.list` lists the variables in
-  that order and reports it as `sort: {by, descending}`. `variable.setBinding {id, slot: visibility|content,
+  refuses it. When an opened `.ai`'s layers are read, the objects it binds to its text, visibility, image
+  and graph variables come in bound when they are of the variable's kind (any object or layer for a visibility
+  variable), locked and hidden objects included, and `variable.list` counts them in `bindings`.
+  `variable.sort {by: name|object|type|none, descending?}` sorts the Variables panel's list, as a click on its
+  Variables, Objects or type column header does (a second click on the same header sends `descending: true`): by
+  variable name, by the name of the bound object, or by type in VectorCraft's order (text, image, graph,
+  visibility, then unknown); `none` is the order the variables were defined in. Names compare without
+  regard to case; by object, unbound variables come first and variables bound to several objects last, and ties go by
+  name. Another `by` value, or a `descending` that is not true or false, is an error. The sort is panel state, not
+  saved and not an undo step; `variable.list` lists the variables in that order and reports it as
+  `sort: {by, descending}`. `variable.setBinding {id, slot: visibility|content,
   variable?}` binds one object to `variable` for one slot and unbinds the object's other variables of that slot's
   kind: `visibility` takes a visibility variable, and `content` the kind that drives the object (text for type, image
   for a linked image, graph for a graph). Without `variable`, or with null, it unbinds them all. A variable of
@@ -9226,16 +9416,24 @@ already walks Image Trace. Short agent entry points:
   `xml`). A path with any other extension, or none, is refused before the file is read. The panel menu's Import Data
   Sets… and Load Variable Library… stay.
 - Batch: `action.batch {commands, source?: folder|datasets, folder?, destination?: none|saveAndClose|folder,
-  destinationFolder?, overrideOpen?, overrideSave?, overrideExport?, includeSubdirs?, stopOnError?, errorLogPath?}` plays an
-  action on every file in a folder or every data set (the Actions panel menu's Batch…). Override Save and Override
+  destinationFolder?, overrideOpen?, overrideSave?, overrideExport?, includeSubdirs?, placeInSameDocument?,
+  stopOnError?, errorLogPath?}` plays an action on every file in a folder or every data set (the Actions panel menu's
+  Batch…). `placeInSameDocument: true` puts all the files into one open document
+  ([below](#batch-into-one-document)). Override Save and Override
   Export end the file name of a step with `format` in that `format`, in lower case and without a leading dot, when it
   is one of the format's extensions (`.svg` and `SVG` give `.svg`, `.JPEG` gives `.jpeg`), and otherwise in the
   format's first extension (`png8` gives `.png`, `template` gives `.vctemplate`). A step without `format` keeps the
-  source file's extension (`.vectorcraft` over data sets). Override Export gives a `document.exportForScreens` or
-  `assets.export` step the `folder` `destinationFolder/<stem>`, in place of the step's own folder or an export
+  source file's extension (`.vectorcraft` over data sets). With a `destinationFolder`, Override Export gives a
+  `document.exportForScreens`, `assets.export` or `assets.export3D` step the `folder` `destinationFolder/<stem>`, in
+  place of the step's own folder or an export
   preset's: one folder for each source file, named after the file without its extension, or for each data set,
   named as its files are (`datasetFileNaming`). Both names drop trailing periods and spaces (`a..svg` gives `a`). The export names
-  the files in it as it does outside Batch. When two source files have the same name without the extension
+  the files in it as it does outside Batch. All such steps of one source file or data set share the folder, and a later
+  step replaces a file of the same name that an earlier one wrote there; the `-2`, `-3`… of repeated exports are only
+  for exports to a `path`. Without a `destinationFolder` nothing is redirected. A step that names a folder,
+  itself or through its export preset, keeps it, and each source file or data set replaces the files of the same name
+  from the one before there. A step without a folder writes no files: its entry in the `results` of that source file or
+  data set holds them as `dataBase64`. When two source files have the same name without the extension
   (`a.svg` and `sub/a.svg`, `a.svg` and `a.ai`, or `a.svg` and `a..svg`), the folder destination and the overrides
   add `-2`, `-3`… to the name for each later file (compared without case), as for data sets. They also add it when a
   later file's folder or file would have the name of a file or folder an earlier one wrote: with the folder
@@ -9423,8 +9621,14 @@ already walks Image Trace. Short agent entry points:
   given a PDF password (`openPassword` or `permissionsPassword`), including a save that reuses remembered security
   settings. It also applies when the journal changes while an export that has prepared its bytes or artwork waits
   for a destination or for confirmation to replace an existing file, and when Export Selection also writes an image
-  map or linked files. These writes do not check the recording's limits. An export prepared during one recording cannot
-  add a step to a later recording.
+  map or linked files. These writes do not check the recording's limits. An export prepared during one recording
+  cannot add a step to a later recording.
+  The step of another file that the app wrote from the same document meanwhile does not count as a change of the
+  journal, with two exceptions. An Export for Screens leaves out the step of a waiting `assets.export` or
+  `file.package`, and of an Export for Screens that was prepared before it. A save that gives the document a file
+  leaves out the step of a waiting Export for Screens, `assets.export`, `assets.export3D` or `file.package`, and of
+  a PDF export with the page information mark (`pageInfo`). An asset export that writes both 3D and picture files
+  records its `assets.export3D` and `assets.export` steps together: when one of them is left out, so is the other.
   While an action records, Background Save and Background Export do not apply. With the destination and options
   chosen, the app writes the file and records the step before returning. A save or export whose step would not fit
   in the action returns an error with the reason and writes nothing. Playing the action writes the file again.
@@ -10253,10 +10457,10 @@ overprint such an image.
 ## Revolve (initial 3D effect)
 
 `effect.apply {effect: "threeD.revolve", params: {...}, ids?, item?}` applies a live Revolve to a path,
-compound path, type, clipping group, blend, symbol instance, or a group or layer of them. `effect.dialog` opens compact options with artboard rotation and light gizmos, `effect.setParams` edits it, and
+compound path, type, clipping group, blend, envelope, repeat, symbol instance, or a group or layer of them. `effect.dialog` opens compact options with artboard rotation and light gizmos, `effect.setParams` edits it, and
 `effect.expandAppearance` bakes it into shaded vector faces. Native saves keep the editable source;
 SVG/PDF exports bake the same faces the canvas draws. Only one Revolve is supported per profile.
-Type sweeps as its glyph outlines and stays type. On a group or layer, every visible member sweeps about one axis on the chosen edge of the members' bounds together, in its own paint, and the members stay editable. A clipping group sweeps its art inside the clipping path, a blend its keys and steps, and a symbol instance its symbol's art where the instance places it, alone or in a group ([three-d.md](three-d.md#clipping-groups-blends-and-symbol-instances)). An image, alone or in a group, is refused with "trace it first with Object › Image Trace › Make"; a group holding another object that can't be swept is refused, and so is type with no outlines or a group with no shape in it.
+Type sweeps as its glyph outlines and stays type. On a group or layer, every visible member sweeps about one axis on the chosen edge of the members' bounds together, in its own paint, and the members stay editable. A clipping group sweeps its art inside the clipping path, a blend its keys and steps, an envelope its bent art, a repeat its copies, and a symbol instance its symbol's art where the instance places it, alone or in a group ([three-d.md](three-d.md#clipping-groups-blends-and-symbol-instances)). An image, alone or in a group, is refused with "trace it first with Object › Image Trace › Make"; a group holding another object that can't be swept is refused, and so is type with no outlines or a group with no shape in it.
 A surface takes at most 16,384 profile points and 163,840 faces, the members of a group together, counted after any geometry effects before the Revolve. A straight segment takes one point, a curve takes at least four, and each contour takes one. Each curved segment takes 16 samples; on a surface over those limits every curve takes as many as fit, down to 4, and the call is refused below that with "reduce Segments or simplify the profile". The call is also refused with "reduce Segments or simplify the gradient" when the faces' copies of the paint would take more than 256 MiB, counted together for the members of a group and for the fills and strokes of one object that carry a Revolve. To find the holes, mesh export cuts each sampled piece of a closed contour where it crosses another closed contour, adding a profile point at each cut, and tests the middle of each part against the closed contours whose bounds share its cell of a grid over the profile. It refuses the profile as too complex when its contours overlap so much that the search would take more than 16,000,000 steps, where each path element tested, each contour looked at and each contour placed in a grid cell counts one.
 
 Parameters: `angle` (degrees, 0..360, default 360), `offset` (points, 0..100000, default 0),
@@ -10581,7 +10785,7 @@ played-back entry without it acts as `false`. Any value but true or false is an 
 the other 3D types to a path or compound path, live like Revolve (the source stays editable; SVG/PDF exports and
 `effect.expandAppearance` use the same shaded faces). An object takes one 3D effect, Revolve included. On a group or
 layer the 3D effect goes on the group itself: `effect.apply` and `effect.setParams` refuse one on its fill or stroke.
-Every 3D type, `threeD.classicExtrude` and `threeD.revolve` included, also applies to a clipping group, a blend or a
+Every 3D type, `threeD.classicExtrude` and `threeD.revolve` included, also applies to a clipping group, a blend, an envelope, a repeat or a
 symbol instance, alone or in a group, and builds from the art it shows, the same way for the canvas, exports and
 `assets.add3D` ([three-d.md](three-d.md#clipping-groups-blends-and-symbol-instances)); like a group, it takes the
 effect on the object itself, not on a fill or stroke. An image, alone or in a group, is refused with "trace it first
@@ -10793,7 +10997,10 @@ A CMYK embedded image is recolored from its inks, and it stays a CMYK image (8 b
 profile) when every new color is CMYK, as with `edit.colors.invert`, `edit.colors.saturate` and
 `edit.colors.adjustBalance` without `convert`. `edit.colors.toCMYK` stores an opaque RGB image as a CMYK image, and
 leaves a CMYK image unchanged. An RGB image with transparent pixels stays RGB, and so does one whose Color Mask
-hides pixels, because a CMYK image can't be masked.
+hides pixels, because a CMYK image can't be masked. `edit.colors.toCMYK`, and `edit.colors.adjustBalance` with
+`mode: "cmyk"`, `convert: true` and no ink moved, leave the pixels of such an image as they are and don't count it in
+`changed`. `warning`, which the app shows in the status bar, then gives the number of images left as they are, and
+`warningDetails` lists each warning on its own. A pass that also changes the colors, such as `recolor.apply`, shows the new inks in the image's RGB pixels.
 `edit.colors.toRGB`, and any other pass that gives RGB colors, stores a CMYK image as an RGB image.
 A recolored image, and one `edit.colors.toIndexed` converts, declares the resolution its original declares (a
 PNG rounds it to whole pixels per meter), so `file.place` with `replace: true` sizes the new art by that resolution, as
@@ -10933,14 +11140,16 @@ has art and no earlier solid swatch (other than a linked tint) in the same libra
 Library the art still takes the swatch picked; the dialog drops a row's `swatch` when the row's new color changes. A
 `swatch` of `null` is the same as no `swatch`; any other `swatch` that is not `{name, library?}` is an error. `recolor.randomize`
 moves a row's `tint` and `swatch` with its new color and removes them from a color it changes, and moves a row's `model` with its new color. `swatch.editGroup {group, colors, rename?}` rewrites a colour group in one undo
-step (art linked to its global swatches follows); a `null` in `colors` removes the group's swatch at that place, and
+step (art linked to its global swatches follows); a tint swatch of the group takes the color given at its place, and one
+given the color it has keeps it, as a process color no longer linked to its base when the base's new color would change
+it (tint swatches outside the group follow the base); a `null` in `colors` removes the group's swatch at that place, and
 given the group's own colors in order and no new name, it records no undo step. A color key (`recolor.colors`) that
 names a swatch's color, rounded to the key's steps, counts as that color, and the swatch keeps its color unrounded. And `recolor.apply` with `group` recolours the art and rewrites the
 group together. The group's colors, from the rows or from `groupColors`, go to its color swatches in order; a gradient,
 pattern or None swatch in the group keeps its place and its paint. A `null` in `groupColors` removes the color swatch at
 that place, and the swatches after it keep their colors and names; art linked to a removed global swatch keeps its color
 and is no longer linked to it. `"keep"` in `groupColors` leaves the color swatch at that place its color, without the
-Global Adjust; past the group's color swatches it adds nothing. Art linked to one of the group's global swatches stays linked when the swatch is rewritten with its
+Global Adjust, also a tint swatch whose base takes another color; past the group's color swatches it adds nothing. Art linked to one of the group's global swatches stays linked when the swatch is rewritten with its
 row's new color (the default without `groupColors` when the rows follow the group's order), so a later `swatch.edit` still
 reaches it; the reply's `relinked` counts the other linked paints that took the group's new colors. Art in a row that
 is linked to a swatch rewritten with another color keeps its row's new color, even an unchanged one, and is no longer
@@ -11191,7 +11400,8 @@ when there was none). VectorCraft looks back over up to 30 patterns, then takes 
 chosen, or taken from a selected object, in the meantime. When the earlier paint is the default white fill or black
 stroke, it comes in the document's color mode ([New art](#new-art)). In a document changed from RGB to CMYK with
 `convert: false`, undoing a fill pattern gives CMYK white, and the stroke stays RGB black.
-`swatch.resetDefaults {replace?}` brings back the missing default swatches.
+`swatch.resetDefaults {replace?}` brings back the missing default swatches. `replace: true` leaves exactly the default swatches, and
+art linked to a removed global or gradient swatch keeps its color or gradient, unlinked.
 
 ```json
 {"name":"run_command","arguments":{"command":"swatch.library.get","params":{"library":"earth-tones"}}}
@@ -11299,7 +11509,8 @@ Sack (`texture.texturizer`), Cracked Glaze (`texture.craquelure`), Mosaic Floor 
 styles in the `graphicStyle.list` shape (`library` is an id or a name). `graphicStyle.addFromLibrary {library, name? |
 names?}` copies styles into the document's Graphic Styles as one undo step (no names: the whole library); styles the
 document already has (same name and look) are reported under `existing`, a name another look has gets a number, and
-the patterns and brushes the styles paint with come along. If a matching style names a missing brush that the library
+the patterns and brushes the styles paint with come along, including the brushes the strokes in those patterns' tiles
+use (a tile that comes in names each brush as the document does). If a matching style names a missing brush that the library
 supplies under that name, the style is reused and the brush is restored in the same undo step. Otherwise, a brush the
 document already has under any name is used as it is. An incoming brush gets a number when its name belongs to a different
 brush or is referenced by a document stroke whose brush is missing. That reservation includes type paths, opacity masks,
@@ -11314,7 +11525,7 @@ of the document; the next object still takes the look that was set, and is not l
 that the undo takes out with the style is not drawn on that object. Setting a style the
 document already has with all its library brushes is not an undo step. With `apply`, an empty `ids` list or a library without styles is refused before anything is added.
 Clicking a style in the library panel runs this with `apply: true`. Library thumbnails use only the brushes in that
-library. Library styles keep placed gradients in unit-box
+library, for a style whose only brushed strokes are in its pattern tiles too. Library styles keep placed gradients in unit-box
 space, so each object gets them at the same place relative to its bounds.
 
 Painted and Sketched (`painted-sketched`) holds Washed Blue, Bristle Ochre, Pastel Heather, Charcoal Shade, Ink
@@ -11334,12 +11545,15 @@ cut edges and a hard, unblurred cast shadow. The colors and shadow offsets are V
 ```
 `graphicStyle.saveLibrary {path?, names?, name?, user?}` writes the document's styles as a `.vcstyles` library (JSON:
 the styles unlinked from swatches, with their opacity, blend mode, isolate and knockout, and the patterns and brushes
-they paint with). Brush art is unlinked from swatches and graphic styles, and pattern brush tiles are detached from
+they paint with, the brushes the strokes in those patterns' tiles use included). Brush art is unlinked from swatches and graphic styles, and pattern brush tiles are detached from
 their source swatches. Without `path` it returns `{data}`, and `user: true` saves into the user library folder of the desktop app
-(category `user`, User Defined). A style whose pattern tile contains an image or placed document causes the library
-save to stop before writing. Save the drawing to keep the tile's artwork, or save a selection of styles that use other tiles.
+(category `user`, User Defined). A style whose pattern tile holds an object other than a path, compound path or group (an
+image or placed document, for example) causes the library save to stop before writing. So does one whose tile uses a
+swatch, another pattern, a symbol or image in a 3D effect, a brush the document doesn't have or a brush of a placed
+file, in the tile's Shaper edits too. A missing brush that only a Shaper look that is never drawn names (a face's, or an edge's
+that a later edit replaced or erased) doesn't stop it. Save the drawing to keep the tile's artwork, or save a selection of styles that use other tiles.
 So does a style whose brush art holds an object other than a path, compound path or group (an image, type or a
-gradient mesh, for example), or uses a symbol, a pattern or another brush. A document loaded as a library leaves
+gradient mesh, for example), or uses a symbol or image in a 3D effect, a pattern or another brush. A document loaded as a library leaves
 such a brush out, and adding its style gives the missing brush warning when the document has no brush of that name.
 `graphicStyle.loadLibrary {path? | data? | dataBase64?, name?}` loads a `.vcstyles`
 file, or another document's graphic styles, as a library to add from (a `.ai` or EPS whose editing data holds graphic
@@ -11470,8 +11684,8 @@ they answer its file's name without the extension and `count: 0`.
 
 ## Libraries
 
-The Libraries panel's libraries hold graphics, colours, color themes, gradients, patterns and character and paragraph styles that any
-document can use.
+The Libraries panel's libraries hold graphics, text, colors, color themes, gradients, patterns and character and
+paragraph styles that any document can use.
 They are kept on this machine: each is a `.vclibrary` file (JSON) named after the library (`CON-.vclibrary` for a
 library named after a Windows device such as `CON`) in the `Libraries` folder next to the preferences
 (none in the web app and headless sessions, where they last for the session). `library.list` lists them (`id`, `name`,
@@ -11485,7 +11699,9 @@ the panel shows) is meant.
 `graphic` (a copy of the objects with the images, symbols, patterns, swatches, styles and brushes they use, as Copy
 takes them), `fillColor` / `strokeColor` (the first selected object's solid color, else the default one, or `color`;
 named after its swatch, else by its values: hex for RGB, `C=10 M=20 Y=30 K=0` for CMYK, `Gray K=40`, `L=52 a=70 b=-30`),
-`charStyle` / `paraStyle` (the selected text's attributes). The new item goes into `group` (by default into none) and,
+`charStyle` / `paraStyle` (the selected text's attributes). For every kind, `name` is trimmed, an item's name is cut to
+256 characters, and a name another item of its kind has gets a number (`Label 2`): refer to the item by the `name` in
+the reply. The new item goes into `group` (by default into none) and,
 with `before` or `after` (another item of its kind), just before or after that item, as `library.moveItem` places one;
 art and swatches dropped among the panel's items are added this way (a swatch dragged before File › Revert of its
 drawing is not added). An item the library already has is reported as
@@ -11543,6 +11759,34 @@ nor the theme has it. `library.use` refuses a color theme. Except for the one to
 commands, these are VectorCraft's own rules. A version of VectorCraft without color themes opens a
 library that holds some and shows its other items; when it changes and saves that library, the file loses the themes.
 
+A text item keeps the characters of one type object with their formatting, their character and paragraph styles and the
+resources they use ([help page](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/add-and-use-text-and-character-styles-in-libraries.html)).
+`library.add {kind: "text", ids?, name?}` adds the type object that `ids` or the selection names, or, while the Type tool
+edits type and `ids` is left out, its selected characters as point type (at a caret, or with
+all its characters selected: the whole object, in its own shape). Text in the
+panel's + menu runs it, and so does dropping one type object on the panel's items; with Ctrl (Command on a Mac) held at
+the drop, the object is added as a graphic. Several frames of one threaded text add all of its text in the shape of its
+first frame. Anything else, and type without characters, is an error. The object's effects and its own appearance
+(opacity, blend mode, added fills and strokes, the paint of a type path) are not kept, and the reply's `warning` says
+when it had any: add it as a graphic to keep them.
+The item is named `name`; without it, after the object, else after the first line that shows something, up to 32 characters, else `Text`. A part of the object's characters is named after its own first line, also when the object has a name.
+A taken name gets a number, so give `library.use` the `name` in the reply.
+`library.get` lists them as `texts: [{name, thumbnail}]`.
+`library.use {kind: "text", item, place?, center?}` places one. `place: "copy"` (the default) places it on `center` with
+its formatting and styles, as a graphic is placed. `"withoutStyles"` places its text with the default character and
+paragraph attributes, no styles and Dynamic Text off; line breaks, inline symbols, ruby and the shape of the type stay. `"inline"` puts its
+text with its formatting into the type the Type tool edits, over the selected characters or at the caret, or into type
+object `id` over the bytes `start`..`end` (one of them alone is a caret; without them, the end of its text). When `id` is the
+type the Type tool edits and both are left out, the text replaces the selected characters or goes in at the caret: give the
+length of its text in bytes as `start` to append. It returns `{id, caret}`, the type object and the byte in it where the
+caret goes, after the text put in. In threaded text that can be another frame than the one the text was put into; at the
+boundary of two frames it is the one the text was put into. `clear` names other frames whose text goes, as in `text.editRange`. The journal records the
+Type tool's place as `selectedText` (`{id, start, end, clear?}`), which a replay reads and a recorded action leaves out.
+Each is one undo step. Any other `place` is an error. In the panel these are Place Copy, Place Without Styles and Place Inline (enabled while the Type tool
+edits type) in the item's context menu; a double click, or a drop on the canvas, places a copy. The name, the point type
+made of selected characters, the threaded text and the default attributes are VectorCraft's own rules. A version of
+VectorCraft without text items shows a library's other items, and the file loses the text items when that version saves it.
+
 Items can be put in user-named groups, which the panel shows as collapsible sections after the ungrouped items (its
 search field filters every item by name; `library.get` lists them all to filter). `library.createGroup {library?,
 name?, items?: [{kind, item}]}` makes one (a name another group has, ignoring case, gets a number) with those items
@@ -11552,17 +11796,18 @@ deletes one, its items staying in the library ungrouped; and `library.moveItem {
 of its kind), just before or after that item in the order its kind is listed and shown in. `library.moveGroup
 {library?, group, to}` moves a group to place `to` of the list (0: first; past the end: last). Dragging items and
 group headers in the panel runs these. An item is in one group at most; `library.get` lists the groups as `groups:
-[{name, items: [{kind: "color"|"colorTheme"|"gradient"|"pattern"|"charStyle"|"paraStyle"|"graphic", item}]}]` (a graphic by its id), and each kind's
+[{name, items: [{kind: "color"|"colorTheme"|"gradient"|"pattern"|"charStyle"|"paraStyle"|"text"|"graphic", item}]}]` (a graphic by its id), and each kind's
 items in the order the panel shows them.
 
-`library.export {library?, path?}` writes a library (its colours, color themes, gradients, patterns, styles, graphics with their art
+`library.export {library?, path?}` writes a library (its colours, color themes, gradients, patterns, styles, text items, graphics with their art
 and thumbnails, and its groups) as a `.vclibrary` file, the JSON the library folder keeps (without `path`: `{data}`, the file's text).
+A library file has at most 512 MB: a change after which the library's file would be larger is an error and is undone, and so is a new or imported library of that size.
 `library.import {path? | data? | dataBase64?, name?}` adds the library of such a file as a new library and makes it
 the current one; a name another library has gets a number (`Brand (2)`). Imported files are checked: at most 10,000
-items of each kind and 1,000 groups, names clipped and made unique, thumbnails kept only when they are small PNGs,
+items of each kind and 1,000 groups, names cut to 256 characters and made unique (the number a repeated one gets fits within the 256 characters, except for patterns and styles: it follows their whole name, which can then be longer), thumbnails kept only when they are small PNGs,
 gradients with fewer than 2 or more than 1,024 stops dropped and the others' offsets, opacities and midpoints put in
 range, color themes with no color or more than five dropped, and groups naming items that aren't there dropped. Files
-written before groups or color themes load as they are. Using a
+written before groups, color themes or text items load as they are. Using a
 pattern whose data is damaged fails with an error and leaves the document as it was.
 
 ```json
@@ -11638,10 +11883,25 @@ without the graphics, or from the graphics when the type has neither letters nor
 ## Flatten Transparency
 
 `object.flattenTransparency {ids?, preset?, …options}` turns transparent art into opaque art that looks the same, in
-one undo step. A layer in `ids` stands for the art in it and in its sublayers. Hidden and locked objects in `ids` or
-directly in these layers and sublayers stay as they are. A group or other object is flattened as a whole:
+one undo step. A layer or sublayer in `ids` with opacity, a blend mode, an opacity mask, raster effects or see-through
+fills or strokes of its own is flattened with them as one object: the flat art stays in the layer, unless it takes the
+place of an object in another layer that it is flattened with (see below), and the layer goes
+back to full opacity, Normal mode and no mask or appearance. Its guides stay in it, and its hidden objects go in a hidden
+sublayer above the flat art that keeps the layer's look, those of its visible sublayers and groups (a group that is the clipping path too) in copies of them.
+A copy that clips has no fills or strokes of its own. When a layer or group has some, the copies of the clip groups in
+it go in a second copy without them, so a layer can leave two hidden sublayers. Hidden parts of a live object, such as the source image of an Image Trace object, are removed with it. The command fails and
+changes nothing when that sublayer would nest hidden objects more than 32 deep. A template layer, a layer at 0% opacity,
+a layer whose art paints nothing, and a layer that holds visible locked art (at any depth, in groups too) or a visible sublayer that is at 0% opacity or differs from it in
+Print or Template keep their own transparency. They, and layers without transparency of their own, stand for the art in them and in their sublayers. Without `ids`, a layer with transparency of
+its own that is targeted in the Layers panel counts with the selection while all of its art is selected. Hidden and
+locked objects in `ids` or directly in the layers and sublayers that stand for their art stay as they are. A group or
+other object is flattened as a whole:
 `textToOutlines` and `strokesToOutlines` can also outline hidden and locked art inside it, `preserveOverprints: false`
-clears the overprints of that art too, and when regions or an image replace the object, its hidden art is removed.
+clears the overprints of that art too, and when regions or an image replace the object, its locked art goes with it. So
+does its hidden art, unless the object is in a layer that is flattened as one object.
+When `textToOutlines` places the copies of a Repeat, art in different layers stays in its layers, but for art that blends
+in a mode other than Normal, or has a shadow or outer glow that does: it is flattened with the art it overlaps in lower
+layers, in the upper layer, when those layers print, show and are templates alike.
 The targets split into groups. A group holds each object with transparency and every object it
 overlaps, counting 1 pt around each object for antialiasing. It also holds each object without transparency that
 overlaps a member in the same way and lies above that member but below the group's topmost object, whose place the
@@ -11661,6 +11921,9 @@ rasterization. Painted clipping groups and layers also stay in the image, unless
 brush stroke: what such a path paints is flattened as art of the group. Hard endpoint jumps with
 different padding colors and spread gradients whose runs or stops exceed the output limits also stay in the image.
 A region whose composited colors do not change along the gradient becomes a flat color.
+An object that lies wholly under one opaque solid or gradient fill of the group does not divide the art over it. That
+fill must be 100% opaque, in Normal blend mode and without overprint, as must the groups around it that do not also
+hold the object. An object that only several fills together cover still divides them.
 A region and the image extend up to 1 pt under the opaque regions painted over them, which covers the pixels along
 the edges they share in viewers that antialias. A region stops 0.25 pt inside the outer edge of those over it, and the
 image stops one of its pixels inside when that is more. Where two objects meet inside a pixel of the image, on an
@@ -11714,7 +11977,8 @@ it. When that layer prints, shows or is a template where the clipping layer diff
 around the art has opacity, a blend mode or isolation, or the clipping path has a fill,
 the group holds only the art inside the clipping layer, drawn over the fill and over the art below in the same kind of
 layer as its own layers draw it (over nothing with `preserveAlpha`), and the art outside is flattened on its own.
-A layer among the targets stands for the objects in it and in its sublayers. The clipping path of a clipping layer stays
+A layer among the targets that is not flattened as one object stands for the objects in it and in its sublayers. In such
+a layer, the clipping path of a clipping layer stays
 as it is, except when it paints a fill, stroke or type frame with transparency and it and all visible art in the
 layer are targets (the layer's id, or all of its objects). The layer then flattens as a clip group does and stops being
 a clipping layer. Its visible sublayers become part of the flat art, with their opacity, blend modes and opacity
@@ -11722,7 +11986,10 @@ masks. Art below it stays out of the layer, and is flattened on its own, when it
 shows or is a template where this one differs, or when one of the two layers or a layer around one of them has
 opacity, a blend mode, isolation, an opacity mask or effects. When art of another layer on top is flattened with them,
 the art below stays out only when its layer prints, shows or is a template where that one differs. The art of the
-clipping layer stays out of a layer above in all of these cases. Its hidden objects and paths made into guides stay,
+clipping layer stays out of a layer above in all of these cases. A layer flattened with its own transparency keeps
+apart from the art of other layers in the same cases. Opaque art over all of the transparency in the group that is in such
+a layer stays as it is, and so does the opaque art over it, unless art of another group would then cover it. Opaque art
+on top also stays as it is when see-through art under it is in such a layer. The clipping layer's hidden objects and paths made into guides stay,
 those in its sublayers and groups too: they move to a clip group with an unpainted copy of the path and the layer's
 effects, above the flat art, so a hidden object that is shown again covers that art. Hidden parts of a live object, such as the
 source image of an Image Trace object, are not kept. Ruler guides stay in the layer. A locked object in the layer, or a
@@ -11773,6 +12040,14 @@ stroke that effect takes its settings from (the topmost painted stroke). If the 
 leaves no stroke to outline, the flattened art uses
 the remaining rows and the kept object retains its original rows. If outlining still fails, the command fails
 without changes for art it flattens or visible art it keeps. A hidden object it keeps stays with its strokes.
+An outline failure does not stop the command when a clipping path around the art hides it by its bounding box: the art
+is outside that box, or the path clips to nothing. A failure in art that is inside the box counts even where the path
+itself hides the art, as in a corner of the box around a circle. There are two exceptions. A member of a blend, envelope
+or repeat, or of a group with an effect that does more than change colors or move the art, counts where that whole
+object or group paints inside the box. Art that a clipping path hides inside a compound shape, or inside a group with a
+Pathfinder effect, counts where that shape or group paints. Both exceptions also apply to the opacity masks that count
+toward the object limit below. The rules of this paragraph also apply to a blend, envelope or repeat that makes too many
+objects, except when `textToOutlines` outlines type in the clipping path of an object the command keeps.
 The command also fails without changes when a blend, envelope or repeat makes too many objects to flatten and either
 shows or clips visible art that the command flattens. A hidden clipping path still clips, so a hidden one that clips such
 art makes the command fail too. Any other hidden one that makes too many objects stays live when the command keeps the
@@ -11799,9 +12074,10 @@ hidden one takes nothing when all the other art there is hidden too. The symbol 
 file counts too, and so do the art of the blends, envelopes and repeats there that hold symbols or geometry effects and
 the objects that effects such as Transform make in the masks, those that a later effect takes away again and the copies
 inside one path included. The mask of one object takes at most 262,144 of them, a limit of VectorCraft's own. The mask
-of an object at 0% opacity does not count, unless that object is in a blend, envelope, repeat or compound shape, or in
-a group with effects or with a fill or stroke of its own (for the clipping path of a clip group, only an effect that
-changes shapes). In EPS, PDF and print output that flattens transparency, only the masks of objects in the
+of an object at 0% opacity does not count, unless that object is in a blend, envelope, repeat, compound path or compound
+shape, or in a group with effects or with a fill or stroke of its own (for the clipping path of a clip group, only an
+effect that changes shapes). Nor does the mask of an object that a clipping path around it hides by its bounding box, as for an
+outline failure. In EPS, PDF and print output that flattens transparency, only the masks of objects in the
 exported area count. Where the placed file or a group around it has an effect that does more than change colors or
 move the art, such as a Drop Shadow or a Transform with copies, and the file reaches that area, the masks of all its
 objects count. The same goes for the objects under such an effect inside the file. In a blend, envelope or
@@ -11990,7 +12266,8 @@ Object › Expand lays out nested Repeats before turning their sampled symbol co
 Repeat Expand leaves nested Repeats live and keeps their placed samples through unrelated edits to other layer objects.
 If the edit's automatic Text Wrap passes exceed their shared work limit, the edit is refused and the previous artwork is restored.
 Symbol copies with sampled colors become editable artwork, including nested symbol art. Sampled copies in perspective
-or with visible effects on their own fills or strokes stay linked. Both commands return their IDs, including copies
+or with visible effects on their own fills or strokes stay linked, and so do those in a clipping path, where a symbol
+instance adds nothing to the region. Both commands return their IDs, including copies
 in opacity masks, in `linkedSampledSymbols` and include a `warning` when this happens. Object Expand reports the
 final IDs after applying effects that make copies. Repeat Expand also keeps uncolored symbol copies linked.
 Release and Expand accept `ids` to target specific Repeats; without `ids`, they use the selection. Target lists must not contain both a Repeat and one of its descendants. The panel footer targets only the displayed Repeater.
@@ -12328,11 +12605,44 @@ canvas; past those limits it clips the members that take part. Trap also takes a
 paint. The open lines that Outline leaves of a group take part as open paths: the Shape Modes close each one with a
 straight line, as they do with a result of the panel's own Outline, and warn when one encloses no area. Trim, Merge and
 Crop remove their strokes, as they do for any object, which leaves shapes without paint. The result of a Shape Mode
-takes the name of the member whose shape the effect leaves. These are VectorCraft's own rules.
+takes the name of the member whose shape the effect leaves. A Shaper group, with or without an effect, takes part as
+the faces and strokes it draws, without the original shapes it keeps. These are VectorCraft's own rules.
+
+`object.pathfinder.trap` puts its traps in one new group directly above the topmost selected object. Traps between
+shapes in the same clip group go inside that clip group, above the topmost selected art there, so its clipping path and
+opacity apply to them. The same goes for a clipping layer, and for a group or layer that has opacity, a blend mode, an
+opacity mask, isolated blending, raster effects or a Transform effect. The traps inside a clip group or clipping layer
+are made from the whole shapes in it, whatever else is selected, so they still fit after an edit of the clipping path.
+The command then makes one group of traps in each
+such place, and `ids` lists them back to front. A trap between art inside such a group and art outside it goes above
+both, follows only what the clipping path shows, and has the opacity of the groups around the shape it spreads from. That
+shape's own opacity does not change the trap.
+
+Some groups get no traps inside them, because the group would draw a trap wrongly, lose it at the next redraw or change
+its own shape: compound shapes, graphs and other live or generated art, and groups that are locked, have Knockout on,
+have a Pathfinder, 3D or other effect that reshapes their members, or have fills or strokes of their own and no clipping
+path. Their traps go above them, which ends isolation mode when such a group is isolated. When the topmost selected object is in a top-level layer that clips or has one of the
+other settings above, a trap in the area of art in another layer goes in the layer of that art. Clipping paths and the
+source shapes of a Shaper Group make no traps, also when they are selected themselves; when such a shape is the topmost
+selected object, the traps that would go above it go above the group around it. Traps that go inside another group stay
+there. A clipping path that a live Pathfinder effect of an object
+around it combines with other shapes is drawn, so the shapes in it do make traps, selected themselves or with the clip
+group they are in. These are VectorCraft's own rules.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.pathfinder.options","params":{"precision":0.1,"removeUnpainted":true}}}
 ```
+
+`pathfinder.trim`, `pathfinder.merge` and `pathfinder.crop` draw the shapes of a group's or layer's members without
+their strokes, as the panel's operations leave them, and Merge joins the shapes that then have the same fills, opacity
+and blend mode. `pathfinder.crop` crops to the topmost shape of the front member. When that shape is from type, it crops
+to the whole type object, every run of its characters included, or to its stroked frame when it has no characters. When
+the front member is a group or a symbol instance, the shapes behind its topmost one are cropped with the rest of the
+art. The members keep their strokes for when the effect is hidden or removed. Strokes of the group, layer or compound
+shape itself still draw: over the result when they are above its Contents row in the Appearance panel, and below the
+result when they are under that row. After `pathfinder.outline` on the same object these three draw nothing,
+because only strokes paint the edges that Outline leaves. After `pathfinder.divide` the areas that it gave to a shape
+for strokes (the outlined strokes of stretched type, or a type object's own stroke) stay empty.
 
 Each Effect › Pathfinder effect (`pathfinder.add` … `pathfinder.softMix`, not Trap) keeps Pathfinder Options of its own
 in its params: `precision` (a number, 0.001–10 pt), `removeRedundantPoints` and `removeUnpainted` (true or false), which
@@ -12357,7 +12667,8 @@ A Pathfinder effect combines its members as they draw. A group or layer inside i
 its own takes part as the shapes that effect leaves, before the group's geometry effects. Past the limits of a live
 Pathfinder, its members take part with their own shapes instead, which count toward the limits of the effect around it.
 A clip group is the exception: its own Pathfinder effect does not run, and its clipping path and the art it clips take
-part with their own shapes, unclipped. A member's own geometry effects
+part with their own shapes, unclipped. A Shaper group, with the effect itself or inside a group that has it, takes part
+as the faces and strokes it draws, without the original shapes it keeps. A member's own geometry effects
 reshape it first, and so do the geometry effects of its fills and strokes when all those that paint have the same ones
 and draw one shape; the result then no longer keeps those effects. When they differ, such as an Offset Path on a lower
 fill only, when they draw different shapes, such as Outline Stroke on strokes of two weights, or when copies carry their
@@ -12815,20 +13126,20 @@ there does not recolor selected freeform points.
 point's own color and preserves the other point fields. `colorMode` cannot accompany `color`.
 
 The mode-row commands `colorPanel.grayscaleSlider`, `colorPanel.rgbSliders`, `colorPanel.hsbSliders`,
-`colorPanel.cmykSliders` and `colorPanel.webColorSliders` accept `{"target": "gradientStop"}` to convert
-the open popover's selected stop or point, including a mixed selection. `ui.colorPanel` does not accept
-`target`. For example, this request converts the selected stop or point to CMYK:
+`colorPanel.cmykSliders` and `colorPanel.webColorSliders` accept `{"target": "gradientStop"}` to show
+the open popover's selected stop or point in that mode. They edit nothing. `ui.colorPanel` does not accept
+`target`. For example, this request shows the selected stop or point as CMYK:
 
 ```json
 {"name":"run_command","arguments":{"command":"colorPanel.cmykSliders","params":{"target":"gradientStop"}}}
 ```
 
-If a targeted freeform gradient lacks the selected point,
-the command returns an error and leaves the gradients and panel mode unchanged.
+To convert the stops or points themselves, use the `colorMode` of `paint.editGradient`'s `stop` or of
+`paint.freeform.setPoint`.
 The popover closes and clears the selected stop if a Location edit moves stops to different indices or
 if the new index matches a stop in a ramp gradient that lacked the original stop. Pick a stop again to
 continue editing.
-The same commands without that parameter retain the Color panel's active-proxy behavior.
+The same commands without that parameter show the active proxy's color in the Color panel.
 
 Applying a gradient swatch (`paint.setFill {swatch}`) records it as the gradient's `swatch` (the Swatches panel
 highlights it; new stops drop the link). A gradient stop can link to a global or spot swatch like a solid colour:
@@ -12865,7 +13176,10 @@ the preferences and work as `preset` in `object.flattenTransparency` (and anywhe
 `flattener.preview {highlight?, overprints?, preset?, …options, ids?|id?, trimInnerStrokeLobes?}` reports what flattening the document (or
 `ids`, or one `id`) would do without changing it. A report on the whole document leaves the art of template layers and
 template sublayers out of its `counts`, its `regions` and their bounds. It counts each sublayer directly in a layer as
-one object, as an export flattens it. A layer in `ids` stands for the art in it and in its sublayers. A report on `ids` can include the art of template
+one object, and each layer with transparency of its own as one object, as a PDF file without transparency flattens them.
+A layer whose art paints nothing is not counted, with transparency of its own or without: the objects in it are. With `overprints: "discard"`,
+for example, the affected object is a path with a hidden overprinting fill, and not its layer. The report takes a layer in
+`ids` as `object.flattenTransparency` does. A report on `ids` can include the art of template
 layers. The command returns `counts` of transparent objects, all affected objects, patterns, outlined strokes and type, rasterized
 complex regions (areas the raster/vector balance rasterizes whole), all rasterized areas and flat-colour regions, plus
 `regions` with bounds for the requested `highlight`. Regions for objects in the live document also include an
@@ -13030,7 +13344,9 @@ art, or the instance's own, paint onto it.
 `object.expand {object?, fill?, stroke?, gradient?, steps?}` (Object → Expand…) turns the selection into plain art in
 one undo step. `object` (on by default) turns the symbol instances in the selection without effects (on the instance
 or on its fills and strokes) and not in perspective, those in a placed document's art included, into their art as `symbol.breakLink` places it (the instances
-that art holds stay instances; a hidden or locked instance's art stays hidden or locked), outlines type, turns live shapes into paths, turns gradient meshes, those in blends, repeats and envelopes included,
+that art holds stay instances; an instance that is a clipping path or in one, where it adds nothing to the region,
+stays an instance too: one in an envelope there stays undistorted, and a repeat's copies with sampled colors stay
+linked; a hidden or locked instance's art stays hidden or locked), outlines type, turns live shapes into paths, turns gradient meshes, those in blends, repeats and envelopes included,
 into groups of flat-colored pieces in their place in the stacking order (as `object.mesh.expand` does) and bakes effects.
 Blends become groups of their steps, and the blends inside those steps also become groups. Blends in the opacity mask
 art of an expanded object stay live. If these blends would exceed the shared generation limit, Expand returns an error and leaves the artwork as it was.
@@ -13147,6 +13463,10 @@ overprintStroke?, showCenter?, imageMap?, url?, note?, ids?}` sets them in one u
 paths and compound paths, and `path.reverse {reversed?}` makes subpaths run counter-clockwise (true) or clockwise
 (false). When every subpath of a path or compound path turns alike, its strokes' width profiles (left and right swapped) and pen
 pressure, tilt, bearing, rotation and wheel turn with it, so the strokes draw as before. SVG export wraps an object with a URL in `<a xlink:href>`, and SVG import reads `<a href>` links back.
+The image map of a JPEG export (`imageMap`) leaves out, with a warning, an object whose URL is a `javascript:`,
+`vbscript:`, `data:` or `file:` one, and links to any other URL, relative ones such as `page.html` included. When no other object has a link, the export
+writes no image map, and `action.batch` counts the map's name only after a step that can change the URL
+and with `useArtboards: false`.
 
 With Show Center on, a selected object's center point is drawn at the center that a live rectangle, ellipse, polygon
 or star was drawn about (for a triangle that was not scaled unevenly or sheared, the point its three vertices are
@@ -13281,8 +13601,14 @@ its y axis `[c, d]`, before `scale`; absent or `[1, 0, 0, 1]`, the document's ax
 back with `[1, 0, 0, 1]`, since the commands refuse `null`; each number -1000 to 1000 and `a·d - b·c` at least
 0.001 from 0, or the command refuses it), its object bounding box the drawn object's, and at the Document Raster Effects resolution when the view is finer. The
 filter runs on coarser pixels when a morphology radius or kernel unit would span more than 32 of them, or a standard
-deviation more than 512. On pixels coarser than the view's, the result is cut to the filter region at the view's
-pixels, except for a filter that is cut at its own pixels: one with an `feImage`, with
+deviation more than 512. The `dx` and `dy` of an `feOffset` or `feDropShadow` move by the nearest whole pixels the
+filter runs on. On pixels coarser than the view's, the result is cut to the filter region, and to the last primitive's
+own `x` and `width` and `y` and `height` (not an `feOffset`'s, and not when a primitive's is a percentage or in em or
+ex), at the view's pixels; the sides of another primitive's go to the nearest of the filter's own pixels, except in a
+turned view. A side on the edge that the result is cut to, or past it, goes outward to the end of the pixel it lies in,
+and a subregion that rounding would leave without a size covers one pixel. The input of an `feTile` has its width and
+height rounded to the nearest whole pixels instead of each side, at least one, and the tiles repeat at that size; an
+input at least as large as the filter region covers every pixel it touches. A filter is cut at its own pixels alone when it is one with an `feImage`, with
 `primitiveUnits="objectBoundingBox"`, with an `feTurbulence` whose `stitchTiles` is `stitch`, with a primitive that
 has only one of `x` and `width` or of `y` and `height`, or whose region has a value with a space in it or, in the
 object's bounding box, a unit. With `axes`, the filter runs on pixels lined up with its own axes, so offsets, blurs and the
@@ -13361,8 +13687,10 @@ Connect when Object › Path › Join is available. `path.join {ids: [a, b], end
 (Average & Join, Cmd+Alt+Shift+J) moves two ends to their midpoint and joins them there, the joined anchor a corner or a smooth point, in one
 undo step: the two direct-selected anchors when they are open path ends, else the nearest ends of the two open paths in `ids` or the
 selection (both ends of one, closing it); anything else is refused. `path.convertAnchor {id, subpath?, anchor, to, x?, y?}` and
-`path.split {id, subpath?, anchor}` do the same to one anchor (the Anchor Point and Scissors tools). With the Anchor Point
-tool, a `pointer_gesture` that sets `mods.shift` on `down` moves the anchor; one that leaves Shift off on `down` and sets
+`path.split {id, subpath?, anchor}` do the same to one anchor (the Anchor Point and Scissors tools). On Shift+Alt+click the
+Scissors tool sends `path.split` with `cutWidthProfile: true`, which also divides an open path's width profile between the
+pieces or rotates a closed path's, so the widths stay in place. The preference `scissorsCutWidthProfile` is stored but no
+longer read. With the Anchor Point tool, a `pointer_gesture` that sets `mods.shift` on `down` moves the anchor; one that leaves Shift off on `down` and sets
 `mods.shift` on later `drag` events pulls out handles at 45° steps round the anchor (General › Constrain Angle). `path.split`,
 at an anchor or at `segment` and `t`, leaves the first anchor of the piece after the cut selected alone, and a Direct
 Selection press on two anchors on top of each other takes the selected one. The paths that `path.cutAtAnchors` and
@@ -13659,8 +13987,9 @@ pen pressed less than fully anywhere; otherwise they keep the size.
 In the desktop app, when a Blob Brush or Eraser stroke with a value on Pressure and a Variation above 0, or a
 Paintbrush stroke with a brush that varies with pressure (a Bristle brush always does), has full pressure at every
 point (a mouse, or a pen whose driver sends no pressure), the status bar says that no pen pressure arrived, so the
-stroke did not follow the pen's pressure. On Windows, pen pressure needs Windows Ink turned on in the tablet settings. The next such stroke that reads
-pressure clears the message. In Tool Options and Brush Options, a value on a mode other than Fixed with a Variation
+stroke did not follow the pen's pressure. For Windows it says to install the tablet maker's driver or to turn on
+Windows Ink in the tablet settings: the app reads the pen through Windows Ink, or, except in the Windows 7 build,
+through the driver's Wintab interface when Windows Ink is off. The next such stroke that reads pressure clears the message. In Tool Options and Brush Options, a value on a mode other than Fixed with a Variation
 of 0 shows "At a Variation of 0, the value does not change." under its Variation field. These are VectorCraft's own rules.
 
 `path.eraseRegion {rect: [x, y, width, height]}` takes a rectangle in place of `points` and erases everything inside
@@ -14227,11 +14556,20 @@ image, a symbol or a placed file above it covers, locked art included, or that a
 by its whole frame, also where its pixels are transparent, and a pattern fill covers also in the gaps of its tiles. The
 clipping path of a group or a layer is not joined. A gradient fill or a gradient mesh covers no end when one of
 its stops or points has an opacity below 100%. A group or a layer that holds both the end and the art above it fades
-the two together, so its own opacity and blend mode do not uncover the end. Art that shows
+the two together, so its own opacity, blend mode and opacity mask do not uncover the end. The own fill of a group or a
+layer covers by the shapes of its members as the fill's effects draw them, whatever these paint, but no end in that group or layer, and none while the
+path being drawn is in it. A piece that a live-effect plug-in on that fill returns with a paint or an opacity of its own
+covers by that look. Art that shows
 what is below it covers no end: an object, a group, a layer or a fill with an opacity below 100% or a blend mode other
-than Normal. In a group with Knockout Group on, such an object or group still covers the ends of the paths below it in
+than Normal, an object, a group or a layer with an opacity mask that is not disabled, and the frame of an image whose
+pixels are missing or, once it was drawn, turned out not to decode (an opaque fill of the image still covers). The masks
+that cut the pieces of an image warped by an envelope with `preserveShape` set to `transparency` do not count as
+opacity masks here: each piece covers by its outline. An opacity mask on the envelope itself does count. In a
+group with Knockout Group on, such an object or group still covers the ends of the paths below it in
 that group, unless Opacity & Mask Define Knockout Shape is on for it and its opacity is below 100% or it has an opacity
-mask. An image that its layer dims covers an end, and so does a template layer that the view shows. The joined
+mask. For those ends the blend modes of its fills and members do not count either; for an end inside that same group
+they do. An image that its
+layer dims covers an end, and so does a template layer that the view shows, also with its Preview off. The joined
 path keeps the look of the path being drawn. With no path being drawn, a click on an end of an open path goes on drawing
 from that end. Escape or Enter ends the path,
 and so does an edit made to it by another command. An edit made by another command during a drag, to the path or to other art, also ends the path: the edit
@@ -14521,6 +14859,12 @@ records the `basis` used, so a recorded action replays in the same frame; a save
 journal entry recorded before it) plays along the page's axes, as it did when it was recorded. `object.transformAgain` repeats the transform's page matrix, also after Reset Bounding Box. The Scale
 and Reflect dialogs, the Transform and Properties panels' flips, the Scale tool and the Reflect tool's default axis
 and Shift steps follow the box the same way; a Reflect axis drawn with the tool is the line drawn on the page.
+
+A Shear tool drag also acts along the box: it slides the art along the box's width or its height, whichever is nearer
+the direction of the drag. Selections whose objects stand at different angles, and anchors selected with Direct
+Selection, shear along the page's axes. With anchors selected, a drag released with Alt copies the whole objects, and
+one with the backquote key held transforms only their pattern tiles; both act along the box. `object.shear` and the
+Shear dialog do not follow the box: their `axis` is a line on the page.
 
 The X, Y, W and H fields of the Transform panel, Properties and the Control bar and the Info panel's W and H measure the
 selection square to the page, also after a rotation: a 100 × 50 pt rectangle turned 90° shows W 50 and H 100, and
@@ -14907,6 +15251,8 @@ fills: closing the path or turning the setting off shows them again. These rules
   files draw it as thin black lines. EMF, WMF and PICT files leave it out, with a warning. Pixel formats and paper show
   nothing for it. `object.flattenTransparency` takes the fill away for good, and the path is then one with no fill and no
   stroke of its own, which PDF and EPS files leave out.
+- An SVG file marks each of these paths with a `data-vc-unpainted` attribute. Paths with no fill and no stroke that lack
+  it, and those in the shared art of a symbol, are left out when the file is opened again.
 - A native file, and the VectorCraft document that an SVG, PDF, EPS or `.ai` file can carry, keep the fills and the
   setting. The other files hold the art as drawn, without them.
 
@@ -15225,6 +15571,15 @@ bar says that the command needs values. A shortcut still runs `symbol.new`, `ass
 `assets.settings.set`, `edit.undoGroup.begin`, `edit.undoGroup.end`, `paint.setGradientGeom` and
 `perspective.grid.set` with no params, as a Command Palette pick does. These are VectorCraft's own rules.
 
+`ui.links.embed` embeds the images and placed documents of the rows selected in the Links panel. In the desktop app it
+returns `{background: true, status}` while Color Settings' policies convert an image, and embeds them once that is
+done. An object that `links.relink` links to another file meanwhile keeps its new link, also when that file has the
+same name and content in another folder, or is at the same path with other content, and also when a second relink
+links it to the first file again. Undo of the relink brings back the link that is embedded. An object that
+`links.update` reads again meanwhile is embedded as its file is now, also when it found the file in another folder, and
+so is an image that a data set gives the path it already has. The colors of a file read again are converted in the
+background too. `links.embed` embeds before it returns.
+
 `ui.links.unembed` accepts an optional `ids` array to unembed those images in order and uses the current selection when omitted.
 The array must name embedded images, each once. In the desktop app the images link to the files written, and a question
 asks before an extension added to the name typed for one image replaces a file. On the web it downloads copies, and the
@@ -15243,7 +15598,7 @@ commands are listed this way:
 - the UI commands `ui.recolorDialog` (Edit › Edit Colors › Recolor Artwork…), `ui.flattenerPresetsDialog`,
   `ui.printPresetsDialog`, `ui.pdfPresetsDialog`, `ui.tracingPresetsDialog`, `ui.perspectivePresetsDialog`, `ui.svgFilterDialog`,
   `ui.saveSwatchLibrary`, `ui.saveBrushLibrary`, `ui.saveGraphicStyleLibrary` and `ui.saveSymbolLibrary`, under Ui;
-  `file.exportAs` and `file.exportSelection`, under File; `links.editOriginal`, under Links; `type.applyBullets` and
+  `file.exportAs`, `file.exportSelection` and `file.exportSelectionMultiple`, under File; `links.editOriginal`, under Links; `type.applyBullets` and
   `type.applyNumbers`, under Type; and `window.toolbar.new`, `window.toolbarColumns`, `window.toolsBesideCanvas`,
   `window.workspace.new`, `window.arrange.floatInWindow` and `window.arrange.consolidateAllWindows`, under Window.
 
@@ -15391,7 +15746,7 @@ file and makes it the document's own first. When `destinationFolder` is set and 
 Save As step into it, that step makes each data set's file the document's own, and `saveAndClose` saves each data
 set to its own file. The result carries `warning` when every data set saves over the same file:
 with `saveAndClose` without such a step, or with a Save, Save a Copy, Save as Template or export step (PDF, EPS, DXF, Save for Web,
-Save for Office Documents and the font, font feature, font collection and specimen exports included) that writes a file and that the batch does not point into `destinationFolder`. The dialog shows the same
+Save for Office Documents and the asset, 3D asset, font, font feature, font collection and specimen exports included) that writes a file and that the batch does not point into `destinationFolder`. The dialog shows the same
 warning. For a Data Sets source,
 `datasetFileNaming?: fileNumber | fileDataSetName | dataSetName` chooses File + Number (`source001`),
 File + Data Set Name (`source_Alpha`), or Data Set Name (`Alpha`). An omitted parameter keeps File + Data Set Name
@@ -15408,7 +15763,7 @@ URL and an Image Map shape. A visible object of that kind anywhere in the docume
 for an export with `useArtboards: false`. It also counts when Batch estimates names up front for a document with data
 sets, or for an export after any step other than `document.save`, `file.saveAs`, `document.export`,
 `document.exportSelection`, `document.exportFont`, `document.exportFontFeatures`, `document.exportFontCollection`,
-`document.exportFontSpecimen`, `document.exportForScreens` and `assets.export`, even when that step changes no art (`select.all`, `document.exportPdf`). An export that writes
+`document.exportFontSpecimen`, `document.exportForScreens`, `assets.export` and `assets.export3D`, even when that step changes no art (`select.all`, `document.exportPdf`). An export that writes
 one file compares only that file's name, so after an export that
 wrote only artboard files it can take the unnumbered name. It also skips the names of files that any other step wrote
 directly in the destination folder earlier in the batch, at a path of its own, such as a `document.exportPdf` or
@@ -15431,7 +15786,7 @@ files or data sets, 8 folder levels, 256 steps. The resolved values captured for
 with the values a replayed entry already holds, have a 32 MiB estimated memory limit across all sources in
 one batch, checked after each step. Exceeding it stops the entire batch with an
 error even with `stopOnError: false`. Source edits or files may already have changed. The failed batch has
-no outer replay entry. `action.batch` refuses `includeSubdirs`, `overrideOpen`,
+no outer replay entry. `action.batch` refuses `includeSubdirs`, `placeInSameDocument`, `overrideOpen`,
 `overrideSave`, `overrideExport` or `stopOnError` given as anything but true or false, such as `"false"`, with
 `` `stopOnError` must be true or false ``, and `source`, `folder`, `destination`, `destinationFolder`,
 `datasetFileNaming`, `errorLogPath` or `label` given as anything but a string with `` `label` must be a string ``, naming the key.
@@ -15510,6 +15865,63 @@ the active artboard.
 {"name":"run_command","arguments":{"command":"object.align","params":{"horizontal":"left","to":"artboard","artboard":1}}}
 {"name":"run_command","arguments":{"command":"object.distribute","params":{"horizontal":"left","to":"artboard","artboard":1}}}
 {"name":"run_command","arguments":{"command":"select.allOnArtboard","params":{"artboard":1}}}
+```
+
+## Batch into one document
+
+`action.batch` with `placeInSameDocument: true` and a folder source puts all the processed files into one open
+document ([Batch options](https://helpx.adobe.com/illustrator/desktop/automate-visualize-data/automate-actions/batch-options.html)).
+In the Batch dialog this is Place Object in Same Document, which shows with a Folder source. While it is on, the
+dialog hides Destination and keeps its choice for later. The page does not cover the rules below, which are
+VectorCraft's own:
+
+- The files go into the document that is active when the batch starts, and it is active again afterwards. The batch
+  is refused before it opens a file when no document is open, or when the layer that takes new art is locked or
+  hidden. It is also refused with `source: "datasets"`, with a `destination` other than `none`, and with an
+  `edit.undoGroup.begin`, `edit.undoGroup.end`, `edit.clearHistory`, `file.revert` or `file.closeAll` step.
+- Each file is opened, the steps play on it, its art is copied, and the file is closed without saving. Its own file
+  changes only when a step saves it. When `destinationFolder` is given, `overrideSave` still points `document.save` and
+  `file.saveAs` steps into it, and `overrideExport` points `document.export`, `document.exportSelection`,
+  `document.exportFont`, `document.exportFontFeatures`, `document.exportFontCollection`, `document.exportFontSpecimen`,
+  `document.exportForScreens` and `assets.export` steps into it. Any other step that writes a file, such as
+  `file.saveCopy` or `document.exportPdf`, keeps its own path. A document that a step opens stays open and is not
+  placed.
+- A file's art becomes one group named after the file, as an editable copy, with the resources it uses. It takes in the
+  art on and beside all the artboards and the artboards' background colors. A layer with its own opacity, blending
+  mode, fills, strokes, effects or opacity mask becomes a group with them inside it. Guides, hidden layers and template
+  layers are left out, those inside groups included. A guide stays in a compound path, which draws it, and in a group
+  or layer that has an effect or a gradient fitted to its bounds, or in an Objects on Path group, so the art looks the
+  same. Threaded type stays threaded, as with `file.place` without `link` and with `links.embed`; a frame that is left
+  out splits its thread, and frames drawn in a font embedded in the file become separate frames that keep their text
+  and font. Such a frame starts a paragraph of its own, so a frame whose text went on from the frame before can show
+  that paragraph's first-line indent and list marker. Type drawn in a font from the Fonts folder next to the file
+  (`loadDocumentFonts`) keeps that font: the document uses it from the folder. When the Fonts folders of two files
+  hold different versions of one font, type that names no version is drawn in the one loaded first, also while the
+  steps play on the later file.
+- The groups go on top of the active layer, in the order of the files. Each one is centered on the document's first
+  artboard, as `file.place` centers art without `at`. They are selected after the batch, also when the last files
+  failed; when no file was placed, the selection stays as the steps left it. Once a step runs Undo or Redo in that
+  document, a group that a step renamed, before or after it, or changed into another kind of object is left out of the
+  selection.
+- All the groups are one undo step named by `label`, together with any edits the steps make to that document. A batch
+  that places nothing and whose steps don't edit that document adds no undo step.
+- A file with no art to place, with art or opacity-mask art that would lie outside the canvas, whose document a step
+  closed, or that opens only as the embedded preview of an Affinity file gives an `error` like any other failed file:
+  `stopOnError` applies to it, and `errorLogPath` logs it. When a step closes the document the files go into, or a
+  script it runs reverts that document, that file gives an error too. The default `stopOnError: true` ends the batch
+  there, and the later files have no rows or log lines. With `stopOnError: false` every later file gives an error as
+  well. The error of a file with no art to place includes the warnings from opening it, such as an external reference
+  that was not found. The files placed before it stay, unless a step closed or reverted the document. When the whole
+  batch ends in an error, such as the replay memory limit, the placed groups are taken back.
+- The file is closed after it is placed or fails, so its row keeps what `document.open` warned of as `warnings`, with a
+  line for each linked file that was not found. After a batch from the dialog, a message lists the first 10 warnings
+  and counts the rest. It leaves out a warning that a listed error already gives.
+
+The row of each placed file gives the group's id as `placed`. A step for a later file that edits the document, such as
+`document.activate` and then `edit.undo`, can take that group away again; the row stays as it was:
+
+```json
+{"name":"run_command","arguments":{"command":"action.batch","params":{"folder":"C:/art/icons","placeInSameDocument":true,"commands":[{"command":"object.unlockAll"}]}}}
 ```
 
 ## Align by Optical Center
@@ -15647,7 +16059,7 @@ Pathfinder effects, or with a fill or stroke of its own that has geometry effect
 effects, is measured by its evaluated art. A blend, envelope or repeat whose objects have geometry effects is
 measured by its evaluated art, with those objects measured after their effects, which run before the geometry effects of
 the blend, envelope or repeat itself. The own effects of a blend, envelope, repeat, intertwine or placed document
-in the contents of an envelope are not drawn or measured, except a blend's 3D effect when the envelope has Distort
+in the contents of an envelope are not drawn or measured, except the 3D effect of a blend, envelope or repeat when the envelope has Distort
 Appearance on. A 100 pt square without a stroke,
 with Offset Path 10, measures 120 pt, and type with Outline Object is measured by its glyph outlines.
 Extrude & Bevel, Revolve, Inflate and Rotate are measured by their projected vector art, including effects on
@@ -15876,6 +16288,14 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   hidden art, and art that is also on a locked artboard, with the artboard too, and `artboard.setProps {scaleArt: true}`
   scales it too; off (the default) it stays where it is. `artboard.duplicate`, `artboard.copy` and `artboard.cut` copy or
   cut locked and hidden art only with it on. A `lockedAndHidden` param on any of these commands takes its place.
+- `artboardsPanelSelectsTool` (General › Artboards › Artboards Panel Click Selects the Artboard Tool, off by default,
+  VectorCraft's own setting): on, a plain click on an unlocked artboard's row in the Artboards panel makes that artboard
+  active and chooses the Artboard tool on it. Off, the click makes the artboard active and keeps the tool in use. A
+  plain click on a locked artboard's row, a click on a row's lock or options icon, a right-click, a drag of a row (each
+  without Shift or Cmd/Ctrl), the arrow keys and a screen reader's click keep the tool either way. A Shift-click that
+  selects several artboards and a Cmd/Ctrl-click choose the Artboard tool whether it is on or off, on a locked
+  artboard's row too. They choose it when the button goes down, so a drag of a row that starts with one of them chooses
+  it too.
 - `penRubberBand`, `curvatureRubberBand` (on by default): off, the Pen and Curvature tools draw no preview segment to
   the pointer. With either off, the Pen, the Smart Pen (`penRubberBand`) and the Curvature tool (`curvatureRubberBand`)
   still show the D / Angle / dX / dY readout at the pointer while `measurementLabels` is on.
@@ -15918,6 +16338,15 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   Cmd/Ctrl go returns to an ordinary handle drag, and Alt still moves one handle alone. With several handles picked,
   Cmd/Ctrl held before the press on one of them scales or mirrors that handle's pair; pressed later, during a drag that
   moves the picked handles, it changes nothing.
+- `altDragKeepsCopy` (Selection & Anchor Display › Alt-Drag Keeps the Copy When Alt Is Released First, named for Option
+  on macOS, off by default): what happens to an Alt-drag on the canvas when Alt is let go before the mouse button. Off,
+  Alt at the release decides between a copy and a move. On, a drag that has shown a copy stays a copy until the mouse
+  button comes up, whether Alt was down from the press or only partway through, and Escape still cancels it. While Alt has
+  made no copy (a perspective move past the plane's horizon, for one), letting go of it moves the art. It covers
+  the drags that copy while Alt is down: moving or turning objects with the selection, shape, Rotate, Reflect, Scale and
+  Shear tools and with the Perspective Selection tool, a perspective plane's objects, an artboard, a guide and a width
+  point. Art dragged into another view of its document keeps a copy shown there or on its own canvas too. On or off, an
+  Alt-drag that starts on one of several selected width points, or on one half of a discontinuous one, stays a copy.
 - `deleteKeepsPathsJoined` (General › Delete Removes Anchor Points and Keeps Paths Joined, off by default): the
   default of the `keepJoined` param of `edit.clear` (Delete, Backspace, Edit › Clear, and the Layers panel's Delete
   button while no row is highlighted). On, Delete removes the direct-selected anchors of a path as `path.removeAnchors` does, refitting the curve
@@ -16122,7 +16551,8 @@ preference `holdToolKeys` also needs the desktop app. It is on by default: a sin
 or more, or held while its tool is used, chooses the tool until the key is let go and then returns to the tool active
 before, after any drag in progress; a quicker press chooses the tool for good. With it off, every press and every key
 repeat chooses the tool. While `holdShortcuts` is on, a tool key that also has a hold shortcut runs the hold shortcut
-when held, and a quick press chooses its tool for good. `escapeDeselects` (off by default) acts on Escape
+when held, and a quick press chooses its tool for good. A tool that a hold shortcut chooses stays chosen when the key is
+let go. `escapeDeselects` (off by default) acts on Escape
 pressed in the app's window, on the desktop and on the web: on, a plain Escape that no tool, drag, mode, rotated view
 or full screen mode takes runs `select.none` if something is selected and no mouse button is held or released in that
 frame. A rotated view takes an Escape with the Rotate View tool. With another tool, the second of two Escape presses
@@ -16343,8 +16773,13 @@ lands on:
   pointer after changing this setting during a drag to update the preview before releasing. If snapping
   does not resume, start a new drag.
 - `snapToSizeReference` (off by default): resizing a selection snaps its width or height to the marked size within
-  `snappingTolerance`. `select.markSizeReference` marks the selection's width and height in the current document and
-  returns them as `{width, height}`; `select.clearSizeReference` clears them. When a corner dragged without keeping
+  `snappingTolerance`. `select.markSizeReference` marks the selection's width and height in the current document, turns
+  this preference on and returns `{width, height}`, with a `warning` while `allowSnapping` is off.
+  When the preference was off, it also clears the marks of the other open documents.
+  `select.clearSizeReference` clears the current document's mark, and turns the preference off when no other open
+  document has one. The preference has no row in the Preferences window, and the window's Reset Section leaves it as it is.
+  Setting it to `false`, or `prefs.reset` of Smart Guides or of every category, suspends the snap until a size is marked
+  again or it is set back to `true`. Plug-ins cannot call the two commands, since they change a preference. When a corner dragged without keeping
   the proportions lands on only one of the two, the other side still snaps to the art while Smart Guides or Snap to
   Point is on. In a proportional resize, landing on one of the two sets both sides. The mark is not saved with the file and is not an undo step. It has no effect with `allowSnapping` off, with Pixel Preview on,
   while Snap to Pixel applies to scaling, or with Snap to Grid on and `preferSnapTargetsOverGrid` off. With both of
@@ -16354,8 +16789,8 @@ lands on:
   in a symbol's art scale only with both Scale Strokes & Effects and Scale Strokes in Symbol Instances on.
 - `snapToSlices` (off by default): with Smart Guides on, points, moves, resizes, artboards and ruler guides also snap to
   the edges and centers of the user slices as drawn (clipped with Clip to Artboard on; a moved or resized artboard
-  snaps to the whole slice). A slice resized with the Slice Selection tool snaps to the other slices; a moved slice does
-  not snap. The reference point of the Rotate, Reflect, Scale and Shear tools snaps to slices, as to artboards, when it
+  snaps to the whole slice). A slice moved or resized with the Slice Selection tool snaps to the other slices, and slices
+  moved together snap to the ones that stay. The reference point of the Rotate, Reflect, Scale and Shear tools snaps to slices, as to artboards, when it
   is dragged and not when it is clicked. An object slice adds no target of its own, since its object is one already.
   Hidden slices (`view.slices.hide`) are left out; locked ones are not. With `snapActiveArtboardOnly` on, only slices
   drawn touching the active artboard count, and with `snapIsolatedGroupOnly` on, none does in isolation mode; a dragged
@@ -16924,6 +17359,9 @@ first; no spaces), stored back as the object name.
 `typeSizeIncrement`, `baselineShiftIncrement`, `convertToArtboardsOffset`) with `measure: "general"|"type"`; they are kept in points and also take
 a string with a unit. Unit names: `Points`, `Picas`, `Inches`, `Millimeters`, `Centimeters`, `Pixels`, `Feet & Inches`,
 `Meters`, `Yards`, `Feet` (the preferences use `points`, `picas`, … `feetInches`, `meters`, `yards`, `feet`).
+When another control or a gesture replaced a preference's row in the Preferences window, `prefs.list` names it in
+`control`, in English. When a gesture that always works replaced the preference, the app no longer reads it:
+`prefs.set` still stores the value and adds a message to `warnings`, and `prefs.import` stores it without one.
 `renderThreads` is -1 for automatic (one worker thread for each processor thread VectorCraft may use, at most 64 and
 none when it may use only one, or the count `VECTORCRAFT_RENDER_THREADS` gives when it is set), 0 for no worker threads, or 1 to 64 worker threads; the dialog
 shows -1 as Performance › Automatic Render Threads, a box over the field. Preferences reads the automatic count when
@@ -16988,7 +17426,7 @@ selected text. It checks every value first, as `prefs.set` does: a file over 1 M
 another `format`, a newer `version`, an empty `prefs`, an unknown preference, a value of the wrong type or out of range, or a folder preference
 is an error, and nothing changes. For `scratchPrimary` and `scratchSecondary` only a folder is an error: an empty
 value and the choices `Startup` and `None` are read. A preference an earlier version had
-(`addToolMenuBeside`) is skipped and not counted; a file that holds nothing else is an error, as an empty one is. Preferences the file leaves out keep their values. An import leaves the open
+(`addToolMenuBeside`, `cornerToolUsesLastRadius`) is skipped and not counted; a file that holds nothing else is an error, as an empty one is. Preferences the file leaves out keep their values. An import leaves the open
 document's units as they are, records no undo step, and is saved with the other preferences. An open Preferences
 dialog shows the imported values. `prefs.import` is refused as a `command.batch` step and as a dialog's preview. The dialog's Export Preferences… and Import Preferences… buttons run the two
 commands with a save or open dialog; the web build downloads the exported file and has no Import Preferences… button.
@@ -17767,8 +18205,8 @@ help page describes rearranging only the artboards picked with the Artboard tool
 spacing and move-artwork choices as for all artboards, and a click on the canvas that puts the arrangement in place.
 `artboard.rearrange {indices: [n…]}` lays out only those artboards (zero-based, sorted, an index given twice counts once),
 in document order, and leaves every other artboard, its art and its guides where they are; `at: [x, y]` puts the
-grid's top-left there, else at the first listed artboard's top-left. A listed locked artboard stays where it is and
-keeps its cell. With `moveArtwork`, Rearrange picks one owner for each object by its center or greatest overlap.
+grid's top-left there, else at the first listed artboard's top-left (with `order` `bottomToTop` and no `at`, the column
+goes up from that artboard, which stays where it is). A listed locked artboard stays where it is and keeps its cell. With `moveArtwork`, Rearrange picks one owner for each object by its center or greatest overlap.
 If neither finds an owner, Rearrange uses the first artboard that contains the object within its rectangle or bleed.
 An object moves only if its owner moves. `indices` that is not a list, an empty list, an entry that is not a whole number and an
 `at` that is not [x, y] are refused before anything moves, and an index past the last artboard is `no such artboard`.
@@ -17780,13 +18218,29 @@ panel's menu (Rearrange…), open the Rearrange dialog (key `artboard.rearrange`
 artboards the tool has selected, showing their count. With another tool Rearrange… is off. The panel's Rearrange
 button stays Rearrange All Artboards. Its OK changes nothing yet: the grid's outline follows the pointer, and the
 next press on the canvas runs `artboard.rearrange` with `indices` and `at` at the press, as one undo step. Enter, when
-no other control has the keyboard focus, runs it with `at` at the pointer over the canvas, else without `at` (the grid at the first selected artboard's top-left).
+no other control has the keyboard focus, runs it with `at` at the pointer over the canvas, else without `at` (the grid at the first selected artboard's top-left, or a column from bottom to top going up from that artboard).
 A press with Space held pans or zooms as usual and places nothing. Esc, another tool or another document cancels it
 without an edit. The status bar reads "Click on the canvas to place the
 artboards (Esc cancels)" meanwhile. The top-left reference point, the outline, the fallback to the first artboard's
 corner and the rules for locked artboards and art on other artboards are VectorCraft's own. Object › Artboards ›
 Rearrange All Artboards…, the Artboards panel's Rearrange All Artboards… and the Properties panel's Rearrange All still
 lay out every artboard at once.
+
+`artboard.rearrange {layout: "column"}` takes two more values of `order`: `topToBottom` puts the first artboard at the
+top, as `leftToRight` and `rightToLeft` do with one column, and `bottomToTop` puts it at the bottom. With `at`, the last
+artboard's cell is then at the grid's top-left; without `at`, the first artboard stays where it is and the column goes up
+from it. A locked artboard stays where it is and keeps its cell. From one artboard to the next, `topToBottom` goes down by
+`spacing` plus the height of the artboard it leaves, and `bottomToTop` goes up by `spacing` plus the height of the next
+artboard. The command first limits `spacing` to −100000 to 100000 pt, and the step uses the limited value: with
+`spacing: -200000` and artboards 100 pt high, a step is −99900 pt.
+A negative `spacing` is accepted, and a step whose sum is below zero goes the other way. With `spacing: -200`
+and artboards 100 pt high, `topToBottom` goes up from the first artboard and `bottomToTop` goes down from it. With
+`spacing: -200`, a first artboard 100 pt high and a second one 300 pt high, `topToBottom` and `bottomToTop` both put the
+second one 100 pt above the first. `at` is the top-left of the same cell at any `spacing` (the first artboard's with
+`topToBottom`, the last one's with `bottomToTop`), and with a reversed step other cells can be above it.
+Both values are refused with any other layout. In the dialog, Layout Order offers Top to Bottom and Bottom to Top while
+Layout is Arrange by Column (field `order`), and the other layouts keep their own Left-to-Right or Right-to-Left choice.
+The vertical order is VectorCraft's own.
 
 The Rearrange All Artboards dialog (key `artboard.rearrange` without `indices`) has a Preview checkbox, field `preview`,
 off when the dialog opens. While it is on, the artboards, and their art with `moveArtwork`, follow the fields on the
@@ -17933,11 +18387,11 @@ The title a file gave is File Info's alone: the document's name, which is what i
 what Save As and the default export names start from, stays the file's name with its extension (`box.svg`), or the
 title a native file holds. File Info's `title` is the one the file gave, else the document's name. It is saved with the
 document (a native file, and the editing data of an SVG, PDF, `.ai` or EPS that carries it), and the files an export
-writes carry it (PDF `Title`, the XMP `dc:title` of PDF, JPEG, TIFF and WebP, SVG `<title>` and Dublin Core, PNG text,
+writes carry it (PDF `Title`, the XMP `dc:title` of PDF, JPEG, TIFF, WebP and PSD, SVG `<title>` and Dublin Core, PNG text,
 EPS and `.ai` `%%Title`), where the document has one.
-JPEG, TIFF and WebP exports store File Info as an XMP packet: the title, author, author title, description, keywords,
-rating, and copyright status, notice and URL, each where it is set. The packet has no dates, and a blank or
-`Untitled-N` title is left out of it. `document.export` gives a document that has a file and only such a title the
+JPEG, TIFF, WebP and PSD exports store File Info as an XMP packet (a PSD in image resource 1060): the title,
+author, author title, description, keywords, rating, and copyright status, notice and URL, each where it is set. The
+packet has no dates, and a blank or `Untitled-N` title is left out of it. `document.export` gives a document that has a file and only such a title the
 file's name without its extension as its title, so the packet holds that name unless it is an `Untitled-N` name too. An
 export with none of these fields gives a file without a packet. A JPEG has room for a packet of 65,504 bytes: a longer
 one is left out, and the reply's `warnings` say it was.
@@ -18088,8 +18542,8 @@ its rendered alpha is at least 50%. Object › Rasterize bakes the selected art'
 fully covered black pixel at 40% opacity becomes transparent.
 Expand Appearance uses the Rasterize effect's own options when the effect is applied to the object itself, is the
 only visible raster effect still on that object, and makes an image of at most 64 million pixels and at most
-32,768 pixels per side. For a group or layer, a Transform that makes copies can move earlier raster effects onto
-those copies. For example, a Drop Shadow before the copying Transform becomes part of each copy's appearance,
+32,768 pixels per side. For a group or layer, a Transform that makes copies can move earlier raster effects, and
+those of its own fills and strokes, onto those copies. For example, a Drop Shadow before the copying Transform becomes part of each copy's appearance,
 so a Rasterize after the Transform can be the group's only remaining raster effect and use its own options.
 With transparent Bitmap, this path applies the cutoff to the pixels going into the image and applies the target
 object's own opacity to the finished image. A fully covered pixel from a black rectangle with the effect and
@@ -18137,6 +18591,11 @@ Color Halftone (`pixelate.colorHalftone`) screens cyan, magenta and yellow ink i
 mode. Dot area follows each cell's mean ink coverage. A full-strength dot has a finite radius that fills the cell,
 including its corners.
 
+Glass (`distort.glass`), Ocean Ripple (`distort.oceanRipple`), Diffuse Glow (`distort.diffuseGlow`) and Glowing Edges
+(`stylize.glowingEdges`) keep the object's shape. Glowing Edges draws an upright rectangle of a single color black,
+because it fills its bounds and has no edge inside. A rotated one gets lines along its sides, because the rest of its
+bounds counts as white paper.
+
 ## Glass textures
 
 Glass (`distort.glass`) takes an image file as its surface in `params.textureImage`, as `{path}` or
@@ -18156,9 +18615,14 @@ is mixed with middle gray by its alpha.
 Texturizer (`texture.texturizer`) and Rough Pastels (`artistic.roughPastels`) take `params.textureImage` the same
 way, as the surface that Scaling, Relief, Light Direction and Invert act on. With `texture: "loaded"` and no stored
 texture they draw Canvas. When a visible Transform effect later in the same appearance stack rotates or reflects
-the art once, the Texturizer surface and both directions of Angled Strokes (`brushStrokes.angledStrokes`) follow it.
-Putting Transform before either filter applies the filter to the already transformed art using its own axes.
-Both filters preserve a baked texture frame in `_textureBasis: [a, b, c, d]`. The coefficients must be finite
+the art once, these patterns follow it: the Texturizer surface, both directions of Angled Strokes
+(`brushStrokes.angledStrokes`) and Crosshatch (`brushStrokes.crosshatch`), the Mezzotint pattern
+(`pixelate.mezzotint`), the Halftone Pattern screen (`sketch.halftonePattern`), the grain and streaks of Grain
+(`texture.grain`) and the field lines of De-Interlace (`video.deinterlace`). De-Interlace's lines turn about the
+object's center; when they end up parallel to the rows or columns of the raster grid, they move to the nearest ones.
+An uneven scale does not stretch the patterns of Mezzotint, Halftone Pattern, Grain and De-Interlace.
+Putting Transform before one of these filters applies the filter to the already transformed art using its own axes.
+These filters preserve a baked texture frame in `_textureBasis: [a, b, c, d]`. The coefficients must be finite
 and form a basis with a finite inverse. Keep this key when reapplying parameters returned by `effect.list`.
 
 ```json
@@ -18261,7 +18725,9 @@ places into the same folder. That file finds them by name,
 and Package warns when one is copied under another name: the copy then shows the file of that name, or its preview.
 Saving the file in the app updates the open documents that place it. `links.embed` (the Links panel's Break Link)
 turns one into the editable copy placing without link gives, its symbols, patterns, swatches and images joining
-the document; so does `object.expand`. A tint or gradient swatch linked to a swatch that the document defines
+the document; so does `object.expand`. The copy of a document cropped to its artboard or page is clipped to it
+everywhere. The copy of a document placed at the bounds of its art is clipped to the placed document's frame in a
+clipping path, by which the path keeps clipping. A tint or gradient swatch linked to a swatch that the document defines
 differently joins without that link. Another editable copy of the file uses the swatches, images, patterns and
 brushes that the first one brought. The strokes, effects, pattern tiles and opacity masks in the art of its symbols
 take the size and place of the placed art. When the placement scales width and height by different amounts, stroke
@@ -18314,7 +18780,13 @@ An RTF file (any file but a `.txt` that starts with `{\rtf`) is placed the same 
 its formatting: each run's font, size, bold and italic, underline, strikethrough, all caps, small caps, superscript or
 subscript, baseline shift and color, and each paragraph's alignment, indents, space before and after and direction.
 Table cells are separated by tabs and each row is a paragraph; hidden text, pictures, headers, footers and notes are
-left out. `file.place` answers `format: "rtf"`.
+left out. The file's 8-bit text (its bytes and `\'hh` escapes) is read in the code page of the font it is set in, which
+the font table names with `\cpg` or `\fcharset`, or else in the document's (`\ansicpg`, or the page of `\ansi`, `\mac`,
+`\pc` or `\pca`). The code pages read are 874 and 1250 to 1258 (Windows), 437, 737, 850, 852, 857 and 866 (DOS), 10000
+(Mac Roman) and the double-byte 932, 936, 949 and 950; another one counts as not named. When a font names
+no `\cpg` that is read, text in a symbol font (`\fcharset2`) is read as Windows-1252, in a Mac font (`\fcharset77`) as
+Mac Roman, in a Vietnamese font (`\fcharset163`) in 1258 and in a PC or OEM font (`\fcharset254`, `\fcharset255`) in
+437. `file.place` answers `format: "rtf"`.
 
 A Word document (a ZIP package named `.docx`, or one that holds `word/document.xml`, except a `.txt` file) is placed
 the same way and keeps the same formatting, taken from the document defaults, the paragraph style and the character
@@ -18406,16 +18878,17 @@ their part is missing, damaged or too large. The main text's part, the footnotes
 unpacked, in that order, each notes part with its relationships: a notes part that doesn't fit in what the parts before
 it leave is left out. With a main text's part of 4 MiB and notes parts of 7 MiB each, the footnotes are placed and the
 endnotes are left out. A notes part that the text doesn't refer to, or that is itself left out for its size, takes none
-of the 16 MiB. A reference in deleted text, or in a run with its own hidden formatting, doesn't count as one here; a
-reference that a style hides, or that is in a field's instructions or in a cell merged into another, does.
+of the 16 MiB. References in hidden or deleted text, in a field's instructions and in a cell merged into another don't
+count here; one in content that the file holds for programs that can't show a picture (`mc:AlternateContent`) does, even
+when the picture is placed.
 
 The headers and footers of a Word document come after its notes with their formatting, each from a new paragraph and each
 one once, not once for each page: for each section its headers and then its footers, those of the first page, of odd
-pages (every page, when even pages have none of their own) and of even pages. One that a section takes from the section
-before it, or that another section refers to again, is not placed again. One that only a later section shows, by taking it
-from the section before, goes with the headers and footers of the section that refers to it. The text of the text boxes
-anchored in them follows after the last one. A list starts again in each header or footer, and in the text boxes of each
-one, instead of counting on from the main text. One for the first page places only when a section that has it, or takes it from the section
+pages (every page, when even pages have none of their own) and of even pages. Each one comes with the first section
+whose pages show it, which can be a section that takes it from the section before, and is not placed again for a later
+section. The text of the text boxes anchored in them
+follows after the last one. A list starts again in each header or footer, and in the text boxes of each one, instead of
+counting on from the main text. One for the first page places only when a section that has it, or takes it from the section
 before, has a different first page (`w:titlePg`), and one for even pages only when the document's settings give even pages
 their own (`w:evenAndOddHeaders`); the others are left out, with a warning when one has text or a picture. A page number
 places as the result its field holds. Of two references of a section for the same pages, the first is read. A section
@@ -18480,17 +18953,35 @@ and one without a preview is left out.
 A Word 97-2003 document (a compound file named `.doc`, or one that holds a `WordDocument` stream; an RTF file named
 `.doc` is placed as RTF) is placed the same way and keeps the same formatting, taken from the style sheet's default
 font, the paragraph style and the character style (and the styles each is based on) and direct formatting, but its list
-numbers and bullets are left out. Its main text is read; table cells are separated by tabs and each row is a paragraph, and a field places as its result. Hidden
-and deleted text, field instructions, pictures and embedded objects, headers, footers, notes, comments and text boxes
-are left out, and `warnings` names each kind of content left out or changed once (pictures and objects, fields,
-tracked changes, tables, and the other stories the document has); a field with no result is left out with its own
-warning. A document last saved with fast save places as it was last saved, with the formatting its piece table gives the
-changed text. Documents saved by Word 6.0 or Word 95 and encrypted or password-protected documents
-are refused, and so are a stream larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
+numbers and bullets are left out. Its main
+text is read, then the text of its text boxes, each from a new paragraph after the main text, in the order of their
+anchors (text boxes in a group have none of their own and come last); table cells are separated by tabs and each row is
+a paragraph, and a field places as its result. Hidden and deleted text, field instructions, floating pictures and
+shapes, shapes drawn in the text, headers, footers, notes and comments are left out, and so are a text box anchored in text that is left out and
+text boxes that can't be read. A text box whose anchor can't be read is placed after the text boxes with an anchor, among
+the ones in a group in the order the document lists them all, even when it is anchored in hidden or deleted text, and a
+warning says that such text boxes were placed. That holds for every text box when the list of anchors has a wrong size,
+or is missing or empty though the main text has anchors, and otherwise for the text boxes whose own entry gives a position
+that holds no anchor; anchors in placed text that no text box takes count as floating pictures. A text box with only blank text places
+nothing, and no warning says that it was placed. `warnings` names the kinds of content left out or changed (floating
+pictures and drawn shapes, fields, tracked changes, tables, text boxes, and the other stories the document has), each
+warning once; when some text boxes were placed and others were left out, there is a warning for each, and a field with
+no result is left out with its own warning. An inline picture, and the picture
+an embedded object shows, is an inline graphic as in a `.docx` document, with the same rules, limits and warnings; the
+stream that holds the document's pictures counts towards their 2 GB or 512 MB too. One rule differs: a metafile that the
+document itself holds compressed says what it unpacks to, and takes the larger of that and its compressed size from the
+total before it is unpacked. One that doesn't fit is left out without being unpacked, and a smaller compressed metafile
+after it can still be placed. An `.emz` or `.wmz` file in a picture follows the rule of a `.docx` document. A picture both linked and embedded
+is placed from its embedded copy. A hidden picture, or one in hidden or deleted text or in a field's instructions, is
+left out without a warning of its own. A picture whose shape has more than 256 records is left out as damaged, whatever
+its size. So is one whose file is past the first 256 after the shape, except that one that is linked as well is left out
+as linked, and one whose crop leaves less than a thousandth of the image has no warning. A document last saved with fast save places as it was
+last saved, with the formatting its piece table gives the changed text. Documents saved by Word 6.0 or Word 95 and encrypted or password-protected documents
+are refused, and so are a stream of text or formatting larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
 16,384 pages of properties, 100,000 runs of character or of paragraph properties, 16 MiB of properties in its styles,
 property runs and piece table (a piece's paragraph properties count once for each paragraph they change, and properties
 that depend on the text's own formatting once for each run), or 100,000 paragraphs (hidden and deleted ones and those in field instructions counted) or runs of
-placed type, one whose 16-bit text holds half of a surrogate pair, one whose structures lie outside their streams, one whose property pages are out of order, listed twice or overlap, one whose
+placed type (in the text and the runs that are placed, blank paragraphs dropped at the end of the main text or of a text box count toward the limits of that one alone; the characters the document stores are added up over the main text and the text boxes before anything is dropped, so a blank text box can still take a document past the most it may store, 4,194,304 UTF-16 code units), one whose 16-bit text holds half of a surrogate pair, one whose structures lie outside their streams, one whose property pages are out of order, listed twice or overlap, one whose
 style sheet counts 4,094 styles or more or holds fewer styles than it counts, and one whose styles are based on each
 other in a loop.
 `file.place` answers `format: "doc"`.
@@ -18558,9 +19049,22 @@ hidden), `clipboard.importImage {dataBase64, mime?}` (an embedded image at 100% 
 `clipboard.importText {text, table?}` (point text in the default type style; cells copied from a spreadsheet,
 tab-separated rows with the same number of cells, become a group `Table` of point type per cell over 0.5 pt
 `Gridlines`, unless `table: false`), each centred on `center`
-(default: the first artboard); then any `edit.paste*` command pastes it. The desktop app does this itself: Copy and
+(default: the first artboard); then any `edit.paste*` command pastes it. In the desktop app it stays what Paste takes
+until something is copied, in VectorCraft or in another app; on Windows and Linux a copy in another app is noticed when
+it changes the clipboard's text or, with no text on it, which files were copied or else the first format Paste reads,
+and an import made while another app keeps the clipboard from being read counts what the next Paste finds there as
+older. An import in a script counts from when the script ends. `edit.paste` while type is edited
+takes the import's text, or nothing when it is not all type; the paste keys there, and in text fields, paste the system
+clipboard's text. The desktop app also loads what other apps copied itself: Copy and
 Cut publish the formats to the system clipboard, and a Paste outside text editing first reads what another app
-copied (SVG, then PDF, then text, then a bitmap; SVG markup in text counts as SVG). A background thread makes the
+copied (SVG, then PDF, EPS, EMF, text, then a bitmap; SVG markup in text counts as SVG; text that
+`clipboard.importText` pastes as a table of two or more rows is taken in place of the PDF, EPS or EMF beside it, and one
+row of cells leaves the picture; when the text is such a table and another app may have copied between the reads of the
+picture and the text, Paste reads both again and takes the table only when a PDF, EPS or EMF is still beside the same
+text). Otherwise Paste keeps the picture it read first, except after a copy that can't be decoded. Then Paste asks for the
+formats again and a worker reads the picture last: when the text was such a table, an SVG from a later copy pastes, and a
+PDF, EPS or EMF from one fails the paste, unless the same table text is still beside it, which pastes as the table.
+A background thread makes the
 formats and they are published when they are ready. While that thread has a save, an export, a print or a recovery
 copy to finish, Copy and Cut make and publish them at once. When another Copy or Cut, or a copy of text in
 VectorCraft, comes first, they are dropped. Pasting what VectorCraft copied keeps the lossless internal clipboard,
@@ -18600,7 +19104,7 @@ text, and vector formats from other clipboard offers. If a recoverable error occ
 the clipboard text saved after a failed Copy or Cut, the worker tries the available formats. It clears the
 failed write record when a later read returns different text, including when no text was saved. A text read
 error or a bitmap alone leaves the record in place. The worker uses the internal copy if a later read confirms
-the saved text and the search finishes without another usable format. It reports the first recoverable error if
+the saved text and the search finishes without another usable format, or if that text is beside a PDF, EPS or EMF. It reports the first recoverable error if
 the search finishes without reading a usable format or confirming the saved text. VectorCraft records the
 clipboard sequence and owner at each native paste key press. A paste key without a native receipt checks the
 clipboard when VectorCraft routes the event.
@@ -18818,7 +19322,7 @@ was closed or reverted meanwhile, or when the object to replace was changed or d
 
 ## Links panel
 
-`links.replaceEmbedded {ids, dataBase64}` uses raster file bytes to replace existing canvas images. It embeds the new pixels and keeps the image ids. The new aspect ratio fits inside the old bounds, and a distorted image keeps its corners. The command records one undo step and returns `{replaced: [ids]}`. In the browser, Replace sends image bytes from the file picker to this command. The Control bar and Properties panel omit Replace for placed documents in the browser.
+`links.replaceEmbedded {ids, dataBase64}` uses raster file bytes to replace existing canvas images. It embeds the new pixels and keeps the image ids. The new aspect ratio fits inside the old bounds, and a distorted image keeps its corners. Color Settings' policies apply to the new pixels as they do to an image `file.place` embeds. The command records one undo step and returns `{replaced: [ids], warnings?}`. In the browser, Replace sends image bytes from the file picker to this command. The Control bar and Properties panel omit Replace for placed documents in the browser.
 
 `links.list {show?: all|missing|modified|embedded, sort?: name|kind|status|size}` lists every image in the layers, top
 first, as the Links panel does (`sort: "size"`, the panel menu's Sort by Size, puts the smallest file first by the
@@ -19039,9 +19543,13 @@ The Slice tool (`slice`, Shift+K) and the Slice Selection tool (`sliceSelection`
 `object.slice.create {x, y, width, height}` (the Slice tool's drag; it snaps as drawn points do, then to ruler guides),
 `object.slice.select {slices?, toggle?}`, `object.slice.move {slices?, dx, dy}` (an object slice moves its object, and
 a move that would put an object off the canvas is refused, also when a clipping path hides it),
-`object.slice.setRect {id, x, y, width, height}` (user slices) and `object.slice.delete {slices?}`. Slice ids are user
-slice ids and the ids of objects with an object slice. `object.slice.select` with `slices` left out or null deselects
-the slices.
+`object.slice.setRect {id, x, y, width, height}` (user slices) and `object.slice.delete {slices?}`. A drag with the Slice
+Selection tool snaps; the commands put the slices where their params say, except that art aligned to the pixel grid is
+then snapped to that grid again (Align to Pixel Grid): a moved object with the property, such art and instances of
+pixel-aligned symbols inside a moved object, a moved instance itself, and the whole pixel-aligned compound path that
+holds a moved path. An object slice inside another moved object slice's object, such as a path in its group, moves once,
+with that object. A move by 0 and a rectangle the slice already has record no undo step. Slice ids are user slice ids
+and the ids of objects with an object slice. `object.slice.select` with `slices` left out or null deselects the slices.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.slice.create","params":{"x":0,"y":0,"width":200,"height":80}}}
@@ -19171,7 +19679,12 @@ Colorized grayscale and 1-bit images use their process or spot ink; the flattene
 
 PostScript has no transparency: it is flattened first with `flattenerPreset` (`high`, `medium` (default), `low` or a
 saved preset, see `flattener.presets.list`) and `flattener: {…}` options over it (the preset fields of
-`object.flattenTransparency`). A warning reports the flattening. Export trimming follows the General preference. EPS flattens over white and does not use `preserveAlpha`.
+`object.flattenTransparency`). An image with partly transparent pixels, and at Level 2 one with fully clear pixels, is
+flattened with the art under it, but a grayscale image colorized with a solid color keeps its ink, as above. With
+nothing under it, an image keeps its own pixels over white, unless it has effects, opacity, a blending mode or an
+opacity mask. A pattern fill whose tile holds such an image is expanded into its tiles first, within the limits of
+`object.expand`. A fill that Expand keeps, such as a scaled one whose tile also holds a symbol instance, stays a pattern
+fill when nothing else in the document needs flattening. A warning reports the flattening. Export trimming follows the General preference. EPS flattens over white and does not use `preserveAlpha`.
 Kept linear and radial gradients are smooth shadings at PostScript Level 3 and bands with `compatibleGradients` or
 Level 2. Colors are checked at sample points along each span, and stops are added until the sampled colors are within
 1/255 of the art's, color weighted by alpha. Gradient regions stay in the image when visible art in the region contributes
@@ -19272,10 +19785,35 @@ documents every field:
   error. A keyword with a space, `/`, `:`, `=` or `"` is refused. The app's `file.print` also takes
   `printerOptions` beside `settings`, over the settings' own, for one job. The Print dialog lists the chosen printer's
   options in its Printer Options section and lists them again when the printer changes.
-- `output: {mode: composite|separations, emulsion: up|down, image: positive|negative, spotsToProcess, overprintBlack,
-  inks: [{name, print, frequency, angle, convertToProcess}]}`: separations print one page per ink in the gray of its
-  coverage (images too; overprinting fills, strokes and characters don't knock out), Registration on every plate;
-  emulsion down mirrors the page and a negative inverts it.
+- `output: {mode: composite|separations|inRipSeparations, emulsion: up|down, image: positive|negative, spotsToProcess,
+  overprintBlack, inks: [{name, print, frequency, angle, convertToProcess}]}`: separations print one page per ink in
+  the gray of its coverage (images too; overprinting fills, strokes and characters don't knock out), Registration on
+  every plate; emulsion down mirrors the page and a negative inverts it. A CMYK image without transparency prints its
+  own ink amounts in `separations` and `inRipSeparations`. One that carries another CMYK profile is converted from it,
+  and without `color.preserveNumbers` the others, but not a placed DCS file, are separated again as CMYK colors are. An
+  image whose profile can't be used keeps its amounts, with a warning.
+- `output.mode: "inRipSeparations"` leaves the plates to the output device, as Mode's In-RIP Separations does in
+  [Print color separations](https://helpx.adobe.com/illustrator/desktop/save-and-export/export-files-to-different-formats/print-color-separations.html),
+  and needs a PostScript device or file. Each sheet is one composite page in CMYK and the spot inks that print as spot
+  inks, with the CMYK amounts that `separations` puts on its plates. The page asks the device for separations, names
+  the spot inks and lists the inks to make plates of (`Separations`, `ProcessColorModel`, `SeparationColorNames` and
+  `SeparationOrder` in the
+  [PostScript Language Reference](https://web.archive.org/web/20161222092741/http://www.adobe.com/products/postscript/pdfs/PLRM.pdf),
+  section 6.2.5), and sets each ink's `frequency` and `angle` in one halftone dictionary (section 7.4.6): the process inks
+  under `/Cyan`, `/Magenta`, `/Yellow` and `/Black`, and each spot ink under its name in `SeparationColorNames`, which
+  lists spot inks only. A spot ink named `Default`, `HalftoneType` or `HalftoneName`, which are keys of that dictionary,
+  is written as `Default Spot`, `HalftoneType Spot` or `HalftoneName Spot`, as one named `All` or `None` is
+  written as `All Spot` or `None Spot`, with a number after it when a spot swatch has that name. Overprints are always
+  kept, so an overprinting process color is painted only in the inks it uses; paper white set to overprint puts no
+  ink down, or knocks out with Document Setup's Discard White Overprint, while a tint above 0% of a spot swatch whose
+  color is white prints in its spot ink and still overprints. When `spotsToProcess` or that ink's
+  `convertToProcess` converts it, it is a process color, so the rule for paper white applies to it. The rest is
+  VectorCraft's own rule. The
+  request's entries other than `Separations` are from LanguageLevel 3 and a Level 2 device can lack them, so at Level 2 a
+  note says that the device might separate the inks set not to print too. PDF output has no such request: it prints the
+  composite page, with a note, and converts brush art as it does the other art. The images of an opacity mask keep their
+  colors. A freeform or contour gradient set to overprint knocks out the process inks
+  below it, and the spot plates of a placed DCS file print in process colors, each with a warning. `print.preview` and `file.print` count one page a sheet.
 - `output.inks[].convertToProcess` (default false) prints one spot ink as process inks: it gets no plate of its own,
   and its color prints on the Cyan, Magenta, Yellow and Black plates, while other spot inks keep their plates. The
   Print dialog's Document Ink Options list shows an icon before each spot ink's name, and a click on it switches that
@@ -19296,7 +19834,8 @@ documents every field:
   instance prints it in, its own fill and stroke changes and its fill's stain included. An instance that print leaves
   unplaced, because placing its art would take the printed art past 16,000,000 objects or draw it deeper than 128
   levels, is judged by its symbol's own art instead. Only the printed copy is marked: the document and its own overprint settings do not change. Composite
-  output ignores the option, and the Print dialog's Overprint Black checkbox is disabled unless Mode is Separations.
+  output ignores the option, and the Print dialog's Overprint Black checkbox is disabled unless Mode is Separations or
+  In-RIP Separations.
 - `graphics: {autoFlatness, flatness, fonts, postscript: "3"|"2", dataFormat: ascii|binary}` (the last two are the
   language level and image data of a PostScript file) and `color: {intent, preserveNumbers}` (the intent colors
   separate with; without preserveNumbers CMYK colors are separated again).
@@ -19345,7 +19884,7 @@ Binary output uses a `SubFileDecode` filter of the exact length inside `%%BeginD
 `%%EndData` and reports when reused Level 2 images stay in ASCII85. The header says `%%DocumentData: Binary`
 when the file contains binary blocks. The file follows the DSC: `%%Pages` is the page count (copies included),
 each `%%Page` sets its paper size, separations name their ink (`%%PlateColor`) and set its halftone screen
-(`frequency`, `angle`, a round dot), a fixed flatness is written
+(`frequency`, `angle`, a round dot), In-RIP Separations ask the output device for theirs, a fixed flatness is written
 (`setflat`), negatives invert the transfer, and the marks print in Registration. PostScript has no transparency: it
 is flattened first with `flattenerPreset` (`medium` by default; `high`, `low` or a saved one), with a warning.
 
@@ -19376,9 +19915,10 @@ others as outlines, and `none` or `complete` adds a note saying so.
 ## Data Recovery
 
 Modified documents get recovery copies (`file.recovery.save`; the app runs it every `autosaveInterval` minutes while
-`autosaveRecovery` is on, skipping documents of more than 20,000 objects while `recoveryOffForComplex` is on). A copy
-goes when its document is saved, reverted or closed, so copies still there after the app quits were left by a crash.
-The copies live in the `recoveryFolder` preference's folder (default: `Data Recovery` beside the app's preferences;
+`autosaveRecovery` is on, skipping documents of more than 20,000 objects while `recoveryOffForComplex` is on). While a
+dialog previews its values, the copy holds the document without the preview, and the preview does not count as a
+change. A copy goes when its document is saved, reverted or closed, so copies still there after the app quits were left
+by a crash. The copies live in the `recoveryFolder` preference's folder (default: `Data Recovery` beside the app's preferences;
 none when the app runs with `VECTORCRAFT_NO_PREFS`) or, on the web, in browser storage. `prefs.set` returns an error
 and changes nothing when a new `recoveryFolder` is missing, is not a folder, can't be listed, or is a folder that a
 folder can't be created in. It does not check an empty value or the folder the preference already holds, and the web
@@ -20229,7 +20769,7 @@ nothing, and keeps the dialog open; `ui.dialogReset` does the same.
 ## Asset Export
 
 Assets are pieces of art collected for export on their own (Window › Asset Export, Object › Collect for Export, the
-Layers panel ≡ menu and row menu, File › Export Selection…).
+Layers panel ≡ menu and row menu, File › Export Selection… and Export Selection as Multiple Assets…).
 `assets.add {ids?, multiple?}` collects the selected objects (or `ids`): one asset per object, or with
 `multiple: false` one asset of them all, named after the object or `Asset 1`, `Asset 2`…; a layer id collects the art
 under it (sublayers included). An object inside another collected object is part of that object's asset and gets none
@@ -20302,15 +20842,17 @@ end cap the paint of its rim. Transparent stops and a pattern's gaps are clear i
 VectorCraft's own rule. A gradient fitted to type fits its layout, and art inside a clipping path keeps the part of the
 gradient that the clipping path shows. A contour gradient, a gradient along or across a stroke, a freeform gradient on
 type or on art inside a clipping path, a gradient on art that a Transform, Free Distort or Warp effect changes before the
-3D effect, a pattern on art that a Transform effect with Transform Patterns changes before it, and the paint of a Revolve's
-side that carries graphics are exported in one color, the average of the gradient's stops, or gray for a pattern. So is
-a pattern that the document does not have. A solid with a library surface has no texture of its gradient or pattern
-either: the surface's own base color replaces the paint, and a surface without one takes the paint's one color.
+3D effect, a pattern on art that a Transform effect with Transform Patterns changes before it, and the paint of a Revolve's or
+an Extrude & Bevel's side that shows graphics are exported in one color, the average of the gradient's stops, or gray
+for a pattern. So is a pattern that the document does not have. A solid with a library surface has no texture of its
+gradient or pattern either: the surface's own base color replaces the paint, and a surface without one takes the paint's
+one color.
 Graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (`threeD.mapGraphic`) are exported as a PNG
 texture of that face: the face's paint with its graphics drawn over it, flat and unlit, on a mesh of the face's own
 triangles with texture coordinates and a material that shows the texture. A face that is not opaque keeps its opacity
 in the texture's alpha: as on the canvas, the graphics take the opacity of the face's fill or stroke, and the object's
-opacity applies to the face and its graphics together. glTF embeds the PNG as a data URI
+opacity applies to the face and its graphics together. On a side, described below, the opacity of the fill or stroke
+applies to the side and its graphics together too. glTF embeds the PNG as a data URI
 (`TEXCOORD_0`, `baseColorTexture`), USDZ stores it after the layer, USDA reads it through `primvars:st`, a
 `UsdPrimvarReader_float2` and a `UsdUVTexture` connected to the surface's `diffuseColor`, and OBJ gives `vt` coordinates
 and an MTL `map_Kd`; OBJ and USDA write the PNG beside them as `<name>-texture-1.png`, `-texture-2.png` and so on
@@ -20319,14 +20861,49 @@ whose face is not opaque also gets `<name>-texture-1-opacity.png`, the alpha as 
 Faces of one asset with the same paint, opacity, graphics and bounds share one texture. Different assets share none: each
 asset's textures count toward the limits below. `textureSize` (128 to
 4096, default 1024, VectorCraft's own values) is the number of pixels along the longer side of each texture. The
-textures of one export hold at most 67,108,864 pixels and 128 MiB of encoded PNG files. A texture's opacity picture
+textures of the gradients, patterns and graphics of one export hold at most 67,108,864 pixels and 128 MiB of encoded PNG
+files. The maps of library surfaces do not count toward these limits: each asset with a library surface has limits of
+its own, given below. A texture's opacity picture
 counts toward the bytes but not the pixels. Graphics past either limit are refused. Gradients and patterns without
 graphics take at most half of each limit; past that, or when the graphics or library materials would otherwise be refused, they are exported in one color and `warnings`
 says so. Graphics on Revolve's side are a texture
 of the side unrolled as the canvas lays it out (around the axis, the angle times the distance from the axis; along the
 profile, its length), on a mesh of the side's triangles; its end caps and cut sides stay plain, and a full turn's
 texture is cut at the back, where the canvas cuts the graphics. In a group, the graphics go on the side of the member
-with the longest profile. The layouts follow glTF 2.0, UsdPreviewSurface (<https://openusd.org/release/spec_usdpreviewsurface.html>)
+with the longest profile. Graphics on Extrude & Bevel's side are a texture of its walls and bevels unrolled as the
+canvas lays them out ([three-d.md](three-d.md#graphics)), on a mesh of those walls' and bevels' triangles, whose material
+in glTF, USDA and USDZ shows the texture from both sides, so on a hollow object the graphics also show on the inside. OBJ
+has no such setting: there they show on the inside only in an app that draws both sides of a face. As on the canvas, they
+go once, around the longest contour that is not a hole of the solid with the longest outline; the walls of its holes and other contours,
+its caps and the other solids stay plain, or carry the graphics of their own caps. The texture of a side is as long as
+its outline, so a small graphic on a large object needs a larger `textureSize` there than on a cap.
+The [Map Art](#map-art) of Extrude & Bevel (Classic) and Revolve (Classic) is exported the same way: each cap, wall, bevel
+or Revolve's side with a map is a mesh of its own (in glTF, a primitive of its own in the object's one mesh), and its
+texture is that surface laid out flat, the face's paint under the symbol, at the place the canvas gives it.
+In glTF, USDA and USDZ the material shows the texture from both sides. As on
+the canvas, the opacity of the fill or stroke and the transparent stops of a gradient apply to the face and its mapped art together. A
+wall, a bevel or Revolve's side that shows mapped art takes one color under it, the average of its gradient's stops or
+gray for a pattern. These rules are VectorCraft's own:
+
+- The files hold no lights, so Shade Artwork is left out: the mapped art keeps the symbol's own colors.
+- With Invisible Geometry only the surfaces that a map's art overlaps are written, clear around the art. An object is
+  refused when there are none. Art that lies past its surface or in a hole of a cap does not overlap it, and neither does
+  art that draws nothing, such as a fill with no opacity or contours that cancel each other. The test of one surface
+  stops after 67,108,864 steps, and art still untested then counts as overlapping the surface when its bounds do.
+- The Wireframe surface exports the solid without mapped art. So do maps past the limits under
+  [Map Art in three-d.md](three-d.md#map-art): 400,000 path elements on the caps, and 400,000 points on the walls, the
+  bevels or Revolve's side, with at most 400,000 path elements on each of them. The file holds every surface, so the art
+  on surfaces that the view hides counts too.
+- On a facet of a bevel whose opposite edges differ in length, the canvas stretches the art over the whole facet, and a
+  texture over two triangles would not match it. The export divides such facets, into up to 64 cells along an edge, so
+  that the art lies within about a quarter of a point of its place on the canvas. The cells put corners along the
+  facet's edges that the surfaces beside it do not have. This adds at most 65,536 triangles to an asset, and none past
+  the limit on its triangles below. On a facet that would need more cells, in an asset with no more triangles to add, and
+  on a facet at a sharp corner whose four corners are not in one plane, which is not divided, the art can lie farther
+  away.
+- Mapped art counts toward the limits on textures as graphics do.
+
+The layouts follow glTF 2.0, UsdPreviewSurface (<https://openusd.org/release/spec_usdpreviewsurface.html>)
 and OBJ/MTL (<https://www.loc.gov/preservation/digital/formats/fdd/fdd000508.shtml>).
 Library surfaces keep their supported PBR maps and UV transforms in all four formats, the pictures embedded, stored or
 beside the file as above ([three-d.md](three-d.md#material-library) lists what each format holds). glTF export is refused
@@ -20335,7 +20912,8 @@ library surface every picture has a number of its own, `<name>-texture-2.png` an
 height maps are present, the export keeps the normal map and omits the height map. Retain an original texture package to
 keep both maps. OBJ, USDA and USDZ hold only the base color and opacity maps of an unlit material, and no emissive map
 when the emissive color is black. OBJ has no place for an ambient occlusion map or for the edge pixels a clamped texture extends past its
-picture, and leaves them out. The reply's `warnings` names certain changes and omissions, such as maps scaled down to
+picture, and leaves them out. Graphics mapped onto an object with a library surface are left out too: the surface
+shows its own maps. The reply's `warnings` names certain changes and omissions, such as maps scaled down to
 4096 pixels along a side, and is not a full list. No warning is added for maps left out because they have no effect on
 the surface, for a factor drawn into a picture (a color in OBJ, or a normal map's strength in OBJ, USDA and USDZ),
 for a mirror image that OBJ draws beside a picture, or for a gradient or pattern exported in one color because of its
@@ -20734,17 +21312,26 @@ fills and outlines keep their colors, widths, caps, joins and dashes (an outline
 an outline behind the fill becomes a stroke below the fill, and an object without a fill or outline of its own
 takes its style's. A library color that the drawing stores with its
 name and values (version 13 and later, in a fill or an outline) becomes a spot swatch with its tint, and one stored
-only by its number opens as a black spot color. An object whose winding flag is set is filled with the nonzero rule, and
-any other with even-odd. Hidden and locked layers, groups and objects open hidden and locked; when layers of one name
+only by its number opens as a black spot color. A two-color pattern, bitmap or texture fill (version 6 and later) opens
+as a pattern swatch whose first tile starts at the bottom left corner of the object's box. A small two-color picture
+(up to 16,384 pixels and 4,096 rectangles) becomes a tile of paths in the file's two colors, and any other picture a
+tile of an embedded image, where a two-color picture's CMYK and spot colors become RGB with a warning; objects filled
+with the same picture and colors at similar tile sizes and proportions share the swatch, each at its own tile size.
+These limits are VectorCraft's own: a drawing makes at most 4,096 pattern swatches, a tile is at least
+0.01 pt on a side, one fill lays at most 10,000,000 tiles, and fills and placed bitmaps store at most
+1,073,741,824 pixels of 1-bit pictures again in other colors. A fill or bitmap past a limit is left out.
+An object whose winding flag is set is filled with the nonzero rule, and any other with even-odd.
+Hidden and locked layers, groups and objects open hidden and locked; when layers of one name
 merge and only some of them are hidden or locked, their art is hidden or locked object by object. Hidden guidelines go
 on a hidden layer named Hidden guides, and the other guides go on the top shown layer. A uniform
 transparency (version 7 and later) becomes the object's opacity, and its merge mode the object's blend mode.
 VectorCraft reads the stored value as the transparency in percent, 0 opaque and 100 clear, and a set winding flag as
 the nonzero rule; both are VectorCraft's own readings. Text, bitmaps, blends, contours, brush strokes, other objects the
-reader doesn't read yet, fountain, pattern, texture and PostScript fills, and outline arrowheads are left out, and
-lenses, other transparency and merge modes without a VectorCraft blend mode are not applied. The `warnings` of
-`document.open` name each of these kinds the drawing had, and say when damaged parts or parts past the import limits
-were left out. Drawings of versions after 27 are refused with a message, and so are packages that are
+reader doesn't read yet, fountain, vector pattern and PostScript fills, pattern, bitmap and texture fills of text or
+without a picture the reader reads, and outline arrowheads are left out. Tiles that the drawing shifts, mirrors or
+changes with their object open as plain tiles, and lenses, other transparency and merge modes without a VectorCraft
+blend mode are not applied. The `warnings` of `document.open` name each of these kinds the drawing had, and say when
+damaged parts or parts past the import limits were left out. Drawings of versions after 27 are refused with a message, and so are packages that are
 encrypted, ZIP64 archives or split across files. VectorCraft doesn't write `.cdr` files. After a drawing opens with
 warnings, an export or Save As to its own path needs `acknowledgeLoss: true`.
 
@@ -20803,7 +21390,7 @@ past the 32-bit range, and a file larger than the CMX import reads, are refused 
 
 `print.setup {settings?}` keeps print settings with the document (one undo step; without `settings` it answers the
 current ones): the copies, artboards, paper, orientation, placement, scaling and tiling, copies per sheet, marks and
-bleed, composite or separations output, graphics and colour management options of File › Print. The paper it keeps
+bleed, composite, separations or In-RIP Separations output, graphics and colour management options of File › Print. The paper it keeps
 (`media`, `width`, `height`) is also kept in the preferences: File › Print opens on it for a document with no print
 settings of its own, such as a new document or an opened PDF or SVG. `print.preview
 {settings?, format?}` lays the job out without printing. It reports `pages` and one copy's `sheets`, each with its page size,
@@ -20841,13 +21428,20 @@ scaling win over the driver's standard ones, and the standard pages per sheet, b
 a driver that also keeps such an option in its private settings can still apply it. A `printer` that is
 not an installed printer is an error. A driver without such a dialog opens the printer's preferences instead, and once they open the
 settings kept for that printer are dropped. When the printer's preferences do not start and the system's printer settings open
-instead, the settings kept for that printer stay. A job on the default printer takes the settings kept for the printer that is
+instead, the settings kept for that printer stay. While any printer's driver is still being asked for its paper sizes, the command
+waits up to 3 seconds for it to finish and then opens the dialog; when a driver is still being asked after that, the command
+gives an error and opens nothing. With no `printer` given and no printer installed, the command opens the system's printer
+settings without this wait. A job on the default printer takes the settings kept for the printer that is
 the default when it is sent.
 In the app, `file.print` with no params opens the Print dialog, and with params it prints through the system
 (`printer`: a name from `print.printers`, default the system's default printer) or, with `toFile`, a `path` or no printing available, saves the PDF. `paper` names the printer
 driver's keyword for the paper (`Letter`, `CR80`, `iso_a4_210x297mm`), which the job asks the print queue for as its
 `media` on macOS and Linux. `paper` is an error on Windows, with file output, with `directPdf`, or when the value is
-not such a keyword. The Print dialog sends the keyword of the Size chosen when the printer's driver lists that paper. A printer whose PPD is not on this machine (a driverless or
+not such a keyword. The Print dialog sends the keyword of the Size chosen when the printer's driver lists that paper. On
+Windows, the dialog lists the sizes the printer's driver gives, with a custom size at the size of the paper the printer's preferences
+choose. It keeps its own sizes when the driver does not answer within 10 seconds of being asked. While an earlier lookup of another
+printer is still running, the driver is asked up to 15 seconds later, and the 10 seconds start when that lookup ends, or 15 seconds
+after the driver was asked if that is sooner. A printer whose PPD is not on this machine (a driverless or
 remote queue), or any printer when `CUPS_SERVER` or `ServerName` names a scheduler other than CUPS's own domain socket, a socket a `Listen` line of `/etc/cups/cupsd.conf` names (or a link to either),
 `localhost`, `127.0.0.1` or `[::1]` (each with no port or port 631), or when no scheduler is named, CUPS has no domain
 socket and `IPP_PORT` sets a port other than 631, lists the paper sizes `lpoptions -l` reports for it, and when its server has no PPD either, the sizes
@@ -20916,7 +21510,7 @@ intervals share storage, resources (categories made from `Generic`, `resourcefor
 runs their data; `flushfile` skips it), axial and radial shadings and shading patterns (gradients; one in several inks gets
 more stops where its tint transform doesn't mix the colors of two stops linearly), images and image
 masks (data in the file through ASCII85, hex, run-length, Flate, LZW or DCT filters, or from procedures), and type as
-point type in the font the file names (embedded Type 1 and Type 42 fonts' characters and widths come from the font program they carry, and the show operators' spacing along the baseline is kept as tracking, while spacing that moves characters off it (`yshow`, `xyshow`) makes a text object per character; CID-keyed fonts draw the glyphs of the Type 0 and Type 2 CIDFonts the file carries, CIDFonts in a FontSet's Compact Font Format data included; a CID-keyed font whose CIDFont the file only names, over a predefined CMap such as `UniJIS-UCS2-H`, `90ms-RKSJ-H` or `GBK-EUC-H`, sets the characters its codes stand for as type in the font of the CIDFont's name, as vertical type over a `-V` CMap, and type in a predefined CMap that can't be read is left out with a warning). In a file in Illustrator's own format
+point type in the font the file names (embedded Type 1 and Type 42 fonts' characters and widths come from the font program they carry, and the show operators' spacing along the baseline is kept as tracking, a character more than ten ems past the end of the one before it, or more than one em back from it, starting a text object of its own, while spacing that moves characters off the baseline (`yshow`, `xyshow`) makes a text object per character; CID-keyed fonts draw the glyphs of the Type 0 and Type 2 CIDFonts the file carries, CIDFonts in a FontSet's Compact Font Format data included; a CID-keyed font whose CIDFont the file only names, over a predefined CMap such as `UniJIS-UCS2-H`, `90ms-RKSJ-H` or `GBK-EUC-H`, sets the characters its codes stand for as type in the font of the CIDFont's name, as vertical type over a `-V` CMap, and type in a predefined CMap that can't be read is left out with a warning; over `Identity-H`, `Identity-V` or a CMap the file defines, it sets the characters its CIDs stand for in the character collection Adobe-Japan1, GB1, CNS1 or Korea1 that the CIDFont's `CIDSystemInfo` gives, else the CMap's unless that is Adobe-Identity, else the CIDFont's name, else the installed CID-keyed OpenType (CFF) font of that name; a CID with no character, or with only a private-use one, is left out with a warning and moves the point one em, and type whose collection is another or unknown is left out with a warning). In a file in Illustrator's own format
 (Illustrator 3–8 `.ai` and their EPS, written with the prolog that defines its operators) the groups it writes (`u` …
 `U`) come in as groups, nested as they were; clips and groups nest at most 128 deep. The artboard is the `%%HiResBoundingBox`
 (else `%%BoundingBox`; a letter page without one). A program the interpreter can't run (an operator it doesn't know,
@@ -21128,7 +21722,7 @@ type object it transforms (other objects, type inside groups and point type tran
 text at its size, through its thread too. `text.reshapeArea {id, anchors: [[subpath, anchor]…], dx, dy}` moves
 frame anchors with their handles (Direct Selection dragging a corner, an edge's two ends or the frame anchors its
 marquee selected, and the arrow keys nudging those); `{items: [{id, anchors}…], dx, dy}` moves the anchors of several
-frames in one step, and
+frames in one step, `guides: [dx, dy]` moves the selected ruler guides too (Direct Selection moving picked frame anchors), and
 `text.areaOptions {width?, height?}` sizes the area from its top-left corner (the query returns both). Each is one
 undo step. Object › Transform › Scale, the Scale tool and the Transform panel still scale the type.
 `text.reshapePath {id, anchors: [[subpath, anchor]…], dx, dy}` does the same for the path of type on a path
@@ -21139,8 +21733,8 @@ of one of its anchors, as `path.setHandle` moves a path's (Direct Selection drag
 one undo step. With `symmetric: true` the other handle goes opposite the moved one at the same length, measured on
 the page, as in `path.setHandle`; `symmetric` and `independent` cannot both be true. With `proportional: true` both
 handles scale by one factor along their own lines, as in `path.setHandle`; it cannot go with either of the two. A call of `text.reshapeArea`,
-`text.reshapePath` or `text.setPathHandle` that changes nothing (`dx` and `dy` both 0, or handles left where they
-already are) adds no undo step and keeps redo.
+`text.reshapePath` or `text.setPathHandle` that changes nothing (`dx` and `dy` both 0 and no selected guide moved by
+`guides`, or handles left where they already are) adds no undo step and keeps redo.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.reshapeArea","params":{"id":42,"anchors":[[0,2]],"dx":40,"dy":60}}}
@@ -21151,8 +21745,17 @@ already are) adds no undo step and keeps redo.
 `text_wrap` and `object.textWrap.make` wrap area type around the union of a group's visible member shapes.
 Overlapping shapes remain excluded from the text and genuine uncovered holes stay available to the text.
 A clip group is wrapped by the union of the objects in its clipping path that clip: symbol instances, guides and hidden
-members there keep no text away.
-For unusually complex groups, the layout can leave less room for text to stay within its geometry work limit.
+members there keep no text away. When a clip group clips to where the members of its clipping path overlap, as Make
+Clipping Mask does with a group on top, it is wrapped by that overlap: paths and compound paths count by their shapes,
+images and placed documents by their frames, and type and other objects by their bounds. Members that share no area keep
+no text away. The same holds when the text wrap is on that group itself, for as long as it is the clipping path of a
+clip group or a clipped layer; released, it is wrapped by the union of its members again. The members count by the box
+that their boxes share when they are too complex to intersect: when they have more than 4,096 anchors together, when the
+overlap itself would have more, or when the overlaps of the wrap objects above them in the layer already take up the
+layer's work limit. Each overlap takes 64 units plus the anchors of its members plus a 64th of the square of that
+number, and a layer has 300,000 units. These limits are VectorCraft's own. That box can be larger than the overlap,
+so it can leave less room for text around it and more room for text inside it with Invert Wrap.
+For other unusually complex groups, the layout can leave less room for text to stay within its geometry work limit.
 
 ### Vertical alignment
 
@@ -21968,12 +22571,14 @@ styles carry it, and Reset Panel sets it back to none. The change is one undo st
 ```
 ## Mojikumi Set
 
-`text.setFormat {mojikumi: "none"|"yakumonoHankaku"|"gyomatsuYakumonoHankaku"|"gyomatsuYakumonoZenkaku"|"yakumonoZenkaku"|"lineEndHalf"}`
+`text.setFormat {mojikumi: "none"|"yakumonoHankaku"|"gyomatsuYakumonoHankaku"|"gyomatsuYakumonoZenkaku"|"yakumonoZenkaku"|"gyomatsuYakumonoZenkakuOrHankaku"|"tsumeGumi"|"betaGumi"|"lineEndHalf"}`
 sets the Paragraph panel's Mojikumi Set (shown with the East Asian options) of the paragraphs of the selected type (or
 `ids`, or the paragraphs a `start` / `end` range touches): how full-width Japanese punctuation is spaced. The menu lists
-the five predefined sets the help page names, then Line-end Punctuation Half Width
-(https://helpx.adobe.com/illustrator/desktop/design-with-text/edit-format-text/use-mojikumi-for-japanese-text-composition.html).
-The spacing of each set below is VectorCraft's own rule. An opening bracket's empty half em is before it; a closing
+the eight predefined sets the help pages name, then Line-end Punctuation Half Width
+(https://helpx.adobe.com/illustrator/desktop/design-with-text/edit-format-text/use-mojikumi-for-japanese-text-composition.html,
+https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/format-japanese-text-mojikumi-kinsoku.html).
+The spacing of each set below is VectorCraft's own rule, except the values of GyomatsuYakumonoZenkakuOrHankaku,
+TsumeGumi and BetaGumi, which a public guide lists. An opening bracket's empty half em is before it; a closing
 bracket's, a comma's and a full stop's is after it; a middle dot (・) has a quarter em on each side.
 
 - **None** sets every character at its full advance.
@@ -21986,17 +22591,61 @@ bracket's, a comma's and a full stop's is after it; a middle dot (・) has a qua
   Japanese and Latin letters or digits.
 - **YakumonoZenkaku** keeps punctuation full width everywhere, with no added space between Japanese and Latin text; it
   sets characters as None does.
+- **GyomatsuYakumonoZenkakuOrHankaku** keeps punctuation full width inside the line. A closing bracket, comma or full
+  stop ending a line is set full width where the line has room for it and half width where it has not, an opening
+  bracket starting a line is set flush, a middle dot ending a line keeps the quarter em after it, and no space is added
+  between Japanese and Latin text.
+- **TsumeGumi** sets punctuation half width without the space around it, as YakumonoHankaku does, with an eighth of an
+  em after a full stop inside a line, unless a middle dot or another closing mark follows it, and no added space between
+  Japanese and Latin text.
+- **BetaGumi** is GyomatsuYakumonoZenkakuOrHankaku with an eighth of an em between Japanese and Latin letters, and none
+  next to digits. A gap after a full stop closes to no less than an eighth of an em, unless a middle dot follows, where
+  it can close to nothing (`。・`), or another closing mark, where there is none to start with (`。」`). The gaps close and
+  open in another order, which the table below gives.
 - **Line-end Punctuation Half Width** (new type made with the Type tools and `text.create`) lets consecutive
   punctuation share one half-em space, sets an opening bracket starting a line flush with its start and a closing
   bracket, comma or full stop ending a line half width, and puts a quarter em between Japanese and Latin letters or
   digits.
 
+The rules above for a mark that starts or ends a line apply to left-to-right paragraphs, in horizontal and vertical type.
+In a right-to-left paragraph an opening bracket starting a line is not set flush, and a closing bracket, comma, full
+stop or middle dot ending a line is not narrowed for it: with GyomatsuYakumonoZenkakuOrHankaku and BetaGumi a closing
+mark is full width there even where that breaks the line earlier.
+
+GyomatsuYakumonoZenkakuOrHankaku, TsumeGumi and BetaGumi give each gap inside a line a range, in percent of an em as
+minimum/preferred/maximum (priority). A justified line that the Every-line Composer sets, or one that Kinsoku Shori Type
+pushes a character in on, closes its gaps down to the minimum, and a justified line opens them up to the maximum, the
+lowest priority number first. Room still left goes to every gap next to a Japanese character alike. A
+paragraph with a comma or full stop that Burasagari may hang is broken line by line even with the Every-line Composer, so
+its lines close their gaps only for a character pushed in; `text.setFormat {burasagari: "none"}` removes that reason. A
+paragraph is broken line by line for other reasons too, such as a Kinsoku Shori Type of `pushInFirst` or `pushOutFirst`
+with a character that Kinsoku Set keeps off a line's start or end. The values are from the Japanese typography guide,
+pp. 38 to 40 (https://download.adobe.com/pub/adobe/jp/pdf/2604/Ai_Mojikumi_Guide.pdf).
+
+| Gap | GyomatsuYakumonoZenkakuOrHankaku | TsumeGumi | BetaGumi |
+|---|---|---|---|
+| Before an opening bracket, after a closing one | 0/50/50 (3) | 0/0/50 (3) | 0/50/50 (2) |
+| After a comma | 0/50/50 (2) | 0/0/50 (2) | 0/50/50 (3) |
+| After a full stop, before an opening bracket | 0/50/50 (3) | 0/12.5/50 (1) | 12.5/50/50 (4) |
+| After a full stop, before other text | 0/50/50 (last) | 0/12.5/50 (1) | 12.5/50/50 (4) |
+| On each side of a middle dot | 0/25/25 (1) | 0/0/25 (4) | 0/25/25 (1) |
+| Between Japanese text and a Latin letter | 0/0/12.5 (4) | 0/0/12.5 (1) | 12.5/12.5/25 (4) |
+| Between Japanese text and a Latin digit | 0/0/12.5 (4) | 0/0/12.5 (1) | 0/0/12.5 (4) |
+
+VectorCraft's own rules cover what the guide does not list: opening brackets in a row, and closing brackets, commas and
+full stops in a row, have no space of their own between them, though a justified line can put some of the room still
+left there; a middle dot next to punctuation has the middle dot's space; a full-width unit symbol such as ㎡ counts as
+Japanese text, and so does any other symbol next to a bracket, comma, full stop or middle dot; Korean takes no space next
+to Latin text. A Before or After Latin Text of the paragraph replaces the preset's range on that side.
+
 The space a set adds between Japanese and Latin text is not kept at a line's end. Both composers measure each line as it
-is set, and vertical type follows the same rules down the column. Punctuation that Proportional Metrics re-spaced, and
-tate-chu-yoko, keep their width. Documents from before the setting and imported text keep `none`, which isn't saved;
-paragraph styles carry the set, and Reset Panel sets Line-end Punctuation Half Width. Any other value is refused and
-the type is left as it was. One undo step. `.ai` editing data does not hold the set: a save reports a paragraph with
-any set other than None or Line-end Punctuation Half Width as left out, and the paragraph reads back without it.
+is set, and vertical type follows the same rules down the column. Punctuation that Proportional Metrics re-spaced,
+tate-chu-yoko and warichu keep their width. Documents from before the setting and imported text without a set keep
+`none`, which isn't saved; paragraph styles carry the set, and Reset Panel sets Line-end Punctuation Half Width. Any
+other value is refused and the type is left as it was. One undo step. Type in an `.ai` file whose editing data names one
+of the predefined sets opens with that set. An `.ai` save keeps every set in the native document
+it carries, which VectorCraft opens again. The editing copy for other apps (`editingData`) has no Mojikumi set, and the
+save reports the sets missing there, except Line-end Punctuation Half Width.
 
 With East Asian options shown, **Before Latin Text** and **After Latin Text** independently set the gap at a
 Japanese–Latin boundary. The values are percentages of the adjacent Japanese character's em, from 0 to 100.
@@ -22019,13 +22668,17 @@ where a lower priority number is adjusted first. The classes are `openingBracket
 `middleDot`, `hiragana`, `katakana`, `ideographic`, `westernLetter`, `westernDigit` and `wordSpace`, with `lineStart` as a
 previous class and `lineEnd` as a next one for a line's ends; the other way round is refused. Type on a path does not
 use the rules, and neither does the line start of a right-to-left paragraph use a `lineStart` rule. A pair
-without a rule takes the spacing of `base`. `from` names the set a renamed one replaces. Paragraphs and styles that use an edited set take its new rules and name, and
-those that use a set left out take its base. `type.mojikumiSets.list` returns `{sets}`.
+without a rule takes the spacing of `base`. A new set can't take the name of a built-in one. A set the document already
+has under such a name stays: `text.setFormat {mojikumi}` takes a value listed above as the built-in set (`betaGumi`), and
+the name in another case (`BETAGUMI`) as the document's. `from` names the set a renamed one replaces. Paragraphs and
+styles that use an edited set take its new rules and name, and those that use a set left out take its base.
+`type.mojikumiSets.list` returns `{sets}`.
 
 `text.setFormat {mojikumi: name}` chooses a custom set by name. This name, `from` and the names of the sets are compared in
 lowercase: `editorial` finds `Editorial`, but `STRASSE` does not find `Straße`. The Paragraph panel's Mojikumi Set lists
-the document's sets after the built-in ones. A line that ends in a hyphen takes no `lineEnd` spacing, and a break after a
-space leaves the space out of the line's width.
+the document's sets after the built-in ones, and adds "(custom)" to the name of one that reads the same as a built-in
+set's label. A line that ends in a hyphen takes no `lineEnd` spacing, and a break after a space leaves the space out of
+the line's width.
 
 ```json
 {"name":"run_command","arguments":{"command":"type.mojikumiSets.set","params":{"sets":[{"name":"Editorial","base":"yakumonoHankaku","rules":{"ideographic":{"westernLetter":{"minimum":125,"desired":250,"maximum":500,"priority":1}}}}]}}}
@@ -22847,10 +23500,25 @@ or RLE stood before it and a PDF after it: `leftToRight` keeps a date written wi
 order inside a right-to-left paragraph, and `rightToLeft` sets a Hebrew or Arabic word and the punctuation after it right
 to left inside a left-to-right paragraph. Characters keep their own strong direction inside an embedding: Latin letters
 set Right to Left still read left to right. `default` leaves the characters to the bidi algorithm. The paragraph's own
-direction is unchanged. SVG export writes type with a character drawn right to left, or with a run set Right to Left,
-as outlines; live SVG text writes `direction="ltr"` and `unicode-bidi="embed"` on each run set Left to Right. Character
-Direction is Default until set and is saved only when set, and character styles captured from type carry it. Each
-command is one undo step.
+direction is unchanged. Live SVG text writes `direction` (`ltr` or `rtl`) and `unicode-bidi="embed"` on each run with a
+direction, and `direction="rtl"` on the `<text>` of right-to-left type. SVG export writes bidirectional type as outlines,
+with a warning, when it is on a path, justified, holds a tab, an inline graphic, a list marker, a repeat mark drawn as the
+character it repeats, or Japanese letters or punctuation, has letter spacing or manual kerning on right-to-left characters,
+has Character Rotation, Tsume, Insert Aki or a run with `kerningBefore`, has different Horizontal and
+Vertical Scales, has a Desired word spacing, letter spacing or glyph scaling that is not the default, is kerned optically,
+advances by whole points (Fractional Widths off, System Layout), uses a Standard composer, has a line that wraps, or a run that ends, between two
+letters of a word in Arabic or another right-to-left script other than Hebrew, has a line that ends with a hyphen the
+layout adds, or has lines that no single base direction puts in order. With `embedFonts`, this type is outlined too when
+it uses a font that is left out of the SVG (its license forbids embedding, or it is a font of the document's own, from its
+Fonts folder or its file, that can only be embedded whole and whose file is outside the automation read roots), and when one of its lines with right-to-left characters or several style runs has characters that the font draws joined,
+combined, mirrored, as ligatures, with its own kerning or as marks placed on their letters, or has no glyph for, and the
+font is embedded without its layout features (a subset, or an instance of a variable font). A left-to-right line of one
+style run stays live, as left-to-right type does: a viewer draws it without the font's own kerning, so characters inside
+that line can move by the kerning. A static font embedded whole
+keeps the type live, and so does `tiny12`, which embeds no fonts. The export checks the type and the fonts it is laid out
+with, not the viewer: without `embedFonts`, a viewer that lacks a font draws the live text in another one. Area type opens
+again from the SVG as point type, a line for each of its lines. Character Direction is Default until set and is saved only
+when set, and character styles captured from type carry it. Each command is one undo step.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":12,"start":9,"end":19,"charDirection":"leftToRight"}}}
@@ -23014,7 +23682,7 @@ the result's `texts` list holds an object's lines joined by `\n`, and each entry
 
 In the open window, `ui.retype` opens **Type › Retype**, also available in the context menu for supported artwork and the Properties quick action. Opening the panel leaves the selected artwork unchanged. Find Matching Fonts runs the font search described below.
 
-`type.retypeFonts {count?, installed?}` lists the fonts whose glyphs match the selected outlined text or lettering in readable selected placed images. It compares each selected path
+`type.retypeFonts {count?, installed?, script?}` lists the fonts whose glyphs match the selected outlined text or lettering in readable selected placed images. It compares each selected path
 and compound path, inside groups too, with the glyphs of up to 96 loaded fonts, those of the document's live type
 first, by the matching `type.retype` uses. Exact matches of whole outlines take priority. For outline-only selections, non-plain shapes with no exact match can fall back to near matching against loaded fonts using the default image tolerance. Splitting compound outlines into glyphs and near matching across unloaded installed fonts remain outstanding. Selected placed images are traced using the same
 default threshold, letter grouping, eligibility and processing bounds as `type.retype`; their traced letters are
@@ -23034,6 +23702,19 @@ search can read up to 2 GiB; the fonts that match are loaded and ranked with the
 than 96 fonts. As in direct Retype, a raster-only selection does not scan unloaded installed fonts. A matching font that is shadowed by another version of the same family and style is loaded and not
 listed, and does not take a place. `installed` is `{read, skipped}` as for `type.retype`; when the list is full, the
 installed faces not compared count as skipped, and `more` does not count them.
+
+`script` limits which fonts, and which of their characters, are compared. `all` (also omitted or null) sets no
+script limit: the limits above still apply, and private-use characters and characters that are plain shapes, such as ■,
+are not compared with any choice. `roman` compares the Latin letters, digits, marks, signs such as ≈ and Western punctuation of the
+fonts that have Latin letters. `japanese` compares the kana, kanji, Japanese punctuation, enclosed characters such as ①,
+symbols such as ℃, and full-width and half-width forms of the fonts that have kana or are made for Japanese; of the
+installed fonts not loaded yet, it reads those of the families whose names or font tables mark them as Japanese, or that have a loaded font with kana.
+A font with kana in any other installed family is not compared until a font of that family with kana is loaded. To tell
+the families apart, the search looks at the names and tables of one font file of each; it reads no glyphs of the other
+families, and they do not count as `skipped`. Any other value is an error. This division into scripts
+is VectorCraft's own. Kana and kanji match as other glyphs do: a glyph outlined as one path or compound path matches as
+a whole. When the parts of a glyph are separate paths, such as the two strokes of い, each path is compared on its own
+and does not match the glyph. Forms that no character maps to, such as vertical forms, are not compared.
 
 ## Retype installed fonts
 
@@ -23086,14 +23767,20 @@ it was. Each row shows the font's family and style over a sample of the font. Wh
 click on a row sets that font on it, as the font menus do; live type inside a selected group counts too. The list
 stays when the selection changes.
 
-`retype.list {}` → `{searched, fonts: [{family, style, matched}], shapes, more, truncated, size, text, similar}`. `similar`
-is described under [Similar fonts to download](#similar-fonts-to-download). `searched` is
+The Script menu (All Scripts, Roman or Japanese) runs `retype.setScript {script}`, with `script` `all`, `roman` or
+`japanese`; a missing or any other value is an error. It limits the next search as `type.retypeFonts`' `script` does,
+and the list stays as it is until then. Choosing another script stops a search Find Matching Fonts started in the
+background. After a search in Japanese the panel lists no similar fonts to download, as the
+letter shapes they are found by are Latin.
+
+`retype.list {}` → `{searched, fonts: [{family, style, matched}], shapes, more, truncated, script, size, text, similar}`. `similar`
+is described under [Similar fonts to download](#similar-fonts-to-download). `script` is what the Script menu shows. `searched` is
 false until a search runs and after a reset. `truncated` is true when the last search left out shapes past the limits
 of `type.retype` (2,048 shapes, 16 nested groups); the panel then says that some shapes were not compared.
 `size` is `small`, `medium` or `large`, and `text` is the samples' text (empty for a generic sample). The panel menu's Small, Medium and Large items and the sample field run
 `retype.preview {size?, text?}`. `text` holds at most 100 characters; any other value of either key is an error and
-changes nothing. Reset Retype Panel in the panel menu runs `retype.reset {}`, which clears the list and keeps the size
-and text; a search Find Matching Fonts started in the background stops and does not fill the list. `retype.find`, `retype.preview` and `retype.reset` return what `retype.list` returns.
+changes nothing. Reset Retype Panel in the panel menu runs `retype.reset {}`, which clears the list and keeps the script, size
+and text; a search Find Matching Fonts started in the background stops and does not fill the list. `retype.find`, `retype.setScript`, `retype.preview` and `retype.reset` return what `retype.list` returns.
 
 ```json
 {"name":"run_command","arguments":{"command":"type.retypeFonts","params":{"count":5}}}
@@ -24703,7 +25390,10 @@ and editing an envelope keeps its version. `version` (0 or 1) on `object.envelop
 `warp.twist`) take the same map through the same `version` param: `effect.apply` gives a new Warp `version` 1 unless
 `params.version` is 0, the built-in graphic styles' Warps have 1, and Effect › Warp edits keep each Warp's own version.
 These commands refuse any other value with `` `version` must be 0 or 1 ``; `1.0` counts as 1. An `.ai` file holds a
-warp's settings and not its version, so a `version` 0 warp saved to `.ai` and opened again draws with `version` 1.
+warp's settings and not its version, so a graphic style's `version` 0 Warp saved to `.ai` and opened again draws with
+`version` 1. A `version` 0 warp envelope, or image with a `version` 0 Warp that bends or distorts it, is saved to the
+editing data as its drawn art, without the warp, with a warning. An image that can't be decoded or has more than
+33,554,432 pixels is written as its outline filled mid gray instead, as without a Warp, with the warning for such images.
 These patches are VectorCraft's own rules; the styles and the ranges of Bend and the distortions are those of the Warp
 options (https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/distort-and-transform-effects-in-illustrator.html).
 `object.envelope.info` reads the selected envelope's settings (`type`, the warp's or mesh's values, `fidelity` and
@@ -24735,6 +25425,12 @@ opacity mask and object attributes (text wrap included). `object.envelope.expand
 the group, and `object.expand` expands them, except those that Expand Appearance cannot expand, which stay live on the
 group. Both fail and change nothing when an envelope with `distortAppearance` on needs the outline of a stroke
 that is too complex to outline, or when a geometry effect that the distorted content replaces can't be applied in full.
+Both turn the symbol instances in an envelope into their distorted art, except in a clipping path, where an instance adds
+nothing to the region and stays an undistorted instance. That holds for an envelope that is a clipping path or in one,
+also inside another envelope, and for the clipping path of a clip group in an envelope.
+In a clipping path, `object.envelope.expand` clips the art of placed documents in the envelope to their distorted frames,
+by which the path keeps clipping. A clip group in the envelope keeps its own clipping path, and the art of the placed
+documents that it clips gets no clip group of its own.
 Type inside an envelope distorts as its glyph outlines, run by run in each run's paint, on the canvas and in every
 export (SVG, PDF, EPS, EMF/WMF, DXF).
 An envelope maps type from the bounds of its glyph outlines, underlines and strikethroughs instead of its laid-out
@@ -24745,19 +25441,29 @@ their outlines as they are drawn. `object.envelope.makeWithMesh`, `object.envelo
 laid-out box, and so does type inside any other object, such as a blend, a repeat or a symbol instance. This is
 VectorCraft's own rule, and envelopes of type in saved files redraw by it.
 Everything inside bends with the envelope: images as a raster mesh warp (cut into pieces by Fidelity, each a clipped
-image under its own affine map; SVG shares the pixels between the pieces), symbol instances as their symbol's art,
-and with Distort Appearance the strokes of paths (as their filled outlines) and geometry effects; with it, Distort
-Linear Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. The strokes and pattern
+image under its own affine map; SVG shares the pixels between the pieces), symbol instances as their symbol's art
+(an instance in a clipping path stays an instance and adds nothing to the region, and one among the clipped art bends
+as its art), and with Distort Appearance the strokes of paths (as their filled outlines) and geometry effects; with
+it, Distort Linear Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. The strokes and pattern
 fills of a clipping path bend the same way: the path clips to its bent shape, its fill paints behind the clipped art
 and its strokes paint over it. With Distort Appearance, Expand gives a stroked clipping path as a group of the clip
 group and the outlined strokes. A clipping path whose only stroke has a brush stays one path with that stroke, unless
 Distort Pattern Fills bends a pattern fill of the path: Expand then gives the brushed stroke, still a stroke with its
 brush, as a path of its own over the clip group. An Outline Stroke effect on a clipping path or on its fill outlines
-the path's own stroke, here and in Expand Appearance, unless the effect has a `width` of its own.
-There is one exception to Distort Pattern Fills, in clipping paths and in other art. A composite print that flattens
-transparency with `advanced.overprints` set to `simulate` keeps the tiles straight in the envelopes inside a symbol's
-art, for an instance that has geometry or raster effects on its fill or stroke and shows type with overprinting
-characters. An envelope around the instance bends its tiles in that print too.
+the path's own stroke, here and in Expand Appearance, unless the effect has a `width` of its own. On clipping type,
+such an effect makes the type clip to the outline of its strokes (those of its characters and those added to the type
+object), or of a 1 pt stroke when it has no stroke or is scaled unevenly. In the envelope the
+effect outlines each character's fill by that character's own stroke, or a 1 pt stroke when the character has none, so
+the fill does not reach the edge of an area that a wider stroke of the type object gives.
+When a clip group is itself inside a clipping path, its own clipping path gives only a region: the fill and strokes of
+that path do not paint, and Expand does not separate them.
+There is one exception to Distort Pattern Fills, in clipping paths and in other art: the envelopes inside a symbol's
+art, for an instance that has geometry or raster effects on its fill or stroke. The canvas and the exports keep the
+pattern tiles there straight. A composite print that flattens transparency with `advanced.overprints` set to `simulate`
+bends them when the instance shows type with overprinting characters. An envelope around the instance bends its tiles
+on the canvas and in print. A pattern fill whose tiles would take more than 250,000 positions does not bend: it stays
+a pattern fill. EPS, version 7 `.ai`, EMF, WMF and PICT files leave a pattern fill out, in an envelope or not, when the
+part they write takes more than that many positions.
 Type's strokes (its characters'
 and those on its own appearance) don't bend, with Distort Appearance or without: they paint along the bent glyph
 outlines at their own weight, as `.ai` files draw type in an envelope, so a squeezed or stretched envelope keeps them
@@ -25566,14 +26272,17 @@ that starts with `/version`) without changing anything. Give exactly one of `pat
 the set's name (`set`, else the file's name, else empty), its `version`, and its `actions`, each with its `name` and
 `steps`. A step lists its `name` (the file's `/internalName`), its `label` (the `/localizedName` it is shown with, or
 null when it has none or it is blank), `on` (false when the file sets `/isOn 0`), `params` (how many recorded values it
-has), `values` and its `line`. `values` lists the step's recorded values in order, each as `{key, type, value, bytes?}`:
-the block's `/key` and `/type` (null when it has none), and its `/value` when that is a whole number, or text in
-parentheses or hexadecimal text that is UTF-8, with `bytes` giving the text's length in bytes; any other value, and text
-that is not UTF-8, is null. Only the first 100,000 recorded values in the set are listed, so a step's `values` can be
-shorter than its `params`. `unread` lists the tokens the reader skipped, with their lines. The reader stops at 8 MiB, 16 open
-blocks, 1,000 actions, 10,000 steps in an action and 100,000 steps in the set, and cuts names at 1,024 bytes. It sets
-`truncated` when it reaches one of these limits, when the text ends inside a block or a value or after a field's name,
-when `/actionCount`, `/eventCount` or a step's `/parameterCount` differs from the actions, steps or recorded values read
+has), `values` and its `line`, and `firstQuadrant: true` when the file sets `/useRulersIn1stQuadrant` to a whole number
+other than 0, and `showDialog: true` when it sets `/showDialog` (the step asks for its values when it plays) to one.
+`values` lists the step's recorded values in order, each as `{key, type, value, bytes?, unit?}`:
+the block's `/key` and `/type` (null when it has none), and its `/value` when that is a whole number that fits 64 bits, a
+finite real number of at most 64 bytes, or text in parentheses or hexadecimal text that is UTF-8, with `bytes` giving the
+text's length in bytes; any other value, and text that is not UTF-8, is null. `unit` is the block's `/unit`. Only the
+first 100,000 recorded values in the set are listed, so a step's `values` can be shorter than its `params`. `unread` lists
+the tokens the reader skipped, with their lines. The reader stops at 8 MiB, 16 open blocks, 1,000 actions,
+10,000 steps in an action and 100,000 steps in the set, and cuts names at 1,024 bytes. It sets `truncated` when
+it reaches one of these limits, when the text ends inside a block or a value or after a field's name, when
+`/actionCount`, `/eventCount` or a step's `/parameterCount` differs from the actions, steps or recorded values read
 (a negative count, one too large for a number and one that is not a number always differ), or when a hexadecimal name,
 label or recorded `/value` is not as many bytes as its count says. Text that does not start with `/version` and a
 number is an error.
@@ -25589,12 +26298,38 @@ playback. A Set Selection step, found by its `/internalName` whatever its label,
 (`select.byNote` with `{note, caseSensitive, wholeWord}`) when it has exactly three recorded values: the note (key
 `text`, 1952807028, of type `ustring`, UTF-8), Whole Word (key `word`, 2003792484) and Case Sensitive (key `case`,
 1667330917), each of type `boolean` and 0 or 1. The note loses its leading and trailing spaces and must then be 1 to
-1,024 bytes long. A Set Selection step with any other values is left out; no option is filled in. Other steps are left
-out, including every other step with no label and every other step recorded with values (recorded menu items too). The reply lists the first 1,000 in `skipped` (`{action, step}`, the action by the name it gets in the panel, the step by its label, else its name),
-`leftOut` counts them, and the status bar says how many were left out. An action with no name is called `Action N`, by
+1,024 bytes long. A Set Selection step with any other values is left out; no option is filled in. The steps in the table
+below come in from their recorded values. Other steps are left out, including every other step with no label and every
+other step recorded with values. The reply lists the first 1,000 in `skipped` (`{action, step}`, the action by the name
+it gets in the panel, a recorded menu item by the item's label, another step by its label, else its name), `leftOut`
+counts them, and the status bar says how many were left out. An action with no name is called `Action N`, by
 its place in the file. Function keys and colors are not read. A file marked `truncated` is refused, and no set is added.
 Text that starts `/version` and is not an action set gives "not an action set file". Tokens in `unread` do not stop a
 load.
+
+A step recorded with values is found by its `/internalName`, whatever its label, and each value by its key (four
+characters read as a number). It comes in only when it has exactly the values listed, each once, with its type, its unit
+and a value in the range given. Otherwise it is left out, and no value is filled in. Any step, with or without
+recorded values, that opens its dialog during playback (`/showDialog 1`) is left out, because its command would run
+without asking. Change Case has no dialog, so it comes in either way. A Scale step does not record `symbolArtStrokes` or
+`repeaterExtent`, so it plays with both off, whatever the General preferences say.
+
+| Step | Recorded values | Comes in as |
+|---|---|---|
+| Move | `hozn` and `vtcl` (up) in points, at most 4,000,000 either way, `copy` on or off; not recorded with rulers in the first quadrant | `object.move {dx, dy, copy}` |
+| Scale | `unfm` (Uniform) off, `hozn` and `vtcl` in percent, not 0 (nor so close to it that `object.scale` takes it as 0) and at most 100,000 either way, `line` (strokes) and `copy` on or off | `object.scale {sx, sy, basis: "page", strokes, copy, guideBox: true, guideLines: true}` |
+| Pathfinder | `name`, 0 to 9 | `object.pathfinder.*`: unite, intersect, exclude, minusFront, minusBack, divide, outline, trim, merge, crop |
+| Align Objects | `type`, 1 to 6 | `object.align {horizontal}` (left, center, right) or `{vertical}` (top, center, bottom), with `to: "auto"` |
+| Expand | `objt`, `fill` and `strk` on or off, one of them on, `smth` off | `object.expand {object, fill, stroke}` |
+| Change Case | `type`, 0 to 3 | `type.changeCase {case}`: upper, lower, title, sentence |
+| Live Paint | `menu`, 1, 2 or 4 | `livePaint.make`, `livePaint.release`, `livePaint.expand` |
+| Make/Release Clipping Mask (Layers panel) | `muid` 18, `name` | `layer.clippingMask.toggle` |
+| Blend Options | `menu` 5 (Specified Steps), `step` 1 to 1000, `rota` 0 (page) or 1 (path) | `object.blend.options {spacing: "steps", steps, orientation}` |
+| Clip (opacity mask) | `clip` on or off | `transparency.setOpacityMask {clip}` |
+| Clear Appearance | `menu` 6 | `appearance.clear` |
+| Release Compound Shape | `rlse` 0 | `object.compoundShape.release` |
+| Set Stroke | any of `wdth` (0 to 1000 pt), `cap.` 0 (butt), 1 (round) or 2 (square), `join` 0 (miter), 1 (round) or 2 (bevel), `mter` (1 to 500), `algn` 0 (center), 1 (inside) or 2 (outside), `dlen` 0 (no dashes), `dadj` 0 or 1 (only with `dlen`), `ahd1` and `ahd2` named `[None]` or `[なし]` (only with `wdth`), `asc1` and `asc2` (1 to 1000 percent, only when `ahd1` and `ahd2` are both there), `ahal` 0 (tip) or 1 (extend) | `stroke.set {weight, cap, join, miterLimit, align, dash: null, startArrow: null, endArrow: null, arrowAlign}`, each only when recorded |
+| A menu item | `itnm` (its menu command string) and `lcnm` (its label), at most 1,024 bytes each, `cmid` | the command `app.executeMenuCommand` runs for the string (not Fit Artboard to artwork bounds), else the command a step with that label and no values comes in as |
 
 ```json
 {"name":"run_command","arguments":{"command":"actionSet.read","params":{"path":"/Users/me/Prep.aia"}}}
@@ -25832,17 +26567,18 @@ Tools:
   the pointer asks for: forward carries the path on, back along it shortens it. Option `mode`: `straight` (default),
   `bezier` or `arc`; E cycles it. Shift steps the length by the keyboard increment.
 - **Measure & Inspect tool** (`measureInspect`): a drag measures distance, angle and offsets, as the Measure tool does
-  (`tool.options` reports the last one); hovering a path reads it, as `addon.pathtools.inspect` does. Nothing goes into
+  (`ui.inspect`'s `toolOptions` reports the last one); hovering a path reads it, as `addon.pathtools.inspect` does. Nothing goes into
   the document. With Smart Guides on, both ends of either tool's drag land on the art's anchors, the midpoints of its
   path segments, and the corners and side midpoints of turned images, placed files, text objects and symbol instances.
   They do not while Snap to Pixel applies to drawing (`view.snapToPixel.options`), or with Snap to Grid on and
   `preferSnapTargetsOverGrid` off.
   With Snap to Glyph, Smart Guides and Alignment Guides on, and Snap to Grid and Snap to Pixel off, both ends
   of either tool's drag land within the snapping tolerance on the guides of live type, except Anchor Point, and the guide
-  shows during the drag. With Preferences › Smart Guides › Measure & Inspect › Show Curve Normals enabled
-  (`prefs.set` key `measureCurveNormals`), hold Shift over a curve to draw normals at equal Bézier parameter intervals,
+  shows during the drag. Hold Shift over a curve to draw normals at equal Bézier parameter intervals,
   Alt (Option) for the normal at the pointer, or both keys to see both. The lines extend to the centers of curvature
-  wherever the radius is finite. `measureCurveNormalDivisions` sets the number of Shift divisions from 2 to 1000.
+  wherever the radius is finite. A double-click on the tool (`tool.options {tool: "measureInspect"}`, dialog
+  `pathToolOptions`) sets Curve Normal Divisions, the number of Shift divisions from 2 to 1000 (20), which `prefs.set`
+  sets as `measureCurveNormalDivisions`. `measureCurveNormals` is still stored, and nothing reads it.
 - **Parametric Shape Tool** (`parametricShape`): draws shapes that stay editable as numbers. A drag from the centre runs
   `addon.pathtools.shape.create`: the drag's length is the shape's size (height 2 × the distance, width in the last
   shape's proportions), its direction the rotation (Shift: 45° steps). While dragging, ↑/↓ change the kind's count or
@@ -25865,12 +26601,26 @@ Tools:
   ruler's unit; no larger than fits). A cut corner shows a marker at the centre of its cut: a click selects the corner
   and loads its radius and kind into the tool, a drag resizes it (to 0 it goes), a double-click removes it. An Alt-drag
   cuts corners on every anchor in the marquee, replacing those there; a plain marquee selects the corners inside (Shift
-  toggles), and a click away deselects. The panel section sets `radius` and `kind`, counts the selected corners and has
-  Apply to Selected Anchors. Canceling a Radius edit or Corner menu choice restores its opening tool value;
-  accepting keeps the new setting without editing the document or adding Undo. A double-click on the tool
-  (`tool.options {tool: "cornerTool"}`) shows the Anchor Inspector panel and, with a document open, scrolls
+  toggles), and a click away deselects. The panel section sets the tool's options (`tool.setOption`, kept with the
+  preferences) `radius`, `kind` and `useLastRadius` (Use Last Corner Radius, true or false, false), counts the selected
+  corners and has Apply to Selected Anchors. Canceling a Radius edit or Corner menu choice restores its opening tool
+  value; accepting keeps the new setting without editing the document or adding Undo. A double-click on the
+  tool (`tool.options {tool: "cornerTool"}`) shows the Anchor Inspector panel and, with a document open, scrolls
   to its Corners section and puts the keyboard focus on Radius with its value selected;
   `addon.pathtools.cornerTool` does not move the focus to Radius.
+  With `useLastRadius` on, while the tool is active, a corner radius or kind committed in the Control bar, the
+  Properties or Transform panel, the Contextual Task Bar or the Corners pop-up also becomes the tool's `radius` or
+  `kind`, so its next click on a sharp corner cuts with it, and a drag that sizes a corner leaves its final radius in
+  the tool. A press on the canvas commits a value still being typed or picked first, so a click on a sharp corner
+  already cuts with it; a press on a cut corner's marker loads that corner's values instead. A radius of 0, a canceled
+  edit, a radius field entered blank or with text that is no radius, which puts its corners back as they were, and an
+  edit the command refuses leave the tool's values alone, and so do the Corners and Set Corners dialogs and
+  `object.setLiveShape` run as a command. A radius field that is cleared but not yet entered goes back to the radius it
+  opened on, and when a press on the canvas or an edit in another field ends it then, the tool takes that radius. A
+  field that opened blank, because its corners differ, has no radius to go back to: a press puts its corners back and
+  leaves the tool's radius alone, and an edit in another field, or the field's own removal, keeps the last radius typed
+  on the corners and, unless it is 0, in the tool. Setting the tool's values adds no undo step. Off, the tool's values
+  change only through `tool.setOption`, the panel section, or a press on a cut corner's marker.
 - **Slide Anchor Along Path** (`slideAnchor`): a drag on an anchor runs `addon.pathtools.slideAnchor`, previewed while
   dragging: the anchor runs along the curve it sits on, as far as just short of its neighbours, and the two segments
   beside it are refitted. Shift snaps to where the path's tangent is at a multiple of 45° from the Constrain Angle. Ends
@@ -27387,9 +28137,10 @@ lowering the alpha of their own pixels. The work runs in the app, and no service
 - `tolerance` (0 to 100, default 10) is how near a pixel's color must be to a background color to be cleared, as a
   percentage. With `match: "distance"` (the default), it is a percentage of the RGB distance from black to white. With
   `match: "channels"`, it is a percentage of 255 steps on the one of red, green and blue that differs most, so a
-  tolerance of `t / 255 × 100` clears the colors within `t` 8-bit steps on every channel. `softness` (0 to 100,
-  default 10) is the band past the tolerance over which pixels fade from cleared to kept. These ranges and defaults
-  are VectorCraft's own.
+  tolerance of `t / 255 × 100` clears the colors within `t` 8-bit steps on every channel. With
+  `background: "colors"`, a pixel of a 16-bit image that rounds to one of `colors` at 8 bits counts as that color at any
+  tolerance; `contiguous` still decides whether it is cleared. `softness` (0 to 100, default 10) is the band
+  past the tolerance over which pixels fade from cleared to kept. These ranges and defaults are VectorCraft's own.
 - A value outside 0 to 100, a `background` other than `edges`, `corners` or `colors`, a `match` other than `distance`
   or `channels`, a `contiguous` that is not true or false, or a `colors` that lists no color, more than 16, or one that
   is not a color or has an alpha part is refused, and the document stays as it was.
@@ -27453,7 +28204,7 @@ profile and resolution). PDF's color key masking hides chosen colors of an image
   its own as well. They are used only when the
   mask is made again for new pixels or the command is run again, and can then match other pixels than before the
   recolor: choose the colors again when they do. An image with hidden pixels stays RGB when the new colors are CMYK,
-  because a CMYK image can't be masked, and Convert to CMY leaves such an image as it is. A mask
+  because a CMYK image can't be masked, and Convert to CMY and Convert to CMYK leave such an image as it is. A mask
   on a CMYK image, which hides nothing, is made again when a recolor or Crop Image makes the image RGB.
 - A crop that makes new pixels, and a recolor that changes the image's pixels, make the mask again from its settings,
   which can hide other pixels, in two cases: when the saved masked pixels are missing or can't be read, and when the

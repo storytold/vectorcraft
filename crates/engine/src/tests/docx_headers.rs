@@ -110,8 +110,10 @@ fn headers_of_first_and_even_pages_place_only_when_a_section_uses_them() {
         (title("<w:titlePg/>"), "", "", "First\nOdd", true),
         (title(""), "", even, "Odd\nEven", true),
         (title("<w:titlePg/>"), "", even, "First\nOdd\nEven", false),
-        // The last section takes the first page's header from the one before it.
-        (title(""), "<w:titlePg/>", even, "First\nOdd\nEven", false),
+        // The last section takes the first page's header from the one before it, whose pages show the
+        // others first.
+        (title(""), "<w:titlePg/>", even, "Odd\nEven\nFirst", false),
+        (title(""), "<w:titlePg/>", "", "Odd\nFirst", true),
         // What a section had before a tracked change is not read.
         (title(&before), "", "", "Odd", true),
     ];

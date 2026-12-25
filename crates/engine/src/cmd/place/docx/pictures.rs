@@ -61,8 +61,8 @@ use super::shape_text::{has_text, table_has_text};
 use super::{Archive, El, Result, Room, attr, fileio, font_name, local, measure, parse, rels_part, resolve, sized_part};
 use crate::cmd::links;
 
-/// The most bytes one picture's part may unpack to, and the most the gzip data in it may.
-const MAX_PICTURE: usize = 64 << 20;
+/// The most bytes one picture's file may unpack to, and the most the gzip data in it may.
+pub(in crate::cmd::place) const MAX_PICTURE: usize = 64 << 20;
 /// How many bytes of gzip data are unpacked to tell whether it is a metafile. The signature of an
 /// EMF file ends here, and that of a WMF file before it.
 const HEAD: u64 = 44;
@@ -75,12 +75,12 @@ const EMU: f64 = 12_700.0;
 
 /// The most a document's pictures may take.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Limits {
-    /// The most pictures placed, the most picture bullets besides them, and the most of the package's
-    /// parts read for them all.
-    pub(super) pictures: usize,
-    /// The most bytes the parts read and their decoded pixels take together.
-    pub(super) bytes: u64,
+pub(in crate::cmd::place) struct Limits {
+    /// The most pictures placed, the most picture bullets besides them, and the most of the document's
+    /// files read for them all.
+    pub(in crate::cmd::place) pictures: usize,
+    /// The most bytes the files read and their decoded pixels take together.
+    pub(in crate::cmd::place) bytes: u64,
 }
 
 impl Default for Limits {
@@ -92,7 +92,7 @@ impl Default for Limits {
 
 /// Why a picture is left out.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum LeftOut {
+pub(in crate::cmd::place) enum LeftOut {
     Linked,
     Format,
     /// It is repeated in the shape it fills.
@@ -121,6 +121,11 @@ impl LeftOut {
                 limits.bytes >> 20
             ),
         }
+    }
+
+    /// One picture left out for this reason.
+    fn once(self) -> LeftOutCounts {
+        Self::ALL.map(|why| usize::from(why == self))
     }
 }
 
@@ -308,9 +313,10 @@ impl<'a> ThemeFill<'a> {
     }
 }
 
-/// The pictures read from a document so far.
+/// The pictures read from a document so far. Those of a Word 97-2003 document
+/// ([`super::super::doc`]) have no package: their files are read with [`Drawings::read_file`].
 #[derive(Default)]
-pub(super) struct Drawings<'a> {
+pub(in crate::cmd::place) struct Drawings<'a> {
     package: Option<&'a Archive<'a>>,
     /// The picture bullets by their numbers, and the numbering part they are in.
     bullets: HashMap<u32, Bullet<'a>>,
@@ -329,12 +335,13 @@ pub(super) struct Drawings<'a> {
     targets: HashMap<String, Target>,
     /// The number of the art of each part read, or why it has none.
     parts: HashMap<String, std::result::Result<usize, LeftOut>>,
-    limits: Limits,
+    pub(in crate::cmd::place) limits: Limits,
     /// The pictures found that are placed.
     count: usize,
     /// The bytes taken of [`Limits::bytes`].
-    spent: u64,
-    /// The bytes given back for the pixels of damaged images, and for gzip data that is left out.
+    pub(in crate::cmd::place) spent: u64,
+    /// The bytes given back for the pixels of damaged images, and for compressed data that is left
+    /// out.
     given_back: u64,
     /// No more metafiles are read: the art of one was past the limit.
     no_metafiles: bool,
@@ -350,10 +357,15 @@ pub(super) struct Drawings<'a> {
     filled: HashMap<String, bool>,
     left_out: LeftOutCounts,
     notes: Vec<String>,
-    pub(super) found: Pictures,
+    pub(in crate::cmd::place) found: Pictures,
 }
 
 impl<'a> Drawings<'a> {
+    /// No pictures yet, of a document that isn't a package, within `limits`.
+    pub(in crate::cmd::place) fn within(limits: Limits) -> Self {
+        Self { limits, ..Self::default() }
+    }
+
     /// The pictures of the part `main` of the package `zip`, within `limits`.
     pub(super) fn new(zip: &'a Archive<'a>, main: &str, limits: Limits, cmd: &str) -> Result<Self> {
         Ok(Self { package: Some(zip), folder: rels_part(main).0.to_string(), targets: targets(zip, main, cmd)?, limits, ..Self::default() })
@@ -485,6 +497,21 @@ impl<'a> Drawings<'a> {
     /// the package, or there is no such relationship.
     pub(super) fn target(&self, id: &str) -> Option<String> {
         self.targets.get(id)?.part.as_deref().map(|target| resolve(&self.folder, target))
+    }
+
+    /// The number of the picture `found`, counted as placed, or None for one that is left out, which
+    /// is counted for its reason.
+    pub(in crate::cmd::place) fn counted(&mut self, found: Option<std::result::Result<usize, LeftOut>>) -> Option<usize> {
+        match found? {
+            Ok(i) => {
+                self.count += 1;
+                Some(i)
+            }
+            Err(why) => {
+                add(&mut self.left_out, why.once());
+                None
+            }
+        }
     }
 
     /// What the drawing `n` (`w:drawing`, `w:pict`, `w:object` or `mc:AlternateContent`) holds. The
@@ -619,7 +646,7 @@ impl<'a> Drawings<'a> {
                 self.count += 1;
                 found.pictures.push(i);
             }
-            Some(Err(why)) => add(&mut found.left_out, LeftOut::ALL.map(|w| usize::from(w == why))),
+            Some(Err(why)) => add(&mut found.left_out, why.once()),
             None => found.unseen = true,
         }
     }
@@ -772,11 +799,25 @@ impl<'a> Drawings<'a> {
 
     /// `picture` with the art of the relationship `id`. None: all of it is cropped away.
     fn picture(&mut self, id: &str, picture: Picture) -> Option<std::result::Result<usize, LeftOut>> {
+        self.show(picture, |d| d.art(id))
+    }
+
+    /// Are as many pictures placed as may be?
+    pub(in crate::cmd::place) fn is_full(&self) -> bool {
+        self.count >= self.limits.pictures
+    }
+
+    /// `picture` with the art whose number `art` gives. None: all of it is cropped away.
+    pub(in crate::cmd::place) fn show(
+        &mut self,
+        picture: Picture,
+        art: impl FnOnce(&mut Self) -> std::result::Result<usize, LeftOut>,
+    ) -> Option<std::result::Result<usize, LeftOut>> {
         let mut picture = fitted(picture)?;
-        if self.count >= self.limits.pictures {
+        if self.is_full() {
             return Some(Err(LeftOut::Limit));
         }
-        picture.art = match self.art(id) {
+        picture.art = match art(self) {
             Ok(art) => art,
             Err(why) => return Some(Err(why)),
         };
@@ -807,10 +848,7 @@ impl<'a> Drawings<'a> {
             Some(art) => *art,
             None if self.parts.len() >= self.limits.pictures => Err(LeftOut::Limit),
             None => {
-                let art = self.load(&name).map(|source| {
-                    self.found.art.push(source);
-                    self.found.art.len() - 1
-                });
+                let art = self.load(&name).map(|source| self.add_art(source));
                 self.parts.insert(key, art);
                 art
             }
@@ -821,8 +859,14 @@ impl<'a> Drawings<'a> {
         art
     }
 
+    /// The number of the art `source`, which pictures can now show.
+    pub(in crate::cmd::place) fn add_art(&mut self, source: Source) -> usize {
+        self.found.art.push(source);
+        self.found.art.len() - 1
+    }
+
     /// Takes `bytes` of the limit on all pictures.
-    fn spend(&mut self, bytes: u64) -> std::result::Result<(), LeftOut> {
+    pub(in crate::cmd::place) fn spend(&mut self, bytes: u64) -> std::result::Result<(), LeftOut> {
         let spent = self.spent.saturating_add(bytes);
         if spent > self.limits.bytes {
             return Err(LeftOut::Limit);
@@ -831,10 +875,10 @@ impl<'a> Drawings<'a> {
         Ok(())
     }
 
-    /// Gives back `bytes` taken for the pixels of an image that proved damaged, or for gzip data
-    /// that is left out, so that it doesn't keep out the pictures after it. No more than the limit is
-    /// given back in all, which bounds what is decoded and unpacked to twice the limit.
-    fn give_back(&mut self, bytes: u64) {
+    /// Gives back `bytes` taken for the pixels of an image that proved damaged, or for compressed
+    /// data that is left out, so that it doesn't keep out the pictures after it. No more than the
+    /// limit is given back in all, which bounds what is decoded and unpacked to twice the limit.
+    pub(in crate::cmd::place) fn give_back(&mut self, bytes: u64) {
         let given_back = self.given_back.saturating_add(bytes);
         if given_back <= self.limits.bytes {
             self.given_back = given_back;
@@ -854,11 +898,17 @@ impl<'a> Drawings<'a> {
         self.spend(size as u64)?;
         // A part that unpacks to more than the size it gives is damaged, and isn't unpacked further.
         let bytes = zip.read(name, size).ok().flatten().ok_or(LeftOut::Unreadable)?;
+        self.read_file(name, &bytes)
+    }
+
+    /// The picture in the file `name` that holds `bytes`, at most [`MAX_PICTURE`] of them, already
+    /// taken of the limit on all pictures.
+    pub(in crate::cmd::place) fn read_file(&mut self, name: &str, bytes: &[u8]) -> std::result::Result<Source, LeftOut> {
         // The placed picture's name, kept as short as a font's.
         let file = font_name(&fileio::file_name(name));
         // `is_svgz` looks for the signature of gzip data, whatever it holds.
-        if vectorcraft_svg::is_svgz(&bytes) {
-            let bytes = self.unpacked(&bytes)?;
+        if vectorcraft_svg::is_svgz(bytes) {
+            let bytes = self.unpacked(bytes)?;
             let format = fileio::detect("", &bytes).filter(|f| matches!(f.id, "emf" | "wmf")).ok_or(LeftOut::Format);
             let read = format.and_then(|format| self.metafile(file, format, &bytes));
             if read.is_err() {
@@ -866,18 +916,18 @@ impl<'a> Drawings<'a> {
             }
             return read;
         }
-        // The bytes alone tell the format: a part's name can say anything.
-        let format = fileio::detect("", &bytes).ok_or(LeftOut::Format)?;
+        // The bytes alone tell the format: a file's name can say anything.
+        let format = fileio::detect("", bytes).ok_or(LeftOut::Format)?;
         if matches!(format.id, "emf" | "wmf" | "pict") {
-            return self.metafile(file, format, &bytes);
+            return self.metafile(file, format, bytes);
         }
-        let kind = craft_image_codecs::detect(&bytes).filter(|_| format.raster).ok_or(LeftOut::Format)?;
-        let (w, h, px) = vectorcraft_doc::decode::decoded_layout(&bytes, kind).ok_or(LeftOut::Unreadable)?;
+        let kind = craft_image_codecs::detect(bytes).filter(|_| format.raster).ok_or(LeftOut::Format)?;
+        let (w, h, px) = vectorcraft_doc::decode::decoded_layout(bytes, kind).ok_or(LeftOut::Unreadable)?;
         // The renderers draw every image as RGBA.
         let pixels = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(px.max(4));
         self.spend(pixels)?;
-        let read = fileio::raster_image(&bytes).and_then(|mut img| {
-            img.blob = links::readable(img.blob, links::kept_unread(&bytes), false)?;
+        let read = fileio::raster_image(bytes).and_then(|mut img| {
+            img.blob = links::readable(img.blob, links::kept_unread(bytes), false)?;
             Ok(img)
         });
         let Ok(img) = read else {
@@ -891,7 +941,7 @@ impl<'a> Drawings<'a> {
         let copy = clip.as_ref().map_or(0, |path| (path.anchor_count() as u64).saturating_mul(size_of::<Anchor>() as u64));
         // The orientations `raster_image` applies.
         let orientation =
-            matches!(format.id, "png" | "jpg" | "gif" | "webp" | "tiff").then(|| vectorcraft_doc::cmyk::exif_orientation(&bytes)).flatten();
+            matches!(format.id, "png" | "jpg" | "gif" | "webp" | "tiff").then(|| vectorcraft_doc::cmyk::exif_orientation(bytes)).flatten();
         let stored = orientation.map_or(Affine::IDENTITY, |o| unturned(o.to_exif(), natural.width(), natural.height()));
         source(file, format, Art::Image(img, clip), natural, stored, copy)
     }
@@ -954,7 +1004,7 @@ impl<'a> Drawings<'a> {
     }
 
     /// What was left out, and the notes on the pictures' own files.
-    pub(super) fn warnings(&self) -> impl Iterator<Item = String> {
+    pub(in crate::cmd::place) fn warnings(&self) -> impl Iterator<Item = String> {
         let limits = self.limits;
         let bullets = self
             .bullet_unplaced
@@ -1120,7 +1170,7 @@ fn fitted(picture: Picture) -> Option<Picture> {
 
 /// The picture `shown` that has no image to place, which is left out because of `why`. None: it is
 /// cropped away ([`kept_crop`]).
-fn unless_cropped(shown: Shown, why: LeftOut) -> Option<std::result::Result<usize, LeftOut>> {
+pub(in crate::cmd::place) fn unless_cropped(shown: Shown, why: LeftOut) -> Option<std::result::Result<usize, LeftOut>> {
     if let Ok(picture) = shown {
         kept_crop(picture.crop)?;
     }

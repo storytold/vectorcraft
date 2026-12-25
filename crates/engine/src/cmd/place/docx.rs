@@ -74,7 +74,7 @@ use std::collections::HashMap;
 
 use craft_xml::{Canonical, Doctype, El, Limits, Names, Options};
 use vectorcraft_doc::text::{INLINE_CHAR, Kashida, ListCounts, ParaList};
-use vectorcraft_doc::{CharPosition, CharStyle, InlineArt, Justify, ParaDirection, ParaStyle, ScriptMetrics, TabAlign, TabStop, TextRun};
+use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TabAlign, TabStop, TextRun};
 
 use super::text::{self, Story};
 use super::{EngineError, Paint, Result, bad, fileio};
@@ -85,7 +85,7 @@ mod headers;
 mod lists;
 mod merged;
 mod notes;
-mod pictures;
+pub(super) mod pictures;
 mod shape_text;
 
 /// Word documents as `file.place` reports them (not a format `document.open` reads).
@@ -173,14 +173,10 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
         return Err(bad(cmd, "not a Word document: its main part is not a WordprocessingML document"));
     }
     let folder = main.rfind('/').and_then(|i| main.get(..=i)).unwrap_or_default();
-    let drawings = pictures::Drawings::new(&zip, &main, limits, cmd)?;
-    let mut room = Room::after(&zip, &main, MAX_PART);
-    let notes = notes::read(&zip, &main, &doc, &mut room, cmd);
-    let headers = headers::read(&zip, (&main, &doc), &drawings, &mut room, cmd);
-    let background = background::warning(&zip, (&main, &doc), &mut room, cmd);
+    let (notes, headers);
     // The theme and the numbering part, whose drawings the reader refers to.
     let (mut theme_doc, mut numbering_doc) = (None, None);
-    let mut r = Reader { pictures: drawings, notes: notes::Notes::new(&notes), ..Reader::default() };
+    let mut r = Reader { pictures: pictures::Drawings::new(&zip, &main, limits, cmd)?, ..Reader::default() };
     // What is left out because the package lacks a part that a relationship names.
     let mut missing = vec![];
     let mut named = |kind: &str, default: &str, what: &str| -> Result<String> {
@@ -192,21 +188,22 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
         Ok(name)
     };
     let theme = named("theme", "theme/theme1.xml", "theme fonts")?;
+    let mut theme_drawings = None;
     if let Some(xml) = part(&zip, &theme, cmd)? {
         let doc = &*theme_doc.insert(parse(&xml, &theme, cmd)?);
         r.theme_fonts(doc);
-        r.pictures.theme(doc, &theme, &mut room, cmd);
+        theme_drawings = Some(doc);
     }
     // Read before the styles, which name its lists. A document whose numbering part can't be read
     // is placed without its lists.
     let lists = "list numbers, bullets and list indents";
     let numbering = named("numbering", "numbering.xml", lists)?;
-    let mut unread = None;
+    let (mut numbering_drawings, mut unread) = (None, None);
     match part(&zip, &numbering, cmd).and_then(|xml| xml.map(|xml| parse(&xml, &numbering, cmd)).transpose()) {
         Ok(Some(doc)) => {
             let doc = &*numbering_doc.insert(doc);
             r.numbering(doc);
-            r.pictures.bullets(doc, &numbering, &mut room, cmd);
+            numbering_drawings = Some(doc);
         }
         Ok(None) => {}
         Err(e) => unread = Some(format!("the Word document's {lists} were left out: {}", reason(e))),
@@ -216,7 +213,21 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
         r.styles(&parse(&xml, &styles, cmd)?);
     }
     let mut headers_placed = false;
-    if let Some(body) = child(&doc, "body") {
+    let body = child(&doc, "body");
+    let mut room = Room::after(&zip, &main, MAX_PART);
+    // The styles tell which references are in hidden text.
+    notes = notes::read(&zip, &main, body.map(|body| r.refers(body)).unwrap_or_default(), &mut room, cmd);
+    headers = headers::read(&zip, (&main, &doc), &r.pictures, &mut room, cmd);
+    let background = background::warning(&zip, (&main, &doc), &mut room, cmd);
+    // The pictures of the theme and the picture bullets take what the text leaves.
+    if let Some(doc) = theme_drawings {
+        r.pictures.theme(doc, &theme, &mut room, cmd);
+    }
+    if let Some(doc) = numbering_drawings {
+        r.pictures.bullets(doc, &numbering, &mut room, cmd);
+    }
+    if let Some(body) = body {
+        r.notes = notes::Notes::new(&notes);
         r.pictures.define(body);
         r.block(body, 0);
         r.text_boxes();
@@ -627,6 +638,7 @@ impl Para {
 }
 
 /// A style of the styles part.
+#[derive(Clone)]
 struct Style {
     based_on: Option<String>,
     run: RunProps,
@@ -1473,11 +1485,7 @@ impl<'a> Reader<'a> {
             }
             let style = self.style(chars);
             if let Some(picture) = chars.picture {
-                // Its size and symbol are known when it is placed.
-                let art = InlineArt { baseline_shift: style.baseline_shift, ..InlineArt::new("") };
-                let plain = CharPosition::Normal;
-                let style = CharStyle { baseline_shift: 0.0, underline: false, strikethrough: false, small_caps: None, position: plain, ..style };
-                runs.push(TextRun::inline(art, style));
+                runs.push(super::pictures::run(style));
                 if chars.marker {
                     pictures.markers.insert(pictures.shown.len());
                 }

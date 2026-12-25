@@ -8,7 +8,7 @@
 //! limit ([`Parsed`]).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -68,7 +68,7 @@ pub(in crate::ai_editing) type StyledMap = HashMap<NodeId, Arc<Node>>;
 /// each of its patterns' tile art, by pattern name, that may be written with an art style, as
 /// [`styled_objects`] finds them on the layers. A definition's own objects outside its masks' art
 /// are not among them, and definitions without such objects are left out.
-pub(in crate::ai_editing) fn styled_definitions(doc: &Document) -> (HashMap<String, StyledMap>, HashMap<String, StyledMap>) {
+pub(in crate::ai_editing) fn styled_definitions(doc: &Document) -> (BTreeMap<String, StyledMap>, BTreeMap<String, StyledMap>) {
     let symbols = doc.symbols.iter().map(|s| (s.name.clone(), styled_in(std::slice::from_ref(&s.art), false)));
     let patterns = doc.patterns.iter().map(|p| (p.name.clone(), styled_in(&p.art, false)));
     let kept = |(_, m): &(String, StyledMap)| !m.is_empty();
@@ -104,6 +104,30 @@ fn styled_in(nodes: &[Arc<Node>], own: bool) -> StyledMap {
     }
     let mut out = HashMap::new();
     walk(nodes, own, false, &mut out);
+    out
+}
+
+/// The groups of `doc`'s art with a visible Pathfinder effect, by id, whatever their members are: baking
+/// leaves the pieces its operation makes, which [`Writer::applied_style`] may give a style of the
+/// group's other effects. Compound shapes, whose area their own fills and strokes paint, and the
+/// members of containers that baking changes ([`bakes_members`]) are not among them.
+pub(in crate::ai_editing) fn applied_groups(doc: &Document) -> HashSet<NodeId> {
+    fn walk(n: &Node, out: &mut HashSet<NodeId>) {
+        if matches!(n.kind, NodeKind::Group { .. }) && !n.is_compound_shape() && vectorcraft_effects::has_pathfinder(n) {
+            out.insert(n.id);
+        }
+        if let Some(m) = n.extras().mask.as_ref() {
+            walk(&m.art, out);
+        }
+        if let NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } = &n.kind
+            && !bakes_members(n)
+        {
+            children.iter().for_each(|c| walk(c, out));
+        }
+    }
+    let mut out = HashSet::new();
+    let definitions = doc.symbols.iter().map(|s| &s.art).chain(doc.patterns.iter().flat_map(|p| p.art.iter()));
+    doc.layers.iter().chain(definitions).for_each(|n| walk(n, &mut out));
     out
 }
 
@@ -227,9 +251,8 @@ fn painted_type(n: &Node) -> bool {
 }
 
 /// Does the reader give type `n` an art style of its appearance without weighing it against the drawn
-/// look: without an opacity mask, a Warp, a brush on a stroke that paints, or dashes aligned to
-/// corners and path ends (such type may come in as its drawn look)? Not type in perspective: its text
-/// object is flat.
+/// look: without a Warp, a brush on a stroke that paints, or dashes aligned to corners and path ends
+/// (such type may come in as its drawn look)? Not type in perspective: its text object is flat.
 fn type_style_reads(n: &Node) -> bool {
     let ap = &n.appearance;
     let warp = |e: &Effect| e.id.starts_with("warp.");
@@ -237,10 +260,7 @@ fn type_style_reads(n: &Node) -> bool {
         AppearanceItem::Stroke(s) if !s.paint.is_none() => s.brush.is_none() && !s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed()),
         _ => true,
     };
-    n.extras().mask.is_none()
-        && n.projection().is_none()
-        && !ap.effects.iter().any(warp)
-        && ap.items.iter().all(|i| plain_line(i) && !i.effects().iter().any(warp))
+    n.projection().is_none() && !ap.effects.iter().any(warp) && ap.items.iter().all(|i| plain_line(i) && !i.effects().iter().any(warp))
 }
 
 /// Is `n` an image, embedded or linked, without an opacity mask whose appearance is one Warp, with
@@ -251,6 +271,18 @@ fn warped_image(n: &Node) -> bool {
         && n.extras().mask.is_none()
         && matches!(n.appearance.effects.as_slice(), [e] if e.id.starts_with("warp."))
         && n.appearance.items.iter().all(|i| i.paint().is_none() && i.effects().is_empty())
+}
+
+pub(in crate::ai_editing) const EARLIER_WARPS: &str = "images with a Warp that keeps its earlier shape (`version` 0) are written as their drawn look, without their Warp, in the editing data for other apps";
+
+/// Does effect `e` draw otherwise once it is read back: a Warp with an earlier map than the one the
+/// reader gives every Warp ([`vectorcraft_effects::WARP_NET`]), as the file holds no map version?
+/// Not a hidden one, or one without a bend and a distortion, which draw the same with either map.
+fn warp_map_changes(e: &Effect) -> bool {
+    e.visible
+        && e.id.starts_with("warp.")
+        && vectorcraft_effects::map_version(&e.params) < vectorcraft_effects::WARP_NET
+        && vectorcraft_effects::warp_bends(&e.id, &e.params)
 }
 
 /// Does `n` have a stroke with a brush that paints, one that its art style holds ([`Writer::style_text`]
@@ -537,23 +569,31 @@ impl Writer<'_> {
 
     /// Look at the swatch links of the colors of type `texts` and at its patterns
     /// ([`super::texts::TextDoc::set_link`]): each is held by an art style of one paint, its color
-    /// with its swatch at its tint or its pattern as placed in the document, which key 5 of a run's
-    /// paint names ([`Self::type_paint_style`]), or by none.
-    pub(super) fn link_type_paints(&mut self, texts: &[&vectorcraft_doc::TextObject]) {
+    /// with its swatch at its tint or its pattern as placed in the document (in a symbol's art, in the
+    /// symbol's space), which key 5 of a run's paint names ([`Self::type_paint_style`]), or by none.
+    pub(in crate::ai_editing) fn link_type_paints(&mut self, texts: &[&vectorcraft_doc::TextObject]) {
+        // A style's pattern is placed in art space, in a symbol's art in the one its instances'
+        // matrices are written in there: the reader takes it where it takes the type's own place.
+        let to_art = self.to_art;
+        if self.in_symbol {
+            self.to_art = self.instance_space;
+        }
         for p in self.texts.unlooked_links(texts) {
             let style = self.type_paint_style(&p);
             self.texts.set_link(&p, style);
         }
+        self.to_art = to_art;
     }
 
     /// The name of the art style that holds the swatch link of type colored `p`, or the pattern `p`
-    /// placed in the document: a style of one paint, its fill alone on (`0 1 Xd`), whose paint is `p`
-    /// as a path's fill writes it (a spot or global process color by its name and tint, Registration,
-    /// a pattern by its name and matrix). The reader gives type whose paint names that style the
-    /// style's color at its tint, linked to its swatch ([`crate::import::parsed_type_color`]), or its
-    /// pattern ([`crate::import::parsed_type_pattern`]); `None`, and no style, when it wouldn't give
-    /// the same swatch and tint (a swatch that is neither spot nor global, for one) or the same
-    /// pattern (one that can't be defined, [`Self::pattern_writable`]).
+    /// placed in the document or a symbol's space ([`Self::link_type_paints`]): a style of one paint,
+    /// its fill alone on (`0 1 Xd`), whose paint is `p` as a path's fill writes it (a spot or global
+    /// process color by its name and tint, Registration, a pattern by its name and matrix). The reader
+    /// gives type whose paint names that style the style's color at its tint, linked to its swatch
+    /// ([`crate::import::parsed_type_color`]), or its pattern ([`crate::import::parsed_type_pattern`]);
+    /// `None`, and no style, when it wouldn't give the same swatch and tint (a swatch that is neither
+    /// spot nor global, for one) or the same pattern (one that can't be defined,
+    /// [`Self::pattern_writable`]).
     fn type_paint_style(&mut self, p: &Paint) -> Option<String> {
         match p {
             Paint::Solid { swatch: Some(_), .. } => {}
@@ -955,7 +995,9 @@ impl Writer<'_> {
                 "Adobe Zigzag" // brand-ok: the filter's name in the files
             }
             "blur.gaussian" => {
-                d.real("blur", num(p, "radius")?);
+                // The blur's standard deviation (half the radius) in pixels at the raster effects
+                // resolution, 72 to the inch in a file that doesn't give one, as this one doesn't.
+                d.real("blur", num(p, "radius")? / 2.0);
                 "Adobe PSL Gaussian Blur" // brand-ok: the filter's name in the files
             }
             _ => return None,
@@ -1064,9 +1106,10 @@ impl Writer<'_> {
         }
         let saved = (graded.then(|| self.gradient_mark()), self.warnings.len());
         let rule = object_rule(orig);
+        let parts = path.as_ref().map_or(0, |p| subpaths(p).len());
         let text = self
             .style_text(&orig.appearance, Xy::of(orig), path.as_ref().map(|p| (p, rule)))
-            .filter(|t| object_reads(orig, t, &mut self.styles.parsed) && (!brushed || self.brushed_style_reads(t)));
+            .filter(|t| object_reads(orig, t, &mut self.styles.parsed) && (!brushed || self.brushed_style_reads(t, parts)));
         let Some(text) = text else {
             if let Some(mark) = saved.0 {
                 self.gradient_rollback(mark);
@@ -1075,6 +1118,87 @@ impl Writer<'_> {
             return None;
         };
         Some(self.styles.object_style(text))
+    }
+
+    /// Write `n`, as baking left it, with an art style ([`Self::styled_object`]): the style of the
+    /// object as it was before baking ([`Self::with_style`]), when it is one of the
+    /// [`styled_objects`], else of what is left of a group whose Pathfinder effects are applied
+    /// ([`Self::applied_style`]). `false`, with nothing written, when it has neither style, or when
+    /// such a group doesn't fit within the object limit with its style, which writes its pieces
+    /// twice ([`Self::with_applied_style`]). With `in_graph`, `n` is a graph written with its
+    /// records, or in the art of one, which holds no styled object but type, written without its
+    /// style there ([`Self::graph_records`]).
+    pub(super) fn with_any_style(&mut self, n: &Node, in_graph: bool) -> bool {
+        if let Some(orig) = self.styled.get(&n.id).cloned() {
+            if !self.check_left(&orig) {
+                return false;
+            }
+            if self.with_style(n, &orig) {
+                return true;
+            }
+        }
+        if in_graph {
+            return false;
+        }
+        let Some((applied, name)) = self.applied_style(n) else { return false };
+        self.hidden_effects(n);
+        self.with_applied_style(n, &applied, &name)
+    }
+
+    /// Write group `n`, with its Pathfinder effects applied, with the style `name` of `applied`
+    /// ([`Self::applied_style`]). When part of it doesn't fit within the object limit, it is taken out
+    /// again (false), and the group is written as its pieces alone from here on, without its other
+    /// effects: the reader would take a copy with pieces missing for the whole group. Its opacity mask
+    /// is such a part, because the pieces alone may leave room for it. Groups in one another's masks
+    /// aren't each tried again.
+    fn with_applied_style(&mut self, n: &Node, applied: &Node, name: &str) -> bool {
+        let (charges, body, state, gs) = (self.charges(), self.body.len(), self.state, self.gs);
+        let (bound, assets, defined, texts) = (self.bound.len(), self.asset_order.len(), self.defined_symbols.len(), self.texts.written());
+        if self.styled_object(&pieces(n), applied, name, None) && !self.left_out_since(charges) {
+            return true;
+        }
+        let lines = self.body.split_off(body);
+        self.give_back(charges, &lines);
+        self.left_out = charges.left_out;
+        self.bound.truncate(bound);
+        self.assets_back(assets);
+        // A definition written since may name some of the stories.
+        if self.defined_symbols.len() == defined {
+            self.texts.take_back(texts);
+        }
+        (self.state, self.gs, self.block_end) = (state, gs, usize::MAX);
+        self.applied_groups.remove(&n.id);
+        false
+    }
+
+    /// Group `n` as baking left it, with its Pathfinder effects applied, and the style of the effects it
+    /// still has, for one of the [`applied_groups`] whose own style isn't written
+    /// ([`Self::object_style`]). `None` when it has no effects left, or the reader wouldn't read the
+    /// group of the pieces as it is with that style (a member kept beside them, hidden or under a
+    /// Trap, may be of any kind), or the group or an object in it is bound to a variable: a group
+    /// with a style is read without its bindings, and one without a style keeps them. The link to a
+    /// graphic style that holds the Pathfinder effects is left out.
+    pub(super) fn applied_style(&mut self, n: &Node) -> Option<(Node, String)> {
+        if !self.applied_groups.contains(&n.id) || n.appearance.effects.is_empty() {
+            return None;
+        }
+        let bindings = &self.doc.variables.bindings;
+        if !bindings.is_empty() {
+            let mut bound = false;
+            n.walk(&mut |m| bound |= bindings.contains_key(&m.id));
+            if bound {
+                return None;
+            }
+        }
+        let mut applied = n.clone();
+        if applied.extras().graphic_style.is_some() {
+            applied.extras_mut().graphic_style = None;
+        }
+        if !candidate(&applied, false) {
+            return None;
+        }
+        let name = self.object_style(n, &applied)?;
+        Some((applied, name))
     }
 
     /// Is member `m` of a styled group whose effects change its members' outlines (and each of its
@@ -1091,11 +1215,13 @@ impl Writer<'_> {
     }
 
     /// Whether `orig` may be written with its art style as far as the reader's checks go: an image
-    /// with a Warp takes one of them, as an envelope does ([`Self::envelope`]); with none left, it is
-    /// written as its drawn look, with a warning. One whose pixels can't be read takes none: it is
-    /// written as its gray outline ([`Self::image`]).
+    /// with a Warp takes one of them, as an envelope does ([`Self::envelope`]); with none left, or
+    /// with a Warp that would read back with another map ([`warp_map_changes`]), it is written as its
+    /// drawn look, with a warning. One whose pixels can't be read takes none: it is written as its
+    /// gray outline ([`Self::image`]).
     pub(super) fn check_left(&mut self, orig: &Node) -> bool {
-        if !warped_image(orig) || self.checks_left > 0 {
+        let map_changes = orig.appearance.effects.iter().any(warp_map_changes);
+        if !warped_image(orig) || (self.checks_left > 0 && !map_changes) {
             return true;
         }
         let doc = self.doc;
@@ -1104,13 +1230,14 @@ impl Writer<'_> {
         {
             return true;
         }
-        self.warn(WARPED_IMAGES);
+        self.warn(if map_changes { EARLIER_WARPS } else { WARPED_IMAGES });
         false
     }
 
     /// Writes object `n` (as baking left it; `orig` before baking) with an art style, when there is
     /// one that the reader reads as its appearance ([`Self::object_style`]). False, writing nothing,
-    /// when there isn't. Type is written so on the layers only, outside symbols' art, opacity masks
+    /// when there isn't. The look of a group with Pathfinder effects is its [`pieces`].
+    /// Type is written so on the layers only, outside symbols' art, opacity masks
     /// and the art of a graph written as a graph, and only when the text document holds its story
     /// ([`Self::styled_type`]), which is taken out again when it isn't written with a style. A style
     /// is looked for once: the outlines the type is written as without one have its id. Type that
@@ -1122,7 +1249,8 @@ impl Writer<'_> {
                 return false;
             }
             let Some(name) = self.object_style(n, orig) else { return false };
-            self.styled_object(n, orig, &name, None);
+            let look = if vectorcraft_effects::has_pathfinder(orig) { pieces(n) } else { Cow::Borrowed(n) };
+            self.styled_object(&look, orig, &name, None);
             return true;
         };
         self.styled.remove(&orig.id);
@@ -1222,7 +1350,7 @@ impl Writer<'_> {
         let windowed = if copied { self.windowed.take() } else { None };
         let live_brushes = self.brush_set.live_written;
         // Type's dictionary finds its own variables, text variables among them ([`Self::bound_type`]).
-        let lent = typed.is_none().then(|| self.bound_variables(n, false, false));
+        let lent = typed.is_none().then(|| self.bound_variables(n, false, false, false));
         let linked = orig
             .extras()
             .graphic_style
@@ -1287,6 +1415,9 @@ impl Writer<'_> {
                 self.styled_copy = was;
             }
             NodeKind::Group { children, .. } => {
+                if orig.extras().objects_on_path.is_some() {
+                    self.warn(super::on_path::ON_PATH);
+                }
                 self.line("u");
                 for c in children {
                     self.node(c);
@@ -1296,8 +1427,10 @@ impl Writer<'_> {
             _ => {
                 if let Some(typed) = typed {
                     self.styled_stub(typed, xy);
-                    // It is the document's own object, whose variables its dictionary names.
-                    self.bound_type = self.doc.node(n.id).filter(|d| std::ptr::eq(*d, n)).map(|d| d.id);
+                    // It is the document's own object, or its copy in a layer of its own, whose
+                    // variables its dictionary names.
+                    let own = self.layered == Some(n.id) || self.doc.node(n.id).is_some_and(|d| std::ptr::eq(d, n));
+                    self.bound_type = own.then_some(n.id);
                 }
             }
         }
@@ -1395,6 +1528,19 @@ impl Writer<'_> {
     }
 }
 
+/// What the drawn look of `n`, a group as baking its Pathfinder effects left it, holds: `n` without
+/// the hidden members beside the pieces, which draw nothing.
+pub(super) fn pieces(n: &Node) -> Cow<'_, Node> {
+    if n.children().is_none_or(|c| c.iter().all(|m| m.visible)) {
+        return Cow::Borrowed(n);
+    }
+    let mut look = n.clone();
+    if let Some(children) = look.children_mut() {
+        children.retain(|m| m.visible);
+    }
+    Cow::Owned(look)
+}
+
 /// Type to be written with an art style ([`Writer::styled_type`]).
 struct StyledType<'t> {
     /// The type as its story holds it.
@@ -1455,27 +1601,24 @@ fn panel_reads(g: &GraphicStyle, text: &str, parsed: &mut Parsed) -> bool {
         && same_appearance(&read.appearance, &g.appearance)
 }
 
-/// Does `n`, or a shown object in it, have a stroke that paints, and with `alone` no fill that does?
-/// A hidden member takes no part in a Pathfinder effect.
-fn holds_stroked_art(n: &Node, alone: bool) -> bool {
+/// Does `n`, or a shown object in it, have a stroke that paints and no fill that does? A hidden
+/// member takes no part in a Pathfinder effect.
+fn holds_stroke_only_art(n: &Node) -> bool {
     if let NodeKind::Group { children, .. } = &n.kind {
-        return children.iter().any(|c| c.visible && holds_stroked_art(c, alone));
+        return children.iter().any(|c| c.visible && holds_stroke_only_art(c));
     }
     let paints = |fill: bool| n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(_)) == fill && vectorcraft_effects::paints(i));
-    paints(false) && !(alone && paints(true))
+    paints(false) && !paints(true)
 }
 
-/// Does a visible Pathfinder effect on group `n` take in strokes ([`holds_stroked_art`]) that an app
-/// may leave out when it draws the effect again: Divide or Outline art drawn by its strokes alone,
-/// or Trim, Merge or Crop any stroke? The edges that an Outline before one of them leaves are
-/// drawn by their strokes alone.
+/// Does a visible Divide or Outline effect on group `n` take in art drawn by its strokes alone
+/// ([`holds_stroke_only_art`]), which an app may leave out when it draws the effect again? The edges
+/// that an Outline before one of them leaves are drawn by their strokes alone. Trim, Merge and Crop
+/// remove any strokes, so they lose none.
 fn may_lose_strokes(n: &Node) -> bool {
     let cuts = |e: &Effect| matches!(e.id.as_str(), "pathfinder.divide" | "pathfinder.outline");
-    let drops = |e: &Effect| matches!(e.id.as_str(), "pathfinder.trim" | "pathfinder.merge" | "pathfinder.crop");
     let visible = || n.appearance.effects.iter().filter(|e| e.visible);
-    visible().skip_while(|e| e.id != "pathfinder.outline").skip(1).any(|e| cuts(e) || drops(e))
-        || (visible().any(cuts) && holds_stroked_art(n, true))
-        || (visible().any(drops) && holds_stroked_art(n, false))
+    visible().skip_while(|e| e.id != "pathfinder.outline").skip(1).any(cuts) || (visible().any(cuts) && holds_stroke_only_art(n))
 }
 
 /// Does the reader read object `n` written with style text `text` as it is: a path or compound
@@ -1485,10 +1628,10 @@ fn may_lose_strokes(n: &Node) -> bool {
 /// The reader takes such an image's Warp where it draws as its drawn look. A path or compound path
 /// keeps its own fill rule, which the reader takes from the object and not from the style. A group
 /// gives its Pathfinder effects no strokes that an app may leave out when it draws them again
-/// ([`may_lose_strokes`]): Trim, Merge and Crop remove strokes, and Divide and Outline can leave out
-/// the pieces of art with no fill, as the filter's `ExtractUnpainted` is on, the value the reader
-/// reads. Type takes any style without Pathfinder effects that has a fill, a stroke or an effect,
-/// with its characters where the style has them. `parsed` holds the texts already parsed.
+/// ([`may_lose_strokes`]): Divide and Outline can leave out the pieces of art with no fill, as the
+/// filter's `ExtractUnpainted` is on, the value the reader reads. Type takes any style without
+/// Pathfinder effects that has a fill, a stroke or an effect, with its characters where the style
+/// has them. `parsed` holds the texts already parsed.
 fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
     let Some(st) = parsed.get(text) else { return false };
     // The object is painted with its gradient fill, wherever in the stack it is ([`Writer::styled_outline`]).
