@@ -1777,8 +1777,8 @@ For an **object filter**, the output is the new state of the input objects:
   objects' faces, reading or outlining an anchor of the art counting as 16. Building the solids and surfaces of the 3D
   effects one output adds may take 1,000,000,000 steps together: a face counts as 32, a point of an outline as 8, and an
   inflated shape takes about a million. The solid is built from the shape after the geometry effects listed before the 3D
-  effect, which count too (each run of a live-effect plug-in as a million steps). An output past either limit is refused
-  and nothing changes. One effect alone has only the limits `effect.apply` has.
+  effect, which count too (each run of a live-effect plug-in as 25,000,000 steps). An output past either limit is
+  refused and nothing changes. One effect alone has only the limits `effect.apply` has.
 - An object without an `id` is new and needs a `path`. It goes just above the object listed before it, or, listed
   before any input object, just below the first one listed after it. New objects take a path's defaults: no fills or
   strokes, full opacity.

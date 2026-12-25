@@ -494,9 +494,9 @@ pub(crate) const ANCHOR_WORK: usize = 16;
 /// each measured to a curve.
 const SIMPLIFY_WORK: usize = 256;
 
-/// The steps one run of a live-effect plug-in counts as, however much it does: a run has limits of
-/// its own.
-const PLUGIN_WORK: usize = 1_000_000;
+/// The steps one run of a live-effect plug-in counts as, however much it does: half the instructions
+/// a run may use on a small path. A run has limits of its own, on time too.
+const PLUGIN_WORK: usize = 25_000_000;
 
 /// The steps geometry effect `id` counts as on `path` before it is applied: its anchors read, a
 /// plug-in's run, and the passes of Simplify, each of which takes away about half the anchors that
