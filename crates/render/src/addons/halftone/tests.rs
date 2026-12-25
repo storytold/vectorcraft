@@ -139,7 +139,8 @@ fn dots_made_while_measuring_without_brush_art_cover_the_brush_art() {
     vectorcraft_brush::store(&mut d, &lib);
     let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
     look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
-    look.effects.push(Effect { id: HALFTONE.into(), params: json!({"frequency": 18}), visible: true });
+    // (Clip to Art would clip the dots to the line's own outline, which has no area.)
+    look.effects.push(Effect { id: HALFTONE.into(), params: json!({"frequency": 18, "clip": false}), visible: true });
     let line = shapes::line(craft_geom::Point::new(100.0, 90.0), craft_geom::Point::new(100.0, 110.0));
     let n = Node::path(d.alloc_id(), line, look);
     let dots = crate::brush_fx::without_brush_art(|| art(&d, &n)).unwrap().visual_bounds().unwrap();

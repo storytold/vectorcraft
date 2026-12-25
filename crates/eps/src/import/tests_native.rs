@@ -4912,8 +4912,11 @@ fn paragraph_styles_follow_the_scale_of_a_masks_type() {
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
     let texts = mask_texts(&r.document);
     assert_eq!(texts.len(), 1, "{:?}", r.warnings);
+    let para = &texts[0].para;
+    assert_eq!(para.style_name.as_deref(), Some("Heading"));
+    assert_eq!((para.left_indent, para.space_before), (16.0, 6.0));
     let heading = r.document.para_styles.iter().find(|s| s.name == "Heading").expect("Heading is in the catalog");
-    assert_eq!((texts[0].para.left_indent, heading.attrs == texts[0].para.style_attrs()), (16.0, true));
+    assert_eq!(heading.attrs, set_by_heading(16.0), "the linked paragraph has no overrides");
 }
 
 /// Type stored with a frame matrix that scales it takes that scale on its paragraphs' indents and

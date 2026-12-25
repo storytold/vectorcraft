@@ -1427,6 +1427,9 @@ pub(in crate::ai_editing) struct TextDoc {
     /// ([`super::Writer::plan_thread`]), one answer for all its frames: without one, every frame is
     /// written as its outlines.
     threads_held: HashMap<NodeId, bool>,
+    /// How many times the story of each thread (by its first frame) was taken out again, as the frame
+    /// it was written for was left out ([`Self::thread_back`]).
+    threads_cut: HashMap<NodeId, u32>,
     /// A thread written since the last [`Self::take_lost`] has attributes the text document leaves
     /// out ([`loses`], in any of its frames), or a story its tab stops ([`MAX_DOC_TABS`]) or its
     /// options ([`without_options`]).
@@ -1580,6 +1583,24 @@ impl TextDoc {
         if let Some(first) = thread.first() {
             self.threads_held.insert(*first, held);
         }
+    }
+
+    /// Take the story of `thread`, written since `m` for a frame that was left out, out again
+    /// ([`Self::take_back`]): `thread` is looked at again for its next frame.
+    pub(in crate::ai_editing) fn thread_back(&mut self, thread: &[NodeId], m: TextMark) {
+        for id in thread {
+            self.threaded.remove(id);
+        }
+        if let Some(first) = thread.first() {
+            self.threads_held.remove(first);
+            *self.threads_cut.entry(*first).or_default() += 1;
+        }
+        self.take_back(m);
+    }
+
+    /// How many times the story of `thread` was taken out again ([`Self::thread_back`]).
+    pub(in crate::ai_editing) fn times_cut(&self, thread: &[NodeId]) -> u32 {
+        thread.first().and_then(|first| self.threads_cut.get(first)).copied().unwrap_or_default()
     }
 
     /// The art styles the stories written name for their runs' paints (key 5 of a paint).
