@@ -3619,7 +3619,21 @@ pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect],
         let effect = owner.iter().position(|x| std::ptr::eq(x, *e));
         let e = effect.and_then(|i| applied.get(i)).unwrap_or(e);
         let params = crate::raster::geometry_params(&applied, e, None, art.id.0);
-        let step = Step { e, params: &params, bounds, seed: art.id.0, effect, apart: false, rows: false, doc, wholes: &wholes, held: false, strict };
+        let offset_later = offsets(fx.get(i + 1..));
+        let step = Step {
+            e,
+            params: &params,
+            bounds,
+            seed: art.id.0,
+            effect,
+            apart: false,
+            rows: false,
+            doc,
+            wholes: &wholes,
+            held: false,
+            strict,
+            offset_later,
+        };
         let ran = step.run(art, max, &mut used, copy_whole, None, false, 0);
         if !ran.complete() && strict {
             crate::note_incomplete_effect();
@@ -4111,7 +4125,8 @@ fn reshape_linked_leaves(
         // Its index when it is a Transform effect that moves the art once.
         let moving = index.filter(|_| e.id == "distort.transform" && !crate::raster::holds_back(e));
         let strict = complete.is_some();
-        let step = Step { e, params: &params, bounds, seed, effect, apart, rows, doc, wholes: &wholes, held, strict };
+        let offset_later = offsets(fx.get(i + 1..));
+        let step = Step { e, params: &params, bounds, seed, effect, apart, rows, doc, wholes: &wholes, held, strict, offset_later };
         // Art with linked masks keeps its shape under an effect that a mask in it could not take
         // as the art it masks did, so no mask is left apart from its art.
         let before = masked.then(|| (art.clone(), used));
@@ -4223,6 +4238,13 @@ struct Step<'a> {
     wholes: &'a HashMap<NodeId, bool>,
     held: bool,
     strict: bool,
+    /// Whether an Offset Path effect comes after this one.
+    offset_later: bool,
+}
+
+/// Is there an Offset Path in `later`, the effects after one?
+fn offsets(later: Option<&[&Effect]>) -> bool {
+    later.unwrap_or_default().iter().any(|e| e.id == "path.offsetPath")
 }
 
 /// What [`Step::run`] did to a piece of art.
@@ -4479,6 +4501,11 @@ impl Step<'_> {
                     return;
                 }
             }
+            let (path, rule) = if self.offset_later && transform.is_some_and(|(_, copies, ..)| copies > 0) {
+                crate::offset::area_to_copy(path, rule)
+            } else {
+                (path, rule)
+            };
             let stage = self.effect.map(|effect| vectorcraft_plugins::deferred::Stage { object: seed, effect, item: None });
             let ctx = GeomContext { seed, stage, ..GeomContext::of(leaf) };
             let Some(out) = charging_members(|| apply_one(&e.id, params, &path, bounds, &ctx, room, self.strict)) else {

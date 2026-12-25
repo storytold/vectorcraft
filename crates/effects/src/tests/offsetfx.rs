@@ -84,3 +84,51 @@ fn an_open_subpath_beside_a_hole_is_still_outlined() {
         assert_ne!(out.winding(Point::new(120.0, 22.0)), 0, "{offset}: the line has its outline");
     }
 }
+
+#[test]
+fn a_closed_line_and_a_tiny_square_beside_a_hole_still_grow() {
+    for (extra, at) in [("M100 20L140 20Z", (120.0, 22.0)), ("M100 20h.01v.01h-.01z", (102.0, 22.0))] {
+        let out = effect(&format!("{NESTED}{extra}"), FillRule::EvenOdd, 3.0);
+        assert_eq!(out.winding(Point::new(50.0, 50.0)), 0, "{extra}: the hole stays empty");
+        assert_ne!(out.winding(Point::from(at)), 0, "{extra} has its band");
+    }
+}
+
+#[test]
+fn a_path_whose_outline_is_too_complex_to_offset_is_offset_as_it_is() {
+    // A star of 31 points, each joined to the 15th after it.
+    let point = |i: u32| Point::new(50.0, 50.0) + 50.0 * kurbo::Vec2::from_angle(f64::from(i * 15 % 31) * std::f64::consts::TAU / 31.0);
+    let star = PathData::single(craft_geom::SubPath::polyline(&(0..31).map(point).collect::<Vec<_>>(), true));
+    let out = offset_filled(&star, FillRule::EvenOdd, 3.0, Join::Miter, 4.0).unwrap();
+    assert!(out.bounds().unwrap().width() > star.bounds().unwrap().width() + 5.0);
+}
+
+#[test]
+fn overlapping_transform_copies_are_offset_together() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind};
+
+    let effects = [fx("distort.transform", json!({"moveH": 10, "copies": 1})), fx("path.offsetPath", json!({"offset": 2}))];
+    let square = path("M0 0h20v20h-20z");
+    let ctx = GeomContext { rule: FillRule::EvenOdd, ..GeomContext::default() };
+    let own = apply_geometry_with(&effects, &square, square.bounds().unwrap(), &ctx);
+    // The effects of a group around it.
+    let mut leaf = Node::path(
+        NodeId(2),
+        square,
+        Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 1.0),
+    );
+    let NodeKind::Path { rule, .. } = &mut leaf.kind else { panic!("a path") };
+    *rule = FillRule::EvenOdd;
+    let mut group = Node::group(NodeId(1), vec![Arc::new(leaf)]);
+    crate::reshape::reshape_leaves_within(&mut group, &effects.each_ref(), crate::geometry::Budget::EFFECTS, None);
+    let (grouped, _) = crate::reshape::leaf_geometry(&group.children().unwrap()[0]).unwrap();
+    for (what, out) in [("own effects", own), ("effects of its group", grouped)] {
+        assert!(out.subpaths.len() == 1 && close(out.subpaths[0].area().abs(), 34.0 * 24.0, 0.1), "{what}: {out:?}");
+    }
+    // Copies of a hole that don't overlap keep it.
+    let nested = path(NESTED);
+    let apart = [fx("distort.transform", json!({"moveH": 200, "copies": 1})), fx("path.offsetPath", json!({"offset": 2}))];
+    let out = apply_geometry_with(&apart, &nested, nested.bounds().unwrap(), &ctx).to_bezpath();
+    assert_eq!([50.0, 250.0].map(|x| out.winding(Point::new(x, 50.0))), [0, 0]);
+}

@@ -449,6 +449,7 @@ struct Step {
     /// The list the effect is in (the object's, or the index of the fill or stroke whose effects
     /// it is in, [`GeomContext::item`]) and its place among those the chain runs.
     at: (Option<usize>, usize),
+    rule: FillRule,
     bounds: Rect,
     limit: Budget,
     input: PathData,
@@ -462,20 +463,20 @@ impl Steps {
         self.0.is_empty()
     }
 
-    /// What the effect at `at` made of `input` with reference box `bounds` within `limit`, when it
+    /// What the effect at `at` made of `input`, filled by `rule`, with reference box `bounds` within `limit`, when it
     /// was given just that last time; else it runs `make` and keeps what it makes.
     fn made(
         &mut self,
         at: (Option<usize>, usize),
-        (input, bounds, limit): (&PathData, Rect, Budget),
+        (input, rule, bounds, limit): (&PathData, FillRule, Rect, Budget),
         make: impl FnOnce() -> Option<PathData>,
     ) -> Option<PathData> {
         let i = self.0.iter().position(|s| s.at == at);
-        if let Some(s) = i.and_then(|i| self.0.get(i)).filter(|s| s.bounds == bounds && s.limit == limit && s.input == *input) {
+        if let Some(s) = i.and_then(|i| self.0.get(i)).filter(|s| s.rule == rule && s.bounds == bounds && s.limit == limit && s.input == *input) {
             return s.made.clone();
         }
         let made = make();
-        let step = Step { at, bounds, limit, input: input.clone(), made: made.clone() };
+        let step = Step { at, rule, bounds, limit, input: input.clone(), made: made.clone() };
         match i.and_then(|i| self.0.get_mut(i)) {
             Some(s) => *s = step,
             None => self.0.push(step),
@@ -521,6 +522,9 @@ pub(crate) fn chain(
     // `effects` with the Transform effects left out so far hidden: a later one's reference point
     // counts the raster effects as they are then drawn.
     let mut ran = Cow::Borrowed(effects);
+    // The rule that Offset Path fills the path by.
+    let mut rule = ctx.rule;
+    let last_offset = fx.iter().rposition(|e| e.id == "path.offsetPath");
     for (at, e) in fx.into_iter().enumerate() {
         if !first {
             b = cur.bounds().unwrap_or(b);
@@ -532,6 +536,10 @@ pub(crate) fn chain(
         let index = effects.iter().position(|x| std::ptr::eq(x, e));
         let p = crate::raster::geometry_params(&ran, index.and_then(|i| ran.get(i)).unwrap_or(e), owner, ctx.seed);
         let limit = *limit.get_or_insert_with(|| budget.at_least(Budget::of(path)));
+        if e.id == "distort.transform" && last_offset.is_some_and(|offset| at < offset) && distort::transform_map(b, &p, ctx.seed).1 > 0 {
+            (cur, rule) = crate::offset::area_to_copy(cur, rule);
+        }
+        let ctx = GeomContext { rule: if e.id == "path.offsetPath" { rule } else { ctx.rule }, ..*ctx };
         let next = match (showing.as_mut(), vectorcraft_plugins::effect::plugin_id(&e.id)) {
             (Some((out, _)), Some(plugin)) => {
                 let ran = vectorcraft_plugins::effect::cached(plugin, &p, &cur, b, ctx.rule, ctx.paints())?;
@@ -545,7 +553,7 @@ pub(crate) fn chain(
                 }
             }
             (Some((_, steps)), None) => {
-                steps.made((ctx.item, at), (&cur, b, limit), || apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit, false))
+                steps.made((ctx.item, at), (&cur, ctx.rule, b, limit), || apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit, false))
             }
             (None, _) => apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit, false),
         };
