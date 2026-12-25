@@ -132,7 +132,7 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
 
 /// [`symbols_to_place`] for the art of `file`, by the names the symbols have in that art.
 fn placed_symbols(file: &FileArt<'_>, resized: bool) -> HashSet<String> {
-    let prefix = format!("{}{}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX, file.placed.key);
+    let prefix = file.resource_prefix();
     let symbols = symbols_to_place(&file.read.doc, &file.read.art, resized, file.changes_slices());
     symbols.into_iter().map(|name| format!("{prefix}{name}")).collect()
 }

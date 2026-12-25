@@ -165,7 +165,7 @@ impl PlacedDocument {
         let (read, scoped_brushes) = self.art_read(doc);
         let read = read?;
         let xf = self.art_xf(read.frame)?;
-        if reserve.is_some_and(|charge| !charge(read.art.count_with_masks())) {
+        if reserve.is_some_and(|charge| !charge(read.shown_art().count_with_masks())) {
             return None;
         }
         let around = n.extras().placed_around.as_deref().copied();
@@ -173,7 +173,7 @@ impl PlacedDocument {
             g.id = n.id;
             return Some(g);
         }
-        Some(self.art_node(n, &read, xf, &prefix(&self.key), scoped_brushes.then_some(self.key.as_str())))
+        Some(self.art_node(n, &read, xf, scoped_brushes.then_some(self.key.as_str())))
     }
 
     /// This object as it is in the art that `outer` shows, which a prepared document keeps under a
@@ -203,8 +203,7 @@ impl PlacedDocument {
         if !origin.is_finite() {
             return None;
         }
-        let mut art = read.expanded_art().clone();
-        rename_resources(&mut art, &prefix(&self.key), scoped_brushes.then_some(self.key.as_str()));
+        let mut art = read.named_art(&prefix(&self.key), scoped_brushes.then_some(self.key.as_str()));
         if origin != craft_geom::Vec2::ZERO {
             rebase_mounted_art(&mut art, origin);
         }
@@ -221,15 +220,14 @@ impl PlacedDocument {
         Node::group(n.id, vec![Arc::new(Node::path(art_id(), path, stroke))])
     }
 
-    /// Read `e`'s art placed as this object `n` shows it (`n`'s id), its resources renamed with
-    /// `prefix`. Its unlinked opacity masks move with it, and the strokes in the art of its symbols
-    /// scale with it: the canvas draws the file's art, symbols and masks together, under the placement.
-    /// Under a placement that scales, its symbols are shown without their 9-slice guides
-    /// ([`FileArt::show_unsliced`]).
-    fn art_node(&self, n: &Node, e: &ReadDocument, m: Affine, prefix: &str, brush_owner: Option<&str>) -> Node {
-        let mut g = e.expanded_art().clone();
-        rename_resources(&mut g, prefix, brush_owner);
-        show_unsliced(&mut g, &e.doc, m, prefix);
+    /// Read `e`'s art placed as this object `n` shows it (`n`'s id), its resources named as
+    /// [`Document::with_placed_art`] adds them. Its unlinked opacity masks move with it, and the
+    /// strokes in the art of its symbols scale with it: the canvas draws the file's art, symbols and
+    /// masks together, under the placement. Under a placement that scales, its symbols are shown
+    /// without their 9-slice guides ([`FileArt::show_unsliced`]).
+    fn art_node(&self, n: &Node, e: &ReadDocument, m: Affine, brush_owner: Option<&str>) -> Node {
+        let mut g = e.named_art(&prefix(&self.key), brush_owner);
+        show_unsliced(&mut g, &e.doc, m, &e.mounted_prefix(&self.key));
         crate::pattern::place_art(&mut g, m, crate::Scaling { strokes: true, symbol_art_strokes: true, ..Default::default() });
         each_mut(&mut g, &mut |c| crate::pattern::transform_pattern_paints(c, m));
         g.id = n.id;
@@ -265,9 +263,7 @@ impl FileArt<'_> {
     /// The art in the file's coordinates, its resources named as [`Document::with_placed_art`]
     /// adds them.
     pub fn art(&self) -> Node {
-        let mut art = self.read.expanded_art().clone();
-        rename_resources(&mut art, &prefix(&self.placed.key), self.scoped_brushes.then_some(self.placed.key.as_str()));
-        art
+        self.read.named_art(&prefix(&self.placed.key), self.scoped_brushes.then_some(self.placed.key.as_str()))
     }
 
     /// Whether the 9-slice guides of the symbols in the art cut their instances differently once
@@ -281,7 +277,12 @@ impl FileArt<'_> {
     /// of the placement too. An instance at its natural size in the file draws as its file does; one
     /// resized there scales as a whole.
     pub fn show_unsliced(&self, art: &mut Node) {
-        show_unsliced(art, &self.read.doc, self.xf, &prefix(&self.placed.key));
+        show_unsliced(art, &self.read.doc, self.xf, &self.resource_prefix());
+    }
+
+    /// What the names of the file's resources start with in [`Self::art`].
+    pub fn resource_prefix(&self) -> String {
+        self.read.mounted_prefix(&self.placed.key)
     }
 
     /// `doc` with the resources of [`Self::art`], from the file as read already: `doc` itself when
@@ -786,6 +787,9 @@ pub struct ReadDocument {
     /// `art` with the swatch links it takes in the document that shows it, where they differ
     /// ([`PlacedSwatchLinks`]). `art` is drawn with the swatches of `doc`.
     linked: Option<Arc<Node>>,
+    /// The art the document that mounted this read shows instead of `art`, under the names its
+    /// resources have there ([`Document::set_placed_art`]), and the placement key in those names.
+    replaced: Option<(Arc<Node>, Arc<str>)>,
     named: NamedResources,
 }
 
@@ -833,6 +837,38 @@ impl ReadDocument {
     /// The art to put in the document that shows the file, in place of the placed document.
     fn expanded_art(&self) -> &Node {
         self.linked.as_ref().unwrap_or(&self.art)
+    }
+
+    /// A copy of the art, its resources renamed with `prefix` and its brushed strokes naming
+    /// `brush_owner`. Art that [`Document::set_placed_art`] gave has these names already.
+    fn named_art(&self, prefix: &str, brush_owner: Option<&str>) -> Node {
+        if let Some(art) = self.replaced_art() {
+            return art.as_ref().clone();
+        }
+        let mut art = self.expanded_art().clone();
+        rename_resources(&mut art, prefix, brush_owner);
+        art
+    }
+
+    /// The art that [`Document::set_placed_art`] gave in place of the file's: its images, symbols and
+    /// patterns are those of the document that mounted this read, not of [`Self::doc`].
+    pub fn replaced_art(&self) -> Option<&Arc<Node>> {
+        self.replaced.as_ref().map(|(art, _)| art)
+    }
+
+    /// The read without the mounting document's replacement art.
+    fn without_replacement(read: &Arc<Self>) -> Arc<Self> {
+        if read.replaced.is_some() { Arc::new(Self { replaced: None, ..(**read).clone() }) } else { read.clone() }
+    }
+
+    /// The art a document that mounted this read shows: [`Self::replaced_art`], else the file's.
+    pub fn shown_art(&self) -> &Arc<Node> {
+        self.replaced_art().unwrap_or(&self.art)
+    }
+
+    /// What the names in [`Self::named_art`] start with where this read is mounted under `key`.
+    fn mounted_prefix(&self, key: &str) -> String {
+        prefix(self.replaced.as_ref().map_or(key, |(_, key)| key))
     }
 }
 
@@ -886,6 +922,7 @@ impl Document {
             art: Arc::new(art),
             doc: Arc::new(doc),
             linked: None,
+            replaced: None,
             named: Default::default(),
         };
         Arc::make_mut(&mut self.prepared_placed).insert(p.key.clone(), Arc::new(read));
@@ -1250,6 +1287,7 @@ pub fn read(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument
         art: Arc::new(art),
         doc: Arc::new(doc),
         linked: None,
+        replaced: None,
         named: Default::default(),
     });
     let mut cache = cache();
@@ -1293,6 +1331,7 @@ fn read_preview(key: &str, frame: Rect, bytes: &Arc<Vec<u8>>) -> Option<Arc<Read
         art: Arc::new(art),
         doc: Arc::new(doc),
         linked: None,
+        replaced: None,
         named: Default::default(),
     });
     let mut cache = cache();
@@ -1403,6 +1442,7 @@ pub fn prime(p: &PlacedDocument, bytes: Arc<Vec<u8>>, (doc, art, frame): (Docume
         art: Arc::new(art),
         doc: Arc::new(doc),
         linked: None,
+        replaced: None,
         named: Default::default(),
     }));
 }
@@ -1665,7 +1705,12 @@ impl Document {
         if !editable {
             PREPARED.with_borrow_mut(|reads| {
                 if let Some(reads) = reads {
-                    reads.collected = Some(d.placed_reads.files.clone());
+                    let files = &d.placed_reads.files;
+                    reads.collected = Some(if files.values().flatten().any(|read| read.replaced.is_some()) {
+                        Arc::new(files.iter().map(|(key, read)| (key.clone(), read.as_ref().map(ReadDocument::without_replacement))).collect())
+                    } else {
+                        files.clone()
+                    });
                 }
             });
         }
@@ -1734,10 +1779,16 @@ impl Document {
         let mut incomplete = false;
         while let Some((p, original, depth)) = queue.pop() {
             let Some(blob) = self.images.get(&p.key).cloned() else { continue };
+            // Mounted already, and its art and resources changed since.
+            if original.is_none() && self.mounted_placement(&p).is_some_and(|read| read.replaced.is_some()) {
+                continue;
+            }
             let namespace = prefix(&p.key);
             let original_namespace = original.as_deref().map(prefix);
             let (read, limited) = if let Some(original) = &original {
-                let read = source.and_then(|source| source.placed_reads.files.get(original)).cloned().flatten();
+                let read = source.and_then(|source| source.placed_reads.files.get(original)).and_then(Option::as_ref);
+                // Replaced art has the names of the original key.
+                let read = read.map(ReadDocument::without_replacement);
                 let limited = source
                     .zip(original_namespace.as_ref())
                     .is_some_and(|(source, prefix)| source.placed_preview_read_limit.contains(&format!("{prefix}preview")));
@@ -1825,7 +1876,60 @@ impl Document {
     /// The art of the file this prepared document read under `key`, and what the names that art
     /// uses start with in this document.
     pub(crate) fn mounted_art(&self, key: &str) -> Option<(&Arc<Node>, String)> {
-        Some((&self.placed_reads.files.get(key)?.as_ref()?.art, prefix(key)))
+        let read = self.placed_reads.files.get(key)?.as_ref()?;
+        Some(read.replaced_art().map_or_else(|| (&read.art, prefix(key)), |art| (art, String::new())))
+    }
+
+    /// The art of each file this prepared document read, by placement key, nested files included. Its
+    /// images, symbols and patterns are this document's, under the names they were mounted with.
+    pub fn placed_art(&self) -> Vec<(String, Arc<Node>)> {
+        self.placed_art_where(|_| true)
+    }
+
+    fn placed_art_where(&self, mut include: impl FnMut(&str) -> bool) -> Vec<(String, Arc<Node>)> {
+        let scoped = self.placed_reads.brush_dependencies.is_some();
+        let reads = self.placed_reads.files.iter().filter(|(key, _)| include(key)).filter_map(|(key, read)| Some((key, read.as_ref()?)));
+        reads.map(|(key, read)| (key.clone(), Arc::new(read.named_art(&prefix(key), scoped.then_some(key.as_str()))))).collect()
+    }
+
+    /// [`Self::placed_art`] of the files that the layers show, in the art of symbols, patterns and
+    /// other files too.
+    pub fn used_placed_art(&self) -> Vec<(String, Arc<Node>)> {
+        if self.placed_reads.files.is_empty() {
+            return vec![];
+        }
+        let used = self.used_placements(|_| false);
+        self.placed_art_where(|key| used.contains(key))
+    }
+
+    /// Show `art`, a changed copy of the art that [`Self::placed_art`] gives for `key`, wherever this
+    /// document shows that file, also once the document is prepared again. Mounts of the file elsewhere
+    /// keep their art, and so do the private names that [`Self::mount_placed_aliases`] mounts from this
+    /// document.
+    pub fn set_placed_art(&mut self, key: &str, art: Arc<Node>) {
+        self.copy_placed_art(key, key, art);
+    }
+
+    /// Show `art`, as [`Self::set_placed_art`] does, where this document places the file of `key` under
+    /// the key `copy`, which nothing else has.
+    pub fn copy_placed_art(&mut self, key: &str, copy: &str, art: Arc<Node>) {
+        let Some(Some(read)) = self.placed_reads.files.get(key) else { return };
+        let names = read.replaced.as_ref().map_or_else(|| Arc::from(key), |(_, names)| names.clone());
+        let read = Arc::new(ReadDocument { replaced: Some((art, names)), ..(**read).clone() });
+        Arc::make_mut(&mut self.placed_reads.files).insert(copy.to_owned(), Some(read));
+        if copy != key
+            && let Some(blob) = self.images.get(key).cloned()
+        {
+            self.images.insert(copy.to_owned(), blob);
+        }
+    }
+
+    /// Apply `f` to the art of files that the layers show ([`Self::used_placed_art`]) and store the result.
+    pub fn change_placed_art(&mut self, mut f: impl FnMut(&Self, &mut Arc<Node>)) {
+        for (key, mut art) in self.used_placed_art() {
+            f(self, &mut art);
+            self.set_placed_art(&key, art);
+        }
     }
 
     /// Whether placement preparation visited this key, even if the file could not be read.
@@ -2110,6 +2214,60 @@ mod tests {
             host.insert(Some(host.layers[0].id), 0, Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(p)))).unwrap();
             assert_eq!(host.with_placed_art().has_overprint(), own || symbol, "{key}");
         }
+    }
+
+    /// Art that replaces a file's in a prepared document shows there only: a clone made before and a
+    /// private mount of the file keep the file's art, the mount under names of its own.
+    #[test]
+    fn replaced_placed_art_shows_in_its_document_only() {
+        let instance = |xf| Arc::new(Node::new(NodeId(51), NodeKind::SymbolInstance { symbol: "Badge".into(), xf }));
+        let p = placed("replaced-art");
+        let mut file = Document::new(40.0, 20.0);
+        let badge = Arc::new(Node::path(NodeId(9), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default()));
+        file.symbols.push(Symbol { name: "Badge".into(), art: badge, dynamic: false });
+        let frame = file.artboards[0].rect;
+        let blob = ImageBlob::new("application/json", p.key.as_bytes().to_vec());
+        prime(&p, blob.bytes.clone(), (file, Node::group(NodeId(0), vec![instance(Affine::IDENTITY)]), frame));
+        let mut host = Document::new(200.0, 200.0);
+        host.images.insert(p.key.clone(), blob);
+        let node = Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(p.clone())));
+        host.insert(Some(host.layers[0].id), 0, node.clone()).unwrap();
+        // A symbol that nothing shows places another file.
+        let unused = placed("unused-art");
+        let blob = ImageBlob::new("application/json", unused.key.as_bytes().to_vec());
+        prime(&unused, blob.bytes.clone(), (Document::new(40.0, 20.0), Node::group(NodeId(0), vec![]), frame));
+        host.images.insert(unused.key.clone(), blob);
+        let art = Arc::new(Node::new(NodeId(8), NodeKind::PlacedDocument(Box::new(unused))));
+        host.symbols.push(Symbol { name: "Unused".into(), art, dynamic: false });
+
+        let before = host.with_placed_art().into_owned();
+        let keys = |art: Vec<(String, Arc<Node>)>| art.into_iter().map(|(key, _)| key).collect::<Vec<_>>();
+        assert_eq!(keys(before.placed_art()), ["replaced-art", "unused-art"]);
+        assert_eq!(keys(before.used_placed_art()), ["replaced-art"]);
+        let mut d = before.clone();
+        d.change_placed_art(|_, art| Arc::make_mut(art).opacity = 0.5);
+        let shown = |d: &Document, p: &PlacedDocument| {
+            let (art, ..) = p.mounted_art(d).unwrap();
+            let NodeKind::SymbolInstance { symbol, .. } = &art.children().unwrap()[0].kind else { panic!("the instance") };
+            (art.opacity, symbol.clone())
+        };
+        let own = "placed:replaced-art/Badge".to_string();
+        assert_eq!(shown(&d, &p), (0.5, own.clone()));
+        assert_eq!(p.art_in(&node, Some(&d))[0].opacity, 0.5, "live expansion shows it too");
+        assert_eq!(shown(&before, &p), (1.0, own.clone()));
+        assert_eq!(shown(&d.with_placed_art(), &p), (0.5, own.clone()), "preparing the document again keeps it");
+
+        let copy = PlacedDocument { key: "copy".into(), ..p.clone() };
+        let mut faded = d.placed_art().remove(0).1;
+        Arc::make_mut(&mut faded).opacity = 0.25;
+        d.copy_placed_art(&p.key, &copy.key, faded);
+        assert_eq!(shown(&d, &copy), (0.25, own.clone()), "the copy uses the resources of the original");
+        assert_eq!(shown(&d, &p), (0.5, own));
+
+        let private = PlacedDocument { key: "private".into(), ..p.clone() };
+        let source = d.clone();
+        d.mount_placed_aliases(&source, [(p.key.clone(), private.clone())]);
+        assert_eq!(shown(&d, &private), (1.0, "placed:private/Badge".to_string()));
     }
 
     /// Whatever the bytes: a 40×20 artboard showing a symbol instance and, when the bytes say
@@ -2693,6 +2851,7 @@ mod tests {
             art: art.clone(),
             doc: Arc::new(source),
             linked: None,
+            replaced: None,
             named: Default::default(),
         });
         let mut doc = Document::new(100.0, 100.0);
@@ -2772,6 +2931,7 @@ mod tests {
                 art: Arc::new(Node::group(NodeId(0), vec![Arc::new(art)])),
                 doc: Arc::new(source),
                 linked: None,
+                replaced: None,
                 named: Default::default(),
             });
             let mut doc = Document::new(100.0, 100.0);
@@ -2960,6 +3120,7 @@ mod tests {
             art: Arc::new(Node::group(NodeId(0), vec![])),
             doc: Arc::new(file),
             linked: None,
+            replaced: None,
             named: Default::default(),
         };
         let mut d = Document::new(200.0, 200.0);

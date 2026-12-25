@@ -398,13 +398,24 @@ impl Document {
     /// documents counts once it is read ([`Document::with_placed_art`]); that of brushes and
     /// opacity masks isn't looked at.
     pub fn has_overprint(&self) -> bool {
+        let mut found = false;
+        self.used_placements(|art| {
+            found = overprints_anywhere(art, true, true) || art.has_overprint();
+            found
+        });
+        found
+    }
+
+    /// Calls `stop` with the art of the layers, of the symbols and patterns it uses and of the files
+    /// placed in it, each once, until it returns true. Gives the keys of the placed files found.
+    pub(crate) fn used_placements(&self, mut stop: impl FnMut(&Arc<Node>) -> bool) -> BTreeSet<String> {
         // Art, with what comes before the names it uses in this document: the art of a placed
-        // document has the names its own file gives them.
+        // document has the names its own file gives them, unless this document replaced it.
         let mut waiting: Vec<(&Arc<Node>, String)> = self.layers.iter().map(|l| (l, String::new())).collect();
         let (mut used, mut read) = (BTreeSet::new(), BTreeSet::new());
         while let Some((art, prefix)) = waiting.pop() {
-            if overprints_anywhere(art, true, true) || art.has_overprint() {
-                return true;
+            if stop(art) {
+                break;
             }
             art.walk(&mut |n| {
                 if let NodeKind::PlacedDocument(p) = &n.kind {
@@ -429,7 +440,7 @@ impl Document {
                 }
             });
         }
-        false
+        read
     }
 
     /// Files from before per-fill/stroke overprint listed the objects marked Overprint Black

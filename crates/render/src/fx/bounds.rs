@@ -2147,7 +2147,15 @@ fn placed_fallback_bounds(
         return fallback();
     }
     let prepared = vectorcraft_doc::PlacedDocument { key: format!("{}{}", work.placed_prefix.borrow(), p.key), ..p.clone() };
-    let Some(read) = vectorcraft_doc::placed_document::read_cached(&prepared) else { return fallback() };
+    let mounted = symbols.document().mounted_placement(&prepared);
+    let Some(read) = mounted
+        .filter(|read| read.replaced_art().is_some())
+        .cloned()
+        .or_else(|| vectorcraft_doc::placed_document::read_cached(&prepared))
+        .or_else(|| mounted.cloned())
+    else {
+        return fallback();
+    };
     let Some(map) = p.art_xf(read.frame) else { return fallback() };
     let letters = work.letters.get();
     let key = PlacedExtentKey { source: Arc::as_ptr(&read) as usize, placement: prepared.key.clone(), depth, after_reshape, brush, letters };
@@ -2156,10 +2164,18 @@ fn placed_fallback_bounds(
         work.depth.set(depth + 1);
         let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&read.doc.composite_fonts);
         // Native art keeps its own symbols and fonts. Only nested file lookups use the
-        // resource prefix under which export preparation read those files.
-        let prefix = format!("{}{}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX, prepared.key);
+        // resource prefix under which export preparation read those files. Art that a prepared
+        // document replaced names the resources and nested files of that document.
+        let replaced = read.replaced_art();
+        let prefix = match replaced {
+            Some(_) => String::new(),
+            None => format!("{}{}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX, prepared.key),
+        };
         let previous = work.placed_prefix.replace(prefix);
-        let b = cull_bounds_in(&read.doc.symbol_boxes(), &read.art, after_reshape, brush, false, work);
+        let b = match replaced {
+            Some(art) => cull_bounds_in(symbols, art, after_reshape, brush, false, work),
+            None => cull_bounds_in(&read.doc.symbol_boxes(), &read.art, after_reshape, brush, false, work),
+        };
         work.placed_prefix.replace(previous);
         work.depth.set(depth);
         work.placed.borrow_mut().insert(key, PlacedExtent { source: read.clone(), bounds: b });
