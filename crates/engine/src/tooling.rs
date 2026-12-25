@@ -2792,6 +2792,12 @@ impl Session {
         self.tool_drag.zip(self.open_interaction()).is_some_and(|(drag, open)| drag != open)
     }
 
+    /// Whether a command ended the interaction of the drag of the press under way, and none is open
+    /// now: the rest of the drag has nothing to preview in.
+    fn press_drag_ended(&self) -> bool {
+        self.press_drag.is_some() && self.tool_drag.is_some() && self.open_interaction().is_none()
+    }
+
     /// The [`crate::Interaction::id`] of the open interaction, also while a command from outside it runs.
     fn open_interaction(&self) -> Option<u64> {
         self.shown_or_held_interaction().map(|it| it.id)
@@ -2870,13 +2876,15 @@ impl Session {
     /// Whether `a` is not applied, because the open interaction is not the tool's own: a preview, a
     /// commit or a cancel of a gesture whose interaction has ended ([`Self::tool_drag_ended`]), an
     /// action of a drag the same gesture then starts over, or a cancel of a gesture that began no
-    /// interaction (a marquee). A commit or a cancel also ends the gesture's drag.
+    /// interaction (a marquee). A preview is not applied either when the drag's interaction has ended
+    /// and none is open ([`Self::press_drag_ended`]). A commit or a cancel also ends the gesture's drag.
     fn skips_for_ended_drag(&mut self, a: &Action) -> bool {
         let closes = matches!(a, Action::Commit | Action::CommitMeshClick { .. } | Action::Cancel);
         let ended = self.tool_drag_ended() || (self.ended_gesture && self.open_interaction().is_some());
         let skips = match a {
             Action::Begin(_) => self.ended_gesture && self.open_interaction().is_some(),
-            Action::Preview(..) | Action::Commit => ended,
+            Action::Preview(..) => ended || self.press_drag_ended(),
+            Action::Commit => ended,
             Action::CommitMeshClick { .. } => self.tool_drag.is_none() || self.tool_drag != self.open_interaction(),
             Action::Cancel => ended || (self.tool_drag.is_none() && self.open_interaction().is_some() && !self.interaction_joined_by_tool()),
             _ => false,

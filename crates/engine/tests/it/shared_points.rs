@@ -4,7 +4,7 @@
 use craft_geom::{Anchor, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
-use vectorcraft_engine::{Session, ViewInfo};
+use vectorcraft_engine::{Session, UiRequest, ViewInfo};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 fn view() -> ViewInfo {
@@ -384,7 +384,7 @@ fn below_reversed(id: NodeId) -> Session {
 }
 
 /// A command during the drag that numbers a joined shape's anchors anew ends the drag: no other
-/// corner of that shape moves.
+/// corner of that shape moves, the rest of the drag shows no message, and the next drag works again.
 #[test]
 fn reversing_a_joined_shape_during_the_drag_ends_it() {
     let (mut s, ids) = map();
@@ -392,9 +392,14 @@ fn reversing_a_joined_shape_during_the_drag_ends_it() {
     pointer(&mut s, PointerKind::Down, (200.0, 150.0), Mods::default());
     pointer(&mut s, PointerKind::Drag, (220.0, 150.0), Mods::default());
     run(&mut s, "path.reverse", json!({"ids": [ids[2]]}));
-    pointer(&mut s, PointerKind::Drag, (230.0, 150.0), Mods::default());
-    pointer(&mut s, PointerKind::Up, (230.0, 150.0), Mods::default());
+    for (kind, x) in [(PointerKind::Drag, 230.0), (PointerKind::Drag, 235.0), (PointerKind::Up, 235.0)] {
+        let shown = s.pointer(&PointerEvent::new(kind, x, 150.0), view()).unwrap();
+        assert!(!shown.iter().any(|r| matches!(r, UiRequest::Status(_))), "{kind:?} at {x}: {shown:?}");
+    }
     assert_eq!(stayed(&s, &below_reversed(ids[2]), &ids), [vec![0, 1, 2, 3], vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]]);
+    drag(&mut s, (200.0, 150.0), (230.0, 150.0));
+    let kept: Vec<usize> = stayed(&s, &below_reversed(ids[2]), &ids).iter().map(Vec::len).collect();
+    assert_eq!(kept, [2, 2, 4], "the edge moves in both squares, and the corner at its end in the shape below");
 }
 
 /// The same while Alt is down and the drag shows a copy, which leaves the joined shapes out: letting
@@ -629,6 +634,25 @@ fn insert_anchor_splits_the_segments_listed_with_it() {
     near(anchor(&s, ids[1], 1).p, (215.625, 100.0));
     near(anchor(&s, ids[1], 5).p, (200.0, 115.625));
     assert_eq!(undo_len(&s), undo + 1, "one undo step");
+}
+
+/// On a selected path without `selectAnchor`, each path keeps its own selection: a new anchor is selected only where
+/// the segment it splits was, and a listed path that was not selected stays so.
+#[test]
+fn insert_anchor_on_a_selected_path_keeps_the_selection_of_every_path() {
+    let (mut s, ids) = map();
+    run(&mut s, "select.segments", json!({"id": ids[0], "segments": [[0, 1]]}));
+    let with = json!([{"id": ids[1], "segment": 3, "reversed": true}]);
+    let p = json!({"id": ids[0], "segment": 1, "with": with});
+    run(&mut s, "path.insertAnchor", p.clone());
+    assert_eq!(picked(&s, &ids[..2]), [vec![(0, 1), (0, 2), (0, 3)], vec![]]);
+    assert_eq!(s.doc().unwrap().selection.objects, [ids[0]]);
+
+    let (mut s, ids) = map();
+    run(&mut s, "select.segments", json!({"id": ids[0], "segments": [[0, 3]]}));
+    run(&mut s, "select.segments", json!({"id": ids[1], "segments": [[0, 3]], "mode": "add"}));
+    run(&mut s, "path.insertAnchor", p);
+    assert_eq!(picked(&s, &ids[..2]), [vec![(0, 0), (0, 4)], vec![(0, 0), (0, 3), (0, 4)]]);
 }
 
 /// Shift+Alt-click straightens a shared curve in both shapes, in one undo step.
