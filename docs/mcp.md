@@ -2598,7 +2598,10 @@ global or spot swatch follow its colour and name, as one undo step, in the art, 
 designs, pattern tiles, graphic styles and the art of brushes). A replacement colour, gradient or pattern given as
 `paint` (`{color}`, `{gradient}`, `{swatch}` or `{pattern: name}`) is stored as `swatch.new` stores it;
 `swatch.delete {names, unlink?}` deletes
-swatches and colour groups in one undo step (art using a deleted global swatch keeps its colour, unlinked).
+swatches and colour groups in one undo step (art using a deleted global swatch keeps its colour, unlinked). When an
+opened file has several swatches of one name, art is linked to the first: it stays linked when a color group that is
+deleted, edited (`swatch.editGroup`) or recolored (`recolor.apply`) holds only a later one, unless a row of
+`recolor.apply` changes the art's own color or links the art to another swatch.
 `swatch.new {color?, mode?, spot?, global?, group?, paint?}` saves a colour (into a colour group with `group`), gradient
 or pattern (a gradient swatch keeps the gradient's aspect, with or without `start` and `end`, and holds no link to
 the swatch its gradient came from, and a pattern swatch holds the pattern untransformed). It takes the paint from its
@@ -6098,7 +6101,7 @@ through `$`:
   `getByName(name)`; all but `brushes` have `removeAll()`. `swatches.add()` and `spots.add()` run `swatch.new`,
   `swatchGroups.add()` runs `swatch.newGroup`, `symbols.add(sourceArt, registrationPoint?)` runs `symbol.new` with
   `keepArt: true` (the default point is `SymbolRegistrationPoint.SYMBOLCENTERPOINT`), and `symbolItems.add(symbol)`
-  runs `symbol.place`. `swatches.getSelected()` throws that it is not available yet. A `Swatch` (https://ai-scripting.docsforadobe.dev/jsobjref/Swatch/)
+  runs `symbol.place`. `swatches.getSelected()` gives an array of the `Swatch` objects selected in the Swatches panel. A `Swatch` (https://ai-scripting.docsforadobe.dev/jsobjref/Swatch/)
   has `name` and `color` (`swatch.edit`) and `remove()` (`swatch.delete`); the `color` of a spot swatch or of Registration reads as a
   `SpotColor` with its `spot` and a `tint` of 100, and a tint of a spot as that `spot` at its `tint`. A `Spot` (https://ai-scripting.docsforadobe.dev/jsobjref/Spot/) has
   `name`, `color`, `colorType`, `spotKind`, `getInternalColor()` and `remove()`. A `SwatchGroup`
@@ -6117,7 +6120,14 @@ through `$`:
   VectorCraft's own rules: `swatches` lists None, Registration, the other ungrouped swatches and then each color
   group's, and `swatchGroups` lists the color groups. `swatches.add()` saves the current fill (a color, gradient or
   pattern) or black when the fill is None, and `spots.add()` the current fill, converted to the document's color
-  space unless it is Lab, or black when it is not a solid color. None and Registration cannot change or be removed,
+  space unless it is Lab, or black when it is not a solid color. `swatches.getSelected()` reads the panel's selection as
+  it was when the script started, the swatches of a selected color group included, in the order `swatches` lists them.
+  A selected swatch the script renames is still listed, and one it deletes is not, also after `app.undo()` brings it
+  back. The swatch the panel only lights for the current paint is not selected. The array is empty when nothing is
+  selected, for a document that was not the active one when the script started, and in a run without a window. A
+  `Swatch` object finds its swatch by name. When several swatches of an opened file have one name, selecting any of
+  them, or a color group that holds one, gives the first of that name in the order of `swatches`.
+  None and Registration cannot change or be removed,
   and `removeAll()` keeps them; the Default Graphic Style cannot be renamed or removed, and
   `graphicStyles.removeAll()` keeps it. `symbolItems.removeAll()` deletes every instance in one step and keeps the
   symbols; when an instance is hidden or locked, or in a hidden or locked layer or group, it throws `cannot delete

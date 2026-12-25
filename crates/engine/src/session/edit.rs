@@ -590,20 +590,28 @@ impl Session {
             }
             it.delivered_swatch_edits.extend_from_slice(&edits);
         }
+        if let Some(st) = self.document_mut(document) {
+            edits.iter().for_each(|edit| st.follow_swatch_edit(edit));
+        }
         let history = !matches!(delivery, Delivery::Commit);
         for edit in edits {
             self.swatch_renames.push(crate::swatch_state::SwatchChange { document, edit, history });
         }
     }
 
-    /// A group rewrite can remove and recreate a name inside one edit. Its actual removals
-    /// identify replacements that the boundary name sets cannot distinguish.
-    pub(crate) fn record_swatch_replacements(&mut self, removed: &[String]) -> Result<()> {
+    /// A group rewrite can remove and recreate a name inside one edit, and a deletion or a merge can
+    /// leave the name to another swatch that has it too. The actual removals identify replacements
+    /// that the boundary name sets cannot distinguish.
+    pub(crate) fn record_swatch_replacements<'a>(&mut self, removed: impl IntoIterator<Item = &'a String>) -> Result<()> {
+        let mut removed = removed.into_iter().peekable();
+        if removed.peek().is_none() {
+            return Ok(());
+        }
         let st = self.doc_mut()?;
         let uid = st.uid;
+        let left: std::collections::HashSet<&str> = st.doc.swatches_iter().map(|w| w.name.as_str()).collect();
         let edits: Vec<_> = removed
-            .iter()
-            .filter(|name| st.doc.swatch(name).is_some())
+            .filter(|name| left.contains(name.as_str()))
             .flat_map(|name| {
                 [crate::swatch_state::SwatchEdit::presence(name.clone(), false), crate::swatch_state::SwatchEdit::presence(name.clone(), true)]
             })

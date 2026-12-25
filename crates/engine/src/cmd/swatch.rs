@@ -1,6 +1,6 @@
 //! The Swatches panel: new, delete and duplicate swatches, colour groups and sorting.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientMethod, GradientStop, Paint, Swatch, SwatchGroup, tint_percent};
@@ -30,7 +30,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Swatch",
             ["Window", "Swatches"],
             None,
-            "{name? | names?: [swatch or colour group names] (a group goes with its swatches), unlink?: true (art using a deleted global swatch keeps its colour, unlinked; false keeps the stale link)} delete in one undo step → {deleted, unlinked: paints unlinked}",
+            "{name? | names?: [swatch or colour group names] (a group goes with its swatches), unlink?: true (art using a deleted global swatch keeps its colour, unlinked, and stays linked while the first swatch of the name stays; false keeps the stale link)} delete in one undo step → {deleted, unlinked: paints unlinked}",
             has_doc,
             swatch_delete
         ),
@@ -383,16 +383,25 @@ fn swatch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let by_name = swatches_by_name(d);
     // Global swatches going away (named ones and those in named groups): their links are dropped.
     let mut global: HashSet<String> = HashSet::new();
+    // The names whose first swatch, the one the name finds, goes away.
+    let mut removed: BTreeSet<String> = BTreeSet::new();
     for n in &names {
-        let swatches: Vec<&Swatch> = match d.swatch_groups.iter().find(|g| g.name == *n) {
-            Some(g) => g.swatches.iter().collect(),
-            None => vec![by_name.get(n.as_str()).copied().ok_or_else(|| bad(C, format!("no swatch or colour group `{n}`")))?],
+        // Every group of the name goes away, and the swatch of the name too.
+        let mut groups = d.swatch_groups.iter().filter(|g| g.name == *n).peekable();
+        let swatch = by_name.get(n.as_str()).copied();
+        let swatches: Vec<&Swatch> = if groups.peek().is_some() {
+            groups.flat_map(|g| g.swatches.iter()).chain(swatch.filter(|w| !w.is_reserved())).collect()
+        } else {
+            vec![swatch.ok_or_else(|| bad(C, format!("no swatch or colour group `{n}`")))?]
         };
         if swatches.iter().any(|w| w.is_reserved()) {
             return Err(bad(C, format!("`{n}` can't be deleted")));
         }
         global.extend(swatches.iter().filter(|w| w.global).map(|w| w.name.clone()));
+        removed.extend(swatches.iter().filter(|w| by_name.get(w.name.as_str()).is_some_and(|f| std::ptr::eq(*f, **w))).map(|w| w.name.clone()));
     }
+    // A link finds a name's first swatch, so it stays when that swatch does.
+    global.retain(|n| removed.contains(n));
     if !bool_or(p, "unlink", true) {
         global.clear();
     }
@@ -405,6 +414,7 @@ fn swatch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(C, e))?;
         Ok(unlinked)
     })?;
+    s.record_swatch_replacements(removed.iter())?;
     unlink_default_paints(s, &global)?;
     Ok(json!({"deleted": names, "unlinked": unlinked}))
 }
@@ -1565,6 +1575,7 @@ fn swatch_merge(s: &mut Session, p: &Value) -> Result<Value> {
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(C, e))?;
         Ok(relinked)
     })?;
+    s.record_swatch_replacements(merged)?;
     map_default_paints_by(s, &mut |p| {
         let unplated = drop_stop_plates(p, &merged_names);
         p.map_links(&mut relink) | unplated
@@ -1706,6 +1717,14 @@ impl GroupEdit {
     }
 }
 
+/// Whether each swatch of the color group at `gi` is the document's first of its name, the one a
+/// link or a lookup finds. Several swatches can have one name in an opened file.
+pub(super) fn firsts_of_names(d: &Document, gi: usize) -> Vec<bool> {
+    let mut earlier: HashSet<&str> =
+        d.swatches.iter().chain(d.swatch_groups.iter().take(gi).flat_map(|g| g.swatches.iter())).map(|w| w.name.as_str()).collect();
+    d.swatch_groups.get(gi).into_iter().flat_map(|g| g.swatches.iter()).map(|w| earlier.insert(w.name.as_str())).collect()
+}
+
 /// Rewrite colour group `group` with `colors`: its swatches take them in order (keeping their
 /// names, kinds and global or spot flags), a `None` removes the swatch at its place, extra colors
 /// are added as new swatches and swatches past the end are removed. With `colors_only`, a swatch
@@ -1747,16 +1766,20 @@ pub(super) fn rewrite_group(
     {
         return Err(bad(cmd, format!("`{}` can't be edited or removed", w.name)));
     }
+    // Art linked to a name whose first swatch is elsewhere does not follow a later one here.
+    let firsts = firsts_of_names(d, gi);
     let colorized_ok = super::paint::check_colorized(d).is_ok();
     let mut relinks = vec![];
     let old = std::mem::take(&mut d.swatch_groups[gi].swatches);
-    // The swatches that stay, each with its new color (none for one kept as it is).
-    let mut kept: Vec<(Swatch, Option<Color>)> = vec![];
+    // The swatches that stay, each with its new color (none for one kept as it is) and whether it is
+    // the first of its name.
+    let mut kept: Vec<(Swatch, Option<Color>, bool)> = vec![];
     let mut removed = vec![];
-    for (w, place) in old.into_iter().zip(places) {
+    for ((w, place), first) in old.into_iter().zip(places).zip(firsts) {
         match (place, new_color(place)) {
-            (None, _) => kept.push((w, None)),
-            (_, Some(c)) => kept.push((w, Some(c))),
+            (None, _) => kept.push((w, None, first)),
+            (_, Some(c)) => kept.push((w, Some(c), first)),
+            (_, None) if !first => {}
             (_, None) => {
                 removed.push(w.name.clone());
                 if w.global {
@@ -1766,13 +1789,13 @@ pub(super) fn rewrite_group(
         }
     }
     let mut swatches = Vec::with_capacity(kept.len());
-    for (mut w, c) in kept {
+    for (mut w, c, first) in kept {
         if let Some(c) = c
             && w.paint.color() != Some(c)
         {
             // A tint swatch becomes a colour of its own.
             w.paint = Paint::solid(c);
-            if w.global {
+            if w.global && first {
                 // Art linked to a Lab spot shows it as the Spot Colors options say.
                 relinks.push(Relink { from: w.name.clone(), to: w.name.clone(), color: Some(d.linked_color(c, w.spot)), keep: true });
             }

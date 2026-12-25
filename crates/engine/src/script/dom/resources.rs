@@ -29,8 +29,13 @@
 //!   the same order. `swatchGroups` lists the color groups only.
 //! - `swatches.add()` saves the current fill (a color, gradient or pattern) as a swatch, or black
 //!   when the fill is None; `spots.add()` saves the current fill, in the document's color space
-//!   unless it is Lab, or black when it is not a solid color, as a spot color. `getSelected()` throws
-//!   that it is not available, since the engine does not hold the Swatches panel's selection.
+//!   unless it is Lab, or black when it is not a solid color, as a spot color.
+//! - `swatches.getSelected()` gives the swatches selected in the Swatches panel when the script
+//!   started, those of a selected color group included, in the order `swatches` lists them. A
+//!   selected swatch the script renames is still listed, and one it deletes is not, also after
+//!   `app.undo()` brings it back. The swatch the panel only lights for the current paint is not
+//!   selected. The array is empty with nothing selected, for a document that was not the active one
+//!   when the script started, and in a run without a window.
 //! - None and Registration cannot be renamed, recolored, grouped or removed, and `removeAll()`
 //!   keeps them. The Default Graphic Style cannot be renamed or removed, and
 //!   `graphicStyles.removeAll()` keeps it.
@@ -656,6 +661,22 @@ fn swatches_add(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     let none = h.session.borrow().new_art().fill_paint().is_none();
     let params = if none { json!({"color": colors::param(&Color::BLACK)}) } else { json!({}) };
     create(h, doc, Kind::Swatch, "swatch.new", &params)
+}
+
+/// `swatches.getSelected()`: the document's swatches the Swatches panel has selected
+/// ([`DocState::selected_swatches`]), in the order `swatches` lists them.
+fn swatches_selected(h: &Host, kind: Kind, a: &[Data]) -> Answer {
+    let doc = coll_doc(h, a, kind)?;
+    let (list, visited) = with_doc(h, doc, |_, st| {
+        let mut left: HashSet<&str> = st.selected_swatches.iter().map(String::as_str).collect();
+        if left.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let list: Vec<String> = swatches_in_order(&st.doc).filter(|(w, _)| left.remove(w.name.as_str())).map(|(w, _)| w.name.clone()).collect();
+        (list, swatches_in_order(&st.doc).count())
+    });
+    h.charge_call(visited as u64 + 16 * list.len() as u64)?;
+    list.iter().map(|n| resource_ref(h, doc.uid, kind, n)).collect::<std::result::Result<Vec<_>, _>>().map(Data::Array)
 }
 
 /// Black in the color space of `doc`.
@@ -1312,8 +1333,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         match kind {
             Kind::Swatch => {
                 m.push(("add".into(), kmethod(l, kind, swatches_add), returns(one, &[])));
-                // The engine does not hold the Swatches panel's selection.
-                m.push(later(l, "Swatches", "getSelected"));
+                m.push(("getSelected".into(), kmethod(l, kind, swatches_selected), returns("Array", &[])));
             }
             Kind::Spot => m.push(("add".into(), kmethod(l, kind, spots_add), returns(one, &[]))),
             Kind::Group => m.push(("add".into(), kmethod(l, kind, groups_add), returns(one, &[]))),

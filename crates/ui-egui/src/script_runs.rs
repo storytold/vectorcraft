@@ -46,8 +46,9 @@ pub fn poll(app: &mut VectorcraftApp) {
     let guard = crate::addons::dialogs::artboard_deletion_guard(app);
     let previous_guard = std::mem::replace(&mut app.session.artboard_deletion_guard, guard);
     // Between two queued runs, this pump starts the next one: it lists the printers listed when the
-    // runs were queued, and gets the workspaces as they are now.
+    // runs were queued, and gets the workspaces and the Swatches panel's selection as they are now.
     if app.session.script_name().is_none() {
+        crate::panels::swatches::remember_selection(app);
         app.session.script_printers = app.queued_script_printers.clone();
         app.session.script_workspaces = Some(crate::workspaces::for_script(&app.ui));
     }
@@ -73,6 +74,8 @@ pub fn poll(app: &mut VectorcraftApp) {
     script_run::forget::<GrowthQuestion>(app);
     script_run::settle_close(app);
     script_window::sync(app);
+    // The Swatches panel's selection and the open color dialogs follow the swatches it renamed or deleted.
+    color_picker::follow_swatch_renames(app);
     let boards = result.as_ref().ok().and_then(|r| r["activeArtboards"].as_array().cloned()).unwrap_or_default();
     match result {
         // The commands it ran are journaled now: a recording they no longer fit in names its limit.
