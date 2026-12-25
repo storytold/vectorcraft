@@ -17,6 +17,7 @@ accessibility = ["eframe/accesskit"]
 [dependencies]
 vectorcraft-engine = { workspace = true, features = ["bundled-fonts", "heif", "avif"] }
 vectorcraft-ui-egui = { workspace = true }
+vectorcraft-format = { workspace = true }
 vectorcraft-overlay-gpu = { workspace = true, optional = true }
 vectorcraft-text = { workspace = true }
 # Shared across the Craft suite: the UI runtime and its eframe hooks, settings, control server, file dialogs, the window
@@ -114,7 +115,8 @@ winit = { version = "0.30", default-features = false, features = ["wayland-csd-a
 x11rb = { version = "0.13", default-features = false, features = ["randr", "xinput"] }
 # `tablet-egui` and `tablet-wayland`: a pen's pressure, tilt, rotation, wheel, eraser end, moves and presses on a
 # native Wayland window, through the compositor's tablet v2 protocol (src/tablet.rs).
-craft = { workspace = true, features = ["wayland", "tablet-egui", "tablet-wayland"] }
+# `window-wayland`: Caps Lock on a native Wayland window (src/caps_lock.rs).
+craft = { workspace = true, features = ["wayland", "tablet-egui", "tablet-wayland", "window-wayland"] }
 
 # Asks the Wayland compositor which GPU it draws with (linux-dmabuf feedback, src/compositor_gpu.rs),
 # so Automatic draws on that one. Both are already in the build through winit.
@@ -133,7 +135,6 @@ x11rb = { version = "0.13", default-features = false }
 winresource = "0.1"
 
 [dev-dependencies]
-vectorcraft-format = { workspace = true }
 tempfile = "3"
 # `ui-testing` has the framework's test frames (`craft::ui::testing`), for the Alt-code hook's tests.
 # vectorcraft-ui-egui's tests turn on `screen-testing`; it is here for the reason given below.
@@ -164,6 +165,10 @@ vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 vectorcraft-text = { workspace = true, features = ["default", "test-fonts"] }
 vectorcraft-tools = { workspace = true, features = ["testing"] }
+
+# The compositor in the Caps Lock tests' process (src/caps_lock.rs). MIT, already in the build through xcap.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+wayland-server = "0.31"
 
 # The file of another crate that this crate compiles, for CI's test selection.
 [package.metadata.craft]

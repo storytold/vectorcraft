@@ -24,6 +24,10 @@ pub(super) const UNCONVERTED: &str = "an image couldn't be converted to the Outp
 pub(super) const UNCONVERTED_NO_MEMORY: &str =
     "there isn't enough memory to convert the inks of a CMYK image to the Output destination: it is missing from the picture";
 
+/// The warning for an image that a print job in sRGB ([`Exporter::plain_rgb`]) can't convert, and
+/// prints as it is.
+pub(super) const OWN_COLORS: &str = "an image couldn't be converted to sRGB: it prints in its own colors";
+
 /// The warning for an image of `w` × `h` pixels left out because decoding and resampling it
 /// would hold more than the memory budget of one image allows
 /// ([`crate::images::Recoded::budget_refused`]).
@@ -82,6 +86,9 @@ impl<'a> Exporter<'a> {
             repeats_left: None,
             out: Arc::default(),
             convert: true,
+            plain_rgb: false,
+            rich_black: false,
+            ink_colors: false,
             rgb_in_cmyk: RgbInCmyk::default(),
             outline_text: set.advanced.outline_text,
             fonts: HashMap::new(),
@@ -89,6 +96,7 @@ impl<'a> Exporter<'a> {
             layer_index: crate::forms::pdf_layers(doc).iter().enumerate().map(|(i, l)| (address(l.node), i)).collect(),
             in_layer: 0,
             paper: Rect::ZERO,
+            shown: None,
             page_unit: 1.0,
             page_height: 0.0,
             symbol_nodes: 0,

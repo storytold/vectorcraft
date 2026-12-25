@@ -1377,21 +1377,21 @@ fn the_w_field_fits_a_hidden_nested_group_by_its_editing_bounds() {
 }
 
 #[test]
-fn a_size_below_what_a_kept_stroke_adds_gives_the_path_no_width_or_height() {
+fn a_size_below_what_a_kept_stroke_adds_gives_the_path_its_least_width_or_height() {
     // The 10 pt stroke adds 10 pt to the width and the height. With strokes kept, a width or height
-    // of 0 or more below 10 pt gives the path no width or height, and the visual box is the
-    // stroke's 10 pt: the path does not turn over. A size of 10 pt or more scales the path to it,
+    // of 0 to 10 pt gives the path the least width or height, 0.001 pt, and the visual box is the
+    // stroke's 10 pt around it: the path does not turn over. A larger size scales the path to it,
     // and a negative size turns the path over.
     let mut wrong = vec![];
     for (key, size, path, visual) in [
-        ("width", 5.0, 0.0, 10.0),
-        ("width", 0.0, 0.0, 10.0),
-        ("width", 10.0, 0.0, 10.0),
+        ("width", 5.0, 0.001, 10.001),
+        ("width", 0.0, 0.001, 10.001),
+        ("width", 10.0, 0.001, 10.001),
         ("width", 30.0, 20.0, 30.0),
         ("width", -10.0, 20.0, 30.0),
-        ("height", 5.0, 0.0, 10.0),
-        ("height", 0.0, 0.0, 10.0),
-        ("height", 10.0, 0.0, 10.0),
+        ("height", 5.0, 0.001, 10.001),
+        ("height", 0.0, 0.001, 10.001),
+        ("height", 10.0, 0.001, 10.001),
         ("height", 30.0, 20.0, 30.0),
         ("height", -10.0, 20.0, 30.0),
     ] {
@@ -1484,16 +1484,17 @@ fn set_bounds_measures_paths_turned_together_square_to_their_box() {
 }
 
 #[test]
-fn a_size_below_what_the_kept_strokes_of_several_paths_add_gives_them_no_width() {
-    // With no width, the paths have a visual box 10 pt wide, the width of the thick stroke. A width
-    // of 0 or more below 10 gives both paths no width, and the left edge of the visual box stays at
-    // -2. With no width each path turns back at its top and bottom, where the miter join bevels,
-    // so the visual box runs from y 100 to 150. A negative width turns the paths over, as it does
-    // one path: the visual box is 37 pt and twice the 7 pt the strokes add to the width, 51 pt.
+fn a_size_below_what_the_kept_strokes_of_several_paths_add_gives_them_the_least_width() {
+    // At their least width, 0.001 pt together, the paths scale by 1e-4 and have a visual box that is
+    // the 10 pt thick stroke around the thicker path, 0.0007 pt wide. A width of 0 or more below 10
+    // gives both paths that scale, and the left edge of the visual box stays at -2. A negative width
+    // turns the paths over, as it does one path: the visual box is 37 pt and twice the 7 pt the
+    // strokes add to the width, 51 pt.
+    let least = [Rect::new(2.9997, 100.0, 3.0007, 150.0), Rect::new(3.0, 100.0, 3.0007, 150.0)];
     let mut wrong = vec![];
     for (width, paths, visual) in [
-        (8.0, [Rect::new(3.0, 100.0, 3.0, 150.0); 2], Rect::new(-2.0, 100.0, 8.0, 150.0)),
-        (0.0, [Rect::new(3.0, 100.0, 3.0, 150.0); 2], Rect::new(-2.0, 100.0, 8.0, 150.0)),
+        (8.0, least, Rect::new(-2.0, 95.0, 8.0007, 155.0)),
+        (0.0, least, Rect::new(-2.0, 95.0, 8.0007, 155.0)),
         (-37.0, [Rect::new(-45.0, 100.0, 0.0, 150.0), Rect::new(-45.0, 100.0, -13.5, 150.0)], Rect::new(-50.0, 95.0, 1.0, 155.0)),
     ] {
         let (mut s, ids) = thin_and_thick();

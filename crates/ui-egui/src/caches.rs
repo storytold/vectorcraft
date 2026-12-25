@@ -156,7 +156,7 @@ pub struct CanvasCache {
     pub spelling: canvas::marks::SpellingMarks,
     /// The active document's visible text objects for (document uid, revision), which Show Hidden
     /// Characters and Auto Spell Check draw over. A pass that draws neither drops them
-    /// ([`canvas::marks::marks_of`]).
+    /// ([`canvas::marks::marks_in`]).
     pub text_nodes: canvas::marks::TextNodes,
     /// What live-effect plug-ins show besides geometry, for the frame shown
     /// ([`canvas::plugin_overlays`]).
@@ -187,6 +187,12 @@ pub struct CanvasCache {
     pub(crate) selection_document_uid: Option<u64>,
     /// The selection's outlines, anchors and dots the canvas drew last ([`canvas::selection::SelectionMarks`]).
     pub(crate) selection_marks: Option<canvas::selection::SelectionMarks>,
+    /// By document uid: what the panes of the documents other than the current one draw their marks from
+    /// ([`canvas::marks::PaneMemos`]).
+    pub(crate) pane_memos: HashMap<u64, canvas::marks::PaneMemos>,
+    /// By document uid and view number: what the windows other than the current one draw their marks from, for the part
+    /// of the document each shows ([`canvas::marks::WindowMemos`]).
+    pub(crate) window_memos: HashMap<(u64, u32), canvas::marks::WindowMemos>,
     /// [`VectorcraftApp::content_bounds_of`] for (document uid, revision), one entry for each open document.
     pub content_bounds: Vec<((u64, u64), Option<craft_geom::Rect>)>,
     /// Drawing snapshots corresponding to the values in `content_bounds`.
