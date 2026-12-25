@@ -4388,6 +4388,13 @@ the item last. A text `start` or `end` is past the end of the text. `object.slic
 For `object.setBounds`, `reference` accepts whole numbers of 0 or more, including floating-point representations
 such as `0.0`. Negative, fractional and null values are errors. An omitted `reference` uses the center point, 4.
 These rules apply to both whole objects and directly selected anchors.
+A level or upright line has one side to scale. With `basis` `page`, and for directly selected anchors, that is the
+`width` of a level line and the `height` of an upright one; with `basis` `box` it is a side of the line's own box, so a
+level line turned by 90 degrees still scales by its `width`. In a box that `object.rotateBoundingBox` turned to an
+angle at which no side follows the line, such as 45 degrees, the line has two sides, and a size for either one changes
+it. With Use Preview Bounds off, a size given for a side with no length leaves the line as it is, with `proportional`
+too, and adds no undo step. With `copy: true` it still makes the copy, in one undo step. This is VectorCraft's own
+rule.
 The Transform box for a selected group uses its visible members, including when it holds elements
 placed from SVG with `display:none`. Hidden members stay editable and move and scale with the group.
 An unclipped group with all art hidden can still be sized when selected through Layers, and so can a clip group whose
