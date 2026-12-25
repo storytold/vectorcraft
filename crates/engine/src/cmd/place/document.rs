@@ -637,7 +637,7 @@ fn recover_placed(
     let mut recoverable = BTreeSet::new();
     with_brush_art(out).visit_stored_where(
         |n, mask, symbol_root| art.includes(n, mask, symbol_root),
-        |n| {
+        |n, _| {
             if let NodeKind::PlacedDocument(p) = &n.kind
                 && let Some(blob) = out.images.get(&p.key)
             {
@@ -679,7 +679,7 @@ fn recover_placed(
             }
             with_brush_art(source).visit_stored_where(
                 |n, mask, symbol_root| outside || art.includes(n, mask, symbol_root),
-                |n| {
+                |n, _| {
                     let NodeKind::PlacedDocument(p) = &n.kind else { return };
                     if !recoverable.contains(&p.key)
                         || !tried.insert((p.key.clone(), p.link.path.clone(), p.link.relative.clone(), p.link.hash.clone()))
@@ -821,7 +821,7 @@ fn load_placed_file(
         let mut nested = false;
         super::super::links::with_brush_art(&opened.doc).visit_stored_where(
             |n, mask, symbol_root| art.includes(n, mask, symbol_root),
-            |n| nested |= matches!(n.kind, NodeKind::PlacedDocument(_)),
+            |n, _| nested |= matches!(n.kind, NodeKind::PlacedDocument(_)),
         );
         if !nested {
             return None;
@@ -1051,9 +1051,10 @@ pub(in crate::cmd) fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocum
 
 /// Placed document `id` of `d` replaced by an editable copy of its art, as placing its file
 /// without Link gives (its resources joining `d`, renamed where `d` uses a name for something
-/// else), keeping the object's id, place, name and transparency: Break Link and Object › Expand.
-/// In a clipping path, the copy of a document placed at the bounds of its art is clipped to its
-/// frame, so the path clips to the same region ([`Document::stored_in_clipping_path`]).
+/// else), keeping the object's id, place, name, transparency and effects, but for the visible
+/// Pathfinder effects, which would combine the art ([`Node::effects_as_group`]): Break Link and
+/// Object › Expand. In a clipping path, the copy of a document placed at the bounds of its art is
+/// clipped to its frame, so the path clips to the same region ([`Document::stored_in_clipping_path`]).
 /// A placed document in opacity-mask art or in the art of a symbol, graph design or pattern is
 /// replaced where it is stored.
 pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
@@ -1153,6 +1154,7 @@ fn expand_copies(
         }
         let art = super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() }), placements[at]);
         let mut out = d.stored_node(id).map(|(n, _)| Node::clone(n)).ok_or(EngineError::NoNode(id))?;
+        out.appearance.effects = out.effects_as_group();
         out.kind = art.kind;
         replace_placed(d, out, dimensions)?;
         // Threads join frames of the layers only, not of art stored elsewhere.

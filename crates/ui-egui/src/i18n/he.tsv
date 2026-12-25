@@ -2862,7 +2862,7 @@ swatch	Chocolate	שוקולד
 @msg	CMX text, images, rectangles, ellipses, clipping paths and other objects VectorCraft doesn't read yet were left out	טקסט, תמונות, מלבנים, אליפסות, נתיבי חיתוך ואובייקטים נוספים של CMX ש-VectorCraft עדיין אינו קורא הושמטו
 	CMYK	CMYK
 	CMYK Color	צבעי CMYK
-	CMYK colours print with their own values; off, they go through the colour settings too.	צבעי CMYK מודפסים עם הערכים שלהם; כשכבוי, גם הם עוברים דרך הגדרות הצבע.
+	CMYK colors print with their own values; off, they go through the color settings too.	צבעי CMYK מודפסים עם הערכים שלהם; כשכבוי, גם הם עוברים דרך הגדרות הצבע.
 	CMYK Equivalents	ערכי CMYK מקבילים
 	CMYK Images	תמונות CMYK
 @msg	CMYK images whose samples couldn't be read in CMYK were imported in RGB	תמונות CMYK שלא ניתן היה לקרוא את הדגימות שלהן ב-CMYK יובאו ב-RGB
@@ -3047,7 +3047,7 @@ swatch	Coffee	קפה
 	Complexity:	מורכבות:
 @msg	composer must be "singleLine", "everyLine", "standardSingleLine" or "standardEveryLine"	composer חייב להיות "singleLine", "everyLine", "standardSingleLine" או "standardEveryLine"
 	Composite	מורכב
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	צבעים משולבים מומרים אליו; הפרדות צבע מופרדות לפיו כאשר הוא פרופיל CMYK.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	צבעים משולבים מומרים אליו; הפרדות צבע מופרדות לפיו כאשר הוא פרופיל CMYK.
 	Composite Font	גופן מורכב
 	Composite Fonts	גופנים מורכבים
 	Composite fonts	גופנים מורכבים
@@ -4760,6 +4760,176 @@ file-filter	Flattener presets	הגדרות קבועות מראש למשטח שק
 	Font Technology	טכנולוגיית גופן
 	Font:	גופן:
 	Fonts	גופנים
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	החלת {style}
+	Available to all apps	זמינה לכל היישומים
+	Cancel the download	ביטול ההורדה
+	Cancel the download of {style}	ביטול ההורדה של {style}
+	Couldn't save where this family should be available: {error}	לא ניתן לשמור היכן המשפחה הזו תהיה זמינה: {error}
+	Left in your system's fonts folder because the copies changed: {files}	נשארו בתיקיית הגופנים של המערכת כי העותקים השתנו: {files}
+	Couldn't copy to your system's fonts folder: {error}	לא ניתן להעתיק לתיקיית הגופנים של המערכת: {error}
+	Not copied to your system's fonts folder: {file} is in the way	לא הועתק לתיקיית הגופנים של המערכת: כבר קיים שם קובץ בשם {file}
+	Not copied to your system's fonts folder: {file} already has the font name {name}	לא הועתק לתיקיית הגופנים של המערכת: שם הגופן {name} כבר נמצא בקובץ {file}
+	Couldn't download	ההורדה נכשלה
+	Couldn't install	ההתקנה נכשלה
+	Couldn't remove	ההסרה נכשלה
+	Couldn't update system fonts	עדכון גופני המערכת נכשל
+	Designed by {designer}	עיצוב: {designer}
+	Downloading	מוריד
+	Install All	התקנת הכול
+	Install for All Apps	התקנה לכל היישומים
+	More Install All options	אפשרויות נוספות של 'התקנת הכול'
+	Install for Craft Apps Only	התקנה ליישומי Craft בלבד
+	Install {style}	התקנת {style}
+	Installed on this system	מותקן במערכת זו
+	Installing	מתקין
+	Keep in Craft apps only	שמירה ביישומי Craft בלבד
+	Kept in Craft apps only	נשמרת ביישומי Craft בלבד
+	Languages · {n}	שפות · {n}
+	{list} and {n} more	{list} ועוד {n}
+	License	רישיון
+	License text	טקסט הרישיון
+	Loading…	טוען…
+	Make available to all apps	הפיכה לזמינה לכל היישומים
+	No styles	אין סגנונות
+	Not curated	לא נבדק על ידי Craft
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	משפחת גופנים זו מגיעה ממקור שהוספת ({url}). Craft אינה בודקת את הגופנים שלו או את הרישיונות שלהם.
+	Select a font to see its styles.	יש לבחור גופן כדי לראות את הסגנונות שלו.
+	Notice	הודעה משפטית
+	Only in Craft apps: {reason}	ביישומי Craft בלבד: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	התצוגה המקדימה מורידה את הגופן ({size}) להפעלה הנוכחית בלי להתקין אותו.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	הסרת הכול
+	Remove {style}	הסרת {style}
+	Removing	מסיר
+	Retry	ניסיון חוזר
+	Show License Text	הצגת טקסט הרישיון
+	Show Notice	הצגת ההודעה המשפטית
+@plural	{n} style|{n} styles	{n} סגנון|{n} סגנונות|{n} סגנונות
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	{n} סגנון מותקן|{n} סגנונות מותקנים|{n} סגנונות מותקנים
+	Some styles haven't been copied to your system's fonts folder yet	חלק מהסגנונות עדיין לא הועתקו לתיקיית הגופנים של המערכת
+	System fonts are removed with your system's own font tools.	גופני מערכת מוסרים באמצעות כלי הגופנים של המערכת עצמה.
+	Remove it with your system's font tools	יש להסיר אותו באמצעות כלי הגופנים של המערכת
+	Updating system fonts	מעדכן גופני מערכת
+	Upstream: {url}	פרויקט המקור: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	לא ניתן להסיר עותקים מתיקיית הגופנים של המערכת: {error}
+	Preview of {family} unavailable	התצוגה המקדימה של {family} אינה זמינה
+	Unavailable	לא זמינה
+	Add a source	הוספת מקור
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	מקור שמוסיפים אינו נבדק: יש להוסיף רק אינדקסים מהימנים. כל גופן עדיין נבדק מול האינדקס שלו לפני השימוש.
+	Added. It downloads once downloads are allowed.	המקור נוסף. הוא יירד לאחר אישור ההורדות.
+	Allow downloads to update	יש לאשר הורדות כדי לעדכן
+	Changed since added	השתנה מאז ההוספה
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	האינדקס בכתובת זו אינו זה שהורד ממנה לראשונה. יש לבדוק את המקור לפני התקנה ממנו.
+	The source couldn't be added: {error}	לא ניתן להוסיף את המקור: {error}
+	The source couldn't be removed: {error}	לא ניתן להסיר את המקור: {error}
+	Downloading the sources…	מוריד את המקורות…
+@plural	{n} family|{n} families	{n} משפחה|{n} משפחות|{n} משפחות
+	Index address	כתובת האינדקס
+	Font list from {date}	רשימת הגופנים מתאריך {date}
+	Remove {source}	הסרת {source}
+	Font sources	מקורות גופנים
+	Update sources	עדכון המקורות
+	All categories	כל הקטגוריות
+	All sources	כל המקורות
+	Allow Downloads	אישור הורדות
+	Allow font downloads	אישור הורדת גופנים
+	Alphabet	אלפבית
+	Answer the question about downloads first.	יש לענות קודם על השאלה לגבי ההורדות.
+	Any language	כל שפה
+	Any script	כל כתב
+	Apply {family}	החלת {family}
+	Cancel the download of {family}	ביטול ההורדה של {family}
+	Families	משפחות
+	Clear Filters	ניקוי המסננים
+	Clear Search	ניקוי החיפוש
+	Keep fonts in Craft apps only	שמירת גופנים ביישומי Craft בלבד
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	כשהאפשרות כבויה: 'התקנה' מעתיקה את הגופנים גם לתיקיית הגופנים של המערכת, לשימוש בכל היישומים. גופנים שכבר מותקנים שומרים על ההגדרה שלהם.
+	From each font's source, only when you install or preview a font.	מהמקור של כל גופן, רק בעת התקנה או תצוגה מקדימה של גופן.
+	Downloads are off	ההורדות כבויות
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	גופנים שאינם מותקנים מציגים דוגמה לאחר תצוגה מקדימה שלהם. שום דבר לא יורד עד לאישור שלך.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	המסננים מצמצמים את הרשימה. יש לנקות אותם כדי לחפש בכל הגופנים.
+@plural	Filters: {n} on|Filters: {n} on	מסננים פעילים: {n}|מסננים פעילים: {n}|מסננים פעילים: {n}
+	Hide installed fonts	הסתרת גופנים מותקנים
+	The font indexes can't be read: {error}	לא ניתן לקרוא את אינדקסי הגופנים: {error}
+	Install {family}	התקנת {family}
+	Fonts you install from Browse go here, for every Craft app.	גופנים שמתקינים מהכרטיסייה 'עיון' מופיעים כאן, לשימוש בכל יישומי Craft.
+	Installed from {source}	הותקנה מ-{source}
+	The {source} family of this name is installed. Install offers to replace it.	המשפחה בשם זה מהמקור {source} מותקנת. 'התקנה' תציע להחליף אותה.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	כל יישומי Craft משתמשים בגופנים שבמאגר הגופנים. גופני מערכת מוסיפים ומסירים באמצעות כלי הגופנים של המערכת עצמה.
+	Nothing is installed until you allow downloads.	שום דבר לא מותקן עד לאישור ההורדות.
+	Can't open the font list	לא ניתן לפתוח את רשימת הגופנים
+	The list on this computer is damaged. Your installed fonts still work.	הרשימה במחשב זה פגומה. הגופנים המותקנים שלך עדיין פועלים.
+	A newer font list couldn't be used in full, so the list in use stays.	לא ניתן היה להשתמש ברשימת גופנים חדשה יותר במלואה, ולכן הרשימה הנוכחית נשארת בשימוש.
+	A newer font list needs an app update.	רשימת גופנים חדשה יותר דורשת עדכון של היישום.
+	A newer font list failed its check, so it wasn't used.	רשימת גופנים חדשה יותר לא עברה את הבדיקה, ולכן לא נעשה בה שימוש.
+	The font list offered is older than the one in use, so it wasn't used.	רשימת הגופנים שהוצעה ישנה מזו שבשימוש, ולכן לא נעשה בה שימוש.
+	Couldn't check for a newer font list. Showing the built-in list.	לא ניתן היה לבדוק אם יש רשימת גופנים חדשה יותר. מוצגת הרשימה המובנית.
+	Couldn't check for a newer font list. Showing the list from {date}.	לא ניתן היה לבדוק אם יש רשימת גופנים חדשה יותר. מוצגת הרשימה מתאריך {date}.
+	Loading fonts…	טוען גופנים…
+	Looking for installed fonts…	מחפש גופנים מותקנים…
+	More options for {family}	אפשרויות נוספות עבור {family}
+	{shown} of {total} families	משפחות: {shown} מתוך {total}
+	No installed fonts match	לא נמצאו גופנים מותקנים מתאימים
+	No fonts match	לא נמצאו גופנים מתאימים
+	No fonts match “{text}”	לא נמצאו גופנים שמתאימים ל-"{text}"
+	This family comes from a source you added. Craft doesn't review it.	משפחת גופנים זו מגיעה ממקור שהוספת. Craft אינה בודקת אותה.
+	You're offline	אין חיבור לאינטרנט
+	Samples load when you reconnect.	הדוגמאות ייטענו כשהחיבור יחודש.
+	Font previews are unavailable	תצוגות מקדימות של גופנים אינן זמינות
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	לא ניתן להתחבר לשרת התצוגה המקדימה {server}: {error}. יש לבדוק את הכתובת בהגדרות ← מתקדם.
+	{what} {percent} %	{what} {percent}%
+	{what}, {percent}% of {size}	{what}, {percent}% מתוך {size}
+	Remove…	הסרה…
+	Try {family} again	ניסיון חוזר עבור {family}
+	Same name installed	מותקן גופן באותו שם
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	לגופן שהותקן מחוץ למאגר הגופנים יש שם זהה. כדי להתקין את הגופן הזה, יש להסיר את הגופן האחר באמצעות כלי הגופנים של המערכת.
+	Sample Text	טקסט לדוגמה
+@id	fontsBrowse.script	כתב
+	Search fonts	חיפוש גופנים
+	Search installed fonts	חיפוש בגופנים מותקנים
+	Selected text	הטקסט שנבחר
+	Sentence	משפט
+	Show Details	הצגת פרטים
+	Show Installed	הצגת המותקנים
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	לא ניתן היה לטעון {n} מקור גופנים|לא ניתן היה לטעון {n} מקורות גופנים|לא ניתן היה לטעון {n} מקורות גופנים
+	Try Again	ניסיון חוזר
+	Try another name.	אפשר לנסות שם אחר.
+	Your text	הטקסט שלך
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	הגודל של {family} הוא {size}, מהמקור {source}. התשובה שלך תחול על כל יישומי ArtCraft.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	הגודל של {family} הוא {size}, מהשרת {host} של {source}, מקור שהוספת. התשובה שלך תחול על כל יישומי ArtCraft.
+	Allow font downloads?	לאשר הורדת גופנים?
+	Downloads stay allowed until you turn them off.	ההורדות יישארו מאושרות עד שיכובו.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager מוריד את {family} ({size}) מ-{source}, ובודק כל קובץ לפני השימוש בו.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager מוריד את {family} ({size}) מ-{host}, השרת של {source}, מקור שהוספת, ובודק כל קובץ לפני השימוש בו.
+	Download from {source}?	להוריד מ-{source}?
+	The Craft apps only setting couldn't be applied: {error}	לא ניתן להחיל את ההגדרה 'יישומי Craft בלבד': {error}
+	Download canceled.	ההורדה בוטלה.
+	{family} is installed.	ההתקנה של {family} הושלמה.
+	Font store	מאגר הגופנים
+	Handwriting	כתב יד
+	Monospace	ברוחב אחיד
+	There are no font files to remove.	אין קובצי גופנים להסרה.
+	Not Now	לא עכשיו
+	Only you can make this change, with your own click or key press. An automation client can't.	רק לך יש אפשרות לבצע שינוי זה, בלחיצה או בהקשה שלך. לקוח אוטומציה אינו יכול לבצע אותו.
+	{family} couldn't be removed: {error}	לא ניתן להסיר את {family}: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	יישומי Craft יפסיקו להשתמש בגופן זה. מסמכים שמשתמשים בו יציגו במקומו גופן אחר.
+	Remove {family}?	להסיר את {family}?
+	{family} is already installed from {installed}. Replace it with the {source} version?	הגופן {family} כבר מותקן מ-{installed}. להחליף אותו בגרסה של {source}?
+	Replace {family}?	להחליף את {family}?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	הגופן {family} מ-{installed} נמצא בתהליך התקנה. לאחר סיומה אפשר יהיה להחליף אותו בגרסה של {source}.
+	A font from {installed} is being removed. Try again when that finishes.	גופן מ-{installed} נמצא בתהליך הסרה. יש לנסות שוב לאחר סיומה.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	לגופן שהותקן מחוץ למאגר הגופנים כבר יש שם זהה לזה של {family} או של אחד מהסגנונות שלו, ומאגר הגופנים אינו יכול להחליף אותו. כדי להתקין את הגרסה של {source}, יש להסיר תחילה את אותו גופן באמצעות כלי הגופנים של המערכת.
+	{family} can't be installed	לא ניתן להתקין את {family}
+	Sans serif	סנס-סריף
+	Serif	סריף
+	The download setting couldn't be saved: {error}	לא ניתן לשמור את הגדרת ההורדה: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	לא ניתן לעדכן את הגופנים של {families} בתיקיית הגופנים של המערכת. יש לפתוח משפחה כדי לראות את הסיבה.
+	Your system's fonts folder couldn't be updated: {error}	לא ניתן לעדכן את תיקיית הגופנים של המערכת: {error}
 	Fonts added in the last 30 days	גופנים שנוספו ב-30 הימים האחרונים
 	Fonts in Document	גופנים במסמך
 	Fonts in Document: {count}	גופנים במסמך: {count}
@@ -5377,7 +5547,7 @@ effect	Horizontal	אופקי
 	Horizontal Stripes	פסים אופקיים
 	Horizontal:	אופקי:
 @msg	horizontalScale	horizontalScale
-	How colours outside the press's gamut are separated.	כיצד מופרדים צבעים שמחוץ לטווח הצבעים של הדפוס.
+	How colors outside the press's gamut are separated.	כיצד מופרדים צבעים שמחוץ לטווח הצבעים של הדפוס.
 	How far an arrow key moves the selection; with Shift, it moves ten times as far.	עד כמה מקש חץ מזיז את הבחירה; עם Shift, הוא מזיז פי עשרה.
 	How far right and down Paste moves the copy when it is given no position, as from a script; Paste in the app centers it in the view.	עד כמה 'הדבקה' מזיזה את העותק ימינה ולמטה כאשר לא ניתן לו מיקום, כמו מתוך סקריפט; 'הדבקה' באפליקציה ממקמת אותו במרכז התצוגה.
 	How hold shortcuts work	כיצד פועלים קיצורי החזקה

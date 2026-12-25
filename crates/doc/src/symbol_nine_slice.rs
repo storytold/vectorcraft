@@ -27,6 +27,7 @@
 //! [`NineSliceMap`] places such an instance's art for the canvas, bounds, Break Link, Expand and
 //! the exporters ([`Document::place_symbol_art`]).
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Anchor, CubicBez, FillRule, ParamCurve, PathData, Point, Rect, SubPath, Vec2, shapes};
@@ -196,6 +197,23 @@ pub const PAINTED_EFFECTS: [&str; 3] = ["stylize.dropShadow", "stylize.outerGlow
 
 /// How far an instance's scale on an axis may be from 1 and still leave its art unchanged.
 const SCALE_EPS: f64 = 1e-9;
+
+/// Whether the linear part of `m` is a rotation or reflection. Placing art by such an `m` before or
+/// after its symbol instances are cut at their 9-slice guides draws the same.
+pub fn keeps_slices(m: Affine) -> bool {
+    let [a, b, c, d, _, _] = m.as_coeffs();
+    (a.hypot(b) - 1.0).abs() < SCALE_EPS && (c.hypot(d) - 1.0).abs() < SCALE_EPS && (a * c + b * d).abs() < SCALE_EPS
+}
+
+/// Calls `f` with the name of each symbol that `n` shows, in its opacity masks and in the lines of
+/// its type too.
+pub(crate) fn shown_symbols<'a>(n: &'a Node, f: &mut dyn FnMut(&'a str)) {
+    crate::swatches::walk_with_masks(n, &mut |n| match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => f(symbol),
+        NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| f(&i.symbol)),
+        _ => {}
+    });
+}
 
 /// How deep [`NineSliceMap::place`] follows groups and opacity masks. Art deeper than this is
 /// placed as one piece ([`NineSliceMap::place`] says how).
@@ -875,6 +893,24 @@ fn split(c: CubicBez, xs: &[f64; 2], ys: &[f64; 2]) -> Vec<CubicBez> {
 }
 
 impl Document {
+    /// The names of the symbols with 9-slice guides, and of those whose art shows one of them at any
+    /// depth.
+    pub fn symbols_with_slices(&self) -> HashSet<&str> {
+        let mut left: Vec<&str> = self.symbols.iter().map(|s| s.name.as_str()).filter(|name| self.symbol_nine_slice(name).is_some()).collect();
+        let mut found: HashSet<&str> = left.iter().copied().collect();
+        if left.is_empty() {
+            return found;
+        }
+        let mut shown_by: HashMap<&str, Vec<&str>> = HashMap::new();
+        for s in &self.symbols {
+            shown_symbols(&s.art, &mut |inside| shown_by.entry(inside).or_default().push(&s.name));
+        }
+        while let Some(name) = left.pop() {
+            left.extend(shown_by.get(name).into_iter().flatten().copied().filter(|outer| found.insert(outer)));
+        }
+        found
+    }
+
     /// The 9-slice map for an instance of symbol `name` placed by `xf` (see [`NineSliceMap::new`]):
     /// `None` when the symbol has no guides or the instance is at its natural size. The guides cut
     /// the art's box with the instances in it measured by their own art.
