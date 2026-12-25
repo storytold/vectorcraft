@@ -2499,6 +2499,80 @@ fn divide_objects_below_cuts() {
     assert!((total - 10000.0).abs() < 1.0);
 }
 
+/// Runs Divide Objects Below on `cutter`, a path on top of the objects of the paths `below`. Returns
+/// the areas of the pieces, smallest first, or the error; the cutter is gone or still there.
+fn divided(below: &[&str], cutter: &str) -> std::result::Result<Vec<f64>, String> {
+    let mut s = session();
+    for d in below {
+        s.execute("path.create", &json!({ "d": d })).unwrap();
+    }
+    let cutter = NodeId(s.execute("path.create", &json!({ "d": cutter })).unwrap()["id"].as_u64().unwrap());
+    let before = s.doc().unwrap().doc.layers.clone();
+    s.execute("select.set", &json!({"ids": [cutter.0]})).unwrap();
+    match s.execute("object.path.divideObjectsBelow", &json!({})) {
+        Ok(r) => {
+            assert!(s.doc().unwrap().doc.node(cutter).is_none(), "the cutter is removed");
+            let mut areas: Vec<f64> = ids(&r).iter().map(|id| area_of(&s, *id)).collect();
+            areas.sort_by(f64::total_cmp);
+            Ok(areas)
+        }
+        Err(e) => {
+            assert_eq!(s.doc().unwrap().doc.layers, before, "the art stays as it is");
+            assert_eq!(s.doc().unwrap().selection.objects, [cutter]);
+            Err(e.to_string())
+        }
+    }
+}
+
+/// An open path cuts the objects below along the line that is drawn, not along a line between its ends.
+#[test]
+fn divide_objects_below_cuts_along_an_open_path() {
+    const SQUARE: &str = "M20 20h60v60h-60z";
+    let near = |got: std::result::Result<Vec<f64>, String>, want: &[f64], what: &str| {
+        let got = got.unwrap();
+        assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.5), "{what}: {got:?}");
+    };
+    near(divided(&[SQUARE], "M0 40L100 40"), &[1200.0, 2400.0], "a horizontal line, whose bounds have no area");
+    near(divided(&[SQUARE], "M0 30L100 50"), &[1200.0, 2400.0], "a slanted line");
+    near(
+        divided(&[SQUARE], "M0 40L30 40L30 70L70 70L70 60L100 60"),
+        &[1000.0, 2600.0],
+        "a bent path, whose ends a line across the square would join",
+    );
+    let two = "M20 20h20v20h-20zM60 20h20v20h-20z";
+    near(divided(&[two], "M0 25L50 25"), &[100.0, 300.0, 400.0], "one of two parts; the other stays whole");
+    let crossed = "M20 20h60v60h-60zM30 30h40v40h-40z";
+    near(divided(&[crossed], "M0 50L100 50"), &[1800.0, 1800.0], "a fill with lines inside it");
+    near(divided(&[SQUARE], "M50 20L50 80L20 80L20 20L50 20"), &[1800.0, 1800.0], "an open path whose ends meet");
+}
+
+/// An open path that crosses itself inside an object cuts out its loop. The rest of the object has a
+/// hole there, and no lines along the parts of the path that lead to the loop and on from it.
+#[test]
+fn divide_objects_below_cuts_out_the_loop_of_an_open_path() {
+    let mut s = session();
+    rect(&mut s, 20.0, 20.0, 60.0, 60.0);
+    let cutter = s.execute("path.create", &json!({"d": "M0 50L60 50L60 30L40 30L40 70"})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [cutter]})).unwrap();
+    let r = ids(&s.execute("object.path.divideObjectsBelow", &json!({})).unwrap());
+    let mut pieces: Vec<(f64, f64)> = r.iter().map(|id| (area_of(&s, *id), path_of(&s, *id).0.length())).collect();
+    pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let expected = [(400.0, 80.0), (3200.0, 240.0 + 80.0)];
+    assert!(pieces.len() == 2 && pieces.iter().zip(expected).all(|(a, b)| (a.0 - b.0).abs() < 0.5 && (a.1 - b.1).abs() < 0.1), "{pieces:?}");
+}
+
+/// A path that cuts nothing stays, and the error says so.
+#[test]
+fn divide_objects_below_keeps_a_path_that_cuts_nothing() {
+    let square = "M20 20h60v60h-60z";
+    for cutter in ["M0 10L100 10", "M0 50L50 50", "M0 20L100 20", "M0 0h100v100h-100z", "M90 90h5v5h-5z"] {
+        let e = divided(&[square], cutter).unwrap_err();
+        assert!(e.contains("cuts no object below it"), "{cutter}: {e}");
+    }
+    // An object that isn't cut stays beside one that is.
+    assert_eq!(divided(&[square, "M200 0h10v10h-10z"], "M0 50L100 50").unwrap().len(), 2);
+}
+
 fn text(s: &mut Session, t: &str, size: f64) -> NodeId {
     let r = s.execute("text.create", &json!({"x": 10, "y": 50, "text": t, "size": size})).unwrap();
     NodeId(r["id"].as_u64().unwrap())
