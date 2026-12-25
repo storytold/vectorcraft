@@ -6639,8 +6639,8 @@ change anything outside the documents: `script.*` except `script.check`, `plugin
 `text.rescanFonts`, `text.useDocumentFonts`, `document.installFont`, `document.removeInstalledFont`, `links.findFiles`, `file.place.queue`,
 `color.loadProfile`, `color.removeProfile`, `file.print`, `view.proofSetup`, `view.proofSetup.save`, `view.proofSetup.load`, `view.proofColors`, `view.overprintPreview` and
 `view.separationsPreview`. It also cannot run
-`edit.clearHistory`: a run keeps each document's undo steps from before it and adds one. It cannot give `swatch.new`
-`addToLibrary` or `newLibrary`, which change a library. Calling one of these throws
+`edit.clearHistory`: a run keeps each document's undo steps from before it and adds one. It cannot ask `swatch.new`
+for a library with `addToLibrary` or `newLibrary`, since that changes the library. Calling one of these throws
 an error. With Data Recovery off for complex documents, a run in the web build does not start while a complex document
 has unsaved changes.
 
@@ -11705,7 +11705,8 @@ reused only under the item's name, the pattern's name in the item, or a numbered
 `swatch.new` with `addToLibrary` or `newLibrary` adds the swatches it makes to a library too, as Add To My Library in the
 New Swatch dialog does ([help page](https://helpx.adobe.com/illustrator/using/creative-cloud-libraries-sync-share-assets.html)).
 `addToLibrary: true` takes the current library (a new "My Library" when there is none), and an id or a name takes that
-one; `newLibrary: name` makes a library and makes it the current one. Giving both, or a library that isn't there, is an
+one; `newLibrary: name` makes a library and makes it the current one. `addToLibrary: false` and a null for either param
+ask for no library, as leaving the param out does. Asking for a library with both, or for one that isn't there, is an
 error. Each item is named after its swatch: a spot swatch and a tint of one keep the ink's name, a tint of a process
 color is added as the color it shows, a gradient has no placement, freeform points or swatch links, and a pattern
 brings the resources its art uses. The result's `library: {id, items: [{kind, name, existing}]}` lists them, `existing` marking an item with
@@ -11716,7 +11717,7 @@ command is an error, no swatch is made and there is no undo step for one. Typing
 before that, as before any other edit. The undo step of the swatches doesn't take the items
 out of the library, nor does a `command.batch` that rolls back after a later step fails. An action records and plays the
 swatches without the library, also those in a recorded Batch run; steps a client gives `command.batch` or `action.batch` itself use it, for `action.batch`
-on every file or data set. Scripts and plug-ins can't give either param. The dialog's check box is off each time it
+on every file or data set. Scripts and plug-ins can't ask for a library with either param. The dialog's check box is off each time it
 opens, and its new library name starts as "My Library", with a number when a library has that name.
 
 A color theme is a color group of one to five colors ([help page](https://helpx.adobe.com/illustrator/using/creative-cloud-libraries-sync-share-assets.html)).

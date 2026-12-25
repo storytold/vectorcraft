@@ -757,8 +757,8 @@ fn undoing_new_swatches_leaves_their_library_items() {
     assert_eq!(run(&mut s, "library.get", json!({}))["colors"].as_array().map(Vec::len), Some(2));
 }
 
-/// `newLibrary` makes a library with the swatch in it and makes it current; a blank name is
-/// "My Library".
+/// `newLibrary` makes a library with the swatch in it and makes it current, also next to an
+/// `addToLibrary` of `false`; a blank name is "My Library".
 #[test]
 fn a_new_swatch_can_make_its_library() {
     let mut s = session();
@@ -768,7 +768,7 @@ fn a_new_swatch_can_make_its_library() {
     assert_eq!(list["current"], r["library"]["id"]);
     let got = run(&mut s, "library.get", json!({}));
     assert_eq!((got["name"].as_str(), colors_of(&got)), (Some("Client"), vec![("Sky".to_string(), None, 1.0)]));
-    run(&mut s, "swatch.new", json!({"name": "Sky", "color": "#336699", "newLibrary": " "}));
+    run(&mut s, "swatch.new", json!({"name": "Sky", "color": "#336699", "addToLibrary": false, "newLibrary": " "}));
     assert_eq!(run(&mut s, "library.get", json!({}))["name"], "My Library");
 }
 
