@@ -3706,13 +3706,9 @@ fn read_without_layer_marks(doc: &Document) -> Document {
 #[test]
 fn a_layer_keeps_its_opacity_mask() {
     // Clip, Invert Mask, disabled, linked.
-    for (clip, invert, disabled, linked) in [
-        (true, false, false, true),
-        (false, false, false, true),
-        (true, true, false, true),
-        (false, true, false, false),
-        (true, false, true, true),
-    ] {
+    for (clip, invert, disabled, linked) in
+        [(true, false, false, true), (false, false, false, true), (true, true, false, true), (false, true, false, false), (true, false, true, true)]
+    {
         let what = format!("clip {clip}, invert {invert}, disabled {disabled}, linked {linked}");
         let mut doc = masked_layer(false);
         if let Some(m) = Arc::make_mut(&mut doc.layers[0]).extras_mut().mask.as_mut() {

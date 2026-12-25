@@ -211,8 +211,8 @@ pub(crate) use types::MAX_NODES;
 pub(crate) use types::MAX_PATTERNS;
 pub(crate) use types::default_black;
 use types::{
-    BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, LayerMark, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope, Place, PlacedTail,
-    Raster, SymbolHead, UnreadMarks,
+    BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, LayerMark, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope, Place,
+    PlacedTail, Raster, SymbolHead, UnreadMarks,
 };
 #[cfg(test)]
 pub use types::{GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};

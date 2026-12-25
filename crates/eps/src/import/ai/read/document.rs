@@ -1295,9 +1295,13 @@ impl<'a> Reader<'a> {
     }
 
     /// VectorCraft's own entries in a group's dictionary `o`, which say what the group stands for
-    /// ([`LayerMark`]). One that isn't on a group, or that can't be read, says nothing.
+    /// ([`LayerMark`]). One that isn't on a group, or that can't be read, says nothing. A group that the
+    /// file refers to, by its XML id or from an asset, isn't only a layer's art: it stays in the document.
     fn layer_mark(&mut self, o: &Obj) {
         let mark = if o.nums(crate::ai_editing::LAYER_MASK_KEY).first() == Some(&1.0) {
+            if o.xml_uid().is_some() || self.asset_may_list(o) {
+                return;
+            }
             LayerMark::Art
         } else if let Some(settings) = o.text(crate::ai_editing::SUBLAYER_KEY).and_then(|text| serde_json::from_str(&text).ok()) {
             LayerMark::Sublayer(settings)

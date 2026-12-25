@@ -120,6 +120,33 @@ fn a_group_marked_as_a_layers_art_gives_the_layer_its_mask() {
     assert_eq!(masks(&path), (false, vec![(false, true)]), "on a path");
 }
 
+/// A group marked as all of a layer's art that the file refers to stays a group with its mask: one that
+/// an asset lists stays the asset's, also when the collection comes after the art, and one with an XML id
+/// stays the object that variables name by it. An id that no asset lists changes nothing.
+#[test]
+fn a_group_marked_as_a_layers_art_stays_when_the_file_refers_to_it() {
+    let red = format!("{RED}{}f\n", rect_path(10.0, 10.0, 40.0, 40.0));
+    let marked = |entry: &str| layer(&group_with(&format!("{LAYER_ART}{GRAY_MASK}{entry}"), &red));
+    let id = marked("%_5 /Real (artId) ,\n");
+    let logo = |listed: u32| asset_record(&[("1", "Logo", &[listed])]);
+    let group = |r: &Structure| {
+        let [group] = r.doc.layers[0].children().unwrap().as_slice() else { panic!("one object in the layer") };
+        assert!(matches!(group.kind, NodeKind::Group { .. }) && group.extras().mask.is_some(), "{group:?}");
+        assert!(r.doc.layers[0].extras().mask.is_none(), "the mask is the group's");
+        group.id
+    };
+    for body in [format!("{}{id}", logo(5)), format!("{id}{}", logo(5))] {
+        let r = read_ok(&body);
+        assert_eq!(r.doc.assets.iter().map(|a| a.nodes.clone()).collect::<Vec<_>>(), [vec![group(&r)]]);
+    }
+    // The empty name is that of an object with an XML id and no name.
+    let r = read_ok(&marked("%_/XMLUID : (XMLID_1_) ; (AI10_ArtUID) ,\n%_() /String (AIArtName) ,\n"));
+    assert_eq!(r.xml_ids.get("XMLID_1_"), Some(&Some(group(&r))));
+    let r = read_ok(&format!("{}{id}", logo(6)));
+    assert!(r.doc.layers[0].extras().mask.is_some(), "no asset lists the group");
+    assert!(matches!(r.doc.layers[0].children().unwrap()[0].kind, NodeKind::Path { .. }));
+}
+
 /// The settings of a sublayer in a masked layer's art are taken as far as they can be read: a color
 /// that isn't a preset is the first one, and images are dimmed to 100 % at most. A group whose
 /// settings can't be read stays a group. The sublayer keeps its settings also when the layer's art is
@@ -135,7 +162,15 @@ fn sublayer_settings_that_cannot_be_read_leave_a_group() {
     assert!(
         matches!(
             read,
-            NodeKind::Layer { color: LayerColor::Preset(0), template: true, printable: false, preview: false, clip: false, dim_images: Some(100), .. }
+            NodeKind::Layer {
+                color: LayerColor::Preset(0),
+                template: true,
+                printable: false,
+                preview: false,
+                clip: false,
+                dim_images: Some(100),
+                ..
+            }
         ),
         "{read:?}"
     );

@@ -1109,8 +1109,8 @@ impl<'a> Reader<'a> {
     /// The opacity mask of a layer of `children`, clipped or not (`clip`), whose art is one group that
     /// VectorCraft marked as all of it ([`LayerMark::Art`]): the group's objects take its place, and the
     /// layer clips as the group did. `None`, leaving the group as it is, when the layer holds more than
-    /// the group, when the group has settings of its own besides the mask, and when something in it
-    /// wasn't read, which the group is known by.
+    /// the group, when the group has settings of its own besides the mask or the file refers to it, and
+    /// when something in it wasn't read, which the group is known by.
     fn layer_mask(&mut self, children: &mut Vec<Arc<Node>>, clip: &mut bool) -> Option<Box<vectorcraft_doc::OpacityMask>> {
         let [group] = children.as_slice() else { return None };
         if *clip
