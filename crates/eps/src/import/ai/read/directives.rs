@@ -10,7 +10,7 @@ use super::types::{
     PatternHead, Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
 };
 use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj, paint};
-use vectorcraft_doc::{NodeId, Symbol, SymbolRegistration, cancel};
+use vectorcraft_doc::{NodeId, Symbol, SymbolExportType, SymbolRegistration, cancel};
 use vectorcraft_effects::preview::{Measure, bounds_in_with};
 
 /// Maximum tolerance in points for pattern art extending past its tile, further limited to 1e-4
@@ -466,7 +466,7 @@ impl<'a> Reader<'a> {
         let mut sub = Reader::new(b"");
         sub.names = self.names.part();
         sub.subreader_depth = self.subreader_depth + 1;
-        sub.pattern = Some(PatternHead { taken: true, name: self.names.bytes(&def.name), tile: Some(def.tile) });
+        sub.pattern = Some(PatternHead { taken: true, name: self.names.paint_bytes(&def.name), tile: Some(def.tile) });
         sub.gradients = std::mem::take(&mut self.gradients);
         sub.global_names = std::mem::take(&mut self.global_names);
         sub.styles = std::mem::take(&mut self.styles);
@@ -786,6 +786,12 @@ impl<'a> Reader<'a> {
         if let Some(reg) = registration.and_then(symbol_registration) {
             self.doc.set_symbol_registration(&named, reg);
         }
+        if head.graphic {
+            self.doc.set_symbol_export_type(&named, SymbolExportType::Graphic);
+        }
+        if let Some(grid) = head.guides {
+            self.symbol_guides.push((named.clone(), grid));
+        }
         self.symbol_variants.extend(variant.map(|v| (named.clone(), v)));
         self.symbol_names.entry(name).or_insert(named);
         for (key, blob) in sub.doc.images {
@@ -817,6 +823,7 @@ impl<'a> Reader<'a> {
         self.doc.symbols.retain(|s| !left.contains_key(&s.name));
         for named in left.keys() {
             self.doc.set_symbol_registration(named, SymbolRegistration::CENTER);
+            self.doc.clear_symbol_export_type(named);
         }
         let gone = self.symbol_names.extract_if(|_, named| left.contains_key(named));
         self.symbol_bounds.extend(gone.filter_map(|(file, named)| Some((file, (*left.get(&named)?)?))));
@@ -1083,7 +1090,7 @@ impl<'a> Reader<'a> {
         let Some(head) = self.pattern.as_mut().filter(|h| !h.taken) else { return vals };
         head.taken = true;
         let Some((at, [x0, y0, x1, y1])) = paint::pattern_head(&vals) else { return vals };
-        let Some(name) = vals.get(at).and_then(|v| self.names.text(v)) else { return vals };
+        let Some(name) = vals.get(at).and_then(|v| self.names.paint(v)) else { return vals };
         head.name = name;
         head.tile = Some(Rect::new(x0, y0, x1, y1));
         vals.split_off(at + 5)
