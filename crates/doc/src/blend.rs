@@ -18003,9 +18003,9 @@ mod tests {
     }
 
     /// Next to a path that gives the steps no paint (its fills and strokes are hidden or unpainted,
-    /// or it is a back key with a stroke that the front key lacks), and next to a point that paints
-    /// nothing itself, every step has the settings of the other key. When both keys paint the
-    /// steps, each has those of its nearer key.
+    /// or it is a back key with a stroke that the front key lacks), and next to a point with no
+    /// paint, or with only a fill or stroke that the path lacks, every step has the settings of the
+    /// other key. When both keys paint the steps, each has those of its nearer key.
     #[test]
     fn steps_painted_by_one_key_have_its_isolation() {
         use vectorcraft_color::BlendMode;
@@ -18031,9 +18031,13 @@ mod tests {
         // Without its fill row, its rows do not match those of the filled path.
         let mut only_stroke = painted(filled_square(0.0, 0.0, 40.0), Paint::None, black());
         only_stroke.appearance.items.remove(0);
+        // Only the top stroke pairs with the filled path, so the steps next to this key draw the lower one.
+        let mut two_strokes = only_stroke.clone();
+        two_strokes.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(black(), 6.0)));
         // The keys, then whether the first one paints the steps, if only one does.
         for (what, a, b, first) in [
             ("only a stroke, then fill", only_stroke, filled(200.0), Some(false)),
+            ("two strokes, then fill", two_strokes, filled(200.0), None),
             ("hidden fill, then fill", hidden, filled(200.0), Some(false)),
             ("stroke, then fill", painted(filled_square(0.0, 0.0, 40.0), Paint::None, black()), filled(200.0), Some(false)),
             ("fill, then no paint", filled(0.0), painted(filled_square(200.0, 0.0, 40.0), Paint::None, Paint::None), Some(true)),
@@ -18041,6 +18045,19 @@ mod tests {
             ("unpainted point, then fill", point(0.0), filled(200.0), Some(false)),
             ("fill, then unpainted point", filled(0.0), point(200.0), Some(true)),
             ("filled point, then fill", painted(point(0.0), black(), Paint::None), filled(200.0), None),
+            (
+                "filled point, then stroke",
+                painted(point(0.0), black(), Paint::None),
+                painted(filled_square(200.0, 0.0, 40.0), Paint::None, black()),
+                Some(false),
+            ),
+            ("fill, then stroked point", filled(0.0), painted(point(200.0), Paint::None, black()), Some(true)),
+            (
+                "live rectangles, fill, then no paint",
+                painted(rounded(0.0, 100.0, 100.0, 10.0), black(), Paint::None),
+                painted(rounded(300.0, 200.0, 60.0, 30.0), Paint::None, Paint::None),
+                Some(true),
+            ),
         ] {
             for isolates in [true, false] {
                 let (mut a, mut b) = (a.clone(), b.clone());
@@ -18051,6 +18068,31 @@ mod tests {
                     assert_eq!(blend.at(t).isolate, from_first == isolates, "{what} at {t}, the first key isolating: {isolates}");
                 }
             }
+        }
+    }
+
+    /// From a path with only a stroke to one with only a fill, steps drawn as rings have the blend
+    /// mode and the settings of the key nearer in color, though only the filled path paints the
+    /// steps without rings.
+    #[test]
+    fn ring_steps_have_the_isolation_of_the_key_their_blend_mode_comes_from() {
+        use vectorcraft_color::BlendMode;
+
+        let black = || Paint::solid(Color::BLACK);
+        let mut stroked = smooth_key((0.0, 0.0), (40.0, 40.0), Paint::None, black(), 4.0);
+        let mut filled = smooth_key((200.0, 0.0), (40.0, 40.0), black(), Paint::None, 1.0);
+        filled.appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+        for isolates in [true, false] {
+            (stroked.isolate, filled.isolate) = (isolates, !isolates);
+            let blend = Lerp::new(&stroked, &filled, (None, None)).with_rings(true);
+            for (t, mode, isolate) in [(0.25, BlendMode::Normal, isolates), (0.75, BlendMode::Multiply, !isolates)] {
+                let step = blend.at(t);
+                let ring = step.appearance.stroke().map(|s| (s.align, s.blend));
+                assert_eq!(ring, Some((StrokeAlign::Inside, mode)), "the ring at {t}");
+                assert_eq!(step.isolate, isolate, "at {t}, the stroked path isolating: {isolates}");
+            }
+            let plain = Lerp::new(&stroked, &filled, (None, None)).at(0.25);
+            assert_eq!(plain.isolate, !isolates, "without rings, the stroked path isolating: {isolates}");
         }
     }
 
