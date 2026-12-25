@@ -3092,14 +3092,15 @@ fn ruby_section(app: &mut VectorcraftApp, ui: &mut Ui) {
                     buttons.option = Some(RubyOption::Size(f.size));
                 }
             }
-            let on = Checkbox::new(Bind::given(f.overhang)).label(tl!("Overhang")).enabled(!blocked_action).show(ui);
-            if let Some(&on) = on.events.committed() {
-                f.overhang = on;
-                if under.iter().any(|r| r.overhang != on) {
-                    buttons.option = Some(RubyOption::Overhang(on));
-                }
-            }
         });
+        // On a line of its own: the Size field's slot has the width of its number, which cuts the label off.
+        let on = Checkbox::new(Bind::given(f.overhang)).label(tl!("Overhang")).enabled(!blocked_action).show(ui);
+        if let Some(&on) = on.events.committed() {
+            f.overhang = on;
+            if under.iter().any(|r| r.overhang != on) {
+                buttons.option = Some(RubyOption::Overhang(on));
+            }
+        }
         Row::new().show(ui, |ui, _| {
             if buttons.taken {
                 return;
