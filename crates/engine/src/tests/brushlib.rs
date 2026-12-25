@@ -465,6 +465,7 @@ fn stipple_library_draws_dot_textures_and_survives_save() {
         assert!(!dots.is_empty(), "{}", b.name);
         for (color, opacity) in dots {
             let rgb = color.unwrap_or_else(|| panic!("a {} dot is not a solid color", b.name)).to_rgb();
+            // test-lint: allow all-unguarded `to_rgb` gives an array of three channels
             assert!(rgb.iter().zip(red.to_rgb()).all(|(a, e)| (a - e).abs() < 1e-4), "{} dot is {rgb:?}, not the stroke color", b.name);
             if b.name == "Soft Stipple" {
                 assert!(opacity > 0.0 && opacity < 1.0, "Soft Stipple dot opacity {opacity}");
@@ -548,6 +549,7 @@ fn dashed_arrow_keeps_separate_dashes_and_survives_library_save() {
     let children = pieces[0].children().unwrap();
     assert_eq!(children.len(), 6, "five separate dashes and one head");
     let bounds: Vec<_> = children.iter().map(|n| n.geometric_bounds().unwrap()).collect();
+    // test-lint: allow all-unguarded bounds holds the box of each of the 6 children asserted above
     assert!(bounds.windows(2).all(|p| p[0].x1 < p[1].x0), "the dashes and head remain separated");
     run(&mut s, "brush.addFromLibrary", json!({"library": "arrows", "name": "Dashed Arrow"}));
     let saved = run(&mut s, "brush.saveLibrary", json!({"names": ["Dashed Arrow"]}));
@@ -812,6 +814,7 @@ fn the_ink_and_wash_library_has_tapered_ink_a_brush_pen_and_two_washes() {
     assert_eq!(listed, [("Tapered Ink", "art"), ("Brush Pen", "calligraphic"), ("Soft Wash", "art"), ("Pooling Wash", "art")]);
     assert_eq!(run(&mut s, "brush.library", json!({"library": "Ink and Wash"}))["id"], "ink-and-wash");
     let inks = inks(&s);
+    assert_eq!(inks.brushes.len(), 4);
     // Names no other built-in library uses.
     for b in cmd::brushlib::BUILTIN.iter().filter(|b| b.id != "ink-and-wash") {
         let (_, other) = cmd::brushlib::library(&s, b.id).unwrap();

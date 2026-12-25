@@ -88,6 +88,7 @@ fn ellipse_drag_anchors_baseline_up_changes_preview_and_commits_once() {
     assert_eq!(count(&s), 5, "Up changes the shape currently previewed");
     let preview = drawn(&s);
     assert!(preview.live_shape().is_none(), "a non-four count is the existing plain path");
+    assert_eq!((preview.path_data().unwrap().subpaths.len(), preview.path_data().unwrap().anchor_count()), (1, 5));
     assert!(preview.path_data().unwrap().subpaths.iter().all(|sp| sp.closed));
     assert!(preview.path_data().unwrap().subpaths.iter().flat_map(|sp| &sp.anchors).all(|a| a.kind == AnchorKind::Smooth));
     bounds_are(&preview, Rect::new(100.0, 100.0, 220.0, 180.0));

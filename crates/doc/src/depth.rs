@@ -14,9 +14,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use vectorcraft_color::Paint;
+use craft_geom::{FillRule, PathData};
+use vectorcraft_color::{BlendMode, Paint};
 
-use crate::{Document, Node, NodeKind, PatternDef, Symbol};
+use crate::{CanvasKind, Document, Knockout, Node, NodeKind, PatternDef, ShapeMode, Symbol};
 
 /// The deepest an object may be: a top-level layer is 1 deep, what it holds 2, and so on (the art
 /// of an opacity mask is one deeper than the object it masks). A symbol's, pattern's or graph
@@ -112,11 +113,133 @@ fn nested_deeper(now: &[Arc<Node>], depth: usize) -> bool {
     deeper(now, None, depth, &|_, _| false)
 }
 
+/// Most pairs of members a compound shape at the cap may have for its area to be worked out: as
+/// many pairs of overlapping paths as `vectorcraft-effects` takes in to draw one.
+const MAX_SHAPE_PAIRS: usize = 16_384;
+
+/// Most pairs of path segments the compound shapes at the cap may have together, in one document,
+/// for their areas to be worked out. A file may hold any number of shapes whose segments all cross:
+/// together they take no longer than one operation at `craft-pathops`' own limit, which counts the
+/// pairs that overlap.
+const MAX_SHAPE_WORK: usize = 1 << 22;
+
+/// What [`compound_shape_area`] may work out in one document.
+struct ShapeLimits {
+    /// What is left of [`MAX_SHAPE_WORK`].
+    room: usize,
+    /// The document's canvas. A member beyond it is left for [`Document::drop_beyond_canvas`],
+    /// which would remove the path of the whole shape for it.
+    canvas: CanvasKind,
+}
+
+/// Does `n` draw, as a member of a group: is it visible, and no guide?
+fn draws(n: &Node) -> bool {
+    n.visible && !n.is_guide()
+}
+
+/// Make `n` a path of `path`, filled under `rule`. It keeps its appearance, and the mark of a
+/// clipping path if it has one.
+fn become_path(n: &mut Node, path: PathData, rule: FillRule) {
+    let clipping = n.is_clipping_path();
+    n.kind = NodeKind::Path { path, rule, live: None, clipping: false, guide: false };
+    n.set_clipping_path(clipping);
+}
+
+/// The area compound shape `n` draws, as `vectorcraft-effects` evaluates it, where its members'
+/// own paths tell: each visible member's area combined with the area of those below it by the
+/// member's shape mode, the backmost one starting it. `None` when `n` is no compound shape, when a
+/// visible member is no path or compound path of paths, has a visible effect (which may reshape it)
+/// or reaches beyond the canvas, and when the paths are too many or too complex to combine.
+fn compound_shape_area(n: &Node, limits: &mut ShapeLimits) -> Option<PathData> {
+    if !n.is_compound_shape() {
+        return None;
+    }
+    let (mut parts, mut modes) = (vec![], vec![]);
+    // Each member counts as one segment more, so that many empty ones are limited too.
+    let mut segments = 0;
+    let pairs = |n: usize| n.saturating_mul(n.saturating_sub(1)) / 2;
+    for c in n.children()?.iter().filter(|c| draws(c)) {
+        let paths = match &c.kind {
+            NodeKind::Compound { children, .. } => children.iter().all(|c| c.path_data().is_some()),
+            _ => true,
+        };
+        if !paths || c.appearance.effects.iter().any(|e| e.visible) {
+            return None;
+        }
+        let (path, rule, _) = crate::blend::node_path(c)?;
+        if path.bounds().is_some_and(|b| !limits.canvas.contains_rect(b)) {
+            return None;
+        }
+        segments += 1 + path.subpaths.iter().map(|s| s.segment_count()).sum::<usize>();
+        parts.push((path, rule));
+        modes.push(c.extras().shape_mode);
+        if pairs(segments) > limits.room || pairs(parts.len()) > MAX_SHAPE_PAIRS {
+            return None;
+        }
+    }
+    limits.room -= pairs(segments);
+    let parts: Vec<(&PathData, FillRule)> = parts.iter().map(|(p, r)| (p, *r)).collect();
+    craft_pathops::try_boolean_n(&parts, |inside| {
+        modes.iter().enumerate().fold(false, |area, (i, mode)| {
+            // `inside` is ascending.
+            let here = inside.binary_search(&i).is_ok();
+            match mode {
+                _ if i == 0 => here,
+                ShapeMode::Add => area || here,
+                ShapeMode::Subtract => area && !here,
+                ShapeMode::Intersect => area && here,
+                ShapeMode::Exclude => area != here,
+            }
+        })
+    })
+    .ok()
+}
+
+/// Give the opacity, blend mode and isolation of `n`, a group or layer about to be replaced by
+/// `held`, to what it held, where that draws the same: when it held one object that draws, and has
+/// no fill, stroke, effect or knockout of its own. Several objects would show through one another.
+/// `held` may be of any depth: nothing in it is looked into.
+fn pass_transparency(n: &Node, held: &mut [Arc<Node>]) {
+    let plain = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+        && n.knockout == Knockout::Neutral
+        && !n.knockout_shape
+        && !n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none())
+        && !n.appearance.effects.iter().any(|e| e.visible);
+    if !plain || n.has_default_transparency() {
+        return;
+    }
+    let mut drawn = held.iter_mut().filter(|c| draws(c));
+    let (Some(c), None) = (drawn.next(), drawn.next()) else { return };
+    // The object's own blend mode shows only what the group's lets through: two modes, or a mode
+    // inside an isolated group, are no one mode.
+    if c.knockout_shape || (c.blend != BlendMode::Normal && (n.blend != BlendMode::Normal || n.isolate)) {
+        return;
+    }
+    // Only a container isolates its art wherever it is drawn (a PDF isolates no single path), so
+    // an object whose fills or strokes blend stays as it is.
+    let container = c.children().is_some() && !matches!(c.kind, NodeKind::Compound { .. });
+    if n.isolate && !container && c.blends_through() {
+        return;
+    }
+    let c = Arc::make_mut(c);
+    c.opacity *= n.opacity;
+    if n.blend != BlendMode::Normal {
+        c.blend = n.blend;
+    }
+    c.isolate |= n.isolate && container;
+}
+
+/// Bring `nodes` within the cap. An object that only its opacity mask takes past it stays without
+/// the mask. At the cap, a compound path of paths becomes one path of the contours it draws, and a
+/// compound shape one path of its area ([`compound_shape_area`]), each with its paint, and a group
+/// of one object gives it its transparency ([`pass_transparency`]). Other art is merged as follows.
+///
 /// Merge what is deeper than [`MAX_DEPTH`] in `nodes` (each `depth` deep) into the group around
 /// it: a container at the cap is replaced by what it holds (a clipping group's clipping path and
 /// an opacity mask too deep are left out); what it held stays hidden or locked as it was. Returns
-/// whether anything changed. Recurses no deeper than the cap.
-fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize) -> bool {
+/// whether anything changed. Recurses no deeper than the cap. With `clips`, the first of `nodes` is
+/// the clipping path of the object that holds them.
+fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize, clips: bool, limits: &mut ShapeLimits) -> bool {
     if !nested_deeper(nodes, depth) {
         return false;
     }
@@ -135,18 +258,53 @@ fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize) -> bool {
         if n.extras().mask.as_ref().is_some_and(|m| nested_deeper(std::slice::from_ref(&m.art), depth + 1)) {
             n.extras_mut().mask = None;
         }
+        // Only the mask was too deep: the object holds nothing that could take its place.
+        if n.children().is_none_or(Vec::is_empty) {
+            out.push(a);
+            continue;
+        }
+        // The members of a compound path have no paint of their own, so it becomes one path of the
+        // contours it draws, painted as it was (members made into guides are drawn too). One from a
+        // damaged file that holds anything but paths is merged like a group, so nothing is lost.
+        if depth == MAX_DEPTH
+            && let NodeKind::Compound { children, .. } = &n.kind
+            && children.iter().all(|c| c.path_data().is_some())
+            && let Some((path, rule, _)) = crate::blend::node_path(n)
+        {
+            become_path(n, path, rule);
+            out.push(a);
+            continue;
+        }
         if depth < MAX_DEPTH {
+            let clips = n.clips();
             if let Some(ch) = n.children_mut() {
-                limit(ch, depth + 1);
+                limit(ch, depth + 1, clips, limits);
             }
             out.push(a);
             continue;
         }
         let clip = n.clips();
         let (visible, locked) = (n.visible, n.locked);
+        let area = compound_shape_area(n, limits);
         let mut held = n.children_mut().map(std::mem::take).unwrap_or_default();
         if clip && !held.is_empty() {
             held.remove(0);
+        }
+        let stays = area.is_some();
+        if let Some(area) = area {
+            // The members that made the area are in the path now. The others (hidden ones and
+            // guides) are kept above it.
+            held.retain(|c| !draws(c));
+            become_path(n, area, FillRule::NonZero);
+            n.appearance.contents_index = None;
+            // A clipping path paints its fills and strokes when it is a path, and not when it is a
+            // compound shape ([`Node::clip_paint`]).
+            if clips && out.is_empty() {
+                n.appearance.items.clear();
+            }
+            n.extras_mut().compound_shape = false;
+        } else if !clip {
+            pass_transparency(n, &mut held);
         }
         for c in &mut held {
             if (!visible && c.visible) || (locked && !c.locked) {
@@ -154,6 +312,9 @@ fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize) -> bool {
                 c.visible &= visible;
                 c.locked |= locked;
             }
+        }
+        if stays {
+            out.push(a);
         }
         // What it held takes its place, and is looked at in its turn.
         left.extend(held.into_iter().rev());
@@ -171,9 +332,9 @@ fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize) -> bool {
 
 /// [`limit`] for art that is one object (a symbol's, a graph design's). The object itself is 1
 /// deep, so it stays the one object it is.
-fn limit_one(art: &mut Arc<Node>) -> bool {
+fn limit_one(art: &mut Arc<Node>, limits: &mut ShapeLimits) -> bool {
     let mut held = vec![art.clone()];
-    if limit(&mut held, 1)
+    if limit(&mut held, 1, false, limits)
         && let Some(one) = held.pop()
     {
         *art = one;
@@ -184,7 +345,7 @@ fn limit_one(art: &mut Arc<Node>) -> bool {
 
 /// A symbol (`false`) or a pattern (`true`) of the document, by name: what art draws by name, an
 /// instance its symbol's art and a pattern paint its tile's.
-type Def<'a> = (bool, &'a str);
+pub(crate) type Def<'a> = (bool, &'a str);
 
 /// How deep each symbol's and pattern's art is drawn, the art of the symbols and patterns it uses
 /// included (drawn under the object that uses them): `None` for one that uses itself, in its art
@@ -192,16 +353,20 @@ type Def<'a> = (bool, &'a str);
 type Heights<'a> = HashMap<Def<'a>, Option<usize>>;
 
 /// What `n` itself draws by name: the symbol it is an instance of, the patterns that paint it.
-fn uses(n: &Node) -> impl Iterator<Item = Def<'_>> {
+pub(crate) fn uses(n: &Node) -> impl Iterator<Item = Def<'_>> {
     let symbol = match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => Some((false, symbol.as_str())),
         _ => None,
     };
-    let patterns = crate::swatches::node_paints(n).filter_map(|p| match p {
+    symbol.into_iter().chain(crate::swatches::node_paints(n).filter_map(pattern_used))
+}
+
+/// The pattern `p` paints with.
+pub(crate) fn pattern_used(p: &Paint) -> Option<Def<'_>> {
+    match p {
         Paint::Pattern { pattern, .. } => Some((true, pattern.as_str())),
         _ => None,
-    });
-    symbol.into_iter().chain(patterns)
+    }
 }
 
 /// [`Heights`] of a document's `symbols` and `patterns`. Without recursion: they may use one
@@ -367,6 +532,13 @@ fn strip_one(art: &mut Arc<Node>, bad: &dyn Fn(Def, usize) -> bool) -> bool {
 }
 
 impl Document {
+    /// Is anything in the layers nested deeper than [`MAX_DEPTH`], so that [`Self::limit_depth`]
+    /// merges some of their objects into the group around them? How deep their symbols and patterns
+    /// draw doesn't count.
+    pub fn layers_too_deep(&self) -> bool {
+        nested_deeper(&self.layers, 1)
+    }
+
     /// Is anything nested deeper than [`MAX_DEPTH`], or drawn deeper than [`MAX_DRAWN_DEPTH`]
     /// (a symbol or pattern that uses itself is), in the art of the layers, symbols, patterns,
     /// graph designs or the original of the pattern being edited? With `before` (this document
@@ -421,13 +593,14 @@ impl Document {
     /// [`Self::limit_depth`] → whether objects were merged, and whether uses of symbols and
     /// patterns were left out.
     fn limit_depths(&mut self) -> (bool, bool) {
-        let mut merged = limit(&mut self.layers, 1);
+        let mut limits = ShapeLimits { room: MAX_SHAPE_WORK, canvas: self.canvas };
+        let mut merged = limit(&mut self.layers, 1, false, &mut limits);
         for art in self.symbols.iter_mut().map(|s| &mut s.art).chain(self.graph_designs.iter_mut().map(|g| &mut g.art)) {
-            merged |= limit_one(art);
+            merged |= limit_one(art, &mut limits);
         }
         let original = self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut());
         for p in self.patterns.iter_mut().chain(original) {
-            merged |= limit(&mut p.art, 1);
+            merged |= limit(&mut p.art, 1, false, &mut limits);
         }
         if self.symbols.is_empty() && self.patterns.is_empty() {
             return (merged, false);
@@ -527,9 +700,9 @@ mod tests {
     fn deeper_objects_are_merged_into_the_group_around_them() {
         for levels in [MAX_DEPTH - 1, MAX_DEPTH + 5, 100_000] {
             let mut d = doc(nested(levels));
-            assert!(d.too_deep(None), "{levels}");
+            assert!(d.too_deep(None) && d.layers_too_deep(), "{levels}");
             assert!(d.limit_depth(), "{levels}");
-            assert!(!d.too_deep(None), "{levels}");
+            assert!(!d.too_deep(None) && !d.layers_too_deep(), "{levels}");
             // Every path is kept, under the layer and the groups down to the cap.
             assert_eq!(d.node_count(), 1 + (MAX_DEPTH - 2) + (levels + 1), "{levels}");
             assert!(!d.limit_depth(), "nothing more to merge");
@@ -580,6 +753,295 @@ mod tests {
         assert!(d.node(NodeId(8000)).is_some_and(|n| n.extras().mask.is_none()));
     }
 
+    /// An object at the cap whose opacity mask's art is a level deeper stays, without its mask.
+    #[test]
+    fn an_object_at_the_cap_stays_when_its_mask_is_left_out() {
+        let mut masked = Node::path(NodeId(8000), Default::default(), Default::default());
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new((*nested(0)).clone(), true)));
+        let mut art = Arc::new(masked);
+        for i in 0..MAX_DEPTH - 2 {
+            art = Arc::new(Node::group(NodeId(9000 + i as u64), vec![art]));
+        }
+        let mut d = doc(art);
+        assert!(d.limit_depth());
+        assert!(!d.too_deep(None));
+        assert!(d.node(NodeId(8000)).is_some_and(|n| n.extras().mask.is_none()));
+    }
+
+    /// A path at the cap whose opacity mask is too deep stays, painted as it was, without the mask.
+    /// One object less deep, it keeps the mask.
+    #[test]
+    fn an_object_at_the_cap_loses_only_its_mask() {
+        let mut masked = (*painted(700, "none")).clone();
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new((*nested(0)).clone(), true)));
+        // The layer, the groups and the path in them.
+        let mut fits = doc(in_groups(MAX_DEPTH - 3, Arc::new(masked.clone())));
+        assert!(!fits.limit_depth());
+        assert!(fits.node(NodeId(700)).is_some_and(|n| n.extras().mask.is_some()));
+
+        let mut d = doc(in_groups(MAX_DEPTH - 2, Arc::new(masked.clone())));
+        let objects = d.node_count();
+        assert!(d.too_deep(None) && d.limit_depth() && !d.too_deep(None));
+        assert_eq!(d.node_count(), objects, "no object is lost");
+        let kept = d.node(NodeId(700)).expect("the path stays");
+        assert!(kept.extras().mask.is_none());
+        assert_eq!((&kept.kind, &kept.appearance), (&masked.kind, &masked.appearance));
+    }
+
+    /// A compound path at the cap becomes one path with the contours, fill rule and paint it drew
+    /// with, hidden members included, and still clips the group it is the clipping path of.
+    #[test]
+    fn a_compound_path_at_the_cap_becomes_one_path() {
+        let square = |id, side| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, side, side));
+            Node::path(NodeId(id), path, Default::default())
+        };
+        let mut hole = square(702, 4.0);
+        hole.visible = false;
+        let members = vec![Arc::new(square(701, 10.0)), Arc::new(hole)];
+        let mut compound = Node::new(NodeId(700), NodeKind::Compound { children: members, rule: craft_geom::FillRule::EvenOdd });
+        compound.appearance = painted(1, "none").appearance.clone();
+        compound.set_clipping_path(true);
+        compound.extras_mut().mask = Some(Box::new(OpacityMask::new((*nested(0)).clone(), true)));
+
+        let clip = Node::new(NodeId(703), NodeKind::Group { children: vec![Arc::new(compound.clone()), Arc::new(square(704, 20.0))], clip: true });
+        let mut d = doc(in_groups(MAX_DEPTH - 3, Arc::new(clip)));
+        assert!(d.too_deep(None) && d.limit_depth() && !d.too_deep(None));
+        let held: Vec<_> = d.node(NodeId(703)).and_then(Node::children).into_iter().flatten().map(|n| n.id).collect();
+        assert_eq!(held, [NodeId(700), NodeId(704)], "the whole compound path is still the clipping path");
+        let kept = d.node(NodeId(700)).expect("the compound path stays");
+        assert!(matches!(kept.kind, NodeKind::Path { rule: craft_geom::FillRule::EvenOdd, .. }), "{:?}", kept.kind);
+        assert_eq!(kept.stroke_path(), compound.stroke_path());
+        assert_eq!(kept.appearance, compound.appearance);
+        assert!(kept.is_clipping_path() && kept.extras().mask.is_none());
+    }
+
+    /// A compound path paints and clips with members made into guides, so the path made of it at the
+    /// cap is not a guide, which would do neither.
+    #[test]
+    fn a_compound_path_of_guides_at_the_cap_still_paints() {
+        let mut member = Node::path(NodeId(701), Default::default(), Default::default());
+        if let NodeKind::Path { guide, .. } = &mut member.kind {
+            *guide = true;
+        }
+        let compound = Node::new(NodeId(700), NodeKind::Compound { children: vec![Arc::new(member)], rule: Default::default() });
+        let mut d = doc(in_groups(MAX_DEPTH - 2, Arc::new(compound)));
+        assert!(d.limit_depth());
+        let kept = d.node(NodeId(700)).expect("the compound path stays");
+        assert!(kept.path_data().is_some() && !kept.is_guide());
+    }
+
+    /// A compound path of a damaged file that holds a group is merged like a group: the paths in
+    /// it are all kept.
+    #[test]
+    fn a_compound_path_holding_a_group_at_the_cap_keeps_its_paths() {
+        let path = |id| Arc::new(Node::path(NodeId(id), Default::default(), Default::default()));
+        let members = vec![path(701), Arc::new(Node::group(NodeId(702), vec![path(703)]))];
+        let compound = Node::new(NodeId(700), NodeKind::Compound { children: members, rule: Default::default() });
+        let mut d = doc(in_groups(MAX_DEPTH - 2, Arc::new(compound)));
+        assert!(d.limit_depth() && !d.too_deep(None));
+        assert!(d.node(NodeId(701)).is_some() && d.node(NodeId(703)).is_some());
+    }
+
+    /// A 10 pt high rectangle from `x0` to `x1`.
+    fn bar(id: u64, x0: f64, x1: f64) -> Node {
+        Node::path(NodeId(id), craft_geom::shapes::rectangle(craft_geom::Rect::new(x0, 0.0, x1, 10.0)), Default::default())
+    }
+
+    /// Compound shape 700, painted, of `members`.
+    fn compound_shape(members: Vec<Node>) -> Node {
+        let mut shape = Node::group(NodeId(700), members.into_iter().map(Arc::new).collect());
+        shape.extras_mut().compound_shape = true;
+        shape.appearance = painted(1, "none").appearance.clone();
+        shape
+    }
+
+    fn effect() -> crate::Effect {
+        crate::Effect { id: "distort.transform".into(), params: Default::default(), visible: true }
+    }
+
+    /// The group that holds the object given to [`in_group_at_cap`], once the document is limited:
+    /// the ids in it.
+    fn held(d: &Document) -> Vec<u64> {
+        d.node(NodeId(705)).and_then(Node::children).into_iter().flatten().map(|n| n.id.0).collect()
+    }
+
+    /// `n` at the cap, in group 705, with the document limited.
+    fn in_group_at_cap(n: Node) -> Document {
+        let mut d = doc(in_groups(MAX_DEPTH - 3, Arc::new(Node::group(NodeId(705), vec![Arc::new(n)]))));
+        assert!(d.too_deep(None) && d.limit_depth() && !d.too_deep(None));
+        d
+    }
+
+    /// A compound shape at the cap becomes one path of the area its modes make, with its paint.
+    #[test]
+    fn a_compound_shape_at_the_cap_becomes_one_path_of_its_area() {
+        // From 0 to 10 and from 5 to 15: what each mode leaves, and its area.
+        for (mode, (x0, x1), area) in [
+            (ShapeMode::Add, (0.0, 15.0), 150.0),
+            (ShapeMode::Subtract, (0.0, 5.0), 50.0),
+            (ShapeMode::Intersect, (5.0, 10.0), 50.0),
+            (ShapeMode::Exclude, (0.0, 15.0), 100.0),
+        ] {
+            let (mut back, mut front) = (bar(701, 0.0, 10.0), bar(702, 5.0, 15.0));
+            // The backmost member's mode does not matter.
+            back.extras_mut().shape_mode = ShapeMode::Subtract;
+            front.extras_mut().shape_mode = mode;
+            let shape = compound_shape(vec![back, front]);
+            let d = in_group_at_cap(shape.clone());
+            assert_eq!(held(&d), [700], "{mode:?}");
+            let kept = d.node(NodeId(700)).expect("the shape stays");
+            assert_eq!(kept.appearance, shape.appearance, "{mode:?}");
+            assert!(!kept.extras().compound_shape);
+            let path = kept.path_data().expect("one path");
+            let b = path.bounds().expect("an area");
+            let off = [b.x0 - x0, b.x1 - x1, b.y0, b.y1 - 10.0, craft_pathops::area(path, FillRule::NonZero) - area];
+            assert!(off.iter().fold(0.0, |m: f64, v: &f64| m.max(v.abs())) < 1e-6, "{mode:?}: {off:?}");
+        }
+    }
+
+    /// A compound path in a compound shape takes part with its hole. A hidden member and a guide
+    /// take no part and stay. The shape still clips the group it is the clipping path of, and
+    /// paints nothing there, as before.
+    #[test]
+    fn a_compound_shape_at_the_cap_keeps_what_its_area_leaves_out() {
+        let ring = NodeKind::Compound { children: vec![Arc::new(bar(710, 0.0, 10.0)), Arc::new(bar(711, 2.0, 4.0))], rule: FillRule::EvenOdd };
+        let (mut hidden, mut guide) = (bar(702, 5.0, 15.0), bar(703, 20.0, 30.0));
+        hidden.visible = false;
+        if let NodeKind::Path { guide, .. } = &mut guide.kind {
+            *guide = true;
+        }
+        let mut shape = compound_shape(vec![hidden, Node::new(NodeId(701), ring), guide]);
+        shape.set_clipping_path(true);
+        shape.locked = true;
+        assert!(shape.clip_paint().fill.is_none());
+        let clip = Node::new(NodeId(705), NodeKind::Group { children: vec![Arc::new(shape), Arc::new(bar(704, 0.0, 50.0))], clip: true });
+        let mut d = doc(in_groups(MAX_DEPTH - 3, Arc::new(clip)));
+        assert!(d.limit_depth() && !d.too_deep(None));
+        assert_eq!(held(&d), [700, 702, 703, 704]);
+        assert!(d.node(NodeId(702)).is_some_and(|n| !n.visible && n.locked));
+        assert!(d.node(NodeId(703)).is_some_and(|n| n.is_guide() && n.locked));
+        let kept = d.node(NodeId(700)).expect("the shape stays");
+        assert!(kept.is_clipping_path() && kept.locked && kept.clip_paint().fill.is_none());
+        let area = craft_pathops::area(kept.path_data().expect("one path"), FillRule::NonZero);
+        assert!((area - 80.0).abs() < 1e-6, "{area}");
+    }
+
+    /// A compound shape whose area its members' paths alone do not tell, or with too many members
+    /// to combine, is merged like a group: every member is kept.
+    #[test]
+    fn a_compound_shape_at_the_cap_that_cannot_be_combined_keeps_its_members() {
+        let mut warped = bar(702, 5.0, 15.0);
+        warped.appearance.effects.push(effect());
+        let group = Node::group(NodeId(702), vec![]);
+        let broken =
+            Node::new(NodeId(702), NodeKind::Compound { children: vec![Arc::new(Node::group(NodeId(703), vec![]))], rule: FillRule::NonZero });
+        for (member, left) in [(warped, [701, 702]), (group, [701, 702]), (broken, [701, 703])] {
+            let d = in_group_at_cap(compound_shape(vec![bar(701, 0.0, 10.0), member]));
+            assert_eq!(held(&d), left);
+        }
+        // 181 members make 16,290 pairs, 182 make 16,471.
+        let members = |count: u64| (0..count).map(|i| bar(1000 + i, i as f64 * 20.0, i as f64 * 20.0 + 10.0)).collect();
+        assert_eq!(held(&in_group_at_cap(compound_shape(members(181)))), [700]);
+        assert_eq!(held(&in_group_at_cap(compound_shape(members(182)))).len(), 182);
+    }
+
+    /// The areas of a document's compound shapes share one limit. Two rectangles are 2 members of 4
+    /// segments each, 10 in all, and make 45 pairs: with room for 60, the first shape becomes a path
+    /// and the second is merged like a group.
+    #[test]
+    fn compound_shapes_at_the_cap_share_the_room_for_their_areas() {
+        let shape = || Arc::new(compound_shape(vec![bar(701, 0.0, 10.0), bar(702, 5.0, 15.0)]));
+        let (mut nodes, mut limits) = (vec![shape(), shape()], ShapeLimits { room: 60, canvas: CanvasKind::Standard });
+        assert!(limit(&mut nodes, MAX_DEPTH, false, &mut limits));
+        assert_eq!(nodes.iter().map(|n| n.id.0).collect::<Vec<_>>(), [700, 701, 702]);
+        assert_eq!(limits.room, 15);
+    }
+
+    /// A compound shape at the cap with a member beyond the canvas is merged like a group, so that
+    /// only that member goes when a file is opened.
+    #[test]
+    fn a_compound_shape_at_the_cap_with_a_member_beyond_the_canvas_keeps_the_others() {
+        let far = CanvasKind::Standard.coord_limit() + 1000.0;
+        let shape = compound_shape(vec![bar(701, 0.0, 10.0), bar(702, far, far + 10.0)]);
+        let mut d = in_group_at_cap(shape.clone());
+        assert_eq!(held(&d), [701, 702]);
+        assert_eq!(d.drop_beyond_canvas().objects, 1);
+        assert_eq!(held(&d), [701]);
+
+        // On an infinite canvas the member is within it, and the shape becomes one path.
+        let mut nodes = vec![Arc::new(shape)];
+        assert!(limit(&mut nodes, MAX_DEPTH, false, &mut ShapeLimits { room: MAX_SHAPE_WORK, canvas: CanvasKind::Infinite }));
+        assert_eq!(nodes.iter().map(|n| n.id.0).collect::<Vec<_>>(), [700]);
+    }
+
+    /// The one object a group at the cap draws takes the group's transparency, through each group
+    /// it is in; the group's hidden objects do not.
+    #[test]
+    fn the_one_object_of_a_group_at_the_cap_takes_its_transparency() {
+        let (mut one, mut hidden) = (bar(701, 0.0, 10.0), bar(702, 5.0, 15.0));
+        one.opacity = 0.5;
+        hidden.visible = false;
+        let mut inner = Node::group(NodeId(703), vec![Arc::new(one), Arc::new(hidden)]);
+        inner.opacity = 0.5;
+        inner.blend = BlendMode::Multiply;
+        let mut outer = Node::group(NodeId(704), vec![Arc::new(inner)]);
+        outer.opacity = 0.5;
+        let d = in_group_at_cap(outer);
+        assert_eq!(held(&d), [701, 702]);
+        let look = |id| d.node(NodeId(id)).map(|n| (n.opacity, n.blend, n.isolate));
+        assert_eq!(look(701), Some((0.125, BlendMode::Multiply, false)));
+        assert_eq!(look(702), Some((1.0, BlendMode::Normal, false)));
+
+        // Isolation has nothing to do for an object that blends with nothing below it.
+        let mut isolated = Node::group(NodeId(703), vec![Arc::new(bar(701, 0.0, 10.0))]);
+        (isolated.opacity, isolated.isolate) = (0.5, true);
+        let d = in_group_at_cap(isolated);
+        assert_eq!(d.node(NodeId(701)).map(|n| (n.opacity, n.isolate)), Some((0.5, false)));
+    }
+
+    /// Objects keep their own look when a group at the cap holds several, or paints, blends or
+    /// knocks out so that no one opacity and blend mode of an object would draw the same.
+    #[test]
+    fn a_group_at_the_cap_keeps_its_transparency_from_objects_it_would_change() {
+        let group = |members: Vec<Node>| {
+            let mut g = Node::group(NodeId(703), members.into_iter().map(Arc::new).collect());
+            g.opacity = 0.5;
+            g
+        };
+        let one = || bar(701, 0.0, 10.0);
+        let blended = || {
+            let mut n = one();
+            n.blend = BlendMode::Screen;
+            n
+        };
+        let (mut paints, mut warps, mut knocks) = (group(vec![one()]), group(vec![one()]), group(vec![one()]));
+        paints.appearance = painted(1, "none").appearance.clone();
+        warps.appearance.effects.push(effect());
+        knocks.knockout = Knockout::On;
+        let (mut blends, mut isolates) = (group(vec![blended()]), group(vec![blended()]));
+        blends.blend = BlendMode::Multiply;
+        isolates.isolate = true;
+        // Isolation carries through the inner group to a path whose own fill blends.
+        let mut fill = one();
+        fill.appearance = painted(1, "none").appearance.clone();
+        if let Some(crate::AppearanceItem::Fill(f)) = fill.appearance.items.first_mut() {
+            f.blend = BlendMode::Multiply;
+        }
+        assert!(fill.blends_through());
+        let mut fills = Node::group(NodeId(704), vec![Arc::new(group(vec![fill]))]);
+        fills.isolate = true;
+        let two = group(vec![one(), bar(702, 5.0, 15.0)]);
+        for (case, g) in
+            [("two", two), ("paints", paints), ("warps", warps), ("knocks", knocks), ("blends", blends), ("isolates", isolates), ("fills", fills)]
+        {
+            assert_eq!(in_group_at_cap(g).node(NodeId(701)).map(|n| n.opacity), Some(1.0), "{case}");
+        }
+        // The object's own blend mode shows through a group that has only an opacity.
+        let d = in_group_at_cap(group(vec![blended()]));
+        assert_eq!(d.node(NodeId(701)).map(|n| (n.opacity, n.blend)), Some((0.5, BlendMode::Screen)));
+    }
+
     #[test]
     fn an_edit_is_checked_by_what_it_changed() {
         let before = doc(nested(MAX_DEPTH - 2));
@@ -601,7 +1063,7 @@ mod tests {
     fn symbols_and_patterns_are_limited_too() {
         let mut d = Document::new(10.0, 10.0);
         d.symbols.push(crate::Symbol { dynamic: false, name: "s".into(), art: nested(MAX_DEPTH + 3) });
-        assert!(d.too_deep(None));
+        assert!(d.too_deep(None) && !d.layers_too_deep(), "only the symbol is too deep");
         assert!(d.limit_depth());
         assert!(!d.too_deep(None));
         assert!(d.symbols.first().is_some_and(|s| s.art.children().is_some()), "still one object");
