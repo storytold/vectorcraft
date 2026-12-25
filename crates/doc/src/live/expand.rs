@@ -1526,10 +1526,11 @@ fn live_member_art(n: &Node, hooks: Hooks) -> Option<Node> {
 }
 
 /// Does an operation combine the members of `n`: is it a compound shape, or a group or layer with a
-/// visible Pathfinder effect other than Trap, which keeps them?
+/// visible Pathfinder effect other than Trap, which keeps them? The effect of one object's flat pieces
+/// combines the faces its 3D effect builds and not the pieces ([`Node::awaits_faces`]).
 fn combines_members(n: &Node) -> bool {
     let combines = |e: &crate::Effect| e.visible && e.id.starts_with("pathfinder.") && e.id != "pathfinder.trap";
-    n.is_compound_shape() || (crate::intertwine::takes_shapes(n) && n.appearance.effects.iter().any(combines))
+    n.is_compound_shape() || (crate::intertwine::takes_shapes(n) && !n.awaits_faces() && n.appearance.effects.iter().any(combines))
 }
 
 /// The shape [`Hooks::clip_member`] gives for `n`, a clipping path or part of one, with the live
@@ -2270,7 +2271,8 @@ mod tests {
 
     /// The clip member hook gets the live objects that a clipping path clips by itself: not the
     /// clipped art, the members of a live object, of a compound shape or of a group that a Pathfinder
-    /// effect combines, or what a nested clip group clips. A hidden effect and Trap combine nothing.
+    /// effect combines, or what a nested clip group clips. A hidden effect and Trap combine nothing, and
+    /// an effect on the flat pieces of an object with a 3D effect leaves the pieces apart.
     #[test]
     fn the_clip_member_hook_gets_the_live_objects_that_supply_the_region() {
         let mesh = |id| Arc::new(Node { id: NodeId(id), ..mesh_fixture() });
@@ -2286,7 +2288,12 @@ mod tests {
         let combined = with_effect(25, 11, "pathfinder.add", true);
         let hidden = with_effect(26, 12, "pathfinder.add", false);
         let trapped = with_effect(27, 13, "pathfinder.trap", true);
-        let clip = Node::group(NodeId(22), vec![mesh(5), Arc::new(nested), Arc::new(shape), Arc::new(woven), combined, hidden, trapped]);
+        let mut pieces = with_effect(28, 14, "pathfinder.add", true);
+        let faces = crate::Effect { id: "threeD.extrude".into(), params: serde_json::json!({}), visible: true };
+        Arc::make_mut(&mut pieces).appearance.effects.push(faces);
+        Arc::make_mut(&mut pieces).extras_mut().object_pieces = true;
+        let members = vec![mesh(5), Arc::new(nested), Arc::new(shape), Arc::new(woven), combined, hidden, trapped, pieces];
+        let clip = Node::group(NodeId(22), members);
         let clipped = Node::new(NodeId(23), NodeKind::Group { children: vec![Arc::new(clip), mesh(4)], clip: true });
         let root = Node::group(NodeId(24), vec![Arc::new(clipped), mesh(3)]);
         let asked = std::cell::RefCell::new(vec![]);
@@ -2295,7 +2302,7 @@ mod tests {
             (n.id == NodeId(5)).then(|| Node::group(NodeId(50), vec![]))
         };
         let art = expand_deep_hooks(&root, Hooks { clip_member: Some(&own), ..Default::default() });
-        assert_eq!(asked.take(), [5, 6, 9, 12, 13].map(NodeId));
+        assert_eq!(asked.take(), [5, 6, 9, 12, 13, 14].map(NodeId));
         let member = |n: &Node, i: usize| Arc::clone(&n.children().unwrap()[i]);
         assert_eq!(*member(&member(&member(&art, 0), 0), 0), Node::group(NodeId(50), vec![]), "the hook's shape stands for the object");
         assert!(!subtree_has_live(&art), "the others are evaluated");

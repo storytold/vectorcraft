@@ -2847,10 +2847,18 @@ fn any_clipping(clip: &Node, test: impl Fn(&Node) -> bool) -> bool {
 }
 
 /// Does the region `clip` clips to need the registered [`ClipRegion`]: a live effect in it
-/// ([`has_effects`]), a compound shape, or members whose overlap it clips to
-/// ([`Node::clips_by_overlap`]), which take booleans to measure?
+/// ([`has_effects`]), a compound shape, a live object that [`reshapes_its_art`], or members whose
+/// overlap it clips to ([`Node::clips_by_overlap`]), which take booleans to measure?
 fn needs_region(clip: &Node) -> bool {
-    clip.clips_by_overlap() || any_clipping(clip, |n| n.is_compound_shape() || has_own_effects(n))
+    clip.clips_by_overlap() || any_clipping(clip, |n| n.is_compound_shape() || has_own_effects(n) || reshapes_its_art(n))
+}
+
+/// Is `n` a live object whose region takes more than its plain shapes: a Repeater whose boundary's
+/// effects distort its copies, or one that holds such a Repeater, a compound shape or a group or layer
+/// with a Pathfinder effect?
+fn reshapes_its_art(n: &Node) -> bool {
+    let reshapes = |c: &Node| crate::intertwine::takes_shapes(c) || matches!(&c.kind, NodeKind::Repeat(r) if r.distorted());
+    crate::live::is_live(n) && n.try_walk(&mut |c| if reshapes(c) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
 }
 
 /// Does `n`, anything it holds, or the art of a symbol an instance in it shows have a visible

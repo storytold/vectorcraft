@@ -5680,6 +5680,32 @@ fn a_compound_shape_in_a_clipping_path_needs_its_region_measured() {
     assert!(!needs_region(&nested), "art that a clip group clips");
 }
 
+/// So does a live object that holds a compound shape or a group with a Pathfinder effect, and a Repeater
+/// whose boundary's effects distort its copies, on its own or in another live object.
+#[test]
+fn a_live_clipping_path_that_reshapes_its_art_needs_its_region_measured() {
+    let mut d = Document::new(300.0, 300.0);
+    let holding = |d: &mut Document, member: Node| Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(member)] });
+    let plain = square(&mut d, 0.0, 0.0);
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(plain.clone())]);
+    assert!(!needs_region(&holding(&mut d, group.clone())), "a plain group");
+    let mut shape = group.clone();
+    shape.extras_mut().compound_shape = true;
+    assert!(needs_region(&holding(&mut d, shape)), "a compound shape");
+    group.appearance.effects.push(crate::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+    assert!(needs_region(&holding(&mut d, group)), "a Pathfinder effect");
+
+    let mut spec = crate::RepeatSpec::repeater(vec![Arc::new(plain)], Arc::new(square(&mut d, 0.0, 0.0)));
+    let repeater = Node::new(d.alloc_id(), NodeKind::Repeat(spec.clone()));
+    assert!(!needs_region(&repeater), "a plain Repeater");
+    let crate::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.distorted = true;
+    grid.boundary_distortion = Some(Box::new(crate::repeater::BoundaryDistortion { outline: None, effects: vec![test_move()] }));
+    let distorted = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+    assert!(needs_region(&distorted), "a distorted Repeater");
+    assert!(needs_region(&holding(&mut d, distorted)), "a distorted Repeater in a live object");
+}
+
 /// Whether a compound clipping path, or a compound path, has a live effect is settled by the first
 /// object found with one: the members after it are not read.
 #[test]
