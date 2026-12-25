@@ -542,7 +542,7 @@ struct Importer {
     doc: Document,
     warnings: Vec<String>,
     /// Opacity-mask options our export wrote, by mask id (see [`mask_flags`]).
-    mask_flags: HashMap<String, (bool, bool)>,
+    mask_flags: HashMap<String, convert::MaskFlags>,
     /// The URL of each `<a href>`'s group, by its id ([`prepass`]).
     links: HashMap<String, String>,
     /// Texts read from the XML, by placeholder ([`text`]).

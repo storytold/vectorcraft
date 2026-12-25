@@ -169,6 +169,14 @@ fn item_paints(i: &AppearanceItem) -> bool {
     }
 }
 
+/// Can a fill or stroke of `n`, or inline art of its type, blend with the art below it? Brush art
+/// and inline art count as if they had a blend mode.
+fn blends_inside(n: &Node) -> bool {
+    let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
+    matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
+        || node_appearances(n).any(|ap| ap.items.iter().any(|i| item_paints(i) && (i.blend() != BlendMode::Normal || brushed(i))))
+}
+
 #[derive(Default)]
 struct NestedStrokes {
     ordinary: bool,
@@ -527,7 +535,8 @@ const MAX_REACH_DEPTH: u32 = 64;
 pub(super) const MASK: &str = "maskUnits=\"userSpaceOnUse\" color-interpolation=\"sRGB\"";
 
 /// Attribute of an exported opacity mask listing its options that differ from the defaults
-/// (clipping, not inverted): `noclip`, `invert`.
+/// (clipping, not inverted): `noclip`, `invert`. `isolated` says that the art is in a group that
+/// keeps it from blending with the rectangle that stands for those options.
 pub(crate) const MASK_FLAGS: &str = "data-vectorcraft-mask";
 
 /// Attribute of an exported group in which art blends with the art below the group, as on the
@@ -1119,14 +1128,19 @@ impl Writer<'_> {
     }
 
     /// The `<mask>` of opacity mask `m` over `region` ([`Self::region_attrs`]). Returns its id.
+    /// A rectangle behind the art stands for no clip and for invert. Art that would blend with it goes
+    /// in an isolated group (<https://www.w3.org/TR/compositing-1/#isolation>): on the canvas the art
+    /// is a picture of its own. The mask's flags name that group, so import leaves it out.
     fn mask_def(&mut self, m: &OpacityMask, region: &str) -> String {
+        let backdrop = !m.clip || m.invert;
+        let isolated = backdrop && self.blends_with_backdrop(&m.art);
         let mid = self.fresh_id("mask");
         // Mask art is a picture of its own: it takes no part in a knockout group around the object,
         // nor shares masks with the object.
         let knockout = std::mem::take(&mut self.knockout);
         let saved_levels = std::mem::take(&mut self.knockout_levels);
         let shared_masks = std::mem::take(&mut self.shared_masks);
-        let art = self.detached_picture(2, |w| w.node(&m.art));
+        let art = self.detached_picture(2 + usize::from(isolated), |w| w.node(&m.art));
         self.shared_masks = shared_masks;
         self.knockout = knockout;
         self.knockout_levels = saved_levels;
@@ -1137,18 +1151,27 @@ impl Writer<'_> {
             self.def(1, "</filter>");
             fid
         });
-        // The mask's options, so import restores them (and its art without backdrop and filter).
-        let flags: Vec<&str> = [(!m.clip).then_some("noclip"), m.invert.then_some("invert")].into_iter().flatten().collect();
+        // The mask's options, so import restores them (and its art without backdrop, filter and
+        // isolated group).
+        let flags = [(!m.clip).then_some("noclip"), m.invert.then_some("invert"), isolated.then_some("isolated")];
+        let flags: Vec<&str> = flags.into_iter().flatten().collect();
         let data = if flags.is_empty() { String::new() } else { format!(" {MASK_FLAGS}=\"{}\"", flags.join(" ")) };
         self.def(1, &format!("<mask id=\"{mid}\" {MASK} {region}{data}>"));
         if let Some(fid) = &inv {
             self.def(1, &format!("<g filter=\"url(#{fid})\">"));
         }
-        if !m.clip || m.invert {
+        if backdrop {
             let c = if m.clip { "black" } else { "white" };
             self.def(1, &format!("<rect {region} fill=\"{c}\"/>"));
         }
+        if isolated {
+            let a = self.attrs(&vec![("isolation", "isolate".into())]);
+            self.def(2, &format!("<g{a}>"));
+        }
         self.defs.push_str(&art);
+        if isolated {
+            self.def(2, "</g>");
+        }
         if inv.is_some() {
             self.def(1, "</g>");
         }
@@ -1180,21 +1203,30 @@ impl Writer<'_> {
     /// Can something in `nodes` blend with the art below them: an object, fill or stroke with a
     /// blend mode? Brush art and the inline art of type count as if they had one.
     fn holds_blend(&self, nodes: &[&Node]) -> bool {
-        self.holds(nodes, self.opts.hidden_layers, |n| {
-            let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
-            n.blend != BlendMode::Normal
-                || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
-                || node_appearances(n).any(|ap| ap.items.iter().any(|i| item_paints(i) && (i.blend() != BlendMode::Normal || brushed(i))))
-        })
+        self.holds(nodes, self.opts.hidden_layers, |n| n.blend != BlendMode::Normal || blends_inside(n))
+    }
+
+    /// [`Self::holds_blend`] of `art`, but for what blends only inside something written as an
+    /// isolated group ([`css::transparency`], [`Self::group_props`]), which doesn't reach the art
+    /// below `art`.
+    fn blends_with_backdrop(&self, art: &Node) -> bool {
+        let isolates = |n: &Node| n.isolate || n.knocks_out(false);
+        let found = |n: &Node| n.blend != BlendMode::Normal || !isolates(n) && blends_inside(n);
+        self.holds_in(&[art], self.opts.hidden_layers, found, |n| !isolates(n))
     }
 
     /// Is `found` true of one of `nodes`, their members at any depth, their symbols' art or the
     /// art their live objects are written as?
+    fn holds(&self, nodes: &[&Node], hidden: bool, found: impl Fn(&Node) -> bool) -> bool {
+        self.holds_in(nodes, hidden, found, |_| true)
+    }
+
+    /// [`Self::holds`], looking at the members and the symbol art of the objects `enters` takes.
     /// Hidden objects, with the art in them, are looked at only with `hidden`.
     /// An instance with overrides is looked at in the art it is written as
     /// ([`vectorcraft_brush::instance_art`]). The walk keeps its own stack, and looks at each
     /// shared symbol appearance at its shallowest visited depth.
-    fn holds(&self, nodes: &[&Node], hidden: bool, found: impl Fn(&Node) -> bool) -> bool {
+    fn holds_in(&self, nodes: &[&Node], hidden: bool, found: impl Fn(&Node) -> bool, enters: impl Fn(&Node) -> bool) -> bool {
         let mut stack: Vec<(std::sync::Arc<Node>, u32)> = vec![];
         let mut symbols = HashMap::new();
         // Whether `n` itself is one; else its members, symbol art or expanded art go on the stack.
@@ -1213,6 +1245,9 @@ impl Writer<'_> {
                     stack.push((std::sync::Arc::new(g), nesting));
                     return false;
                 }
+            }
+            if !enters(n) {
+                return false;
             }
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
                 && nesting <= MAX_SYMBOL_NEST
