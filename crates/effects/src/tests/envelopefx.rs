@@ -1037,12 +1037,15 @@ fn type_painted(id: u64, fill: bool, stroke: bool) -> Node {
     n
 }
 
-/// [`two_run_type`] in a frame with a yellow fill.
-fn framed_type(id: u64) -> Node {
+/// [`two_run_type`] in a frame with a yellow fill, or with a yellow stroke alone (`stroked`). The type
+/// starts at (5, 60), so the frame goes from (5, 20) to (305, 110), on the page of [`on_a_page`].
+fn framed_type(id: u64, stroked: bool) -> Node {
     let mut n = two_run_type(id);
     let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
-    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 100.0)) };
-    t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::rgb(1.0, 1.0, 0.0)), Paint::None, 0.0)));
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, -40.0, 300.0, 50.0)) };
+    let yellow = Paint::solid(Color::rgb(1.0, 1.0, 0.0));
+    let (fill, stroke) = if stroked { (Paint::None, yellow) } else { (yellow, Paint::None) };
+    t.type_path_paint = Some(Box::new(Appearance::basic(fill, stroke, 2.0)));
     n
 }
 
@@ -1064,19 +1067,26 @@ fn type_with_a_bitmap_glyph(id: u64, fill: bool) -> Node {
 }
 
 /// The one shape and the paint that a 3D effect takes from type `n` outside an envelope: a path when
-/// the type has fills or strokes of its own, otherwise that path in a group.
+/// the type has fills or strokes of its own, otherwise that path in a group. The path lies on the page
+/// of [`on_a_page`]. An envelope measures type by its characters, without its frame, so a frame past
+/// the page would give the path a larger box to bend than the type.
 fn as_one_object(n: &Node) -> Node {
     let (path, rule) = crate::solids::profile(n).expect("outlines");
+    let bounds = path.bounds().expect("outlines");
+    assert!(PAGE.contains_rect(bounds), "{bounds:?} is past the page");
     let look = Appearance { items: crate::solids::solid_paints(n), ..Default::default() };
     let shape = crate::group::shape_node(n.id, path, rule, look);
     if n.appearance.items.is_empty() { Node::group(n.id, vec![Arc::new(shape)]) } else { shape }
 }
 
-/// `art` over a black rectangle that is larger than it, as one group: an envelope takes the box it
-/// bends from the rectangle.
+/// The rectangle of [`on_a_page`].
+const PAGE: Rect = Rect::new(-20.0, -20.0, 320.0, 120.0);
+
+/// `art` over a black rectangle that is larger than it ([`PAGE`]), as one group: an envelope takes the
+/// box it bends from the rectangle.
 fn on_a_page(art: Node) -> Node {
     let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
-    let page = Node::path(NodeId(140), shapes::rectangle(Rect::new(-20.0, -20.0, 320.0, 120.0)), look);
+    let page = Node::path(NodeId(140), shapes::rectangle(PAGE), look);
     Node::group(NodeId(141), vec![Arc::new(page), Arc::new(art)])
 }
 
@@ -1147,7 +1157,8 @@ fn a_3d_effect_builds_the_faces_of_bent_type_once() {
         ("its own stroke", type_painted(102, false, true)),
         ("its own fill and stroke", type_painted(102, true, true)),
         ("the fills of its characters", two_run_type(102)),
-        ("a painted frame", framed_type(102)),
+        ("a painted frame", framed_type(102, false)),
+        ("a frame with a stroke alone", framed_type(102, true)),
         ("the fills of its characters, with a bitmap glyph", type_with_a_bitmap_glyph(102, false)),
         ("its own fill, with a bitmap glyph", type_with_a_bitmap_glyph(102, true)),
     ] {
@@ -1316,7 +1327,7 @@ fn a_flat_envelope_keeps_the_faces_of_its_type() {
 fn bent_type_marks_its_frame_and_its_own_fill() {
     use vectorcraft_doc::BentType;
     let doc = Document::new(400.0, 400.0);
-    let mut n = framed_type(102);
+    let mut n = framed_type(102, false);
     n.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 1.0, 0.0)), Paint::None, 0.0).into();
     for (below, own) in [(2, 1), (0, 3)] {
         n.appearance.set_contents_at(below);
