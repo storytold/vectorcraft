@@ -127,11 +127,14 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         fired.source == FireSource::Key
             && fired.phase != FirePhase::Release
             && !app.window_stopped()
-            && crate::canvas::busy_tool(app)
+            && (crate::canvas::busy_tool(app) || crate::panels::retype::scan::dragging(app))
             && !matches!(command.id.as_str(), "view.zoomIn" | "view.zoomOut")
     };
     if waits(app) && crate::doc_windows::current_stopped(app) {
         app.end_canvas_work();
+        if crate::panels::retype::scan::dragging(app) {
+            crate::panels::retype::scan::escape(app);
+        }
     }
     if waits(app) {
         let active = app.session.tool_id().to_owned();
@@ -345,6 +348,10 @@ fn window_escape(app: &mut VectorcraftApp, ctx: &egui::Context, first_escape: Op
     }
     // Compare Fonts, whose copies hold the focus, ends before the tool gets the key.
     if crate::canvas::font_comparison::cancel(app) {
+        return;
+    }
+    // The Retype panel's scan mode runs in place of the tool, so it ends before the tool gets the key.
+    if crate::panels::retype::scan::escape(app) {
         return;
     }
     // An Escape the tool claims (the Type tool ends its edit and goes back to the tool used before) is only the tool's.

@@ -425,6 +425,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(typecmd::specs());
         v.extend(retype::specs());
         v.extend(retype::fonts::specs());
+        v.extend(retype::scan::specs());
         v.extend(retype::similar::specs());
         v.extend(menucmds::specs());
         v.extend(live::specs());

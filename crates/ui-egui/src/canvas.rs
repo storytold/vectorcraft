@@ -622,7 +622,9 @@ fn show_body(
             // The bars give way to a drag, not to a click.
             let dragging = in_gesture(app, ui.ctx()) && ui.input(|i| i.pointer.is_decidedly_dragging());
             let comparing = font_comparison::active(app);
-            let task_bar = app.ui.task_bar && !revolve_editing(app) && !strip && !comparing && !dragging;
+            // The bar could cover a word that Retype's scan mode borders.
+            let scanning = crate::panels::retype::scan::runs_on_canvas(app);
+            let task_bar = app.ui.task_bar && !revolve_editing(app) && !strip && !comparing && !scanning && !dragging;
             let task_bar = task_bar.then(|| task_bar::task_bar(app, ui, space, !was_visible)).flatten();
             task_bar_visible = task_bar.is_some();
             PaintSlot::reserve(ui.painter()).extend(ui.ctx(), bar_shapes);
@@ -706,8 +708,12 @@ pub(crate) fn held_mods(ctx: &egui::Context) -> vectorcraft_tools::Mods {
 }
 
 /// The tool whose marks and widgets the canvas draws with the keys held now: while Cmd is held, the selection tool
-/// a press at the pointer borrows ([`find_shown_tool`]), else the active tool.
+/// a press at the pointer borrows ([`find_shown_tool`]), else the active tool. The Hand, which has none, while the
+/// Retype panel's scan mode takes the presses.
 pub(crate) fn shown_tool(app: &VectorcraftApp, ctx: &egui::Context) -> &'static str {
+    if crate::panels::retype::scan::runs_on_canvas(app) {
+        return "hand";
+    }
     app.session.hover_tool_id(&held_mods(ctx))
 }
 
