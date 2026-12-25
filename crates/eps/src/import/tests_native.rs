@@ -12737,6 +12737,45 @@ fn a_placed_pdf_page_in_an_opacity_mask_is_a_placed_document() {
     assert_eq!((p.link.page, p.page_box), (Some(2), vectorcraft_doc::PageBox::Media));
 }
 
+/// A placed file in an opacity mask is put where the page draws it, at its first point or at its box's
+/// corner, as one on the layers is: in an object's mask, and in the mask of an object in mask art.
+#[test]
+fn a_placed_file_in_an_opacity_mask_at_its_boxs_corner_matches_the_page() {
+    let masked_by =
+        |art: &str| format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{art}%_X+\n%_ (Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n%_\n");
+    // The whole page, in black for the object and in white for mask art.
+    let whole = |gray: &str, hide: &str| [gray, "0 0 m", "100 0 L", "100 100 L", "0 100 L", "f"].map(|op| format!("{hide}{op}\n")).concat();
+    // The file's preview in half-transparent white, which shows the object it masks at half strength.
+    let place = placed_page_two(true).replace("\x7f\0\0\0", "\x7f\x7f\x7f\x7f");
+    let once = whole("0 g", "") + &masked_by(&place);
+    let nested = whole("0 g", "") + &masked_by(&(whole("1 g", "%_") + &masked_by(&place)));
+    for (what, art) in [("an object's mask", once), ("a mask in a mask", nested)] {
+        // The box's corner is at (30, 30) on the page, and with this template box the canvas point of art
+        // space's origin, the first one, is 20 to the right of it.
+        let data = native(&layer("Masked", true, &art)).replace("%AI5_NumLayers", "%AI3_TemplateBox: 171.5 -191.5 171.5 -191.5\n%AI5_NumLayers");
+        for x in [30.0, 50.0] {
+            let mut page = Document::new(100.0, 100.0);
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 30.0, x + 40.0, 70.0));
+            let grey = vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::gray(0.5)));
+            let look = vectorcraft_doc::Appearance { items: vec![vectorcraft_doc::AppearanceItem::Fill(grey)], ..Default::default() };
+            let square = Node::path(page.alloc_id(), square, look);
+            page.insert(Some(page.layers[0].id), 0, square).unwrap();
+            let (d, notes, read) = crate::layered_ai(&private(&data), page, vec![], false, false, 1.0).unwrap();
+            assert!(read, "{what} at {x}: {notes:?}");
+            let mut files = vec![];
+            for l in &d.layers {
+                vectorcraft_doc::swatches::walk_with_masks(l, &mut |n| {
+                    if matches!(n.kind, NodeKind::PlacedDocument(_)) {
+                        files.push(placed_document(n).1);
+                    }
+                });
+            }
+            let [b] = files[..] else { panic!("{what} at {x}: the masked file: {files:?} {notes:?}") };
+            assert!([b.x0 - x, b.y0 - 30.0, b.x1 - x - 40.0, b.y1 - 70.0].iter().all(|v| v.abs() < 0.01), "{what} at {x}: {b:?}");
+        }
+    }
+}
+
 /// A placed PDF page whose box is too small for a finite placement stays a linked image.
 #[test]
 fn a_placed_pdf_page_too_small_to_place_stays_a_linked_image() {
