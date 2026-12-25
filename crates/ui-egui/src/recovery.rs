@@ -33,6 +33,9 @@ pub struct Timer {
     /// The documents (by uid) a round left out while the installed fonts were still being read, to
     /// copy before the next round, or once they are no longer being written.
     pub(crate) left_out: Vec<u64>,
+    /// The documents (by uid) of `left_out` whose copy no longer waits for the fonts: they waited a
+    /// round, and were being written when the next one was due.
+    overdue: Vec<u64>,
     /// The documents (by uid) that a round has left out so: the rounds after it don't.
     waited: Vec<u64>,
     /// The recovery folders that failure messages named, latest last, at most [`NAMED`]: replies to
@@ -87,14 +90,15 @@ pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
         // One whose save or last copy is still being written stays listed until that ends: [`write`]
         // starts no copy of it meanwhile.
         let writable = |uid: &mut u64| !app.background.running_for(*uid);
-        // A copy that is gone was made already: writing it again doesn't wait for the fonts.
-        let lost: Vec<u64> = app.recovery.lost.extract_if(.., writable).collect();
-        let mut ready = lost.clone();
-        ready.extend(app.recovery.left_out.extract_if(.., |uid| !waiting.contains(uid) && writable(uid)));
+        // A copy that is gone was made already: writing it again doesn't wait for the fonts, and
+        // neither does an overdue one.
+        let mut ready: Vec<u64> = app.recovery.lost.extract_if(.., writable).collect();
+        let overdue = &app.recovery.overdue;
+        ready.extend(app.recovery.left_out.extract_if(.., |uid| (!waiting.contains(uid) || overdue.contains(uid)) && writable(uid)));
         if !ready.is_empty()
             && let Some(store) = recovery::store(&app.session)
         {
-            write(app, &store, |uid| ready.contains(&uid), &lost);
+            write(app, &store, |uid| ready.contains(&uid), &ready);
         }
     }
     let interval = f64::from(app.session.prefs.autosave_interval.max(1)) * 60.0;
@@ -147,6 +151,7 @@ pub fn tick(app: &mut VectorcraftApp, now: f64) -> usize {
     let Some(store) = recovery::store(&app.session).filter(|_| prefs.autosave_recovery) else {
         app.recovery.last = None;
         app.recovery.left_out.clear();
+        app.recovery.overdue.clear();
         return 0;
     };
     let interval = f64::from(prefs.autosave_interval.max(1)) * 60.0;
@@ -166,6 +171,7 @@ pub fn tick(app: &mut VectorcraftApp, now: f64) -> usize {
     // One left out before whose save or last copy is still being written gets no copy in this round
     // either: it stays listed for [`frame`].
     app.recovery.left_out.retain(|uid| app.background.running_for(*uid));
+    app.recovery.overdue = app.recovery.left_out.iter().copied().filter(|uid| overdue.contains(uid)).collect();
     app.recovery.left_out.extend(waiting);
     write(app, &store, |_| true, &overdue)
 }

@@ -321,10 +321,11 @@ const READS_LAYOUT: &[&str] = &[
     "webExport.optimizeToFileSize",
 ];
 
-/// Is engine command `id` a query that writes out, holds or draws the document as it is laid out? It
-/// changes nothing in the document, so it can read a copy laid out in the fonts now.
+/// Does engine command `id` write out, hold or draw the document as it is laid out without editing its
+/// art, so that it can read a copy laid out in the fonts now ([`crate::Session::with_layout_now`])? A
+/// save lays out the copy it writes itself, since it marks the open document as saved.
 pub(crate) fn reads_layout(id: &str) -> bool {
-    READS_LAYOUT.contains(&id) || (writes_artwork(id) && find_command(id).is_some_and(|spec| !spec.journal))
+    READS_LAYOUT.contains(&id) || (writes_artwork(id) && !["document.save", "file.save"].iter().any(|save| id.starts_with(save)))
 }
 
 /// Does engine command `id` wait for the installed fonts' first scan when type has been laid out

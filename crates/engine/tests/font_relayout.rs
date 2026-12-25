@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, NodeId, NodeKind, TextKind, TextObject};
+use vectorcraft_engine::tools::{PointerEvent, PointerKind};
 use vectorcraft_engine::{Session, ViewInfo};
 use vectorcraft_text::test_fonts::{layouts_on_this_thread, named_copy};
 use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
@@ -1322,6 +1323,36 @@ fn a_document_serialized_during_a_drag_is_laid_out_in_the_fonts_now() {
     assert_eq!(frame_height(&written, id), in_the_face, "the bytes have the frame laid out in the fallback");
     assert!(s.in_interaction());
     assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &shown), "the document on show was replaced");
+}
+
+/// An export while the Dimension tool waits for its second point writes the document laid out in the
+/// fonts now. The tool goes on with the document it had.
+#[test]
+fn a_document_exported_between_the_clicks_of_a_tool_is_laid_out_in_the_fonts_now() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Exported Sans";
+    let view = ViewInfo::default();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let id = auto_size_type(&mut s, FAMILY);
+    s.select_tool("dimension", view).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Drag, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 400.0, 400.0), view).unwrap();
+    }
+    let shown = s.doc().unwrap().doc.clone();
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    install(&mut other, FAMILY);
+    let fresh = auto_size_type(&mut other, FAMILY);
+    let in_the_face = frame_height(&other.doc().unwrap().doc, fresh);
+    assert_ne!(frame_height(&shown, id), in_the_face, "the face sets the story in a frame of another height");
+
+    let r = s.execute("document.export", &json!({"format": "vectorcraft"})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap();
+    let written = vectorcraft_format::load(&bytes).unwrap();
+    assert_eq!(frame_height(&written, id), in_the_face, "the file has the frame laid out in the fallback");
+    assert!(s.tool_busy(), "the first point still waits for the second");
+    assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &shown), "the open document was replaced");
 }
 
 /// The Type tool editing a frame of threaded type hears of the flow the fonts changed: after an

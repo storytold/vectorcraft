@@ -523,7 +523,7 @@ pub(crate) fn save_report(app: &mut VectorcraftApp, p: &Value) -> Result<Value, 
     if let Some(c) = p.get("category").and_then(Value::as_str).filter(|c| !c.is_empty()) {
         q["category"] = c.into();
     }
-    let r = app.session.execute("document.info", &q).map_err(|e| e.to_string())?;
+    let r = app.session.with_layout_now(|s| s.execute("document.info", &q)).map_err(|e| e.to_string())?;
     let text = r["text"].as_str().unwrap_or_default();
     let title = app.session.active().map(|d| d.title()).unwrap_or_default();
     let stem = std::path::Path::new(&title).file_stem().map_or_else(|| "Untitled".into(), |s| s.to_string_lossy().into_owned());

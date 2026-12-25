@@ -16,7 +16,7 @@ pub(super) struct HistoryFontPoll {
 }
 
 /// An open document replaced by a copy laid out in the fonts now ([`Session::lend_layout`]).
-pub(super) struct LentLayout {
+struct LentLayout {
     /// Its uid.
     document: u64,
     /// The document as it was.
@@ -583,10 +583,23 @@ impl Session {
         }
     }
 
-    /// While something under way keeps the active document from being laid out in the fonts now
-    /// ([`Session::poll_fonts`]), put a copy laid out in them in its place for a query to read. `None`
-    /// when it is laid out in them already; else [`Session::return_layout`] puts the document back.
-    pub(super) fn lend_layout(&mut self) -> Option<LentLayout> {
+    /// Run `read`, which writes, prints or copies out the active document, with the document laid out
+    /// in the fonts now, also while something under way keeps the open one from being
+    /// ([`Session::finish_fonts`]). `read` then finds a laid-out copy in its place, and the document is
+    /// put back afterward. A document that `read` changes (Export for Screens keeps its settings in it)
+    /// stays laid out.
+    pub fn with_layout_now<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
+        let layout = self.lend_layout();
+        let r = read(self);
+        if let Some(layout) = layout {
+            self.return_layout(layout);
+        }
+        r
+    }
+
+    /// Put a copy of the active document laid out in the fonts now in its place. `None` when it is laid
+    /// out in them already; else [`Session::return_layout`] puts the document back.
+    fn lend_layout(&mut self) -> Option<LentLayout> {
         let st = self.active_mut()?;
         let mut lent = st.doc.clone();
         Self::lay_out_to_write(&mut lent);
@@ -597,8 +610,8 @@ impl Session {
         Some(LentLayout { document: st.uid, kept, lent })
     }
 
-    /// Put back the document that [`Session::lend_layout`] replaced.
-    pub(super) fn return_layout(&mut self, layout: LentLayout) {
+    /// Put back the document that [`Session::lend_layout`] replaced, unless its copy was changed.
+    fn return_layout(&mut self, layout: LentLayout) {
         if let Some(st) = self.document_mut(layout.document)
             && Arc::ptr_eq(&st.doc, &layout.lent)
         {
@@ -717,7 +730,8 @@ impl Session {
     /// out without them ([`Session::awaits_fonts`]), and lay out the type measured before the fonts
     /// last changed ([`Session::poll_fonts`]). Typing that keeps the active document from it is kept
     /// first, as one undo step; under another interaction, the document on show is laid out. While a
-    /// script, a plug-in call or a tool holds the documents, they stay as they are.
+    /// script, a plug-in call or a tool holds the documents, they stay as they are, and a copy laid out
+    /// in the fonts now is written ([`Session::with_layout_now`]).
     pub fn finish_fonts(&mut self) -> Result<()> {
         if self.awaits_fonts() {
             vectorcraft_text::FontDb::global().wait_for_installed();

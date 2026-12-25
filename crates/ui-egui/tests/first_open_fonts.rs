@@ -4,20 +4,25 @@
 // Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use craft::ui::shell::embed;
 use egui::accesskit::Role;
 use egui::{Pos2, RawInput, Rect, vec2};
 use serde_json::json;
-use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, TextObject};
-use vectorcraft_engine::Session;
+use vectorcraft_doc::{CharStyle, Document, Node, NodeId, NodeKind, TextKind, TextObject};
 use vectorcraft_engine::cmd::recovery::{MemoryStore, RecoveryStore as _, save_within};
+use vectorcraft_engine::tools::{PointerEvent, PointerKind};
+use vectorcraft_engine::{Session, ViewInfo};
 use vectorcraft_text::test_fonts::{hold_global_scan, named_copy};
 use vectorcraft_text::{FontDb, FontWait};
-use vectorcraft_ui_egui::{Services, VectorcraftApp, opening, panels, recovery, ui_fonts};
+use vectorcraft_ui_egui::{Services, VectorcraftApp, background, opening, panels, recovery, ui_fonts};
 
 const FAMILY: &str = "Late Scan Sans";
+/// A family that no installed font has until the test adds it.
+const LATER: &str = "Zz Later Sans";
 
 /// A native file with one line of type in `family`.
 fn type_file(family: &str) -> Vec<u8> {
@@ -78,6 +83,13 @@ fn with_modified_documents() -> (VectorcraftApp, Arc<MemoryStore>) {
     (app, store)
 }
 
+/// The height of the frame of area type `id` in `doc`.
+fn frame_height(doc: &Document, id: NodeId) -> f64 {
+    let Some(NodeKind::Text(text)) = doc.node(id).map(|node| &node.kind) else { panic!("no type object {id:?}") };
+    let TextKind::Area { frame } = &text.kind else { panic!("{id:?} is not area type") };
+    frame.bounds().expect("a frame").height()
+}
+
 /// How many recovery copies `store` holds.
 fn copies(store: &MemoryStore) -> usize {
     store.list().unwrap().iter().filter(|name| name.ends_with(".vectorcraft")).count()
@@ -126,6 +138,22 @@ fn files_show_during_the_font_scan_and_missing_fonts_are_asked_about_after_it() 
     gone.iter().for_each(|name| late.remove(name).unwrap());
     recovery::frame(&mut stalled, 420.0);
     assert_eq!(copies(&late), 2, "both copies are back");
+    // One being written when it is due without the fonts is copied as soon as that write ends.
+    let (mut writing, soon) = with_modified_documents();
+    recovery::tick(&mut writing, 0.0);
+    assert_eq!(recovery::tick(&mut writing, 120.0), 1);
+    let typed = writing.session.doc().unwrap().uid;
+    let (release, wait) = std::sync::mpsc::channel();
+    let work = move |_: background::Writer| wait.recv().map_err(|e| e.to_string());
+    writing.services.write_shared = Some(Arc::new(|_: &str, _: &[u8]| Ok(())));
+    background::run(&mut writing, true, String::new(), Some(typed), work, |_, r| r).unwrap();
+    writing.services.write_shared = None;
+    recovery::frame(&mut writing, 240.0);
+    assert_eq!(copies(&soon), 1, "the document with type is still being written");
+    release.send(json!(null)).unwrap();
+    background::wait_all(&mut writing);
+    recovery::frame(&mut writing, 241.0);
+    assert_eq!(copies(&soon), 2, "it waits for the fonts or the next round again");
     // An app that closes now copies both: there is no later round.
     let (mut closing, left) = with_modified_documents();
     Arc::make_mut(&mut closing.session.doc_mut().unwrap().doc).unresolved_fonts = vec![(FAMILY.into(), "Regular".into())];
@@ -150,4 +178,34 @@ fn files_show_during_the_font_scan_and_missing_fonts_are_asked_about_after_it() 
     assert!(app.ui.pending_fonts.is_empty(), "the document whose font is installed is not");
     assert!(!preflight_waits(&mut app, &ctx));
     assert!(!app.session.awaits_fonts() && app.session.documents().iter().all(|st| !st.is_dirty()));
+
+    // Export As, while the Dimension tool waits for its second point, writes type laid out in a font
+    // that arrived after the first one. The tool and the open document go on as they were.
+    let written = Rc::new(RefCell::new(vec![]));
+    let file = written.clone();
+    let write = move |_: &str, bytes: &[u8]| {
+        *file.borrow_mut() = bytes.to_vec();
+        Ok::<(), String>(())
+    };
+    let mut drawing = VectorcraftApp::new(Session::new(), Services { write: Some(Box::new(write)), ..Default::default() });
+    drawing.run("file.new", json!({"width": 600, "height": 600})).unwrap();
+    let area = json!({"width": 170, "height": 40, "fit": "autoHeight"});
+    let story = json!({"x": 10, "y": 10, "text": "word ".repeat(40), "font": LATER, "size": 13, "area": area});
+    let id = NodeId(drawing.run("text.create", story).unwrap()["id"].as_u64().unwrap());
+    let view = ViewInfo::default();
+    drawing.session.select_tool("dimension", view).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Drag, PointerKind::Up] {
+        drawing.session.pointer(&PointerEvent::new(kind, 400.0, 400.0), view).unwrap();
+    }
+    let shown = drawing.session.doc().unwrap().doc.clone();
+    db.add_font(named_copy(true, (LATER, "Regular", "Version 1.000", "LaterSans-Regular")).unwrap());
+    Session::new().execute("text.rescanFonts", &json!({})).unwrap();
+    drawing.run("file.exportAs", json!({"path": "/out/type.vectorcraft"})).unwrap();
+    assert!(drawing.session.tool_busy(), "the first point still waits for the second");
+    assert!(Arc::ptr_eq(&drawing.session.doc().unwrap().doc, &shown), "the open document was replaced");
+    drawing.session.select_tool("selection", view).unwrap();
+    drawing.session.poll_fonts();
+    let in_the_font = frame_height(&drawing.session.doc().unwrap().doc, id);
+    assert_ne!(frame_height(&shown, id), in_the_font, "the font sets the story in a frame of another height");
+    assert_eq!(frame_height(&vectorcraft_format::load(&written.borrow()).unwrap(), id), in_the_font, "the file has the fallback's frame");
 }

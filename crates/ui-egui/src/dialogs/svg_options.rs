@@ -399,18 +399,19 @@ pub(crate) fn browser_preview(app: &mut VectorcraftApp, p: &Value) -> Result<Val
     app.refuse_automation(BROWSER)?;
     let (selection, p) = io::take_selection(p)?;
     let svg = p.get("svg").cloned().unwrap_or_else(|| json!({}));
-    let (path, warnings) = {
-        let st = app.session.active().ok_or("no document")?;
+    let services = &mut app.services;
+    let (path, warnings) = app.session.with_layout_now(|session| {
+        let st = session.active().ok_or("no document")?;
         let stem = fileio::file_stem(&st.doc.title);
         let (doc, enc) = encode_page(st, &svg, selection, fileio::selection_doc)?;
         let dir = super::preview_folders::temp_folder_under(PREVIEW_ROOT)?;
         let target = format!("{dir}/{}.svg", super::preview_folders::preview_name(&stem));
         let named = enc.named(&doc, &target);
         for (p, bytes) in &named {
-            io::write_to(&mut app.services, p, bytes).inspect_err(|_| super::preview_folders::remove_preview_folder(&dir))?;
+            io::write_to(services, p, bytes).inspect_err(|_| super::preview_folders::remove_preview_folder(&dir))?;
         }
-        (named.first().map_or(target, |(p, _)| p.clone()), enc.notes())
-    };
+        Ok::<_, String>((named.first().map_or(target, |(p, _)| p.clone()), enc.notes()))
+    })?;
     app.open_url(&io::file_url(&path));
     let r = json!({ "path": path, "warnings": warnings });
     if !warnings.is_empty() {

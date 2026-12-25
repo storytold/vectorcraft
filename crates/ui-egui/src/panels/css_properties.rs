@@ -201,7 +201,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// `all` the document's) → `{css, rules}`.
 pub(crate) fn copy(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let id = if p.get("scope").and_then(Value::as_str) == Some("all") { "css.generate" } else { "css.selection" };
-    let r = app.session.execute(id, p).map_err(|e| e.to_string())?;
+    let r = app.session.with_layout_now(|s| s.execute(id, p)).map_err(|e| e.to_string())?;
     let css = r["css"].as_str().filter(|c| !c.is_empty()).ok_or("no CSS to copy: select objects with CSS of their own")?.to_string();
     let rules = r["rules"].as_array().map_or(0, Vec::len);
     app.clipboard_out = Some(css.clone());
