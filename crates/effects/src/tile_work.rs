@@ -3,13 +3,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Affine, BezPath, FillRule, PathData};
+use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape};
 use vectorcraft_doc::color::{GradientKind, Paint};
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::pattern::MAX_TILE_WORK;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Dash, Document, FillLayer, Node, NodeKind, PatternDef, StrokeAlign, StrokeLayer, TextObject, TextRun, live,
+    Appearance, AppearanceItem, Dash, Document, FillLayer, MAX_COORD, Node, NodeKind, PatternDef, StrokeAlign, StrokeLayer, TextObject, TextRun, live,
 };
 use vectorcraft_text::{ByRun, FontDb, PositionedGlyph, TextLayout};
 
@@ -56,6 +56,9 @@ pub struct TileWriter {
     pub deep_symbols: bool,
     /// How many wedges a turn of a conic gradient is written as; 0 for a writer that draws it whole.
     pub conic_wedges: usize,
+    /// A diamond gradient as four linear ones, each on a piece of its own
+    /// ([`vectorcraft_doc::color::GradientGeom::diamond_quadrants`]).
+    pub diamond_quadrants: bool,
     /// How many times its stored size a tile is drawn at ([`Self::drawn_under`]), for the pieces that
     /// distorted images in live art are cut into and the points of outlines: 2 to the power of this
     /// many sixteenths.
@@ -492,12 +495,36 @@ impl Measure<'_> {
             let heads = stroke::stroke_pieces(&path, st).heads;
             points = heads.iter().fold(points, |sum, head| sum.saturating_add(head.outline.elements().len()));
         }
-        if sliced && let Some(written) = stroke::written_slices(&path, FillRule::NonZero, st, &[]) {
+        if sliced {
             // A slice is an object too.
-            points = written.slices.iter().fold(points, |sum, (shape, _)| sum.saturating_add(1 + shape.elements().len()));
+            let slices = self.drawn_points(|scale| {
+                let written = stroke::written_slices_placed(&path, FillRule::NonZero, st, &[], Affine::scale(scale));
+                written.map_or(0, |written| written.slices.iter().map(|(shape, _)| 1 + shape.elements().len()).sum())
+            });
+            points = points.saturating_add(slices);
         }
         points
     }
+
+    /// What `points` gives for the size the tile is drawn at. The writers follow a curve as closely as
+    /// that size needs, so it takes more points in a larger tile. `points` is asked for the tile's own
+    /// size first, then for sizes [`Self::LARGER`] times apart, and no more once one gives more than may
+    /// be left.
+    fn drawn_points(&self, points: impl Fn(f64) -> usize) -> usize {
+        let drawn = self.writer.fineness().min(MAX_COORD);
+        let mut scale = 1.0;
+        loop {
+            let count = points(scale);
+            if scale >= drawn || count > self.left {
+                return count;
+            }
+            scale = (scale * Self::LARGER).min(drawn);
+        }
+    }
+
+    /// How many times larger each size that [`Self::drawn_points`] asks for is than the one before it: a
+    /// curve flattened as closely as the larger one needs has 8 times as many points.
+    const LARGER: f64 = 64.0;
 
     /// Whether the outline of `st` along `path` leaves an inner lobe out at the size the tile is drawn.
     /// Also `true` for a path that does not fit itself ([`Self::outline_points`]).
@@ -514,9 +541,17 @@ impl Measure<'_> {
         if along / 3 > self.left {
             return usize::MAX;
         }
-        // The writers keep the tolerance on the page, up to where it hardly adds points.
-        let tolerance = (stroke::OUTLINE_TOL / self.writer.fineness()).max(1e-4);
-        stroke::line_outline(path, st, width, tolerance).elements().len().saturating_sub(along)
+        // The writers outline the stroke enlarged to the size it is drawn at
+        // ([`stroke::outline_region_placed`]).
+        let outline = |scale: f64| {
+            let mut large = StrokeLayer { width: st.width * scale, dash: st.dash.clone().filter(Dash::is_drawn), ..st.clone() };
+            if let Some(dash) = &mut large.dash {
+                dash.scale(scale);
+            }
+            let outline = stroke::line_outline(&(Affine::scale(scale) * path), &large, width * scale, stroke::OUTLINE_TOL);
+            outline.elements().len().saturating_sub(along)
+        };
+        self.drawn_points(outline)
     }
 
     /// Take the `points` points of path or compound path `n` for each fill and stroke it is painted
@@ -541,9 +576,15 @@ impl Measure<'_> {
                     continue;
                 }
             }
-            let wedges = match item.paint() {
+            let pieces = match item.paint() {
+                // A wedge is an object of at least three points.
                 Paint::Gradient(g) if self.writer.conic_wedges > 0 && g.gradient.kind == GradientKind::Conic => {
-                    g.gradient.conic_wedge_count(self.writer.conic_wedges)
+                    g.gradient.conic_wedge_count(self.writer.conic_wedges).saturating_mul(4)
+                }
+                Paint::Gradient(g) if self.writer.diamond_quadrants && g.gradient.kind == GradientKind::Diamond => {
+                    let area = item_path(n).map_or(Rect::ZERO, |path| path.bounding_box());
+                    let quadrants = g.resolve(area).diamond_quadrants(area);
+                    quadrants.map_or(0, |quadrants| quadrants.iter().map(|(outline, _)| 1 + outline.len()).sum())
                 }
                 _ => 0,
             };
@@ -551,8 +592,7 @@ impl Measure<'_> {
                 AppearanceItem::Stroke(st) => self.stroke_points(n, st),
                 AppearanceItem::Fill(_) => 0,
             };
-            // A wedge is an object of at least three points.
-            if !self.take(points.saturating_add(more).saturating_add(wedges.saturating_mul(4))) {
+            if !self.take(points.saturating_add(more).saturating_add(pieces)) {
                 return false;
             }
         }

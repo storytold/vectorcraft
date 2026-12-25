@@ -743,6 +743,7 @@ impl<'a> Writer<'a> {
             hidden: self.in_hidden || !matches!(self.hidden, HiddenObjects::Omit),
             type_outlines: self.outline_text,
             conic_wedges: CONIC_WEDGES,
+            diamond_quadrants: true,
             ..TileWriter::default()
         }
         .drawn_under(placed);

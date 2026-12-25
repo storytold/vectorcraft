@@ -1359,6 +1359,7 @@ impl<'a> Scene<'a> {
             trimmed_outlines: true,
             clipped_strokes: true,
             conic_wedges: CONIC_WEDGE_COUNT,
+            diamond_quadrants: true,
             ..TileWriter::default()
         }
         .drawn_under(self.placed * paint_xf);
@@ -1565,8 +1566,8 @@ impl<'a> Scene<'a> {
         self.region = larger.transform_rect_bbox(region);
         self.placed = placed * larger.inverse();
         match area {
-            // In a tile drawn larger than its art, the area is outlined as fine as the tile shows it.
-            Some(area) if max_stretch(placed) <= max_stretch(xf) * (1.0 + 1e-6) => {
+            // Where the enlarged space is still drawn larger, the area is outlined as fine as it is shown.
+            Some(area) if max_stretch(self.placed) <= 1.0 + 1e-6 => {
                 self.note_item(st.opacity, st.blend);
                 let overprint = self.overprints(st.overprint, &st.paint);
                 self.fill(&area.to_bezpath(), FillRule::NonZero, &st.paint.stroke_as_fill(), st.paint_bounds(bounds), overprint);

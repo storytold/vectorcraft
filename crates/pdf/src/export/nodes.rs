@@ -1424,6 +1424,7 @@ impl Exporter<'_> {
             clipped_strokes: true,
             shaded_meshes: true,
             deep_symbols: true,
+            diamond_quadrants: true,
             ..TileWriter::default()
         }
         .drawn_under(self.tile_placement * at);

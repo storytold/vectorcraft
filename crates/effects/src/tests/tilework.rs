@@ -6,7 +6,7 @@ use craft_geom::{Affine, BezPath, PathData, Rect, shapes};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{
     Appearance, CharStyle, Dash, Document, InlineArt, Node, NodeId, NodeKind, OpacityMask, PatternDef, RepeatKind, RepeatSpec, StrokeAlign,
-    StrokeLayer, Symbol, TextObject, TextRun, pattern::MAX_TILE_WORK,
+    StrokeGradientMode, StrokeLayer, Symbol, TextObject, TextRun, pattern::MAX_TILE_WORK,
 };
 
 use crate::*;
@@ -186,9 +186,47 @@ fn a_tile_counts_its_objects_and_the_points_of_each_paint() {
     disabled.extras_mut().mask.as_mut().unwrap().disabled = true;
     assert_eq!(of(disabled.clone(), TileWriter { masks: true, ..plain }), 6);
     assert_eq!(of(disabled, TileWriter { masks: true, disabled_masks: true, ..plain }), 11);
-    let conic = || square(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Conic, stops.clone())))), Paint::None);
+    let shaded = |kind: GradientKind| square(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(kind, stops.clone())))), Paint::None);
+    let conic = || shaded(GradientKind::Conic);
     assert_eq!(of(conic(), plain), 6);
     assert_eq!(of(conic(), TileWriter { conic_wedges: 360, ..plain }), 6 + 4 * 360);
+    // Four shapes, of 18, 14, 14 and 10 points.
+    let quadrants = TileWriter { diamond_quadrants: true, ..plain };
+    assert_eq!(of(shaded(GradientKind::Diamond), plain), 6);
+    assert_eq!(of(shaded(GradientKind::Diamond), quadrants), 6 + 4 + 56);
+    assert_eq!(of(shaded(GradientKind::Radial), quadrants), 6);
+}
+
+/// A curved stroke written as its outline counts the points that the writers outline it with at the
+/// size its tile is drawn, however large, and a gradient along it the slices they cut it into there.
+#[test]
+fn a_tile_counts_a_curved_stroke_at_the_size_it_is_drawn() {
+    let doc = Document::new(100.0, 100.0);
+    let mut bp = BezPath::new();
+    bp.move_to((0.0, 0.0));
+    bp.curve_to((30.0, 0.0), (60.0, 30.0), (60.0, 60.0));
+    let curve = Node::path(NodeId(1), PathData::from_bezpath(&bp), Appearance::basic(Paint::None, red(), 5.0));
+    let at = |n: &Node, writer: TileWriter, scale: f64| size(&doc, n.clone(), writer.drawn_under(Affine::scale(scale)));
+    let outlined = TileWriter { stroke_outlines: true, ..TileWriter::default() };
+    let st = curve.appearance.stroke().unwrap();
+    for scale in [1.0, 16.0, 128.0, 16_384.0, 1_048_576.0] {
+        let large = StrokeLayer { width: 5.0 * scale, ..st.clone() };
+        let written = stroke::line_outline(&(Affine::scale(scale) * &bp), &large, 5.0 * scale, stroke::OUTLINE_TOL);
+        // The tile, the object and the curve's two points, beside the outline's beyond the curve.
+        assert_eq!(at(&curve, outlined, scale), 4 + written.elements().len() - 2, "{scale}");
+    }
+    assert!(at(&curve, outlined, 1_048_576.0) > at(&curve, outlined, 128.0), "more points in a larger tile");
+    // Where more than fits comes of it, the tile is refused.
+    let mut work = TileWork::with_limit(20);
+    assert!(!work.reserve(&doc, &tile("p", curve.clone()), 1, outlined.drawn_under(Affine::scale(1_048_576.0)), &mut |_, _, _| None));
+    assert_eq!(work.left(), 20);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let mut along = curve.clone();
+    let stroke = along.appearance.stroke_mut().unwrap();
+    stroke.paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    stroke.gradient_mode = StrokeGradientMode::Along;
+    let clipped = TileWriter { clipped_strokes: true, ..TileWriter::default() };
+    assert!(at(&along, clipped, 1024.0) > 2 * at(&along, clipped, 1.0), "the slices of a gradient along the line");
 }
 
 /// A line that a writer writes as its outline counts the outline's points, also where one dash goes round
