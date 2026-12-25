@@ -1411,7 +1411,7 @@ fn add_item(s: &mut Session, p: &Value, fill: bool) -> Result<Value> {
         let lines: Vec<NodeId> = added.iter().map(|(id, _)| *id).collect();
         let mut rows = top_paint_changed(&before, d, &ids);
         rows.extend(painted_rows(d, added));
-        super::graph::capture_series_top_paints(d, &rows);
+        super::graph::capture_series_top_paints(&before, d, &rows);
         capture_row_edits(&before, d, &ids);
         // A graph line keeps the row it got for its kind, also when it showed that row's paint, weight and transparency.
         super::graph::capture_line_kind_rows(d, &lines, (fill, !fill), false);
@@ -1440,7 +1440,7 @@ fn clear_appearance(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let kept = capture_series_looks(&before, d, &ids);
-        let painted = super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, &ids));
+        let painted = super::graph::capture_series_top_paints(&before, d, &top_paint_changed(&before, d, &ids));
         let object = super::graph::capture_series_object_opacity(d, &ids);
         let labels = super::graph::capture_label_rows(d, &ids);
         Ok(count_changed(d, &before, &ids) + usize::from(kept || painted || object || labels))
@@ -1563,7 +1563,7 @@ pub(super) fn capture_series_writes(
     let mut rows = top_paint_changed(before, d, ids);
     rows.extend(written(d, paints));
     let kept = super::graph::capture_series_opacity(d, &opacity_rows) | super::graph::capture_series_overprint(d, &overprint_rows);
-    let painted = super::graph::capture_series_top_paints(d, &rows);
+    let painted = super::graph::capture_series_top_paints(before, d, &rows);
     let objects = if object { ids.to_vec() } else { object_opacity_changed(before, d, ids) };
     let stored = super::graph::capture_series_object_opacity(d, &objects);
     kept || painted || stored
@@ -1614,7 +1614,7 @@ pub(crate) fn capture_series_paint_writes(
         rows.extend(painted_rows(d, shown.collect::<Vec<_>>()));
     }
     let overprint = super::graph::capture_series_overprint(d, &top_overprint_changed(before, d, &marks));
-    super::graph::capture_series_top_paints(d, &rows) || overprint
+    super::graph::capture_series_top_paints(before, d, &rows) || overprint
 }
 
 /// Store on the graph the opacity and blend mode of each row an edit wrote (`written`: an object with the index of the
@@ -1713,7 +1713,7 @@ fn transfer(s: &mut Session, p: &Value) -> Result<Value> {
         // The targets last: on marks of one series, their paint is the one the series keeps.
         let mut rows = top_paint_changed(&before, d, &changed);
         rows.extend(painted_rows(d, both_kinds(&targets)));
-        let painted = super::graph::capture_series_top_paints(d, &rows);
+        let painted = super::graph::capture_series_top_paints(&before, d, &rows);
         let object = super::graph::capture_series_object_opacity(d, &changed);
         // The targets last: on two labels of one kind, the target's rows are the ones the kind keeps. Graph lines are
         // taken in paint order, so the targets are captured again on their own, after a cleared source in front of them.
@@ -1776,7 +1776,7 @@ fn reduce_basic(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let kept = capture_series_looks(&before, d, &ids);
-        let painted = super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, &ids));
+        let painted = super::graph::capture_series_top_paints(&before, d, &top_paint_changed(&before, d, &ids));
         let labels = capture_row_edits(&before, d, &ids);
         Ok(count_changed(d, &before, &ids) + usize::from(kept || painted || labels))
     })?;
@@ -1869,7 +1869,7 @@ pub(super) fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
         let written = edited.iter().copied().filter(|(_, fill)| paint.is_some() || (!*fill && p.get("weight").is_some()));
         let mut rows = top_paint_changed(&before, d, &ids);
         rows.extend(painted_rows(d, written));
-        let painted = super::graph::capture_series_top_paints(d, &rows);
+        let painted = super::graph::capture_series_top_paints(&before, d, &rows);
         let wrote: HashSet<NodeId> = edited.iter().map(|(id, _)| *id).collect();
         let reached = shown_rows_edited(&before, d, reached, |id| wrote.contains(&id));
         let labels = capture_row_edits(&before, d, &reached);
@@ -1978,7 +1978,7 @@ fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let kept = capture_series_look_changes(&before, d, &ids);
-        let painted = super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, &ids));
+        let painted = super::graph::capture_series_top_paints(&before, d, &top_paint_changed(&before, d, &ids));
         let labels = capture_row_edits(&before, d, &shown_rows_edited(&before, d, reached, |_| false));
         Ok(count_changed(d, &before, &ids) + usize::from(kept || painted || labels))
     })?;
@@ -2079,7 +2079,7 @@ fn duplicate_item(s: &mut Session, p: &Value) -> Result<Value> {
         let mut rows = top_paint_changed(&before, d, &ids);
         let top_copies: HashSet<NodeId> = added.iter().map(|(id, _)| *id).collect();
         rows.extend(painted_rows(d, added));
-        super::graph::capture_series_top_paints(d, &rows);
+        super::graph::capture_series_top_paints(&before, d, &rows);
         capture_row_edits(&before, d, &shown_rows_edited(&before, d, reached, |id| top_copies.contains(&id)));
         Ok(())
     })?;
@@ -2119,7 +2119,7 @@ fn show_all_hidden(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(EngineError::Other("Show All Hidden Attributes: nothing is hidden".into()));
         }
         capture_series_look_changes(&before, d, &shown);
-        super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, &shown));
+        super::graph::capture_series_top_paints(&before, d, &top_paint_changed(&before, d, &shown));
         capture_row_edits(&before, d, &shown);
         Ok(shown)
     })?;
@@ -2175,7 +2175,7 @@ fn move_item(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let kept = capture_series_look_changes(&before, d, &ids);
-        let painted = super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, &ids));
+        let painted = super::graph::capture_series_top_paints(&before, d, &top_paint_changed(&before, d, &ids));
         let labels = super::graph::capture_label_changes(&before, d, &ids, true, None);
         Ok(count_changed(d, &before, &ids) + usize::from(kept || painted || labels))
     })?;
@@ -2222,7 +2222,7 @@ fn move_items(s: &mut Session, p: &Value, ids: &[NodeId], to: usize) -> Result<V
             }
         }
         let kept = capture_series_look_changes(&before, d, ids);
-        let painted = super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, ids));
+        let painted = super::graph::capture_series_top_paints(&before, d, &top_paint_changed(&before, d, ids));
         let labels = super::graph::capture_label_changes(&before, d, ids, true, None);
         Ok(count_changed(d, &before, ids) + usize::from(kept || painted || labels))
     })?;
@@ -2529,13 +2529,14 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let label_changes = std::cell::RefCell::new(TypeChanges::new(styles.clone(), styles.clone()));
     let mut changes = TypeChanges::new(styles.clone(), styles);
+    let kept_characters = super::graph::kept_label_characters(&s.doc()?.doc, &characters);
     let kept_text = |id: NodeId, st: &mut CharStyle| {
         if let (Some(from), Some(para)) = (label_styles.get(&id), kept_para)
             && let Some(followed) = label_changes.borrow_mut().follow(from.as_deref(), para.style_name.as_deref(), st)
         {
             *st = followed;
         }
-        if let Some(cs) = characters.get(&id) {
+        if let Some(cs) = kept_characters.get(&id) {
             Picked::characters(st, cs);
         }
         run_attrs(st, &source_rows, &attrs.appearance);
@@ -2671,7 +2672,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         let mut rows = top_paint_changed(&before, d, &targets);
         rows.extend(painted_rows(d, written(paints)));
         let kept = super::graph::capture_series_opacity(d, &opacity_rows) | super::graph::capture_series_overprint(d, &overprint_rows);
-        let painted = super::graph::capture_series_top_paints(d, &rows);
+        let painted = super::graph::capture_series_top_paints(&before, d, &rows);
         // A pick of the object's transparency writes it on every target.
         let objects = if attrs.appearance.transparency { targets.clone() } else { object_opacity_changed(&before, d, &targets) };
         let object = super::graph::capture_series_object_opacity(d, &objects);

@@ -4764,6 +4764,46 @@ fn an_edit_on_a_sheared_graphs_mark_keeps_the_kept_gradients_place() {
     }
 }
 
+/// A stop's new color on a mark leaves a radial gradient where the series keeps it, after the graph was sheared or scaled
+/// unevenly and back again, which leaves the drawn gradient the same circle with its vector turned. A vector turned by an
+/// edit is kept.
+#[test]
+fn a_recolored_radial_gradient_keeps_its_place_after_the_graph_is_sheared_or_scaled_and_back() {
+    for (command, there, back) in [
+        ("object.shear", json!({"angle": 20, "origin": [0, 0]}), json!({"angle": -20, "origin": [0, 0]})),
+        ("object.scale", json!({"sx": 200, "sy": 100, "origin": [0, 0]}), json!({"sx": 50, "sy": 100, "origin": [0, 0]})),
+    ] {
+        let (mut s, id, _, marks) = column_marks();
+        s.execute("paint.setStroke", &json!({"ids": [marks[1].0], "gradient": {"kind": "radial"}})).unwrap();
+        s.execute("stroke.set", &json!({"ids": [marks[1].0], "weight": 4})).unwrap();
+        s.execute("paint.setGradientGeom", &json!({"ids": [marks[1].0], "stroke": true, "start": [150, 200], "end": [162, 272]})).unwrap();
+        s.execute("graph.setData", &json!({"id": id.0, "rows": [[1.3, 2], [3.7, 4], [6.1, 1]]})).unwrap();
+        let mark = series_parts(&s, id, 0)[0].id;
+        let gradient = |p: &Paint| {
+            let Paint::Gradient(g) = p else { panic!("{command}: not a gradient: {p:?}") };
+            (g.geom.unwrap(), g.gradient.stops[0].color)
+        };
+        let drawn = |s: &Session| gradient(&s.doc().unwrap().doc.node(mark).unwrap().appearance.stroke_paint()).0;
+        let kept = |s: &Session| gradient(spec(s, id).series_paints[0].stroke.as_ref().unwrap());
+        let ((was, color), placed) = (kept(&s), drawn(&s));
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute(command, &there).unwrap();
+        s.execute(command, &back).unwrap();
+        let at = drawn(&s);
+        assert!(at.start.distance(placed.start) < 1e-6 && at.end.distance(placed.end) > 1.0, "{command}: drawn at {placed:?}, then at {at:?}");
+        s.execute("paint.editGradient", &json!({"ids": [mark.0], "stroke": true, "stop": {"index": 0, "color": "#ff0000"}})).unwrap();
+        let (now, recolored) = kept(&s);
+        assert_ne!(color, recolored, "{command}");
+        assert!(was.start.distance(now.start) < 1e-9 && was.end.distance(now.end) < 1e-9, "{command}: kept at {was:?}, now at {now:?}");
+        assert!((was.aspect - now.aspect).abs() < 1e-9, "{command}: kept at {was:?}, now at {now:?}");
+        let along = at.end - at.start;
+        let turned = json!({"ids": [mark.0], "stroke": true, "start": [at.start.x, at.start.y], "end": [at.start.x - along.y, at.start.y + along.x]});
+        s.execute("paint.setGradientGeom", &turned).unwrap();
+        let (turned, _) = kept(&s);
+        assert!(turned.start.distance(was.start) < 1e-6 && turned.end.distance(was.end) > 0.1, "{command}: kept at {was:?}, now at {turned:?}");
+    }
+}
+
 /// A gradient a series fits to each mark's box stays fitted to it when a mark of the rotated or sheared graph gets
 /// another stop color, and writing the mark's stroke weight as it is leaves the document as it is.
 #[test]
@@ -4813,7 +4853,8 @@ fn rewriting_a_drawn_gradient_fill_on_a_series_mark_with_no_height_keeps_the_kep
         .find(|m| matches!(m.appearance.fill_paint(), Paint::Gradient(_)) && m.geometric_bounds().is_some_and(|b| b.height() < 1e-9))
         .unwrap()
         .id;
-    let changed = s.edit("Write the fill as it is", |d, _| Ok(super::capture_series_top_paints(d, &[(flat, true)]))).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let changed = s.edit("Write the fill as it is", |d, _| Ok(super::capture_series_top_paints(&before, d, &[(flat, true)]))).unwrap();
     assert!(!changed);
     assert_eq!(spec(&s, id).series_paints[0], kept);
 }
@@ -9122,6 +9163,72 @@ fn a_size_given_to_a_sheared_graphs_labels_stays_when_drawn_again() {
     assert!((size - 24.0).abs() < 1e-6, "a category label shows {size} pt");
 }
 
+/// The size and horizontal scale that the characters of label `text` of graph `id` show on the page.
+fn shown_type(s: &Session, id: NodeId, text: &str) -> [f64; 2] {
+    let label = s.doc().unwrap().doc.node(text_id(s, id, "Axes", text)).unwrap().clone();
+    let NodeKind::Text(t) = &label.kind else { panic!("{text}: not type") };
+    let st = t.effective_char_style(&t.first_style()).unwrap();
+    [st.size, st.h_scale]
+}
+
+/// A paragraph style picked onto a label of a sheared graph gives it the style's size as the label shows it, slanted with
+/// the graph, and the labels of its kind show that size when the graph is drawn again.
+#[test]
+fn a_picked_paragraph_styles_size_stays_when_a_sheared_graph_is_drawn_again() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let pick = |s: &mut Session, name: &str, size: f64| {
+        let source = s.execute("text.create", &json!({"x": 600, "y": 600, "text": name})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paraStyle.new", &json!({"name": name, "attrs": {}, "charAttrs": {"size": size}})).unwrap();
+        s.execute("paraStyle.apply", &json!({"name": name, "id": source})).unwrap();
+        let label = text_id(s, id, "Axes", "4");
+        let picks = json!({"appearance": false, "character": false, "paragraph": true});
+        s.execute("appearance.copyFrom", &json!({"source": source, "ids": [label.0], "apply": picks})).unwrap();
+    };
+    // The labels have the size of the first style, so they take the size of the next one.
+    let size = shown_type(&s, id, "4")[0];
+    pick(&mut s, "Small", size);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.shear", &json!({"angle": 45})).unwrap();
+    pick(&mut s, "Large", 2.0 * size);
+    let picked = shown_type(&s, id, "4")[0];
+    let (large, small) = (2.0 * size * 2f64.sqrt(), size * 2f64.sqrt());
+    assert!((picked - large).abs() < 1e-6, "the picked label shows {picked} pt");
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
+    for (text, expected) in [("4", large), ("0", large), ("Q1", small)] {
+        let shown = shown_type(&s, id, text)[0];
+        assert!((shown - expected).abs() < 1e-6, "{text} shows {shown} pt, not {expected}");
+    }
+}
+
+/// The size and horizontal scale the Eyedropper gives a label of a graph that was scaled, or sheared along the page's
+/// vertical axis, and not drawn again since, are the ones the labels of its kind show when it is drawn again.
+#[test]
+fn a_size_picked_onto_a_transformed_graphs_label_stays_when_drawn_again() {
+    for (command, params) in [
+        ("object.scale", json!({"sx": 200, "sy": 200})),
+        ("object.scale", json!({"sx": 200, "sy": 100})),
+        ("object.shear", json!({"angle": 30, "axis": "vertical"})),
+    ] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "column");
+        let from = s.execute("text.create", &json!({"x": 600, "y": 600, "text": "Large", "size": 24})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute(command, &params).unwrap();
+        let label = text_id(&s, id, "Axes", "Q1");
+        s.execute("appearance.copyFrom", &json!({"source": from, "ids": [label.0]})).unwrap();
+        let [size, h_scale] = shown_type(&s, id, "Q1");
+        assert!((size - 24.0).abs() < 1e-6, "{command} {params}: the label shows {size} pt");
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4"})).unwrap();
+        for text in ["Q1", "Q2"] {
+            let [now, now_h] = shown_type(&s, id, text);
+            assert!((now - size).abs() < 1e-6 && (now_h - h_scale).abs() < 1e-6, "{command} {params}: {text} shows {now} pt at {now_h}%");
+        }
+    }
+}
+
 /// The plot of a sheared graph with a column design made of a Repeater that is not clipped stays where it is when the
 /// graph is drawn again.
 #[test]
@@ -9503,9 +9610,10 @@ fn a_pattern_placed_on_a_rotated_graphs_series_mark_stays_in_place() {
     let label = text_id(&s, id, "Axes", "Q2");
     let expected = craft_geom::Affine::translate((150.0, 120.0));
     let pattern = Paint::Pattern { pattern: "Dots".into(), xf: expected };
+    let before = s.doc().unwrap().doc.clone();
     s.edit("Pattern series", |d, _| {
         d.node_mut(mark).unwrap().appearance = vectorcraft_doc::Appearance::basic(pattern.clone(), pattern.clone(), 2.0).into();
-        super::series::capture_series_top_paints(d, &[(mark, true), (mark, false)]);
+        super::series::capture_series_top_paints(&before, d, &[(mark, true), (mark, false)]);
         d.node_mut(label).unwrap().appearance = vectorcraft_doc::Appearance::basic(pattern.clone(), pattern.clone(), 2.0).into();
         super::series::capture_label_rows(d, &[label]);
         Ok(())

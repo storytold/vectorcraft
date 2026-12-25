@@ -2487,7 +2487,8 @@ blend mode, of the frontmost path of a series whose opacity they change. A gradi
 to the box of the path it was stored from (a stroke's box is the path's bounds grown by half the weight), and every path
 of the series, the legend swatch included, takes it at the same place on its own box when the graph is drawn again, also
 after the data changes or the graph moves. The graph saves this as `fillUnitBox` and `strokeUnitBox` in its series
-paints. A gradient stored from a path with no width or no height is drawn at the place in the document where it was
+paints. An edit that leaves the gradient where it is on the path, such as a new stop color, leaves the stored placement as
+it is. A gradient stored from a path with no width or no height is drawn at the place in the document where it was
 stored. So is a gradient a graph stored without these flags. Every command here that stores a stroke's paint or weight
 stores its caps, joins, miter limit and dashes too, and `stroke.set` and Global Edit store them when only they change.
 The graph saves those that differ from a new stroke's as `strokeStyle` in its series paints, and every path of the
