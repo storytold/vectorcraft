@@ -128,6 +128,23 @@ fn type_to_wrap(d: &Document, ids: &[NodeId]) -> HashSet<NodeId> {
     texts.into_iter().filter(|(_, layer, at)| top.get(layer).is_some_and(|t| t > at)).map(|(id, _, _)| id).collect()
 }
 
+/// Whether `n` is an Image Trace object whose hidden image holds text wrap options, which a tracing
+/// too large to take them leaves there.
+fn image_holds_wrap(n: &Node) -> bool {
+    super::is_trace_group(n) && n.children().and_then(|c| c.first()).is_some_and(|image| image.extras().wrap.is_some())
+}
+
+/// Set the text wrap options of `n`. The hidden image of an Image Trace object loses the ones it
+/// holds, so they do not come back after these.
+fn set_wrap(n: &mut Node, wrap: Option<TextWrap>) {
+    if image_holds_wrap(n)
+        && let Some(image) = n.children_mut().and_then(|c| c.first_mut())
+    {
+        Arc::make_mut(image).extras_mut().wrap = None;
+    }
+    n.extras_mut().wrap = wrap;
+}
+
 fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = checked_ids_or_selection(s, p, "object.textWrap.make")?;
     let w = wrap_param(p, TextWrap::default(), "object.textWrap.make")?;
@@ -147,7 +164,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     if changed {
         s.edit("Make Text Wrap", |d, _| {
             for id in &objects {
-                d.node_mut(*id).ok_or(EngineError::NoNode(*id))?.extras_mut().wrap = Some(w);
+                set_wrap(d.node_mut(*id).ok_or(EngineError::NoNode(*id))?, Some(w));
             }
             for id in &text {
                 d.node_mut(*id).ok_or(EngineError::NoNode(*id))?.extras_mut().wrap = None;
@@ -170,7 +187,7 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
         let d = &s.doc()?.doc;
         checked_ids_or_selection(s, p, "object.textWrap.release")?
             .into_iter()
-            .filter(|i| d.node(*i).is_some_and(|n| n.extras().wrap.is_some()))
+            .filter(|i| d.node(*i).is_some_and(|n| n.extras().wrap.is_some() || image_holds_wrap(n)))
             .collect()
     };
     if ids.is_empty() {
@@ -179,7 +196,7 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit("Release Text Wrap", |d, _| {
         for id in &ids {
             if let Some(n) = d.node_mut(*id) {
-                n.extras_mut().wrap = None;
+                set_wrap(n, None);
             }
         }
         Ok(())
@@ -213,7 +230,7 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(n) = d.node_mut(*id)
                 && !matches!(n.kind, NodeKind::Layer { .. })
             {
-                n.extras_mut().wrap = Some(w);
+                set_wrap(n, Some(w));
             }
         }
         Ok(())
@@ -847,6 +864,71 @@ mod tests {
                 run(&mut s, "edit.undo", json!({}));
                 assert_eq!((above_type(&s), lines(&s, t)), (art, around), "{name}: undone");
             }
+        }
+    }
+
+    /// A closed path of `anchors` corners.
+    fn zigzag(anchors: usize) -> craft_geom::PathData {
+        use craft_geom::{PathData, Point, SubPath};
+
+        let corners: Vec<Point> = (0..anchors).map(|i| Point::new(i as f64 * 0.05, if i % 2 == 0 { 0.0 } else { 5.0 })).collect();
+        PathData::single(SubPath::polyline(&corners, true))
+    }
+
+    /// Break Link gives the instance's text wrap to the symbol's art. Art too large to take it keeps
+    /// the text wrap it has in the symbol.
+    #[test]
+    fn symbol_art_too_large_for_the_text_wrap_of_its_instance_keeps_its_own() {
+        use craft_geom::Affine;
+        use vectorcraft_doc::{Appearance, Node, Symbol, TextWrap, text::MAX_TAKEN_WRAP};
+
+        let (outer, own) = (TextWrap { offset: 9.0, invert: true }, TextWrap::default());
+        for (anchors, expected) in [(100, outer), (MAX_TAKEN_WRAP, own)] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            s.edit("Add", |d, sel| {
+                let mut art = Node::path(d.alloc_id(), zigzag(anchors), Appearance::default_art());
+                art.extras_mut().wrap = Some(own);
+                d.symbols.push(Symbol { name: "Big".into(), dynamic: false, art: std::sync::Arc::new(art) });
+                let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Big".into(), xf: Affine::IDENTITY });
+                instance.extras_mut().wrap = Some(outer);
+                let layer = d.default_layer();
+                sel.set([d.insert(layer, 0, instance)?]);
+                Ok(())
+            })
+            .unwrap();
+            run(&mut s, "symbol.breakLink", json!({}));
+            let made = &s.doc().unwrap().doc.layers[0].children().unwrap()[0];
+            assert!(matches!(made.kind, NodeKind::Path { .. }), "{anchors} anchors");
+            assert_eq!(made.extras().wrap, Some(expected), "{anchors} anchors");
+        }
+    }
+
+    /// Expand Appearance makes one path of each of three fills and strokes. When their outlines
+    /// together are past the limit, neither the group of them nor a path in it has the text wrap.
+    #[test]
+    fn expanded_art_past_the_outline_limit_has_no_text_wrap() {
+        use vectorcraft_doc::{Appearance, Node, TextWrap, text::MAX_TAKEN_WRAP};
+
+        for (anchors, wrapped) in [(100, true), (MAX_TAKEN_WRAP / 2, false)] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            let mut look = Appearance::default_art();
+            look.items.push(look.items[0].clone());
+            s.edit("Add", |d, sel| {
+                let mut n = Node::path(d.alloc_id(), zigzag(anchors), look);
+                n.extras_mut().wrap = Some(TextWrap::default());
+                let layer = d.default_layer();
+                sel.set([d.insert(layer, 0, n)?]);
+                Ok(())
+            })
+            .unwrap();
+            run(&mut s, "effect.expandAppearance", json!({}));
+            let made = &s.doc().unwrap().doc.layers[0].children().unwrap()[0];
+            assert_eq!(made.children().map(Vec::len), Some(3), "{anchors} anchors");
+            let mut wraps = vec![];
+            made.walk(&mut |n| wraps.extend(n.extras().wrap.map(|_| n.id)));
+            assert_eq!(wraps, wrapped.then_some(made.id).into_iter().collect::<Vec<_>>(), "{anchors} anchors");
         }
     }
 

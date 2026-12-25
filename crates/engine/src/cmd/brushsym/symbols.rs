@@ -673,6 +673,16 @@ fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
     Some(art)
 }
 
+/// Give `art`, which [`expanded_instance`] made of `inst`, the text wrap options of `inst`
+/// ([`Node::take_text_wrap`]). Art too large for them keeps the options the symbol's art has.
+fn take_instance_wrap(art: &mut Node, inst: &Node) {
+    let own = art.extras().wrap;
+    art.take_text_wrap(inst);
+    if own.is_some() && art.extras().wrap.is_none() {
+        art.extras_mut().wrap = own;
+    }
+}
+
 /// The placement estimate for instance `inst` in `d`: its
 /// symbol's object count with the art of its opacity masks, or
 /// [`vectorcraft_doc::NineSliceMap::most_placed`] when it is placed through 9-slice guides, plus
@@ -713,7 +723,7 @@ fn break_links(d: &mut Document, ids: &[NodeId], cmd: &str) -> Result<Vec<(NodeI
         let Some(inst) = d.node(*id).cloned() else { continue };
         let Some(mut art) = expanded_instance(d, &inst) else { continue };
         let (par, idx, _) = d.position(*id).ok_or(EngineError::NoNode(*id))?;
-        art.take_text_wrap(&inst);
+        take_instance_wrap(&mut art, &inst);
         art.visible &= inst.visible;
         art.locked |= inst.locked;
         let aid = art.id;
@@ -752,7 +762,7 @@ pub(crate) fn expand_colored_instance(d: &mut Document, art: &mut Node, left: &m
         let refusal = || EngineError::Other("Too many or unresolved sampled symbol pieces to expand".into());
         *left = left.checked_sub(expanded_bound(d, art)).ok_or_else(refusal)?;
         let mut placed = expanded_instance(d, art).ok_or_else(refusal)?;
-        placed.take_text_wrap(art);
+        take_instance_wrap(&mut placed, art);
         placed.visible &= art.visible;
         placed.locked |= art.locked;
         *art = placed;
@@ -787,7 +797,7 @@ fn expand_in_place(d: &mut Document, id: NodeId) -> Result<bool> {
     let Some(mut art) = expanded_instance(d, &inst) else { return Ok(false) };
     let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
     art.id = id;
-    art.take_text_wrap(&inst);
+    take_instance_wrap(&mut art, &inst);
     art.visible &= inst.visible;
     art.locked |= inst.locked;
     d.remove(id)?;

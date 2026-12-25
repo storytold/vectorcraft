@@ -1726,8 +1726,9 @@ fn symbol_art_with_wrap_objects_inside_keeps_them_in_place_of_the_instances() {
     }
 }
 
-/// Art with an outline past the limit takes no text wrap, unless the object it replaces has as
-/// large an outline.
+/// Art with an outline past the limit has no text wrap, unless the object it replaces has as large
+/// an outline. Then neither the art nor a part of it copied from that object keeps the options. What
+/// a group holds keeps its own.
 #[test]
 fn art_with_a_large_outline_takes_no_text_wrap() {
     let square = Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art()));
@@ -1743,13 +1744,25 @@ fn art_with_a_large_outline_takes_no_text_wrap() {
         n.take_text_wrap(from);
         assert_eq!(text_wraps(&n).len(), taken, "{count} squares");
     }
-    // The source kept inside, such as the hidden image of a tracing, keeps its options then.
-    let mut n = art(most + 1);
-    let mut kept = source.clone();
-    (kept.id, kept.visible) = (NodeId(3), false);
-    n.children_mut().unwrap().push(Arc::new(kept));
-    n.take_text_wrap(&source);
-    assert_eq!(text_wraps(&n), [(3, crate::TextWrap::default())]);
+    // Art copied from its source with the options, whose first and last parts are copies too.
+    let mut group = Node::group(NodeId(4), vec![square.clone()]);
+    group.extras_mut().wrap = Some(crate::TextWrap::default());
+    let mut copy = source.clone();
+    copy.id = NodeId(3);
+    let copy = Arc::new(copy);
+    let wrapped = |count: usize, from: &Node| {
+        let mut n = art(count);
+        n.extras_mut().wrap = Some(crate::TextWrap::default());
+        let parts = n.children_mut().unwrap();
+        parts[0] = copy.clone();
+        parts[count - 1] = copy.clone();
+        n.take_text_wrap(from);
+        text_wraps(&n).into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+    };
+    assert_eq!(wrapped(most, &source), [1]);
+    assert!(wrapped(most + 1, &source).is_empty());
+    assert_eq!(wrapped(most, &group), [1, 3, 3]);
+    assert_eq!(wrapped(most + 1, &group), [3, 3]);
 }
 
 /// The fills and strokes that a clipping path paints have none of its text wrap options, whether

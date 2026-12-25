@@ -22540,8 +22540,13 @@ For other unusually complex groups, the layout can leave less room for text to s
 The text wrap of an object stays on the art that Create Outlines, Outline Stroke, Expand, Expand Appearance, Break Link
 to Symbol, Rasterize, Image Trace and its Release make of it, and on the type and strokes that Flatten Transparency
 outlines. The outermost object made has the options once. The image that Rasterize makes of several objects has no text
-wrap. Neither has the art of a symbol instance with wrap objects of its own inside, nor art whose outline has more than
-20,000 anchors and subpaths when that is more than the object had. These rules are VectorCraft's own.
+wrap, and neither has the image of a group that has none itself, even with a wrap object in it. The art of a symbol
+instance with wrap objects of its own inside keeps those in place of the instance's options. Art whose outline has more
+than 20,000 anchors and subpaths, and more than the object had, does not have the object's options; a symbol's art that
+large keeps the options it has in the symbol. An Image Trace object that large leaves them on its hidden image, so
+Release gives them back, tracing again gives them to a smaller result, and Expand drops them. `object.textWrap.make`,
+`object.textWrap.options` and `object.textWrap.release` on an Image Trace object take them off that image. These rules
+are VectorCraft's own.
 
 ### Vertical alignment
 
