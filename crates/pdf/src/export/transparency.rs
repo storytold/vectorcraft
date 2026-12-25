@@ -1108,7 +1108,8 @@ mod tests {
             assert_eq!(search.paint(&tiles, 1.0, placed), unmoved, "tile instances at {x}");
             let origin = Vec2::new(origin, 0.0);
             assert_eq!(search.with_origin(origin, |search| search.symbol("Art", None, At::default())), moved, "symbol at {x} under a mounted origin");
-            assert!(!search.with_origin(origin, |search| search.paint(&tiles, 1.0, placed)), "tile instances at {x} under a mounted origin");
+            let in_tiles = search.with_origin(origin, |search| search.paint(&tiles, 1.0, placed));
+            assert_eq!(in_tiles, unmoved, "tile instances at {x} under a mounted origin");
         }
     }
 
