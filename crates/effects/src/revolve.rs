@@ -50,7 +50,7 @@ pub(crate) const MAX_OVERLAP_TESTS: usize = 1 << 22;
 const SEAM_WIDTH: f64 = 0.75;
 
 /// About the bytes one copy of `paint` takes, with the strings it owns (swatch and pattern names).
-fn paint_bytes(paint: &Paint) -> usize {
+pub(crate) fn paint_bytes(paint: &Paint) -> usize {
     use std::mem::size_of;
     use vectorcraft_doc::color::{FreeformPoint, GradientStop};
     let own = size_of::<Paint>();
@@ -1397,10 +1397,11 @@ fn surface_image(to: ImageFor, fx: &Effect, later: &[Effect], shape: &Profile, w
                 }
                 None => lighting,
             };
-            if matches!(to.build, Build::Draw | Build::Draft) {
-                return crate::solids::rendered::art_apart(to.doc, to.id, &lighting, &meshes, settings, to.apart).map(Some);
+            match to.build {
+                Build::Bounds => crate::solids::rendered::bounds_art_apart(to.doc, to.id, &lighting, &meshes, settings, to.apart).map(Some),
+                Build::Draw | Build::Draft => crate::solids::rendered::art_apart(to.doc, to.id, &lighting, &meshes, settings, to.apart).map(Some),
+                _ => image_for(to, &lighting, &meshes, settings).map(|image| image.map(|image| (vec![], image))),
             }
-            image_for(to, &lighting, &meshes, settings).map(|image| image.map(|image| (vec![], image)))
         })
     } else {
         Err("Revolve requires a shape with at least two anchors".into())
@@ -1463,8 +1464,8 @@ fn members_image(
     crate::solids::rendered::reported(result, warning)
 }
 
-/// The rendered image of `meshes` lit by `lighting` for `to`: for [`Build::Bounds`] its rectangle
-/// without pixels, for [`Build::Check`] only the check of its limits. Every build uses `to.apart`
+/// The rendered art of `meshes` lit by `lighting` for `to`: for [`Build::Bounds`] its images as
+/// rectangles without pixels, for [`Build::Check`] only the check of its limits. Every build uses `to.apart`
 /// to choose whether an item effect's shadow plane is separate.
 fn image_for(
     to: ImageFor,
@@ -1473,7 +1474,7 @@ fn image_for(
     settings: crate::solids::wireframe::RenderSettings,
 ) -> Result<Option<Arc<Node>>, String> {
     if to.build == Build::Bounds {
-        crate::solids::rendered::bounds_art(to.doc, to.id, lighting, meshes, settings, to.apart)
+        crate::solids::rendered::bounds_art(to.doc, to.id, lighting, meshes, settings, to.apart).map(Some)
     } else {
         crate::solids::rendered::art(to.doc, to.id, lighting, meshes, settings, to.apart, to.build == Build::Check)
     }

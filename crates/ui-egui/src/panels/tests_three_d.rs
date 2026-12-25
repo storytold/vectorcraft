@@ -2038,6 +2038,36 @@ fn the_intensity_reset_dot_sets_the_default_the_effect_draws_with() {
     assert_eq!(undo_len(&panel.app()), history + 1);
 }
 
+/// The reset dots beside a light's Rotation and Height set the default the effect draws with, each click one undo step,
+/// and are clear once they have.
+#[test]
+fn the_rotation_and_height_reset_dots_set_the_defaults_the_effect_draws_with() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let mut app = app();
+    let params = json!({"lightRotation": 20.0, "lightHeight": 55.0});
+    app.run("effect.apply", json!({"effect": "threeD.revolve", "item": null, "params": params})).unwrap();
+    app.three_d.page = "lighting".into();
+    let mut panel = Panel::new(app, show);
+    // As tall as a docked panel, so the rows below the sphere are in it.
+    panel.room(crate::tests::panel_harness::ROOM);
+    panel.frame();
+    let defaults = vectorcraft_effects::default_params("threeD.revolve").unwrap();
+    for (name, key) in [("Rotation", "lightRotation"), ("Height", "lightHeight")] {
+        // A label has the reset part only while its value differs from the default.
+        let dot = |panel: &Panel| panel.part_rect_role(name, Role::LABEL, craft::behavior::PartKey::new("reset"));
+        let at = dot(&panel).unwrap_or_else(|| panic!("the {name} reset dot")).center();
+        let history = undo_len(&panel.app());
+        panel.click_at(at);
+        let (id, params) = effect(&panel.app());
+        assert_eq!(vectorcraft_effects::merged_params(&id, &params)[key].as_f64(), defaults[key].as_f64(), "{name}");
+        assert_eq!(undo_len(&panel.app()), history + 1, "{name}: one undo step");
+        panel.frame();
+        assert!(dot(&panel).is_none(), "{name} is at its default");
+    }
+}
+
 /// The rects of the controls named `name` of role `role` in the shown panel, in the tree's order.
 fn rects(fixture: &Fixture, name: &str, role: craft::ui::contract::Role) -> Vec<egui::Rect> {
     let tree = fixture.tree();
