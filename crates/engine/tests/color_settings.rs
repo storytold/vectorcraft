@@ -4365,12 +4365,12 @@ fn the_question_about_an_image_file_is_about_its_image() {
     let mut empty = broken_cmyk_icc();
     empty[8] = 4;
     // A press profile without its tables from Lab to inks, so a TIFF's inks can't show through it.
-    let mut one_way = press.clone();
+    let mut one_way = press.to_vec();
     let tags = u32::from_be_bytes(one_way[128..132].try_into().unwrap()) as usize;
-    for tag in one_way[132..132 + tags * 12].chunks_exact_mut(12).filter(|tag| tag.starts_with(b"B2A")) {
+    for tag in one_way[132..132 + tags * 12].as_chunks_mut::<12>().0.iter_mut().filter(|tag| tag.starts_with(b"B2A")) {
         tag[0] = b'x';
     }
-    assert!(one_way != press && !cms::IccProfile::from_bytes(None, &one_way).unwrap().usable());
+    assert!(one_way != *press && !cms::IccProfile::from_bytes(None, &one_way).unwrap().usable());
     let name_of = |icc: &[u8]| Some(cms::IccProfile::from_bytes(None, icc).unwrap().name);
     let (mismatch, missing) = (ProfileIssue::Mismatch, ProfileIssue::Missing);
     for (name, bytes, want) in [
