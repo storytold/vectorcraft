@@ -368,7 +368,8 @@ pub struct Prefs {
     // Smart Guides
     /// Allow View snapping during tool gestures without changing individual modes.
     pub allow_snapping: bool,
-    /// Snap selection resizes to a size marked in the current document.
+    /// Snap selection resizes to a size marked in the current document. `select.markSizeReference` turns it on, and
+    /// `select.clearSizeReference` turns it off when no open document has a marked size left.
     pub snap_to_size_reference: bool,
     /// With Smart Guides on, snap to the edges and centers of the shown user slices.
     pub snap_to_slices: bool,

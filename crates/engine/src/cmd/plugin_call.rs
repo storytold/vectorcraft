@@ -853,6 +853,8 @@ mod tests {
             "edit.paste",
             "object.repeater.tool",
             "prefs.set",
+            "select.clearSizeReference",
+            "select.markSizeReference",
             "stroke.arrowheads.list",
         ] {
             let Some(spec) = crate::cmd::find_command(id) else { panic!("no command {id}") };

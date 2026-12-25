@@ -416,7 +416,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("preferSnapTargetsOverGrid", "Prefer nearby Snap to Point and Smart Guide targets. Use the grid when no target is within reach."),
     ("allowSnapping", "Enables the snapping modes selected in the View and Snapping menus."),
-    ("snapToSizeReference", "Snaps a selection resize to the width or height marked in the Snapping menu."),
     ("snapToSlices", "With Smart Guides on, snaps to the edges and centers of the slices drawn with the Slice tool while they are shown."),
     ("forceSnapToGrid", "When Snap to Grid is on, always use the nearest grid line. Turn this off to snap only within two pixels on screen."),
     (
