@@ -1135,12 +1135,18 @@ fn fitted_size(
         }
     };
     // The rounding error, along each sizing axis, of the coordinates `xf` gives the art. It grows with
-    // the terms that add up to a coordinate, which can be longer than the coordinate itself.
+    // the terms that add up to a coordinate, which can be longer than the coordinate itself. In a turned
+    // frame the coefficients of `xf` are such sums too, so a small one can carry the error of the largest.
     let rounding = |xf: Affine| {
         let drawn_at = frame.to_doc().transform_rect_bbox(g);
         let (x, y) = (drawn_at.x0.abs().max(drawn_at.x1.abs()), drawn_at.y0.abs().max(drawn_at.y1.abs()));
         let [a, b, c, d, e, f] = xf.as_coeffs().map(f64::abs);
-        let (across, down) = (f64::EPSILON * (a * x + c * y + e), f64::EPSILON * (b * x + d * y + f));
+        let (across, down) = if frame.angle == 0.0 {
+            (f64::EPSILON * (a * x + c * y + e), f64::EPSILON * (b * x + d * y + f))
+        } else {
+            let either = f64::EPSILON * (a.max(b).max(c).max(d) * (x + y) + e.max(f));
+            (either, either)
+        };
         let [a, b, c, d, ..] = to_local.as_coeffs().map(f64::abs);
         [a * across + c * down, b * across + d * down]
     };
@@ -1566,14 +1572,15 @@ fn nearer_sample(
 }
 
 /// The `width` and `height` `object.setBounds` asks for a box now `b`: the one not given stays, or
-/// with `proportional` follows the one given.
+/// with `proportional` follows the one given. A side with no length beyond rounding, such as the height
+/// of a level line, gives no proportion to follow.
 fn wanted_size(p: &Value, b: Rect) -> [f64; 2] {
     let mut w = f64_or(p, "width", b.width());
     let mut h = f64_or(p, "height", b.height());
     if bool_or(p, "proportional", false) {
-        if given(p, "width") && b.width() > 0.0 {
+        if given(p, "width") && b.width() > 1e-9 {
             h = b.height() * (w / b.width());
-        } else if given(p, "height") && b.height() > 0.0 {
+        } else if given(p, "height") && b.height() > 1e-9 {
             w = b.width() * (h / b.height());
         }
     }
@@ -1630,7 +1637,13 @@ fn basis_box(d: &Document, ids: &[NodeId], how: effects::preview::Measure, page:
 }
 
 fn symbol_geometry_limit() -> EngineError {
-    bad("object.setBounds", "the exact bounds exceed the work limit for transformed art or preview effects")
+    bounds_work_limit("object.setBounds")
+}
+
+/// The error of command `cmd` when a size it needs can only be estimated
+/// ([`effects::preview::BoundsWorkLimit`]).
+pub(crate) fn bounds_work_limit(cmd: &str) -> EngineError {
+    bad(cmd, "the exact bounds exceed the work limit for transformed art or preview effects")
 }
 
 /// The one scale that gives a side whose geometry is `geo` long the visual length `size`: `scaling` is the side's

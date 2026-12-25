@@ -353,8 +353,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   Rotation (codes 4, 5 and 6) come in as those channels instead of Random. Others keep their drawn look.
   Paths with an Art brush open the same way when the brush bends art of solid-filled paths along the path, and
   the path has none of its own settings, variable width, effects or a swatch stroke in Tints. The brush may be
-  in None or Tints, at a fixed width, stretched to the path or between guides, and flipped along or across.
-  Other Art brushes (Tints and Shades or Hue Shift, a width that follows the pen, Scale Proportionately, guides
+  in None, Tints or Tints and Shades (where the path's drawn look has the colors the brush gives its art), at a
+  fixed width, stretched to the path or between guides, and flipped along or across.
+  Other Art brushes (Hue Shift, a width that follows the pen, Scale Proportionately, guides
   that leave no art between them, a `Spacing`, `Adjustment` or `FoldAdjustment` other than 0, 1 and 1, art with
   strokes, gradients or patterns) and type with an Art brush keep the drawn look.
 
@@ -366,7 +367,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done (2026-11-12):** Explicitly requested editing data retains a single artboard larger than a capped 14,400 pt PDF page (#6865); the default import and other size mismatches remain unchanged. Synthetic importer regression; scores unchanged.
 - **Missing:** faithful layer and group structure from the editing data in real files (#951: 109 layers instead
   of 14), open speed on large files (#758), the live effects that do not come in live, Scatter, Pattern and Bristle brushes on paths, Pattern brushes whose two corner slots differ (they are left out of the Brushes panel with a note), the Art
-  brushes listed above as keeping the drawn look, a path's own Calligraphic or Art brush settings, dynamic symbol changes from other apps and graph data in legacy files (#637; gradient strokes in art styles, and groups with their own fill or stroke come in live with the open pull requests [#6063](https://github.com/storytold/vectorcraft/pull/6063) and [#6059](https://github.com/storytold/vectorcraft/pull/6059), and as their drawn look on `main`; plain art styles read Drop Shadow, Outer Glow, Feather and Gaussian Blur as live effects, apart from a blurred object whose style paints a gradient that isn't its own; pattern fills and global colours are read since #1025, placed (linked) files since #1264). A PDF-compatible `.ai` carries an editing copy of the art in the form
+  brushes listed above as keeping the drawn look, a path's own Calligraphic or Art brush settings, dynamic symbol changes from other apps other than solid paints, opacity and blend, and graph data in legacy files (#637; gradient strokes in art styles, and groups with their own fill or stroke come in live with the open pull requests [#6063](https://github.com/storytold/vectorcraft/pull/6063) and [#6059](https://github.com/storytold/vectorcraft/pull/6059), and as their drawn look on `main`; plain art styles read Drop Shadow, Outer Glow, Feather and Gaussian Blur as live effects, apart from a blurred object whose style paints a gradient that isn't its own; pattern fills and global colours are read since #1025, placed (linked) files since #1264). A PDF-compatible `.ai` carries an editing copy of the art in the form
   VectorCraft's reader reads (layers, groups, paths, colors, gradients, patterns, images, transparency, opacity masks,
   clipping, type as text and symbols), with live effects kept only on paths, compound paths and groups that
   qualify (at most a fill and a stroke, a non-zero fill rule when filled, no large canvas) and whose appearance and effects the art-style writer supports, other objects' effects other than geometry effects left out, and live objects written as their art
@@ -822,7 +823,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   pen. On Linux under X11 and XWayland and on macOS, the Paintbrush records a pen's tilt, bearing and barrel
   rotation, and Calligraphic and Scatter brushes vary with them (#764; not yet tried on a Mac with a tablet).
   On Windows with Windows Ink, the pen's tilt and barrel rotation where the pen reports them (#372; not yet
-  tried with a pen). On native Wayland, the pen's pressure, tilt, bearing, barrel rotation, airbrush wheel and
+  tried with a pen). On Windows with Windows Ink turned off in the tablet driver, the pen's pressure, tilt, barrel
+  rotation, airbrush wheel and eraser end from the driver's Wintab interface, except in the Windows 7 build
+  (part of #1990; not yet tried with a pen). On native Wayland, the pen's pressure, tilt, bearing, barrel rotation, airbrush wheel and
   eraser end, and its moves and presses, read from the compositor's tablet v2 protocol when a pen is attached
   as the app starts and the compositor offers the protocol (#491, #764; not yet tried with a pen).
   Native floating panels become reachable after the first pen motion or button event over the main window.
@@ -898,7 +901,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   painted with the texture effects, and Paper Cutouts with six original layered-paper styles, two colored cut edges
   and crisp cast shadows; User Defined; Other Library…; `graphicStyle.libraries`,
   `graphicStyle.addFromLibrary`).
-- **Missing:** on-canvas editing of dynamic symbols beyond fill, stroke, opacity and blend, and reading other apps' dynamic symbol records from `.ai` files (VectorCraft writes and reads its own, #8747); brush interpolation in blends, which switch brushes halfway; the Bristle brush warning above 30 strokes and number keys for its paint opacity; and in the Libraries panel Place Linked, editing text items and dropping them into type, Copy To and Move To another library, editing and renaming graphics, and Add To My Library in New Swatch.
+- **Missing:** on-canvas editing of dynamic symbols beyond fill, stroke, opacity and blend, and reading other apps' changes to dynamic symbol instances from `.ai` files beyond the solid fill and stroke paints, opacity and blend of paths and compound paths and the opacity and blend of groups (another change, and any change to type or to an object after type in the symbol's art, is left out with a note; VectorCraft writes and reads its own entries, #8747); brush interpolation in blends, which switch brushes halfway; the Bristle brush warning above 30 strokes and number keys for its paint opacity; and in the Libraries panel Place Linked, editing text items and dropping them into type, Copy To and Move To another library, editing and renaming graphics, and Add To My Library in New Swatch.
 - **Not counted as gaps:** more built-in libraries beyond the twenty-one brush, thirteen graphic-style and twenty-two symbol libraries (original, generated in code, never Adobe's).
 - **Estimate:** 2–12 h (estimated).
 
@@ -1122,7 +1125,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 ## G19 Accessibility
 
-- **Partial coverage.** AccessKit is on by default for egui widgets. The canvas describes selected artwork and announces selection changes. A headless test checks the AccessKit tree of each built-in panel body across three documents with a selected rectangle, selected point type or pattern editing active. In those states, the controls shown have names, and each field, slider and stepper reports its value. The test does not cover other panel states, such as Links rows for placed images. It also does not cover library or plug-in panels. Manual checks with VoiceOver, Narrator or Orca remain open, along with keyboard-only canvas operation and following the system's contrast setting automatically (Preferences › User Interface › Contrast offers a manual High choice).
+- **Partial coverage.** AccessKit is on by default for egui widgets. The canvas describes selected artwork and announces selection changes. A headless test checks the AccessKit tree of each built-in panel body across three documents with a selected rectangle, selected point type or pattern editing active. In those states, the controls shown have names, and each field, slider and stepper reports its value. The test does not cover other panel states, such as Links rows for placed images. It also does not cover library or plug-in panels. Manual checks with VoiceOver, Narrator or Orca remain open, along with keyboard-only canvas operation. Preferences › User Interface › Contrast has Standard, High and System, which follows the system's contrast setting; the colors of the system's own contrast theme are not used.
   Illustrator's own accessibility is limited, so this is mostly beyond parity.
 - **Done:** PDF export writes `/ViewerPreferences << /DisplayDocTitle true >>` when File Info has a Document Title (or an explicit export title is supplied), so viewers and accessibility checkers use that title instead of the file name (#3646). It writes the document language chosen in Document Setup as the catalog's `/Lang` (its BCP 47 tag, `en-US` by default) and the XMP packet's `dc:language`, so screen readers and checkers know the language (#3644). With `tagged: true` it writes a structure tree with one paragraph for each type object in reading order and marks everything else as an artifact (#3643). Heading levels, links in the tree and a control in the Save PDF dialog and its presets are still missing.
 - **Estimate:** 15–25 h.

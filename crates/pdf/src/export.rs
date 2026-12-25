@@ -91,6 +91,9 @@ pub(crate) struct Exporter<'a> {
     brushes: vectorcraft_brush::BrushLookup,
     /// Separates brush colors after evaluating the stroke, outside opacity masks.
     brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
+    /// Converts the colors of brush art on a composite page printed for In-RIP Separations, outside
+    /// opacity masks. The art overprints as it does on other composite pages.
+    pub(crate) brush_colors: Option<&'a vectorcraft_doc::BrushPlate>,
     /// Source offset removed from the geometry of the current linked file.
     mounted_origin: craft_geom::Vec2,
     /// Whether the group being written is a knockout group (what its neutral children inherit).
