@@ -210,7 +210,7 @@ fn a_tiled_gray_file_matches_the_page_drawn_whole() {
         let o = RasterExportOptions { ppi: 144.0, tiff, ..Default::default() };
         let ro = RenderOptions { supersample: false, ..o.render_options(RasterFormat::Tiff) };
         let whole = Renderer::new().render_region_with(&d, region, o.scale(), &ro);
-        let whole = pixels(&t::encode(&whole, o.ppi, &o.tiff).unwrap());
+        let whole = pixels(&t::encode(&whole, o.ppi, None, &o.tiff).unwrap());
         let file = t::export_gray_tiles(&mut Renderer::new(), &d, region, &o, 40).unwrap();
         let ifd = ifd0(&file);
         assert_eq!((ifd.u32(tags::IMAGE_WIDTH), ifd.u32(tags::IMAGE_LENGTH)), (Some(90), Some(300)));
@@ -243,7 +243,7 @@ fn a_canceled_tiled_file_is_an_error() {
 /// as they are are refused before any is drawn when they pass the 4 GiB of a TIFF.
 #[test]
 fn a_file_written_in_rows_refuses_what_it_cannot_store() {
-    let layout = |compression| Layout { byte_order: ByteOrder::Little, compression, ppi: 72.0, icc: None };
+    let layout = |compression| Layout { byte_order: ByteOrder::Little, compression, ppi: 72.0, icc: None, xmp: None };
     let writer = |w, h, compression| t::GrayWriter::new(w, h, layout(compression));
     // 4,096 bytes a row: two rows a strip.
     let mut file = writer(4096, 5, Compression::Lzw).unwrap();
