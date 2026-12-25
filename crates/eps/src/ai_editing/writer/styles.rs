@@ -1303,6 +1303,9 @@ impl Writer<'_> {
                 self.styled_copy = was;
             }
             NodeKind::Group { children, .. } => {
+                if orig.extras().objects_on_path.is_some() {
+                    self.warn(super::on_path::ON_PATH);
+                }
                 self.line("u");
                 for c in children {
                     self.node(c);
