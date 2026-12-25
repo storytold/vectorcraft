@@ -18,6 +18,7 @@ use craft_geom::{Point, Vec2};
 use serde_json::{Value, json};
 
 use crate::distort::{BLUE, ellipse_path};
+use crate::select::past_mark;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 pub fn create(id: &str) -> Option<Box<dyn Tool>> {
@@ -702,7 +703,7 @@ impl Tool for ReshapeTool {
                 }
                 let Some(press) = self.press.as_mut() else { return out };
                 press.d = d;
-                self.measure = cx.measurement_labels.then(|| (ev.pos + Vec2::new(cx.tol(12.0), cx.tol(12.0)), cx.offset_label(d.x, d.y)));
+                self.measure = cx.measurement_labels.then(|| (ev.pos, cx.offset_label(d.x, d.y)));
                 out.push(Action::Preview("path.reshape".into(), Self::params(cx, press, d)));
                 out
             }
@@ -771,7 +772,7 @@ impl Tool for ReshapeTool {
         if cx.measurement_labels
             && let Some((p, t)) = &self.measure
         {
-            out.push(Overlay::Measure { p: *p, text: t.clone() });
+            out.push(Overlay::Measure { p: past_mark(cx, *p), text: t.clone() });
         }
         out
     }

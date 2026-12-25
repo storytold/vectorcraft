@@ -24,11 +24,11 @@
 //! - A range keeps its place while the script edits the frame through the object model: an edit
 //!   before it moves it, an edit over one of its ends takes that end to the edge of the edit's new
 //!   text, so a range the edit covers holds the new text, and an insertion at one of its ends joins
-//!   it, except text that `duplicate` or `move` puts there. When a member finds the frame's text
-//!   different from the text the model last saw, because `vc.run` or an undo changed it, every range
-//!   made before is stale and throws `Stale text range`; a change reversed before that read leaves
-//!   the ranges as they were. After File › Revert every range made before is stale, even when the
-//!   file read back holds the same text.
+//!   it, except text that `duplicate`, `move` or `app.paste` puts there. When a member finds the
+//!   frame's text different from the text the model last saw, because `vc.run` or an undo changed
+//!   it, every range made before is stale and throws `Stale text range`; a change reversed before
+//!   that read leaves the ranges as they were. After File › Revert every range made before is
+//!   stale, even when the file read back holds the same text.
 //! - The model keeps the frame's last [`MAX_EDITS`] edits, and fewer when their `words.removeAll()`
 //!   deleted more than [`MAX_EDITS`] words in all; a range made before an edit that is no longer
 //!   kept is stale.
@@ -45,7 +45,7 @@
 //!   the paint away. `strokeWeight` is 0 to 1000 points.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
@@ -61,8 +61,10 @@ use super::{
 };
 use crate::{DocState, Document, NodeId, NodeKind};
 
+pub(super) mod clip;
 mod edits;
 mod lists;
+pub(super) mod selection;
 pub(super) mod styles;
 pub(super) mod threads;
 mod words;
@@ -191,8 +193,8 @@ enum How<'a> {
     Replaced,
     /// Only these stretches of the replaced text are taken out, and the rest of it stays.
     Cut(&'a Rc<words::Gaps>),
-    /// `duplicate` or `move` put the text there: a range that starts or ends at the place does not
-    /// take it in.
+    /// `duplicate`, `move` or `app.paste` put the text there: a range that starts or ends at the
+    /// place does not take it in.
     Placed,
     /// Every character stays, and only these change their length: the place of each in the new
     /// text, and its length before and after.
@@ -314,6 +316,15 @@ pub(in crate::script) struct TextState {
     lines: RefCell<lists::LineState>,
     /// The styles the run's style objects name.
     styles: styles::StyleState,
+    /// The text that is selected in the run.
+    selected: RefCell<Option<selection::Held>>,
+    /// The text the person has selected, until the first slice reads it ([`selection::start`]): the
+    /// uid of its document and the tool's `textSelection` option.
+    pub(in crate::script) users: RefCell<Option<(u64, Value)>>,
+    /// The uids of the documents the script chose the selected objects of ([`selection::end_in`]).
+    pub(in crate::script) objects_chosen: RefCell<HashSet<u64>>,
+    /// The selected text at the end of the script, as [`selection::for_tool`] gives it.
+    pub(in crate::script) tool_selection: RefCell<Option<selection::ToolText>>,
 }
 
 /// Puts `index` in the log of frame `key` and keeps the offset tables of all the frames within
@@ -904,10 +915,13 @@ fn text_placement(d: &Data) -> std::result::Result<bool, HostError> {
     }
 }
 
-/// The text `add`'s `relativeObject` names: a text range, or the whole text of a text frame.
+/// The text `add`'s `relativeObject` names: a text range, the whole text of a text frame, or the
+/// empty range at an insertion point.
 fn relative_span(h: &Host, rel: &Data) -> std::result::Result<Span, HostError> {
     if handle_of(rel, "TextFrame").is_some() {
         Ok(whole_span(h, item_of(h, rel)?)?.1)
+    } else if handle_of(rel, "InsertionPoint").is_some() {
+        lists::this_point(h, std::slice::from_ref(rel))
     } else if handle_of(rel, "TextRange").is_some() {
         span_of(h, rel, &["TextRange"])
     } else {
@@ -942,8 +956,8 @@ fn kept_apart(part: Part, text: &str, b: usize, contents: &str) -> (&'static str
 
 /// `add(contents, relativeObject?, insertionLocation?)` and, with `before`, `addBefore(contents)`:
 /// inserts `contents` after the collection's last item (`addBefore`: before its first item), or
-/// before or after `relativeObject`, a text range or text frame of the same frame, as one
-/// `text.editRange`, with the space or break [`kept_apart`] gives. → the range of `contents`.
+/// before or after `relativeObject`, a text range, an insertion point or the text frame of the same
+/// frame, as one `text.editRange`, with the space or break [`kept_apart`] gives. → the range of `contents`.
 fn part_add(h: &Host, a: &[Data], before: bool) -> Answer {
     let (r, part) = this_part(h, a)?;
     let contents = contents_of(arg(a, 1))?;
@@ -1950,6 +1964,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     ]);
     frame.extend(super::variables::item_members(l, "TextFrame"));
     frame.extend(threads::frame_members(l));
+    frame.push(selection::member(l));
     frame.extend(lists::members(l));
     frame.extend(
         [
@@ -1964,7 +1979,6 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             "endTValue",
             "opticalAlignment",
             "matrix",
-            "textSelection",
         ]
         .into_iter()
         .map(|m| super::later(l, "TextFrame", m)),
@@ -1988,15 +2002,12 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     ]);
     range.extend(attr_members(l));
     range.extend(edits::members(l));
+    range.extend(selection::range_members(l));
     range.push(threads::range_member(l));
     range.extend(para_members(l));
     range.extend(styles::range_members(l));
     range.extend(lists::members(l));
-    range.extend(
-        ["kerning", "textSelection", "select", "deSelect", "getLocalCharOverridesJSON", "getLocalParaOverridesJSON"]
-            .into_iter()
-            .map(|m| super::later(l, "TextRange", m)),
-    );
+    range.extend(["kerning", "getLocalCharOverridesJSON", "getLocalParaOverridesJSON"].into_iter().map(|m| super::later(l, "TextRange", m)));
     let part = |name: &'static str| {
         let members = named(vec![
             ("typename", get(l, part_typename), typed("string")),

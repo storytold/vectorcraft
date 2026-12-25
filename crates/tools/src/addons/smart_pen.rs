@@ -25,7 +25,7 @@
 
 use std::borrow::Cow;
 
-use craft_geom::{Anchor, BezPath, Point, Rect, SubPath, Vec2, constrain_angle_from};
+use craft_geom::{Anchor, BezPath, Point, Rect, SubPath, constrain_angle_from};
 use craft_pathops::addons::pathtools::SMOOTH_RATIO;
 use craft_pathops::addons::pen::{leave_handle, straighten_segment};
 use serde_json::{Value, json};
@@ -36,6 +36,7 @@ use crate::direct::hit_handle_over;
 use crate::draw2::{anchor_in, hit_segment, segment_in, shown_paths};
 use crate::guides::{DrawSnap, Leave};
 use crate::pen::{PulledHandles, active_path, close_drag, continue_from, end_point, first_anchor, open_end_at};
+use crate::select::past_mark;
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 
 /// The tool's id.
@@ -54,6 +55,8 @@ pub struct SmartPenTool {
     /// The press under way.
     press: Option<Press>,
     hover: Option<Point>,
+    /// The pointer at the last hover before snapping: the next segment's label shows beside it.
+    hover_raw: Point,
     /// A visible direction handle under the raw pointer, with the document and view it was hit in.
     handle_hover: Option<crate::guides::HandleHover>,
     /// The pointer at the last press or drag (Space moves an anchor being placed by its moves).
@@ -554,6 +557,7 @@ impl Tool for SmartPenTool {
         match ev.kind {
             PointerKind::Move => {
                 self.hover = Some(self.snap.hover(cx, ev.pos, path.as_slice(), from.as_ref()));
+                self.hover_raw = ev.pos;
                 self.label_anchor(cx, ev.pos);
                 self.update_handle_hover(cx, ev.pos, active.as_ref());
                 vec![]
@@ -641,7 +645,7 @@ impl Tool for SmartPenTool {
                 && cx.measurement_labels
                 && last.distance(h) > 1e-9
             {
-                o.push(Overlay::Measure { p: h + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: cx.segment_measure_label(last, h) });
+                o.push(Overlay::Measure { p: past_mark(cx, self.hover_raw), text: cx.segment_measure_label(last, h) });
             }
         }
         if !self.busy()
