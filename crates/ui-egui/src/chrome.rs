@@ -391,7 +391,7 @@ mod slot_tests {
         }
 
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        vectorcraft_text::FontDb::global().family_list();
+        let _steady = crate::testing::steady_inputs();
         app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
         app.select_tool("circle");
         app.session.set_tool_option("roundSizes", &json!(false));
@@ -498,7 +498,7 @@ mod slot_tests {
 
         fn pictures(versioned: bool) -> Vec<Picture> {
             let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-            vectorcraft_text::FontDb::global().family_list();
+            let _steady = crate::testing::steady_inputs();
             app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
             app.select_tool("circle");
             app.session.set_tool_option("roundSizes", &json!(false));
