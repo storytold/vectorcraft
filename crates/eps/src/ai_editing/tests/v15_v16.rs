@@ -70,6 +70,30 @@ fn gradient_strokes_are_kept_from_version_16_on() {
     assert!(!stroked(&back) && warnings.iter().any(|w| w == writer::STROKES), "{warnings:?}");
 }
 
+/// An instance of a dynamic symbol that changes the fill of a part with a gradient stroke stays live
+/// in version 16. Version 15 writes the stroke as its filled outline, and the instance as its art.
+#[test]
+fn dynamic_instances_with_gradient_strokes_stay_live_from_version_16_on() {
+    // GUARDS: version 15 kept the instance live, with its change on a part written as a group.
+    let red = solid(Color::rgb(1.0, 0.0, 0.0));
+    let doc = dynamic_instance_doc(
+        |doc| {
+            let stroke = StrokeLayer::new(gradient_paint(sunset(), None, None), 2.0);
+            let items = vec![clear_fill(solid(LEAF), 1.0, BlendMode::Normal), AppearanceItem::Stroke(stroke)];
+            painted(doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), items)
+        },
+        vec![vectorcraft_doc::SymbolOverride { fill: Some(red.clone()), ..Default::default() }],
+    );
+    for (version, live) in [(AiVersion::V15, false), (AiVersion::V16, true)] {
+        let (_, back, warnings) = written_as(&doc, version);
+        let changed =
+            |n: &Node| matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.extras().symbol_overrides.iter().any(|o| o.fill == Some(red.clone()));
+        assert_eq!(any(&back.layers, &changed), live, "{version:?}: {warnings:?}");
+        assert_eq!(warnings.iter().any(|w| w == writer::SYMBOL_ART), !live, "{version:?}: {warnings:?}");
+        assert_eq!(any(&back.layers, &|n| n.appearance.fill_paint() == red), !live, "{version:?}: the changed fill");
+    }
+}
+
 /// A stroke keeps its width profile.
 #[test]
 fn width_profiles_are_kept() {

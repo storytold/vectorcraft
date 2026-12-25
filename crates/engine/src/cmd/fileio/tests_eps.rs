@@ -248,10 +248,14 @@ fn selected_level2_eps_keeps_the_flattener_raster_fringe() {
 /// document of `s` and what the EPS `bytes` prints, both drawn over white at 1 px per point, and
 /// that pixel.
 fn printed_difference(s: &Session, bytes: &[u8], area: craft_geom::Rect, edge: impl Fn(f64, f64) -> bool) -> (u8, (u32, u32)) {
+    drawn_difference(s, &vectorcraft_eps::import_with(bytes, false).unwrap().document, area, edge)
+}
+
+/// [`printed_difference`] for a file read back as `back`.
+fn drawn_difference(s: &Session, back: &vectorcraft_doc::Document, area: craft_geom::Rect, edge: impl Fn(f64, f64) -> bool) -> (u8, (u32, u32)) {
     let page = craft_geom::Rect::new(0.0, 0.0, 400.0, 200.0);
-    let back = vectorcraft_eps::import_with(bytes, false).unwrap().document;
     let want = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, page, 1.0, true);
-    let got = vectorcraft_render::Renderer::new().render_region(&back, page, 1.0, true);
+    let got = vectorcraft_render::Renderer::new().render_region(back, page, 1.0, true);
     let mut most = (0, (0, 0));
     for y in area.y0 as u32..area.y1 as u32 {
         for x in area.x0 as u32..area.x1 as u32 {
@@ -266,6 +270,41 @@ fn printed_difference(s: &Session, bytes: &[u8], area: craft_geom::Rect, edge: i
         }
     }
     most
+}
+
+/// The translucent steps of a live blend are flattened as the canvas shows them, in EPS and in
+/// PDF 1.3: they knock each other out when the blend knocks out or is neutral in a knockout group,
+/// where the art below shows through the steps, and show through each other when it does not.
+#[test]
+fn the_steps_of_a_live_blend_are_flattened_as_on_the_canvas() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (knockout, grouped) in [("on", false), ("off", false), ("neutral", true)] {
+        let mut s = session(400.0, 200.0, 1);
+        let mut square = |x: u32, width: u32, color: &str| {
+            let id = s.execute("shape.rectangle", &json!({"x": x, "y": 40, "width": width, "height": 100})).unwrap()["id"].as_u64().unwrap();
+            s.execute("paint.setFill", &json!({"ids": [id], "color": color})).unwrap();
+            id
+        };
+        let below = square(10, 300, "#20c040");
+        // The five steps between the keys move 30 pt each.
+        let keys = [square(20, 80, "#ff0000"), square(200, 80, "#0000ff")];
+        s.execute("object.setProps", &json!({"ids": [keys[1]], "opacity": 20})).unwrap();
+        let blend = s.execute("object.blend.make", &json!({"ids": keys, "steps": 5})).unwrap()["id"].as_u64().unwrap();
+        s.execute("transparency.set", &json!({"ids": [blend], "knockout": knockout})).unwrap();
+        if grouped {
+            let group = s.execute("object.group", &json!({"ids": [below, blend]})).unwrap()["id"].as_u64().unwrap();
+            s.execute("transparency.set", &json!({"ids": [group], "knockout": "on"})).unwrap();
+        }
+        let (eps, _, _) = flat_eps(&mut s, "medium");
+        let pdf = s.execute("document.exportPdf", &json!({"artboards": [0], "compatibility": "1.3", "preserveEditing": false})).unwrap();
+        let files = [("EPS", vectorcraft_eps::import_with(&eps, false).unwrap().document), ("PDF 1.3", vectorcraft_pdf::import(&b64(&pdf)).unwrap())];
+        // The sides of the steps are at multiples of 10 pt.
+        let side = |x: f64, _: f64| (x % 10.0 - 5.0).abs() > 4.0;
+        for (format, back) in files {
+            let (off, at) = drawn_difference(&s, &back, craft_geom::Rect::new(24.0, 44.0, 276.0, 136.0), side);
+            assert!(off <= 3, "{format}, knockout {knockout}, grouped {grouped}: colors {off}/255 off at {at:?}");
+        }
+    }
 }
 
 /// A gradient whose end stop is half transparent is written as a smooth shading of the colors it
@@ -572,6 +611,7 @@ fn every_file_s_thumbnail_has_the_thumbnail_size() {
     let saved = b64(&s.execute("document.save", &json!({"format": "eps", "previewFormat": "tiffColor"})).unwrap());
     assert_eq!(thumbnail_png(&saved).dimensions(), thumbnail_size(&saved));
     let r = s.execute("document.exportEps", &json!({"useArtboards": true, "thumbnails": false})).unwrap();
+    assert_eq!(r["files"].as_array().unwrap().len(), 3);
     assert!(r["files"].as_array().unwrap().iter().all(|f| vectorcraft_eps::thumbnail(&b64(f)).is_none()));
 }
 

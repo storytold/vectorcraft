@@ -204,6 +204,8 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
     for b in boards {
         let uncut_before = uncut_strokes();
         let one = super::save::artboard_doc(doc, b);
+        // Before its appearances are expanded: an open path without a fill is written without one.
+        let one = one.with_open_fills_hidden();
         let (full, placed) = crate::cmd::place::document::full_documents(&one);
         let _reads = full.use_prepared_placed_reads();
         let source = full.into_owned();
