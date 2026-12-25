@@ -940,7 +940,11 @@ impl Node {
             NodeKind::Repeat(r) if symbols.is_some_and(SymbolBoxes::measures_exact_geometry) => r.bounds_in_frame(symbols?, Affine::IDENTITY, true),
             NodeKind::Repeat(r) => {
                 let o = crate::live::max_outset_turned(r.repeated(), symbols, r.turns_copies());
-                self.geometric(symbols).map(|b| b.inflate(o, o))
+                let b = match symbols {
+                    Some(symbols) => crate::live::geometric_with_drawn_envelopes(self, symbols),
+                    None => self.geometric(None),
+                };
+                b.map(|b| b.inflate(o, o))
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.stroked_by(&self.appearance, symbols),
             NodeKind::SymbolInstance { symbol, xf } => {

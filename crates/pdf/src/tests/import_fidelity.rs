@@ -385,14 +385,34 @@ fn a_background_of_a_soft_mask_with_a_blend_mode_stays_below_the_art_that_blends
             ),
             &format!("/B gs {background} g 0 0 100 100 re f {square} g 40 40 20 20 re f"),
         );
+        // The background again, in an isolated group.
+        let form = stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> \
+                 /Resources << /ExtGState << /B << /BM /{mode:?} >> >> >>"
+            ),
+            &format!("/B gs {background} g 0 0 100 100 re f"),
+        );
+        let apart = stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >> \
+                 /Resources << /ExtGState << /B << /BM /{mode:?} >> >> /XObject << /X {} 0 R >> >>",
+                g + 1
+            ),
+            &format!("/X Do /B gs {square} g 40 40 20 20 re f"),
+        );
         let resources = format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /G {g} 0 R >> >> >>");
-        let d = open(&one_page("/GS0 gs 1 0 0 rg 0 0 100 100 re f", &resources, &[&group]));
-        let (_, m) = the_mask(&d);
-        let [below, above] = m.art.children().expect("the background and the square").as_slice() else { panic!("{case}: {:#?}", m.art) };
-        assert_eq!((below.blend, above.blend), (BlendMode::Normal, mode), "{case}");
-        let drawn = vectorcraft_testkit::raster::render_artboard(&d);
-        for (at, want) in [(10, outside), (50, inside)] {
-            vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+        for (group, isolates) in [(&group, false), (&apart, true)] {
+            let case = format!("{case}, isolated {isolates}");
+            let d = open(&one_page("/GS0 gs 1 0 0 rg 0 0 100 100 re f", &resources, &[group, &form]));
+            let (_, m) = the_mask(&d);
+            let [below, above] = m.art.children().expect("the background and the square").as_slice() else { panic!("{case}: {:#?}", m.art) };
+            assert_eq!((below.blend, below.isolate, above.blend), (BlendMode::Normal, isolates, mode), "{case}");
+            assert_eq!(below.appearance.fill().map(|f| f.blend), Some(BlendMode::Normal), "{case}");
+            let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+            for (at, want) in [(10, outside), (50, inside)] {
+                vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+            }
         }
     }
 }
@@ -1099,6 +1119,64 @@ fn a_fill_and_a_stroke_of_their_own_are_masked_and_blended_one_after_the_other()
     assert_eq!(blends(&roundtrip(&d)), [(Multiply, vec![Normal; 2])]);
 }
 
+/// A fill and a stroke of one path that blend with each other in an isolated group come in as one path that
+/// isolates its blending. Both keep their blend mode, also when the fill is a pattern whose cell blends.
+#[test]
+fn a_fill_and_a_stroke_in_an_isolated_group_are_one_path_that_isolates_them() {
+    use BlendMode::{Multiply, Normal};
+    let g = first_extra(1);
+    let square = "40 40 20 20 re";
+    for (fill, colors) in [
+        // Cyan and magenta multiplied with each other are blue. Neither blends with the yellow page.
+        ("0 1 1 rg", Some([[255, 0, 255], [0, 0, 255], [0, 255, 255]])),
+        ("/Pattern cs /P0 scn", None),
+    ] {
+        let form = stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> /Resources << {} >>",
+                pattern_resources(g + 1, 1)
+            ),
+            &format!("/Multiply gs {fill} {square} f 1 0 1 RG 10 w {square} S"),
+        );
+        let resources = format!("/XObject << /X {g} 0 R >>");
+        let d = open(&one_page("1 1 0 rg 0 0 100 100 re f /X Do", &resources, &[&form, &tilings(g + 1, 20, &[MIXED_CELL])[0]]));
+        let isolating: Vec<(bool, BlendMode, Vec<BlendMode>)> = all(&d)
+            .iter()
+            .filter(|n| n.isolate)
+            .map(|n| (matches!(n.kind, NodeKind::Path { .. }), n.blend, n.appearance.items.iter().map(AppearanceItem::blend).collect()))
+            .collect();
+        assert_eq!(isolating, [(true, Normal, vec![Multiply; 2])], "{fill}");
+        let Some(colors) = colors else { continue };
+        let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+        // Where the stroke is outside and inside the square, and in the middle of the square.
+        for (at, want) in [37, 43, 50].into_iter().zip(colors) {
+            vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+        }
+    }
+}
+
+/// A half-opaque fill shows through the half-opaque stroke of its path in an isolated group that is an
+/// element of a knockout group, so each of the two keeps its opacity.
+#[test]
+fn a_fill_shows_through_its_stroke_in_an_isolated_group_in_a_knockout_group() {
+    let g = first_extra(1);
+    let form = |entries: &str, resources: &str, data: &str| {
+        stream(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency {entries} >> /Resources << {resources} >>"),
+            data,
+        )
+    };
+    let outer = form("/K true", &format!("/XObject << /In {} 0 R >>", g + 1), "0 g 5 5 10 10 re f /In Do");
+    let square = "40 40 20 20 re";
+    let art = format!("/Half gs /Pattern cs /P0 scn {square} f 1 0 1 RG 10 w {square} S");
+    let inner = form("/I true", &pattern_resources(g + 2, 1), &art);
+    let tiling = &tilings(g + 2, 20, &[MIXED_CELL])[0];
+    let d = open(&one_page("1 1 0 rg 0 0 100 100 re f /Out Do", &format!("/XObject << /Out {g} 0 R >>"), &[&outer, &inner, tiling]));
+    let isolating: Vec<(f32, Vec<f32>)> =
+        all(&d).iter().filter(|n| n.isolate).map(|n| (n.opacity, n.appearance.items.iter().map(AppearanceItem::opacity).collect())).collect();
+    assert_eq!(isolating, [(1.0, vec![0.5; 2])]);
+}
+
 /// Art drawn through a soft mask in a tiling pattern is grouped by where it is, whether the cell is read
 /// for it or known from the objects before it.
 #[test]
@@ -1275,11 +1353,12 @@ fn blended_swatch() -> (Document, Node) {
     (blank, square)
 }
 
-/// An isolated group round one object painted with a swatch that blends stays in a file this app wrote: it
-/// keeps the swatch from blending with the art below the group. An object with an opacity does that itself.
+/// The isolation of a group round one object painted with a swatch that blends stays in a file this app
+/// wrote, on the object: it keeps the swatch from blending with the art below. An object with an opacity
+/// does that itself.
 #[test]
 fn an_isolated_group_round_one_object_in_a_blended_swatch_stays() {
-    for (opacity, groups) in [(1.0, 1), (0.5, 0)] {
+    for (opacity, isolating) in [(1.0, 1), (0.5, 0)] {
         let (mut d, mut square) = blended_swatch();
         (square.id, square.opacity) = (d.alloc_id(), opacity);
         let mut group = Node::group(NodeId(0), vec![Arc::new(square)]);
@@ -1287,8 +1366,10 @@ fn an_isolated_group_round_one_object_in_a_blended_swatch_stays() {
         add(&mut d, group);
         for round in 0..2 {
             d = roundtrip(&d);
-            let isolated = all(&d).iter().filter(|n| n.isolate && matches!(n.kind, NodeKind::Group { .. })).count();
-            assert_eq!(isolated, groups, "{opacity}, round {round}");
+            let objects = all(&d);
+            let isolated = objects.iter().filter(|n| n.isolate && matches!(n.kind, NodeKind::Path { .. })).count();
+            let groups = objects.iter().filter(|n| matches!(n.kind, NodeKind::Group { .. })).count();
+            assert_eq!((isolated, groups), (isolating, 0), "{opacity}, round {round}");
             assert_eq!(patterned(&d), [(BlendMode::Normal, vec![BlendMode::Multiply])], "{opacity}, round {round}");
         }
     }
@@ -1465,22 +1546,27 @@ fn a_transfer_function_reaches_the_gradients_and_images_of_a_soft_mask() {
     assert!(!notes_transfer(&r), "{:?}", r.warnings);
 
     // Art with a blend mode at the bottom of the mask has nothing to blend with: a shape, a gradient that
-    // ends at x = 80, and that one in an isolated group.
+    // ends at x = 80, and each of them in an isolated group.
     let bounded = "/Shading << /S << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 80 0] /Extend [false false] /Function << /FunctionType 2 /Domain [0 1] /C0 [0.5] /C1 [0.5] /N 1 >> >> >>";
-    let form = stream(
-        &format!(
-            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> /Resources << /ExtGState << /Mul << /BM /Multiply >> >> {bounded} >>"
-        ),
-        "/Mul gs /S sh",
-    );
+    let (shape, shade) = ("/Mul gs 0.5 g 0 0 80 100 re f", "/Mul gs /S sh");
+    let form = |content: &str| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> /Resources << /ExtGState << /Mul << /BM /Multiply >> >> {bounded} >>"
+            ),
+            content,
+        )
+    };
     let resources = format!("{bounded} /XObject << /X {{0}} >>");
-    for content in ["/Mul gs 0.5 g 0 0 80 100 re f", "/Mul gs /S sh", "/X Do"] {
-        let r = transferred("Luminosity", cube, content, &resources, &[&form]);
+    for (content, inside) in [(shape, shade), (shade, shade), ("/X Do", shade), ("/X Do", shape)] {
+        let r = transferred("Luminosity", cube, content, &resources, &[&form(inside)]);
+        let content = format!("{content}, {inside}");
         assert!(!notes_transfer(&r), "{content}: {:?}", r.warnings);
         let mut read = 0;
         the_mask(&r.document).1.art.walk(&mut |n| {
             assert_eq!(n.blend, BlendMode::Normal, "{content}");
             let Some(f) = n.appearance.fill() else { return };
+            assert_eq!(f.blend, BlendMode::Normal, "{content}: the fill");
             let color = match &f.paint {
                 Paint::Gradient(g) => g.gradient.sample(0.5).0,
                 paint => paint.color().expect("a gradient or a solid fill"),
@@ -1639,12 +1725,15 @@ fn half_group(isolate: bool) -> Document {
 
 #[test]
 fn isolated_and_non_isolated_groups_round_trip() {
+    // An isolated group of one path is that path, isolating the blending of its fill.
     let back = roundtrip(&half_group(true));
-    let groups: Vec<Node> = all(&back).into_iter().filter(|n| matches!(n.kind, NodeKind::Group { clip: false, .. })).collect();
-    let [g] = groups.as_slice() else { panic!("one group: {groups:?}") };
-    assert!(g.isolate && g.extras().mask.is_none());
-    assert!((g.opacity - 0.5).abs() < 0.01, "{}", g.opacity);
-    assert_eq!(g.children().unwrap()[0].blend, BlendMode::Multiply);
+    let nodes = all(&back);
+    assert!(nodes.iter().all(|n| !matches!(n.kind, NodeKind::Group { clip: false, .. })), "{nodes:?}");
+    let isolated: Vec<&Node> = nodes.iter().filter(|n| n.isolate).collect();
+    let [m] = isolated.as_slice() else { panic!("one isolated object: {nodes:?}") };
+    assert!(m.extras().mask.is_none());
+    assert!((m.opacity - 0.5).abs() < 0.01, "{}", m.opacity);
+    assert_eq!((m.blend, m.appearance.fill().map(|f| f.blend)), (BlendMode::Normal, Some(BlendMode::Multiply)));
     // Not isolated: its 50% (a constant alpha mask in the file) is opacity again, here on the
     // only object inside, which blends with the backdrop as before.
     let back = roundtrip(&half_group(false));
