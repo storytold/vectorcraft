@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::{Color, Paint};
 
-use super::{CharAlign, CharStyle, NewTypeDefaults, TextObject, TextStyleDef};
+use super::{CharAlign, CharStyle, NewTypeDefaults, TextObject, TextRun, TextStyleDef};
 use crate::{Document, Shared};
 
 /// The name of the character style every character is in when it has no other.
@@ -72,15 +72,18 @@ impl TextObject {
     /// part of its look, and with the runs joined that then look the same: what to compare to tell
     /// whether two objects look alike.
     pub fn without_new_type(&self) -> Self {
+        self.without_new_type_joining(TextRun::continues)
+    }
+
+    /// This type without that record, with each run joined to the one before it where `joins`, given
+    /// the run and the one before it, says so. The two must look the same.
+    pub(crate) fn without_new_type_joining(&self, joins: fn(&TextRun, &TextRun) -> bool) -> Self {
         let mut text = self.clone();
-        for mut r in std::mem::take(&mut text.runs) {
-            r.style.new_type = NewTypeDefaults::default();
-            match text.runs.last_mut() {
-                Some(l) if l.style == r.style && l.inline.is_none() && r.inline.is_none() && r.style.glyph_alternate.is_none() => {
-                    l.text.push_str(&r.text);
-                }
-                _ => text.runs.push(r),
-            }
+        text.runs.clear();
+        for same in self.runs.chunk_by(|before, r| joins(r, before)) {
+            let Some(first) = same.first() else { continue };
+            let style = CharStyle { new_type: NewTypeDefaults::default(), ..first.style.clone() };
+            text.runs.push(TextRun { text: same.iter().map(|r| r.text.as_str()).collect(), style, inline: first.inline.clone() });
         }
         text
     }

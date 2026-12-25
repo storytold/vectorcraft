@@ -24785,7 +24785,8 @@ in other languages it starts on the Roman baseline (#432). This covers the Type 
 `charStyle.new` made with no `attrs` and no text selected. The values used are kept in the journal, so a replay sets the
 same in any language. A `charAlign` that nobody chose gives way to that of a paragraph or character style;
 `charAlignFromInterface: true` makes a given `charAlign` such a one, as the journal does, and `false` with no `charAlign`
-makes the interface's alignment the type's own. Saved documents keep what they say, and imported text (PDF, SVG, DXF…) keeps the Roman baseline.
+makes the interface's alignment the type's own. The Roman baseline is the default and gives way to a style's `charAlign` in
+any case, also when it was given, as other attributes at their defaults do. Saved documents keep what they say, and imported text (PDF, SVG, DXF…) keeps the Roman baseline.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.create","params":{"x":40,"y":60,"text":"雅楽","leadingModel":"emBoxTop","charAlign":"emBoxCenter"}}}

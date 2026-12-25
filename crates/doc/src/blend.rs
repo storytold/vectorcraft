@@ -5685,18 +5685,19 @@ fn run_at(of: &TextObject, u: f64) -> Option<&crate::text::TextRun> {
     of.runs.last()
 }
 
-/// The fraction of the characters of `runs` at the middle of each run.
+/// The fraction of the characters of `runs` at the middle of each run. Runs that only the record of
+/// what they were made with keeps apart ([`crate::text::TextRun::split_by_new_type`]) count as one.
 fn run_middles(runs: &[crate::text::TextRun]) -> Vec<f64> {
-    let total: usize = runs.iter().map(|r| r.text.chars().count()).sum::<usize>().max(1);
+    let chars = |runs: &[crate::text::TextRun]| runs.iter().map(|r| r.text.chars().count()).sum::<usize>();
+    let total = chars(runs).max(1);
     let mut start = 0usize;
-    runs.iter()
-        .map(|r| {
-            let len = r.text.chars().count();
-            let u = (start as f64 + len as f64 / 2.0) / total as f64;
-            start += len;
-            u
-        })
-        .collect()
+    let mut middles = Vec::with_capacity(runs.len());
+    for same in runs.chunk_by(|before, r| r.split_by_new_type(before)) {
+        let len = chars(same);
+        middles.extend(same.iter().map(|_| (start as f64 + len as f64 / 2.0) / total as f64));
+        start += len;
+    }
+    middles
 }
 
 /// Whether two point-type keys differ only in placement, layout caches, run sizes or paint.
@@ -5707,8 +5708,7 @@ fn same_point_type(x: &TextObject, y: &TextObject) -> bool {
     if bytes(x) != bytes(y) || x.vertical != y.vertical || x.para != y.para || x.paras != y.paras || font(x) != font(y) {
         return false;
     }
-    let normalized = |text: &TextObject| {
-        let mut text = text.without_new_type();
+    let normalized = |mut text: TextObject| {
         text.xf = Affine::IDENTITY;
         text.cached_bounds = None;
         text.cached_baselines.clear();
@@ -5733,7 +5733,9 @@ fn same_point_type(x: &TextObject, y: &TextObject) -> bool {
         }
         text
     };
-    normalized(x) == normalized(y)
+    // Runs that look the same can still line up with runs of two sizes in the other key.
+    let aligned = |text: &TextObject| normalized(text.without_new_type_joining(crate::text::TextRun::split_by_new_type));
+    aligned(x) == aligned(y) || normalized(x.without_new_type()) == normalized(y.without_new_type())
 }
 
 /// The box, in text space, of the step at `t` between text objects `x` and `y`, whose type is that
@@ -10075,6 +10077,49 @@ mod tests {
         let mut part = by_hand.clone();
         part.runs = vec![crate::TextRun::new("H", style("de", made)), crate::TextRun::new("i", style("de", Default::default()))];
         assert!(same_point_type(&part, &by_hand));
+        // Setting the language of all of it leaves two runs that are equal.
+        let mut all = part.clone();
+        all.runs[0].style.choose_language(Some("de".into()));
+        assert_eq!(all.runs[0].style, all.runs[1].style);
+        assert!(same_point_type(&all, &part) && same_point_type(&all, &by_hand));
+    }
+
+    /// Point type whose runs line up matches when the runs of one look the same and those of the
+    /// other are of two sizes.
+    #[test]
+    fn point_type_of_two_equal_runs_matches_runs_of_two_sizes() {
+        let text = |sizes: [f64; 2]| {
+            let [h, i] = sizes.map(|size| crate::CharStyle { size, ..Default::default() });
+            let mut text = crate::TextObject::point(Point::ZERO, "Hi", h.clone());
+            text.runs = vec![crate::TextRun::new("H", h), crate::TextRun::new("i", i)];
+            text
+        };
+        assert!(same_point_type(&text([12.0, 12.0]), &text([20.0, 40.0])));
+        assert!(same_point_type(&text([20.0, 40.0]), &text([12.0, 12.0])));
+    }
+
+    /// The steps of type toward runs of two sizes are the same when a part of it still has the
+    /// language it was made with and the rest was set to that language by hand.
+    #[test]
+    fn a_step_of_type_does_not_depend_on_who_set_its_language() {
+        let made = crate::text::NewTypeDefaults { language: Some("de"), char_align: None };
+        let run = |text: &str, size: f64, new_type| {
+            crate::TextRun::new(text, crate::CharStyle { size, language: Some("de".into()), new_type, ..Default::default() })
+        };
+        let key = |runs: Vec<crate::TextRun>| {
+            let mut text = crate::TextObject::point(Point::ZERO, "Hi", runs[0].style.clone());
+            text.runs = runs;
+            Node::new(NodeId(1), NodeKind::Text(Box::new(text)))
+        };
+        let whole = key(vec![run("Hi", 12.0, Default::default())]);
+        let split = key(vec![run("H", 12.0, made), run("i", 12.0, Default::default())]);
+        let sizes = key(vec![run("H", 20.0, Default::default()), run("i", 40.0, Default::default())]);
+        let step = |from: &Node| {
+            let step = Lerp::new(from, &sizes, (None, None)).at(0.25);
+            if let NodeKind::Text(t) = &step.kind { t.without_new_type().runs } else { panic!("a text step") }
+        };
+        assert_eq!(step(&split), step(&whole));
+        assert_eq!(step(&whole).iter().map(|r| (r.text.as_str(), r.style.size)).collect::<Vec<_>>(), [("Hi", 19.0)]);
     }
 
     /// On a separation plate that clears overprinting runs, a step takes the plate source of each

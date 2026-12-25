@@ -597,6 +597,23 @@ fn the_alignment_of_the_interface_can_be_the_types_own() {
     }
 }
 
+/// The Roman baseline is the default alignment, so it follows a style also when it was given and
+/// when `charAlignFromInterface` is false.
+#[test]
+fn a_roman_baseline_follows_a_style_whoever_set_it() {
+    use vectorcraft_doc::CharAlign::{IcfTop, RomanBaseline};
+    for set in [json!({}), json!({"charAlignFromInterface": false}), json!({"charAlign": "romanBaseline"})] {
+        let (mut s, _) = german_japanese_session();
+        s.ui_language = Some("en".into());
+        let mut p = json!({"x": 10, "y": 90, "text": "Three"});
+        p.as_object_mut().unwrap().extend(set.as_object().unwrap().clone());
+        let id = s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap();
+        assert_eq!(language_and_align(&s, id).1, RomanBaseline, "{set}");
+        s.execute("paraStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+        assert_eq!(language_and_align(&s, id).1, IcfTop, "{set}");
+    }
+}
+
 /// Type in a character style that sets a language and a Character Alignment gives a paragraph style
 /// what new type has without that style, from the preferences and the interface too, unless a
 /// paragraph style sets them.
