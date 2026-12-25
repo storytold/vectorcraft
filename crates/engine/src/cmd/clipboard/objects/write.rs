@@ -13,12 +13,14 @@ use serde_json::json;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint, cms};
 use vectorcraft_doc::appearance::{AppearanceItem, LineCap, LineJoin, StrokeAlign, StrokeGradientMode, StrokeLayer};
 use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, Knockout, Node, NodeKind, Scaling};
+use vectorcraft_render::effects;
 
 use super::super::Clipboard;
-use super::budget::{NoRoom, SymbolBudget, weight};
+use super::budget::{NoRoom, SymbolBudget, paint_weight, weight};
 use super::text;
-use crate::Session;
+use crate::cmd::expand::NOTHING_TO_EXPAND;
 use crate::cmd::flatten::{draws_faces, instance_group, with_three_d_art};
+use crate::{EngineError, Session};
 
 /// Most pixels a side of a rendered fallback, and the scale (pixels a point) it is rendered at
 /// when that fits.
@@ -359,10 +361,20 @@ impl<'a> Writer<'a> {
                 own.push(needs::IMAGE_DISTORT);
                 CoKind::Group(Group::default())
             }
+            // A compound shape clips to the area its members make.
+            NodeKind::Group { .. } if self.clipping && n.is_compound_shape() => {
+                let (outline, rule) = effects::clip_outline(n).unwrap_or_default();
+                let subpaths = SubPath::from_geom(&PathData::from_bezpath(&outline));
+                CoKind::Path(co::Path { subpaths, fill_rule: rule.into(), fills: Vec::new(), strokes: Vec::new() })
+            }
             NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
                 let knockout = n.knockout == Knockout::On || (knockout && n.knockout == Knockout::Neutral);
                 if n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) {
                     own.push(needs::CONTAINER_PAINT);
+                }
+                // It draws the area its members make, not the members.
+                if n.is_compound_shape() {
+                    own.push(needs::LIVE_OBJECT);
                 }
                 CoKind::Group(self.group(children, *clip, n.isolate, knockout, mode, own))
             }
@@ -811,13 +823,13 @@ impl<'a> Writer<'a> {
 
     /// `n` as Object › Expand leaves it (symbols, blends, repeats, effects, strokes and type
     /// expanded); `None` when it can't expand, or when the copy has no room for the symbol art in it.
-    /// The symbol instances that Expand leaves are the art they show ([`draw_instances`]). The images of
-    /// an object that holds a distorted one have their pixels, which the document Expand ran in keeps.
+    /// The fills and strokes that groups have of their own, which Expand keeps in an object without
+    /// effects, are art among their members ([`paint_groups`]). The symbol instances that Expand leaves
+    /// are the art they show ([`draw_instances`]). The images of an object that holds a distorted one
+    /// have their pixels, which the document Expand ran in keeps.
     fn expanded(&mut self, n: &Node) -> Option<Vec<Node>> {
         self.count_fallback(n, false)?;
         let shows = self.symbols.room_for(&self.doc, n).ok()? > 0;
-        // Outside symbol art, only what Expand adds to `n` counts.
-        let own = if self.showing.is_empty() { weight(&self.doc, n) } else { 0 };
         let mut doc = self.doc.clone();
         let mut top = 0;
         n.walk(&mut |c| top = top.max(c.id.0));
@@ -825,11 +837,30 @@ impl<'a> Writer<'a> {
         layer.children_mut()?.push(Arc::new(n.clone()));
         doc.layers = vec![Arc::new(layer)];
         doc.fix_next_id();
+        // Before Expand: a group's own fills paint the paths of its members, not the outlines of their
+        // strokes or the art of symbol instances, which Expand puts in their place. Groups that Expand
+        // takes out of symbols, blends, repeats and placed documents keep their fills.
+        let room = self.symbols.left();
+        let mut n = n.clone();
+        let painted = paint_groups(&mut n, &doc, &mut self.symbols);
+        // Outside symbol art, only what Expand adds to `n` counts.
+        let own = if self.showing.is_empty() { weight(&self.doc, &n) } else { room.saturating_sub(self.symbols.left()) };
+        if painted {
+            // The art has the ids of its groups.
+            effects::fresh_ids(&mut doc, &mut n, &mut std::collections::HashSet::new());
+            let layer = Arc::make_mut(doc.layers.first_mut()?);
+            *layer.children_mut()?.first_mut()? = Arc::new(n.clone());
+        }
         let s = self.session.get_or_insert_with(Session::new);
         let index = s.add_document(doc, None);
         let out = (|| {
             s.execute("select.set", &json!({ "ids": [n.id.0] })).ok()?;
-            s.execute("object.expand", &json!({ "fill": false })).ok()?;
+            match s.execute("object.expand", &json!({ "fill": false })) {
+                Ok(_) => {}
+                // The fills and strokes of groups were all there was to expand.
+                Err(EngineError::Other(message)) if painted && message == NOTHING_TO_EXPAND => {}
+                Err(_) => return None,
+            }
             let st = s.doc().ok()?;
             let mut nodes: Vec<Node> = st.doc.layers.first()?.children()?.iter().map(|c| (**c).clone()).collect();
             if shows || !self.showing.is_empty() {
@@ -945,10 +976,12 @@ impl<'a> Writer<'a> {
         let assets = std::mem::take(&mut self.payload.assets);
         let stored = std::mem::take(&mut self.stored_image_bytes);
         let swatches = self.payload.swatches.len();
+        let room = self.symbols.left();
         let mut lost = Vec::new();
         for n in art {
             self.node(n, false, Mode::Core, &mut lost);
         }
+        self.symbols.give_back(room);
         let carried = lost.is_empty() && !self.over_offer_limit();
         let tried = std::mem::replace(&mut self.payload.assets, assets);
         self.stored_image_bytes = stored;
@@ -1002,13 +1035,15 @@ fn holds_instance(n: &Node) -> bool {
 /// ([`shown_art`]), which keeps the instance's transparency, mask and effects: [`Writer::kind`] writes
 /// both the same way, and the images in a group can be found and drawn. Clipping paths, masks, an
 /// instance that is not complete on its perspective plane and one of the symbols `showing`, whose
-/// art `n` is in, stay. Fails without room for the art in `symbols`, before that art is made.
+/// art `n` is in, stay. The fills and strokes that groups in that art have of their own are art too
+/// ([`paint_groups`]). Fails without room for the art in `symbols`, before that art is made.
 pub(super) fn draw_instances(n: &mut Node, doc: &Document, showing: &mut Vec<String>, symbols: &mut SymbolBudget) -> Result<(), NoRoom> {
     if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
         if showing.contains(symbol) {
             return Ok(());
         }
         if let Some(mut art) = shown_art(symbols, doc, n, n.projection().is_some())? {
+            paint_groups(&mut art, doc, symbols);
             if holds_instance(&art) {
                 showing.push(symbol.clone());
                 let drawn = draw_instances(&mut art, doc, showing, symbols);
@@ -1026,6 +1061,51 @@ pub(super) fn draw_instances(n: &mut Node, doc: &Document, showing: &mut Vec<Str
         draw_instances(Arc::make_mut(c), doc, showing, symbols)?;
     }
     Ok(())
+}
+
+/// Make the fills and strokes that the groups and layers in `n`, art of `doc`, have of their own into
+/// art among their members, where the canvas draws them ([`effects::evaluate_container`]), and the
+/// compound shapes among them into their areas. That art counts against `symbols`. A group stays as it
+/// is, with the groups in it, whose fills would be members to paint, when there is no room for the art,
+/// or when one of its own fills or strokes has an effect. So does one with effects of its own: Object ›
+/// Expand makes them and all it holds into art. Clipping paths and masks stay. Returns whether
+/// anything changed.
+pub(super) fn paint_groups(n: &mut Node, doc: &Document, symbols: &mut SymbolBudget) -> bool {
+    if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || !n.appearance.effects.is_empty() {
+        return false;
+    }
+    let mut painted = false;
+    let compound = n.is_compound_shape();
+    let items = n.appearance.items.iter().filter(|i| effects::paints(i)).count();
+    if items > 0 || compound {
+        if n.appearance.items.iter().any(|i| i.effects().iter().any(|e| e.visible)) {
+            return false;
+        }
+        // Outer groups first: the shapes that a group paints are those of its members, without the
+        // art of the groups in it.
+        let faces = draws_faces(n);
+        // The area of a compound shape is one more object.
+        let makes = items.saturating_add(usize::from(compound));
+        let cost = paint_weight(makes, &with_three_d_art(faces, || effects::member_shapes(Some(doc), n)));
+        if cost > symbols.left() {
+            return false;
+        }
+        let Some(art) = with_three_d_art(faces, || effects::evaluate_container(Some(doc), n)) else { return false };
+        // The area of a compound shape can have more anchor points than its members.
+        let grown = weight(doc, &art).saturating_sub(weight(doc, n));
+        if symbols.spend(cost.max(grown)).is_err() {
+            return false;
+        }
+        *n = art;
+        painted = true;
+    }
+    let clip = usize::from(n.clips());
+    for c in n.children_mut().into_iter().flatten().skip(clip) {
+        if matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+            painted |= paint_groups(Arc::make_mut(c), doc, symbols);
+        }
+    }
+    painted
 }
 
 /// Give each image in `n`, its masks included, the pixels that `doc` has for it.

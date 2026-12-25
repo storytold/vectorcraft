@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use craft_geom::Affine;
+use craft_geom::{Affine, FillRule, PathData};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, MAX_SYMBOL_NODES, Node, NodeKind};
 use vectorcraft_render::effects::SYMBOL_ART_MAX_NODES;
@@ -23,7 +23,7 @@ pub(super) struct NoRoom;
 /// What the symbol instances of one copy may still make.
 pub(super) struct SymbolBudget {
     /// Objects of symbol art, in the objects written and in those that Object › Expand gives for a
-    /// fallback.
+    /// fallback, and of the art that the fills and strokes of groups make for a fallback.
     left: u64,
     /// Objects of symbol art that the PNGs of fallbacks draw, those made and then dropped for lack of
     /// room, and the cost of the fallbacks in symbol art.
@@ -169,13 +169,26 @@ fn cut_pieces(doc: &Document, n: &Node, symbol: &str, xf: Affine) -> u64 {
     doc.symbol_slice_map(symbol, xf).map_or(0, |m| m.most_placed(&art, doc).saturating_sub(art.count_with_masks() as u64))
 }
 
+/// The objects that the anchor points of `path` count as, besides the path itself.
+fn anchor_objects(path: &PathData) -> usize {
+    path.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>() / ANCHORS_AN_OBJECT
+}
+
+/// The objects that `items` fills and strokes of a group's or layer's own make when each paints
+/// `shapes`: a path for each shape, and a group of them.
+pub(super) fn paint_weight(items: usize, shapes: &[(PathData, FillRule)]) -> u64 {
+    let paths = shapes.iter().fold(0_u64, |sum, (path, _)| sum.saturating_add(anchor_objects(path) as u64).saturating_add(1));
+    let group = u64::from(!shapes.is_empty());
+    paths.saturating_add(group).saturating_mul(items as u64)
+}
+
 /// The objects in `n`, art of `doc`, its masks included, with those that long paths, type (one for
 /// each byte of its text) and large images count as.
 pub(super) fn weight(doc: &Document, n: &Node) -> u64 {
     let mut total = 0_u64;
     walk_with_masks(n, &mut |c| {
         let more = match &c.kind {
-            NodeKind::Path { path, .. } => path.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>() / ANCHORS_AN_OBJECT,
+            NodeKind::Path { path, .. } => anchor_objects(path),
             NodeKind::Text(t) => t.runs.iter().map(|r| r.text.len()).sum(),
             NodeKind::Image(im) => {
                 im.pixels.as_deref().or_else(|| doc.images.get(&im.key)).map_or(0, |blob| blob.bytes.len()) / IMAGE_BYTES_AN_OBJECT

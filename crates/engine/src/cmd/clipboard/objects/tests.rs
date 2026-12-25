@@ -1160,6 +1160,129 @@ fn a_group_with_a_fill_copies_the_rendered_member_in_its_type_as_an_image() {
     }
 }
 
+/// A 10 pt square at `x`, filled with black.
+fn small_square(id: u64, x: f64) -> Node {
+    path(id, shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), vec![fill(Paint::solid(Color::BLACK))])
+}
+
+/// A group of `members` with the fill or stroke `item` of its own.
+fn painted_group(id: u64, item: AppearanceItem, members: Vec<Node>) -> Node {
+    let mut group = Node::group(NodeId(id), members.into_iter().map(Arc::new).collect());
+    group.appearance.items.push(item);
+    group
+}
+
+/// Groups with fills or strokes of their own paste as paths: those that they paint, and those of
+/// their members with the letters of type. A group in another does too, and so does one in the art of a
+/// copied symbol instance. A painted group that holds that instance pastes as one image: Object ›
+/// Expand outlines the strokes that the group in the symbol's art would paint around.
+#[test]
+fn groups_with_paint_of_their_own_copy_as_paths() {
+    use crate::tests_persp_select::images_and_paths;
+
+    let blue = || Paint::solid(Color::rgb(0.2, 0.4, 0.6));
+    let stroke = || AppearanceItem::Stroke(StrokeLayer::new(blue(), 2.0));
+    let text = || text_node(1, TextObject::point(Point::new(0.0, 60.0), "HELLO", styled(48.0, Color::BLACK)));
+    let mut outlined = small_square(11, 0.0);
+    outlined.appearance.items = vec![stroke()];
+    let badge = vectorcraft_doc::Symbol { name: "Badge".into(), art: Arc::new(painted_group(10, fill(blue()), vec![outlined])), dynamic: false };
+    let instance = || Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
+    // The fewest paths each pastes as: one or more for the type, and one for each square and for
+    // each of the shapes that a group paints. None for one image.
+    for (what, node, fewest) in [
+        ("fill", painted_group(9, fill(blue()), vec![text(), small_square(2, 0.0)]), Some(4)),
+        ("stroke", painted_group(9, stroke(), vec![text(), small_square(2, 0.0)]), Some(4)),
+        ("nested", painted_group(9, fill(blue()), vec![small_square(2, 0.0), painted_group(8, stroke(), vec![small_square(4, 20.0)])]), Some(5)),
+        ("in a symbol", instance(), Some(2)),
+        ("in a symbol in a painted group", painted_group(9, fill(blue()), vec![instance(), small_square(2, 20.0)]), None),
+    ] {
+        let clip = Clipboard { nodes: vec![node], symbols: vec![badge.clone()], ..Clipboard::default() };
+        let (back, report) = round_trip(&clip);
+        assert!(report.dropped().contains(&Feature::Other("vectorcraft_container_paint".into())), "{what}: {:?}", report.dropped());
+        assert_eq!(back.nodes.len(), 1, "{what}");
+        let (images, paths) = images_and_paths(&back.nodes[0]);
+        match fewest {
+            Some(fewest) => assert!(images == 0 && paths >= fewest, "{what}: {images} images, {paths} paths"),
+            None => assert_eq!((images, paths), (1, 0), "{what}"),
+        }
+    }
+}
+
+/// A compound shape without a fill, in a group with a fill, becomes its area: the group paints that
+/// area once, and the shape's members, which the canvas does not draw, are not there. On its own the
+/// shape is written with that area as its fallback.
+#[test]
+fn a_compound_shape_copies_as_its_area() {
+    use super::budget::SymbolBudget;
+    use super::write::paint_groups;
+
+    let (black, blue) = (fill(Paint::solid(Color::BLACK)), fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))));
+    let mut shape = Node::group(NodeId(5), vec![Arc::new(small_square(6, 0.0)), Arc::new(small_square(7, 5.0))]);
+    shape.extras_mut().compound_shape = true;
+    let clip = Clipboard::default();
+
+    let mut group = painted_group(9, blue.clone(), vec![shape.clone(), small_square(2, 40.0)]);
+    assert!(paint_groups(&mut group, &clip.to_document(), &mut SymbolBudget::default()));
+    let mut paints = vec![];
+    group.walk(&mut |c| {
+        if matches!(c.kind, NodeKind::Path { .. }) {
+            paints.push(c.appearance.items.clone());
+        }
+    });
+    // The area, the square, and the group's fill of both, which is above its members.
+    assert_eq!(paints, [vec![], vec![black], vec![blue.clone()], vec![blue]]);
+
+    let mut w = super::write::Writer::new(&clip, usize::MAX);
+    let node = w.node(&shape, false, super::write::Mode::Full, &mut vec![]).unwrap();
+    assert_eq!(node.requires, ["vectorcraft_live_object"]);
+    let Some(Fallback::Nodes(nodes)) = node.fallback else { panic!("{:?}", node.fallback) };
+    let CoKind::Group(area) = &nodes[0].kind else { panic!("{nodes:?}") };
+    assert!(matches!(&area.children[..], [CoNode { kind: CoKind::Path(p), .. }] if p.fills.is_empty() && !p.subpaths.is_empty()), "{area:?}");
+}
+
+/// A group whose own fill has an effect stays as it is with the painted groups in it, whose fills would
+/// be members for that fill to paint. So does one without room for its paths.
+#[test]
+fn a_group_that_keeps_its_fill_keeps_the_groups_in_it() {
+    use super::budget::SymbolBudget;
+    use super::write::paint_groups;
+
+    let blue = || fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+    let mut moved = blue();
+    moved.effects_mut().push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+    let doc = Clipboard::default().to_document();
+    // The outer group paints two squares, which are three objects with their group.
+    for (what, item, room) in [("an effect", moved, u64::MAX), ("no room", blue(), 2)] {
+        let inner = painted_group(8, blue(), vec![small_square(1, 0.0)]);
+        let group = painted_group(9, item, vec![inner, small_square(2, 20.0)]);
+        let mut left = group.clone();
+        let mut budget = SymbolBudget::with_room(room);
+        assert!(!paint_groups(&mut left, &doc, &mut budget), "{what}");
+        assert_eq!(left, group, "{what}");
+        assert_eq!(budget.left(), room, "{what}");
+    }
+}
+
+/// The paths that a group's own fills paint count against the room of the copy before they are made:
+/// one for each shape and one for their group. Past it the group pastes as one image, and no room is
+/// taken.
+#[test]
+fn the_paint_of_a_group_counts_before_it_is_made() {
+    use super::budget::SymbolBudget;
+
+    let mut group = painted_group(9, fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))), (1..=3).map(|i| small_square(i, i as f64 * 20.0)).collect());
+    group.appearance.items.push(fill(Paint::solid(Color::rgb(0.6, 0.4, 0.2))));
+    let clip = Clipboard::default();
+    for (room, paths, left) in [(8, true, 0), (7, false, 7)] {
+        let mut w = super::write::Writer::new(&clip, usize::MAX);
+        w.symbols = SymbolBudget::with_room(room);
+        let node = w.node(&group, false, super::write::Mode::Full, &mut vec![]).unwrap();
+        assert_eq!(matches!(node.fallback, Some(Fallback::Nodes(_))), paths, "room for {room} objects");
+        assert_eq!(matches!(node.fallback, Some(Fallback::Image { .. })), !paths, "room for {room} objects");
+        assert_eq!(w.symbols.left(), left, "room for {room} objects");
+    }
+}
+
 /// The objects a symbol instance off a perspective plane is written as, for readers that leave its
 /// effects out, hold the image of a member in Rendered mode, which the instance's Transform moves, and
 /// its shaded faces without Rendered mode.
@@ -1475,6 +1598,28 @@ fn a_clipping_path_with_an_effect_pastes_as_the_region_it_clips_to() {
     }
 }
 
+/// A compound shape that is a clipping path pastes as the area its members make, also in the fallback
+/// of another object, which the core then carries.
+#[test]
+fn a_compound_shape_clips_to_its_area() {
+    let square = path(1, shapes::rectangle(Rect::new(100.0, 300.0, 190.0, 390.0)), vec![]);
+    let mut hole = path(2, shapes::rectangle(Rect::new(120.0, 320.0, 150.0, 350.0)), vec![]);
+    hole.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+    let mut shape = Node::group(NodeId(3), vec![Arc::new(square), Arc::new(hole)]);
+    shape.extras_mut().compound_shape = true;
+    let group = clip_group(4, shape, large_square(5));
+    let clip = Clipboard { nodes: vec![group.clone()], ..Clipboard::default() };
+
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    assert_region_near("compound shape", clip_region(&back.nodes[0]), (Rect::new(100.0, 300.0, 190.0, 390.0), 7200.0));
+    assert!(!clips_at(&back.nodes[0], Point::new(135.0, 335.0)));
+
+    let mut lost = vec![];
+    super::write::Writer::new(&clip, usize::MAX).node(&group, false, super::write::Mode::Core, &mut lost).unwrap();
+    assert!(lost.is_empty(), "{lost:?}");
+}
+
 /// A clipping path with an effect that clips to nothing keeps hiding the art when it is pasted.
 #[test]
 fn a_clipping_path_with_an_effect_that_clips_to_nothing_pastes_hiding_the_art() {
@@ -1741,6 +1886,29 @@ fn instances_left_by_expand_are_drawn_within_one_budget() {
     assert_eq!(draw_instances(&mut n, &clip.to_document(), &mut vec![], &mut budget), Err(NoRoom));
     assert_eq!(n, clip.nodes[0]);
     assert_eq!(budget.left(), u64::MAX - 1);
+}
+
+/// The groups in the art of an instance that Object › Expand leaves have the paths their own fills
+/// paint, a fill below its group's members included.
+#[test]
+fn an_instance_left_by_expand_draws_the_paint_of_the_groups_in_its_art() {
+    use super::budget::SymbolBudget;
+    use super::write::draw_instances;
+
+    let mut clip = doubling_symbols(0);
+    let blue = fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+    let mut group = painted_group(10, blue.clone(), vec![small_square(11, 0.0)]);
+    group.appearance.set_contents_at(1);
+    clip.symbols[0].art = Arc::new(group);
+    let mut n = clip.nodes[0].clone();
+    assert_eq!(draw_instances(&mut n, &clip.to_document(), &mut vec![], &mut SymbolBudget::default()), Ok(()));
+    let (mut painted_groups, mut paints) = (0, vec![]);
+    n.walk(&mut |c| match &c.kind {
+        NodeKind::Path { .. } => paints.push(c.appearance.items.clone()),
+        _ => painted_groups += usize::from(!c.appearance.items.is_empty()),
+    });
+    assert_eq!(painted_groups, 0);
+    assert_eq!(paints, [vec![blue], vec![fill(Paint::solid(Color::BLACK))]]);
 }
 
 /// The PNGs of a copy draw as much symbol art as one PNG can. The copy goes without this format when
