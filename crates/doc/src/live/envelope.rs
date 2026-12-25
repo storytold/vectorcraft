@@ -1,4 +1,4 @@
-use super::expand::{Hooks, Outliner, Warper, map_node, reserve_placement_work};
+use super::expand::{Hooks, Outliner, Warper, map_node, placement_size, reserve_placement_work};
 use super::mesh::{GradientMesh, MeshPoint, grid_len, grid_points, surface_of};
 use super::{Affine, Arc, Color, Deserialize, Node, NodeId, NodeKind, PathData, Point, Rect, Serialize, Vec2, yes};
 use crate::pattern::MaskScope;
@@ -372,11 +372,17 @@ fn type_ink(n: &Arc<Node>, t: &crate::TextObject, m: Affine, projection: Option<
 }
 
 /// Add to `typed` the address of `n` and of each group and layer in it that holds type, which
-/// [`content_box`] measures by its glyphs; is there type in `n`? One walk of the tree.
+/// [`content_box`] measures by its glyphs; is there type in `n`? A clip group with a live object in
+/// its clipping path that clips only in part ([`Node::clips_in_part`]) counts as type, since the
+/// shapes that object clips by are evaluated on the page, as an envelope bends them.
 fn find_type(n: &Node, typed: &mut std::collections::HashSet<usize>) -> bool {
     let holds = match &n.kind {
         NodeKind::Text(_) => true,
-        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.iter().fold(false, |holds, c| find_type(c, typed) | holds),
+        NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
+            let by_shapes = children.first().filter(|c| *clip && !c.clips_by_overlap() && !c.extras().clip_pieces);
+            let in_part = by_shapes.is_some_and(|c| c.holds_clip_in_part());
+            children.iter().fold(in_part, |holds, c| find_type(c, typed) | holds)
+        }
         _ => false,
     };
     if holds {
@@ -471,17 +477,19 @@ fn typed_box_in(n: &Arc<Node>, stroked: bool, to: Affine, typed: &Typed, blank_t
             if stroked {
                 return measure(clip);
             }
-            if !typed.holds.contains(&(Arc::as_ptr(clip) as usize)) {
+            if clip.clips_by_overlap() && !typed.holds.contains(&(Arc::as_ptr(clip) as usize)) {
                 return moved_into(clip, to).clip_box(None);
             }
             // Type in the clipping path is measured by its glyphs. Only the objects that shape the
-            // region of a group count, as in `Node::clip_box`.
-            match clip.clip_sources() {
-                Some(sources) if !matches!(clip.kind, NodeKind::Group { clip: true, .. }) => {
-                    sources.into_iter().fold(None, |acc, n| craft_geom::union_opt(acc, measure(n)))
-                }
-                _ => measure(clip),
-            }
+            // region count, as in `Node::clip_box`, and a live one that clips only in part counts by
+            // the shapes it clips by, which `typed` does not know.
+            clip.clip_objects().into_iter().fold(None, |acc, n| {
+                let b = match n.evaluated_clip() {
+                    Some(shapes) => content_set_box(&shapes.sources, false, to, blank_type_box),
+                    None => measure(n),
+                };
+                craft_geom::union_opt(acc, b)
+            })
         }
         NodeKind::Layer { .. } | NodeKind::Group { .. } => {
             let layer = matches!(n.kind, NodeKind::Layer { .. });
@@ -862,7 +870,7 @@ pub(super) fn expand_envelope(
     // Keep the source bounds and each group's geometry intact. Only skip hidden direct content.
     let members = content.iter().filter(|c| hooks.reserve.is_none() || c.visible);
     let Some(map) = EnvelopeMap::new(content, kind, frame, options) else {
-        if !reserve_placement_work(|| members.clone().map(|n| n.count_with_masks()).fold(0, usize::saturating_add)) {
+        if !reserve_placement_work(|| members.clone().map(|n| placement_size(n)).fold(0, usize::saturating_add)) {
             return vec![];
         }
         return members

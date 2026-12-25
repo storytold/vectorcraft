@@ -4,9 +4,10 @@
 //! live for the session only. A graphic is kept as a native document with a PNG thumbnail: adding
 //! one copies the selection as Copy does, and placing it pastes a copy as Paste does (its images,
 //! symbols, patterns and swatches come along; a swatch name the document gives another colour is
-//! merged into the document's). Items can be put in user-named groups, and a library can be
-//! exported to a `.vclibrary` file and imported from one (#926). Items and groups are kept in the
-//! order the Libraries panel shows them, which dragging them there changes.
+//! merged into the document's). `library.editGraphic` opens a graphic as a document of its own, and
+//! `document.save` there puts the art back into the library. Items can be put in user-named groups,
+//! and a library can be exported to a `.vclibrary` file and imported from one (#926). Items and
+//! groups are kept in the order the Libraries panel shows them, which dragging them there changes.
 //!
 //! A gradient is kept without the placement it had on its art, and fits each object it paints. A
 //! pattern is kept as a native document holding one swatch's worth of the pattern (its
@@ -28,10 +29,10 @@ use serde_json::{Map, Value, json};
 use vectorcraft_color::harmony::THEME_SIZE;
 use vectorcraft_color::swatch::{REGISTRATION, registration};
 use vectorcraft_color::{Color, GradientPaint, Paint, Swatch, SwatchGroup};
-use vectorcraft_doc::{Appearance, CanvasKind, Document, Node, NodeId, TextStyleDef};
+use vectorcraft_doc::{Appearance, CanvasKind, ColorMode, Document, Node, NodeId, NodeKind, TextStyleDef};
 
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, color_value, has_doc, ids_param, index_opt, ok, point_param, str_param};
-use crate::Clipboard;
+use crate::{Clipboard, DocState};
 
 /// The extension of a library file.
 pub const LIBRARY_EXT: &str = "vclibrary";
@@ -186,6 +187,13 @@ pub struct LibraryGraphic {
     pub thumbnail: String,
 }
 
+/// A graphic of a library, by the ids of both.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct GraphicRef {
+    library: String,
+    graphic: String,
+}
+
 /// A gradient: its stops, kind and angle, without a placement or swatch links.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LibraryGradient {
@@ -231,6 +239,15 @@ pub struct Libraries {
     current: Option<String>,
     /// See [`Self::changes`].
     changes: u64,
+    /// The graphics `library.editGraphic` opened, by their documents' [`DocState::uid`]; `None` once
+    /// the graphic is deleted. Kept here because a `command.batch` that fails puts its documents
+    /// back, but not the libraries: a graphic deleted in it, whose id a new one may take, stays
+    /// deleted here. A closed document keeps its entry, since that batch may open it again.
+    edits: HashMap<u64, Option<GraphicRef>>,
+    /// How many times `document.save` has changed a graphic.
+    saves: u64,
+    /// The value of `saves` after the last save of each graphic.
+    saved_at: HashMap<GraphicRef, u64>,
 }
 
 impl Libraries {
@@ -282,6 +299,33 @@ impl Libraries {
 
     pub fn get(&self, id: &str) -> Option<&Library> {
         self.libs.iter().find(|(i, _)| i == id).map(|(_, l)| l)
+    }
+
+    fn graphic(&self, at: &GraphicRef) -> Option<&LibraryGraphic> {
+        self.get(&at.library)?.graphics.iter().find(|g| g.id == at.graphic)
+    }
+
+    /// The graphic `library.editGraphic` opened `st` from, which a save of `st` changes. `None` for
+    /// any other document, once `st` has a file of its own, and once the graphic is deleted.
+    pub(crate) fn edited_in(&self, st: &DocState) -> Option<&GraphicRef> {
+        self.edits.get(&st.uid)?.as_ref().filter(|at| st.path.is_none() && self.graphic(at).is_some())
+    }
+
+    /// Whether `library.editGraphic` opened `st`, which has no file of its own, whether or not the
+    /// graphic is still there.
+    pub(crate) fn opened(&self, st: &DocState) -> bool {
+        st.path.is_none() && self.edits.contains_key(&st.uid)
+    }
+
+    /// How many times `document.save` has changed a graphic, for [`Self::holds_art_of`].
+    pub(crate) fn saves(&self) -> u64 {
+        self.saves
+    }
+
+    /// Whether the graphic `st` was opened from is still there with the art it had after `saves`
+    /// saves ([`Self::saves`]): no document of that graphic, `st` or another one, has saved to it since.
+    pub(crate) fn holds_art_of(&self, st: &DocState, saves: u64) -> bool {
+        self.edited_in(st).is_some_and(|at| self.saved_at.get(at).is_none_or(|n| *n <= saves))
     }
 
     /// Library `key` by id, else by name (ignoring case).
@@ -914,6 +958,15 @@ pub fn specs() -> Vec<CommandSpec> {
             use_item
         ),
         cmd!(
+            "library.editGraphic",
+            "Edit Library Graphic",
+            [],
+            None,
+            "{library?: id or name (default: the current library), item: the graphic's id or name} open the graphic's art as a document named after it, without a file, or bring the document it is open in already to the front. document.save without a path, format or options puts the document's art back into the library, in place of the graphic's art, size and thumbnail, with warnings for what the graphic does not keep (template layers, layers that do not print, Page Isolated Blending and Page Knockout Group); hidden art, guides made from paths, template layers in a symbol's art and instances of symbols that draw nothing are kept without adding to the size (a blend, envelope or repeat counts its symbols whole); copies placed before stay as they are. The document stops saving to the library once it is saved to a file of its own (file.saveAs, document.save with a path) or the graphic or its library is deleted, which leaves the document not saved; a copy Data Recovery brings back is an ordinary document → {library, item: the graphic's id, index, title, warnings, missingLinks?, modifiedLinks?: as document.open gives them, unless the document was open already}",
+            always,
+            edit_graphic
+        ),
+        cmd!(
             "library.removeItem",
             "Delete Library Item",
             [],
@@ -1101,6 +1154,7 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let id = library_id(s, p, "library.delete")?;
     s.libraries.delete(&id)?;
+    end_edits(s, &id, None);
     ok()
 }
 
@@ -1368,7 +1422,13 @@ fn graphic_of(s: &Session, p: &Value, cmd: &str) -> Result<LibraryGraphic> {
         _ => String::new(),
     };
     let name = if name.trim().is_empty() || name.starts_with('<') { "Graphic".to_string() } else { name };
-    let StoredArt { bounds, data, thumbnail } = stored_art(&Clipboard::copy(st, &roots, false), "the selection draws nothing", cmd)?;
+    stored_graphic(&Clipboard::copy(st, &roots, false), st.doc.color_mode, name, "the selection draws nothing", cmd)
+}
+
+/// The art of `clip`, from a document in `mode`, as a library graphic called `name` (its id set by
+/// the caller), with its document, size and thumbnail ([`stored_art`]).
+fn stored_graphic(clip: &Clipboard, mode: ColorMode, name: String, nothing: &str, cmd: &str) -> Result<LibraryGraphic> {
+    let StoredArt { bounds, data, thumbnail } = stored_art(clip, mode, nothing, cmd)?;
     Ok(LibraryGraphic { id: String::new(), name, width: bounds.width(), height: bounds.height(), data, thumbnail })
 }
 
@@ -1381,10 +1441,12 @@ struct StoredArt {
     thumbnail: String,
 }
 
-/// The art of `clip` as a library keeps it; art that draws nothing is the error `nothing`.
-fn stored_art(clip: &Clipboard, nothing: &str, cmd: &str) -> Result<StoredArt> {
-    let bounds = clip.bounds().ok_or_else(|| bad(cmd, nothing))?;
-    let mut doc = clip.to_document();
+/// The art of `clip`, from a document in `mode`, as a library keeps it. Hidden art, guides, template
+/// layers in a symbol's art and instances of symbols that draw nothing are kept without adding to
+/// the size. Art that draws nothing is the error `nothing`.
+fn stored_art(clip: &Clipboard, mode: ColorMode, nothing: &str, cmd: &str) -> Result<StoredArt> {
+    let bounds = clip.shown_bounds().ok_or_else(|| bad(cmd, nothing))?;
+    let mut doc = clip.document_in(mode);
     // The artboard stops at the edge of the canvas the art needs: a stroke, an effect or the margin
     // may reach past it.
     let limit = doc.canvas.coord_limit();
@@ -1401,6 +1463,111 @@ fn stored_art(clip: &Clipboard, nothing: &str, cmd: &str) -> Result<StoredArt> {
     let thumbnail = super::fileio::small_preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
     let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&doc, false));
     Ok(StoredArt { bounds, data, thumbnail })
+}
+
+/// Open a graphic as a document of its own ([`Libraries::edited_in`]), or bring the document it is
+/// open in already to the front.
+fn edit_graphic(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "library.editGraphic";
+    let id = library_id(s, p, C)?;
+    let item = str_param(p, "item").ok_or_else(|| bad(C, "missing `item`"))?;
+    let lib = s.libraries.get(&id).ok_or_else(|| bad(C, format!("no library `{id}`")))?;
+    let g = lib
+        .graphics
+        .iter()
+        .find(|g| g.id == item)
+        .or_else(|| lib.graphics.iter().find(|g| g.name == item))
+        .ok_or_else(|| bad(C, format!("the library has no graphic `{item}`")))?;
+    let link = GraphicRef { library: id, graphic: g.id.clone() };
+    let mut r = match s.docs.iter().position(|st| s.libraries.edited_in(st) == Some(&link)) {
+        Some(index) => {
+            let title = s.docs[index].title();
+            s.set_active(index);
+            json!({ "index": index, "title": title, "warnings": [] })
+        }
+        None => {
+            let name = g.name.clone();
+            let bytes = vectorcraft_format::base64_decode(&g.data).ok_or_else(|| bad(C, "the graphic's data is damaged"))?;
+            let mut opened = super::fileio::open_stored(s, &name, &bytes)
+                .map_err(|e| if matches!(e, EngineError::Cancelled) { e } else { bad(C, format!("the graphic can't be read: {e}")) })?;
+            let uid = s.doc()?.uid;
+            s.libraries.edits.insert(uid, Some(link.clone()));
+            let reply = ["index", "title", "warnings", "missingLinks", "modifiedLinks"].map(|k| (k.to_string(), opened[k].take()));
+            Value::Object(reply.into_iter().collect())
+        }
+    };
+    r["library"] = json!(link.library);
+    r["item"] = json!(link.graphic);
+    Ok(r)
+}
+
+/// Put the art of `doc` back into graphic `at`: its document, size and thumbnail. The graphic keeps
+/// its id, name, group and place. With `changed` false the library is left as it is → what
+/// `document.save` replies.
+pub(crate) fn save_graphic(s: &mut Session, at: &GraphicRef, doc: &Document, changed: bool) -> Result<Value> {
+    const C: &str = "document.save";
+    let gone = || bad(C, "the library no longer has the graphic");
+    let name = s.libraries.graphic(at).ok_or_else(gone)?.name.clone();
+    let mut warnings = vec![];
+    if changed {
+        let mut doc = doc.without_edit_modes().into_owned();
+        if doc.pattern_edit.is_some() {
+            super::patterncmds::finish_edit(&mut doc, &mut vectorcraft_doc::Selection::default())?;
+        }
+        for layer in &doc.layers {
+            layer_notes(layer, &mut warnings);
+        }
+        if doc.page_isolate || doc.page_knockout {
+            warnings.push("the graphic does not keep Page Isolated Blending and Page Knockout Group".into());
+        }
+        let new = Document::new_with_mode(1.0, 1.0, doc.color_mode);
+        if doc.raster_effects_ppi != new.raster_effects_ppi || doc.raster_effects != new.raster_effects {
+            warnings.push("the graphic does not keep the Document Raster Effects Settings".into());
+        }
+        if !doc.variables.variables.is_empty() || !doc.variables.datasets.is_empty() {
+            warnings.push("the graphic does not keep the variables and data sets".into());
+        }
+        let nothing = "the graphic has no art: draw or show something before saving it";
+        let new = stored_graphic(&Clipboard::from_layers(&doc), doc.color_mode, name.clone(), nothing, C)?;
+        s.libraries.change(&at.library, |lib| {
+            let g = lib.graphics.iter_mut().find(|g| g.id == at.graphic).ok_or_else(gone)?;
+            *g = LibraryGraphic { id: g.id.clone(), ..new };
+            Ok(())
+        })?;
+        s.libraries.saves += 1;
+        s.libraries.saved_at.insert(at.clone(), s.libraries.saves);
+    }
+    Ok(json!({ "library": at.library, "kind": "graphic", "item": at.graphic, "name": name, "warnings": warnings }))
+}
+
+/// What the graphic of a document does not keep of `layer` and its sublayers: a template layer's
+/// art, and that a layer does not print.
+fn layer_notes(layer: &Node, notes: &mut Vec<String>) {
+    let NodeKind::Layer { children, template, printable, .. } = &layer.kind else { return };
+    if children.is_empty() {
+        return;
+    }
+    if *template {
+        notes.push(format!("the template layer “{}” is not in the graphic", layer.display_name()));
+        return;
+    }
+    if !printable {
+        notes.push(format!("the art of the layer “{}”, which does not print, prints in the graphic", layer.display_name()));
+    }
+    children.iter().for_each(|c| layer_notes(c, notes));
+}
+
+/// Documents open to edit graphic `graphic` of library `library` (`None`: any of its graphics),
+/// which was deleted, are documents without a file from now on. They hold the only copy of the
+/// art, so they count as not saved.
+fn end_edits(s: &mut Session, library: &str, graphic: Option<&str>) {
+    for (uid, link) in &mut s.libraries.edits {
+        if link.take_if(|at| at.library == library && graphic.is_none_or(|id| at.graphic == id)).is_some()
+            && let Some(st) = s.docs.iter_mut().find(|st| st.uid == *uid && st.path.is_none())
+        {
+            st.mark_unsaved();
+        }
+    }
 }
 
 /// The first selected object's solid fill (`stroke`: stroke) color, else the default one, with a
@@ -1677,7 +1844,7 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
             // Compared in the form the document stores them in.
             let attrs = super::textstyles::stored_style_attrs(doc, para, &attrs).unwrap_or(attrs);
             // The document's style of that name when it is the same; else a new one.
-            let same = super::textstyles::style_attrs(doc, para, &name).is_some_and(|a| a == attrs);
+            let same = super::textstyles::style_attrs(doc, para, &name).is_some_and(|a| super::textstyles::same_style(para, &a, &attrs));
             let style = if same { name } else { free_style_name(doc, para, &name) };
             let prefix = if para { "paraStyle" } else { "charStyle" };
             in_one_step(s, |s| {
@@ -1867,7 +2034,7 @@ fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.removeItem";
     let (id, kind, item) = item_param(s, p, C)?;
     let item = item.to_string();
-    s.libraries.change(&id, |lib| {
+    let removed = s.libraries.change(&id, |lib| {
         let r = lib.item_ref(kind.item_kind(), &item).ok_or_else(|| bad(C, format!("the library has no item `{item}`")))?;
         match kind {
             Kind::Graphic => lib.graphics.retain(|g| g.id != r.item),
@@ -1880,8 +2047,11 @@ fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {
             Kind::Text => lib.texts.retain(|t| t.name != r.item),
         }
         lib.ungroup(&r);
-        Ok(())
+        Ok(r)
     })?;
+    if removed.kind == ItemKind::Graphic {
+        end_edits(s, &id, Some(&removed.item));
+    }
     ok()
 }
 
@@ -1949,7 +2119,7 @@ fn add_to_char_styles(s: &mut Session, p: &Value) -> Result<Value> {
     // Compared in the form the document stores them in.
     let attrs = super::textstyles::stored_style_attrs(doc, false, &attrs).unwrap_or(attrs);
     // The document's style of that name when it is the same; else a new one, which isn't applied.
-    if super::textstyles::style_attrs(doc, false, &name).is_some_and(|a| a == attrs) {
+    if super::textstyles::style_attrs(doc, false, &name).is_some_and(|a| super::textstyles::same_style(false, &a, &attrs)) {
         return Ok(json!({ "style": name, "existing": true }));
     }
     let style = free_style_name(doc, false, &name);

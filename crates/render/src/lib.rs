@@ -100,7 +100,8 @@ struct ShownKey {
 
 /// A node whose Rasterize image the Transform effects after it place ([`fx::rasterize_stage`]):
 /// the node, the node it draws its image from, the maps that place the image, and the frame it
-/// was last drawn in, with any stroke lobe fallback.
+/// was last drawn in, with any stroke lobe fallback. Or one with raster effects after those
+/// Transform effects: the node, its [`effects::placed_image_group`] and no maps.
 type FxStage = (Arc<Node>, Arc<Node>, Arc<[Affine]>, u64, bool);
 
 /// A live object, the copy of it Outline view evaluates (`None`: the object itself), and the frame
@@ -275,9 +276,21 @@ pub struct Renderer {
     /// Per node whose Rasterize image moves with the Transform effects after it, keyed by `Arc`
     /// identity like `fx_geom` ([`FxStage`]).
     fx_stages: PtrMap<usize, FxStage>,
-    /// While one of several placements of a path's Rasterize image is drawn: the first cache slot
-    /// of that placement's rasters and where the image is kept for all of them ([`fx::Kept`]).
-    fx_placement: Option<(usize, std::rc::Rc<fx::Kept>)>,
+    /// While one of several placements of a path's Rasterize image is drawn: where the image is
+    /// kept for all of them ([`fx::Kept`]).
+    fx_placement: Option<std::rc::Rc<fx::Kept>>,
+    /// While one of several placements is drawn: the images placed in that image, which all the
+    /// placements share.
+    fx_placed: Option<fx::PlacedImages>,
+    /// While the placements of a path's Rasterize image are drawn: what is made of the path once for
+    /// all of them.
+    fx_places: Option<std::rc::Rc<fx::StagePlaces>>,
+    /// Per [`effects::placed_image_group`] that `fx_stages` keeps, keyed by `Arc` identity: what the
+    /// raster effects on it paint around.
+    fx_reach: PtrMap<usize, fx::PlacedReach>,
+    /// While a placement of a path's Rasterize image is drawn: which one it is, counted through
+    /// the placements it is inside of, so that each keeps its rasters in its own cache slots.
+    fx_place: usize,
     stamp: u64,
     /// Opacity folded into paint alpha for the leaf being drawn (avoids a compositing layer).
     alpha: f32,
@@ -410,6 +423,9 @@ pub struct Renderer {
     picture: Option<Arc<Pixmap>>,
     /// Whether an image failed to draw while opacity-mask art is being drawn.
     image_left_out: Option<bool>,
+    /// Pixels of a tile's longer side while a picture is drawn in tiles
+    /// ([`Self::render_region_part`]): effects draw at one scale in all of them.
+    tile_side: Option<u32>,
     /// Pixels of the groups being drawn offscreen (contexts and backdrop copies), and the most
     /// they may hold (set from the frame when the first opens, see [`Self::group`]); both reset
     /// at the start of every frame.

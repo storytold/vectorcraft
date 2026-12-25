@@ -619,10 +619,11 @@ impl Writer<'_> {
     }
 
     /// Every symbol of the document defined, in its order (those its art uses before it): the
-    /// Symbols panel keeps the ones no instance uses too, and on a large canvas all of them.
+    /// Symbols panel keeps the ones no instance uses too, and on a large canvas all of them. The
+    /// copies of a placed document's symbols without 9-slice guides are defined where one is used.
     pub(in crate::ai_editing) fn symbols(&mut self) {
         let doc = self.symbol_doc;
-        for s in &doc.symbols {
+        for s in doc.symbols.iter().filter(|s| !doc.is_unsliced_copy(&s.name)) {
             self.define_symbol(&s.name);
         }
     }
