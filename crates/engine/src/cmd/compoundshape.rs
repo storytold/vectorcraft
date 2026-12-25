@@ -168,6 +168,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let no_area = order.iter().any(|n| adds_no_area(d, n, &hook));
     let style = order.into_iter().find_map(|n| top_style(d, n, &hook));
     let id = s.edit("Make Compound Shape", |d, sel| {
+        super::intertwine::check_joining(d, &roots, C)?;
         // A selected copy of a raised member is a shape like the others selected.
         for id in &roots {
             let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;

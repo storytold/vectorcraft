@@ -58,6 +58,8 @@ mod info;
 pub(crate) mod inline;
 mod interactivity;
 pub(crate) mod intertwine;
+#[cfg(test)]
+pub(crate) use intertwine::expand_intertwines;
 pub mod kinsokusets;
 pub(crate) mod layer;
 mod layerpanel;
