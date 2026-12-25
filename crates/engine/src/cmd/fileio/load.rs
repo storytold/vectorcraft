@@ -456,13 +456,18 @@ fn is_page_note(w: &str) -> bool {
 /// flows through its frames (the editing data gives a story in its first frame), and the outlined
 /// frames leave their threads. Each outline group keeps its type's transparency, opacity mask and
 /// effects. Type in a live clipping object that makes too many objects stays type, with a warning.
-pub(super) fn outlined_if_asked(mut doc: Document, mut warnings: Vec<String>, opts: &LoadOptions) -> (Document, Vec<String>) {
+pub(super) fn outlined_if_asked(mut doc: Document, warnings: Vec<String>, opts: &LoadOptions) -> (Document, Vec<String>) {
     if opts.text_as != vectorcraft_pdf::TextAs::Outlines {
         return (doc, warnings);
     }
     if !doc.text_threads.is_empty() {
         crate::cmd::threads::reflow(&Document::new(1.0, 1.0), &mut doc);
     }
+    type_outlined(doc, warnings)
+}
+
+/// `doc` with its type as outlines, each frame of threaded type with the text it holds.
+fn type_outlined(mut doc: Document, mut warnings: Vec<String>) -> (Document, Vec<String>) {
     let threaded = crate::cmd::threads::frames(&doc);
     let mut texts = Vec::new();
     doc.walk(|n| {
@@ -788,13 +793,50 @@ fn file_fonts_for_frame(t: &TextObject, fonts: &[ThreadFont]) -> Vec<FileFont> {
         .collect()
 }
 
+/// The VectorCraft document `doc` that a file carries, read with `notes`, as the source of the art to
+/// place: its type measured, and as outlines of the text each frame shows when `opts` asks for them.
+fn restored_for_place(mut doc: Document, mut notes: Vec<String>, opts: &LoadOptions) -> (Document, Vec<String>) {
+    let fonts = doc.composite_fonts.clone();
+    let _fonts = FontDb::global().lend_document_composite_fonts(&fonts);
+    for note in Session::refresh_text_bounds(&mut doc) {
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
+    if opts.text_as != vectorcraft_pdf::TextAs::Outlines {
+        return (doc, notes);
+    }
+    reflow_threads_out_of_room(&mut doc);
+    type_outlined(doc, notes)
+}
+
+/// Reflow the threads of `doc` in which a frame before the last has no room for all of its text, in
+/// the fonts the document keeps for them, so that the frames after it show the rest. The other
+/// threads keep the text and the fonts of each frame.
+fn reflow_threads_out_of_room(doc: &mut Document) {
+    let db = FontDb::global();
+    // A frame listed again is laid out once.
+    let mut seen = HashSet::new();
+    let threads = std::mem::take(&mut doc.text_threads);
+    let (full, fitting): (Vec<_>, Vec<_>) = threads.into_iter().partition(|thread| {
+        let frames: Vec<_> = thread.iter().filter(|id| seen.insert(**id)).filter_map(|id| crate::cmd::threads::text_of(doc, *id)).collect();
+        frames.split_last().is_some_and(|(_, before)| before.iter().any(|t| vectorcraft_text::layout(db, t).overflow))
+    });
+    doc.text_threads = full;
+    if !doc.text_threads.is_empty() {
+        reflow_threads_keeping_file_fonts(&Document::new(1.0, 1.0), doc);
+    }
+    doc.text_threads.extend(fitting);
+}
+
 /// Page `page_index` (0-based) read from a PDF or `.ai` (`read`, as [`super::page_document`] reads
 /// it) → (document, notes, false); for a `.ai` saved without PDF compatibility (its page only a
-/// placeholder), the file `name` read as `document.open` reads it with `opts`' password, from its
-/// editing copy alone → (document, notes, true). VectorCraft records that option in the native
-/// attachment; its PDF pages can still draw backgrounds or marks. So too, read with `opts` but every
-/// page, for the first page of a `.ai` or PDF whose PDF part can't be read and whose editing copy
-/// reads; the error of any other page stays.
+/// placeholder), the file `name` read as `document.open` reads it with `opts`' password, legacy name
+/// encoding and `textAs`, from its editing copy alone → (document, notes, true). VectorCraft records
+/// that option in the native attachment; its PDF pages can still draw backgrounds or marks. Either
+/// way the type of a VectorCraft document the file carries follows `textAs` too. `textAsDefault`
+/// never applies here. So too, read with `opts` but every page, for the first page of a `.ai` or PDF
+/// whose PDF part can't be read and whose editing copy reads; the error of any other page stays.
 pub(crate) fn page_or_editing_data(
     name: &str,
     bytes: &[u8],
@@ -810,14 +852,7 @@ pub(crate) fn page_or_editing_data(
                 let (mut doc, _, mut notes) = decode_native_file(&editing.data)?;
                 notes.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
                 initialize_file_threads(&mut doc, true, true);
-                let fonts = doc.composite_fonts.clone();
-                let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&fonts);
-                for note in Session::refresh_text_bounds(&mut doc) {
-                    if !notes.contains(&note) {
-                        notes.push(note);
-                    }
-                }
-                let (doc, notes) = outlined_if_asked(doc, notes, opts);
+                let (doc, notes) = restored_for_place(doc, notes, opts);
                 Ok((doc, notes, true))
             } else {
                 Ok((doc, notes, false))
@@ -825,8 +860,11 @@ pub(crate) fn page_or_editing_data(
         }
         Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
         Err(e) if is_placeholder(&e) => {
-            let l = load_with(name, bytes, &LoadOptions { password: opts.password.clone(), legacy_names: opts.legacy_names, ..Default::default() })?;
-            Ok((l.doc, l.warnings, true))
+            let whole = LoadOptions { password: opts.password.clone(), legacy_names: opts.legacy_names, text_as: opts.text_as, ..Default::default() };
+            let l = load_with(name, bytes, &whole)?;
+            // Opening restores a VectorCraft document with its type; art taken from it follows `textAs`.
+            let (doc, notes) = if l.restored { restored_for_place(l.doc, l.warnings, opts) } else { (l.doc, l.warnings) };
+            Ok((doc, notes, true))
         }
         Err(e) if page_index == 0 => match load_with(name, bytes, &LoadOptions { pages: None, ..opts.clone() }) {
             Ok(l) if l.editing_data => Ok((l.doc, l.warnings, true)),

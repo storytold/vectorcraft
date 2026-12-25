@@ -2394,6 +2394,136 @@ fn a_file_saved_without_its_pdf_part_with_type_as_outlines_outlines_its_type() {
     assert_eq!(names(&s.doc().unwrap().doc.layers), ["Art"], "the editing data's layers");
 }
 
+/// A placed `.ai` saved without its PDF part has type or outlines as `document.open` gives it with
+/// the same options: `textAs` decides and `textAsDefault` doesn't apply.
+#[test]
+fn a_file_saved_without_its_pdf_part_places_its_type_as_it_opens() {
+    let file = ai::ai(&typed_data(), PLACEHOLDER);
+    for (options, outlined) in [
+        (json!({}), false),
+        (json!({"textAs": "text"}), false),
+        (json!({"textAs": "outlines"}), true),
+        (json!({"textAsDefault": "outlines"}), false),
+        (json!({"textAsDefault": "outlines", "textAsDefaultForAi": true}), false),
+        (json!({"textAs": "outlines", "textAsDefault": "text"}), true),
+    ] {
+        let mut opened = Session::new();
+        open(&mut opened, "typed.ai", &file, options.clone()).unwrap();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let mut p = json!({"name": "typed.ai", "dataBase64": vectorcraft_format::base64_encode(&file), "link": false, "crop": "bounding"});
+        p.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        let r = s.execute("file.place", &p).unwrap();
+        for (how, (texts, paths)) in [("opened", texts_and_paths(&opened)), ("placed", texts_and_paths(&s))] {
+            assert_eq!((texts, paths > 0), if outlined { (0, true) } else { (1, false) }, "{how} with {options}: {r}");
+        }
+    }
+}
+
+/// The preview of a page to place shows the type of a `.ai` saved without its PDF part as the
+/// place brings it in.
+#[test]
+fn the_preview_of_a_file_saved_without_its_pdf_part_outlines_its_type_when_asked() {
+    let file = ai::ai(&typed_data(), PLACEHOLDER);
+    for (text_as, want) in [(vectorcraft_pdf::TextAs::Text, 1), (vectorcraft_pdf::TextAs::Outlines, 0)] {
+        let opts = LoadOptions { text_as, crop: vectorcraft_pdf::CropTo::Bounding, ..Default::default() };
+        let doc = crate::cmd::place::pdf_preview_document("typed.ai", &file, None, 0, &opts).unwrap();
+        let mut texts = 0;
+        doc.walk(|n| texts += usize::from(matches!(n.kind, NodeKind::Text(_))));
+        assert_eq!(texts, want, "{text_as:?}");
+    }
+}
+
+/// A file whose pages are only a placeholder and that carries a VectorCraft document gives that
+/// document's type as `textAs` asks, read with the password given.
+#[test]
+fn a_placeholder_file_with_a_vectorcraft_document_gives_its_type_as_asked() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("text.create", &json!({"x": 10, "y": 40, "text": "Hi"})).unwrap();
+    let ai = s.execute("document.export", &json!({"format": "ai", "pdfCompatible": false})).unwrap();
+    let locked = s.execute("document.exportPdf", &json!({"security": {"openPassword": "open"}})).unwrap();
+    for (name, saved, password) in [("typed.ai", ai, None), ("locked.pdf", locked, Some("open"))] {
+        let bytes = vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap();
+        for (text_as, outlined) in [(vectorcraft_pdf::TextAs::Text, false), (vectorcraft_pdf::TextAs::Outlines, true)] {
+            let opts = LoadOptions { text_as, password: password.map(String::from), ..Default::default() };
+            let placeholder = load::err(vectorcraft_pdf::PdfError::PlaceholderOnly);
+            let (doc, _, whole) = page_or_editing_data(name, &bytes, None, &opts, 0, Err(placeholder)).unwrap();
+            assert!(whole, "{name}: the document, not a page");
+            let (mut texts, mut paths) = (0, 0);
+            doc.walk(|n| {
+                texts += usize::from(matches!(n.kind, NodeKind::Text(_)));
+                paths += usize::from(matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }));
+            });
+            assert_eq!((texts, paths > 0), if outlined { (0, true) } else { (1, false) }, "{name} {text_as:?}");
+        }
+    }
+}
+
+/// The boxes of the paths of `doc`, which holds no type.
+fn outline_boxes(doc: &Document) -> Vec<craft_geom::Rect> {
+    let (mut texts, mut boxes) = (0, vec![]);
+    doc.walk(|n| {
+        texts += usize::from(matches!(n.kind, NodeKind::Text(_)));
+        if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            boxes.extend(n.geometric_bounds());
+        }
+    });
+    assert_eq!(texts, 0, "no type left");
+    boxes
+}
+
+/// Checks that a file carrying `doc` places its type as the outlines of the text and the fonts that
+/// `frames` have in `shown`, whether the file's page reads or is only a placeholder.
+fn check_places_outlines_of(doc: Document, shown: &Document, frames: [NodeId; 2]) {
+    let mut outlined = shown.clone();
+    for id in frames {
+        let work = &mut crate::cmd::flatten::LiveClipWork::default();
+        assert!(crate::cmd::flatten::outline_text_in_place(&mut outlined, id, work, &|_| {}).unwrap().is_some());
+    }
+    let want = outline_boxes(&outlined);
+    assert!(want.len() >= 2, "each frame's outlines: {want:?}");
+    let mut s = Session::new();
+    s.add_document(doc, None);
+    let saved = s.execute("document.export", &json!({"format": "ai", "pdfCompatible": false})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap();
+    let pdf = vectorcraft_pdf::open_pdf(&bytes, None).unwrap();
+    let opts = LoadOptions { text_as: vectorcraft_pdf::TextAs::Outlines, ..Default::default() };
+    let placeholder = load::err(vectorcraft_pdf::PdfError::PlaceholderOnly);
+    for (page, read) in [("a page", Ok((Document::new(600.0, 300.0), vec![]))), ("a placeholder", Err(placeholder))] {
+        let (doc, _, whole) = page_or_editing_data("threaded.ai", &bytes, Some(&pdf), &opts, 0, read).unwrap();
+        assert!(whole, "{page}: the document, not a page");
+        let got = outline_boxes(&doc);
+        assert_eq!(got.len(), want.len(), "{page}: {got:?} {want:?}");
+        for (g, w) in got.iter().zip(&want) {
+            let off = [g.x0 - w.x0, g.y0 - w.y0, g.x1 - w.x1, g.y1 - w.y1];
+            assert!(off.iter().fold(0.0_f64, |most, d| most.max(d.abs())) < 0.01, "{page}: {g:?} {w:?}");
+        }
+    }
+}
+
+/// Threaded type of a VectorCraft document that a file carries, set in a font the document keeps,
+/// places as outlines in that font. Text its first frame has no room for shows in the next one.
+#[test]
+fn a_vectorcraft_documents_threaded_type_places_as_outlines_in_its_carried_font() {
+    let story = "wide letters fill the frame long before the stand in font would ".repeat(4);
+    let (full, a, b) = thread_with_carried_font(&story);
+    let first = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), imported_frame(&full, a));
+    assert!(first.overflow, "the first frame has no room for its text in the carried font");
+    let mut flowed = full.clone();
+    load::initialize_file_threads(&mut flowed, false, true);
+    check_places_outlines_of(full, &flowed, [a, b]);
+    check_places_outlines_of(flowed.clone(), &flowed, [a, b]);
+}
+
+/// Threaded type whose frames each keep a font of their own places as outlines with each frame's
+/// text in its font, though the first frame has room for more.
+#[test]
+fn threaded_type_places_as_outlines_with_each_frames_text_in_its_own_font() {
+    let (doc, a, b) = thread_with_two_subsets("X\n", "iiii", 700.0);
+    check_places_outlines_of(doc.clone(), &doc, [a, b]);
+}
+
 /// Type of the editing data outlined keeps its transparency, opacity mask and effects, and is
 /// shown and locked as the type was.
 #[test]
