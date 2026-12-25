@@ -349,16 +349,17 @@ impl Renderer {
             // an object whose 3D effect builds nothing (Revolve on a group, a solid too complex) is
             // drawn otherwise, measured as below.
             _ if measures_three_d(a)
-                && let Some(b) = {
+                && let Some((b, art)) = {
                     let art = self.measured_fx_art(symbols, a);
-                    self.three_d_art_bounds(symbols, &art)
+                    self.three_d_art_bounds(symbols, &art).map(|b| (b, art))
                 } =>
             {
                 // Culling leaves room for brush art as for any object ([`brush_fx::cull_bounds`]);
                 // the measure is made again when the brush library changes ([`Self::check_symbols`]).
                 self.note_brush_library(symbols);
                 let pad = brush_fx::pad(symbols, a);
-                b.map(|b| fx::with_own_raster_reach(symbols, a, b).inflate(pad, pad))
+                let around = self.effects_around(&art).unwrap_or_else(|| effects::outer_effects(a));
+                b.map(|b| fx::with_reach_around(symbols, around, a.id, b).inflate(pad, pad))
             }
             // The fallback measures the whole subtree without going through the cached
             // child traversal above. Reject cold measurement before entering it.

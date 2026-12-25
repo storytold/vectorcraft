@@ -77,12 +77,14 @@ pub(super) fn gradient_stops(g: &usvg::BaseGradient, marks: Option<&[Option<f32>
 pub(super) struct MaskFlags {
     pub(super) clip: bool,
     pub(super) invert: bool,
+    /// The art is in an isolated group that export added.
+    pub(super) isolated: bool,
     /// The mask hides one or more elements of a knockout group below the elements above them.
     pub(super) knockout: bool,
 }
 
-/// The options of the exported `<mask>` elements, by mask id. `intact`: the file is as export wrote
-/// it ([`crate::export::knockouts_intact`]); in another, `knockout` masks count as any mask.
+/// The [`MaskFlags`] of the exported `<mask>` elements, by mask id. `intact`: the file is as export
+/// wrote it ([`crate::export::knockouts_intact`]); in another, `knockout` masks count as any mask.
 pub(super) fn mask_flags(xml: &roxmltree::Document, intact: bool) -> HashMap<String, MaskFlags> {
     let attr = crate::export::MASK_FLAGS;
     if !xml.input_text().contains(attr) {
@@ -90,7 +92,8 @@ pub(super) fn mask_flags(xml: &roxmltree::Document, intact: bool) -> HashMap<Str
     }
     let flags = |n: roxmltree::Node| {
         let has = |f: &str| n.attribute(attr).is_some_and(|v| v.split_whitespace().any(|x| x == f));
-        Some((n.attribute("id")?.to_string(), MaskFlags { clip: !has("noclip"), invert: has("invert"), knockout: intact && has("knockout") }))
+        let (clip, invert) = (!has("noclip"), has("invert"));
+        Some((n.attribute("id")?.to_string(), MaskFlags { clip, invert, isolated: has("isolated"), knockout: intact && has("knockout") }))
     };
     xml.descendants().filter(|n| n.tag_name().name() == "mask" && n.has_attribute(attr)).filter_map(flags).collect()
 }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use kurbo::{Affine, BezPath, Point, Rect, Vec2};
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::appearance::{Appearance, AppearanceItem, Dash, FillLayer, StrokeLayer};
+use vectorcraft_doc::appearance::{Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, FillLayer, StrokeLayer};
 use vectorcraft_doc::geom::{FillRule, PathData, shapes};
 use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
 use vectorcraft_doc::text::{CharStyle, TextKind, TextObject, TextRun};
@@ -44,6 +44,9 @@ struct Builder {
     image_bytes: u64,
     /// Placed images left out so far.
     images_lost: usize,
+    /// Arrowheads by the address of their art, `None` for one that was left off. Each entry holds its
+    /// art, so no other art can take the address.
+    arrows: HashMap<usize, (Arc<fh::Arrowhead>, Option<Arrowhead>)>,
 }
 
 /// A decoded image file, or why it was left out.
@@ -63,7 +66,7 @@ struct Stored {
 
 impl Builder {
     fn new(doc: Document) -> Self {
-        Self { doc, warnings: Vec::new(), layer: 0, images: HashMap::new(), image_bytes: IMAGE_BYTES, images_lost: 0 }
+        Self { doc, warnings: Vec::new(), layer: 0, images: HashMap::new(), image_bytes: IMAGE_BYTES, images_lost: 0, arrows: HashMap::new() }
     }
 
     fn warn(&mut self, w: &str) {
@@ -316,8 +319,30 @@ impl Builder {
         if stroke.dash.len() >= 2 {
             layer.dash = Some(Dash { pattern: stroke.dash.clone(), offset: 0.0, align_corners: false });
         }
+        layer.start_arrow = stroke.start_arrow.as_ref().and_then(|head| self.arrowhead(head));
+        layer.end_arrow = stroke.end_arrow.as_ref().and_then(|head| self.arrowhead(head));
+        // The line keeps its full length, and the heads stand past its ends.
+        layer.arrow_align = ArrowAlign::Extend;
         layer.keep_in_range();
+        if layer.width > 0.0 && layer.width < StrokeLayer::LEAST_ARROW_WEIGHT && (layer.start_arrow.is_some() || layer.end_arrow.is_some()) {
+            self.warn("arrowheads on lines thinner than 0.25 pt were drawn as large as on a line of 0.25 pt");
+        }
         Some(layer)
+    }
+
+    /// `head` as a custom arrowhead, or a warning when it is past the limits of one. Strokes that share
+    /// the art share the arrowhead.
+    fn arrowhead(&mut self, head: &Arc<fh::Arrowhead>) -> Option<Arrowhead> {
+        let address = Arc::as_ptr(head) as usize;
+        if let Some((_, made)) = self.arrows.get(&address) {
+            return made.clone();
+        }
+        let made = custom_head(format!("Arrowhead {}", self.arrows.len() + 1), head);
+        if made.is_none() {
+            self.warn("an arrowhead that is too large or has too many points was left off");
+        }
+        self.arrows.insert(address, (Arc::clone(head), made.clone()));
+        made
     }
 
     fn text(&mut self, text: &fh::Text) -> Option<Arc<Node>> {
@@ -503,6 +528,21 @@ fn gradient(kind: GradientKind, stops: &[fh::Stop], geom: GradientGeom, angle: f
     Paint::Gradient(Box::new(paint))
 }
 
+/// `head` as a custom arrowhead whose line stops at the art's 0, 0. `None` past the limits of
+/// [`CustomArrowhead::fits`].
+fn custom_head(name: String, head: &fh::Arrowhead) -> Option<Arrowhead> {
+    let art = path_data(&FhPath { subpaths: vec![head.outline.clone()], even_odd: false, fill: Fill::None, stroke: None });
+    // A custom head is measured back from its tip. Art that ends before the end of the line has its
+    // tip there, since a stop cannot be past the tip.
+    let tip = art.bounds()?.x1.max(0.0);
+    let outline = art.transformed(Affine::new([-1.0, 0.0, 0.0, 1.0, tip, 0.0]));
+    if !CustomArrowhead::fits(&outline) {
+        return None;
+    }
+    let head = CustomArrowhead::new(name, outline).with_stop(tip);
+    head.stop.is_some().then(|| Arrowhead::Custom(Arc::new(head)))
+}
+
 fn path_data(path: &FhPath) -> PathData {
     let mut bp = BezPath::new();
     for sub in &path.subpaths {
@@ -572,6 +612,32 @@ mod tests {
             assert_eq!(Arc::ptr_eq(&blob.bytes, &picture.file), shared, "{name}");
             assert_eq!(blob.mime, "image/png", "{name}");
         }
+    }
+
+    #[test]
+    fn arrowheads_on_lines_too_thin_for_them_give_a_warning() {
+        let head = fh::Subpath { start: [-1.0, -2.0], cubics: vec![[[4.0, 0.0]; 3], [[-1.0, 2.0]; 3]], closed: true };
+        let head = Arc::new(fh::Arrowhead { outline: head });
+        // Nothing is drawn on a line without a width.
+        for (width, warns) in [(0.0, false), (0.1, true), (0.25, false)] {
+            let stroke =
+                Stroke { color: Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, width, dash: Vec::new(), start_arrow: None, end_arrow: Some(head.clone()) };
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            let layer = builder.stroke(&stroke).unwrap();
+            assert!(layer.start_arrow.is_none() && layer.end_arrow.is_some(), "{width}");
+            assert_eq!(builder.warnings.iter().any(|w| w.contains("thinner than 0.25 pt")), warns, "{width}: {:?}", builder.warnings);
+        }
+    }
+
+    /// The FreeHand reader leaves such a head off already. One that gets here is not put in the document.
+    #[test]
+    fn an_arrowhead_past_the_document_limits_leaves_its_line_plain() {
+        let head = fh::Subpath { start: [-1.0, -2.0], cubics: vec![[[80.0, 0.0]; 3], [[-1.0, 2.0]; 3]], closed: true };
+        let end_arrow = Some(Arc::new(fh::Arrowhead { outline: head }));
+        let stroke = Stroke { color: Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, width: 1.0, dash: Vec::new(), start_arrow: None, end_arrow };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        assert_eq!(builder.stroke(&stroke).unwrap().end_arrow, None);
+        assert!(builder.warnings.iter().any(|w| w.contains("too large or has too many points")), "{:?}", builder.warnings);
     }
 
     fn square(fill: Rgba) -> FhPath {
