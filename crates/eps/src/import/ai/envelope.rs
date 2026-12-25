@@ -80,7 +80,8 @@ pub(crate) const MAX_DASH_CHECKS: usize = 256;
 /// The most that geometry effects make in one import to compare objects with their drawn looks, all
 /// its comparisons together ([`EffectWork::work_out`]): VectorCraft's own limit, 16 times what they
 /// may make of one path. An object that needs more than is left keeps its drawn look. Each drawing of
-/// an object counts, and measuring it before the first one doesn't.
+/// an object counts, and so does measuring what an envelope of type paints ([`painted_of`]). Measuring
+/// an object's bounds before its first drawing doesn't, nor where a moved grid belongs ([`moved_onto`]).
 const OPEN_WORK: EffectWork = EffectWork::new(32_000_000, 128_000_000);
 /// The most they make for the same comparisons in one save: a quarter of [`OPEN_WORK`], as opening
 /// can compare an object more than once (with the look of an envelope it is in, too).
@@ -376,16 +377,20 @@ struct Painted {
     margin: [f32; 4],
 }
 
-/// [`Painted`] for envelope `kind` with Distort Appearance; `None` without it, where
-/// [`painted_margin`] gives none, and where the geometry effects of its contents need more than
-/// `work` has left.
-fn painted_of(kind: &NodeKind, work: &mut EffectWork) -> Option<Painted> {
-    let NodeKind::Envelope { content, options, .. } = kind else { return None };
-    if !options.distort_appearance || !content.iter().all(|c| work.work_out(c).is_some()) {
-        return None;
+/// [`Painted`] for envelope `kind` with Distort Appearance; `None` without it and where
+/// [`painted_margin`] gives none. [`TypeKept::Budget`] where the geometry effects of its contents
+/// need more than `work` has left: then nothing is measured.
+fn painted_of(kind: &NodeKind, work: &mut EffectWork) -> Result<Option<Painted>, TypeKept> {
+    let NodeKind::Envelope { content, options, .. } = kind else { return Ok(None) };
+    if !options.distort_appearance {
+        return Ok(None);
     }
-    let (_, plain) = envelope_content_boxes(content, Affine::IDENTITY)?;
-    Some(Painted { plain, margin: painted_margin(painted_box(content)?, plain)? })
+    for c in content {
+        work.work_out(c).ok_or(TypeKept::Budget)?;
+    }
+    let Some((_, plain)) = envelope_content_boxes(content, Affine::IDENTITY) else { return Ok(None) };
+    let margin = painted_box(content).and_then(|painted| painted_margin(painted, plain));
+    Ok(margin.map(|margin| Painted { plain, margin }))
 }
 
 /// Envelope `kind` mapping from what its contents paint (`painted`, [`painted_of`]), for an
@@ -1227,7 +1232,8 @@ pub(crate) enum TypeKept {
     Type,
     /// Its parts don't make a live envelope, or its drawn art is gone.
     Read,
-    /// The import has no check left.
+    /// The import has no check left, or its geometry effects need more than the import has left for
+    /// them ([`OPEN_WORK`]).
     Budget,
     /// Its live envelope doesn't draw as its drawn art.
     Differs,
@@ -1440,8 +1446,12 @@ impl WarpedType {
             let kind = match way {
                 Way::As(kind) => kind,
                 Way::Painted(base) => {
-                    let measured = painted.get_or_insert_with(|| painted_of(&base, &mut self.spent.work));
-                    match measured.as_ref().and_then(|p| as_painted(&base, p)) {
+                    let measured = match painted {
+                        Some(measured) => measured,
+                        None => painted_of(&base, &mut self.spent.work)?,
+                    };
+                    painted = Some(measured);
+                    match measured.and_then(|p| as_painted(&base, &p)) {
                         Some(kind) => kind,
                         None => continue,
                     }
@@ -2389,10 +2399,53 @@ mod tests {
         vectorcraft_text::register_envelope_ink();
         let kind = envelope_of(content);
         let mut work = OPEN_WORK;
-        match as_painted(&kind, &painted_of(&kind, &mut work)?) {
+        match as_painted(&kind, &painted_of(&kind, &mut work).unwrap()?) {
             Some(NodeKind::Envelope { options, .. }) => Some(options.bounds_margin),
             _ => None,
         }
+    }
+
+    /// An envelope of type with Distort Appearance, checked as it is and not drawn as its drawn art,
+    /// is next checked mapped from what its type paints. Where its effects leave too little to measure
+    /// that, it keeps its drawn art because the import has too little left. With enough left, it keeps
+    /// it because it draws apart from it.
+    #[test]
+    fn an_envelope_of_type_whose_paint_is_not_measured_stops_at_the_budget() {
+        vectorcraft_text::register_envelope_ink();
+        let mut text = type_node(900, CharStyle::default());
+        let copies = serde_json::json!({"moveH": 5.0, "copies": 2});
+        text.appearance.effects.push(Effect { id: "distort.transform".into(), params: copies, visible: true });
+        // It has no strokes to map from, so what its type paints is its second way.
+        assert_eq!(stroked_margin(vec![Arc::new(text.clone())]), None);
+        let once = EffectWork::new(1_000_000, 1_000_000).work_out(&text).unwrap().anchors();
+        assert!(once > 0, "{once}");
+        let settled = |anchors: usize| {
+            let mut doc = Document::new(100.0, 100.0);
+            let (layer, drawn, slot_id) = (doc.layers[0].id, doc.alloc_id(), doc.alloc_id());
+            let mut art = square_node(1, Some(1.0));
+            art.id = drawn;
+            doc.insert(Some(layer), 0, art).unwrap();
+            let mut slot = Node::group(slot_id, vec![]);
+            slot.name = Some("\u{0}text0:0".into());
+            let entries = [("AIDeformStyle", 1.0), ("AIDeformOptionsKey", 1.0), ("DeformStyle", 1.0), ("DeformValue", 0.3)];
+            let entries = entries.map(|(key, value)| (Some(key.to_string()), vec![super::super::obj::V::Num(value)])).to_vec();
+            let envelope = TypedEnvelope {
+                obj: Obj { entries, ..Default::default() },
+                before: Some(Node::group(doc.alloc_id(), vec![])),
+                inner: vec![slot],
+                drawn,
+                scale: 1.0,
+            };
+            let spent = Spent::with_work(EffectWork::new(anchors, 1_000_000));
+            let mut warped = WarpedType { envelopes: vec![envelope], checks: 8, spent, ..Default::default() };
+            let settled = warped.settle_envelopes(&mut doc, |_, _| Some((NodeId(900), text.clone())));
+            assert!(doc.node(drawn).is_some(), "{anchors}: the drawn art stays");
+            (settled.live, settled.kept, warped.checks)
+        };
+        // One drawing, then an anchor less than measuring takes: the second way isn't checked.
+        assert_eq!(settled(2 * once - 1), (0, vec![TypeKept::Budget], 7));
+        let (live, kept, _) = settled(4 * once);
+        assert_eq!((live, kept), (0, vec![TypeKept::Differs]));
     }
 
     /// The box contents with geometric box `plain` map from with bounds margin `m`.
