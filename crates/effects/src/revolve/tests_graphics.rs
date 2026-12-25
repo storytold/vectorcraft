@@ -341,6 +341,37 @@ fn graphics_cut_into_too_many_parts_are_refused_on_the_object_and_on_a_fill() {
     assert!(e.contains("too complex for this surface"), "{e}");
 }
 
+/// The work a check counts grows with what the check does: with the faces the art is cut at, with
+/// the copies of the graphic and with the outlines of its dashes.
+#[test]
+fn the_work_of_checking_graphics_is_counted() {
+    let mut d = document();
+    let mut line = BezPath::new();
+    line.move_to((0.0, 0.0));
+    line.line_to((300.0, 0.0));
+    let mut art = Node::path(NodeId(0), PathData::from_bezpath(&line), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Line".into(), art: Arc::new(art.clone()) });
+    if let Some(AppearanceItem::Stroke(s)) = art.appearance.items.iter_mut().find(|i| matches!(i, AppearanceItem::Stroke(_))) {
+        s.dash = Some(vectorcraft_doc::Dash { pattern: vec![1.0, 1.0], ..Default::default() });
+    }
+    d.symbols.push(Symbol { dynamic: false, name: "Dashes".into(), art: Arc::new(art) });
+    let n = revolved(&CYLINDER, json!({}));
+    let work = |p: Value| {
+        let before = crate::graphics_work();
+        assert_eq!(validate_revolve_in(Some(&d), &n, &p), Ok(()));
+        crate::graphics_work() - before
+    };
+    assert_eq!(work(json!({})), 0);
+    let coarse = work(json!({"segments": 16, "graphics": [{"symbol": "Wide"}]}));
+    assert!(coarse > 0);
+    let fine = work(json!({"segments": 128, "graphics": [{"symbol": "Wide"}]}));
+    assert!(fine > coarse, "{fine} with more faces, {coarse} with fewer");
+    let twice = work(json!({"segments": 128, "graphics": [{"symbol": "Wide"}, {"symbol": "Wide"}]}));
+    assert!(twice > fine, "{twice} for two graphics, {fine} for one");
+    let (line, dashes) = (work(json!({"graphics": [{"symbol": "Line"}]})), work(json!({"graphics": [{"symbol": "Dashes"}]})));
+    assert!(dashes > 4 * line, "{dashes} with 150 dashes, {line} without");
+}
+
 #[test]
 fn without_the_document_nothing_is_drawn_and_expand_keeps_the_graphics() {
     let d = document();
