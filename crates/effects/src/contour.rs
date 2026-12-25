@@ -1,73 +1,111 @@
-//! A bounded raster of the gradient on the boundary of a filled region.
+//! The gradient on the boundary of a filled region, sampled as cells of any grid.
+//!
+//! [`ContourField`] measures how far a point is from the region's outline. The canvas samples the
+//! cells its view shows ([`ContourField::colors`]), and an export samples one bounded image of the
+//! whole shape ([`ContourRaster`]). A block of cells only measures the edges that can be the nearest
+//! to one of its cells, so the work follows the cells and hardly the number of edges.
 
-use craft_geom::kurbo::{BezPath, CubicBez, ParamCurve, PathEl, Point, Rect, Shape, Vec2};
+use craft_geom::kurbo::{Affine, BezPath, CubicBez, ParamCurve, PathEl, Point, Rect, Shape, Vec2};
 use craft_geom::{FillRule, PathData};
 use vectorcraft_doc::color::gradient::{Ramp, dither_noise};
 use vectorcraft_doc::color::{Color, ContourDirection, ContourGradient, GradientPaint};
 
 const MAX_EDGES: usize = 4096;
 const MAX_CURVE_DEPTH: u8 = 8;
-const MAX_SIDE: f64 = 1024.0;
-const MAX_EDGE_SAMPLES: usize = 8_000_000;
-
-/// One baked RGBA image in the path's coordinate space.
-pub struct ContourRaster {
-    pub bounds: Rect,
-    pub width: u16,
-    pub height: u16,
-    /// Unpremultiplied RGBA, top to bottom.
-    pub rgba: Vec<u8>,
-    /// Whether any covered cell sampled ramp opacity below one, before applying coverage.
-    pub has_stop_transparency: bool,
-    /// Whether any covered cell sampled positive ramp opacity, before quantizing alpha.
-    pub has_visible_samples: bool,
-    /// When present, the image carries only stop opacity. The renderer fills this path
-    /// with the image to apply geometry coverage on its output grid.
-    pub hard_edge_path: Option<BezPath>,
-}
+/// The coarsest an exported image becomes to fit a size limit, in cells along the longer side.
+const COARSE_SIDE: f64 = 1024.0;
+/// Sides of the nested blocks that narrow down the nearest edges, in cells.
+const BLOCKS: [i64; 3] = [128, 32, 8];
+/// Distances a smallest block may measure before it measures fewer points and mixes between them.
+const MAX_BLOCK_WORK: usize = 2048;
 
 /// The contour could not be sampled within the geometry or raster limits.
 #[derive(Debug)]
 pub struct ContourRasterError;
 
-impl ContourRaster {
+/// A range of grid cells: columns `x0..x1` and rows `y0..y1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cells {
+    pub x0: i64,
+    pub y0: i64,
+    pub x1: i64,
+    pub y1: i64,
+}
+
+impl Cells {
+    /// The cells that `r`, in cell units, touches.
+    pub fn covering(r: Rect) -> Self {
+        Self { x0: r.x0.floor() as i64, y0: r.y0.floor() as i64, x1: r.x1.ceil() as i64, y1: r.y1.ceil() as i64 }
+    }
+
+    /// The cells in both ranges (empty when they are apart).
+    pub fn intersect(self, o: Self) -> Self {
+        Self { x0: self.x0.max(o.x0), y0: self.y0.max(o.y0), x1: self.x1.min(o.x1), y1: self.y1.min(o.y1) }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.x0 >= self.x1 || self.y0 >= self.y1
+    }
+
+    /// Number of columns.
+    pub fn width(self) -> usize {
+        self.x1.saturating_sub(self.x0).max(0) as usize
+    }
+
+    /// Number of rows.
+    pub fn height(self) -> usize {
+        self.y1.saturating_sub(self.y0).max(0) as usize
+    }
+
+    /// Where the cell at column `x` and row `y` of this range is in a buffer of its rows.
+    pub fn index(self, x: i64, y: i64) -> usize {
+        (y - self.y0) as usize * self.width() + (x - self.x0) as usize
+    }
+}
+
+/// The color of one cell ([`ContourField::colors`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContourCell {
+    /// Unpremultiplied color, its alpha the opacity of the stops times `coverage`.
+    pub rgba: [u8; 4],
+    /// The opacity of the stops alone.
+    pub opacity: f32,
+    /// How much of the cell the gradient paints, always 1 when coverage was not asked for.
+    pub coverage: f32,
+}
+
+/// The distances and colors of a contour gradient on one filled region.
+pub struct ContourField {
+    bounds: Rect,
+    region: PathData,
+    edges: Vec<Edge>,
+    ramp: Ramp,
+    contour: ContourGradient,
+    dither: bool,
+}
+
+impl ContourField {
     /// Cheap rejection before doing any work on an oversized outline.
     pub fn can_sample(path: &BezPath) -> bool {
         !path.elements().is_empty() && path.elements().len() <= MAX_EDGES
     }
 
-    /// Sample the fill-rule interior of the path. Outward paints the first stop inside
-    /// the shape and reaches the last stop just before the outer edge.
-    ///
-    /// Resolution decreases with path complexity and extent so one image stays within a
-    /// fixed sample budget. An empty filled region returns `Ok(None)`.
+    /// The field of `g` on the fill of `path`, for grids of up to `cells_per_point` cells a point.
+    /// `fill` keeps the noise of a dithered gradient, which strokes leave out. A path that fills
+    /// nothing returns `Ok(None)`.
     pub fn new(
         g: &GradientPaint,
         path: &BezPath,
         even_odd: bool,
-        pixels_per_point: f64,
+        cells_per_point: f64,
         fill: bool,
-        rgb: &dyn Fn(&Color) -> [f32; 3],
-    ) -> Result<Option<Self>, ContourRasterError> {
-        Self::sample(g, path, even_odd, pixels_per_point, fill, false, rgb)
-    }
-
-    /// Sample with optional separate geometry for hard edges. Soft images bake coverage
-    /// into their alpha channel.
-    pub fn sample(
-        g: &GradientPaint,
-        path: &BezPath,
-        even_odd: bool,
-        pixels_per_point: f64,
-        fill: bool,
-        hard_edges: bool,
         rgb: &dyn Fn(&Color) -> [f32; 3],
     ) -> Result<Option<Self>, ContourRasterError> {
         if path.elements().is_empty() {
             return Ok(None);
         }
         let contour = g.contour().filter(|c| c.valid()).ok_or(ContourRasterError)?;
-        if !Self::can_sample(path) || g.gradient.stops.is_empty() {
+        if !Self::can_sample(path) || g.gradient.stops.is_empty() || !cells_per_point.is_finite() || cells_per_point <= 0.0 {
             return Err(ContourRasterError);
         }
         // Resolve nonzero overlaps and holes before measuring distances. An internal edge
@@ -86,74 +124,395 @@ impl ContourRaster {
         if !bounds.is_finite() || shape.width() <= 0.0 || shape.height() <= 0.0 || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
             return Err(ContourRasterError);
         }
-        let scale = pixels_per_point.min(MAX_SIDE / bounds.width().max(bounds.height()));
-        if !scale.is_finite() || scale <= 0.0 {
-            return Err(ContourRasterError);
-        }
-        let outline = edges(&path, (0.25 / scale).min(contour.distance * 0.05).max(1e-7)).ok_or(ContourRasterError)?;
-        let budget = MAX_EDGE_SAMPLES / outline.len();
-        let (width, height) = raster_size(bounds, scale, pixels_per_point, contour, budget);
-        let dx = bounds.width() / f64::from(width);
-        let dy = bounds.height() / f64::from(height);
+        let tolerance = |cell: f64| (0.25 * cell).min(contour.distance * 0.05).max(1e-7);
+        let edges = flattened(&path, tolerance(cells_per_point.recip()), tolerance(bounds.width().max(bounds.height()) / COARSE_SIDE));
+        let edges = edges.ok_or(ContourRasterError)?;
         let ramp = Ramp::new(&g.gradient, rgb);
-        let outward = contour.direction == ContourDirection::Outward;
-        let hard_edge_path = if !hard_edges {
-            None
-        } else if outward {
-            let grown = craft_pathops::try_offset_path(&region, contour.distance, craft_pathops::Join::Round, 4.0).map_err(|_| ContourRasterError)?;
-            Some(grown.to_bezpath())
-        } else {
-            Some(path)
+        Ok(Some(Self { bounds, region, edges, ramp, contour, dither: fill && g.gradient.dither }))
+    }
+
+    /// The box around what the gradient paints.
+    pub fn bounds(&self) -> Rect {
+        self.bounds
+    }
+
+    /// Whether the gradient paints past the region.
+    pub fn is_outward(&self) -> bool {
+        self.contour.direction == ContourDirection::Outward
+    }
+
+    /// The outline of what an outward gradient paints: the region grown by the distance. `None` when
+    /// it cannot be worked out.
+    pub fn outer_edge(&self) -> Option<BezPath> {
+        let grown = craft_pathops::try_offset_path(&self.region, self.contour.distance, craft_pathops::Join::Round, 4.0).ok()?;
+        Some(grown.to_bezpath())
+    }
+
+    /// About how many bytes the field holds.
+    pub fn bytes(&self) -> usize {
+        let anchors: usize = self.region.subpaths.iter().map(|s| s.anchors.len()).sum();
+        std::mem::size_of::<Self>() + std::mem::size_of_val(self.edges.as_slice()) + anchors * std::mem::size_of::<craft_geom::Anchor>()
+    }
+
+    /// Give `put` the column, row and color of each of `cells`, in no set order. `to_cells` maps the
+    /// path's space to the grid, where a cell is one unit wide and high, and must have an inverse. An
+    /// outward gradient paints its first stop inside the region and reaches its last stop at its
+    /// outer edge. With `soft`, the alpha fades over the cells that the edge of the paint crosses;
+    /// without it, the caller clips the cells to that edge.
+    ///
+    /// A cell has the same color whatever `cells` it is sampled with. Returns how many distances to
+    /// an edge were measured.
+    pub fn colors(&self, to_cells: Affine, cells: Cells, soft: bool, mut put: impl FnMut(i64, i64, ContourCell)) -> usize {
+        let [a, b, c, d, _, _] = to_cells.inverse().as_coeffs();
+        let (across, down) = (Vec2::new(a, b), Vec2::new(c, d));
+        let outward = self.is_outward();
+        let mut last = (f32::NAN, [0.0; 4]);
+        self.distances(to_cells, cells, |x, y, signed, normal| {
+            let (depth, inside) = if outward { (-signed, signed + self.contour.distance) } else { (signed, signed) };
+            let t = (depth / self.contour.distance).clamp(0.0, 1.0) as f32;
+            if t != last.0 {
+                last = (t, self.ramp.at(t));
+            }
+            let [r, g, b, opacity] = last.1;
+            let q = |v: f32, noise: f32| (v * 255.0 + noise).round().clamp(0.0, 255.0) as u8;
+            let channel = |v, id| q(v, if self.dither { dither_noise(x as u32, y as u32, id) } else { 0.0 });
+            let coverage = if soft {
+                let footprint = normal.dot(across).abs() + normal.dot(down).abs();
+                (0.5 + inside / footprint).clamp(0.0, 1.0) as f32
+            } else {
+                1.0
+            };
+            put(x, y, ContourCell { rgba: [channel(r, 0), channel(g, 1), channel(b, 2), q(opacity * coverage, 0.0)], opacity, coverage });
+        })
+    }
+
+    /// Give `put` each of `cells` with the distance of its center from the outline, positive inside
+    /// the region, and the direction across the nearest edge. Past the reach of the gradient the
+    /// distance is only known to be past it. Returns how many distances to an edge were measured.
+    fn distances(&self, to_cells: Affine, cells: Cells, put: impl FnMut(i64, i64, f64, Vec2)) -> usize {
+        if cells.is_empty() {
+            return 0;
+        }
+        let to_path = to_cells.inverse();
+        let [a, b, c, d, _, _] = to_path.as_coeffs();
+        let diagonal = Vec2::new(a + c, b + d).hypot().max(Vec2::new(a - c, b - d).hypot());
+        let placed: Vec<(Point, Point)> = self.edges.iter().map(|e| (to_cells * e.start, to_cells * e.end)).collect();
+        let mut sampler = Sampler {
+            to_path,
+            cells,
+            radius: BLOCKS.map(|side| 0.5 * side as f64 * diagonal),
+            reach: self.contour.distance,
+            outward: self.is_outward(),
+            near: [self.edges.clone(), Vec::new(), Vec::new(), Vec::new()],
+            squares: Vec::new(),
+            first_row: 0,
+            crossings: Vec::new(),
+            work: 0,
+            put,
         };
-        let dither = fill && g.gradient.dither;
-        let mut rgba = Vec::with_capacity(usize::from(width) * usize::from(height) * 4);
-        let mut has_stop_transparency = false;
-        let mut has_visible_samples = false;
-        for y in 0..height {
-            for x in 0..width {
-                let p = Point::new(bounds.x0 + (f64::from(x) + 0.5) * dx, bounds.y0 + (f64::from(y) + 0.5) * dy);
-                let (signed, normal) = signed_distance(&outline, p);
-                let (d, coverage) = if outward { (-signed, signed + contour.distance) } else { (signed, signed) };
-                let [r, g, b, a] = ramp.at((d / contour.distance).clamp(0.0, 1.0) as f32);
-                let q = |v: f32, noise: f32| (v * 255.0 + noise).round().clamp(0.0, 255.0) as u8;
-                let channel = |v, id| q(v, if dither { dither_noise(u32::from(x), u32::from(y), id) } else { 0.0 });
-                let coverage = if hard_edges {
-                    1.0
-                } else {
-                    let footprint = normal.x.abs() * dx + normal.y.abs() * dy;
-                    (0.5 + coverage / footprint).clamp(0.0, 1.0) as f32
-                };
-                has_stop_transparency |= coverage > 0.0 && a < 1.0;
-                has_visible_samples |= coverage > 0.0 && a > 0.0;
-                let a = a * coverage;
-                rgba.extend([channel(r, 0), channel(g, 1), channel(b, 2), q(a, 0.0)]);
+        // Blocks start at multiples of their side, so a cell is in the same block in every range.
+        let [side, ..] = BLOCKS;
+        let mut y = cells.y0.div_euclid(side) * side;
+        while y < cells.y1 {
+            sampler.cross(&placed, y.max(cells.y0)..(y + side).min(cells.y1));
+            let mut x = cells.x0.div_euclid(side) * side;
+            while x < cells.x1 {
+                sampler.block(0, x, y);
+                x += side;
+            }
+            y += side;
+        }
+        sampler.work
+    }
+}
+
+/// The walk over the blocks of a range of cells ([`ContourField::distances`]).
+struct Sampler<F> {
+    to_path: Affine,
+    cells: Cells,
+    /// How far a block of each side in [`BLOCKS`] reaches from its center, in the path's space.
+    radius: [f64; BLOCKS.len()],
+    /// The gradient's distance.
+    reach: f64,
+    outward: bool,
+    /// All edges, then the ones that can be nearest to a cell of the current block of each side.
+    near: [Vec<Edge>; BLOCKS.len() + 1],
+    /// Squared distances of the edges from the center of a block.
+    squares: Vec<f64>,
+    /// The row `crossings` starts at.
+    first_row: i64,
+    /// Where each row passes into or out of the region, from right to left.
+    crossings: Vec<Vec<f64>>,
+    work: usize,
+    put: F,
+}
+
+impl<F: FnMut(i64, i64, f64, Vec2)> Sampler<F> {
+    /// Find where the centers of `rows` cross the edges, given in cells.
+    fn cross(&mut self, edges: &[(Point, Point)], rows: std::ops::Range<i64>) {
+        let mut found: Vec<Vec<(f64, i32)>> = vec![Vec::new(); (rows.end - rows.start) as usize];
+        for &(p, q) in edges {
+            let (top, bottom, turn) = if p.y <= q.y { (p, q, 1) } else { (q, p, -1) };
+            // An edge holds the centers from its top up to, but not at, its bottom.
+            let (first, end) = ((top.y - 0.5).ceil() as i64, (bottom.y - 0.5).ceil() as i64);
+            for row in first.max(rows.start)..end.min(rows.end) {
+                let along = (row as f64 + 0.5 - top.y) / (bottom.y - top.y);
+                if let Some(found) = found.get_mut((row - rows.start) as usize) {
+                    found.push((top.x + (bottom.x - top.x) * along, turn));
+                }
             }
         }
-        Ok(Some(Self { bounds, width, height, rgba, has_stop_transparency, has_visible_samples, hard_edge_path }))
+        self.first_row = rows.start;
+        self.crossings.clear();
+        self.crossings.extend(found.into_iter().map(|mut row| {
+            row.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            let mut winding = 0;
+            row.retain(|(_, turn)| {
+                let was = winding != 0;
+                winding += turn;
+                was != (winding != 0)
+            });
+            row.into_iter().map(|(x, _)| x).collect()
+        }));
+    }
+
+    /// Whether the center of a cell of the current rows is inside the region.
+    fn inside(&self, x: i64, y: i64) -> bool {
+        let center = x as f64 + 0.5;
+        self.crossings.get((y - self.first_row) as usize).is_some_and(|row| row.partition_point(|at| *at > center) % 2 == 1)
+    }
+
+    /// Sample the cells of the block of side `BLOCKS[level]` that starts at column `x` and row `y`.
+    fn block(&mut self, level: usize, x: i64, y: i64) {
+        let (Some(&side), Some(&radius)) = (BLOCKS.get(level), self.radius.get(level)) else { return };
+        let cells = Cells { x0: x, y0: y, x1: x + side, y1: y + side }.intersect(self.cells);
+        if cells.is_empty() {
+            return;
+        }
+        let half = 0.5 * side as f64;
+        let center = self.to_path * Point::new(x as f64 + half, y as f64 + half);
+        let (from, to) = self.near.split_at_mut(level + 1);
+        let (Some(from), Some(to)) = (from.last(), to.first_mut()) else { return };
+        self.work += from.len();
+        self.squares.clear();
+        self.squares.extend(from.iter().map(|e| e.offset(center).hypot2()));
+        let distance = self.squares.iter().copied().fold(f64::INFINITY, f64::min).sqrt();
+        // A cell is at most `radius` from the center, so an edge this much farther than the nearest
+        // one is not the nearest to any cell.
+        let limit = ((distance + 2.0 * radius) * (1.0 + 1e-9)).powi(2);
+        to.clear();
+        to.extend(from.iter().zip(&self.squares).filter(|(_, square)| **square <= limit).map(|(e, _)| *e));
+        // No edge crosses a block that is farther from all of them than it reaches.
+        let side_of_outline = (distance > radius).then(|| self.inside(cells.x0, cells.y0));
+        if let Some(inside) = side_of_outline {
+            // The ramp runs on one side of the outline, up to its distance.
+            let past = if inside == self.outward { 0.0 } else { self.reach };
+            if distance > past + 2.0 * radius {
+                let signed = if inside { distance } else { -distance };
+                for y in cells.y0..cells.y1 {
+                    for x in cells.x0..cells.x1 {
+                        (self.put)(x, y, signed, Vec2::new(1.0, 0.0));
+                    }
+                }
+                return;
+            }
+        }
+        if let Some(&step) = BLOCKS.get(level + 1) {
+            for y in (y..y + side).step_by(step as usize) {
+                for x in (x..x + side).step_by(step as usize) {
+                    self.block(level + 1, x, y);
+                }
+            }
+            return;
+        }
+        self.leaf(x, y, cells, side_of_outline);
+    }
+
+    /// Sample `cells`, those of the smallest block that starts at column `x` and row `y`.
+    /// `side_of_outline` tells whether a block that no edge crosses is inside the region.
+    fn leaf(&mut self, x: i64, y: i64, cells: Cells, side_of_outline: Option<bool>) {
+        let [.., side] = BLOCKS;
+        let count = self.near.last().map_or(0, Vec::len);
+        let points = |step: i64| ((side / step + 1) * (side / step + 1)) as usize;
+        // A mix misses the distance by at most half the diagonal between the points it mixes. Points
+        // are only as far apart as keeps that within one of 256 levels of the ramp.
+        let [.., radius] = self.radius;
+        let close = |step: i64| radius * step as f64 / side as f64 <= self.reach / 256.0;
+        let mixes = count * (side * side) as usize > MAX_BLOCK_WORK && close(2);
+        if let Some(inside) = side_of_outline.filter(|_| mixes) {
+            // Many edges about as near as each other, as around the center of a circle: measure a few
+            // points and mix between them.
+            let mut steps = [2, 4, side].into_iter().filter(|step| close(*step));
+            let step = steps.clone().find(|step| count * points(*step) <= MAX_BLOCK_WORK).or_else(|| steps.next_back()).unwrap_or(2);
+            let sign = if inside { 1.0 } else { -1.0 };
+            let along = side / step + 1;
+            let mut measured = Vec::with_capacity(points(step));
+            for j in 0..along {
+                for i in 0..along {
+                    measured.push(sign * self.nearest(Point::new((x + i * step) as f64, (y + j * step) as f64)).0);
+                }
+            }
+            let half = 0.5 * side as f64;
+            let normal = self.nearest(Point::new(x as f64 + half, y as f64 + half)).1;
+            let at = |i: i64, j: i64| measured.get((j * along + i) as usize).copied().unwrap_or_default();
+            let mix = |a: f64, b: f64, t: f64| a + (b - a) * t;
+            for row in cells.y0..cells.y1 {
+                let (j, v) = ((row - y) / step, ((row - y) % step) as f64);
+                let v = (v + 0.5) / step as f64;
+                for column in cells.x0..cells.x1 {
+                    let (i, u) = ((column - x) / step, ((column - x) % step) as f64);
+                    let u = (u + 0.5) / step as f64;
+                    let signed = mix(mix(at(i, j), at(i + 1, j), u), mix(at(i, j + 1), at(i + 1, j + 1), u), v);
+                    (self.put)(column, row, signed, normal);
+                }
+            }
+            return;
+        }
+        for row in cells.y0..cells.y1 {
+            for column in cells.x0..cells.x1 {
+                let (distance, normal) = self.nearest(Point::new(column as f64 + 0.5, row as f64 + 0.5));
+                let inside = side_of_outline.unwrap_or_else(|| self.inside(column, row));
+                (self.put)(column, row, if inside { distance } else { -distance }, normal);
+            }
+        }
+    }
+
+    /// The distance from `p`, in cells, to the nearest edge of the current smallest block, and the
+    /// direction across that edge.
+    fn nearest(&mut self, p: Point) -> (f64, Vec2) {
+        let p = self.to_path * p;
+        let mut square = f64::INFINITY;
+        let mut normal = Vec2::new(1.0, 0.0);
+        let edges = self.near.last().map_or(&[][..], Vec::as_slice);
+        self.work += edges.len();
+        for e in edges {
+            let offset = e.offset(p);
+            let distance = offset.hypot2();
+            if distance < square {
+                square = distance;
+                normal = if distance == 0.0 { Vec2::new(-e.vector.y, e.vector.x) } else { offset };
+            }
+        }
+        (square.sqrt(), normal.normalize())
+    }
+}
+
+/// One baked RGBA image in the path's coordinate space.
+pub struct ContourRaster {
+    pub bounds: Rect,
+    pub width: u16,
+    pub height: u16,
+    /// Unpremultiplied RGBA, top to bottom, with the coverage of the shape in its alpha.
+    pub rgba: Vec<u8>,
+    /// Whether any covered cell sampled ramp opacity below one, before applying coverage.
+    pub has_stop_transparency: bool,
+    /// Whether any covered cell sampled positive ramp opacity, before quantizing alpha.
+    pub has_visible_samples: bool,
+}
+
+impl ContourRaster {
+    /// Most cells along a side of an image, as for the other gradients that are exported as images.
+    pub const MAX_SIDE: f64 = 4096.0;
+    /// The cells along a side that every image may have, however little room its file has left.
+    pub const MIN_SIDE_LIMIT: f64 = COARSE_SIDE;
+
+    /// Cheap rejection before doing any work on an oversized outline.
+    pub fn can_sample(path: &BezPath) -> bool {
+        ContourField::can_sample(path)
+    }
+
+    /// Sample the fill-rule interior of the path. Outward paints the first stop inside
+    /// the shape and reaches the last stop just before the outer edge.
+    ///
+    /// The image has `pixels_per_point`, or fewer when a side would pass [`Self::MAX_SIDE`]. An
+    /// empty filled region returns `Ok(None)`.
+    pub fn new(
+        g: &GradientPaint,
+        path: &BezPath,
+        even_odd: bool,
+        pixels_per_point: f64,
+        fill: bool,
+        rgb: &dyn Fn(&Color) -> [f32; 3],
+    ) -> Result<Option<Self>, ContourRasterError> {
+        Self::within(g, path, even_odd, pixels_per_point, fill, Self::MAX_SIDE, rgb)
+    }
+
+    /// [`Self::new`] with at most `max_side` cells along a side.
+    pub fn within(
+        g: &GradientPaint,
+        path: &BezPath,
+        even_odd: bool,
+        pixels_per_point: f64,
+        fill: bool,
+        max_side: f64,
+        rgb: &dyn Fn(&Color) -> [f32; 3],
+    ) -> Result<Option<Self>, ContourRasterError> {
+        let Some(field) = ContourField::new(g, path, even_odd, pixels_per_point, fill, rgb)? else {
+            return Ok(None);
+        };
+        let bounds = field.bounds;
+        let (width, height) = raster_size(bounds, pixels_per_point, field.contour, max_side.clamp(1.0, Self::MAX_SIDE));
+        let (columns, rows) = (f64::from(width), f64::from(height));
+        let to_cells = Affine::scale_non_uniform(columns / bounds.width(), rows / bounds.height()) * Affine::translate(-bounds.origin().to_vec2());
+        if !to_cells.is_finite() || !to_cells.inverse().is_finite() {
+            return Err(ContourRasterError);
+        }
+        let cells = Cells { x0: 0, y0: 0, x1: width.into(), y1: height.into() };
+        let mut rgba = vec![0; cells.width() * cells.height() * 4];
+        let mut has_stop_transparency = false;
+        let mut has_visible_samples = false;
+        field.colors(to_cells, cells, true, |x, y, cell| {
+            has_stop_transparency |= cell.coverage > 0.0 && cell.opacity < 1.0;
+            has_visible_samples |= cell.coverage > 0.0 && cell.opacity > 0.0;
+            if let Some(pixel) = rgba.as_chunks_mut::<4>().0.get_mut(cells.index(x, y)) {
+                *pixel = cell.rgba;
+            }
+        });
+        Ok(Some(Self { bounds, width, height, rgba, has_stop_transparency, has_visible_samples }))
     }
 
     /// The area covered by cells at or above `alpha`, for output formats without soft masks.
-    /// Neighboring cells on a row share one rectangle. None if the outline would exceed
-    /// the writer's path budget.
-    pub fn coverage_path(&self, alpha: u8, max_elements: usize) -> Option<BezPath> {
+    /// Neighboring cells on a row share one rectangle. An outline past `max_elements` follows
+    /// blocks of cells instead, which double in size as long as the longer side has more than
+    /// `coarsest` of them. None if no size is within the limit.
+    pub fn coverage_path(&self, alpha: u8, max_elements: usize, coarsest: usize) -> Option<BezPath> {
         if self.width == 0 || self.height == 0 {
             return None;
         }
-        let width = usize::from(self.width);
-        let (dx, dy) = (self.bounds.width() / f64::from(self.width), self.bounds.height() / f64::from(self.height));
+        let long = usize::from(self.width.max(self.height));
+        let mut step = 1;
+        loop {
+            let mask = self.coverage_blocks(alpha, max_elements, step);
+            if mask.is_some() || long.div_ceil(step) <= coarsest.max(1) {
+                return mask;
+            }
+            step *= 2;
+        }
+    }
+
+    /// [`Self::coverage_path`] of blocks of `step` by `step` cells, each covered as its middle cell is.
+    fn coverage_blocks(&self, alpha: u8, max_elements: usize, step: usize) -> Option<BezPath> {
+        let (width, height) = (usize::from(self.width), usize::from(self.height));
+        let (dx, dy) = (self.bounds.width() / width as f64, self.bounds.height() / height as f64);
+        let columns = width.div_ceil(step);
         let mut mask = BezPath::new();
-        for (y, row) in self.rgba.chunks_exact(width * 4).enumerate() {
+        for top in (0..height).step_by(step) {
+            let row = (top + step / 2).min(height - 1) * width;
+            let covered = |column: usize| {
+                let cell = row + (column * step + step / 2).min(width - 1);
+                self.rgba.get(4 * cell + 3).is_some_and(|a| *a >= alpha)
+            };
+            let (y0, y1) = (self.bounds.y0 + top as f64 * dy, self.bounds.y0 + (top + step).min(height) as f64 * dy);
             let mut x = 0;
-            while x < width {
+            while x < columns {
                 let start = x;
-                while x < width && row[4 * x + 3] >= alpha {
+                while x < columns && covered(x) {
                     x += 1;
                 }
                 if start < x {
-                    let y0 = self.bounds.y0 + y as f64 * dy;
-                    let x0 = self.bounds.x0 + start as f64 * dx;
-                    let x1 = self.bounds.x0 + x as f64 * dx;
-                    mask.extend(Rect::new(x0, y0, x1, y0 + dy).to_path(0.1));
+                    let x0 = self.bounds.x0 + (start * step) as f64 * dx;
+                    let x1 = self.bounds.x0 + (x * step).min(width) as f64 * dx;
+                    mask.extend(Rect::new(x0, y0, x1, y1).to_path(0.1));
                     if mask.elements().len() > max_elements {
                         return None;
                     }
@@ -165,46 +524,35 @@ impl ContourRaster {
     }
 }
 
-fn raster_size(bounds: Rect, scale: f64, pixels_per_point: f64, contour: ContourGradient, budget: usize) -> (u16, u16) {
-    let samples = |length: f64, pitch: f64| (length * pitch).floor().clamp(1.0, MAX_SIDE) as usize;
+/// The cells across and down an image of `bounds` at `pixels_per_point`, at most `max_side` a side.
+fn raster_size(bounds: Rect, pixels_per_point: f64, contour: ContourGradient, max_side: f64) -> (u16, u16) {
+    let samples = |length: f64, pitch: f64| (length * pitch).floor().clamp(1.0, max_side) as u16;
     let (long, short) = (bounds.width().max(bounds.height()), bounds.width().min(bounds.height()));
-    let mut along = samples(long, scale);
+    let scale = pixels_per_point.min(max_side / long);
+    let along = samples(long, scale);
     let mut across = samples(short, scale);
-    if along * across > budget {
-        let shrink = (budget as f64 / (along * across) as f64).sqrt();
-        along = samples(along as f64, shrink);
-        across = samples(across as f64, shrink);
-    }
     if contour.direction == ContourDirection::Outward {
-        // A shared scale can center the only cross-axis texel inside the shape. Reserve a
-        // square share of the budget at a pitch suited to the band.
-        let band_pitch = pixels_per_point.min(2.0 / contour.distance);
-        let mut reserved = samples(short, band_pitch).min((budget as f64).sqrt() as usize);
-        let band_diameter = 2.0 * contour.distance;
-        let keep_along = if short / band_diameter < across as f64 {
-            // The cross-axis edge samples already reach the band. Preserve the long-axis
-            // pitch so its edge samples still reach the same part of the ramp.
-            along as f64
-        } else {
-            // While gaining cross-axis coverage, keep long-axis samples inside the band
-            // if they already reach it.
-            (long / band_diameter).floor() + 1.0
-        };
-        if keep_along <= along as f64 {
-            reserved = reserved.min(budget / keep_along as usize);
-        }
-        across = across.max(reserved);
+        // The scale of a long shape can leave the only cell across it inside the shape. Two cells
+        // in the band keep the band visible.
+        across = across.max(samples(short, pixels_per_point.min(2.0 / contour.distance)));
     }
-    across = across.min(budget);
-    along = along.min(budget / across);
-    if bounds.width() >= bounds.height() { (along as u16, across as u16) } else { (across as u16, along as u16) }
+    if bounds.width() >= bounds.height() { (along, across) } else { (across, along) }
 }
 
 #[derive(Clone, Copy)]
 struct Edge {
     start: Point,
+    /// The very point the next edge starts at, so a row through it crosses the outline once there.
+    end: Point,
     vector: Vec2,
     length_squared: f64,
+}
+
+impl Edge {
+    /// From the nearest point of the edge to `p`.
+    fn offset(&self, p: Point) -> Vec2 {
+        edge_offset(self.start, self.vector, self.length_squared, p)
+    }
 }
 
 fn push_edge(edges: &mut Vec<Edge>, start: Point, end: Point) -> Option<()> {
@@ -217,7 +565,7 @@ fn push_edge(edges: &mut Vec<Edge>, start: Point, end: Point) -> Option<()> {
         return None;
     }
     if length_squared > 0.0 {
-        edges.push(Edge { start, vector, length_squared });
+        edges.push(Edge { start, end, vector, length_squared });
     }
     Some(())
 }
@@ -245,6 +593,19 @@ fn curve_edges(edges: &mut Vec<Edge>, curve: CubicBez, tolerance_squared: f64, d
     let (first, second) = curve.subdivide();
     curve_edges(edges, first, tolerance_squared, depth + 1)?;
     curve_edges(edges, second, tolerance_squared, depth + 1)
+}
+
+/// The edges of `path` within `fine` of its curves, or within a looser tolerance, up to `coarse`,
+/// when they would be too many.
+fn flattened(path: &BezPath, fine: f64, coarse: f64) -> Option<Vec<Edge>> {
+    let mut tolerance = fine;
+    loop {
+        let found = edges(path, tolerance);
+        if found.is_some() || tolerance >= coarse {
+            return found;
+        }
+        tolerance = (4.0 * tolerance).min(coarse);
+    }
 }
 
 fn edges(path: &BezPath, tolerance: f64) -> Option<Vec<Edge>> {
@@ -281,33 +642,182 @@ fn edges(path: &BezPath, tolerance: f64) -> Option<Vec<Edge>> {
     (!out.is_empty()).then_some(out)
 }
 
-fn signed_distance(edges: &[Edge], p: Point) -> (f64, Vec2) {
-    let mut winding = 0i32;
-    let mut squared = f64::INFINITY;
-    let mut normal = Vec2::new(1.0, 0.0);
-    for &Edge { start, vector, length_squared } in edges {
-        let offset = edge_offset(start, vector, length_squared, p);
-        let distance = offset.hypot2();
-        if distance < squared {
-            squared = distance;
-            normal = if distance == 0.0 { Vec2::new(-vector.y, vector.x) } else { offset };
-        }
-        let from = p - start;
-        let up = from.y >= 0.0 && from.y < vector.y;
-        let down = from.y < 0.0 && from.y >= vector.y;
-        if up && vector.cross(from) > 0.0 {
-            winding += 1;
-        } else if down && vector.cross(from) < 0.0 {
-            winding -= 1;
-        }
-    }
-    (squared.sqrt().copysign(if winding == 0 { -1.0 } else { 1.0 }), normal.normalize())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::shapes;
     use vectorcraft_doc::color::{Gradient, GradientKind, GradientStop};
+
+    fn paint(distance: f64, direction: ContourDirection) -> GradientPaint {
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        GradientPaint { contour: Some(ContourGradient { distance, direction }), ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops)) }
+    }
+
+    fn field(path: &BezPath, distance: f64, direction: ContourDirection, scale: f64) -> ContourField {
+        let even_odd = true;
+        ContourField::new(&paint(distance, direction), path, even_odd, scale, true, &Color::to_rgb).unwrap().expect("the path fills an area")
+    }
+
+    /// The colors of `cells`, row by row, and how many distances they took.
+    fn sampled(field: &ContourField, to_cells: Affine, cells: Cells) -> (Vec<ContourCell>, usize) {
+        let mut out = vec![None; cells.width() * cells.height()];
+        let work = field.colors(to_cells, cells, true, |x, y, cell| {
+            let old = out[cells.index(x, y)].replace(cell);
+            assert!(old.is_none(), "cell ({x}, {y}) is given once");
+        });
+        (out.into_iter().map(|c| c.expect("every cell is given")).collect(), work)
+    }
+
+    /// An ellipse with a square hole.
+    fn ring() -> BezPath {
+        let mut path = shapes::ellipse(Rect::new(10.0, 20.0, 90.0, 70.0)).to_bezpath();
+        path.extend(Rect::new(40.0, 35.0, 60.0, 55.0).to_path(0.1));
+        path
+    }
+
+    /// Narrowing down the edges by blocks finds the distance and the side that measuring every edge
+    /// for every cell finds, on a turned grid too.
+    #[test]
+    fn blocks_find_the_nearest_of_all_edges() {
+        for (direction, turn) in [(ContourDirection::Inward, 0.0), (ContourDirection::Outward, 0.4)] {
+            let field = field(&ring(), 12.0, direction, 4.0);
+            let to_cells = Affine::scale(4.0) * Affine::rotate(turn);
+            let cells = Cells::covering(to_cells.transform_rect_bbox(field.bounds()));
+            let outline = field.region.to_bezpath();
+            let to_path = to_cells.inverse();
+            let mut compared = 0;
+            field.distances(to_cells, cells, |x, y, signed, _| {
+                let p = to_path * Point::new(x as f64 + 0.5, y as f64 + 0.5);
+                let nearest = field.edges.iter().map(|e| e.offset(p).hypot()).fold(f64::INFINITY, f64::min);
+                // The edges stay within a sixteenth of a point of the curves they stand for.
+                if nearest > 0.1 {
+                    assert_eq!(signed > 0.0, outline.winding(p) != 0, "{direction:?}: the side of ({x}, {y})");
+                }
+                let ramped = (signed > 0.0) != field.is_outward();
+                if ramped && nearest < 12.0 {
+                    assert!((signed.abs() - nearest).abs() < 0.05, "{direction:?}: ({x}, {y}) is {signed} from the outline, not {nearest}");
+                    compared += 1;
+                }
+            });
+            assert!(compared > 1000, "{direction:?}: the ramp covers {compared} cells");
+        }
+    }
+
+    /// A row of cells whose centers are level with corners passes into the shape once there.
+    #[test]
+    fn a_corner_level_with_cell_centers_keeps_the_side_of_its_row() {
+        for step in 0..200 {
+            let top = -250.0 - 0.1 * f64::from(step);
+            let field = field(&Rect::new(100.0, top, 300.0, 0.5).to_path(0.1), 20.0, ContourDirection::Outward, 1.0);
+            let left = Cells { x0: 60, y0: -8, x1: 100, y1: 8 };
+            field.distances(Affine::IDENTITY, left, |x, y, signed, _| assert!(signed < 0.0, "top {top}: ({x}, {y}) is outside, not {signed}"));
+        }
+    }
+
+    /// A cell keeps its color when it is sampled in another range, so a kept picture can be extended.
+    #[test]
+    fn a_cell_has_the_same_color_in_every_range() {
+        let field = field(&ring(), 30.0, ContourDirection::Inward, 8.0);
+        let to_cells = Affine::scale(8.0);
+        let all = Cells { x0: 60, y0: 150, x1: 740, y1: 570 };
+        let part = Cells { x0: 301, y0: 203, x1: 498, y1: 371 };
+        let ((whole, _), (some, _)) = (sampled(&field, to_cells, all), sampled(&field, to_cells, part));
+        for y in part.y0..part.y1 {
+            for x in part.x0..part.x1 {
+                assert_eq!(whole[all.index(x, y)], some[part.index(x, y)], "cell ({x}, {y})");
+            }
+        }
+        let empty = Cells { x0: 5, y0: 5, x1: 5, y1: 9 };
+        assert_eq!(sampled(&field, to_cells, empty), (vec![], 0));
+    }
+
+    /// The middle of a small round shape with many edges keeps the depth it has, although all of the
+    /// edges are about as near to it.
+    #[test]
+    fn a_small_round_shape_reaches_its_full_depth() {
+        let corners = 400;
+        let mut path = BezPath::new();
+        for i in 0..corners {
+            // The middle of a block of 8 cells.
+            let p = Point::new(44.0, 44.0) + 40.0 * Vec2::from_angle(std::f64::consts::TAU * f64::from(i) / f64::from(corners));
+            if i == 0 { path.move_to(p) } else { path.line_to(p) }
+        }
+        path.close_path();
+        let field = field(&path, 40.0, ContourDirection::Inward, 1.0);
+        let mut deepest = 0.0f64;
+        field.distances(Affine::IDENTITY, Cells { x0: 0, y0: 0, x1: 88, y1: 88 }, |_, _, signed, _| deepest = deepest.max(signed));
+        // The nearest cell centers are 0.71 cells from the middle.
+        assert!(deepest > 39.0, "the deepest cell is {deepest} from the outline");
+    }
+
+    /// The work follows the cells: a view of an enlarged shape with many edges measures a few of
+    /// them for each cell, also around the center of a circle, which all of them are as near to.
+    #[test]
+    fn an_enlarged_shape_measures_few_edges_for_each_cell() {
+        let circle = shapes::ellipse(Rect::new(0.0, 0.0, 200.0, 200.0)).to_bezpath();
+        let field = field(&circle, 100.0, ContourDirection::Inward, 20.0);
+        for (place, x, y) in [("center", 1500, 1500), ("edge", 0, 1500)] {
+            let cells = Cells { x0: x, y0: y, x1: x + 1000, y1: y + 1000 };
+            let (_, work) = sampled(&field, Affine::scale(20.0), cells);
+            let every = field.edges.len() * cells.width() * cells.height();
+            assert!(work < every / 4, "{place}: {work} distances, {every} for every edge of every cell");
+        }
+    }
+
+    /// An outline that has too many edges at a high zoom is measured with fewer of them.
+    #[test]
+    fn a_curved_outline_is_still_sampled_at_a_very_high_zoom() {
+        let mut path = BezPath::new();
+        for i in 0..100 {
+            let x = 30.0 * f64::from(i);
+            path.extend(shapes::ellipse(Rect::new(x, 0.0, x + 20.0, 20.0)).to_bezpath());
+        }
+        assert!(edges(&path, 0.25 / 100_000.0).is_none(), "the finest edges are too many");
+        let field = field(&path, 5.0, ContourDirection::Inward, 100_000.0);
+        assert!(field.edges.len() <= MAX_EDGES);
+    }
+
+    /// An export of a large shape has a cell for each pixel, however many edges the shape has.
+    #[test]
+    fn an_image_keeps_its_resolution_with_many_edges() {
+        let mut path = Rect::new(0.0, 0.0, 1000.0, 800.0).to_path(0.1);
+        for i in 0..600 {
+            let x = 100.0 + f64::from(i % 30) * 25.0;
+            let y = 100.0 + f64::from(i / 30) * 30.0;
+            path.extend(Rect::new(x, y, x + 4.0, y + 4.0).to_path(0.1));
+        }
+        let g = paint(8.0, ContourDirection::Inward);
+        let size = |ppp, max_side| {
+            let image = ContourRaster::within(&g, &path, true, ppp, true, max_side, &Color::to_rgb).unwrap().unwrap();
+            (usize::from(image.width), usize::from(image.height))
+        };
+        let (w, h) = size(2.0, ContourRaster::MAX_SIDE);
+        assert!(w.abs_diff(2000) <= 1 && h.abs_diff(1600) <= 1, "two cells a point: {w} by {h}");
+        let (w, h) = size(2.0, 500.0);
+        assert!(w <= 500 && w.abs_diff(500) <= 1 && h.abs_diff(400) <= 1, "a tighter limit keeps the shape's proportions: {w} by {h}");
+    }
+
+    /// A coverage outline past its limit follows larger blocks instead of failing.
+    #[test]
+    fn coverage_past_the_limit_follows_larger_blocks() {
+        let bars = |height: f64| {
+            let mut path = BezPath::new();
+            for i in 0..8 {
+                let x = 40.0 * f64::from(i);
+                path.extend(Rect::new(x, 0.0, x + 20.0, height).to_path(0.1));
+            }
+            ContourRaster::new(&paint(5.0, ContourDirection::Inward), &path, false, 1.0, true, &Color::to_rgb).unwrap().unwrap()
+        };
+        let area = |mask: &BezPath| mask.area().abs();
+        let tall = bars(3000.0);
+        let exact = tall.coverage_path(128, usize::MAX, 32).expect("no limit");
+        let limited = exact.elements().len() / 3;
+        let coarse = tall.coverage_path(128, limited, 32).expect("larger blocks fit");
+        assert!(coarse.elements().len() <= limited);
+        assert!((area(&coarse) - area(&exact)).abs() < 0.2 * area(&exact), "{} of {}", area(&coarse), area(&exact));
+        assert!(tall.coverage_path(128, limited, 1500).is_none(), "blocks of 2 cells do not fit, and larger ones are too coarse");
+        assert!(tall.coverage_path(128, 4, 32).is_none(), "no block fits");
+    }
 
     #[test]
     fn thin_outward_contour_samples_both_long_edges() {
@@ -318,53 +828,22 @@ mod tests {
             ..GradientPaint::new(Gradient::new(GradientKind::Contour, vec![first, GradientStop::new(1.0, Color::BLACK)]))
         };
         for bounds in [Rect::new(0.0, 0.0, 1000.0, 0.1), Rect::new(0.0, 0.0, 0.1, 1000.0), Rect::new(0.0, 0.0, 1000.0, 10.0)] {
-            for hard_edges in [false, true] {
-                let image = ContourRaster::sample(&g, &bounds.to_path(0.1), false, 8.0, true, hard_edges, &Color::to_rgb).unwrap().unwrap();
-                let (w, h) = (usize::from(image.width), usize::from(image.height));
-                assert!(w.max(h) <= MAX_SIDE as usize);
-                let alpha = |x, y| image.rgba[4 * (y * w + x) + 3];
-                let (a, b) = if w > h { (alpha(w / 2, 0), alpha(w / 2, h - 1)) } else { (alpha(0, h / 2), alpha(w - 1, h / 2)) };
-                assert!(a > 0 && b > 0, "both outward bands carry visible ramp samples");
-            }
+            let image = ContourRaster::within(&g, &bounds.to_path(0.1), false, 8.0, true, 1024.0, &Color::to_rgb).unwrap().unwrap();
+            let (w, h) = (usize::from(image.width), usize::from(image.height));
+            assert!(w.max(h) <= 1024);
+            let alpha = |x, y| image.rgba[4 * (y * w + x) + 3];
+            let (a, b) = if w > h { (alpha(w / 2, 0), alpha(w / 2, h - 1)) } else { (alpha(0, h / 2), alpha(w - 1, h / 2)) };
+            assert!(a > 0 && b > 0, "both outward bands carry visible ramp samples");
         }
-        let (w, h) = raster_size(Rect::new(0.0, 0.0, 1000.0, 0.9), 1.0, 8.0, g.contour().unwrap(), 32);
-        assert!(usize::from(w) * usize::from(h) <= 32 && h > 1, "the total work budget preserves samples across the band");
-    }
-
-    #[test]
-    fn outward_band_reservation_keeps_samples_on_the_long_axis() {
-        let mut first = GradientStop::new(0.0, Color::BLACK);
-        first.opacity = 0.0;
-        let mut clear = GradientStop::new(0.02, Color::BLACK);
-        clear.opacity = 0.0;
-        let g = GradientPaint {
-            contour: Some(ContourGradient { distance: 8.49, direction: ContourDirection::Outward }),
-            ..GradientPaint::new(Gradient::new(GradientKind::Contour, vec![first, clear, GradientStop::new(1.0, Color::BLACK)]))
-        };
-        let mut path = Rect::new(0.0, 0.0, 1000.0, 800.0).to_path(0.1);
-        for i in 0..600 {
-            let x = 100.0 + f64::from(i % 30) * 25.0;
-            let y = 100.0 + f64::from(i / 30) * 30.0;
-            path.extend(Rect::new(x, y, x + 4.0, y + 4.0).to_path(0.1));
-        }
-        let image = ContourRaster::new(&g, &path, true, 1.0, true, &Color::to_rgb).unwrap().unwrap();
-        let (w, h) = (usize::from(image.width), usize::from(image.height));
-        assert!(w * h * (601 * 4) <= MAX_EDGE_SAMPLES);
-        let alpha = |x, y| image.rgba[4 * (y * w + x) + 3];
-        assert!(alpha(0, h / 2) > 0 && alpha(w - 1, h / 2) > 0, "the left and right bands still carry visible ramp samples");
-        assert!(alpha(w / 2, 0) > 0 && alpha(w / 2, h - 1) > 0, "the top and bottom bands carry visible ramp samples");
     }
 
     #[test]
     fn thin_contour_coverage_uses_the_cross_edge_pixel_pitch() {
-        let g = GradientPaint::new(Gradient::new(
-            GradientKind::Contour,
-            vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)],
-        ));
+        let g = paint(12.0, ContourDirection::Inward);
         for bounds in [Rect::new(0.0, 0.0, 1000.0, 0.1), Rect::new(0.0, 0.0, 0.1, 1000.0)] {
             let image = ContourRaster::new(&g, &bounds.to_path(0.1), false, 64.0, true, &Color::to_rgb).unwrap().unwrap();
             let (w, h) = (usize::from(image.width), usize::from(image.height));
-            assert!(w.min(h) == 1 && w.max(h) <= 1024);
+            assert!(w.min(h) == 1 && w.max(h) as f64 <= ContourRaster::MAX_SIDE);
             assert_eq!(image.rgba[4 * (h / 2 * w + w / 2) + 3], 255, "the thin interior stays opaque");
         }
         assert!(matches!(ContourRaster::new(&g, &BezPath::new(), false, 64.0, true, &Color::to_rgb), Ok(None)));

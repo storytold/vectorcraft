@@ -538,14 +538,16 @@ impl Renderer {
             }
             None => {
                 let before = self.stats.contour_fallbacks;
+                let drafted = self.stats.drafted;
                 let (band_fallbacks, work_fallbacks) = (fx::rasterize_band_fallbacks(), fx::band_work_fallbacks());
                 let ((pm, lobe_fallback), band_pixels) = self.record_band_pixels(|r| {
                     crate::effects::stroke::with_lobe_fallback(|| r.draw_type_pixels(&frame, n, t, g, geom_kept, (w, h), threshold))
                 });
                 self.stats.type_edges += 1;
                 let image = Arc::new(pm);
-                // Type whose pattern tiles depend on the frame's remaining band work is not kept.
-                if let Some(inputs) = inputs.filter(|_| fx::band_work_fallbacks() == work_fallbacks) {
+                // Type whose pattern tiles depend on the frame's remaining band work is not kept, nor is
+                // type drawn with a draft of its contour gradient.
+                if let Some(inputs) = inputs.filter(|_| fx::band_work_fallbacks() == work_fallbacks && self.stats.drafted == drafted) {
                     let bytes = usize::from(w) * usize::from(h) * 4 + lru::node_bytes(n);
                     let contour_fallbacks = self.stats.contour_fallbacks - before;
                     let e = TypeEdgeEntry {

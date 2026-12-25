@@ -223,8 +223,12 @@ pub struct FrameStats {
     pub symbol_art: usize,
     /// The drop shadows, outer glows and filtered contents the frame drew from rasters made before
     /// their object moved, or made over such rasters ([`RenderOptions::interacting`]), and those it
-    /// drew at a drag's lower resolution ([`Self::previewed`]).
+    /// drew at a drag's lower resolution ([`Self::previewed`]) or as a draft ([`Self::drafted`]).
     pub moved: usize,
+    /// The large contour gradients the frame sampled with fewer cells than the view has pixels
+    /// ([`RenderOptions::interacting`]). [`Self::moved`] counts them too, so no raster made over
+    /// one is kept for a still frame.
+    pub drafted: usize,
     /// The filtered contents, shadows and glows the frame filtered at a drag's lower resolution
     /// ([`RenderOptions::dragging`]). [`Self::moved`] counts them too, and counts alone a raster a
     /// drag's earlier frame kept that this frame draws again.

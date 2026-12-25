@@ -903,7 +903,8 @@ impl Exporter<'_> {
             return None;
         }
         let clip = if self.pdf13 {
-            let mask = raster.coverage_path(128, 65_000)?;
+            // An outline of many parts follows blocks of cells, at least 32 along the longer side.
+            let mask = raster.coverage_path(128, 65_000, 32)?;
             let clip = super::exporter::to_path(s, &mask)?;
             for pixel in raster.rgba.as_chunks_mut::<4>().0 {
                 pixel[3] = 255;

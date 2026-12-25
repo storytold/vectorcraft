@@ -16,6 +16,7 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, ImageBlob, LineCap, LineJoin, Node, NodeId, NodeKind, PatternDef, StrokeAlign, StrokeLayer,
     SymbolBoxes, TextObject,
 };
+use vectorcraft_effects::contour::ContourRaster;
 use vectorcraft_effects::stroke::{self, WrittenShape};
 use vectorcraft_pdf::CmykImages;
 
@@ -2385,58 +2386,31 @@ impl<'a> Scene<'a> {
         }
         let scale = self.doc.raster_effects_ppi / 72.0;
         let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
-        let sampled = |channels: &dyn Fn(&Color) -> [f32; 3]| {
-            vectorcraft_effects::contour::ContourRaster::new(&shown, path, rule == FillRule::EvenOdd, scale, true, channels).ok()
-        };
-        // On a page that the output device separates, the samples are inks: cyan, magenta and
-        // yellow here, black in a raster of its own.
-        let (cms, intent) = (self.cms.clone(), self.cms.settings().intent);
-        let inks = |c: &Color| cms.to_cmyk(c, intent).map(unit);
-        let cmy = |c: &Color| {
-            let [c, m, y, _] = inks(c);
-            [c, m, y]
-        };
-        let Some(mut raster) = sampled(if self.in_rip { &cmy } else { &Color::to_rgb })? else {
-            return Some(());
-        };
-        if self.plate && overprint {
-            for [r, g, b, a] in raster.rgba.as_chunks_mut::<4>().0 {
-                let alpha = u16::from(*a);
-                let clear = |v| (255 - u16::from(v)) * alpha < 128;
-                if clear(*r) && clear(*g) && clear(*b) {
-                    *a = 0;
-                }
+        // A cell takes at most five bytes of the page (four inks in ASCII85), and one image takes at
+        // most a quarter of the page. The limit is the same for every image, so equal gradients
+        // encode the same and share one image.
+        let mut max_side = ((self.max_body / (4 * 5)) as f64).sqrt().clamp(ContourRaster::MIN_SIDE_LIMIT, ContourRaster::MAX_SIDE);
+        let (image, place, mask) = loop {
+            let Some((image, place, raster)) = self.contour_code(&shown, path, rule, overprint, scale, max_side)? else {
+                return Some(());
+            };
+            let (room, cost) = (self.max_body.saturating_sub(self.size()), self.field_cost(&image));
+            // Level 2 has no transparent image color. Clip out completely clear cells so a contour's
+            // rectangular image never puts down paper in the corners or through a hole.
+            let level_2 = self.o.level == Level::Two;
+            let coarsest = ContourRaster::MIN_SIDE_LIMIT as usize;
+            let mask = if level_2 { raster.coverage_path(1, room.saturating_sub(cost) / 12, coarsest) } else { None };
+            let fits = cost.saturating_add(64) <= room && (mask.is_some() || !level_2);
+            // A page that is nearly full takes a coarser image.
+            if !fits && f64::from(raster.width.max(raster.height)) > ContourRaster::MIN_SIDE_LIMIT {
+                max_side = ContourRaster::MIN_SIDE_LIMIT;
+                continue;
             }
-        }
-        // A fully clear image is a successful render with no placement.
-        if !raster.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0) {
-            return Some(());
-        }
-        let b = raster.bounds;
-        let place = Affine::translate(b.origin().to_vec2()) * Affine::scale_non_uniform(b.width(), b.height());
-        if !invertible(place) {
-            return None;
-        }
-        let (width, height) = (raster.width.into(), raster.height.into());
-        let image = if self.in_rip {
-            let black = sampled(&|c| [inks(c)[3]; 3])??;
-            let cells = raster.rgba.as_chunks::<4>().0.iter().zip(black.rgba.as_chunks::<4>().0);
-            let samples: Vec<u8> = cells.flat_map(|([c, m, y, a], [k, ..])| [*c, *m, *y, *k, *a]).collect();
-            self.encode_inks(&samples, width, height)?
-        } else {
-            self.encode_image(&raster.rgba, width, height)?
-        };
-        // Level 2 has no transparent image color. Clip out completely clear cells so a contour's
-        // rectangular image never puts down paper in the corners or through a hole.
-        let mask = if self.o.level == Level::Two {
-            let max_edges = self.max_body.saturating_sub(self.size()).saturating_sub(self.field_cost(&image)) / 12;
-            let Some(mask) = raster.coverage_path(1, max_edges) else {
+            if level_2 && mask.is_none() {
                 self.warn(TOO_LARGE);
                 return None;
-            };
-            Some(mask)
-        } else {
-            None
+            }
+            break (image, place, mask);
         };
         let on = self.overprint_on(overprint);
         if self.in_rip && self.overprinting {
@@ -2459,6 +2433,61 @@ impl<'a> Scene<'a> {
             self.warn("contour gradients are exported without their spot inks");
         }
         Some(())
+    }
+
+    /// The image of contour gradient `shown` on `path`, at most `max_side` cells a side, with its
+    /// placement and its samples. `Some(None)` when it paints nothing.
+    fn contour_code(
+        &mut self,
+        shown: &GradientPaint,
+        path: &BezPath,
+        rule: FillRule,
+        overprint: bool,
+        scale: f64,
+        max_side: f64,
+    ) -> Option<Option<(ImageCode, Affine, ContourRaster)>> {
+        let sampled = |channels: &dyn Fn(&Color) -> [f32; 3]| {
+            ContourRaster::within(shown, path, rule == FillRule::EvenOdd, scale, true, max_side, channels).ok()
+        };
+        // On a page that the output device separates, the samples are inks: cyan, magenta and
+        // yellow here, black in a raster of its own.
+        let (cms, intent) = (self.cms.clone(), self.cms.settings().intent);
+        let inks = |c: &Color| cms.to_cmyk(c, intent).map(unit);
+        let cmy = |c: &Color| {
+            let [c, m, y, _] = inks(c);
+            [c, m, y]
+        };
+        let Some(mut raster) = sampled(if self.in_rip { &cmy } else { &Color::to_rgb })? else {
+            return Some(None);
+        };
+        if self.plate && overprint {
+            for [r, g, b, a] in raster.rgba.as_chunks_mut::<4>().0 {
+                let alpha = u16::from(*a);
+                let clear = |v| (255 - u16::from(v)) * alpha < 128;
+                if clear(*r) && clear(*g) && clear(*b) {
+                    *a = 0;
+                }
+            }
+        }
+        // A fully clear image is a successful render with no placement.
+        if !raster.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0) {
+            return Some(None);
+        }
+        let b = raster.bounds;
+        let place = Affine::translate(b.origin().to_vec2()) * Affine::scale_non_uniform(b.width(), b.height());
+        if !invertible(place) {
+            return None;
+        }
+        let (width, height) = (raster.width.into(), raster.height.into());
+        let image = if self.in_rip {
+            let black = sampled(&|c| [inks(c)[3]; 3])??;
+            let cells = raster.rgba.as_chunks::<4>().0.iter().zip(black.rgba.as_chunks::<4>().0);
+            let samples: Vec<u8> = cells.flat_map(|([c, m, y, a], [k, ..])| [*c, *m, *y, *k, *a]).collect();
+            self.encode_inks(&samples, width, height)?
+        } else {
+            self.encode_image(&raster.rgba, width, height)?
+        };
+        Some(Some((image, place, raster)))
     }
 
     /// Paint all of `area` with an image of freeform gradient `g` placed on `bounds`, sampled at

@@ -59,6 +59,13 @@ pub(crate) const FREEFORM_BUDGET: usize = 32 << 20;
 /// Dithered gradient grids, per thread (`dither::set_dithered_paint`): a grid is at most 4096²
 /// pixels, 64 MiB.
 pub(crate) const DITHER_BUDGET: usize = 64 << 20;
+/// Contour gradient pictures, per thread (`contour::art`): a picture is at most 4096² pixels, 64 MiB.
+/// The budget is a 32nd of the installed memory, within what two and four of the largest pictures
+/// take with their fields.
+pub(crate) fn contour_budget() -> usize {
+    let share = crate::installed_memory().map_or(0, |memory| memory / 32);
+    usize::try_from(share).unwrap_or(usize::MAX).clamp(144 << 20, 288 << 20)
+}
 /// Type drawn with an anti-aliasing method other than Sharp, as pixels (`Renderer::draw_type_edges`).
 pub(crate) const TYPE_EDGE_BUDGET: usize = 128 << 20;
 

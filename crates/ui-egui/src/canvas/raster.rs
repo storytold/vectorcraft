@@ -486,8 +486,8 @@ enum DragPixelsError {
 /// Render the background and the moved objects whose device box is `art`. Retry when the
 /// background leaves stacks for later. Draw whole if the layers do not fit, a raster is stale,
 /// or a contour gradient falls back to its first color. The moved objects also need a whole
-/// frame if they leave stacks for later or depend on the frame's size or drag resolution.
-/// A separate renderer draws the moved objects so `r` keeps the background's effect rasters.
+/// frame if they leave stacks for later or depend on the frame's size or drag resolution. Drafts of
+/// contour gradients stay in the layers until the drag ends. A separate renderer draws the moved objects so `r` keeps the background's effect rasters.
 fn drag_pixels(
     r: &mut vectorcraft_render::Renderer,
     job: &crate::render_worker::Job,
@@ -502,7 +502,7 @@ fn drag_pixels(
     counted(&WHOLE_RENDERS);
     let back = r.render_words(&moved.without(&job.doc), w, h, view, &job.opts);
     let s = r.stats;
-    if s.moved > 0 || s.contour_fallbacks > 0 || (back.width, back.height) != (w, h) {
+    if s.moved > s.drafted || s.contour_fallbacks > 0 || (back.width, back.height) != (w, h) {
         return Err(DragPixelsError::Whole);
     }
     if s.stacks_deferred > 0 {
@@ -516,7 +516,7 @@ fn drag_pixels(
     counted(&LAYER_RENDERS);
     let layer = alone.render_words(&job.doc, aw, ah, Affine::translate((-at[0] as f64, -at[1] as f64)) * view, &opts);
     let t = alone.stats;
-    let clean = t.moved == 0 && t.view_sized == 0 && t.previewed == 0 && t.stacks_deferred == 0 && t.contour_fallbacks == 0;
+    let clean = t.moved == t.drafted && t.view_sized == 0 && t.previewed == 0 && t.stacks_deferred == 0 && t.contour_fallbacks == 0;
     let pixels = DragPixels { back: back.pixels, layer: layer.pixels, at, view_sized: s.view_sized > 0 };
     (clean && (layer.width, layer.height) == (aw, ah)).then_some(pixels).ok_or(DragPixelsError::Whole)
 }

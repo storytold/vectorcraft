@@ -32,6 +32,36 @@ fn outward_falloff_stays_visible_past_the_geometry_and_stops_at_its_distance() {
     assert!(shade(25) < shade(20), "the interior takes the first stop");
 }
 
+/// A large shape zoomed in on shows the ramp and the edge that the same shape drawn that large has.
+#[test]
+fn an_enlarged_contour_is_as_sharp_as_one_drawn_at_that_size() {
+    use vectorcraft_render::{RenderOptions, Renderer};
+
+    let (width, height) = (400, 300);
+    // The left end of an ellipse of 300 by 200 points and `distance` 40, all `size` times as large.
+    let drawn = |direction, size: f64, view: Affine| {
+        let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
+        let paint = GradientPaint {
+            contour: Some(ContourGradient { direction, distance: 40.0 * size }),
+            ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops))
+        };
+        let mut doc = DocBuilder::new(400.0 * size, 300.0 * size);
+        let shape = shapes::ellipse(Rect::new(50.0 * size, 50.0 * size, 350.0 * size, 250.0 * size));
+        doc.path(shape, Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0), |_| {});
+        let options = RenderOptions { background: Some([255, 0, 0, 255]), ..Default::default() };
+        Renderer::new().render(&doc.build(), width, height, view, &options).pixels
+    };
+    // The view's left edge, in points, puts the edge of the paint near the middle.
+    for (direction, left) in [(ContourDirection::Inward, 35.0), (ContourDirection::Outward, -5.0)] {
+        let zoomed = drawn(direction, 1.0, Affine::translate((-left * 10.0, -1100.0)) * Affine::scale(10.0));
+        let large = drawn(direction, 10.0, Affine::translate((-left * 10.0, -1100.0)));
+        let pairs = || zoomed.as_chunks::<4>().0.iter().zip(large.as_chunks::<4>().0);
+        assert!(pairs().any(|(p, _)| p[1] == 0 && p[0] == 255) && pairs().any(|(p, _)| p[1] > 20), "the edge of the paint is in view");
+        let far = pairs().map(|(p, q)| (0..3).map(|i| p[i].abs_diff(q[i])).max().unwrap_or(0)).max();
+        assert!(far <= Some(40), "{direction:?}: a pixel is {far:?} levels from the one drawn at that size");
+    }
+}
+
 #[test]
 fn contour_stroke_grades_from_both_edges_of_its_outline() {
     let image = render_view(&rectangle(ContourDirection::Inward, true), 100, 100);
