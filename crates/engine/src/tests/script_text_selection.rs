@@ -653,6 +653,29 @@ fn a_whole_story_is_cut_and_pasted() {
     assert_eq!(selected(&s), vec![b]);
 }
 
+/// Cut and Paste move the insertion point into a frame that was not selected, in another layer than
+/// the current one: the current layer and the highlighted Layers panel rows stay. `select()` makes
+/// the frame's layer current.
+#[test]
+fn an_insertion_point_that_changes_frames_keeps_the_current_layer() {
+    let story = "var d = app.activeDocument, st = d.stories[0], a = st.textFrames[0], b = st.textFrames[1];";
+    let read = "vc.log([a.selected, b.selected, d.activeLayer.name]);";
+    for (select, edit, frames) in [
+        // The first word of the second frame comes after the text of the first one.
+        ("st.words[a.words.length].select();", "app.cut();", [true, false]),
+        // The second paste flows into the second frame.
+        ("a.textRange.select(); app.copy(); app.paste();", "app.paste();", [false, true]),
+    ] {
+        let (mut s, ..) = threaded();
+        run(&mut s, "var d = app.activeDocument; d.layers[0].name = 'Old'; d.layers.add().name = 'New';").unwrap();
+        let new = s.active().unwrap().active_layer.unwrap();
+        let highlight = format!("vc.run('layer.highlight', {{ids: [{}], mode: 'set'}});", new.0);
+        let out = log(&mut s, &format!("{story} {select} {read} {highlight} {edit} {read}"));
+        assert_eq!(out, [json!([!frames[0], !frames[1], "Old"]), json!([frames[0], frames[1], "New"])], "{edit}");
+        assert_eq!(s.active().unwrap().highlighted_rows(), vec![new], "{edit}");
+    }
+}
+
 /// A story is replaced as a whole, so one text frame that may not change refuses the edit. Its
 /// text can be copied.
 #[test]

@@ -1022,7 +1022,8 @@ fn a_move_in_a_story_passes_a_locked_frame_its_text_flows_into() {
     assert!(s.active().unwrap().doc.node(ids[1]).unwrap().locked);
     thread_as_they_are(&mut s, &ids);
     run(&mut s, &format!("{HELPERS} var w = f.story.words; w[1].move(w[0], ElementPlacement.PLACEBEFORE);")).unwrap();
-    assert_eq!(plain(&s, ids[0]) + &plain(&s, ids[1]), "twoone ");
+    // Both spaces stay: the one after "one" and the one after the word that moved.
+    assert_eq!(plain(&s, ids[0]) + &plain(&s, ids[1]), "twoone  ");
 }
 
 /// A copy put after the paragraph break that ends a frame goes into the next frame, as added text
@@ -1038,6 +1039,102 @@ fn a_copy_after_a_break_between_frames_goes_into_the_second_one() {
     let out = log(&mut s, &format!("{HELPERS} var st = f.story; st.textFrames[1].locked = true; vc.log(thrown(function () {{ {copy}; }}));"));
     assert!(out[0].as_str().is_some_and(|m| m.contains("Cannot edit TextFrame")), "{out:?}");
     assert_eq!((plain(&s, a), plain(&s, b)), ("one\n".into(), "two".into()));
+}
+
+/// A copy or a moved word put after a break that ends the story goes past a locked frame with no
+/// room for it into the empty one that follows. A locked frame that shows some of it, in its own
+/// type size, does not take it, and neither does a second locked frame.
+#[test]
+fn a_copy_after_a_break_that_ends_the_story_goes_past_a_full_locked_frame() {
+    let end = "st.insertionPoints[st.length]";
+    // Adds the text frame "six", locks the frames `locked` of the story and runs `put`, with the
+    // first frame `height` high and the word "six" at `size`. → the message `put` throws or the
+    // contents of the range it gives, and the text of the three frames.
+    let put = |height: f64, size: f64, locked: &str, put: &str| {
+        let mut s = new_doc();
+        let ids = [("one\n", 10.0, height), ("", 150.0, 200.0)].map(|(text, x, height)| area(&mut s, x, 28.0, height, text));
+        s.execute("select.set", &json!({"ids": ids.map(|id| id.0)})).unwrap();
+        s.execute("text.thread.create", &json!({})).unwrap();
+        let other = area(&mut s, 300.0, 28.0, 200.0, "six");
+        s.execute("text.setRangeStyle", &json!({"id": other.0, "size": size})).unwrap();
+        let out = log(
+            &mut s,
+            &format!(
+                "{HELPERS} var six = f.words[0], st = app.activeDocument.textFrames[1].story, r = null;\
+                 {locked}.forEach(function (i) {{ st.textFrames[i].locked = true; }});\
+                 var e = thrown(function () {{ r = {put}; }}); vc.log(r ? r.contents : e);"
+            ),
+        );
+        (out[0].as_str().unwrap_or_default().to_string(), [ids[0], ids[1], other].map(|id| plain(&s, id)))
+    };
+    let texts = |a: &str, b: &str, c: &str| [a.to_string(), b.to_string(), c.to_string()];
+    let duplicate = format!("six.duplicate({end})");
+    assert_eq!(put(22.0, 12.0, "[0]", &duplicate), ("six".into(), texts("one\n", "six", "six")));
+    assert_eq!(put(22.0, 12.0, "[0]", &format!("six.move({end})")), ("six".into(), texts("one\n", "six", "")));
+    // The story's own word, from the locked frame.
+    assert_eq!(put(22.0, 12.0, "[0]", &format!("st.words[0].duplicate({end})")), ("one".into(), texts("one\n", "one", "six")));
+    for (height, size, locked) in [(200.0, 12.0, "[0]"), (22.0, 4.0, "[0]"), (22.0, 12.0, "[0, 1]")] {
+        let (message, after) = put(height, size, locked, &duplicate);
+        assert!(message.contains("Cannot edit TextFrame"), "{height} {size} {locked}: {message}");
+        assert_eq!(after, texts("one\n", "", "six"), "{height} {size} {locked}");
+    }
+}
+
+/// Whether the locked frame has room is measured as the story flows: with the word at the size the
+/// frame that takes it stores, and with the characters under one ruby text kept in one frame.
+#[test]
+fn a_copy_goes_past_a_locked_frame_when_the_story_would_not_flow_back_into_it() {
+    // Copies `word` at `size` past the locked frame, `height` high, into the frame drawn at `scale`.
+    let put = |height: f64, scale: f64, word: &str, size: f64, ruby: bool| {
+        let mut s = new_doc();
+        let ids = [("one\n", 10.0, height), ("", 150.0, 200.0)].map(|(text, x, height)| area(&mut s, x, 28.0, height, text));
+        s.execute("select.set", &json!({"ids": ids.map(|id| id.0)})).unwrap();
+        s.execute("text.thread.create", &json!({})).unwrap();
+        change_type(&mut s, ids[1], |t| t.xf = craft_geom::Affine::scale(scale) * t.xf);
+        let other = area(&mut s, 300.0, 28.0, 200.0, word);
+        s.execute("text.setRangeStyle", &json!({"id": other.0, "size": size})).unwrap();
+        if ruby {
+            change_type(&mut s, other, |t| t.ruby = vec![RubySpan::new(0, word.len(), "r")]);
+        }
+        let copy = "f.words[0].duplicate(st.insertionPoints[st.length])";
+        let source = format!(
+            "{HELPERS} var st = app.activeDocument.textFrames[1].story; st.textFrames[0].locked = true;\
+             vc.log(thrown(function () {{ {copy}; }}));"
+        );
+        let refused = log(&mut s, &source)[0].as_str().is_some_and(|e| e.contains("Cannot edit TextFrame"));
+        (refused, plain(&s, ids[0]), plain(&s, ids[1]))
+    };
+    let refused = || (true, "one\n".to_string(), String::new());
+    let taken = |word: &str| (false, "one\n".to_string(), word.to_string());
+    // At three times its size, the second frame stores 12 pt type as 4 pt type, which fits in the
+    // first one. At a third of its size, it stores 4 pt type as 12 pt type, which does not.
+    assert_eq!(put(22.0, 3.0, "six", 12.0, false), refused());
+    assert_eq!(put(22.0, 1.0 / 3.0, "six", 4.0, false), taken("six"));
+    // The first of the word's two lines fits in the first frame, unless ruby is over both.
+    assert_eq!(put(42.0, 1.0, "mmmm", 12.0, false), refused());
+    assert_eq!(put(42.0, 1.0, "mmmm", 12.0, true), taken("mmmm"));
+}
+
+/// Ruby stays over its characters when the case of the text before or under it changes its length
+/// in bytes, so a copy of them takes it along.
+#[test]
+fn change_case_to_moves_the_ruby_with_its_characters() {
+    // `ſ` takes two bytes and its capital one; `ŉ` takes two and its capital three.
+    for (text, upper, spans, want) in
+        [("ſx ſy", "SX SY", [(2, 3), (4, 7)], [(1, 2), (3, 5)]), ("ŉx ŉy", "ʼNX ʼNY", [(2, 3), (4, 7)], [(3, 4), (5, 9)])]
+    {
+        let (mut s, id) = doc_with(text);
+        let [(a, b), (c, d)] = spans;
+        change_type(&mut s, id, |t| t.ruby = vec![RubySpan::new(a, b, "one"), RubySpan::new(c, d, "two")]);
+        let ruby = |s: &Session| type_object(s, id).ruby.into_iter().map(|r| (r.start, r.end, r.text)).collect::<Vec<_>>();
+        run(&mut s, &format!("{HELPERS} f.textRange.changeCaseTo(CaseChangeType.UPPERCASE);")).unwrap();
+        let [(a, b), (c, d)] = want;
+        assert_eq!((plain(&s, id).as_str(), ruby(&s)), (upper, vec![(a, b, "one".into()), (c, d, "two".into())]));
+        // The copy of the last word at the end of the text has its ruby.
+        run(&mut s, &format!("{HELPERS} f.words[1].duplicate();")).unwrap();
+        let end = upper.len();
+        assert_eq!(ruby(&s)[2..], [(end, end + d - c, "two".to_string())], "{text}");
+    }
 }
 
 /// The words of every frame of the story go in one undo step, and the story's ranges keep their
