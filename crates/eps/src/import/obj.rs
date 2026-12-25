@@ -699,7 +699,7 @@ macro_rules! ops {
                     Pop | Exch | Dup | Copy | Index | Roll | Clear | Count | Mark | MarkBracket | CloseArray | DictBegin | DictEnd
                         | ClearToMark | CountToMark | Add | Sub | Mul | Div | Idiv | Mod | Neg | Abs | Sqrt | Sin | Cos | Atan | Exp | Ln
                         | Log | Round | Floor | Ceiling | Truncate | Cvi | Cvr | Rand | Srand | Rrand | Eq | Ne | Gt | Ge | Lt | Le | And
-                        | Or | Xor | Not | Bitshift | True | False | Null | Exec | If | IfElse | For | Repeat | Loop | Exit | Forall
+                        | Or | Xor | Not | Bitshift | Exec | If | IfElse | For | Repeat | Loop | Exit | Forall
                         | Stopped | Stop | Type | Cvx | Cvlit | Xcheck | Cvn | Cvs | Cvrs | Rcheck | Wcheck | NewArray | PackedArray
                         | Length | Get | Put | GetInterval | PutInterval | Aload | Astore | NewString | Search | AnchorSearch | NewDict
                         | MaxLength | Begin | End | Def | Load | Store | Known | Where | Undef | CurrentDict | CountDictStack
@@ -721,7 +721,7 @@ ops! {
     Ceiling = "ceiling", Truncate = "truncate", Cvi = "cvi", Cvr = "cvr", Rand = "rand", Srand = "srand", Rrand = "rrand",
     // Relations and logic.
     Eq = "eq", Ne = "ne", Gt = "gt", Ge = "ge", Lt = "lt", Le = "le", And = "and", Or = "or", Xor = "xor", Not = "not",
-    Bitshift = "bitshift", True = "true", False = "false", Null = "null",
+    Bitshift = "bitshift",
     // Control.
     Exec = "exec", If = "if", IfElse = "ifelse", For = "for", Repeat = "repeat", Loop = "loop", Exit = "exit",
     Forall = "forall", Stopped = "stopped", Stop = "stop", Quit = "quit", CountExecStack = "countexecstack",
@@ -739,7 +739,7 @@ ops! {
     ErrorDict = "errordict", DollarError = "$error", InternalDict = "internaldict", Bind = "bind",
     // Virtual memory and the environment.
     Save = "save", Restore = "restore", SetGlobal = "setglobal", CurrentGlobal = "currentglobal", VmStatus = "vmstatus",
-    Version = "version", Product = "product", RealTime = "realtime", UserTime = "usertime",
+    RealTime = "realtime", UserTime = "usertime",
     Print = "print", EqPrint = "=", EqEqPrint = "==", Pstack = "pstack", Stack = "stack", Flush = "flush",
     // Graphics state.
     Gsave = "gsave", Grestore = "grestore", GrestoreAll = "grestoreall", InitGraphics = "initgraphics",
@@ -800,7 +800,7 @@ ops! {
     SetShared = "setshared", ClearDictStack = "cleardictstack", ExecStack = "execstack", SetCacheParams = "setcacheparams",
     CurrentCacheParams = "currentcacheparams", CacheStatus = "cachestatus", UCacheStatus = "ucachestatus",
     SetVmThreshold = "setvmthreshold", VmReclaim = "vmreclaim", StartJob = "startjob", CurrentObjectFormat = "currentobjectformat",
-    Revision = "revision", SerialNumber = "serialnumber", Read = "read", FilePosition = "fileposition",
+    Read = "read", FilePosition = "fileposition",
     SetFilePosition = "setfileposition", DeleteFile = "deletefile", RenameFile = "renamefile", Run = "run",
     // CID-keyed fonts: `composefont`, and the operators of the CIDInit procedure set (CMaps and
     // `StartData`, which FontSetInit has too), which aren't in systemdict (see `Op::PROCSET`).

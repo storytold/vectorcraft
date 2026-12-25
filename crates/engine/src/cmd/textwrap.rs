@@ -398,6 +398,33 @@ mod tests {
         assert!(up_to(&s, 300.0) >= 2, "{:?}", lines(&s, t));
     }
 
+    /// Text Wrap on the clipping path itself goes around where its members overlap for as long as it
+    /// is the clipping path. After Release Clipping Mask it goes around the members again.
+    #[test]
+    fn text_wraps_a_clipping_path_with_its_own_options_by_the_overlap() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let t = area_type(&mut s);
+        let mut rectangle = |x: i32, width: i32| {
+            s.execute("shape.rectangle", &json!({"x": x, "y": 50, "width": width, "height": 100})).unwrap()["id"].as_u64().unwrap()
+        };
+        // The members cover x 100 to 400 and share x 200 to 250.
+        let (art, left, right) = (rectangle(0, 400), rectangle(100, 150), rectangle(200, 200));
+        s.execute("select.set", &json!({"ids": [left, right]})).unwrap();
+        let mask = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.textWrap.make", &json!({"ids": [mask]})).unwrap();
+        // The lines that start at the left edge of the frame and end 6 pt before `x`.
+        let up_to = |s: &Session, x: f64| lines(s, t).iter().filter(|l| l.0 < 1.0 && (l.1 - (x - 6.0)).abs() < 0.01).count();
+        assert!(up_to(&s, 100.0) >= 2, "{:?}", lines(&s, t));
+        s.execute("select.set", &json!({"ids": [art, mask]})).unwrap();
+        s.execute("object.clippingMask.make", &json!({})).unwrap();
+        assert_eq!(up_to(&s, 100.0), 0, "{:?}", lines(&s, t));
+        assert!(up_to(&s, 200.0) >= 2, "{:?}", lines(&s, t));
+        s.execute("object.clippingMask.release", &json!({})).unwrap();
+        assert_eq!(up_to(&s, 200.0), 0, "{:?}", lines(&s, t));
+        assert!(up_to(&s, 100.0) >= 2, "{:?}", lines(&s, t));
+    }
+
     fn empty_clip_group(s: &mut Session) -> u64 {
         let mut rectangle = |x: i32, width: i32| {
             s.execute("shape.rectangle", &json!({"x": x, "y": 50, "width": width, "height": 100})).unwrap()["id"].as_u64().unwrap()

@@ -145,10 +145,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Select what the drawing and type tools make: shapes, arcs, spirals, flares, Pencil, Paintbrush and Blob Brush strokes, Smart Connector lines, Pen and Curvature paths once you finish them, and type once you stop typing, including from a size dialog. Turn this off to keep the previous selection instead.",
     ),
     (
-        "scissorsCutWidthProfile",
-        "With the Scissors tool, holding Shift+Alt splits an open path's variable-width profile between the two pieces or rotates a closed path's profile so widths stay in place. Turn this off to keep Shift+Alt adding an anchor point like Alt.",
-    ),
-    (
         "selectWidthEditedPaths",
         "Select an unselected path when the Width tool or its Width Point Edit dialog changes its variable-width stroke. Turn this off to keep the previous selection instead.",
     ),

@@ -619,17 +619,26 @@ fn kept_cid_pdf(content: &str, encoding: &str, mappings_count: usize, mappings: 
     custom_pdf(content, font.as_bytes(), "", &extra)
 }
 
-/// The union of the bounds of the paths `report` imported.
+/// The union of the bounds of the paths `report` imported that draw.
 fn path_ink(report: &ImportReport) -> Option<kurbo::Rect> {
     let mut ink: Option<kurbo::Rect> = None;
     report.document.walk(|node| {
         if matches!(node.kind, NodeKind::Path { .. })
+            && (node.appearance.has_drawn_fill() || node.appearance.has_drawn_stroke())
             && let Some(b) = node.geometric_bounds()
         {
             ink = Some(ink.map_or(b, |i| i.union(b)));
         }
     });
     ink
+}
+
+/// `report` imported no outline, also none without paint.
+fn assert_no_outline(report: &ImportReport) {
+    report.document.walk(|node| {
+        let outline = node.path_data().and_then(|p| p.bounds());
+        assert_eq!(outline, None, "an outline came in: {:?}", node.kind);
+    });
 }
 
 /// `bytes` imported as type and as outlines: the type came in as the outlines of every glyph, where
@@ -699,7 +708,7 @@ fn a_blank_glyph_under_actual_text_naming_a_letter_draws_nothing_in_a_kept_font(
     let report = import_with_report(&kept_pdf("(a) Tj 0 -40 Td /Span << /ActualText (a) >> BDC ( ) Tj EMC"), &ImportOptions::default()).unwrap();
     assert_eq!(plain(&report), "a", "only the first line is type");
     assert!(report.warnings.iter().any(|w| w == crate::CONFLICTING_GLYPHS_NOTE), "{:?}", report.warnings);
-    assert_eq!(path_ink(&report), None, "the blank glyph has no outline");
+    assert_no_outline(&report);
 }
 
 #[test]
@@ -708,7 +717,7 @@ fn unpainted_replacement_glyphs_do_not_supply_ink() {
     let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
     assert!(texts(&report).is_empty(), "the visible artwork is blank");
     assert!(report.warnings.iter().any(|w| w == crate::CONFLICTING_GLYPHS_NOTE), "{:?}", report.warnings);
-    assert_eq!(path_ink(&report), None);
+    assert_no_outline(&report);
 }
 
 #[test]

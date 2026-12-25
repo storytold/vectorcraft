@@ -3764,9 +3764,10 @@ space or an underscore for the hyphen, or without it.
 
 ### Contour gradients
 
-Enable **Show Contour Gradient Type** in Preferences › General › Gradients, or set
-`showContourGradient` with `prefs.set`, to choose the Contour type. Contour gradients remain
-visible in documents when the preference is off.
+**Show Contour Gradient Type** in Preferences › General › Gradients (`showContourGradient` with
+`prefs.set`, off by default) adds the Contour type to the Gradient and Properties panels. While
+it is off, the panels show the type only for a paint that is a contour gradient. The paint
+commands take contour gradients either way.
 
 `paint.setFill` and `paint.setStroke` accept a paint with `gradient.kind` set to `contour`
 and optional `gradient.contour` settings. `paint.editGradient` can change either setting
@@ -3783,7 +3784,6 @@ selected first. The Gradient panel can show a contour gradient when the selectio
 has no editable gradient with an annotator.
 
 ```json
-{"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"showContourGradient","value":true}}}
 {"name":"run_command","arguments":{"command":"paint.editGradient","params":{"kind":"contour","contour":{"direction":"outward","distance":18}}}}
 ```
 
@@ -11621,8 +11621,8 @@ they answer its file's name without the extension and `count: 0`.
 
 ## Libraries
 
-The Libraries panel's libraries hold graphics, colours, color themes, gradients, patterns and character and paragraph styles that any
-document can use.
+The Libraries panel's libraries hold graphics, text, colors, color themes, gradients, patterns and character and
+paragraph styles that any document can use.
 They are kept on this machine: each is a `.vclibrary` file (JSON) named after the library (`CON-.vclibrary` for a
 library named after a Windows device such as `CON`) in the `Libraries` folder next to the preferences
 (none in the web app and headless sessions, where they last for the session). `library.list` lists them (`id`, `name`,
@@ -11636,7 +11636,9 @@ the panel shows) is meant.
 `graphic` (a copy of the objects with the images, symbols, patterns, swatches, styles and brushes they use, as Copy
 takes them), `fillColor` / `strokeColor` (the first selected object's solid color, else the default one, or `color`;
 named after its swatch, else by its values: hex for RGB, `C=10 M=20 Y=30 K=0` for CMYK, `Gray K=40`, `L=52 a=70 b=-30`),
-`charStyle` / `paraStyle` (the selected text's attributes). The new item goes into `group` (by default into none) and,
+`charStyle` / `paraStyle` (the selected text's attributes). For every kind, `name` is trimmed, an item's name is cut to
+256 characters, and a name another item of its kind has gets a number (`Label 2`): refer to the item by the `name` in
+the reply. The new item goes into `group` (by default into none) and,
 with `before` or `after` (another item of its kind), just before or after that item, as `library.moveItem` places one;
 art and swatches dropped among the panel's items are added this way (a swatch dragged before File › Revert of its
 drawing is not added). An item the library already has is reported as
@@ -11694,6 +11696,34 @@ nor the theme has it. `library.use` refuses a color theme. Except for the one to
 commands, these are VectorCraft's own rules. A version of VectorCraft without color themes opens a
 library that holds some and shows its other items; when it changes and saves that library, the file loses the themes.
 
+A text item keeps the characters of one type object with their formatting, their character and paragraph styles and the
+resources they use ([help page](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/add-and-use-text-and-character-styles-in-libraries.html)).
+`library.add {kind: "text", ids?, name?}` adds the type object that `ids` or the selection names, or, while the Type tool
+edits type and `ids` is left out, its selected characters as point type (at a caret, or with
+all its characters selected: the whole object, in its own shape). Text in the
+panel's + menu runs it, and so does dropping one type object on the panel's items; with Ctrl (Command on a Mac) held at
+the drop, the object is added as a graphic. Several frames of one threaded text add all of its text in the shape of its
+first frame. Anything else, and type without characters, is an error. The object's effects and its own appearance
+(opacity, blend mode, added fills and strokes, the paint of a type path) are not kept, and the reply's `warning` says
+when it had any: add it as a graphic to keep them.
+The item is named `name`; without it, after the object, else after the first line that shows something, up to 32 characters, else `Text`. A part of the object's characters is named after its own first line, also when the object has a name.
+A taken name gets a number, so give `library.use` the `name` in the reply.
+`library.get` lists them as `texts: [{name, thumbnail}]`.
+`library.use {kind: "text", item, place?, center?}` places one. `place: "copy"` (the default) places it on `center` with
+its formatting and styles, as a graphic is placed. `"withoutStyles"` places its text with the default character and
+paragraph attributes, no styles and Dynamic Text off; line breaks, inline symbols, ruby and the shape of the type stay. `"inline"` puts its
+text with its formatting into the type the Type tool edits, over the selected characters or at the caret, or into type
+object `id` over the bytes `start`..`end` (one of them alone is a caret; without them, the end of its text). When `id` is the
+type the Type tool edits and both are left out, the text replaces the selected characters or goes in at the caret: give the
+length of its text in bytes as `start` to append. It returns `{id, caret}`, the type object and the byte in it where the
+caret goes, after the text put in. In threaded text that can be another frame than the one the text was put into; at the
+boundary of two frames it is the one the text was put into. `clear` names other frames whose text goes, as in `text.editRange`. The journal records the
+Type tool's place as `selectedText` (`{id, start, end, clear?}`), which a replay reads and a recorded action leaves out.
+Each is one undo step. Any other `place` is an error. In the panel these are Place Copy, Place Without Styles and Place Inline (enabled while the Type tool
+edits type) in the item's context menu; a double click, or a drop on the canvas, places a copy. The name, the point type
+made of selected characters, the threaded text and the default attributes are VectorCraft's own rules. A version of
+VectorCraft without text items shows a library's other items, and the file loses the text items when that version saves it.
+
 Items can be put in user-named groups, which the panel shows as collapsible sections after the ungrouped items (its
 search field filters every item by name; `library.get` lists them all to filter). `library.createGroup {library?,
 name?, items?: [{kind, item}]}` makes one (a name another group has, ignoring case, gets a number) with those items
@@ -11703,17 +11733,18 @@ deletes one, its items staying in the library ungrouped; and `library.moveItem {
 of its kind), just before or after that item in the order its kind is listed and shown in. `library.moveGroup
 {library?, group, to}` moves a group to place `to` of the list (0: first; past the end: last). Dragging items and
 group headers in the panel runs these. An item is in one group at most; `library.get` lists the groups as `groups:
-[{name, items: [{kind: "color"|"colorTheme"|"gradient"|"pattern"|"charStyle"|"paraStyle"|"graphic", item}]}]` (a graphic by its id), and each kind's
+[{name, items: [{kind: "color"|"colorTheme"|"gradient"|"pattern"|"charStyle"|"paraStyle"|"text"|"graphic", item}]}]` (a graphic by its id), and each kind's
 items in the order the panel shows them.
 
-`library.export {library?, path?}` writes a library (its colours, color themes, gradients, patterns, styles, graphics with their art
+`library.export {library?, path?}` writes a library (its colours, color themes, gradients, patterns, styles, text items, graphics with their art
 and thumbnails, and its groups) as a `.vclibrary` file, the JSON the library folder keeps (without `path`: `{data}`, the file's text).
+A library file has at most 512 MB: a change after which the library's file would be larger is an error and is undone, and so is a new or imported library of that size.
 `library.import {path? | data? | dataBase64?, name?}` adds the library of such a file as a new library and makes it
 the current one; a name another library has gets a number (`Brand (2)`). Imported files are checked: at most 10,000
-items of each kind and 1,000 groups, names clipped and made unique, thumbnails kept only when they are small PNGs,
+items of each kind and 1,000 groups, names cut to 256 characters and made unique (the number a repeated one gets fits within the 256 characters, except for patterns and styles: it follows their whole name, which can then be longer), thumbnails kept only when they are small PNGs,
 gradients with fewer than 2 or more than 1,024 stops dropped and the others' offsets, opacities and midpoints put in
 range, color themes with no color or more than five dropped, and groups naming items that aren't there dropped. Files
-written before groups or color themes load as they are. Using a
+written before groups, color themes or text items load as they are. Using a
 pattern whose data is damaged fails with an error and leaves the document as it was.
 
 ```json
@@ -13547,8 +13578,10 @@ Connect when Object › Path › Join is available. `path.join {ids: [a, b], end
 (Average & Join, Cmd+Alt+Shift+J) moves two ends to their midpoint and joins them there, the joined anchor a corner or a smooth point, in one
 undo step: the two direct-selected anchors when they are open path ends, else the nearest ends of the two open paths in `ids` or the
 selection (both ends of one, closing it); anything else is refused. `path.convertAnchor {id, subpath?, anchor, to, x?, y?}` and
-`path.split {id, subpath?, anchor}` do the same to one anchor (the Anchor Point and Scissors tools). With the Anchor Point
-tool, a `pointer_gesture` that sets `mods.shift` on `down` moves the anchor; one that leaves Shift off on `down` and sets
+`path.split {id, subpath?, anchor}` do the same to one anchor (the Anchor Point and Scissors tools). On Shift+Alt+click the
+Scissors tool sends `path.split` with `cutWidthProfile: true`, which also divides an open path's width profile between the
+pieces or rotates a closed path's, so the widths stay in place. The preference `scissorsCutWidthProfile` is stored but no
+longer read. With the Anchor Point tool, a `pointer_gesture` that sets `mods.shift` on `down` moves the anchor; one that leaves Shift off on `down` and sets
 `mods.shift` on later `drag` events pulls out handles at 45° steps round the anchor (General › Constrain Angle). `path.split`,
 at an anchor or at `segment` and `t`, leaves the first anchor of the piece after the cut selected alone, and a Direct
 Selection press on two anchors on top of each other takes the selected one. The paths that `path.cutAtAnchors` and
@@ -17151,6 +17184,9 @@ first; no spaces), stored back as the object name.
 `typeSizeIncrement`, `baselineShiftIncrement`, `convertToArtboardsOffset`) with `measure: "general"|"type"`; they are kept in points and also take
 a string with a unit. Unit names: `Points`, `Picas`, `Inches`, `Millimeters`, `Centimeters`, `Pixels`, `Feet & Inches`,
 `Meters`, `Yards`, `Feet` (the preferences use `points`, `picas`, … `feetInches`, `meters`, `yards`, `feet`).
+When another control or a gesture replaced a preference's row in the Preferences window, `prefs.list` names it in
+`control`, in English. When a gesture that always works replaced the preference, the app no longer reads it:
+`prefs.set` still stores the value and adds a message to `warnings`, and `prefs.import` stores it without one.
 `renderThreads` is -1 for automatic (one worker thread for each processor thread VectorCraft may use, at most 64 and
 none when it may use only one, or the count `VECTORCRAFT_RENDER_THREADS` gives when it is set), 0 for no worker threads, or 1 to 64 worker threads; the dialog
 shows -1 as Performance › Automatic Render Threads, a box over the field. Preferences reads the automatic count when
@@ -18593,8 +18629,10 @@ table rows and cells deleted with Track Changes, field instructions, shapes, cha
 out. A package with more than 10,000 files, an XML part that unpacks to more than 16 MiB or nests elements more than 256
 deep, and a document with more than 4 MiB of text, 100,000 paragraphs or runs (those of its text boxes and blank ones
 that are left out included) or 10,000 text boxes are refused, except that a document whose numbering part is too large,
-nested too deep or damaged is placed without its lists, with a warning. List definitions past 16 MiB of them are
-ignored, and a marker is cut to 256 bytes. `file.place` answers `format: "docx"`.
+nested too deep or damaged is placed without its lists, with a warning. A document that names a numbering, styles or
+theme part its package doesn't have is placed without its lists, its styles or its theme's fonts, with a warning for
+each. List definitions past 16 MiB of them are ignored, and a marker is cut to 256 bytes. `file.place` answers
+`format: "docx"`.
 
 The text of a Word document's text boxes, those in groups and drawing canvases included, is placed after the main text
 with its formatting, in the order of their anchors: each text box starts a new paragraph, a text box inside another
@@ -18609,16 +18647,27 @@ named `Picture`, `Picture 2` and so on. The symbol holds the image, embedded, at
 crop, turn and flip; its outline, effects and recoloring are not read. Each picture in a group or a drawing canvas is an
 inline graphic of its own, with the size, turn and flip its groups give it; where it is in its group is not read. The
 picture stands on the baseline, its line's leading makes room for it, and a picture larger than the frame, or the
-largest leading (5,000 pt), has room for is scaled down without a warning. Of a drawing with several frames, only the
-last one's pictures and text boxes are placed. A picture shown several times is one symbol, and pictures of one file
-share its image. PNG, JPEG, GIF, WebP, BMP, TIFF and the other raster images File › Place reads whose header gives their
-size are placed, and so are EMF, WMF and PICT pictures, as vector art. These pictures are left out, each kind with a
-warning: one linked to a file outside the document, which is never read; one in another format; and one that is missing
-or damaged. So are pictures past the limits: 1,000 pictures, 64 MB in a picture's file, and for all of them together
+largest leading (5,000 pt), has room for is scaled down without a warning. A picture that fits a line of its own but not
+the rest of the line it is on, such as the line of a list marker, goes to the next line. Of a drawing with several
+frames, only the last one's pictures and text boxes are placed. A picture shown several times is one symbol, and
+pictures of one file share its image. PNG, JPEG, GIF, WebP, BMP, TIFF and the other raster images File › Place reads
+whose header gives their size are placed, and so are EMF, WMF and PICT pictures, as vector art. These pictures are
+left out, each kind with a warning: one linked to a file outside the document, which is never read; one in another
+format; and one that is missing or damaged. So are pictures past the limits: 1,000 pictures, 64 MB in a picture's file, and for all of them together
 (the files, their decoded pixels and the objects of vector art) 2 GB on the desktop and 512 MB on the web. Hidden and
 deleted pictures, and ones whose crop leaves less than a thousandth of the image's width or height, are left out without
 a warning. A photo's camera orientation is not applied: the size, crop and turn in the document are those of its pixels
 as they are stored.
+
+A compressed metafile (`.emz`, `.wmz`) in a Word document places as the EMF or WMF file in it. What it unpacks to counts
+towards the total and can be 64 MB at most. The decoded pixels of a damaged picture, and what a compressed file that is
+left out unpacked to, are given back for the pictures after it, until that comes to as much as the total; the size of
+the files themselves still counts. Once a compressed file unpacks past what is left of the total, no compressed file
+after it is read. Compressed data that holds
+anything else, a second compressed layer included, is left out as another format, and data that holds two files is left
+out as damaged. An embedded or linked object (`w:object`) places as its preview: the pictures and text boxes of all its
+VML shapes, or of its drawing when no shape has one that can be read and none is hidden. The object itself is never read,
+and one without a preview is left out.
 
 A Word 97-2003 document (a compound file named `.doc`, or one that holds a `WordDocument` stream; an RTF file named
 `.doc` is placed as RTF) is placed the same way and keeps the same formatting, taken from the style sheet's default
@@ -18626,20 +18675,28 @@ font, the paragraph style and the character style (and the styles each is based 
 numbers and bullets are left out. Its main
 text is read, then the text of its text boxes, each from a new paragraph after the main text, in the order of their
 anchors (text boxes in a group have none of their own and come last); table cells are separated by tabs and each row is
-a paragraph, and a field places as its result. Hidden and deleted text, field instructions, pictures and embedded
-objects, headers, footers, notes and comments are left out, and so are a text box anchored in text that is left out and
+a paragraph, and a field places as its result. Hidden and deleted text, field instructions, floating pictures and
+shapes, shapes drawn in the text, headers, footers, notes and comments are left out, and so are a text box anchored in text that is left out and
 text boxes that can't be read. A text box whose anchor can't be read is placed after the text boxes with an anchor, among
 the ones in a group in the order the document lists them all, even when it is anchored in hidden or deleted text, and a
 warning says that such text boxes were placed. That holds for every text box when the list of anchors has a wrong size,
 or is missing or empty though the main text has anchors, and otherwise for the text boxes whose own entry gives a position
-that holds no anchor; anchors in placed text that no text box takes count as pictures. A text box with only blank text places
-nothing, and no warning says that it was placed. `warnings` names the kinds of content left out or changed (pictures and
-objects, fields, tracked changes, tables, text boxes, and the other stories the document has), each warning once; when
-some text boxes were placed and others were left out, there is a warning for each, and a field with no result is left
-out with its own warning. A document last saved with fast save
-places as it was last saved, with the formatting its piece table gives the changed text. Documents saved by Word 6.0 or
-Word 95 and encrypted or password-protected documents
-are refused, and so are a stream larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
+that holds no anchor; anchors in placed text that no text box takes count as floating pictures. A text box with only blank text places
+nothing, and no warning says that it was placed. `warnings` names the kinds of content left out or changed (floating
+pictures and drawn shapes, fields, tracked changes, tables, text boxes, and the other stories the document has), each
+warning once; when some text boxes were placed and others were left out, there is a warning for each, and a field with
+no result is left out with its own warning. An inline picture, and the picture
+an embedded object shows, is an inline graphic as in a `.docx` document, with the same rules, limits and warnings; the
+stream that holds the document's pictures counts towards their 2 GB or 512 MB too. One rule differs: a metafile that the
+document itself holds compressed says what it unpacks to, and takes the larger of that and its compressed size from the
+total before it is unpacked. One that doesn't fit is left out without being unpacked, and a smaller compressed metafile
+after it can still be placed. An `.emz` or `.wmz` file in a picture follows the rule of a `.docx` document. A picture both linked and embedded
+is placed from its embedded copy. A hidden picture, or one in hidden or deleted text or in a field's instructions, is
+left out without a warning of its own. A picture whose shape has more than 256 records is left out as damaged, whatever
+its size. So is one whose file is past the first 256 after the shape, except that one that is linked as well is left out
+as linked, and one whose crop leaves less than a thousandth of the image has no warning. A document last saved with fast save places as it was
+last saved, with the formatting its piece table gives the changed text. Documents saved by Word 6.0 or Word 95 and encrypted or password-protected documents
+are refused, and so are a stream of text or formatting larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
 16,384 pages of properties, 100,000 runs of character or of paragraph properties, 16 MiB of properties in its styles,
 property runs and piece table (a piece's paragraph properties count once for each paragraph they change, and properties
 that depend on the text's own formatting once for each run), or 100,000 paragraphs (hidden and deleted ones and those in field instructions counted) or runs of
@@ -19335,7 +19392,12 @@ Colorized grayscale and 1-bit images use their process or spot ink; the flattene
 
 PostScript has no transparency: it is flattened first with `flattenerPreset` (`high`, `medium` (default), `low` or a
 saved preset, see `flattener.presets.list`) and `flattener: {…}` options over it (the preset fields of
-`object.flattenTransparency`). A warning reports the flattening. Export trimming follows the General preference. EPS flattens over white and does not use `preserveAlpha`.
+`object.flattenTransparency`). An image with partly transparent pixels, and at Level 2 one with fully clear pixels, is
+flattened with the art under it, but a grayscale image colorized with a solid color keeps its ink, as above. With
+nothing under it, an image keeps its own pixels over white, unless it has effects, opacity, a blending mode or an
+opacity mask. A pattern fill whose tile holds such an image is expanded into its tiles first, within the limits of
+`object.expand`. A fill that Expand keeps, such as a scaled one whose tile also holds a symbol instance, stays a pattern
+fill when nothing else in the document needs flattening. A warning reports the flattening. Export trimming follows the General preference. EPS flattens over white and does not use `preserveAlpha`.
 Kept linear and radial gradients are smooth shadings at PostScript Level 3 and bands with `compatibleGradients` or
 Level 2. Colors are checked at sample points along each span, and stops are added until the sampled colors are within
 1/255 of the art's, color weighted by alpha. Gradient regions stay in the image when visible art in the region contributes
@@ -20467,15 +20529,17 @@ end cap the paint of its rim. Transparent stops and a pattern's gaps are clear i
 VectorCraft's own rule. A gradient fitted to type fits its layout, and art inside a clipping path keeps the part of the
 gradient that the clipping path shows. A contour gradient, a gradient along or across a stroke, a freeform gradient on
 type or on art inside a clipping path, a gradient on art that a Transform, Free Distort or Warp effect changes before the
-3D effect, a pattern on art that a Transform effect with Transform Patterns changes before it, and the paint of a Revolve's
-side that carries graphics are exported in one color, the average of the gradient's stops, or gray for a pattern. So is
-a pattern that the document does not have. A solid with a library surface has no texture of its gradient or pattern
-either: the surface's own base color replaces the paint, and a surface without one takes the paint's one color.
+3D effect, a pattern on art that a Transform effect with Transform Patterns changes before it, and the paint of a Revolve's or
+an Extrude & Bevel's side that shows graphics are exported in one color, the average of the gradient's stops, or gray
+for a pattern. So is a pattern that the document does not have. A solid with a library surface has no texture of its
+gradient or pattern either: the surface's own base color replaces the paint, and a surface without one takes the paint's
+one color.
 Graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (`threeD.mapGraphic`) are exported as a PNG
 texture of that face: the face's paint with its graphics drawn over it, flat and unlit, on a mesh of the face's own
 triangles with texture coordinates and a material that shows the texture. A face that is not opaque keeps its opacity
 in the texture's alpha: as on the canvas, the graphics take the opacity of the face's fill or stroke, and the object's
-opacity applies to the face and its graphics together. glTF embeds the PNG as a data URI
+opacity applies to the face and its graphics together. On a side, described below, the opacity of the fill or stroke
+applies to the side and its graphics together too. glTF embeds the PNG as a data URI
 (`TEXCOORD_0`, `baseColorTexture`), USDZ stores it after the layer, USDA reads it through `primvars:st`, a
 `UsdPrimvarReader_float2` and a `UsdUVTexture` connected to the surface's `diffuseColor`, and OBJ gives `vt` coordinates
 and an MTL `map_Kd`; OBJ and USDA write the PNG beside them as `<name>-texture-1.png`, `-texture-2.png` and so on
@@ -20484,14 +20548,22 @@ whose face is not opaque also gets `<name>-texture-1-opacity.png`, the alpha as 
 Faces of one asset with the same paint, opacity, graphics and bounds share one texture. Different assets share none: each
 asset's textures count toward the limits below. `textureSize` (128 to
 4096, default 1024, VectorCraft's own values) is the number of pixels along the longer side of each texture. The
-textures of one export hold at most 67,108,864 pixels and 128 MiB of encoded PNG files. A texture's opacity picture
+textures of the gradients, patterns and graphics of one export hold at most 67,108,864 pixels and 128 MiB of encoded PNG
+files. The maps of library surfaces do not count toward these limits: each asset with a library surface has limits of
+its own, given below. A texture's opacity picture
 counts toward the bytes but not the pixels. Graphics past either limit are refused. Gradients and patterns without
 graphics take at most half of each limit; past that, or when the graphics or library materials would otherwise be refused, they are exported in one color and `warnings`
 says so. Graphics on Revolve's side are a texture
 of the side unrolled as the canvas lays it out (around the axis, the angle times the distance from the axis; along the
 profile, its length), on a mesh of the side's triangles; its end caps and cut sides stay plain, and a full turn's
 texture is cut at the back, where the canvas cuts the graphics. In a group, the graphics go on the side of the member
-with the longest profile. The layouts follow glTF 2.0, UsdPreviewSurface (<https://openusd.org/release/spec_usdpreviewsurface.html>)
+with the longest profile. Graphics on Extrude & Bevel's side are a texture of its walls and bevels unrolled as the
+canvas lays them out ([three-d.md](three-d.md#graphics)), on a mesh of those walls' and bevels' triangles, whose material
+in glTF, USDA and USDZ shows the texture from both sides, so on a hollow object the graphics also show on the inside. OBJ
+has no such setting: there they show on the inside only in an app that draws both sides of a face. As on the canvas, they
+go once, around the longest contour that is not a hole of the solid with the longest outline; the walls of its holes and other contours,
+its caps and the other solids stay plain, or carry the graphics of their own caps. The texture of a side is as long as
+its outline, so a small graphic on a large object needs a larger `textureSize` there than on a cap. The layouts follow glTF 2.0, UsdPreviewSurface (<https://openusd.org/release/spec_usdpreviewsurface.html>)
 and OBJ/MTL (<https://www.loc.gov/preservation/digital/formats/fdd/fdd000508.shtml>).
 Library surfaces keep their supported PBR maps and UV transforms in all four formats, the pictures embedded, stored or
 beside the file as above ([three-d.md](three-d.md#material-library) lists what each format holds). glTF export is refused
@@ -20500,7 +20572,8 @@ library surface every picture has a number of its own, `<name>-texture-2.png` an
 height maps are present, the export keeps the normal map and omits the height map. Retain an original texture package to
 keep both maps. OBJ, USDA and USDZ hold only the base color and opacity maps of an unlit material, and no emissive map
 when the emissive color is black. OBJ has no place for an ambient occlusion map or for the edge pixels a clamped texture extends past its
-picture, and leaves them out. The reply's `warnings` names certain changes and omissions, such as maps scaled down to
+picture, and leaves them out. Graphics mapped onto an object with a library surface are left out too: the surface
+shows its own maps. The reply's `warnings` names certain changes and omissions, such as maps scaled down to
 4096 pixels along a side, and is not a full list. No warning is added for maps left out because they have no effect on
 the surface, for a factor drawn into a picture (a color in OBJ, or a normal map's strength in OBJ, USDA and USDZ),
 for a mirror image that OBJ draws beside a picture, or for a gradient or pattern exported in one color because of its
@@ -20899,17 +20972,26 @@ fills and outlines keep their colors, widths, caps, joins and dashes (an outline
 an outline behind the fill becomes a stroke below the fill, and an object without a fill or outline of its own
 takes its style's. A library color that the drawing stores with its
 name and values (version 13 and later, in a fill or an outline) becomes a spot swatch with its tint, and one stored
-only by its number opens as a black spot color. An object whose winding flag is set is filled with the nonzero rule, and
-any other with even-odd. Hidden and locked layers, groups and objects open hidden and locked; when layers of one name
+only by its number opens as a black spot color. A two-color pattern, bitmap or texture fill (version 6 and later) opens
+as a pattern swatch whose first tile starts at the bottom left corner of the object's box. A small two-color picture
+(up to 16,384 pixels and 4,096 rectangles) becomes a tile of paths in the file's two colors, and any other picture a
+tile of an embedded image, where a two-color picture's CMYK and spot colors become RGB with a warning; objects filled
+with the same picture and colors at similar tile sizes and proportions share the swatch, each at its own tile size.
+These limits are VectorCraft's own: a drawing makes at most 4,096 pattern swatches, a tile is at least
+0.01 pt on a side, one fill lays at most 10,000,000 tiles, and fills and placed bitmaps store at most
+1,073,741,824 pixels of 1-bit pictures again in other colors. A fill or bitmap past a limit is left out.
+An object whose winding flag is set is filled with the nonzero rule, and any other with even-odd.
+Hidden and locked layers, groups and objects open hidden and locked; when layers of one name
 merge and only some of them are hidden or locked, their art is hidden or locked object by object. Hidden guidelines go
 on a hidden layer named Hidden guides, and the other guides go on the top shown layer. A uniform
 transparency (version 7 and later) becomes the object's opacity, and its merge mode the object's blend mode.
 VectorCraft reads the stored value as the transparency in percent, 0 opaque and 100 clear, and a set winding flag as
 the nonzero rule; both are VectorCraft's own readings. Text, bitmaps, blends, contours, brush strokes, other objects the
-reader doesn't read yet, fountain, pattern, texture and PostScript fills, and outline arrowheads are left out, and
-lenses, other transparency and merge modes without a VectorCraft blend mode are not applied. The `warnings` of
-`document.open` name each of these kinds the drawing had, and say when damaged parts or parts past the import limits
-were left out. Drawings of versions after 27 are refused with a message, and so are packages that are
+reader doesn't read yet, fountain, vector pattern and PostScript fills, pattern, bitmap and texture fills of text or
+without a picture the reader reads, and outline arrowheads are left out. Tiles that the drawing shifts, mirrors or
+changes with their object open as plain tiles, and lenses, other transparency and merge modes without a VectorCraft
+blend mode are not applied. The `warnings` of `document.open` name each of these kinds the drawing had, and say when
+damaged parts or parts past the import limits were left out. Drawings of versions after 27 are refused with a message, and so are packages that are
 encrypted, ZIP64 archives or split across files. VectorCraft doesn't write `.cdr` files. After a drawing opens with
 warnings, an export or Save As to its own path needs `acknowledgeLoss: true`.
 
@@ -21326,12 +21408,13 @@ A clip group is wrapped by the union of the objects in its clipping path that cl
 members there keep no text away. When a clip group clips to where the members of its clipping path overlap, as Make
 Clipping Mask does with a group on top, it is wrapped by that overlap: paths and compound paths count by their shapes,
 images and placed documents by their frames, and type and other objects by their bounds. Members that share no area keep
-no text away. The members count by the box that their boxes share when they are too complex to intersect: when they have
-more than 4,096 anchors together, when the overlap itself would have more, or when the overlaps of the clip groups above
-them in the layer already take up the layer's work limit. Each overlap takes 64 units plus the anchors of its members
-plus a 64th of the square of that number, and a layer has 300,000 units. These limits are VectorCraft's own. That box
-can be larger than the overlap, so it can leave less room for text around it and more room for text inside it with
-Invert Wrap.
+no text away. The same holds when the text wrap is on that group itself, for as long as it is the clipping path of a
+clip group or a clipped layer; released, it is wrapped by the union of its members again. The members count by the box
+that their boxes share when they are too complex to intersect: when they have more than 4,096 anchors together, when the
+overlap itself would have more, or when the overlaps of the wrap objects above them in the layer already take up the
+layer's work limit. Each overlap takes 64 units plus the anchors of its members plus a 64th of the square of that
+number, and a layer has 300,000 units. These limits are VectorCraft's own. That box can be larger than the overlap,
+so it can leave less room for text around it and more room for text inside it with Invert Wrap.
 For other unusually complex groups, the layout can leave less room for text to stay within its geometry work limit.
 
 ### Vertical alignment

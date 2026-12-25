@@ -1209,11 +1209,8 @@ impl<'a> Reader<'a> {
             self.warn(LINKED_PREVIEWS);
         }
         let id = NodeId(self.doc.peek_next_id());
-        if let Some(shift) = elsewhere
-            && self.placed_elsewhere.len() < MAX_PLACED_ELSEWHERE
-        {
-            self.placed_elsewhere.push((id, shift));
-        }
+        let shift = elsewhere.filter(|_| self.placed_elsewhere.len() < MAX_PLACED_ELSEWHERE);
+        self.placed_elsewhere.extend(shift.map(|shift| (id, shift)));
         // One waits at each depth: a placed file in another's opacity mask doesn't take the place of the outer one.
         // An outer one waiting shares its blob with this one now: it no longer has it alone.
         let depth = self.frames.len();
@@ -1225,10 +1222,25 @@ impl<'a> Reader<'a> {
         let mut link = LinkInfo::new(path);
         link.relative = folder.and_then(|f| relative_path(&f, link.name()));
         self.add_image(ImageObject { key, width: w, height: h, xf, link: Some(link), placement: Default::default(), pixels: None }, hidden)?;
+        if shift.is_some() || deferred.is_some() {
+            self.mark_placed(id);
+        }
         if let Some((placed, blob)) = deferred {
             self.placed_eps.push(PlacedEps { id, placed, blob });
         }
         Ok(())
+    }
+
+    /// Mark the linked image `id`, the object just read, as the one that the lists of placed files name by
+    /// that id ([`vectorcraft_doc::NodeExtras::placed_image`]): its copies come in as it does. The art of a
+    /// pattern or a brush has no such lists.
+    fn mark_placed(&mut self, id: NodeId) {
+        if self.pattern.is_some() {
+            return;
+        }
+        if let Some(n) = self.last_object().filter(|n| n.id == id) {
+            n.extras_mut().placed_image = Some(id);
+        }
     }
 
     /// The dictionary `o` after the placed file just read: with a page or a box in it, that file is
@@ -1260,6 +1272,7 @@ impl<'a> Reader<'a> {
             self.doc.images.entry(key).or_insert(blob);
         }
         self.placed_pages.push(PlacedPage { id: tail.id, page, bounding, page_box, size: tail.size });
+        self.mark_placed(tail.id);
     }
 
     /// The placed EPS file at `path` whose bytes `eps` the data includes, its box (in its own space,

@@ -113,6 +113,8 @@ impl Interp<'_> {
             ReadHexString | ReadString => {
                 let s = self.pop_str()?;
                 let Obj::File { stream: f, .. } = self.pop()? else { return ps_err("typecheck", "") };
+                // Before the file is read, so an error leaves its data where it was.
+                self.check_writable(&s)?;
                 let n = s.len();
                 let got = if op == ReadString { self.read(&f, n)? } else { self.read_hex(&f, n)? };
                 self.fill(s, &got)?;
@@ -121,6 +123,7 @@ impl Interp<'_> {
             ReadLine => {
                 let s = self.pop_str()?;
                 let Obj::File { stream: f, .. } = self.pop()? else { return ps_err("typecheck", "") };
+                self.check_writable(&s)?;
                 let (line, ended) = self.read_line(&f, s.len())?;
                 self.fill(s, &line)?;
                 self.push(Obj::Bool(ended))?;
@@ -402,9 +405,7 @@ impl Interp<'_> {
 
     /// Read bytes `got` into string `s` and push the part of `s` they fill.
     fn fill(&mut self, s: Shared<u8>, got: &[u8]) -> Res {
-        if !s.write(0, got) {
-            return ps_err("rangecheck", "");
-        }
+        self.write_str(&s, 0, got)?;
         self.push_interval(Obj::Str(s), 0, got.len())
     }
 

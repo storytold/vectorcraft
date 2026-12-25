@@ -85,9 +85,6 @@ pub(super) fn stroke_reach(len: f64) -> f64 {
     (0.5 + JITTER + 1.5 / (MAX_SAMPLES - 1) as f64) * len + MARGIN
 }
 
-/// How far (document units) the tones reach that the stroke filters choose their strokes by.
-pub(super) const TONE_REACH: f64 = 3.0 * TONE_SOFTNESS + MARGIN;
-
 /// The widest a [`Grid`] cell gets where it holds more than one pixel, on its diagonal (points).
 const CELL: f64 = 2.0;
 
@@ -287,11 +284,6 @@ pub(super) fn mix<const N: usize>(a: [f32; N], b: [f32; N], t: f32) -> [f32; N] 
 pub(super) fn ramp(t: f64) -> f64 {
     let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
     t * t * (3.0 - 2.0 * t)
-}
-
-/// Pixel `p` (premultiplied 0..255) as premultiplied 0..1.
-pub(super) fn unit(p: [u8; 4]) -> [f32; 4] {
-    p.map(|v| f32::from(v) / 255.0)
 }
 
 /// The cells two away from a cell: a stroke two cells wide stands out against them.

@@ -588,11 +588,12 @@ fn stored_effects_tell_the_seed_and_keep_no_texture_image() {
         assert_eq!(crate::is_id_seeded(&n.appearance.effects[2]), random);
     }
     let pastels = fx("artistic.roughPastels", json!({"texture": "loaded", "textureImage": "AAAA"}));
-    let mut n = square(32, vec![pastels, doubled()]);
+    // Rough Pastels paints nothing past the art: the shadow is what makes the list worth storing.
+    let mut n = square(32, vec![shadow(10.0, 0.0, 0.0), pastels, doubled()]);
     crate::pin_transforms(&mut n);
-    let stored = &n.appearance.effects[1].params["_rasterEffects"][0];
+    let stored = &n.appearance.effects[2].params["_rasterEffects"][1];
     assert_eq!((stored["id"].as_str(), stored["params"].get("textureImage")), (Some("artistic.roughPastels"), None));
-    assert_eq!(n.appearance.effects[0].params["textureImage"], "AAAA");
+    assert_eq!(n.appearance.effects[1].params["textureImage"], "AAAA");
 }
 
 /// Copies are made about the same point: the first copy of a square with a shadow doubles about the
@@ -1376,12 +1377,14 @@ fn bas_relief_light_follows_rotation_and_reflection() {
     ] {
         assert_eq!(relief_then(from, json!({"rotate": 90})), Some(to), "{from}");
     }
-    // Every filter with a light direction, and Bas Relief's default light (Bottom).
+    // Every filter with a light direction, and the two whose default light is Bottom.
     for id in ["artistic.underpainting", "artistic.roughPastels", "sketch.conteCrayon", "sketch.basRelief", "sketch.plaster", "texture.texturizer"] {
         let effects = [fx(id, json!({"lightDirection": "top"})), transform(json!({"rotate": 90}))];
         assert_eq!(drawn_light(&effects), Some(Light::Left), "{id}");
     }
-    assert_eq!(drawn_light(&[fx("sketch.basRelief", json!({})), transform(json!({"rotate": 90}))]), Some(Light::Right));
+    for id in ["sketch.basRelief", "artistic.roughPastels"] {
+        assert_eq!(drawn_light(&[fx(id, json!({})), transform(json!({"rotate": 90}))]), Some(Light::Right), "{id}");
+    }
     // The Transform effects after the filter turn it together, with one rounding at the end.
     let twice = [fx("sketch.basRelief", json!({"lightDirection": "top"})), transform(json!({"rotate": -22.5})), transform(json!({"rotate": -22.5}))];
     assert_eq!(drawn_light(&twice), Some(Light::TopRight));

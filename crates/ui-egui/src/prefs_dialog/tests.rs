@@ -1929,8 +1929,8 @@ fn ok_refuses_a_typed_folder_outside_the_automation_roots_before_looking_at_it()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Over the categories from General to Devices plus Type, every setting has exactly one non-empty
-/// sentence, and no key is listed twice.
+/// Over the categories from General to Devices plus Type, every setting with a row has exactly one non-empty
+/// sentence, one without a row has none, and no key is listed twice.
 #[test]
 fn every_setting_from_general_to_devices_has_one_description() {
     let mut bad = vec![];
@@ -1951,9 +1951,10 @@ fn every_setting_from_general_to_devices_has_one_description() {
         "Devices",
     ];
     for s in PREF_SPECS.iter().filter(|s| categories.contains(&s.category)) {
-        match descriptions::DESCRIPTIONS.iter().filter(|(k, _)| *k == s.key).count() {
-            1 => {}
-            n => bad.push(format!("`{}` ({}) has {n} sentences", s.key, s.label)),
+        match (descriptions::DESCRIPTIONS.iter().filter(|(k, _)| *k == s.key).count(), s.control.place()) {
+            (1, None) | (0, Some(_)) => {}
+            (n, Some(place)) => bad.push(format!("`{}` has {n} sentences for a row it does not have; its control is: {place}", s.key)),
+            (n, None) => bad.push(format!("`{}` ({}) has {n} sentences", s.key, s.label)),
         }
         if descriptions::description(s.key).is_some_and(|d| d.trim().is_empty()) {
             bad.push(format!("`{}` has an empty sentence", s.key));
@@ -2661,7 +2662,8 @@ fn reset_section(a: &mut VectorcraftApp, page: &str) {
 /// A built group: its title and its rows' keys.
 type Group = (Option<String>, Vec<String>);
 
-/// Every preference, UI-only row and window row has exactly one place; the pages are the categories, in order; a
+/// Every preference with a row, UI-only row and window row has exactly one place, and a preference that another control
+/// or a gesture changes ([`PrefSpec::control`]) has none; the pages are the categories, in order; a
 /// page's sections are built in order with their titles, and only a page's first section may be untitled.
 #[test]
 fn every_setting_has_one_place_under_a_titled_section() {
@@ -2673,9 +2675,12 @@ fn every_setting_has_one_place_under_a_titled_section() {
         *count.entry(key).or_default() += 1;
     }
     let mut bad: Vec<String> = count.iter().filter(|(_, n)| **n > 1).map(|(k, n)| format!("`{k}` is placed {n} times")).collect();
+    let placed_elsewhere = PREF_SPECS.iter().filter_map(|s| Some((s.key, s.control.place()?))).filter(|(k, _)| count.contains_key(k));
+    bad.extend(placed_elsewhere.map(|(k, place)| format!("`{k}` has a row, but its control is: {place}")));
     bad.extend(
         PREF_SPECS
             .iter()
+            .filter(|s| s.control.place().is_none())
             .map(|s| s.key)
             .chain(UI_FIELDS.iter().map(|f| f.0))
             .filter(|k| !count.contains_key(k))

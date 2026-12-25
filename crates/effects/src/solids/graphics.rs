@@ -715,10 +715,12 @@ pub(super) fn face_art(
     Some(Node::new(id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(Node::group(id, children))], clip: true }))
 }
 
-/// The graphics on one planar face of a solid's mesh ([`super::SolidMesh`]): those mapped onto
-/// `face`, placed about `center` (the center of the bounds the solids were built with), and the
-/// point of the art's plane that each corner of the mesh shows (document coordinates of the art
-/// before its 3D effect, y down).
+/// The graphics on one face of a solid's mesh ([`super::SolidMesh`]): those mapped onto `face`,
+/// placed about `center`, and the point each corner of the mesh shows. On a planar face, the points
+/// are of the art's plane (document coordinates of the art before its 3D effect, y down) and
+/// `center` is the center of the bounds the solids were built with. On Extrude & Bevel's side and
+/// Revolve's (face [`PlanarFace::Front`] there), the points are of the side unrolled, whose middle
+/// `center` is the origin.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshGraphics {
     pub face: PlanarFace,
@@ -727,13 +729,18 @@ pub struct MeshGraphics {
     /// symbols with one reader, within one work limit.
     pub graphics: Vec<MappedGraphic>,
     pub center: Point,
+    /// Are the points in `art` of a side unrolled, and not of the art's plane, where a gradient or
+    /// pattern lies ([`super::SolidMesh::paint`])?
+    pub unrolled: bool,
     /// One for each position of the mesh.
     pub art: Vec<Point>,
-    /// The opacity of the fill or stroke the face is painted with, which the graphics take too, as
-    /// the canvas draws them; neither a gradient's stops nor the object's own opacity is in it.
+    /// On a planar face, the opacity of the fill or stroke the face is painted with, which the
+    /// graphics take too, as the canvas draws them; neither a gradient's stops nor the object's own
+    /// opacity is in it. 1 on a side.
     pub opacity: f32,
     /// The opacity of the object the face belongs to, which applies to the face and its graphics
-    /// together.
+    /// together. On a side, the opacity of the fill or stroke is in it too: the canvas draws the
+    /// side's graphics within its surface.
     pub object: f32,
 }
 
@@ -750,10 +757,11 @@ pub(super) fn points_bounds(points: &[Point]) -> Option<Rect> {
     Some(points.iter().fold(Rect::from_points(first, first), |r, p| r.union_pt(*p)))
 }
 
-/// The art `graphics` draws on its face, flat in the art's plane, unshaded and unclipped: each
-/// graphic's fills and stroke outlines at its place ([`MappedGraphic`]), back to front, as one
-/// group of objects with id `id`. A graphic whose symbol the document of `symbols` does not have,
-/// or whose art is past the limits of [`pieces_in`], is left out, as the canvas leaves it out.
+/// The art `graphics` draws on its face, flat in the art's plane or on the side unrolled, unshaded
+/// and unclipped: each graphic's fills and stroke outlines at its place ([`MappedGraphic`]), back to
+/// front, as one group of objects with id `id`. A graphic whose symbol the document of `symbols`
+/// does not have, or whose art is past the limits of [`pieces_in`], is left out, as the canvas
+/// leaves it out.
 /// Every call that shares `symbols` (the pictures of one export) reads each symbol once, within one
 /// work limit. `Ok(None)` when nothing is drawn; an error when the graphics' art draws more than
 /// [`MAX_ELEMENTS`] path elements together.
