@@ -981,11 +981,7 @@ impl<'a> Reader<'a> {
         // with nothing to check the stroke against.
         let drawn;
         let look = if varies && !centered && !hidden && matches!(look.kind, NodeKind::Group { .. }) {
-            let mut copy = look.clone();
-            if let Some(children) = copy.children_mut() {
-                children.clear();
-            }
-            drawn = copy;
+            drawn = emptied(look);
             &drawn
         } else {
             look
@@ -2045,6 +2041,15 @@ fn draws_once_shown(
     }
     show_look_members(&mut shown, own, joined);
     draws(&shown, copies)
+}
+
+/// The group `look` without the objects in it.
+fn emptied(look: &Node) -> Node {
+    let mut look = look.clone();
+    if let Some(children) = look.children_mut() {
+        children.clear();
+    }
+    look
 }
 
 /// Can a stroke with one centered width array on `object` be checked against its drawn look: is it
