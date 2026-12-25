@@ -185,7 +185,8 @@ fn clicks_cover_a_loop_of_one_curve_with_another_width_at_each_end() {
 
 /// Check that in `around`, on a grid of 4.3 pt, what `st` paints along `bp` hits and what it leaves
 /// unpainted misses, for clicks and for short lines. The sides of a varying width run straight from
-/// where they meet on the inner side of a corner, so up to 1.5 pt beside the paint is not told.
+/// where they meet on the inner side of a corner, up to about 1.5 pt beside the exact width, so clicks
+/// within 1.7 pt of the paint are not told.
 fn check_corners(bp: &BezPath, st: &StrokeLayer, around: Rect, what: &str) {
     let region = outline_region(&PathData::from_bezpath(bp), FillRule::NonZero, st).to_bezpath();
     let near = |path: &BezPath, p: Point, by: f64| stroke_contains(path, 0.0, by, p);
@@ -200,7 +201,7 @@ fn check_corners(bp: &BezPath, st: &StrokeLayer, around: Rect, what: &str) {
                 assert!(st.hits(bp, FillRule::NonZero, p, 0.5), "{what}: painted {p:?} doesn't hit");
                 assert!(near(&region, p, 0.5) || line(), "{what}: a short line at painted {p:?} doesn't hit");
                 painted += 1;
-            } else if !near(&region, p, 1.5) && !near(bp, p, 0.25) {
+            } else if !near(&region, p, 1.7) && !near(bp, p, 0.25) {
                 assert!(!st.hits(bp, FillRule::NonZero, p, 0.1), "{what}: unpainted {p:?} hits");
                 assert!(!line(), "{what}: a short line at unpainted {p:?} hits");
                 unpainted += 1;

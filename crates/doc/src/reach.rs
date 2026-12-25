@@ -2635,6 +2635,7 @@ mod tests {
     /// comes before the step and its miter is as wide as the curve's end.
     #[test]
     fn clicks_hit_the_miter_where_the_width_steps_at_the_end_of_a_curve() {
+        use craft_geom::kurbo::ParamCurveArclen;
         let mut bp = polyline(&[(0.0, 0.0)]);
         bp.curve_to((60.0, -120.0), (100.0, 0.0), (200.0, 0.0));
         bp.line_to((200.0, 200.0));
@@ -2695,16 +2696,42 @@ mod tests {
         assert!(st.hits_segment(&bp, FillRule::NonZero, p, p + Vec2::new(0.01, 0.0)));
     }
 
-    /// A wide segment that folds back past the far end of the narrow one before it hits there too.
+    /// A wide segment that folds back past the far end of the narrow one before it hits there too,
+    /// whether the path runs straight through that far end or turns there.
     #[test]
     fn clicks_hit_a_wide_segment_beside_the_far_end_of_a_narrow_one() {
-        let bp = polyline(&[(-200.0, 0.0), (0.0, 0.0), (200.0, 0.0), (0.0, 40.0)]);
         let widths = [(0.0, 0.02), (0.34, 0.02), (0.66, 0.2), (1.0, 1.0)];
         let st = stroke(120.0, |s| s.profile = Some(WidthProfile { points: widths.map(|(t, w)| (t, w, w)).to_vec() }));
-        // 37 pt from the wide segment, near its end, where it is painted up to 59 pt from it.
+        // 37 pt from the wide segment, near its end, where it is painted up to 59 pt from it. The path's
+        // first segment is the nearest one and is painted 1.2 pt from it.
         let p = Point::new(-5.0, 3.0);
-        assert!(st.hits(&bp, FillRule::NonZero, p, 0.1));
-        assert!(st.hits_segment(&bp, FillRule::NonZero, p, p + Vec2::new(0.01, 0.0)));
+        for start in [(-200.0, 0.0), (-200.0, -40.0)] {
+            let bp = polyline(&[start, (0.0, 0.0), (200.0, 0.0), (0.0, 40.0)]);
+            assert!(st.hits(&bp, FillRule::NonZero, p, 0.1), "from {start:?}");
+            assert!(st.hits_segment(&bp, FillRule::NonZero, p, p + Vec2::new(0.01, 0.0)), "a short line, from {start:?}");
+        }
+    }
+
+    /// A closed path of two curves that meet at a right angle at both ends. The stroke is 30 pt a side
+    /// where the path starts and 3 pt where it ends, so its width steps at that corner.
+    #[test]
+    fn clicks_follow_the_step_in_width_of_a_closed_path_of_two_curves() {
+        let mut bp = polyline(&[(0.0, 0.0)]);
+        bp.curve_to((60.0, -60.0), (140.0, -60.0), (200.0, 0.0));
+        bp.curve_to((140.0, 60.0), (60.0, 60.0), (0.0, 0.0));
+        bp.close_path();
+        let st = stroke(60.0, |s| s.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 0.1, 0.1)] }));
+        for (x, y, painted, what) in [
+            // 7 pt from the second curve, which is painted under 5 pt from it, and 19 pt from the first.
+            (18.4, 7.1, true, "the wide start past the narrow end"),
+            (-35.0, 0.0, true, "the miter of the wide start"),
+            (-2.8, 11.3, false, "10 pt outside the narrow end"),
+            (42.4, 46.5, false, "14 pt outside the second curve"),
+        ] {
+            let p = Point::new(x, y);
+            assert_eq!(st.hits(&bp, FillRule::NonZero, p, 0.1), painted, "{what}");
+            assert_eq!(st.hits_segment(&bp, FillRule::NonZero, p, p + Vec2::new(0.01, 0.0)), painted, "a short line at {what}");
+        }
     }
 
     /// Strokes without a width profile, and dashes with caps, are not tested against their outlines.
