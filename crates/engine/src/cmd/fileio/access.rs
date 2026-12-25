@@ -350,10 +350,28 @@ pub fn importer_probe(name: &str, limit: usize, mode: Option<Mode>) -> Option<us
     (import::MAX_INPUT_BYTES < limit && mode.is_some_and(|mode| super::importer::handles_extension(name, mode))).then_some(import::MAX_INPUT_BYTES)
 }
 
+/// The input limit of importer plug-ins, when one lists the extension of `name` and the limit is
+/// above `limit`, as it is on 32-bit builds: how far a file past `limit` that isn't a FreeHand
+/// drawing ([`document_prefix_limit`]) may be read for the plug-in.
+pub fn importer_reach(name: &str, limit: usize, mode: Option<Mode>) -> Option<usize> {
+    (import::MAX_INPUT_BYTES > limit && mode.is_some_and(|mode| super::importer::handles_extension(name, mode))).then_some(import::MAX_INPUT_BYTES)
+}
+
 /// Whether the document that starts with `prefix`, already past its importer's limit, is one that
 /// only the importer can read.
 pub fn past_importer_limit(name: &str, prefix: &[u8], mode: Option<Mode>) -> bool {
-    matches!(document_prefix_limit(name, prefix, mode), Ok(Some(max)) if prefix.len() > max)
+    if prefix.len() <= import::MAX_INPUT_BYTES || !mode.is_some_and(|mode| super::importer::handles_extension(name, mode)) {
+        return false;
+    }
+    match document_prefix_limit(name, prefix, mode) {
+        Ok(Some(max)) => prefix.len() > max,
+        // What a ZIP file holds is known only at its end.
+        Ok(None) => {
+            let text = super::TEXT_DOCUMENT_EXTS.contains(&super::extension(name).as_str());
+            !text && !prefix.starts_with(b"PK\x03\x04") && super::load::detect_prefix(name, prefix).is_none()
+        }
+        Err(_) => false,
+    }
 }
 
 /// Check a command's inline document before allocating its full decoded size.

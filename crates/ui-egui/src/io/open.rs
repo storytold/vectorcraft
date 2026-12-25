@@ -944,7 +944,7 @@ fn read(app: &VectorcraftApp, path: &str) -> Result<Vec<u8>, String> {
 
 /// Use the engine's content-first decision before reading past the FreeHand limit.
 /// The desktop keeps the same file open so a replacement cannot bypass the probe.
-fn read_for_open(app: &VectorcraftApp, path: &str, limit: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn read_for_open(app: &VectorcraftApp, path: &str, limit: usize) -> Result<Vec<u8>, String> {
     read_document(app, path, limit, Some(vectorcraft_plugins::import::Mode::Import))
 }
 
@@ -971,16 +971,18 @@ fn read_document(app: &VectorcraftApp, path: &str, limit: usize, mode: Option<ve
     }
     let cap = fileio::document_prefix_limit(path, &bytes, mode).map_err(|e| e.to_string())?;
     drop(bytes);
-    if let Some(max) = cap {
+    if let Some(max) = cap.or_else(|| fileio::importer_reach(path, limit, mode)) {
         let bytes = head(path, max + 1)?;
-        if bytes.len() > max {
-            return Err(vectorcraft_plugins::import::too_large().to_string());
-        }
         // A head-only service may have reopened a replaced file.
         if bytes.len() > limit {
             fileio::document_prefix_limit(path, &bytes, mode).map_err(|e| e.to_string())?;
         }
-        return Ok(bytes);
+        if bytes.len() <= max {
+            return Ok(bytes);
+        }
+        if cap.is_some() || fileio::past_importer_limit(path, &bytes, mode) {
+            return Err(vectorcraft_plugins::import::too_large().to_string());
+        }
     }
     read(app, path)
 }
