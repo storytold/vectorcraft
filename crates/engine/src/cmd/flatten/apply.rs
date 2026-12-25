@@ -8,7 +8,7 @@ use vectorcraft_render::draws_transparent_bitmap;
 
 use super::analysis::{
     LiveClipWork, OutlineOutput, Scratch, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clip_outline_path, clips_nothing_shown, clips_unpainted_art,
-    effects_source, enclosing_transparency, finite, flatten_groups, has_effects, holds_live_type, masked, outline_text_in_place,
+    effects_source, enclosing_transparency, finite, flatten_groups, has_effects, holds_graphics, holds_live_type, masked, outline_text_in_place,
     outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, painted_clips, reach, shows_nothing, shows_transparent_tiles,
 };
 use super::compose::{
@@ -1760,8 +1760,13 @@ fn expand_coverage(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node, 
     // Live parents keep control of when their strokes and effects are evaluated.
     let group = match &n.kind {
         NodeKind::Text(_) => {
+            let graphics = !clipping && holds_graphics(n);
             if let Some(outline) = if clipping { outlined_clipping_text(n) } else { outlined_text_as_drawn(doc, n) } {
                 *n = outline;
+                // Inline graphics whose art passes a limit are symbol instances in the outlines.
+                if graphics {
+                    expand_coverage(doc, scratch, n, (preserve_strokes, false));
+                }
             }
             return;
         }
@@ -4592,6 +4597,35 @@ mod tests {
             let near = |r: &Rect| [r.x0 - want.x0, r.y0 - want.y0, r.x1 - want.x1, r.y1 - want.y1].iter().all(|d| d.abs() < 0.01);
             assert!(got.iter().all(near), "nested {nested}: coverage and plain art {got:?}, clipped to {want:?}");
         }
+    }
+
+    /// Raster coverage and plain art hold the art of type's inline graphics. Plain art keeps a graphic
+    /// past the object limit as an instance of its symbol.
+    #[test]
+    fn flatten_places_the_art_of_inline_graphics() {
+        let mut d = Document::new(60.0, 60.0);
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut art = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        art.opacity = 0.5;
+        d.symbols.push(Symbol { name: "Half".into(), art: Arc::new(art), dynamic: false });
+        let mut t = vectorcraft_doc::TextObject::point((10.0, 40.0).into(), "A", Default::default());
+        t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Half"), Default::default()));
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        let count = |art: &Node| {
+            let (mut instances, mut half) = (0, 0);
+            art.walk(&mut |n| {
+                instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. }));
+                half += usize::from(matches!(n.kind, NodeKind::Path { .. }) && n.opacity == 0.5);
+            });
+            (instances, half)
+        };
+        let mut covered = text.clone();
+        expand_see_through(&d, &mut None, &mut covered);
+        assert_eq!(count(&covered), (0, 1), "coverage");
+        let mut sc = Scratch::new(d.clone(), Default::default());
+        assert_eq!(count(&sc.plain(&text)), (0, 1), "plain art");
+        sc.symbol_nodes_left = 0;
+        assert_eq!(count(&sc.plain(&text)), (1, 0), "past the limit");
     }
 
     /// Raster coverage and plain art of a clip group that type clips look as the group does, with

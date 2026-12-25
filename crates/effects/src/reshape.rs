@@ -1237,6 +1237,40 @@ pub(crate) fn outline_text_with_frame(n: &Node, include_frame: bool) -> Option<N
     outline_text_art(None, n, t, (include_frame, false), &InstanceRowEffects::default(), |_| Ok::<_, Infallible>(()), |_, _| Ok(None)).ok().flatten()
 }
 
+/// [`outline_text`] with the art of the type's inline graphics as the canvas draws it
+/// ([`placed_inline`]), without its marks ([`unmark_inlines`]). A graphic whose symbol `doc` lacks,
+/// or that passes a limit, is left out.
+pub fn outline_text_with_graphics(doc: &Document, n: &Node) -> Option<Node> {
+    let NodeKind::Text(t) = &n.kind else { return None };
+    if t.runs.iter().all(|r| r.inline.is_none()) {
+        return outline_text(n);
+    }
+    let Some(frame) = InlineFrame::enter() else { return outline_text(n) };
+    let mut art = outline_text_as_drawn(doc, n, &frame)?;
+    unmark_inlines(&mut art);
+    Some(art)
+}
+
+/// [`outline_text_with_graphics`], returning `None` if a limit left inline artwork out or its
+/// geometry effects were incomplete ([`INLINES_DROPPED`]).
+pub fn outline_text_with_complete_graphics(doc: &Document, n: &Node) -> Option<Node> {
+    with_complete_inlines(|| outline_text_with_graphics(doc, n))
+}
+
+/// [`outline_text`] with the type's inline graphics as instances of their symbols in `doc`
+/// ([`Document::inline_instance`]) where the canvas draws them: over the characters and under the
+/// object's fills and strokes above them. A graphic whose symbol `doc` lacks is left out.
+pub fn outline_text_with_instances(doc: &Document, n: &Node) -> Option<Node> {
+    let NodeKind::Text(t) = &n.kind else { return None };
+    if t.runs.iter().all(|r| r.inline.is_none()) {
+        return outline_text(n);
+    }
+    let symbols = doc.symbol_boxes().quick();
+    let place = |symbol: &vectorcraft_doc::Symbol, placement| Ok(Some(Arc::new(doc.inline_instance(n.id, &symbol.name, placement))));
+    let rows = InstanceRowEffects::default();
+    outline_text_art(Some(&symbols), n, &doc.inline_resolved(t), (true, false), &rows, |_| Ok::<_, Infallible>(()), place).ok().flatten()
+}
+
 /// [`outline_text`] with the art of the type's inline graphics ([`placed_inline`]) where the canvas
 /// draws them: over the characters and under the object's fills and strokes above them. `frame`
 /// counts that art.
