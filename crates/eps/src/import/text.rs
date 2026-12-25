@@ -1144,6 +1144,8 @@ impl Interp<'_> {
         let text = &codes.text;
         let xf = self.xf();
         let (t, layout) = self.set_placed_text(text, at, vertical)?;
+        // `kshow`'s procedure can change it, and the type keeps the paint it has now.
+        let shading = self.g.shading.clone();
         let size = t.runs.first().map_or(1.0, |r| r.style.size);
         let kept_widths = widths.filter(|_| kept);
         let natural = advances(text, &layout, &codes.codes, kept_widths, size);
@@ -1201,7 +1203,7 @@ impl Interp<'_> {
                         // `kshow`'s procedure can have changed the paint.
                         let bytes = paint_of_run(&t);
                         self.keep(bytes)?;
-                        if !self.push_type(t)? {
+                        if !self.push_type(t, self.g.shading.clone())? {
                             self.unalloc(bytes);
                         }
                     }
@@ -1263,7 +1265,7 @@ impl Interp<'_> {
                     if kept {
                         super::file_fonts::mark(&mut t);
                     }
-                    if self.push_type(t)? {
+                    if self.push_type(t, shading.clone())? {
                         pushed += 1;
                     } else {
                         self.unalloc(kept_bytes);
@@ -1279,8 +1281,9 @@ impl Interp<'_> {
     }
 
     /// Adds type `t`, painted as in the document, to the art: the gradients and patterns of
-    /// characters are placed in the type's own space. Whether it was added.
-    fn push_type(&mut self, mut t: TextObject) -> Res<bool> {
+    /// characters are placed in the type's own space. `shading`: the graphics state's when it was
+    /// painted. Whether it was added.
+    fn push_type(&mut self, mut t: TextObject, shading: Option<(DictRef, Affine)>) -> Res<bool> {
         let to_type = t.xf.inverse();
         if to_type.is_finite() {
             for run in &mut t.runs {
@@ -1292,7 +1295,12 @@ impl Interp<'_> {
         let reach = t.first_style().size * a.hypot(b).max(c.hypot(d));
         let node = Node::new(NodeId(0), NodeKind::Text(Box::new(t)));
         let clips = match node.visual_bounds() {
-            Some(area) => self.painted_clips(area.inflate(reach, reach))?,
+            Some(area) => {
+                let now = std::mem::replace(&mut self.g.shading, shading);
+                let clips = self.painted_clips(area.inflate(reach, reach));
+                self.g.shading = now;
+                clips?
+            }
             None => Some(self.g.clips.clone()),
         };
         let Some(clips) = clips else { return Ok(false) };
@@ -1569,11 +1577,14 @@ fn painted_with(n: &Node, paint: &Paint) -> bool {
         Some(children) => children.iter().all(|c| painted_with(c, paint)),
         // Type has its gradient placed in its own space.
         None => match &n.kind {
-            NodeKind::Text(t) => {
-                let same = |p: &Paint| matches!((p, paint), (Paint::Gradient(a), Paint::Gradient(b)) if a.gradient == b.gradient);
-                t.runs.iter().all(|r| same(&r.style.fill))
-            }
-            _ => n.appearance.items.iter().all(|i| i.paint() == paint),
+            NodeKind::Text(t) => t.runs.iter().all(|r| {
+                let mut placed = CharStyle { fill: r.style.fill.clone(), ..CharStyle::default() };
+                placed.transform_placed_paints(t.xf);
+                placed.snap_placed_paints(&CharStyle { fill: paint.clone(), ..CharStyle::default() });
+                placed.fill == *paint
+            }),
+            // An image or a mesh has colors of its own, and no items.
+            _ => !n.appearance.items.is_empty() && n.appearance.items.iter().all(|i| i.paint() == paint),
         },
     }
 }

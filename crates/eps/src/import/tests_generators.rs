@@ -1728,6 +1728,25 @@ fn art_in_one_shading_pattern_shares_the_clip_at_its_ends() {
     );
     let o = objects(&read(&format!("{lettered} {pattern} 15 30 moveto (abc) show")).document);
     assert_eq!(o.iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).count(), 3, "the letters are in no clip: {o:#?}");
+    // And when it is another gradient of the same colors, or an image mask.
+    let elsewhere = shading_pattern(2, "/Coords [0 0 200 0] /Extend [true true]", "matrix");
+    let o = objects(&read(&format!("{} {pattern} 15 30 moveto (abc) show", lettered.replace("0 setgray", &elsewhere))).document);
+    assert_eq!(o.iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).count(), 3, "the letters are in no clip: {o:#?}");
+    let masked = barred.replace("0 0 900 100 rectfill", "900 100 scale 8 1 true [8 0 0 1 0 0] <aa> imagemask");
+    let o = objects(&read(&format!("{masked} {pattern} 15 30 moveto (abc) show")).document);
+    assert_eq!(o.iter().filter(|n| matches!(n.kind, NodeKind::Image(_))).count(), 3, "the masks are in no clip: {o:#?}");
+}
+
+/// Type keeps the color it was shown in when `kshow`'s procedure sets another: it is cut at the
+/// ends of its own gradient alone.
+#[test]
+fn a_color_set_by_kshow_cuts_no_type_shown_before_it() {
+    let set = "/Helvetica findfont 40 scalefont setfont 10 30 moveto";
+    let (off, across) = (shading_pattern(2, "/Coords [300 0 400 0]", "matrix"), shading_pattern(2, "/Coords [30 0 60 0]", "matrix"));
+    let (clips, art) = clips_and_art(&read(&format!("0 setgray {set} {{ pop pop {off} }} (HH) kshow")));
+    assert_eq!((clips.len(), art.len()), (0, 1), "black type");
+    let (clips, art) = clips_and_art(&read(&format!("{across} {set} {{ pop pop 0 setgray }} (HH) kshow")));
+    assert_eq!((clips.len(), art.len()), (1, 1), "type in a gradient that stops");
 }
 
 /// The background of a shading pattern shows past the ends it doesn't extend at (PLRM 3rd ed.
