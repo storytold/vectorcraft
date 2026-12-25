@@ -161,11 +161,6 @@ pub(super) fn node_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_do
     std::iter::once(&*n.appearance).chain(type_path)
 }
 
-/// The members of `n`.
-pub(super) fn members_of(n: &Node) -> Vec<std::sync::Arc<Node>> {
-    n.children().map_or(vec![], |c| c.to_vec())
-}
-
 /// Whether [`Writer::shape`] writes `i`: it is visible, painted and, as a stroke, has a width.
 pub(super) fn item_paints(i: &AppearanceItem) -> bool {
     match i {
@@ -1177,7 +1172,7 @@ impl Writer<'_> {
     /// Fills and strokes that [`Self::shape`] doesn't write (hidden, unpainted or zero-width) are
     /// skipped.
     fn holds_raster(&self, n: &Node) -> bool {
-        self.holds(&[n], self.opts.hidden_layers, members_of, |n| {
+        self.holds(&[n], self.opts.hidden_layers, false, |n| {
             node_appearances(n).any(|ap| has_raster(&ap.effects) || ap.items.iter().any(|i| item_paints(i) && has_raster(i.effects())))
         })
     }
@@ -1185,7 +1180,7 @@ impl Writer<'_> {
     /// Can something in `nodes` blend with the art below them: an object, fill or stroke with a
     /// blend mode? Brush art and the inline art of type count as if they had one.
     fn holds_blend(&self, nodes: &[&Node]) -> bool {
-        self.holds(nodes, self.opts.hidden_layers, members_of, |n| {
+        self.holds(nodes, self.opts.hidden_layers, false, |n| {
             let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
             n.blend != BlendMode::Normal
                 || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
@@ -1195,18 +1190,13 @@ impl Writer<'_> {
 
     /// Is `found` true of one of `nodes`, their members at any depth, their symbols' art or the
     /// art their live objects are written as?
-    /// Hidden objects, with the art in them, are looked at only with `hidden`. `members` gives the
-    /// members of an object to look at ([`members_of`]: all).
+    /// Hidden objects, with the art in them, are looked at only with `hidden`. With `drawn`, the members
+    /// of compound paths, which only give them their shape, are left out and the inline graphics of
+    /// type are looked at too.
     /// An instance with overrides is looked at in the art it is written as
     /// ([`vectorcraft_brush::instance_art`]). The walk keeps its own stack, and looks at each
     /// shared symbol appearance at its shallowest visited depth.
-    pub(super) fn holds(
-        &self,
-        nodes: &[&Node],
-        hidden: bool,
-        members: impl Fn(&Node) -> Vec<std::sync::Arc<Node>>,
-        found: impl Fn(&Node) -> bool,
-    ) -> bool {
+    pub(super) fn holds(&self, nodes: &[&Node], hidden: bool, drawn: bool, found: impl Fn(&Node) -> bool) -> bool {
         let mut stack: Vec<(std::sync::Arc<Node>, u32)> = vec![];
         let mut symbols = HashMap::new();
         // Whether `n` itself is one; else its members, symbol art or expanded art go on the stack.
@@ -1249,7 +1239,17 @@ impl Writer<'_> {
                     stack.push((art, nesting + 1));
                 }
             }
-            stack.extend(members(n).into_iter().map(|child| (child, nesting)));
+            if let NodeKind::Text(t) = &n.kind
+                && drawn
+            {
+                for graphic in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
+                    let kind = NodeKind::SymbolInstance { symbol: graphic.symbol.clone(), xf: Affine::IDENTITY };
+                    stack.push((std::sync::Arc::new(Node::new(vectorcraft_doc::NodeId(u64::MAX), kind)), nesting));
+                }
+            }
+            if !(drawn && matches!(n.kind, NodeKind::Compound { .. })) {
+                stack.extend(n.children().into_iter().flatten().map(|child| (child.clone(), nesting)));
+            }
             false
         };
         for n in nodes {
@@ -1767,7 +1767,7 @@ impl Writer<'_> {
                         })
                 })
         };
-        c.knockout_outline().is_none() && !self.holds(&[&shape_art(c)], false, members_of, translucent)
+        c.knockout_outline().is_none() && !self.holds(&[&shape_art(c)], false, false, translucent)
     }
 
     /// One copy of the knockout shape of `c` in the definitions: `c` at full object opacity

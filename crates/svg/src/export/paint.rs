@@ -1,4 +1,4 @@
-use super::nodes::{MASK, UNDECODED, doc_path, item_paints, members_of, node_appearances, preserves_stroke_width};
+use super::nodes::{MASK, UNDECODED, doc_path, item_paints, node_appearances, preserves_stroke_width};
 use super::output::sanitize_id;
 use super::{
     Affine, BezPath, BlendMode, Color, FillLayer, FillRule, GradientKind, GradientPaint, HashMap, ImageBlob, ImageMode, ImageTag, LineCap, LineJoin,
@@ -1082,7 +1082,7 @@ impl Writer<'_> {
                     )
                 }
                 RasterFx::Feather { radius } => {
-                    let (filter, held) = feather_filter(*radius, fx.get(..k).unwrap_or_default(), whole && self.holds_wide_blur(n, *radius));
+                    let (filter, held) = feather_filter(*radius, fx.get(..k).unwrap_or_default(), whole && self.holds_blur(n));
                     written = held;
                     filter
                 }
@@ -1126,16 +1126,13 @@ impl Writer<'_> {
         }
     }
 
-    /// Whether art drawn in `n` has a Gaussian Blur of its own that a Feather of `radius` on `n` can't
-    /// take a solid silhouette over ([`wide_blur`]). It counts on the fills, strokes and members of `n`
-    /// at any depth, in symbols, live objects and inline graphics ([`haloed_members`]). It doesn't in
-    /// pattern tiles, brush art and opacity masks, which stay inside other art or reach little past it.
-    fn holds_wide_blur(&self, n: &Node, radius: f64) -> bool {
-        let wide = |fx: &[vectorcraft_doc::Effect]| vectorcraft_effects::raster_effects(fx).iter().any(|f| wide_blur(f, radius));
+    /// Whether a fill, stroke or member of `n` that is drawn has a Gaussian Blur of its own.
+    fn holds_blur(&self, n: &Node) -> bool {
+        let blurred = |fx: &[vectorcraft_doc::Effect]| vectorcraft_effects::raster_effects(fx).iter().any(blurs);
         let mut art = n.clone();
         art.appearance.effects.clear();
-        self.holds(&[&art], false, haloed_members, |c| {
-            node_appearances(c).any(|ap| wide(&ap.effects) || ap.items.iter().any(|i| item_paints(i) && wide(i.effects())))
+        self.holds(&[&art], false, true, |c| {
+            node_appearances(c).any(|ap| blurred(&ap.effects) || ap.items.iter().any(|i| item_paints(i) && blurred(i.effects())))
         })
     }
 }
@@ -1303,36 +1300,13 @@ fn blurs(f: &vectorcraft_effects::RasterFx) -> bool {
     matches!(f, vectorcraft_effects::RasterFx::GaussianBlur { radius, .. } if *radius > 0.0)
 }
 
-/// Is `f` a Gaussian Blur whose halo, made solid, puts the fade of a Feather of `radius` over it further
-/// from the canvas's than cutting the art along its alpha does? In comparisons with the canvas that
-/// starts at about a third of the Feather's radius.
-fn wide_blur(f: &vectorcraft_effects::RasterFx, radius: f64) -> bool {
-    matches!(f, vectorcraft_effects::RasterFx::GaussianBlur { radius: blur, .. } if *blur * 3.0 > radius)
-}
-
-/// The members of `n` whose blurs reach past the outline of the art: not those of a compound path, of
-/// which only the shape is drawn, and of a clip group or clipping layer only the clipping path. Those of
-/// type are its inline graphics.
-fn haloed_members(n: &Node) -> Vec<std::sync::Arc<Node>> {
-    match &n.kind {
-        NodeKind::Compound { .. } => vec![],
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => children.iter().take(1).cloned().collect(),
-        NodeKind::Text(t) => {
-            let graphic = |symbol: &String| NodeKind::SymbolInstance { symbol: symbol.clone(), xf: Affine::IDENTITY };
-            let graphics = t.runs.iter().filter_map(|r| r.inline.as_ref());
-            graphics.map(|g| std::sync::Arc::new(Node::new(vectorcraft_doc::NodeId(u64::MAX), graphic(&g.symbol)))).collect()
-        }
-        _ => members_of(n),
-    }
-}
-
 /// The primitives of a Feather after the effects `before`: the blurred object, faded out to nothing at
 /// its outline as the canvas does it ([`crate::import::FEATHER_STEPS`]). The fade follows a solid
 /// silhouette (alpha × 255 makes any alpha full), so faint art doesn't fade out whole. A Gaussian Blur
 /// right before the Feather would make its halo solid, so the filter blurs the object itself, after
 /// taking the silhouette. The second value is how many effects right before it the filter holds that
-/// way: that blur, and those of radius 0 after it. Over another wide blur ([`wide_blur`]), or art that
-/// is `blurred` like that in the object, the Feather only blurs the object and cuts it along its alpha.
+/// way: that blur, and those of radius 0 after it. Over another blur, or art that is
+/// `blurred` in the object, the Feather only blurs the object and cuts it along its alpha.
 fn feather_filter(radius: f64, before: &[vectorcraft_effects::RasterFx], blurred: bool) -> (String, usize) {
     use vectorcraft_effects::RasterFx;
     let still = |f: &&RasterFx| matches!(f, RasterFx::GaussianBlur { .. }) && !blurs(f);
@@ -1343,7 +1317,7 @@ fn feather_filter(radius: f64, before: &[vectorcraft_effects::RasterFx], blurred
         _ => None,
     };
     let held = if blur.is_some() { unmoved + 1 } else { 0 };
-    if blurred || before.iter().rev().skip(held).any(|f| wide_blur(f, radius)) {
+    if blurred || before.iter().rev().skip(held).any(blurs) {
         let cut = format!(
             "<feGaussianBlur in=\"SourceAlpha\" stdDeviation=\"{}\" result=\"soft\"/><feComposite in=\"SourceGraphic\" in2=\"soft\" operator=\"in\" result=\"f\"/><feComposite in=\"f\" in2=\"SourceAlpha\" operator=\"in\"/>",
             sd(radius)

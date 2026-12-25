@@ -995,51 +995,27 @@ fn a_blur_that_is_not_drawn_leaves_the_feather_around_it_alone() {
     assert!(differ > 0, "the compound path's own blur is drawn");
 }
 
-/// The halo of a wide blur inside a feathered object isn't taken as part of its silhouette, wherever the
-/// blur is drawn from. A narrow blur, and one that a clip or a pattern tile keeps inside the object,
-/// leave the Feather its full fade.
+/// A blur in an inline graphic counts as one in the type that holds it: a Feather on the type is written
+/// as over any other blur in its object, and not when the graphic has none.
 #[test]
-fn a_feather_over_a_blur_in_its_art_is_written_by_how_far_the_blur_reaches() {
-    use vectorcraft_doc::{CharStyle, InlineArt, NodeId, PatternDef, Symbol, TextObject, TextRun};
-    let square = |color: Color| {
-        let shape = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
-        Node::path(NodeId(1), shape, Appearance::basic(Paint::solid(color), Paint::None, 0.0))
-    };
-    let blurred = |radius: f64| {
-        let mut n = square(Color::BLACK);
-        n.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({ "radius": radius }), visible: true });
-        n
-    };
-    let group = |children: Vec<Node>, clip: bool| {
-        let children = children.into_iter().zip(10..).map(|(n, id)| Arc::new(Node { id: NodeId(id), ..n })).collect();
-        Node::new(NodeId(0), NodeKind::Group { children, clip })
-    };
-    let instance = || Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Soft".into(), xf: craft_geom::Affine::IDENTITY });
-    let mut graphic = TextObject::point(Point::new(20.0, 80.0), "I", CharStyle { size: 40.0, ..Default::default() });
-    let inline = Some(InlineArt::new("Soft"));
-    graphic.runs.push(TextRun { text: vectorcraft_doc::text::INLINE_CHAR.to_string(), inline, ..graphic.runs[0].clone() });
-    let graphic = Node::new(NodeId(0), NodeKind::Text(Box::new(graphic)));
-    let mut tiled = square(Color::BLACK);
-    tiled.appearance.fill_mut().unwrap().paint = vectorcraft_doc::pattern::pattern_paint("Dots");
-    // Whether the Feather, of 20 pt, takes a solid silhouette.
-    for (what, art, solid) in [
-        ("a narrow blur on a member", group(vec![blurred(5.0)], false), true),
-        ("a wide blur on a member", group(vec![blurred(10.0)], false), false),
-        ("a wide blur in a symbol", instance(), false),
-        ("a wide blur in an inline graphic", graphic, false),
-        ("a wide blur on a clipped member", group(vec![square(Color::WHITE), blurred(10.0)], true), true),
-        ("a wide blur in a pattern tile", tiled, true),
-    ] {
+fn a_feather_on_type_sees_the_blur_of_its_inline_graphics() {
+    use vectorcraft_doc::{CharStyle, InlineArt, NodeId, Symbol, TextObject, TextRun};
+    let written = |blur: f64| {
         let mut d = Document::new(200.0, 120.0);
-        d.symbols.push(Symbol { dynamic: false, name: "Soft".into(), art: Arc::new(blurred(10.0)) });
-        d.patterns.push(PatternDef::new("Dots", vec![Arc::new(blurred(10.0))]));
-        let mut n = Node { id: d.alloc_id(), ..art };
-        n.appearance.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 20.0}), visible: true });
+        let shape = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+        let mut art = Node::path(NodeId(1), shape, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        art.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({ "radius": blur }), visible: true });
+        d.symbols.push(Symbol { dynamic: false, name: "Soft".into(), art: Arc::new(art) });
+        let mut t = TextObject::point(Point::new(20.0, 80.0), "I", CharStyle { size: 40.0, ..Default::default() });
+        t.runs.push(TextRun { text: vectorcraft_doc::text::INLINE_CHAR.to_string(), inline: Some(InlineArt::new("Soft")), ..t.runs[0].clone() });
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        n.appearance.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 8.0}), visible: true });
         d.insert(Some(d.layers[0].id), 0, n).unwrap();
-        let svg = export(&d, &ExportOptions::default());
-        assert!(svg.matches("<g filter=").count() > 1, "{what} is written: {svg}");
-        assert_eq!(svg.contains("in=\"shape\""), solid, "{what}: {svg}");
-    }
+        export(&d, &ExportOptions::default())
+    };
+    let (sharp, blurred) = (written(0.0), written(8.0));
+    assert!(sharp.contains("slope=\"255\""), "a solid silhouette: {sharp}");
+    assert!(!blurred.contains("slope=\"255\""), "the blur's halo isn't made solid: {blurred}");
 }
 
 /// A Feather fades to nothing at the object's outline and an Inner Glow from the edge is strongest
