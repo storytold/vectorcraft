@@ -597,7 +597,7 @@ The rule reads the values that a `thread_local!` in test code declares. The line
 
 ### Guides a tool draws
 
-`tool.snap.guides()` is what the snapping of a tool keeps, and `tool.overlays(&cx)` is what the canvas shows, which can leave a guide out or move it. The lint also fails on a hit of `private-guides`, which reports a test that reads `….snap.guides()`, itself or through a test function of the file, and calls `overlays` neither itself nor through a function of the file; a nested function or a closure that nothing uses does not count. Compare the labels, the lines and their places in what `overlays(&cx)` returns. The rule does not report the tests of the snapping itself, where no tool holds the `snap`. When the list is the point of the test, write `// test-lint: allow private-guides <reason>` above the call that the lint names.
+`tool.snap.guides()` is what the snapping of a tool keeps, and `tool.overlays(&cx)` is what the canvas shows, which can leave a guide out or move it. The lint also fails on a hit of `private-guides`, which reports a test that reads `….snap.guides()`, itself or through a test function of the file, and calls `overlays` neither itself nor through one; a nested function or a closure that nothing uses does not count, and neither does a function of the same name in another module. Compare the labels, the lines and their places in what `overlays(&cx)` returns. The rule does not report the tests of the snapping itself, where no tool holds the `snap`. When the list is the point of the test, write `// test-lint: allow private-guides <reason>` above the call that the lint names.
 
 ### Objects a test looks up by id
 

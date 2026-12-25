@@ -29,7 +29,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::flow::{
-    Callable, Source, Span, arguments, callables, called, holder, locals, path_start, runs, source, unborrowed, unnamed, value_of, value_runs,
+    Callable, Source, Span, arguments, callables, called, holder, is_method, locals, path_start, runs, source, unborrowed, unnamed, value_of,
+    value_runs,
 };
 use super::{
     File, Hit, Rule, calls_at, crate_of, in_regions, is_ident, is_test_file, mask, matching, norm, parallel, skip_ws, statement_end, test_regions,
@@ -141,10 +142,6 @@ fn module(path: &str) -> &str {
     path.strip_suffix("/mod").unwrap_or(path).rsplit('/').next().unwrap_or_default()
 }
 
-fn is_method(c: &Callable) -> bool {
-    c.params.first().is_some_and(|first| first.ends_with("self"))
-}
-
 /// The names of the `static`s in the `thread_local!` blocks of test code, each with the rest of its
 /// declaration.
 fn limits(path: &str, m: &[u8]) -> Vec<(String, String)> {
@@ -220,13 +217,36 @@ enum Use {
     Read,
 }
 
+/// The closure that is the value of `argument`, or that a block there ends with (`{ let n = 1; || read(n) }`).
+/// The code before it in the block, and any other argument, runs on the thread that makes the call.
+fn given_closure(m: &[u8], argument: Span) -> Option<Span> {
+    let (mut from, mut to) = unborrowed(m, argument);
+    while m[from..to].starts_with(b"{") && matching(m, from).is_some_and(|close| close + 1 == to) {
+        (from, to) = (from + 1, to - 1);
+        let mut end = statement_end(&m[..to], from);
+        while end < to {
+            from = end + 1;
+            end = statement_end(&m[..to], from);
+        }
+        (from, to) = unborrowed(m, (from, to));
+    }
+    let mut pipe = from;
+    while pipe < to && m[pipe] != b'|' {
+        pipe = if matches!(m[pipe], b'(' | b'[' | b'{') { matching(m, pipe)? + 1 } else { pipe + 1 };
+    }
+    let head = m[from..pipe.min(to)].trim_ascii_end();
+    let before = head.strip_suffix(b"move").unwrap_or(head).trim_ascii_end();
+    // A loop or an `if` can stand before the closure without a `;`.
+    (pipe < to && (before.is_empty() || before.ends_with(b"}"))).then_some((from + before.len(), to))
+}
+
 /// The code that runs while a limit of the test is in effect, or between two reads of a counter, with the
 /// name of the limit and the place of the mention that starts it.
 fn spans(m: &[u8], all: &[Callable], limits: &Limits) -> Vec<(String, usize, Span)> {
     let mut found = vec![];
     // What runs on a thread of its own.
     let deep = calls_at(m, 0, m.len()).into_iter().filter(|(_, name, method)| !method && DEEP.contains(&name.as_str()));
-    let deep: Vec<Span> = deep.flat_map(|(at, ..)| arguments(m, at)).collect();
+    let deep: Vec<Span> = deep.flat_map(|(at, ..)| arguments(m, at)).filter_map(|argument| given_closure(m, argument)).collect();
     for (name, limit) in limits {
         // The uses in each body, in order, each with where the code after it starts.
         let mut uses: BTreeMap<Span, Vec<(usize, Use, usize)>> = BTreeMap::new();
@@ -474,6 +494,18 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_set_in_an_argument_holds_after_the_call() {
+        let calls =
+            ["vectorcraft_testkit::with_stack({ TEST_MAX.set(2); 8 << 20 }, || read(&b, 0))", "with_deep_stack({ TEST_MAX.set(2); || read(&b, 0) })"];
+        for call in calls {
+            let found = hits(&format!("{call};\n    open(&b);\n    TEST_MAX.set(MAX);"));
+            assert!(found.iter().any(|h| h.line == 4), "{call}: {found:?}");
+            let restored = hits(&format!("{call};\n    TEST_MAX.set(MAX);\n    open(&b);"));
+            assert!(restored.iter().all(|h| h.line != 5), "{call}: {restored:?}");
+        }
+    }
+
+    #[test]
     fn a_constant_that_is_not_the_usual_value_is_a_limit_of_the_test() {
         let set =
             |value: &str| hits(&format!("const LOW: usize = 2;\n    let old = TEST_MAX.replace({value});\n    open(&b);\n    TEST_MAX.set(old);"));
@@ -518,6 +550,12 @@ mod tests {
         let own = "with_deep_stack(|| {\n        READS.set(0);\n        read(&b, 0);\n        READS.get()\n    })";
         assert_eq!(hits(&format!("let a = {own};\n    let c = {own};\n    open(&b);\n    assert_eq!(a, c);")), []);
         assert_eq!(hits(&format!("READS.set(0);\n    let a = {own};\n    assert_eq!(READS.get(), a);")).len(), 1);
+        for before in ["let b = &b;", "for b in &list {\n            check(b);\n        }"] {
+            let block = format!(
+                "with_stack(9, {{\n        {before}\n        move || {{\n            READS.set(0);\n            READS.get()\n        }}\n    }})"
+            );
+            assert_eq!(hits(&format!("let a = {block};\n    let c = {block};\n    open(&b);\n    assert_eq!(a, c);")), [], "{before}");
+        }
         assert_eq!(hits("WRITES.set(0);\n    let d = open(&write(&d));\n    assert_eq!(WRITES.get(), 1);"), [], "a counter of writing files");
     }
 

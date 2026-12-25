@@ -1892,15 +1892,24 @@ fn zigzag_ridge_count_and_amplitude() {
     // one before. A ridge of the side points straight out, and one of a corner halfway between its two sides.
     let corners: Vec<Point> = square().subpaths[0].anchors.iter().map(|a| a.p).collect();
     let ridges: Vec<Point> = out.subpaths[0].anchors.iter().map(|a| a.p).collect();
+    // Square to a side, to the same hand of each.
+    let normal = |side: usize| {
+        let along = (corners[(side + 1) % 4] - corners[side % 4]).normalize();
+        craft_geom::Vec2::new(-along.y, along.x)
+    };
     for side in 0..4 {
         let (from, to) = (corners[side], corners[(side + 1) % 4]);
         let along = (to - from).normalize();
         // From the ridge of the first corner to the one of the next.
         let off: Vec<_> = (0..=5).map(|j| ridges[(side * 5 + j) % ridges.len()] - from.lerp(to, j as f64 / 5.0)).collect();
         assert!(off.iter().all(|v| close(v.hypot(), 10.0, 1e-3)), "side {side}: {off:?}");
-        let lean: Vec<f64> = off.iter().map(|v| v.dot(along).abs()).collect();
-        assert!(lean[1..5].iter().all(|&l| close(l, 0.0, 1e-3)), "side {side}: {off:?}");
-        assert!([lean[0], lean[5]].iter().all(|&l| close(l, 50f64.sqrt(), 1e-3)), "side {side}: {off:?}");
+        assert!(off[1..5].iter().all(|v| close(v.dot(along), 0.0, 1e-3)), "side {side}: {off:?}");
+        // As far out of the side as out of the one it meets there, or as far in. The other diagonal of the corner goes
+        // out of one side and into the other.
+        for (corner, beside) in [(off[0], side + 3), (off[5], side + 1)] {
+            let (out_of_side, out_of_beside) = (corner.dot(normal(side)), corner.dot(normal(beside)));
+            assert!(close(out_of_side.abs(), 50f64.sqrt(), 1e-3) && close(out_of_side, out_of_beside, 1e-3), "side {side}: {corner:?} in {off:?}");
+        }
         assert!(off.windows(2).all(|pair| pair[0].dot(pair[1]) < 0.0), "side {side}: {off:?}");
     }
 }

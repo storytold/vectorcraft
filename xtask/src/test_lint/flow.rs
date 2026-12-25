@@ -33,6 +33,11 @@ pub(super) struct Callable {
     pub(super) scope: Option<Span>,
 }
 
+/// Whether the function takes a `self`.
+pub(super) fn is_method(c: &Callable) -> bool {
+    c.params.first().is_some_and(|first| first.ends_with("self"))
+}
+
 /// Where the value of a name comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Source {
