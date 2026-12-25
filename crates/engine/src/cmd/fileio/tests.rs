@@ -959,7 +959,7 @@ fn fit_to_artwork_bounds_leaves_template_sublayers_out_of_a_layers_appearance() 
 #[test]
 fn a_legacy_page_of_the_arts_bounds_holds_the_template_sublayers_it_draws() {
     let doc = dressed_layer("distort.transform", Sublayer::Template).0;
-    let page = super::encode::art_page("document.export", &doc, &json!({"useArtboards": false}), |_| false).unwrap().unwrap().0;
+    let page = super::encode::art_page("document.export", &doc, &json!({"useArtboards": false}), false, |_| false).unwrap().unwrap().0;
     let held = vectorcraft_render::encode::art_bounds_as_held(&doc).unwrap();
     assert_eq!(page.artboards[0].rect, held);
     assert_ne!(held, vectorcraft_render::encode::art_bounds(&doc).unwrap(), "the effect reads the template");
@@ -1839,7 +1839,7 @@ fn first_pixel_at(orientation: u16) -> (bool, bool) {
 /// A little-endian EXIF block (a TIFF header and directory, as a PNG `eXIf` chunk or a WebP
 /// `EXIF` chunk holds it) with an Orientation of `orientation` and an XResolution and YResolution
 /// of `x` and `y` pixels per inch.
-fn exif_block(orientation: u16, (x, y): (u32, u32)) -> Vec<u8> {
+pub(super) fn exif_block(orientation: u16, (x, y): (u32, u32)) -> Vec<u8> {
     let entry = |tag: u16, kind: u16, value: u32| [&tag.to_le_bytes()[..], &kind.to_le_bytes(), &1u32.to_le_bytes(), &value.to_le_bytes()].concat();
     // Orientation, XResolution, YResolution, ResolutionUnit inches; the two rationals follow.
     [

@@ -267,6 +267,40 @@ fn webp_embeds_the_srgb_profile_unless_told_not_to() {
     }
 }
 
+/// JPEG, TIFF and WebP exports store the XMP packet in every color model and coding, the ones drawn
+/// as ink amounts included, and a WebP flags it in its `VP8X` header. Without one they hold none.
+#[test]
+fn raster_exports_store_the_xmp_packet() {
+    let d = circle_doc();
+    let packet = "<x>Zo\u{eb}</x>";
+    let cmyk = RasterExportOptions {
+        jpeg: jpeg::JpegOptions { color_model: jpeg::ColorModel::Cmyk, ..Default::default() },
+        tiff: tiff::TiffOptions { color_model: jpeg::ColorModel::Cmyk, ..Default::default() },
+        ..Default::default()
+    };
+    let rgb = RasterExportOptions::default();
+    let bare = RasterExportOptions { webp_embed_icc: false, ..Default::default() };
+    let lossy = RasterExportOptions { webp_lossless: false, ..Default::default() };
+    for (format, o) in [
+        (RasterFormat::Jpeg, &rgb),
+        (RasterFormat::Jpeg, &cmyk),
+        (RasterFormat::Tiff, &rgb),
+        (RasterFormat::Tiff, &cmyk),
+        (RasterFormat::WebP, &rgb),
+        (RasterFormat::WebP, &bare),
+        (RasterFormat::WebP, &lossy),
+    ] {
+        for xmp in [None, Some(packet.to_string())] {
+            let o = RasterExportOptions { xmp: xmp.clone(), ..o.clone() };
+            let file = Renderer::new().export_region(&d, d.artboards[0].rect, format, &o).unwrap();
+            assert_eq!(craft_image_codecs::decode(&file).unwrap().meta.xmp, xmp, "{format:?}");
+            if format == RasterFormat::WebP && xmp.is_some() {
+                assert_ne!(webp_chunk(&file, b"VP8X")[0] & 0x04, 0, "the VP8X XMP flag");
+            }
+        }
+    }
+}
+
 /// A lossy frame's tag (RFC 6386 §9.1) holds its first partition's size in 19 bits. A frame whose
 /// size field is at that limit may hold a larger partition, so it is refused; frames below it
 /// decode with another decoder at every quality, a 1 × 1 image and transparent pixels included.

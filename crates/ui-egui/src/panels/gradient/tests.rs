@@ -23,6 +23,21 @@ fn contour_controls_appear_only_after_opt_in_and_edit_the_art() {
     assert!(rig.number("Distance").is_some());
 }
 
+/// With Show Contour Gradient Type off, art that already has a contour gradient still shows its
+/// type and settings, and the type leaves the row once the art has another one.
+#[test]
+fn a_contour_gradient_shows_its_type_while_the_type_is_not_offered() {
+    let mut rig = Rig::new(app(json!({"gradient": {"kind": "contour", "contour": {"distance": 14.0}}})));
+    assert!(!rig.app().session.prefs.show_contour_gradient);
+    let on = |rig: &Rig, label: &str| rig.fixture.tree().toggled_of(rig.target(label).node);
+    assert_eq!(on(&rig, "Contour Gradient"), Some(Mixed::Same(true)));
+    assert_eq!(on(&rig, "Linear Gradient"), Some(Mixed::Same(false)));
+    assert!(rig.fixture.by_label("Distance").is_some());
+    rig.click("Linear Gradient");
+    assert_eq!(current(&rig.app()).map(|g| g.gradient.kind), Some(GradientKind::Linear));
+    assert!(rig.fixture.by_label("Contour Gradient").is_none());
+}
+
 #[test]
 fn text_range_fill_drafts_use_only_selected_characters() {
     for (start, end) in [(0, 2), (2, 4), (1, 3)] {

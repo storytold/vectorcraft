@@ -347,6 +347,11 @@ pub fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     fx::painted_reach(symbols, n)
 }
 
+/// [`drawn_bounds_with`] without the reach of `n`'s own raster effects: what they run on.
+pub fn effect_source_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    fx::drawn_bounds(symbols, n)
+}
+
 /// For a path or compound path whose own Rasterize effect is followed by Transform effects that
 /// move or copy the art ([`crate::effects::rasterize_stage`]): `n` with those Transform effects
 /// hidden, which the image is made of, and the maps they place the image by, the lowest first

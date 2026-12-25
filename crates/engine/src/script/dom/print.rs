@@ -978,7 +978,7 @@ fn print_params(job: &mut Job) -> Map<String, Value> {
 /// Everything is checked before the job is composed, and its size after.
 fn prepare(h: &Host, doc: Doc, mut job: Job) -> Answer {
     let state = &h.dom.printing;
-    let (printer, for_printer, spooler_copies) = {
+    let (printer, for_printer, spooler_copies, draws_in_srgb) = {
         let printers = state.printers.borrow();
         let Some(printers) = printers.as_ref() else { return Err(HostError::Error(NO_PRINTER.into())) };
         let printer = match job.printer.take().filter(|n| !n.is_empty()) {
@@ -986,7 +986,7 @@ fn prepare(h: &Host, doc: Doc, mut job: Job) -> Answer {
             Some(name) => return Err(HostError::Error(format!("PrintOptions.printerName names no installed printer: {name}"))),
             None => printers.default_name().map(str::to_string).ok_or_else(|| HostError::Error(NO_DEFAULT_PRINTER.into()))?,
         };
-        (printer, printers.for_printer, printers.spooler_copies)
+        (printer, printers.for_printer, printers.spooler_copies, printers.draws_in_srgb)
     };
     if state.waiting.get() {
         return Err(HostError::Error(PRINT_WAITING.into()));
@@ -1008,6 +1008,9 @@ fn prepare(h: &Host, doc: Doc, mut job: Job) -> Answer {
     }
     if spooler_copies {
         p.insert("spoolerCopies".into(), json!(true));
+    }
+    if draws_in_srgb {
+        p.insert("documentColors".into(), json!("srgb"));
     }
     // `file.print` counts the pages of the art as it prints and composes the job only when they fit.
     p.insert("maxPages".into(), json!(MAX_SHEETS.saturating_sub(sheets)));

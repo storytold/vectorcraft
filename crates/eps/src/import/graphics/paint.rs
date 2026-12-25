@@ -1,9 +1,14 @@
-use super::state::{GState, Space, process, tiling_hash};
+use super::state::{GState, Space, Table, Tiling, Warned, process, tiling_hash};
 use super::{
     Affine, Arc, CURVES_CUT, Color, DictRef, FUNCTION_OPS, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, HashSet, Interp, Key,
     LIMIT, MAX_APART, MAX_FUNCTION_VISITS, MAX_HIVAL, MAX_INKS, MAX_STITCH_STOPS, NESTED_PATTERNS, Node, NodeId, NodeKind, Obj, Paint, PatternDef,
     Point, PsError, REGISTRATION, Rc, Rect, Res, SHADING_SAMPLES, Shared, UNKNOWN_FUNCTIONS, UNKNOWN_SHADINGS, Vec2, clamp_between, ps_err,
 };
+
+/// Most placements a pattern is drawn for so that its images have hard pixels where they are coarse.
+/// Set at yet another size, it keeps the swatch drawn nearest that size: a cell with many images set
+/// at a thousand sizes would otherwise use up the memory and operations a program may take.
+const MAX_PLACEMENTS: usize = 16;
 
 #[cfg(test)]
 thread_local! {
@@ -18,6 +23,9 @@ pub(crate) fn tilings_compared() -> u64 {
     TILINGS_COMPARED.get()
 }
 
+/// Most items read of a colour space's array: the family name and three operands.
+const SPACE_ITEMS: usize = 4;
+
 impl Interp<'_> {
     // ---------- colour ----------
 
@@ -26,14 +34,16 @@ impl Interp<'_> {
         if depth > 4 {
             return ps_err("limitcheck", "setcolorspace");
         }
+        let typecheck = || PsError::Ps("typecheck", "setcolorspace".into());
         let (family, items) = match o {
-            Obj::Name(n) | Obj::Exec(n) => (n.clone(), vec![]),
+            Obj::Name(_) | Obj::Exec(_) => (self.space_text(o)?.ok_or_else(typecheck)?, vec![]),
             Obj::Array { items, .. } => {
-                let v = items.to_vec();
-                let n = v.first().and_then(Obj::text).ok_or(PsError::Ps("typecheck", "setcolorspace".into()))?;
+                // Only the family and its operands are read, whatever the array's length.
+                let v = items.sub(0, items.len().min(SPACE_ITEMS)).ok_or_else(typecheck)?.to_vec();
+                let n = self.space_text(v.first().ok_or_else(typecheck)?)?.ok_or_else(typecheck)?;
                 (n, v)
             }
-            _ => return ps_err("typecheck", "setcolorspace"),
+            _ => return Err(typecheck()),
         };
         let arg = |i: usize| items.get(i).cloned().ok_or(PsError::Ps("rangecheck", "setcolorspace".into()));
         Ok(match &*family {
@@ -53,12 +63,21 @@ impl Interp<'_> {
                 _ => Space::Rgb,
             },
             "Separation" | "DeviceN" => {
-                let names: Vec<Rc<str>> = match arg(1)? {
-                    Obj::Array { items, .. } => items.borrow().iter().filter_map(Obj::text).collect(),
-                    o => o.text().into_iter().collect(),
+                let inks: Vec<Obj> = match arg(1)? {
+                    Obj::Array { items, .. } => {
+                        self.spend_bytes(items.len())?;
+                        let is_text = |o: &&Obj| matches!(o, Obj::Name(_) | Obj::Exec(_) | Obj::Str(_) | Obj::ExecStr(_));
+                        items.borrow().iter().filter(is_text).take(MAX_INKS + 1).cloned().collect()
+                    }
+                    o => vec![o],
                 };
-                if names.len() > MAX_INKS {
+                // Too many inks are refused before any of their names is read.
+                if inks.len() > MAX_INKS {
                     return ps_err("limitcheck", "DeviceN");
+                }
+                let mut names: Vec<Rc<str>> = Vec::with_capacity(inks.len());
+                for ink in &inks {
+                    names.extend(self.space_text(ink)?);
                 }
                 let alt = self.space_of(&arg(2)?, depth + 1)?;
                 Space::Inks { names, alt: Rc::new(alt), tint: arg(3)? }
@@ -68,9 +87,18 @@ impl Interp<'_> {
                 let hival =
                     arg(2)?.as_num().filter(|v| (0.0..=MAX_HIVAL as f64).contains(v)).ok_or(PsError::Ps("rangecheck", "Indexed".into()))? as usize;
                 let n = base.n();
-                let table: Vec<f64> = match arg(3)? {
-                    Obj::Str(s) => s.borrow().iter().map(|b| f64::from(*b) / 255.0).collect(),
+                // The table is made again each time the space is selected, and every graphics state
+                // kept with the space holds it: its work and its memory count.
+                let table = match arg(3)? {
+                    Obj::Str(s) => {
+                        self.spend_bytes(s.len())?;
+                        self.alloc(s.len())?;
+                        Table::Bytes(Rc::from(&*s.borrow()))
+                    }
                     p @ Obj::Array { .. } => {
+                        // An empty procedure runs no operation of its own.
+                        self.spend(hival as u64 + 1)?;
+                        self.alloc((hival + 1) * n * std::mem::size_of::<f64>())?;
                         let mut t = Vec::with_capacity((hival + 1) * n);
                         for i in 0..=hival {
                             self.push(Obj::Int(i as i64))?;
@@ -81,14 +109,29 @@ impl Interp<'_> {
                             }
                             t.extend(c);
                         }
-                        t
+                        Table::Nums(t.into())
                     }
                     _ => return ps_err("typecheck", "Indexed"),
                 };
-                Space::Indexed { base: Rc::new(base), table: Rc::new(table) }
+                Space::Indexed { base: Rc::new(base), table }
             }
             _ => return ps_err("undefined", &family),
         })
+    }
+
+    /// The text of `o`, a colour space's family or one of its inks. A long name is read whole and
+    /// a string's text is copied each time the space is selected, so both count first.
+    fn space_text(&mut self, o: &Obj) -> Res<Option<Rc<str>>> {
+        match o {
+            Obj::Name(n) | Obj::Exec(n) => self.spend_bytes(n.len())?,
+            Obj::Str(s) | Obj::ExecStr(s) => {
+                self.spend_bytes(s.len())?;
+                // The text is a copy of the string (a bigger one when bytes are replaced).
+                self.alloc(s.len().saturating_mul(3))?;
+            }
+            _ => {}
+        }
+        Ok(o.text())
     }
 
     pub(super) fn set_space(&mut self, o: Obj) -> Res {
@@ -103,7 +146,8 @@ impl Interp<'_> {
     pub(super) fn set_comps(&mut self, comps: Vec<f64>) -> Res {
         let space = self.g.space.clone();
         (self.g.mesh, self.g.shading) = (None, None);
-        self.g.paint = self.paint_of(&space, &comps)?;
+        let paint = self.paint_of(&space, &comps)?;
+        self.g.set_paint(paint);
         self.g.comps = comps;
         Ok(())
     }
@@ -137,6 +181,7 @@ impl Interp<'_> {
                                 c
                             }
                         };
+                        self.spend_bytes(one.len())?;
                         Paint::Solid { color: full.tinted(t), swatch: Some(one.to_string()), tint: t }
                     }
                     _ => Paint::solid(self.tint_color(alt, tint, comps)?),
@@ -145,12 +190,19 @@ impl Interp<'_> {
             Space::Indexed { base, table } => {
                 let n = base.n();
                 let i = comps.first().copied().unwrap_or(0.0).round().max(0.0) as usize;
-                let c = table.get(i * n..i * n + n).ok_or(PsError::Ps("rangecheck", "setcolor".into()))?.to_vec();
-                Paint::solid(process(base, &c).unwrap_or(Color::BLACK))
+                let c = table.color(i, n).ok_or(PsError::Ps("rangecheck", "setcolor".into()))?;
+                // The base may be inks (PLRM 3rd ed., §4.8.4), whose color comes from their tint transform.
+                self.paint_of(base, &c)?
             }
             Space::Pattern(_) => Paint::None,
             s => Paint::solid(process(s, comps).unwrap_or(Color::BLACK)),
         })
+    }
+
+    /// Count `bytes` that a paint or a type style takes ([`super::paint_bytes`]) in the art drawn.
+    /// Most take none, and are drawn also when an image left out has used up the memory.
+    pub fn keep(&mut self, bytes: usize) -> Res {
+        if bytes == 0 { Ok(()) } else { self.alloc(bytes) }
     }
 
     /// The alternate colour of inks at `comps`, through the tint transform.
@@ -188,7 +240,8 @@ impl Interp<'_> {
             None => None,
         };
         (self.g.mesh, self.g.shading) = (None, None);
-        self.g.paint = self.pattern_paint(&d, under)?;
+        let paint = self.pattern_paint(&d, under)?;
+        self.g.set_paint(paint);
         Ok(())
     }
 
@@ -219,6 +272,7 @@ impl Interp<'_> {
     /// pattern space, one cell of `XStep` × `YStep` from the corner of its `BBox`; `m` maps pattern
     /// space onto the document.
     fn tiling(&mut self, d: &DictRef, under: Option<Paint>, m: Affine) -> Res<Paint> {
+        self.spend_numbers(d, &["BBox"])?;
         let get = |k: &str| d.borrow().get(&Key::name(k)).cloned();
         let bbox: Vec<f64> = get("BBox").and_then(|o| o.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default();
         let [x0, y0, x1, y1] = bbox[..] else { return ps_err("rangecheck", "BBox") };
@@ -229,28 +283,120 @@ impl Interp<'_> {
         let proc = get("PaintProc").ok_or(PsError::Ps("undefined", "PaintProc".into()))?;
         let key = proc.items().cloned().ok_or(PsError::Ps("typecheck", "PaintProc".into()))?;
         let hash = tiling_hash(&key, tile, under.as_ref());
+        // Images in the cell are measured as this use of the pattern draws them. When no swatch of
+        // the pattern has the same ones drawn with hard pixels, it gets another swatch.
+        let around = self.out.cell;
+        let cell = around * m;
+        // Another swatch of the pattern, the one drawn nearest this size, how many placements the
+        // pattern is listed for, and how many images the lookup measured.
+        let (mut other, mut nearest, mut listed, mut measured) = (None, f64::INFINITY, 0usize, 0u64);
         let made = self.out.tilings.get(&hash).and_then(|list| {
-            list.iter().find(|(p, t, u, _)| {
+            list.iter().find(|t| {
                 #[cfg(test)]
                 TILINGS_COMPARED.set(TILINGS_COMPARED.get().saturating_add(1));
-                p.same(&key) && *t == tile && *u == under
+                if !(t.proc.same(&key) && t.tile == tile && t.under == under) {
+                    return false;
+                }
+                measured = measured.saturating_add(t.images.sizes.len() as u64);
+                listed += 1;
+                let apart = (t.cell.determinant() / cell.determinant()).abs().ln().abs();
+                if other.is_none() || apart < nearest {
+                    (other, nearest) = (Some(*t), apart);
+                }
+                t.same_pixels(cell)
             })
         });
-        if let Some((.., name)) = made {
-            return Ok(Paint::Pattern { pattern: name.clone(), xf });
+        let deepest = self.out.apart >= MAX_APART;
+        let keep = |t: &Tiling| (t.name.clone(), t.images.clone(), t.cost);
+        // Nested too deep to draw another, listed for as many placements as it can be, or too
+        // costly to draw again, the pattern keeps that swatch.
+        let costly = |t: &&Tiling| self.out.half_drawn() || !self.affords(t.cost);
+        let made = made.or(other.filter(|t| deepest || listed >= MAX_PLACEMENTS || costly(t))).map(keep);
+        let other = other.map(keep);
+        self.spend(measured)?;
+        if let Some((name, images, _)) = made {
+            self.out.images.add(&images, m);
+            return Ok(Paint::Pattern { pattern: name, xf });
         }
-        if self.out.apart >= MAX_APART {
+        if deepest {
             self.out.warn(NESTED_PATTERNS);
             return Ok(Paint::solid(Color::gray(0.5)));
         }
+        // Drawn again, the cell leaves the stacks as they were: a pattern with one swatch runs its
+        // `PaintProc` only once.
+        let stacks = if other.is_some() {
+            self.spend_bytes(self.stack.len() + self.dicts.len())?;
+            Some((self.stack.clone(), self.dicts.clone()))
+        } else {
+            None
+        };
+        let (depth, before) = (self.depth, self.used());
+        let peak_around = std::mem::replace(&mut self.peak, before.0);
         let paint = under.clone();
+        self.out.cell = cell;
+        let images_around = std::mem::take(&mut self.out.images);
+        let warned_around = self.out.swap_warnings(Warned::default());
+        // Drawn again, the cell may cost more than it did before: it leaves the program half of
+        // what it may use.
+        let sparing = self.sparing;
+        self.sparing |= other.is_some();
+        let (saves, mark) = (self.open_saves(), self.out.mark());
+        // Nor does it restore a `save` the program made before it.
+        let kept_saves = self.kept_saves;
+        if other.is_some() {
+            self.kept_saves = saves;
+        }
         let art = self.draw_apart(Rect::new(x0, y0, x1, y1).abs(), |it| {
             if let Some(p) = paint {
-                it.g.paint = p;
+                it.g.set_paint(p);
             }
             it.push(Obj::Dict(d.clone()))?;
             it.call(proc)
-        })?;
+        });
+        (self.sparing, self.kept_saves) = (sparing, kept_saves);
+        self.out.cell = around;
+        let images = std::mem::replace(&mut self.out.images, images_around);
+        let warned = self.out.swap_warnings(warned_around);
+        // Drawing the cell takes the most memory it had at one time, not only what it still has.
+        let drawn = (self.peak.saturating_sub(before.0), self.used().1.saturating_sub(before.1));
+        self.peak = self.peak.max(peak_around);
+        if let Some((name, first, cost)) = other {
+            // A `PaintProc` that draws once only (it reads a file that is at or near its end now,
+            // say), reaches a limit or ends the page leaves the pattern the swatch it has. So does
+            // one that would leave the file less than half of the art it may draw.
+            let failed = match &art {
+                Ok(art) => art.is_empty() || !images.as_whole_as(&first) || self.out.half_drawn(),
+                Err(_) => true,
+            };
+            if let Some((stack, dicts)) = stacks {
+                (self.stack, self.dicts) = (stack, dicts);
+            }
+            if failed {
+                if art.is_err() {
+                    self.depth = depth;
+                    self.fault = None;
+                }
+                // After one that reached a limit no pattern is drawn again: `affords` is false.
+                if matches!(art, Err(PsError::Limit(_))) {
+                    self.spend_half();
+                }
+                // What the cell changed since a `save` it left open goes with its art.
+                self.undo_saves(saves);
+                self.out.take_back(mark, &warned);
+                self.out.images.add(&first, m);
+                // The next use at this size finds the swatch without drawing the cell.
+                let kept = Tiling { proc: key, tile, under, cell, images: first, cost, name: name.clone() };
+                self.out.list_tiling(hash, kept);
+                return Ok(Paint::Pattern { pattern: name, xf });
+            }
+            // A `save` the cell left open went from the stack with the rest of what it left there.
+            self.forget_saves(saves);
+            // The colors of the cell count once toward the document's color mode.
+            self.out.count_colors_once(mark);
+        }
+        self.out.add_warnings(&warned);
+        let art = art?;
+        self.out.images.add(&images, m);
         if art.is_empty() {
             return Ok(Paint::None);
         }
@@ -259,10 +405,11 @@ impl Interp<'_> {
         let name = format!("Pattern {}", self.out.doc.patterns.len() + 1);
         let mut def = PatternDef::new(&name, art);
         def.tile = tile;
-        self.out.doc.patterns.push(def);
+        self.out.add_pattern(def, mark, &warned);
         // A cell with a NaN corner equals no cell, so the lookup above could never find it.
         if !tile.is_nan() {
-            self.out.tilings.entry(hash).or_insert_with(|| Vec::with_capacity(1)).push((key, tile, under, name.clone()));
+            let made = Tiling { proc: key, tile, under, cell, images, cost: drawn, name: name.clone() };
+            self.out.list_tiling(hash, made);
         }
         Ok(Paint::Pattern { pattern: name, xf })
     }
@@ -297,8 +444,18 @@ impl Interp<'_> {
         Ok(nodes)
     }
 
-    /// An axial or radial shading as a gradient, `m` mapping its space onto the document.
+    /// An axial or radial shading as a gradient, `m` mapping its space onto the document. What it
+    /// takes counts only while it is made: the caller counts it for as long as it keeps it.
     pub(super) fn gradient(&mut self, sh: &DictRef, m: Affine) -> Res<Option<GradientPaint>> {
+        let mut names = 0;
+        let g = self.make_gradient(sh, m, &mut names);
+        self.unalloc(names);
+        g
+    }
+
+    /// [`Self::gradient`], which counts the names of the inks of its stops as it copies them and adds
+    /// the bytes counted to `names`.
+    fn make_gradient(&mut self, sh: &DictRef, m: Affine, names: &mut usize) -> Res<Option<GradientPaint>> {
         let get = |k: &str| sh.borrow().get(&Key::name(k)).cloned();
         let kind = get("ShadingType").and_then(|o| o.as_num()).unwrap_or(0.0);
         if !is_gradient(sh) {
@@ -306,12 +463,10 @@ impl Interp<'_> {
             return Ok(None);
         }
         let space = self.space_of(&get("ColorSpace").ok_or(PsError::Ps("undefined", "ColorSpace".into()))?, 0)?;
+        self.spend_numbers(sh, &["Coords", "Domain"])?;
         let nums = |o: Option<Obj>| -> Vec<f64> {
             o.and_then(|o| o.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default()
         };
-        // Its arrays are read whole too (`Extend` by [`shading_extent`]).
-        let read = |k: &&str| get(k).and_then(|o| o.items().map(Shared::len)).unwrap_or(0);
-        self.spend_bytes(["Coords", "Domain", "Extend"].iter().map(read).sum())?;
         let coords = nums(get("Coords"));
         let domain = nums(get("Domain"));
         let (d0, d1) = (domain.first().copied().unwrap_or(0.0), domain.get(1).copied().unwrap_or(1.0));
@@ -336,13 +491,24 @@ impl Interp<'_> {
         ts.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
         let radial = kind == 3.0;
         let c = |i: usize| coords.get(i).copied().unwrap_or(0.0);
-        let (r0, r1) = (c(2).max(0.0), c(5).max(1e-6));
+        // The circles of a radial shading (`[x0 y0 r0 x1 y1 r1]`); an axial one is `[x0 y0 x1 y1]`,
+        // of which only the start `c0` is read here.
+        let (r0, r1) = (c(2).max(0.0), c(5).max(0.0));
+        let (c0, c1) = (Point::new(c(0), c(1)), Point::new(c(3), c(4)));
+        // Circles on a narrow cone whose tip the shading paints: a linear gradient along it.
+        let extend = |i: usize| matches!(get("Extend").as_ref().and_then(Obj::items).and_then(|e| e.get(i)), Some(Obj::Bool(true)));
+        let cone = if radial { GradientGeom::along_cone((c0, r0), (c1, r1), [extend(0), extend(1)]) } else { None };
+        let radial = radial && cone.is_none();
+        let decreasing = radial && r0 > r1;
+        let (inner_c, inner_r, outer_c, outer_r) = if decreasing { (c1, r1, c0, r0) } else { (c0, r0, c1, r1) };
+        let outer_r_safe = outer_r.max(1e-6);
         let mut stops = Vec::with_capacity(ts.len());
         let stop = |paint: Paint, offset: f64| match paint {
             Paint::Solid { color, swatch, tint } => GradientStop { swatch, tint, ..GradientStop::new(offset as f32, color) },
             _ => GradientStop::new(offset as f32, Color::BLACK),
         };
-        let offset_of = |t: f64| if radial { (r0 + (r1 - r0) * t) / r1 } else { t };
+        // Relative to the outer radius: an inner radius shifts the stops outwards.
+        let offset_of = |t: f64| if radial { (r0 + (r1 - r0) * t) / outer_r_safe } else { t };
         // The tint transform of two inks or more need not be linear, so their colour can curve
         // where the function is straight. (One ink's colour is a tint of it, which is straight.)
         let curves = sampled_at_bends && matches!(&space, Space::Inks { names, .. } if names.len() > 1);
@@ -386,18 +552,34 @@ impl Interp<'_> {
                 }
             }
             last = Some((t, after.color));
+            // Each stop has a copy of its ink's name. (Those between two stops have none.)
+            let kept = stops.len();
             stops.extend(before);
             stops.push(after);
+            let copied = super::state::stop_names(stops.get(kept..).unwrap_or_default());
+            self.keep(copied)?;
+            *names += copied;
+        }
+        // A decreasing shading (`r0 > r1`) has its end at the inner circle: its stops, the pairs at
+        // hard color changes included, are turned around to run outwards.
+        if decreasing {
+            stops.reverse();
         }
         let (gk, geom) = if radial {
-            let centre = Point::new(c(3), c(4));
-            let mut geom = GradientGeom { start: centre, end: centre + Vec2::new(r1, 0.0), aspect: 1.0, focal: None };
-            geom.set_focal(Some(Point::new(c(0), c(1))));
+            // The outer circle is the extent. When the inner circle is off its center, the focal
+            // point is the apex of the cone the circles lie on (where the radius reaches 0), so
+            // the level circle at `inner_r / outer_r` lands on the inner circle.
+            let apex = if outer_r - inner_r > 1e-6 { inner_c + (inner_c - outer_c) * (inner_r / (outer_r - inner_r)) } else { inner_c };
+            let mut geom = GradientGeom { start: outer_c, end: outer_c + Vec2::new(outer_r_safe, 0.0), aspect: 1.0, focal: None };
+            geom.set_focal(Some(apex));
             geom.transform(m, GradientKind::Radial);
             (GradientKind::Radial, geom)
+        } else if let Some(mut geom) = cone {
+            geom.transform(m, GradientKind::Linear);
+            (GradientKind::Linear, geom)
         } else {
             // Its lines of one color are square to its axis in its own space, not after an uneven scale.
-            let mut geom = GradientGeom { start: Point::new(c(0), c(1)), end: Point::new(c(2), c(3)), aspect: 1.0, focal: None };
+            let mut geom = GradientGeom { start: c0, end: Point::new(c(2), c(3)), aspect: 1.0, focal: None };
             geom.transform(m, GradientKind::Linear);
             (GradientKind::Linear, geom)
         };
@@ -449,9 +631,15 @@ impl Interp<'_> {
             _ => return ps_err("typecheck", "Function"),
         };
         let get = |k: &str| d.borrow().get(&Key::name(k)).cloned();
-        // Each evaluation reads the function's arrays, whatever their length.
-        let read = |k: &&str| get(k).and_then(|o| o.items().map(Shared::len)).unwrap_or(0);
-        self.spend_bytes(["Domain", "Range", "Size", "Encode", "Decode", "C0", "C1", "Bounds"].iter().map(read).sum())?;
+        let kind = get("FunctionType").and_then(|o| o.as_num());
+        // Each evaluation reads the arrays of the function's type, whatever their length.
+        let read: &[&str] = match kind {
+            Some(0.0) => &["Domain", "Range", "Size", "Encode", "Decode"],
+            Some(2.0) => &["Domain", "C0", "C1"],
+            Some(3.0) => &["Domain", "Bounds", "Encode"],
+            _ => &["Domain", "Range"],
+        };
+        self.spend_numbers(&d, read)?;
         let nums = |o: Option<Obj>| -> Vec<f64> {
             o.and_then(|o| o.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default()
         };
@@ -461,7 +649,7 @@ impl Interp<'_> {
             [a, b, ..] => clamp_between(t, *a, *b),
             _ => t,
         };
-        match get("FunctionType").and_then(|o| o.as_num()) {
+        match kind {
             Some(0.0) => self.sampled(&d, x),
             Some(2.0) => {
                 let c0 = nums(get("C0"));
@@ -521,12 +709,15 @@ const RING_TOLERANCE: f64 = 0.01;
 /// Most sides of that polygon.
 const MAX_RING: usize = 1024;
 
+/// The arrays of a shading that [`shading_extent`] reads whole.
+pub(super) const EXTENT_ARRAYS: [&str; 2] = ["Extend", "Coords"];
+
 /// The part of `area` (in the document) that axial or radial shading `sh`, mapped into the
 /// document by `m`, paints, as a convex polygon; `None` when it paints all of it. Without
 /// `Extend` an axial shading paints only between the lines through its ends across its axis, and
 /// a radial one only over its circles (PLRM 3rd ed. §4.9.3, shading types 2 and 3: `Extend`
-/// defaults to `[false false]`). A radial shading extended at one end only, or starting from a
-/// circle with a radius, is not bounded here (it paints all of `area`).
+/// defaults to `[false false]`). A radial shading extended at one end only, or between two circles
+/// that both have a radius, is not bounded here (it paints all of `area`).
 pub(super) fn shading_extent(sh: &DictRef, m: Affine, area: Rect) -> Option<Vec<Point>> {
     let d = sh.borrow();
     let nums = |k: &str| -> Vec<f64> {
@@ -562,19 +753,26 @@ pub(super) fn shading_extent(sh: &DictRef, m: Affine, area: Rect) -> Option<Vec<
                 poly = clip_half(&poly, |p| (p1 - p).dot(axis));
             }
         }
-        Some(3.0) if !e0 && !e1 && at(2) <= 0.0 && at(5) > 0.0 => {
-            // The circles from a point to a circle cover the hull of that point and circle.
-            let (p0, c1, r1) = (Point::new(at(0), at(1)), Point::new(at(3), at(4)), at(5));
+        Some(3.0) if !e0 && !e1 && ((at(2) <= 0.0 && at(5) > 0.0) || (at(5) <= 0.0 && at(2) > 0.0)) => {
+            // The circles between a point and a circle cover the hull of that point and circle,
+            // whether the shading grows from the point (`r0 <= 0 < r1`) or shrinks into it
+            // (`r0 > 0 >= r1`).
+            let (pt, outer_c, outer_r) = if at(2) > at(5) {
+                (Point::new(at(3), at(4)), Point::new(at(0), at(1)), at(2))
+            } else {
+                (Point::new(at(0), at(1)), Point::new(at(3), at(4)), at(5))
+            };
             // Enough sides that each lies within `RING_TOLERANCE` of the circle in the document
             // (the radius scaled by the most `m` stretches any direction), from 64 to `MAX_RING`.
             let [a, b, c, d, ..] = m.as_coeffs();
             let (sum, det) = (a * a + b * b + c * c + d * d, a * d - b * c);
             let stretch = ((sum + (sum * sum - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt();
-            let r = r1 * stretch;
+            let r = outer_r * stretch;
             let sides = (std::f64::consts::PI / (1.0 - RING_TOLERANCE / r).clamp(-1.0, 1.0).acos()).ceil();
             let sides = if sides.is_finite() { (sides as usize).clamp(64, MAX_RING) } else { MAX_RING };
-            let ring: Vec<Point> = (0..sides).map(|i| c1 + Vec2::from_angle(i as f64 * std::f64::consts::TAU / sides as f64) * r1).collect();
-            for edge in hull(&[ring, vec![p0]].concat()).windows(2) {
+            let ring: Vec<Point> =
+                (0..sides).map(|i| outer_c + Vec2::from_angle(i as f64 * std::f64::consts::TAU / sides as f64) * outer_r).collect();
+            for edge in hull(&[ring, vec![pt]].concat()).windows(2) {
                 if let [a, b] = edge {
                     let (a, b) = (*a, *b);
                     poly = clip_half(&poly, |p| (b - a).cross(p - a));
@@ -698,7 +896,9 @@ fn linear_points(f: &Obj, depth: u32, visits: &mut usize) -> Option<Vec<f64>> {
             if !fs.iter().all(|g| linear_points(g, depth + 1, visits).is_some_and(|p| p.is_empty())) {
                 return None;
             }
-            d.get(&Key::name("Bounds"))?.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())
+            // The caller samples a function of more bounds than the cap: they aren't read.
+            let bounds = d.get(&Key::name("Bounds"))?.items().filter(|b| b.len() <= MAX_STITCH_STOPS)?;
+            Some(bounds.borrow().iter().filter_map(Obj::as_num).collect())
         }
         _ => None,
     }
