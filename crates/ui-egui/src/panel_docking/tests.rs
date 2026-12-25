@@ -1733,9 +1733,9 @@ fn text_panels_cycle_display_sizes_only_with_text_to_set() {
                 .filter_map(|(_, node)| {
                     let b = node.bounds()?;
                     let center = pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
-                    (tab.y_range().contains(center.y) && center.x <= tab.left()).then_some((node.is_disabled(), center))
+                    (tab.y_range().contains(center.y) && center.x >= tab.right()).then_some((node.is_disabled(), center))
                 })
-                .max_by(|(_, a), (_, b)| a.x.total_cmp(&b.x))
+                .min_by(|(_, a), (_, b)| a.x.total_cmp(&b.x))
                 .expect("the active panel has a display-size button")
         };
         let (disabled, point) = button(&h);
@@ -1824,6 +1824,96 @@ fn panels_without_visible_options_do_not_cycle_display_sizes() {
     for panel in ["transform", crate::panels::flattener_preview::ID] {
         assert!(!sizes::button(&h.app, panel).unwrap().0);
         assert!(h.app.run("window.panel.cycleOptions", json!({"panel": panel})).is_err(), "{panel} requires a document");
+    }
+}
+
+/// #14310: Align has display sizes and Pathfinder has none. Bringing either to the front of a group they share, docked,
+/// floating or in an icon column's flyout, leaves both tabs where they were, with the button after them.
+#[test]
+fn tabs_keep_their_places_when_only_some_panels_have_display_sizes() {
+    let onto_align = || json!({"panel": "pathfinder", "onto": "align"});
+    let docks = vec![("window.panel.dock", json!({"panel": "align", "below": "layers"})), ("window.panel.dock", onto_align())];
+    let floats = vec![("window.panel.float", json!({"panel": "align"})), ("window.panel.float", onto_align())];
+    // The default icon column holds Transform, Align and Pathfinder in one group.
+    let flyout = vec![("window.panel.close", json!({"panel": "transform"}))];
+    for (place, setup) in [("docked", docks), ("floating", floats), ("flyout", flyout)] {
+        let mut h = Harness::new();
+        for (command, params) in setup {
+            h.app.run(command, params).unwrap_or_else(|error| panic!("{place}: {error}"));
+        }
+        h.frames(3);
+        let mut tabs_with = |front: &str| {
+            h.app.run("window.panel.activate", json!({"panel": front})).unwrap();
+            h.frames(3);
+            let button = h.node_named("Cycle Display Sizes").filter(|_| front == "align").and_then(|node| node.bounds());
+            let tabs =
+                ["align", "pathfinder"].map(|panel| h.tab(panel).unwrap_or_else(|| panic!("{place}: the {panel} tab shows with {front} in front")));
+            (tabs, button)
+        };
+        let (with_align, button) = tabs_with("align");
+        let button = button.unwrap_or_else(|| panic!("{place}: Align in front shows its display-size button"));
+        for tab in with_align {
+            assert!(tab.right() <= button.x0 as f32 + 0.5, "{place}: the tab {tab:?} is before the button {button:?}");
+        }
+        let (with_pathfinder, _) = tabs_with("pathfinder");
+        for (before, after) in with_align.into_iter().zip(with_pathfinder) {
+            assert!((before.left() - after.left()).abs() < 0.5, "{place}: the tab moved from {before:?} to {after:?}");
+            assert!((before.right() - after.right()).abs() < 0.5, "{place}: the tab was resized from {before:?} to {after:?}");
+        }
+    }
+}
+
+/// In a docked group too narrow for its tabs, the display-size button stays whole beside them: it is clear of every tab
+/// and of the panel menu button, and a click near either side of it changes the panel's size.
+#[test]
+fn the_display_size_button_takes_clicks_in_a_narrow_crowded_group() {
+    use egui::accesskit::Role;
+
+    let mut h = Harness::new();
+    let docks = [
+        json!({"panel": "transform", "below": "layers"}),
+        json!({"panel": "align", "onto": "transform"}),
+        json!({"panel": "pathfinder", "onto": "align"}),
+    ];
+    for params in docks {
+        h.app.run("window.panel.dock", params).unwrap();
+    }
+    h.app.run("window.panel.activate", json!({"panel": "align"})).unwrap();
+    for wider in [0.0, 10.0, 20.0, 40.0] {
+        let mut layout = h.layout();
+        for column in end_dock_mut(&mut layout).expect("the default layout has an end dock").iter_mut().filter(|column| !column.iconic) {
+            column.width = Some(PANEL_MIN_WIDTH + wider);
+        }
+        h.set_layout(layout);
+        h.frames(3);
+        let button = h.named("Cycle Display Sizes", Role::Button).expect("Align in front shows its display-size button");
+        for panel in ["transform", "align", "pathfinder"] {
+            if let Some(tab) = h.tab(panel) {
+                assert!(tab.right() <= button.left() + 0.5, "{wider} points over the least: the tab {tab:?} is before the button {button:?}");
+            }
+        }
+        let on_line = |r: &Rect| r.y_range().contains(button.center().y) && r.left() > button.center().x;
+        let menus: Vec<Rect> = h
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == Role::Button && node.label() == Some("Panel Menu"))
+            .filter_map(|(_, node)| node.bounds())
+            .map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
+            .filter(on_line)
+            .collect();
+        assert!(!menus.is_empty(), "the group's panel menu button follows the display-size button");
+        for menu in menus {
+            assert!(button.right() <= menu.left() + 0.5, "{wider} points over the least: the button {button:?} is before the menu {menu:?}");
+        }
+        for x in [button.left() + button.width() * 0.1, button.right() - button.width() * 0.1] {
+            let hidden = crate::panels::part_hidden(&h.app, "align-hide-options");
+            h.click(pos2(x, button.center().y));
+            assert_ne!(
+                crate::panels::part_hidden(&h.app, "align-hide-options"),
+                hidden,
+                "{wider} points over the least: a click at {x} on {button:?}"
+            );
+        }
     }
 }
 
@@ -1923,34 +2013,43 @@ fn selection_properties_focus_does_not_survive_a_hidden_flyout() {
     }
 }
 
-/// A click on the icon of a panel with display sizes opens its flyout with the key focus in the panel's body, not on
-/// the Cycle Display Sizes button at the start of the group's tab strip.
+/// A click on the icon of a panel with display sizes opens its flyout and leaves the key focus nowhere, so the canvas has
+/// the keys: not on the icon, on the Cycle Display Sizes button at the start of the group's tab strip or on a control of
+/// the panel's body. A click whose press and release come in one frame leaves it nowhere too.
 #[test]
-fn an_icon_flyout_opens_with_the_focus_off_cycle_display_sizes() {
-    let mut h = Harness::new();
-    h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
-    h.frames(1);
-    assert!(in_iconic_column(&h.layout(), "transform"));
-    let icon = h.icon("transform").expect("the Transform icon");
-    h.click(icon.center());
-    h.frames(2);
-    assert_eq!(h.app.ui.open_panel.as_deref(), Some("transform"), "the icon opens its flyout");
-    assert!(h.node_named("Cycle Display Sizes").is_some(), "the flyout's tab strip shows Cycle Display Sizes");
-    let focused = h.focused_node().map(|node| (node.role(), node.label()));
-    assert_eq!(focused, Some((egui::accesskit::Role::CheckBox, Some("Scale Corners"))), "the first enabled control of the body takes the focus");
+fn an_icon_flyout_opened_by_a_click_leaves_the_keys_to_the_canvas() {
+    for one_frame in [false, true] {
+        let mut h = Harness::new();
+        h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+        h.frames(1);
+        assert!(in_iconic_column(&h.layout(), "transform"));
+        let at = h.icon("transform").expect("the Transform icon").center();
+        if one_frame {
+            h.frame(vec![Event::PointerMoved(at)]);
+            h.frame(vec![button(at, true), button(at, false)]);
+        } else {
+            h.click(at);
+        }
+        h.frames(3);
+        assert_eq!(h.app.ui.open_panel.as_deref(), Some("transform"), "one frame {one_frame}: the icon opens its flyout");
+        assert!(h.node_named("Cycle Display Sizes").is_some(), "the flyout's tab strip shows Cycle Display Sizes");
+        let focused = h.ctx.memory(|memory| memory.focused());
+        assert_eq!(focused, None, "one frame {one_frame}: no control has the focus: {:?}", h.focused_node());
+    }
 }
 
 /// A panel the Window menu floats opens tall enough for its content: every control of Asset Export
 /// and Fold Lines, every Image Trace control down to the top of its Advanced section, and every
 /// control 3D and Materials shows for an extruded object, lies between the body's top and bottom,
-/// none scrolled or clipped away.
+/// none scrolled or clipped away. The label of the last of them, the Advanced heading in Image Trace,
+/// is painted whole.
 #[test]
 fn window_menu_floats_open_tall_enough_for_their_content() {
-    for (panel, title, until) in [
-        ("assetExport", "Asset Export", None),
-        ("foldLines", "Fold Lines", None),
-        ("imageTrace", "Image Trace", Some("Advanced")),
-        ("threeD", "3D and Materials", None),
+    for (panel, title, until, last) in [
+        ("assetExport", "Asset Export", None, "Export"),
+        ("foldLines", "Fold Lines", None, "Fold Preview"),
+        ("imageTrace", "Image Trace", Some("Advanced"), "Advanced"),
+        ("threeD", "3D and Materials", None, "Export 3D Object"),
     ] {
         let mut h = Harness::new();
         if panel == "threeD" {
@@ -1992,10 +2091,10 @@ fn window_menu_floats_open_tall_enough_for_their_content() {
             .map(|(node, r)| (node.role(), node.label().map(str::to_owned), *r))
             .collect();
         assert!(outside.is_empty(), "{panel}: controls outside its body {body:?}: {outside:?}");
-        if panel == "threeD" {
-            let export = drawn.iter().any(|(node, _)| node.role() == egui::accesskit::Role::Button && node.label() == Some("Export 3D Object"));
-            assert!(export, "the panel's last button is drawn");
-        }
+        // The accessibility bounds are clipped to the scroll area, so a cut off control passes above: the last label is
+        // compared as it is painted, against its clip.
+        let (text, clip) = painted_text(&h, |text| text == last).unwrap_or_else(|| panic!("{panel}: {last} is painted"));
+        assert!(clip.expand(0.5).contains_rect(text), "{panel}: {last} at {text:?} is cut off at {clip:?}");
     }
 }
 

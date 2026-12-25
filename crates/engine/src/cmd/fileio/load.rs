@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::text::MAX_FILE_FONTS;
 use vectorcraft_doc::{CharStyle, Document, FileFont, FileFonts, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_render::effects::pixel::LoadedTexture;
-use vectorcraft_text::{FontDb, FontFace, FontMatch, cased_chars, shaped_texts};
+use vectorcraft_text::{FontDb, FontFace, cased_chars, shaped_texts};
 
 use super::super::fileinfo::imported_title;
 use super::super::{Result, Session, bad, bool_or, clipboard, parse_range, str_param};
@@ -48,6 +48,9 @@ pub struct Loaded {
     pub svg_physical_size: bool,
     /// A native EPS was explicitly saved with an editing copy for other applications.
     pub(crate) native_editable_eps: bool,
+    /// The placeholders SVG import made for linked images it didn't read, whose warnings
+    /// [`Self::clear_resolved_link_warnings`] drops once their files are read.
+    pub(crate) svg_placeholders: Vec<vectorcraft_svg::LinkPlaceholder>,
 }
 
 impl Loaded {
@@ -95,7 +98,8 @@ pub struct RasterImage {
     /// [`psdread::clipping_path`]).
     pub clip: Option<(craft_geom::PathData, craft_geom::FillRule)>,
     /// What the image leaves out of its file, for Open, Place and the Links commands to warn of: a
-    /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]).
+    /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]), or the ink plates of
+    /// a Multichannel PSD or PSB file ([`psdread::MULTICHANNEL_NOTE`]).
     pub note: Option<String>,
 }
 
@@ -183,6 +187,9 @@ fn detect_with(name: &str, bytes: &[u8], drawing: fn(&[u8]) -> bool) -> Option<&
     if super::heifread::is_heif(bytes) {
         return format("heif");
     }
+    if super::avifread::is_avif(bytes) {
+        return format("avif");
+    }
     if let Some(f) = craft_image_codecs::detect(bytes).and_then(image_format) {
         return Some(f);
     }
@@ -218,7 +225,7 @@ fn image_format(f: craft_image_codecs::Format) -> Option<&'static Format> {
 
 /// The image's size and the bytes a pixel of it takes decoded, from its header
 /// ([`vectorcraft_doc::decode::decoded_layout`]), for bytes in a format craft-image-codecs tells.
-fn header_layout(bytes: &[u8]) -> Option<(craft_image_codecs::Format, u32, u32, u64)> {
+pub(super) fn header_layout(bytes: &[u8]) -> Option<(craft_image_codecs::Format, u32, u32, u64)> {
     let format = craft_image_codecs::detect(bytes)?;
     let (w, h, per_pixel) = vectorcraft_doc::decode::decoded_layout(bytes, format)?;
     Some((format, w, h, per_pixel))
@@ -448,8 +455,8 @@ fn is_page_note(w: &str) -> bool {
 /// them (`textAs: outlines`): the page that would have them has none to give. Threaded type first
 /// flows through its frames (the editing data gives a story in its first frame), and the outlined
 /// frames leave their threads. Each outline group keeps its type's transparency, opacity mask and
-/// effects.
-pub(super) fn outlined_if_asked(mut doc: Document, warnings: Vec<String>, opts: &LoadOptions) -> (Document, Vec<String>) {
+/// effects. Type in a live clipping object that makes too many objects stays type, with a warning.
+pub(super) fn outlined_if_asked(mut doc: Document, mut warnings: Vec<String>, opts: &LoadOptions) -> (Document, Vec<String>) {
     if opts.text_as != vectorcraft_pdf::TextAs::Outlines {
         return (doc, warnings);
     }
@@ -463,8 +470,12 @@ pub(super) fn outlined_if_asked(mut doc: Document, warnings: Vec<String>, opts: 
             texts.push(n.id);
         }
     });
+    let (mut kept, mut live_clips) = (false, crate::cmd::flatten::LiveClipWork::default());
     for t in texts {
-        crate::cmd::flatten::outline_text_in_place(&mut doc, t, &|_| {});
+        kept |= crate::cmd::flatten::outline_text_in_place(&mut doc, t, &mut live_clips, &|_| {}).is_err();
+    }
+    if kept {
+        warnings.push("type in a clipping path that makes too many objects was not converted to outlines".into());
     }
     crate::cmd::threads::leave_threads(&mut doc, &threaded);
     (doc, warnings)
@@ -614,7 +625,7 @@ fn thread_file_fonts(doc: &Document, thread: &[NodeId]) -> Vec<ThreadFont> {
         for reference in t.file_fonts_in_use() {
             let Some(face) = doc.images.get(&reference.key).and_then(|blob| db.keep_file_font(blob)) else { continue };
             if seen.insert((reference.family.clone(), reference.style.clone(), face.id())) {
-                let available = db.resolve(&reference.family, &reference.style).is_some_and(|(_, m)| m == FontMatch::Exact);
+                let available = db.overrides_file_font(&reference.family, &reference.style);
                 fonts.push(ThreadFont { reference: reference.clone(), face, available, measure: None });
             }
         }
@@ -858,6 +869,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     let mut native_pdf_compatible = None;
     let mut native_has_preview = false;
     let mut svg_physical_size = false;
+    let mut svg_placeholders = vec![];
     let (mut doc, mut warnings, restored) = match format.id {
         // EPS, .ps and PostScript .ai: the document our EPS files carry, else the PostScript read.
         _ if matches!(format.id, "eps" | "ps") || vectorcraft_pdf::is_postscript(bytes) => {
@@ -897,7 +909,11 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 .map(|f| f.to_string_lossy())
                 .filter(|f| !f.is_empty())
                 .map(|f| absolute_path(&f));
-            let (mut doc, warnings, restored) = restore_or_import(editing, || open_svg(&text, folder.as_deref(), opts.svg_sizing))?;
+            let (mut doc, warnings, restored) = restore_or_import(editing, || {
+                let read = open_svg(&text, folder.as_deref(), opts.svg_sizing)?;
+                svg_placeholders = read.placeholders;
+                Ok((read.document, read.warnings))
+            })?;
             // A point-sized root also establishes provenance for older embedded documents.
             // Responsive roots have no size, so retain the provenance the document carries.
             doc.svg_size_in_points |= size_in_points;
@@ -1157,7 +1173,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             let comp = super::psdcomps::chosen(bytes, opts.layer_comp.as_ref()).map_err(|e| bad("document.open", e))?;
             match super::psdlayers::import_active(bytes, opts.hidden_layers, comp.as_ref()) {
                 Ok(Some((doc, warnings))) => (doc, warnings, false),
-                Ok(None) => (raster_doc(&title, bytes)?, vec![], false),
+                Ok(None) => {
+                    let (doc, note) = noted_raster_doc(&title, bytes)?;
+                    (doc, note.into_iter().collect(), false)
+                }
                 // The merged image shows the layers as the file stores them, not as the comp does.
                 Err(e) if comp.is_some() => {
                     return Err(bad("document.open", format!("the layers can't be read ({e}), so the layer comp can't be applied")));
@@ -1193,7 +1212,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             };
             (doc, warnings, false)
         }
-        _ if format.raster => (raster_doc(&title, bytes)?, vec![], false),
+        _ if format.raster => {
+            let (doc, note) = noted_raster_doc(&title, bytes)?;
+            (doc, note.into_iter().collect(), false)
+        }
         _ => return Err(err(format!("{} files can't be opened yet", format.label))),
     };
     // A PSD or PSB file's slices become user slices over its canvas (`importSlices`, default on),
@@ -1255,6 +1277,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         native_has_preview,
         svg_physical_size,
         native_editable_eps,
+        svg_placeholders,
     })
 }
 
@@ -1263,31 +1286,32 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
 /// [`vectorcraft_svg::ImportOptions`]).
 pub(crate) fn import_svg(text: &str, folder: Option<&str>) -> Result<(Document, Vec<String>)> {
     import_svg_finding(text, folder, &std::collections::HashSet::new(), vectorcraft_svg::ImportSizing::Legacy)
-        .map(|(doc, warnings, _)| (doc, warnings))
+        .map(|read| (read.document, read.warnings))
 }
 
 /// [`import_svg`] for a document opened from an SVG: with the variable data the file carries (SVG
 /// Options › Include Variable Data), read as [`crate::cmd::variablecmds::svg_library`] says. Variable
 /// data that can't be read is left out with a warning; the art opens either way.
-fn open_svg(text: &str, folder: Option<&str>, sizing: vectorcraft_svg::ImportSizing) -> Result<(Document, Vec<String>)> {
+fn open_svg(text: &str, folder: Option<&str>, sizing: vectorcraft_svg::ImportSizing) -> Result<vectorcraft_svg::Imported> {
     let library = crate::cmd::variablecmds::svg_library(text);
     let ids = library.as_ref().and_then(|library| library.as_ref().ok()).map(|library| library.elements()).unwrap_or_default();
-    let (mut doc, mut warnings, found) = import_svg_finding(text, folder, &ids, sizing)?;
+    let mut read = import_svg_finding(text, folder, &ids, sizing)?;
     match library {
-        Some(Ok(library)) => warnings.extend(crate::cmd::variablecmds::give_svg_library(&mut doc, library, &found)),
-        Some(Err(error)) => warnings.push(format!("the file's variable data wasn't read: {error}")),
+        Some(Ok(library)) => read.warnings.extend(crate::cmd::variablecmds::give_svg_library(&mut read.document, library, &read.found)),
+        Some(Err(error)) => read.warnings.push(format!("the file's variable data wasn't read: {error}")),
         None => {}
     }
-    Ok((doc, warnings))
+    Ok(read)
 }
 
-/// [`import_svg`], also returning the object made of each element whose id `ids` lists.
+/// [`import_svg`], also returning the object made of each element whose id `ids` lists and the
+/// placeholders of the linked images SVG import didn't read.
 fn import_svg_finding(
     text: &str,
     folder: Option<&str>,
     ids: &std::collections::HashSet<String>,
     sizing: vectorcraft_svg::ImportSizing,
-) -> Result<(Document, Vec<String>, vectorcraft_svg::Found)> {
+) -> Result<vectorcraft_svg::Imported> {
     let _fonts = own_fonts_only();
     // The importer reads on a thread of its own (for its stack): what may be read is what may be
     // read here.
@@ -1304,7 +1328,7 @@ fn import_svg_finding(
             Some((bytes, link))
         })
     };
-    vectorcraft_svg::import_finding_with_sizing(text, &vectorcraft_svg::ImportOptions { folder, read: Some(&read) }, ids, sizing).map_err(err)
+    vectorcraft_svg::import_noting_placeholders(text, &vectorcraft_svg::ImportOptions { folder, read: Some(&read) }, ids, sizing).map_err(err)
 }
 
 /// Open a file's bytes as the new active document (what `document.open` does) →
@@ -1349,6 +1373,11 @@ pub struct ReadFile {
     /// Update Links and the low-resolution EPS proxy setting, while the linked files and the type
     /// are left to do after the answer ([`ReadFile::finish_read`]).
     links_left: Option<(bool, bool)>,
+    /// Whether the type is left to do once the linked files are read: stays set when the search for
+    /// the document's fonts is canceled.
+    type_left: bool,
+    /// The loaded fonts and search notes, held until the document opens.
+    document_fonts: Option<crate::cmd::documentfonts::Loaded>,
 }
 
 /// The captured input for a second read if the user chooses editable layers.
@@ -1365,19 +1394,46 @@ struct Rest {
     color_mode: Option<vectorcraft_doc::ColorMode>,
 }
 
-/// Import reads linked previews and placeholders before resolving their files. Keep each notice
-/// only while some linked artwork still shows that kind of preview, after the files have been read.
-fn clear_resolved_link_warnings(loaded: &mut Loaded) {
+/// Import reads linked previews and placeholders before resolving their files. Keep each notice of
+/// `warnings` only while some linked artwork of `doc` still shows that kind of preview, after the
+/// files have been read.
+pub(crate) fn clear_resolved_preview_notices(doc: &Document, warnings: &mut Vec<String>) {
     use vectorcraft_eps::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS};
-    if !loaded.warnings.iter().any(|w| matches!(w.as_str(), LINKED_PLACEHOLDERS | LINKED_PREVIEWS)) {
+    if !warnings.iter().any(|w| matches!(w.as_str(), LINKED_PLACEHOLDERS | LINKED_PREVIEWS)) {
         return;
     }
-    let (shows_placeholder, shows_preview) = crate::cmd::links::linked_import_previews(&loaded.doc);
-    loaded.warnings.retain(|w| match w.as_str() {
+    let (shows_placeholder, shows_preview) = crate::cmd::links::linked_import_previews(doc);
+    warnings.retain(|w| match w.as_str() {
         LINKED_PLACEHOLDERS => shows_placeholder,
         LINKED_PREVIEWS => shows_preview,
         _ => true,
     });
+}
+
+impl Loaded {
+    /// Drops the warnings of linked images whose files [`crate::cmd::links::resolve`] has read
+    /// since the import: the notices of [`clear_resolved_preview_notices`], and the warning of each
+    /// SVG placeholder no linked image shows any more.
+    pub(crate) fn clear_resolved_link_warnings(&mut self) {
+        clear_resolved_preview_notices(&self.doc, &mut self.warnings);
+        if self.svg_placeholders.is_empty() {
+            return;
+        }
+        let shown = crate::cmd::links::previewed_images(&self.doc);
+        // Two files of one name in different folders have the same warning: as many are dropped as
+        // files were read.
+        let mut read: HashMap<String, usize> = HashMap::new();
+        for p in self.svg_placeholders.extract_if(.., |p| !shown.contains(&p.key)) {
+            *read.entry(p.warning).or_default() += 1;
+        }
+        self.warnings.retain(|w| match read.get_mut(w) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                false
+            }
+            _ => true,
+        });
+    }
 }
 
 /// Edit › Color Settings: the color management policies keep, take off or convert from the
@@ -1432,6 +1488,7 @@ fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Resu
         native_has_preview: false,
         svg_physical_size: false,
         native_editable_eps: false,
+        svg_placeholders: vec![],
     })
 }
 
@@ -1487,6 +1544,8 @@ pub fn read_for_open_asking(
         answered: None,
         asked: None,
         links_left: None,
+        type_left: false,
+        document_fonts: None,
     };
     if file.has_editable_alternative() || (ask && file.choice.is_none() && file.ask().is_some()) {
         return Ok(file);
@@ -1569,7 +1628,7 @@ impl ReadFile {
     /// file that stopped for its profile question, or the linked files and the type of an answered
     /// one?
     pub fn read_left(&self) -> bool {
-        self.rest.is_some() || self.links_left.is_some()
+        self.rest.is_some() || self.links_left.is_some() || self.type_left
     }
 
     /// The rest of [`read_for_open_asking`], once: the color management policies with the profile
@@ -1578,12 +1637,23 @@ impl ReadFile {
     pub fn finish_read(&mut self) -> Result<()> {
         self.apply_answer()?;
         self.finish_links();
+        self.finish_type()?;
         vectorcraft_doc::cancel::check()?;
         Ok(())
     }
 
-    /// Read the linked files and lay out the type of a file whose profile answer is applied
-    /// ([`Self::answer`]), once. A file still waiting for its answer is left as it is.
+    /// Lay out the type, once, after the linked files are read. A cancellation during the search for
+    /// the document's fonts leaves it to do.
+    fn finish_type(&mut self) -> Result<()> {
+        if self.type_left {
+            self.document_fonts = finish_type(&mut self.loaded, self.path.as_deref(), self.opts.load_document_fonts)?;
+            self.type_left = false;
+        }
+        Ok(())
+    }
+
+    /// Read the linked files of a file whose profile answer is applied ([`Self::answer`]), once. A
+    /// file still waiting for its answer is left as it is.
     fn finish_links(&mut self) {
         let Some((update_links, low_res_proxy_eps)) = self.links_left.take() else { return };
         let base = crate::cmd::links::LinkBase::file(self.path.as_deref());
@@ -1595,15 +1665,11 @@ impl ReadFile {
         }
         self.loaded.doc = doc;
         self.links = links;
-        clear_resolved_link_warnings(&mut self.loaded);
+        self.loaded.clear_resolved_link_warnings();
         if matches!(self.loaded.format.id, "dxf" | "dwg") {
             self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
         }
-        for note in Session::refresh_text_bounds(&mut self.loaded.doc) {
-            if !self.loaded.warnings.contains(&note) {
-                self.loaded.warnings.push(note);
-            }
-        }
+        self.type_left = true;
     }
 
     /// The policies with the profile answer and the color mode `colorMode` asks for, once; the
@@ -1690,6 +1756,7 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
         native_has_preview: false,
         svg_physical_size: false,
         native_editable_eps: false,
+        svg_placeholders: vec![],
     })
 }
 
@@ -1700,10 +1767,50 @@ pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
     file.finish_read()?;
     let answered = file.answered.take();
     let mut r = open_loaded(s, file.loaded, file.links, file.path, &file.opts, false, file.policy_changed)?;
+    attach_document_fonts(s, &mut r, file.document_fonts)?;
     if let Some(a) = answered {
         r["profileChoice"] = a;
     }
     Ok(r)
+}
+
+/// Load fonts next to the file when enabled and measure its type in the available fonts, leaving out
+/// the composite fonts it can't use. A cancellation during the font search leaves the type and the
+/// warnings of `loaded` unchanged.
+fn finish_type(loaded: &mut Loaded, path: Option<&str>, use_fonts: bool) -> Result<Option<crate::cmd::documentfonts::Loaded>> {
+    let db = FontDb::global();
+    // The composite fonts the document opens with, not those of the document still in front, which can
+    // be named like this one's fonts.
+    crate::cmd::compositefonts::filter_loaded(&mut loaded.doc);
+    let _composites = db.lend_document_composite_fonts(&loaded.doc.composite_fonts);
+    let fonts = use_fonts.then(|| crate::cmd::documentfonts::load(&loaded.doc, path)).flatten();
+    vectorcraft_doc::cancel::check()?;
+    let fonts_loaded = fonts.as_ref().is_some_and(|(held, _, _)| held.is_some());
+    if fonts_loaded {
+        db.refresh_unavailable_notes(&mut loaded.warnings, &loaded.doc);
+    }
+    for note in Session::refresh_text_bounds_after_font_load(&mut loaded.doc, fonts_loaded) {
+        if !loaded.warnings.contains(&note) {
+            loaded.warnings.push(note);
+        }
+    }
+    Ok(fonts)
+}
+
+/// Keep the fonts with the opened document and report the search in the reply.
+fn attach_document_fonts(s: &mut Session, reply: &mut Value, fonts: Option<crate::cmd::documentfonts::Loaded>) -> Result<()> {
+    if let Some((held, looked, notes)) = fonts {
+        if let Some(warnings) = reply["warnings"].as_array_mut() {
+            warnings.extend(notes.into_iter().map(Value::String));
+        }
+        let st = s.doc_mut()?;
+        st.looked_for_document_fonts = looked;
+        st.document_fonts = held;
+        if st.document_fonts.is_some() {
+            reply["documentFonts"] = json!(crate::cmd::documentfonts::rows(st.document_fonts.as_ref()));
+        }
+    }
+    Ok(())
 }
 
 /// File → New from Template: any readable file (at `path`, if it is one: its links are looked for
@@ -1724,10 +1831,13 @@ pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&st
     let base = crate::cmd::links::LinkBase::file(path);
     let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
     vectorcraft_doc::cancel::check()?;
-    clear_resolved_link_warnings(&mut loaded);
-    let opened = open_loaded(s, loaded, links, path.map(str::to_string), &opts, true, policy_changed)?;
+    loaded.clear_resolved_link_warnings();
+    let fonts = if s.prefs.load_document_fonts { finish_type(&mut loaded, path, true)? } else { None };
+    vectorcraft_doc::cancel::check()?;
+    let mut reply = open_loaded(s, loaded, links, path.map(str::to_string), &opts, true, policy_changed)?;
+    attach_document_fonts(s, &mut reply, fonts)?;
     crate::cmd::newart::reset(s);
-    Ok(opened)
+    Ok(reply)
 }
 
 /// Make a loaded file the new active document; `links` is what became of its linked files, `opts`
@@ -1959,6 +2069,7 @@ pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
         || jxlread::is_jxl(bytes)
         || super::jp2read::is_jpeg2000(bytes)
         || super::heifread::is_heif(bytes)
+        || super::avifread::is_avif(bytes)
         || super::pxrread::is_pxr(bytes)
         || craft_image_codecs::detect(bytes).is_some()
         || super::tgaread::is_targa(bytes)
@@ -1983,6 +2094,8 @@ pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
 /// [`super::pxrread::decode`], which does the same.
 /// A HEIC or HEIF file is recognized by its `ftyp` brands ([`super::heifread::is_heif`]) and read
 /// by [`super::heifread::decode`], which does the same.
+/// An AVIF file is recognized by its `ftyp` brands ([`super::avifread::is_avif`]) and read by
+/// [`super::avifread::decode`], which does the same; its EXIF resolution sizes it.
 /// A Targa file, which starts with no signature, is recognized by its header
 /// ([`super::tgaread::is_targa`]) and becomes RGBA with the transparency it stores
 /// ([`super::tgaread::fix_alpha`]). An image stored as PNG whose decoded samples, or whose pixels
@@ -2001,6 +2114,17 @@ pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
 /// Photoshop layer when that layer reproduces its stored composite over white.
 /// A `.pcraft` document is read by [`super::pcraftread::image`].
 pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
+    read_raster(bytes, None)
+}
+
+/// [`raster_image`] of `file`. A PNG, JPEG, GIF or WebP image that keeps its own bytes shares
+/// `file` instead of copying it.
+pub(super) fn raster_image_shared(file: &std::sync::Arc<Vec<u8>>) -> Result<RasterImage> {
+    read_raster(file, Some(file))
+}
+
+/// [`raster_image`] of `bytes`, which `shared` holds when the image may keep them without a copy.
+fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result<RasterImage> {
     if super::pcraftread::is_pcraft(bytes) {
         return super::pcraftread::image(bytes);
     }
@@ -2023,7 +2147,8 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
             return Ok(img);
         }
         let cms = vectorcraft_color::cms::active();
-        let img = as_png(psdread::decode(bytes, MAX_RASTER_ALLOC, |c| cms.cmyk_to_srgb(c, false)).map_err(err)?, None, ppi)?;
+        let mut img = as_png(psdread::decode(bytes, MAX_RASTER_ALLOC, |c| cms.cmyk_to_srgb(c, false)).map_err(err)?, None, ppi)?;
+        img.note = psdread::is_multichannel(bytes).then(|| psdread::MULTICHANNEL_NOTE.into());
         return Ok(png_with_clip(img, psdread::clipping_path(bytes)));
     }
     if jxlread::is_jxl(bytes) {
@@ -2037,6 +2162,11 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
         // The EXIF resolution describes the stored pixels; a quarter turn swaps its axes.
         let ppi = ppi.map(|(x, y)| if super::heifread::quarter_turned(bytes) { (y, x) } else { (x, y) });
         return as_png(super::heifread::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?, None, ppi);
+    }
+    if super::avifread::is_avif(bytes) {
+        // The resolution is read from the EXIF item the decoder finds, with the container's turn.
+        let (img, avif_ppi) = super::avifread::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?;
+        return as_png(img, None, avif_ppi);
     }
     if super::pxrread::is_pxr(bytes) {
         return as_png(super::pxrread::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?, None, ppi);
@@ -2064,8 +2194,8 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
     }
     let kept = match f.id {
         _ if turned => None,
-        "png" | "jpg" | "gif" | "webp" => Some(bytes.to_vec()),
-        "tiff" => vectorcraft_doc::cmyk::stored_cmyk_tiff(bytes, ppi),
+        "png" | "jpg" | "gif" | "webp" => Some(shared.cloned().unwrap_or_else(|| bytes.to_vec().into())),
+        "tiff" => vectorcraft_doc::cmyk::stored_cmyk_tiff(bytes, ppi).map(Into::into),
         _ => None,
     };
     if let Some(kept) = kept {
@@ -2210,27 +2340,32 @@ pub fn texture_image(bytes: &[u8]) -> Result<String> {
 
 /// An image's encoded `bytes`, `width` × `height` pixels, ready to embed, with the clipping path a
 /// PNG or TIFF made from a PSD or PSB file keeps ([`image_clip`]).
-pub(super) fn stored(bytes: Vec<u8>, mime: &'static str, (width, height): (u32, u32), ppi: Option<(f64, f64)>) -> Result<RasterImage> {
+pub(super) fn stored(
+    bytes: impl Into<std::sync::Arc<Vec<u8>>>,
+    mime: &'static str,
+    (width, height): (u32, u32),
+    ppi: Option<(f64, f64)>,
+) -> Result<RasterImage> {
     if width == 0 || height == 0 {
         return Err(err("the image is empty"));
     }
-    let blob = ImageBlob::new(mime, bytes);
+    let blob = ImageBlob { bytes: bytes.into(), ..ImageBlob::new(mime, Vec::new()) };
     let clip = image_clip(&blob).map(|path| (path, craft_geom::FillRule::EvenOdd));
     Ok(RasterImage { key: blob.content_key(), blob, width, height, ppi, clip, note: None })
 }
 
 /// The keyword of the PNG text chunk holding the clipping path of the file a PNG was made from
 /// ([`png_with_clip`]).
-const CLIP_KEYWORD: &str = "VectorCraft clip";
+pub(super) const CLIP_KEYWORD: &str = "VectorCraft clip";
 
 /// Longest clipping path a PNG keeps (bytes of its JSON).
-const MAX_PNG_CLIP: usize = 16 << 20;
+pub(super) const MAX_PNG_CLIP: usize = 16 << 20;
 
 /// `img`, a PNG made from a PSD or PSB file, with `clip`, the clipping path that file names in the
 /// image's pixel space (even-odd): the image keeps it, and its PNG keeps it in a text chunk, so the
 /// Links commands know a clip group of that path as the file's ([`png_clip`]). A path whose JSON is
 /// longer than [`MAX_PNG_CLIP`] is left out, and the image comes in unclipped.
-fn png_with_clip(mut img: RasterImage, clip: Option<craft_geom::PathData>) -> RasterImage {
+pub(super) fn png_with_clip(mut img: RasterImage, clip: Option<craft_geom::PathData>) -> RasterImage {
     let Some(clip) = clip else { return img };
     let Some(json) = serde_json::to_string(&clip).ok().filter(|j| j.len() <= MAX_PNG_CLIP) else { return img };
     let png = vectorcraft_render::encode::png::with_text(img.blob.bytes.to_vec(), &[(CLIP_KEYWORD, json.into())]);
@@ -2372,6 +2507,13 @@ pub(super) fn raster_doc(name: &str, bytes: &[u8]) -> Result<Document> {
     image_doc(name, raster_image(bytes)?)
 }
 
+/// [`raster_doc`], with what the image leaves out of its file ([`RasterImage::note`]).
+fn noted_raster_doc(name: &str, bytes: &[u8]) -> Result<(Document, Option<String>)> {
+    let mut img = raster_image(bytes)?;
+    let note = img.note.take();
+    Ok((image_doc(name, img)?, note))
+}
+
 /// [`raster_doc`] of an image already read.
 fn image_doc(name: &str, img: RasterImage) -> Result<Document> {
     let RasterImage { key, blob, width, height, ppi, clip, note: _ } = img;
@@ -2408,7 +2550,7 @@ pub(crate) fn file_clipped(d: &mut Document, image: Node, clip: Option<craft_geo
 
 /// Does this import note say that the file has something the document doesn't?
 fn is_loss(note: &str) -> bool {
-    note == vectorcraft_pdf::OFF_ARTBOARD_NOTE || vectorcraft_eps::is_loss(note)
+    note == vectorcraft_pdf::OFF_ARTBOARD_NOTE || note == psdread::MULTICHANNEL_NOTE || vectorcraft_eps::is_loss(note)
 }
 
 /// Writing the file `target` for document `st`: not over the file `st` was read from when reading
@@ -2570,4 +2712,113 @@ fn file_identity(path: &std::path::Path) -> Option<((u64, u64), u64)> {
 /// Are the existing files `a` and `b` one file under two names (hard links)?
 fn same_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
     matches!((file_id(a), file_id(b)), (Some(a), Some(b)) if a == b)
+}
+
+#[cfg(test)]
+mod document_font_tests {
+    use super::*;
+    use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
+
+    #[test]
+    fn a_canceled_font_search_is_retried_without_reading_the_links_again() {
+        use vectorcraft_doc::cancel::{CancelToken, scope};
+
+        let dir = vectorcraft_testkit::TempDir::new("beside-canceled-search");
+        std::fs::create_dir(dir.join("Fonts")).unwrap();
+        let family = "Beside Canceled Sans";
+        let text = format!(r#"<text x="10" y="130" font-family="{family}">Type</text>"#);
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">{text}</svg>"#);
+        let path = dir.join("art.svg").to_string_lossy().into_owned();
+        let mut file = read_for_open("art.svg", svg.as_bytes(), Some(path), &json!({"loadDocumentFonts": true}), true, false).unwrap();
+        assert!(!file.read_left());
+        // The state the linked files leave when the cancellation comes during the font search.
+        file.document_fonts = None;
+        file.type_left = true;
+        let font = vectorcraft_text::test_fonts::named_copy(true, (family, "Regular", "Version 1.000", "BesideCanceledSans-Regular")).unwrap();
+        std::fs::write(dir.join("Fonts").join("Canceled.ttf"), font).unwrap();
+
+        let token = CancelToken::new();
+        token.cancel();
+        assert!(matches!(scope(&token, None, || file.finish_read()), Err(crate::EngineError::Cancelled)));
+        assert!(file.read_left() && file.links_left.is_none(), "only the type is left");
+        assert!(file.document_fonts.is_none());
+        file.finish_read().unwrap();
+        assert!(!file.read_left());
+        assert!(file.document_fonts.as_ref().is_some_and(|(held, _, _)| held.is_some()), "the fonts were looked for again");
+    }
+
+    /// Once the fonts next to a file load, the note on its missing fonts still names one that only the
+    /// document in front has, as a composite font.
+    #[test]
+    fn a_composite_font_of_the_document_in_front_is_still_missing_in_the_file_read() {
+        use vectorcraft_text::MISSING_FONTS_NOTE;
+
+        let dir = vectorcraft_testkit::TempDir::new("beside-composite-note");
+        std::fs::create_dir(dir.join("Fonts")).unwrap();
+        let (beside, composite) = ("Beside Noted Sans", "Beside Noted Composite");
+        let font = vectorcraft_text::test_fonts::named_copy(true, (beside, "Regular", "Version 1.000", "BesideNotedSans-Regular")).unwrap();
+        std::fs::write(dir.join("Fonts").join("Noted.ttf"), font).unwrap();
+        let mut front = Session::new();
+        front.execute("file.new", &json!({})).unwrap();
+        let fonts = json!([{"name": composite, "parts": {"kanji": {"font": "Source Sans 3"}}}]);
+        front.execute("type.compositeFonts.set", &json!({"fonts": fonts})).unwrap();
+        assert!(FontDb::global().composite_font(composite).is_some(), "CONTROL: the composite font is in use");
+
+        let text = |y, family| format!(r#"<text x="10" y="{y}" font-family="{family}">Type</text>"#);
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">{}{}</svg>"#, text(50, beside), text(90, composite));
+        let path = dir.join("art.svg").to_string_lossy().into_owned();
+        let mut file = read_for_open("art.svg", svg.as_bytes(), Some(path), &json!({"loadDocumentFonts": false}), true, false).unwrap();
+        // An importer's note, from before the fonts next to the file load.
+        file.loaded.warnings = vec![format!("{MISSING_FONTS_NOTE}: {beside}, {composite}")];
+        file.opts.load_document_fonts = true;
+        file.type_left = true;
+        file.finish_read().unwrap();
+        assert!(file.document_fonts.as_ref().is_some_and(|(held, _, _)| held.is_some()), "the font next to the file loaded");
+        assert_eq!(file.loaded.warnings, [format!("{MISSING_FONTS_NOTE}: {composite}")]);
+    }
+
+    #[test]
+    fn reading_a_pdf_remeasures_cached_type_when_document_fonts_load() {
+        let dir = vectorcraft_testkit::TempDir::new("beside-pdf-measurement");
+        let folder = dir.join("Fonts");
+        std::fs::create_dir(&folder).unwrap();
+        let family = "Beside Measured Pdf";
+        let name = "Beside-Measured-Pdf-Regular";
+        let font = vectorcraft_text::test_fonts::named_copy(true, (family, "Regular", "Version 1.000", name)).unwrap();
+        std::fs::write(folder.join("Measured.ttf"), font).unwrap();
+        let page = PdfPage {
+            resources: format!(
+                "/Font << /F << /Type /Font /Subtype /TrueType /BaseFont /{name} /Encoding /WinAnsiEncoding \
+                 /FirstChar 109 /LastChar 109 /Widths [500] >> >>"
+            ),
+            ..PdfPage::new(300.0, 200.0, "BT /F 24 Tf 20 50 Td (mmmmmmm) Tj ET")
+        };
+        let bytes = pdf_with(&[page], &[], None);
+        let path = dir.join("measurement.pdf").to_string_lossy().into_owned();
+        let read = |use_fonts| {
+            read_for_open("measurement.pdf", &bytes, Some(path.clone()), &json!({"textAs": "text", "loadDocumentFonts": use_fonts}), false, false)
+                .unwrap()
+        };
+        let before = read(false);
+        let after = read(true);
+        assert!(after.document_fonts.as_ref().is_some_and(|(held, _, _)| held.is_some()));
+        let first_text = |d: &Document| {
+            let mut text = None;
+            d.walk(|n| {
+                if let NodeKind::Text(t) = &n.kind
+                    && text.is_none()
+                {
+                    text = Some((**t).clone());
+                }
+            });
+            text.unwrap()
+        };
+        let before = first_text(before.document());
+        let after = first_text(after.document());
+        let mut measured = before.clone();
+        crate::cmd::typecmd::refresh_bounds_for_first_frame(&mut measured);
+        assert!(before.cached_bounds.is_some());
+        assert_ne!(before.cached_bounds, measured.cached_bounds, "the font changes the bounds");
+        assert_eq!(after.cached_bounds, measured.cached_bounds);
+    }
 }
