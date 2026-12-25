@@ -7566,29 +7566,234 @@ fn a_legacy_mask_rendering_mode_lasts_into_the_next_text_object() {
     assert!(matches!(inner[0].kind, NodeKind::Text(_)) && matches!(inner[1].kind, NodeKind::Path { clipping: false, .. }), "{inner:?}");
 }
 
-/// Type in a mask rendering mode that can't be one clipping path doesn't clip, with a warning: area type with linked
-/// areas (threaded frames), the type of wraparound text, and type in a compound path.
-#[test]
-fn legacy_type_used_as_a_mask_that_cannot_clip_is_left_unclipped() {
-    const WARNING: &str = "type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
-    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
-    let linked = format!(
-        "1 To\n1 0 0 1 0 40 0 Tp\n{}n\nTP\n7 Tr\n/_Helvetica 12 Tf\n(Linked ) Tx\n1 0 0 1 60 40 0 Tp\n{}n\nTP\n(areas) Tx\nTO\n",
+/// Area type in two linked areas, set in rendering mode `mode`.
+fn linked_type(mode: &str) -> String {
+    format!(
+        "1 To\n1 0 0 1 0 40 0 Tp\n{}n\nTP\n{mode} Tr\n/_Helvetica 12 Tf\n(Linked ) Tx\n1 0 0 1 60 40 0 Tp\n{}n\nTP\n(areas) Tx\nTO\n",
         rect_path(0.0, 0.0, 50.0, 40.0),
         rect_path(60.0, 0.0, 110.0, 40.0)
-    );
-    let r = legacy_read(&format!("q\n{linked}{square}Q\n"));
+    )
+}
+
+/// The ids of the frames in `clip`, the clipping path made of a linked text object, checking that it is a plain group of
+/// type that clips to every frame.
+#[track_caller]
+fn linked_clip_frames(clip: &Arc<Node>) -> Vec<vectorcraft_doc::NodeId> {
+    let NodeKind::Group { children, clip: false } = &clip.kind else { panic!("a plain group: {:?}", clip.kind) };
+    for n in children {
+        assert!(matches!(n.kind, NodeKind::Text(_)) && n.visible && !n.locked, "{n:?}");
+    }
+    let ids: Vec<_> = children.iter().map(|n| n.id).collect();
+    assert_eq!(clip.clip_objects().iter().map(|n| n.id).collect::<Vec<_>>(), ids);
+    ids
+}
+
+const MASK_NOT_CLIPPED: &str = "some type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
+
+/// Area type in linked areas set in rendering mode 7 is one mask (§5.7, §15.5.3): its frames, still threaded, are one
+/// clipping path, a group in the first place of what it clips, directly in the clipping group, in a group of its own
+/// there, and in a layer.
+#[test]
+fn legacy_linked_area_type_in_a_mask_rendering_mode_clips_as_one_clipping_path() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let linked = linked_type("7");
+    #[track_caller]
+    fn check(r: &Structure, children: &[Arc<Node>]) {
+        let [clip, art] = children else { panic!("the type and the square: {children:?}") };
+        let frames = linked_clip_frames(clip);
+        assert_eq!(frames.len(), 2);
+        let thread: Vec<_> = frames.into_iter().rev().collect();
+        assert_eq!(r.doc.text_threads, [thread], "the first frame is the top one");
+        assert!(clip.visible && matches!(art.kind, NodeKind::Path { clipping: false, .. }), "{art:?}");
+        assert_eq!(r.warnings, Vec::<String>::new());
+    }
+    for body in [format!("q\n{linked}{square}Q\n"), format!("q\n{square}{linked}Q\n"), format!("q\nu\n{linked}U\n{square}Q\n")] {
+        let r = legacy_read(&body);
+        let a = art(&r.doc);
+        let [group] = a.as_slice() else { panic!("{body}: {a:?}") };
+        let NodeKind::Group { children, clip: true } = &group.kind else { panic!("{body}: {:?}", group.kind) };
+        check(&r, children);
+    }
+    let r = legacy_read(&format!("{square}{linked}"));
+    let NodeKind::Layer { children, clip: true, .. } = &r.doc.layers[0].kind else { panic!("{:?}", r.doc.layers[0].kind) };
+    check(&r, children);
+}
+
+/// Beside a clipping path (`W`), linked type used as a mask narrows the clip set as one mask (§5.6.2): the later of the two
+/// clips a clipping group nested in the earlier one's.
+#[test]
+fn legacy_linked_area_type_used_as_a_mask_beside_a_clipping_path() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let (linked, path) = (linked_type("7"), format!("{}h\nW\nn\n", rect_path(0.0, 0.0, 30.0, 30.0)));
+    let is_path = |n: &Node| matches!(n.kind, NodeKind::Path { clipping: true, .. });
+    for (type_first, body) in [(true, format!("q\n{linked}{path}{square}Q\n")), (false, format!("q\n{path}{square}{linked}Q\n"))] {
+        let r = legacy_read(&body);
+        let a = art(&r.doc);
+        let NodeKind::Group { children, clip: true } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+        let [outer, nested] = children.as_slice() else { panic!("{children:?}") };
+        let NodeKind::Group { children: inner, clip: true } = &nested.kind else { panic!("{:?}", nested.kind) };
+        let [inner, square] = inner.as_slice() else { panic!("{inner:?}") };
+        let (text, path) = if type_first { (outer, inner) } else { (inner, outer) };
+        assert_eq!(linked_clip_frames(text).len(), 2, "{type_first}");
+        assert!(is_path(path) && matches!(square.kind, NodeKind::Path { clipping: false, .. }), "{type_first}");
+    }
+}
+
+/// The group of linked type used as a mask is hidden or locked as the type is, and its frames aren't on their own: a
+/// group clips to its shown members only. What the dictionary after the type sets stays on the frames.
+#[test]
+fn legacy_linked_area_type_used_as_a_mask_keeps_its_state() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let linked = linked_type("7");
+    let clip_of = |r: &Structure| {
+        let a = art(&r.doc);
+        let NodeKind::Group { children, clip: true } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+        children[0].clone()
+    };
+    let r = legacy_read(&format!("q\n1 A\n{linked}0 A\n{square}Q\n"));
+    let clip = clip_of(&r);
+    assert_eq!((linked_clip_frames(&clip).len(), clip.visible, clip.locked), (2, true, true));
+    let r = legacy_read(&format!("q\n1 Xw\n{linked}0 Xw\n{square}Q\n"));
+    let clip = clip_of(&r);
+    let NodeKind::Group { children, clip: false } = &clip.kind else { panic!("{:?}", clip.kind) };
+    assert_eq!((children.iter().map(|n| n.visible).collect::<Vec<_>>(), clip.visible, clip.locked), (vec![true, true], false, false));
+    let dict = "%_/ArtDictionary :\n%_(Story) /String (AIArtName) ,\n%_12.5 /Real (AI11TextWrapOffset) ,\n%_0 /Bool (AI11TextWrapInvert) ,\n%_;\n";
+    let r = read_ok(&layer(&format!("q\n{linked}{dict}{square}Q\n")));
+    let clip = clip_of(&r);
+    assert_eq!(linked_clip_frames(&clip).len(), 2);
+    let frames = clip.children().unwrap();
+    let wrap = Some(vectorcraft_doc::TextWrap { offset: 12.5, invert: false });
+    assert_eq!(frames.iter().map(|n| (n.name.as_deref(), wrap_of(n))).collect::<Vec<_>>(), [(None, wrap), (Some("Story"), wrap)]);
+}
+
+/// Linked type set in modes 4 to 6, or in a painted frame, keeps its paint and doesn't clip, with a warning: the group it
+/// would clip as isn't painted.
+#[test]
+fn painted_legacy_linked_area_type_used_as_a_mask_is_left_unclipped() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let paint = "0 0 0 1 k\n1 0 0 XA\n1 w\n";
+    let (black, red) = (Some(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Some(Color::rgb(1.0, 0.0, 0.0)));
+    let painted_frame = linked_type("7").replace("n\nTP", "f\nTP");
+    let cases = [
+        (linked_type("4"), (black, None), 0),
+        (linked_type("5"), (None, red), 0),
+        (linked_type("6"), (black, red), 0),
+        (painted_frame, (None, None), 2),
+    ];
+    for (text, kept, frames_painted) in cases {
+        let r = legacy_read(&format!("q\n{paint}{text}{square}Q\n"));
+        let a = art(&r.doc);
+        let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{text}: {:?}", a[0].kind) };
+        let [second, first, over] = children.as_slice() else { panic!("{text}: {children:?}") };
+        assert!(matches!(over.kind, NodeKind::Path { clipping: false, .. }), "{text}");
+        assert_eq!(r.doc.text_threads, [[first.id, second.id]], "{text}");
+        assert_eq!(run_paint(first), kept, "{text}");
+        let painted = [first, second].into_iter().filter(|n| matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.is_some())).count();
+        assert_eq!(painted, frames_painted, "{text}");
+        assert_eq!(r.warnings, [MASK_NOT_CLIPPED], "{text}");
+    }
+}
+
+/// Linked type used as a mask in the art of text that was never updated is one object there: a name after the text is
+/// that of the group of its frames, which clips what is around the text.
+#[test]
+fn legacy_linked_area_type_used_as_a_mask_in_text_that_was_never_updated_takes_its_name() {
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let name = "%_/ArtDictionary :\n%_(Heading) /String (AIArtName) ,\n%_;\n";
+    let r = read_ok(&layer(&format!("q\n{square}{}{name}Q\n", never_updated(&linked_type("7")))));
     let a = art(&r.doc);
-    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
-    assert_eq!(children.len(), 3);
-    assert_eq!(r.doc.text_threads.len(), 1);
-    assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
-    // Also when the reader's limits leave one frame of a long story in linked areas.
+    let NodeKind::Group { children, clip: true } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let [clip, art] = children.as_slice() else { panic!("{children:?}") };
+    assert_eq!(linked_clip_frames(clip).len(), 2);
+    assert_eq!((clip.name.as_deref(), art.name.as_deref()), (Some("Heading"), None));
+}
+
+/// Linked type used as a mask clips as long as the group of its frames fits in the document's levels. A level deeper, the
+/// document would clip to one frame alone, so it doesn't clip, with a warning.
+#[test]
+fn legacy_linked_area_type_used_as_a_mask_past_the_depth_limit_is_left_unclipped() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    // The layer, the groups, the clipping group, the group of frames and a frame.
+    let most = vectorcraft_doc::MAX_DEPTH - 4;
+    for (groups, clips) in [(most, true), (most + 1, false)] {
+        let r = legacy_read(&format!("{}q\n{}{square}Q\n{}", "u\n".repeat(groups), linked_type("7"), "U\n".repeat(groups)));
+        let mut node = art(&r.doc)[0].clone();
+        for _ in 0..groups {
+            let only = node.children().unwrap()[0].clone();
+            node = only;
+        }
+        let NodeKind::Group { children, clip } = &node.kind else { panic!("{:?}", node.kind) };
+        assert_eq!((*clip, children.len()), (clips, if clips { 2 } else { 3 }), "{groups} groups");
+        assert_eq!(r.warnings, if clips { vec![] } else { vec![MASK_NOT_CLIPPED] }, "{groups} groups");
+    }
+    // It fits in the art of text that was never updated, and not once a clipping path before that adds a level: the path
+    // clips. The name of the type, its XML id and its id in Asset Export go to its last frame, as they do after other
+    // linked type.
+    let path = format!("{}h\nW\nn\n", rect_path(0.0, 0.0, 30.0, 30.0));
+    let ids = "%_/ArtDictionary :\n%_5 /Real (artId) ,\n%_(Heading) /String (AIArtName) ,\n%_/XMLUID : (heading) ; (AI10_ArtUID) ,\n%_;\n";
+    let nested = format!("{}q\n{path}{}{ids}{square}Q\n{}", "u\n".repeat(most), never_updated(&linked_type("7")), "U\n".repeat(most));
+    let r = read_ok(&format!("{}{}", asset_record(&[("1", "Type", &[5])]), layer(&nested)));
+    let mut node = art(&r.doc)[0].clone();
+    for _ in 0..most {
+        let only = node.children().unwrap()[0].clone();
+        node = only;
+    }
+    let NodeKind::Group { children, clip: true } = &node.kind else { panic!("{:?}", node.kind) };
+    assert!(matches!(children[0].kind, NodeKind::Path { clipping: true, .. }), "{children:?}");
+    assert_eq!(children.iter().map(|n| n.name.as_deref()).collect::<Vec<_>>(), [None, None, Some("Heading"), None]);
+    assert_eq!(r.xml_ids.get("heading"), Some(&Some(children[2].id)));
+    assert_eq!(r.doc.assets.iter().map(|a| a.nodes.clone()).collect::<Vec<_>>(), [vec![children[2].id]]);
+    assert_eq!(r.warnings, [MASK_NOT_CLIPPED]);
+    // Written before the path, the type is a level less deep, and fits.
+    let r = legacy_read(&format!("{}q\n{}{path}{square}Q\n{}", "u\n".repeat(most), linked_type("7"), "U\n".repeat(most)));
+    let mut node = art(&r.doc)[0].clone();
+    for _ in 0..most {
+        let only = node.children().unwrap()[0].clone();
+        node = only;
+    }
+    let NodeKind::Group { children, clip: true } = &node.kind else { panic!("{:?}", node.kind) };
+    assert_eq!((linked_clip_frames(&children[0]).len(), children.len()), (2, 2));
+    assert_eq!(r.warnings, Vec::<String>::new());
+}
+
+/// Linked type in a clipping group stays its mask when the clipping paths around the group are too many to nest and are
+/// read as one.
+#[test]
+fn legacy_linked_area_type_used_as_a_mask_clips_inside_many_clipping_paths() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let paths = format!("{}h\nW\nn\n", rect_path(0.0, 0.0, 80.0, 80.0)).repeat(vectorcraft_doc::MAX_DEPTH);
+    let r = legacy_read(&format!("q\n{paths}q\n{}{square}Q\nQ\n", linked_type("7")));
+    let a = art(&r.doc);
+    let NodeKind::Group { children, clip: true } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let [one, nested] = children.as_slice() else { panic!("{children:?}") };
+    assert!(matches!(one.kind, NodeKind::Path { clipping: true, .. }), "{one:?}");
+    let NodeKind::Group { children, clip: true } = &nested.kind else { panic!("{:?}", nested.kind) };
+    assert_eq!((linked_clip_frames(&children[0]).len(), children.len()), (2, 2));
+    assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+}
+
+/// Type in a mask rendering mode that can't be a clipping path doesn't clip, with a warning: the type of wraparound text,
+/// type in a compound path, and area type with linked areas some of which are past the reader's limits, or in an opacity
+/// mask's art, through whose frames the story isn't laid out.
+#[test]
+fn legacy_type_used_as_a_mask_that_cannot_clip_is_left_unclipped() {
+    const WARNING: &str = MASK_NOT_CLIPPED;
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let linked = linked_type("7");
+    // The reader's limits leave one frame of a long story in linked areas.
     let long = linked.replace("(areas) Tx", &format!("({}) Tx", "a".repeat(3_000_000)));
     let r = legacy_read(&format!("q\n{long}{square}Q\n"));
     let a = art(&r.doc);
     let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
     assert_eq!(children.len(), 2);
+    assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
+    // An opacity mask's art is outside the layers.
+    let mask_art: String = format!("{linked}{square}").lines().map(|l| format!("%_{l}\n")).collect();
+    let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{mask_art}%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n");
+    let r = legacy_read(&format!("{square}{mask}"));
+    let Some(m) = art(&r.doc)[0].extras().mask.clone() else { panic!("an opacity mask") };
+    assert_eq!(m.art.children().map(Vec::len), Some(3), "{:?}", m.art);
+    assert_eq!(unclipped_texts(std::slice::from_ref(&m.art)), 2);
     assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
     // Wraparound text: the type is what flows around the other objects, which it doesn't clip.
     let area = format!("1 To\n1 0 0 1 0 0 0 Tp\n{}n\nTP\n7 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(Around) Tx\nTO\n", rect_path(0.0, 0.0, 100.0, 80.0));
@@ -7852,6 +8057,133 @@ fn the_dictionary_after_linked_area_type_applies_to_its_frames() {
     }
     let names: Vec<_> = nodes.iter().map(|n| n.name.as_deref()).collect();
     assert_eq!(names, [Some("Story"), None, None]);
+}
+
+/// Area type in `areas` linked areas, then the dictionary `dict` about it.
+fn linked_areas(areas: usize, dict: &str) -> String {
+    let area = format!("1 0 0 1 0 40 0 Tp\n{}n\nTP\n", rect_path(0.0, 0.0, 50.0, 40.0));
+    format!("1 To\n{}0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(a) Tx\nTO\n{dict}", area.repeat(areas))
+}
+
+/// The dictionary of an object whose opacity mask's art is `art`.
+fn mask_dictionary(art: &str) -> String {
+    format!("/ArtDictionary :\n/Mask :\nX=\n{art}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n")
+}
+
+/// What the dictionary after linked area type puts on its frames counts toward the objects read for each frame after the
+/// first: the opacity mask with its objects and their points, and the text wrap as one.
+#[test]
+fn the_dictionary_after_linked_area_type_counts_for_each_of_its_frames() {
+    let count = |areas: usize, dict: &str| objects_read(type_stream7(&linked_areas(areas, dict)).as_bytes()).unwrap();
+    // What reading the dictionary adds to the objects counted.
+    let added = |areas: usize, dict: &str| count(areas, dict) - count(areas, "");
+    let squares = format!("1 g\n{}f\n{}f\n", rect_path(0.0, 0.0, 5.0, 5.0), rect_path(5.0, 5.0, 9.0, 9.0));
+    let mask = on_hidden_lines(&mask_dictionary(&squares));
+    let doc = legacy_read(&linked_areas(3, &mask)).doc;
+    let ids: Vec<_> = art_frames(&doc).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids.len(), 3);
+    let mut held = 0;
+    for id in &ids {
+        let Some(m) = doc.node(*id).and_then(|n| n.extras().mask.as_ref()) else { panic!("{id:?} is masked") };
+        // The group, the two squares and their points.
+        let anchors = |n: &Arc<Node>| if let NodeKind::Path { path, .. } = &n.kind { path.anchor_count() } else { 0 };
+        let points: Vec<usize> = m.art.children().into_iter().flatten().map(anchors).collect();
+        assert!(matches!(points.as_slice(), [a, b] if *a >= 4 && *b >= 4), "{points:?}");
+        held = 3 + points.iter().sum::<usize>();
+    }
+    assert_eq!(added(3, &mask) - added(1, &mask), 2 * held);
+    let wrap = "%_/ArtDictionary :\n%_12.5 /Real (AI11TextWrapOffset) ,\n%_;\n";
+    assert_eq!((added(1, wrap), added(3, wrap)), (0, 2));
+}
+
+/// The opacity mask of linked areas goes on every one of them when its art holds linked areas too, whose own mask goes on
+/// each of those.
+#[test]
+fn an_opacity_mask_of_linked_areas_goes_on_the_linked_areas_it_masks() {
+    let inner = linked_areas(2, &mask_dictionary(&format!("1 g\n{}f\n", rect_path(0.0, 0.0, 5.0, 5.0))));
+    let doc = legacy_read(&linked_areas(3, &on_hidden_lines(&mask_dictionary(&inner)))).doc;
+    let outer = art(&doc);
+    assert_eq!(outer.len(), 3);
+    for n in outer {
+        let Some(m) = n.extras().mask.as_ref() else { panic!("{:?} is masked", n.id) };
+        let masked: Vec<bool> = m.art.children().into_iter().flatten().map(|c| c.extras().mask.is_some()).collect();
+        assert_eq!(masked, [true, true]);
+    }
+}
+
+/// The opacity mask that linked areas share passes the limit of objects when its art for every frame does, however few
+/// objects the file writes: a mask of one path of many points, on the layer and in a symbol's art, and masks of linked areas
+/// in one another's art. With few areas the same type opens.
+#[test]
+fn an_opacity_mask_on_many_linked_areas_stops_at_the_limit_of_objects() {
+    let outline: String = std::iter::once("0 0 m\n".to_string()).chain((1..20_000).map(|i| format!("{} {} L\n", i % 50, i % 40))).collect();
+    let square = format!("1 g\n{}f\n", rect_path(0.0, 0.0, 5.0, 5.0));
+    let one_path = |areas: usize| linked_areas(areas, &on_hidden_lines(&mask_dictionary(&format!("1 g\n{outline}f\n"))));
+    let masks_in_masks = |areas: usize| {
+        let inner = linked_areas(areas, &mask_dictionary(&square));
+        let middle = linked_areas(areas, &mask_dictionary(&inner));
+        linked_areas(areas, &on_hidden_lines(&mask_dictionary(&middle)))
+    };
+    let on_layer = |art: &str| layer(&format!("{art}{square}"));
+    let in_symbol = |art: &str| symbols(&symbol("Type", art, 5)) + &layer(&square);
+    for (what, few, many, defined) in [
+        ("one path", on_layer(&one_path(3)), on_layer(&one_path(250)), 0),
+        ("masks in masks", on_layer(&masks_in_masks(3)), on_layer(&masks_in_masks(200)), 0),
+        ("one path in a symbol", in_symbol(&one_path(3)), in_symbol(&one_path(250)), 1),
+    ] {
+        let opened = read_ok(&few).doc;
+        assert_eq!((opened.layers.len(), opened.symbols.len()), (1, defined), "{what}");
+        let refused = read(stream(&many).as_bytes()).err();
+        assert_eq!(refused, Some(format!("it has more than {} objects", crate::import::MAX_EDITING_OBJECTS)), "{what}");
+    }
+}
+
+/// The opacity mask of linked type used as a mask in text that was never updated is that of the group of its frames, and
+/// counts once. Where the group is too deep for the document, the mask goes on every frame and counts for each: many frames
+/// pass the limit of objects there.
+#[test]
+fn an_opacity_mask_counts_for_each_frame_of_linked_type_taken_out_of_its_group() {
+    // The path before the type adds a level around it: in `most` groups, the frames don't fit in a group of their own.
+    let most = vectorcraft_doc::MAX_DEPTH - 4;
+    let body = |groups: usize, areas: usize, dict: &str| {
+        let text = never_updated(&linked_areas(areas, "").replace("0 Tr\n", "7 Tr\n"));
+        let path = format!("{}h\nW\nn\n", rect_path(0.0, 0.0, 30.0, 30.0));
+        let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+        layer(&format!("{}q\n{path}{text}{dict}{square}Q\n{}", "u\n".repeat(groups), "U\n".repeat(groups)))
+    };
+    let mask = on_hidden_lines(&mask_dictionary(&format!("1 g\n{}f\n", rect_path(0.0, 0.0, 5.0, 5.0))));
+    // The mask's art is one path, which counts with its points.
+    let mut held = Vec::new();
+    read_ok(&body(0, 3, &mask)).doc.walk(|n| {
+        let Some(m) = n.extras().mask.as_ref() else { return };
+        assert!(matches!(&n.kind, NodeKind::Group { children, .. } if children.len() == 3), "the group of the frames: {n:?}");
+        let NodeKind::Path { path, .. } = &m.art.kind else { panic!("a path: {:?}", m.art.kind) };
+        held.push(1 + path.anchor_count());
+    });
+    let [held] = held.as_slice() else { panic!("one masked object: {held:?}") };
+    // What reading the mask adds to the objects counted.
+    let count = |groups: usize, dict: &str| objects_read(stream(&body(groups, 3, dict)).as_bytes()).unwrap();
+    let added = |groups: usize| count(groups, &mask) - count(groups, "");
+    assert_eq!(added(most) - added(0), 2 * held);
+
+    let outline: String = std::iter::once("0 0 m\n".to_string()).chain((1..20_000).map(|i| format!("{} {} L\n", i % 50, i % 40))).collect();
+    let large = on_hidden_lines(&mask_dictionary(&format!("1 g\n{outline}f\n")));
+    read_ok(&body(0, 250, &large));
+    read_ok(&body(most, 3, &large));
+    let refused = read(stream(&body(most, 250, &large)).as_bytes()).err();
+    assert_eq!(refused, Some(format!("it has more than {} objects", crate::import::MAX_EDITING_OBJECTS)));
+}
+
+/// The frames of linked area type in a symbol's art each have opacity mask art with ids of its own.
+#[test]
+fn the_frames_of_linked_area_type_in_a_symbol_have_mask_art_of_their_own() {
+    let mask = on_hidden_lines(&mask_dictionary(&format!("1 g\n{}f\n", rect_path(0.0, 0.0, 5.0, 5.0))));
+    let doc = read_ok(&(symbols(&symbol("Type", &linked_areas(3, &mask), 5)) + &layer(""))).doc;
+    assert_eq!(doc.symbols.len(), 1);
+    let mut arts = Vec::new();
+    doc.symbols[0].art.walk(&mut |n| arts.extend(n.extras().mask.as_ref().map(|m| m.art.id)));
+    let [a, b, c] = arts.as_slice() else { panic!("three masked frames: {arts:?}") };
+    assert!(a != b && b != c && a != c, "{arts:?}");
 }
 
 #[test]
@@ -17667,6 +17999,79 @@ fn a_multi_layer_mask_in_a_group_or_sublayer() {
     assert_eq!(layer_trees(&read7(&nested).doc)[0].1, "k[c p] l[k[c p]] k[c p]");
 }
 
+/// Type in linked areas set in a mask rendering mode is one mask (§5.7) here too: each layer's copy is a group of all its
+/// frames, threaded on their own, and what is before it since `Mb` is masked.
+#[test]
+fn a_multi_layer_mask_can_be_linked_area_type() {
+    let body =
+        format!("{}Mb\n{}{}Md\n{}{END7}{}{}MB\n{END7}", begin7("A", 1), masked(5.0), linked_type("7"), masked(15.0), begin7("B", 1), masked(30.0));
+    let doc = read7(&body).doc;
+    let mut threads = vec![];
+    for (l, squares) in [(0, 2), (1, 1)] {
+        let [group] = doc.layers[l].children().unwrap().as_slice() else { panic!("layer {l}") };
+        let NodeKind::Group { children, clip: true } = &group.kind else { panic!("layer {l}: {:?}", group.kind) };
+        assert_eq!(mask_tree(&children[1..]), ["p"; 2][..squares].join(" "), "layer {l}");
+        let frames = linked_clip_frames(&children[0]);
+        assert_eq!(frames.len(), 2, "layer {l}");
+        threads.push(frames.into_iter().rev().collect::<Vec<_>>());
+    }
+    assert_eq!(doc.text_threads, threads);
+    assert_ne!(threads[0], threads[1], "each layer has a copy of its own");
+}
+
+/// Each layer's copy of a mask of type counts its characters and the points of its frames against the reader's limit of
+/// objects.
+#[test]
+fn copies_of_a_multi_layer_mask_of_type_count_its_characters_and_the_points_of_its_frames() {
+    let outline: String = std::iter::once("0 0 m\n".to_string()).chain((1..20_000).map(|i| format!("{} {} L\n", i % 50, i % 40))).collect();
+    let linked = linked_type("7").replacen(&rect_path(0.0, 0.0, 50.0, 40.0), &outline, 1);
+    let area = |frame: &str, text: &str| format!("1 To\n1 0 0 1 0 40 0 Tp\n{frame}n\nTP\n7 Tr\n/_Helvetica 12 Tf\n({text}) Tx\nTO\n");
+    let body = |mask: &str, layers: usize| {
+        let more: String = (0..layers).map(|i| format!("{}{}{END7}", begin7(&format!("L{i}"), 1), masked(15.0))).collect();
+        format!("{}Mb\n{mask}Md\n{}{END7}{more}{}MB\n{END7}", begin7("A", 1), masked(15.0), begin7("Z", 1))
+    };
+    let story = "a".repeat(20_000);
+    for mask in [linked, area(&outline, "Area"), area(&rect_path(0.0, 0.0, 50.0, 40.0), &story), point_type("7 Tr", &story)] {
+        assert_eq!(read7(&body(&mask, 1)).doc.layers.len(), 3);
+        let refused = read(mask_stream7(&body(&mask, 220)).as_bytes()).err();
+        assert_eq!(refused.as_deref(), Some("it has more than 4000000 objects"));
+    }
+}
+
+/// Linked type used as a mask past the document's levels doesn't clip, with a warning: the document would clip to one of
+/// its frames alone. It is a multi-layer mask, or in a clipping group that a multi-layer mask adds a level around.
+#[test]
+fn linked_area_type_a_multi_layer_mask_puts_past_the_depth_limit_is_left_unclipped() {
+    // The layer, the groups, the clipping group, the group of frames and a frame.
+    let most = vectorcraft_doc::MAX_DEPTH - 4;
+    for (groups, clips) in [(most, true), (most + 1, false)] {
+        let nested = format!("{}Mb\n{}Md\n{}MB\n{}", "u\n".repeat(groups), linked_type("7"), masked(15.0), "U\n".repeat(groups));
+        let r = read7(&format!("{}{nested}{END7}", begin7("A", 1)));
+        let mut node = r.doc.layers[0].clone();
+        for _ in 0..groups {
+            let only = node.children().unwrap()[0].clone();
+            node = only;
+        }
+        let [only] = node.children().unwrap().as_slice() else { panic!("{groups} groups: {:?}", node.kind) };
+        let NodeKind::Group { children, clip } = &only.kind else { panic!("{groups} groups: {:?}", only.kind) };
+        assert_eq!((*clip, children.len()), (clips, if clips { 2 } else { 3 }), "{groups} groups");
+        assert_eq!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), !clips, "{groups} groups: {:?}", r.warnings);
+    }
+    // The mask is a path, and its clipping group is a level more over the groups.
+    for (groups, clips) in [(most - 1, true), (most, false)] {
+        let inside = format!("{}q\n{}{}Q\n{}", "u\n".repeat(groups), linked_type("7"), masked(15.0), "U\n".repeat(groups));
+        let r = read7(&format!("{}{}{inside}MB\n{END7}", begin7("A", 1), mask_start()));
+        let mut node = r.doc.layers[0].children().unwrap()[0].children().unwrap()[1].clone();
+        for _ in 0..groups {
+            let only = node.children().unwrap()[0].clone();
+            node = only;
+        }
+        let NodeKind::Group { children, clip } = &node.kind else { panic!("{groups} groups: {:?}", node.kind) };
+        assert_eq!((*clip, children.len()), (clips, if clips { 2 } else { 3 }), "{groups} groups");
+        assert_eq!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), !clips, "{groups} groups: {:?}", r.warnings);
+    }
+}
+
 #[test]
 fn a_multi_layer_masks_path_can_be_painted_or_compound() {
     // `W f`: the path also paints, once, under what the mask covers after it: its fill is a path of its own in the first
@@ -17796,6 +18201,34 @@ fn a_layers_clipping_path_in_a_multi_layer_mask_clips_the_layer() {
     let path = format!("{}h\nW\nn\n", rect_path(10.0, 10.0, 190.0, 190.0));
     let body = format!("{}{}{}{path}{}MB\n{END7}", begin7("A", 1), mask_start(), masked(15.0), masked(30.0));
     assert_eq!(layer_trees(&read7(&body).doc), [("A".to_string(), "c k[c p p]".to_string(), true)]);
+}
+
+/// The clipping paths before a multi-layer mask, and among the objects it masks, stay the layer's own, in their order,
+/// over several masks in the layer.
+#[test]
+fn a_layers_clipping_paths_keep_their_order_around_several_multi_layer_masks() {
+    let path = |x0: f64, x1: f64| format!("{}h\nW\nn\n", rect_path(x0, x0, x1, x1));
+    let body = format!(
+        "{}{}{}{}{}MB\nMb\n{}{}Md\n{}{}MB\n{END7}",
+        begin7("A", 1),
+        path(10.0, 190.0),
+        masked(5.0),
+        mask_start(),
+        masked(15.0),
+        masked(20.0),
+        path(40.0, 120.0),
+        path(20.0, 170.0),
+        masked(30.0)
+    );
+    let doc = read7(&body).doc;
+    assert_eq!(layer_trees(&doc), [("A".to_string(), "c k[c p k[c p] k[c p p]]".to_string(), true)]);
+    let width = |n: &Node| n.geometric_bounds().unwrap().width();
+    let outer = doc.layers[0].children().unwrap();
+    let inner = outer[1].children().unwrap();
+    assert_eq!((width(&outer[0]), width(&inner[0])), (180.0, 150.0), "the first path is around the second");
+    for mask in &inner[2..] {
+        assert_eq!(width(&mask.children().unwrap()[0]), 80.0);
+    }
 }
 
 /// `Mb` before the first layer it covers and `MB` after the last one's `LB`.

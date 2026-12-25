@@ -1,6 +1,8 @@
 use super::directives::holds_text_slot;
 use super::document::{BindingRef, slot_of};
 use super::legacy_object::{LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
+use super::legacy_text::MASK_NOT_CLIPPED;
+use super::masks::{copy_weight, fill_weight};
 use super::ops::{keep_contents, paints_apart, path_rule, show_look_members, take_attributes};
 use super::types::{Frame, GState, Kind, MAX_DEPTH, MAX_NODES, MAX_TAGS, PendingEnvelope, SetFor};
 use super::{
@@ -280,8 +282,11 @@ impl<'a> Reader<'a> {
         let look = |n: &Node| (n.appearance.clone(), n.opacity, n.blend);
         let mut painted = None;
         if clipping && kids.windows(2).any(|w| look(&w[0]) != look(&w[1])) {
-            let fills: Vec<Node> =
-                kids.iter_mut().filter(|k| matches!(k.kind, NodeKind::Path { clipping: true, .. })).filter_map(|k| self.fill_apart(k)).collect();
+            let fills = kids
+                .iter_mut()
+                .filter(|k| matches!(k.kind, NodeKind::Path { clipping: true, .. }))
+                .filter_map(|k| self.fill_apart(k).transpose())
+                .collect::<Result<Vec<Node>, String>>()?;
             painted = self.compound(fills, gs);
         }
         let Some(mut n) = self.compound(kids, gs) else {
@@ -535,44 +540,48 @@ impl<'a> Reader<'a> {
     /// its path's level. In a compound path (`union`), several clipping paths are one compound path. `at`: how deep the
     /// group or layer made of them is in the document.
     fn clip_first(&mut self, kids: Vec<Node>, clips: &[usize], union: bool, at: usize) -> Result<(Vec<Arc<Node>>, bool), String> {
+        let (kids, clips) = if union { (kids, clips.to_vec()) } else { self.group_linked_type(kids, clips, at) };
+        let clips = clips.as_slice();
         if union || clips.len() < 2 {
-            return Ok(self.clip_union(kids, clips));
+            return self.clip_union(kids, clips);
         }
         let clips: std::collections::HashSet<usize> = clips.iter().copied().collect();
         let (clip, rest): (Vec<Indexed>, Vec<Indexed>) = kids.into_iter().enumerate().partition(|(i, _)| clips.contains(i));
-        let innermost = clip.len() - 1;
-        // A fill read apart follows its clipping path; the art goes in the innermost level.
-        let level = |i: usize, n: &Node| {
-            if self.clip_fills.contains(&n.id) { clip.iter().rposition(|(c, _)| *c < i).unwrap_or(0) } else { innermost }
-        };
+        let levels: Vec<usize> = rest.iter().map(|(i, n)| self.clip_level(&clip, *i, n)).collect();
         // Each nested clipping group adds a level over the nodes placed in it, the clipping paths included. Past the
         // document's limit, the document would merge the deepest groups and drop their clipping paths. Recover
         // with one path for their common area only when the replacement and surviving art fit. Refuse paths with
         // paint other than one fill they all share, effects, unsupported or inconclusive geometry, and output that is
-        // still too deep.
-        let deepest =
-            rest.iter().map(|(i, n)| level(*i, n) + depth(n)).chain(clip.iter().enumerate().map(|(k, (_, n))| k + depth(n))).max().unwrap_or(0);
+        // still too deep. The opacity masks of linked type don't count, as in [`Self::group_linked_type`].
+        let placed = rest.iter().zip(&levels).map(|((_, n), k)| (*k, n));
+        let deepest_level = deepest(placed.chain(clip.iter().enumerate().map(|(k, (_, n))| (k, n))), &self.linked_clips);
         // Recovery replaces every compound clip with a path and keeps only the first clip's
         // opacity mask. Its discarded members do not contribute to the output depth.
         let replacement_depth = clip.first().and_then(|(_, n)| n.extras().mask.as_ref()).map_or(1, |m| 1 + depth(&m.art));
         // Clipping paths that share one fill keep the first path whole, painted, beside a group that holds a path of
         // their common area and the art.
-        let rest_depth = rest.iter().map(|(_, n)| depth(n)).max().unwrap_or(0);
+        let rest_depth = deepest(rest.iter().map(|(_, n)| (0, n)), &self.linked_clips);
         let output_depth = match clip.first() {
             Some((_, first)) if !first.appearance.items.is_empty() => depth(first).max(1 + rest_depth.max(1)),
             _ => replacement_depth.max(rest_depth),
         };
-        if at + deepest > MAX_DEPTH || at + deepest > vectorcraft_doc::MAX_DEPTH {
+        if at + deepest_level > MAX_DEPTH || at + deepest_level > vectorcraft_doc::MAX_DEPTH {
             let fits = at + output_depth <= vectorcraft_doc::MAX_DEPTH;
-            let one = fits.then(|| self.clip_intersection(clip, rest)).flatten().ok_or("its clipping masks are nested too deeply")?;
-            self.warn(CLIPS_COMBINED);
-            return Ok(one);
+            let kept = (!self.linked_clips.is_empty()).then(|| (clip.clone(), rest.clone()));
+            if let Some(one) = fits.then(|| self.clip_intersection(clip, rest)).flatten() {
+                self.warn(CLIPS_COMBINED);
+                return Ok(one);
+            }
+            // A group of linked type has no common area with a path: without it, what is left can fit.
+            let (kids, clips) =
+                kept.and_then(|(clip, rest)| self.without_linked_type_clips(clip, rest, at)).ok_or("its clipping masks are nested too deeply")??;
+            self.warn(MASK_NOT_CLIPPED);
+            return self.clip_first(kids, &clips, union, at);
         }
         // Each level: its clipping path, the fills read apart from it, which paint under the art they clip, then the art.
         let mut fills_at: Vec<Vec<Node>> = clip.iter().map(|_| Vec::new()).collect();
         let mut art_at: Vec<Vec<Node>> = clip.iter().map(|_| Vec::new()).collect();
-        for (i, n) in rest {
-            let k = level(i, &n);
+        for ((_, n), k) in rest.into_iter().zip(levels) {
             let at = if self.clip_fills.contains(&n.id) { &mut fills_at } else { &mut art_at };
             if let Some(v) = at.get_mut(k) {
                 v.push(n);
@@ -591,6 +600,186 @@ impl<'a> Reader<'a> {
             children = vec![Arc::new(self.joined(NodeKind::Group { children: inner, clip: true }))];
         }
         Ok((children, false))
+    }
+
+    /// How many of the clipping paths `clip` nest over the node `n` of their container, at index `i`, less one: a fill read
+    /// apart follows its clipping path, and the art goes in the innermost level.
+    fn clip_level(&self, clip: &[Indexed], i: usize, n: &Node) -> usize {
+        let over = if self.clip_fills.contains(&n.id) { clip.partition_point(|(c, _)| *c < i) } else { clip.len() };
+        over.saturating_sub(1)
+    }
+
+    /// `kids` and the clipping paths among them (indexes `clips`) with the frames of each linked text object used as a
+    /// mask as one clipping path, a plain group in the place of the lowest frame: it clips to the letters of all of them.
+    /// Where such a group would be too deep for the document in a container at depth `at`, the document would clip to
+    /// one frame alone, so linked type doesn't clip there, with a warning.
+    fn group_linked_type(&mut self, kids: Vec<Node>, clips: &[usize], at: usize) -> (Vec<Node>, Vec<usize>) {
+        let thread_of = |i: usize| kids.get(i).and_then(|n| self.linked_clips.get(&n.id)).copied();
+        let threads: HashSet<NodeId> =
+            if self.linked_clips.is_empty() { HashSet::new() } else { clips.iter().filter_map(|&i| thread_of(i)).collect() };
+        if threads.is_empty() {
+            return (kids, clips.to_vec());
+        }
+        let others: Vec<usize> = clips.iter().copied().filter(|&i| thread_of(i).is_none()).collect();
+        // A group adds a level over its frames. The levels that other clipping paths add are checked where they nest
+        // ([`Self::clip_first`]). The art of the frames' opacity masks can be too deep: the type paints nothing for a
+        // mask to show in, so the document leaves the mask out and the letters still clip.
+        if at + 2 > vectorcraft_doc::MAX_DEPTH {
+            self.warn(MASK_NOT_CLIPPED);
+            return (kids, others);
+        }
+        let clips: HashSet<usize> = clips.iter().copied().collect();
+        // An empty place holds the group of a linked text object, whose frames are taken out of `kids`.
+        let mut out: Vec<Option<Node>> = Vec::with_capacity(kids.len());
+        let mut out_clips = Vec::with_capacity(others.len() + threads.len());
+        let mut linked: HashMap<NodeId, (usize, Vec<Node>)> = HashMap::new();
+        for (i, kid) in kids.into_iter().enumerate() {
+            if clips.contains(&i) {
+                if let Some(thread) = self.linked_clips.get(&kid.id) {
+                    let (_, frames) = linked.entry(*thread).or_insert_with(|| {
+                        out.push(None);
+                        (out.len() - 1, Vec::new())
+                    });
+                    frames.push(kid);
+                    continue;
+                }
+                out_clips.push(out.len());
+            }
+            out.push(Some(kid));
+        }
+        let mut groups: Vec<(usize, Vec<Node>)> = linked.into_values().collect();
+        groups.sort_unstable_by_key(|(place, _)| *place);
+        for (place, frames) in groups {
+            if let Some(empty) = out.get_mut(place) {
+                *empty = Some(self.linked_type_group(frames));
+            }
+            out_clips.push(place);
+        }
+        (out.into_iter().flatten().collect(), out_clips)
+    }
+
+    /// The first frame of the linked text object whose frames `n` is the group of ([`Self::linked_type_group`]).
+    pub(super) fn linked_type_in(&self, n: &Node) -> Option<NodeId> {
+        n.children()?.first().and_then(|frame| self.linked_clips.get(&frame.id)).copied()
+    }
+
+    /// Take apart the groups of linked type used as a mask that are too deep for the document after all, for a mask over
+    /// several layers or an outer clipping path added a level around them since [`Self::group_linked_type`]: their type
+    /// doesn't clip, with a warning. An error past the limit of objects.
+    pub(super) fn unclip_deep_linked_type(&mut self) -> Result<(), String> {
+        if self.linked_clips.is_empty() {
+            return Ok(());
+        }
+        let (mut any, mut copies) = (false, 0);
+        for layer in &mut self.doc.layers {
+            any |= unclip_linked_type(Arc::make_mut(layer), 1, &self.linked_clips, &mut self.legacy_slot_ids, &mut copies);
+        }
+        if any {
+            self.warn(MASK_NOT_CLIPPED);
+        }
+        self.count_copies(copies)
+    }
+
+    /// Make the asset members that name a group its type replaced (`legacy_slot_ids`) name that type.
+    pub(super) fn name_legacy_assets(&mut self) {
+        for id in self.assets.members_mut() {
+            if let Some(slot) = self.legacy_slot_ids.get(id) {
+                *id = *slot;
+            }
+        }
+    }
+
+    /// The clipping paths `clip` and the other nodes `rest` of a container at depth `at` whose clipping groups would be too
+    /// deep, with the groups of linked type used as a mask among the clipping paths that don't fit
+    /// ([`Self::linked_type_that_fits`]) taken apart, or else those deeper in that are too deep themselves, and the indexes
+    /// of the clipping paths left. `None` when there is none, and an error past the limit of objects.
+    fn without_linked_type_clips(&mut self, mut clip: Vec<Indexed>, mut rest: Vec<Indexed>, at: usize) -> Option<Result<NodesAndClips, String>> {
+        let mut copies = 0;
+        let fits = self.linked_type_that_fits(&clip, &rest, at);
+        let mut any = clip.iter().any(|(i, n)| self.linked_type_in(n).is_some() && !fits.contains(i));
+        if !any {
+            // The art goes in the innermost clipping group ([`Self::clip_first`]), a level under it.
+            let level = at + clip.len();
+            for (_, n) in &mut rest {
+                any |= unclip_linked_type(n, level, &self.linked_clips, &mut self.legacy_slot_ids, &mut copies);
+            }
+        }
+        if !any {
+            return None;
+        }
+        let clips: HashSet<usize> = clip.iter().map(|(i, _)| *i).collect();
+        clip.append(&mut rest);
+        clip.sort_unstable_by_key(|(i, _)| *i);
+        let (mut kids, mut left) = (Vec::with_capacity(clip.len()), Vec::new());
+        for (i, n) in clip {
+            if !clips.contains(&i) {
+                kids.push(n);
+            } else if self.linked_type_in(&n).is_some() && !fits.contains(&i) {
+                kids.extend(linked_type_frames(n, &mut self.legacy_slot_ids, &mut copies).into_iter().map(Arc::unwrap_or_clone));
+            } else {
+                left.push(kids.len());
+                kids.push(n);
+            }
+        }
+        Some(self.count_copies(copies).map(|()| (kids, left)))
+    }
+
+    /// The indexes of the groups of linked type used as a mask among the clipping paths `clip` of a container at depth `at`
+    /// that can stay with everything else in the document's levels: from the outermost one in, each that leaves room for
+    /// its frames, the other clipping paths and the art in `rest`. None when those don't fit without linked type either.
+    fn linked_type_that_fits(&self, clip: &[Indexed], rest: &[Indexed], at: usize) -> HashSet<usize> {
+        let (fills, art): (Vec<&Indexed>, Vec<&Indexed>) = rest.iter().partition(|(_, n)| self.clip_fills.contains(&n.id));
+        // How far each clipping path goes down with the fills read apart from it, and whether it is linked type.
+        let mut paths: Vec<(usize, bool)> =
+            clip.iter().map(|(_, n)| (deepest([(0, n)], &self.linked_clips), self.linked_type_in(n).is_some())).collect();
+        for (i, n) in fills {
+            if let Some((levels, _)) = paths.get_mut(self.clip_level(clip, *i, n)) {
+                *levels = (*levels).max(deepest([(0, n)], &self.linked_clips));
+            }
+        }
+        // The clipping paths that can be over a node that goes `levels` down, `over` of them there already.
+        let room = |levels: usize, over: usize| vectorcraft_doc::MAX_DEPTH.checked_sub(at + levels + over);
+        let mut others = paths.iter().filter(|(_, linked)| !linked).count();
+        // The most linked type that can clip outside each clipping path, for that path and what is inside it. One clipping
+        // path adds no level over the art, for the container holds both.
+        let art = deepest(art.into_iter().map(|(_, n)| (0, n)), &self.linked_clips);
+        let Some(over_art) = room(art, others.saturating_sub(1)) else { return HashSet::new() };
+        let mut least = if others == 0 { over_art + 1 } else { over_art };
+        let mut most = vec![0; paths.len()];
+        for (most, (levels, linked)) in most.iter_mut().zip(&paths).rev() {
+            if !linked {
+                others -= 1;
+                let Some(over_path) = room(*levels, others) else { return HashSet::new() };
+                least = least.min(over_path);
+            }
+            *most = least;
+        }
+        let mut fits = HashSet::new();
+        for (((i, _), (levels, linked)), most) in clip.iter().zip(paths).zip(most) {
+            if !linked {
+                others += 1;
+            } else if fits.len() < most && room(levels, others + fits.len()).is_some() {
+                fits.insert(*i);
+            }
+        }
+        fits
+    }
+
+    /// The frames of one linked text object used as a mask as one clipping path: a plain group, which clips to the
+    /// letters of all its members. Only its shown members clip, so the group takes the frames' visibility and lock.
+    pub(super) fn linked_type_group(&mut self, mut frames: Vec<Node>) -> Node {
+        let shown = frames.iter().all(|n| n.visible);
+        let locked = frames.iter().any(|n| n.locked);
+        let on_comment_lines = frames.iter().any(|n| self.hidden_ids.contains(&n.id));
+        for n in &mut frames {
+            (n.visible, n.locked) = (true, false);
+        }
+        let mut group = Node::new(self.doc.alloc_id(), NodeKind::Group { children: frames.into_iter().map(Arc::new).collect(), clip: false });
+        (group.visible, group.locked) = (shown, locked);
+        if on_comment_lines {
+            self.hidden_ids.insert(group.id);
+        }
+        group
     }
 
     /// Clipping paths `clip` as one clipping path, the area they all cover, first, then the art `rest` they clip → the
@@ -663,7 +852,7 @@ impl<'a> Reader<'a> {
 
     /// `kids` with the clipping paths among them (indexes `clips`) first, several as one compound
     /// path → the children and whether they clip.
-    fn clip_union(&mut self, kids: Vec<Node>, clips: &[usize]) -> (Vec<Arc<Node>>, bool) {
+    fn clip_union(&mut self, kids: Vec<Node>, clips: &[usize]) -> Result<(Vec<Arc<Node>>, bool), String> {
         let clips: std::collections::HashSet<usize> = clips.iter().copied().collect();
         let (mut clip, rest): (Vec<Indexed>, Vec<Indexed>) = kids.into_iter().enumerate().partition(|(i, _)| clips.contains(i));
         let mut fills = Vec::new();
@@ -676,7 +865,7 @@ impl<'a> Reader<'a> {
                 // compound path keeps the clipping paths' stroke, opacity and blend mode when they all have the same ones,
                 // and the knockout shape flag when they all have it: it has one appearance for all its paths.
                 for (_, n) in &mut clip {
-                    fills.extend(self.fill_apart(n));
+                    fills.extend(self.fill_apart(n)?);
                 }
                 let shape = clip.iter().all(|(_, n)| n.knockout_shape);
                 let look = |n: &Node| (n.appearance.clone(), n.opacity, n.blend);
@@ -697,16 +886,18 @@ impl<'a> Reader<'a> {
         // A fill read apart paints under the art it clips.
         let (apart, rest): (Vec<Indexed>, Vec<Indexed>) = rest.into_iter().partition(|(_, n)| self.clip_fills.contains(&n.id));
         let children = clip_node.into_iter().chain(fills).chain(apart.into_iter().chain(rest).map(|(_, n)| n)).map(Arc::new).collect();
-        (children, clips)
+        Ok((children, clips))
     }
 
     /// Clipping path `n`'s fills as a path of their own, taken off `n`; `None` when it has no fill. The path keeps `n`'s
-    /// transparency, visibility, lock and opacity mask, and none of its other attributes.
-    pub(super) fn fill_apart(&mut self, n: &mut Node) -> Option<Node> {
+    /// transparency, visibility, lock and opacity mask, and none of its other attributes. The new path counts toward the
+    /// objects read ([`fill_weight`]) before it is made; an error past the limit.
+    pub(super) fn fill_apart(&mut self, n: &mut Node) -> Result<Option<Node>, String> {
         let is_fill = |i: &AppearanceItem| matches!(i, AppearanceItem::Fill(_));
         if !n.appearance.items.iter().any(is_fill) {
-            return None;
+            return Ok(None);
         }
+        self.count_copies(fill_weight(n))?;
         let mut kind = n.kind.clone();
         if let NodeKind::Path { clipping, .. } = &mut kind {
             *clipping = false;
@@ -746,15 +937,7 @@ impl<'a> Reader<'a> {
         rest.items.retain(|i| !is_fill(i));
         fill.appearance = fills.into();
         n.appearance = rest.into();
-        // The new path, its subpaths and their points count toward the objects read, as a multi-layer mask's copies do.
-        let mut weight = fill.count_with_masks();
-        fill.walk(&mut |p| {
-            if let NodeKind::Path { path, .. } = &p.kind {
-                weight = weight.saturating_add(path.anchor_count());
-            }
-        });
-        self.nodes = self.nodes.saturating_add(weight);
-        Some(fill)
+        Ok(Some(fill))
     }
 
     /// An `Xy` right after the layer's last mesh (or the group of its patches), blend or plug-in group,
@@ -969,7 +1152,7 @@ impl<'a> Reader<'a> {
         match o.ty.as_str() {
             "ArtDictionary" => {
                 let envelope = o.get("AIDeformOptionsKey").is_some();
-                self.art_dictionary(&o);
+                self.art_dictionary(&o)?;
                 let before = self.envelope_art.take();
                 if envelope {
                     let mut slots = vec![];
@@ -1002,7 +1185,11 @@ impl<'a> Reader<'a> {
             "AI11Text" => self.text_slot(&o, start)?,
             "SymbolInstance" => self.symbol_instance(&o)?,
             "ForeignObject" => self.foreign_art(&o)?,
-            LEGACY_TEXT => self.legacy_text(children, clips)?,
+            LEGACY_TEXT => {
+                // Linked type used as a mask is one object, which what is written after the dictionary is for.
+                let (children, clips) = self.group_linked_type(children, &clips, self.nesting());
+                self.legacy_text(children, clips)?;
+            }
             // A dictionary of another type that holds art: left out, but not silently.
             ty if children.iter().any(holds_art) => {
                 let what = art_left_out(ty);
@@ -1717,6 +1904,9 @@ pub(super) fn drop_commented_copies(nodes: &mut Vec<Arc<Node>>, hidden: &HashSet
 /// A node and its index among its siblings.
 type Indexed = (usize, Node);
 
+/// Nodes, and the indexes of the clipping paths among them.
+type NodesAndClips = (Vec<Node>, Vec<usize>);
+
 /// The kind of art left out with its dictionary, whose type `ty` the reader doesn't know.
 fn art_left_out(ty: &str) -> String {
     let ty: String = ty.chars().take(24).collect();
@@ -1817,16 +2007,89 @@ pub(super) fn close(bp: &mut BezPath) {
 
 /// How many levels of nodes `n` holds, itself included, its opacity masks' art included.
 pub(super) fn depth(n: &Node) -> usize {
+    deepest([(0, n)], &HashMap::new())
+}
+
+/// How many levels `nodes` go down to, each with the levels over it: the most levels over a node and in it ([`depth`]).
+/// The frames of a linked text object share one opacity mask's art, which is read once and not for every frame.
+///
+/// The opacity masks of the frames in `linked` (`Reader::linked_clips`) and of a group that holds only such frames don't
+/// count: that type paints nothing for a mask to show in, and the document leaves out a mask that is too deep.
+fn deepest<'a>(nodes: impl IntoIterator<Item = (usize, &'a Node)>, linked: &HashMap<NodeId, NodeId>) -> usize {
+    let is_frame = |n: &Node| linked.contains_key(&n.id);
+    let only_frames = |n: &Node| n.children().is_some_and(|c| !c.is_empty() && c.iter().all(|c| is_frame(c)));
     let mut deepest = 0;
-    let mut todo = vec![(n, 1)];
+    let mut todo: Vec<(&Node, usize)> = nodes.into_iter().map(|(over, n)| (n, over + 1)).collect();
+    // The level that each opacity mask's art was read at.
+    let mut masks: HashMap<*const Node, usize> = HashMap::new();
     while let Some((n, d)) = todo.pop() {
         deepest = deepest.max(d);
         todo.extend(n.children().into_iter().flatten().map(|c| (c.as_ref(), d + 1)));
-        if let Some(m) = n.extras().mask.as_ref() {
-            todo.push((m.art.as_ref(), d + 1));
+        if let Some(m) = n.extras().mask.as_ref().filter(|_| !is_frame(n) && !only_frames(n)) {
+            let read_at = masks.entry(Arc::as_ptr(&m.art)).or_default();
+            if *read_at < d + 1 {
+                *read_at = d + 1;
+                todo.push((m.art.as_ref(), d + 1));
+            }
         }
     }
     deepest
+}
+
+/// The frames of the linked text object that `group` holds ([`Reader::linked_type_group`]), hidden and locked as it is.
+/// What was written for the group after text that was never updated goes where it does after other linked type: the text
+/// wrap and the opacity mask to every frame, the name, the URL and tags and the ids (through `ids`, a group's id and its
+/// frame's) to the last one. The type is unpainted, so the group's transparency shows nothing. What the wrap and the mask
+/// weigh for each frame after the first is added to `copies`, as for other linked type ([`Reader::count_linked_frames`]).
+fn linked_type_frames(mut group: Node, ids: &mut HashMap<NodeId, NodeId>, copies: &mut usize) -> Vec<Arc<Node>> {
+    let mut frames = group.children_mut().map(std::mem::take).unwrap_or_default();
+    let of = group.extras();
+    let weight = of.mask.as_ref().map_or(0, |m| copy_weight(&m.art, 1)).saturating_add(usize::from(of.wrap.is_some()));
+    *copies = copies.saturating_add(weight.saturating_mul(frames.len().saturating_sub(1)));
+    for frame in &mut frames {
+        let frame = Arc::make_mut(frame);
+        (frame.visible, frame.locked) = (group.visible, group.locked);
+        if let Some(wrap) = of.wrap {
+            frame.extras_mut().wrap = Some(wrap);
+        }
+        if let Some(mask) = &of.mask {
+            frame.extras_mut().mask = Some(mask.clone());
+        }
+    }
+    if let Some(last) = frames.last_mut() {
+        ids.insert(group.id, last.id);
+        let last = Arc::make_mut(last);
+        if group.name.is_some() {
+            last.name = group.name.clone();
+        }
+        take_attributes(last, &group);
+    }
+    frames
+}
+
+/// Take apart the groups of linked type used as a mask in `n`, at depth `level`, whose frames are too deep for the
+/// document → whether there was one. What each clipped isn't clipped then. The art of their opacity masks doesn't count to
+/// the depth, as in [`deepest`]. `linked`: the frames of such type; `ids` and `copies`: as in [`linked_type_frames`].
+fn unclip_linked_type(n: &mut Node, level: usize, linked: &HashMap<NodeId, NodeId>, ids: &mut HashMap<NodeId, NodeId>, copies: &mut usize) -> bool {
+    let is_linked = |n: &Node| n.children().and_then(|c| c.first()).is_some_and(|frame| linked.contains_key(&frame.id));
+    let mut any = false;
+    // The frames are two levels under what their group clips.
+    if level + 2 > vectorcraft_doc::MAX_DEPTH
+        && let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &mut n.kind
+        && *clip
+        && children.first().is_some_and(|c| is_linked(c))
+    {
+        let frames = linked_type_frames(Arc::unwrap_or_clone(children.remove(0)), ids, copies);
+        children.splice(..0, frames);
+        *clip = false;
+        any = true;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        if c.children().is_some_and(|c| !c.is_empty()) {
+            any |= unclip_linked_type(Arc::make_mut(c), level + 1, linked, ids, copies);
+        }
+    }
+    any
 }
 
 /// `kids` with the members of each plain group among them in the group's place, at any depth.
@@ -1861,6 +2124,219 @@ fn dropped_look_slots(n: &Node, out: &mut Vec<Arc<Node>>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The frames of several linked text objects used as masks, the first and the last object of the container included,
+    /// go into one group each in the place of the lowest frame. The other objects keep their order, and every clipping
+    /// path keeps its place.
+    #[test]
+    fn groups_of_linked_type_take_their_places_among_the_other_objects() {
+        let mut reader = Reader::new(&[]);
+        for (first, frames) in [(12, [11, 12]), (22, [21, 22]), (32, [31, 32])] {
+            reader.linked_clips.extend(frames.map(|id| (NodeId(id), NodeId(first))));
+        }
+        let ids = [11, 12, 1, 2, 21, 3, 22, 4, 31, 32];
+        let kids = ids.map(|id| Node::path(NodeId(id), PathData::default(), Default::default())).to_vec();
+        // The object 2 is a `W` path. The others that clip are the frames.
+        let (out, clips) = reader.group_linked_type(kids, &[0, 1, 3, 4, 6, 8, 9], 1);
+        let members = |n: &Node| n.children().map_or(vec![n.id.0], |c| c.iter().map(|k| k.id.0).collect());
+        assert_eq!(out.iter().map(members).collect::<Vec<_>>(), [vec![11, 12], vec![1], vec![2], vec![21, 22], vec![3], vec![4], vec![31, 32]]);
+        assert_eq!(clips, [2, 0, 3, 6]);
+        assert!(reader.warnings.is_empty(), "{:?}", reader.warnings);
+    }
+
+    /// Opacity mask art that several objects share counts at the deepest of them, in either order.
+    #[test]
+    fn shared_mask_art_counts_at_its_deepest_object() {
+        let group =
+            |id, children: Vec<Node>| Node::new(NodeId(id), NodeKind::Group { children: children.into_iter().map(Arc::new).collect(), clip: false });
+        let leaf = |id| Node::path(NodeId(id), PathData::default(), Default::default());
+        let mut masked = leaf(1);
+        // The mask's art holds two levels.
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(group(2, vec![leaf(3)]), true)));
+        assert_eq!(depth(&masked), 3);
+        let deeper = group(4, vec![masked.clone()]);
+        for nodes in [[&masked, &deeper], [&deeper, &masked]] {
+            assert_eq!(deepest(nodes.map(|n| (0, n)), &HashMap::new()), 4);
+        }
+        assert_eq!(deepest([(5, &masked), (0, &deeper)], &HashMap::new()), 8);
+        assert_eq!(deepest([], &HashMap::new()), 0);
+    }
+
+    /// A group `id` of `children`.
+    fn group_of(id: u64, children: Vec<Node>, clip: bool) -> Node {
+        Node::new(NodeId(id), NodeKind::Group { children: children.into_iter().map(Arc::new).collect(), clip })
+    }
+
+    /// A clipping group `id` of a path `id + 4` clipped to linked type, a group `id + 1` of the frames `id + 2` and
+    /// `id + 3`, which go into `linked`.
+    fn clipped_to_linked_type(id: u64, linked: &mut HashMap<NodeId, NodeId>) -> Node {
+        let leaf = |id| Node::path(NodeId(id), PathData::default(), Default::default());
+        linked.extend([id + 2, id + 3].map(|frame| (NodeId(frame), NodeId(id + 3))));
+        group_of(id, vec![group_of(id + 1, vec![leaf(id + 2), leaf(id + 3)], false), leaf(id + 4)], true)
+    }
+
+    /// Two clipping paths, 1 and 2, that can't be read as one: the second has an effect.
+    fn paths_that_only_nest() -> [Node; 2] {
+        let plain = Node::path(NodeId(1), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0)), Default::default());
+        let mut shifted = plain.clone();
+        shifted.id = NodeId(2);
+        shifted.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({"moveH": 50}),
+            visible: true,
+        });
+        [plain, shifted]
+    }
+
+    /// The ids of the paths in `n`, those of a group in `group(…)` and those of a clipping group in `clip(…)`.
+    fn nesting_of(n: &Node) -> String {
+        let NodeKind::Group { children, clip } = &n.kind else { return n.id.0.to_string() };
+        let held: Vec<String> = children.iter().map(|c| nesting_of(c)).collect();
+        format!("{}({})", if *clip { "clip" } else { "group" }, held.join(" "))
+    }
+
+    /// Of two linked text objects that clip a container beside a path, the inner one alone stops clipping where only one
+    /// fits over the art, or where its own frames are too deep. Both stop where the art has no room for either.
+    #[test]
+    fn linked_type_that_clips_a_container_stays_where_it_fits() {
+        const MAX: usize = vectorcraft_doc::MAX_DEPTH;
+        let leaf = |id| Node::path(NodeId(id), PathData::default(), Default::default());
+        for (at, groups, nesting) in [
+            (MAX - 4, 0, "clip(group(1011 1012) clip(1 clip(group(1021 1022) 1099)))"),
+            // The inner type's frames would be 33 deep.
+            (MAX - 3, 0, "clip(group(1011 1012) clip(1 1021 1022 1099))"),
+            // The frames of both fit, and the art doesn't.
+            (MAX - 4, 2, "clip(group(1011 1012) clip(1 1021 1022 group(group(1099))))"),
+            (MAX - 4, 3, "clip(1 1011 1012 1021 1022 group(group(group(1099))))"),
+        ] {
+            let mut reader = Reader::new(&[]);
+            reader.linked_clips.extend([(1011, 1012), (1012, 1012), (1021, 1022), (1022, 1022)].map(|(id, first)| (NodeId(id), NodeId(first))));
+            let art = (0..groups).fold(leaf(1099), |art, k| group_of(1100 + k, vec![art], false));
+            let kids = vec![leaf(1011), leaf(1012), leaf(1), leaf(1021), leaf(1022), art];
+            let (children, clip) = reader.clip_first(kids, &[0, 1, 2, 3, 4], false, at).unwrap();
+            assert_eq!(nesting_of(&Node::new(NodeId(0), NodeKind::Group { children, clip })), nesting, "at {at}, art in {groups} groups");
+            let both_clip = nesting.contains("group(1011") && nesting.contains("group(1021");
+            assert_eq!(reader.warnings, if both_clip { vec![] } else { vec![MASK_NOT_CLIPPED] }, "at {at}, art in {groups} groups");
+        }
+    }
+
+    /// An opacity mask on linked type used as a mask, or on the group of its frames, that is too deep doesn't keep the type
+    /// from clipping beside clipping paths, nor the paths from being read as one. That of other art is still refused.
+    #[test]
+    fn opacity_masks_of_linked_type_do_not_count_where_clipping_paths_nest() {
+        const MAX: usize = vectorcraft_doc::MAX_DEPTH;
+        let leaf = |id| Node::path(NodeId(id), PathData::default(), Default::default());
+        let masked = |mut n: Node, art: Node| {
+            n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+            n
+        };
+        let read = |kids: Vec<Node>, clips: &[usize], at: usize| {
+            let mut reader = Reader::new(&[]);
+            reader.linked_clips.extend([1012, 1013].map(|id| (NodeId(id), NodeId(1013))));
+            let read = reader.clip_first(kids, clips, false, at);
+            (read.map(|(children, clip)| nesting_of(&Node::new(NodeId(0), NodeKind::Group { children, clip }))), reader.warnings)
+        };
+        let frames = || vec![masked(leaf(1012), leaf(1020)), leaf(1013)];
+        let [plain, shifted] = paths_that_only_nest();
+
+        let mut kids = frames();
+        kids.extend([leaf(1), leaf(1099)]);
+        assert_eq!(read(kids, &[0, 1, 2], MAX - 2), (Ok("clip(group(1012 1013) clip(1 1099))".into()), vec![]));
+
+        // Deeper in, with a mask on the group of the frames too, whose art holds two levels.
+        let type_group = masked(group_of(1011, frames(), false), group_of(1030, vec![leaf(1031)], false));
+        let clipped = group_of(1010, vec![type_group, leaf(1014)], true);
+        // Paths that could be read as one stay two, for they fit.
+        for second in [leaf(2), shifted.clone()] {
+            let nested = read(vec![plain.clone(), second, clipped.clone()], &[0, 1], MAX - 4);
+            assert_eq!(nested, (Ok("clip(1 clip(2 clip(group(1012 1013) 1014)))".into()), vec![]));
+        }
+        let mut many = vec![plain.clone(); MAX];
+        many.push(clipped);
+        let one = read(many, &(0..MAX).collect::<Vec<_>>(), MAX - 3);
+        assert_eq!(one, (Ok("clip(1 clip(group(1012 1013) 1014))".into()), vec![CLIPS_COMBINED.to_string()]));
+
+        let refused = read(vec![plain, shifted, masked(leaf(1099), leaf(1020))], &[0, 1], MAX - 2);
+        assert_eq!(refused, (Err("its clipping masks are nested too deeply".into()), vec![]));
+    }
+
+    /// Where clipping paths that can't be read as one nest over linked type used as a mask, only the type that is too
+    /// deep for the document stops clipping: type a level less deep beside it still clips.
+    #[test]
+    fn clipping_paths_that_nest_too_deeply_unclip_only_the_linked_type_that_is_too_deep() {
+        let mut reader = Reader::new(&[]);
+        let [plain, shifted] = paths_that_only_nest();
+        let fits = group_of(10, vec![clipped_to_linked_type(20, &mut reader.linked_clips)], false);
+        let deep = group_of(30, vec![group_of(31, vec![clipped_to_linked_type(40, &mut reader.linked_clips)], false)], false);
+        let (children, clipping) = reader.clip_first(vec![plain, shifted, fits, deep], &[0, 1], false, vectorcraft_doc::MAX_DEPTH - 5).unwrap();
+        assert!(clipping);
+        let NodeKind::Group { children, clip: true } = &children[1].kind else { panic!("the second path's group: {children:?}") };
+        let [_, fits, deep] = children.as_slice() else { panic!("the second path and the art: {children:?}") };
+        let members = |n: &Node| {
+            let NodeKind::Group { children, clip } = &n.kind else { panic!("a group: {n:?}") };
+            (*clip, children.iter().map(|c| c.id.0).collect::<Vec<_>>())
+        };
+        assert_eq!(members(&fits.children().unwrap()[0]), (true, vec![21, 24]));
+        assert_eq!(members(&deep.children().unwrap()[0].children().unwrap()[0]), (false, vec![42, 43, 44]));
+        assert_eq!(reader.warnings, [MASK_NOT_CLIPPED]);
+    }
+
+    /// The art of a frame's opacity mask doesn't count to the depth of linked type used as a mask: the type paints nothing,
+    /// so it clips without its mask. The frames taken out of their group take on what was written for it: the wrap each of
+    /// them, the name, the tags and the ids the last one. The wrap counts for the frame after the first.
+    #[test]
+    fn linked_type_that_is_too_deep_is_unclipped_with_what_its_group_had() {
+        let (mut linked, mut ids, mut copies) = (HashMap::new(), HashMap::new(), 0);
+        let mut clipped = clipped_to_linked_type(10, &mut linked);
+        let level = vectorcraft_doc::MAX_DEPTH - 2;
+        assert!(unclip_linked_type(&mut clipped.clone(), level + 1, &linked, &mut HashMap::new(), &mut copies), "the frames are too deep");
+        assert_eq!(copies, 0, "the group had nothing for its frames");
+        let wrap = Some(TextWrap { offset: 3.0, invert: false });
+        let type_group = Arc::make_mut(&mut clipped.children_mut().unwrap()[0]);
+        type_group.name = Some("Heading".into());
+        type_group.extras_mut().wrap = wrap;
+        type_group.edit_attrs(|a| a.data.push(("part".into(), "A-12".into())));
+        let art = Node::path(NodeId(20), PathData::default(), Default::default());
+        let frame = Arc::make_mut(&mut type_group.children_mut().unwrap()[0]);
+        frame.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        assert!(!unclip_linked_type(&mut clipped, level, &linked, &mut ids, &mut copies), "the frames fit, and the mask's art doesn't");
+        assert_eq!(copies, 0);
+        assert!(unclip_linked_type(&mut clipped, level + 1, &linked, &mut ids, &mut copies), "the frames are too deep");
+        assert_eq!(copies, 1);
+        let NodeKind::Group { children, clip: false } = &clipped.kind else { panic!("{:?}", clipped.kind) };
+        let [first, last, art] = children.as_slice() else { panic!("{children:?}") };
+        assert_eq!([first.id, last.id, art.id], [12, 13, 14].map(NodeId));
+        assert!(first.extras().mask.is_some() && last.extras().mask.is_none());
+        assert_eq!([first, last, art].map(|n| (n.name.as_deref(), n.extras().wrap)), [(None, wrap), (Some("Heading"), wrap), (None, None)]);
+        assert_eq!([first, last].map(|n| n.extras().attrs.as_ref().map_or(0, |a| a.data.len())), [0, 1]);
+        assert_eq!(ids, HashMap::from([(NodeId(11), NodeId(13))]));
+        // Nor does the mask's art keep the frames from being grouped: here at the last level that they fit.
+        let frames: Vec<Node> = children.iter().take(2).map(|n| n.as_ref().clone()).collect();
+        for (at, clips) in [(level, vec![0]), (level + 1, vec![])] {
+            let mut reader = Reader::new(&[]);
+            reader.linked_clips = linked.clone();
+            let (_, grouped) = reader.group_linked_type(frames.clone(), &[0, 1], at);
+            assert_eq!((grouped, reader.warnings.is_empty()), (clips.clone(), !clips.is_empty()), "at {at}");
+        }
+    }
+
+    /// Linked type that turns out too deep once the whole file is read counts what its frames take on from their group. Here
+    /// that is one, the second frame's text wrap: the file is refused only when it is at the limit of objects already.
+    #[test]
+    fn linked_type_unclipped_at_the_end_counts_what_its_frames_take_on() {
+        for (read, unclipped) in [(MAX_NODES - 1, Ok(())), (MAX_NODES, Err(format!("it has more than {MAX_NODES} objects")))] {
+            let mut reader = Reader::new(&[]);
+            let mut top = clipped_to_linked_type(10, &mut reader.linked_clips);
+            Arc::make_mut(&mut top.children_mut().unwrap()[0]).extras_mut().wrap = Some(TextWrap { offset: 3.0, invert: false });
+            for id in 0..vectorcraft_doc::MAX_DEPTH as u64 - 2 {
+                top = group_of(100 + id, vec![top], false);
+            }
+            reader.doc.layers.push(Arc::new(top));
+            reader.nodes = read;
+            assert_eq!(reader.unclip_deep_linked_type(), unclipped, "{read} objects read");
+            assert_eq!((reader.nodes, reader.warnings.as_slice()), (read + 1, [MASK_NOT_CLIPPED.to_string()].as_slice()));
+        }
+    }
 
     #[test]
     fn overflowing_clips_with_geometry_effects_keep_the_depth_error() {

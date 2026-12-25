@@ -2,6 +2,7 @@ use super::super::brush;
 use super::art::{SymbolPdfs, element_name, join_and, sane};
 use super::containers::drop_commented_copies;
 use super::legacy_object::{is_legacy_text, name_legacy_slots};
+use super::masks::copy_weight;
 use super::ops::appearance_from_art_style;
 use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD};
 use super::{
@@ -1016,8 +1017,9 @@ fn text_wrap(o: &Obj, scale: f64) -> Option<TextWrap> {
 impl<'a> Reader<'a> {
     /// An object's dictionary: its name (`AIArtName`, or the XML id `AI10_ArtUID`), the opacity
     /// mask it may carry, and in a pattern's definition the mark of the tile's box
-    /// (`AIPattern_Editor_Backing_Tile_Rect`), which leaves that box out of the art.
-    pub(super) fn art_dictionary(&mut self, o: &Obj) {
+    /// (`AIPattern_Editor_Backing_Tile_Rect`), which leaves that box out of the art. An error when
+    /// what goes on every frame of linked type passes the limit of objects.
+    pub(super) fn art_dictionary(&mut self, o: &Obj) -> Result<(), String> {
         // The unpainted box that a pattern's definition marks as its tile's box isn't art.
         if self.pattern.is_some()
             && o.nums("AIPattern_Editor_Backing_Tile_Rect").first().copied() == Some(1.0)
@@ -1026,7 +1028,7 @@ impl<'a> Reader<'a> {
             && f.children.last().is_some_and(|n| matches!(n.kind, NodeKind::Path { .. }) && n.appearance.items.iter().all(|i| i.paint().is_none()))
         {
             f.children.pop();
-            return;
+            return Ok(());
         }
         // The dictionary after a symbol's art: its registration point.
         if self.frames.len() == 1
@@ -1080,7 +1082,7 @@ impl<'a> Reader<'a> {
         // the distorted art the file's PDF part draws follows on plain lines. That group isn't
         // art, so it goes (#2405), kept aside for the live envelope ([`Reader::end_envelope`]).
         if (o.get("AIDeformStyle").is_some() || o.get("DeformValue").is_some()) && self.drop_envelope_art() {
-            return;
+            return Ok(());
         }
         if let Some(mask) = o.obj("AI9_Mask").or_else(|| o.obj("Mask")) {
             let enabled = mask.nums("Disabled").first().copied() != Some(1.0);
@@ -1100,6 +1102,7 @@ impl<'a> Reader<'a> {
                 {
                     Arc::make_mut(&mut value.art).extras_mut().compact_unlinked_mask = true;
                 }
+                self.count_linked_frames(|| copy_weight(&value.art, 1))?;
                 // An image's alpha channel is its opacity mask already: that mask's art takes this one,
                 // so both cover the image.
                 let alpha_masked = self.last_object().map(|n| n.id).is_some_and(|id| self.alpha_masked.contains(&id));
@@ -1134,6 +1137,7 @@ impl<'a> Reader<'a> {
             && let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. }))
         {
             n.extras_mut().wrap = Some(wrap);
+            self.count_linked_frames(|| 1)?;
             self.each_linked_frame(|n| n.extras_mut().wrap = Some(wrap));
         }
         // The object's XML id, which the variable library's bindings name it by. One of an object that
@@ -1153,16 +1157,17 @@ impl<'a> Reader<'a> {
             Some(name) => name,
             None => match o.obj("AI10_ArtUID").and_then(|id| self.names.xml_id_name(id)) {
                 Some(name) => name,
-                None => return,
+                None => return Ok(()),
             },
         };
-        let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. }) && !name.is_empty()) else { return };
+        let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. }) && !name.is_empty()) else { return Ok(()) };
         if slot_of(n.name.as_deref()).is_some() {
             let id = n.id;
             self.slot_names.insert(id, name);
         } else {
             n.name = Some(name);
         }
+        Ok(())
     }
 
     /// The `/Document` dictionary: the artboards and their display options, the active artboard
@@ -1629,6 +1634,8 @@ impl<'a> Reader<'a> {
             return Err("its large canvas scale comes after symbols that hold type".into());
         }
         self.order_symbols();
+        self.unclip_deep_linked_type()?;
+        self.name_legacy_assets();
         drop_commented_copies(&mut self.doc.layers, &self.hidden_ids);
         self.show_drawn_art_as_envelopes();
         self.paint_slot_frames();

@@ -2480,7 +2480,8 @@ fn object_count(subpaths: usize) -> usize {
 /// `fill` and `stroke` ([`Writer::clipped`]). Its last subpath carries a gradient fill's or
 /// stroke's gradient, so the subpaths of a filled compound clipping path with a gradient paint
 /// differently, and the reader reads their fills apart from it: a compound path of a copy of each,
-/// which counts the copy and its points ([`object_count`] for the clipping path itself).
+/// which counts the copy and its points but no gradient stops ([`object_count`] for the clipping
+/// path itself).
 fn clip_object_count(subpaths: &[&SubPath], fill: Option<&FillLayer>, stroke: Option<&StrokeLayer>) -> usize {
     let own = object_count(subpaths.len());
     let apart = subpaths.len() > 1 && fill.is_some() && (gradient(fill.map(|f| &f.paint)).is_some() || gradient(stroke.map(|s| &s.paint)).is_some());

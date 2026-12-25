@@ -682,6 +682,21 @@ mod tests {
         assert!(d.node(NodeId(701)).is_some() && d.node(NodeId(703)).is_some());
     }
 
+    /// An object at the cap whose opacity mask's art is a level deeper stays, without its mask.
+    #[test]
+    fn an_object_at_the_cap_stays_when_its_mask_is_left_out() {
+        let mut masked = Node::path(NodeId(8000), Default::default(), Default::default());
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new((*nested(0)).clone(), true)));
+        let mut art = Arc::new(masked);
+        for i in 0..MAX_DEPTH - 2 {
+            art = Arc::new(Node::group(NodeId(9000 + i as u64), vec![art]));
+        }
+        let mut d = doc(art);
+        assert!(d.limit_depth());
+        assert!(!d.too_deep(None));
+        assert!(d.node(NodeId(8000)).is_some_and(|n| n.extras().mask.is_none()));
+    }
+
     #[test]
     fn an_edit_is_checked_by_what_it_changed() {
         let before = doc(nested(MAX_DEPTH - 2));
