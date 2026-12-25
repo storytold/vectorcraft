@@ -378,14 +378,16 @@ impl Writer<'_> {
             // path draws type that fits as type with no end bracket. Type that overflows it is cut
             // before the first glyph that ends past the bracket, and starts at the start bracket
             // also when centered or right-aligned; a reader cuts a `<textPath>` by the glyphs'
-            // middles and aligns the whole text. A line that runs on past the path's start stays
-            // outlined too: an SVG 1.1 reader draws no glyph past the path's end.
-            let once_round = !lay.overflow
-                && path.is_closed()
-                && t.kind.path_span().is_some_and(|(from, to)| to - from >= 1.0 - 1e-9)
-                && stays_on_closed_path(path, lay);
-            if (end.is_some() && !once_round) || t.path_align != vectorcraft_doc::PathAlign::Baseline || t.path_spacing != 0.0 {
+            // middles and aligns the whole text.
+            let once_round = path.is_closed() && t.kind.path_span().is_some_and(|(from, to)| to - from >= 1.0 - 1e-9);
+            if (end.is_some() && (!once_round || lay.overflow)) || t.path_align != vectorcraft_doc::PathAlign::Baseline || t.path_spacing != 0.0 {
                 self.warn("type on a path with an end bracket, Align to Path or Spacing is outlined to keep its look");
+                return self.text_outlines(n, t, lay);
+            }
+            // A line that runs on past a closed path's start is outlined, with an end bracket or
+            // without one: an SVG 1.1 reader draws no glyph past the path's end.
+            if once_round && !stays_on_closed_path(path, lay) {
+                self.warn("type on a closed path that runs on past the path's start is outlined to keep its look");
                 return self.text_outlines(n, t, lay);
             }
             // A reader turns each `<textPath>` glyph with the path, as Rainbow does: Skew, 3D
@@ -854,7 +856,9 @@ impl Writer<'_> {
         };
         props.extend(css::transparency(n));
         let a = self.attrs(&props);
-        let offset = fmt_num(at * 100.0, 3);
+        // On a closed path the offset is written as closely as `stays_on_closed_path` judges the
+        // line, so rounding takes no glyph's middle past the path's end.
+        let offset = fmt_num(at * 100.0, if path.is_closed() { 8 } else { 3 });
         if self.tiny() {
             self.warn("SVG Tiny 1.2 has no type on a path: viewers limited to it leave the type out");
         }
