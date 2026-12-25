@@ -118,9 +118,9 @@ impl Node {
 
     /// The effects that a group of flat pieces of this object, which is no group or layer, carries:
     /// type as its outlines, a symbol instance as its art, pattern tiles or a type path's frame. A
-    /// visible 3D effect on the object itself builds faces from the pieces, and the object's
-    /// Pathfinder effects then combine those, listed before or after it, so the group carries all of
-    /// the object's effects. Otherwise it carries the ones that go on its art
+    /// visible 3D effect on the object itself builds faces from the pieces, and the Pathfinder effects
+    /// of any object but a symbol instance then combine those, listed before or after it, so the group
+    /// carries all of the object's effects. Otherwise it carries the ones that go on its art
     /// ([`Appearance::effects_on_art`]): with a 3D effect only on a fill or stroke, the group would
     /// combine the flat pieces before their faces are built.
     pub(crate) fn effects_on_pieces(&self) -> Vec<crate::Effect> {
@@ -156,15 +156,16 @@ impl Node {
 
     /// Does a visible 3D effect build faces from this object, which is no group or layer? That is
     /// one on a path, a compound path or type, or on a visible fill or stroke of it, and one on a
-    /// symbol instance or a blend itself. Other objects, envelopes and repeats among them, have no
-    /// faces.
+    /// blend itself. Other objects, envelopes and repeats among them, have no faces. Those of a symbol
+    /// instance are not counted: its Pathfinder effects do nothing, on its 3D art either
+    /// ([`crate::symbol_overrides::drop_instance_pathfinder`]).
     fn has_faces(&self) -> bool {
         let on_object = three_d(&self.appearance.effects);
         match self.kind {
             NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {
                 on_object || self.appearance.items.iter().any(|i| i.visible() && three_d(i.effects()))
             }
-            NodeKind::SymbolInstance { .. } | NodeKind::Blend { .. } => on_object,
+            NodeKind::Blend { .. } => on_object,
             _ => false,
         }
     }
@@ -544,9 +545,11 @@ impl Node {
                 self.with_own_paint(craft_geom::union_opt(self.visual(symbols), self.projected(Some(placed)).map(|b| b.inflate(o, o))), symbols)
             }
             // The letters can stand out of area type's frame or away from the path of type on a
-            // path. Type in perspective is measured by its projected frame or path alone.
+            // path, with inline graphics among them whose strokes paint past their room. Type in
+            // perspective is measured by its projected frame or path alone.
             NodeKind::Text(t) if self.projection().is_none() => {
-                let o = self.appearance.outset().max(t.char_paint_reach());
+                let inline_outset = symbols.map_or(0.0, |s| s.inline_outset(t));
+                let o = self.appearance.outset().max(t.char_paint_reach()).max(inline_outset);
                 craft_geom::union_opt(self.visual(symbols), t.letters_box().map(|b| t.xf.transform_rect_bbox(b).inflate(o, o)))
             }
             _ => self.visual(symbols),
@@ -1475,8 +1478,8 @@ impl Node {
     /// off a node that is not a plain group, [`crate::NodeExtras::clip_wrapper`] off one that is not
     /// a clip group, [`crate::NodeExtras::clip_paint_bounds`] off a node that has no matching direct clipping child,
     /// [`crate::NodeExtras::image_quad`] and [`crate::NodeExtras::embedded_profile`] off one that is
-    /// not an image, and [`crate::NodeExtras::art_stroke_scale`] off one that is
-    /// not a symbol instance. The native reader clears the same marks by kind, and also
+    /// not an image, [`crate::NodeExtras::instance_art`] off one that is not a group, and
+    /// [`crate::NodeExtras::art_stroke_scale`] off one that is not a symbol instance. The native reader clears the same marks by kind, and also
     /// checks an image's corners against its pixels. Call it after changing a node's kind in place.
     pub fn drop_marks_of_other_kinds(&mut self) {
         let plain_group = matches!(self.kind, NodeKind::Group { clip: false, .. });
@@ -1489,11 +1492,13 @@ impl Node {
             || (e.clip_wrapper && !clip_group)
             || (e.clip_paint_bounds.is_some() && !valid_clip_bounds)
             || (!image && (e.image_quad.is_some() || e.embedded_profile))
+            || (e.instance_art && !(plain_group || clip_group))
             || (!instance && e.art_stroke_scale.is_some());
         if stray {
             let mut e = self.extras_mut();
             e.clip_intersect &= plain_group;
             e.clip_wrapper &= clip_group;
+            e.instance_art &= plain_group || clip_group;
             if !valid_clip_bounds {
                 e.clip_paint_bounds = None;
             }

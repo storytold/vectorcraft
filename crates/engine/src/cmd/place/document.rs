@@ -207,6 +207,7 @@ fn loaded_art(
         && let Some(_reading) = Reading::enter(bytes)
     {
         super::super::links::resolve(&mut l.doc, base, false, false);
+        l.clear_resolved_link_warnings();
     }
     vectorcraft_doc::cancel::check()?;
     l.doc.drop_edit_modes();
@@ -1052,6 +1053,8 @@ pub(in crate::cmd) fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocum
 /// else), keeping the object's id, place, name, transparency and effects, but for the visible
 /// Pathfinder effects, which would combine the art ([`Node::effects_as_group`]): Break Link and
 /// Object › Expand.
+/// In a clipping path, the copy of a document placed at the bounds of its art is clipped to its
+/// frame, so the path clips to the same region ([`Document::stored_in_clipping_path`]).
 /// A placed document in opacity-mask art or in the art of a symbol, graph design or pattern is
 /// replaced where it is stored.
 pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
@@ -1062,8 +1065,10 @@ pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
         .ok_or_else(|| bad(cmd, format!("{} can't be read, or changed since it was read: relink or update it first", p.link.path)))?;
     let mut a = document_art(p.link.name(), &bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, cmd)?;
     let m = p.art_xf(a.frame).ok_or_else(|| bad(cmd, format!("object {} has no size", id.0)))?;
+    // A clipping path clips by the frame, not by the shapes of the art.
+    let clip = a.clip.or_else(|| d.stored_in_clipping_path(id).then_some(a.frame));
     let mut out = n.clone();
-    out.kind = editable_art(d, &mut a.doc, a.nodes, a.clip, m, cmd)?.0.kind;
+    out.kind = editable_art(d, &mut a.doc, a.nodes, clip, m, cmd)?.0.kind;
     out.appearance.effects = n.effects_as_group();
     if d.node(id).is_none() {
         *d.stored_node_mut(id).ok_or(EngineError::NoNode(id))? = out;

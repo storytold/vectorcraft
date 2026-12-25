@@ -296,11 +296,11 @@ fn a_pathfinder_effect_on_a_path_with_a_bent_pattern_fill_combines_nothing() {
     assert_moved(&moved, &want, 0.0, "the tiles");
 }
 
-/// With a visible 3D effect before or after it, the Pathfinder effect of an object in an envelope
-/// stays on the group of its bent art and combines its faces, not its flat pieces: type and a symbol
-/// instance. A path with a pattern fill that Distort Appearance bends is bent as those faces, with a
-/// 3D effect on its fill too. The effect stays off that art when the 3D effect is hidden, which leaves
-/// flat pieces and tiles.
+/// With a visible 3D effect before or after it, the Pathfinder effect of type in an envelope stays on
+/// the group of its bent art and combines its faces, not its flat pieces. A symbol instance's stays
+/// off its art, since it does nothing on the faces either. A path with a pattern fill that Distort
+/// Appearance bends is bent as those faces, with a 3D effect on its fill too. The effect stays off that
+/// art when the 3D effect is hidden, which leaves flat pieces and tiles.
 #[test]
 fn a_pathfinder_effect_with_a_3d_effect_stays_on_the_art_of_an_object() {
     let carrying = |art: &Node| {
@@ -323,7 +323,7 @@ fn a_pathfinder_effect_with_a_3d_effect_stays_on_the_art_of_an_object() {
         ("before it", [add.clone(), extrude.clone()], 1),
         ("after a hidden one", [hidden, add.clone()], 0),
     ] {
-        for (what, object) in [("type", two_run_type(102)), ("a symbol instance", instance.clone())] {
+        for (what, object, kept) in [("type", two_run_type(102), kept), ("a symbol instance", instance.clone(), 0)] {
             let art = expand_live_deep(Some(&doc), &squeezed(with_effects(&object, &effects), EnvelopeOptions::default()));
             assert_eq!((carrying(&art), combining(&art)), (kept, 0), "{what}, {order}");
         }
@@ -414,10 +414,8 @@ fn painted_faces(doc: &Document, art: &Node) -> Vec<(Rect, bool)> {
 /// as from the object outside one: on the object itself, and on a fill of type.
 #[test]
 fn a_pathfinder_effect_combines_the_faces_of_a_bent_object() {
-    let (doc, instance) = with_instance();
-    for (what, object, on_fill) in
-        [("type", two_run_type(102), false), ("a symbol instance", instance, false), ("type, on its fill", two_run_type(102), true)]
-    {
+    let doc = Document::new(400.0, 400.0);
+    for (what, object, on_fill) in [("type", two_run_type(102), false), ("type, on its fill", two_run_type(102), true)] {
         let without = extruded(&object, on_fill);
         let with = with_effects(&without, &[fx("pathfinder.add", json!({}))]);
         let drawn = |n: Node| expand_live_deep(Some(&doc), &squeezed(n, EnvelopeOptions::default()));
@@ -443,44 +441,58 @@ fn a_pathfinder_effect_combines_the_faces_of_a_bent_object() {
     }
 }
 
-/// When the 3D effect of a bent symbol instance builds nothing (its art holds an image), the
-/// instance's Pathfinder effect leaves the flat shapes of its art apart, as outside an envelope.
+/// The Pathfinder effect of a symbol instance does nothing on its 3D faces, in an envelope as outside
+/// one: the bent instance draws the faces it has without that effect, which its art does not carry.
+#[test]
+fn a_pathfinder_effect_leaves_the_faces_of_a_bent_symbol_instance_apart() {
+    let (doc, instance) = with_instance();
+    let add = || fx("pathfinder.add", json!({}));
+    let drawn = |n: Node| expand_live_deep(Some(&doc), &squeezed(n, EnvelopeOptions::default()));
+    let plain = painted_faces(&doc, &drawn(extruded(&instance, false)));
+    assert!(plain.len() > 1);
+    for (order, n) in [
+        ("after the 3D effect", with_effects(&extruded(&instance, false), &[add()])),
+        ("before it", extruded(&with_effects(&instance, &[add()]), false)),
+    ] {
+        let art = drawn(n);
+        art.walk(&mut |n| assert!(n.appearance.effects.iter().all(|e| !crate::is_pathfinder(&e.id)), "{order}"));
+        assert_eq!(painted_faces(&doc, &art), plain, "{order}");
+    }
+}
+
+/// When the 3D effect of bent type builds nothing (Revolve of more points than it takes), the type's
+/// Pathfinder effect leaves its flat characters apart, as outside an envelope.
 #[test]
 fn a_pathfinder_effect_leaves_the_flat_pieces_of_a_bent_object_apart() {
-    let (mut doc, instance) = with_instance();
-    let image = vectorcraft_doc::ImageObject {
-        key: "k".into(),
-        width: 10,
-        height: 10,
-        xf: Affine::IDENTITY,
-        link: None,
-        placement: Default::default(),
-        pixels: None,
-    };
-    let mut art = two_squares(120);
-    art.children_mut().unwrap().push(Arc::new(Node::new(NodeId(125), NodeKind::Image(Box::new(image)))));
-    doc.symbols[0].art = Arc::new(art);
-    let bent = with_effects(&extruded(&instance, false), &[fx("pathfinder.add", json!({}))]);
+    let doc = Document::new(400.0, 400.0);
+    let mut large = two_run_type(102);
+    let NodeKind::Text(t) = &mut large.kind else { panic!("type") };
+    for run in &mut t.runs {
+        run.style.size = 800.0;
+    }
+    let (roughen, revolve) = (fx("distort.roughen", json!({ "size": 1, "detail": 100 })), fx(crate::REVOLVE, json!({ "segments": 128 })));
+    let bent = with_effects(&large, &[roughen, revolve, fx("pathfinder.add", json!({}))]);
     let art = expand_live_deep(Some(&doc), &squeezed(bent, EnvelopeOptions::default()));
 
     let mut drawn = vec![];
     art.walk(&mut |n| {
-        if crate::has_solid(n) {
-            assert!(crate::solid_art_drawn_in(Some(&doc), n).is_none(), "an image has no faces");
+        if crate::has_revolve(n) {
+            assert!(crate::revolve_art_drawn_in(Some(&doc), n).is_none(), "too many points for faces");
             drawn.push(painted(&evaluate_container(Some(&doc), n).unwrap_or_else(|| n.clone())).len());
         }
     });
-    assert_eq!(drawn, [2], "both squares are left");
+    assert_eq!(drawn, [2], "the blue and the green characters are left");
 
     // Expanded into a document, which saves no mark of the pieces, the group has no Pathfinder effect.
     let mut settled = art;
     crate::settle_object_pieces(&doc, &mut settled, false);
-    let mut left = vec![];
+    let mut revolved = 0;
     settled.walk(&mut |n| {
         assert!(!n.extras().object_pieces);
-        left.extend(n.appearance.effects.iter().map(|e| e.id.clone()));
+        assert!(n.appearance.effects.iter().all(|e| !crate::is_pathfinder(&e.id)));
+        revolved += usize::from(crate::has_revolve(n));
     });
-    assert_eq!(left, ["threeD.extrude"]);
+    assert_eq!(revolved, 1);
 }
 
 /// Bent type that clips a group clips by its flat characters, which have no 3D faces: expanded into a
