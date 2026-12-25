@@ -1672,6 +1672,18 @@ fn invoke_as_menu(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, param
     crate::canvas::value_box::menu_paste(app, ctx, id).map(|typed| typed.map_or_else(err, |()| ok(json!({"handledBy": "valueBox"}))))
 }
 
+/// The control a `ui.find` request asks for. A control of the Generate Image panel is answered as no control.
+fn find_control(app: &VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
+    #[cfg(target_arch = "wasm32")]
+    let _ = app;
+    match craft::automation::access::access_method(method, p, &WindowHost::of(ctx), egui::ViewportId::ROOT) {
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(Ok(found)) if crate::artcraft_generate::hides(app, &found) => err(craft::automation::access::NO_CONTROL),
+        Some(r) => wrap(r),
+        None => err(format!("unknown method `{method}`")),
+    }
+}
+
 fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     match method {
@@ -1732,12 +1744,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
         "ui.click" | "ui.move" | "ui.wheel" | "ui.key" | "ui.type" | "ui.release" | "ui.ime" | "ui.capsLock" => {
             synthetic_input(app, ctx, method, &input_params(method, p))
         }
-        "ui.find" => match craft::automation::access::access_method(method, p, &WindowHost::of(ctx), egui::ViewportId::ROOT) {
-            #[cfg(not(target_arch = "wasm32"))]
-            Some(Ok(found)) if crate::artcraft_generate::hides(app, &found) => err(craft::automation::access::NO_CONTROL),
-            Some(r) => wrap(r),
-            None => err(format!("unknown method `{method}`")),
-        },
+        "ui.find" => find_control(app, ctx, method, p),
         "ui.set" => set_ui(app, p),
         "ui.dialog.set" | "ui.dialog.confirm" | "ui.dialog.cancel" => {
             // Create Object Mosaic and Width Point convert against the selection as it is now.
