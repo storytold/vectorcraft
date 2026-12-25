@@ -4,8 +4,9 @@
 //! live for the session only. A graphic is kept as a native document with a PNG thumbnail: adding
 //! one copies the selection as Copy does, and placing it pastes a copy as Paste does (its images,
 //! symbols, patterns and swatches come along; a swatch name the document gives another colour is
-//! merged into the document's). `library.editGraphic` opens a graphic as a document of its own, and
-//! `document.save` there puts the art back into the library. Items can be put in user-named groups,
+//! merged into the document's). `library.editGraphic` and `library.editText` open a graphic or a text
+//! item as a document of its own, and `document.save` there puts the art or the text back into the
+//! library. Items can be put in user-named groups,
 //! and a library can be exported to a `.vclibrary` file and imported from one (#926). Items and
 //! groups are kept in the order the Libraries panel shows them, which dragging them there changes.
 //!
@@ -190,11 +191,11 @@ pub struct LibraryGraphic {
     pub thumbnail: String,
 }
 
-/// A graphic of a library, by the ids of both.
+/// A graphic or text item of a library, by the library's id and the item's key.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct GraphicRef {
+pub(crate) struct EditedItem {
     library: String,
-    graphic: String,
+    item: ItemRef,
 }
 
 /// A gradient: its stops, kind and angle, without a placement or swatch links.
@@ -253,15 +254,16 @@ pub struct Libraries {
     current: Option<String>,
     /// See [`Self::changes`].
     changes: u64,
-    /// The graphics `library.editGraphic` opened, by their documents' [`DocState::uid`]; `None` once
-    /// the graphic is deleted. Kept here because a `command.batch` that fails puts its documents
-    /// back, but not the libraries: a graphic deleted in it, whose id a new one may take, stays
-    /// deleted here. A closed document keeps its entry, since that batch may open it again.
-    edits: HashMap<u64, Option<GraphicRef>>,
-    /// How many times `document.save` has changed a graphic.
+    /// The items `library.editGraphic` and `library.editText` opened, by their documents'
+    /// [`DocState::uid`]; `None` once the item is deleted. Kept here because a `command.batch` that
+    /// fails puts its documents back, but not the libraries: an item deleted in it, whose key a new
+    /// one may take, stays deleted here. A closed document keeps its entry, since that batch may open
+    /// it again.
+    edits: HashMap<u64, Option<EditedItem>>,
+    /// How many times `document.save` has changed an item.
     saves: u64,
-    /// The value of `saves` after the last save of each graphic.
-    saved_at: HashMap<GraphicRef, u64>,
+    /// The value of `saves` after the last save of each item.
+    saved_at: HashMap<EditedItem, u64>,
 }
 
 impl Libraries {
@@ -281,14 +283,8 @@ impl Libraries {
         self.libs.clear();
         if let Some(dir) = self.dir.clone() {
             for path in library_paths(&dir) {
-                let id = stem_of(&path);
-                let lib = crate::file_access::unconfined(|| {
-                    super::fileio::file_stamp(&path).filter(|(len, _)| *len <= MAX_FILE).and_then(|_| super::fileio::read_file(&path).ok())
-                })
-                .and_then(|b| serde_json::from_slice::<Library>(&b).ok());
-                if let Some(mut lib) = lib {
-                    lib.sanitize();
-                    self.libs.push((id, lib));
+                if let Some(lib) = read_library(&path) {
+                    self.libs.push((stem_of(&path), lib));
                 }
             }
         }
@@ -315,31 +311,79 @@ impl Libraries {
         self.libs.iter().find(|(i, _)| i == id).map(|(_, l)| l)
     }
 
-    fn graphic(&self, at: &GraphicRef) -> Option<&LibraryGraphic> {
-        self.get(&at.library)?.graphics.iter().find(|g| g.id == at.graphic)
+    /// The name of item `at` and its native document, base64.
+    fn stored(&self, at: &EditedItem) -> Option<(&str, &str)> {
+        self.get(&at.library)?.stored(&at.item)
     }
 
-    /// The graphic `library.editGraphic` opened `st` from, which a save of `st` changes. `None` for
-    /// any other document, once `st` has a file of its own, and once the graphic is deleted.
-    pub(crate) fn edited_in(&self, st: &DocState) -> Option<&GraphicRef> {
-        self.edits.get(&st.uid)?.as_ref().filter(|at| st.path.is_none() && self.graphic(at).is_some())
+    /// Reads the library again when its file, changed by another program, holds item `at` with
+    /// another name or other contents than here or no longer has it: a save would write over that
+    /// change → `at` and the other items opened for editing with other contents in the file or gone from
+    /// it, once for each document opened for them, closed ones included; none when `at` is the same
+    /// there. Its group, its place among the items, its thumbnail and a graphic's size are not
+    /// compared: a save makes the last two again from the art. A missing file is left to the write,
+    /// which makes it again. One that is there but can't be read is an error, since a save would write
+    /// over what another program put in it.
+    fn changed_in_file(&mut self, at: &EditedItem) -> Result<Vec<EditedItem>> {
+        let Some(path) = self.path(&at.library) else { return Ok(vec![]) };
+        let Some(file) = read_library(&path) else {
+            return match std::path::Path::new(&path).try_exists() {
+                Ok(false) => Ok(vec![]),
+                _ => Err(EngineError::Other(
+                    "the library's file can't be read, and saving would write over it: save the document to a file of its own to keep your changes"
+                        .into(),
+                )),
+            };
+        };
+        if file.stored(&at.item) == self.stored(at) {
+            return Ok(vec![]);
+        }
+        // Another graphic with a new name only keeps its document: read again here, it has that name.
+        let differs = |e: &EditedItem| e == at || file.stored(&e.item).map(|(_, data)| data) != self.stored(e).map(|(_, data)| data);
+        let changed = self.edits.values().flatten().filter(|e| e.library == at.library && differs(e)).cloned().collect();
+        if let Some((_, lib)) = self.libs.iter_mut().find(|(id, _)| *id == at.library) {
+            *lib = file;
+        }
+        self.changed();
+        Ok(changed)
     }
 
-    /// Whether `library.editGraphic` opened `st`, which has no file of its own, whether or not the
-    /// graphic is still there.
+    /// The item `library.editGraphic` or `library.editText` opened `st` from, which a save of `st`
+    /// changes. `None` for any other document, once `st` has a file of its own, and once the item is
+    /// deleted.
+    pub(crate) fn edited_in(&self, st: &DocState) -> Option<&EditedItem> {
+        self.edits.get(&st.uid)?.as_ref().filter(|at| st.path.is_none() && self.stored(at).is_some())
+    }
+
+    /// Whether `library.editGraphic` or `library.editText` opened `st`, which has no file of its own,
+    /// whether or not the item is still there.
     pub(crate) fn opened(&self, st: &DocState) -> bool {
         st.path.is_none() && self.edits.contains_key(&st.uid)
     }
 
-    /// How many times `document.save` has changed a graphic, for [`Self::holds_art_of`].
+    /// How many times `document.save` has changed an item, for [`Self::holds_art_of`].
     pub(crate) fn saves(&self) -> u64 {
         self.saves
     }
 
-    /// Whether the graphic `st` was opened from is still there with the art it had after `saves`
-    /// saves ([`Self::saves`]): no document of that graphic, `st` or another one, has saved to it since.
+    /// Whether the item `st` was opened from is still there with the contents it had after `saves`
+    /// saves ([`Self::saves`]): no document of that item, `st` or another one, has saved to it since.
     pub(crate) fn holds_art_of(&self, st: &DocState, saves: u64) -> bool {
         self.edited_in(st).is_some_and(|at| self.saved_at.get(at).is_none_or(|n| *n <= saves))
+    }
+
+    /// Item `from` of library `library`, keyed by its name, is called `name` now: the document open
+    /// to edit it saves to it under that name.
+    fn follow_rename(&mut self, library: &str, from: &ItemRef, name: &str) {
+        for at in self.edits.values_mut().flatten().filter(|at| at.library == library && at.item == *from) {
+            at.item.item = name.to_string();
+        }
+        let old = EditedItem { library: library.to_string(), item: from.clone() };
+        let new = EditedItem { library: library.to_string(), item: ItemRef { kind: from.kind, item: name.to_string() } };
+        match self.saved_at.remove(&old) {
+            Some(n) => self.saved_at.insert(new, n),
+            None => self.saved_at.remove(&new),
+        };
     }
 
     /// Library `key` by id, else by name (ignoring case).
@@ -476,6 +520,16 @@ impl Library {
         let found = self.items().find(|(k, key, _)| *k == kind && *key == item);
         let found = found.or_else(|| self.items().find(|(k, _, name)| *k == kind && kind == ItemKind::Graphic && *name == item));
         found.map(|(kind, key, _)| ItemRef { kind, item: key.to_string() })
+    }
+
+    /// The name of graphic or text item `r` and its native document, base64; `None` for an item of
+    /// another kind.
+    fn stored(&self, r: &ItemRef) -> Option<(&str, &str)> {
+        match r.kind {
+            ItemKind::Graphic => self.graphics.iter().find(|g| g.id == r.item).map(|g| (g.name.as_str(), g.data.as_str())),
+            ItemKind::Text => self.texts.iter().find(|t| t.name == r.item).map(|t| (t.name.as_str(), t.data.as_str())),
+            _ => None,
+        }
     }
 
     /// Take `r` out of its group.
@@ -694,7 +748,7 @@ fn clean_gradient(g: &mut GradientPaint) -> bool {
 
 #[cfg(test)]
 thread_local! {
-    /// The bytes [`file_text`] allows in a test, in place of [`MAX_FILE`].
+    /// The bytes [`file_text`] and [`read_library`] allow in a test, in place of [`MAX_FILE`].
     pub(crate) static MAX_FILE_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_FILE) };
 }
 
@@ -790,6 +844,17 @@ fn thumbnail_ok(b64: &str) -> bool {
         head.get(at..at + 4).and_then(|b| <[u8; 4]>::try_from(b).ok()).map(u32::from_be_bytes).is_some_and(|v| (1..=MAX_THUMBNAIL_SIDE).contains(&v))
     };
     head.starts_with(b"\x89PNG\r\n\x1a\n") && head.get(12..16) == Some(b"IHDR".as_slice()) && side(16) && side(20)
+}
+
+/// The library in file `path`, made safe ([`Library::sanitize`]); `None` when it can't be read. The
+/// file is the app's own: automation roots don't apply to it ([`crate::file_access`]).
+fn read_library(path: &str) -> Option<Library> {
+    let bytes = crate::file_access::unconfined(|| {
+        super::fileio::file_stamp(path).filter(|(len, _)| *len <= max_file()).and_then(|_| super::fileio::read_file(path).ok())
+    })?;
+    let mut lib = serde_json::from_slice::<Library>(&bytes).ok()?;
+    lib.sanitize();
+    Some(lib)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -958,7 +1023,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Library",
             [],
             None,
-            "{library?: id or name (default: the current library, made when there is none), kind: graphic|text|fillColor|strokeColor|fillGradient|strokeGradient|fillPattern|strokePattern|charStyle|paraStyle|colorTheme, ids?: objects (default: the selection), name?: string (trimmed; an item's name is cut to 256 characters, and one that another item of its kind has gets a number: use the `name` in the reply), colorGroup?: name (colorTheme, required: the document's color group to add), color?: colour (a colour to add, instead of the selection's; #rrggbbaa and #rgba are refused), swatch?: a gradient or pattern swatch of the document (fillGradient…strokePattern: added instead of the selection's paint; with `color`, the swatch it is: the item takes its name, and a spot swatch is kept as a spot colour), tint?: 0..100 (with `color` and a spot `swatch`: its %), group?: name, before?: item | after?: item (an item of the same kind)} add an item from the selection: graphic: a copy of the objects with every resource they use; text: one type object of `ids` or the selection (several frames: all of one threaded text, whose whole text it takes in its first frame's shape), or without `ids` the characters the Type tool has selected, as point type (at a caret, or with all its characters selected: the whole object, in its own shape), with its character and paragraph attributes and styles and the resources its characters use, named after its object, else after its first line that shows something (its first 32 characters), else \"Text\"; effects and an appearance of the object itself (its opacity, blend mode, added fills and strokes, a type path's paint) are not kept, which `warning` says: add it as a graphic to keep them; type without characters is refused; fillColor/strokeColor: the first selected object's solid fill/stroke colour (else the default fill/stroke), a colour linked to a spot swatch kept as a spot colour (the swatch's name, its colour and the tint), named after its swatch, else by its values (hex for RGB, else \"C=10 M=20 Y=30 K=0\", \"Gray K=40\" or \"L=52 a=70 b=-30\"); fillGradient/strokeGradient: the first selected object's fill/stroke gradient (else the default's), without its placement or swatch links, named after its swatch, else \"Gradient\"; fillPattern/strokePattern: the first selected object's fill/stroke pattern (else the default's) with the resources its art uses, named after it; charStyle/paraStyle: the selected text's character/paragraph attributes (the Type tool's range, else the first selected text object), with the patterns its characters are painted with and the resources their art uses; colorTheme: the colors of color group `colorGroup`, named after it, each with its swatch's name and its own color model, a spot swatch and a tint of one kept as a spot color, a tint of Registration with `spot` \"[Registration]\" (a group with no color or more than 5 is refused). A new item goes into `group` (default: none) and, with `before` or `after`, just before or after that item in the order its kind is shown in, as dropping it among the Libraries panel's items does; an item the library already has (same kind and contents) isn't added again, nor moved → {library, kind, name, id?: graphic id, existing: bool, group?: name or null (a new item's), warning?: text (an appearance that a text item does not keep)}",
+            "{library?: id or name (default: the current library, made when there is none), kind: graphic|text|fillColor|strokeColor|fillGradient|strokeGradient|fillPattern|strokePattern|charStyle|paraStyle|colorTheme, ids?: objects (default: the selection), name?: string (trimmed; an item's name is cut to 256 characters, and one that another item of its kind has gets a number: use the `name` in the reply), colorGroup?: name (colorTheme, required: the document's color group to add), color?: colour (a colour to add, instead of the selection's; #rrggbbaa and #rgba are refused), swatch?: a gradient or pattern swatch of the document (fillGradient…strokePattern: added instead of the selection's paint; with `color`, the swatch it is: the item takes its name, and a spot swatch is kept as a spot colour), tint?: 0..100 (with `color` and a spot `swatch`: its %), group?: name, before?: item | after?: item (an item of the same kind)} add an item from the selection: graphic: a copy of the objects with every resource they use; text: one type object of `ids` or the selection (several frames: all of one threaded text, whose whole text it takes in its first frame's shape), or without `ids` the characters the Type tool has selected, as point type (at a caret, or with all its characters selected: the whole object, in its own shape), with its character and paragraph attributes and styles and the resources its characters use, named after its object, else after its first line that shows something (its first 32 characters), else \"Text\"; effects and an appearance of the object itself (its opacity, blend mode, opacity mask, isolated blending and knockout settings, added fills and strokes, a type path's paint) are not kept, which `warning` says: add it as a graphic to keep them; type without characters is refused; fillColor/strokeColor: the first selected object's solid fill/stroke colour (else the default fill/stroke), a colour linked to a spot swatch kept as a spot colour (the swatch's name, its colour and the tint), named after its swatch, else by its values (hex for RGB, else \"C=10 M=20 Y=30 K=0\", \"Gray K=40\" or \"L=52 a=70 b=-30\"); fillGradient/strokeGradient: the first selected object's fill/stroke gradient (else the default's), without its placement or swatch links, named after its swatch, else \"Gradient\"; fillPattern/strokePattern: the first selected object's fill/stroke pattern (else the default's) with the resources its art uses, named after it; charStyle/paraStyle: the selected text's character/paragraph attributes (the Type tool's range, else the first selected text object), with the patterns its characters are painted with and the resources their art uses; colorTheme: the colors of color group `colorGroup`, named after it, each with its swatch's name and its own color model, a spot swatch and a tint of one kept as a spot color, a tint of Registration with `spot` \"[Registration]\" (a group with no color or more than 5 is refused). A new item goes into `group` (default: none) and, with `before` or `after`, just before or after that item in the order its kind is shown in, as dropping it among the Libraries panel's items does; an item the library already has (same kind and contents) isn't added again, nor moved → {library, kind, name, id?: graphic id, existing: bool, group?: name or null (a new item's), warning?: text (an appearance that a text item does not keep)}",
             has_doc,
             add
         ),
@@ -976,9 +1041,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Library Graphic",
             [],
             None,
-            "{library?: id or name (default: the current library), item: the graphic's id or name} open the graphic's art as a document named after it, without a file, or bring the document it is open in already to the front. document.save without a path, format or options puts the document's art back into the library, in place of the graphic's art, size and thumbnail, with warnings for what the graphic does not keep (template layers, layers that do not print, Page Isolated Blending and Page Knockout Group); hidden art, guides made from paths, template layers in a symbol's art and instances of symbols that draw nothing are kept without adding to the size (a blend, envelope or repeat counts its symbols whole); copies placed before stay as they are. The document stops saving to the library once it is saved to a file of its own (file.saveAs, document.save with a path) or the graphic or its library is deleted, which leaves the document not saved; a copy Data Recovery brings back is an ordinary document → {library, item: the graphic's id, index, title, warnings, missingLinks?, modifiedLinks?: as document.open gives them, unless the document was open already}",
+            "{library?: id or name (default: the current library), item: the graphic's id or name} open the graphic's art as a document named after it, without a file, or bring the document it is open in already to the front. document.save without a path, format or options puts the document's art back into the library, in place of the graphic's art, size and thumbnail, with warnings for what the graphic does not keep (template layers, layers that do not print, Page Isolated Blending and Page Knockout Group); hidden art, guides made from paths, template layers in a symbol's art and instances of symbols that draw nothing are kept without adding to the size (a blend, envelope or repeat counts its symbols whole); copies placed before stay as they are. A library file in which another program changed, renamed or deleted the graphic is an error: the library then has what its file has, and the document stays open as one that was never saved. A change there to the graphic's group, place, size or thumbnail alone, or to another item, is not an error, and the save writes over it. A library file that is there but can't be read is an error that leaves the file, the library and the document as they are. The document stops saving to the library once it is saved to a file of its own (file.saveAs, document.save with a path) or the graphic or its library is deleted, which leaves the document not saved; a copy Data Recovery brings back is an ordinary document → {library, item: the graphic's id, index, title, warnings, missingLinks?, modifiedLinks?: as document.open gives them, unless the document was open already}",
             always,
             edit_graphic
+        ),
+        cmd!(
+            "library.editText",
+            "Edit Library Text",
+            [],
+            None,
+            "{library?: id or name (default: the current library), item: the text item's name} open the text item as a document named after it, without a file, or bring the document it is open in already to the front. document.save without a path, format or options puts the document's text back into the library with its character and paragraph attributes and styles, in place of the item's text and thumbnail; the item keeps its name, group and place, and copies placed before stay as they are. The document must hold one text then: one type object, or the frames of one threaded text, whose whole text is saved in its first frame's shape (guides, empty type objects and groups around the text do not count); other art, a second text or no characters is an error that leaves the item as it was. `warnings` say what the item does not keep: effects, transparency, fills, strokes, perspective and attributes (URL, note, image map, SVG events) of the type object or of its groups and layers, that the text is hidden or does not print, Page Isolated Blending and Page Knockout Group, changed Document Raster Effects Settings, variables and data sets. A library file in which another program changed, renamed or deleted the item is an error too: the library then has what its file has, and the document stays open as one that was never saved. A change there to the item's group, place or thumbnail alone, or to another item, is not an error, and the save writes over it. A library file that is there but can't be read is an error that leaves the file, the library and the document as they are. The document follows the item when it is renamed. It stops saving to the library once it is saved to a file of its own (file.saveAs, document.save with a path) or the item or its library is deleted, which leaves the document not saved; a copy Data Recovery brings back is an ordinary document → {library, item: the text item's name, index, title, warnings, missingLinks?, modifiedLinks?: as document.open gives them, unless the document was open already}",
+            always,
+            edit_text
         ),
         cmd!(
             "library.removeItem",
@@ -994,7 +1068,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rename Library Item",
             [],
             None,
-            "{library?, kind, item: name (graphic: id or name), name: string (trimmed; 1 to 256 characters)} rename an item; it keeps its place and its group; another item of its kind with that name is an error, and its own name changes nothing; not undoable → {library, kind, item: its key now (graphic: its id), name}",
+            "{library?, kind, item: name (graphic: id or name), name: string (trimmed; 1 to 256 characters)} rename an item; it keeps its place and its group; another item of its kind with that name is an error, and its own name changes nothing; a document open to edit it (library.editGraphic, library.editText) keeps saving to it; not undoable → {library, kind, item: its key now (graphic: its id), name}",
             always,
             rename_item
         ),
@@ -1492,20 +1566,25 @@ fn stored_art(clip: &Clipboard, mode: ColorMode, nothing: &str, cmd: &str) -> Re
     Ok(StoredArt { bounds, data, thumbnail })
 }
 
-/// Open a graphic as a document of its own ([`Libraries::edited_in`]), or bring the document it is
-/// open in already to the front.
 fn edit_graphic(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "library.editGraphic";
-    let id = library_id(s, p, C)?;
-    let item = str_param(p, "item").ok_or_else(|| bad(C, "missing `item`"))?;
-    let lib = s.libraries.get(&id).ok_or_else(|| bad(C, format!("no library `{id}`")))?;
-    let g = lib
-        .graphics
-        .iter()
-        .find(|g| g.id == item)
-        .or_else(|| lib.graphics.iter().find(|g| g.name == item))
-        .ok_or_else(|| bad(C, format!("the library has no graphic `{item}`")))?;
-    let link = GraphicRef { library: id, graphic: g.id.clone() };
+    edit_item(s, p, ItemKind::Graphic, "library.editGraphic")
+}
+
+fn edit_text(s: &mut Session, p: &Value) -> Result<Value> {
+    edit_item(s, p, ItemKind::Text, "library.editText")
+}
+
+/// Open the graphic or text item `p` names (`kind`) as a document of its own
+/// ([`Libraries::edited_in`]), or bring the document it is open in already to the front.
+fn edit_item(s: &mut Session, p: &Value, kind: ItemKind, cmd: &str) -> Result<Value> {
+    let text = kind == ItemKind::Text;
+    let id = library_id(s, p, cmd)?;
+    let item = str_param(p, "item").ok_or_else(|| bad(cmd, "missing `item`"))?;
+    let lib = s.libraries.get(&id).ok_or_else(|| bad(cmd, format!("no library `{id}`")))?;
+    let missing = || bad(cmd, if text { format!("the library has no text item `{item}`") } else { format!("the library has no graphic `{item}`") });
+    let found = lib.item_ref(kind, item).ok_or_else(missing)?;
+    let (name, data) = lib.stored(&found).ok_or_else(missing)?;
+    let link = EditedItem { library: id, item: found };
     let mut r = match s.docs.iter().position(|st| s.libraries.edited_in(st) == Some(&link)) {
         Some(index) => {
             let title = s.docs[index].title();
@@ -1513,10 +1592,16 @@ fn edit_graphic(s: &mut Session, p: &Value) -> Result<Value> {
             json!({ "index": index, "title": title, "warnings": [] })
         }
         None => {
-            let name = g.name.clone();
-            let bytes = vectorcraft_format::base64_decode(&g.data).ok_or_else(|| bad(C, "the graphic's data is damaged"))?;
+            let name = name.to_string();
+            let damaged = || bad(cmd, if text { "the library item is damaged" } else { "the graphic's data is damaged" });
+            let unreadable =
+                |e: String| bad(cmd, if text { format!("the text can't be read: {e}") } else { format!("the graphic can't be read: {e}") });
+            let bytes = vectorcraft_format::base64_decode(data).ok_or_else(damaged)?;
+            if text && !text::is_text_item(&vectorcraft_format::load(&bytes).map_err(|e| unreadable(e.to_string()))?) {
+                return Err(damaged());
+            }
             let mut opened = super::fileio::open_stored(s, &name, &bytes)
-                .map_err(|e| if matches!(e, EngineError::Cancelled) { e } else { bad(C, format!("the graphic can't be read: {e}")) })?;
+                .map_err(|e| if matches!(e, EngineError::Cancelled) { e } else { unreadable(e.to_string()) })?;
             let uid = s.doc()?.uid;
             s.libraries.edits.insert(uid, Some(link.clone()));
             let reply = ["index", "title", "warnings", "missingLinks", "modifiedLinks"].map(|k| (k.to_string(), opened[k].take()));
@@ -1524,47 +1609,83 @@ fn edit_graphic(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     r["library"] = json!(link.library);
-    r["item"] = json!(link.graphic);
+    r["item"] = json!(link.item.item);
     Ok(r)
 }
 
-/// Put the art of `doc` back into graphic `at`: its document, size and thumbnail. The graphic keeps
-/// its id, name, group and place. With `changed` false the library is left as it is → what
-/// `document.save` replies.
-pub(crate) fn save_graphic(s: &mut Session, at: &GraphicRef, doc: &Document, changed: bool) -> Result<Value> {
+/// Put the art or the text of `doc` back into item `at`: its document, thumbnail and a graphic's
+/// size. The item keeps its key, name, group and place. With `changed` false the library is left as
+/// it is → what `document.save` replies.
+pub(crate) fn save_item(s: &mut Session, at: &EditedItem, doc: &Document, changed: bool) -> Result<Value> {
     const C: &str = "document.save";
-    let gone = || bad(C, "the library no longer has the graphic");
-    let name = s.libraries.graphic(at).ok_or_else(gone)?.name.clone();
+    let text = at.item.kind == ItemKind::Text;
+    let gone = || bad(C, if text { "the library no longer has the text item" } else { "the library no longer has the graphic" });
+    let name = s.libraries.stored(at).ok_or_else(gone)?.0.to_string();
     let mut warnings = vec![];
     if changed {
         let mut doc = doc.without_edit_modes().into_owned();
         if doc.pattern_edit.is_some() {
             super::patterncmds::finish_edit(&mut doc, &mut vectorcraft_doc::Selection::default())?;
         }
-        for layer in &doc.layers {
-            layer_notes(layer, &mut warnings);
+        let new = if text {
+            Item::Text(text::edited_text(&doc, name.clone(), &mut warnings, C)?)
+        } else {
+            Item::Graphic(edited_graphic(&doc, name.clone(), &mut warnings, C)?)
+        };
+        let differ = s.libraries.changed_in_file(at)?;
+        if !differ.is_empty() {
+            let others = if differ.iter().any(|item| item != at && open_to_edit(s, item)) {
+                ". Other items open for editing were changed or deleted there too"
+            } else {
+                ""
+            };
+            for item in &differ {
+                end_edits(s, &item.library, Some(&item.item));
+            }
+            let why = "the item was changed or deleted in the library's file: save the document to a file of its own to keep it";
+            return Err(bad(C, format!("{why}{others}")));
         }
-        if doc.page_isolate || doc.page_knockout {
-            warnings.push("the graphic does not keep Page Isolated Blending and Page Knockout Group".into());
-        }
-        let new = Document::new_with_mode(1.0, 1.0, doc.color_mode);
-        if doc.raster_effects_ppi != new.raster_effects_ppi || doc.raster_effects != new.raster_effects {
-            warnings.push("the graphic does not keep the Document Raster Effects Settings".into());
-        }
-        if !doc.variables.variables.is_empty() || !doc.variables.datasets.is_empty() {
-            warnings.push("the graphic does not keep the variables and data sets".into());
-        }
-        let nothing = "the graphic has no art: draw or show something before saving it";
-        let new = stored_graphic(&Clipboard::from_layers(&doc), doc.color_mode, name.clone(), nothing, C)?;
         s.libraries.change(&at.library, |lib| {
-            let g = lib.graphics.iter_mut().find(|g| g.id == at.graphic).ok_or_else(gone)?;
-            *g = LibraryGraphic { id: g.id.clone(), ..new };
+            match new {
+                Item::Graphic(new) => {
+                    let g = lib.graphics.iter_mut().find(|g| g.id == at.item.item).ok_or_else(gone)?;
+                    *g = LibraryGraphic { id: g.id.clone(), ..new };
+                }
+                Item::Text(new) => *lib.texts.iter_mut().find(|t| t.name == at.item.item).ok_or_else(gone)? = new,
+                _ => return Err(gone()),
+            }
             Ok(())
         })?;
         s.libraries.saves += 1;
         s.libraries.saved_at.insert(at.clone(), s.libraries.saves);
     }
-    Ok(json!({ "library": at.library, "kind": "graphic", "item": at.graphic, "name": name, "warnings": warnings }))
+    Ok(json!({ "library": at.library, "kind": at.item.kind, "item": at.item.item, "name": name, "warnings": warnings }))
+}
+
+/// The art of `doc`, which `library.editGraphic` opened, as the graphic called `name` (its id set by
+/// the caller), with a note in `warnings` for each thing the graphic does not keep.
+fn edited_graphic(doc: &Document, name: String, warnings: &mut Vec<String>, cmd: &str) -> Result<LibraryGraphic> {
+    for layer in &doc.layers {
+        layer_notes(layer, warnings);
+    }
+    document_notes(doc, "graphic", warnings);
+    let nothing = "the graphic has no art: draw or show something before saving it";
+    stored_graphic(&Clipboard::from_layers(doc), doc.color_mode, name, nothing, cmd)
+}
+
+/// What an `item` (graphic, text item) does not keep of the settings and data of the document `doc`
+/// it was edited in.
+fn document_notes(doc: &Document, item: &str, notes: &mut Vec<String>) {
+    if doc.page_isolate || doc.page_knockout {
+        notes.push(format!("the {item} does not keep Page Isolated Blending and Page Knockout Group"));
+    }
+    let new = Document::new_with_mode(1.0, 1.0, doc.color_mode);
+    if doc.raster_effects_ppi != new.raster_effects_ppi || doc.raster_effects != new.raster_effects {
+        notes.push(format!("the {item} does not keep the Document Raster Effects Settings"));
+    }
+    if !doc.variables.variables.is_empty() || !doc.variables.datasets.is_empty() {
+        notes.push(format!("the {item} does not keep the variables and data sets"));
+    }
 }
 
 /// What the graphic of a document does not keep of `layer` and its sublayers: a template layer's
@@ -1584,12 +1705,18 @@ fn layer_notes(layer: &Node, notes: &mut Vec<String>) {
     children.iter().for_each(|c| layer_notes(c, notes));
 }
 
-/// Documents open to edit graphic `graphic` of library `library` (`None`: any of its graphics),
-/// which was deleted, are documents without a file from now on. They hold the only copy of the
-/// art, so they count as not saved.
-fn end_edits(s: &mut Session, library: &str, graphic: Option<&str>) {
+/// Whether a document without a file of its own is open to edit `item`, whether or not the library
+/// still has the item.
+fn open_to_edit(s: &Session, item: &EditedItem) -> bool {
+    s.docs.iter().any(|st| st.path.is_none() && s.libraries.edits.get(&st.uid).and_then(Option::as_ref) == Some(item))
+}
+
+/// Documents open to edit item `item` of library `library` (`None`: any of its items), which was
+/// deleted, or changed by another program, are documents without a file from now on. They hold the
+/// only copy of their art or text, so they count as not saved.
+fn end_edits(s: &mut Session, library: &str, item: Option<&ItemRef>) {
     for (uid, link) in &mut s.libraries.edits {
-        if link.take_if(|at| at.library == library && graphic.is_none_or(|id| at.graphic == id)).is_some()
+        if link.take_if(|at| at.library == library && item.is_none_or(|r| at.item == *r)).is_some()
             && let Some(st) = s.docs.iter_mut().find(|st| st.uid == *uid && st.path.is_none())
         {
             st.mark_unsaved();
@@ -2090,9 +2217,7 @@ fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {
         lib.ungroup(&r);
         Ok(r)
     })?;
-    if removed.kind == ItemKind::Graphic {
-        end_edits(s, &id, Some(&removed.item));
-    }
+    end_edits(s, &id, Some(&removed));
     ok()
 }
 
@@ -2135,6 +2260,9 @@ fn rename_item(s: &mut Session, p: &Value) -> Result<Value> {
         lib.rename_item(&r, &name);
         Ok(())
     })?;
+    if r.kind == ItemKind::Text {
+        s.libraries.follow_rename(&id, &r, &name);
+    }
     Ok(out)
 }
 

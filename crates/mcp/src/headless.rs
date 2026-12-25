@@ -472,7 +472,7 @@ impl Headless {
 
     /// `app.save {path?, format?, options?}`: `document.save` (by default the document's own path and
     /// format); remembers the path and clears the dirty flag. A document opened from a library graphic
-    /// is saved to the library without a path.
+    /// or text item is saved to the library without a path.
     pub fn save(&mut self, p: &Value) -> Result<Value, String> {
         let st = self.session.active().ok_or("no document")?;
         let needs_path = s(p, "path").is_none() && st.path.is_none();
