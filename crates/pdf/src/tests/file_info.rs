@@ -152,6 +152,31 @@ fn the_xmp_packet_wins_where_both_give_a_field() {
     assert_eq!(f.title.as_deref(), Some("Manuel"));
 }
 
+/// The Producer in an XMP packet is told by its namespace, as an attribute or an element, and only where
+/// it is the file's own.
+#[test]
+fn the_producer_in_an_xmp_packet_is_told_by_its_namespace() {
+    let written_here = |xmp: &str| crate::file_info::written_here(&crate::pages::open(&pdf(None, Some(xmp)), None).unwrap());
+    let producer = "<pdf:Producer>VectorCraft</pdf:Producer>";
+    let element = packet(&description("", producer));
+    for (case, xmp) in [
+        ("an element", element.clone()),
+        ("an attribute", packet(&description("pdf:Producer=\"VectorCraft\"", ""))),
+        ("another prefix", element.replace("xmlns:pdf", "xmlns:p").replace("pdf:", "p:")),
+        ("white space round it", packet(&description("", "<pdf:Producer>\n VectorCraft\n</pdf:Producer>"))),
+    ] {
+        assert!(written_here(&xmp), "{case}: {xmp}");
+    }
+    let other = "<pdf:Producer>Another App</pdf:Producer>";
+    for (case, xmp) in [
+        ("another namespace", element.replace("http://ns.adobe.com/pdf/1.3/", "http://example.com/")), // brand-ok: the XMP namespace the files use
+        ("a comment", packet(&description("", &format!("<!-- {producer} -->{other}")))),
+        ("in another value", packet(&description("", &format!("{other}<dc:source><rdf:Description>{producer}</rdf:Description></dc:source>")))),
+    ] {
+        assert!(!written_here(&xmp), "{case}: {xmp}");
+    }
+}
+
 #[test]
 fn an_unreadable_xmp_packet_leaves_the_information_dictionary() {
     let creator = "<dc:creator><rdf:Seq><rdf:li>Ada Lovelace</rdf:li></rdf:Seq></dc:creator>";

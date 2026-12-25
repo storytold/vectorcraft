@@ -88,9 +88,10 @@ const PRODUCERS: [&str; 2] = [crate::APP, "DrawCraft"];
 pub(crate) fn written_here(pdf: &Pdf) -> bool {
     match &pdf.metadata().producer {
         Some(name) => PRODUCERS.contains(&text_string(name).as_str()),
-        None => {
-            packet(pdf).as_deref().and_then(xml_text).is_some_and(|t| PRODUCERS.iter().any(|name| t.contains(&format!(">{name}</pdf:Producer>"))))
-        }
+        None => packet(pdf).as_deref().and_then(parse).is_some_and(|root| {
+            let producer = property(&descriptions(&root), "pdf:Producer");
+            producer.first().is_some_and(|name| PRODUCERS.contains(&name.as_str()))
+        }),
     }
 }
 
@@ -102,9 +103,7 @@ fn packet(pdf: &Pdf) -> Option<Vec<u8>> {
     (data.len() <= MAX_XMP).then(|| data.into_owned())
 }
 
-/// The File Info fields of an XMP packet; `None` when it isn't XML in UTF-8 or UTF-16, or when its
-/// [`xmp`] of `packet`; `None` when it isn't XML in UTF-8 or UTF-16, or when its elements nest
-/// more than [`MAX_NESTING`] deep.
+/// The File Info fields of the XMP packet `packet`; `None` when it can't be read ([`parse`]).
 fn xmp(packet: &[u8]) -> Option<FileInfo> {
     read_xmp(packet, false)
 }
@@ -119,8 +118,10 @@ pub fn read_template(bytes: &[u8]) -> Option<FileInfo> {
     read_xmp(bytes, true)
 }
 
-/// [`xmp`]; with `need_rdf`, `None` for XML that has no `rdf:RDF` element.
-fn read_xmp(packet: &[u8], need_rdf: bool) -> Option<FileInfo> {
+/// The root element of the XMP packet `packet`, its names with the prefixes of [`XMP_NAMESPACES`]
+/// whatever prefixes the packet binds; `None` when it isn't XML in UTF-8 or UTF-16, or when its elements
+/// nest more than [`MAX_NESTING`] deep.
+fn parse(packet: &[u8]) -> Option<El> {
     let text = xml_text(packet)?;
     let opts = Options {
         names: Names::Canonical(&XMP_NAMESPACES),
@@ -129,13 +130,27 @@ fn read_xmp(packet: &[u8], need_rdf: bool) -> Option<FileInfo> {
         ..Options::default()
     }
     .strict();
-    let root = opts.parse(text.as_bytes()).ok()?;
-    let rdfs: Vec<&El> = std::iter::once(&root).chain(root.descendants()).filter(|n| n.is("rdf:RDF")).collect();
-    if need_rdf && rdfs.is_empty() {
+    opts.parse(text.as_bytes()).ok()
+}
+
+/// The `rdf:RDF` elements in `root`, itself included.
+fn rdfs(root: &El) -> impl Iterator<Item = &El> {
+    std::iter::once(root).chain(root.descendants()).filter(|n| n.is("rdf:RDF"))
+}
+
+/// The resource's own descriptions: those right under `rdf:RDF`, not the ones inside a value. They are all
+/// of one resource, with one `rdf:about` (ISO 16684-1, 7.4).
+fn descriptions(root: &El) -> Vec<&El> {
+    rdfs(root).flat_map(|rdf| rdf.children("rdf:Description")).collect()
+}
+
+/// [`xmp`]; with `need_rdf`, `None` for XML that has no `rdf:RDF` element.
+fn read_xmp(packet: &[u8], need_rdf: bool) -> Option<FileInfo> {
+    let root = parse(packet)?;
+    if need_rdf && rdfs(&root).next().is_none() {
         return None;
     }
-    // The resource's own descriptions: those right under `rdf:RDF`, not the ones inside a value.
-    let descriptions: Vec<&El> = rdfs.iter().flat_map(|rdf| rdf.children("rdf:Description")).collect();
+    let descriptions = descriptions(&root);
     let get = |name: &str| property(&descriptions, name);
     let first = |name: &str| get(name).into_iter().next();
     let creators = get("dc:creator");
