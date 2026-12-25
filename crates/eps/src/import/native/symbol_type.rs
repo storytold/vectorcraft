@@ -373,7 +373,7 @@ impl InstanceType {
         if self.filtered[1] || self.boxes.is_empty() || hidden.is_empty() {
             return Ok(());
         }
-        let unmade = infos.iter().zip(made).any(|(i, m)| !i.shown && i.look.is_none() && m.is_none());
+        let unmade = infos.iter().zip(made).any(|(i, m)| !i.shown && !i.key && i.look.is_none() && m.is_none());
         if unmade && page_shares_instance_type(hidden, &self.boxes, false)? {
             return Err(SYMBOL_TYPE_SHARED_PAGE);
         }

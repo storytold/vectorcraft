@@ -1051,9 +1051,18 @@ fn gradient_warnings_in_effect_groups_follow_gradient_extents() {
     let _settings = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     for format in ["eps", "pdf"] {
         for whole in [false, true] {
-            for (distance, clipped) in [(80.0, false), (2.0, false), (80.0, true)] {
+            let shadow = || json!({"effect": "stylize.dropShadow"});
+            // Glass takes colors from up to 60 pt away.
+            let glass = || json!({"effect": "distort.glass", "params": {"distortion": 20}});
+            for (mut effect, solid, distance, clipped, warned) in [
+                (shadow(), 10.0, 80.0, false, false),
+                (shadow(), 10.0, 2.0, false, true),
+                (shadow(), 10.0, 80.0, true, false),
+                (glass(), 180.0, 80.0, false, false),
+                (glass(), 180.0, 30.0, false, true),
+            ] {
                 let mut s = session(200.0, 100.0, 2);
-                let solid = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+                let solid = s.execute("shape.rectangle", &json!({"x": solid, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
                 let g = s.execute("shape.rectangle", &json!({"x": 200.0 + distance, "y": 20, "width": 30, "height": 30})).unwrap()["id"].clone();
                 s.execute(
                     "paint.setFill",
@@ -1067,7 +1076,8 @@ fn gradient_warnings_in_effect_groups_follow_gradient_extents() {
                 } else {
                     s.execute("object.group", &json!({"ids": [solid, g]})).unwrap()["id"].clone()
                 };
-                s.execute("effect.apply", &json!({"ids": [group], "effect": "stylize.dropShadow"})).unwrap();
+                effect["ids"] = json!([group]);
+                s.execute("effect.apply", &effect).unwrap();
                 let mut options = json!({"artboards": [0], "thumbnails": false,
                     "flattener": {"balance": if whole {0} else {100}, "clipComplexRegions": !whole}});
                 if format == "eps" {
@@ -1080,8 +1090,8 @@ fn gradient_warnings_in_effect_groups_follow_gradient_extents() {
                 let first = s.execute(cmd, &options).unwrap();
                 assert_eq!(
                     warnings(&first).iter().any(|w| w.contains("gradients or meshes")),
-                    distance < 10.0 && !clipped,
-                    "{format}, whole {whole}, distance {distance}, clipped {clipped}: {:?}",
+                    warned,
+                    "{format}, {effect}, whole {whole}, distance {distance}, clipped {clipped}: {:?}",
                     warnings(&first)
                 );
                 options["artboards"] = json!([0, 1]);

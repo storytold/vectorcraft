@@ -664,7 +664,7 @@ fn a_pinned_transform_keeps_its_reference_point_without_its_raster_effects() {
 
 /// The raster effects stored on a fill's Transform effect follow the object's Transform effect as
 /// they do in the list: when an earlier or a later Transform effect of the fill makes copies, which
-/// holds them back, and when the effect has no distance to scale.
+/// holds them back, when a pixel filter's cells scale, and when a turn leaves a blur as it is.
 #[test]
 fn stored_raster_effects_follow_the_objects_transform_as_listed_ones_do() {
     let path = shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0));
@@ -677,9 +677,14 @@ fn stored_raster_effects_follow_the_objects_transform_as_listed_ones_do() {
             vec![shadow(10.0, 0.0, 0.0), transform(json!({"rotate": 90})), transform(json!({"scaleH": 200, "scaleV": 200, "copies": 1}))],
         ),
         (
-            "a glass",
+            "a pixel filter",
             json!({"scaleH": 300, "scaleV": 300}),
-            vec![fx("distort.glass", json!({"distortion": 20})), transform(json!({"scaleH": 200, "scaleV": 200, "reference": 0}))],
+            vec![fx("pixelate.crystallize", json!({"cellSize": 20})), transform(json!({"scaleH": 200, "scaleV": 200, "reference": 0}))],
+        ),
+        (
+            "a turned blur",
+            json!({"rotate": 90}),
+            vec![fx("blur.gaussian", json!({"radius": 10})), transform(json!({"scaleH": 200, "scaleV": 200, "reference": 0}))],
         ),
     ];
     for (what, owner, effects) in cases {

@@ -255,6 +255,10 @@ fn a_repeated_clip_is_an_unpainted_path_only_when_nothing_is_between() {
     let [path] = &objects(&unpainted.document)[..] else { panic!("one object") };
     let NodeKind::Path { path: held, .. } = &path.kind else { panic!("a path") };
     assert!(!held.subpaths[0].closed && held.subpaths[0].anchors.len() == 3 && path.appearance.items.is_empty());
+    // So it is when an open `save` keeps the state the `grestore` goes back to.
+    let kept = read(&format!("save {PATH} clip {PATH} clip grestore restore"));
+    let [path] = &objects(&kept.document)[..] else { panic!("one object") };
+    assert!(matches!(path.kind, NodeKind::Path { .. }) && path.appearance.items.is_empty());
     // A state saved and restored inside the clips does not end them: they hold what is drawn next.
     let nested = read(&format!("gsave {PATH} clip {PATH} clip newpath gsave 1 setlinewidth grestore {DRAW} grestore"));
     let unpainted = |n: &Arc<Node>| matches!(n.kind, NodeKind::Path { clipping: false, .. }) && n.appearance.items.is_empty();
@@ -623,6 +627,24 @@ fn the_matrix_of_rectstroke_applies_to_the_line() {
     assert!(near(bounds(even), Rect::new(20.0, 20.0, 80.0, 80.0)), "{:?}", bounds(even));
     assert!(stroke(stretched).is_none() && near(bounds(stretched), Rect::new(16.0, 19.0, 84.0, 81.0)), "{:?}", bounds(stretched));
     assert!(near(bounds(after), Rect::new(0.0, 90.0, 10.0, 100.0)), "{:?}", bounds(after));
+}
+
+/// The miter limit and dashes of a stroke are kept within the ranges a document takes.
+#[test]
+fn stroke_numbers_are_kept_in_range() {
+    let max = vectorcraft_doc::MAX_COORD;
+    let r = read("2 setlinewidth 900 setmiterlimit [90000000 2] 0 setdash 0 0 moveto 10 0 lineto stroke");
+    let objects = objects(&r.document);
+    let st = stroke(&objects[0]).unwrap();
+    assert_eq!((st.width, st.miter_limit), (2.0, 500.0));
+    assert_eq!(st.dash.as_ref().map(|d| (d.pattern.clone(), d.offset)), Some((vec![max, 2.0], 0.0)));
+}
+
+/// `strokepath` outlines the line at the width the program sets, also past the widest stroke a
+/// document takes: the outline of a line 6,000,000 points wide is that high.
+#[test]
+fn strokepath_outlines_the_whole_width_of_a_line() {
+    check("6000000 setlinewidth 0 0 moveto 10 0 lineto strokepath pathbbox exch pop exch sub exch pop 6000000 sub abs 1 lt");
 }
 
 /// `setdash` takes a dash pattern of up to 65,535 entries, the most elements an array has in a
@@ -1689,7 +1711,7 @@ fn read_counting(body: &str, secs: u64) -> (crate::Imported, u64, u64) {
 /// bounding box, and returns what `look` finds in the interpreter when the program has ended. It
 /// does not read the file's comments or make a document. The test fails when the program stops on
 /// an error.
-fn run_looking<T>(body: &str, look: fn(&Interp) -> T) -> T {
+pub(super) fn run_looking<T>(body: &str, look: fn(&Interp) -> T) -> T {
     let file = eps(body);
     let ps = super::program(&file).unwrap();
     let mut doc = Document::new(100.0, 100.0);
@@ -2178,11 +2200,21 @@ fn big_operators_in_a_loop_run_out_of_the_budget() {
     for body in [
         format!("{strings} {{ a 0 b putinterval }} loop"),
         format!("{strings} {{ b a copy pop }} loop"),
+        format!("{strings} {{ a b eq pop }} loop"),
         "99990 { 0 } repeat { 99990 1 roll } loop".to_string(),
         "mark 99990 { 0 } repeat { counttomark pop } loop".to_string(),
     ] {
         runs_out_of_budget(&body);
     }
+}
+
+/// A dictionary keeps a copy of a string it is given as a key, and the copies count against the
+/// memory budget as the strings do: 300 keys of 4 MiB are over it.
+#[test]
+fn long_string_keys_count_against_the_memory_budget() {
+    let r = read_soon("0 0 10 10 rectfill /s 4194304 string def 300 { 1 dict s 0 put } repeat");
+    assert_eq!(objects(&r.document).len(), 1, "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains("uses too much memory")), "{:?}", r.warnings);
 }
 
 /// #3568: an image dictionary with more data sources than colour components is a `rangecheck`.
