@@ -131,12 +131,39 @@ pub(super) struct Reads {
     pub(super) own: u64,
     /// Of those it takes from around it, for a shape, a `<use>` or a piece of a text.
     pub(super) taken: u64,
+    /// Of the functions in its `filter`, which count as made with it instead, but for an element of
+    /// the document itself.
+    pub(super) functions: u64,
 }
 
 impl Reads {
-    /// Both of them.
+    /// The first two of them.
     pub(super) fn all(self) -> u64 {
         self.own.saturating_add(self.taken)
+    }
+}
+
+/// The bytes of the long values of [`OWN`] that an element gives itself or takes from its parent.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Bytes {
+    all: u64,
+    /// Of the functions in its `filter`, which aren't in `all`.
+    functions: u64,
+    /// Of its `textLength`, which usvg reads for each run of text in it.
+    length: u64,
+}
+
+impl Bytes {
+    fn add(self, other: Bytes) -> Bytes {
+        Bytes {
+            all: self.all.saturating_add(other.all),
+            functions: self.functions.saturating_add(other.functions),
+            length: self.length.saturating_add(other.length),
+        }
+    }
+
+    fn max(self, other: Bytes) -> Bytes {
+        Bytes { all: self.all.max(other.all), functions: self.functions.max(other.functions), length: self.length.max(other.length) }
     }
 }
 
@@ -221,8 +248,7 @@ struct Given {
     inherits_text: bool,
     dashes: u64,
     shifts: u64,
-    /// The bytes of the long values of [`OWN`].
-    bytes: u64,
+    bytes: Bytes,
     /// At most how many lengths in `em` or `ex` those have.
     lengths: u64,
     /// `inherit` was given for one of [`OWN`]: usvg copies the value of the parent.
@@ -238,9 +264,10 @@ impl Given {
                 *most = (*most).max(bytes);
             }
         } else if OWN.contains(&name) {
-            // Each function in a `filter` is counted as made already.
-            let counted = if name == "filter" && bytes > 0 { value.matches('(').count() * FUNCTION_BYTES } else { 0 };
-            self.bytes = self.bytes.saturating_add(bytes.saturating_sub(counted as u64));
+            let functions = if name == "filter" && bytes > 0 { value.matches('(').count() * FUNCTION_BYTES } else { 0 };
+            let functions = bytes.min(functions as u64);
+            let length = if name == "textLength" { bytes } else { 0 };
+            self.bytes = self.bytes.add(Bytes { all: bytes - functions, functions, length });
             self.inherits |= inherits;
             if name != "href" {
                 self.lengths = self.lengths.saturating_add(relative(value));
@@ -290,14 +317,16 @@ impl Given {
         given
     }
 
-    /// Does it give what many elements inside may read again, or lengths that take long to read?
+    /// Does it give what many elements inside may read again, or lengths that take long to read, or
+    /// take a value of its parent, which may be long?
     fn is_long(&self) -> bool {
-        self.passed != [0; PASSED.len()] || self.font > 0 || self.text > 0 || self.dashes > LENGTHS || self.lengths > LENGTHS
+        let passes = self.passed != [0; PASSED.len()] || self.font > 0 || self.text > 0;
+        passes || self.inherits || self.dashes > LENGTHS || self.lengths > LENGTHS
     }
 }
 
 /// The bytes of `value` when it is long, and otherwise 0.
-fn long(value: &str) -> u64 {
+pub(super) fn long(value: &str) -> u64 {
     if value.len() > SHORT { value.len() as u64 } else { 0 }
 }
 
@@ -308,7 +337,7 @@ fn relative(value: &str) -> u64 {
 
 /// May the values `n` gives count for more than the element, in an SVG without a resource or a copy?
 pub(super) fn is_long(n: XNode) -> bool {
-    n.attributes().any(|a| a.value().len() > SHORT / 2) && Given::of(n, &[]).is_long()
+    n.attributes().any(|a| a.value().len() > SHORT / 2 || a.value().contains("inherit")) && Given::of(n, &[]).is_long()
 }
 
 /// May those of `rule`?
@@ -323,8 +352,9 @@ pub(super) fn is_long_rule(rule: &simplecss::Rule) -> bool {
 struct Around {
     /// The [`Taken`] by index.
     taken: usize,
-    /// The bytes and lengths of the values of its parent.
-    bytes: u64,
+    /// Those of its parent.
+    bytes: Bytes,
+    /// How many elements are around it.
     depth: u64,
 }
 
@@ -346,23 +376,25 @@ pub(super) fn reads(held: &Held, rules: &[simplecss::Rule]) -> HashMap<roxmltree
         let given = Given::of(*n, &rules);
         let Some(before) = all.get(outer.taken).copied() else { continue };
         let taken = before.with(&given);
-        let bytes = given.bytes.saturating_add(if given.inherits { outer.bytes } else { 0 });
+        let bytes = given.bytes.add(if given.inherits { outer.bytes } else { Bytes::default() });
         let mut inside = Around { taken: outer.taken, bytes, depth: outer.depth + 1 };
         if taken != before {
             inside.taken = all.len();
             all.push(taken);
         }
         let passed = taken.passed.into_iter().fold(0, u64::saturating_add);
-        let (texts, shifts) = if svg_name(*n).is_some_and(is_text) { (taken.texts.all, taken.shifts) } else { (0, 0) };
+        let in_text = svg_name(*n).is_some_and(is_text);
+        let (texts, shifts) = if in_text { (taken.texts.all.saturating_add(bytes.length), taken.shifts) } else { (0, 0) };
         let fonts = taken.fonts.all.saturating_mul(LENGTHS);
         let lengths = taken.lengths(taken.dashes.saturating_add(shifts), inside.depth);
         let read = Reads {
-            own: bytes.saturating_mul(BYTE).saturating_add(taken.lengths(given.lengths, inside.depth)),
+            own: bytes.all.saturating_mul(BYTE).saturating_add(taken.lengths(given.lengths, inside.depth)),
             taken: passed.saturating_add(texts).saturating_add(fonts).saturating_mul(BYTE).saturating_add(lengths),
+            functions: bytes.functions.saturating_mul(BYTE),
         };
         if read != Reads::default() {
             let most = found.entry(n.id()).or_default();
-            *most = Reads { own: most.own.max(read.own), taken: most.taken.max(read.taken) };
+            *most = Reads { own: most.own.max(read.own), taken: most.taken.max(read.taken), functions: most.functions.max(read.functions) };
         }
         for to in held.to.get(*at).into_iter().flatten() {
             let Some(other) = around.get_mut(*to) else { continue };

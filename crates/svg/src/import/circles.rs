@@ -162,6 +162,9 @@ const LINKED_ATTRIBUTES: u64 = 8;
 /// than 0: its units, its radius and the radius it starts at.
 const RADIAL_ATTRIBUTES: u64 = 3;
 
+/// At most how many it looks for along those of a gradient it keeps, its stops included.
+const GRADIENT_ATTRIBUTES: u64 = 10;
+
 /// How many of [`PROPS`], from the first, pass to the elements inside.
 const INHERITED: usize = 5;
 /// How many of those are paints.
@@ -1239,31 +1242,41 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         None
     }
 
-    /// Links the part at index `at` to the parts usvg converts while it converts this one.
-    fn read(&mut self, at: usize, part: Part<'a, 'i>) {
-        if !part.shown && is_gradient(part.node) {
-            self.read_gradient(part.node);
-            return;
-        }
+    /// What usvg reads of resource `n` itself, a clip path when `clip`, and along its `href`s.
+    fn read_own(&mut self, n: XNode<'a, 'i>, clip: bool) -> More {
         let mut more = More::default();
-        let clip = !part.shown && svg_name(part.node) == Some("clipPath");
-        let mut height = 1;
-        // A shown element is read below.
-        let mut size = if part.shown { Size::default() } else { self.size_there(part.node) };
-        let mut images = HashMap::new();
-        if !part.shown && matches!(svg_name(part.node), Some("pattern" | "filter")) {
+        if matches!(svg_name(n), Some("pattern" | "filter")) {
             // usvg looks along the `href`s for each attribute that isn't given: of a filter each time, and
             // of a pattern when it comes out empty.
-            let along = self.way(part.node).1;
+            let along = self.way(n).1;
             let others = along.all.saturating_sub(1);
             more.size.read = others.saturating_mul(LINKED_ATTRIBUTES) / searches::LOOKS * SHARES;
             if others > 0 {
                 more.size.read = more.size.read.saturating_add(along.reads.saturating_mul(LINKED_ATTRIBUTES));
             }
         }
-        if !part.shown {
-            more.converting = self.reads_of(part.node.id()).own;
+        let own = self.reads_of(n.id()).own;
+        if clip {
+            // usvg reads the transform of a clip path before it looks for the one it kept.
+            more.size.read = own;
+        } else {
+            more.converting = own;
         }
+        more
+    }
+
+    /// Links the part at index `at` to the parts usvg converts while it converts this one.
+    fn read(&mut self, at: usize, part: Part<'a, 'i>) {
+        if !part.shown && is_gradient(part.node) {
+            self.read_gradient(part.node);
+            return;
+        }
+        let clip = !part.shown && svg_name(part.node) == Some("clipPath");
+        let mut height = 1;
+        // A shown element is read below.
+        let mut size = if part.shown { Size::default() } else { self.size_there(part.node) };
+        let mut more = if part.shown { More::default() } else { self.read_own(part.node, clip) };
+        let mut images = HashMap::new();
         if !part.shown && svg_name(part.node) == Some("filter") {
             // What usvg makes of an element in a filter is small, but for its long values.
             let inside = part.node.descendants().skip(1).filter(is_part);
@@ -1305,6 +1318,9 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
                 if at == 0 {
                     let made = if step.copied { (own.made - 1).saturating_mul(SHARES) } else { shares_of(self.shared(step.node, false)) };
                     more.size = more.size.add(Size { made, read: 0 }, times);
+                    if !step.copied {
+                        more.converting = more.converting.saturating_add(self.reads_of(step.node.id()).functions.saturating_mul(times));
+                    }
                 }
                 if svg_name(step.node) == Some("image") {
                     let n: &mut u64 = images.entry(step.node).or_default();
@@ -1434,16 +1450,19 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         let reads = || holder.children().filter(is_part).map(all_reads).fold(0, u64::saturating_add);
         let stops = *self.stops.entry(holder.id()).or_insert_with(|| Stops { reads: reads(), ..Stops::of(holder) });
         // It goes along the `href`s again too, for the stops and then for the attributes of a radial one.
-        let mut looks = self.looked.get().saturating_sub(before).saturating_add(stops.others);
+        let looks = self.looked.get().saturating_sub(before).saturating_add(stops.others);
         let is_color = stops.all < 2 || self.is_flat(node);
+        let along = self.way(node).1;
         let read = if is_color {
-            let along = self.way(node).1;
             let ways = if stops.all < 2 { 0 } else { RADIAL_ATTRIBUTES };
-            looks = looks.saturating_add(along.all.saturating_mul(ways));
+            let looks = looks.saturating_add(along.all.saturating_mul(ways));
             let values = along.reads.saturating_mul(1 + ways).saturating_add(stops.reads);
             (stops.all + looks / searches::LOOKS).saturating_mul(SHARES).saturating_add(values)
         } else {
-            0
+            // Once for a gradient it keeps, for each attribute that isn't given.
+            let looks = stops.others.saturating_add(along.all.saturating_sub(1).saturating_mul(GRADIENT_ATTRIBUTES));
+            let values = along.reads.saturating_mul(GRADIENT_ATTRIBUTES).saturating_add(stops.reads);
+            (looks / searches::LOOKS).saturating_mul(SHARES).saturating_add(values)
         };
         // Each stop taken out moves those after it.
         let moved = stops.close.saturating_mul(stops.all).saturating_mul(STOP.read);
@@ -3156,6 +3175,43 @@ mod tests {
         assert!(linked(&"a".repeat(3199)) - linked("a") >= 5 * (1 + 8) * 100, "an href");
     }
 
+    /// Without a resource only `inherit` tells that one value may be read for many elements, and the
+    /// links of a filter outside every resource count as nothing made. The first two assertions give 0
+    /// without each, and the last gives 100 when only the element counts, not its runs of text.
+    #[test]
+    fn long_values_of_the_drawing_itself_count() {
+        let long = long_value();
+        let inherited = "<g opacity='inherit'/>".repeat(5);
+        assert_eq!(counted(&format!("<g opacity='{long}'>{inherited}</g>")), (0, (1 + 5) * 100), "a parent");
+        assert_eq!(counted(&format!("<g filter='{}'/>", "url(#x) ".repeat(400))), (0, 100), "a filter");
+        // Once for the element, and once for each of its two runs.
+        assert_eq!(counted(&format!("<text textLength='{long}'>a<!---->b</text>")), (2, (1 + 2) * 100), "a text");
+    }
+
+    /// usvg reads the transform of a clip path before it looks for the one it kept, at each use, and
+    /// the values of a gradient once when it keeps that. The assertions give 100 for the first, and 0
+    /// for the others, when these don't count.
+    #[test]
+    fn long_values_of_what_usvg_keeps_count() {
+        let long = long_value();
+        let clipped = |transform: &str| {
+            let shapes = "<rect width='2' height='2' clip-path='url(#c)'/>".repeat(5);
+            counted(&format!("<clipPath id='c' transform='{transform}'><rect width='2' height='2'/></clipPath>{shapes}")).1
+        };
+        assert_eq!(clipped(&long) - clipped("scale(2)"), 5 * 100, "a clip path");
+        let filled = |id: &str| format!("<rect width='2' height='2' fill='url(#{id})'/>").repeat(5);
+        let painted = |color: &str| {
+            let gradient = format!("<linearGradient id='g'><stop stop-color='{color}'/><stop offset='1'/></linearGradient>");
+            counted(&format!("{gradient}{}", filled("g"))).1
+        };
+        assert_eq!(painted(&long) - painted("red"), 100, "a stop");
+        // 160 more gradients on the way, for ten attributes.
+        let into = |i: usize| format!("<linearGradient id='g{i}' href='#g{}'/>", i + 1);
+        let chain = format!("{}<linearGradient id='g160'><stop/><stop offset='1'/></linearGradient>", (0..160).map(into).collect::<String>());
+        let along = |id: &str| counted(&format!("{chain}{}", filled(id))).1;
+        assert_eq!(along("g0") - along("g160"), 160 * 10 / 16, "hrefs");
+    }
+
     /// For each length of a font size usvg goes through all the elements around it, 16 looks counting
     /// as a read.
     #[test]
@@ -3264,6 +3320,9 @@ mod tests {
         assert_eq!(shown("<rect/>", &"<use href='#g'/>".repeat(16)), 100);
         // A `<use>` that leads back shows nothing, but is looked through for that.
         assert_eq!(shown(&"<use href='#g'/>".repeat(100), ""), 100 * 201 / 16);
+        // The links of those inside are read for each: 3,200 bytes, 5 times.
+        let linked = |id: &str| searched(&format!("<g id='g'><use href='#{id}'/></g>{}", "<use href='#g'/>".repeat(5)));
+        assert_eq!(linked(&"a".repeat(3199)) - linked("a"), 5 * 100);
     }
 
     /// usvg reads the `filter` of the element a `feImage` shows for each `feImage`, drawn or not.

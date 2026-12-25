@@ -9,13 +9,15 @@
 //!
 //! For each `<tref>` it goes through the SVG from its start to the element the `<tref>` names, and
 //! through all of that element for its text (`parser/svgtree/text.rs`). For each `<use>` it goes
-//! through all that the element shown holds, also what it makes nothing of.
+//! through all that the element shown holds, also what it makes nothing of, and reads the link of
+//! each `<use>` in it.
 
 use std::collections::HashMap;
 
 use usvg::roxmltree;
 
-use super::{BREAKABLE, FILTER, Measure, PAINTS, Reader, SERVERS, Shows, XNode, circles, is_part, spans, svg_name, tref_id, urls};
+use super::values::long;
+use super::{BREAKABLE, FILTER, Measure, PAINTS, Reader, SERVERS, Shows, XNode, circles, is_part, link_of, spans, svg_name, tref_id, urls};
 
 /// How many elements looked at in a search count as one element read: usvg only looks for one
 /// attribute of each.
@@ -58,13 +60,19 @@ pub(super) fn count<'a, 'i>(reader: &mut Reader<'a, 'i, '_>, held: &Held<'a, 'i>
         }
         all = all.saturating_add(looks);
     }
+    let mut bytes = 0u64;
+    let links = links_before(held);
     for (at, (n, times)) in held.elements.iter().zip(&held.times).enumerate() {
         let looks = match svg_name(*n) {
             Some("tref") => text_looks(reader, *n),
             // What usvg makes of the element shown is counted as made.
             Some("use") => reader.measure.target(*n).filter(|shown| shown != n && svg_name(*shown).is_some()).map_or(0, |shown| {
+                let (first, count) = (shown.id().get_usize(), shown.descendants().len());
+                // It reads the link of each `<use>` inside too, but not of the element itself.
+                let [before, after] = [first + 1, first + count].map(|at| links.get(at).copied().unwrap_or(0));
+                bytes = bytes.saturating_add(after.saturating_sub(before).saturating_mul(*times));
                 let made = held.to.get(at).and_then(|to| to.first()).and_then(|shown| held.sizes.get(*shown)).copied().unwrap_or(0);
-                (shown.descendants().len() as u64).saturating_sub(made)
+                (count as u64).saturating_sub(made)
             }),
             _ => 0,
         };
@@ -72,13 +80,26 @@ pub(super) fn count<'a, 'i>(reader: &mut Reader<'a, 'i, '_>, held: &Held<'a, 'i>
     }
     // usvg reads the whole `filter` of what each `feImage` shows, to see whether it names the filter
     // the `feImage` is in.
-    let mut bytes = 0u64;
     for (image, times) in held.elements.iter().zip(&held.times).filter(|(n, _)| svg_name(**n) == Some("feImage")) {
         if let Some(shown) = reader.shown_by(*image) {
             bytes = bytes.saturating_add(reader.filter_bytes(shown).saturating_mul(*times));
         }
     }
     (all / LOOKS).saturating_add(bytes / READ_BYTES)
+}
+
+/// The bytes of the long links of the `<use>`s before each node of the SVG, and before its end.
+fn links_before(held: &Held) -> Vec<u64> {
+    let Some(root) = held.elements.first() else { return vec![] };
+    let mut links = vec![0u64];
+    let mut sum = 0u64;
+    for n in root.document().descendants() {
+        if svg_name(n) == Some("use") {
+            sum = sum.saturating_add(link_of(n).map_or(0, long));
+        }
+        links.push(sum);
+    }
+    links
 }
 
 /// The nodes usvg goes through for `<tref>` `n`: those of the SVG up to the element it names, or all when
