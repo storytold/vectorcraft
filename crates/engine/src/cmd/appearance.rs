@@ -2845,7 +2845,7 @@ fn rebased(ap: &Appearance, from: Option<Rect>, to: Option<Rect>) -> Appearance 
 impl Picked {
     fn of(n: &Node) -> Self {
         let mut lead = 0;
-        let (appearance, bounds, text) = match &n.kind {
+        let (mut appearance, bounds, text) = match &n.kind {
             NodeKind::Text(t) if !t.runs.is_empty() => {
                 let st = &t.runs[0].style;
                 let own = |fill: bool| n.appearance.items.iter().any(|it| it.is_fill() == fill);
@@ -2876,10 +2876,12 @@ impl Picked {
             NodeKind::Text(t) => t.runs.first().map(|r| {
                 let mut stack = (*n.appearance).clone();
                 stack.set_contents_at(stack.contents_at());
+                vectorcraft_render::effects::forget_reference_maps(&mut stack);
                 TypeLook { stack, bounds: n.geometric_bounds(), characters: r.style.basic_appearance(), text_box: t.local_bounds(), lead }
             }),
             _ => None,
         };
+        vectorcraft_render::effects::forget_reference_maps(&mut appearance);
         Self { appearance, bounds, opacity: n.opacity, blend: n.blend, text, own }
     }
 
