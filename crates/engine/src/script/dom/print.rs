@@ -1157,7 +1157,7 @@ const PRINT: &str = "file.print";
 
 /// Runs `run`, which runs `id`, a command scripts may not run through `vc.run`, for a member that
 /// checked its params: only `id` passes the fence, and only while `run` runs.
-fn unfenced<T>(h: &Host, id: &'static str, run: impl FnOnce() -> std::result::Result<T, HostError>) -> std::result::Result<T, HostError> {
+pub(super) fn unfenced<T>(h: &Host, id: &'static str, run: impl FnOnce() -> std::result::Result<T, HostError>) -> std::result::Result<T, HostError> {
     h.session.borrow_mut().script_unfenced = Some(id);
     #[cfg(test)]
     if crate::script::PANIC_WHILE_UNFENCED.with(std::cell::Cell::get) {

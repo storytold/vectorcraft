@@ -43,7 +43,22 @@
 //!   `documents.addDocument` and `getPresetSettings` take: `Print` first, then the other New
 //!   Document profiles, then `Basic CMYK` and `Basic RGB`. Each read gives a new
 //!   array; a script that changes that array does not change the list a later read gives.
-//! - `loadColorSettings`, `showPresets` and the perspective grid preset files are not available yet.
+//! - `exportPerspectiveGridPreset(file)` writes every saved preset to `file`, whatever its
+//!   extension, and replaces a file that exists. The built-in presets and the document's own grid
+//!   are not written. With no saved preset, or presets an import would refuse, it throws and
+//!   writes nothing.
+//! - `importPerspectiveGridPreset(file, perspectivePreset)` adds one preset of the file, or all of
+//!   them, to the saved ones, as the archived JavaScript reference describes
+//!   (<https://web.archive.org/web/20160410101607/https://wwwimages.adobe.com/content/dam/Adobe/en/devnet/illustrator/sdk/CC2014/Illustrator%20Scripting%20Reference%20-%20JavaScript.pdf>).
+//!   The name finds the preset that has it exactly, else the one that has it in any case, else the
+//!   one that has it without a built-in preset's brackets; the first of several comes in. A preset
+//!   whose name is taken gets a number, and a built-in one comes in as a saved copy without its
+//!   brackets. A name the file does not have, a file with a preset that is not valid, a file over
+//!   8 MB or 1,000 presets, and an import that would leave more than 1,000 saved presets throw, and
+//!   no preset is added.
+//! - Neither changes the document or its grid, and neither makes an undo step. A failed run puts
+//!   the saved presets back; a file it wrote stays.
+//! - `loadColorSettings` and `showPresets` are not available yet.
 
 use craft_geom::{Point, Vec2};
 use serde_json::json;
@@ -51,10 +66,13 @@ use vectorcraft_js::{Data, HostError};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 use vectorcraft_tools::distort::project_node;
 
+use super::print::unfenced;
+use super::save_open::{exactly, file_path, plain, refused};
 use super::{
-    Answer, Described, MAX_TEXT_BYTES, arg, coordinate, edit_item_with, get, item_rect, later, method, named, num, on_doc, refuse_protected_edit,
-    returns, selection_ids, startup_preset, text, this_doc, this_item, typed, with_doc,
+    Answer, Described, MAX_TEXT_BYTES, arg, command_kept, coordinate, edit_item_with, get, item_rect, later, method, named, num, on_doc,
+    refuse_protected_edit, returns, selection_ids, startup_preset, text, this_doc, this_item, typed, with_doc,
 };
+use crate::cmd::perspgrid::{MAX_FILE_BYTES, MAX_IMPORT as MAX_SAVED};
 use crate::cmd::{aligned_symbols, snaps_after_edit};
 use crate::script::{Host, Link};
 use crate::{Document, NodeId};
@@ -236,6 +254,52 @@ fn select_preset(h: &Host, a: &[Data]) -> Answer {
     Ok(Data::Bool(true))
 }
 
+const EXPORT: &str = "perspective.presets.export";
+const IMPORT: &str = "perspective.presets.import";
+
+/// `exportPerspectiveGridPreset(file)`: `perspective.presets.export` of every saved preset into
+/// `file`.
+fn export_presets(h: &Host, a: &[Data]) -> Answer {
+    let doc = this_doc(h, a)?;
+    let path = file_path(arg(a, 1), "exportPerspectiveGridPreset")?;
+    let real = h.disk.borrow().save_target(path).map_err(|m| refused(m, path))?;
+    if h.session.borrow().prefs.perspective_presets.is_empty() {
+        return Err(HostError::Error("there are no saved perspective grid presets to export".into()));
+    }
+    let p = json!({"path": plain(real)?});
+    exactly(h, || on_doc(h, doc.uid, false, |h| unfenced(h, EXPORT, || command_kept(h, EXPORT, &p))))?;
+    Ok(Data::Undefined)
+}
+
+/// `importPerspectiveGridPreset(file, perspectivePreset?)`: `perspective.presets.import` of the
+/// preset `perspectivePreset` of `file`, or of all its presets.
+fn import_presets(h: &Host, a: &[Data]) -> Answer {
+    let doc = this_doc(h, a)?;
+    let path = file_path(arg(a, 1), "importPerspectiveGridPreset")?;
+    let names = match arg(a, 2) {
+        Data::Undefined => None,
+        Data::String(n) if n.len() > MAX_TEXT_BYTES => return Err(HostError::Range("the preset's name is too long".into())),
+        Data::String(n) => Some([n]),
+        _ => return Err(HostError::Type("perspectivePreset must be a string".into())),
+    };
+    let real = h.disk.borrow().open_target(path).map_err(|m| refused(m, path))?;
+    h.disk.borrow().closed_for_writing(&real).map_err(|m| refused(m, path))?;
+    // The file's bytes count as the call's, and the app draws again before the script goes on.
+    h.charge_call(std::fs::metadata(&real).map_or(0, |m| m.len().min(MAX_FILE_BYTES as u64)))?;
+    h.pause.set(true);
+    let p = json!({"path": plain(real)?, "names": names});
+    exactly(h, || {
+        on_doc(h, doc.uid, false, |h| {
+            unfenced(h, IMPORT, || command_kept(h, IMPORT, &p))?;
+            if h.session.borrow().prefs.perspective_presets.len() > MAX_SAVED {
+                return Err(HostError::Range(format!("the import would leave more than {MAX_SAVED} saved perspective grid presets")));
+            }
+            Ok(())
+        })
+    })?;
+    Ok(Data::Undefined)
+}
+
 /// The `RulerUnits` value of `u`, for the units `documents.addDocument` takes (`None`: other units,
 /// which a preset given back to `addDocument` keeps by leaving `units` out).
 fn units(u: crate::doc::Unit) -> Option<&'static str> {
@@ -341,15 +405,15 @@ fn startup_presets(_: &Host, _: &[Data]) -> Answer {
 
 /// The members this module adds to `Document`'s.
 pub(super) fn document_members(l: &Link) -> Vec<Described> {
-    let mut m = named(vec![
+    named(vec![
         ("showPerspectiveGrid", method(l, show_grid), returns("boolean", &[])),
         ("hidePerspectiveGrid", method(l, hide_grid), returns("boolean", &[])),
         ("getPerspectiveActivePlane", method(l, active_plane), returns("PerspectiveGridPlaneType", &[])),
         ("setActivePlane", method(l, set_active_plane), returns("boolean", &[("gridPlane", "PerspectiveGridPlaneType")])),
         ("selectPerspectivePreset", method(l, select_preset), returns("boolean", &[("gridType", "PerspectiveGridType"), ("presetName", "string")])),
-    ]);
-    m.extend(["exportPerspectiveGridPreset", "importPerspectiveGridPreset"].into_iter().map(|n| later(l, "Document", n)));
-    m
+        ("exportPerspectiveGridPreset", method(l, export_presets), returns("undefined", &[("file", "File")])),
+        ("importPerspectiveGridPreset", method(l, import_presets), returns("undefined", &[("fileSpec", "File"), ("perspectivePreset", "string")])),
+    ])
 }
 
 /// The member this module adds to `PageItem`'s.

@@ -1,6 +1,9 @@
 //! The script object model's perspective grid members and `app.getPresetSettings`.
 
+use std::path::{Path, PathBuf};
+
 use serde_json::{Value, json};
+use vectorcraft_tools::distort::perspective::GridDefinition;
 
 use crate::*;
 
@@ -541,10 +544,229 @@ fn members_not_built_yet_say_so() {
     for (owner, member) in [
         ("app", "loadColorSettings"),
         ("app", "showPresets"),
-        ("app.activeDocument", "exportPerspectiveGridPreset"),
-        ("app.activeDocument", "importPerspectiveGridPreset"),
     ] {
         let e = failure(&mut s, &format!("{owner}.{member}('x');"));
         assert!(e.contains(&format!("{member} is not available yet")), "{member}: {e}");
     }
+}
+
+// ---------- perspective grid preset files ----------
+
+/// An empty folder with a `main` folder in it for the script.
+fn folder(name: &str) -> PathBuf {
+    let base = std::env::temp_dir().join(format!("vc-script-perspective-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("main")).unwrap();
+    crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap())
+}
+
+/// Runs `main/main.jsx` in `base` with `text`, on `s`.
+fn run_file(s: &mut Session, base: &Path, text: &str) -> Result<Value> {
+    let main = base.join("main/main.jsx");
+    std::fs::write(&main, text).unwrap();
+    s.execute("script.run", &json!({"path": main.to_string_lossy()}))
+}
+
+/// Writes `main/{name}` in `base`: a presets file with `presets`.
+fn preset_file(base: &Path, name: &str, presets: &Value) {
+    std::fs::write(base.join("main").join(name), json!({"format": "vcperspective", "presets": presets}).to_string()).unwrap();
+}
+
+/// Saves the preset `name` with gridlines every `gridline` points.
+fn save(s: &mut Session, name: &str, gridline: f64) {
+    s.execute("perspective.presets.save", &json!({"name": name, "units": "points", "gridline": gridline})).unwrap();
+}
+
+/// The saved presets, each as its name and gridline spacing.
+fn saved(s: &Session) -> Vec<(&str, f64)> {
+    s.prefs.perspective_presets.iter().map(|p| (p.name.as_str(), p.gridline)).collect()
+}
+
+/// `exportPerspectiveGridPreset` writes every saved preset, and no built-in one, over a file that
+/// exists, and `importPerspectiveGridPreset` reads them back with a number on the names that are
+/// taken. Both give `undefined`, leave the document as it was and add no undo step.
+#[test]
+fn preset_files_write_the_saved_presets_and_read_them_back() {
+    let mut s = doc();
+    save(&mut s, "Street", 20.0);
+    save(&mut s, "Tower", 30.0);
+    let (before, before_grid) = (undo_steps(&s), grid(&mut s));
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, f = new File(Folder.temp + '/grids');\
+         f.open('w'); f.write('old'); f.close();\
+         vc.log(d.exportPerspectiveGridPreset(f) === undefined);\
+         f.open('r'); var x = f.read(); f.close(); vc.log(x);\
+         vc.log(d.importPerspectiveGridPreset(f) === undefined);",
+    );
+    assert_eq!(out.len(), 3);
+    assert_eq!([&out[0], &out[2]], [&json!(true), &json!(true)]);
+    let file: Value = serde_json::from_str(out[1].as_str().unwrap()).unwrap();
+    assert_eq!(file["format"], "vcperspective");
+    let names: Vec<&Value> = file["presets"].as_array().unwrap().iter().map(|p| &p["name"]).collect();
+    assert_eq!(names, ["Street", "Tower"]);
+    assert_eq!(saved(&s), [("Street", 20.0), ("Tower", 30.0), ("Street 2", 20.0), ("Tower 2", 30.0)]);
+    assert_eq!(undo_steps(&s), before);
+    assert_eq!(grid(&mut s), before_grid);
+}
+
+/// A name picks one preset of the file: in any case, with or without a built-in preset's brackets,
+/// and the first of two presets it matches the same way. The preset is one
+/// `selectPerspectivePreset` takes.
+#[test]
+fn importing_one_preset_leaves_the_others_in_the_file() {
+    let base = folder("one");
+    let mut s = doc();
+    let presets = json!([
+        {"name": "Street", "kind": 2, "gridline": 20},
+        {"name": "Tower", "kind": 3, "gridline": 30},
+        {"name": "tower", "kind": 3, "gridline": 31},
+        {"name": "[1P-Low View]", "kind": 1, "gridline": 40},
+        {"name": "Étage", "kind": 2, "gridline": 50},
+    ]);
+    preset_file(&base, "grids.vcperspective", &presets);
+    let source = "var d = app.activeDocument, f = new File('grids.vcperspective');\
+                  d.importPerspectiveGridPreset(f, 'TOWER');\
+                  d.importPerspectiveGridPreset(f, '1p-low view');\
+                  d.importPerspectiveGridPreset(f, '[1P-Low View]');\
+                  d.importPerspectiveGridPreset(f, 'étage');\
+                  vc.log(d.selectPerspectivePreset(PerspectiveGridType.ThreePointPerspectiveGridType, 'Tower'));";
+    let r = run_file(&mut s, &base, source).unwrap();
+    assert_eq!(r["log"], json!([true]));
+    assert_eq!(saved(&s), [("Tower", 30.0), ("1P-Low View", 40.0), ("1P-Low View 2", 40.0), ("Étage", 50.0)]);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// An import that is refused adds no preset, also when the script catches the error and goes on.
+#[test]
+fn a_refused_import_adds_nothing() {
+    let base = folder("refused");
+    let mut s = doc();
+    save(&mut s, "Kept", 12.0);
+    preset_file(&base, "good.vcperspective", &json!([{"name": "Street", "gridline": 20}]));
+    preset_file(&base, "bad.vcperspective", &json!([{"name": "Street", "gridline": 20}, {"name": "Steep", "angle": 120}]));
+    preset_file(&base, "number.vcperspective", &json!([{"name": "Street", "gridline": 20}, 5]));
+    preset_file(&base, "long.vcperspective", &json!([{"name": "n".repeat(4001)}]));
+    std::fs::write(base.join("main/other.vcperspective"), r#"{"format": "vcprintpresets", "presets": []}"#).unwrap();
+    std::fs::File::create(base.join("main/big.vcperspective")).unwrap().set_len(8 * 1024 * 1024 + 1).unwrap();
+    for (args, says) in [
+        ("new File('good.vcperspective'), 'Avenue'", "no perspective grid preset named `Avenue`"),
+        ("new File('good.vcperspective'), ''", "no perspective grid preset named ``"),
+        ("new File('good.vcperspective'), 5", "perspectivePreset must be a string"),
+        ("new File('good.vcperspective'), null", "perspectivePreset must be a string"),
+        ("new File('good.vcperspective'), new Array(4098).join('n')", "too long"),
+        ("new File('bad.vcperspective'), 'Street'", "viewing angle"),
+        ("new File('number.vcperspective')", "a preset is not an object"),
+        ("new File('long.vcperspective')", "longer than 4000 bytes"),
+        ("new File('other.vcperspective')", "format `vcprintpresets`"),
+        ("new File('big.vcperspective')", "larger than 8 MB"),
+        ("new File('none.vcperspective')", "does not exist"),
+        ("'good.vcperspective'", "needs a File"),
+    ] {
+        let source = format!("try {{ app.activeDocument.importPerspectiveGridPreset({args}); vc.log('ran'); }} catch (e) {{ vc.log(e.message); }}");
+        let r = run_file(&mut s, &base, &source).unwrap();
+        let message = r["log"][0].as_str().unwrap();
+        assert!(message.contains(says), "{args}: {message}");
+        assert_eq!(saved(&s), [("Kept", 12.0)], "{args}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// An import that would leave more than 1,000 saved presets is refused whole; one that leaves
+/// 1,000 is not.
+#[test]
+fn an_import_leaves_at_most_a_thousand_saved_presets() {
+    let base = folder("many");
+    let mut s = doc();
+    save(&mut s, "Kept", 12.0);
+    let kept = s.prefs.perspective_presets[0].clone();
+    s.prefs.perspective_presets = (0..999).map(|i| GridDefinition { name: format!("Kept {i}"), ..kept.clone() }).collect();
+    preset_file(&base, "two.vcperspective", &json!([{"name": "Street"}, {"name": "Tower"}]));
+    let e = run_file(&mut s, &base, "app.activeDocument.importPerspectiveGridPreset(new File('two.vcperspective'));").unwrap_err().to_string();
+    assert!(e.contains("more than 1000 saved perspective grid presets"), "{e}");
+    assert_eq!(s.prefs.perspective_presets.len(), 999);
+    run_file(&mut s, &base, "app.activeDocument.importPerspectiveGridPreset(new File('two.vcperspective'), 'Tower');").unwrap();
+    assert_eq!(s.prefs.perspective_presets.len(), 1000);
+    assert_eq!(s.prefs.perspective_presets[999].name, "Tower");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// An export writes only where the script may write, and only when there is a saved preset.
+#[test]
+fn a_refused_export_writes_no_file() {
+    let base = folder("export");
+    let mut s = doc();
+    let source = "var f = new File(Folder.temp + '/grids.vcperspective');\
+                  try { app.activeDocument.exportPerspectiveGridPreset(f); } catch (e) { vc.log(e.message); } vc.log(f.exists);";
+    assert_eq!(log(&mut s, source), [json!("there are no saved perspective grid presets to export"), json!(false)]);
+    save(&mut s, "Street", 20.0);
+    // The script's own folder is only read.
+    let e = run_file(&mut s, &base, "app.activeDocument.exportPerspectiveGridPreset(new File('grids.vcperspective'));").unwrap_err().to_string();
+    assert!(e.contains("access denied"), "{e}");
+    assert!(!base.join("main/grids.vcperspective").exists());
+    let e = failure(&mut s, "app.activeDocument.exportPerspectiveGridPreset(Folder.temp + '/grids.vcperspective');");
+    assert!(e.contains("needs a File"), "{e}");
+    let e =
+        failure(&mut s, "var f = new File(Folder.temp + '/grids.vcperspective'); f.open('w'); app.activeDocument.exportPerspectiveGridPreset(f);");
+    assert!(e.contains("open for writing"), "{e}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A presets file the script holds open for writing is refused until it is closed.
+#[test]
+fn a_file_open_for_writing_is_not_imported() {
+    let mut s = doc();
+    let text = json!({"format": "vcperspective", "presets": [{"name": "Street", "gridline": 20}]}).to_string();
+    let source = format!(
+        "var d = app.activeDocument, f = new File(Folder.temp + '/grids.vcperspective'); f.open('w'); f.write('{text}');\
+         try {{ d.importPerspectiveGridPreset(f); vc.log('ran'); }} catch (e) {{ vc.log(e.message); }}\
+         f.close(); d.importPerspectiveGridPreset(f);"
+    );
+    let out = log(&mut s, &source);
+    assert_eq!(out.len(), 1);
+    assert!(out[0].as_str().unwrap().contains("open for writing"), "{}", out[0]);
+    assert_eq!(saved(&s), [("Street", 20.0)]);
+}
+
+/// The presets a run imported are gone when the run fails, and the commands behind the methods stay
+/// refused to `vc.run`.
+#[test]
+fn a_failed_run_puts_the_saved_presets_back() {
+    let base = folder("failed");
+    let mut s = doc();
+    save(&mut s, "Kept", 12.0);
+    preset_file(&base, "grids.vcperspective", &json!([{"name": "Street", "gridline": 20}]));
+    let import = "app.activeDocument.importPerspectiveGridPreset(new File('grids.vcperspective'));";
+    let e = run_file(&mut s, &base, &format!("{import} throw new Error('stop');")).unwrap_err().to_string();
+    assert!(e.contains("stop"), "{e}");
+    assert_eq!(saved(&s), [("Kept", 12.0)]);
+    for command in ["perspective.presets.import", "perspective.presets.export"] {
+        let source = format!("{import} try {{ vc.run('{command}', {{data: '{{}}'}}); vc.log('ran'); }} catch (e) {{ vc.log(e.message); }}");
+        let r = run_file(&mut s, &base, &source).unwrap();
+        let message = r["log"][0].as_str().unwrap();
+        assert!(message.contains("a script cannot run"), "{command}: {message}");
+    }
+    assert_eq!(saved(&s), [("Kept", 12.0), ("Street", 20.0), ("Street 2", 20.0)]);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Presets saved in the app while a script runs stay when the run ends: the run's are added after
+/// them, with a number on a name that was taken meanwhile. A preset deleted meanwhile stays deleted.
+#[test]
+fn a_run_adds_its_presets_to_the_ones_saved_meanwhile() {
+    let base = folder("meanwhile");
+    let mut s = doc();
+    save(&mut s, "Gone", 12.0);
+    preset_file(&base, "grids.vcperspective", &json!([{"name": "Étage", "gridline": 20}, {"name": "Tower", "gridline": 30}]));
+    s.script_frames = true;
+    let source = "app.activeDocument.importPerspectiveGridPreset(new File('grids.vcperspective')); for (var i = 0; i < 2000000; i++) {}";
+    assert_eq!(run_file(&mut s, &base, source).unwrap()["running"], true);
+    assert!(s.script_pump().is_none());
+    let mut theirs = s.prefs.perspective_presets.remove(0);
+    theirs.name = "étage".into();
+    s.prefs.perspective_presets.push(theirs);
+    let r = (0..10_000).find_map(|_| s.script_pump()).expect("the run ends");
+    r.unwrap();
+    assert_eq!(saved(&s), [("étage", 12.0), ("Étage 2", 20.0), ("Tower", 30.0)]);
+    let _ = std::fs::remove_dir_all(&base);
 }

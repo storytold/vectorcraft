@@ -4770,12 +4770,14 @@ control character, in the first 8 KiB) or `tooLarge` (over 8 MiB). For a script,
   assign or declare `Folder`; a variable whose name a member assignment writes counts as one that may hold a File
   object; the same objects left out are not counted for the File-only functions `open`, `read`, `readch`,
   `readln`, `write`, `writeln`, `copy`, `createAlias`, `openDlg` and `saveDlg`, which a Folder object does not
-  have; a document's `saveAs`, `exportFile`, `exportForScreens`, `imageCapture` or `exportVariables` counts too, and so do `print` called on
-  `app.activeDocument`, `app.documents[i]`, `documents.add()`, `documents.getByName()` or `app.open()`, or on a
+  have; a document's `saveAs`, `exportFile`, `exportForScreens`, `imageCapture`, `exportVariables` or
+  `exportPerspectiveGridPreset` counts too, and so do `print` called on `app.activeDocument`,
+  `app.documents[i]`, `documents.add()`, `documents.getByName()` or `app.open()`, or on a
   variable that holds one of them, and `SaveOptions.SAVECHANGES` wherever the script reads it, since `close` given
   it saves the document to its file), `filesOpened` (files opened in other apps), `network`,
   `nativeCode`, `otherApps` (messages to other apps), `environment` (environment variables), `unseenCode` (`eval`,
-  `new Function` and `$.evalFile`) and `preferences` (the reference app's preferences changed).
+  `new Function` and `$.evalFile`) and `preferences` (the reference app's preferences changed; a call of
+  `importPerspectiveGridPreset` counts, since the saved presets are kept with the preferences).
 - `problems` lists what would stop the script loading as written (strings, comments, regular expressions,
   template literals and XML literals that aren't closed, brackets that don't match, syntax newer than ES3 and
   unknown directives) and notes on its text (bytes that aren't valid UTF-8, mixed line endings, and nesting deeper
@@ -5495,8 +5497,7 @@ through `$`:
   throw an error with nothing changed. Changing the `DocumentPreset` `getPresetSettings` gives changes nothing else.
   A run makes at most 10,000 `DocumentPreset` objects, those of `new DocumentPreset()` and `getPresetSettings`
   together; one more throws a `RangeError`.
-  `app.loadColorSettings` and `showPresets`, and `Document.exportPerspectiveGridPreset` and
-  `importPerspectiveGridPreset`, throw an error that says they are not available yet.
+  `app.loadColorSettings` and `showPresets` throw an error that says they are not available yet.
 - In the app, `app.saveWorkspace(name)`, `switchWorkspace(name)`, `deleteWorkspace(name)` and `resetWorkspace()`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Application/) save the panels and bars as a workspace and make it
   current, switch to a workspace, delete a saved one and put the current one back as it was saved, as
@@ -5521,6 +5522,24 @@ through `$`:
   `TypeError`, an empty one an error, and one of more than 4,096 bytes a `RangeError`, as does the 101st call of these
   methods in a run; a call that throws counts too. In a run outside the app, or inside `command.batch`, the methods
   throw `Workspaces are not available here`.
+- `exportPerspectiveGridPreset(file)` of a document writes the saved perspective grid presets to the `File` it is
+  given (https://ai-scripting.docsforadobe.dev/jsobjref/Document/), and
+  `importPerspectiveGridPreset(file, perspectivePreset?)` adds the preset `perspectivePreset` of a file, or all the
+  file's presets without a name, to the saved ones, as the archived JavaScript reference describes
+  (https://web.archive.org/web/20160410101607/https://wwwimages.adobe.com/content/dam/Adobe/en/devnet/illustrator/sdk/CC2014/Illustrator%20Scripting%20Reference%20-%20JavaScript.pdf).
+  They run `perspective.presets.export` and `perspective.presets.import` and return nothing. The files are
+  `.vcperspective` files, whatever extension the name has. The file must be one the script may write, or read, as
+  its `File` objects may, and one no `File` object holds open for writing.
+  VectorCraft's own rules: an export writes every saved preset, leaves out the built-in presets and the document's
+  own grid, and replaces a file that exists. With no saved preset, or with presets an import would refuse, it throws
+  and writes nothing. An import takes the preset whose name matches exactly, else the one that matches in any case,
+  else the one that matches without a built-in preset's brackets, and the first of several.
+  A preset whose name is taken gets a number (`Street 2`), and a built-in one comes in as a saved copy without its
+  brackets. A name the file does not have, a file with a preset that is not valid, a file over 8 MB or 1,000
+  presets, a preset name of more than 4,000 bytes and an import that would leave more than 1,000 saved presets throw
+  an error, and no preset is added. Neither method changes the document or its grid, and neither adds an undo step. A
+  failed run puts the saved presets back, and a file it wrote stays. Presets saved in the app while the script runs
+  are kept, and do not count toward the 1,000.
 - `object.newGroup {parent?, index?, compound?}` adds an empty group to a shown, unlocked layer or group (`parent`;
   default: the current layer), on top of its contents or at `index` (0 is the bottom; in a clipping layer or group,
   index 0 puts it directly above the clipping path; in an Image Trace object, index 0 is refused and changes nothing,
@@ -24813,8 +24832,17 @@ active plane differs, it sets them without an undo step, as `perspective.grid.sh
 `perspective.presets.save {name?, newName?, preset?, …fields}` saves a preset: just `{name}` saves the document's grid
 (View → Perspective Grid → Save Grid as Preset). `perspective.presets.delete {name}`,
 `perspective.presets.export {names?, path?}` (a `.vcperspective` JSON file; without `path` it returns `data`) and
-`perspective.presets.import {path? | data? | dataBase64?, replace?}` manage them. Saved presets are kept with the
-preferences, and a grid whose fields are a preset's is named after it (`name`).
+`perspective.presets.import {path? | data? | dataBase64?, names?, replace?}` manage them. An import adds the presets of
+the file that `names` lists, or all of them without `names`. A name takes the preset that matches it exactly, else the
+one that matches in any case, else the one that matches without a built-in view's brackets, and the first of several. A
+name the file does not have is an error, and nothing is added. With `replace`, an imported preset takes the place of the
+saved one of the same name: an exact match first, then one in any case. When several imported presets take the same
+place, the last one stays: the last in the file, or with `names` the last in the order `names` first lists them. Of two
+presets named `Street` in a file, `names: ["Street"]` imports only the first, so that one stays. A presets file holds
+at most 1,000 presets and 8 MB, and exporting or importing more is an error. `perspective.presets.save` has no such
+limit: with more than 1,000 saved presets, export some of them with `names`. A preset name of more than 4,000 bytes is
+an error when saving, exporting and importing. Saved presets are kept with the preferences, and a grid whose fields are
+a preset's is named after it (`name`).
 
 ```json
 {"name":"run_command","arguments":{"command":"perspective.grid.preset","params":{"name":"[2P-Low View]"}}}

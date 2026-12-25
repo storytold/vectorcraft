@@ -691,6 +691,27 @@ fn export_variables_in_brackets_writes_a_file() {
     assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", &[3, 4][..])]);
 }
 
+/// A document's `exportPerspectiveGridPreset` writes the file it is given, called directly or by its
+/// name in brackets, and an object of the script's own that defines the method writes nothing.
+/// `importPerspectiveGridPreset` adds to the saved presets, which are kept with the preferences.
+#[test]
+fn perspective_grid_preset_files_reach_outside_the_document() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "app.activeDocument.importPerspectiveGridPreset(f, 'Street');\n",
+        "app.activeDocument.exportPerspectiveGridPreset(f);\n",
+        "app.activeDocument['exportPerspectiveGridPreset'](f);\n",
+        "var local = {exportPerspectiveGridPreset: function () {}};\n",
+        "local.exportPerspectiveGridPreset(f);\n",
+        "app.activeDocument['importPerspectiveGridPreset'](f);\n",
+        "var n = app.activeDocument.importPerspectiveGridPreset;\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3, 4][..]));
+    assert_eq!(feature(&r, "file.read").map(|f| f.lines.as_slice()), Some(&[2, 7][..]));
+    let outside: Vec<_> = r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect();
+    assert_eq!(outside, [("filesWritten", &[3, 4][..]), ("preferences", &[2, 7][..])]);
+}
+
 /// A document's `exportForScreens` writes files into the folder it is given, called directly or by
 /// its name in brackets; an object of the script's own that defines it writes nothing.
 #[test]

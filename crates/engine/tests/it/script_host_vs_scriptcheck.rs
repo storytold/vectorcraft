@@ -44,6 +44,8 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
     ("Preferences.prototype.removePreference", "app.preferences.removePreference(k);", "preferences"),
     ("Document.prototype.print", "var o = new PrintOptions(); o.jobOptions.file = new File(p); app.activeDocument.print(o);", "filesWritten"),
     ("Document.prototype.exportVariables", "app.activeDocument.exportVariables(f);", "filesWritten"),
+    ("Document.prototype.exportPerspectiveGridPreset", "app.activeDocument.exportPerspectiveGridPreset(f);", "filesWritten"),
+    ("Document.prototype.importPerspectiveGridPreset", "app.activeDocument.importPerspectiveGridPreset(f);", "preferences"),
     ("ExternalObject", "var lib = new ExternalObject(n);", "nativeCode"),
     ("Document.prototype.saveAs", "app.activeDocument.saveAs(f);", "filesWritten"),
     ("Document.prototype.exportFile", "app.activeDocument.exportFile(f, ExportType.PNG24);", "filesWritten"),
@@ -58,9 +60,8 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
 /// the open documents; `Document.close` closes a document, and saves it to its own file only when it
 /// is given `SaveOptions.SAVECHANGES`, which has its row above. `Document.fullName` and
 /// `Document.path` only name its file and folder. `app.open` reads the file it is given, and
-/// `PlacedItem.file=` and `PlacedItem.relink` read the image file they are given. The perspective
-/// grid preset files of `Document`, and `loadColorSettings` and `showPresets` of `Application`,
-/// throw "not available yet". The workspace methods change the app's workspaces, as Window ›
+/// `PlacedItem.file=` and `PlacedItem.relink` read the image file they are given.
+/// `loadColorSettings` and `showPresets` of `Application` throw "not available yet". The workspace methods change the app's workspaces, as Window ›
 /// Workspace does, and write no file the script names. Reading a preference changes nothing,
 /// and the matrix functions return new records. `app.copy` and `app.cut` fill VectorCraft's
 /// clipboard, which the desktop app offers to other apps after the run as Edit › Copy does.
@@ -145,8 +146,7 @@ const INSIDE: &[(&str, &str)] = &[
          defaultStrokeDashOffset= defaultStrokeDashes defaultStrokeDashes= defaultStrokeJoin defaultStrokeJoin= \
          defaultStrokeMiterLimit defaultStrokeMiterLimit= defaultStrokeOverprint defaultStrokeOverprint= \
          defaultStrokeWidth defaultStrokeWidth= defaultStroked defaultStroked= documentColorSpace \
-         exportPerspectiveGridPreset exportPerspectiveGridPreset= fullName getPageItemFromUuid getPerspectiveActivePlane gradients gradients= \
-         graphicStyles groupItems height hidePerspectiveGrid importPerspectiveGridPreset importPerspectiveGridPreset= \
+         fullName getPageItemFromUuid getPerspectiveActivePlane gradients gradients= graphicStyles groupItems height hidePerspectiveGrid \
          layers name pageItems paragraphStyles parent path pathItems patterns patterns= placedItems rasterItems \
          rulerOrigin rulerOrigin= rulerUnits saved saved= scaleFactor selectPerspectivePreset selection selection= \
          setActivePlane showPerspectiveGrid spots stories swatchGroups swatches symbolItems symbols tags textFrames \
