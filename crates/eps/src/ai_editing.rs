@@ -235,7 +235,8 @@
 //! large-canvas symbols and art cut to a clipping object, mirrored, turned or unevenly scaled area type
 //! and type on a path, inline graphics, ruby, gradient paint, paint of a pattern that can't be written
 //! as a pattern, an appearance of its own that no art style holds or
-//! that is on type in perspective, a thread, a graph, an envelope, an opacity mask or a symbol or on a large canvas) as its outlines and its inline graphics'
+//! that is on type in perspective, a graph, an envelope, an opacity mask or a symbol or on a large canvas, a thread with
+//! such a frame) as its outlines and its inline graphics'
 //! art, the character and paragraph attributes the text document doesn't hold, freeform gradients as
 //! gradient meshes clipped to the shape, gradients along or across a stroke as pieces of the stroke
 //! filled with linear gradients and clipped to its outline, freeform gradients on a large canvas, in
