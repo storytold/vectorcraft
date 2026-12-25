@@ -11,7 +11,7 @@ use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeKind, Shared};
 use vectorcraft_effects::RasterFx;
 use vectorcraft_svg::{ExportOptions, export, import, import_with_report};
-use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
+use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard, render_region};
 
 fn svg(body: &str) -> String {
     format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="120">{body}</svg>"#)
@@ -103,10 +103,15 @@ fn art(d: &Document) -> Vec<&Node> {
 
 /// The SVG rendered by resvg on white at 1 px/pt.
 fn resvg_render(svg: &str, w: u32, h: u32) -> Image {
+    resvg_render_at(svg, w, h, 1.0)
+}
+
+/// The SVG rendered by resvg on white at `scale` px/pt.
+fn resvg_render_at(svg: &str, w: u32, h: u32, scale: f32) -> Image {
     let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).expect("parse");
     let mut pm = resvg::tiny_skia::Pixmap::new(w, h).unwrap();
     pm.fill(resvg::tiny_skia::Color::WHITE);
-    resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pm.as_mut());
+    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pm.as_mut());
     Image { width: w, height: h, rgba: pm.data().to_vec() }
 }
 
@@ -855,6 +860,18 @@ fn exported_effects_import_as_the_same_effects() {
         vec![fx("stylize.innerGlow", json!({"blur": 6.0, "color": "#ffffff", "source": "edge", "mode": "normal"}))],
         vec![fx("stylize.innerGlow", json!({"blur": 6.0, "color": "#00ff00", "source": "center", "mode": "multiply"}))],
         vec![fx("stylize.feather", json!({"radius": 4.0}))],
+        vec![fx("stylize.feather", json!({"radius": 0.0}))],
+        vec![fx("stylize.feather", json!({"radius": 0.03}))],
+        vec![fx("stylize.feather", json!({"radius": 237.31}))],
+        vec![fx("blur.gaussian", json!({"radius": 3.0})), fx("stylize.feather", json!({"radius": 4.0}))],
+        vec![fx("blur.gaussian", json!({"radius": 0.1, "linear": true})), fx("stylize.feather", json!({"radius": 900.0}))],
+        vec![
+            fx("stylize.dropShadow", json!({"x": 2.0, "y": 2.0, "blur": 1.0})),
+            fx("blur.gaussian", json!({"radius": 3.0})),
+            fx("stylize.feather", json!({"radius": 4.0})),
+            fx("stylize.outerGlow", json!({"blur": 8.0})),
+        ],
+        vec![fx("blur.gaussian", json!({"radius": 3.0})), fx("blur.gaussian", json!({"radius": 5.0})), fx("stylize.feather", json!({"radius": 4.0}))],
         // Stacked: the first innermost.
         vec![fx("blur.gaussian", json!({"radius": 3.0})), fx("stylize.dropShadow", json!({"x": 2.0, "y": 2.0, "blur": 1.0}))],
     ];
@@ -868,6 +885,179 @@ fn exported_effects_import_as_the_same_effects() {
         assert!(w.is_empty(), "{w:?}");
         let got = vectorcraft_effects::raster_effects(&art(&back)[0].appearance.effects);
         assert_eq!(got, vectorcraft_effects::raster_effects(&effects), "{effects:?}");
+    }
+}
+
+/// A Feather filter as earlier versions wrote it.
+#[test]
+fn an_older_exports_feather_filter_becomes_the_effect() {
+    let (d, w) = open(
+        r##"<defs><filter id="f" color-interpolation-filters="sRGB"><feGaussianBlur in="SourceAlpha" stdDeviation="5" result="soft"/><feComposite in="SourceGraphic" in2="soft" operator="in" result="f"/><feComposite in="f" in2="SourceAlpha" operator="in"/></filter></defs><rect x="50" y="30" width="60" height="60" fill="#08f" filter="url(#f)"/>"##,
+    );
+    assert!(w.is_empty(), "{w:?}");
+    let fx = vectorcraft_effects::raster_effects(&art(&d)[0].appearance.effects);
+    assert!(matches!(fx.as_slice(), [RasterFx::Feather { radius }] if *radius == 10.0), "{fx:?}");
+}
+
+/// The Feather our export writes fades along a solid silhouette. Without that step the filter leaves
+/// nothing of faint art, which a Feather doesn't do: it stays the SVG filter it is.
+#[test]
+fn a_feather_filter_without_its_solid_step_stays_a_filter() {
+    let mut d =
+        faded_square(1.0, BlendMode::Normal, &[Effect { id: "stylize.feather".into(), params: json!({"radius": 10.0}), visible: true }], false);
+    let id = art(&d)[0].id;
+    d.node_mut(id).unwrap().appearance.fill_mut().unwrap().opacity = 0.3;
+    let written = export(&d, &ExportOptions::default());
+    let without = written.replace("in=\"shape\"", "in=\"SourceAlpha\"");
+    assert_ne!(written, without);
+    for (svg, id) in [(&written, "stylize.feather"), (&without, "svg.filter")] {
+        let read: Vec<Effect> = art(&import(svg).unwrap()).iter().flat_map(|n| n.appearance.effects.clone()).collect();
+        assert!(matches!(read.as_slice(), [e] if e.id == id), "{read:?}: {svg}");
+    }
+}
+
+/// A Feather blurs sRGB values. A filter whose Feather does so on linear RGB values looks different
+/// and stays a filter; a linear blur before the Feather is one of its own.
+#[test]
+fn a_feather_filter_that_blurs_linear_values_stays_a_filter() {
+    let effects = [json!({"radius": 3.0}), json!({"radius": 4.0})];
+    let effects: Vec<Effect> =
+        ["blur.gaussian", "stylize.feather"].into_iter().zip(effects).map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
+    let written = export(&faded_square(1.0, BlendMode::Normal, &effects, false), &ExportOptions::default());
+    let linear = |svg: &str, blur: &str| {
+        let changed = svg.replace(blur, &blur.replace("/>", " color-interpolation-filters=\"linearRGB\"/>"));
+        assert_ne!(svg, changed, "{svg}");
+        changed
+    };
+    let first = linear(&written, r#"<feGaussianBlur in="SourceGraphic" stdDeviation="1.5"/>"#);
+    let both = linear(&first, r#"<feGaussianBlur stdDeviation="2"/>"#);
+    for (svg, ids) in [(&first, vec!["blur.gaussian", "stylize.feather"]), (&both, vec!["svg.filter"])] {
+        let read: Vec<Effect> = art(&import(svg).unwrap()).iter().flat_map(|n| n.appearance.effects.clone()).collect();
+        assert_eq!(read.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ids, "{svg}");
+    }
+}
+
+/// A blur on a fill or member whose look isn't drawn changes nothing of the Feather around it.
+#[test]
+fn a_blur_that_is_not_drawn_leaves_the_feather_around_it_alone() {
+    let blurred = |mut n: Node| {
+        let blur = Effect { id: "blur.gaussian".into(), params: json!({"radius": 8.0}), visible: true };
+        n.appearance.fill_mut().unwrap().effects.push(blur);
+        n
+    };
+    let square = || {
+        let shape = shapes::rectangle(Rect::new(70.0, 30.0, 130.0, 90.0));
+        Node::path(vectorcraft_doc::NodeId(0), shape, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+    };
+    let drawn = |mut n: Node| {
+        let mut d = Document::new(200.0, 120.0);
+        n.id = d.alloc_id();
+        n.appearance.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 20.0}), visible: true });
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        resvg_render(&export(&d, &ExportOptions::default()), 200, 120)
+    };
+    let group = |members: Vec<Node>| {
+        let members = members.into_iter().zip(100..).map(|(n, id)| Arc::new(Node { id: vectorcraft_doc::NodeId(id), ..n })).collect();
+        Node::group(vectorcraft_doc::NodeId(0), members)
+    };
+    // A compound path draws its own fill along its members' shapes, and nothing of the members' look.
+    let compound = |member: Node| {
+        let member = Arc::new(Node { id: vectorcraft_doc::NodeId(200), ..member });
+        let kind = NodeKind::Compound { children: vec![member], rule: craft_geom::FillRule::NonZero };
+        let mut n = Node::new(vectorcraft_doc::NodeId(0), kind);
+        n.appearance = square().appearance;
+        n
+    };
+    let member_blurred = || {
+        let mut n = blurred(square());
+        n.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 8.0}), visible: true });
+        n
+    };
+    let mut two_fills = square();
+    let mut hidden = blurred(square()).appearance.items.remove(0);
+    if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut hidden {
+        f.visible = false;
+    }
+    two_fills.appearance.items.push(hidden);
+    let mut hidden = blurred(square());
+    hidden.visible = false;
+    for (what, plain, with) in [
+        ("a hidden fill", square(), two_fills),
+        ("a hidden member", group(vec![square()]), group(vec![square(), hidden])),
+        ("a member of a compound path", compound(square()), compound(member_blurred())),
+        ("a compound path in a group", group(vec![compound(square())]), group(vec![compound(member_blurred())])),
+    ] {
+        let (plain, with) = (drawn(plain), drawn(with));
+        assert!(plain.ink() > 100);
+        assert_eq!(vectorcraft_testkit::raster::perceptual_diff(&plain, &with, 2.0).bad_pixels, 0, "a blur on {what}");
+    }
+    let differ = vectorcraft_testkit::raster::perceptual_diff(&drawn(compound(square())), &drawn(blurred(compound(square()))), 2.0).bad_pixels;
+    assert!(differ > 0, "the compound path's own blur is drawn");
+}
+
+/// A blur in an inline graphic counts as one in the type that holds it: a Feather on the type is written
+/// as over any other blur in its object, and not when the graphic has none.
+#[test]
+fn a_feather_on_type_sees_the_blur_of_its_inline_graphics() {
+    use vectorcraft_doc::{CharStyle, InlineArt, NodeId, Symbol, TextObject, TextRun};
+    let written = |blur: f64| {
+        let mut d = Document::new(200.0, 120.0);
+        let shape = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+        let mut art = Node::path(NodeId(1), shape, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        art.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({ "radius": blur }), visible: true });
+        d.symbols.push(Symbol { dynamic: false, name: "Soft".into(), art: Arc::new(art) });
+        let mut t = TextObject::point(Point::new(20.0, 80.0), "I", CharStyle { size: 40.0, ..Default::default() });
+        t.runs.push(TextRun { text: vectorcraft_doc::text::INLINE_CHAR.to_string(), inline: Some(InlineArt::new("Soft")), ..t.runs[0].clone() });
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        n.appearance.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 8.0}), visible: true });
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        export(&d, &ExportOptions::default())
+    };
+    let (sharp, blurred) = (written(0.0), written(8.0));
+    assert!(sharp.contains("slope=\"255\""), "a solid silhouette: {sharp}");
+    assert!(!blurred.contains("slope=\"255\""), "the blur's halo isn't made solid: {blurred}");
+}
+
+/// A Feather fades to nothing at the object's outline and an Inner Glow from the edge is strongest
+/// there, in the file as on the canvas.
+#[test]
+fn exported_feathers_and_inner_glows_fade_as_the_canvas_draws_them() {
+    let fx = |id: &str, p: serde_json::Value| Effect { id: id.into(), params: p, visible: true };
+    let feather = |radius: f64| fx("stylize.feather", json!({ "radius": radius }));
+    let glow = fx("stylize.innerGlow", json!({"blur": 20.0, "color": "#ffff00", "opacity": 100.0, "mode": "normal", "source": "edge"}));
+    let blur = |radius: f64| fx("blur.gaussian", json!({ "radius": radius }));
+    // The square's width, its fill's opacity, its effects and how far its colors may be off.
+    for (what, width, opacity, effects, off) in [
+        ("a feather", 80.0, 1.0, vec![feather(20.0)], 25),
+        ("a feather on a faint fill", 80.0, 0.3, vec![feather(20.0)], 25),
+        ("a feather on a blurred faint fill", 80.0, 0.3, vec![blur(4.0), feather(20.0)], 25),
+        ("a feather on a blur as wide", 80.0, 1.0, vec![blur(8.0), feather(8.0)], 25),
+        ("a feather on a blur between two of radius 0", 80.0, 1.0, vec![blur(0.0), blur(8.0), blur(0.0), feather(8.0)], 25),
+        ("a feather on a wider blur of narrow art", 20.0, 1.0, vec![blur(40.0), feather(5.0)], 25),
+        ("an inner glow", 80.0, 1.0, vec![glow], 25),
+        // Narrow art fades out more than on the canvas, but not whole.
+        ("a feather as wide as its object", 10.0, 1.0, vec![feather(10.0)], 25),
+    ] {
+        let mut d = Document::new(200.0, 120.0);
+        let mut n = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(50.0, 20.0, 50.0 + width, 100.0)),
+            Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 0.5)), Paint::None, 0.0),
+        );
+        n.appearance.fill_mut().unwrap().opacity = opacity;
+        n.appearance.effects = effects;
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, n).unwrap();
+        let svg = export(&d, &ExportOptions::default());
+        // Four pixels to a point: at one, the small blurs of a narrow fade are too coarse to compare.
+        let scale = 4.0;
+        let canvas = render_region(&d, d.artboards[0].rect, scale);
+        let exported = resvg_render_at(&svg, canvas.width, canvas.height, scale as f32);
+        for x in 180..380 {
+            let (c, e) = (canvas.over_white(x, 240), exported.over_white(x, 240));
+            let most = (0..3).map(|i| c[i].abs_diff(e[i])).max().unwrap();
+            assert!(most <= off, "{what}, {} pt: canvas {c:?}, file {e:?}", f64::from(x) / scale);
+        }
     }
 }
 

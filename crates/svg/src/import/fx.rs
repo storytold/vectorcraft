@@ -24,6 +24,24 @@ use vectorcraft_doc::Effect;
 /// (filters composite normally; the mode comes back on import).
 pub(crate) const BLEND: &str = "data-vc-blend";
 
+/// How our export's Feather fades an object in from its outline. Each step blurs the object's
+/// silhouette by a share of the feather's σ (the first number) and maps the blurred alpha to how
+/// much of the object shows: none up to one half, where the outline is, then these values in equal
+/// steps up to full. The three are laid over each other. On a straight edge that is the canvas's fade,
+/// `3t² - 2t³` at `t` radii inside the outline. In corners and in strokes narrower than two radii it is
+/// fainter than the canvas's, which follows the distance to the outline. The small blurs keep some ink there.
+#[rustfmt::skip]
+pub(crate) const FEATHER_STEPS: [(f64, [f32; 21]); 3] = [
+    (0.25, [0.0, 0.0, 0.001, 0.002, 0.003, 0.005, 0.007, 0.009, 0.012, 0.016, 0.02, 0.025, 0.031, 0.038, 0.046, 0.054, 0.065, 0.076, 0.087, 0.097, 0.098]),
+    (0.5, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.001, 0.002, 0.007, 0.014, 0.027, 0.047, 0.075, 0.111, 0.151, 0.197, 0.247, 0.298, 0.315]),
+    (1.0, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.001, 0.004, 0.015, 0.038, 0.08, 0.146, 0.243, 0.371, 0.523, 0.69, 0.865, 0.998, 1.0]),
+];
+
+/// The `tableValues` of a step of [`FEATHER_STEPS`].
+pub(crate) fn feather_table(shown: &[f32; 21]) -> impl Iterator<Item = f32> {
+    std::iter::repeat_n(0.0, shown.len() - 1).chain(shown.iter().copied())
+}
+
 /// The blend modes our export recorded ([`BLEND`]), by filter id. `markers` is the text with its
 /// data URLs left out ([`super::depth::prescan`]).
 pub(super) fn blends(xml: &roxmltree::Document, markers: &str) -> HashMap<String, String> {
@@ -174,12 +192,14 @@ struct Shape {
     dy: f64,
     moved: bool,
     inverted: bool,
+    /// Made solid first: any alpha is full.
+    solid: bool,
 }
 
 impl Shape {
     /// The silhouette as it is.
     fn plain(self) -> bool {
-        self == Shape::default()
+        self == Shape { solid: self.solid, ..Shape::default() }
     }
 }
 
@@ -188,8 +208,9 @@ impl Shape {
 enum V {
     /// `SourceGraphic`.
     Graphic,
-    /// The source blurred (σ), on linear RGB values when `true`.
-    Blurred(f64, bool),
+    /// The source blurred (σ), on linear RGB values when `true` for some blur in it, and the σ of the
+    /// blurs after the last of those.
+    Blurred(f64, bool, f64),
     /// A black silhouette.
     Alpha(Shape),
     Flood(Color, f32),
@@ -202,6 +223,15 @@ enum V {
     },
     /// The source inside its own blurred silhouette (σ).
     Feathered(f64),
+    /// The source blurred (σ `before`, on linear RGB values when `linear`) and then feathered (σ `sd`),
+    /// along the silhouette it had before the blur.
+    BlurFeathered {
+        before: f64,
+        linear: bool,
+        sd: f64,
+    },
+    /// The solid silhouette blurred (σ) and faded as this step of [`FEATHER_STEPS`].
+    Fade(f64, usize),
     /// The source blurred (σ `sd`, on linear RGB values when `linear`), moved, its colors
     /// scaled by `keep` with `subtract` removed before blur, and alpha times `opacity`.
     /// Only fixed subtraction and the black endpoint map to live Darkness.
@@ -240,8 +270,8 @@ impl V {
         let add = |a: f64| (a * a + sd * sd).sqrt();
         Some(match self {
             v if sd <= 0.0 => v,
-            V::Graphic => V::Blurred(sd, linear),
-            V::Blurred(a, l) => V::Blurred(add(a), l || linear),
+            V::Graphic => V::Blurred(sd, linear, if linear { 0.0 } else { sd }),
+            V::Blurred(a, l, after) => V::Blurred(add(a), l || linear, if linear { 0.0 } else { add(after) }),
             V::Alpha(s) => V::Alpha(Shape { sd: add(s.sd), ..s }),
             V::Paint { shape, color, opacity, clipped: false } => {
                 V::Paint { shape: Shape { sd: add(shape.sd), ..shape }, color, opacity, clipped: false }
@@ -260,7 +290,7 @@ impl V {
             V::Paint { shape, color, opacity, clipped: false } => V::Paint { shape: moved(shape), color, opacity, clipped: false },
             v @ (V::Graphic | V::Blurred(..)) if dx == 0.0 && dy == 0.0 => v,
             V::Graphic => V::Shade { sd: 0.0, linear: false, dx, dy, keep: 1.0, subtract: 0.0, opacity: 1.0 },
-            V::Blurred(sd, linear) => V::Shade { sd, linear, dx, dy, keep: 1.0, subtract: 0.0, opacity: 1.0 },
+            V::Blurred(sd, linear, _) => V::Shade { sd, linear, dx, dy, keep: 1.0, subtract: 0.0, opacity: 1.0 },
             V::Shade { sd, linear, dx: x, dy: y, keep, subtract, opacity } => {
                 V::Shade { sd, linear, dx: x + dx, dy: y + dy, keep, subtract, opacity }
             }
@@ -273,7 +303,7 @@ impl V {
     fn scaled(self, keep: f32, opacity: f32) -> Option<V> {
         let (sd, linear, dx, dy, k, subtract, o) = match self {
             V::Graphic => (0.0, false, 0.0, 0.0, 1.0, 0.0, 1.0),
-            V::Blurred(sd, linear) => (sd, linear, 0.0, 0.0, 1.0, 0.0, 1.0),
+            V::Blurred(sd, linear, _) => (sd, linear, 0.0, 0.0, 1.0, 0.0, 1.0),
             V::Shade { sd, linear, dx, dy, keep, subtract, opacity } => (sd, linear, dx, dy, keep, subtract, opacity),
             _ => return None,
         };
@@ -292,6 +322,21 @@ impl V {
             (V::Paint { shape, color, opacity, .. }, V::Alpha(s)) if s.plain() => V::Paint { shape, color, opacity, clipped: true },
             (V::Graphic, V::Alpha(s)) if !s.moved && !s.inverted => V::Feathered(s.sd),
             (f @ V::Feathered(_), V::Alpha(s)) if s.plain() => f,
+            (V::Graphic, V::Stack(steps)) if feather_sd(&steps)? == 0.0 => V::Feathered(0.0),
+            (V::Blurred(all, linear, after), V::Stack(steps)) => {
+                // Blurs add up as variances: what the feather's own leaves is a blur before it. The
+                // feather's blurs sRGB values, so one on linear values comes whole before it.
+                let sd = feather_sd(&steps)?;
+                if linear && (after - sd).abs() > 1e-6 {
+                    return None;
+                }
+                let before = (all * all - sd * sd).max(0.0).sqrt();
+                match (before > 5e-4, linear) {
+                    (true, _) => V::BlurFeathered { before, linear, sd },
+                    (false, false) if all >= sd => V::Feathered(sd),
+                    _ => return None,
+                }
+            }
             _ => return None,
         })
     }
@@ -301,7 +346,7 @@ impl V {
     fn color_matrix(self, m: &[f32]) -> Option<V> {
         let shape = match self {
             V::Alpha(s) => s,
-            V::Blurred(sd, _) => Shape { sd, ..Shape::default() },
+            V::Blurred(sd, ..) => Shape { sd, ..Shape::default() },
             _ => return None,
         };
         let row = |r: usize| m.get(r * 5..r * 5 + 5);
@@ -316,6 +361,14 @@ impl V {
             clipped: false,
         })
     }
+}
+
+/// The σ of the feather whose [`FEATHER_STEPS`] `layers` are, each step's σ being its share of it as
+/// rounded in the file.
+fn feather_sd(layers: &[V]) -> Option<f64> {
+    let Some(V::Fade(sd, _)) = layers.last() else { return None };
+    let step = |(at, (v, (share, _))): (usize, (&V, &(f64, _)))| matches!(v, V::Fade(s, step) if *step == at && (s - share * sd).abs() < 1.1e-3);
+    (layers.len() == FEATHER_STEPS.len() && layers.iter().zip(&FEATHER_STEPS).enumerate().all(step)).then_some(*sd)
 }
 
 /// Is `f` a color matrix that makes everything white and keeps its alpha? The cairo graphics library
@@ -421,9 +474,18 @@ fn transferred(v: V, [r, g, b, a]: [&TransferFunction; 4], srgb: bool) -> Option
     {
         return Some(V::Shade { sd: 0.0, linear: false, dx: 0.0, dy: 0.0, keep: 1.0, subtract: d, opacity });
     }
+    let fade = match a {
+        TransferFunction::Table(t) => FEATHER_STEPS.iter().position(|(_, shown)| feather_table(shown).eq(t.iter().copied())),
+        _ => None,
+    };
+    if let (V::Alpha(s), Some(step), true) = (&v, fade, identity)
+        && *s == (Shape { sd: s.sd, solid: true, ..Shape::default() })
+    {
+        return Some(V::Fade(s.sd, step));
+    }
     match (v, keep, opacity) {
         (V::Alpha(s), _, _) if identity && invert && s.sd == 0.0 => Some(V::Alpha(Shape { inverted: !s.inverted, ..s })),
-        (V::Alpha(s), _, _) if identity && solid && s.plain() => Some(V::Alpha(s)),
+        (V::Alpha(s), _, _) if identity && solid && s.plain() => Some(V::Alpha(Shape { solid: true, ..s })),
         (v @ (V::Graphic | V::Blurred(..) | V::Shade { .. }), Some(keep), Some(opacity)) => v.scaled(keep, opacity),
         _ => None,
     }
@@ -517,7 +579,7 @@ fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs) -> Option<V> {
             }
             Kind::DropShadow(d) if matches!(input(d.input())?, V::Graphic) => {
                 let sd = sd(d.std_dev_x().get(), d.std_dev_y().get(), even, blurs)?;
-                let shape = Shape { sd, dx: d.dx() as f64, dy: d.dy() as f64, moved: true, inverted: false };
+                let shape = Shape { sd, dx: d.dx() as f64, dy: d.dy() as f64, moved: true, ..Shape::default() };
                 V::Stack(vec![V::Paint { shape, color: color(d.color()), opacity: d.opacity().get(), clipped: false }, V::Graphic])
             }
             _ => return None,
@@ -546,9 +608,14 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, blends: &HashMap<String, String>
         let (id, params) = match eval(f, k, even, blurs)? {
             V::Graphic => continue,
             // SVG blurs in linear light unless the filter asks for sRGB (`color-interpolation-filters`).
-            V::Blurred(sd, true) => ("blur.gaussian", json!({ "radius": blur(sd), "linear": true })),
-            V::Blurred(sd, false) => ("blur.gaussian", json!({ "radius": blur(sd) })),
+            V::Blurred(sd, true, _) => ("blur.gaussian", json!({ "radius": blur(sd), "linear": true })),
+            V::Blurred(sd, false, _) => ("blur.gaussian", json!({ "radius": blur(sd) })),
             V::Feathered(sd) => ("stylize.feather", json!({ "radius": blur(sd) })),
+            V::BlurFeathered { before, linear, sd } => {
+                let params = if linear { json!({ "radius": blur(before), "linear": true }) } else { json!({ "radius": blur(before) }) };
+                out.push(Effect { id: "blur.gaussian".into(), params, visible: true });
+                ("stylize.feather", json!({ "radius": blur(sd) }))
+            }
             V::Stack(layers) => match layers.as_slice() {
                 [V::Paint { shape, color, opacity, clipped: false }, V::Graphic] if !shape.inverted => {
                     let (color, opacity) = paint(*color, *opacity);
