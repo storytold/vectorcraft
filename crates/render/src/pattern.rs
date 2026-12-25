@@ -23,7 +23,7 @@ use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Weak};
 
-use craft_geom::{Affine, Rect, Shape, Vec2};
+use craft_geom::{Affine, Point, Rect, Shape, Vec2};
 use vectorcraft_color::cms::Cms;
 use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, Overlap, PatternDef, StandIn, TileType};
 use vectorcraft_doc::{ColorMode, Document, Node};
@@ -1038,8 +1038,25 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             (pm, sx, sy)
         }
     };
+    let xf = near_placement(*ctx.transform(), xf, (pw, ph), (sx, sy));
     set_tile_paint(ctx, pm, xf, (sx, sy), f.opts.smooth_images);
     true
+}
+
+/// The farthest, in the tile's pixels, that a tiling is painted from where its placement puts it. The
+/// painter finds a pixel of the tile in `f32`, which holds a position to 1/128 pixel up to there.
+const MAX_NEAR_PX: f64 = 65_536.0;
+
+/// Placement `xf` of a tiling with period (`w`, `h`), drawn at `sx` × `sy` pixels a pattern unit
+/// under `view`, moved by whole periods to the frame's corner when it is farther from there than
+/// [`MAX_NEAR_PX`]. The tiles stay where they are, and the painter's positions in them stay exact.
+fn near_placement(view: Affine, xf: Affine, (w, h): (f64, f64), (sx, sy): (f64, f64)) -> Affine {
+    let corner = (view * xf).inverse() * Point::ZERO;
+    if (corner.x * sx).abs().max((corner.y * sy).abs()) <= MAX_NEAR_PX {
+        return xf;
+    }
+    let near = xf * Affine::translate(((corner.x / w).floor() * w, (corner.y / h).floor() * h));
+    if near.is_finite() { near } else { xf }
 }
 
 /// Set tile `pm`, `sx` × `sy` pixels a pattern unit, repeating as `ctx`'s paint, with paint

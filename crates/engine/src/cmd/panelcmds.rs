@@ -1513,7 +1513,9 @@ pub(crate) fn font_reflow_selection(s: &Session) -> Option<(NodeId, usize, usize
     Some((id, at("anchor")?, at("caret")?))
 }
 
-pub(crate) const FONT_REFLOW_SELECTION_WARNING: &str = "The selected characters moved to another frame when the fonts changed. Select them again.";
+/// Shown when a change of the fonts or of the Language packs laid type out again and moved the
+/// selected characters where the Type tool cannot select them.
+pub const FONT_REFLOW_SELECTION_WARNING: &str = "The selected characters moved to another frame when the type was laid out again. Select them again.";
 
 /// Restore the same characters after a font reflow. A partial range cannot be selected across
 /// frames, or inside a locked or hidden frame. Clear the selection in that case so the next edit
