@@ -1559,7 +1559,7 @@ fn a_tiny_width_with_scaled_strokes_can_be_sized_back_far_from_the_origin() {
 /// width there, and its box the angle to scale it back at.
 #[test]
 fn a_tiny_width_with_a_huge_height_can_be_sized_back_on_turned_art() {
-    for turn in [45.0, 30.0] {
+    for turn in [45.0, 30.0, 89.9] {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 400, "height": 300, "canvas": "infinite"})).unwrap();
         let id = rect(&mut s, 100.0, 100.0, 10.0, 50.0);
@@ -1575,7 +1575,7 @@ fn a_tiny_width_with_a_huge_height_can_be_sized_back_on_turned_art() {
             a[0].distance(a[1]).min(a[1].distance(a[2]))
         };
         s.execute("object.setBounds", &json!({"width": 0.0001, "height": 1e8, "strokes": true, "basis": "box"})).unwrap();
-        // Neighboring coordinates are up to 7.5e-9 pt apart at the ends of the art.
+        // Neighboring coordinates are up to 1.5e-8 pt apart at the ends of the art.
         assert!(width(&s) > 1e-7, "turned {turn}: {:?}", anchors(&s, id));
         assert_eq!(angle(&s, id), turned);
         s.execute("object.setBounds", &json!({"width": 20, "height": 60, "strokes": true, "basis": "box"})).unwrap();
