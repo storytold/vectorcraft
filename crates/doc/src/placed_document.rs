@@ -673,6 +673,22 @@ pub fn set_read_check(f: ReadCheck) {
     let _ = READ_CHECK.set(f);
 }
 
+/// What the caller may read, as a number (0: anything). The engine registers one with
+/// [`set_authority`]: a file read through its links holds what those links gave, and that is handed
+/// out only to a caller with the authority it was read under, as the cache is shared.
+pub type Authority = fn() -> u64;
+
+static AUTHORITY: OnceLock<Authority> = OnceLock::new();
+
+/// Register how the caller's authority to read is named (the first registration stays).
+pub fn set_authority(f: Authority) {
+    let _ = AUTHORITY.set(f);
+}
+
+fn authority() -> u64 {
+    AUTHORITY.get().map_or(0, |f| f())
+}
+
 /// The most bytes of files read again kept.
 const FULL_BYTES: usize = 512 << 20;
 
@@ -1174,7 +1190,7 @@ struct Entry {
 
 #[derive(Default)]
 struct Cache {
-    entries: std::collections::HashMap<(String, bool), Entry>,
+    entries: std::collections::HashMap<(String, bool, u64), Entry>,
     clock: u64,
 }
 
@@ -1200,7 +1216,7 @@ impl Cache {
     fn get(&mut self, key: &str, preview: bool, bytes: Option<&Arc<Vec<u8>>>) -> Option<Arc<ReadDocument>> {
         self.clock += 1;
         let clock = self.clock;
-        let e = self.entries.get_mut(&(key.to_string(), preview))?;
+        let e = self.entries.get_mut(&(key.to_string(), preview, authority()))?;
         if bytes.is_some_and(|b| !Arc::ptr_eq(&e.e.bytes, b)) {
             return None;
         }
@@ -1211,7 +1227,7 @@ impl Cache {
     fn insert(&mut self, e: Arc<ReadDocument>) {
         READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.clock += 1;
-        self.entries.insert((e.key.clone(), e.preview), Entry { e, used: self.clock });
+        self.entries.insert((e.key.clone(), e.preview, authority()), Entry { e, used: self.clock });
         // The least recently used go while over both limits.
         let mut total: usize = self.entries.values().map(|x| x.e.bytes.len()).sum();
         while self.entries.len() > CACHE_SIZE && total > CACHE_BYTES {
@@ -1224,7 +1240,7 @@ impl Cache {
 
     /// Let go of the read of `key` (its preview's when `preview`).
     fn remove(&mut self, key: &str, preview: bool) {
-        if self.entries.remove(&(key.to_string(), preview)).is_some() {
+        if self.entries.remove(&(key.to_string(), preview, authority())).is_some() {
             READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }

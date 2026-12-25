@@ -653,6 +653,29 @@ pub fn current() -> Option<Arc<AutomationRoots>> {
     }
 }
 
+/// A number naming what this thread may read: 0 with no roots and no script gate in force, else a
+/// hash of the read roots, of the gate and of whether the gate exempts reads. Two threads with the
+/// same number read the same files, so a cache of what was read through links keeps one entry for
+/// each number ([`vectorcraft_doc::placed_document::set_authority`]).
+pub fn read_authority() -> u64 {
+    use std::hash::{Hash, Hasher};
+    let roots = current();
+    let gate = GATE.with(|g| g.borrow().clone());
+    let exempt = GATE_READS_EXEMPT.with(std::cell::Cell::get);
+    if roots.is_none() && gate.is_none() {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Some(r) = &roots {
+        r.read.iter().for_each(|root| root.resolved.hash(&mut h));
+        r.read.is_empty().hash(&mut h);
+    }
+    gate.as_ref().map(Arc::as_ptr).hash(&mut h);
+    exempt.hash(&mut h);
+    // Never 0: that is the unconfined reader's.
+    h.finish() | 1
+}
+
 /// May `path` be read here? Always, without roots in force and outside a script's command
 /// ([`with_script_gate`]).
 pub fn check_read(path: &str) -> Result<(), String> {
@@ -2126,6 +2149,21 @@ mod tests {
         assert!(r.is_err());
         assert_eq!(check_read(&outside), Ok(()), "restored after a panic");
         assert_eq!(confine(None, || check_read(&outside)), Ok(()));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// What is read through a cache shared by every caller is kept for each authority to read:
+    /// the unconfined reader's is 0, and confined readers of other folders have numbers of their own.
+    #[test]
+    fn read_authority_tells_confined_readers_from_unconfined_ones() {
+        let (base, roots) = folders("authority");
+        let other = AutomationRoots::new(&[base.join("outside").as_path()], &[]).unwrap().unwrap();
+        assert_eq!(read_authority(), 0);
+        let confined = confine(Some(&roots), read_authority);
+        let elsewhere = confine(Some(&other), read_authority);
+        assert!(confined != 0 && elsewhere != 0 && confined != elsewhere);
+        assert_eq!(confine(Some(&roots), read_authority), confined, "the same roots, the same number");
+        assert_eq!(confine(Some(&roots), || unconfined(read_authority)), 0);
         let _ = std::fs::remove_dir_all(base);
     }
 
