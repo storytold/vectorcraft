@@ -64,8 +64,9 @@ pub const MAX_IMPORT_OUTLINE_WIDTH: f64 = 1e8;
 /// Arc-length accuracy for dashing and trimming (document points).
 const ARCLEN_ACCURACY: f64 = 1e-6;
 
-/// The stroke trimming setting, locked while a change is published to readers.
-static TRIM_INNER_LOBES: Mutex<bool> = Mutex::new(false);
+/// The stroke trimming setting and how many times it was set, locked while a change is published to
+/// readers.
+static TRIM_INNER_LOBES: Mutex<(bool, u64)> = Mutex::new((false, 0));
 
 /// The published stroke trimming setting and its generation. Odd generations trim inner lobes.
 static TRIM_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -180,12 +181,27 @@ pub fn note_baked_compound_lobe_fallback(n: &crate::Node) {
 /// paint a lobe there. With trimming on, the inner side of a qualifying turn stops at
 /// the center of curvature. Outlining can still retain the full stroke if a trimmed
 /// outline cannot be filled.
-pub fn set_trim_inner_lobes(on: bool) {
+///
+/// Returns the number of this write, which [`put_back_trim_inner_lobes`] takes.
+pub fn set_trim_inner_lobes(on: bool) -> u64 {
+    write_trim_inner_lobes(&mut TRIM_INNER_LOBES.lock().unwrap_or_else(PoisonError::into_inner), on)
+}
+
+/// [`set_trim_inner_lobes`], only while the write numbered `write` is the last one → the number of
+/// this write, or `None` when the setting was written since and stays.
+pub fn put_back_trim_inner_lobes(on: bool, write: u64) -> Option<u64> {
     let mut trim = TRIM_INNER_LOBES.lock().unwrap_or_else(PoisonError::into_inner);
-    if *trim != on {
-        *trim = on;
+    (trim.1 == write).then(|| write_trim_inner_lobes(&mut trim, on))
+}
+
+/// Writes the locked setting `trim` and publishes a change → the number of this write.
+fn write_trim_inner_lobes(trim: &mut (bool, u64), on: bool) -> u64 {
+    if trim.0 != on {
+        trim.0 = on;
         TRIM_GENERATION.fetch_add(1, Ordering::Release);
     }
+    trim.1 += 1;
+    trim.1
 }
 
 /// Whether stroke outlines on this thread leave out the inner lobes of tight turns.

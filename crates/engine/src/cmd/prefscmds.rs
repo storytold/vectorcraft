@@ -1008,8 +1008,7 @@ impl Session {
         }
         let lock_guides_changed = p.lock_guides_by_default != self.prefs.lock_guides_by_default;
         if publish {
-            self.stroke_trimmings_set += 1;
-            vectorcraft_render::effects::stroke::set_trim_inner_lobes(p.trim_inner_stroke_lobes);
+            self.stroke_trimming_write = Some(vectorcraft_render::effects::stroke::set_trim_inner_lobes(p.trim_inner_stroke_lobes));
         } else {
             p.trim_inner_stroke_lobes = vectorcraft_render::effects::stroke::trims_inner_lobes_globally();
         }
@@ -1030,6 +1029,7 @@ impl Session {
             self.set_guides_locked(self.prefs.lock_guides_by_default);
         }
         self.publish_prefs(&was);
+        self.render_threads_write = Some(vectorcraft_render::set_default_threads(u16::try_from(self.prefs.render_threads).ok()));
         for st in &mut self.docs {
             if history_changed {
                 st.history.limit = self.prefs.history_states as usize;
@@ -1053,7 +1053,7 @@ impl Session {
     }
 
     /// Hand the preferences that replaced `was` to what reads its own copy of them: the Rounded
-    /// Rectangle tool, the font catalog, the hyphenation and the renderer's threads.
+    /// Rectangle tool, the font catalog and the hyphenation.
     fn publish_prefs(&mut self, was: &Prefs) {
         // A shape a drag previews with Real-time Drawing off can depend on preferences its params
         // leave out (`shape.arc`'s `easeEnds`), so the outline measured under the old ones is
@@ -1104,7 +1104,6 @@ impl Session {
                 st.revision += 1;
             }
         }
-        vectorcraft_render::set_default_threads(u16::try_from(self.prefs.render_threads).ok());
     }
 }
 
@@ -1130,7 +1129,10 @@ pub(crate) struct SavedPrefs {
     /// The process-wide stroke trimming, which another session can have changed since this one read
     /// its own copy.
     trims_inner_lobes: bool,
-    stroke_trimmings_set: u64,
+    stroke_trimming_write: Option<u64>,
+    /// The process-wide render thread count, as the trimming.
+    render_threads: Option<u16>,
+    render_threads_write: Option<u64>,
     /// The plug-in folder last loaded.
     plugin_folder: super::plugin::SavedFolder,
     trace_presets_revision: u64,
@@ -1147,8 +1149,10 @@ impl SavedPrefs {
             guides_locked: s.menu.guides_locked,
             guide_locks_by_default: s.guide_locks_by_default,
             trims_inner_lobes: vectorcraft_render::effects::stroke::trims_inner_lobes_globally(),
-            stroke_trimmings_set: s.stroke_trimmings_set,
-            plugin_folder: super::plugin::SavedFolder::now(),
+            stroke_trimming_write: s.stroke_trimming_write,
+            render_threads: vectorcraft_render::default_threads_override(),
+            render_threads_write: s.render_threads_write,
+            plugin_folder: super::plugin::SavedFolder::now(s),
             trace_presets_revision: s.trace_presets_revision(),
         }
     }
@@ -1170,10 +1174,19 @@ impl SavedPrefs {
         if s.guide_locks_by_default != self.guide_locks_by_default {
             s.menu.guides_locked = self.guides_locked;
         }
-        // The process's trimming, not the session's copy: the two can differ. A trimming that only another session
-        // set meanwhile stays.
-        if s.stroke_trimmings_set != self.stroke_trimmings_set {
-            vectorcraft_render::effects::stroke::set_trim_inner_lobes(self.trims_inner_lobes);
+        // The process's trimming and render threads, not the session's copies: the two can differ. Each goes back only
+        // when this session set it meanwhile, and one that another session set after that stays.
+        if s.stroke_trimming_write != self.stroke_trimming_write
+            && let Some(write) = s.stroke_trimming_write
+            && let Some(back) = vectorcraft_render::effects::stroke::put_back_trim_inner_lobes(self.trims_inner_lobes, write)
+        {
+            s.stroke_trimming_write = Some(back);
+        }
+        if s.render_threads_write != self.render_threads_write
+            && let Some(write) = s.render_threads_write
+            && let Some(back) = vectorcraft_render::put_back_default_threads(self.render_threads, write)
+        {
+            s.render_threads_write = Some(back);
         }
         // A press that is still under way is dropped to the options it began with. One that ended meanwhile has none.
         if s.press_options.is_some() {

@@ -3335,15 +3335,76 @@ fn a_failed_batch_ends_the_folder_load_its_step_started() {
     let mut s = session();
     run(&mut s, "file.new", json!({"width": 100, "height": 100}));
     s.load_plugins_in_background(true);
-    // The failing step only sets a preference, so it does not wait for the load.
+    // The failing step does not wait for the load, as one that may edit or sets a preference would.
+    assert!(!crate::waits_for_plugin_loads("prefs.get"));
     let steps = json!([
         {"command": "prefs.set", "params": {"key": "pluginsFolder", "value": folder.0.display().to_string()}},
-        {"command": "prefs.set", "params": {"key": "keyboardIncrement", "value": "wide"}},
+        {"command": "prefs.get", "params": {"key": "noSuchPreference"}},
     ]);
     s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
     assert!(!s.plugins_loading());
     assert!(vectorcraft_plugins::registry::get(id).is_none());
     assert_eq!(s.prefs.plugins_folder, "");
+}
+
+/// A batch that changes the plug-ins folder and fails while another session loads its own folder
+/// leaves that load reported, and doesn't load the folder it puts back again: a plug-in removed from
+/// it since stays removed.
+#[test]
+fn a_failed_batch_leaves_the_folder_load_of_another_session() {
+    // Other tests' `prefs.set` replaces the folder last loaded, which the process keeps.
+    if !in_own_process("a_failed_batch_leaves_the_folder_load_of_another_session") {
+        return;
+    }
+    let (removed, loading, set) = ("test.engine.batchother.removed", "test.engine.batchother.loading", "test.engine.batchother.set");
+    let (own_folder, _) = store_with("plugin-batch-other-own", removed);
+    let (loading_folder, _) = store_with("plugin-batch-other-loading", loading);
+    let (set_folder, _) = store_with("plugin-batch-other-set", set);
+    let mut s = session();
+    run(&mut s, "prefs.set", json!({"values": {"pluginsFolder": own_folder.0.display().to_string()}}));
+    assert!(vectorcraft_plugins::registry::remove(removed), "installed from the folder");
+    let mut background = session();
+    background.load_plugins_in_background(true);
+    run(&mut background, "prefs.set", json!({"values": {"pluginsFolder": loading_folder.0.display().to_string()}}));
+    // The first batch leaves the record of the other session's load in place; the second replaces it.
+    for folder in [String::new(), set_folder.0.display().to_string()] {
+        let steps = json!([
+            {"command": "prefs.set", "params": {"key": "pluginsFolder", "value": folder}},
+            {"command": "select.set", "params": {"ids": [999_999]}},
+        ]);
+        s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+        assert!(vectorcraft_plugins::registry::get(removed).is_none(), "loaded again after a batch set {folder:?}");
+        let listed = run(&mut s, "plugin.list", json!({}));
+        assert_eq!(listed["folder"]["loading"], true, "after a batch set {folder:?}: {listed}");
+    }
+    background.finish_plugin_loads();
+    let listed = run(&mut s, "plugin.list", json!({}));
+    assert!(vectorcraft_plugins::registry::remove(loading) && vectorcraft_plugins::registry::remove(set));
+    assert_eq!(listed["folder"]["loaded"], json!([loading]), "{listed}");
+}
+
+/// Another session's folder load that ends while a batch's step has set another folder is not
+/// reported as loading once the batch's preferences are taken back.
+#[test]
+fn a_folder_load_that_ended_meanwhile_is_not_put_back_as_loading() {
+    // Other tests' `prefs.set` replaces the folder last loaded, which the process keeps.
+    if !in_own_process("a_folder_load_that_ended_meanwhile_is_not_put_back_as_loading") {
+        return;
+    }
+    let (loading, set) = ("test.engine.batchended.loading", "test.engine.batchended.set");
+    let (loading_folder, _) = store_with("plugin-batch-ended-loading", loading);
+    let (set_folder, _) = store_with("plugin-batch-ended-set", set);
+    let mut background = session();
+    background.load_plugins_in_background(true);
+    run(&mut background, "prefs.set", json!({"values": {"pluginsFolder": loading_folder.0.display().to_string()}}));
+    let mut s = session();
+    let saved = crate::cmd::prefscmds::SavedPrefs::of(&s);
+    run(&mut s, "prefs.set", json!({"values": {"pluginsFolder": set_folder.0.display().to_string()}}));
+    background.finish_plugin_loads();
+    saved.restore(&mut s);
+    let listed = run(&mut s, "plugin.list", json!({}));
+    assert!(vectorcraft_plugins::registry::remove(loading) && vectorcraft_plugins::registry::remove(set));
+    assert_eq!(listed["folder"]["loading"], Value::Null, "{listed}");
 }
 
 /// A `plugin.reload` doesn't replace the record of a folder load that started after it: once that

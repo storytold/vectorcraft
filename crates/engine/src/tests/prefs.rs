@@ -5,8 +5,8 @@ use vectorcraft_doc::NodeKind;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::cmd::prefscmds::{
-    PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PREFS_FORMAT, ROWLESS_SAMPLES, import_for_build, list_for_build, list_row, set_for_build, spec,
-    unread_warning, validate,
+    PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PREFS_FORMAT, ROWLESS_SAMPLES, SavedPrefs, import_for_build, list_for_build, list_row, set_for_build,
+    spec, unread_warning, validate,
 };
 use crate::*;
 
@@ -3860,6 +3860,59 @@ fn a_failed_batch_puts_back_the_hyphenation_and_the_fonts_folder() {
     s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
     assert_eq!(vectorcraft_text::hyphenation_exceptions(), "hap-pen");
     assert_eq!(vectorcraft_text::user_font_dirs(), dirs);
+}
+
+/// A failed batch leaves the render thread count that another session set, whether its steps changed no
+/// preference that is applied, applied another one, which publishes this session's own count, or set the count.
+#[test]
+fn a_failed_batch_leaves_the_render_threads_of_another_session() {
+    // The count is the whole process's.
+    if !crate::tests::in_own_process("tests::prefs::a_failed_batch_leaves_the_render_threads_of_another_session") {
+        return;
+    }
+    let (mut s, mut other) = (new_doc(), new_doc());
+    set_pref(&mut other, "renderThreads", json!(0));
+    let fails = json!({"command": "select.set", "params": {"ids": [999_999]}});
+    for step in [
+        json!({"command": "imageTrace.presets.save", "params": {"name": "A"}}),
+        json!({"command": "prefs.set", "params": {"key": "keyboardIncrement", "value": 7}}),
+        json!({"command": "prefs.set", "params": {"key": "renderThreads", "value": 2}}),
+    ] {
+        s.execute("command.batch", &json!({"commands": [step, fails]})).unwrap_err();
+        assert_eq!(s.prefs.render_threads, -1, "{step}");
+        assert_eq!(vectorcraft_render::default_threads_override(), Some(0), "{step}");
+    }
+}
+
+/// Taking the preferences back leaves the stroke trimming and the render thread count that another session set after
+/// this one did, also when it set the same values.
+#[test]
+fn preferences_taken_back_leave_what_another_session_set_since() {
+    // Both are the whole process's.
+    if !crate::tests::in_own_process("tests::prefs::preferences_taken_back_leave_what_another_session_set_since") {
+        return;
+    }
+    let trims = vectorcraft_render::effects::stroke::trims_inner_lobes_globally;
+    let threads = vectorcraft_render::default_threads_override;
+    let set = |s: &mut Session, trim: bool, threads: i32| {
+        s.execute("prefs.set", &json!({"values": {"trimInnerStrokeLobes": trim, "renderThreads": threads}})).unwrap();
+    };
+    let (mut s, mut other) = (new_doc(), new_doc());
+    let saved = SavedPrefs::of(&s);
+    set(&mut s, true, 3);
+    set(&mut other, true, 3);
+    saved.restore(&mut s);
+    assert_eq!((trims(), threads()), (true, Some(3)), "the other session's writes stay");
+
+    // Preferences taken back inside others that are taken back too: what the inner ones put back is this session's.
+    let outer = SavedPrefs::of(&s);
+    set(&mut s, false, 4);
+    let inner = SavedPrefs::of(&s);
+    set(&mut s, true, 5);
+    inner.restore(&mut s);
+    assert_eq!((trims(), threads()), (false, Some(4)));
+    outer.restore(&mut s);
+    assert_eq!((trims(), threads()), (true, Some(3)));
 }
 
 /// #1274: View › Snap to Point lands the anchor a selection is grabbed by (a press within a few

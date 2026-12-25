@@ -575,7 +575,7 @@ impl Choices {
 
     fn put(self, s: &mut Session) {
         if self.prefs.trim_inner_stroke_lobes != s.prefs.trim_inner_stroke_lobes {
-            vectorcraft_render::effects::stroke::set_trim_inner_lobes(self.prefs.trim_inner_stroke_lobes);
+            s.stroke_trimming_write = Some(vectorcraft_render::effects::stroke::set_trim_inner_lobes(self.prefs.trim_inner_stroke_lobes));
         }
         s.prefs = self.prefs;
         s.caps_lock = self.caps_lock;

@@ -247,8 +247,12 @@ pub struct Session {
     prefs_resets: Vec<Option<&'static str>>,
     /// How many times a change of the Lock Guides by Default preference set Lock Guides.
     guide_locks_by_default: u64,
-    /// How many times this session's preferences set the process-wide stroke trimming.
-    stroke_trimmings_set: u64,
+    /// The number of the last write of the process-wide stroke trimming that this session made
+    /// ([`vectorcraft_render::effects::stroke::set_trim_inner_lobes`]).
+    stroke_trimming_write: Option<u64>,
+    /// The number of the last write of the process-wide render thread count that this session made
+    /// ([`vectorcraft_render::set_default_threads`]).
+    render_threads_write: Option<u64>,
     /// The saved export presets deleted since the last [`Session::take_deleted_export_presets`].
     pub(crate) deleted_export_presets: std::collections::BTreeSet<String>,
     /// The last file each open document was saved to as its own ([`Session::take_saved_files`]).
