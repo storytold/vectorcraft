@@ -1092,16 +1092,18 @@ fn assets_follow_slots(doc: &mut Document, filled: &std::collections::HashMap<No
 }
 
 /// The Objects on Path groups of `doc` holding text slots hold what took each slot's place
-/// (`filled`) instead. One whose slot was left empty, or became several objects, is a plain group.
+/// (`filled`) instead. One whose slot was left empty, was removed, or became several objects, is a
+/// plain group.
 fn on_path_follows_slots(doc: &mut Document, filled: &std::collections::HashMap<NodeId, Filled>) {
     let mut groups = vec![];
     doc.walk(|n| {
-        let members = n.extras().objects_on_path.as_deref().map(|o| o.members.as_slice());
-        if members.is_some_and(|m| m.iter().any(|m| filled.contains_key(&m.id))) {
-            groups.push(n.id);
+        let Some(on_path) = n.extras().objects_on_path.as_deref() else { return };
+        let children: std::collections::HashSet<NodeId> = n.children().into_iter().flatten().map(|c| c.id).collect();
+        if on_path.members.iter().any(|m| filled.contains_key(&m.id) || !children.contains(&m.id)) {
+            groups.push((n.id, children));
         }
     });
-    for id in groups {
+    for (id, children) in groups {
         let Some(mut extras) = doc.node_mut(id).map(Node::extras_mut) else { continue };
         let Some(on_path) = extras.objects_on_path.as_mut() else { continue };
         let one = on_path.members.iter_mut().all(|m| match filled.get(&m.id).map(|f| f.objects.as_slice()) {
@@ -1110,7 +1112,7 @@ fn on_path_follows_slots(doc: &mut Document, filled: &std::collections::HashMap<
                 true
             }
             Some(_) => false,
-            None => true,
+            None => children.contains(&m.id),
         });
         if !one {
             extras.objects_on_path = None;
@@ -3778,6 +3780,34 @@ mod candidate_tests {
         {
             assert_eq!(only_text(&Filled { text: ids(text), objects: ids(objects) }), only.map(NodeId), "{text:?} {objects:?}");
         }
+    }
+
+    /// An Objects on Path group holds the object that took its slot's place, and is a plain group once
+    /// the slot was removed or became several objects.
+    #[test]
+    fn an_objects_on_path_group_follows_its_slot() {
+        use vectorcraft_doc::objects_on_path::{CENTER, ObjectsOnPath};
+        let group = |held: &[u64]| {
+            let mut doc = Document::new(100.0, 100.0);
+            let child = |id: u64| Node::group(NodeId(id), vec![]);
+            let (slot, tag) = (child(902), child(903));
+            let mut g = Node::group(NodeId(900), held.iter().map(|id| Arc::new(child(*id))).collect());
+            g.extras_mut().objects_on_path = Some(Box::new(ObjectsOnPath::new(NodeId(901), &[&slot, &tag], CENTER, 0.0)));
+            Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(g));
+            doc
+        };
+        let members = |held: &[u64], took: Option<&[u64]>| {
+            let mut doc = group(held);
+            let objects = |ids: &[u64]| Filled { text: vec![], objects: ids.iter().copied().map(NodeId).collect() };
+            let filled = took.map(|ids| (NodeId(902), objects(ids))).into_iter().collect();
+            on_path_follows_slots(&mut doc, &filled);
+            let on_path = doc.node(NodeId(900)).unwrap().extras().objects_on_path.as_deref().cloned();
+            on_path.map(|o| o.members.iter().map(|m| m.id.0).collect::<Vec<_>>())
+        };
+        assert_eq!(members(&[901, 902, 903], None), Some(vec![902, 903]));
+        assert_eq!(members(&[901, 904, 903], Some(&[904])), Some(vec![904, 903]));
+        assert_eq!(members(&[901, 904, 905, 903], Some(&[904, 905])), None);
+        assert_eq!(members(&[901, 903], None), None, "the slot was removed");
     }
 
     /// The text slots of blends' key objects go where they take the slots past the limit on text or on
