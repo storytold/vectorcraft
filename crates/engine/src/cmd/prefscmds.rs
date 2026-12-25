@@ -2,7 +2,8 @@
 //! `prefs.export`, `prefs.import`.
 //!
 //! [`PREF_SPECS`] is the single source of truth for every preference: its category, section,
-//! label and value kind. The Preferences dialog renders from it and `prefs.set` validates with it.
+//! label, value kind and where people change it ([`PrefControl`]). The Preferences dialog renders from it and
+//! `prefs.set` validates with it.
 
 use std::path::PathBuf;
 
@@ -12,6 +13,7 @@ use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, str_par
 use crate::units::Measure;
 use crate::{CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, Prefs};
 use vectorcraft_doc::{GridPrefs, Unit};
+use vectorcraft_tools::addons::measure_inspect::DIVISIONS_RANGE;
 
 /// What kind of value a preference holds.
 #[derive(Clone, Copy, Debug)]
@@ -50,6 +52,29 @@ pub struct PrefSpec {
     pub section: &'static str,
     pub label: &'static str,
     pub kind: PrefKind,
+    /// Where people change it.
+    pub control: PrefControl,
+}
+
+/// Where people change a preference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefControl {
+    /// A row in the Preferences window. The window leaves the row out where the preference has no effect.
+    Row,
+    /// Another control, named here in English. The app still reads the preference.
+    At(&'static str),
+    /// A gesture that always works, named here in English. The preference is stored and nothing reads it.
+    Always(&'static str),
+}
+
+impl PrefControl {
+    /// The English name of the control or gesture that replaces the Preferences window's row, `None` for a row.
+    pub fn place(self) -> Option<&'static str> {
+        match self {
+            PrefControl::Row => None,
+            PrefControl::At(place) | PrefControl::Always(place) => Some(place),
+        }
+    }
 }
 
 /// Categories in Illustrator's order.
@@ -120,29 +145,48 @@ const LINUX_DISPLAY_SERVERS: &[(&str, &str)] =
 const BLACK: &[(&str, &str)] = &[("accurate", "Display All Blacks Accurately"), ("rich", "Display All Blacks as Rich Black")];
 const BLACK_OUT: &[(&str, &str)] = &[("accurate", "Output All Blacks Accurately"), ("rich", "Output All Blacks as Rich Black")];
 
+/// One [`PREF_SPECS`] entry: `p!(key, category, section, label, kind)`, with a row in the Preferences window.
+/// `p!(at "place", …)` is changed by the control named and has no row; `p!(always "gesture", …)` is stored
+/// but no longer read, because the gesture named always works ([`PrefControl`]).
 macro_rules! p {
+    (at $place:literal, $($rest:tt)*) => {
+        PrefSpec { control: PrefControl::At($place), ..p!($($rest)*) }
+    };
+    (always $gesture:literal, $($rest:tt)*) => {
+        PrefSpec { control: PrefControl::Always($gesture), ..p!($($rest)*) }
+    };
     ($key:literal, $cat:literal, $sec:literal, $label:literal, bool) => {
-        PrefSpec { key: $key, category: $cat, section: $sec, label: $label, kind: PrefKind::Bool }
+        p!(@row $key, $cat, $sec, $label, PrefKind::Bool)
     };
     ($key:literal, $cat:literal, $sec:literal, $label:literal, num($min:expr, $max:expr, $unit:literal)) => {
-        PrefSpec { key: $key, category: $cat, section: $sec, label: $label, kind: PrefKind::Num { min: $min, max: $max, unit: $unit } }
+        p!(@row $key, $cat, $sec, $label, PrefKind::Num { min: $min, max: $max, unit: $unit })
     };
     ($key:literal, $cat:literal, $sec:literal, $label:literal, len($min:expr, $max:expr, $m:ident)) => {
-        PrefSpec { key: $key, category: $cat, section: $sec, label: $label, kind: PrefKind::Length { min: $min, max: $max, measure: Measure::$m } }
+        p!(@row $key, $cat, $sec, $label, PrefKind::Length { min: $min, max: $max, measure: Measure::$m })
     };
     ($key:literal, $cat:literal, $sec:literal, $label:literal, int($min:expr, $max:expr)) => {
-        PrefSpec { key: $key, category: $cat, section: $sec, label: $label, kind: PrefKind::Int { min: $min, max: $max } }
+        p!(@row $key, $cat, $sec, $label, PrefKind::Int { min: $min, max: $max })
     };
     ($key:literal, $cat:literal, $sec:literal, $label:literal, choice($c:expr)) => {
-        PrefSpec { key: $key, category: $cat, section: $sec, label: $label, kind: PrefKind::Choice($c) }
+        p!(@row $key, $cat, $sec, $label, PrefKind::Choice($c))
     };
     ($key:literal, $cat:literal, $sec:literal, $label:literal, color) => {
-        PrefSpec { key: $key, category: $cat, section: $sec, label: $label, kind: PrefKind::Color }
+        p!(@row $key, $cat, $sec, $label, PrefKind::Color)
     };
     ($key:literal, $cat:literal, $sec:literal, $label:literal, text) => {
-        PrefSpec { key: $key, category: $cat, section: $sec, label: $label, kind: PrefKind::Text }
+        p!(@row $key, $cat, $sec, $label, PrefKind::Text)
+    };
+    (@row $key:expr, $cat:expr, $sec:expr, $label:expr, $kind:expr) => {
+        PrefSpec { key: $key, category: $cat, section: $sec, label: $label, kind: $kind, control: PrefControl::Row }
     };
 }
+
+/// A preference of each kind that has no row in the Preferences window, for the tests of [`PrefControl`].
+#[cfg(test)]
+pub(crate) const ROWLESS_SAMPLES: [PrefSpec; 2] = [
+    p!(at "Layers panel menu", "showToolTips", "General", "Options", "Show Tool Tips", bool),
+    p!(always "Shift+Click with the Pen tool", "cornerRadius", "General", "", "Corner Radius", len(0.0, 1296.0, General)),
+];
 
 pub const PREF_SPECS: &[PrefSpec] = &[
     // General
@@ -157,6 +201,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("easeArcEnds", "General", "Options", "Ease Arc Ends Toward the Chord", bool),
     p!("keepEllipseAnchorsLive", "General", "Options", "Keep Ellipses with Other Anchor Counts Live", bool),
     p!("paintbrushClickDrawsDot", "General", "Options", "Paintbrush Click Draws a Dot", bool),
+    p!("cornerToolUsesLastRadius", "General", "Options", "Corner Tool Uses Last Corner Radius", bool),
     p!("repeatOptionsOnMake", "General", "Repeat", "Open Repeat Options After Making a Repeat", bool),
     p!("repeaterLastSettings", "General", "Repeat", "Start New Repeaters From the Last Settings", bool),
     p!("repeatPreviewRadialMirror", "General", "Repeat", "Preview in Radial and Mirror Repeat Options", bool),
@@ -213,7 +258,14 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("selectBlendsAndEnvelopesByArt", "Selection & Anchor Display", "Selection", "Select Blends and Envelopes by Artwork", bool),
     p!("selectInsideUnfilledShapes", "Selection & Anchor Display", "Selection", "Select Inside Unfilled Shapes", bool),
     p!("selectNewlyDrawnObjects", "Selection & Anchor Display", "Selection", "Select Newly Drawn Objects", bool),
-    p!("scissorsCutWidthProfile", "Selection & Anchor Display", "Selection", "Cut Width Profiles with Scissors (Shift+Alt)", bool),
+    p!(
+        always "Shift+Alt+Click with the Scissors tool",
+        "scissorsCutWidthProfile",
+        "Selection & Anchor Display",
+        "Selection",
+        "Cut Width Profiles with Scissors (Shift+Alt)",
+        bool
+    ),
     p!("selectWidthEditedPaths", "Selection & Anchor Display", "Selection", "Select Paths Edited with Width Tool", bool),
     p!("widthToolStartArrow", "Selection & Anchor Display", "Selection", "Show a Start Arrow with the Width Tool", bool),
     p!("highlightSimilarObjects", "Selection & Anchor Display", "Selection", "Highlight Similar Objects", bool),
@@ -230,6 +282,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("moveLockedWithArtboard", "Selection & Anchor Display", "Selection", "Move Locked and Hidden Artwork with Artboard", bool),
     p!("reshapeKeepsHandleAngles", "Selection & Anchor Display", "Selection", "Keep Handle Angles When Reshaping Segments", bool),
     p!("cmdDragScalesHandles", "Selection & Anchor Display", "Selection", "Cmd/Ctrl-Drag Scales Both Handles in Proportion", bool),
+    p!("altDragKeepsCopy", "Selection & Anchor Display", "Selection", "Alt-Drag Keeps the Copy When Alt Is Released First", bool),
     p!("anchorSize", "Selection & Anchor Display", "Anchor Points, Handle, and Bounding Box Display", "Anchor Size", int(1, 7)),
     p!(
         "handleStyle",
@@ -335,8 +388,22 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("typePathAngleTicks", "Smart Guides", "Display Options", "Angle Ticks for Type on a Path", bool),
     p!("anchorPathLabels", "Smart Guides", "Display Options", "Anchor/Path Labels", bool),
     p!("measurementLabels", "Smart Guides", "Display Options", "Measurement Labels", bool),
-    p!("measureCurveNormals", "Smart Guides", "Measure & Inspect", "Show Curve Normals", bool),
-    p!("measureCurveNormalDivisions", "Smart Guides", "Measure & Inspect", "Curve Normal Divisions", int(2, 1000)),
+    p!(
+        always "holding Shift or Alt over a curve with the Measure & Inspect tool",
+        "measureCurveNormals",
+        "Smart Guides",
+        "Measure & Inspect",
+        "Show Curve Normals",
+        bool
+    ),
+    p!(
+        at "Measure & Inspect Tool Options: Curve Normal Divisions",
+        "measureCurveNormalDivisions",
+        "Smart Guides",
+        "Measure & Inspect",
+        "Curve Normal Divisions",
+        int(DIVISIONS_RANGE.0 as i64, DIVISIONS_RANGE.1 as i64)
+    ),
     p!("spacingGuides", "Smart Guides", "Display Options", "Spacing Guides", bool),
     p!("drawingSpacingGuides", "Smart Guides", "Display Options", "Drawing Spacing Guides", bool),
     p!("distanceGuides", "Smart Guides", "Display Options", "Invoke Distance Guides", bool),
@@ -345,7 +412,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("snapToLastLocation", "Smart Guides", "Display Options", "Snap to Last Location", bool),
     p!("snapMovedNearest", "Smart Guides", "Display Options", "Snap Moved Objects by Nearest Point", bool),
     p!("allowSnapping", "Smart Guides", "", "Allow Snapping", bool),
-    p!("snapToSizeReference", "Smart Guides", "", "Snap to Size Reference", bool),
+    p!(at "Snapping menu: Mark Size Reference and Clear Size Reference", "snapToSizeReference", "Smart Guides", "", "Snap to Size Reference", bool),
     p!("snapToSlices", "Smart Guides", "", "Snap to Slices", bool),
     p!("forceSnapToGrid", "Smart Guides", "", "Force Snap to Grid", bool),
     p!("preferSnapTargetsOverGrid", "Smart Guides", "", "Prioritize Snap Targets Over Grid", bool),
@@ -497,7 +564,14 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("backgroundExport", "File Handling", "", "Enable Background Export", bool),
     p!("exportAsRasterOptions", "File Handling", "", "Show Raster Options in Export As", bool),
     p!("exportForScreensExtended", "File Handling", "", "Export for Screens: Show Extended Options", bool),
-    p!("exportSelectionPerObject", "File Handling", "", "Export Selection: One Asset Per Object", bool),
+    p!(
+        at "File › Export Selection as Multiple Assets…",
+        "exportSelectionPerObject",
+        "File Handling",
+        "",
+        "Export Selection: One Asset Per Object",
+        bool
+    ),
     p!("autosaveRecovery", "File Handling", "Data Recovery", "Automatically Save Recovery Data", bool),
     p!("autosaveInterval", "File Handling", "Data Recovery", "Save Every", int(1, 60)),
     p!("recoveryFolder", "File Handling", "Data Recovery", "Recovery Folder", text),
@@ -602,6 +676,8 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         "Convert to Artboards Offset",
         len(CONVERT_TO_ARTBOARDS_OFFSET_RANGE.0, CONVERT_TO_ARTBOARDS_OFFSET_RANGE.1, General)
     ),
+    // The Artboards panel: a plain click on a row also chooses the Artboard tool.
+    p!("artboardsPanelSelectsTool", "General", "Artboards Panel", "Artboards Panel Click Selects the Artboard Tool", bool),
 ];
 
 pub fn spec(key: &str) -> Option<&'static PrefSpec> {
@@ -1028,12 +1104,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Preference",
             [],
             None,
-            "{key, value} or {values: {key: value, …}, documentUnits?: bool=true} set preferences (validated; see prefs.list; lengths in pt or strings with a unit; unitsGeneral also sets the active document's units, one undo step, unless documentUnits is false; the eyedropper group takes a partial object, as eyedropper.setOptions, and a group given anything but an object is an error; a new recoveryFolder must be a folder that can be listed and written in, and a new pluginsFolder a folder that can be listed: otherwise an error, and nothing changes; an empty value is not checked) → {key: stored value, …, warnings?: [string]}; warnings is present when regularWidthTabTitles is set on a build without the condensed tab-title font, where the preference is stored but cannot change tab titles, when pluginZipArchives is set on the web build, where the preference is stored but .zip archives are not read, or when invertTextSelection is turned on without a window that can invert the colors under selected text",
+            "{key, value} or {values: {key: value, …}, documentUnits?: bool=true} set preferences (validated; see prefs.list; lengths in pt or strings with a unit; unitsGeneral also sets the active document's units, one undo step, unless documentUnits is false; the eyedropper group takes a partial object, as eyedropper.setOptions, and a group given anything but an object is an error; a new recoveryFolder must be a folder that can be listed and written in, and a new pluginsFolder a folder that can be listed: otherwise an error, and nothing changes; an empty value is not checked) → {key: stored value, …, warnings?: [string]}; warnings is present when regularWidthTabTitles is set on a build without the condensed tab-title font, where the preference is stored but cannot change tab titles, when pluginZipArchives is set on the web build, where the preference is stored but .zip archives are not read, or when invertTextSelection is turned on without a window that can invert the colors under selected text; it also names each preference set that is stored but no longer read, because a gesture replaces it",
             always,
             set
         ),
         cmd!(query "prefs.reset", "Reset Preferences", [], None, "{category?: string} reset one category (or everything, with category left out) to defaults; an unknown category or one that is not a string is an error", always, reset),
-        cmd!(query "prefs.list", "List Preferences", [], None, "{} → [{key, category, section, label, kind, value, …}] every preference; under automation read roots a folder preference's value outside them is null; on a build without the condensed tab-title font, the regularWidthTabTitles row also has warnings: [string]; on the web build the pluginZipArchives row has warnings because the web build does not read .zip archives; the invertTextSelection row has warnings while it is on without a window that can invert colors", always, list),
+        cmd!(query "prefs.list", "List Preferences", [], None, "{} → [{key, category, section, label, kind, value, control?, …}] every preference; control names, in English, the control or gesture that replaced the preference's row in the Preferences window; under automation read roots a folder preference's value outside them is null; on a build without the condensed tab-title font, the regularWidthTabTitles row also has warnings: [string]; on the web build the pluginZipArchives row has warnings because the web build does not read .zip archives; the invertTextSelection row has warnings while it is on without a window that can invert colors", always, list),
         cmd!(
             query "prefs.export",
             "Export Preferences",
@@ -1241,6 +1317,14 @@ fn preference_warning(s: &Session, key: &str, face_embedded: bool, web_build: bo
     }
 }
 
+/// Says that a preference replaced by a gesture that always works ([`PrefControl::Always`]) is stored but has no effect.
+pub(crate) fn unread_warning(sp: &PrefSpec) -> Option<String> {
+    match sp.control {
+        PrefControl::Always(gesture) => Some(format!("{} is stored but has no effect: {gesture} always works.", sp.key)),
+        PrefControl::Row | PrefControl::At(_) => None,
+    }
+}
+
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
     set_for_build(s, p, vectorcraft_text::craft_fonts::has_tab_title_face(), cfg!(target_arch = "wasm32"))
 }
@@ -1269,7 +1353,9 @@ pub(crate) fn set_for_build(s: &mut Session, p: &Value, face_embedded: bool, web
     let all = shown_prefs(&s.prefs);
     let mut out: serde_json::Map<String, Value> = values.keys().map(|k| (k.clone(), all[k.as_str()].clone())).collect();
     // A preference that cannot take effect in this build or window is still stored; the reply says so beside the values.
-    let warnings: Vec<&str> = values.keys().filter_map(|k| preference_warning(s, k, face_embedded, web_build)).collect();
+    let mut warnings: Vec<String> = values.keys().filter_map(|k| preference_warning(s, k, face_embedded, web_build)).map(str::to_string).collect();
+    // `prefs.import` gives no such warning: every exported file holds every preference.
+    warnings.extend(values.keys().filter_map(|k| spec(k)).filter_map(unread_warning));
     if !warnings.is_empty() {
         out.insert("warnings".into(), json!(warnings));
     }
@@ -1295,6 +1381,42 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     list_for_build(s, p, vectorcraft_text::craft_fonts::has_tab_title_face(), cfg!(target_arch = "wasm32"))
 }
 
+/// What `prefs.list` says of the preference `sp`, whose value is `value`, without warnings.
+pub(crate) fn list_row(sp: &PrefSpec, value: &Value) -> Value {
+    let mut o = json!({"key": sp.key, "category": sp.category, "section": sp.section, "label": sp.label, "value": value});
+    match sp.kind {
+        PrefKind::Bool => o["kind"] = json!("bool"),
+        PrefKind::Num { min, max, unit } => {
+            o["kind"] = json!("number");
+            o["min"] = json!(min);
+            o["max"] = json!(max);
+            o["unit"] = json!(unit);
+        }
+        PrefKind::Length { min, max, measure } => {
+            o["kind"] = json!("number");
+            o["min"] = json!(min);
+            o["max"] = json!(max);
+            o["unit"] = json!("pt");
+            o["measure"] = json!(measure.name());
+        }
+        PrefKind::Int { min, max } => {
+            o["kind"] = json!("integer");
+            o["min"] = json!(min);
+            o["max"] = json!(max);
+        }
+        PrefKind::Choice(c) => {
+            o["kind"] = json!("choice");
+            o["options"] = json!(c.iter().map(|x| x.0).collect::<Vec<_>>());
+        }
+        PrefKind::Color => o["kind"] = json!("color"),
+        PrefKind::Text => o["kind"] = json!("text"),
+    }
+    if let Some(place) = sp.control.place() {
+        o["control"] = json!(place);
+    }
+    o
+}
+
 /// Lists preferences with warnings for the given build.
 pub(crate) fn list_for_build(s: &mut Session, _: &Value, face_embedded: bool, web_build: bool) -> Result<Value> {
     s.refresh_stroke_trimming();
@@ -1303,34 +1425,7 @@ pub(crate) fn list_for_build(s: &mut Session, _: &Value, face_embedded: bool, we
         PREF_SPECS
             .iter()
             .map(|sp| {
-                let mut o = json!({"key": sp.key, "category": sp.category, "section": sp.section, "label": sp.label, "value": all[sp.key]});
-                match sp.kind {
-                    PrefKind::Bool => o["kind"] = json!("bool"),
-                    PrefKind::Num { min, max, unit } => {
-                        o["kind"] = json!("number");
-                        o["min"] = json!(min);
-                        o["max"] = json!(max);
-                        o["unit"] = json!(unit);
-                    }
-                    PrefKind::Length { min, max, measure } => {
-                        o["kind"] = json!("number");
-                        o["min"] = json!(min);
-                        o["max"] = json!(max);
-                        o["unit"] = json!("pt");
-                        o["measure"] = json!(measure.name());
-                    }
-                    PrefKind::Int { min, max } => {
-                        o["kind"] = json!("integer");
-                        o["min"] = json!(min);
-                        o["max"] = json!(max);
-                    }
-                    PrefKind::Choice(c) => {
-                        o["kind"] = json!("choice");
-                        o["options"] = json!(c.iter().map(|x| x.0).collect::<Vec<_>>());
-                    }
-                    PrefKind::Color => o["kind"] = json!("color"),
-                    PrefKind::Text => o["kind"] = json!("text"),
-                }
+                let mut o = list_row(sp, &all[sp.key]);
                 if let Some(warning) = preference_warning(s, sp.key, face_embedded, web_build) {
                     o["warnings"] = json!([warning]);
                 }

@@ -845,6 +845,7 @@ fn use_styles(
         for style in &mut styles {
             if let Some(k) = scale {
                 super::build::scale_style(style, k);
+                style.appearance.keep_strokes_in_range();
             }
             if let Some(transform) = transform.filter(|&xf| xf != Affine::IDENTITY) {
                 super::build::transform_style_patterns(style, transform);

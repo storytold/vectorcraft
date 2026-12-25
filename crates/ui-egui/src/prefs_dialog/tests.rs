@@ -653,7 +653,8 @@ fn accent_color_shows_each_accents_swatch() {
     assert_ne!(controls::accent_colors(true), controls::accent_colors(false));
 }
 
-/// Labels are in title case, and a label that names a modifier key names Command on a Mac and Ctrl elsewhere.
+/// Labels are in title case, and a label that names a modifier key names Command or Option on a Mac and Ctrl or Alt
+/// elsewhere.
 /// Hyphenation › Exceptions says how to list the words.
 #[test]
 fn labels_are_title_case_and_name_the_platforms_modifier_key() {
@@ -673,6 +674,9 @@ fn labels_are_title_case_and_name_the_platforms_modifier_key() {
             assert_eq!((label.contains("Command"), label.contains("Ctrl"), label.contains("Cmd")), (mac, !mac, false), "{label}");
             labels.push(label);
         }
+        let label = controls::modifier_label("altDragKeepsCopy", mac).expect("a label");
+        assert_eq!((label.contains("Option"), label.contains("Alt")), (mac, !mac), "{label}");
+        labels.push(label);
     }
     let bad: Vec<&str> = labels
         .iter()
@@ -690,7 +694,7 @@ fn labels_are_title_case_and_name_the_platforms_modifier_key() {
     let mut a = app();
     open(&mut a, None);
     let mac = crate::keymap::platform().is_mac();
-    for key in keys {
+    for key in keys.into_iter().chain(["altDragKeepsCopy"]) {
         assert_eq!(built_row(&mut a, key, |r| r.label.to_string()), controls::modifier_label(key, mac).unwrap_or_default(), "{key}");
     }
     let help = built_row(&mut a, "hyphenationExceptions", |r| r.help.map(str::to_string)).unwrap_or_default();
@@ -1925,8 +1929,8 @@ fn ok_refuses_a_typed_folder_outside_the_automation_roots_before_looking_at_it()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Over the categories from General to Devices plus Type, every setting has exactly one non-empty
-/// sentence, and no key is listed twice.
+/// Over the categories from General to Devices plus Type, every setting with a row has exactly one non-empty
+/// sentence, one without a row has none, and no key is listed twice.
 #[test]
 fn every_setting_from_general_to_devices_has_one_description() {
     let mut bad = vec![];
@@ -1947,9 +1951,10 @@ fn every_setting_from_general_to_devices_has_one_description() {
         "Devices",
     ];
     for s in PREF_SPECS.iter().filter(|s| categories.contains(&s.category)) {
-        match descriptions::DESCRIPTIONS.iter().filter(|(k, _)| *k == s.key).count() {
-            1 => {}
-            n => bad.push(format!("`{}` ({}) has {n} sentences", s.key, s.label)),
+        match (descriptions::DESCRIPTIONS.iter().filter(|(k, _)| *k == s.key).count(), s.control.place()) {
+            (1, None) | (0, Some(_)) => {}
+            (n, Some(place)) => bad.push(format!("`{}` has {n} sentences for a row it does not have; its control is: {place}", s.key)),
+            (n, None) => bad.push(format!("`{}` ({}) has {n} sentences", s.key, s.label)),
         }
         if descriptions::description(s.key).is_some_and(|d| d.trim().is_empty()) {
             bad.push(format!("`{}` has an empty sentence", s.key));
@@ -2657,7 +2662,8 @@ fn reset_section(a: &mut VectorcraftApp, page: &str) {
 /// A built group: its title and its rows' keys.
 type Group = (Option<String>, Vec<String>);
 
-/// Every preference, UI-only row and window row has exactly one place; the pages are the categories, in order; a
+/// Every preference with a row, UI-only row and window row has exactly one place, and a preference that another control
+/// or a gesture changes ([`PrefSpec::control`]) has none; the pages are the categories, in order; a
 /// page's sections are built in order with their titles, and only a page's first section may be untitled.
 #[test]
 fn every_setting_has_one_place_under_a_titled_section() {
@@ -2669,9 +2675,12 @@ fn every_setting_has_one_place_under_a_titled_section() {
         *count.entry(key).or_default() += 1;
     }
     let mut bad: Vec<String> = count.iter().filter(|(_, n)| **n > 1).map(|(k, n)| format!("`{k}` is placed {n} times")).collect();
+    let placed_elsewhere = PREF_SPECS.iter().filter_map(|s| Some((s.key, s.control.place()?))).filter(|(k, _)| count.contains_key(k));
+    bad.extend(placed_elsewhere.map(|(k, place)| format!("`{k}` has a row, but its control is: {place}")));
     bad.extend(
         PREF_SPECS
             .iter()
+            .filter(|s| s.control.place().is_none())
             .map(|s| s.key)
             .chain(UI_FIELDS.iter().map(|f| f.0))
             .filter(|k| !count.contains_key(k))
@@ -2838,6 +2847,7 @@ fn search_finds_settings_by_section_title_and_other_words() {
         ("undo", "Performance", "historyStates"),
         ("Panels and Tools", "User Interface", "__taskBar"),
         ("Artboards", "General", "moveLockedWithArtboard"),
+        ("Artboards", "General", "artboardsPanelSelectsTool"),
     ] {
         let hits = found(&mut a, query);
         assert!(hits.contains(&(page.into(), key.into())), "{query}: {hits:?}");

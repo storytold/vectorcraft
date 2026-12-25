@@ -464,16 +464,19 @@ impl LayerMode {
     /// Draw and measure in this mode on this thread until the guard returned is dropped.
     pub(crate) fn enter(self) -> InMode {
         let crossed = vectorcraft_doc::placed_document::Crossed::set(self.outline && !self.images);
-        InMode { was: MODE.with(|m| m.replace(Some(self))), _crossed: crossed }
+        let brushes = vectorcraft_doc::placed_document::BrushOwners::name();
+        InMode { was: MODE.with(|m| m.replace(Some(self))), _crossed: crossed, _brushes: brushes }
     }
 }
 
-/// While alive: art on this thread is drawn and measured in a [`LayerMode`]; once dropped, in the
-/// mode before it.
+/// While alive: art on this thread is drawn and measured in a [`LayerMode`], and the art made of a
+/// placed document with the brushes of its file ([`vectorcraft_doc::placed_document::BrushOwners`]);
+/// once dropped, in the mode before it.
 #[must_use]
 pub(crate) struct InMode {
     was: Option<LayerMode>,
     _crossed: vectorcraft_doc::placed_document::Crossed,
+    _brushes: vectorcraft_doc::placed_document::BrushOwners,
 }
 
 impl Drop for InMode {
@@ -849,7 +852,7 @@ pub(crate) fn shown_resources(symbols: &SymbolBoxes, a: &Node) -> Option<Arc<Doc
 /// the art of the patterns that objects paint with counts too. Patterns that the tiles paint with
 /// stay fills, so their art does not, unless another such envelope around that one makes their tiles
 /// part of its art.
-fn shows_placed_document(symbols: &SymbolBoxes, n: &Node) -> bool {
+pub(crate) fn shows_placed_document(symbols: &SymbolBoxes, n: &Node) -> bool {
     /// Whether `around` is the first or the largest number given for `name`.
     fn rises<'a>(most: &mut HashMap<&'a str, usize>, name: &'a str, around: usize) -> bool {
         let rises = most.get(name).is_none_or(|m| *m < around);
@@ -902,6 +905,7 @@ fn shows_placed_document(symbols: &SymbolBoxes, n: &Node) -> bool {
 
 /// Prepare only the appended symbols and patterns, with the mounted document's inks and images.
 /// The layers and preexisting resources already have the paints and blends for this frame.
+#[inline(never)]
 fn proof_mounted_resources(
     mounted: &mut Arc<Document>,
     base: &Document,
@@ -936,10 +940,20 @@ impl Renderer {
     /// ([`shown_resources`]). Those files' images, patterns and symbols have names of their own in
     /// that art, which `f`'s documents do not hold.
     pub(crate) fn with_placed_resources(&mut self, f: &Frame, a: &Node, draw: impl FnOnce(&mut Self, &Frame)) {
+        match shown_resources(f.symbols, a) {
+            Some(doc) => self.with_resources_of(doc, f, draw),
+            None => draw(self, f),
+        }
+    }
+
+    /// [`Self::with_placed_resources`] with `doc`, the resources of the placed files that the object
+    /// shows. Its frame and documents take stack only while such an object is drawn: the functions
+    /// that call it are on the stack once for each file placed in another.
+    #[inline(never)]
+    fn with_resources_of(&mut self, mut doc: Arc<Document>, f: &Frame, draw: impl FnOnce(&mut Self, &Frame)) {
         fn boxes(doc: &Option<Arc<Document>>) -> Option<SymbolBoxes<'_>> {
             doc.as_deref().map(|d| d.symbol_boxes().quick())
         }
-        let Some(mut doc) = shown_resources(f.symbols, a) else { return draw(self, f) };
         let mut sources = [f.unseparated, f.bitmap_source, f.mask_source].map(|s| s.and_then(SymbolBoxes::placed_resources));
         if crate::proof::overprints(f.opts) {
             proof_mounted_resources(&mut doc, f.symbols.document(), f.opts, &mut self.mounted_proof_art, false);
