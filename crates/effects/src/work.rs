@@ -6,7 +6,7 @@
 use std::cell::Cell;
 
 use craft_geom::{PathData, Rect};
-use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
+use vectorcraft_doc::{AppearanceItem, Node, NodeKind, TextKind};
 
 use crate::clip::clip_takes_geometry;
 use crate::geometry::{Carry, chain};
@@ -144,11 +144,19 @@ impl EffectWork {
         self.reshaped(n, outlines, |row| if leaf { rows } else { makes_piece(row) })
     }
 
-    /// `None` when less is left than live object `n` makes at least: the outlines it holds, once for
-    /// each step or instance.
+    /// `None` when less is left than live object `n` makes at least: the outlines it holds, those of
+    /// type included, once for each step or instance.
     fn room_for_outlines(&self, n: &Node) -> Option<()> {
-        let sizes: Vec<Budget> = n.children().into_iter().flatten().map(|c| art_cost(c)).collect();
-        self.0.fits(sizes.iter().copied().fold(copied(n, &sizes), Budget::plus)).then_some(())
+        let members = || n.children().into_iter().flatten();
+        let (sizes, type_sizes): (Vec<Budget>, Vec<Budget>) = members().map(|c| (art_cost(c), type_cost(c))).unzip();
+        // A step between two texts has the characters of one of them. Those of area type and type on a
+        // path aren't counted: fewer can fit in the step's own frame or on its path.
+        let blend = matches!(n.kind, NodeKind::Blend { .. });
+        let in_steps: Vec<Budget> =
+            members().zip(&type_sizes).map(|(c, size)| if blend && flows(c) { Budget { anchors: 0, lines: 0 } } else { *size }).collect();
+        let type_steps = copied_by(n, &in_steps, |a, b| if a.anchors < b.anchors { a } else { b });
+        let least = sizes.iter().chain(&type_sizes).copied().fold(copied(n, &sizes).plus(type_steps), Budget::plus);
+        self.0.fits(least).then_some(())
     }
 
     /// The art that envelope `n` bends, spending what the effects worked out to bend with it take:
@@ -230,6 +238,31 @@ impl EffectWork {
 /// in it costs its item of `costs`: a step costs as much as the costlier of the two keys it is
 /// between. Nothing for any other object.
 fn copied(n: &Node, costs: &[Budget]) -> Budget {
+    copied_by(n, costs, Budget::at_least)
+}
+
+/// The anchors of the glyphs' outlines of the type that `n` is or that its groups and layers hold.
+/// Lines are left out: a step at another size can take fewer.
+fn type_cost(n: &Node) -> Budget {
+    let none = Budget { anchors: 0, lines: 0 };
+    match &n.kind {
+        NodeKind::Text(t) => Budget { anchors: PathData::from_bezpath(&glyph_outlines(t).1).anchor_count(), lines: 0 },
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().map(|c| type_cost(c)).fold(none, Budget::plus),
+        _ => none,
+    }
+}
+
+/// Is `n` area type or type on a path, or a group or layer that holds any?
+fn flows(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Text(t) => !matches!(t.kind, TextKind::Point),
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| flows(c)),
+        _ => false,
+    }
+}
+
+/// [`copied`], a step costing what `step` gives for the costs of the two keys it is between.
+fn copied_by(n: &Node, costs: &[Budget], step: fn(Budget, Budget) -> Budget) -> Budget {
     let none = Budget { anchors: 0, lines: 0 };
     if costs.iter().all(|c| *c == none) {
         return none;
@@ -237,7 +270,7 @@ fn copied(n: &Node, costs: &[Budget]) -> Budget {
     match &n.kind {
         NodeKind::Blend { children, spec } => {
             let steps = vectorcraft_doc::blend::blend_steps(children, spec);
-            let pairs = costs.windows(2).map(|pair| pair.iter().fold(none, |most, c| most.at_least(*c)));
+            let pairs = costs.iter().zip(costs.iter().skip(1)).map(|(a, b)| step(*a, *b));
             pairs.zip(steps).fold(none, |sum, (cost, steps)| sum.plus(cost.times(steps)))
         }
         NodeKind::Repeat(r) => costs.iter().copied().fold(none, Budget::plus).times(r.instances(None).saturating_sub(1)),
@@ -477,6 +510,29 @@ mod tests {
         };
         assert_eq!(worked_out(5 * (4 + 16) - 1), (None, false), "an anchor less than the five squares take");
         assert_eq!(worked_out(5 * (4 + 16)), (Some(5 * (4 + 16)), true), "the steps are left out, and their effects count");
+    }
+
+    /// The steps of a blend of point type, alone or in a group, are not made when the outlines of their
+    /// glyphs don't fit.
+    #[test]
+    fn a_blend_of_type_that_does_not_fit_makes_no_steps() {
+        let text = type_with(vec![]);
+        let glyphs = type_cost(&text).anchors;
+        assert!(glyphs > 8, "{glyphs}");
+        for (what, key) in [("type", text.clone()), ("a group", Node::group(NodeId(2), vec![Arc::new(text)]))] {
+            let mut blend = three_steps(key);
+            blend.appearance.effects.push(copies(1));
+            // Making the steps reserves them.
+            let reserved = |anchors: usize| {
+                let mut left = 1_000;
+                let made = vectorcraft_doc::live::with_placement_work(&mut left, || (EffectWork::new(anchors, 1_000_000).work_out(&blend), 0));
+                (made.unwrap().0.map(EffectWork::anchors), 1_000 - left)
+            };
+            assert_eq!(reserved(5 * glyphs - 1), (None, 0), "{what}: an anchor less than the five outlines take");
+            let (spent, steps) = reserved(1_000_000);
+            assert_eq!(spent, Some(5 * (glyphs + 2 * glyphs)), "{what}");
+            assert!(steps > 0, "{what}: the steps are made");
+        }
     }
 
     /// A clipping path counts the effects of a fill that doesn't paint, and of the paths in a compound

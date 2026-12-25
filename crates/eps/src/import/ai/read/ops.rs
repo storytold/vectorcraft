@@ -2422,7 +2422,11 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     if zig_zag || (!slot && puckers) {
         let read = if puckers { puckers_whole(object, &appearance) } else { !matches!(object.kind, NodeKind::Group { .. }) };
         let compared = |n: &Node| puckers || if as_look { paints.drawn_in(look, n) } else { !paints.copied(n) };
-        if !read || !fits_work(object, &appearance, work) || !draws_look_outline(object, &appearance, look, &compared, puckers || as_look) {
+        // An object that is too large to compare takes nothing from the limit for the file.
+        if !read || !outlines_countable(object) || !fits_work(object, &appearance, work) {
+            return None;
+        }
+        if !draws_look_outline(object, &appearance, look, &compared, puckers || as_look) {
             return None;
         }
     }
@@ -2546,6 +2550,22 @@ const MAX_OUTLINE_PAIRS: usize = 4_000_000;
 /// Most flattened segments [`draws_look_outline`] makes for one object, over its own outlines (a
 /// group's members' included) and all its look's.
 const MAX_OUTLINE_LINES: usize = 100_000;
+
+/// Can the outlines of `object` keep within [`MAX_OUTLINE_LINES`]? Each path segment flattens to one
+/// line or more, so an object with more of them is given up before its effects run, and so is one with
+/// groups nested too deeply.
+fn outlines_countable(object: &Node) -> bool {
+    /// Take `n`, the objects in it and their paths' segments from `left`: `false` once that runs
+    /// out, or for groups nested too deeply.
+    fn counted(n: &Node, left: &mut usize, depth: usize) -> bool {
+        let size = n.path_data().map_or(0, |p| p.subpaths.iter().map(|s| s.segment_count()).sum()).saturating_add(1);
+        let Some(rest) = left.checked_sub(size) else { return false };
+        *left = rest;
+        depth < MAX_DEPTH && n.children().into_iter().flatten().all(|c| counted(c, left, depth + 1))
+    }
+    let mut size_left = MAX_OUTLINE_LINES;
+    counted(object, &mut size_left, 0)
+}
 
 /// The outline of path `n`, or of compound path `n` from its members that are `compared`; `None` for
 /// any other object.
@@ -2697,18 +2717,7 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, compa
         let first = lines.first()?.p0;
         Some(lines.iter().fold(kurbo::Rect::from_points(first, first), |r, l| r.union_pt(l.p0).union_pt(l.p1)))
     }
-    /// Take `n`, the objects in it and their paths' segments from `left`: `false` once that runs
-    /// out, or for groups nested too deeply.
-    fn counted(n: &Node, left: &mut usize, depth: usize) -> bool {
-        let size = n.path_data().map_or(0, |p| p.subpaths.iter().map(|s| s.segment_count()).sum()).saturating_add(1);
-        let Some(rest) = left.checked_sub(size) else { return false };
-        *left = rest;
-        depth < MAX_DEPTH && n.children().into_iter().flatten().all(|c| counted(c, left, depth + 1))
-    }
-    // Each path segment flattens to one line or more, so an object with more of them than lines
-    // allowed is given up before its effects run.
-    let mut size_left = MAX_OUTLINE_LINES;
-    if !counted(object, &mut size_left, 0) {
+    if !outlines_countable(object) {
         return false;
     }
     let mut theirs = vec![];
@@ -3360,6 +3369,39 @@ mod tests {
         assert!((MAX_OUTLINE_LINES / 2..=MAX_OUTLINE_LINES + 1).contains(&kept), "{many} circles: {kept} segments");
         let over = u64::try_from(MAX_OUTLINE_LINES / 5 + 1).unwrap();
         assert_eq!(check(over, 1000.0), (false, 0), "{over} circles, each an object of four segments");
+    }
+
+    /// A group with more segments than the outline check compares takes nothing from what the file's
+    /// comparisons may make, so the objects after it keep that. A small one takes what its effect makes.
+    #[test]
+    fn a_group_too_large_to_compare_takes_nothing_from_the_limit_for_the_file() {
+        let (gradients, patterns, names, v7_patterns) = (HashMap::new(), HashMap::new(), ShownNames::default(), HashSet::new());
+        let paints = StylePaints {
+            gradients: &gradients,
+            patterns: &patterns,
+            names: &names,
+            v7_patterns: &v7_patterns,
+            brushes: &[],
+            kept: &[],
+            sections: &HashMap::new(),
+            art: &HashMap::new(),
+            arrowheads: &HashMap::new(),
+            copies: None,
+            space: Affine::IDENTITY,
+            turn: 0.0,
+        };
+        let st = crate::import::ai::style::ArtStyle { plain: true, ..moving_style(&[("distort.puckerBloat", serde_json::json!({"amount": 20.0}))]) };
+        let black = || Paint::solid(vectorcraft_doc::color::Color::BLACK);
+        let look = Node::group(NodeId(1), vec![square(2, black())]);
+        // The anchors that reading a group of `count` squares, each of four segments, takes.
+        let taken = |count: usize| {
+            let object = Node::group(NodeId(3), vec![square(4, black()); count]);
+            let mut work = EffectWork::new(10_000_000, 40_000_000);
+            super::styled(&object, &look, &st, &paints, &mut work);
+            10_000_000 - work.anchors()
+        };
+        assert!(taken(2) > 0, "the effects of two squares are worked out");
+        assert_eq!(taken(MAX_OUTLINE_LINES / 5 + 1), 0);
     }
 
     /// The outline check reshapes the object as it is drawn, its effects working from its bounds

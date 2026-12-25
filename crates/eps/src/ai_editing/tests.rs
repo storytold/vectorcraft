@@ -17941,6 +17941,31 @@ fn warped_paths_never_written_live_leave_the_checks_to_type() {
     }
 }
 
+/// Finding which paths take a check looks at what baking left of those with a gradient. It doesn't
+/// work out their effects again, which no limit would count.
+#[test]
+fn weighing_paths_with_gradients_works_out_no_effects() {
+    use vectorcraft_doc::live::with_placement_work;
+    let mut doc = Document::new(200.0, 100.0);
+    let bent_stroke = with_effect(AppearanceItem::Stroke(StrokeLayer::new(black_fill(), 2.0)), arc());
+    let path = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 40.0)), vec![graded_fill(sunset()), bent_stroke]);
+    let id = path.id;
+    let art = masked_square(&mut doc, path.clone());
+    put(&mut doc, art);
+    let art = baked(&doc).unwrap();
+    let mut w = Writer::new(&art, Affine::IDENTITY, (0.0, 0.0));
+    w.styled = writer::styled_objects(&doc);
+    assert!(w.styled.contains_key(&id), "the path may be written with an art style");
+    // Working out the effects of a path reserves its pieces.
+    let reserved = |work: &mut dyn FnMut()| {
+        let mut left = 1_000_000;
+        assert!(with_placement_work(&mut left, || (work(), 0)).is_some());
+        1_000_000 - left
+    };
+    assert!(reserved(&mut || drop(vectorcraft_effects::bake_type_appearance(None, &path))) > 0);
+    assert_eq!(reserved(&mut || w.weigh_warped_paths()), 0);
+}
+
 /// Paths with a Warp in opacity masks leave type with a Warp the checks and the comparisons with
 /// artboards that the reader doesn't make for them: one in the tile of a pattern written as one repeat
 /// takes no check, and one in a symbol, or in the mask of an object on a layer, is compared with no

@@ -638,6 +638,27 @@ fn gradient_stays(look: &Node, orig: &Node) -> bool {
     !drawn.is_empty() && drawn.iter().all(same)
 }
 
+/// The paths and compound paths among `objects` that take a check of the reader's ([`compared_path`],
+/// [`warped_path`]). `art` is the art they are in as baking left it: a path whose gradient an effect
+/// moves there is written as its drawn look ([`Writer::path_reads`]) and takes none.
+fn weighed_paths<'a>(objects: &'a StyledMap, art: &[Arc<Node>]) -> Vec<&'a Arc<Node>> {
+    let mut paths: HashMap<NodeId, &Arc<Node>> = objects.iter().filter(|(_, n)| compared_path(n) && warped_path(n)).map(|(id, n)| (*id, n)).collect();
+    let graded = |n: &Node| super::visible_items(n).iter().any(|i| matches!(i.paint(), Paint::Gradient(_)));
+    // The objects whose look isn't found yet. The pieces that baking makes of a path follow the group
+    // that holds them, and have its id.
+    let mut unseen: HashMap<NodeId, &Arc<Node>> = paths.iter().filter(|(_, n)| graded(n)).map(|(id, n)| (*id, *n)).collect();
+    if !unseen.is_empty() {
+        for a in art {
+            vectorcraft_doc::swatches::walk_with_masks(a, &mut |look| {
+                if unseen.remove(&look.id).is_some_and(|n| !gradient_stays(look, n)) {
+                    paths.remove(&look.id);
+                }
+            });
+        }
+    }
+    paths.into_values().collect()
+}
+
 pub(in crate::ai_editing) const EARLIER_WARPS: &str = "images with a Warp that keeps its earlier shape (`version` 0) are written as their drawn look, without their Warp, in the editing data for other apps";
 
 /// Does effect `e` draw otherwise once it is read back: a Warp with an earlier map than the one the
@@ -1977,18 +1998,20 @@ impl Writer<'_> {
         let kept =
             self.pattern_styled.iter().filter(|(name, objects)| !objects.is_empty() && matches!(self.tile_form(name), Some((TileForm::Tile, _))));
         let defined = self.symbol_styled.iter().filter(|(name, _)| !unshown.contains(name.as_str()));
-        let definitions = defined.chain(kept).flat_map(|(_, objects)| objects.values());
-        // Nor does a path whose gradient an effect moves: it is written as its drawn look.
-        let paths = |n: &&Arc<Node>| {
-            compared_path(n)
-                && warped_path(n)
-                && (!super::visible_items(n).iter().any(|i| matches!(i.paint(), Paint::Gradient(_)))
-                    || vectorcraft_effects::bake_type_appearance(None, n).is_none_or(|look| gradient_stays(&look, n)))
-        };
         let no_page = Some(Rect::new(f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::INFINITY));
         let place = |n: &Arc<Node>| if n.visible && outside.contains(&n.id) { reach(n) } else { no_page };
-        let mut warped: Vec<Option<Rect>> = self.styled.values().filter(|n| !drawn_alone.contains(&n.id)).filter(paths).map(place).collect();
-        warped.extend(definitions.clone().filter(paths).map(|_| no_page));
+        let mut warped: Vec<Option<Rect>> =
+            weighed_paths(&self.styled, &doc.layers).into_iter().filter(|n| !drawn_alone.contains(&n.id)).map(place).collect();
+        for (name, objects) in defined.clone() {
+            let art = doc.symbol(name).map(|s| crate::symbol_guides::definition_art(doc, s));
+            let art = art.as_ref().map(|art| std::slice::from_ref(&**art)).unwrap_or_default();
+            warped.extend(weighed_paths(objects, art).iter().map(|_| no_page));
+        }
+        for (name, objects) in kept.clone() {
+            let art = doc.pattern(name).map(|p| p.art.as_slice()).unwrap_or_default();
+            warped.extend(weighed_paths(objects, art).iter().map(|_| no_page));
+        }
+        let definitions = defined.chain(kept).flat_map(|(_, objects)| objects.values());
         others.extend(definitions.filter(|n| warped_image(n)).map(|_| None));
         let mut save = crate::import::WarpedTypeSave::new(doc.artboards.iter().map(|a| a.rect).chain(art), &others, &warped);
         save.work = self.effect_work;
@@ -3131,6 +3154,27 @@ mod tests {
         w.checks_left -= 2;
         w.give_back(next, "");
         assert_eq!(w.checks_left, full - 1, "nothing of the later art stays taken");
+    }
+
+    /// A definition taken back out gives back what the copies of a Transform in it took of the
+    /// reader's checks.
+    #[test]
+    fn a_definition_taken_back_out_gives_back_its_copy_checks() {
+        let doc = Document::new(200.0, 100.0);
+        let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        let effect = Effect { id: "distort.transform".into(), params: serde_json::json!({"copies": 2, "moveH": 10.0}), visible: true };
+        let black = Paint::solid(vectorcraft_color::Color::BLACK);
+        let appearance = Appearance { effects: vec![effect], ..Appearance::basic(black, Paint::None, 0.0) };
+        let square = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0));
+        let copied = Node::path(NodeId(1), square, appearance);
+        let full = w.copies_left;
+        let mark = w.definitions_mark();
+        let definition = w.charges();
+        assert!(w.copies_left.take(&copied, &copied.appearance));
+        w.keep_since(definition);
+        assert_ne!(w.copies_left, full, "the definition takes a check");
+        w.definitions_rollback(mark);
+        assert_eq!(w.copies_left, full, "and gives it back");
     }
 
     /// A save that checks more distinct style texts than [`Parsed`] keeps, stroke styles and texts

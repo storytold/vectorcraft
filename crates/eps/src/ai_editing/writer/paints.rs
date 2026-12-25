@@ -498,6 +498,7 @@ impl Writer<'_> {
         self.definition_compared = mark.charges.kept_compared;
         self.definition_checks = mark.charges.kept_checks;
         self.definition_drawn_warps = mark.charges.kept_drawn_warps;
+        self.definition_copies = mark.charges.kept_copies;
         self.give_back(mark.charges, &removed);
         self.bound.truncate(mark.bound);
         self.assets_back(mark.assets);
