@@ -103,6 +103,27 @@ fn material_texture_renders_and_remains_applied_after_deleting_the_preset() {
     assert_eq!(s.doc().unwrap().doc.materials.len(), 1);
 }
 
+/// An Offset Path on the object after its 3D effect refuses a rendered material. One on the group around
+/// it does not: the object takes the material and has the warning that it draws shaded faces.
+#[test]
+fn an_effect_of_a_group_does_not_stop_a_material() {
+    for grouped in [false, true] {
+        let mut s = set_up();
+        let name = import(&mut s);
+        let id = NodeId(command(&mut s, "path.create", json!({"d":"M10 10 L90 10 L90 90 L10 90 Z"}))["id"].as_u64().unwrap());
+        command(&mut s, "effect.apply", json!({"effect":"threeD.rotate","item":null,"params":{"shade":false}}));
+        if grouped {
+            command(&mut s, "object.group", json!({}));
+        }
+        command(&mut s, "effect.apply", json!({"effect":"path.offsetPath","item":null,"params":{"offset":5}}));
+        let applied = s.execute("material.apply", &json!({"name": name, "ids":[id.0]}));
+        assert_eq!(applied.is_ok(), grouped, "{applied:?}");
+        let doc = &s.doc().unwrap().doc;
+        let node = doc.node(id).unwrap();
+        assert_eq!(vectorcraft_render::effects::rendered_warning(doc, node).is_some(), grouped);
+    }
+}
+
 #[test]
 fn gltf_base_color_downsampling_is_linear_and_alpha_aware() {
     let mut s = set_up();
