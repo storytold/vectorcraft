@@ -10,7 +10,7 @@ use craft_objects::model::{
 };
 use craft_objects::{Payload, model::Paint as CoPaint};
 use serde_json::json;
-use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint, cms};
+use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint, Swatch, cms};
 use vectorcraft_doc::appearance::{AppearanceItem, LineCap, LineJoin, StrokeAlign, StrokeGradientMode, StrokeLayer};
 use vectorcraft_doc::text::TypeStyles;
 use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeKind, Scaling};
@@ -554,7 +554,7 @@ impl<'a> Writer<'a> {
             Paint::None => CoPaint::None,
             Paint::Solid { color, swatch, tint } => {
                 let linked = swatch.as_deref().and_then(|s| self.swatch(s));
-                let spot = swatch.as_deref().filter(|s| self.clip.swatches.iter().any(|w| w.spot && w.name == *s));
+                let spot = swatch.as_deref().filter(|s| carried(self.clip, s).is_some_and(|w| w.spot));
                 let mut colour = self.colour(color);
                 colour.spot = spot.map(String::from);
                 CoPaint::Solid(Solid { colour, opacity, swatch: linked, tint: linked.map(|_| f64::from(*tint)) })
@@ -638,7 +638,7 @@ impl<'a> Writer<'a> {
         if let Some(id) = self.swatches.get(name) {
             return *id;
         }
-        let Some(sw) = self.clip.swatches.iter().find(|s| s.name == name) else {
+        let Some(sw) = carried(self.clip, name) else {
             self.swatches.insert(name.to_string(), None);
             return None;
         };
@@ -844,6 +844,12 @@ pub(super) fn on_plane(doc: &Document, n: &Node) -> Option<Node> {
     let mut plain = n.clone();
     plain.appearance.effects.clear();
     vectorcraft_render::effects::reshape_with_complete_inlines(Some(doc), &plain, art.as_ref())
+}
+
+/// The swatch `name` that `clip` carries for its objects or for the Normal styles its text styles
+/// lie over.
+fn carried<'a>(clip: &'a Clipboard, name: &str) -> Option<&'a Swatch> {
+    clip.swatches.iter().chain(&clip.normal_type.swatches).find(|s| s.name == name)
 }
 
 /// `n` without its own opacity, blending, visibility and lock, which the node of a fallback keeps.

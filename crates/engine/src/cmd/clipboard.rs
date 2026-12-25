@@ -199,6 +199,8 @@ pub struct NormalType {
     pub para_style: Option<TextStyleDef>,
     /// The fill of type that no style gives any ([`Document::normal_char_default_color`]).
     pub color: Option<vectorcraft_color::Color>,
+    /// The swatches the two styles link to that [`Clipboard::swatches`] does not hold.
+    pub swatches: Vec<Swatch>,
 }
 
 impl NormalType {
@@ -208,6 +210,7 @@ impl NormalType {
             char_style: named(&d.char_styles, super::textstyles::NORMAL_CHAR),
             para_style: named(&d.para_styles, super::textstyles::NORMAL_PARA),
             color: d.normal_char_default_color,
+            swatches: vec![],
         }
     }
 }

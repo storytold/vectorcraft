@@ -296,6 +296,36 @@ fn type_that_follows_its_styles_together_marks_no_override() {
     assert!(overridden(&mut app, Kind::Para, "Plain"));
 }
 
+/// A leading that differs from the style's only in its last bits, as Dynamic Text's Block can leave
+/// it, marks no override on a paragraph style, on the Normal character style over it or on a
+/// character style. A comparison of the exact numbers marks all three.
+#[test]
+fn a_leading_off_by_rounding_marks_no_override() {
+    let (mut app, id, _ctx) = capture_app();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    app.run("paraStyle.new", json!({"name": "Lead", "attrs": {}, "charAttrs": {"leading": 30.0}})).unwrap();
+    app.run("paraStyle.apply", json!({"name": "Lead", "id": id.0, "clearOverrides": true})).unwrap();
+    let set = |app: &mut VectorcraftApp, leading: f64| {
+        app.run("text.setStyle", json!({"leading": leading})).unwrap();
+        let NodeKind::Text(t) = &app.session.doc().unwrap().doc.node(id).unwrap().kind else { panic!("not text") };
+        let mut leadings: Vec<_> = t.runs.iter().map(|r| r.style.leading).collect();
+        leadings.dedup();
+        assert_eq!(leadings, [Some(leading)], "{leading} is stored as given");
+    };
+    let rounded = 30.0_f64.next_up();
+    for (leading, expected) in [(rounded, false), (30.01, true)] {
+        set(&mut app, leading);
+        assert_eq!(overridden(&mut app, Kind::Para, "Lead"), expected, "Lead: {leading}");
+        assert_eq!(overridden(&mut app, Kind::Char, textstyles::NORMAL_CHAR), expected, "Normal: {leading}");
+    }
+    app.run("charStyle.new", json!({"name": "Open", "attrs": {"leading": 30.0}})).unwrap();
+    app.run("charStyle.apply", json!({"name": "Open", "id": id.0, "clearOverrides": true})).unwrap();
+    for (leading, expected) in [(rounded, false), (30.01, true)] {
+        set(&mut app, leading);
+        assert_eq!(overridden(&mut app, Kind::Char, "Open"), expected, "Open: {leading}");
+    }
+}
+
 /// New Paragraph Style from selected type makes a style that gives the type's character attributes,
 /// which the dialog's rows do not show.
 #[test]

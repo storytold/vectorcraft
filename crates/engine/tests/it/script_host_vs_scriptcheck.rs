@@ -571,10 +571,7 @@ const INSIDE: &[(&str, &str)] = &[
     ("ParagraphStyles.", "prototype"),
     ("ParagraphStyles.prototype.", "add constructor getByName index length parent removeAll typename"),
     ("ParagraphStyle.", "prototype"),
-    (
-        "ParagraphStyle.prototype.",
-        "applyTo characterAttributes characterAttributes= constructor name name= paragraphAttributes parent remove typename",
-    ),
+    ("ParagraphStyle.prototype.", "applyTo characterAttributes constructor name name= paragraphAttributes parent remove typename"),
     ("ParagraphStyleAttributes.", "prototype"),
     (
         "ParagraphStyleAttributes.prototype.",

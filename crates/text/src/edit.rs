@@ -5,7 +5,7 @@
 use std::ops::Range;
 
 use vectorcraft_doc::text::{INLINE_CHAR, TypeChanges, TypeStyles};
-use vectorcraft_doc::{CharStyle, RubySpan, TextObject, TextRun, TypeFragment};
+use vectorcraft_doc::{CharStyle, ParaStyle, RubySpan, TextObject, TextRun, TypeFragment};
 
 /// Is `s` exactly one object replacement character (an inline graphic run's text)?
 pub fn is_inline_text(s: &str) -> bool {
@@ -479,6 +479,37 @@ pub fn replace_plain(t: &mut TextObject, start: usize, end: usize, insert: &str,
     let edit = ParagraphEdit::of(t, start, end);
     let caret = replace_text(t, start, end, insert, None);
     edit.follow(t, caret, true, styles);
+    caret
+}
+
+/// `text.editRange` on `t`: [`replace_text`], then the attributes `paras`, one for each paragraph
+/// the inserted text is in, when given. The characters around the inserted ones follow the
+/// paragraph style they are then in ([`ParagraphEdit`]), as the inserted ones do when no `runs`
+/// give them a look of their own.
+pub fn replace_runs(
+    t: &mut TextObject,
+    start: usize,
+    end: usize,
+    insert: &str,
+    runs: Option<&[TextRun]>,
+    paras: Option<Vec<ParaStyle>>,
+    styles: &TypeStyles,
+) -> usize {
+    let edit = ParagraphEdit::of(t, start, end);
+    // Paragraph styles follow the edit: a split paragraph's new one continues its style, a merge
+    // keeps the first paragraph's. Ruby over the edited text moves with it (its ranges are
+    // plain-text bytes).
+    let caret = replace_text(t, start, end, insert, runs);
+    if let Some(paras) = paras {
+        let first = t.paragraphs_in(start, start).start;
+        let mut all = t.paragraph_styles();
+        for (own, mut given) in all.iter_mut().skip(first).zip(paras) {
+            given.keep_spacing_in_range();
+            *own = given;
+        }
+        t.set_paragraph_styles(all);
+    }
+    edit.follow(t, caret, runs.is_none_or(<[TextRun]>::is_empty), styles);
     caret
 }
 

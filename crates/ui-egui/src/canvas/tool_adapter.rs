@@ -391,7 +391,7 @@ fn press_waits(app: &VectorcraftApp) -> bool {
 
 /// Whether an edit on the canvas is under way: an open interaction, a tool that drags with the button down, or a press
 /// that waits for its release ([`ScreenPress`]). Background work that changes the document or activates another waits
-/// for its end.
+/// for its end, and so does the progress window, which would block the input that ends it.
 pub(crate) fn edit_in_progress(app: &VectorcraftApp) -> bool {
     let session = &app.session;
     session.in_interaction() || (session.tool_busy() && session.pointer_held()) || press_waits(app)
@@ -400,14 +400,6 @@ pub(crate) fn edit_in_progress(app: &VectorcraftApp) -> bool {
 /// Whether the button is down in a press of the active tool, one that waits for its release included.
 pub(crate) fn press_held(app: &VectorcraftApp) -> bool {
     app.session.pointer_held() || press_waits(app)
-}
-
-/// Whether an edit on the canvas is under way: an open interaction, or a tool that drags with the button down.
-/// Background work that changes the document or activates another waits for its end, and so does the progress window,
-/// which would block the input that ends it.
-pub(crate) fn edit_in_progress(app: &VectorcraftApp) -> bool {
-    let session = &app.session;
-    session.in_interaction() || (session.tool_busy() && session.pointer_held())
 }
 
 /// The engine's key for the letter or digit key `key`, from its physical name (`KeyA`, `Digit5`).

@@ -330,22 +330,7 @@ pub(crate) fn edit_range(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let type_styles = TypeStyles::of(d);
         let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
-        let around = edit::ParagraphEdit::of(t, a, b);
-        // Paragraph styles follow the edit: a split paragraph's new one continues its style, a
-        // merge keeps the first paragraph's. Ruby over the edited text moves with it (its ranges
-        // are plain-text bytes).
-        let caret = edit::replace_text(t, a, b, &insert, styled.as_deref());
-        if let Some(paras) = paras {
-            let first = t.paragraphs_in(a, a).start;
-            let mut styles = t.paragraph_styles();
-            for (own, mut given) in styles.iter_mut().skip(first).zip(paras) {
-                given.keep_spacing_in_range();
-                *own = given;
-            }
-            t.set_paragraph_styles(styles);
-        }
-        // No runs bring no look of their own.
-        around.follow(t, caret, styled.as_ref().is_none_or(Vec::is_empty), &type_styles);
+        let caret = edit::replace_runs(t, a, b, &insert, styled.as_deref(), paras, &type_styles);
         if let Some(ruby) = ruby {
             t.ruby = ruby;
             t.normalize_ruby();

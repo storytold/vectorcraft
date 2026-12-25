@@ -1516,6 +1516,18 @@ impl Clipboard {
                 });
             }
         }
+        // The swatches of the Normal styles stay apart from those a paste brings.
+        let mut normal_type = super::NormalType::of(src);
+        let normal: Vec<_> = [&normal_type.char_style, &normal_type.para_style]
+            .into_iter()
+            .flatten()
+            .flat_map(|s| [Source::Attrs(&s.attrs), Source::Attrs(&s.char_attrs)])
+            .collect();
+        if !normal.is_empty() {
+            let mut under = Used::default();
+            under.follow(&Defs::of(src, library), normal);
+            normal_type.swatches = src.swatches_iter().filter(|w| under.carries(w) && !used.carries(w)).cloned().collect();
+        }
         Self {
             composite_fonts: fonts.iter().filter(|f| used.families.contains(&f.name.to_lowercase())).cloned().collect(),
             images: src.images.iter().filter(|(k, _)| used.has(Res::Image, k)).map(|(k, b)| (k.clone(), b.clone())).collect(),
@@ -1532,7 +1544,7 @@ impl Clipboard {
             graphic_styles: src.graphic_styles.iter().filter(|g| g.id != 0 && used.styles.contains(&g.id)).cloned().collect(),
             char_styles: pick(Res::CharStyle, &src.char_styles),
             para_styles: pick(Res::ParaStyle, &src.para_styles),
-            normal_type: super::NormalType::of(src),
+            normal_type,
             brushes,
             graph_designs: src.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)).cloned().collect(),
             set_densities: src.set_densities_of(&nodes),

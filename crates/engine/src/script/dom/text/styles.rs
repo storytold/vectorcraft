@@ -19,6 +19,13 @@
 //! - A style's `characterAttributes` and `paragraphAttributes` read `undefined` for an attribute the
 //!   style does not set. Setting one redefines the style: text in the style takes the new value
 //!   where it had the style's old one and keeps its other changes.
+//! - A paragraph style's `characterAttributes` have the members a character style's have. They reach
+//!   the characters of the style's paragraphs under those characters' own character style. Setting
+//!   `autoLeading` to false keeps the leading auto leading gives the style's look, by its own auto
+//!   leading percentage.
+//! - A style that sets a font family and no font style has a `textFont` in the font style its type
+//!   has from the styles under it. Setting `textFont` to another font drops the font version,
+//!   PostScript name and Variable Font settings the style had for its old one.
 //! - `applyTo(text, clearingOverrides)` takes a text range, a text frame, or the characters, words
 //!   or paragraphs of one, in the style's document. A character style styles exactly that text and
 //!   changes nothing on an empty range; a paragraph style styles every paragraph the text touches.
@@ -36,7 +43,8 @@ use std::rc::Rc;
 
 use craft_geom::Point;
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::{CharStyle, Shared, TextObject, TextStyleDef};
+use vectorcraft_doc::text::TypeStyles;
+use vectorcraft_doc::{CharStyle, Document, Shared, TextObject, TextStyleDef};
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostMember, MemberInfo, host_ref};
 
 use super::{
@@ -45,7 +53,7 @@ use super::{
     text_of, this_range, typename_of, usize_of, whole_span, with_doc,
 };
 use crate::DocState;
-use crate::cmd::textstyles::{NORMAL_CHAR, NORMAL_PARA, style_attrs};
+use crate::cmd::textstyles::{NORMAL_CHAR, NORMAL_PARA, font_selectors, style_attrs, style_definition};
 use crate::script::dom::{Described, returns, typed};
 
 /// The error of a style object whose style is gone.
@@ -212,28 +220,34 @@ struct Style {
     para: bool,
     slot: usize,
     name: String,
+    /// The object is the style's `characterAttributes`.
+    chars: bool,
 }
 
-/// The style `d` names, when it is an object of one of `classes` (with the kind each names).
-fn style_of(h: &Host, d: &Data, classes: &[(&str, bool)]) -> std::result::Result<Style, HostError> {
-    let found = classes.iter().find_map(|(c, para)| handle_of(d, c).map(|handle| (handle, *para)));
-    let Some((handle, para)) = found else {
+/// The class of the `characterAttributes` of a style of either kind.
+const CHAR_ATTRIBUTES: &str = "CharacterStyleAttributes";
+
+/// The style `d` names, when it is an object of one of `classes` (with the kind each names, `None`
+/// for either).
+fn style_of(h: &Host, d: &Data, classes: &[(&str, Option<bool>)]) -> std::result::Result<Style, HostError> {
+    let found = classes.iter().find_map(|(c, para)| handle_of(d, c).map(|handle| (handle, *para, *c == CHAR_ATTRIBUTES)));
+    let Some((handle, kind, chars)) = found else {
         return Err(HostError::Type(format!("this is not a {}", classes.first().map_or("CharacterStyle", |c| c.0))));
     };
     let [run, uid, slot] = handle.as_slice() else { return Err(stale()) };
     let doc = super::super::find_doc(h, *run, *uid).ok_or_else(stale)?;
     let slot = usize_of(*slot).ok_or_else(stale)?;
     let mut slots = h.dom.text.styles.slots.borrow_mut();
-    let s = slots.get_mut(slot).filter(|s| s.live && s.uid == doc.uid && s.para == para).ok_or_else(stale)?;
-    if !with_doc(h, doc, |_, st| st.reverts == s.reverts && has_style(st, para, &s.name)) {
+    let s = slots.get_mut(slot).filter(|s| s.live && s.uid == doc.uid && kind.is_none_or(|para| s.para == para)).ok_or_else(stale)?;
+    if !with_doc(h, doc, |_, st| st.reverts == s.reverts && has_style(st, s.para, &s.name)) {
         s.live = false;
         return Err(stale());
     }
-    Ok(Style { doc, para, slot, name: s.name.clone() })
+    Ok(Style { doc, para: s.para, slot, name: s.name.clone(), chars })
 }
 
 fn this_style(h: &Host, a: &[Data]) -> std::result::Result<Style, HostError> {
-    style_of(h, arg(a, 0), &[("CharacterStyle", false), ("ParagraphStyle", true)])
+    style_of(h, arg(a, 0), &[("CharacterStyle", Some(false)), ("ParagraphStyle", Some(true))])
 }
 
 /// Marks the slots of the styles `names` of the document `uid` as removed.
@@ -311,7 +325,7 @@ fn attributes(h: &Host, a: &[Data], class: &str) -> Answer {
 }
 
 fn style_character_attributes(h: &Host, a: &[Data]) -> Answer {
-    attributes(h, a, "CharacterStyleAttributes")
+    attributes(h, a, CHAR_ATTRIBUTES)
 }
 
 fn style_paragraph_attributes(h: &Host, a: &[Data]) -> Answer {
@@ -405,12 +419,28 @@ const JUSTIFY: [(&str, &str); 7] = [
     ("FULLJUSTIFY", "JustifyAll"),
 ];
 
-/// The style an attributes object belongs to and the attributes it sets.
+/// The style an attributes object belongs to and the attributes it sets: with `para` the paragraph
+/// attributes of a paragraph style, else the character attributes of a style of either kind.
 fn attrs_of(h: &Host, a: &[Data], para: bool) -> std::result::Result<(Style, Map<String, Value>), HostError> {
-    let class = if para { "ParagraphStyleAttributes" } else { "CharacterStyleAttributes" };
-    let style = style_of(h, arg(a, 0), &[(class, para)])?;
-    let attrs = with_doc(h, style.doc, |_, st| style_attrs(&st.doc, para, &style.name)).ok_or_else(stale)?;
-    Ok((style, attrs))
+    let class = if para { ("ParagraphStyleAttributes", Some(true)) } else { (CHAR_ATTRIBUTES, None) };
+    let style = style_of(h, arg(a, 0), &[class])?;
+    let attrs = with_doc(h, style.doc, |_, st| match style_definition(&st.doc, style.para, &style.name)? {
+        def if style.para && style.chars => Some(def.chars),
+        def => Some(def.attrs),
+    });
+    Ok((style, attrs.ok_or_else(stale)?))
+}
+
+/// Type in paragraph style `name` that sets nothing itself, and its look: what `autoLeading = false`
+/// takes the leading from. The auto leading percentage is the style's, else the Normal style's.
+fn paragraph_sample(d: &Document, name: &str) -> (TextObject, CharStyle) {
+    let look = TypeStyles::of(d).base(Some(name));
+    let mut t = TextObject::point(Point::default(), "", look.clone());
+    let justification = [name, NORMAL_PARA].into_iter().find_map(|n| style_attrs(d, true, n)?.remove("justification"));
+    if let Some(j) = justification.and_then(|v| serde_json::from_value(v).ok()) {
+        t.para.justification = j;
+    }
+    (t, look)
 }
 
 fn char_value(h: &Host, attr: Attr, m: &Map<String, Value>) -> Data {
@@ -452,8 +482,23 @@ fn attrs_typename_para(h: &Host, a: &[Data]) -> Answer {
     Ok(text("ParagraphAttributes"))
 }
 
+/// The family and style of the font type in `style`, which sets `attrs`, has: one the style leaves
+/// out is what the styles under it give.
+fn font_name(h: &Host, style: &Style, attrs: &Map<String, Value>) -> (String, String) {
+    let look = with_doc(h, style.doc, |_, st| {
+        let styles = TypeStyles::of(&st.doc);
+        if style.para { styles.base(Some(&style.name)) } else { styles.layered(None, Some(&style.name)) }
+    });
+    let own = |key: &str| attrs.get(key).and_then(Value::as_str).map(str::to_string);
+    (own("font_family").unwrap_or(look.font_family), own("font_style").unwrap_or(look.font_style))
+}
+
 fn read_char(h: &Host, a: &[Data], attr: Attr) -> Answer {
-    let (_, m) = attrs_of(h, a, false)?;
+    let (style, m) = attrs_of(h, a, false)?;
+    if matches!(attr, Attr::TextFont) && m.contains_key("font_family") {
+        let (family, face) = font_name(h, &style, &m);
+        return Ok(font_ref(h, &family, &face));
+    }
     Ok(char_value(h, attr, &m))
 }
 
@@ -462,7 +507,9 @@ fn redefine(h: &Host, style: &Style, old: &Map<String, Value>, attrs: Map<String
     if attrs == *old {
         return Ok(Data::Undefined);
     }
-    run(h, style.doc, style.para, "setAttrs", &json!({"name": style.name, "attrs": attrs}))?;
+    // The command keeps what a paragraph style has of the kind that is left out.
+    let key = if style.para && style.chars { "charAttrs" } else { "attrs" };
+    run(h, style.doc, style.para, "setAttrs", &json!({"name": style.name, key: attrs}))?;
     Ok(Data::Undefined)
 }
 
@@ -474,13 +521,27 @@ fn write_char(h: &Host, a: &[Data], attr: Attr, name: &str) -> Answer {
     let size = old.get("size").and_then(Value::as_f64).unwrap_or(base.size);
     let leading = old.get("leading").and_then(Value::as_f64);
     let sample = CharStyle { size, leading, ..base };
-    let t = TextObject::point(Point::default(), "", sample.clone());
+    let (t, sample) = match attr {
+        Attr::AutoLeading if style.para => with_doc(h, style.doc, |_, st| paragraph_sample(&st.doc, &style.name)),
+        _ => (TextObject::point(Point::default(), "", sample.clone()), sample),
+    };
     let (param, _) = attr_param(h, attr, name, arg(a, 1), (&t, &sample, 0), None)?;
     let mut attrs = old.clone();
     for (k, v) in param.as_object().into_iter().flatten() {
         let Some((_, key)) = CHAR_KEYS.iter().find(|(p, _)| *p == k.as_str()) else { continue };
         let v = if *key == "leading" && v == "auto" { Value::Null } else { v.clone() };
         attrs.insert((*key).to_string(), v);
+    }
+    if matches!(attr, Attr::TextFont) {
+        let (family, face) = font_name(h, &style, &old);
+        let is = |key: &str, name: &str| attrs.get(key).and_then(Value::as_str).is_some_and(|v| v.eq_ignore_ascii_case(name));
+        if !(is("font_family", &family) && is("font_style", &face)) {
+            for (k, _) in font_selectors() {
+                attrs.remove(k);
+            }
+        } else if old.contains_key("font_family") && old.contains_key("font_style") {
+            return Ok(Data::Undefined);
+        }
     }
     redefine(h, &style, &old, attrs)
 }
@@ -777,11 +838,9 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             ("applyTo", method(l, style_apply_to), returns("undefined", &[("textItem", "*"), ("clearingOverrides", "boolean")])),
             ("remove", method(l, style_remove), returns("undefined", &[])),
         ]);
+        members.push(("characterAttributes".into(), get(l, style_character_attributes), typed(CHAR_ATTRIBUTES)));
         if para {
             members.push(("paragraphAttributes".into(), get(l, style_paragraph_attributes), typed("ParagraphStyleAttributes")));
-            members.push(super::super::later(l, "ParagraphStyle", "characterAttributes"));
-        } else {
-            members.push(("characterAttributes".into(), get(l, style_character_attributes), typed("CharacterStyleAttributes")));
         }
         class(style_class(para), None, members, None)
     };
@@ -812,7 +871,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         style(true),
         list(false),
         list(true),
-        class("CharacterStyleAttributes", None, chars, None),
+        class(CHAR_ATTRIBUTES, None, chars, None),
         class("ParagraphStyleAttributes", None, paras, None),
     ]
 }
