@@ -253,6 +253,18 @@ fn warped_image(n: &Node) -> bool {
         && n.appearance.items.iter().all(|i| i.paint().is_none() && i.effects().is_empty())
 }
 
+pub(in crate::ai_editing) const EARLIER_WARPS: &str = "images with a Warp that keeps its earlier shape (`version` 0) are written as their drawn look, without their Warp, in the editing data for other apps";
+
+/// Does effect `e` draw otherwise once it is read back: a Warp with an earlier map than the one the
+/// reader gives every Warp ([`vectorcraft_effects::WARP_NET`]), as the file holds no map version?
+/// Not a hidden one, or one without a bend and a distortion, which draw the same with either map.
+fn warp_map_changes(e: &Effect) -> bool {
+    e.visible
+        && e.id.starts_with("warp.")
+        && vectorcraft_effects::map_version(&e.params) < vectorcraft_effects::WARP_NET
+        && vectorcraft_effects::warp_bends(&e.id, &e.params)
+}
+
 /// Does `n` have a stroke with a brush that paints, one that its art style holds ([`Writer::style_text`]
 /// leaves out what paints nothing)?
 fn brushed(n: &Node) -> bool {
@@ -1093,11 +1105,13 @@ impl Writer<'_> {
     }
 
     /// Whether `orig` may be written with its art style as far as the reader's checks go: an image
-    /// with a Warp takes one of them, as an envelope does ([`Self::envelope`]); with none left, it is
-    /// written as its drawn look, with a warning. One whose pixels can't be read takes none: it is
-    /// written as its gray outline ([`Self::image`]).
+    /// with a Warp takes one of them, as an envelope does ([`Self::envelope`]); with none left, or
+    /// with a Warp that would read back with another map ([`warp_map_changes`]), it is written as its
+    /// drawn look, with a warning. One whose pixels can't be read takes none: it is written as its
+    /// gray outline ([`Self::image`]).
     pub(super) fn check_left(&mut self, orig: &Node) -> bool {
-        if !warped_image(orig) || self.checks_left > 0 {
+        let map_changes = orig.appearance.effects.iter().any(warp_map_changes);
+        if !warped_image(orig) || (self.checks_left > 0 && !map_changes) {
             return true;
         }
         let doc = self.doc;
@@ -1106,7 +1120,7 @@ impl Writer<'_> {
         {
             return true;
         }
-        self.warn(WARPED_IMAGES);
+        self.warn(if map_changes { EARLIER_WARPS } else { WARPED_IMAGES });
         false
     }
 
@@ -1289,6 +1303,9 @@ impl Writer<'_> {
                 self.styled_copy = was;
             }
             NodeKind::Group { children, .. } => {
+                if orig.extras().objects_on_path.is_some() {
+                    self.warn(super::on_path::ON_PATH);
+                }
                 self.line("u");
                 for c in children {
                     self.node(c);
@@ -1457,27 +1474,24 @@ fn panel_reads(g: &GraphicStyle, text: &str, parsed: &mut Parsed) -> bool {
         && same_appearance(&read.appearance, &g.appearance)
 }
 
-/// Does `n`, or a shown object in it, have a stroke that paints, and with `alone` no fill that does?
-/// A hidden member takes no part in a Pathfinder effect.
-fn holds_stroked_art(n: &Node, alone: bool) -> bool {
+/// Does `n`, or a shown object in it, have a stroke that paints and no fill that does? A hidden
+/// member takes no part in a Pathfinder effect.
+fn holds_stroke_only_art(n: &Node) -> bool {
     if let NodeKind::Group { children, .. } = &n.kind {
-        return children.iter().any(|c| c.visible && holds_stroked_art(c, alone));
+        return children.iter().any(|c| c.visible && holds_stroke_only_art(c));
     }
     let paints = |fill: bool| n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(_)) == fill && vectorcraft_effects::paints(i));
-    paints(false) && !(alone && paints(true))
+    paints(false) && !paints(true)
 }
 
-/// Does a visible Pathfinder effect on group `n` take in strokes ([`holds_stroked_art`]) that an app
-/// may leave out when it draws the effect again: Divide or Outline art drawn by its strokes alone,
-/// or Trim, Merge or Crop any stroke? The edges that an Outline before one of them leaves are
-/// drawn by their strokes alone.
+/// Does a visible Divide or Outline effect on group `n` take in art drawn by its strokes alone
+/// ([`holds_stroke_only_art`]), which an app may leave out when it draws the effect again? The edges
+/// that an Outline before one of them leaves are drawn by their strokes alone. Trim, Merge and Crop
+/// remove any strokes, so they lose none.
 fn may_lose_strokes(n: &Node) -> bool {
     let cuts = |e: &Effect| matches!(e.id.as_str(), "pathfinder.divide" | "pathfinder.outline");
-    let drops = |e: &Effect| matches!(e.id.as_str(), "pathfinder.trim" | "pathfinder.merge" | "pathfinder.crop");
     let visible = || n.appearance.effects.iter().filter(|e| e.visible);
-    visible().skip_while(|e| e.id != "pathfinder.outline").skip(1).any(|e| cuts(e) || drops(e))
-        || (visible().any(cuts) && holds_stroked_art(n, true))
-        || (visible().any(drops) && holds_stroked_art(n, false))
+    visible().skip_while(|e| e.id != "pathfinder.outline").skip(1).any(cuts) || (visible().any(cuts) && holds_stroke_only_art(n))
 }
 
 /// Does the reader read object `n` written with style text `text` as it is: a path or compound
@@ -1487,10 +1501,10 @@ fn may_lose_strokes(n: &Node) -> bool {
 /// The reader takes such an image's Warp where it draws as its drawn look. A path or compound path
 /// keeps its own fill rule, which the reader takes from the object and not from the style. A group
 /// gives its Pathfinder effects no strokes that an app may leave out when it draws them again
-/// ([`may_lose_strokes`]): Trim, Merge and Crop remove strokes, and Divide and Outline can leave out
-/// the pieces of art with no fill, as the filter's `ExtractUnpainted` is on, the value the reader
-/// reads. Type takes any style without Pathfinder effects that has a fill, a stroke or an effect,
-/// with its characters where the style has them. `parsed` holds the texts already parsed.
+/// ([`may_lose_strokes`]): Divide and Outline can leave out the pieces of art with no fill, as the
+/// filter's `ExtractUnpainted` is on, the value the reader reads. Type takes any style without
+/// Pathfinder effects that has a fill, a stroke or an effect, with its characters where the style
+/// has them. `parsed` holds the texts already parsed.
 fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
     let Some(st) = parsed.get(text) else { return false };
     // The object is painted with its gradient fill, wherever in the stack it is ([`Writer::styled_outline`]).
