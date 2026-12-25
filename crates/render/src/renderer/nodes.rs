@@ -575,6 +575,7 @@ impl Renderer {
         self.pixel_fx.clear();
         self.placed_arts.clear();
         self.live.clear();
+        self.shown_bounds.clear();
         self.let_go_of_measured();
     }
 
@@ -612,6 +613,8 @@ impl Renderer {
             self.fx_geom.retain(|_, e| !effects::has_plugin_effect(&e.node));
             self.fx_stages.retain(|_, e| !effects::has_plugin_effect(&e.0));
             self.fx_reach.retain(|_, e| !holds_plugin_effect(&e.group));
+            self.shown_bounds
+                .retain(|_, e| e.0.upgrade().is_some_and(|n| !holds_plugin_effect(&n) && !holds_instance(&n) && !crate::holds_placed_document(&n)));
             self.geom.retain(|_, e| !holds_plugin_effect(&e.node) && !holds_instance(&e.node) && !crate::holds_placed_document(&e.node));
             self.forget_wide_layers(|n| holds_plugin_effect(n) || holds_instance(n) || crate::holds_placed_document(n));
             // The art of a group holds what its members' plug-in effects draw.
