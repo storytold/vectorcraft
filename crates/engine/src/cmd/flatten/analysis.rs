@@ -1753,6 +1753,19 @@ fn live_clip_region(n: &Node, left: &mut u64) -> Result<Option<Node>, TooManyLiv
     }))
 }
 
+/// How the layers of a document show while type in them becomes outlines.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum LayersShow {
+    /// They are the layers of the page, which can be hidden.
+    #[default]
+    AsLayers,
+    /// They are the art of an opacity mask or a definition, whose root draws also when it is hidden
+    /// ([`vectorcraft_doc::OpacityMask::drawn_art`]).
+    Drawn,
+    /// They are the art of an opacity mask that does not show, such as that of a hidden object.
+    Hidden,
+}
+
 /// What evaluating the live clipping objects of one edit, and the inline graphics of the type it
 /// outlines, may still make. Each live object that is refused is evaluated once, however much type it
 /// holds.
@@ -1767,6 +1780,8 @@ pub(crate) struct LiveClipWork {
     /// Objects left for the outlines of the other type with inline graphics.
     hidden_graphics: Cell<u64>,
     refused: HashSet<NodeId>,
+    /// How the layers of the document show.
+    layers: LayersShow,
     /// Where the output shows art: everywhere without them.
     regions: Option<Vec<Rect>>,
     /// Whether each object measured so far lies outside `regions`.
@@ -1789,8 +1804,23 @@ impl LiveClipWork {
             graphics: Cell::new(limit),
             hidden_graphics: Cell::new(limit),
             refused: HashSet::new(),
+            layers: LayersShow::default(),
             regions,
             off: HashMap::new(),
+        }
+    }
+
+    /// Tell how the layers of the document show from now on, when other art takes their place.
+    pub(crate) fn set_layers_show(&mut self, layers: LayersShow) {
+        self.layers = layers;
+    }
+
+    /// Whether object `id` of `d` and the objects around it are visible, as the layers show.
+    fn visible(&self, d: &Document, id: NodeId) -> bool {
+        match self.layers {
+            LayersShow::AsLayers => d.is_visible(id),
+            LayersShow::Drawn => d.ancestry(id).is_some_and(|around| around.iter().skip(1).all(|i| d.node(*i).is_some_and(|n| n.visible))),
+            LayersShow::Hidden => false,
         }
     }
 
@@ -1803,7 +1833,7 @@ impl LiveClipWork {
     /// Whether type `id` of `d` is visible and in the output.
     pub(crate) fn shows(&self, d: &Document, id: NodeId) -> bool {
         let Some(n) = d.node(id) else { return false };
-        d.is_visible(id) && OutlineOutput::new(self.regions.as_deref(), d, id).reaches(|| vectorcraft_render::painted_bounds(d, n))
+        self.visible(d, id) && OutlineOutput::new(self.regions.as_deref(), d, id).reaches(|| vectorcraft_render::painted_bounds(d, n))
     }
 
     /// The objects left for the inline graphics of type that does not show ([`Self::shows`]), and of
@@ -1856,7 +1886,7 @@ impl LiveClipWork {
             return Err(TooManyLiveObjects);
         }
         let Some(n) = d.node(live) else { return Ok(None) };
-        let shows = d.is_visible(live) && !region_unpainted(d, holder) && !clips_nothing_shown(d, live) && !self.off_output(d, holder);
+        let shows = self.visible(d, live) && !region_unpainted(d, holder) && !clips_nothing_shown(d, live) && !self.off_output(d, holder);
         let left = if shows { &mut self.shown } else { &mut self.hidden };
         let region = live_clip_region(n, left);
         if region.is_err() {

@@ -10,12 +10,13 @@ use craft_geom::{Affine, Rect};
 use serde_json::Value;
 use vectorcraft_brush::{Brush, BrushKind, DOC_KEY};
 use vectorcraft_color::Paint;
+use vectorcraft_doc::live::is_live;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{AppearanceItem, Document, GraphDesign, Node, NodeId, NodeKind, PatternDef, RepeatKind, TextKind, symbol_overrides};
 use vectorcraft_render::effects;
 
 use crate::cmd::effectcmd::has_seeded_frame;
-use crate::cmd::flatten::{Clips, LiveClipWork, clips_by, holds_graphics, in_clipping_path, needs_graphics_art, outline_text_in_place};
+use crate::cmd::flatten::{Clips, LayersShow, LiveClipWork, clips_by, holds_graphics, in_clipping_path, needs_graphics_art, outline_text_in_place};
 use crate::cmd::graph::holds_total;
 
 /// The paths, in a symbol's art, of the objects that an instance changes, each with whether one
@@ -46,6 +47,9 @@ struct Use<'a> {
     /// The art is on the page: in a layer, or in an opacity mask there. The inline graphics of type
     /// in definitions stay with the type.
     on_page: bool,
+    /// The art is in the opacity mask of a hidden object, or in one that is disabled, so it does not
+    /// show.
+    hidden: bool,
     /// The objects of a symbol's art that an instance changes.
     parts: Option<&'a Paths>,
     /// The art is drawn away from where it is stored: the pattern tiles of characters go with the
@@ -121,7 +125,8 @@ impl TypeOutliner {
         self.layers(doc, &threads, page);
         let mut layers = std::mem::take(&mut doc.layers);
         for layer in &mut layers {
-            self.masks(doc, layer, page);
+            let hidden = !layer.visible;
+            self.masks(doc, layer, Use { hidden, ..page });
         }
         doc.layers = layers;
         self.definitions(doc);
@@ -202,22 +207,32 @@ impl TypeOutliner {
 
     /// Take out of `texts`, the type of the layers of `doc` that becomes outlines, the type in a live
     /// object that clips when other type there stays type: that object becomes one region with all the
-    /// type in it.
+    /// type in it. Type that shares its id with type in two such objects ties them together.
     fn keep_regions(&mut self, doc: &Document, texts: &mut Vec<NodeId>) {
+        if texts.is_empty() {
+            return;
+        }
+        // The type in each live object that clips, and the places there of the objects that hold each type.
+        let mut inside: Vec<Vec<NodeId>> = vec![];
+        clipping_lives(&doc.layers, false, false, &mut inside);
+        let mut holders: HashMap<NodeId, Vec<usize>> = HashMap::new();
+        for (live, types) in inside.iter().enumerate() {
+            for id in types {
+                holders.entry(*id).or_default().push(live);
+            }
+        }
         let outlined: HashSet<NodeId> = texts.iter().copied().collect();
-        // Each live object that clips, with whether all the type in it is in `texts`.
-        let mut whole: HashMap<NodeId, bool> = HashMap::new();
-        let before = texts.len();
-        texts.retain(|id| {
-            let Clips::Part { live: Some(live), .. } = clips_by(doc, *id) else { return true };
-            *whole.entry(live).or_insert_with(|| {
-                let mut all = true;
-                if let Some(n) = doc.node(live) {
-                    n.walk(&mut |c| all &= !is_type(c) || outlined.contains(&c.id));
+        let mut left: Vec<usize> = holders.iter().filter(|(id, _)| !outlined.contains(id)).flat_map(|(_, lives)| lives).copied().collect();
+        let mut kept: HashSet<NodeId> = HashSet::new();
+        while let Some(live) = left.pop() {
+            for id in inside.get_mut(live).map(std::mem::take).into_iter().flatten() {
+                if kept.insert(id) {
+                    left.extend(holders.get(&id).into_iter().flatten());
                 }
-                all
-            })
-        });
+            }
+        }
+        let before = texts.len();
+        texts.retain(|id| !kept.contains(id));
         self.held |= texts.len() < before;
     }
 
@@ -350,7 +365,9 @@ impl TypeOutliner {
     fn objects(&mut self, doc: &mut Document, art: &Arc<Node>, used: Use) -> Arc<Node> {
         // The objects of a document are found by id in its layers.
         let layers = std::mem::replace(&mut doc.layers, vec![Arc::clone(art)]);
+        self.work.set_layers_show(if used.hidden { LayersShow::Hidden } else { LayersShow::Drawn });
         self.layers(doc, &[], used);
+        self.work.set_layers_show(LayersShow::AsLayers);
         let outlined = std::mem::replace(&mut doc.layers, layers);
         outlined.into_iter().next().unwrap_or_else(|| Arc::clone(art))
     }
@@ -364,8 +381,11 @@ impl TypeOutliner {
         }
     }
 
+    /// `n` with the type of its masks as outlines ([`Self::masks`]), if there is any. `used` tells whether
+    /// `n` itself is hidden: the root of a mask's art or of a definition draws also when it is.
     fn with_masks_outlined(&mut self, doc: &mut Document, n: &Node, used: Use) -> Option<Node> {
         let mask = n.extras().mask.as_ref().and_then(|mask| {
+            let used = Use { hidden: used.hidden || mask.disabled, ..used };
             let mut art = self.objects(doc, &mask.art, used);
             self.masks(doc, &mut art, used);
             (!Arc::ptr_eq(&art, &mask.art)).then_some(art)
@@ -373,8 +393,11 @@ impl TypeOutliner {
         // An envelope bends the masks of its contents, and copies and steps take theirs along.
         let live = places_by_box(n) || matches!(n.kind, NodeKind::Envelope { .. });
         let used = Use { moved: used.moved || live, scaled: used.scaled || live, ..used };
-        let children: Vec<(usize, Node)> =
-            n.children().into_iter().flatten().enumerate().filter_map(|(i, c)| Some((i, self.with_masks_outlined(doc, c, used)?))).collect();
+        let mut children: Vec<(usize, Node)> = vec![];
+        for (i, c) in n.children().into_iter().flatten().enumerate() {
+            let used = Use { hidden: used.hidden || !c.visible, ..used };
+            children.extend(self.with_masks_outlined(doc, c, used).map(|child| (i, child)));
+        }
         if mask.is_none() && children.is_empty() {
             return None;
         }
@@ -500,6 +523,23 @@ impl TypeOutliner {
 
 fn is_type(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Text(_))
+}
+
+/// Add the type in each outermost live object of a clipping path in `nodes` to `out`: the type that
+/// [`clips_by`] gives that object as its `live`, found without a lookup by id. `clips` tells that `nodes`
+/// are the members of a clip group or clipping layer, and `part` that they are in a clipping path.
+fn clipping_lives(nodes: &[Arc<Node>], clips: bool, part: bool, out: &mut Vec<Vec<NodeId>>) {
+    for (i, n) in nodes.iter().enumerate() {
+        // A clip group clips by its clipping path alone, also in another clipping path.
+        let part = if clips { i == 0 } else { part };
+        if part && is_live(n) {
+            let mut types = vec![];
+            n.walk(&mut |c| types.extend(is_type(c).then_some(c.id)));
+            out.push(types);
+        } else if let Some(children) = n.children() {
+            clipping_lives(children, n.clips(), part, out);
+        }
+    }
 }
 
 /// The ids that more than one object of `layers` has, as in a damaged file.

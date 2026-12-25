@@ -678,9 +678,13 @@ fn type_with_the_id_of_an_object_that_stays_stays_type() {
 /// other frames of its story. While there are, all the type becomes outlines.
 #[test]
 fn type_that_area_type_past_the_graphics_limit_is_laid_out_by_stays_type() {
-    for (graphics, wraps, threaded, types) in
-        [(0, true, false, 2), (0, false, false, 1), (0, false, true, 2), (vectorcraft_doc::MAX_SYMBOL_NODES, true, true, 0)]
-    {
+    // Which of the other frame, the area type and the word stay type.
+    for (graphics, wraps, threaded, stay) in [
+        (0, true, false, [false, true, true]),
+        (0, false, false, [false, true, false]),
+        (0, false, true, [true, true, false]),
+        (vectorcraft_doc::MAX_SYMBOL_NODES, true, true, [false; 3]),
+    ] {
         let mut d = Document::new(200.0, 200.0);
         let dot = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
         add_symbol(&mut d, "Dot", dot);
@@ -693,6 +697,7 @@ fn type_that_area_type_past_the_graphics_limit_is_laid_out_by_stays_type() {
         if threaded {
             d.text_threads = vec![vec![other.id, below.id]];
         }
+        let ids = [other.id, below.id, word.id];
         for n in [other, below, word] {
             add(&mut d, n);
         }
@@ -701,9 +706,10 @@ fn type_that_area_type_past_the_graphics_limit_is_laid_out_by_stays_type() {
         let mut outliner = super::outlines::TypeOutliner::with_graphics(graphics, graphics);
         outliner.document(&mut out);
         let what = format!("{graphics} objects left, wraps: {wraps}, threaded: {threaded}");
-        assert_eq!(count(&out, is_type), types, "{what}");
+        assert_eq!(ids.map(|id| out.node(id).is_some_and(is_type)), stay, "{what}");
+        assert_eq!(count(&out, is_type), stay.iter().filter(|stays| **stays).count(), "{what}");
         let warnings: Vec<String> = outliner.warnings().collect();
-        assert_eq!(warnings, if types > 0 { vec![HELD] } else { vec![] }, "{what}");
+        assert_eq!(warnings, if stay.contains(&true) { vec![HELD] } else { vec![] }, "{what}");
     }
 }
 
@@ -742,6 +748,76 @@ fn type_past_the_graphics_limit_leaves_the_limit_to_other_type() {
         assert_eq!(count(&out, is_type), 1, "hidden: {hidden}");
         assert!(out.node(large_id).is_some_and(is_type), "hidden: {hidden}");
         assert_eq!(count(&out, |n| matches!(n.kind, NodeKind::SymbolInstance { .. })), 0, "the art of the other graphic, hidden: {hidden}");
+    }
+}
+
+/// Type with inline graphics in an opacity mask that does not show takes no objects from the limit of the
+/// type that shows: the mask of a hidden object, of an object in a hidden group, and of an object in the
+/// mask of a hidden object, and a disabled mask. The type in the mask after it becomes outlines.
+#[test]
+fn type_in_masks_that_do_not_show_leaves_the_graphics_limit_to_type_that_does() {
+    for case in ["object", "group", "mask in a mask", "disabled mask"] {
+        let mut d = Document::new(200.0, 200.0);
+        let dot = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+        add_symbol(&mut d, "Dot", dot);
+        let dots = (0..100).map(|_| square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK)).collect();
+        let art = group(&mut d, dots);
+        add_symbol(&mut d, "Dots", art);
+        let large = label(&mut d, "A", (20.0, 60.0), Color::BLACK);
+        let large = turned_on_a_plane(with_graphics(large, &["Dots"]));
+        let small = label(&mut d, "B", (20.0, 160.0), Color::BLACK);
+        let small = turned_on_a_plane(with_graphics(small, &["Dot"]));
+        let large_id = large.id;
+
+        let block = square(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), Color::BLACK);
+        let mut unseen = masked(block, large);
+        if case == "mask in a mask" {
+            let block = square(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), Color::BLACK);
+            unseen = masked(block, unseen);
+        }
+        if case == "group" {
+            unseen = group(&mut d, vec![unseen]);
+        }
+        if case == "disabled mask" {
+            unseen.extras_mut().mask.as_mut().unwrap().disabled = true;
+        } else {
+            unseen.visible = false;
+        }
+        add(&mut d, unseen);
+        let block = square(&mut d, Rect::new(0.0, 100.0, 100.0, 200.0), Color::BLACK);
+        add(&mut d, masked(block, small));
+
+        let mut out = d.clone();
+        super::outlines::TypeOutliner::with_graphics(90, 90).document(&mut out);
+        assert_eq!(count(&out, |n| is_type(n) && n.id == large_id), 1, "{case}: the type past the limit");
+        assert_eq!(count(&out, is_type), 1, "{case}: the type that shows");
+    }
+}
+
+/// An enabled opacity mask draws the root of its art also when that is hidden, so type with inline
+/// graphics in it, and in a mask of that root, takes from the limit of the type that shows.
+#[test]
+fn type_in_mask_art_with_a_hidden_root_takes_from_the_limit_of_type_that_shows() {
+    for nested in [false, true] {
+        let mut d = Document::new(200.0, 200.0);
+        let dot = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+        add_symbol(&mut d, "Dot", dot);
+        let word = label(&mut d, "A", (20.0, 60.0), Color::BLACK);
+        let word = turned_on_a_plane(with_graphics(word, &["Dot"]));
+        let mut root = if nested {
+            let inner = square(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), Color::BLACK);
+            masked(inner, word)
+        } else {
+            group(&mut d, vec![word])
+        };
+        root.visible = false;
+        let block = square(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), Color::BLACK);
+        add(&mut d, masked(block, root));
+
+        let mut out = d.clone();
+        super::outlines::TypeOutliner::with_graphics(vectorcraft_doc::MAX_SYMBOL_NODES, 0).document(&mut out);
+        assert_eq!(count(&d, is_type), 1, "in a mask of the root: {nested}");
+        assert_eq!(count(&out, is_type), 0, "in a mask of the root: {nested}");
     }
 }
 
@@ -928,6 +1004,37 @@ fn type_beside_type_that_stays_in_a_clipping_envelope_stays_type() {
         assert_eq!(count(&out, is_type), if shaped { 2 } else { 0 }, "{what}");
         assert_eq!(count(&out, |n| matches!(n.kind, NodeKind::Envelope { .. })), usize::from(shaped), "{what}");
         assert_eq!(warnings.is_empty(), !shaped, "{what}: {warnings:?}");
+    }
+}
+
+/// In a symbol, words that share an id, each beside another word in an envelope that is a clipping path,
+/// tie the two envelopes together: the shape effect of one word keeps all four type, whichever envelope
+/// comes first.
+#[test]
+fn clipping_envelopes_with_type_of_one_id_stay_together() {
+    for shaped in [0, 1] {
+        let mut d = Document::new(200.0, 200.0);
+        let twin = label(&mut d, "HO", (10.0, 90.0), Color::BLACK);
+        let mut parts = vec![];
+        for i in [0, 1] {
+            let mut word = label(&mut d, "HI", (10.0, 40.0), Color::BLACK);
+            if i == shaped {
+                word.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+            }
+            let words = group(&mut d, vec![word, twin.clone()]);
+            let mut clip = bent(&mut d, words);
+            clip.set_clipping_path(true);
+            let block = square(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), Color::BLACK);
+            let mut art = group(&mut d, vec![clip, block]);
+            art.set_clips(true);
+            parts.push(art);
+        }
+        let art = group(&mut d, parts);
+        let d = with_word(d, art, Affine::IDENTITY);
+
+        let (out, warnings) = outlined(&d);
+        assert_eq!(count(&out, is_type), 4, "the shape effect in envelope {shaped}");
+        assert_eq!(warnings, [HELD], "the shape effect in envelope {shaped}");
     }
 }
 
