@@ -2800,7 +2800,7 @@ fn art_of(
         return None;
     }
     let past_depth = INSTANCES_PAST_DEPTH.get();
-    let mut art = outline(n)?;
+    let mut art = nodes.in_region(false, || outline(n))?;
     if !nodes.drawn_instances && !nodes.in_envelope() {
         add_instance_row_effects(paint_doc, n, &mut art);
     }
@@ -4447,9 +4447,9 @@ fn project_placed_mask(art: &mut Node, h: &craft_geom::Homography, reserve: Opti
 /// object with effects of its own ([`live_member_art`]) itself.
 /// With `reserve`, live art is charged while it is evaluated, also that of live objects with
 /// effects, and outlined type and what effects add when they are made.
-/// The mask is painted art, also that of an object in a clipping path an export bakes.
+/// The mask is painted art, also that of an object in a clipping path.
 pub(crate) fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<ReserveArtwork<'_>>) -> Node {
-    crate::bake::with_clipping_path(false, || outlined_painted_art(doc, art, reserve))
+    crate::group::as_painted(||outlined_painted_art(doc, art, reserve))
 }
 
 fn outlined_painted_art(doc: Option<&Document>, art: &Node, reserve: Option<ReserveArtwork<'_>>) -> Node {

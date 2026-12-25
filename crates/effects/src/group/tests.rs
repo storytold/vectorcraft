@@ -6950,6 +6950,32 @@ fn an_instance_with_its_own_effect_in_a_clipping_path_is_no_leaf() {
     assert!(widths.iter().all(|w| *w < 25.0), "{widths:?}");
 }
 
+/// The opacity mask of an object in a clipping path draws its symbol instances with their own effects,
+/// as any other mask does: here in a repeat with an effect of its own.
+#[test]
+fn a_mask_in_a_clipping_path_draws_the_instances_in_its_live_objects() {
+    let mut doc = Document::new(100.0, 100.0);
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let art = Node::path(NodeId(20), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Square".into(), art: Arc::new(art), dynamic: false });
+    let mut instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Square".into(), xf: craft_geom::Affine::IDENTITY });
+    instance.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 2}), visible: true });
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(instance)], 0.0, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+        (*rows, *cols) = (1, 1);
+    }
+    let mut mask = Node::new(NodeId(4), NodeKind::Repeat(grid));
+    mask.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 10}), visible: true });
+    let left = |region: bool| {
+        let art = in_region(region, || crate::reshape::outlined_mask_art(Some(&doc), &mask, None));
+        let mut instances = 0;
+        art.walk(&mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+        instances
+    };
+    assert_eq!(left(false), 0, "the instance is drawn");
+    assert_eq!(left(true), 0, "in a clipping path too");
+}
+
 /// A placed document in the clipping path of a clip group takes part in a compound shape or a
 /// Pathfinder operation as its frame, alone and in a blend, while one among the clipped art takes
 /// part as its art, which is smaller here.
