@@ -1072,7 +1072,7 @@ pub(crate) fn ask_print(app: &mut VectorcraftApp) {
 /// [`ask_print`] while the tool edits text as the run left it, which is not being typed. The app calls
 /// this at the end of a pass: the text has taken the pass's keys and clicks by then, in a floating
 /// document window too, and text they changed is being typed. After a pass with keys or clicks the next
-/// one asks, so that a popup a click opened blocks the question.
+/// one asks, so that a popup a click opened blocks the question. While a pointer button is held none asks.
 pub(crate) fn ask_print_over_text(app: &mut VectorcraftApp, ctx: &egui::Context) {
     use egui::Event;
     if !app.session.tool_wants_text() || !app.session.script_left_text() || !app.session.script_prints_waiting() {
@@ -1083,6 +1083,11 @@ pub(crate) fn ask_print_over_text(app: &mut VectorcraftApp, ctx: &egui::Context)
     };
     if ctx.input(|i| i.events.iter().any(used)) {
         ctx.request_repaint();
+        return;
+    }
+    // A press goes on until its button is released, so that the click ends where it began. The release
+    // is a click that the next pass comes after.
+    if ctx.input(|i| i.pointer.any_down()) {
         return;
     }
     open_print_question(app);

@@ -6508,7 +6508,7 @@ through `$`:
   Selecting text changes no document and adds no undo step. When the run
   ends without an error and the document with the selected text is the active one, the text is selected in the current
   tool, or in the tool `app.selectTool` chose, when that is a type tool or the Eyedropper Tool, and otherwise in the
-  Type Tool. A run that fails selects no text.
+  Type Tool. A run that fails does not leave the text the script selected selected.
   A run starts with the text the person has selected in the active document with a type tool, or that the Eyedropper Tool
   holds for one: `selection` is that text range, or the insertion point when no characters are selected, and typing in
   progress is applied to the document first, as its own undo step. New point type that is still empty is removed before

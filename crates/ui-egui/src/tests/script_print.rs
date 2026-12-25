@@ -319,8 +319,11 @@ fn the_print_question_opens_over_text_the_run_left_in_edit() {
 fn input_in_the_frame_the_print_question_could_open_in_goes_to_the_text() {
     let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
     // The input, whether the window is minimized, the text after the frame, and whether the question is open
-    // after that frame and after one without input.
+    // after that frame and after one without input. The pointer button is still held in that one.
+    let status_bar = Pos2::new(4.0, 796.0);
+    let held = egui::Event::PointerButton { pos: status_bar, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() };
     for (events, minimized, text, now, next) in [
+        (vec![egui::Event::PointerMoved(status_bar), held], false, "one two", false, false),
         (vec![], false, "one two", true, true),
         (vec![], true, "one two", true, true),
         (vec![egui::Event::Text("a".into())], false, "a two", false, false),
