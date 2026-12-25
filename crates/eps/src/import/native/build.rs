@@ -2329,6 +2329,10 @@ fn reid_page_art_masks(doc: &mut Document, source: &Node) -> Node {
     copy
 }
 
+/// The page's shown and hidden type, the boxes of the symbol instances' type, and whether VectorCraft wrote the
+/// file's editing data.
+type PageType<'a> = ([&'a [Vec<Arc<Node>>]; 2], &'a InstanceType, bool);
+
 /// What goes into each of `infos`' slots, and whether the type is all made from the file's text
 /// document. When the text document makes the type of every text object that shows and outlines
 /// aren't requested, each slot takes its own made type. A shown text object of a blank story has no
@@ -2347,7 +2351,7 @@ fn slot_content(
     stories: &[Option<Arc<Story>>],
     (template, to_doc): (Option<(f64, f64)>, Affine),
     own: Option<impl FnOnce() -> Result<Vec<Vec<Arc<Node>>>, &'static str>>,
-    (mut pages, instances, own_data): ([&[Vec<Arc<Node>>]; 2], &InstanceType, bool),
+    (mut pages, instances, own_data): PageType<'_>,
     notes: &mut Vec<String>,
     made: Vec<Option<super::plan::Made>>,
 ) -> Result<(Vec<Content>, bool, FlowedPathMatches), String> {
