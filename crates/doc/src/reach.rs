@@ -552,11 +552,14 @@ impl StrokeLayer {
     /// of `p`, which is on the other side of an edge of the fill? What it paints there can end at a corner
     /// that is nearer to `p` than its distance past the edge and past the stroke together, so the sides of
     /// a polygon around `p`, cut to the stroke's side, are tested. Its corners are `tol` from `p` and the
-    /// middles of its sides 0.98 times that.
+    /// middles of its sides 0.98 times that. Paint that lies wholly between those sides is not found.
     fn hits_across_the_edge(&self, bp: &BezPath, rule: FillRule, p: Point, tol: f64) -> bool {
         const SIDES: u32 = 16;
         let Some(inside) = self.open_side(bp).filter(|_| tol > 0.0) else { return false };
-        let (els, reach) = (bp.elements(), self.reach() + tol);
+        // The caps can be as wide as the stroke of a closed path ([`Self::caps_hit`]), and [`Self::reach`] of an
+        // inside one is less.
+        let cap = self.body(true).0 * self.profile_max() * std::f64::consts::SQRT_2;
+        let (els, reach) = (bp.elements(), self.reach().max(cap) + tol);
         let near = |r: &Range<usize>| {
             let bounds = segments(&els[r.clone()]).iter().map(ParamCurveExtrema::bounding_box).reduce(|a, b| a.union(b));
             bounds.is_none_or(|b| b.inflate(reach, reach).contains(p))
@@ -3676,6 +3679,14 @@ mod tests {
             let hits = |x: f64, y: f64| st(StrokeAlign::Inside).hits(&short, FillRule::NonZero, Point::new(x, y), 0.1);
             assert!(hits(210.05, 20.06), "{what}: past the edge and a butt end before it");
             assert!(!hits(210.08, 20.08), "{what}: past the tolerance of a butt end before the edge");
+        }
+        // A projecting cap beside the closed subpath covers y from -40 to 0.
+        let bp = line_across_a_closing_edge(200.0);
+        for (align, outward) in [(StrokeAlign::Inside, 1.0), (StrokeAlign::Outside, -1.0)] {
+            let st = StrokeLayer { cap: LineCap::Square, join: LineJoin::Round, align, ..sided(40.0, 1.0, 0.0) };
+            let hits = |past: f64| st.hits(&bp, FillRule::NonZero, Point::new(210.0 + outward * past, -40.0 - past), 0.1);
+            assert!(hits(0.06), "{align:?}: within the tolerance of a cap's corner");
+            assert!(!hits(0.08), "{align:?}: past the tolerance of a cap's corner");
         }
     }
 
