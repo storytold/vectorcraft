@@ -1260,6 +1260,39 @@ fn import_pdf_can_cancel_waiting_files_or_skip_only_the_current_file() {
     }
 }
 
+/// Cancel Opening in a later file's dialog leaves the file confirmed before it to open.
+#[test]
+fn cancel_opening_keeps_the_file_confirmed_before() {
+    crate::opening::tests::with_threads(|| {
+        let mut app = app();
+        for path in ["/art/one.pdf", "/art/two.pdf", "/art/three.pdf"] {
+            io::open_bytes(&mut app, path, &three_pages(), Some(path.into())).unwrap();
+        }
+        confirm(&mut app).unwrap();
+        super::import_opens::open_next(&mut app);
+        assert_eq!(field(&app, "name"), "/art/two.pdf");
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 700.0)).build_ui_state(
+            move |ui, app: &mut VectorcraftApp| {
+                if !std::mem::replace(&mut fonts, true) {
+                    crate::testing::install(ui.ctx());
+                    return;
+                }
+                app.dialogs().unwrap().with(|host| host.run(ui));
+                super::import_pdf::pump(app, ui.ctx());
+            },
+            app,
+        );
+        h.run_steps(4);
+        h.get_by_label("Cancel Opening").click_accesskit();
+        h.run_steps(4);
+        let app = h.state();
+        assert!(!is_open(app) && app.import_opens.is_empty(), "the later files are dropped");
+        let reads: Vec<_> = app.opening.pending.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(reads, ["/art/one.pdf"]);
+    });
+}
+
 /// Both password and page questions keep batch cancellation separate from skipping one file.
 #[test]
 fn protected_pdf_batch_actions_work_before_and_after_unlocking() {

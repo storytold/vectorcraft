@@ -938,7 +938,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         std::mem::take(&mut dialog.cancel_batch)
     });
     if cancel_batch {
-        let _ = app.run("file.cancelOpen", json!({}));
+        // A file confirmed earlier may still be read: it opens.
+        crate::opening::cancel_unanswered(app);
         dialogs.with(|host| {
             host.cancel_by_id(ctx, dialog_id(KIND));
         });

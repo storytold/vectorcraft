@@ -1382,6 +1382,27 @@ pub(super) mod tests {
         });
     }
 
+    /// Import PDF's Cancel Opening drops a DWG drawing being converted to open, which has not asked
+    /// for its options yet, and leaves one being placed.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn dropping_the_unanswered_files_keeps_a_dwg_drawing_being_placed() {
+        vectorcraft_engine::dwg::allow_in_process();
+        let (_dir, plan) = dwg_file("dxf-import-dwg-unanswered");
+        crate::opening::tests::with_threads(|| {
+            let mut app = host::app();
+            app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+            app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+            crate::place::run_for_user(&mut app, &json!({ "path": plan })).unwrap();
+            crate::io::open_file(&mut app, &plan, true).unwrap();
+            assert_eq!(crate::opening::cancel_unanswered(&mut app), 1);
+            let opens: Vec<bool> = app.opening.converting.iter().map(crate::opening::Converting::opens).collect();
+            assert_eq!(opens, [false], "only the drawing being placed is left");
+            finish_conversions(&mut app);
+            assert_eq!(host::fields(&app, KIND)["mode"], "place");
+        });
+    }
+
     /// A DWG drawing placed through its dialog is the drawing the dialog previewed: a file written
     /// over it on disk while the dialog is open is not placed.
     #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]

@@ -539,19 +539,31 @@ pub fn poll(app: &mut VectorcraftApp) {
 /// built-in readers and conversions run to completion, and their results are dropped. Returns
 /// `{cancelled: n}`.
 pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
+    let unanswered = cancel_unanswered(app);
     let cancelled = std::mem::take(&mut app.opening.pending);
-    let converting = std::mem::take(&mut app.opening.converting);
-    let waiting = std::mem::take(&mut app.opening.queued).len() + app.import_opens.cancel_waiting();
+    let placing = std::mem::take(&mut app.opening.converting);
     for p in &cancelled {
         p.token.cancel();
     }
-    // The status bar no longer says it is opening or converting.
-    for label in cancelled.iter().map(|p| &p.label).chain(converting.iter().map(|c| &c.label)) {
-        if app.ui.status == format!("{label}…") {
-            app.ui.status.clear();
-        }
+    clear_status(app, cancelled.iter().map(|p| &p.label).chain(placing.iter().map(|c| &c.label)));
+    json!({ "cancelled": cancelled.len() + placing.len() + unanswered })
+}
+
+/// Drops the files that have not asked for their import options yet: those that wait their turn
+/// ([`files_wait`]) and the DWG drawings being converted to open. Returns how many there were. The
+/// files being read still open, and the drawings being placed are still placed.
+pub(crate) fn cancel_unanswered(app: &mut VectorcraftApp) -> usize {
+    let (opening, placing): (Vec<_>, Vec<_>) = std::mem::take(&mut app.opening.converting).into_iter().partition(Converting::opens);
+    app.opening.converting = placing;
+    clear_status(app, opening.iter().map(|c| &c.label));
+    opening.len() + std::mem::take(&mut app.opening.queued).len() + app.import_opens.cancel_waiting()
+}
+
+/// The status bar no longer says that a file with one of the `labels` is opening or converting.
+fn clear_status<'a>(app: &mut VectorcraftApp, mut labels: impl Iterator<Item = &'a String>) {
+    if labels.any(|label| app.ui.status == format!("{label}…")) {
+        app.ui.status.clear();
     }
-    json!({ "cancelled": cancelled.len() + converting.len() + waiting })
 }
 
 /// Can a pending read, conversion, or waiting file ([`files_wait`]) be canceled?
