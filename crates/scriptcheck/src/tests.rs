@@ -116,7 +116,8 @@ const FEATURE_CASES: &[(&str, &str, &str)] = &[
     ("xmp", "var m = new XMPMeta();", "var m = new Meta();"),
     ("xmp", "var ns = XMPConst.NS_DC;", "var f = new XMPFile(p, 0, 0);"),
     ("xmp.file", "var f = new XMPFile(p, 0, 0);", "var m = new XMPMeta();"),
-    ("xmp.other", "var d = new XMPDateTime();", "var m = new XMPMeta();"),
+    ("xmp", "var d = new XMPDateTime();", "var d = new Date();"),
+    ("xmp.other", "XMPUtils.composeArrayItemPath(ns, 'a', 1);", "var d = new XMPDateTime();"),
     ("xmp.other", "var s = XMPUtils.catenateArrayItems(m, ns, 'a');", "var s = Utils.catenateArrayItems(m, ns, 'a');"),
 ];
 
@@ -214,7 +215,8 @@ fn the_dollar_objects_localize_property_is_not_the_global_localize_function() {
 #[test]
 fn features_are_listed_in_alphabetical_order_of_their_ids() {
     let ids: Vec<&str> = FeatureId::ALL.iter().map(|f| f.id()).collect();
-    assert!(ids.windows(2).all(|w| w[0] < w[1]), "{ids:?}");
+    assert!(ids.len() > 1 && ids.windows(2).all(|w| w[0] < w[1]), "{ids:?}");
+    // test-lint: allow all-unguarded ids, asserted above, holds one id for each entry
     assert!(FeatureId::ALL.windows(2).all(|w| w[0] < w[1]), "the enum is declared in the order of its ids");
 }
 
@@ -534,6 +536,7 @@ fn braced_name_escape_reports_later_syntax_and_member() {
     ] {
         let r = report(src);
         assert!(r.members.iter().all(|m| !m.name.starts_with("app")), "{src:?}: {:?}", r.members);
+        // test-lint: allow all-unguarded a source with no name to report may have no problems at all
         assert!(r.problems.iter().all(|p| p.detail.as_deref().is_none_or(|d| !d.starts_with("\\u{"))), "{src:?}: {:?}", r.problems);
     }
     // In an included file, the report names the file.
@@ -2661,7 +2664,9 @@ fn a_value_in_grouping_parentheses_is_what_the_name_holds() {
         "sel.length;\n",
     )
     .to_string();
-    let r = report(&(src + &deep));
+    // A small stack: following the parentheses once per level would overflow it.
+    let checked = std::thread::Builder::new().stack_size(256 << 10).spawn(move || report(&(src + &deep)));
+    let r = checked.unwrap().join().unwrap();
     let (lines, members) = written_lines_and_members(&r);
     assert_eq!(lines, [2, 4, 8, 9, 11, 12, 13, 17]);
     assert_eq!(members, ["app.activeDocument", "app.activeDocument.acmeLayers", "selection", "selection.length"]);

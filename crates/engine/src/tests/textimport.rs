@@ -7,6 +7,8 @@ use vectorcraft_doc::{NodeKind, TextKind};
 
 use crate::*;
 
+pub(crate) mod doc_pictures;
+
 fn session() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
@@ -216,6 +218,21 @@ fn rtf_places_as_area_type_with_its_character_and_paragraph_formatting() {
     assert_eq!((info["format"].as_str(), info["width"].as_f64()), (Some("rtf"), Some(468.0)));
     let q = s.execute("file.place.queue", &json!({"files": [file]})).unwrap();
     assert_eq!((q["count"].as_u64(), q["files"][0]["format"].as_str()), (Some(1), Some("rtf")));
+}
+
+/// The bytes of an RTF file's text read in the code page its font or the document names, when it is
+/// placed and when it is opened.
+#[test]
+fn rtf_text_reads_in_the_files_code_pages() {
+    let rtf = concat!(
+        r"{\rtf1\ansi\ansicpg932\deff0{\fonttbl{\f0\fcharset128 Mincho;}{\f1\fcharset0 Arial;}{\f2\fcharset204 Arial;}}",
+        r"\'93\'fa\'96\'7b {\f1 Caf\'e9} {\f2\'c8\'ec\'ff}\par}"
+    );
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"name": "a.rtf", "dataBase64": vectorcraft_format::base64_encode(rtf.as_bytes())})).unwrap();
+    assert_eq!(placed(&s, &r).0, "日本 Café Имя");
+    open_text(&mut s, "a.rtf", rtf.as_bytes(), json!({})).unwrap();
+    assert_eq!(opened_text(&s).0, "日本 Café Имя");
 }
 
 #[test]
@@ -553,26 +570,31 @@ fn malformed_docx_fails_cleanly() {
     zip64[end + 10..end + 12].copy_from_slice(&0xFFFFu16.to_le_bytes());
     let e = place(&mut s, "a.docx", &zip64).unwrap_err();
     assert!(e.contains("uses ZIP64 records"), "{e}");
-    // One paragraph more than placed type takes: a paragraph is written when the next one starts, so 100,002
-    // paragraphs write 100,001.
-    let e = place(&mut s, "a.docx", &store(&[("word/document.xml", document(&"<w:p/>".repeat(100_002)).as_bytes())])).unwrap_err();
+    // One paragraph more than placed type takes.
+    let e = place(&mut s, "a.docx", &store(&[("word/document.xml", document(&"<w:p/>".repeat(100_001)).as_bytes())])).unwrap_err();
     assert!(e.contains("too much text or formatting"), "{e}");
     // Containers nested past the depth read are skipped, and a part nested deeper still is refused.
     let nested = |n: usize| {
         let deep = format!("{}<w:p><w:r><w:t>deep</w:t></w:r></w:p>{}", "<w:sdt><w:sdtContent>".repeat(n), "</w:sdtContent></w:sdt>".repeat(n));
         store(&[("word/document.xml", document(&format!("{deep}<w:p><w:r><w:t>shallow</w:t></w:r></w:p>")).as_bytes())])
     };
-    let r = place(&mut s, "a.docx", &nested(100)).unwrap();
-    assert_eq!(placed(&s, &r).0, "shallow");
-    let e = place(&mut s, "a.docx", &nested(5000)).unwrap_err();
+    let (text, e, steps) = vectorcraft_testkit::with_stack(1 << 20, || {
+        let mut s = session();
+        let r = place(&mut s, "a.docx", &nested(100)).unwrap();
+        let text = placed(&s, &r).0;
+        let e = place(&mut s, "a.docx", &nested(5000)).unwrap_err();
+        (text, e, s.doc().unwrap().history.undo.len())
+    });
+    assert_eq!(text, "shallow");
     assert!(e.contains("nests elements more than 256 deep"), "{e}");
+    assert_eq!(steps, 1, "only the placed file's undo step");
     // A font name is cut to 256 bytes.
     let long = format!(r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="{}"/></w:rPr><w:t>font</w:t></w:r></w:p>"#, "é".repeat(1000));
     let r = place(&mut s, "a.docx", &store(&[("word/document.xml", document(&long).as_bytes())])).unwrap();
     let n = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
     let NodeKind::Text(t) = &n.kind else { panic!("not type") };
     assert_eq!(t.runs[0].style.font_family, "é".repeat(128));
-    assert_eq!(s.doc().unwrap().history.undo.len(), 2, "failed places leave no undo step");
+    assert_eq!(s.doc().unwrap().history.undo.len(), 1, "failed places leave no undo step");
 }
 
 #[test]
@@ -613,6 +635,499 @@ fn docx_based_on_chains_stop_at_a_cycle_and_after_32_styles() {
     assert_eq!(size("thirty-three"), size("plain"));
 }
 
+/// The type placed from a Word document whose body, styles part and numbering part hold `body`,
+/// `styles` and `numbering`, the numbering part named by a relationship, and the warnings.
+fn placed_lists(body: &str, styles: &str, numbering: &str) -> (Box<vectorcraft_doc::TextObject>, Value) {
+    let document = format!(r#"<w:document xmlns:w="{W_NS}"><w:body>{body}</w:body></w:document>"#);
+    let styles = format!(r#"<w:styles xmlns:w="{W_NS}">{styles}</w:styles>"#);
+    let numbering = format!(r#"<w:numbering xmlns:w="{W_NS}">{numbering}</w:numbering>"#);
+    let rels = concat!(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" "#,
+        r#"Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="lists.xml"/></Relationships>"#
+    );
+    let files = [
+        ("word/document.xml", document.as_str()),
+        ("word/_rels/document.xml.rels", rels),
+        ("word/styles.xml", styles.as_str()),
+        ("word/lists.xml", numbering.as_str()),
+    ];
+    let zip = cmd::fileio::zip::store(&files).unwrap();
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"name": "lists.docx", "dataBase64": vectorcraft_format::base64_encode(&zip)})).unwrap();
+    let n = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
+    let NodeKind::Text(t) = n.kind else { panic!("not type") };
+    (t, r["warnings"].clone())
+}
+
+/// The marker the layout draws before each paragraph of `t`.
+fn list_markers(t: &vectorcraft_doc::TextObject) -> Vec<Option<String>> {
+    let (text, mut counts) = (t.plain_text(), vectorcraft_doc::text::ListCounts::default());
+    let paras = t.paragraph_styles();
+    assert_eq!(text.split('\n').count(), paras.len());
+    text.split('\n').zip(&paras).map(|(line, p)| vectorcraft_doc::text::ParaList::next_marker(p.list, line.is_empty(), &mut counts)).collect()
+}
+
+/// A list level: its index, number format and text, and `rest` after them.
+fn lvl(index: usize, format: &str, text: &str, rest: &str) -> String {
+    format!(r#"<w:lvl w:ilvl="{index}"><w:start w:val="1"/><w:numFmt w:val="{format}"/><w:lvlText w:val="{text}"/>{rest}</w:lvl>"#)
+}
+
+/// List definition `id` holding `inside`, and the list instance of the same number.
+fn list_definition(id: usize, inside: &str) -> String {
+    format!(r#"<w:abstractNum w:abstractNumId="{id}">{inside}</w:abstractNum><w:num w:numId="{id}"><w:abstractNumId w:val="{id}"/></w:num>"#)
+}
+
+/// A paragraph holding `runs` at level `level` of list instance `num`, with `rest` in its properties.
+fn list_para(num: usize, level: usize, rest: &str, runs: &str) -> String {
+    format!(r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="{num}"/></w:numPr>{rest}</w:pPr>{runs}</w:p>"#)
+}
+
+fn word_run(text: &str) -> String {
+    format!("<w:r><w:t>{text}</w:t></w:r>")
+}
+
+#[test]
+fn docx_numbers_and_bullets_place_as_lists() {
+    let indent = |left: u32, hanging: u32| format!(r#"<w:pPr><w:ind w:left="{left}" w:hanging="{hanging}"/></w:pPr>"#);
+    let levels = [
+        lvl(0, "decimal", "%1.", &indent(720, 360)),
+        lvl(1, "lowerLetter", "%2.", &indent(1440, 360)),
+        lvl(2, "lowerRoman", "%3.", &format!(r#"<w:lvlJc w:val="right"/>{}"#, indent(2160, 180))),
+        lvl(3, "bullet", "\u{F0B7}", &format!(r#"{}<w:rPr><w:rFonts w:ascii="Symbol"/></w:rPr>"#, indent(2880, 360))),
+    ]
+    .concat();
+    // The second instance starts its first level at 5.
+    let five = r#"<w:num w:numId="2"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="5"/></w:lvlOverride></w:num>"#;
+    let body = [
+        list_para(1, 0, "", &word_run("one")),
+        list_para(1, 1, "", &word_run("one a")),
+        list_para(1, 1, "", &word_run("one b")),
+        list_para(1, 2, "", &word_run("one b i")),
+        list_para(1, 0, "", &word_run("two")),
+        format!("<w:p>{}</w:p>", word_run("plain")),
+        list_para(1, 0, "", &word_run("three")),
+        list_para(2, 0, "", &word_run("five")),
+        list_para(2, 0, "", &word_run("six")),
+        list_para(1, 3, "", &word_run("bullet")),
+    ]
+    .concat();
+    let (t, _) = placed_lists(&body, "", &format!("{}{five}", list_definition(1, &levels)));
+    assert_eq!(t.plain_text(), "one\none a\none b\none b i\ntwo\nplain\nthree\nfive\nsix\nbullet", "the markers are not text");
+    let markers = list_markers(&t);
+    let markers: Vec<_> = markers.iter().map(|m| m.as_deref().unwrap_or("none")).collect();
+    assert_eq!(markers, ["1.", "a.", "b.", "i.", "2.", "none", "3.", "5.", "6.", "\u{2022}"]);
+    let paras = t.paragraph_styles();
+    let starts: Vec<_> = paras.iter().map(|p| p.list.and_then(|l| l.start)).collect();
+    assert_eq!(starts, [None, None, None, None, None, None, Some(3), Some(5), None, None], "only the numbers a list does not count to are given");
+    let levels: Vec<_> = paras.iter().map(|p| p.list.map_or(0, |l| l.level)).collect();
+    assert_eq!(levels, [1, 2, 2, 3, 1, 0, 1, 1, 1, 4]);
+    let indents: Vec<_> = [0, 1, 3, 5, 9].map(|i: usize| (paras[i].laid_out_left_indent(), paras[i].first_line_indent)).into();
+    // The right-aligned third level hangs 9 pt in the document and 18 pt in the list.
+    assert_eq!(indents, [(36.0, -18.0), (72.0, -18.0), (108.0, -18.0), (0.0, 0.0), (144.0, -18.0)]);
+}
+
+#[test]
+fn docx_list_markers_without_a_list_of_their_own_place_as_text() {
+    let indent = |left: u32, hanging: u32| format!(r#"<w:pPr><w:ind w:left="{left}" w:hanging="{hanging}"/></w:pPr>"#);
+    let numbering = [
+        list_definition(1, &[lvl(0, "decimal", "%1)", &indent(720, 360)), lvl(1, "decimal", "%1.%2", &indent(1440, 720))].concat()),
+        list_definition(2, &lvl(0, "decimal", "Step %1:", r#"<w:suff w:val="space"/><w:rPr><w:b/></w:rPr>"#)),
+        list_definition(3, r#"<w:lvl w:ilvl="0"><w:start w:val="0"/><w:lvlText w:val="%1."/></w:lvl>"#),
+        list_definition(4, &lvl(0, "decimal", "%1.", &indent(720, 360))),
+        list_definition(5, &lvl(0, "decimal", "%1-", r#"<w:suff w:val="space"/><w:lvlJc w:val="right"/>"#)),
+    ]
+    .concat();
+    let row = |text: &str| format!("<w:tr><w:tc><w:p>{}</w:p></w:tc><w:tc>{}</w:tc></w:tr>", word_run(text), list_para(4, 0, "", ""));
+    let body = [
+        list_para(1, 0, "", "<w:r><w:t>alpha</w:t><w:br/><w:t>beta</w:t></w:r>"),
+        list_para(1, 1, "", &word_run("gamma")),
+        list_para(2, 0, "", &word_run("go")),
+        list_para(3, 0, "", &word_run("zero")),
+        list_para(3, 0, "", &word_run("one")),
+        format!("<w:tbl>{}{}</w:tbl>", row("x"), row("y")),
+        list_para(4, 0, "", ""),
+        list_para(4, 0, "", &word_run("after")),
+        list_para(1, 0, "<w:bidi/>", &word_run("שלום")),
+        list_para(5, 0, "", &word_run("right")),
+    ]
+    .concat();
+    let (t, _) = placed_lists(&body, "", &numbering);
+    assert_eq!(t.plain_text(), "1)\talpha\nbeta\n1.1\tgamma\nStep 1: go\n0.\tzero\none\nx\t1.\ny\t2.\n\nafter\n2) שלום\n1- right");
+    let markers = list_markers(&t);
+    let markers: Vec<_> = markers.iter().map(|m| m.as_deref().unwrap_or("none")).collect();
+    assert_eq!(
+        markers,
+        ["none", "none", "none", "none", "none", "1.", "none", "none", "none", "4.", "none", "none"],
+        "numbers from 1 with a period are a list's, and an empty paragraph is counted"
+    );
+    let step = t.runs.iter().find(|r| r.text == "Step 1: ").map(|r| r.style.font_style.as_str());
+    assert_eq!(step, Some("Bold"), "the marker takes its level's formatting");
+    let paras = t.paragraph_styles();
+    let lines: Vec<_> =
+        paras[..3].iter().map(|p| (p.left_indent, p.first_line_indent, p.tabs.iter().map(|t| t.position).collect::<Vec<_>>())).collect();
+    assert_eq!(
+        lines,
+        [(36.0, -18.0, vec![36.0]), (36.0, 0.0, vec![]), (72.0, -36.0, vec![72.0])],
+        "a tab after a marker goes to the left indent, where the text after a line break starts"
+    );
+    let indents = |i: usize| (paras[i].left_indent, paras[i].right_indent, paras[i].first_line_indent);
+    assert_eq!(indents(6), (0.0, 0.0, 0.0), "a list in a cell doesn't indent the row");
+    assert_eq!(indents(10), (0.0, 36.0, 0.0), "the first line of a right-to-left paragraph stays inside the frame");
+    assert_eq!(indents(11), (0.0, 0.0, 0.0), "a right-aligned marker without a tab after it starts at the indent");
+}
+
+#[test]
+fn docx_list_markers_the_lists_have_no_like_of_place_with_warnings() {
+    let levels = [lvl(0, "chineseCounting", "%1.", ""), lvl(1, "bullet", "\u{F0D8}", r#"<w:rPr><w:rFonts w:ascii="Wingdings"/></w:rPr>"#)].concat();
+    let numbering = list_definition(1, &levels);
+    let (number, bullet) = (list_para(1, 0, "", &word_run("number")), list_para(1, 1, "", &word_run("bullet")));
+    let (t, warnings) = placed_lists(&format!("{number}{bullet}"), "", &numbering);
+    assert_eq!(t.plain_text(), "number\nbullet");
+    assert_eq!(list_markers(&t), [Some("1.".to_string()), Some("\u{2022}".to_string())]);
+    assert_eq!(warnings.as_array().map(Vec::len), Some(2), "{warnings}");
+    let told: Vec<_> = ["Arabic digits", "dots"].into_iter().enumerate().map(|(i, w)| warnings[i].as_str().is_some_and(|s| s.contains(w))).collect();
+    assert_eq!(told, [true, true], "{warnings}");
+}
+
+#[test]
+fn docx_symbol_bullets_are_read_in_the_font_of_their_level_or_paragraph_mark() {
+    let symbol = r#"<w:rPr><w:rFonts w:ascii="Symbol"/></w:rPr>"#;
+    let numbering = list_definition(1, &[lvl(0, "bullet", "\u{F0A7}", ""), lvl(1, "bullet", "\u{F0A7}", symbol)].concat());
+    let wingdings = r#"<w:rPr><w:rFonts w:ascii="Wingdings"/></w:rPr>"#;
+    let (square, club) = (list_para(1, 0, wingdings, &word_run("square")), list_para(1, 1, wingdings, &word_run("club")));
+    let (t, warnings) = placed_lists(&square, "", &numbering);
+    assert_eq!(list_markers(&t), [Some("\u{25AA}".to_string())], "a level without a font has the paragraph mark's");
+    assert!(!warnings.to_string().contains("dots"), "{warnings}");
+    let (t, warnings) = placed_lists(&club, "", &numbering);
+    assert_eq!(list_markers(&t), [Some("\u{2022}".to_string())]);
+    assert!(warnings.to_string().contains("dots"), "{warnings}");
+    let (t, _) = placed_lists(&format!("<w:tbl><w:tr><w:tc>{square}</w:tc></w:tr></w:tbl>"), "", &numbering);
+    assert_eq!(t.plain_text(), "\u{25AA} square");
+    assert_eq!(t.runs.len(), 1, "the bullet placed as text is in the text's font, not the symbol font of the paragraph mark");
+
+    // A check mark isn't at a symbol font's codes, also when the font is the paragraph style's or
+    // the level's, and a space draws nothing in one.
+    let levels =
+        [lvl(0, "bullet", "\u{2713}", ""), lvl(1, "bullet", "\u{2713}", symbol), lvl(2, "bullet", " ", ""), lvl(3, "bullet", "\u{A0}", "")].concat();
+    let style = format!(r#"<w:style w:type="paragraph" w:styleId="W">{wingdings}</w:style>"#);
+    let calibri = r#"<w:r><w:rPr><w:rFonts w:ascii="Calibri"/></w:rPr><w:t>text</w:t></w:r>"#;
+    let body: String = (0..4).map(|level| list_para(1, level, r#"<w:pStyle w:val="W"/>"#, calibri)).collect();
+    let (t, warnings) = placed_lists(&body, &style, &list_definition(1, &levels));
+    assert_eq!(t.plain_text(), "\u{2713}\ttext\n\u{2713}\ttext\ntext\ntext");
+    let marked: Vec<_> = t.runs.iter().filter(|r| r.text.contains('\u{2713}')).map(|r| r.style.font_family.as_str()).collect();
+    assert!(!marked.is_empty() && !marked.contains(&"Wingdings") && !marked.contains(&"Symbol"), "{marked:?}");
+    assert!(!warnings.to_string().contains("dots"), "{warnings}");
+}
+
+#[test]
+fn docx_styles_put_paragraphs_in_lists() {
+    let indent = r#"<w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>"#;
+    let numbering = [
+        list_definition(
+            1,
+            &[
+                lvl(0, "decimal", "%1.", &format!(r#"<w:pStyle w:val="H1"/>{indent}"#)),
+                // Its numbers never start again.
+                lvl(1, "decimal", "%2.", &format!(r#"<w:lvlRestart w:val="0"/><w:pStyle w:val="H2"/>{indent}"#)),
+            ]
+            .concat(),
+        ),
+        list_definition(2, r#"<w:numStyleLink w:val="Outline"/>"#),
+        list_definition(3, &format!(r#"<w:styleLink w:val="Outline"/>{}"#, lvl(0, "upperRoman", "%1.", ""))),
+    ]
+    .concat();
+    let styles = concat!(
+        r#"<w:style w:type="paragraph" w:styleId="H1"><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style>"#,
+        r#"<w:style w:type="paragraph" w:styleId="H2"><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style>"#,
+    );
+    let para = |style: &str, rest: &str, text: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="{style}"/>{rest}</w:pPr>{}</w:p>"#, word_run(text));
+    let body = [
+        para("H1", "", "A"),
+        para("H2", "", "B"),
+        para("H1", "", "C"),
+        para("H2", "", "D"),
+        para("H1", r#"<w:numPr><w:numId w:val="0"/></w:numPr>"#, "E"),
+        para("H1", r#"<w:ind w:left="1000"/>"#, "F"),
+        list_para(2, 0, "", &word_run("G")),
+    ]
+    .concat();
+    let (t, _) = placed_lists(&body, styles, &numbering);
+    let markers = list_markers(&t);
+    let markers: Vec<_> = markers.iter().map(|m| m.as_deref().unwrap_or("none")).collect();
+    assert_eq!(markers, ["1.", "1.", "2.", "2.", "none", "3.", "I."]);
+    let paras = t.paragraph_styles();
+    let indents: Vec<_> = [0, 1, 4, 5].map(|i: usize| paras[i].laid_out_left_indent()).into();
+    assert_eq!(indents, [36.0, 36.0, 0.0, 50.0], "a paragraph's own indent wins over its list's, and number 0 takes it out of the list");
+}
+
+#[test]
+fn docx_hidden_and_deleted_paragraph_marks_and_line_ends_in_the_xml_keep_lists_in_step() {
+    let hidden = "<w:rPr><w:vanish/></w:rPr>";
+    let deleted = r#"<w:rPr><w:del w:id="1" w:author="A"/></w:rPr>"#;
+    let body = [
+        list_para(1, 0, hidden, &word_run("run ")),
+        list_para(1, 0, "", &word_run("in\nhere")),
+        list_para(1, 0, hidden, &format!("<w:r>{hidden}<w:t>unseen</w:t></w:r>")),
+        list_para(1, 0, "", &word_run("next")),
+        list_para(1, 0, deleted, r#"<w:del w:id="2" w:author="A"><w:r><w:delText>gone</w:delText></w:r></w:del>"#),
+        list_para(1, 0, "", &word_run("last")),
+        format!("<w:p><w:pPr>{hidden}</w:pPr>{}</w:p>", word_run("plain ")),
+        list_para(1, 0, "", &word_run("joined")),
+        list_para(1, 0, deleted, "<w:r><w:t>end</w:t><w:br/></w:r>"),
+        list_para(1, 0, "", &word_run("broken")),
+        list_para(1, 0, "", &word_run("six")),
+    ]
+    .concat();
+    let (t, _) = placed_lists(&body, "", &list_definition(1, &lvl(0, "decimal", "%1.", "")));
+    assert_eq!(t.plain_text(), "run in here\nnext\nlast\nplain joined\nend\nbroken\nsix");
+    let markers = list_markers(&t);
+    let markers: Vec<_> = markers.iter().map(|m| m.as_deref().unwrap_or("none")).collect();
+    assert_eq!(markers, ["1.", "2.", "3.", "4.", "5.", "none", "6."]);
+
+    let cell = |rest: &str, text: &str| format!("<w:tc><w:p><w:pPr>{rest}</w:pPr>{}</w:p></w:tc>", word_run(text));
+    let row = [cell("", "a"), format!("<w:tc><w:p><w:pPr>{deleted}</w:pPr></w:p></w:tc>"), cell(deleted, "c")].concat();
+    let body = format!("<w:p><w:pPr>{deleted}</w:pPr>{}</w:p><w:tbl><w:tr>{row}</w:tr></w:tbl><w:p>{}</w:p>", word_run("Intro"), word_run("end"));
+    let (t, _) = placed_lists(&body, "", "");
+    assert_eq!(t.plain_text(), "Intro\na\t\tc\nend", "a deleted mark doesn't join a paragraph to a table or a cell to another");
+
+    // A numbered cell without text has its number whether or not its paragraph's mark is hidden.
+    let rows: String =
+        ["", deleted, hidden, ""].iter().map(|rest| format!("<w:tr><w:tc>{}</w:tc>{}</w:tr>", list_para(1, 0, rest, ""), cell("", "x"))).collect();
+    let (t, _) = placed_lists(&format!("<w:tbl>{rows}</w:tbl>"), "", &list_definition(1, &lvl(0, "decimal", "%1.", "")));
+    assert_eq!(t.plain_text(), "1.\tx\n2.\tx\n3.\tx\n4.\tx");
+}
+
+/// A list goes on in the document's text boxes, whose text comes after its own.
+#[test]
+fn docx_lists_go_on_in_text_boxes() {
+    let boxed = |text: &str| format!("<w:r><w:pict><w:txbxContent>{}</w:txbxContent></w:pict></w:r>", list_para(1, 0, "", &word_run(text)));
+    let first = [word_run("one"), boxed("three"), boxed("four")].concat();
+    let body = [list_para(1, 0, "", &first), list_para(1, 0, "", &word_run("two"))].concat();
+    let (t, _) = placed_lists(&body, "", &list_definition(1, &lvl(0, "decimal", "%1.", "")));
+    assert_eq!(t.plain_text(), "one\ntwo\nthree\nfour");
+    let markers: Vec<_> = list_markers(&t).into_iter().flatten().collect();
+    assert_eq!(markers, ["1.", "2.", "3.", "4."]);
+}
+
+#[test]
+fn docx_deleted_table_rows_and_cells_are_left_out_and_not_counted() {
+    let numbered = format!("<w:tc>{}</w:tc>", list_para(1, 0, "", ""));
+    let cell = |props: &str, text: &str| format!("<w:tc>{props}<w:p>{}</w:p></w:tc>", word_run(text));
+    let row = |props: &str, cells: &str| format!("<w:tr>{props}{cells}</w:tr>");
+    let deleted_row = r#"<w:trPr><w:del w:id="1" w:author="A"/></w:trPr>"#;
+    let deleted_cell = r#"<w:tcPr><w:cellDel w:id="2" w:author="A"/></w:tcPr>"#;
+    let rows = [
+        row("", &format!("{numbered}{}", cell("", "a"))),
+        row(deleted_row, &format!("{numbered}{}", cell("", "row"))),
+        row("", &format!("{numbered}{}{}", cell(deleted_cell, "cell"), cell("", "b"))),
+        // Every cell of a row that isn't deleted itself.
+        row("", &cell(deleted_cell, "cells")),
+        row("", &format!("{numbered}{}", cell("", "c"))),
+    ]
+    .concat();
+    let (t, _) = placed_lists(&format!("<w:tbl>{rows}</w:tbl>"), "", &list_definition(1, &lvl(0, "decimal", "%1.", "")));
+    assert_eq!(t.plain_text(), "1.\ta\n2.\tb\n3.\tc");
+
+    // The text around a deleted table is one paragraph when the mark before it is deleted too, and a
+    // deleted table in a cell leaves the cell in its row.
+    let deleted_mark = r#"<w:pPr><w:rPr><w:del w:id="3" w:author="A"/></w:rPr></w:pPr>"#;
+    let table = |rows: &str| format!("<w:tbl>{rows}</w:tbl>");
+    let gone = table(&row(deleted_row, &cell("", "row")));
+    let body = [
+        format!("<w:p>{deleted_mark}{}</w:p>{gone}<w:p>{}</w:p>", word_run("start "), word_run("end")),
+        table(&row("", &format!("{}<w:tc>{}<w:p>{}</w:p></w:tc>", cell("", "a"), table(&row("", &cell(deleted_cell, "cell"))), word_run("b")))),
+    ]
+    .concat();
+    let (t, _) = placed_lists(&body, "", "");
+    assert_eq!(t.plain_text(), "start end\na\tb");
+}
+
+#[test]
+fn docx_text_that_goes_on_in_a_list_paragraph_has_no_hanging_indent_without_a_marker() {
+    let numbering = list_definition(1, &lvl(0, "decimal", "%1)", r#"<w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>"#));
+    let plain = format!("<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr>{}</w:p>", word_run("plain "));
+    let body = [plain, list_para(1, 0, "", &word_run("joined")), list_para(1, 0, "", &word_run("next"))].concat();
+    let (t, _) = placed_lists(&body, "", &numbering);
+    assert_eq!(t.plain_text(), "plain joined\n2)\tnext");
+    let indents: Vec<_> = t.paragraph_styles().iter().map(|p| (p.left_indent, p.first_line_indent)).collect();
+    assert_eq!(indents, [(36.0, 0.0), (36.0, -18.0)]);
+    let directions: Vec<_> = t.paragraph_styles().iter().map(|p| p.direction).collect();
+    assert_eq!(directions, [None, Some(vectorcraft_doc::text::ParaDirection::LeftToRight)], "only a marker sets the direction");
+}
+
+#[test]
+fn docx_numbers_count_on_from_a_level_that_was_skipped() {
+    let levels = [lvl(0, "decimal", "%1", ""), lvl(1, "decimal", "%1.%2", ""), lvl(2, "decimal", "%1.%2.%3", "")].concat();
+    // The second instance starts its second level at 5.
+    let five = r#"<w:num w:numId="2"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="1"><w:startOverride w:val="5"/></w:lvlOverride></w:num>"#;
+    let body: String =
+        [(1, 0), (1, 2), (1, 1), (1, 2), (2, 0), (2, 2), (2, 1)].map(|(num, level)| list_para(num, level, "", &word_run("x"))).concat();
+    let (t, _) = placed_lists(&body, "", &format!("{}{five}", list_definition(1, &levels)));
+    assert_eq!(t.plain_text(), "1\tx\n1.1.1\tx\n1.2\tx\n1.2.1\tx\n2\tx\n2.5.1\tx\n2.6\tx");
+    let body = [list_para(1, 1, "", &word_run("x")), list_para(1, 0, "", &word_run("x"))].concat();
+    let (t, _) = placed_lists(&body, "", &list_definition(1, &levels));
+    assert_eq!(t.plain_text(), "1.1\tx\n2\tx", "also at the start of the list");
+}
+
+#[test]
+fn docx_list_markers_stay_beside_their_text() {
+    let indent = r#"<w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>"#;
+    let numbering = [
+        list_definition(1, &[lvl(0, "decimal", "%1.", indent), lvl(1, "none", "", indent)].concat()),
+        list_definition(2, &lvl(0, "decimal", "%1)", indent)),
+    ]
+    .concat();
+    let body = [
+        list_para(1, 0, "", &word_run("كتاب")),
+        list_para(1, 1, "", &word_run("blank")),
+        list_para(2, 0, r#"<w:jc w:val="right"/>"#, &word_run("right")),
+    ]
+    .concat();
+    let (t, _) = placed_lists(&body, "", &numbering);
+    assert_eq!(t.plain_text(), "كتاب\nblank\n1) right", "a marker in right-aligned type has a space after it, not a tab");
+    let paras = t.paragraph_styles();
+    assert_eq!(paras[0].direction, Some(vectorcraft_doc::text::ParaDirection::LeftToRight), "the marker is at the left whatever the text's script");
+    assert_eq!((paras[1].left_indent, paras[1].first_line_indent), (36.0, 0.0), "the first line after a blank marker starts at the indent");
+}
+
+/// Where the layout sets the first character of `word` in `t` and the glyph before it, from the
+/// frame's left edge.
+fn word_and_glyph_before(t: &vectorcraft_doc::TextObject, word: &str) -> (f64, Option<f64>) {
+    let at = t.plain_text().find(word).unwrap();
+    let glyphs = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).glyphs;
+    let i = glyphs.iter().position(|g| g.len > 0 && g.byte == at).unwrap();
+    (glyphs[i].origin.x, i.checked_sub(1).map(|before| glyphs[before].origin.x))
+}
+
+/// Where the layout sets the first character of `word` in `t`, from the frame's left edge.
+fn word_starts(t: &vectorcraft_doc::TextObject, word: &str) -> f64 {
+    word_and_glyph_before(t, word).0
+}
+
+/// Where the list marker before `word` ends in `t`, from the frame's left edge: where the tab
+/// between them starts.
+fn marker_ends(t: &vectorcraft_doc::TextObject, word: &str) -> f64 {
+    word_and_glyph_before(t, word).1.unwrap()
+}
+
+#[test]
+fn docx_text_after_a_wide_right_aligned_marker_starts_at_the_left_indent() {
+    let level = |index: usize, format: &str, text: &str| {
+        let start = r#"<w:start w:val="88"/>"#;
+        let rest = r#"<w:lvlJc w:val="right"/><w:pPr><w:ind w:left="2160" w:hanging="180"/></w:pPr>"#;
+        format!(r#"<w:lvl w:ilvl="{index}">{start}<w:numFmt w:val="{format}"/><w:lvlText w:val="{text}"/>{rest}</w:lvl>"#)
+    };
+    let numbering = list_definition(1, &[level(0, "lowerRoman", "%1."), level(1, "decimal", "(%1.%2.%2.%2)")].concat());
+    let runs = |first: &str, second: &str| format!("<w:r><w:t>{first}</w:t><w:br/><w:t>{second}</w:t></w:r>");
+    let body = [list_para(1, 0, "", &runs("listed", "below")), list_para(1, 1, "", &runs("typed", "under"))].concat();
+    let (t, _) = placed_lists(&body, "", &numbering);
+    assert_eq!(t.plain_text(), "listed\nbelow\n(lxxxviii.88.88.88)\ttyped\nunder");
+    assert_eq!(list_markers(&t).first().cloned().flatten().as_deref(), Some("lxxxviii."));
+    let paras = t.paragraph_styles();
+    assert!(paras[0].first_line_indent < -18.0 && paras[2].first_line_indent < -18.0, "both markers are wider than 18 pt");
+    for word in ["listed", "below", "typed", "under"] {
+        let x = word_starts(&t, word);
+        assert!((x - 108.0).abs() < 1e-6, "{word} starts at {x}");
+    }
+}
+
+#[test]
+fn docx_right_aligned_marker_without_a_hanging_indent_ends_where_the_first_line_starts() {
+    let level = |index: usize, text: &str, first: i32| {
+        let rest = format!(r#"<w:lvlJc w:val="right"/><w:pPr><w:ind w:left="720" w:firstLine="{first}"/></w:pPr>"#);
+        lvl(index, "decimal", text, &rest)
+    };
+    // A list and a marker placed as text, at the left indent of 36 pt and half an inch after it.
+    let levels = [level(0, "%1.", 0), level(1, "%2)", 0), level(2, "%3.", 720), level(3, "%4)", 720)].concat();
+    let body: String = ["one", "two", "three", "four"].iter().enumerate().map(|(i, word)| list_para(1, i, "", &word_run(word))).collect();
+    let (t, _) = placed_lists(&body, "", &list_definition(1, &levels));
+    assert_eq!(t.plain_text(), "one\n1)\ttwo\nthree\n1)\tfour");
+    for (word, first, stop) in [("one", 36.0, 72.0), ("two", 36.0, 72.0), ("three", 72.0, 108.0), ("four", 72.0, 108.0)] {
+        let end = marker_ends(&t, word);
+        assert!((end - first).abs() < 0.01, "the marker before {word} ends at {end}");
+        let x = word_starts(&t, word);
+        assert!((x - stop).abs() < 1e-6, "{word} starts at {x}");
+    }
+}
+
+#[test]
+fn docx_text_after_a_marker_placed_as_text_goes_to_a_left_indent_of_0() {
+    let numbering = list_definition(1, &lvl(0, "decimal", "%1)", r#"<w:pPr><w:ind w:left="0" w:hanging="720"/></w:pPr>"#));
+    let (t, _) = placed_lists(&list_para(1, 0, "", &word_run("word")), "", &numbering);
+    assert_eq!(t.plain_text(), "1)\tword");
+    let x = word_starts(&t, "word");
+    assert!(x.abs() < 1e-6, "the text starts at {x}");
+}
+
+#[test]
+fn docx_text_after_a_marker_placed_as_text_starts_at_the_frames_edge_when_the_left_indent_is_before_it() {
+    let numbering = list_definition(1, &lvl(0, "decimal", "%1)", r#"<w:pPr><w:ind w:left="-360" w:hanging="720"/></w:pPr>"#));
+    let (t, _) = placed_lists(&list_para(1, 0, "", &word_run("word")), "", &numbering);
+    assert_eq!(t.plain_text(), "1)\tword");
+    let paras = t.paragraph_styles();
+    assert_eq!((paras[0].left_indent, paras[0].first_line_indent), (-18.0, -36.0));
+    let x = word_starts(&t, "word");
+    assert!(x.abs() < 1e-6, "the text starts at {x}");
+}
+
+#[test]
+fn docx_whose_numbering_part_cannot_be_read_places_without_its_lists() {
+    // Cut short, and nested more than 256 deep.
+    let parts = [("<w:num>".to_string(), "well-formed"), (format!("{}{}", "<w:num>".repeat(300), "</w:num>".repeat(300)), "deep")];
+    vectorcraft_testkit::with_stack(1 << 20, || {
+        for (numbering, why) in &parts {
+            let (t, warnings) = placed_lists(&list_para(1, 0, "", &word_run("kept")), "", numbering);
+            assert_eq!(t.plain_text(), "kept");
+            assert_eq!(list_markers(&t), [None]);
+            let warnings = warnings.to_string();
+            assert!(warnings.contains("were left out") && warnings.contains(why), "{warnings}");
+        }
+    });
+}
+
+/// A document whose relationships name parts that its package doesn't have is placed with a warning
+/// for each, and one without such parts or relationships is placed without warnings.
+#[test]
+fn docx_names_the_parts_its_package_does_not_have() {
+    let document = format!(r#"<w:document xmlns:w="{W_NS}"><w:body>{}</w:body></w:document>"#, list_para(1, 0, "", &word_run("kept")));
+    let place = |rels: &str| {
+        let rels = format!("<Relationships>{rels}</Relationships>");
+        let files = [("word/document.xml", document.as_str()), ("word/_rels/document.xml.rels", rels.as_str())];
+        let zip = cmd::fileio::zip::store(&files).unwrap();
+        let mut s = session();
+        let r = s.execute("file.place", &json!({"name": "a.docx", "dataBase64": vectorcraft_format::base64_encode(&zip)})).unwrap();
+        assert_eq!(placed(&s, &r).0, "kept");
+        r["warnings"].clone()
+    };
+    let rel = |kind: &str, target: &str| format!(r#"<Relationship Id="{kind}" Type="officeDocument/{kind}" Target="{target}"/>"#);
+    assert_eq!(place(""), json!([]));
+    let lists = |name: &str| format!("the Word document's list numbers, bullets and list indents were left out: its package has no `{name}`");
+    let all = [rel("theme", "theme/theme1.xml"), rel("numbering", "lists.xml"), rel("styles", "/word/styles.xml")].concat();
+    assert_eq!(
+        place(&all),
+        json!([
+            "the Word document's theme fonts were left out: its package has no `word/theme/theme1.xml`",
+            lists("word/lists.xml"),
+            "the Word document's styles were left out: its package has no `word/styles.xml`",
+        ])
+    );
+    // A long name is cut to 256 bytes.
+    assert_eq!(place(&rel("numbering", &"x".repeat(1000))), json!([lists(&format!("word/{}", "x".repeat(251)))]));
+}
+
+#[test]
+fn docx_paragraph_that_names_only_its_list_keeps_its_styles_level() {
+    let two = [lvl(0, "decimal", "%1.", ""), lvl(1, "lowerLetter", "%2.", "")].concat();
+    let numbering = [list_definition(1, &two), list_definition(2, &two), list_definition(3, &lvl(0, "upperRoman", "%1.", ""))].concat();
+    let styles = r#"<w:style w:type="paragraph" w:styleId="S"><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr></w:pPr></w:style>"#;
+    let para =
+        |num: usize| format!(r#"<w:p><w:pPr><w:pStyle w:val="S"/><w:numPr><w:numId w:val="{num}"/></w:numPr></w:pPr>{}</w:p>"#, word_run("item"));
+    let (t, _) = placed_lists(&[para(2), para(3)].concat(), styles, &numbering);
+    assert_eq!(list_markers(&t), [Some("a.".to_string()), Some("I.".to_string())], "a list without the style's level takes its first");
+    let levels: Vec<_> = t.paragraph_styles().iter().map(|p| p.list.map_or(0, |l| l.level)).collect();
+    assert_eq!(levels, [2, 1]);
+}
+
 /// Run containers and table rows nested more than 64 deep are left out; ones nested 60 deep are placed.
 #[test]
 fn docx_run_containers_and_table_rows_nested_past_the_depth_read_are_left_out() {
@@ -646,6 +1161,10 @@ type Word97Style = (u16, u16, Vec<u8>, Vec<u8>);
 struct Word97 {
     /// The main text's pieces: their text and whether it is stored compressed.
     pieces: Vec<(&'static str, bool)>,
+    /// The pieces' own properties (`Pcd.prm`), by piece; 0 for the ones past the end.
+    prms: Vec<u16>,
+    /// The lists of properties the Clx holds (`RgPrc`), which a Prm1 names.
+    prcs: Vec<Vec<u8>>,
     /// Character properties of characters `start..end`.
     chpx: Vec<(u32, u32, Vec<u8>)>,
     /// The character properties of character `cp`, instead of `chpx`'s.
@@ -665,12 +1184,23 @@ struct Word97 {
     zero_table: bool,
     /// `ccpFtn`, `ccpHdd`, `ccpAtn`, `ccpEdn`, `ccpTxbx` and `ccpHdrTxbx`.
     stories: [u32; 6],
+    /// The main text's length, when other stories follow it in the pieces.
+    ccp_text: Option<u32>,
+    /// The PlcftxbxTxt's character positions, and `fReusable` and `lid` of its FTXBXSs.
+    box_cps: Vec<u32>,
+    boxes: Vec<(u16, u32)>,
+    /// The PlcfSpa: each shape's anchor and identifier.
+    anchors: Vec<(u32, u32)>,
+    /// Bytes written at the end of the PlcfSpa, which is these bytes alone when there are no anchors.
+    anchors_tail: Vec<u8>,
     /// Characters `ccpText` gives beyond the pieces.
     ccp_extra: u32,
     /// A Clx to write instead of the pieces'.
     clx: Option<Vec<u8>>,
     /// Changes the character properties' bin table: its file positions, then its page numbers.
     chpx_bin: Option<fn(&mut Vec<u32>)>,
+    /// The `Data` stream, which holds the pictures; empty: there is none.
+    data: Vec<u8>,
 }
 
 /// One 512-byte property page of `runs` (file positions and properties), written to `wd`; its
@@ -771,12 +1301,14 @@ impl Word97 {
         for (text, _) in &self.pieces {
             cps.push(cps.last().unwrap() + text.encode_utf16().count() as u32);
         }
-        let pcds = self.pieces.iter().zip(&stored).flat_map(|((_, compressed), &at)| {
+        let prms = self.prms.iter().copied().chain(std::iter::repeat(0));
+        let pcds = self.pieces.iter().zip(&stored).zip(prms).flat_map(|(((_, compressed), &at), prm)| {
             let fc = if *compressed { (at * 2) | 0x4000_0000 } else { at };
-            [&[0u8, 0][..], &fc.to_le_bytes(), &[0, 0]].concat()
+            [&[0u8, 0][..], &fc.to_le_bytes(), &prm.to_le_bytes()].concat()
         });
         let plc: Vec<u8> = cps.iter().flat_map(|c| c.to_le_bytes()).chain(pcds).collect();
-        let clx = self.clx.clone().unwrap_or_else(|| [vec![0x02], (plc.len() as u32).to_le_bytes().to_vec(), plc].concat());
+        let prcs = self.prcs.iter().flat_map(|p| [&[0x01][..], &(p.len() as u16).to_le_bytes(), p].concat());
+        let clx = self.clx.clone().unwrap_or_else(|| prcs.chain([vec![0x02], (plc.len() as u32).to_le_bytes().to_vec(), plc].concat()).collect());
         let words = |v: &[u16]| v.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
         let mut stsh = words(&[18, self.cstd.unwrap_or(self.styles.len() as u16), 10, 1, 0, 15, 0, 0, 0, 0]);
         for (istd, s) in self.styles.iter().enumerate() {
@@ -810,13 +1342,33 @@ impl Word97 {
             pairs[index] = (table.len() as u32, part.len() as u32);
             table.extend(part);
         }
+        let ccp_text = self.ccp_text.unwrap_or(chars.len() as u32) + self.ccp_extra;
+        let dwords = |v: &mut dyn Iterator<Item = u32>| v.flat_map(u32::to_le_bytes).collect::<Vec<u8>>();
+        if !self.box_cps.is_empty() {
+            let mut part = dwords(&mut self.box_cps.iter().copied());
+            for (reusable, shape) in &self.boxes {
+                part.extend([&[0; 8][..], &reusable.to_le_bytes(), &[0; 4], &shape.to_le_bytes(), &[0; 4]].concat());
+            }
+            pairs[56] = (table.len() as u32, part.len() as u32);
+            table.extend(part);
+        }
+        if !self.anchors.is_empty() || !self.anchors_tail.is_empty() {
+            let last = (!self.anchors.is_empty()).then_some(ccp_text);
+            let mut part = dwords(&mut self.anchors.iter().map(|a| a.0).chain(last));
+            for (_, shape) in &self.anchors {
+                part.extend([&shape.to_le_bytes()[..], &[0; 22]].concat());
+            }
+            part.extend(&self.anchors_tail);
+            pairs[40] = (table.len() as u32, part.len() as u32);
+            table.extend(part);
+        }
         let mut put = |at: usize, bytes: &[u8]| wd[at..at + bytes.len()].copy_from_slice(bytes);
         let flags = self.flags | if self.zero_table { 0 } else { 0x0200 };
         put(0, &words(&[0xA5EC, if self.nfib == 0 { 0x00C1 } else { self.nfib }]));
         put(10, &words(&[flags, 0x00BF]));
         put(32, &words(&[14]));
         put(62, &words(&[22]));
-        put(76, &(chars.len() as u32 + self.ccp_extra).to_le_bytes());
+        put(76, &ccp_text.to_le_bytes());
         for (i, n) in [4, 5, 7, 8, 9, 10].into_iter().zip(self.stories) {
             put(64 + 4 * i, &n.to_le_bytes());
         }
@@ -824,12 +1376,16 @@ impl Word97 {
         for (i, (fc, lcb)) in pairs.iter().enumerate() {
             put(154 + 8 * i, &[fc.to_le_bytes(), lcb.to_le_bytes()].concat());
         }
-        compound_file(&[("WordDocument", &wd), (if self.zero_table { "0Table" } else { "1Table" }, &table)])
+        let mut streams = vec![("WordDocument", wd.as_slice()), (if self.zero_table { "0Table" } else { "1Table" }, &table)];
+        if !self.data.is_empty() {
+            streams.push(("Data", &self.data));
+        }
+        compound_file(&streams)
     }
 }
 
 /// A compound file holding `streams`.
-fn compound_file(streams: &[(&str, &[u8])]) -> Vec<u8> {
+pub(crate) fn compound_file(streams: &[(&str, &[u8])]) -> Vec<u8> {
     let mut cf = cfb::CompoundFile::create(std::io::Cursor::new(Vec::new())).unwrap();
     for (name, bytes) in streams {
         std::io::Write::write_all(&mut cf.create_stream(name).unwrap(), bytes).unwrap();
@@ -915,6 +1471,202 @@ fn doc_places_as_area_type_with_its_styles_and_formatting() {
     assert_eq!((q["count"].as_u64(), q["files"][0]["format"].as_str()), (Some(1), Some("doc")));
 }
 
+/// The Prm0 of the sprm `isprm` stands for, with operand `val`.
+fn prm0(isprm: u8, val: u8) -> u16 {
+    u16::from_le_bytes([isprm << 1, val])
+}
+
+/// The Prm1 of list `igrpprl` of the Clx.
+fn prm1(igrpprl: u16) -> u16 {
+    (igrpprl << 1) | 1
+}
+
+#[test]
+fn doc_saved_with_fast_save_places_with_the_properties_of_its_pieces() {
+    use vectorcraft_doc::Justify;
+    // Normal: 11 pt with 8 pt after; Heading 1: centered, bold, 16 pt; Heading 2, based on Normal:
+    // italic; a character style: italic.
+    let mut styles = vec![
+        Some((1, 0x0FFF, prls(&[(0xA414, &[160, 0])]), prls(&[(0x4A43, &[22, 0])]))),
+        Some((1, 0x0FFF, prls(&[(0x2403, &[1])]), prls(&[(0x0835, &[1]), (0x4A43, &[32, 0])]))),
+        Some((1, 0, vec![], prls(&[(0x0836, &[1])]))),
+    ];
+    styles.resize_with(10, || None);
+    styles.push(Some((2, 0x0FFF, vec![], prls(&[(0x0836, &[1])]))));
+    let doc = |flags| Word97 {
+        pieces: vec![
+            ("Old ", true),      // 0 to 3
+            ("words\r", true),   // 4 to 9
+            ("Title\r", true),   // 10 to 15
+            ("gone", true),      // 16 to 19
+            ("right\r", false),  // 20 to 25
+            ("a", true),         // 26
+            ("b\r", true),       // 27 and 28
+            ("Sub\r", true),     // 29 to 32
+            ("plain\r", true),   // 33 to 38
+            ("the end\r", true), // 39 to 46
+        ],
+        prms: vec![
+            prm0(0x55, 1), // sprmCFBold
+            0,
+            prm1(0),
+            prm0(0x41, 1), // sprmCFRMarkDel
+            prm1(1),
+            prm0(0x05, 2), // sprmPJc, in a piece that holds no paragraph mark
+            prm0(0x05, 1),
+            prm0(0x04, 1),    // sprmPIncLvl
+            prm0(0x55, 0x80), // bold as the styles give it
+            prm1(9),          // no such list
+        ],
+        prcs: vec![
+            // Heading 1, and no direct character formatting.
+            prls(&[(0x4600, &[1, 0]), (0x2A33, &[0])]),
+            // Aligned to the end, 36 pt from the start; the character style, at 24 pt.
+            prls(&[(0x2461, &[2]), (0x845E, &720i16.to_le_bytes()), (0x4A30, &[10, 0]), (0x4A43, &[48, 0])]),
+        ],
+        chpx: vec![(10, 16, prls(&[(0x4A43, &[20, 0])])), (20, 26, prls(&[(0x0835, &[1]), (0x2A3E, &[1])])), (33, 39, prls(&[(0x0835, &[1])]))],
+        // "Sub" is in Heading 1, aligned right: its piece makes it Heading 2 and keeps the alignment.
+        papx: [9, 15, 25, 28, 32, 38, 46].map(|mark| if mark == 32 { (mark, 1, prls(&[(0x2403, &[2])])) } else { (mark, 0, vec![]) }).to_vec(),
+        styles: styles.clone(),
+        fonts: vec!["Arial"],
+        flags,
+        ..Word97::default()
+    };
+    // fComplex with three fast saves (cQuickSaves), then the same pieces after a full save.
+    for flags in [0x0034, 0] {
+        let mut s = session();
+        let file = json!({"name": "fast.doc", "dataBase64": vectorcraft_format::base64_encode(&doc(flags).build())});
+        let r = s.execute("file.place", &file).unwrap();
+        let n = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
+        let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+        let runs: Vec<_> = t.runs.iter().map(|r| (r.text.as_str(), r.style.font_style.as_str(), r.style.size, r.style.underline)).collect();
+        assert_eq!(
+            runs,
+            [
+                ("Old ", "Bold", 11.0, false),
+                ("words\n", "Regular", 11.0, false),
+                ("Title\n", "Bold", 16.0, false),
+                ("right\n", "Italic", 24.0, false),
+                ("ab\n", "Regular", 11.0, false),
+                ("Sub\n", "Italic", 11.0, false),
+                ("plain\nthe end", "Regular", 11.0, false),
+            ],
+            "flags {flags:#x}"
+        );
+        let paras: Vec<_> = t.paragraph_styles().iter().map(|p| (p.justify, p.left_indent, p.space_after)).collect();
+        assert_eq!(
+            paras,
+            [
+                (Justify::Left, 0.0, 8.0),
+                (Justify::Center, 0.0, 0.0),
+                (Justify::Right, 36.0, 8.0),
+                (Justify::Center, 0.0, 8.0),
+                (Justify::Right, 0.0, 8.0),
+                (Justify::Left, 0.0, 8.0),
+                (Justify::Left, 0.0, 8.0),
+            ],
+            "flags {flags:#x}"
+        );
+        let revisions = "the Word document's tracked changes were accepted: deleted text was left out and inserted text kept";
+        assert_eq!(r["warnings"], json!([revisions]));
+    }
+}
+
+#[test]
+fn doc_piece_properties_that_depend_on_the_text_are_applied_to_it() {
+    use vectorcraft_doc::Justify;
+    // Normal: 11 pt; style 1: bold; style 2: centered, 20 pt; character styles 11: italic, 12: bold.
+    let mut styles = vec![
+        Some((1, 0x0FFF, vec![], prls(&[(0x4A43, &[22, 0])]))),
+        Some((1, 0x0FFF, vec![], prls(&[(0x0835, &[1])]))),
+        Some((1, 0x0FFF, prls(&[(0x2403, &[1])]), prls(&[(0x4A43, &[40, 0])]))),
+    ];
+    styles.resize_with(11, || None);
+    styles.push(Some((2, 0x0FFF, vec![], prls(&[(0x0836, &[1])]))));
+    styles.push(Some((2, 0x0FFF, vec![], prls(&[(0x0835, &[1])]))));
+    let doc = Word97 {
+        pieces: vec![
+            ("one\r", true),    // 0 to 3
+            ("two\r", true),    // 4 to 7
+            ("word ", true),    // 8 to 12
+            ("own ", true),     // 13 to 16
+            ("styled\r", true), // 17 to 23
+        ],
+        prms: vec![prm1(0), prm1(0), prm1(1), prm1(2), prm1(2)],
+        prcs: vec![
+            // sprmPIstdPermute: styles 1 and 2 become 2 and 0.
+            prls(&[(0xC601, &[9, 0, 1, 0, 2, 0, 2, 0, 0, 0])]),
+            // sprmCIstdPermute: style 11 becomes 12.
+            prls(&[(0xCA31, &[7, 0, 11, 0, 11, 0, 12, 0])]),
+            // sprmCMajority: bold, 14 pt and a double underline.
+            prls(&[(0xCA47, &[&[10][..], &prls(&[(0x0835, &[1]), (0x4A43, &[28, 0]), (0x2A3E, &[3])])].concat())]),
+        ],
+        chpx: vec![
+            (8, 13, prls(&[(0x4A30, &[11, 0]), (0x4A43, &[28, 0])])),
+            // Bold, 14 pt and a single underline.
+            (13, 17, prls(&[(0x0835, &[1]), (0x4A43, &[28, 0]), (0x2A3E, &[1])])),
+            (17, 23, prls(&[(0x4A30, &[11, 0]), (0x4A43, &[28, 0])])),
+        ],
+        papx: vec![(3, 1, vec![]), (7, 0, vec![]), (23, 0, vec![])],
+        styles,
+        fonts: vec!["Arial"],
+        ..Word97::default()
+    };
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"name": "a.doc", "dataBase64": vectorcraft_format::base64_encode(&doc.build())})).unwrap();
+    let n = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
+    let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+    let runs: Vec<_> = t.runs.iter().map(|r| (r.text.as_str(), r.style.font_style.as_str(), r.style.size, r.style.underline)).collect();
+    assert_eq!(
+        runs,
+        [
+            ("one\n", "Regular", 20.0, false),
+            ("two\n", "Regular", 11.0, false),
+            ("word ", "Bold", 14.0, false),
+            ("own ", "Regular", 11.0, true),
+            ("styled", "Italic", 14.0, false),
+        ]
+    );
+    let paras: Vec<_> = t.paragraph_styles().iter().map(|p| p.justify).collect();
+    assert_eq!(paras, [Justify::Center, Justify::Left, Justify::Left]);
+}
+
+#[test]
+fn doc_piece_properties_read_are_limited() {
+    let mut s = session();
+    let place = |s: &mut Session, doc: &Word97| {
+        s.execute("file.place", &json!({"name": "a.doc", "dataBase64": vectorcraft_format::base64_encode(&doc.build())})).map_err(|e| e.to_string())
+    };
+    let centered = |n: usize| prls(&[(0x2403, &[1])]).repeat(n);
+    // 600 lists of 30,000 bytes: more than 16 MB.
+    let doc = Word97 { pieces: vec![("words\r", true)], prcs: vec![centered(10_000); 600], ..Word97::default() };
+    let e = place(&mut s, &doc).unwrap_err();
+    assert!(e.contains("more than 16 MB of formatting properties"), "{e}");
+    // One such list that 600 paragraphs take: more than 16 MB applied.
+    let text: &'static str = "x\r".repeat(600).leak();
+    let doc = Word97 { pieces: vec![(text, true)], prms: vec![prm1(0)], prcs: vec![centered(10_000)], ..Word97::default() };
+    let e = place(&mut s, &doc).unwrap_err();
+    assert!(e.contains("more than 16 MB of formatting properties"), "{e}");
+    // A list with a sprmCIstdPermute, which depends on the text's style, that 600 runs take.
+    let list = [prls(&[(0xCA31, &[7, 0, 10, 0, 10, 0, 10, 0])]), prls(&[(0x0835, &[1])]).repeat(10_000)].concat();
+    let doc = Word97 { pieces: vec![(text, true)], prms: vec![prm1(0)], prcs: vec![list], ..Word97::default() };
+    let e = place(&mut s, &doc).unwrap_err();
+    assert!(e.contains("more than 16 MB of formatting properties"), "{e}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), 0, "failed places leave no undo step");
+    // A list of 10,000 character properties that 1,000 pieces name is read once.
+    let mut pieces = vec![("x", true); 1_000];
+    pieces.push(("\r", true));
+    let doc = Word97 { pieces, prms: vec![prm1(0); 1_000], prcs: vec![prls(&[(0x0835, &[1])]).repeat(10_000)], ..Word97::default() };
+    let bytes = vectorcraft_format::base64_encode(&doc.build());
+    crate::cmd::place::PRLS_READ.set(0);
+    let r = s.execute("file.place", &json!({"name": "a.doc", "dataBase64": bytes})).unwrap();
+    let read = crate::cmd::place::PRLS_READ.get();
+    let n = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
+    let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+    assert_eq!((t.runs.len(), t.runs[0].text.len(), t.runs[0].style.font_style.as_str()), (1, 1_000, "Bold"));
+    assert!(read < 50_000, "{read} properties read");
+}
+
 #[test]
 fn doc_indents_set_later_hold_over_the_styles_physical_or_logical_ones() {
     let twips = |v: i16| v.to_le_bytes();
@@ -946,7 +1698,8 @@ fn doc_indents_set_later_hold_over_the_styles_physical_or_logical_ones() {
 fn doc_tables_breaks_and_other_stories_place_as_paragraphs_and_tabs_with_warnings() {
     let in_table = prls(&[(0x2416, &[1])]);
     // A line break; a table row of two cells; a page break inside a paragraph and a section break
-    // that ends one; a picture, a tab and a nonbreaking hyphen; right-to-left justified text.
+    // that ends one; a picture that names no picture data, a tab and a nonbreaking hyphen;
+    // right-to-left justified text.
     let text = "Line one\u{B}line two\ra\u{7}b\u{7}\u{7}x\u{C}y\rsec\u{C}next\rpic\u{1}ture\tend\u{1E}ok\rrtl\r";
     let doc = Word97 {
         pieces: vec![(text, true)],
@@ -980,11 +1733,251 @@ fn doc_tables_breaks_and_other_stories_place_as_paragraphs_and_tabs_with_warning
     assert_eq!(
         r["warnings"],
         json!([
-            "the Word document's pictures and embedded objects were left out",
             "the Word document's tables were placed as paragraphs with their cells separated by tabs",
             "the Word document's footnotes and comments were left out",
+            "1 picture in the Word document was left out: missing from the document or damaged",
         ])
     );
+}
+
+#[test]
+fn doc_text_boxes_place_after_the_main_text_in_the_order_of_their_anchors() {
+    // The main text is characters 0 to 14, with the anchors of shapes 5 and 7 at 3 and 8. A footnote
+    // is 15 to 20. The text boxes' text starts at 21: shape 7's in characters 0 to 11 of it, a
+    // reusable structure's in 12, shape 5's in 13 to 23, and the last structure's, which is no text
+    // box whatever its flag says, from 24.
+    let doc = Word97 {
+        pieces: vec![("One\u{8} and\u{8}\rtwo\r\r\u{2}note\rSec", true), ("ond box\r\r\r", false), ("First\rbox\r\rgone\r\r", true)],
+        // The last piece's text is italic.
+        prms: vec![0, 0, prm0(0x56, 1)],
+        ccp_text: Some(15),
+        stories: [6, 0, 0, 0, 29, 0],
+        box_cps: vec![0, 12, 13, 24, 29],
+        boxes: vec![(0, 7), (1, 0), (0, 5), (0, 0)],
+        anchors: vec![(3, 5), (8, 7)],
+        // "Second box" is bold, and "First" (its mark at 39) centered.
+        chpx: vec![(21, 31, prls(&[(0x0835, &[1])]))],
+        papx: vec![(33, 0, vec![]), (39, 0, prls(&[(0x2403, &[1])]))],
+        ..Word97::default()
+    };
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"name": "a.doc", "dataBase64": vectorcraft_format::base64_encode(&doc.build())})).unwrap();
+    let n = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
+    let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+    let runs: Vec<_> = t.runs.iter().map(|r| (r.text.as_str(), r.style.font_style.as_str())).collect();
+    assert_eq!(runs, [("One and\ntwo\n", "Regular"), ("First\nbox\n", "Italic"), ("Second box", "Bold")]);
+    let justify: Vec<_> = t.paragraph_styles().iter().map(|p| p.justify).collect();
+    let (left, center) = (vectorcraft_doc::Justify::Left, vectorcraft_doc::Justify::Center);
+    assert_eq!(justify, [left, left, center, left, left]);
+    // The two anchors are not named as pictures.
+    assert_eq!(r["warnings"], json!(["the Word document's text boxes were placed after its text", "the Word document's footnotes were left out"]));
+}
+
+#[test]
+fn a_doc_text_box_ends_its_own_fields_and_table_cells_and_a_blank_one_places_nothing() {
+    // A blank main text; then text boxes with a field that never ends (its mark at 9), blank centered
+    // paragraphs (marks at 12 and 13), one more nested field than is read, a table cell whose row
+    // never ends, and a picture, none of them anchored in the main text. The table's text box is
+    // right before one with text, which a tab left over from the cell would separate from it.
+    let text = format!("\ra\u{13} PAGE \r  \r\rb{}\rc\u{7}\rd\u{1}\r\r", "\u{13}".repeat(65));
+    let doc = Word97 {
+        pieces: vec![(text.leak(), true)],
+        ccp_text: Some(1),
+        stories: [0, 0, 0, 0, 87, 0],
+        box_cps: vec![0, 9, 13, 80, 83, 86, 87],
+        boxes: vec![(0, 1), (0, 2), (0, 3), (0, 4), (0, 5), (1, 0)],
+        papx: vec![(9, 0, vec![]), (12, 0, prls(&[(0x2403, &[1])])), (13, 0, prls(&[(0x2403, &[1])]))],
+        ..Word97::default()
+    };
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"name": "a.doc", "dataBase64": vectorcraft_format::base64_encode(&doc.build())})).unwrap();
+    assert_eq!(placed(&s, &r).0, "a\nb\nc\nd");
+    let n = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
+    let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+    let justify: Vec<_> = t.paragraph_styles().iter().map(|p| p.justify).collect();
+    assert_eq!(justify, [vectorcraft_doc::Justify::Left; 4], "the blank text box leaves no paragraph's alignment behind");
+    assert_eq!(
+        r["warnings"],
+        json!([
+            "the Word document's fields without a result that could be read were left out",
+            "the Word document's tables were placed as paragraphs with their cells separated by tabs",
+            "the Word document's text boxes were placed after its text",
+            "1 picture in the Word document was left out: missing from the document or damaged",
+        ])
+    );
+}
+
+#[test]
+fn a_doc_text_box_anchored_in_text_that_is_left_out_is_left_out_with_it() {
+    // Shapes 1 to 4 are anchored at 1 in shown text, at 3 in hidden text, at 5 in deleted text and
+    // at 9 in a field's instructions. Shape 5 has no anchor.
+    let doc = Word97 {
+        pieces: vec![("a\u{8}b\u{8}c\u{8}\u{13} X\u{8}\u{14}d\u{15}\rp\rq\rr\rs\rt\r\r", true)],
+        ccp_text: Some(14),
+        stories: [0, 0, 0, 0, 11, 0],
+        box_cps: vec![0, 2, 4, 6, 8, 10, 11],
+        boxes: vec![(0, 1), (0, 2), (0, 3), (0, 4), (0, 5), (1, 0)],
+        anchors: vec![(1, 1), (3, 2), (5, 3), (9, 4)],
+        chpx: vec![(3, 4, prls(&[(0x083C, &[1])])), (5, 6, prls(&[(0x0800, &[1])]))],
+        ..Word97::default()
+    };
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"name": "a.doc", "dataBase64": vectorcraft_format::base64_encode(&doc.build())})).unwrap();
+    assert_eq!(placed(&s, &r).0, "abcd\np\nt");
+    assert_eq!(
+        r["warnings"],
+        json!([
+            "the Word document's fields were placed as the text of their results",
+            "the Word document's tracked changes were accepted: deleted text was left out and inserted text kept",
+            "the Word document's text boxes were placed after its text",
+            "the Word document's text boxes anchored in hidden or deleted text or in a field's instructions were left out",
+        ])
+    );
+}
+
+#[test]
+fn a_doc_text_box_takes_its_first_anchor_and_none_from_a_damaged_list_of_anchors() {
+    let mut s = session();
+    let mut place = |doc: &Word97| {
+        let r = s.execute("file.place", &json!({"name": "a.doc", "dataBase64": vectorcraft_format::base64_encode(&doc.build())})).unwrap();
+        (placed(&s, &r).0, r["warnings"].clone())
+    };
+    // The anchor at 1 is in shown text, the one at 3 in hidden text.
+    let doc = |anchors: Vec<(u32, u32)>, anchors_tail: Vec<u8>| Word97 {
+        pieces: vec![("a\u{8}b\u{8}\rp\rq\r\r", true)],
+        ccp_text: Some(5),
+        stories: [0, 0, 0, 0, 5, 0],
+        box_cps: vec![0, 2, 4, 5],
+        boxes: vec![(0, 1), (0, 2), (1, 0)],
+        anchors,
+        anchors_tail,
+        chpx: vec![(3, 4, prls(&[(0x083C, &[1])]))],
+        ..Word97::default()
+    };
+    let after = "the Word document's text boxes were placed after its text";
+    // Shape 1 is listed at both anchors, shape 2 at none.
+    assert_eq!(place(&doc(vec![(1, 1), (3, 1)], vec![])), ("ab\np\nq".into(), json!([after])));
+    let hidden = "the Word document's text boxes anchored in hidden or deleted text or in a field's instructions were left out";
+    assert_eq!(place(&doc(vec![(1, 2), (3, 1)], vec![])), ("ab\nq".into(), json!([after, hidden])));
+    // With a byte too many, the same list gives no anchors: both text boxes place, in the order they
+    // are listed, and the shown anchor counts as a picture.
+    let pictures = "the Word document's floating pictures and drawn shapes were left out";
+    let unread = "the Word document's text boxes whose anchors can't be read were placed, hidden or deleted ones included";
+    assert_eq!(place(&doc(vec![(1, 2), (3, 1)], vec![0])), ("ab\np\nq".into(), json!([pictures, after, unread])));
+    // No list at all does the same.
+    assert_eq!(place(&doc(vec![], vec![])), ("ab\np\nq".into(), json!([pictures, after, unread])));
+    // An entry whose position holds no anchor (the "b" at 2, or past the main text) leaves its own
+    // shape without one, and shape 1's hidden anchor at 3 still leaves its text box out.
+    for anchors in [vec![(2, 2), (3, 1)], vec![(3, 1), (9, 2)]] {
+        assert_eq!(place(&doc(anchors.clone(), vec![])), ("ab\nq".into(), json!([pictures, after, hidden, unread])), "{anchors:?}");
+    }
+    // Such an entry of a shape that is no text box changes nothing for the text boxes.
+    assert_eq!(place(&doc(vec![(1, 2), (2, 3), (3, 1)], vec![])), ("ab\nq".into(), json!([after, hidden])));
+    // A main text with no anchors: a list that names one for shape 1 is damaged, no list is not.
+    let plain = |anchors, tail| Word97 { pieces: vec![("a-b-\rp\rq\r\r", true)], chpx: vec![], ..doc(anchors, tail) };
+    assert_eq!(place(&plain(vec![(1, 1)], vec![])), ("a-b-\np\nq".into(), json!([after, unread])));
+    assert_eq!(place(&plain(vec![], vec![])), ("a-b-\np\nq".into(), json!([after])));
+    // A list of four bytes has no entries. A shorter one has a wrong size, so it is damaged.
+    assert_eq!(place(&plain(vec![], vec![0; 4])), ("a-b-\np\nq".into(), json!([after])));
+    assert_eq!(place(&doc(vec![], vec![0; 4])), ("ab\np\nq".into(), json!([pictures, after, unread])));
+    for len in 1..4 {
+        assert_eq!(place(&plain(vec![], vec![0; len])), ("a-b-\np\nq".into(), json!([after, unread])), "{len} bytes");
+    }
+    // A blank text box whose anchor can't be read places nothing, so no warning says it was placed.
+    let blank = Word97 { pieces: vec![("a\u{8}b\u{8}\r \r \r\r", true)], ..doc(vec![], vec![]) };
+    assert_eq!(place(&blank), ("ab".into(), json!([pictures])));
+}
+
+#[test]
+fn a_doc_whose_text_boxes_are_damaged_places_its_main_text() {
+    let mut s = session();
+    let mut place = |doc: &Word97| {
+        let r = s.execute("file.place", &json!({"name": "a.doc", "dataBase64": vectorcraft_format::base64_encode(&doc.build())})).unwrap();
+        (placed(&s, &r).0, r["warnings"].clone())
+    };
+    let doc = || Word97 {
+        pieces: vec![("Main\r", true), ("Box\r\r\r", false)],
+        ccp_text: Some(5),
+        stories: [0, 0, 0, 0, 6, 0],
+        box_cps: vec![0, 5, 6],
+        boxes: vec![(0, 9), (1, 0)],
+        ..Word97::default()
+    };
+    assert_eq!(place(&doc()), ("Main\nBox".into(), json!(["the Word document's text boxes were placed after its text"])));
+    let boxes = "text boxes";
+    for (case, doc, left_out) in [
+        ("character positions that don't rise", Word97 { box_cps: vec![0, 0, 6], ..doc() }, boxes),
+        ("a list that starts late", Word97 { box_cps: vec![1, 5, 6], ..doc() }, boxes),
+        ("a list that ends early", Word97 { box_cps: vec![0, 3, 4], ..doc() }, boxes),
+        ("a list of no text box", Word97 { box_cps: vec![0, 6], boxes: vec![(0, 9)], ..doc() }, boxes),
+        ("a text box past the end of the text boxes", Word97 { box_cps: vec![0, 7, 8], ..doc() }, boxes),
+        ("no list of text boxes", Word97 { box_cps: vec![], ..doc() }, boxes),
+        ("a list that is cut short", Word97 { boxes: vec![(0, 9)], ..doc() }, boxes),
+        ("text boxes past the last piece", Word97 { stories: [0, 0, 0, 0, 60, 0], ..doc() }, boxes),
+        ("lengths that overflow", Word97 { stories: [0, 0, 0, u32::MAX, 6, 0], ..doc() }, "endnotes and text boxes"),
+        ("half of a surrogate pair", Word97 { pieces: vec![("Main\r", true), ("Bo\u{FFFF}\r\r\r", false)], ..doc() }, boxes),
+        (
+            "half of a surrogate pair in the second text box",
+            Word97 {
+                pieces: vec![("Main\r", true), ("Bo\rx\u{FFFF}\r", false)],
+                box_cps: vec![0, 3, 5, 6],
+                boxes: vec![(0, 9), (0, 8), (1, 0)],
+                ..doc()
+            },
+            boxes,
+        ),
+        ("text boxes of headers alone", Word97 { stories: [0, 0, 0, 0, 0, 6], ..doc() }, "headers and footers"),
+    ] {
+        assert_eq!(place(&doc), ("Main".into(), json!([format!("the Word document's {left_out} were left out")])), "{case}");
+    }
+}
+
+#[test]
+fn doc_text_boxes_count_toward_the_limits_of_the_main_text() {
+    let mut s = session();
+    let mut place = |doc: &Word97| {
+        s.execute("file.place", &json!({"name": "a.doc", "dataBase64": vectorcraft_format::base64_encode(&doc.build())}))
+            .map(|r| placed(&s, &r).0)
+            .map_err(|e| e.to_string())
+    };
+    // The main text's 5 characters and a text box of `len`, whose piece lies outside the stream.
+    let long = |len: u32| {
+        let cps = [0, 5, 5 + len + 1].map(u32::to_le_bytes).concat();
+        let pcd = |fc: u32| [&[0, 0][..], &fc.to_le_bytes(), &[0, 0]].concat();
+        // The builder stores the first piece at 900, compressed.
+        let plc = [cps, pcd((900 * 2) | 0x4000_0000), pcd(0x00FF_0000)].concat();
+        Word97 {
+            pieces: vec![("Main\r", true)],
+            ccp_text: Some(5),
+            stories: [0, 0, 0, 0, len + 1, 0],
+            box_cps: vec![0, len, len + 1],
+            boxes: vec![(0, 9), (1, 0)],
+            clx: Some([&[0x02][..], &(plc.len() as u32).to_le_bytes(), &plc].concat()),
+            ..Word97::default()
+        }
+    };
+    let most = 4 << 20;
+    let e = place(&long(most - 4)).unwrap_err();
+    assert!(e.contains("too much text to place as type (at most 4 MB)"), "{e}");
+    assert_eq!(place(&long(most - 5)), Ok("Main".into()), "one character less is within the limit, and this text box can't be read");
+    // 60,000 paragraphs in the main text and 40,000 or 40,001 in a text box, all but the last of
+    // each hidden.
+    let hidden = prls(&[(0x083C, &[1])]);
+    let paragraphs = |in_box: u32| {
+        let text = format!("{}x\r{}y\r\r", "\r".repeat(59_999), "\r".repeat(in_box as usize - 1));
+        Word97 {
+            pieces: vec![(text.leak(), true)],
+            ccp_text: Some(60_001),
+            stories: [0, 0, 0, 0, in_box + 2, 0],
+            box_cps: vec![0, in_box + 1, in_box + 2],
+            boxes: vec![(0, 9), (1, 0)],
+            chpx: vec![(0, 59_999, hidden.clone()), (60_001, 60_000 + in_box, hidden.clone())],
+            ..Word97::default()
+        }
+    };
+    let e = place(&paragraphs(40_001)).unwrap_err();
+    assert!(e.contains("at most 100000 paragraphs"), "{e}");
+    assert_eq!(place(&paragraphs(40_000)), Ok("x\ny".into()));
 }
 
 #[test]
@@ -1033,8 +2026,6 @@ fn malformed_doc_fails_cleanly() {
     assert!(e.contains("Word 6.0 or Word 95"), "{e}");
     let e = place(&mut s, "a.doc", &Word97 { flags: 0x0100, ..words() }.build()).unwrap_err();
     assert!(e.contains("encrypted"), "{e}");
-    let e = place(&mut s, "a.doc", &Word97 { flags: 0x0004, ..words() }.build()).unwrap_err();
-    assert!(e.contains("fast save"), "{e}");
     let e = place(&mut s, "a.doc", &Word97 { ccp_extra: 3, ..words() }.build()).unwrap_err();
     assert!(e.contains("doesn't cover its text"), "{e}");
     // A piece stored past the end of the WordDocument stream.
@@ -1042,8 +2033,11 @@ fn malformed_doc_fails_cleanly() {
     let clx = [&[0x02][..], &(far.len() as u32).to_le_bytes(), &far].concat();
     let e = place(&mut s, "a.doc", &Word97 { clx: Some(clx), ..words() }.build()).unwrap_err();
     assert!(e.contains("lies outside its WordDocument stream"), "{e}");
-    let e = place(&mut s, "a.doc", &Word97 { clx: Some(vec![0x02, 0xFF, 0xFF, 0, 0]), ..words() }.build()).unwrap_err();
-    assert!(e.contains("piece table is damaged"), "{e}");
+    // A piece table shorter than its size, and a list of piece properties shorter than its own.
+    for clx in [vec![0x02, 0xFF, 0xFF, 0, 0], vec![0x01, 0x10, 0, 0x35, 0x08, 1]] {
+        let e = place(&mut s, "a.doc", &Word97 { flags: 0x0004, clx: Some(clx), ..words() }.build()).unwrap_err();
+        assert!(e.contains("piece table is damaged"), "{e}");
+    }
     let e = place(&mut s, "a.doc", &Word97 { pieces: vec![("\r\r", true)], ..Word97::default() }.build()).unwrap_err();
     assert!(e.contains("no text to place"), "{e}");
     // 16-bit text with half of a surrogate pair is refused rather than placed with a stand-in.
@@ -1173,22 +2167,19 @@ fn place_reads_what_open_reads_and_text_files() {
     use cmd::fileio::{DOC_EXTS, DOCX_EXTS, OPEN_EXTS, PLACE_EXTS, RTF_EXTS, TEXT_EXTS};
     assert_eq!(PLACE_EXTS, [OPEN_EXTS, TEXT_EXTS, RTF_EXTS, DOCX_EXTS, DOC_EXTS].concat());
     let filters: Vec<_> = cmd::fileio::place_filters().collect();
-    let word: (&str, &[&str]) = ("Word", &["docx", "doc"]);
-    assert_eq!((filters.first(), filters.last()), (Some(&("All placeable files", cmd::fileio::place_exts())), Some(&word)));
-    assert_eq!(filters.get(filters.len() - 3..), Some(&[("Text", TEXT_EXTS), ("RTF", RTF_EXTS), word][..]));
-    // File › Open lists them in "All readable files", after the formats it reads, and in filters
-    // of their own after the format filters; the documents File › Open reads (Batch's source files,
-    // `openExtensions`) leave them out.
+    assert_eq!(filters.first(), Some(&("All placeable files", cmd::fileio::place_exts())));
+    // File › Open lists them in "All readable files", after the formats it reads, and both dialogs
+    // in filters of their own, sorted among the format filters; the documents File › Open reads
+    // (Batch's source files, `openExtensions`) leave them out.
     let open: Vec<_> = cmd::fileio::open_filters().collect();
     assert_eq!(open[0].0, "All readable files");
     assert!(open[0].1.starts_with(cmd::fileio::place_exts()), "{:?}", open[0].1);
-    let text = open.iter().position(|f| f.0 == "Text").expect("File › Open has a Text filter");
-    assert_eq!(open.get(text..text + 3), Some(&[("Text", TEXT_EXTS), ("RTF", RTF_EXTS), word][..]));
-    assert_eq!(
-        open.get(text - 1).map(|f| f.0),
-        cmd::fileio::FORMATS.iter().rfind(|f| cmd::fileio::reads(f)).map(|f| f.label),
-        "after the format filters"
-    );
+    for filters in [&filters, &open] {
+        let at = |label: &str| filters.iter().position(|f| f.0 == label).unwrap_or_else(|| panic!("no {label} filter: {filters:?}"));
+        assert_eq!((filters[at("Text")].1, filters[at("RTF")].1, filters[at("Word")].1), (TEXT_EXTS, RTF_EXTS, &["docx", "doc"][..]));
+        assert!(at("PSD") < at("RTF") && at("RTF") < at("SVG"), "{filters:?}");
+        assert!(at("Targa") < at("Text") && at("Text") < at("TIFF") && at("WMF") < at("Word"), "{filters:?}");
+    }
     assert!(!cmd::fileio::open_extensions().iter().any(|e| ["txt", "rtf", "docx", "doc"].contains(e)));
 }
 

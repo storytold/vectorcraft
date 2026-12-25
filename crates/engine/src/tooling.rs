@@ -54,6 +54,17 @@ pub(crate) struct BorrowedHandleHover {
     point: Point,
 }
 
+/// The press under way ([`Session::press_drag`]).
+#[derive(Clone, Copy)]
+pub(crate) struct PressDrag {
+    /// The [`crate::Interaction::id`] of the interaction open when the press began.
+    before: Option<u64>,
+    /// The drag another press or a double-click cut off: its release never came.
+    cut_off: Option<u64>,
+    /// The last event the tool got with the button held.
+    last: PointerEvent,
+}
+
 /// The tool whose radius is General › Corner Radius.
 const ROUNDED_RECTANGLE: &str = "roundedRectangle";
 
@@ -66,6 +77,8 @@ pub const TEXT_EDIT_OUTSIDE_ONE_FRAME: &str =
 pub struct ViewInfo {
     pub zoom: f64,
     pub outline: bool,
+    /// View → Show Artboards: the canvas draws the artboard backgrounds.
+    pub show_artboards: bool,
     pub smart_guides: bool,
     /// View → Show Guides: the ruler guides show (and, unlocked, can be picked).
     pub guides: bool,
@@ -106,6 +119,7 @@ impl Default for ViewInfo {
         Self {
             zoom: 1.0,
             outline: false,
+            show_artboards: true,
             smart_guides: true,
             guides: true,
             hide_templates: false,
@@ -310,8 +324,9 @@ impl Session {
 
     /// Deactivate the tool and apply the actions it returns. In a batch, a Cancel is left out: the
     /// batch settled the tool's drag when it began, and the open interaction holds the batch's
-    /// steps, which the batch keeps or rolls back as a whole. A drag with the button still held that
-    /// the tool neither kept nor canceled is dropped ([`Self::drop_tool_press`]): left open, the
+    /// steps, which the batch keeps or rolls back as a whole. A drag with the button still held, or
+    /// one whose release never came, that the tool neither kept nor canceled is dropped
+    /// ([`Self::drop_tool_press`]): left open, the document would keep it with no undo step, and the
     /// next tool's drag would take it over and undo what it drew.
     pub(crate) fn deactivate_tool(&mut self, view: ViewInfo) -> Result<()> {
         let mut acts = self.with_tool_cx(view, |t, cx| t.deactivate(cx));
@@ -319,7 +334,7 @@ impl Session {
             acts.retain(|a| !matches!(a, Action::Cancel));
         }
         self.apply_actions(acts)?;
-        if self.pointer_held && self.batch_stash.is_none() {
+        if (self.pointer_held || self.open_press_drag().is_some()) && self.batch_stash.is_none() {
             self.put_back_interaction();
             if self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.tool) {
                 self.drop_tool_press(view)?;
@@ -797,6 +812,7 @@ impl Session {
                 restored
             }
         });
+        let new_type_attrs = crate::cmd::newtype::in_setup(st, &st.new_type_attrs);
         let cx = ToolContext {
             doc,
             ruler_origin: doc.ruler_origin_for(view.artboard),
@@ -811,7 +827,11 @@ impl Session {
             zoom: view.zoom,
             isolation: st.isolation,
             paint: &self.paint,
+            new_art_basic: self.prefs.new_art_basic,
             outline: view.outline,
+            show_artboards: view.show_artboards,
+            show_transparency_grid: st.transparency_grid && st.doc.setup.background == vectorcraft_doc::Background::Transparent,
+            mask_view: st.shown_mask().is_some(),
             smart_guides,
             snap_size_reference: if allow_snapping && self.prefs.snap_to_size_reference && !view.pixel_preview {
                 st.snap_size_reference
@@ -858,7 +878,6 @@ impl Session {
             slices_locked: self.menu.slices_locked,
             auto_add_delete: !self.prefs.disable_auto_add_delete,
             select_new_art: self.prefs.select_newly_drawn_objects,
-            scissors_cut_width_profile: self.prefs.scissors_cut_width_profile,
             select_width_edited_paths: self.prefs.select_width_edited_paths,
             width_start_arrow: self.prefs.width_tool_start_arrow,
             selection_tolerance: self.prefs.selection_tolerance,
@@ -876,23 +895,27 @@ impl Session {
             double_click_isolate: self.prefs.double_click_to_isolate,
             double_click_adds_anchor: self.prefs.double_click_adds_anchor_points,
             paintbrush_click_dot: self.prefs.paintbrush_click_draws_dot,
+            corner_tool_last_radius: self.prefs.corner_tool_uses_last_radius,
             select_behind: self.prefs.ctrl_click_selects_behind,
             behind_armed: self.behind_armed(),
             highlight_anchors: self.prefs.highlight_anchors_on_hover,
             highlight_nearest_scissors_cut: self.prefs.highlight_nearest_scissors_cut,
             snap_tolerance: self.prefs.snap_to_point_tolerance,
             handles_multiple: self.prefs.show_handles_multiple_anchors,
+            cmd_drag_scales_handles: self.prefs.cmd_drag_scales_handles,
+            alt_drag_keeps_copy: self.prefs.alt_drag_keeps_copy,
+            copy_shown: st.interaction.as_ref().is_some_and(|it| it.copy_shown),
             corner_widget_max_angle: self.prefs.hide_corner_widget_above,
             move_locked_with_artboard: self.prefs.move_locked_with_artboard,
             pen_rubber_band: self.prefs.pen_rubber_band,
             curvature_rubber_band: self.prefs.curvature_rubber_band,
             placeholder_text: self.prefs.placeholder_text,
+            new_type_attrs: Some(&*new_type_attrs).filter(|attrs| !attrs.is_empty()),
             typed_lists: self.prefs.typed_lists,
             smart_guide_color: rgb(&self.prefs.smart_guide_color, vectorcraft_tools::guides::MAGENTA),
             alignment_guides: self.prefs.alignment_guides,
             anchor_path_labels: self.prefs.anchor_path_labels,
             measurement_labels: self.prefs.measurement_labels,
-            measure_curve_normals: self.prefs.measure_curve_normals,
             measure_curve_normal_divisions: self.prefs.measure_curve_normal_divisions,
             transform_tools_guides: self.prefs.transform_tools_guides,
             spacing_guides: self.prefs.spacing_guides,
@@ -901,6 +924,8 @@ impl Session {
             rotation_angle_ticks: self.prefs.rotation_angle_ticks,
             rotation_level_guides: self.prefs.rotation_level_guides,
             snap_to_last_location: self.prefs.snap_to_last_location,
+            snap_moved_nearest: self.prefs.snap_moved_nearest,
+            snap_moved_tangent: self.prefs.snap_moved_tangent,
             snap_scope: vectorcraft_tools::guides::SnapScope {
                 // Pattern, opacity mask and symbol editing draw on a layer of their own, which may
                 // lie off every artboard: the artboard limit leaves them alone.
@@ -927,6 +952,7 @@ impl Session {
             precise_cursors: view.precise,
             global_edit: st.global_edit.as_ref().map_or(&[], |g| g.members.as_slice()),
             interaction_doc: st.interaction.as_ref().map(|it| &*it.doc),
+            interaction_base: st.interaction.as_ref().map(|it| (&*it.selection, it.revision)),
         };
         let tool = if lender {
             let Some(tool) = &mut self.lender else { return R::default() };
@@ -1018,6 +1044,8 @@ impl Session {
     /// the selection ([`Self::tool_moves_selection`]): only the last preview of the run is applied.
     /// The drag that opens the move or copy is recognized as soon as it is fed, so later drags
     /// in the batch hold their previews. The decision is made again after each event that is not a drag.
+    /// Applied or held, a preview of the batch is not on show until the batch ends, so a copy that Alt
+    /// asked for and let go of within it is not kept ([`ToolContext::copy_shown`]).
     /// Feeding stops after a sample that fails, that asks the frontend for more than a status
     /// message, or that leaves the tool computing an edit on another thread, so the frontend acts
     /// on it before the samples after it.
@@ -1029,6 +1057,7 @@ impl Session {
         let mut fed = 0;
         let mut holds = self.holds_previews || self.sampled_previews_held();
         let outer = std::mem::replace(&mut self.holds_previews, holds);
+        self.feeds_samples = true;
         for ev in evs {
             fed += 1;
             if ev.kind != PointerKind::Drag && !outer {
@@ -1065,6 +1094,11 @@ impl Session {
         }
         self.holds_previews = outer;
         let held = if outer { Ok(vec![]) } else { self.apply_sampled_preview() };
+        self.feeds_samples = false;
+        if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+            it.copy_shown |= it.preview_copied;
+        }
+        self.measure_queued_copy();
         let r = match (failed, held) {
             (Some(e), _) | (None, Err(e)) => Err(e),
             (None, Ok(more)) => {
@@ -1374,6 +1408,21 @@ impl Session {
     /// stored and only the tool's `Cancel` and `Notify` actions run.
     fn pointer_event(&mut self, ev: &PointerEvent, view: ViewInfo, keep: bool) -> Result<Vec<UiRequest>> {
         self.last_view = view;
+        // The tool takes this event also when the release before it fails.
+        let (kept_first, lost) = match self.end_lost_drag(ev, view) {
+            Ok(ui) => (ui, None),
+            Err(e) => (vec![], Some(e)),
+        };
+        let r = self.held_pointer_event(ev, view, keep, kept_first);
+        match lost {
+            Some(e) => r.and(Err(e)),
+            None => r,
+        }
+    }
+
+    /// [`Self::pointer_event`] once the drag before it is over. The requests start with
+    /// `kept_first`, those of that drag's release.
+    fn held_pointer_event(&mut self, ev: &PointerEvent, view: ViewInfo, keep: bool, kept_first: Vec<UiRequest>) -> Result<Vec<UiRequest>> {
         match ev.kind {
             PointerKind::Down | PointerKind::Drag => self.pointer_held = true,
             PointerKind::Up | PointerKind::Move => self.pointer_held = false,
@@ -1383,7 +1432,11 @@ impl Session {
         if ev.kind == PointerKind::Down {
             self.press_left_dialog_preview = self.leave_dialog_preview()?;
         }
+        self.note_press_drag(ev);
+        let cut_off = self.press_drag.and_then(|press| press.cut_off).is_some();
         match ev.kind {
+            // A press that cut off a drag goes back with it, to what the first press found.
+            PointerKind::Down if cut_off => self.ended_gesture = false,
             PointerKind::Down => {
                 self.ended_gesture = false;
                 self.press_options = Some((self.tool.id().to_string(), Self::persistent_options(self.tool.as_ref())));
@@ -1404,7 +1457,15 @@ impl Session {
         }
         // The Plane Switching Widget takes its clicks whatever the tool.
         if let Some(r) = self.plane_widget_pointer(ev, view) {
-            return r;
+            if ev.kind == PointerKind::Up {
+                self.press_drag = None;
+            }
+            return r.map(|ui| kept_first.into_iter().chain(ui).collect());
+        }
+        if ev.kind == PointerKind::Down
+            && let Some(press) = &mut self.press_drag
+        {
+            press.last = *ev;
         }
         self.leave_draw_inside(ev, view)?;
         self.tell_tool_history_moved();
@@ -1425,12 +1486,25 @@ impl Session {
         if !keep {
             acts.retain(|a| matches!(a, Action::Cancel | Action::Notify(_)));
         }
+        let released = keep && ev.kind == PointerKind::Up;
         let r = self.take_tool_panic().and_then(|()| {
             // A gesture may change options (Alt-drag sizes a Liquify brush): keep them.
-            if keep && ev.kind == PointerKind::Up {
+            if released {
                 self.keep_tool_settings();
             }
-            self.apply_actions(acts).map(|ui| with_status(ui, settled))
+            // So may the tool once it hears that its edit has run (the radius a Corner Tool drag left).
+            let notified = released && acts.iter().any(|a| matches!(a, Action::Notify(_)));
+            let mut ui = kept_first;
+            ui.extend(self.apply_actions(acts)?);
+            if notified {
+                self.keep_tool_settings();
+            }
+            Ok(with_status(ui, settled))
+        });
+        let kept = if released { self.keep_cut_off_drag() } else { Ok(vec![]) };
+        let r = r.and_then(|mut ui| {
+            ui.extend(kept?);
+            Ok(ui)
         });
         // The tool's own edits do not move the history for it. A selection tool that Cmd lends
         // edits for the lender, which hears of the edit at its next event.
@@ -1438,7 +1512,7 @@ impl Session {
             self.tool_step = self.history_step();
         }
         match ev.kind {
-            PointerKind::Down => self.press_point = Some(self.freeform_point),
+            PointerKind::Down if !cut_off => self.press_point = Some(self.freeform_point),
             PointerKind::Up => {
                 self.press_point = None;
                 self.ended_gesture = false;
@@ -1446,7 +1520,11 @@ impl Session {
             _ => {}
         }
         if ev.kind == PointerKind::Up || (lent && matches!(ev.kind, PointerKind::DoubleClick | PointerKind::TripleClick)) {
-            self.give_back_tool(view)?;
+            let given_back = self.give_back_tool(view);
+            if ev.kind == PointerKind::Up {
+                self.press_drag = None;
+            }
+            given_back?;
         }
         r
     }
@@ -1577,6 +1655,12 @@ impl Session {
     /// ([`vectorcraft_tools::Tool::reads_wheel`])? False with no document open.
     pub fn tool_reads_wheel(&mut self, view: ViewInfo) -> bool {
         self.with_tool_cx(view, |t, cx| t.reads_wheel(cx))
+    }
+
+    /// Does a stroke the active tool draws now take a pen's pressure, tilt, bearing, rotation or
+    /// finger wheel ([`vectorcraft_tools::Tool::reads_pen`])? False with no document open.
+    pub fn tool_reads_pen(&self) -> bool {
+        self.active.is_some() && self.tool.reads_pen()
     }
 
     /// Is the active tool waiting for work it runs on another thread ([`Tool::waiting`]), is input
@@ -2695,8 +2779,72 @@ impl Session {
 
     /// The [`crate::Interaction::id`] of the open interaction, also while a command from outside it runs.
     fn open_interaction(&self) -> Option<u64> {
+        self.shown_or_held_interaction().map(|it| it.id)
+    }
+
+    /// The open interaction, also while a command from outside it runs.
+    fn shown_or_held_interaction(&self) -> Option<&crate::Interaction> {
         let shown = self.active().and_then(|st| st.interaction.as_ref());
-        shown.or(self.held_interaction.as_ref().map(|held| &held.interaction)).map(|it| it.id)
+        shown.or(self.held_interaction.as_ref().map(|held| &held.interaction))
+    }
+
+    /// The [`crate::Interaction::id`] of the interaction the tool began in the press under way and
+    /// has not closed. One open since before the press is not the press's to end, and typing, which
+    /// the press's release does not end, is no drag.
+    fn open_press_drag(&self) -> Option<u64> {
+        let press = self.press_drag?;
+        let drag = self.shown_or_held_interaction().filter(|it| it.tool && it.label != "Typing")?.id;
+        (self.tool_drag == Some(drag) && press.before != Some(drag)).then_some(drag)
+    }
+
+    /// Follow the press under way before the tool gets `ev`. A press or a double-click while the
+    /// drag of the press before it is open cuts that drag off: its release never came.
+    fn note_press_drag(&mut self, ev: &PointerEvent) {
+        let (cut_off, before) = (self.open_press_drag(), self.open_interaction());
+        match (ev.kind, &mut self.press_drag) {
+            (PointerKind::Down, press) if cut_off.is_none() => *press = Some(PressDrag { before, cut_off, last: *ev }),
+            (PointerKind::Down | PointerKind::DoubleClick | PointerKind::TripleClick, Some(press)) => press.cut_off = cut_off,
+            (PointerKind::Drag, Some(press)) => press.last = *ev,
+            _ => {}
+        }
+    }
+
+    /// Before the press or double-click `ev`, give the tool the release that never came of the drag
+    /// it has open, when it is a selection tool, which then takes `ev` on the moved art, or when it
+    /// does not see `ev` because Cmd lends another tool for it. The Corner Tool gets it too with
+    /// General › Corner Tool Uses Last Corner Radius on, so that `ev` cuts with the radius that drag
+    /// left. Any other tool takes `ev` with its drag open.
+    fn end_lost_drag(&mut self, ev: &PointerEvent, view: ViewInfo) -> Result<Vec<UiRequest>> {
+        let presses = matches!(ev.kind, PointerKind::Down | PointerKind::DoubleClick | PointerKind::TripleClick);
+        if !presses || self.open_press_drag().is_none() {
+            return Ok(vec![]);
+        }
+        let leaves_radius = self.prefs.corner_tool_uses_last_radius && self.tool.id() == vectorcraft_tools::addons::corner_tool::ID;
+        if leaves_radius || vectorcraft_tools::catalog::is_selection_tool(self.tool.id()) || self.press_lends_tool(ev, view) {
+            return self.release_lost_press(view);
+        }
+        Ok(vec![])
+    }
+
+    /// Give the tool the release that never came of the drag it has open, where the pointer last was
+    /// with the button held.
+    pub(crate) fn release_lost_press(&mut self, view: ViewInfo) -> Result<Vec<UiRequest>> {
+        let open = self.open_press_drag();
+        let Some(press) = self.press_drag.as_mut().filter(|_| open.is_some()) else { return Ok(vec![]) };
+        press.cut_off = open;
+        let up = PointerEvent { kind: PointerKind::Up, ..press.last };
+        self.pointer_event(&up, view, true)
+    }
+
+    /// The release of a press that cut off a drag ([`PressDrag::cut_off`]): a drag the tool left open
+    /// is kept as an undo step, as its own release would have kept it. A tool still busy goes on
+    /// with it (the Flare tool's next click places the rings).
+    fn keep_cut_off_drag(&mut self) -> Result<Vec<UiRequest>> {
+        let cut_off = self.press_drag.and_then(|press| press.cut_off);
+        if cut_off.is_none() || cut_off != self.open_press_drag() || self.tool.busy() {
+            return Ok(vec![]);
+        }
+        self.apply_actions(vec![Action::Commit])
     }
 
     /// Whether `a` is not applied, because the open interaction is not the tool's own: a preview, a
@@ -2781,6 +2929,9 @@ impl Session {
                         && !nine_slice_guide_preview(&cmd, &p)
                     {
                         self.queue_tool_preview(cmd, p)?;
+                        if !self.feeds_samples {
+                            self.measure_queued_copy();
+                        }
                         continue;
                     }
                     if holds {
@@ -2899,6 +3050,20 @@ impl Session {
         Ok(ui)
     }
 
+    /// With Alt-Drag Keeps the Copy When Alt Is Released First on, whether a drag can show a copy decides
+    /// what its next move without Alt does ([`ToolContext::copy_shown`]). With Real-time Drawing off, a
+    /// queued copy is therefore measured here until one has shown: after each move, or once for a batch
+    /// of samples. The canvas reuses the measurement for its outlines.
+    fn measure_queued_copy(&mut self) {
+        if !self.prefs.alt_drag_keeps_copy {
+            return;
+        }
+        let queued = self.active().and_then(|st| st.interaction.as_ref()).filter(|it| it.preview_queued && !it.copy_shown);
+        if let Some((cmd, p)) = queued.and_then(|it| it.preview.clone()).filter(|(cmd, p)| crate::session::previews_copy(cmd, p)) {
+            self.deferred_feedback(&cmd, &p);
+        }
+    }
+
     /// Replaces the shown preview with a command to apply when the tool commits.
     fn queue_tool_preview(&mut self, cmd: String, p: Value) -> Result<()> {
         self.clear_deferred_overlay_cache();
@@ -2925,6 +3090,7 @@ impl Session {
             it.preview = Some((cmd, p));
             it.preview_warn_on_snap = false;
             it.preview_queued = true;
+            it.preview_copied = false;
             it.clear_preview_commands();
             it.repeater_last = None;
             crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
@@ -3051,6 +3217,7 @@ impl Session {
                 it.text_place,
                 it.text_place_on_baseline.clone(),
                 it.repeater_last.clone(),
+                it.preview_run,
             );
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
@@ -3086,6 +3253,7 @@ impl Session {
                 it.text_place = interaction_fields.8;
                 it.text_place_on_baseline = interaction_fields.9;
                 it.repeater_last = interaction_fields.10;
+                it.preview_run = interaction_fields.11;
             }
             let uid = st.uid;
             self.restore_interaction_mesh_picks(uid);

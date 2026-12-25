@@ -1450,6 +1450,46 @@ fn the_shadow_of_blend_steps_cropped_off_the_drawing_gives_a_warning() {
     }
 }
 
+/// A blend step that draws two strokes for one, as its keys' alignments differ, is one line where
+/// every stroke is written as a line, inside another live object, in a symbol that one holds and
+/// under an effect too.
+#[test]
+fn a_blend_step_with_stroke_edges_is_one_line() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect, StrokeAlign};
+    let lines = |stroke_edges: bool, nested: bool, in_symbol: bool, moved: bool| {
+        let d = doc_with(|d| {
+            let keys = [(20.0, 4.0, StrokeAlign::Inside), (150.0, 8.0, StrokeAlign::Outside)].map(|(x, width, align)| {
+                let square = shapes::rectangle(Rect::new(x, 30.0, x + 30.0, 60.0));
+                let mut key = path(d, square, Paint::None, Paint::solid(Color::BLACK), width);
+                key.appearance.stroke_mut().unwrap().align = align;
+                Arc::new(key)
+            });
+            let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), stroke_edges, ..Default::default() });
+            let mut blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec });
+            if moved {
+                blend.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveV": 10}), visible: true });
+            }
+            if in_symbol {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Steps".into(), art: Arc::new(blend) });
+                blend = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Steps".into(), xf: Affine::IDENTITY });
+            }
+            if !nested {
+                return vec![blend];
+            }
+            vec![Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(blend)] })]
+        });
+        kinds(&export(&d, &DxfOptions { preserve: Preserve::Editability, ..opts(&d) }).unwrap())
+    };
+    for (nested, in_symbol, moved) in
+        [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (false, false, true), (true, true, true)]
+    {
+        let what = format!("nested {nested}, in a symbol {in_symbol}, moved {moved}");
+        let off = lines(false, nested, in_symbol, moved);
+        assert_eq!(off.len(), 5, "two keys and three steps, {what}: {off:?}");
+        assert_eq!(lines(true, nested, in_symbol, moved), off, "{what}");
+    }
+}
+
 /// A text entity takes the color of its stroke when its fill is a gradient with only clear stops.
 #[test]
 fn type_with_a_clear_gradient_fill_takes_its_strokes_color() {
@@ -1472,6 +1512,46 @@ fn type_with_a_clear_gradient_fill_takes_its_strokes_color() {
     assert_eq!((kind(&e[0]), get(&e[0], 420)), ("TEXT", Some("255")), "blue");
     assert!(written(blue, 0.0).is_empty(), "a stroke without a weight paints nothing");
     assert!(written(Paint::None, 1.0).is_empty(), "nothing paints");
+}
+
+/// A brushed stroke without a paint writes no brush art, on a path and on type. With a paint the art
+/// is written.
+#[test]
+fn a_brushed_stroke_without_a_paint_writes_no_brush_art() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Scatter, store};
+    let (magenta, blue) = (Paint::solid(Color::rgb8(255, 0, 255)), Paint::solid(Color::rgb8(0, 0, 255)));
+    let art = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), Appearance::basic(magenta, Paint::None, 0.0));
+    let brushes = [
+        ("Scatter", BrushKind::Scatter(Scatter { art: art.clone(), ..Default::default() })),
+        ("Art", BrushKind::Art(ArtBrush { art, colorization: vectorcraft_brush::Colorization::None, ..Default::default() })),
+    ];
+    for (brush, kind) in brushes {
+        for object in ["path", "type"] {
+            for painted in [false, true] {
+                let stroke = if painted { Paint::solid(Color::BLACK) } else { Paint::None };
+                let mut d = if object == "path" {
+                    doc_with(|d| vec![path(d, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), blue.clone(), stroke, 2.0)])
+                } else {
+                    let mut d = text_doc("H", 40.0);
+                    let id = d.layers[0].children().unwrap()[0].id;
+                    d.node_mut(id).unwrap().appearance = Appearance::basic(blue.clone(), stroke, 2.0).into();
+                    d
+                };
+                let id = d.layers[0].children().unwrap()[0].id;
+                d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().brush = Some(brush.into());
+                store(&mut d, &[Brush { name: brush.into(), kind: kind.clone() }]);
+                // The color's group code and its values for magenta and blue: an index, or 24 bits.
+                for (version, colors, code, magenta, blue) in
+                    [(DxfVersion::R2000, ColorDepth::Aci8, 62, "6", "5"), (DxfVersion::R2018, ColorDepth::True, 420, "16711935", "255")]
+                {
+                    let out = entities(&export(&d, &DxfOptions { version, colors, ..opts(&d) }).unwrap());
+                    let name = format!("{brush} brush, {object}, painted: {painted}, {version:?}");
+                    assert!(out.iter().any(|e| get(e, code) == Some(blue)), "{name}: {out:?}");
+                    assert_eq!(out.iter().any(|e| get(e, code) == Some(magenta)), painted, "{name}: {out:?}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -1612,6 +1692,25 @@ fn type_is_text_or_outlines() {
         assert!(k.iter().all(|k| matches!(k.as_str(), "HATCH" | "LWPOLYLINE" | "SPLINE")), "{k:?}");
         assert_eq!(k.first().map(String::as_str), Some("SPLINE"), "a glyph's outline before its hatch");
     }
+}
+
+/// Type written as outlines has the art of its inline graphics.
+#[test]
+fn outlined_type_has_its_inline_graphics() {
+    let hatches = |graphic: bool| {
+        let mut d = doc_with(|d| {
+            let style = CharStyle { size: 20.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+            let mut t = TextObject::point(Point::new(10.0, 50.0), "Plan", style.clone());
+            if graphic {
+                t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("mark"), style));
+            }
+            vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]
+        });
+        let art = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "mark".into(), art: Arc::new(art) });
+        kinds(&export(&d, &opts(&d)).unwrap()).iter().filter(|k| *k == "HATCH").count()
+    };
+    assert_eq!(hatches(true), hatches(false) + 1);
 }
 
 /// A list paragraph's bullet is a TEXT entity of its own where it is drawn, and the paragraph's

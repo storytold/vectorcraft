@@ -170,10 +170,12 @@ fn lowered_materialization_limit_rejects_incomplete_nested_content() {
     let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(content.as_bytes()).unwrap();
     let bytes = pdf(&[stream("/Filter /FlateDecode", &encoder.finish().unwrap())], "", "", &[]);
-    let mut options = crate::pages::open_options();
-    options.decode_limits = options.decode_limits.with_max_decoded_stream(16);
-    let error = crate::import::import_with_reader_options(&bytes, &ImportOptions::default(), &options)
-        .expect_err("bounded operand parsing must reject incomplete streamed content");
+    let error = vectorcraft_testkit::with_stack(1 << 20, || {
+        let mut options = crate::pages::open_options();
+        options.decode_limits = options.decode_limits.with_max_decoded_stream(16);
+        crate::import::import_with_reader_options(&bytes, &ImportOptions::default(), &options)
+            .expect_err("bounded operand parsing must reject incomplete streamed content")
+    });
     assert!(
         matches!(error, crate::PdfError::Parse(ref message) if message == "PDF content is incomplete or exceeds the reader's limits; no document was imported"),
         "{error}"

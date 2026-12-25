@@ -131,6 +131,14 @@ pub(crate) enum TypeEditorCommand {
     ResetHorizontalScale,
     #[command(label = "Create Outlines")]
     CreateOutlines,
+    #[command(label = "UPPERCASE")]
+    UpperCase,
+    #[command(label = "lowercase")]
+    LowerCase,
+    #[command(label = "Title Case")]
+    TitleCase,
+    #[command(label = "Sentence case")]
+    SentenceCase,
     /// Step the type with the Left arrow: the editor's key table reads Option+Left and Option+Right as word moves on
     /// macOS and gives Alt+Up and Alt+Down no move, so the Alt+arrow chords are commands and reach the tool with Alt.
     #[command(
@@ -161,11 +169,13 @@ pub(crate) enum TypeEditorCommand {
     StepDown,
 }
 
-/// The app command each of the Type tool's commands in [`TypeEditorCommand`] runs: production ran their chords while
-/// the tool typed, where a text field runs no shortcut (`TypingRule::AllWait`).
-// shortcut: only the Type tool's commands with a default chord are here; a chord the user gives another type command
-// runs only outside typing, add it here if that is asked for.
-const APP_COMMANDS: [(TypeEditorCommand, &str); 20] = [
+/// The entry key (`crate::keymap::command_of`) of the app command each of the Type tool's commands in
+/// [`TypeEditorCommand`] runs: production ran their chords while the tool typed, where a text field runs no shortcut
+/// (`TypingRule::AllWait`).
+// shortcut: only the Type tool's commands with a default chord and Type › Change Case's items, which change the selected
+// characters, are here; a chord the user gives another type command runs only outside typing, add it here if that is
+// asked for.
+const APP_COMMANDS: [(TypeEditorCommand, &str); 24] = [
     (TypeEditorCommand::HiddenCharacters, "type.hiddenCharacters"),
     (TypeEditorCommand::AlignLeft, "type.alignLeft"),
     (TypeEditorCommand::AlignCenter, "type.alignCenter"),
@@ -186,17 +196,31 @@ const APP_COMMANDS: [(TypeEditorCommand, &str); 20] = [
     (TypeEditorCommand::ResetTracking, "type.resetTracking"),
     (TypeEditorCommand::ResetHorizontalScale, "type.resetHorizontalScale"),
     (TypeEditorCommand::CreateOutlines, "type.createOutlines"),
+    (TypeEditorCommand::UpperCase, r#"type.changeCase {"case":"upper"}"#),
+    (TypeEditorCommand::LowerCase, r#"type.changeCase {"case":"lower"}"#),
+    (TypeEditorCommand::TitleCase, r#"type.changeCase {"case":"title"}"#),
+    (TypeEditorCommand::SentenceCase, r#"type.changeCase {"case":"sentence"}"#),
 ];
 
 /// Each of the Type tool's commands with the chords of its app command among `defs`, the user's own (`overrides`)
 /// included, for the catalog's `replace_defaults`: a chord moved or taken away moves with it.
 pub(crate) fn app_keys(defs: &[CommandDef], overrides: &Overrides) -> Vec<(&'static str, Vec<Binding>)> {
+    // A set can spell a key with params its own way (`type.changeCase {"case": "upper"}`), which the keymap reads too.
+    let respelled = |id: &str| {
+        let same = |key: &str| key.contains(' ') && CommandRef::parse_key(key).is_some_and(|command| command.key_text() == id);
+        overrides.iter().find(|(key, _)| same(key)).map(|(_, texts)| texts)
+    };
+    // A set can name the app command's own scope (`Application: Alt+K`); the Type tool's command has another.
+    let without_app = |binding: Binding| match &binding.scope {
+        Some(scope) if scope.is_app() => Binding::new(binding.trigger),
+        _ => binding,
+    };
     APP_COMMANDS
         .iter()
         .map(|(command, id)| {
-            let keys = match overrides.get(id) {
-                Some(texts) => texts.iter().filter_map(|text| Binding::parse(text).ok()).collect(),
-                None => defs.iter().find(|def| def.command.id == *id).map(|def| def.defaults.clone()).unwrap_or_default(),
+            let keys = match overrides.get(id).or_else(|| respelled(id)) {
+                Some(texts) => texts.iter().filter_map(|text| Binding::parse(text).ok()).map(without_app).collect(),
+                None => defs.iter().find(|def| def.command.key_text() == *id).map(|def| def.defaults.clone()).unwrap_or_default(),
             };
             (command.id(), keys)
         })
@@ -295,9 +319,9 @@ pub(crate) fn keep_layout_text(app: &VectorcraftApp, ctx: &egui::Context, raw: &
 /// The framework interrupts and discards the OS composition once the part reports `composing = false`.
 pub(crate) fn keep_marked_text(app: &mut VectorcraftApp) {
     let Some(m) = app.ime_marked.take() else { return };
-    if app.session.tool_composing() {
-        // Errors are already reported by the engine's interaction.
-        let _ = app.session.tool_typed_text(&m, app.view_info());
+    if app.session.tool_composing() && app.session.tool_typed_text(&m, app.view_info()).is_err() {
+        // The marked text is already in the document, so clearing the mark keeps it.
+        app.session.set_tool_option("unmark", &json!(true));
     }
 }
 
@@ -371,7 +395,7 @@ impl<'a> TypeEditor<'a> {
                 }
                 EditorStep::Command(command, mut fired) => match command.app_command() {
                     Some(id) => {
-                        fired.command = CommandRef::new(id);
+                        fired.command = crate::keymap::command_of(id);
                         crate::shortcuts::run_fired(self.app, &self.ctx, &fired);
                     }
                     None => match command.step_key() {
@@ -414,6 +438,8 @@ impl<'a> TypeEditor<'a> {
                 return drop_commit_text;
             }
             EditorInput::ImeCommit => app.ime_marked = None,
+            // The window lost the focus, and no commit follows.
+            EditorInput::EndComposition => keep_marked_text(app),
             EditorInput::DeleteSurrounding { before, after, unit, .. } => {
                 let unit = match unit {
                     ImeUnit::Bytes => SurroundingUnit::Bytes,
@@ -690,6 +716,24 @@ mod tests {
     #[test]
     fn refused_ime_preedit_clears_the_mark() {
         assert_ime_refused(5..6, EditorInput::preedit("b", None), false);
+    }
+
+    /// The window losing the focus ends the composition even where the tool refuses to type the marked text again.
+    #[test]
+    fn refused_end_of_an_ime_composition_clears_the_mark() {
+        let (mut app, _) = ime_dialog_preview();
+        let view = app.view_info();
+        app.session.set_tool_option("select", &json!({"start": 3, "end": 4}));
+        let mut editor = TypeEditor::new(&mut app, Rect::NOTHING, egui::Context::default());
+        editor.apply(EditorInput::preedit("a", None), view, None, || panic!("an accepted preedit interrupts nothing"));
+        // Place the mark over text that flows into the next frame without the preview.
+        editor.app.session.set_tool_option("markedRange", &json!({"start": 5, "end": 6}));
+        assert!(editor.app.session.tool_composing());
+        let shown = editor.app.session.doc().unwrap().doc.clone();
+        editor.apply(EditorInput::EndComposition, view, None, || {});
+        assert!(!editor.app.session.tool_composing());
+        assert!(editor.app.ime_marked.is_none());
+        assert_eq!(editor.app.session.doc().unwrap().doc, shown, "the marked text stays as typed");
     }
 
     #[test]

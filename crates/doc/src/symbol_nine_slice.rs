@@ -29,7 +29,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, Anchor, CubicBez, FillRule, ParamCurve, PathData, Point, Rect, SubPath, shapes};
+use craft_geom::{Affine, Anchor, CubicBez, FillRule, ParamCurve, PathData, Point, Rect, SubPath, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 
@@ -311,6 +311,8 @@ pub struct NineSliceMap {
     outer: Affine,
     /// Whether [`Self::place`] draws art that crosses a guide in clip groups, one per cell.
     clips: bool,
+    /// Whether transforming placed art keeps each object's existing box angle (sheared instances).
+    keep_box_angle: bool,
 }
 
 impl NineSliceMap {
@@ -352,7 +354,7 @@ impl NineSliceMap {
         let outer = Affine::new([u.0, u.1, v.0 + h * u.0, v.1 + h * u.1, m[4], m[5]]);
         let x = AxisMap::new(b.x0, b.x1, guides.left, guides.right, kx);
         let y = AxisMap::new(b.y0, b.y1, guides.top, guides.bottom, ky);
-        Some(Self { natural, x, y, outer, clips: true })
+        Some(Self { natural, x, y, outer, clips: true, keep_box_angle: false })
     }
 
     /// Where a point of the symbol's art draws.
@@ -372,6 +374,14 @@ impl NineSliceMap {
     /// The affine map of the cell in column `i` and row `j`: symbol space → document space.
     fn cell_xf(&self, i: usize, j: usize) -> Affine {
         self.cell_local(i, j) * self.natural
+    }
+
+    /// The affine maps of the cells that art with geometric box `art` in symbol space reaches:
+    /// those of the cells that may draw part of it.
+    pub fn cells_reached(&self, art: Rect) -> Vec<Affine> {
+        let b = self.natural.transform_rect_bbox(art);
+        let (cols, rows) = (self.x.cells(b.x0, b.x1), self.y.cells(b.y0, b.y1));
+        (rows[0]..=rows[1]).flat_map(|j| (cols[0]..=cols[1]).map(move |i| (i, j))).map(|(i, j)| self.cell_xf(i, j)).collect()
     }
 
     /// The affine map of the cell that symbol-space point `p` lies in.
@@ -395,9 +405,30 @@ impl NineSliceMap {
     }
 
     /// How much the map stretches the most stretched direction of the art in any of the nine cells.
-    pub(crate) fn max_stretch(&self) -> f64 {
+    pub fn max_stretch(&self) -> f64 {
         let cells = (0..9).map(|n| crate::image_quad::max_stretch(self.cell_xf(n % 3, n / 3)));
         cells.fold(0.0, f64::max)
+    }
+
+    /// The linear maps from symbol space to document space that the nine cells use, each one once.
+    /// A cell squeezed to nothing is left out, as nothing in it has an area to draw. So is one squeezed
+    /// to next to nothing (at most a billionth of its size), whose art is too thin to show.
+    pub fn cell_scales(&self) -> Vec<Affine> {
+        // The cells of one axis with their own scale.
+        let distinct = |axis: &AxisMap| {
+            // A narrow middle cell can stretch without limit, so it does not decide what is nothing.
+            let least = SCALE_EPS * (0..3).map(|i| axis.linear(i).0).fold(0.0, f64::max).min(1.0);
+            let mut cells: Vec<(usize, f64)> = Vec::with_capacity(3);
+            for i in 0..3 {
+                let k = axis.linear(i).0;
+                if k > least && !cells.iter().any(|(_, other)| (k - other).abs() <= SCALE_EPS * k.max(*other)) {
+                    cells.push((i, k));
+                }
+            }
+            cells
+        };
+        let (cols, rows) = (distinct(&self.x), distinct(&self.y));
+        rows.iter().flat_map(|(j, _)| cols.iter().map(move |(i, _)| self.cell_xf(*i, *j).with_translation(Vec2::ZERO))).collect()
     }
 
     /// The guides in symbol space: the two x values and the two y values.
@@ -474,6 +505,11 @@ impl NineSliceMap {
     /// Strokes keep their weight, as they do for any instance.
     pub fn place(&self, art: &Node, doc: &Document) -> Node {
         self.place_with(art, &doc.symbol_boxes().quick())
+    }
+
+    /// Return a copy of this map that keeps nested box angles when placing sheared art.
+    pub fn keeping_box_angle(self, keep_box_angle: bool) -> Self {
+        Self { keep_box_angle, ..self }
     }
 
     /// [`Self::place`] with the instances in `art` measured by `boxes`, quick boxes or boxes
@@ -602,11 +638,11 @@ impl NineSliceMap {
     /// `n`, whose masks move as `outer` says, placed through the map at nesting depth `depth`.
     fn place_at(&self, n: &Node, outer: MaskScope, boxes: &SymbolBoxes, depth: u32, groups: Option<&mut ClipGroupPaths>) -> Node {
         let Some(b) = boxes.slicing_box(n).map(|b| self.natural.transform_rect_bbox(b)).filter(|b| finite(*b)) else {
-            return transformed_in(outer, n, self.cell_at(Point::ZERO));
+            return transformed_in(outer, n, self.cell_at(Point::ZERO), self.keep_box_angle);
         };
         let (cols, rows) = (self.x.cells(b.x0, b.x1), self.y.cells(b.y0, b.y1));
         if cols[0] == cols[1] && rows[0] == rows[1] {
-            return transformed_in(outer, n, self.cell_xf(cols[0], rows[0]));
+            return transformed_in(outer, n, self.cell_xf(cols[0], rows[0]), self.keep_box_angle);
         }
         let center = self.cell_xf(self.x.cell(b.center().x), self.y.cell(b.center().y));
         if depth >= MAX_SLICE_DEPTH {
@@ -617,7 +653,8 @@ impl NineSliceMap {
             NodeKind::Compound { .. } if !self.clips || plain_paint(n) => self.container(n, outer, boxes, depth, center, groups),
             NodeKind::Path { path: src, .. } if !self.clips || plain_paint(n) => {
                 let mut out = n.clone();
-                out.transform(center, false);
+                let sc = crate::node::Scaling { keep_box_angle: self.keep_box_angle, ..crate::node::Scaling::default() };
+                out.transform(center, sc);
                 if let NodeKind::Path { path, live, .. } = &mut out.kind {
                     *path = self.map_path(src);
                     *live = None;
@@ -643,7 +680,8 @@ impl NineSliceMap {
         let scope = outer.at(n);
         let mut out = n.clone();
         let kids = out.children_mut().map(std::mem::take).unwrap_or_default();
-        out.transform(center, false);
+        let sc = crate::node::Scaling { keep_box_angle: self.keep_box_angle, ..crate::node::Scaling::default() };
+        out.transform(center, sc);
         if let Some(children) = out.children_mut() {
             // A ruler guide of a layer is not art: it is not placed.
             for (i, child) in kids.iter().filter(|c| !c.is_ruler_guide()).enumerate() {
@@ -684,7 +722,7 @@ impl NineSliceMap {
     /// paths, and effects that follow its outline follow the copy's.
     fn clipped(&self, n: &Node, outer: MaskScope, boxes: &SymbolBoxes, b: Rect, center: Affine, groups: Option<&mut ClipGroupPaths>) -> Node {
         if !self.clips || draws_symbol_art(n, boxes.document()) {
-            return transformed_in(outer, n, center);
+            return transformed_in(outer, n, center, self.keep_box_angle);
         }
         let mut piece = n.clone();
         let own = &mut piece.appearance.effects;
@@ -708,10 +746,10 @@ impl NineSliceMap {
                 area.transform(local);
                 let mut clip = Node::new(NodeId(0), NodeKind::Path { path: area, rule: FillRule::NonZero, live: None, clipping: true, guide: false });
                 clip.appearance = Appearance::default().into();
-                clip.bbox_angle = crate::orient::transformed_angle(0.0, local);
-                let copy = transformed_in(outer, n, local * self.natural);
+                clip.bbox_angle = if self.keep_box_angle { 0.0 } else { crate::orient::transformed_angle(0.0, local) };
+                let copy = transformed_in(outer, n, local * self.natural, self.keep_box_angle);
                 let mut cell = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(copy)], clip: true });
-                cell.bbox_angle = crate::orient::transformed_angle(0.0, local);
+                cell.bbox_angle = if self.keep_box_angle { 0.0 } else { crate::orient::transformed_angle(0.0, local) };
                 cells.push(Arc::new(cell));
             }
         }
@@ -721,7 +759,7 @@ impl NineSliceMap {
             groups.enclosing.push(groups.path.clone());
         }
         let mut out = Node::group(n.id, cells);
-        out.bbox_angle = crate::orient::transformed_angle(n.bbox_angle, center);
+        out.bbox_angle = if self.keep_box_angle { n.bbox_angle } else { crate::orient::transformed_angle(n.bbox_angle, center) };
         out.visible = n.visible;
         out.locked = n.locked;
         out.name = n.name.clone();
@@ -742,13 +780,14 @@ struct ClipGroupPaths {
 
 /// `n` moved by `a`, its strokes at their own weight.
 pub(crate) fn transformed(n: &Node, a: Affine) -> Node {
-    transformed_in(MaskScope::default(), n, a)
+    transformed_in(MaskScope::default(), n, a, false)
 }
 
-/// [`transformed`] for `n` in `outer`.
-fn transformed_in(outer: MaskScope, n: &Node, a: Affine) -> Node {
+/// [`transformed`] for `n` in `outer`, optionally keeping nested box angles on sheared transforms.
+fn transformed_in(outer: MaskScope, n: &Node, a: Affine, keep_box_angle: bool) -> Node {
     let mut out = n.clone();
-    outer.transform(&mut out, a, false);
+    let sc = crate::node::Scaling { keep_box_angle, ..crate::node::Scaling::default() };
+    outer.transform(&mut out, a, sc);
     out
 }
 
@@ -886,6 +925,39 @@ impl Document {
         let det = to_doc.determinant();
         let usable = to_doc.as_coeffs().into_iter().all(f64::is_finite) && det.is_finite() && det.abs() > 1e-18;
         usable.then(|| EditedNineSlice { symbol: se.symbol.clone(), guides, art: b, to_doc })
+    }
+
+    /// Like [`Self::place_symbol_art_reserving`], keeping nested box angles on sheared transforms
+    /// and turning them by `bbox_angle` (matching the instance's own box, including Reset
+    /// Bounding Box).
+    pub fn place_symbol_art_reserving_for_angle(
+        &self,
+        name: &str,
+        art: &Node,
+        xf: Affine,
+        bbox_angle: f64,
+        reserve_slices: impl FnOnce(u64) -> bool,
+    ) -> Option<Node> {
+        let sheared = crate::orient::has_shear(xf);
+        let boxes = self.symbol_boxes().quick();
+        let mut placed = if let Some(map) = boxes.slice_map(name, xf) {
+            let map = map.keeping_box_angle(sheared);
+            let most = map.most_placed_with(art, &boxes);
+            (most <= MAX_SYMBOL_NODES && reserve_slices(most)).then(|| map.place_with(art, &boxes))?
+        } else {
+            transformed_in(MaskScope::default(), art, xf, sheared)
+        };
+        let turn = if sheared { bbox_angle } else { crate::orient::placed_turn(bbox_angle, xf) };
+        if turn != 0.0 {
+            placed.turn_boxes(turn);
+        }
+        Some(placed)
+    }
+
+    /// Like [`Self::place_symbol_art`], keeping nested box angles on sheared transforms and
+    /// turning them by `bbox_angle`.
+    pub fn place_symbol_art_for_angle(&self, name: &str, art: &Node, xf: Affine, bbox_angle: f64) -> Option<Node> {
+        self.place_symbol_art_reserving_for_angle(name, art, xf, bbox_angle, |_| true)
     }
 
     /// [`Self::place_symbol_art`] for writers that do not apply clipping
