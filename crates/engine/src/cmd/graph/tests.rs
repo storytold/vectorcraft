@@ -9111,6 +9111,15 @@ fn a_size_given_to_a_sheared_graphs_labels_stays_when_drawn_again() {
     let now = spec(&s, id).label_styles.values.unwrap();
     assert_eq!((now.size, now.leading, now.h_scale), (kept.size, kept.leading, kept.h_scale));
     assert_ne!(now.tracking, kept.tracking);
+    // The Eyedropper gives a label the size of other type, and the graph keeps it for the labels of that kind.
+    let from = s.execute("text.create", &json!({"x": 600, "y": 600, "text": "Large", "size": 24})).unwrap()["id"].as_u64().unwrap();
+    let label = text_id(&s, id, "Axes", "Q1");
+    s.execute("appearance.copyFrom", &json!({"source": from, "ids": [label.0]})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4"})).unwrap();
+    let label = s.doc().unwrap().doc.node(text_id(&s, id, "Axes", "Q2")).unwrap().clone();
+    let NodeKind::Text(t) = &label.kind else { panic!("not type") };
+    let size = t.effective_char_style(&t.first_style()).unwrap().size;
+    assert!((size - 24.0).abs() < 1e-6, "a category label shows {size} pt");
 }
 
 /// The plot of a sheared graph with a column design made of a Repeater that is not clipped stays where it is when the

@@ -1482,11 +1482,13 @@ pub(crate) fn capture_label_anti_alias(doc: &mut Document, ids: &[NodeId], metho
 /// picked with Group Selection) for every label of their kind: `change` is applied to the kind's kept style (or
 /// the default one), so the labels look the same when the graph is drawn again. Called inside the same edit, so
 /// they undo together. A kind that keeps no style and that `change` leaves at the default style keeps none, unless
-/// `change` sets the legend fill. Returns whether a kept style changed.
+/// `change` sets the legend fill. `change` sets sizes as the labels show them ([`change_shown_sizes`]). Returns whether a
+/// kept style changed.
 pub(crate) fn capture_label_styles(doc: &mut Document, ids: &[NodeId], change: &dyn Fn(&mut CharStyle)) -> bool {
     let mut changed = false;
     for (graph, role) in label_kinds(doc, ids) {
-        changed |= store_label_style(doc, graph, role, change, true);
+        let change = change_shown_sizes(label_stretch(doc, graph), change);
+        changed |= store_label_style(doc, graph, role, &change, true);
     }
     changed
 }
@@ -1496,7 +1498,8 @@ pub(crate) fn capture_label_styles(doc: &mut Document, ids: &[NodeId], change: &
 pub(crate) fn capture_label_styles_given(doc: &mut Document, ids: &[NodeId], change: &dyn Fn(&mut CharStyle)) -> bool {
     let mut changed = false;
     for (graph, role) in label_kinds(doc, ids) {
-        changed |= store_label_style(doc, graph, role, change, false);
+        let change = change_shown_sizes(label_stretch(doc, graph), change);
+        changed |= store_label_style(doc, graph, role, &change, false);
     }
     changed
 }
@@ -1512,6 +1515,34 @@ fn lengths(style: &mut CharStyle) -> [Option<&mut f64>; 6] {
         Some(&mut style.tcy_left_right),
         Some(&mut style.warichu_gap),
     ]
+}
+
+/// How much taller the slant of graph `graph` draws the type of its labels than the graph keeps it along its own axes.
+fn label_stretch(doc: &Document, graph: NodeId) -> f64 {
+    doc.node(graph).and_then(|n| n.extras().graph.as_deref()).map_or(1.0, |g| g.shear.hypot(1.0))
+}
+
+/// `change`, which sets sizes as a graph's labels show them, as a change to a style the graph keeps along its own axes,
+/// where the type is `points` times shorter ([`label_stretch`]). A size `change` leaves alone stays exactly as it was.
+fn change_shown_sizes(points: f64, change: &dyn Fn(&mut CharStyle)) -> impl Fn(&mut CharStyle) {
+    move |style: &mut CharStyle| {
+        if points == 1.0 {
+            return change(style);
+        }
+        let mut was = style.clone();
+        lengths(style).into_iter().flatten().for_each(|v| *v *= points);
+        style.h_scale /= points;
+        let mut shown = style.clone();
+        change(style);
+        for ((now, shown), was) in lengths(style).into_iter().zip(lengths(&mut shown)).zip(lengths(&mut was)) {
+            let Some(now) = now else { continue };
+            *now = match (shown, was) {
+                (Some(shown), Some(was)) if *shown == *now => *was,
+                _ => *now / points,
+            };
+        }
+        style.h_scale = if style.h_scale == shown.h_scale { was.h_scale } else { style.h_scale * points };
+    }
 }
 
 /// Apply `change` to the style graph `graph` keeps for its labels of kind `role` (or the default one). A `change` that
@@ -1531,22 +1562,7 @@ fn store_label_style(doc: &mut Document, graph: NodeId, role: Role, change: &dyn
             change(&mut probe);
             probe.fill != fill
         });
-    // `change` gives sizes as the labels show them, and the graph keeps them along its own axes: its slant makes type
-    // taller along its y axis. A size `change` leaves alone stays exactly as it was.
-    let points = spec.shear.hypot(1.0);
-    lengths(&mut style).into_iter().flatten().for_each(|v| *v *= points);
-    style.h_scale /= points;
-    let mut shown = style.clone();
     change(&mut style);
-    let mut kept = was.clone();
-    for ((now, shown), kept) in lengths(&mut style).into_iter().zip(lengths(&mut shown)).zip(lengths(&mut kept)) {
-        let Some(now) = now else { continue };
-        *now = match (shown, kept) {
-            (Some(shown), Some(kept)) if *shown == *now => *kept,
-            _ => *now / points,
-        };
-    }
-    style.h_scale = if style.h_scale == shown.h_scale { was.h_scale } else { style.h_scale * points };
     let styles = &mut spec.label_styles;
     let slot = match role {
         Role::Value => &mut styles.values,
@@ -2339,9 +2355,10 @@ pub(crate) fn capture_label_text(
         }
     }
     let mut changed = false;
-    for id in last.iter().rev().map(|(_, id)| id) {
+    for ((graph, role), id) in last.iter().rev() {
         if let Some(change) = change {
-            changed |= capture_label_styles(doc, &[*id], &|st| change(*id, st));
+            // Its sizes are the label's own, measured along the graph's axes as the graph keeps them.
+            changed |= store_label_style(doc, *graph, *role, &|st| change(*id, st), true);
         }
         if let Some(para) = para {
             changed |= capture_label_paragraphs(doc, &[*id], &|p| {
