@@ -1312,6 +1312,48 @@ fn the_pointer_is_held_from_a_press_until_a_release_or_a_move() {
     assert_eq!(held, [true, true, false, false, true, true, false]);
 }
 
+/// A tool holds a press from the moment the button goes down, before it is busy, until the release
+/// or a move. A tool chosen or started afresh during the press holds none, though the button is
+/// still down, and neither does one whose press the app ended.
+#[test]
+fn a_tool_holds_a_press_until_the_release_or_a_fresh_tool() {
+    let v = ViewInfo::default();
+    let press = |tool: &str| {
+        let mut s = session();
+        s.select_tool(tool, v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 100.0), v).unwrap();
+        assert!(!s.tool_busy() && s.tool_holds_press(), "{tool}: pressed before it is busy");
+        s
+    };
+    for tool in ["dimension", "rotate"] {
+        for kind in [PointerKind::Up, PointerKind::Move] {
+            let mut s = press(tool);
+            s.pointer(&PointerEvent::new(kind, 100.0, 100.0), v).unwrap();
+            assert!(!s.tool_holds_press(), "{tool}: {kind:?} ends it");
+        }
+        let mut s = press(tool);
+        s.select_tool("selection", v).unwrap();
+        assert!(s.pointer_held() && !s.tool_holds_press(), "{tool}: another tool took no press");
+        let mut s = press(tool);
+        s.reset_tool();
+        assert!(s.pointer_held() && !s.tool_holds_press(), "{tool}: started afresh");
+        let mut s = press(tool);
+        s.execute("file.new", &json!({})).unwrap();
+        assert!(s.pointer_held() && !s.tool_holds_press(), "{tool}: another document");
+        let mut s = press(tool);
+        s.forget_tool_press();
+        assert!(s.pointer_held() && !s.tool_holds_press(), "{tool}: the press ended where it landed");
+    }
+    // A Cmd press lends the Pen a selection tool; choosing the Pen again gives it back without the press.
+    let mut s = session();
+    s.select_tool("pen", v).unwrap();
+    let cmd = vectorcraft_tools::Mods { cmd: true, ..Default::default() };
+    s.pointer(&PointerEvent { mods: cmd, ..PointerEvent::new(PointerKind::Down, 100.0, 100.0) }, v).unwrap();
+    assert!(s.tool_holds_press(), "the lent tool holds the press");
+    s.select_tool("pen", v).unwrap();
+    assert!(s.pointer_held() && !s.tool_holds_press(), "the Pen took no press");
+}
+
 /// How many steps there are to undo and to redo, and whether the document has unsaved changes.
 pub(crate) fn history(s: &Session) -> (usize, usize, bool) {
     let st = s.doc().unwrap();

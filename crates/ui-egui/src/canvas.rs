@@ -145,6 +145,10 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         crate::panels::retain_task_bar_paint_popover(app, ui, false, false);
         // No type editor shows to lose the keys: the marked text stays as typed.
         crate::type_editing::keep_marked_text(app);
+        // The canvas is not drawn, so the release of a press it gave the tool never reaches the tool.
+        if app.canvas.grab.is_some() && !ui.input(|i| i.pointer.any_down()) {
+            drop_press(app);
+        }
         home(app, ui, full);
         return;
     }

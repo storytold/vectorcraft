@@ -294,6 +294,7 @@ impl Session {
         }
         self.keep_tool_settings();
         self.tool = self.make_tool(id);
+        self.tool_pressed = false;
         self.clear_lent_selection_override();
         // A pick is armed for a stop after its tool is chosen (`note_stop_pick`).
         self.stop_pick = None;
@@ -631,6 +632,8 @@ impl Session {
             .and_then(|_| self.tool.options().get("meshPoints").cloned());
         self.keep_tool_settings();
         self.tool = lender;
+        // The lent tool took the press, if one is held.
+        self.tool_pressed = false;
         // Back with the Selection or Group Selection tool, a symbol part the lent Direct
         // Selection picked gives way to its instance, as choosing the tool does.
         self.select_whole_instance(self.tool.id());
@@ -969,6 +972,7 @@ impl Session {
                     self.lender = Some(tool);
                 } else {
                     self.tool = tool;
+                    self.tool_pressed = false;
                 }
                 let _ = self.cancel_interaction();
                 self.tool_panic = Some(EngineError::Internal { cmd: format!("tool `{id}`"), msg });
@@ -1419,6 +1423,9 @@ impl Session {
             PointerKind::Up | PointerKind::Move => self.pointer_held = false,
             PointerKind::DoubleClick | PointerKind::TripleClick => {}
         }
+        if matches!(ev.kind, PointerKind::Down | PointerKind::Up | PointerKind::Move) {
+            self.tool_pressed = false;
+        }
         // A press acts on the document without a dialog's live preview, as the edit it begins will.
         if ev.kind == PointerKind::Down {
             self.press_left_dialog_preview = self.leave_dialog_preview()?;
@@ -1472,6 +1479,9 @@ impl Session {
         // Refuse an unavailable drawing target before Circle accepts its first point and values.
         if self.tool.id() == vectorcraft_tools::circle::ID && !self.tool.busy() && ev.kind == PointerKind::Down {
             self.doc()?.target_parent()?;
+        }
+        if ev.kind == PointerKind::Down {
+            self.tool_pressed = true;
         }
         let mut acts = self.with_tool_cx(view, |t, cx| t.pointer(cx, ev));
         if !keep {
@@ -2020,6 +2030,22 @@ impl Session {
     /// Dimension tool after its first point).
     pub fn pointer_held(&self) -> bool {
         self.pointer_held
+    }
+
+    /// Does the active tool hold a press: it took the press the pointer holds, or it is busy with
+    /// the button held? Some tools take a press before they are busy: the Dimension tool until its
+    /// first point is picked, and the Rotate tool until its drag begins. A tool chosen or started
+    /// afresh during the press (by a document switch, a script or a pick that gives the tool back)
+    /// holds none.
+    pub fn tool_holds_press(&self) -> bool {
+        self.pointer_held && (self.tool_pressed || self.tool_busy())
+    }
+
+    /// The press the active tool took is over with the button still down: the app passes on no drag
+    /// of it. A color pick acts when the button goes down, and Escape on the canvas ends a press
+    /// ([`Self::tool_holds_press`]).
+    pub fn forget_tool_press(&mut self) {
+        self.tool_pressed = false;
     }
 
     /// Whether a tool gesture is holding a dialog's preview until its edit ends.
