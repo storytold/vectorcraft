@@ -226,6 +226,17 @@ pub struct SymbolBoxes<'a> {
     /// How much work is left to place and measure copies of repeats that turn or flip their source,
     /// `None` once it ran out ([`Self::charge_placed_copy`]).
     copies_left: Cell<Option<u64>>,
+    /// Set when a copy did not fit in the work left ([`Self::charge_shrunk_copy`]).
+    copy_refused: Cell<bool>,
+    /// The reaches [`Self::shrunk_estimate`] has measured, by symbol name.
+    turned_grids: RefCell<HashMap<String, (f64, f64)>>,
+    /// The reaches of shrunk Grids that [`Self::with_shrunk_grids`] has measured, by symbol name and
+    /// the bits of the scale.
+    shrunk_grids: RefCell<HashMap<(String, u64), f64>>,
+    /// The boxes of the art that [`Self::with_shrunk_grids`] has placed, each with the work it took.
+    shrunk_boxes: RefCell<HashMap<Placing, (Option<Rect>, u64)>>,
+    /// The work of placing the art of each symbol there, by symbol name.
+    shrunk_works: RefCell<HashMap<String, u64>>,
     /// The art of each symbol as instances draw it, pruned so far ([`Self::drawn_art`]), by symbol
     /// name.
     drawn: RefCell<HashMap<String, Arc<Node>>>,
@@ -485,6 +496,11 @@ impl Document {
             frames: Cell::new(false),
             drawn_envelopes: false,
             copies_left: Cell::new(Some(MAX_PLACED_COPY_WORK)),
+            copy_refused: Cell::new(false),
+            turned_grids: RefCell::default(),
+            shrunk_grids: RefCell::default(),
+            shrunk_boxes: RefCell::default(),
+            shrunk_works: RefCell::default(),
             drawn: RefCell::default(),
             shown_groups: RefCell::default(),
             empty_clips: RefCell::default(),
@@ -746,8 +762,10 @@ impl<'a> SymbolBoxes<'a> {
 
     /// Makes the geometric boxes measured with these boxes take in an envelope where it draws the
     /// art of the symbol instances in it ([`crate::live::envelope_drawn_bounds`]), which can be past
-    /// its surface: in symbol art, blends, repeats and other envelopes too. The frames of symbol art
-    /// ([`Self::art_bounds`]) and the places of a repeat's copies stay as they are.
+    /// its surface: in symbol art, blends, repeats and other envelopes too. An instance that shrinks
+    /// a Grid below its minimum pitch has a box grown to hold the tiles
+    /// ([`Self::with_shrunk_grids`]). The frames of symbol art ([`Self::art_bounds`]) and the places
+    /// of a repeat's copies stay as they are.
     pub(crate) fn with_drawn_envelopes(mut self) -> Self {
         self.drawn_envelopes = true;
         self
@@ -1405,20 +1423,125 @@ impl<'a> SymbolBoxes<'a> {
         self.drawn_envelopes && !self.frames.get()
     }
 
+    /// `bounds`, the box of an instance of the symbol named `name` placed by `xf`, grown to hold the
+    /// Grid Repeats in the art that `xf` shrinks, whose tiles keep the minimum pitch. Where they could
+    /// do so ([`crate::pattern::shrunk_grid_reach`]), the art is placed and measured, once for each
+    /// linear part of `xf`. Without enough work left for that ([`Self::charge_shrunk_copy`]), the box
+    /// grows by the farthest they can reach.
+    ///
+    /// Limitation: that estimate leaves out how an envelope in the art enlarges the tiles in it.
+    pub(crate) fn with_shrunk_grids(&self, name: &str, xf: Affine, bounds: Rect) -> Rect {
+        if !self.art(name).is_some_and(|art| art.rebuilds_when_scaled) {
+            return bounds;
+        }
+        let [a, b, c, d, x, y] = xf.as_coeffs();
+        let linear = Affine::new([a, b, c, d, 0.0, 0.0]);
+        // The guides can shrink the middle of the art whatever the scale of `xf`.
+        let map = self.slice_map(name, linear);
+        let shrinks = if map.is_some() { Some(0.0) } else { crate::pattern::shrinking_scale(xf) };
+        let (Some(least), Some(whole)) = (shrinks, self.symbol_art(name)) else { return bounds };
+        let art = self.drawn_art(name, whole);
+        let key = (name.to_string(), least.to_bits());
+        let known = self.shrunk_grids.borrow().get(&key).copied();
+        let past = known.unwrap_or_else(|| {
+            let past = crate::pattern::shrunk_grid_reach(std::slice::from_ref(&art), least, self);
+            self.shrunk_grids.borrow_mut().insert(key, past);
+            past
+        });
+        if past <= 0.0 {
+            return bounds;
+        }
+        let key = (name.to_string(), [a, b, c, d].map(f64::to_bits));
+        // A box found before takes the work it took then, so what was measured before does not leave
+        // more of it.
+        let known = self.shrunk_boxes.borrow().get(&key).copied().filter(|(_, work)| self.charge_shrunk_copy(*work));
+        let placed = match known {
+            Some((placed, _)) => placed,
+            None => {
+                let known = self.shrunk_works.borrow().get(name).copied();
+                let work = known.unwrap_or_else(|| {
+                    let work = crate::pattern::placed_copy_work(std::slice::from_ref(&art), self);
+                    self.shrunk_works.borrow_mut().insert(name.to_string(), work);
+                    work
+                });
+                let pieces = map.as_ref().map_or(0, |map| map.most_placed_with(whole, self));
+                let before = self.copies_left.get();
+                if pieces > MAX_SYMBOL_NODES || !self.charge_shrunk_copy(work.saturating_add(pieces)) {
+                    let (across, down) = self.shrunk_estimate(name, &art, linear, past);
+                    let grown = bounds.inflate(across, down);
+                    return if grown.is_finite() { grown } else { bounds };
+                }
+                // The guides place some objects whole by the cell of their center, hidden members
+                // included.
+                let placed = match map {
+                    Some(map) => {
+                        let placed = map.place_with(whole, self);
+                        pruned_drawn_art(&placed).unwrap_or(placed)
+                    }
+                    None => transformed(&art, linear),
+                };
+                let refused = self.copy_refused.replace(false);
+                let placed = placed.geometric(Some(self)).filter(Rect::is_finite);
+                // A box that holds an estimate can be smaller with more work left, so it is not kept.
+                let exact = !self.copy_refused.get();
+                self.copy_refused.set(refused || !exact);
+                let used = before.unwrap_or(0).saturating_sub(self.copies_left.get().unwrap_or(0));
+                if exact && self.shrunk_boxes.borrow().len() < MAX_MEASURED_PLACEMENTS {
+                    self.shrunk_boxes.borrow_mut().insert(key, (placed, used));
+                }
+                placed
+            }
+        };
+        placed.map_or(bounds, |placed| bounds.union(placed + Point::new(x, y).to_vec2()))
+    }
+
+    /// How far across and down the drawn art `art` of the symbol named `name` can reach past its box
+    /// placed by `xf`, whose tiles at the minimum pitch reach `past`: also by the Grids that `xf` lays
+    /// out again when it turns, flips or stretches them ([`crate::pattern::most_turned_excess`]).
+    fn shrunk_estimate(&self, name: &str, art: &Arc<Node>, xf: Affine, past: f64) -> (f64, f64) {
+        if crate::pattern::keeps_layout(xf) {
+            return (past, past);
+        }
+        let known = self.turned_grids.borrow().get(name).copied();
+        let (across, down) = known.unwrap_or_else(|| {
+            let excess = crate::pattern::most_turned_excess(std::slice::from_ref(art), self);
+            self.turned_grids.borrow_mut().insert(name.to_string(), excess);
+            excess
+        });
+        let scale = linear(xf).into_iter().fold(1.0, |most: f64, k| most.max(k.abs()));
+        (across * scale + past, down * scale + past)
+    }
+
+    /// Takes `work` from the work [`Self::charge_placed_copy`] takes from, when that much is left.
+    /// Otherwise returns `false` and leaves the rest for other copies.
+    pub(crate) fn charge_shrunk_copy(&self, work: u64) -> bool {
+        let left = self.copies_left.get().and_then(|left| left.checked_sub(work));
+        match left {
+            Some(_) => self.copies_left.set(left),
+            None => self.copy_refused.set(true),
+        }
+        left.is_some()
+    }
+
     /// Takes `work` from the work left to place copies of repeats for [`Self::with_drawn_envelopes`].
     /// Returns `false` when too little is left, and always after that.
     pub(crate) fn charge_placed_copy(&self, work: u64) -> bool {
         let left = self.copies_left.get().and_then(|left| left.checked_sub(work));
         self.copies_left.set(left);
+        if left.is_none() {
+            self.copy_refused.set(true);
+        }
         left.is_some()
     }
 
     /// Runs `measure` with all of [`MAX_PLACED_COPY_WORK`], whatever was used before, and leaves the
-    /// work left outside it as it was.
+    /// work left outside it, and whether some was refused there, as they were.
     fn with_all_copy_work<R>(&self, measure: impl FnOnce() -> R) -> R {
         let left = self.copies_left.replace(Some(MAX_PLACED_COPY_WORK));
+        let refused = self.copy_refused.get();
         let r = measure();
         self.copies_left.set(left);
+        self.copy_refused.set(refused);
         r
     }
 

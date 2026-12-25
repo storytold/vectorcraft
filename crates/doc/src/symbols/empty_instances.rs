@@ -64,9 +64,11 @@ impl<'a> EmptyInstances<'a> {
     /// guides and empty instances in its art too. An envelope of instances
     /// is measured where it draws their art, which can be past its surface, also inside `n` and in
     /// symbol art ([`SymbolBoxes::with_drawn_envelopes`]). The copies of a repeat are laid out where
-    /// they are drawn, whatever was measured before, and those that turn or flip their source are
-    /// measured as they are placed, up to a limit past which their boxes can be larger. `None` for an
-    /// empty instance, and for a blend, envelope or repeat of those only.
+    /// they are drawn, whatever was measured before, and those that turn or flip their source, or
+    /// shrink a Grid in it toward its minimum pitch, are measured as they are placed, up to a limit
+    /// past which their boxes can be larger. The art of an instance that shrinks a Grid toward that
+    /// pitch is measured as it is placed too, up to the same limit. `None` for an empty instance, and
+    /// for a blend, envelope or repeat of those only.
     pub fn drawn_box(&mut self, n: &Node) -> Option<Rect> {
         if self.is_empty(n) { None } else { self.boxes.with_all_copy_work(|| n.geometric_bounds_with(&self.boxes)) }
     }

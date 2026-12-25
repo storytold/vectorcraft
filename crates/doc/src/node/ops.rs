@@ -709,6 +709,10 @@ impl Node {
                     }
                 });
                 let shown = symbols.and_then(|s| s.shown_by_paint(self, symbol, *xf, Affine::IDENTITY, false));
+                let bounds = match symbols {
+                    Some(symbols) if symbols.measures_drawn_envelopes() => symbols.with_shrunk_grids(symbol, *xf, bounds),
+                    _ => bounds,
+                };
                 self.projected(craft_geom::union_opt(Some(bounds), shown))
             }
             NodeKind::Blend { children, spec } => craft_geom::union_opt(union(children), spec.spine.as_ref().and_then(|s| s.bounds())),
