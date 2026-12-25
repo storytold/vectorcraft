@@ -857,6 +857,39 @@ fn a_story_edit_passes_a_locked_frame_that_holds_no_text() {
     assert_eq!(ids.map(|id| plain(&s, id)), ["", "", ""]);
 }
 
+/// `add`, `duplicate` and `move` put text at an insertion point, of a frame and of a story, for
+/// every location. Text inserted at the point before then is before it.
+#[test]
+fn text_goes_to_an_insertion_point_as_the_relative_object() {
+    let place = ["", ", ElementPlacement.PLACEBEFORE", ", ElementPlacement.PLACEAFTER"];
+    // The frame's point 4 and the story's point 4 are both before "two".
+    for (point, list) in
+        [("f.insertionPoints[4]", "f.words"), ("f.story.insertionPoints[4]", "f.story.words"), ("f.insertionPoints[4]", "f.story.words")]
+    {
+        for at in place {
+            let cases = [
+                (format!("{list}.add('x', p{at})"), "one x two"),
+                (format!("p.characters.add('x '); {list}[0].duplicate(p{at})"), "one x onetwo"),
+                (format!("{list}[0].move(p{at})"), " onetwo"),
+            ];
+            for (source, want) in cases {
+                let (mut s, id) = doc_with("one two");
+                run(&mut s, &format!("{HELPERS} var p = {point}; {source};")).unwrap();
+                assert_eq!(plain(&s, id), want, "{point}: {source}");
+            }
+        }
+    }
+    // A point names no text to copy, and one of another frame is no place for `add`.
+    let (mut s, id) = doc_with("one two");
+    area(&mut s, 300.0, 28.0, 200.0, "six");
+    let source = "vc.log(thrown(function () { f.textRange.duplicate.call(f.insertionPoints[0]); }));\
+                  vc.log(thrown(function () { app.activeDocument.textFrames[1].words.add('x', app.activeDocument.textFrames[0].insertionPoints[0]); }));";
+    let out = log(&mut s, &format!("{HELPERS} {source}"));
+    let has = |i: usize, m: &str| out[i].as_str().is_some_and(|e| e.contains(m));
+    assert!(has(0, "this is not a TextRange") && has(1, "text of the same text frame"), "{out:?}");
+    assert_eq!(plain(&s, id), "one two");
+}
+
 /// Text that moves within a story can flow into a locked frame before it leaves its old place, and
 /// the move still goes through.
 #[test]

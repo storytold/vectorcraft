@@ -374,7 +374,7 @@ fn collection(t: &str) -> MemberInfo {
 // ---- InsertionPoint ----
 
 /// The empty range at the insertion point `this`, after text inserted at it.
-fn this_point(h: &Host, a: &[Data]) -> std::result::Result<Span, HostError> {
+pub(super) fn this_point(h: &Host, a: &[Data]) -> std::result::Result<Span, HostError> {
     let r = super::span_of(h, arg(a, 0), &["InsertionPoint"])?;
     let (_, _, at, stamp) = super::resolve(h, r)?;
     Ok(Span { item: r.item, start: at, end: at, stamp })
@@ -466,7 +466,7 @@ pub(super) fn span_members(l: &Link) -> Vec<Described> {
 }
 
 /// The empty range at the insertion point `this` of a story, after text inserted at it.
-fn this_story_point(h: &Host, a: &[Data]) -> std::result::Result<(StorySpan, usize), HostError> {
+pub(super) fn this_story_point(h: &Host, a: &[Data]) -> std::result::Result<(StorySpan, usize), HostError> {
     let r = threads::span_of(h, arg(a, 0), &["StoryInsertionPoint"])?;
     let (index, _, at, stamp) = threads::resolve(h, r)?;
     Ok((StorySpan { start: at, end: at, stamp, ..r }, index.len()))
