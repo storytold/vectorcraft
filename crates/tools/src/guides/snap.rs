@@ -215,7 +215,7 @@ impl PointSnap {
 
     /// [`Self::scaling`] for a handle of user slice `id`, which is no target of its own resize.
     pub(crate) fn scaling_slice(cx: &ToolContext, id: NodeId, targets: impl FnOnce() -> Targets) -> Self {
-        Self::for_op_with(cx, PixelOp::Scaling, targets, |t| t.with_slices(cx, Some(id)))
+        Self::for_op_with(cx, PixelOp::Scaling, targets, |t| t.with_slices(cx, &[id]))
     }
 
     /// [`Self::scaling`] onto `targets` alone, without the slices Snap to Slices adds.
@@ -250,7 +250,7 @@ impl PointSnap {
     }
 
     fn for_op(cx: &ToolContext, op: PixelOp, targets: impl FnOnce() -> Targets) -> Self {
-        Self::for_op_with(cx, op, targets, |t| t.with_slices(cx, None))
+        Self::for_op_with(cx, op, targets, |t| t.with_slices(cx, &[]))
     }
 
     /// [`Self::for_op`] with `add_slices` adding the user slices to the Smart Guides targets.
@@ -274,7 +274,7 @@ impl PointSnap {
     /// window as targets ([`Targets::for_drawing`]), live text as Snap to Glyph asks.
     pub fn drawn(cx: &ToolContext) -> Self {
         let glyphs = (cx.snap_to_glyph && cx.smart_guides && cx.alignment_guides).then_some(cx.glyph_snap);
-        Self::new(cx, || Targets::for_drawing_in_view(cx.snap_art(), &[], visible(cx), glyphs, cx.hit_options()))
+        Self::new(cx, || Targets::for_drawing(cx.snap_art(), &[], visible(cx), glyphs))
     }
 
     /// Where `p` goes, and the guides showing why.
@@ -859,7 +859,7 @@ impl DrawSnap {
     /// Snap the point pressed at `p` onto the art's anchors and paths alone, within the Smart
     /// Guides snapping tolerance (the Knife's straight cut). The targets serve this press only.
     pub fn press_on_paths(&mut self, cx: &ToolContext, p: Point) -> Point {
-        let targets = Targets::for_drawing_in_view(cx.snap_art(), &[], visible(cx), None, cx.hit_options()).styled(cx).anchors_and_paths();
+        let targets = Targets::for_drawing(cx.snap_art(), &[], visible(cx), None).styled(cx).anchors_and_paths();
         self.targets = Some((None, PointSnap::onto(PixelOp::Drawing, Some((targets, cx.snapping_tolerance)))));
         self.snap(cx, p, None)
     }
@@ -1000,7 +1000,7 @@ impl DrawSnap {
     }
 
     fn gather(&mut self, cx: &ToolContext, key: SnapKey) {
-        let snap = PointSnap::new(cx, || Targets::for_drawing_in_view(cx.snap_art(), &key.exclude, visible(cx), key.snap_to_glyph, cx.hit_options()));
+        let snap = PointSnap::new(cx, || Targets::for_drawing(cx.snap_art(), &key.exclude, visible(cx), key.snap_to_glyph));
         self.targets = Some((Some(key), snap));
     }
 

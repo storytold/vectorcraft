@@ -618,10 +618,45 @@ fn text_once_round_a_closed_path_keeps_its_text_path_with_an_end_bracket() {
     assert!(!stopped.contains("<textPath"), "{stopped}");
 }
 
-/// Type with an end bracket once round a closed path is a `<textPath>` only when its line ends by
-/// the path's end: an SVG 1.1 reader draws no glyph past it. The `<textPath>` of a line that starts
-/// or ends right at the path's start has its anchor where the whole line is on the path, and every
-/// glyph reads back where it was, on a path of two closed subpaths too.
+/// Type once round a closed path with Character Rotation, or a Horizontal Scale unlike its Vertical
+/// Scale, is outlined with an end bracket as without one; Baseline Shift is the `<textPath>`'s `dy`.
+#[test]
+fn character_styles_once_round_a_closed_path_keep_their_look() {
+    let style = || CharStyle { size: 14.0, ..CharStyle::default() };
+    for (case, st, live) in [
+        ("rotated", CharStyle { rotation: 20.0, ..style() }, false),
+        ("compressed", CharStyle { h_scale: 50.0, ..style() }, false),
+        ("scaled evenly", CharStyle { h_scale: 50.0, v_scale: 50.0, ..style() }, true),
+        ("shifted", CharStyle { baseline_shift: 4.0, ..style() }, true),
+    ] {
+        for end in [Some(0.0), None] {
+            let mut t = TextObject::point(Point::ZERO, "Round", st.clone());
+            t.kind = TextKind::OnPath { path: shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), start: 0.0, end };
+            let id = Document::new(200.0, 200.0).alloc_id();
+            let svg = export(&doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]), &ExportOptions::default());
+            assert_eq!(svg.contains("<textPath"), live, "{case}, {end:?}: {svg}");
+            assert_eq!(svg.contains(" dy=\"-4\""), case == "shifted", "{case}, {end:?}: {svg}");
+        }
+    }
+}
+
+/// The start of type on a closed path is written as closely as the check that its line ends by the
+/// path's end judges it: a coarser one could take the middle of the last glyph past that end.
+#[test]
+fn the_start_of_text_on_a_closed_path_is_not_rounded_past_its_end() {
+    for end in [Some(0.123456789), None] {
+        let mut t = TextObject::point(Point::ZERO, "Round", CharStyle { size: 14.0, ..CharStyle::default() });
+        t.kind = TextKind::OnPath { path: shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), start: 0.123456789, end };
+        let id = Document::new(200.0, 200.0).alloc_id();
+        let svg = export(&doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]), &ExportOptions::default());
+        assert!(svg.contains("startOffset=\"12.3456789%\""), "{end:?}: {svg}");
+    }
+}
+
+/// Type once round a closed path, with an end bracket or without one, is a `<textPath>` only when
+/// its line ends by the path's end: an SVG 1.1 reader draws no glyph past it. The `<textPath>` of a
+/// line that starts or ends right at the path's start has its anchor where the whole line is on the
+/// path, and every glyph reads back where it was, on a path of two closed subpaths too.
 #[test]
 fn text_crossing_a_closed_paths_start_with_an_end_bracket_is_outlined() {
     use vectorcraft_doc::Justify;
@@ -629,7 +664,7 @@ fn text_crossing_a_closed_paths_start_with_an_end_bracket_is_outlined() {
     let mut two = one.clone();
     two.subpaths.extend(shapes::rectangle(Rect::new(60.0, 60.0, 140.0, 140.0)).subpaths);
     let long = ["Round"; 14].join(" ");
-    for (path, text, justify, bracket, offset) in [
+    for (path, text, justify, bracket, offset, end) in [
         (&one, "Round", Justify::Left, 0.99, None),
         (&one, "Round", Justify::Center, 0.5, None),
         (&one, "Round", Justify::Right, 0.01, None),
@@ -641,11 +676,15 @@ fn text_crossing_a_closed_paths_start_with_an_end_bracket_is_outlined() {
         (&one, "Round", Justify::Right, 0.25, Some(25.0)),
         (&one, "Round", Justify::Center, 0.75, Some(25.0)),
         (&two, "Round", Justify::Right, 0.25, Some(25.0)),
-    ] {
-        let case = format!("{text} {justify:?} at {bracket}, {} subpaths", path.subpaths.len());
+    ]
+    .into_iter()
+    .flat_map(|case| [(case, true), (case, false)])
+    .map(|((path, text, justify, bracket, offset), ends)| (path, text, justify, bracket, offset, ends.then_some(bracket)))
+    {
+        let case = format!("{text} {justify:?} at {bracket}, end {end:?}, {} subpaths", path.subpaths.len());
         let mut t = TextObject::point(Point::ZERO, text, CharStyle { size: 14.0, ..CharStyle::default() });
         t.para.justify = justify;
-        t.kind = TextKind::OnPath { path: path.clone(), start: bracket, end: Some(bracket) };
+        t.kind = TextKind::OnPath { path: path.clone(), start: bracket, end };
         let glyphs = |t: &TextObject| {
             let l = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
             (l.overflow, l.glyphs.iter().map(|g| (g.byte, g.origin)).collect::<Vec<_>>())
@@ -700,21 +739,24 @@ fn text_tracked_back_across_a_closed_paths_start_is_outlined() {
 }
 
 /// Type that overflows an end bracket once round a closed path is outlined: a reader would cut a
-/// `<textPath>` by its glyphs' middles, and align the whole text.
+/// `<textPath>` by its glyphs' middles, and align the whole text. Without an end bracket it is
+/// outlined where its line runs on past the path's start, and stays a `<textPath>`, which keeps the
+/// text that does not fit, where the line starts at the path's start.
 #[test]
 fn text_overflowing_an_end_bracket_once_round_a_closed_path_is_outlined() {
     use vectorcraft_doc::Justify;
-    for justify in [Justify::Left, Justify::Center, Justify::Right] {
+    let cases = [(0.25, Some(0.25), false), (0.0, Some(0.0), false), (0.25, None, false), (0.0, None, true)];
+    for (justify, (start, end, live)) in [Justify::Left, Justify::Center, Justify::Right].into_iter().flat_map(|j| cases.map(|c| (j, c))) {
         let mut d = Document::new(200.0, 200.0);
         let mut t = TextObject::point(Point::ZERO, &"Round and ".repeat(40), CharStyle { size: 14.0, ..CharStyle::default() });
         t.para.justify = justify;
-        t.kind = TextKind::OnPath { path: shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), start: 0.25, end: Some(0.25) };
+        t.kind = TextKind::OnPath { path: shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), start, end };
         let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
-        assert!(lay.overflow && !lay.glyphs.is_empty(), "{justify:?}");
+        assert!(lay.overflow && !lay.glyphs.is_empty(), "{justify:?} at {start}, end {end:?}");
         let id = d.alloc_id();
         let svg = export(&doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]), &ExportOptions::default());
-        assert!(!svg.contains("<textPath"), "{justify:?}: {svg}");
-        assert!(svg.contains("<path"), "{justify:?}: {svg}");
+        assert_eq!(svg.contains("<textPath"), live, "{justify:?} at {start}, end {end:?}: {svg}");
+        assert!(svg.contains("<path"), "{justify:?} at {start}, end {end:?}: {svg}");
     }
 }
 

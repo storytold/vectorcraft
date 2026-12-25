@@ -1624,6 +1624,7 @@ fn a_transform_effect_moves_a_distorted_images_corners() {
         });
     }
     let want = [(240.0, 0.0), (260.0, 0.0), (300.0, 100.0), (200.0, 100.0)];
+    // test-lint: allow all-unguarded `image_corners` gives a `[Point; 4]`, never empty
     assert!(found.iter().any(|q| q.iter().zip(want).all(|(p, (x, y))| p.distance(Point::new(x, y)) < 1e-6)), "{found:?}");
 }
 

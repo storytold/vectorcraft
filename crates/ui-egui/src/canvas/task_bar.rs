@@ -35,6 +35,10 @@ pub(crate) struct Offer {
     pub fonts: bool,
     /// The Smooth tool's Fidelity.
     pub fidelity: Option<f64>,
+    /// The Free Transform tool's mode and whether its Constrain is on.
+    pub transform: Option<(String, bool)>,
+    /// The kind of dimension the Dimension tool draws.
+    pub dimension: Option<String>,
     /// The document points the bar hangs under: the corners of the selection, the picked artboards or the active
     /// artboard, or the canvas's center on a blank canvas out of view.
     pub anchor: Vec<Point>,
@@ -57,7 +61,7 @@ fn picked_artboards_bounds(app: &VectorcraftApp) -> Option<Rect> {
 
 /// The Type tools whose Contextual Task Bar shows the text formatting controls. The Touch Type
 /// tool has no bar: its own handles take the place of one.
-pub(super) const TYPE_TOOLS: [&str; 6] = ["type", "areaType", "typeOnPath", "verticalType", "verticalAreaType", "verticalTypeOnPath"];
+pub(crate) const TYPE_TOOLS: [&str; 6] = ["type", "areaType", "typeOnPath", "verticalType", "verticalAreaType", "verticalTypeOnPath"];
 
 /// Whether every selected object is a type object, with no anchors picked out.
 fn only_type_selected(app: &VectorcraftApp) -> bool {
@@ -112,6 +116,45 @@ fn smooth_tool_on_paths(app: &VectorcraftApp, memo: &mut Memo) -> bool {
     let found = vectorcraft_tools::draw2::can_smooth(&st.doc, &st.selection);
     *memo = Some((key, found));
     found
+}
+
+/// The Free Transform, Dimension or Objects on Path tool in use with something selected, whose Contextual Task Bar shows
+/// the tool's own options. The Dimension tool has no bar between its clicks, where one could cover the next point, and
+/// the Objects on Path tool has one only for its groups, since with other art its next click is on a path nearby.
+fn options_tool(app: &VectorcraftApp) -> Option<&'static str> {
+    let selected = app.session.active().is_some_and(|st| !st.selection.is_empty());
+    match app.session.tool_id() {
+        "freeTransform" if selected => Some("freeTransform"),
+        "dimension" if selected && !app.session.tool_busy() => Some("dimension"),
+        "objectsOnPath" if crate::panels::properties::objects_on_path_detachable(app).is_some() => Some("objectsOnPath"),
+        _ => None,
+    }
+}
+
+/// The Contextual Task Bar's items with a tool of [`options_tool`]: Free Transform's Constrain and modes, the kind of
+/// dimension with Tool Options…, or Objects on Path's Tool Options… with Detach and Expand for its groups.
+fn options_tool_items(app: &VectorcraftApp, tool: &'static str, items: &mut Vec<Action>) {
+    let tool_options = || (tl!("Tool Options…"), "settings", "tool.options", json!({ "tool": tool }));
+    match tool {
+        "freeTransform" => {
+            items.push((tl!("Constrain"), "link", TASK_BAR_CONSTRAIN, json!({})));
+            items.push((tl!("Transform Mode"), "dc-free-transform", TASK_BAR_TRANSFORM_MODE, json!({})));
+        }
+        "dimension" => {
+            items.push((tl!("Dimension Type"), "", TASK_BAR_DIMENSION_TYPE, json!({})));
+            items.push(tool_options());
+        }
+        _ => {
+            items.push(tool_options());
+            // Detach takes the object chosen with its Select/Move widget off the path, so it waits for one.
+            if crate::panels::properties::objects_on_path_detachable(app) == Some(true) {
+                items.push((tl!("Detach"), "dc-objects-on-path-detach", "object.objectsOnPath.detach", json!({})));
+            }
+            if crate::menus::enabled(app, "object.objectsOnPath.expand") {
+                items.push((tl!("Expand"), "dc-objects-on-path-expand", "object.objectsOnPath.expand", json!({})));
+            }
+        }
+    }
 }
 
 /// Whether the selection holds images together with other objects, for which the bar offers Make
@@ -192,7 +235,10 @@ fn task_bar_shows_type(app: &VectorcraftApp) -> bool {
 /// Properties for a live rectangle, rounded rectangle, ellipse, polygon or star; with nothing selected, or
 /// any other selection, those tools show no bar. While the Smooth tool has a path it can smooth
 /// selected, the bar shows the tool's Fidelity field and Tool Options…; with no such path it shows
-/// no bar. Selected type also shows the font family, font style and Font Size controls before its Fill.
+/// no bar. With something selected, the Free Transform tool's bar shows Constrain and the tool's modes, the
+/// Dimension tool's the kind of dimension and Tool Options…, and the Objects on Path tool's Tool Options… with
+/// Detach and Expand for its groups ([`options_tool`]). Selected type also shows the font family, font style
+/// and Font Size controls before its Fill.
 /// While a Type tool edits type, or has type selected, the bar shows only those controls and the Fill.
 /// On a blank canvas, a document with no artwork and a selection tool in use, it offers Draw (Pencil)
 /// and Place Image. More › Bar Actions turns each action and chip off; the bar leaves out the ones
@@ -210,7 +256,9 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
     // The Smooth tool with a path to smooth offers its option, Fidelity, as the same help page
     // describes for the Smooth tool, and Tool Options… for its dialog.
     let smoothing = smooth_tool_on_paths(app, smooth_memo);
-    if !(on_artboards || typing || blank || shaping || smoothing || selection_tool_with_selection(app)) {
+    // The Free Transform, Dimension and Objects on Path tools offer their options too, as the same help page describes.
+    let options_tool = options_tool(app);
+    if !(on_artboards || typing || blank || shaping || smoothing || options_tool.is_some() || selection_tool_with_selection(app)) {
         return None;
     }
     // Selected type has the font controls too, as the help page describes
@@ -268,6 +316,8 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
         // The Fidelity field, then Tool Options… for the dialog that shows it with its slider.
         items.push((tl!("Fidelity:"), "", TASK_BAR_FIDELITY, none()));
         items.push((tl!("Tool Options…"), "settings", "tool.options", json!({"tool": "smooth"})));
+    } else if let Some(tool) = options_tool {
+        options_tool_items(app, tool, &mut items);
     } else if !typing {
         // The selection tools' object actions. A Type tool's bar leaves them out, Create Outlines
         // and the type conversions included.
@@ -378,9 +428,9 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
     // The selected objects' Fill, Stroke, Recolor Artwork (when they have colours to recolour) and
     // Lock (a basic shape's properties instead), left out with the Artboard tool and on a blank
     // canvas, which have no selected objects. A Type tool's bar has the Fill alone. A basic shape
-    // tool's bar has the Fill, the Stroke and a live shape's Shape Properties. The Smooth tool's bar
-    // has none of them.
-    let objects = !on_artboards && !blank && !smoothing;
+    // tool's bar has the Fill, the Stroke and a live shape's Shape Properties. The bars of the Smooth,
+    // Free Transform, Dimension and Objects on Path tools have none of them.
+    let objects = !on_artboards && !blank && !smoothing && options_tool.is_none();
     let chips: Vec<Chip> = [
         (objects, Chip::Fill),
         (objects && !typing, Chip::Stroke),
@@ -406,7 +456,9 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
     }));
     let chips = chips.into_iter().filter(|c| is_shown(Some(c.id(shape.is_some())))).collect();
     let fidelity = if smoothing { app.session.tool_options()["fidelity"].as_f64() } else { None };
-    Some(Offer { actions: items, listed, chips, fonts, fidelity, anchor: vec![], shape })
+    let transform = options_tool.and_then(|_| crate::free_transform::options(app));
+    let dimension = (options_tool == Some("dimension")).then(|| app.session.tool_options()["mode"].as_str().unwrap_or("linear").to_owned());
+    Some(Offer { actions: items, listed, chips, fonts, fidelity, transform, dimension, anchor: vec![], shape })
 }
 
 /// What the bar offers and where it hangs, for this canvas view; `None` where it shows no bar.
@@ -486,18 +538,56 @@ pub(crate) fn bar_words(lang: crate::i18n::Lang, grip: &'static str, hide: &'sta
         .fold(WordRows::new(), |rows, (word, shown)| rows.row(word, shown))
 }
 
+/// The layer a press in this pass hit, found before the bar shows: a bar that returns covers its new place at once.
+pub(crate) fn pressed_layer(ctx: &egui::Context) -> Option<egui::LayerId> {
+    let at = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten())?;
+    ctx.layer_id_at(at)
+}
+
+/// Places the bar's layer among the other layers of its order, in each pass that shows it. A bar whose canvas is drawn in
+/// one of them, the `host` (a floating document window), stays right above it, and a press on the bar brings both to the
+/// front. Any other bar goes below all of them in the pass it `appeared` in, for the first time or again. The other layers
+/// keep the order that presses and the app's own raises give them in this pass. The window in `pressed`
+/// ([`pressed_layer`]) goes to the front although the bar that appeared covers the press.
+pub(crate) fn place_among_windows(ctx: &egui::Context, bar: egui::LayerId, host: egui::LayerId, appeared: bool, pressed: Option<egui::LayerId>) {
+    if appeared
+        && let Some(window) = pressed.filter(|&layer| layer.order == bar.order && layer != bar)
+        && pressed_layer(ctx) == Some(bar)
+    {
+        ctx.move_to_top(window);
+    }
+    // egui puts the sublayers set in a pass right above their parent once it has sorted that pass's raises. Raising the
+    // windows here instead would undo the raise of a single one, and would show one that closes in this pass again.
+    if host.order == bar.order {
+        if pressed == Some(bar) {
+            ctx.move_to_top(host);
+        }
+        ctx.set_sublayer(host, bar);
+        return;
+    }
+    if !appeared {
+        return;
+    }
+    let windows: Vec<_> =
+        ctx.memory(|m| m.layer_ids().filter(|&layer| layer != bar && layer.order == bar.order && m.areas().parent_layer(layer).is_none()).collect());
+    for window in windows {
+        ctx.set_sublayer(bar, window);
+    }
+}
+
 /// The Contextual Task Bar: a floating pill under the selection with the most likely next actions
 /// ([`offered`]). Its grip drags it anywhere on the canvas; unpinned it keeps that offset as it follows the
 /// selection, pinned it stays put ([`super::bar_place::KeyedPlace`]). More Options › Bar Actions turns each action
 /// and chip the bar offers on or off ([`TASK_BAR_ACTIONS`], [`TASK_BAR_CHIPS`]); with every one of them off, the
-/// bar still shows its grip and More Options, where they turn back on. Returns the bar's rect on screen.
-pub(super) fn task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<egui::Rect> {
+/// bar still shows its grip and More Options, where they turn back on. Returns the bar's rect on screen, or `None`
+/// when the canvas has no room for the bar.
+pub(super) fn task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, appeared: bool) -> Option<egui::Rect> {
     let words = bar_words(app.ui_language(), "Move Bar", "Hide Bar", "window.taskBar.pin", "window.taskBar.reset");
-    with_env(ui, |env| env.words = Some(WordsOverride::Overlay(words)), |ui| shown_task_bar(app, ui, space))
+    with_env(ui, |env| env.words = Some(WordsOverride::Overlay(words)), |ui| shown_task_bar(app, ui, space, appeared))
 }
 
 /// The Contextual Task Bar of [`task_bar`], in a scope with the bar's words.
-fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<egui::Rect> {
+fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, appeared: bool) -> Option<egui::Rect> {
     let offer = offered(app)?;
     let key = (app.session.active()?.uid, false);
     let mut local = app.ui.task_bar_place.for_key(key);
@@ -514,6 +604,9 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
     let members = members::Shown::of(app, ui.ctx(), &offer, paints);
     let mut picked: Vec<Picked> = Vec::new();
     let area = super::bar_area(app, ui, space.view.rect);
+    // The layer the bar is drawn in. A bar without room for its rows only runs its body to measure it.
+    let mut layer = None;
+    let pressed = pressed_layer(ui.ctx());
     let shown = TaskBar::new(tl!("Contextual Task Bar"), &offer.anchor, Bind::bound(&mut local))
         .grip(TaskBarGrip::Bar)
         .member_gap(Gap::Item)
@@ -521,8 +614,18 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
         .edge(BarEdge::Accent)
         .more_rows(more_rows(&offer))
         .show(ui, area, |ui, _| {
+            if !craft::ui::runtime::measure::active(ui.ctx()) {
+                layer = Some(ui.layer_id());
+            }
             members::show(app, ui, &offer, &members, &mut picked);
         });
+    // A bar that lost its room still runs its body while it fades out, at the size it had. The half point allows for the
+    // rounding of the bar's own rect.
+    let rect = shown.output.rect;
+    let layer = layer.filter(|_| area.is_positive() && rect.height() <= area.height() + 0.5);
+    if let Some(layer) = layer {
+        place_among_windows(ui.ctx(), layer, ui.layer_id(), appeared, pressed);
+    }
     let mut run: Option<(&'static str, serde_json::Value)> = None;
     // Whether Alt was held for the click that set `run`.
     let mut alt = false;
@@ -533,7 +636,7 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
             Picked::Swatches => show_swatches = true,
         }
     }
-    let (rect, hide) = (shown.output.rect, shown.output.hide);
+    let hide = shown.output.hide;
     if local != before {
         app.ui.task_bar_place.set(key, local);
     }
@@ -571,7 +674,7 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
         Some((c, p)) => crate::menus::invoke(app, c, p),
         None => {}
     }
-    Some(rect)
+    layer.map(|_| rect)
 }
 
 /// The controls the Contextual Task Bar shows after its actions: the Fill and Stroke chips,
@@ -613,7 +716,7 @@ impl Chip {
 /// (`window.taskBar.actions {action, visible?}`): each action's id, the command its button runs and
 /// the `tool` that command names, if any. An action that is off stays out of the bar, and More
 /// Options does not list it either; turning one off changes only the bar. Every action starts on.
-pub(crate) const TASK_BAR_ACTIONS: [(&str, &str, Option<&str>); 41] = [
+pub(crate) const TASK_BAR_ACTIONS: [(&str, &str, Option<&str>); 48] = [
     ("imageTrace", TASK_BAR_IMAGE_TRACE, None),
     ("cropImage", "ui.cropImage", None),
     ("removeBackground", crate::addons::image::REMOVE_BACKGROUND, None),
@@ -651,6 +754,13 @@ pub(crate) const TASK_BAR_ACTIONS: [(&str, &str, Option<&str>); 41] = [
     ("placeImage", "file.place", None),
     ("fidelity", TASK_BAR_FIDELITY, None),
     ("smoothToolOptions", "tool.options", Some("smooth")),
+    ("constrain", TASK_BAR_CONSTRAIN, None),
+    ("transformMode", TASK_BAR_TRANSFORM_MODE, None),
+    ("dimensionType", TASK_BAR_DIMENSION_TYPE, None),
+    ("dimensionToolOptions", "tool.options", Some("dimension")),
+    ("objectsOnPathToolOptions", "tool.options", Some("objectsOnPath")),
+    ("detachFromPath", "object.objectsOnPath.detach", None),
+    ("expandObjectsOnPath", "object.objectsOnPath.expand", None),
     ("resizeArtboard", TASK_BAR_ARTBOARD_OPTIONS, None),
     ("duplicateArtboards", TASK_BAR_DUPLICATE_ARTBOARDS, None),
     ("rearrangeArtboards", TASK_BAR_REARRANGE_ARTBOARDS, None),
@@ -769,6 +879,15 @@ fn center_on_path_items(app: &VectorcraftApp, items: &mut Vec<Action>) {
 
 /// The Contextual Task Bar's Fidelity field with the Smooth tool.
 const TASK_BAR_FIDELITY: &str = "taskBar.fidelity";
+
+/// The Contextual Task Bar's Constrain button with the Free Transform tool.
+const TASK_BAR_CONSTRAIN: &str = "taskBar.constrain";
+
+/// The Contextual Task Bar's Free Transform, Perspective Distort and Free Distort buttons with the Free Transform tool.
+const TASK_BAR_TRANSFORM_MODE: &str = "taskBar.transformMode";
+
+/// The Contextual Task Bar's Linear, Angular and Radial choice with the Dimension tool.
+const TASK_BAR_DIMENSION_TYPE: &str = "taskBar.dimensionType";
 
 /// The Contextual Task Bar's Embed button for a linked image or placed document.
 const TASK_BAR_EMBED: &str = "taskBar.embed";
