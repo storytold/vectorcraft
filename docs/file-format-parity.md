@@ -431,8 +431,10 @@ private editing data. VectorCraft:
   ([the specification](https://13thmonkey.org/documentation/fonts/AI7FileFormat.pdf), printed pp. 109–112
   and 146–158), its table holds at least one number, its art draws the plot's bottom edge and those its value axis is on, the left
   and bottom edges being enough when it has series on both axes (a pie graph's art draws its wedges instead, as below), no axis line
-  is on a left or right edge without a value axis (a frame around the plot isn't one) unless the category tick marks are as long as the plot (a line that a clipping group hides whole, by the box around its clipping path, counts as not drawn), and each series' group is tagged once and paints its marks with one fill and one stroke, which the graph keeps as that series'
-  paint; Graph Data then edits it. A series of a line or scatter graph may also have the strokes VectorCraft draws by
+  is on a left or right edge without a value axis (a frame around the plot isn't one) unless the category tick marks are as long as the plot and lie on its edges, and each series' group is tagged once and paints its marks with one fill and one stroke, which the graph keeps as that series'
+  paint; Graph Data then edits it. An axis line in a clipping group counts as drawn only when the group's
+  clipping path is a rectangle that holds a part of it, or all of its length when it is dashed, and a line on an edge without a value
+  axis counts as not drawn only when the group hides all of it that lies along the plot. A series of a line or scatter graph may also have the strokes VectorCraft draws by
   default: a solid 1 pt line in the series' default black or RGB gray beside markers without a stroke. Any other line
   beside such markers, such as a dashed one, one whose miter limit cuts off a corner the graph draws pointed, or one
   converted to CMYK with the document, keeps the graph plain. A pie
@@ -455,7 +457,8 @@ private editing data. VectorCraft:
   20,000, where a grouped column counts 5. The copies one graph draws may hold 200,000 objects and those of all graphs in a
   file 1,000,000, the art of opacity masks included, which are VectorCraft's own limits; a graph past them comes in as
   plain art. That count is an estimate on the high side: each copy counts as its design's objects and two more, a group
-  and a clipping path, also where the drawn copy has only the group. Ten series of 7,000 rows with markers of one path
+  and a clipping path, also where the drawn copy has only the group, and a design counts also where the graph's
+  type doesn't draw it. Ten series of 7,000 rows with markers of one path
   count more than 210,000 objects, so that graph comes in as plain art. A customization that gives all series or one a graph style sets their type (any mix of grouped column,
   stacked column, line and area) and the value axis they are measured against. A graph with series on both axes opens
   with a separate scale for each axis and those series on the right (a scatter or pie graph's stays plain). One with every

@@ -1057,7 +1057,7 @@ impl<'a> Reader<'a> {
                 let within = r.x0 >= placed.x0 - EDGE && r.y0 >= placed.y0 - EDGE && r.x1 <= placed.x1 + EDGE && r.y1 <= placed.y1 + EDGE;
                 let edges = axis_edges(&spec, tags.len());
                 let series = |n: &Node| tags.contains_key(&n.id);
-                if !within || !draws_axes(art, r, edges) || draws_any(art, r, edges_without_axis(&spec), &series) {
+                if !within || !draws_axes(art, r, edges) || draws_any(art, r, edges_without_axis(&spec, tags.len()), &series) {
                     return false;
                 }
                 if axes_painted {
