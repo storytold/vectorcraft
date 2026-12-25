@@ -95,19 +95,19 @@ pub(super) fn refer(notes: &mut [Notes; 2], at: usize) -> Option<String> {
 /// Adds the text of the footnotes and then of the endnotes to `text`, whose first `main` characters
 /// are the main text of the WordDocument stream `wd`, whose tables are in the stream `table`; the
 /// notes of each kind. None, and no text of theirs, for a kind whose lists or text are damaged. The
-/// characters of `text` and the notes together may be [`text::MAX_TEXT`], which is checked before the
-/// notes' text is read.
+/// characters of the notes are added to `stored`, which may be [`text::MAX_TEXT`]; it is checked
+/// before the notes' text is read, and counts text that can't be read.
 pub(super) fn append(
     text: &mut Vec<Char>,
     main: usize,
     (wd, table): (&[u8], &[u8]),
     pieces: &[Piece],
     fib: &Fib,
+    stored: &mut usize,
     cmd: &str,
 ) -> Result<[Option<Notes>; 2]> {
     let [footnotes, headers, comments, endnotes, ..] = fib.stories;
     let start = [footnotes, headers, comments].into_iter().try_fold(fib.ccp_text, u32::checked_add);
-    let mut used: usize = text.iter().map(|c| c.0.len_utf16()).sum();
     let mut out = [None, None];
     let stories = [(Some(fib.ccp_text), footnotes), (start, endnotes)];
     for ((slot, (start, len)), plcs) in out.iter_mut().zip(stories).zip(PLCS) {
@@ -122,7 +122,8 @@ pub(super) fn append(
         let Some(cps) = start.and_then(|s| Some((s, s.checked_add(len)?))).filter(|(_, e)| pieces.last().is_some_and(|p| p.end >= *e)) else {
             continue;
         };
-        if used.saturating_add(end as usize) > text::MAX_TEXT {
+        *stored = stored.saturating_add(end as usize);
+        if *stored > text::MAX_TEXT {
             return Err(too_long(cmd));
         }
         let Ok(chars) = main_text(wd, &clipped(pieces, &(cps.0..cps.0 + end)), end, cmd) else { continue };
@@ -134,7 +135,6 @@ pub(super) fn append(
             .map(|((reference, automatic), at)| Note { at: from + at, reference, automatic, shown: false, number: None })
             .collect();
         *slot = Some(Notes { list, next: 0, count: 0 });
-        used += end as usize;
         text.extend(chars);
     }
     Ok(out)
