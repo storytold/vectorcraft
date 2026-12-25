@@ -8387,7 +8387,9 @@ in the plain group Object › Expand makes. The group's raster effects draw arou
 Transform effect included. The overlap areas are found before the group's own effects, so `at` and `area`, and the
 Intertwine tool, take places on the objects as they are without them. A Transform effect with `random` on moves, scales
 and turns the parts of an object drawn over others by the same values as the object, and `object.expand` keeps the
-values that are drawn.
+values that are drawn. The exception is a blend whose keys have such an effect and whose keys and steps do not fit the
+limit on generated objects: the part of it drawn over others can then take other values than the blend, and
+`object.expand` fails with "Expand: the blends would make too many objects" and changes nothing.
 
 `layer.move` and `node.move` add objects to an Intertwine group: an object placed inside the group or beside one of its
 members becomes a member, drawn in its row's order, with no arranged areas; the other members keep theirs. An object

@@ -18,6 +18,7 @@ use std::sync::Arc;
 use craft_geom::hit::fill_contains;
 use craft_geom::{FillRule, PathData, Point};
 
+use crate::random_transform::BlendRoom;
 use crate::{Node, NodeId, NodeKind};
 
 /// The areas where `n` is drawn over other members of its Intertwine group, each with its tier
@@ -41,15 +42,18 @@ pub fn tier_at(n: &Node, p: Point) -> usize {
 /// each tier from 1 up, each member with an area of that tier, as a clip group of that area
 /// around a copy of it (ids 0: generated art). A copy draws what its member draws: a Transform effect
 /// with Random on, whose shares of its values follow from the object's id, holds the values that the
-/// member takes ([`crate::random_transform`]).
+/// member takes ([`crate::random_transform`]). A blend of keys with such effects that does not fit the
+/// limit on generated objects or a placement limit stays a blend in the copy, where its keys take the
+/// shares of id 0.
 pub fn expand(children: &[Arc<Node>]) -> Vec<Node> {
     expand_budgeted(children, None)
 }
 
 /// [`expand`], with the objects of the blends in the copies that become groups of their keys and steps
-/// ([`crate::random_transform`]) taken by `charge`. A blend it refuses stays a blend.
+/// ([`crate::random_transform`]) taken by `charge`. A blend it refuses stays a blend. What `charge` took
+/// for a blend that stays one is not given back.
 pub fn expand_charging_blends(children: &[Arc<Node>], charge: &dyn Fn(usize) -> bool) -> Vec<Node> {
-    expand_with(children, None, Some(charge))
+    expand_with(children, None, Some(BlendRoom { charge, give_back: &|_| {} }))
 }
 
 /// [`expand`] with the ids of each member and of the objects in it kept in its raised copies too, so
@@ -71,17 +75,32 @@ pub(crate) fn expand_budgeted(children: &[Arc<Node>], reserve: Option<&dyn Fn(us
         crate::live::generation_left().saturating_sub(made)
     };
     let left: Cell<Option<usize>> = Cell::new(None);
+    // `reserve` cannot give objects back: what it took for a blend that stays a blend pays for the next.
+    let paid = Cell::new(0usize);
     let charge = |count: usize| {
         let Some(rest) = left.get().unwrap_or_else(room).checked_sub(count) else { return false };
+        // A placement limit that is asked for more than it has left refuses all the art.
+        if count > crate::live::placement_left() {
+            return false;
+        }
+        let prepaid = paid.get().min(count);
+        if !reserve.is_none_or(|charge| charge(count - prepaid)) {
+            return false;
+        }
+        paid.set(paid.get() - prepaid);
         left.set(Some(rest));
-        reserve.is_none_or(|charge| charge(count))
+        true
     };
-    expand_with(children, reserve, Some(&charge))
+    let give_back = |count: usize| {
+        left.set(left.get().map(|rest| rest.saturating_add(count)));
+        paid.set(paid.get().saturating_add(count));
+    };
+    expand_with(children, reserve, Some(BlendRoom { charge: &charge, give_back: &give_back }))
 }
 
 /// [`expand_budgeted`], whose raised copies have id 0 with `blends`, which takes the objects of the
 /// blends that become groups in them, and keep their ids without it.
-fn expand_with(children: &[Arc<Node>], reserve: Option<&dyn Fn(usize) -> bool>, blends: Option<&dyn Fn(usize) -> bool>) -> Vec<Node> {
+fn expand_with(children: &[Arc<Node>], reserve: Option<&dyn Fn(usize) -> bool>, blends: Option<BlendRoom>) -> Vec<Node> {
     let mut over = Vec::new();
     for (i, child) in children.iter().enumerate() {
         let count = reserve.map_or(0, |_| child.count_with_masks());
@@ -104,8 +123,8 @@ fn expand_with(children: &[Arc<Node>], reserve: Option<&dyn Fn(usize) -> bool>, 
         let mut clip = Node::new(NodeId(0), NodeKind::Path { path: area.clone(), rule: FillRule::NonZero, live: None, clipping: true, guide: false });
         clip.appearance = crate::Appearance::default().into();
         let mut copy = plain(c);
-        if let Some(charge) = blends {
-            crate::random_transform::settle_deep(&mut copy, charge);
+        if let Some(room) = blends {
+            crate::random_transform::settle_deep(&mut copy, room);
             zero_ids(&mut copy);
         }
         out.push(Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(copy)], clip: true }));
@@ -303,6 +322,39 @@ mod tests {
         assert_eq!(made.get(), 0, "a hidden blend makes nothing");
         let plain = expand(&blend(square(1, 0.0), square(2, 40.0)));
         assert!(matches!(raised_copy(&plain).kind, NodeKind::Blend { .. }));
+    }
+
+    /// A random blend that does not fit takes nothing from the room of the next one: neither from the
+    /// generation limit, nor from the objects its caller reserves, nor from a placement limit.
+    #[test]
+    fn a_refused_random_blend_leaves_its_room_to_the_next() {
+        let blend = |id: u64, steps: u32| {
+            let spec = crate::live::BlendSpec { spacing: crate::live::BlendSpacing::Steps(steps), ..Default::default() };
+            let keys = vec![moved(&square(id + 1, 0.0)), moved(&square(id + 2, 40.0))];
+            Arc::new(Node::new(NodeId(id), NodeKind::Blend { children: keys, spec: Box::new(spec) }))
+        };
+        let children = [raise(Node::group(NodeId(9), vec![blend(10, 10), blend(20, 1)])), square(3, 5.0)];
+        let grouped =
+            |out: &[Node]| raised_copy(out).children().unwrap().iter().map(|n| matches!(n.kind, NodeKind::Group { .. })).collect::<Vec<_>>();
+        // The group, its two members and the copy in its clip group are 18 objects. The first blend asks
+        // for its 2 keys and then for 10 steps, and the second for 3 objects in all.
+        for (limit, second) in [(20, false), (21, true)] {
+            let out = crate::live::with_generation_budget(limit, || expand(&children));
+            assert_eq!(grouped(&out), [false, second], "with room for {limit} objects");
+        }
+        let reserved = Cell::new(0);
+        let reserve = |count: usize| {
+            reserved.set(reserved.get() + count);
+            true
+        };
+        let out = crate::live::with_generation_budget(21, || expand_budgeted(&children, Some(&reserve)));
+        assert_eq!((grouped(&out), reserved.get()), (vec![false, true], 20), "the members, the copy and the second blend");
+        // A placement limit takes the second blend alone. One without room for it keeps the art.
+        for (limit, second, rest) in [(100, true, 97), (2, false, 2)] {
+            let mut left = limit;
+            let placed = crate::live::with_placement_work(&mut left, || (crate::live::with_generation_budget(21, || expand(&children)), 0));
+            assert_eq!((grouped(&placed.unwrap().0), left), (vec![false, second], rest), "with {limit} objects to place");
+        }
     }
 
     #[test]

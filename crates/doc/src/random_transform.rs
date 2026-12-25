@@ -1,6 +1,7 @@
 //! Random in the Transform effect: the share of each value that an object takes, drawn from its id,
 //! and the effect with those shares taken, for a copy of the object that has another id.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -175,13 +176,44 @@ pub fn settle_own(n: &mut Node) {
     }
 }
 
+/// The room for the objects of the blends that become groups ([`settle_deep`]).
+#[derive(Clone, Copy)]
+pub(crate) struct BlendRoom<'a> {
+    /// Takes the objects a blend is about to make, its keys first and then its steps, or refuses them.
+    pub(crate) charge: &'a dyn Fn(usize) -> bool,
+    /// Takes back what `charge` took for a blend that then stays a blend.
+    pub(crate) give_back: &'a dyn Fn(usize),
+}
+
+/// All blends stay blends.
+const NO_ROOM: BlendRoom<'static> = BlendRoom { charge: &|_| false, give_back: &|_| {} };
+
+impl BlendRoom<'_> {
+    /// Blend `n` as the group of its keys and steps. `None` when they do not fit, with nothing taken.
+    fn group(&self, n: &Node) -> Option<Node> {
+        let taken = Cell::new(0usize);
+        let charge = |count: usize| {
+            let fits = (self.charge)(count);
+            if fits {
+                taken.set(taken.get().saturating_add(count));
+            }
+            fits
+        };
+        let group = crate::live::blend_as_group(n, &charge);
+        if group.is_none() {
+            (self.give_back)(taken.get());
+        }
+        group
+    }
+}
+
 /// [`settle_own`] for `n` and every object in it, before their ids are taken away. The steps of a
 /// blend copy the effects of its keys under id 0, so a blend whose keys take random shares becomes the
-/// group of its keys and steps first, each with its own shares; `charge` takes the objects that adds,
+/// group of its keys and steps first, each with its own shares; `room` takes the objects that adds,
 /// and the keys of a blend it refuses are left as they are. So are those of a blend in a hidden
 /// object, which draws nothing unless it gives a contour or a clipping path its shape, and the
 /// sources of a repeat, whose copies are drawn with id 0.
-pub(crate) fn settle_deep(n: &mut Node, charge: &dyn Fn(usize) -> bool) {
+pub(crate) fn settle_deep(n: &mut Node, room: BlendRoom) {
     settle_own(n);
     if matches!(n.kind, NodeKind::Repeat(_)) {
         return;
@@ -190,15 +222,14 @@ pub(crate) fn settle_deep(n: &mut Node, charge: &dyn Fn(usize) -> bool) {
         if !n.children().into_iter().flatten().any(|key| holds_random(key)) {
             return;
         }
-        let Some(group) = crate::live::blend_as_group(n, charge) else { return };
+        let Some(group) = room.group(n) else { return };
         *n = group;
     }
     let compound = matches!(n.kind, NodeKind::Compound { .. });
     let clips = n.clips();
-    let refuse: &dyn Fn(usize) -> bool = &|_| false;
     for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
         let shapes = c.visible || compound || (clips && i == 0);
-        settle_deep(Arc::make_mut(c), if shapes { charge } else { refuse });
+        settle_deep(Arc::make_mut(c), if shapes { room } else { NO_ROOM });
     }
 }
 

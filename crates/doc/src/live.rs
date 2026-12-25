@@ -74,7 +74,7 @@ pub use expand::{
 pub use expand::{RepeaterCharges, RepeatersInMask, shows_hidden_members, with_distorted_repeater_work};
 pub(crate) use expand::{
     blend_as_group, expanded_clip_group, expanded_for_measuring, expanded_with_placed_frames, generation_left, max_char_reach, max_outset,
-    max_outset_enveloped, max_outset_turned, placement_counts_anchors, placement_size, warp_image_pieces,
+    max_outset_enveloped, max_outset_turned, placement_counts_anchors, placement_left, placement_size, warp_image_pieces,
 };
 pub use expand::{fits_generation, fits_placement_work};
 #[cfg(test)]
