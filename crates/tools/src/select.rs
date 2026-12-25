@@ -1622,6 +1622,19 @@ pub(crate) fn screen_offset(cx: &ToolContext, d: Vec2) -> (f64, f64) {
     }
 }
 
+/// How far a drag's label moves right and down on screen to clear the mark beside the crosshair.
+const PAST_MARK_PX: f64 = 12.0;
+
+/// Where the label of a drag goes with the pointer at `p` (where the crosshair is, not the point it
+/// snapped to) so that the mark beside the crosshair does not cover it: [`PAST_MARK_PX`] right and
+/// down on screen, also in a turned view.
+pub(crate) fn past_mark(cx: &ToolContext, p: Point) -> Point {
+    match cx.screen {
+        Some(s) if s.right.hypot2() > 0.0 && s.down.hypot2() > 0.0 => p + (s.right + s.down) * PAST_MARK_PX,
+        _ => p + Vec2::new(cx.tol(PAST_MARK_PX), cx.tol(PAST_MARK_PX)),
+    }
+}
+
 /// The handle of box `b` whose centre is within `reach` screen points of `p` along each screen
 /// axis. The canvas draws each handle as a square that stays square to the screen when the box or
 /// the view is turned, so the reach is measured on the screen too.
