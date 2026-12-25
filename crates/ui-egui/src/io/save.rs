@@ -79,6 +79,8 @@ struct Checking {
     path: PathBuf,
     /// When the comparison started ([`crate::export_progress::now`]).
     started: f64,
+    /// The stamp of a copy the app wrote over the file meanwhile.
+    copied: Option<FileStamp>,
 }
 
 /// The name of the thread on which the watcher compares a file and then wakes the app.
@@ -403,7 +405,7 @@ impl Saves {
     /// Document `uid`'s flow compares its file at `path` before it writes or asks, since `started`.
     #[cfg(not(target_arch = "wasm32"))]
     fn checking(&mut self, uid: u64, path: PathBuf, started: f64) {
-        self.checks.insert(uid, Checking { path, started });
+        self.checks.insert(uid, Checking { path, started, copied: None });
     }
 
     /// Frees the document's flow after a write that wrote nothing.
@@ -726,8 +728,12 @@ fn finish(
         }
     }
     let asks = matches!(out, Ok(v) if v.get("pending").is_some());
-    if !retargets && app.saves.follows.get(&uid).is_some_and(|f| !f.queued) {
-        // A copy leaves the document unsaved: the save that something follows goes on after it.
+    if !retargets && flow_asks(app, uid) {
+        // A copy leaves the document unsaved. A flow that still compares, asks or picks once the copy is written belongs
+        // to another save, which goes on after it.
+        if is_own && let Some(check) = app.saves.checks.get_mut(&uid) {
+            check.copied = stamp;
+        }
         return;
     }
     // A queued save that asks about files it would replace ends there: that question's OK is a save of its own.
@@ -978,8 +984,8 @@ pub(crate) fn pump(_: &mut VectorcraftApp, _: &egui::Context) {}
 /// pick or its comparison's answer.
 fn next_step(app: &mut VectorcraftApp, uid: u64) -> Option<SaveStep<SaveKey>> {
     if let Some(step) = app.saves.ready.remove(&uid) {
-        app.saves.checks.remove(&uid);
-        return Some(step);
+        let check = app.saves.checks.remove(&uid);
+        return Some(over_own_copy(app, uid, check, step));
     }
     if let Some(id) = app.saves.done.get(&uid).and_then(|d| d.question) {
         let answer = app.dialogs()?.with(|host| host.take_by_id::<StandardPrompt>(id))?;
@@ -1018,16 +1024,29 @@ fn next_step(app: &mut VectorcraftApp, uid: u64) -> Option<SaveStep<SaveKey>> {
             app.saves.checking(uid, PathBuf::from(path), started);
         }
     } else {
-        let checking = app.saves.checks.remove(&uid).is_some();
+        let check = app.saves.checks.remove(&uid);
         #[cfg(test)]
         {
             let woke = app.saves.take_comparison_wake(&step);
-            assert!(!checking || woke, "the save comparison stopped without waking the window");
+            assert!(check.is_none() || woke, "the save comparison stopped without waking the window");
         }
-        #[cfg(not(test))]
-        let _ = checking;
+        return Some(over_own_copy(app, uid, check, step));
     }
     Some(step)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// `step`, the answer of document `uid`'s comparison `check`, without a question when the file is still the copy that
+/// the app wrote over it while it was compared.
+fn over_own_copy(app: &mut VectorcraftApp, uid: u64, check: Option<Checking>, step: SaveStep<SaveKey>) -> SaveStep<SaveKey> {
+    if let SaveStep::AskChangedOnDisk { path, .. } = &step
+        && let Some(copied) = check.and_then(|check| check.copied)
+        && FileStamp::at(path) == Some(copied)
+        && let Some(flow) = app.saves.flows.get_mut(&uid)
+    {
+        return flow.replace();
+    }
+    step
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1295,12 +1314,20 @@ pub const SAVE_CANCELED: &str = "Save canceled";
 pub(crate) const NO_FILE_TO_SAVE: &str = "no file to save to: choose one with Save As";
 
 /// File › Cancel Save (the progress window's Cancel): every save running in the background stops
-/// before it replaces its file, and those that wait for it do not start. The file stays as it was,
-/// and the document keeps its file, format and modified state → `{cancelled: n}`. A save whose file
-/// was already written is reported as saved.
+/// before it replaces its file, and those that wait for it or still compare their file meanwhile do
+/// not start. The file stays as it was, and the document keeps its file, format and modified state →
+/// `{cancelled: n}`. A save whose file was already written is reported as saved.
 pub fn cancel_saves(app: &mut VectorcraftApp) -> Value {
     let queued = app.background.drop_queued(background::Kind::Save);
     let n = app.background.cancel_saves() + queued.len();
+    #[cfg(not(target_arch = "wasm32"))]
+    let comparing: Vec<u64> = if n > 0 { app.saves.checks.keys().copied().collect() } else { Vec::new() };
+    #[cfg(not(target_arch = "wasm32"))]
+    let n = n + comparing.len();
+    #[cfg(not(target_arch = "wasm32"))]
+    for uid in comparing {
+        cancel_unasked(app, uid);
+    }
     // A flow whose write was queued has no job left to end it.
     #[cfg(not(target_arch = "wasm32"))]
     for uid in queued {
@@ -2877,9 +2904,12 @@ fn write_plan(
         return Ok(reply);
     }
     let occupied = (automatic && app.services.host_bridge).then(|| other_host_names(app, Some(uid)).collect::<HashSet<_>>());
-    // The flow's write this save runs, if any: its result is reported by the write's id.
+    // The flow's write this save runs, if any: its result is reported by the write's id. A copy is not the write of a
+    // save whose comparison has answered and that has not gone on yet.
     #[cfg(not(target_arch = "wasm32"))]
-    let write_id = app.saves.flows.get(&uid).and_then(SaveFlow::running_write).filter(|_| !app.background.has_flow(uid));
+    let runs_flow = (plan.retargets() || !checking(app, uid)) && !app.background.has_flow(uid);
+    #[cfg(not(target_arch = "wasm32"))]
+    let write_id = app.saves.flows.get(&uid).filter(|_| runs_flow).and_then(SaveFlow::running_write);
     #[cfg(not(target_arch = "wasm32"))]
     let flow = write_id.is_some();
     #[cfg(target_arch = "wasm32")]

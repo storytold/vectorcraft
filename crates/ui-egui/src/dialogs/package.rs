@@ -21,7 +21,7 @@ use craft::ui::runtime::env::Label;
 use craft::ui::runtime::requests::PathKind;
 use serde_json::{Value, json};
 use vectorcraft_engine::EngineError;
-use vectorcraft_engine::cmd::package::Package;
+use vectorcraft_engine::cmd::package::{Package, check_name};
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::confirm::{ask, ask_in_document};
@@ -140,6 +140,8 @@ pub(super) fn confirm(app: &mut VectorcraftApp, fields: &DialogFields) -> Result
     } else if text("folder").trim().is_empty() {
         return Err("choose a location for the package".into());
     }
+    // A refused name leaves the document unsaved and its SVG Source draft unapplied.
+    check_name(&params).map_err(|e| e.to_string()).inspect_err(|e| app.ui.status = e.clone())?;
     let job = PackageJob { document, params, label: format!("Packaging {}", text("name")), later: Rc::new(Cell::new(false)) };
     // A modified document's save follows the jobs that read it. The package holds the document as it is now.
     if app.session.active().is_some_and(|st| st.is_dirty()) && background::queues(app, Waits::Document) {

@@ -1947,7 +1947,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.cancelSave",
         "Cancel Save",
         "",
-        "{} stop every save running in the background (Background Save) before it replaces its file: the file stays as it was and the document keeps its file and stays modified; a save whose file was already being replaced finishes and is reported as saved → {cancelled: n}",
+        "{} stop every save running in the background (Background Save) before it replaces its file, and any that still compares its file meanwhile: the file stays as it was and the document keeps its file and stays modified; a save whose file was already being replaced finishes and is reported as saved → {cancelled: n}",
     ),
     (
         "file.saveInBackground",
@@ -2031,7 +2031,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.packageDialog",
         "Package…",
         "Cmd+Alt+Shift+P",
-        "{} open Package for the saved document (dialog `package`: folder, name, copyLinks, linksFolder, relink, copyFonts, report; a document never saved asks to Save As first); OK saves unsaved changes, asking first when another app changed the document's file (Replace or Save As goes on with the package, Cancel makes none), runs file.package (the web downloads the zip), asking first whether to replace files of the package that are there (dialog `replaceFiles`), and offers file.showPackage",
+        "{} open Package for the saved document (dialog `package`: folder, name, copyLinks, linksFolder, relink, copyFonts, report; a document never saved asks to Save As first); OK saves unsaved changes, asking first when another app changed the document's file (Replace or Save As goes on with the package, Cancel makes none, and neither does a save that also asks about replacing files beside the document), runs file.package (the web downloads the zip), asking first whether to replace files of the package that are there (dialog `replaceFiles`), and offers file.showPackage",
     ),
     (
         "ui.action.rename",

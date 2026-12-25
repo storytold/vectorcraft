@@ -626,6 +626,19 @@ impl Session {
     }
 }
 
+/// Refuses the `name` in `file.package`'s params `p` when it can't name the package folder, as the command does, for a
+/// caller that changes or saves the document before it prepares the package.
+pub fn check_name(p: &Value) -> Result<()> {
+    text_param(p, "name", C)?.map_or(Ok(()), names_a_folder)
+}
+
+fn names_a_folder(name: &str) -> Result<()> {
+    if name.trim().is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
+        return Err(bad(C, format!("`{name}` can't name a folder")));
+    }
+    Ok(())
+}
+
 /// What `file.package` reads from the session: the options, the checks of the document and the
 /// name, the report's Document Info text and the document.
 fn prepare(s: &mut Session, p: &Value) -> Result<Package> {
@@ -643,9 +656,7 @@ fn prepare(s: &mut Session, p: &Value) -> Result<Package> {
     super::fileio::check_linked_scripts(C, "vectorcraft", s.doc()?, &Value::Null)?;
     let stem = Path::new(&doc_path).file_stem().map_or_else(|| "Untitled".into(), |s| s.to_string_lossy().into_owned());
     let name = given_name.map_or_else(|| format!("{stem} Folder"), str::to_string);
-    if name.trim().is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
-        return Err(bad(C, format!("`{name}` can't name a folder")));
-    }
+    names_a_folder(&name)?;
     let root = folder.map(|f| Path::new(f).join(&name));
     let info = if o.report { Some(super::docinfo::report(s, false)?) } else { None };
     // The package's document leaves out an Export for Screens folder outside the read roots.

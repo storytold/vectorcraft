@@ -732,27 +732,65 @@ fn cancel_export_drops_a_package_whose_save_still_asks() {
 }
 
 /// A copy of the document saved while the save before packaging still compares its file does not end that save: the
-/// document and its package are written.
+/// document and its package are written. When Cancel Export dropped the package first, the document alone is written.
 #[test]
 fn a_copy_saved_meanwhile_keeps_the_waiting_package() {
-    let dir = Folder::new("copied-meanwhile");
-    let mut app = saved(&dir);
-    let (doc, copy, out) = (dir.path("card.vectorcraft"), dir.path("copy.vectorcraft"), dir.path("out"));
-    let packaged = std::path::Path::new(&out).join("card Folder/card.vectorcraft");
-    let later = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(4_000_000_000);
-    std::fs::File::options().write(true).open(&doc).unwrap().set_modified(later).unwrap();
-    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
-    package_dialog(&mut app, &out);
-    app.saves.hold_answers = true;
-    assert!(press_ok(&mut app), "OK closes the dialog");
-    app.run("file.saveCopy", json!({"path": copy})).unwrap();
-    background::wait_all(&mut app);
-    assert!(std::path::Path::new(&copy).is_file(), "the copy is written: {}", app.ui.status);
-    assert!(!packaged.exists(), "the package waits for the comparison");
-    crate::io::save::wait_for_checks(&mut app);
-    background::wait_all(&mut app);
-    assert!(!app.session.active().unwrap().is_dirty(), "the document is saved");
-    assert!(packaged.is_file(), "{}", app.ui.status);
+    for cancel in [false, true] {
+        let dir = Folder::new(if cancel { "copied-canceled" } else { "copied-meanwhile" });
+        let mut app = saved(&dir);
+        let (doc, copy, out) = (dir.path("card.vectorcraft"), dir.path("copy.vectorcraft"), dir.path("out"));
+        let packaged = std::path::Path::new(&out).join("card Folder/card.vectorcraft");
+        let later = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(4_000_000_000);
+        std::fs::File::options().write(true).open(&doc).unwrap().set_modified(later).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        package_dialog(&mut app, &out);
+        app.saves.hold_answers = true;
+        assert!(press_ok(&mut app), "OK closes the dialog");
+        if cancel {
+            assert_eq!(crate::io::cancel_exports(&mut app)["cancelled"], 1, "the package waits for the save");
+        }
+        app.run("file.saveCopy", json!({"path": copy})).unwrap();
+        background::wait_all(&mut app);
+        assert!(std::path::Path::new(&copy).is_file(), "Cancel Export {cancel}: the copy is written: {}", app.ui.status);
+        assert!(!packaged.exists(), "Cancel Export {cancel}: nothing is packaged before the comparison answers");
+        crate::io::save::wait_for_checks(&mut app);
+        background::wait_all(&mut app);
+        assert!(!app.session.active().unwrap().is_dirty(), "Cancel Export {cancel}: the document is saved");
+        assert_eq!(packaged.is_file(), !cancel, "Cancel Export {cancel}: {}", app.ui.status);
+    }
+}
+
+/// OK with a name that can't name a folder is refused before the document changes: it is not saved and its SVG Source
+/// draft stays unapplied, also when an export of the document is still written.
+#[test]
+fn a_package_refuses_a_bad_name_before_the_draft_is_applied() {
+    for exporting in [false, true] {
+        let dir = Folder::new(if exporting { "bad-name-queued" } else { "bad-name" });
+        let gate = Gate::default();
+        let (mut app, files) = saved_with_worker(&dir, &gate);
+        app.run("path.create", json!({"d": "M10 10 L50 10"})).unwrap();
+        crate::panels::svg_source::stage_draft_for_test(&mut app, |source| source.replace("L50 10", "L70 10"));
+        let (doc, svg) = (dir.path("card.vectorcraft"), dir.path("first.svg"));
+        let before = std::fs::read(&doc).unwrap();
+        let state = |app: &VectorcraftApp| app.session.active().map(|st| (st.uid, st.revision)).unwrap();
+        if exporting {
+            crate::io::export(&mut app, Some("svg"), Some(svg.clone()), &json!({})).unwrap();
+        }
+        let asked = state(&app);
+        package_dialog(&mut app, &dir.path("out"));
+        for name in ["", "..", "a/b"] {
+            set(&app, "name", json!(name)).unwrap();
+            let refused = reply(&mut app).unwrap_err();
+            assert!(refused.contains(&format!("`{name}` can't name a folder")), "{refused}");
+            assert_eq!(app.ui.status, refused);
+            assert_eq!(state(&app), asked, "`{name}`: the document is as it was");
+            assert!(app.ui.svg_source_editor.pending_for(asked.0), "`{name}`: the draft is not applied");
+        }
+        gate.open();
+        background::wait_all(&mut app);
+        assert_eq!(written(&files), if exporting { vec![svg] } else { vec![] }, "only the export");
+        assert_eq!(std::fs::read(&doc).unwrap(), before, "the document is not saved");
+    }
 }
 
 /// A name the document portal did not grant opens the save panel again, and the package follows the second answer.

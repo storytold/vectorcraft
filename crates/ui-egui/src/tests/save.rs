@@ -1391,6 +1391,81 @@ fn a_save_that_ends_first_drops_the_pending_comparison() {
     assert!(next.is_ok(), "the next save starts: {next:?}");
 }
 
+/// A copy saved to another file while File › Save still compares the document's file does not end that save.
+#[test]
+fn a_copy_saved_meanwhile_leaves_the_pending_comparison() {
+    let (d, path, mut app) = opened_then_put_back("compare-copied", true);
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    let copy = d.join("copy.vectorcraft").to_string_lossy().to_string();
+    app.run("file.saveCopy", json!({"path": copy, "format": "vectorcraft"})).unwrap();
+    crate::background::wait_all(&mut app);
+    let copied = std::path::Path::new(&copy).is_file();
+    let unwritten = std::fs::read(&path).unwrap() == before;
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let written = std::fs::read(&path).unwrap() != before;
+    let dirty = app.session.active().unwrap().is_dirty();
+    let _ = std::fs::remove_dir_all(d);
+    assert!(copied, "the copy is written: {}", app.ui.status);
+    assert!(unwritten, "the save still waits for the comparison");
+    assert!(written && !dirty, "the save goes on after the copy: {}", app.ui.status);
+}
+
+/// A copy saved over the document's own file while File › Save still compares that file is not another app's change:
+/// the save goes on without a question. It still asks when another app writes the file after the copy.
+#[test]
+fn a_copy_over_the_own_file_answers_the_pending_comparison() {
+    for changed in [false, true] {
+        let (d, path, mut app) = opened_then_put_back(if changed { "own-copy-changed" } else { "own-copy" }, false);
+        assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+        app.run("file.saveCopy", json!({"path": path, "format": "vectorcraft"})).unwrap();
+        crate::background::wait_all(&mut app);
+        if changed {
+            put_back(&path, b"another app wrote this");
+        }
+        rect(&mut app);
+        io::save::wait_for_checks(&mut app);
+        crate::background::wait_all(&mut app);
+        let asked = app.any_dialog_open();
+        let dirty = app.session.active().unwrap().is_dirty();
+        let kept = std::fs::read(&path).unwrap() == b"another app wrote this";
+        let _ = std::fs::remove_dir_all(d);
+        assert_eq!((asked, dirty, kept), (changed, changed, changed), "changed after the copy {changed}: {}", app.ui.status);
+    }
+}
+
+/// Cancel Save during a copy's write also ends the document's File › Save that still compares the file.
+#[test]
+fn cancel_save_ends_a_save_that_still_compares_beside_a_copy() {
+    let (d, path, mut app) = opened_then_put_back("cancel-comparing", true);
+    let before = std::fs::read(&path).unwrap();
+    let gate = super::background::Gate::default();
+    let held = gate.clone();
+    app.services.write_shared = Some(std::sync::Arc::new(move |p: &str, b: &[u8]| {
+        held.wait();
+        std::fs::write(p, b).map_err(|e| e.to_string())
+    }));
+    app.session.prefs.background_save = true;
+    let copy = d.join("copy.vectorcraft").to_string_lossy().to_string();
+    app.run("file.saveCopy", json!({"path": copy, "format": "vectorcraft"})).unwrap();
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    let canceled = app.run("file.cancelSave", json!({})).unwrap();
+    let status = app.ui.status.clone();
+    let pending = io::save::checks_pending(&app);
+    gate.open();
+    crate::background::wait_all(&mut app);
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let unwritten = std::fs::read(&path).unwrap() == before;
+    let dirty = app.session.active().unwrap().is_dirty();
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(canceled["cancelled"], 2, "the copy and the save");
+    assert_eq!(status, io::SAVE_CANCELED);
+    assert!(!pending, "the comparison is dropped");
+    assert!(unwritten && dirty, "the document's file stays as it was: {}", app.ui.status);
+}
+
 /// A comparison dropped by a save with an explicit path still wakes the window from its thread:
 /// that wake is awaited too, so it cannot stand in for the wake of a later save's comparison.
 #[test]
