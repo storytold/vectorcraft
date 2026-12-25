@@ -514,9 +514,8 @@ fn a_pathfinder_effect_leaves_the_region_of_bent_clipping_type() {
     let bent_type = with_effects(&two_run_type(105), &[extrude(), fx("pathfinder.intersect", json!({}))]);
     let bent_type = expand_live_deep(Some(&doc), &squeezed(bent_type, EnvelopeOptions::default()));
     let square = Node::path(NodeId(106), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), Appearance::default());
-    let clip_group = |id: u64, children: Vec<Node>| {
-        Node::new(NodeId(id), NodeKind::Group { children: children.into_iter().map(Arc::new).collect(), clip: true })
-    };
+    let clip_group =
+        |id: u64, children: Vec<Node>| Node::new(NodeId(id), NodeKind::Group { children: children.into_iter().map(Arc::new).collect(), clip: true });
     let nested = settled(&clip_group(107, vec![clip_group(108, vec![square.clone(), bent_type]), square]));
     let mut kept = 0;
     nested.walk(&mut |n| kept += usize::from(n.appearance.effects.iter().any(|e| crate::is_pathfinder(&e.id))));
@@ -546,7 +545,10 @@ fn a_pathfinder_effect_combines_the_faces_of_exported_area_type() {
     // Revolve builds nothing from as many points as Roughen gives the outlines: the frame and the
     // characters stay flat, and no Pathfinder effect joins them.
     let (roughen, revolve) = (fx("distort.roughen", json!({ "size": 1, "detail": 100 })), fx(crate::REVOLVE, json!({ "segments": 128 })));
-    let flat = with_effects(&area, &[roughen.clone(), revolve.clone(), fx("pathfinder.add", json!({}))]);
+    let mut tall = area.clone();
+    let NodeKind::Text(t) = &mut tall.kind else { panic!("type") };
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 300.0)) };
+    let flat = with_effects(&tall, &[roughen.clone(), revolve.clone(), fx("pathfinder.add", json!({}))]);
     let group = crate::separate_type_path(&doc, &flat).expect("no faces are built");
     assert_eq!(group.appearance.effects, [roughen, revolve]);
     assert!(!group.extras().object_pieces);
