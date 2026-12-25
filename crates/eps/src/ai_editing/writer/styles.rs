@@ -334,13 +334,18 @@ struct StyleUse {
     kept: bool,
 }
 
-/// The style of a frame of a thread, found before the frame is written.
-struct FrameStyle {
-    name: String,
-    /// The gradient definitions it uses first ([`Writer::hold_gradients`]).
-    gradients: Vec<usize>,
-    /// The warnings about what it holds.
-    warnings: Vec<String>,
+/// The style of a frame of a thread, looked for before the frame is written.
+enum FrameStyle {
+    Found {
+        name: String,
+        /// The gradient definitions it uses first ([`Writer::hold_gradients`]).
+        gradients: Vec<usize>,
+        /// The warnings about what it holds.
+        warnings: Vec<String>,
+    },
+    /// The frame has a style that the reader reads, made again when the frame is written: the
+    /// thread's styles define patterns, whose tiles take room only with a frame that has them.
+    WithFrame,
 }
 
 /// The most style texts [`Parsed`] keeps parsed in one save.
@@ -1279,7 +1284,8 @@ impl Writer<'_> {
     /// the style [`Self::plan_thread`] found for it, its text object naming its own frame of the
     /// thread's one story. Room for its drawn look's group and its text object is kept before the
     /// thread's story is written, so the frame the story is written for always names it; without
-    /// room, the frame is left out and the thread is looked at for the next one. False when the
+    /// room, for the tiles of its patterns either, the frame is left out and defines no pattern, and
+    /// the thread is looked at for the next one. False when the
     /// frame has no style: its thread is written as its outlines, or the frame has nothing to draw
     /// but its characters and [`Self::text`] writes it.
     fn styled_frame(&mut self, n: &Node, orig: &Node, t: &TextObject, thread: &[NodeId]) -> bool {
@@ -1288,6 +1294,8 @@ impl Writer<'_> {
             return true;
         }
         let placed = self.placed_in_thread(thread, orig.id, true);
+        let style = self.styles.frames.remove(&orig.id);
+        let made = if matches!(style, Some(FrameStyle::WithFrame)) { self.object_style(self.doc.node(orig.id).unwrap_or(orig), orig) } else { None };
         // [`Self::styled_object`] and [`Self::text`] count them again.
         self.objects -= own;
         self.painted -= own;
@@ -1301,12 +1309,27 @@ impl Writer<'_> {
         if lost {
             self.warn(texts::TYPE_ATTRIBUTES);
         }
-        let Some(style) = self.styles.frames.remove(&orig.id) else { return false };
-        self.use_gradients(&style.gradients);
-        for warning in &style.warnings {
-            self.warn(warning);
-        }
-        self.styled_object(n, orig, &style.name, Some(&StyledType { text: Cow::Borrowed(t), fitted: t.dynamic_text, story, frame }))
+        let name = match style {
+            None => return false,
+            Some(FrameStyle::Found { name, gradients, warnings }) => {
+                self.use_gradients(&gradients);
+                for warning in &warnings {
+                    self.warn(warning);
+                }
+                name
+            }
+            Some(FrameStyle::WithFrame) => {
+                let Some(name) = made else {
+                    // The tiles fitted when the thread was planned: the objects written since took
+                    // their room.
+                    self.warn(super::OBJECT_LIMIT);
+                    self.left_out += 1;
+                    return true;
+                };
+                name
+            }
+        };
+        self.styled_object(n, orig, &name, Some(&StyledType { text: Cow::Borrowed(t), fitted: t.dynamic_text, story, frame }))
     }
 
     /// The story and frame that `id`, a frame of `thread`, is written as, and whether the thread has
@@ -1328,7 +1351,9 @@ impl Writer<'_> {
     /// appearance ([`Self::object_style`], kept in [`Styles::frames`] with its gradient definitions
     /// and warnings, which count only when the frame is written). As for type outside a thread
     /// ([`Self::styled_type`]), such a frame's text has no attributes that the text document leaves
-    /// out. A frame in a graph gets no style: the graph may be written as a graph. False, with no
+    /// out. When the styles define or first use patterns, all of them are taken back and made again
+    /// each with its frame ([`FrameStyle::WithFrame`]). A frame in a graph gets no style: the graph
+    /// may be written as a graph. False, with no
     /// story, style or definition of a gradient or pattern of a frame's own left behind, when the
     /// thread isn't one story of type: all its frames are then written as their outlines.
     fn plan_thread(&mut self, thread: &[NodeId], in_document: bool) -> bool {
@@ -1353,7 +1378,7 @@ impl Writer<'_> {
                 && let Some(name) = self.object_style(doc.node(orig.id).unwrap_or(orig), orig)
             {
                 let (gradients, warnings) = self.hold_gradients(&before);
-                styled.insert(orig.id, FrameStyle { name, gradients, warnings });
+                styled.insert(orig.id, FrameStyle::Found { name, gradients, warnings });
             }
         }
         // A frame without a style is written as baking left it.
@@ -1362,6 +1387,13 @@ impl Writer<'_> {
         if !self.texts.thread(thread, members, &styled, self.canvas, &writable, &self.wraps_held) {
             self.definitions_rollback(mark);
             return false;
+        }
+        if self.patterns_since(&mark) && doc.patterns.len() <= crate::import::MAX_PATTERNS {
+            // A tile is written, and its objects counted, only with a frame that paints with it. In a
+            // document of more patterns than the reader reads, the definitions made here keep their
+            // places among those it reads.
+            self.definitions_rollback(mark);
+            styled.values_mut().for_each(|style| *style = FrameStyle::WithFrame);
         }
         self.styles.frames.extend(styled);
         true
@@ -1671,14 +1703,17 @@ fn same_pattern_place(a: &Affine, b: &Affine) -> bool {
     a.as_coeffs().iter().zip(b.as_coeffs()).enumerate().all(|(i, (a, b))| (a - b).abs() <= if i < 4 { 1e-6 } else { 1e-3 })
 }
 
-/// Do gradients placed at `a` and `b` lie at the same place, to a thousandth of a point?
+/// Do gradients placed at `a` and `b` lie at the same place, to a thousandth of a point, and run the
+/// same way however short they are, as the reader asks of them?
 fn same_place(a: &GradientGeom, b: &GradientGeom) -> bool {
     let near = |p: Point, q: Point| (p - q).hypot() <= 1e-3;
     let focal = match (a.focal, b.focal) {
         (Some(p), Some(q)) => near(p, q),
         (p, q) => p.is_none() && q.is_none(),
     };
-    focal && near(a.start, b.start) && near(a.end, b.end) && (a.aspect - b.aspect).abs() <= 1e-6
+    let (u, v) = (a.end - a.start, b.end - b.start);
+    let same_way = u.cross(v).abs() <= 0.1 * u.dot(v);
+    focal && near(a.start, b.start) && near(a.end, b.end) && same_way && (a.aspect - b.aspect).abs() <= 1e-6
 }
 
 /// The outline a path's or compound path's style places a gradient fill on.

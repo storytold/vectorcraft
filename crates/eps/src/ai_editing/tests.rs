@@ -10319,10 +10319,10 @@ fn frames_past_the_object_limit_leave_no_style_or_gradient() {
     assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3], "the limits leave out each number of frames");
 }
 
-/// The gradient in the tile of a pattern that only a frame left out paints with is defined with the
-/// pattern, whose definition stays in the file.
+/// A pattern that only a frame left out paints with is not defined, nor is the gradient in its tile, and
+/// the square after the frame has the room its tile would take.
 #[test]
-fn a_pattern_of_a_frame_left_out_keeps_the_gradient_in_its_tile() {
+fn a_frame_left_out_defines_no_pattern() {
     let (mut doc, ids) = threaded_slices(&["One story ", "in two frames"]);
     let dot = painted(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), vec![graded_fill(glow())]);
     let mut def = vectorcraft_doc::PatternDef::new("Glows", vec![Arc::new(dot)]);
@@ -10332,14 +10332,21 @@ fn a_pattern_of_a_frame_left_out_keeps_the_gradient_in_its_tile() {
     for (id, item) in ids.iter().zip([line, tiled_fill("Glows", Affine::IDENTITY)]) {
         doc.node_mut(*id).unwrap().appearance = Appearance { items: vec![item], ..Appearance::default() }.into();
     }
+    let after = named(square(&mut doc, Rect::new(10.0, 70.0, 30.0, 90.0), SKY), "After");
+    put(&mut doc, after);
     let read = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
     let mut left_out = false;
     for max in 1..=read {
         let out = export_within(&doc, &opts(), max).unwrap();
+        assert!(crate::import::objects_read(&out.program).unwrap() <= max, "room for {max}");
         let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
-        let patterned = text.contains("%AI3_BeginPattern: (Glows)");
-        assert!(!patterned || text.contains("%AI5_BeginGradient: "), "room for {max}: {text}");
-        left_out |= patterned && text.matches("/AI11Text :").count() == 1;
+        let count = |what: &str| text.matches(what).count();
+        let patterned = count("%AI3_BeginPattern: ");
+        assert_eq!(patterned, usize::from(text.contains("(Glows) 0 0 1 1 0 0 0 0 0 [")), "room for {max}: {text}");
+        assert_eq!(count("%AI5_BeginGradient: "), patterned, "room for {max}: {text}");
+        let back = crate::ai_alone(&out.program).unwrap().0;
+        let square = back.layers.iter().flat_map(|l| l.children().unwrap()).any(|n| n.name.as_deref() == Some("After"));
+        left_out |= count("/AI11Text :") == 1 && patterned == 0 && square;
     }
     assert!(left_out, "a limit leaves out only the frame that paints with the pattern");
 }
@@ -10520,7 +10527,7 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
         let n = with(doc, vec![AppearanceItem::Stroke(stroke)], vec![]);
         put(doc, n);
     }
-    let cases: [(&str, Make); 39] = [
+    let cases: [(&str, Make); 40] = [
         ("characters with a pattern in rows like bricks", |doc| {
             *doc = named_patterns(&["Dots"], vec![]);
             for def in doc.patterns.iter_mut() {
@@ -10598,6 +10605,16 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
         }),
         ("one gradient on a fill and a stroke", |doc| {
             let n = with(doc, vec![graded_fill(sunset()), graded_stroke(sunset(), 2.0)], vec![]);
+            put(doc, n);
+        }),
+        ("a very short gradient on a fill and back on a stroke", |doc| {
+            let start = craft_geom::Point::new(50.0, 50.0);
+            let short = |x: f64| {
+                let geom = vectorcraft_color::GradientGeom { start, end: craft_geom::Point::new(50.0 + x, 50.0), aspect: 1.0, focal: None };
+                gradient_paint(sunset(), Some(geom), None)
+            };
+            let items = vec![AppearanceItem::Fill(FillLayer::new(short(0.0004))), AppearanceItem::Stroke(StrokeLayer::new(short(-0.0004), 2.0))];
+            let n = with(doc, items, vec![]);
             put(doc, n);
         }),
         ("a gradient that a Transform moves", |doc| {
