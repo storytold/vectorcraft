@@ -16,7 +16,7 @@ use vectorcraft_tools::distort::{
     smooth_closed_start, stroke_owner, warp_from_rest, warp_node_with,
 };
 
-use super::edit::{duplicate_in, outermost, refuse_symbol_part, selected_roots};
+use super::edit::{duplicate_in, outermost, outermost_once, refuse_symbol_part, selected_roots};
 use super::{
     CommandSpec, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, finite_numbers, has_doc, has_selection, matrix_param,
     named_id, named_ids, number_or, object_param, ok, point_indices, point_param, str_param, switch_or, targets, text_param, u64_req,
@@ -176,7 +176,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform in Perspective",
             [],
             None,
-            "{ids?|id?, matrix: [a,b,c,d,e,f] (affine map in plane coordinates, points: u along the plane, v up or away), depth?: pt to move along the plane's normal (default 0), copy?: bool, plane?} transform objects within their own planes (Perspective Selection tool handles; unattached objects attach to `plane`/the active plane first); Transform Again repeats it → {ids}",
+            "{ids?|id?, matrix: [a,b,c,d,e,f] (affine map in plane coordinates, points: u along the plane, v up or away), depth?: pt to move along the plane's normal (default 0), copy?: bool, plane?, onePlane?: bool (when an object is in perspective, transform only the objects on the plane of the first one that is; default: on without ids for a matrix that does more than move, otherwise off; a saved step without it transforms them all)} transform objects within their own planes (Perspective Selection tool handles; unattached objects that `onePlane` does not leave out attach to `plane`/the active plane first); Transform Again repeats it → {ids}",
             has_doc,
             persp_transform
         ),

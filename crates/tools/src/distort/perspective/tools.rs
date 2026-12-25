@@ -162,7 +162,8 @@ enum SelDrag {
     /// the plane's normal (5 pressed while dragging); `shift`: Shift at the last event; `copy`: whether
     /// the move copies ([`ToolContext::drag_copies`]).
     Move { ids: Vec<NodeId>, from: Point, last: Point, plane: Plane, began: bool, perp: bool, copy: bool, shift: bool },
-    /// Dragging `handle` of the perspective bounding box `rect` (plane space, on `plane` at `depth`).
+    /// Dragging `handle` of the perspective bounding box `rect` (plane space, on `plane` at `depth`):
+    /// scales `ids`, the selected objects on `plane` ([`PerspectiveGrid::resized_together`]).
     Scale { ids: Vec<NodeId>, plane: Plane, depth: f64, rect: Rect, handle: BoxHandle },
     /// Dragging a plane widget.
     Plane(PlaneDrag),
@@ -171,7 +172,8 @@ enum SelDrag {
 /// The Perspective Selection tool: selects, moves (Shift constrains to plane-space 45° directions,
 /// Alt copies; press 5 while dragging to move perpendicular to the plane) and scales (bounding-box
 /// handles; Shift proportional, Alt from the center) objects within their perspective planes; the
-/// arrow keys nudge them in perspective.
+/// arrow keys nudge them in perspective. Moves and nudges take the whole selection, each object along
+/// its own plane; the handles scale only the objects on the box's plane.
 #[derive(Default)]
 pub struct PerspectiveSelectionTool {
     drag: SelDrag,
@@ -273,8 +275,9 @@ impl Tool for PerspectiveSelectionTool {
                 }
                 if let Some((plane, depth, rect, h)) = selection_persp_box(cx, &g)
                     && let Some(handle) = persp_handle_at(rect, &h, p, cx.tol(5.0))
+                    && let Some(ids) = g.resized_together(cx.doc, &cx.selection.objects)
                 {
-                    self.drag = SelDrag::Scale { ids: cx.selection.objects.clone(), plane, depth, rect, handle };
+                    self.drag = SelDrag::Scale { ids, plane, depth, rect, handle };
                     return vec![Action::Begin("Scale in Perspective".into())];
                 }
                 let Some(hit) = vectorcraft_doc::hit::hit_test(cx.doc, p, cx.hit_options()) else {
@@ -320,7 +323,9 @@ impl Tool for PerspectiveSelectionTool {
                 let a = scale_for_drag(rect, handle, q, m.shift, m.alt);
                 let nr = a.transform_rect_bbox(rect);
                 self.measure = Some((p, cx.size_label(nr.width(), nr.height())));
-                vec![Action::Preview("perspective.transform".into(), json!({"ids": crate::json_ids(&ids), "matrix": crate::select::matrix_json(a)}))]
+                // `onePlane` makes Transform Again leave out the objects on other planes too.
+                let params = json!({"ids": crate::json_ids(&ids), "matrix": crate::select::matrix_json(a), "onePlane": true});
+                vec![Action::Preview("perspective.transform".into(), params)]
             }
             (PointerKind::Drag, SelDrag::Plane(mut d)) => {
                 let out = d.preview(cx, &g, p, m).into_iter().collect();

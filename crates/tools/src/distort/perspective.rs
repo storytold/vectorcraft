@@ -496,6 +496,17 @@ impl PerspectiveGrid {
         out
     }
 
+    /// The objects among `ids` that a resize of the selection in perspective scales: the ones on the
+    /// plane of its perspective box ([`Self::plane_bounds`]), at any depth. A path of a compound path
+    /// on that plane stands for its compound path. `None` when there is no such box.
+    pub fn resized_together(&self, doc: &Document, ids: &[NodeId]) -> Option<Vec<NodeId>> {
+        let (plane, ..) = self.plane_bounds(doc, ids)?;
+        let on_plane = |id: &NodeId| self.attachment_of(doc, *id).is_some_and(|(pl, _)| pl == plane);
+        let compound = |id: NodeId| doc.parent_of(id).filter(|up| doc.node(*up).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })));
+        let kept = ids.iter().filter_map(|id| compound(*id).filter(on_plane).or_else(|| Some(*id).filter(on_plane)));
+        Some(kept.collect())
+    }
+
     /// Plane-coordinate extent of a plane: the left plane is `extent` wide, the right one
     /// [`Self::right_extent`]; the ground spans both (one-point: the front plane's width by the
     /// side wall's depth).

@@ -661,6 +661,178 @@ fn transform_again_repeats_a_perspective_scale_and_copies() {
     assert!(s.execute("perspective.transform", &json!({"matrix": [1, 0, 0, 1, 0, 0], "depth": f64::MAX})).is_err());
 }
 
+/// A [`persp_session`] with a second rectangle on the left plane and a flat one: the session and the
+/// objects on the right plane, on the left plane and off the grid.
+fn two_plane_session() -> (Session, NodeId, NodeId, NodeId) {
+    let (mut s, right) = persp_session();
+    let mut add = |x: f64, y: f64| {
+        let r = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 40, "height": 40})).unwrap();
+        NodeId(r["id"].as_u64().unwrap())
+    };
+    let (left, flat) = (add(320.0, 380.0), add(100.0, 60.0));
+    s.execute("perspective.attach", &json!({"ids": [left.0], "plane": "left"})).unwrap();
+    (s, right, left, flat)
+}
+
+/// The bounds of path `id` on `plane`, where it is attached at depth 0.
+fn plane_box(s: &Session, id: NodeId, plane: Plane) -> Rect {
+    bounds_of(&plane_pts(s, id, plane, 0.0))
+}
+
+/// `b` scaled by `k` about its (x0, y0) corner.
+fn scaled(b: Rect, k: f64) -> Rect {
+    Rect::new(b.x0, b.y0, b.x0 + k * b.width(), b.y0 + k * b.height())
+}
+
+fn assert_same_box(got: Rect, want: Rect, what: &str) {
+    let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+    assert!(off.iter().all(|d| d.abs() < 1e-6), "{what}: {got:?}, not {want:?}");
+}
+
+/// A resize by a handle of the perspective box scales only the selected objects on the box's plane,
+/// the one of the first selected object, and so does Transform Again after it. Objects on the other
+/// plane and flat ones stay as they are. The selection order decides, not the stacking order.
+#[test]
+fn a_resize_and_its_repeat_leave_out_the_objects_on_other_planes() {
+    for right_first in [true, false] {
+        let (mut s, right, left, flat) = two_plane_session();
+        let node = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().clone();
+        let (first, plane, other) = if right_first { (right, Plane::Right, left) } else { (left, Plane::Left, right) };
+        s.execute("select.set", &json!({"ids": [first.0, other.0, flat.0]})).unwrap();
+        s.select_tool("perspectiveSelection", ViewInfo::default()).unwrap();
+        let before = plane_box(&s, first, plane);
+        let (other_before, flat_before) = (node(&s, other), node(&s, flat));
+        let h = grid(&s).homography(plane).unwrap();
+        let far = |b: Rect| h.apply(Point::new(b.x1, b.y1)).unwrap();
+        let (corner, target) = (far(before), far(scaled(before, 1.25)));
+        let n = undo_len(&s);
+        drag(&mut s, &[corner, target, target], Mods::default());
+        assert_eq!((undo_len(&s), s.journal.last().unwrap().0.as_str()), (n + 1, "perspective.transform"), "{plane:?}");
+        assert_same_box(plane_box(&s, first, plane), scaled(before, 1.25), "resized");
+        assert_eq!((node(&s, other), node(&s, flat)), (other_before.clone(), flat_before.clone()), "{plane:?}: a resize");
+        let r = s.execute("object.transformAgain", &json!({})).unwrap();
+        assert_eq!(r, json!({"ids": [first.0]}));
+        assert_same_box(plane_box(&s, first, plane), scaled(before, 1.25 * 1.25), "repeated");
+        assert_eq!((node(&s, other), node(&s, flat)), (other_before, flat_before), "{plane:?}: Transform Again");
+        assert_eq!(s.doc().unwrap().selection.objects, [first, other, flat], "the selection stays");
+    }
+}
+
+/// `perspective.transform` without `ids` scales the selected objects on the first one's plane, at any
+/// depth, and moves all of them. With `ids` it scales each object it names on its own plane, and a
+/// selection with nothing in perspective attaches to `plane` whole.
+#[test]
+fn a_transform_command_scales_one_plane_of_the_selection_and_every_named_object() {
+    let (mut s, right, left, flat) = two_plane_session();
+    let r = s.execute("shape.rectangle", &json!({"x": 560, "y": 330, "width": 30, "height": 30})).unwrap();
+    let deep = NodeId(r["id"].as_u64().unwrap());
+    s.execute("perspective.attach", &json!({"ids": [deep.0], "plane": "right"})).unwrap();
+    s.execute("perspective.transform", &json!({"ids": [deep.0], "matrix": [1, 0, 0, 1, 0, 0], "depth": 20})).unwrap();
+    s.execute("select.set", &json!({"ids": [deep.0, left.0, right.0]})).unwrap();
+    let r = s.execute("perspective.transform", &json!({"matrix": [1, 0, 0, 1, 5, 0]})).unwrap();
+    assert_eq!(r["ids"].as_array().unwrap().len(), 3, "a move takes the objects on both planes: {r}");
+    let (r0, l0) = (plane_box(&s, right, Plane::Right), plane_box(&s, left, Plane::Left));
+    let half = json!([0.5, 0, 0, 0.5, 0, 0]);
+    let r = s.execute("perspective.transform", &json!({"matrix": half})).unwrap();
+    assert_eq!(r, json!({"ids": [right.0, deep.0]}), "in stacking order, at both depths");
+    assert_same_box(plane_box(&s, right, Plane::Right), halved(r0), "right");
+    assert_same_box(plane_box(&s, left, Plane::Left), l0, "left");
+    // Named objects are all scaled, each on its own plane.
+    s.execute("perspective.transform", &json!({"ids": [right.0, left.0], "matrix": half})).unwrap();
+    assert_same_box(plane_box(&s, left, Plane::Left), halved(l0), "left, named");
+    // With no object in perspective there is no box: all of them attach and scale.
+    s.execute("perspective.release", &json!({"ids": [right.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [flat.0, right.0]})).unwrap();
+    s.execute("perspective.transform", &json!({"matrix": half, "plane": "left"})).unwrap();
+    assert_eq!([flat, right].map(|id| attached(&s, id)), [Some((Plane::Left, 0.0)); 2]);
+}
+
+/// `b` at half its size about the plane's origin.
+fn halved(b: Rect) -> Rect {
+    Rect::new(b.x0 / 2.0, b.y0 / 2.0, b.x1 / 2.0, b.y1 / 2.0)
+}
+
+/// Transform Again after a scale keeps its choice of objects: every plane after a scale that named
+/// objects on both, one plane after `onePlane: true`, also when that changed nothing. Its own
+/// `onePlane` comes first.
+#[test]
+fn transform_again_keeps_the_choice_of_planes_unless_it_is_given_one() {
+    let half = json!([0.5, 0, 0, 0.5, 0, 0]);
+    let (mut s, right, left, flat) = two_plane_session();
+    let boxes = |s: &Session| (plane_box(s, right, Plane::Right), plane_box(s, left, Plane::Left));
+    s.execute("select.set", &json!({"ids": [right.0, left.0]})).unwrap();
+    s.execute("perspective.transform", &json!({"ids": [right.0, left.0], "matrix": half})).unwrap();
+    let (r0, l0) = boxes(&s);
+    s.execute("object.transformAgain", &json!({})).unwrap();
+    let (r1, l1) = boxes(&s);
+    assert_same_box(r1, halved(r0), "right, repeated");
+    assert_same_box(l1, halved(l0), "left, repeated");
+    s.execute("object.transformAgain", &json!({"onePlane": true})).unwrap();
+    let (r2, l2) = boxes(&s);
+    assert_same_box(r2, halved(r1), "right, one plane");
+    assert_same_box(l2, l1, "left, one plane");
+    let e = s.execute("object.transformAgain", &json!({"onePlane": "yes"})).unwrap_err();
+    assert!(e.to_string().contains("`onePlane` must be true or false"), "{e}");
+    // The repeat of a resize that changed nothing doesn't put the flat object on a plane.
+    s.execute("select.set", &json!({"ids": [right.0, flat.0]})).unwrap();
+    s.execute("perspective.transform", &json!({"ids": [right.0], "matrix": [1, 0, 0, 1, 0, 0], "onePlane": true})).unwrap();
+    assert_eq!(s.execute("object.transformAgain", &json!({})).unwrap(), json!({"ids": [right.0]}));
+    // Nor does a saved Transform Again, as a step of an action, played after it.
+    assert_eq!(s.replay("object.transformAgain", &json!({})).unwrap(), json!({"ids": [right.0]}));
+    assert_eq!(attached(&s, flat), None);
+}
+
+/// Steps saved before scales left out other planes have no `onePlane`: they play on every selected
+/// object, as they did. Steps recorded now name the choice and play to the same art.
+#[test]
+fn saved_perspective_scales_without_one_plane_play_on_every_object() {
+    let scale = json!({"matrix": [0.5, 0, 0, 0.5, 0, 0]});
+    let play = |steps: &[(String, serde_json::Value)], replay: bool| {
+        let (mut s, right, left, _) = two_plane_session();
+        s.execute("select.set", &json!({"ids": [right.0, left.0]})).unwrap();
+        let before = plane_box(&s, left, Plane::Left);
+        let mut journaled = vec![];
+        for (id, p) in steps {
+            let played = if replay { s.replay(id, p) } else { s.execute(id, p) };
+            played.unwrap();
+            journaled.push(s.journal.last().unwrap().clone());
+        }
+        (before, plane_box(&s, right, Plane::Right), plane_box(&s, left, Plane::Left), journaled)
+    };
+    let steps = [("perspective.transform".to_string(), scale), ("object.transformAgain".to_string(), json!({}))];
+    let (before, right, left, recorded) = play(&steps, false);
+    assert_same_box(left, before, "left, live");
+    assert!(recorded.iter().all(|(_, p)| p["onePlane"] == true), "{recorded:?}");
+    let (_, replayed, left, _) = play(&recorded, true);
+    assert_same_box(replayed, right, "right, played");
+    assert_same_box(left, before, "left, played");
+    let (_, _, left, _) = play(&steps, true);
+    assert_same_box(left, halved(halved(before)), "left, saved before");
+}
+
+/// A path of a compound path that is selected itself stands for its compound path, which is the
+/// object on the plane.
+#[test]
+fn a_scale_takes_the_compound_path_of_a_selected_member_on_the_plane() {
+    let (mut s, right, left, flat) = two_plane_session();
+    let hole = s.execute("shape.rectangle", &json!({"x": 110, "y": 70, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [flat.0, hole]})).unwrap();
+    let compound = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("perspective.attach", &json!({"ids": [compound], "plane": "right"})).unwrap();
+    s.execute("select.set", &json!({"ids": [right.0, left.0, hole]})).unwrap();
+    let r = s.execute("perspective.transform", &json!({"matrix": [1.1, 0, 0, 1.1, 0, 0]})).unwrap();
+    assert_eq!(r, json!({"ids": [right.0, compound]}));
+    // So does a drag of a handle.
+    s.select_tool("perspectiveSelection", ViewInfo::default()).unwrap();
+    let b = plane_box(&s, right, Plane::Right);
+    let h = grid(&s).homography(Plane::Right).unwrap();
+    let far = |b: Rect| h.apply(Point::new(b.x1, b.y1)).unwrap();
+    let (corner, target) = (far(b), far(scaled(b, 1.1)));
+    drag(&mut s, &[corner, target, target], Mods::default());
+    let (cmd, p) = s.journal.last().unwrap().clone();
+    assert_eq!((cmd.as_str(), &p["ids"], &p["onePlane"]), ("perspective.transform", &json!([right.0, compound]), &json!(true)));
+}
+
 /// Snap to Grid (on by default) leaves the arrow keys' step alone: art whose edges are on
 /// gridlines moves by the step (a tenth of it with Ctrl/Cmd) in one undo step each, instead of
 /// being pulled back onto the gridlines and not moving at all.

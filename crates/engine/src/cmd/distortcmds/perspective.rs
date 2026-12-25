@@ -3,7 +3,7 @@ use crate::history::Holds;
 use super::{
     Affine, Arc, Document, EngineError, Homography, NodeId, NodeKind, PerspectiveGrid, Plane, Point, Rect, Result, Session, SymbolBoxes, Value, bad,
     bounds_in_perspective, check_numbers, check_switches, collect_points_with, duplicate_in, finite_numbers, json, matrix_param, named_id, named_ids,
-    number_or, ok, outermost, persp, point_param, project_node_with, selected_roots, str_param, switch_or,
+    number_or, ok, outermost, outermost_once, persp, point_param, project_node_with, selected_roots, str_param, switch_or,
 };
 
 // ---------- perspective grid ----------
@@ -489,6 +489,26 @@ pub(super) fn persp_move(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(ids_json(&targets))
 }
 
+/// [`roots`] without the objects on other planes than the first named or selected one in perspective,
+/// and without the ones not in perspective ([`PerspectiveGrid::resized_together`]). All of them when
+/// none is in perspective.
+fn roots_on_one_plane(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+    let ids = roots(s, p)?;
+    let named = named_ids(p)?;
+    let st = s.doc()?;
+    let d = &st.doc;
+    // An id that is not in the document is refused as it is without the choice of a plane.
+    if ids.iter().any(|id| d.node(*id).is_none()) {
+        return Ok(ids);
+    }
+    // The order named or selected gives the plane of the perspective box. With only paths of compound
+    // paths selected there is no box, and the first compound path gives the plane.
+    let g = grid_of(d);
+    let listed = named.as_deref().unwrap_or(&st.selection.objects);
+    let Some(kept) = g.resized_together(d, listed).or_else(|| g.resized_together(d, &ids)) else { return Ok(ids) };
+    Ok(outermost_once(d, if named.is_some() { kept } else { d.paint_order(kept) }))
+}
+
 pub(super) fn persp_transform(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "perspective.transform";
     let m = matrix_param(p, "matrix").ok_or_else(|| bad(C, "missing matrix [a,b,c,d,e,f]"))?;
@@ -496,7 +516,15 @@ pub(super) fn persp_transform(s: &mut Session, p: &Value) -> Result<Value> {
     if !m.as_coeffs().iter().all(|v| v.is_finite()) || m.determinant().abs() < 1e-12 || !dz.is_finite() {
         return Err(bad(C, "matrix must be finite and invertible, depth finite"));
     }
-    let ids = roots(s, p)?;
+    // A scale of the selection leaves out the objects on other planes. The choice is recorded in the
+    // journal, and a saved step without it (recorded before scales did so) takes every object.
+    let [a, b, c, d, ..] = m.as_coeffs();
+    let scales_selection = named_ids(p)?.is_none() && [a, b, c, d] != [1.0, 0.0, 0.0, 1.0];
+    let one_plane = switch_or(p, "onePlane", scales_selection && !s.replaying(), C)?;
+    let ids = if one_plane { roots_on_one_plane(s, p)? } else { roots(s, p)? };
+    if one_plane {
+        s.note_journal("onePlane", json!(true));
+    }
     let fallback = plane_param(&grid_of(&s.doc()?.doc), p, C).ok();
     let copy = switch_or(p, "copy", false, C)?;
     let step = |g: &PerspectiveGrid, pl: Plane, depth: f64| -> Result<(Homography, f64)> {
@@ -515,16 +543,19 @@ pub(super) fn persp_transform(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         persp_edit(s, if copy { "Copy in Perspective" } else { "Transform in Perspective" }, &ids, fallback, copy, &step)?.0
     };
-    record_again(s, json!({"matrix": matrix_json(m), "depth": dz, "copy": copy}), !still)?;
+    record_again(s, json!({"matrix": matrix_json(m), "depth": dz, "copy": copy, "onePlane": one_plane}), !still)?;
     Ok(ids_json(&targets))
 }
 
 /// Object › Transform › Transform Again after a perspective move or scale: the same plane-space
-/// transform on the selection.
-pub(crate) fn transform_again(s: &mut Session, again: &Value) -> Result<Value> {
+/// transform on the selection. `given` (its params) can set `onePlane`; otherwise the repeat takes the
+/// choice of the transform it repeats, which a saved scale without one made for every object.
+pub(crate) fn transform_again(s: &mut Session, again: &Value, given: &Value) -> Result<Value> {
+    let one_plane = switch_or(given, "onePlane", again["onePlane"] == true, "object.transformAgain")?;
     let mut p = again.clone();
     if let Some(o) = p.as_object_mut() {
         o.remove("ids");
+        o.insert("onePlane".into(), json!(one_plane));
     }
     persp_transform(s, &p)
 }
