@@ -2,7 +2,7 @@
 //! paragraphs.
 
 use super::docx_notes::notes_part;
-use super::docx_pictures::{ART, BLUE, RED, assert_size, drawn, images, inline, main_part, place, run, session, shown, symbol, words};
+use super::docx_pictures::{ART, BLUE, RED, alternate, assert_size, drawn, images, inline, main_part, place, run, session, shown, symbol, words};
 use super::links::png;
 use crate::*;
 
@@ -100,6 +100,14 @@ fn a_picture_bullet_can_have_several_forms() {
     // The one in the fallback has another number.
     assert_eq!(forms(&bullet(1, "rId1"), &bullet(0, "rId1")), placed(9.0));
     assert_eq!(forms(&bullet(0, "rIdOut"), &drawing("rIdBad")), ("One".to_string(), vec![], vec![as_characters(LINKED)]));
+    // The text in a form isn't placed, so the picture is that of the next one, also when the bullet
+    // itself holds the two forms.
+    let label = format!("<w:pict><v:shape><v:textbox><w:txbxContent><w:p>{}</w:p></w:txbxContent></v:textbox></v:shape></w:pict>", words("Label"));
+    let of = |inside: &str| format!(r#"<w:numPicBullet w:numPicBulletId="0">{inside}</w:numPicBullet>"#);
+    assert_eq!(forms(&of(&label), &drawing("rId1")), placed(6.0));
+    assert_eq!(forms(&of(&alternate(&label, &inline("rId1", (6, 6)))), ""), placed(6.0));
+    assert_eq!(forms(&of(&[label.clone(), inline("rIdBad", (9, 9))].concat()), &drawing("rId1")), placed(6.0));
+    assert_eq!(forms(&of(&label), &drawing("rIdOut")), ("One".to_string(), vec![], vec![as_characters(LINKED)]));
 }
 
 /// A picture bullet taller than its marker's type is scaled down to the type's size, in proportion. A

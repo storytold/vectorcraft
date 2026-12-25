@@ -406,6 +406,32 @@ mod tests {
         assert_eq!(within(main.len()), (vec![], false, true));
     }
 
+    /// The settings come before the headers when a section has one for even pages. When only the page
+    /// background asks for them, the headers come first: their text is placed, and the settings only
+    /// tell whether the background has a warning.
+    #[test]
+    fn the_settings_for_a_background_come_after_the_headers() {
+        let text = "<w:p><w:r><w:t>Text</w:t></w:r></w:p>";
+        let settings = part_of("settings", "<w:displayBackgroundShape/><w:evenAndOddHeaders/>");
+        let rels = rels([("a".to_string(), "h.xml".to_string())]);
+        // The paragraphs and the warnings of a document whose header takes all that the main part leaves.
+        let places = |page: &str| {
+            let main = main_part(&[header("a", page)]).replace("<w:body>", &format!(r#"<w:background w:color="C0504D"/><w:body>{text}"#));
+            let mut part = part_of("hdr", text);
+            part.push_str(&" ".repeat(MAX_PART - main.len() - part.len()));
+            let files = [(MAIN, &main), ("word/_rels/document.xml.rels", &rels), ("word/settings.xml", &settings), ("word/h.xml", &part)];
+            let (story, warnings) = import(&zip::store(&files).unwrap(), "test").unwrap();
+            (story.paras.len(), warnings)
+        };
+        let past = |name: &str| format!("with the parts before it, `word/{name}.xml` unpacks to more than 16 MB");
+        let background = "the Word document's page background was left out";
+        let placed = "the Word document's headers and footers were placed after its text, each one once";
+        let unknown = format!("{background}, and whether its pages show one isn't known: {}", past("settings"));
+        assert_eq!(places("default"), (2, vec![placed.to_string(), unknown]));
+        let left_out = format!("the Word document's headers and footers were left out: {}", past("h"));
+        assert_eq!(places("even"), (1, vec![left_out, format!("{background}: placed type has no pages")]));
+    }
+
     /// The paragraphs of the headers count together with the main text's towards the most a document
     /// has.
     #[test]

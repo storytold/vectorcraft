@@ -18345,7 +18345,8 @@ bullet (`w:lvlPicBulletId`) is an inline graphic, as the pictures below are, for
 the size the document's list part gives it, or scaled down to the marker's type size when it is taller than that. Its
 paragraph has no `list`, and a right-aligned one starts where the first line does. Picture bullets count apart from the
 other pictures, up to 1,000 characters replaced. A bullet whose drawing holds several pictures is the first of them that
-can be placed: nothing is read of the drawing after it, and the ones before it have no warning. When no picture of the
+can be placed: nothing is read of the drawing after it, and the ones before it have no warning. The text in a bullet's
+drawing isn't placed, and a form of the drawing (`mc:AlternateContent`) with only text is passed over. When no picture of the
 bullet can be placed, since each one is linked to a file outside the document, missing, damaged, hidden, in another
 format or past the limits, the marker is the one the level's text gives, and `warnings` says so once, with the reason for
 the first one. A paragraph
@@ -18358,7 +18359,9 @@ deep, and a document with more than 4 MiB of text (markers placed as text includ
 100,000 paragraphs or runs (those of its text boxes, notes, headers and footers and blank ones that are left out
 included) or 10,000 text boxes are refused, except that a document whose numbering part is too large, nested too deep or
 damaged is placed without its lists, with a warning, and one whose notes, headers or footers can't be read is placed
-without them, as below. A document that names a numbering,
+without them, as below. One whose settings part can't be read is placed too, with a warning when a section has a header
+or footer for even pages, which then have none of their own, and one when the document has a page background other than
+plain white, which its pages may show. A document that names a numbering,
 styles or theme part its package doesn't have is placed without its lists, its styles or its theme's fonts, with a warning for
 each. List definitions past 16 MiB of them are ignored, and a marker is cut to 256 bytes. `file.place` answers
 `format: "docx"`.
@@ -18421,7 +18424,9 @@ parts before it (the main text's, the notes', the document's settings and the ot
 The page background of a Word document (`w:background`), a color, a picture or another fill, is left out, since placed
 type has no pages. A plain white background, or one without a color or another fill, has no warning, and the document's
 settings aren't read for it. For any other one, `warnings` says that it was left out when the settings show it on the
-pages (`w:displayBackgroundShape`), and also when the settings can't be read.
+pages (`w:displayBackgroundShape`), and also when the settings can't be read, such as when they don't fit in what the
+other parts leave of the 16 MiB. Unless a section has a header or footer for even pages, the settings come after the
+headers and footers in that.
 
 Each picture in a Word document, inline or anchored, is an inline graphic (see
 [Inline graphics in type](#inline-graphics-in-type)) where the picture or its anchor is in the text, and shows a symbol
