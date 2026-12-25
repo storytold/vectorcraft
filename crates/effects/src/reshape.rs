@@ -2855,7 +2855,7 @@ pub(crate) fn draw_instance_on_plane(doc: Option<&Document>, n: &mut Node, h: cr
         }
         let growth = |art: &Option<Node>| art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(before));
         let evaluate = || {
-            let room = live::reserve_placement_work(|| TypeCount::new(doc, combines_instances(n), true).of(n));
+            let room = live::reserve_placement_work(|| TypeCount::new(doc, combines_instances(n), true).count(n).total());
             if room { crate::group::evaluate_container(doc, n) } else { None }
         };
         let Some(art) = live::charging_unreserved(evaluate, growth) else { return false };
@@ -2887,9 +2887,10 @@ fn draw_on_plane(doc: Option<&Document>, n: &mut Node, h: craft_geom::Homography
             *n = Node::group(n.id, vec![Arc::new(n.clone())]);
         }
         let has_live = is_live || live::subtree_has_live(n);
-        // Evaluation outlines the type in envelopes, and leaves type that it copies as type.
-        let typed = TypeCount::new(doc, has_live, false).of(n);
-        if !live::reserve_placement_work(|| typed) {
+        // Evaluation outlines the type in envelopes, that in the masks there included, and leaves type
+        // that it copies as type. The type in masks that it leaves is counted when they are outlined.
+        let typed = if has_live { TypeCount::new(doc, true, false).count(n) } else { Typed { art: characters(n), masks: 0 } };
+        if !live::reserve_placement_work(|| typed.total()) {
             return None;
         }
         if has_live {
@@ -2898,7 +2899,7 @@ fn draw_on_plane(doc: Option<&Document>, n: &mut Node, h: craft_geom::Homography
                 return None;
             }
         }
-        if !fits() || !live::reserve_placement_work(|| characters(n).saturating_sub(typed)) {
+        if !fits() || !live::reserve_placement_work(|| characters(n).saturating_sub(typed.art)) {
             return None;
         }
         outline_nested_text(doc, n, false);
@@ -2946,77 +2947,253 @@ fn combines_instances(n: &Node) -> bool {
     any
 }
 
+/// What evaluating the art around an object does to it that outlines the type in opacity masks.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+struct MovingMasks {
+    /// The scope around the object: the masks that move with it are outlined.
+    scope: MaskScope,
+    /// An envelope bends the art, and evaluates the art of the masks with it. The type in other masks is
+    /// outlined as [`outlined_mask_art`] outlines it.
+    bends: bool,
+    /// An envelope bends the art or a plane takes it, with the masks of every kind of object.
+    maps: bool,
+    /// Geometry effects apply. They leave the masks of some objects ([`Self::takes_mask_of`]) and
+    /// outline the art of the instances with effects of their own.
+    effects: bool,
+}
+
+impl MovingMasks {
+    /// Is the type in a mask of `n` that moves outlined? Geometry effects leave the mask of an image or
+    /// symbol instance that they neither turn into a group nor draw the mask of first
+    /// ([`crate::group::has_undrawn_mask`]). `symbols` tells that instances become groups.
+    fn takes_mask_of(self, n: &Node, symbols: bool) -> bool {
+        let stays = match n.kind {
+            NodeKind::Image(_) => true,
+            NodeKind::SymbolInstance { .. } => !symbols,
+            _ => false,
+        };
+        self.maps || !stays || has_own_effects_art(n) || crate::group::has_undrawn_mask(n)
+    }
+}
+
+/// How the masks of the members of `n` move, where `around` is how those around them do: an envelope
+/// bends them, a live object with geometry effects reshapes them ([`art_with_own_effects`]), and an
+/// instance in perspective puts them on its plane ([`crate::group::instance_on_plane`]). `None` when
+/// evaluation leaves them, for [`linking_design_masks`] to outline. Hidden objects count as shown ones.
+fn member_masks(n: &Node, around: Option<MovingMasks>) -> Option<MovingMasks> {
+    let bends = matches!(n.kind, NodeKind::Envelope { .. });
+    let maps = bends || on_own_plane(n);
+    let effects = match &n.kind {
+        NodeKind::Repeat(r) if r.distorted() => n.appearance.effects.iter().any(|e| e.visible),
+        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => !builds_solid(n) && !geometry_effects(n).is_empty(),
+        _ => false,
+    };
+    if !maps && !effects {
+        return around;
+    }
+    let around = around.unwrap_or_default();
+    Some(MovingMasks { bends: around.bends || bends, maps: around.maps || maps, effects: around.effects || effects, ..around })
+}
+
+/// Is `n` a symbol instance in perspective? Evaluation draws its art on its plane, the type outlined.
+fn on_own_plane(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.projection().is_some()
+}
+
+/// Characters that [`TypeCount`] counts.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct Typed {
+    /// Those outside opacity masks.
+    art: usize,
+    /// Those in opacity masks.
+    masks: usize,
+}
+
+impl Typed {
+    /// More than any limit has room for.
+    const MAX: Self = Self { art: usize::MAX, masks: 0 };
+
+    fn total(self) -> usize {
+        self.art.saturating_add(self.masks)
+    }
+
+    fn plus(self, other: Self) -> Self {
+        Self { art: self.art.saturating_add(other.art), masks: self.masks.saturating_add(other.masks) }
+    }
+
+    fn times(self, copies: usize) -> Self {
+        Self { art: self.art.saturating_mul(copies), masks: self.masks.saturating_mul(copies) }
+    }
+
+    /// The more of each.
+    fn most(self, other: Self) -> Self {
+        Self { art: self.art.max(other.art), masks: self.masks.max(other.masks) }
+    }
+}
+
 /// Counts the characters that outlining art outlines, before the live objects in it are made: the type
 /// in a Repeat once for each instance, the longest of its sources when an instance draws one of them,
-/// and the type in a blend once more for each step, whose two keys give it the longer of theirs.
+/// and the type in a blend once more for each step, whose two keys give it the longer of theirs. The
+/// type in opacity masks counts where evaluation outlines it ([`MovingMasks`]).
 struct TypeCount<'a> {
     doc: Option<&'a Document>,
-    /// Is the type in the art of symbol instances outlined too?
+    /// Is the type in the art of every symbol instance outlined too? That of an instance in perspective
+    /// always is.
     symbols: bool,
-    /// Is the type in linked opacity masks outlined too?
-    masks: bool,
+    /// How the masks of the art being counted move, when the type in them is outlined.
+    masks: Option<MovingMasks>,
     /// The symbols whose art is being counted, outermost first. One inside itself adds nothing, nor does
     /// one inside [`vectorcraft_doc::depth::MAX_DEPTH`] others, as [`art_of`] draws neither.
     shown: Vec<&'a str>,
-    /// The characters in each symbol counted so far, by how many others it was in.
-    seen: HashMap<(&'a str, usize), usize>,
+    /// The characters in each symbol counted so far, by how many others it was in, `symbols` and `masks`.
+    /// `None` when something in it added nothing for the symbols around it: under others it can hold
+    /// more.
+    seen: HashMap<(&'a str, usize, bool, Option<MovingMasks>), Option<Typed>>,
+    /// The instances of each Repeat counted so far, and the steps between the keys of each blend.
+    copies: HashMap<*const Node, Vec<usize>>,
+    /// How many instances added nothing for the symbols around the one they are in.
+    cut: usize,
+    /// How many objects and bytes of type the symbols held that were counted again, up to
+    /// [`SYMBOL_ART_MAX_NODES`].
+    recounted: u64,
 }
 
 impl<'a> TypeCount<'a> {
-    fn new(doc: Option<&'a Document>, symbols: bool, masks: bool) -> Self {
-        Self { doc, symbols, masks, shown: Vec::new(), seen: HashMap::new() }
+    /// With `effects`, geometry effects apply to the art counted.
+    fn new(doc: Option<&'a Document>, symbols: bool, effects: bool) -> Self {
+        let masks = effects.then(|| MovingMasks { effects, ..Default::default() });
+        Self { doc, symbols, masks, shown: Vec::new(), seen: HashMap::new(), copies: HashMap::new(), cut: 0, recounted: 0 }
     }
 
-    fn of(&mut self, n: &'a Node) -> usize {
-        let mask = n.extras().mask.as_deref().filter(|m| self.masks && m.linked);
-        let mask = mask.map_or(0, |m| self.of(&m.art));
-        let own = match &n.kind {
-            NodeKind::Text(t) => characters_in(t),
+    /// The characters in `n`, [`Typed::MAX`] when symbols that hold each other are counted again too
+    /// often.
+    fn count(mut self, n: &'a Node) -> Typed {
+        let count = self.of(n);
+        if self.recounted > SYMBOL_ART_MAX_NODES { Typed::MAX } else { count }
+    }
+
+    fn of(&mut self, n: &'a Node) -> Typed {
+        let (mask, own) = self.parts(n);
+        mask.plus(own)
+    }
+
+    /// The characters in the opacity mask of `n`, and those in `n` without it.
+    fn parts(&mut self, n: &'a Node) -> (Typed, Typed) {
+        let (around, symbols) = (self.masks, self.symbols);
+        let inside = around.map(|around| MovingMasks { scope: around.scope.at(n), ..around });
+        let mut mask = Typed::default();
+        if let Some(inside) = inside
+            && let Some(m) = n.extras().mask.as_deref().filter(|m| inside.scope.moves(m))
+            && inside.takes_mask_of(n, symbols)
+        {
+            self.masks = Some(MovingMasks { scope: inside.scope.mask_art(), ..inside });
+            self.symbols = (inside.bends && symbols) || combines_instances(&m.art);
+            mask.masks = self.of(&m.art).total();
+            self.symbols = symbols;
+        }
+        self.masks = member_masks(n, inside);
+        let own_effects = inside.is_some_and(|inside| inside.effects) && has_own_effects_art(n);
+        // The instances in such art can take the effects of `n`, and those in a compound shape are combined.
+        self.symbols |= own_effects || on_own_plane(n);
+        let own = self.members(n);
+        (self.masks, self.symbols) = (around, symbols);
+        (mask, own)
+    }
+
+    /// The numbers that `count` gives for the Repeat or blend `n`, from the first time it is counted.
+    fn copies_of(&mut self, n: &'a Node, count: impl FnOnce() -> Vec<usize>) -> Vec<usize> {
+        self.copies.entry(std::ptr::from_ref(n)).or_insert_with(count).clone()
+    }
+
+    /// The characters in `n` without its opacity mask.
+    fn members(&mut self, n: &'a Node) -> Typed {
+        match &n.kind {
+            NodeKind::Text(t) => Typed { art: characters_in(t), masks: 0 },
             NodeKind::SymbolInstance { symbol, .. } if self.symbols => self.of_symbol(symbol),
             NodeKind::Repeat(r) => {
                 let each = if places_one_source(r) {
-                    r.repeated().iter().map(|source| self.of(source)).max().unwrap_or(0)
+                    r.repeated().iter().fold(Typed::default(), |most, source| most.most(self.of(source)))
                 } else {
                     self.of_all(r.repeated())
                 };
-                if each == 0 { 0 } else { each.saturating_mul(r.instances(self.doc)) }
+                if each == Typed::default() {
+                    return each;
+                }
+                let doc = self.doc;
+                let instances = self.copies_of(n, || vec![r.instances(doc)]);
+                instances.first().map_or(each, |instances| each.times(*instances))
             }
-            NodeKind::Blend { children, spec } => self.of_blend(children, spec),
-            _ => n.children().map_or(0, |children| self.of_all(children)),
-        };
-        mask.saturating_add(own)
+            NodeKind::Blend { children, spec } => self.of_blend(n, children, spec),
+            _ => n.children().map_or_else(Typed::default, |children| self.of_children(n, children)),
+        }
     }
 
-    fn of_all(&mut self, nodes: &'a [Arc<Node>]) -> usize {
-        nodes.iter().fold(0, |count: usize, n| count.saturating_add(self.of(n)))
+    /// The characters in the `children` of `n`. An envelope bends the background, fill and stroke that a
+    /// clipping path paints as copies of it, each with its opacity mask.
+    fn of_children(&mut self, n: &'a Node, children: &'a [Arc<Node>]) -> Typed {
+        if let Some((clip, clipped)) = children.split_first()
+            && n.clips()
+            && self.masks.is_some_and(|masks| masks.bends)
+            && crate::clip::clip_paints(clip)
+        {
+            return self.of(clip).times(4).plus(self.of_all(clipped));
+        }
+        self.of_all(children)
     }
 
-    fn of_symbol(&mut self, symbol: &'a str) -> usize {
+    fn of_all(&mut self, nodes: &'a [Arc<Node>]) -> Typed {
+        nodes.iter().fold(Typed::default(), |count, n| count.plus(self.of(n)))
+    }
+
+    fn of_symbol(&mut self, symbol: &'a str) -> Typed {
         let depth = self.shown.len();
-        if depth >= vectorcraft_doc::depth::MAX_DEPTH || self.shown.contains(&symbol) {
-            return 0;
+        // Whatever is around, these add nothing here.
+        if depth >= vectorcraft_doc::depth::MAX_DEPTH || self.shown.last() == Some(&symbol) {
+            return Typed::default();
         }
-        if let Some(count) = self.seen.get(&(symbol, depth)) {
-            return *count;
+        if self.shown.contains(&symbol) {
+            self.cut += 1;
+            return Typed::default();
         }
-        let Some(sym) = self.doc.and_then(|d| d.symbols.iter().find(|s| s.name == symbol)) else { return 0 };
+        if self.recounted > SYMBOL_ART_MAX_NODES {
+            return Typed::MAX;
+        }
+        let key = (symbol, depth, self.symbols, self.masks);
+        let seen = self.seen.get(&key).copied();
+        if let Some(Some(count)) = seen {
+            return count;
+        }
+        let Some(sym) = self.doc.and_then(|d| d.symbols.iter().find(|s| s.name == symbol)) else { return Typed::default() };
+        if seen.is_some() {
+            vectorcraft_doc::swatches::walk_with_masks(&sym.art, &mut |n| {
+                let bytes: u64 = if let NodeKind::Text(t) = &n.kind { t.runs.iter().map(|r| 1 + r.text.len() as u64).sum() } else { 0 };
+                self.recounted = self.recounted.saturating_add(1 + bytes);
+            });
+        }
+        if self.recounted > SYMBOL_ART_MAX_NODES {
+            return Typed::MAX;
+        }
+        let cut = self.cut;
         self.shown.push(symbol);
         let count = self.of(&sym.art);
         self.shown.pop();
-        self.seen.insert((symbol, depth), count);
+        self.seen.insert(key, (self.cut == cut).then_some(count));
         count
     }
 
-    fn of_blend(&mut self, keys: &'a [Arc<Node>], spec: &BlendSpec) -> usize {
-        let counts: Vec<usize> = keys.iter().map(|key| self.of(key)).collect();
-        let all = counts.iter().fold(0, |all: usize, count| all.saturating_add(*count));
-        if all == 0 {
-            return 0;
+    /// The characters in the blend `n` of `keys`. The steps have no opacity mask of their own, whatever
+    /// the keys have. Those of the members of the keys count in each step: a step between unlike members
+    /// keeps them.
+    fn of_blend(&mut self, n: &'a Node, keys: &'a [Arc<Node>], spec: &BlendSpec) -> Typed {
+        let counts: Vec<(Typed, Typed)> = keys.iter().map(|key| self.parts(key)).collect();
+        let all = counts.iter().fold(Typed::default(), |all, (mask, own)| all.plus(*mask).plus(*own));
+        if all == Typed::default() {
+            return all;
         }
-        let steps = vectorcraft_doc::blend::blend_steps(keys, spec);
+        let steps = self.copies_of(n, || vectorcraft_doc::blend::blend_steps(keys, spec));
         steps.iter().zip(counts.windows(2)).fold(all, |all, (steps, pair)| {
-            let each = pair.iter().copied().max().unwrap_or(0);
-            all.saturating_add(steps.saturating_mul(each))
+            let each = pair.iter().fold(Typed::default(), |most, (_, own)| most.most(*own));
+            all.plus(each.times(*steps))
         })
     }
 }
@@ -4757,13 +4934,13 @@ pub(crate) fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Opt
 /// type in the art before it is outlined and before the live objects in it are evaluated
 /// ([`TypeCount`]), and the art stays as it is when it says no.
 fn outlined_unreserved(doc: Option<&Document>, art: &Node, room: Option<&dyn Fn(usize) -> bool>) -> Node {
-    let typed = room.map_or(0, |_| TypeCount::new(doc, combines_instances(art), false).of(art));
+    let typed = room.map_or_else(Typed::default, |_| TypeCount::new(doc, combines_instances(art), false).count(art));
     let fits = |typed: usize| room.is_none_or(|room| room(typed));
-    if !fits(typed) {
+    if !fits(typed.total()) {
         return art.clone();
     }
     let outlined = |mut out: Node| {
-        if fits(room.map_or(0, |_| characters(&out).saturating_sub(typed))) {
+        if fits(room.map_or(0, |_| characters(&out).saturating_sub(typed.art))) {
             outline_nested_text(doc, &mut out, false);
         }
         out
@@ -10814,5 +10991,108 @@ mod row_effect_transfer_tests {
             assert_eq!(visited.get(), 0, "repeated placement reuses its dependency result");
         }
         assert_eq!(transfer.places_symbol("Missing", "First", &|_| true), Some(false));
+    }
+}
+
+#[cfg(test)]
+mod type_count_tests {
+    use super::*;
+
+    fn instance(symbol: &str) -> Arc<Node> {
+        Arc::new(Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY }))
+    }
+
+    /// A symbol of type of `count` characters and an instance of each of `holds`.
+    fn symbol(name: &str, count: usize, holds: &[String]) -> vectorcraft_doc::Symbol {
+        let text = TextObject::point(Point::ZERO, &"x".repeat(count), Default::default());
+        let mut members = vec![Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(text))))];
+        members.extend(holds.iter().map(|symbol| instance(symbol)));
+        vectorcraft_doc::Symbol { name: name.into(), art: Arc::new(Node::group(NodeId(3), members)), dynamic: false }
+    }
+
+    /// `B` holds `A`, whose own `B` draws nothing in it. In `A`, `B` draws only its own type, and in
+    /// `C`, as deep, that of `A` too.
+    #[test]
+    fn a_symbol_counts_what_it_draws_under_the_symbols_around_it() {
+        let mut doc = Document::new(100.0, 100.0);
+        for (name, count, holds) in [("A", 100, "B"), ("B", 10, "A"), ("C", 1, "B")] {
+            doc.symbols.push(symbol(name, count, &[holds.to_string()]));
+        }
+        let count = |symbols: &[&str]| {
+            let n = Node::group(NodeId(4), symbols.iter().map(|symbol| instance(symbol)).collect());
+            TypeCount::new(Some(&doc), true, false).count(&n).total()
+        };
+        assert_eq!((count(&["A"]), count(&["C"])), (110, 111));
+        assert_eq!(count(&["A", "C"]), 221, "the count of B in A is not that of B in C");
+        assert_eq!(count(&["C", "A"]), 221);
+        // One that holds only itself counts the same wherever it is, so it is never counted again.
+        doc.symbols.push(symbol("D", 2000, &["D".to_string()]));
+        let n = Node::group(NodeId(4), (0..200).map(|_| instance("D")).collect());
+        assert_eq!(TypeCount::new(Some(&doc), true, false).count(&n).total(), 400_000);
+    }
+
+    /// Symbols that all hold each other draw their art in every order, too often to count each.
+    #[test]
+    fn symbols_that_hold_each_other_too_often_are_past_every_limit() {
+        let mut doc = Document::new(100.0, 100.0);
+        let names: Vec<String> = (0..16).map(|i| format!("S{i}")).collect();
+        for name in &names {
+            let others: Vec<String> = names.iter().filter(|other| *other != name).cloned().collect();
+            doc.symbols.push(symbol(name, 1, &others));
+        }
+        assert_eq!(TypeCount::new(Some(&doc), true, false).count(&instance("S0")), Typed::MAX);
+    }
+
+    /// Type in masks counts apart. Effects leave the mask of an image, which a plane takes later, but take
+    /// that of type, in which an instance stays. An envelope takes both, but leaves an instance with
+    /// effects of its own. An instance in perspective counts wherever it is.
+    #[test]
+    fn type_in_a_mask_counts_where_evaluation_outlines_it() {
+        use vectorcraft_doc::OpacityMask;
+        use vectorcraft_doc::live::EnvelopeKind;
+
+        let mut doc = Document::new(100.0, 100.0);
+        doc.symbols.push(symbol("Words", 7, &[]));
+        doc.symbols.push(symbol("Around", 1, &["Words".to_string()]));
+        let text = |count: usize| {
+            let text = TextObject::point(Point::ZERO, &"x".repeat(count), Default::default());
+            Node::new(NodeId(2), NodeKind::Text(Box::new(text)))
+        };
+        let image =
+            ImageObject { key: "k".into(), width: 1, height: 1, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let mut image = Node::new(NodeId(5), NodeKind::Image(Box::new(image)));
+        image.extras_mut().mask = Some(Box::new(OpacityMask::new(text(100), true)));
+        let mut moved = Arc::unwrap_or_clone(instance("Around"));
+        moved.appearance.effects.push(crate::new_effect("path.offsetPath", &serde_json::json!({"offset": 1})).unwrap());
+        let mut masked = text(3);
+        let art = Node::group(NodeId(8), vec![Arc::new(text(20)), instance("Words")]);
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        let members = vec![Arc::new(masked), Arc::new(image), Arc::new(moved)];
+        let envelope = |content: Vec<Arc<Node>>| {
+            let kind = NodeKind::Envelope {
+                content,
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(Affine::IDENTITY),
+                options: Default::default(),
+                fidelity: 50.0,
+                editing: false,
+            };
+            Node::new(NodeId(7), kind)
+        };
+        let count = |n: &Node, effects: bool| TypeCount::new(Some(&doc), false, effects).count(n);
+        let group = Node::group(NodeId(6), members.clone());
+        assert_eq!(count(&group, false), Typed { art: 3, masks: 0 });
+        assert_eq!(count(&group, true), Typed { art: 11, masks: 20 });
+        assert_eq!(count(&envelope(members), false), Typed { art: 3, masks: 120 });
+        // A clipping path that paints is bent as its region and up to three parts, each with the mask.
+        let mut clip = Node::path(NodeId(9), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        clip.extras_mut().mask = Some(Box::new(OpacityMask::new(text(5), true)));
+        let clipped = Node::new(NodeId(10), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(text(3))], clip: true });
+        assert_eq!(count(&envelope(vec![Arc::new(clipped)]), false), Typed { art: 3, masks: 20 });
+        let mut tilted = Arc::unwrap_or_clone(instance("Words"));
+        assert_eq!(count(&tilted, false), Typed::default());
+        let plane = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+        tilted.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection: Some(plane.to_array()), ..Default::default() }));
+        assert_eq!(count(&tilted, false), Typed { art: 7, masks: 0 });
     }
 }

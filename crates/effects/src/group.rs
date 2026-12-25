@@ -2463,9 +2463,9 @@ pub(crate) fn has_placed_mask(n: &Node) -> bool {
 /// that [`members_as_drawn`] replaces ([`is_undrawn`]), itself or in a linked mask inside it? Hidden
 /// members of the art and unlinked masks inside it do not count; the art's own root draws, shown or
 /// hidden. `false` when `n` itself keeps its own geometry effects past the effects around it (3D art),
-/// so that its mask keeps its effects as `n` does. The callers ask only about the images and symbol
-/// instances with effects of their own that take them first ([`DrawnPlaced::stays`]).
-fn has_undrawn_mask(n: &Node) -> bool {
+/// so that its mask keeps its effects as `n` does. The callers that draw the mask ask only about the
+/// images and symbol instances with effects of their own that take them first ([`DrawnPlaced::stays`]).
+pub(crate) fn has_undrawn_mask(n: &Node) -> bool {
     let Some(mask) = n.extras().mask.as_deref().filter(|m| m.linked) else { return false };
     let keeps = crate::has_solid(n)
         || crate::has_revolve(n)

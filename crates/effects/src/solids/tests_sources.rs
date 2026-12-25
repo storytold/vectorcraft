@@ -900,15 +900,24 @@ fn type_in_a_mask_on_a_plane_is_counted_before_it_is_outlined() {
 
 /// The type that the geometry effects of an instance on a plane outline, and the type that an envelope,
 /// a Repeat or a blend in its symbol outlines or copies, is counted before it is outlined: without room
-/// for it, it takes nothing from the limit.
+/// for it, it takes nothing from the limit. So is the type in the linked opacity masks that an envelope,
+/// an effect or the plane of a nested instance takes along, each once.
 #[test]
 fn type_in_effects_and_live_art_on_a_plane_is_counted_before_it_is_outlined() {
-    let text = |id: u64, y: f64| {
-        let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(0.0, y), &"x".repeat(100), Default::default());
+    let words = |id: u64, y: f64, count: usize| {
+        let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(0.0, y), &"x".repeat(count), Default::default());
         Node::new(NodeId(id), NodeKind::Text(Box::new(t)))
     };
+    let text = |id: u64, y: f64| words(id, y, 100);
+    let masked = |id: u64, art: Node| {
+        let mut n = rect(id, 0.0, 0.0, 10.0, 10.0, 0.0);
+        n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        n
+    };
     let mut d = document();
-    d.symbols.push(Symbol { dynamic: false, name: "Words".into(), art: Arc::new(Node::group(NodeId(29), vec![Arc::new(text(60, 10.0))])) });
+    for (name, art) in [("Words", text(60, 10.0)), ("Masked", masked(65, text(66, 10.0)))] {
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(Node::group(NodeId(29), vec![Arc::new(art)])) });
+    }
     // What the limit of `left` gives, what it is charged and whether type is left.
     let drawn = |member: &Node, offset: bool, mut left: usize| {
         let mut n = Node::group(NodeId(50), vec![Arc::new(member.clone())]);
@@ -937,23 +946,31 @@ fn type_in_effects_and_live_art_on_a_plane_is_counted_before_it_is_outlined() {
         };
         Node::new(NodeId(70), kind)
     };
-    let mut grid = RepeatSpec::grid(vec![Arc::new(text(61, 10.0))], 1.0, 1.0);
-    let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a grid") };
-    (*rows, *cols) = (2, 5);
+    let grid = |source: Node| {
+        let mut grid = RepeatSpec::grid(vec![Arc::new(source)], 1.0, 1.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a grid") };
+        (*rows, *cols) = (2, 5);
+        repeat(grid)
+    };
+    let offset = |n: Node| with(n, "path.offsetPath", json!({"offset": 1}));
     let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() };
     let blended = NodeKind::Blend { children: vec![Arc::new(text(63, 10.0)), Arc::new(text(64, 60.0))], spec: Box::new(spec) };
-    let masked = {
-        let mut n = rect(65, 0.0, 0.0, 10.0, 10.0, 0.0);
-        n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(text(66, 10.0), true)));
-        n
-    };
+    let mask = || masked(65, text(66, 10.0));
+    // Beside live art, the nested instance is drawn on its own plane first.
+    let beside = Node::group(NodeId(69), vec![Arc::new(blend(80, 1)), Arc::new(instances_on_planes("Masked", 1))]);
     let cases = [
         ("an effect", text(62, 10.0), true, 100),
-        ("an effect on a mask", masked, true, 100),
-        ("an effect on a Repeat", repeat(grid.clone()), true, 1000),
+        ("an effect on a mask", mask(), true, 100),
+        ("an effect on a Repeat", grid(text(61, 10.0)), true, 1000),
+        ("an effect on an instance with an effect", offset(instance(67, "Words", Affine::IDENTITY)), true, 100),
         ("an envelope", envelope(text(62, 10.0)), false, 100),
         ("an envelope around an instance", envelope(instance(67, "Words", Affine::IDENTITY)), false, 100),
-        ("a Repeat", repeat(grid), false, 1000),
+        ("an envelope around a mask", envelope(mask()), false, 100),
+        ("an envelope around a mask in a symbol", envelope(instance(67, "Masked", Affine::IDENTITY)), false, 100),
+        ("a mask with an envelope around a mask", masked(81, envelope(mask())), false, 100),
+        ("a Repeat", grid(text(61, 10.0)), false, 1000),
+        ("a mask in a Repeat with an effect", offset(grid(mask())), false, 1000),
+        ("a mask in a nested instance in perspective", beside, false, 100),
         ("a blend", Node::new(NodeId(68), blended), false, 500),
     ];
     for (what, member, offset, characters) in cases {
@@ -961,6 +978,12 @@ fn type_in_effects_and_live_art_on_a_plane_is_counted_before_it_is_outlined() {
         assert!(fits && used >= characters && size > 1 && !typed, "{what}: {fits} {used} {size} {typed}");
         assert_eq!(drawn(&member, offset, characters - 1), (false, 0, 1, false), "{what}: refused before the type is outlined");
     }
+    // The type in the mask in the envelope counts before the evaluation, that in the mask beside it after.
+    let both = Node::group(NodeId(84), vec![Arc::new(envelope(mask())), Arc::new(masked(85, words(86, 10.0, 3000)))]);
+    let (fits, used, _, typed) = drawn(&both, false, 100_000);
+    assert!(fits && !typed, "{fits} {typed}");
+    assert!((3100..6000).contains(&used), "the type in each mask counts once: {used}");
+    assert!(!drawn(&both, false, 3099).0, "the type in both masks counts");
 }
 
 /// Art on a plane that is left out for its number of copies is told to the evaluation around it.
