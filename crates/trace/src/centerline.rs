@@ -876,20 +876,36 @@ fn crossing(d: kurbo::Vec2) -> (bool, f64) {
     (upright, if upright { d.x.abs() } else { d.y.abs() } / d.hypot())
 }
 
-/// The two points, four steps apart, that tell the direction of a run at its point `i`, when points
-/// two steps to either side of it are too near an end that is `free`: the skeleton of a flat end turns
-/// to a corner there, over about one and a half times the radius `disc` of the ink. `along` is how far
-/// along the run each point lies. `None` where the points on either side tell.
-fn clear_of_ends(along: &[f64], free: [bool; 2], i: usize, disc: f64) -> Option<(usize, usize)> {
-    let cap = 1.5 * disc + 1.0;
-    let first = if free[0] { along.partition_point(|&s| s < cap) } else { 0 };
-    let length = *along.last()?;
-    let last = if free[1] { along.partition_point(|&s| s <= length - cap) } else { along.len() }.checked_sub(1)?;
-    if last < first + 4 {
-        return None;
+/// How many points at an end of a run turn to a corner of the ink, as the skeleton does where a line is
+/// cut at a slant. `points` are (distance from that end, radius of the largest disc of ink), in px, from
+/// that end on: from a corner the discs grow by more than a pixel in six steps. Along a line of one
+/// width, straight or curved, the pixels' steps change them by up to one. A line that tapers to its end
+/// does not turn there: its discs stay small for longer than those of a corner.
+fn turned(points: impl Iterator<Item = (f64, f64)> + Clone) -> usize {
+    let mut ahead = points.clone().map(|(_, disc)| disc);
+    let mut steep = 0;
+    for (s, disc) in points {
+        ahead.next();
+        if ahead.clone().take(6).fold(0.0, f64::max) <= disc + 1.01 {
+            break;
+        }
+        if s > 2.5 * disc + 2.0 {
+            return 0;
+        }
+        steep += 1;
     }
-    let from = i.saturating_sub(2).clamp(first, last - 4);
-    ((free[0] && i < first + 2) || (free[1] && i + 2 > last)).then_some((from, from + 4))
+    // (The last pixel that they grow by takes about two steps.)
+    if steep > 0 { steep + 2 } else { 0 }
+}
+
+/// The two points, four steps apart, that tell the direction of a run of `n` points at its point `i`
+/// when a point two steps from it is one of the `turns` at either end ([`turned`]). `None` where the
+/// points on either side tell.
+fn clear_of_turns(n: usize, turns: [usize; 2], i: usize) -> Option<(usize, usize)> {
+    let latest = n.checked_sub(turns[1] + 5).filter(|&latest| latest >= turns[0])?;
+    let near = (turns[0] > 0 && i < turns[0] + 2) || (turns[1] > 0 && i > latest + 2);
+    let from = i.saturating_sub(2).clamp(turns[0], latest);
+    near.then_some((from, from + 4))
 }
 
 /// Moves the points of `runs` to the middle of the ink and reads its width there. `meet` is how
@@ -901,8 +917,12 @@ fn read_ink(runs: &mut [graph::Branch], meet: &[usize], ink: &Ink, shape: Option
         let n = r.pts.len();
         let old = r.pts.clone();
         let mut here = vec![None; shape.map_or(0, |_| n)];
-        let along = shape.map_or_else(Vec::new, |_| profile::distances(&old));
-        let free = r.ends.map(|end| !r.closed && !end.is_some_and(|e| meet.get(e).is_some_and(|&n| n > 1)));
+        let free = r.ends.map(|end| shape.is_some() && !r.closed && !end.is_some_and(|e| meet.get(e).is_some_and(|&n| n > 1)));
+        let along = if free.contains(&true) { profile::distances(&old) } else { vec![] };
+        let length = along.last().copied().unwrap_or(0.0);
+        let points = along.iter().copied().zip(r.d.iter().copied());
+        let turns =
+            [if free[0] { turned(points.clone()) } else { 0 }, if free[1] { turned(points.rev().map(|(s, disc)| (length - s, disc))) } else { 0 }];
         for i in 0..n {
             // A junction stays where its pixels put it.
             let end = if i == 0 {
@@ -932,7 +952,7 @@ fn read_ink(runs: &mut [graph::Branch], meet: &[usize], ink: &Ink, shape: Option
             widths.push(across.width * slant);
             soft += usize::from(across.soft);
             if let (Some(shape), Some(m), Some(&disc)) = (shape, here.get_mut(i), r.d.get(i)) {
-                let own = clear_of_ends(&along, free, i, disc).and_then(|(a, b)| Some(*old.get(b)? - *old.get(a)?)).filter(|d| d.hypot() >= 1e-9);
+                let own = clear_of_turns(n, turns, i).and_then(|(a, b)| Some(*old.get(b)? - *old.get(a)?)).filter(|d| d.hypot() >= 1e-9);
                 let (upright, slant) = own.map_or((upright, slant), crossing);
                 let read = shape.width(ink, *old.get(i)?, upright, slant, disc);
                 *m = read.map(|(width, _)| width);
