@@ -753,6 +753,8 @@ impl StackDialog for GraphDesignDialog {
         })
     }
 
+    super::batch::sets_all_or_none!(selection, name, column, held);
+
     /// Sets a field as its row does: a design the document and the libraries no longer hold is refused, and in
     /// Column `each` and `fractions` take no input unless `columnType` is `repeating`.
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
@@ -1241,6 +1243,18 @@ mod tests {
         set(&app, &ctx, "selected", json!(null)).unwrap();
         ok(&mut app, &ctx);
         assert_eq!(app.session.execute("graph.column", &json!({})).unwrap()["design"], json!(null));
+    }
+
+    /// A refused batch puts back the options of a repeating design, which take input for that column type only.
+    #[test]
+    fn a_refused_batch_keeps_the_options_of_another_column_type() {
+        let (mut app, _) = app_with_design();
+        select_graph(&mut app, "column");
+        super::open_column(&mut app).unwrap();
+        let before = fields(&app);
+        let batch = [("columnType", json!("repeating")), ("each", json!(0.5)), ("fractions", json!("nonsense"))];
+        crate::dialogs::batch::refused_in::<GraphDesignDialog>(&app, &batch);
+        assert_eq!(fields(&app), before);
     }
 
     #[test]

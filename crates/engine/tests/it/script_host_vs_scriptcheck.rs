@@ -521,23 +521,22 @@ const INSIDE: &[(&str, &str)] = &[
          flowLinksHorizontally flowLinksHorizontally= \
          insertionPoints kind lines matrix nextFrame nextFrame= opticalAlignment \
          opticalAlignment= orientation orientation= paragraphs previousFrame previousFrame= rowCount rowCount= rowGutter \
-         rowGutter= spacing spacing= startTValue startTValue= story textPath textPath= textRange textRanges textSelection \
-         textSelection= words",
+         rowGutter= spacing spacing= startTValue startTValue= story textPath textPath= textRange textRanges textSelection words",
     ),
     ("TextRange.", "prototype"),
     (
         "TextRange.prototype.",
         "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo characterAttributes characterOffset \
-         characterOffset= characterStyles characters constructor contents contents= deSelect deSelect= \
+         characterOffset= characterStyles characters constructor contents contents= deSelect \
          duplicate end end= fillColor fillColor= firstLineIndent firstLineIndent= getLocalCharOverridesJSON \
          getLocalCharOverridesJSON= \
          getLocalParaOverridesJSON getLocalParaOverridesJSON= getParagraphLength getTextRunLength horizontalScale \
          horizontalScale= insertionPoints justification justification= kerning kerning= leading leading= \
          leftIndent leftIndent= length length= lines move paragraphAttributes paragraphStyles \
-         paragraphs parent remove rightIndent rightIndent= rotation rotation= select select= size size= spaceAfter spaceAfter= \
+         paragraphs parent remove rightIndent rightIndent= rotation rotation= select size size= spaceAfter spaceAfter= \
          spaceBefore spaceBefore= start start= story strikeThrough strikeThrough= strokeColor strokeColor= \
          strokeWeight strokeWeight= textFont textFont= textRanges \
-         textSelection textSelection= tracking tracking= typename underline underline= verticalScale \
+         textSelection tracking tracking= typename underline underline= verticalScale \
          verticalScale= words",
     ),
     ("Characters.", "prototype"),
@@ -605,19 +604,19 @@ const INSIDE: &[(&str, &str)] = &[
     (
         "Story.prototype.",
         "characters constructor insertionPoints length lines paragraphs parent textFrames textRange \
-         textRanges textSelection textSelection= typename words",
+         textRanges textSelection typename words",
     ),
     ("StoryRange.", "prototype"),
     (
         "StoryRange.prototype.",
         "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo characterAttributes \
          characterAttributes= characterOffset characterOffset= characterStyles characterStyles= characters constructor \
-         contents contents= deSelect deSelect= duplicate end end= fillColor fillColor= getLocalCharOverridesJSON \
+         contents contents= deSelect duplicate end end= fillColor fillColor= getLocalCharOverridesJSON \
          getLocalCharOverridesJSON= getLocalParaOverridesJSON getLocalParaOverridesJSON= getParagraphLength getTextRunLength \
          getTextRunLength= horizontalScale horizontalScale= insertionPoints kerning kerning= leading leading= \
          length length= lines move paragraphAttributes paragraphAttributes= paragraphStyles paragraphStyles= \
-         paragraphs parent remove rotation rotation= select select= size size= start start= story strikeThrough \
-         strikeThrough= strokeColor strokeColor= strokeWeight strokeWeight= textFont textFont= textRanges textSelection textSelection= tracking tracking= typename \
+         paragraphs parent remove rotation rotation= select size size= start start= story strikeThrough \
+         strikeThrough= strokeColor strokeColor= strokeWeight strokeWeight= textFont textFont= textRanges textSelection tracking tracking= typename \
          underline underline= verticalScale verticalScale= words",
     ),
     ("StoryCharacters.", "prototype"),
