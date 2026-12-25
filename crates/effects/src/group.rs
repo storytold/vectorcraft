@@ -28,7 +28,7 @@ use craft_pathops::{self as po, PathfinderOp};
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::intertwine::{MarkRaised, without_raised_copies};
-use vectorcraft_doc::live::RepeaterCharges;
+use vectorcraft_doc::live::{RepeaterCharges, generation_refusals, without_second_charge};
 use vectorcraft_doc::open_fills;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, ShapeMode, StrokeLayer};
 
@@ -246,6 +246,7 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
     let is_instance_art = matches!(n.kind, NodeKind::Group { .. }) && n.extras().instance_art && !n.is_compound_shape();
     // A blend, an envelope, an object with a warp or a group with a Pathfinder effect takes part as
     // the art it draws.
+    let refusals = generation_refusals();
     if let Some(mut art) = shape_art_in(doc, n, hook, nodes) {
         if is_instance_art {
             // The reshaped paths receive the instance's transparency below.
@@ -253,12 +254,11 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
         }
         let first = out.len();
         in_symbol_of(n, || leaves(doc, &art, hook, nodes, out));
-        // Visible geometry that a Pathfinder or geometry effect removes still takes part.
+        // Visible geometry that a Pathfinder or geometry effect removes still takes part. A placement
+        // was charged for the art above, and is not charged again for the look at it.
         let drawn = out.get(first..).unwrap_or_default();
-        if !nodes.spent()
-            && drawn.iter().all(has_no_points)
-            && ((!drawn.is_empty() && has_visible_geometry(doc, n, hook, nodes, false)) || holds_operation(doc, n, hook, nodes))
-        {
+        let takes_part = || (!drawn.is_empty() && has_visible_geometry(doc, n, hook, nodes, false)) || holds_operation(doc, n, hook, nodes);
+        if !nodes.spent() && drawn.iter().all(has_no_points) && without_second_charge(refusals, takes_part) {
             out.truncate(first);
             out.push(empty_operand(n));
         }
@@ -1004,13 +1004,15 @@ fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<Outline
     // Each member that has a shape: its operation and how many of the leaves are its.
     let mut members: Vec<(po::BoolOp, usize)> = vec![];
     for c in n.children()? {
-        let before = all.len();
+        let (before, refusals) = (all.len(), generation_refusals());
         leaves(doc, c, hook, nodes, &mut all);
         // A member that only gives paths without points takes no part ([`takes_part`]). A compound shape whose
         // members leave no area has points, and takes part without area. `leaves` has counted the member's
-        // symbol art in `nodes`: the count here only bounds the look at it.
+        // symbol art in `nodes` and charged a placement for it: the count here only bounds the look at it.
+        // Once `nodes` is spent, no area is made and nothing more is looked at.
         let own = SymbolNodes::default();
-        if all.iter().skip(before).all(|l| has_no_points(l) && !is_empty_operand(l)) && !has_visible_geometry(doc, c, hook, &own, false) {
+        let supplies = || nodes.spent() || has_visible_geometry(doc, c, hook, &own, false);
+        if all.iter().skip(before).all(|l| has_no_points(l) && !is_empty_operand(l)) && !without_second_charge(refusals, supplies) {
             all.truncate(before);
         } else {
             members.push((shape_op(c.extras().shape_mode), all.len() - before));
@@ -2093,6 +2095,35 @@ pub fn evaluate_container_rows(doc: Option<&Document>, n: &Node, keep: fn(&Appea
     evaluate_container_carrying(doc, n, keep).map(|(art, _)| art)
 }
 
+/// `solids`, the art that a 3D effect of an object builds, after the geometry effects listed after
+/// the 3D effect ([`evaluate_container`]). When each copy that a Transform effect makes of the solids
+/// carries the raster effects listed before that Transform effect ([`crate::copies_carry_raster`]),
+/// also the effects left to draw once around all the copies. With `None`, the object's own raster
+/// effects draw around the art and no copy carries them.
+pub fn finish_solids(doc: Option<&Document>, solids: Node) -> (Node, Option<Vec<Effect>>) {
+    let carried = crate::copies_carry_raster(&solids);
+    let art = evaluate_container(doc, &solids).unwrap_or(solids);
+    let around = carried.then(|| art.appearance.effects.clone());
+    (art, around)
+}
+
+/// Do the copies of the solids that `n`'s own 3D effect builds carry raster effects of `n`
+/// ([`finish_solids`])? They do when the 3D effect builds solids and the effects it leaves on them
+/// split at a Transform effect listed after it ([`crate::copies_carry_raster`]). This does not build
+/// the solids.
+pub fn solids_may_carry_raster(n: &Node) -> bool {
+    let effects = &n.appearance.effects;
+    // Checked first: this runs for every object measured or drawn.
+    if !effects.iter().any(|e| e.visible && crate::raster::follows(&e.id)) {
+        return false;
+    }
+    let at = |found: fn(&str) -> bool| effects.iter().position(|e| e.visible && found(&e.id));
+    // Revolve builds the solids of an object that also has another 3D effect.
+    let Some(index) = at(crate::is_revolve).or_else(|| at(crate::is_three_d)) else { return false };
+    crate::geometry_makes_copies(effects.get(index..).unwrap_or_default())
+        && crate::copies_carry_raster(&crate::solids::built_group(n, index, vec![]))
+}
+
 /// [`evaluate_container_rows`], and the Transform effects of `n` left out of the art
 /// ([`crate::Carry::hide_skipped`]).
 fn evaluate_container_carrying(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem) -> bool) -> Option<(Node, crate::Carry)> {
@@ -2234,11 +2265,14 @@ fn faces_bounds(source: &Node, piece: &Node) -> Option<Rect> {
 /// `n` left out of it ([`crate::Carry::hide_skipped`]).
 fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&AppearanceItem) -> bool) -> (Node, crate::Carry) {
     let (mut m, guides, source) = copied_container_source(doc, n, t, keep);
+    // An Outline Stroke effect after the Transform effect is not among the effects of the source.
+    let outlined = crate::reshape::OutlinedMembers::enter(&n.appearance.effects);
     let (mut piece, mut left) = evaluate_container_carrying(doc, &source, keep).unwrap_or_else(|| {
         let mut p = source.clone();
         p.appearance.effects = crate::raster::without_geometry(&p.appearance.effects, n.id.0);
         (p, crate::Carry::default())
     });
+    drop(outlined);
     piece.appearance.effects.retain(|e| !is_pathfinder(&e.id));
     // The piece is one copy: the transparency, opacity mask and guides stay on the art.
     piece.name = None;

@@ -244,16 +244,19 @@ impl ReadText {
         self.texts.get_or_insert_with(|| Texts::read(data).map(|t| t.with_page_widths(page_widths))).as_ref()
     }
 
-    /// [`Self::texts`] with its characters painted by `paints` ([`Texts::with_paints`]).
+    /// [`Self::texts`] with its characters painted by `paints` ([`Texts::with_paints`]), or in the
+    /// black of a document of color mode `mode` where they have no paint
+    /// ([`Texts::with_default_black`]).
     fn texts_with(
         &mut self,
         data: &[u8],
         paints: std::collections::HashMap<String, vectorcraft_color::Paint>,
+        mode: vectorcraft_doc::ColorMode,
         page_widths: &vectorcraft_pdf::PageWidths,
     ) -> Option<&Texts> {
         self.forget_in_tests();
         let read = self.texts.take().unwrap_or_else(|| Texts::read(data).map(|t| t.with_page_widths(page_widths)));
-        self.texts.insert(read.map(|t| t.with_paints(paints))).as_ref()
+        self.texts.insert(read.map(|t| t.with_paints(paints).with_default_black(ai::default_black(mode)))).as_ref()
     }
 }
 
@@ -541,6 +544,7 @@ pub(super) fn build_weighing(
         page_widths,
         canvas_scale,
         symbols_own_size,
+        symbol_guides,
         template_layers_flagged: _,
         xml_ids,
         mut text_looks,
@@ -552,6 +556,7 @@ pub(super) fn build_weighing(
         frames_of_left_keys,
         mixed_inks,
         line_strokes,
+        unset_black: _,
         mut warnings,
     } = *structure;
     *page_inks |= mixed_inks;
@@ -702,7 +707,7 @@ pub(super) fn build_weighing(
     if outlined && (in_symbols || infos.iter().any(|i| i.shown) || doc.layers.iter().any(|l| masks_show_type(l))) {
         return Err("its type is to come in as outlines, which only its page has".into());
     }
-    let texts = text.texts_with(data, text_paints, &page_widths);
+    let texts = text.texts_with(data, text_paints, doc.color_mode, &page_widths);
     let center = template.map(|t| ((t[0] + t[2]) / 2.0, (t[1] + t[3]) / 2.0));
     // Match shown page text to symbol instances when no layer slot shows. Match hidden page text
     // to instances when the layers have no slots.
@@ -721,6 +726,7 @@ pub(super) fn build_weighing(
         &mut page_fonts,
         &mut warnings,
     )?;
+    warnings.extend(crate::symbol_guides::settle(&mut doc, &symbol_guides));
     // The sizes of the layers' and the opacity masks' stories are held to the limit before any of them is decoded.
     // The type of blends' key objects gives way to the masks' ([`slots_within_limits`]).
     let own_text = read.size_of_all(infos.iter().filter(|i| !i.key));

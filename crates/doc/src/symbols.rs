@@ -1829,9 +1829,9 @@ impl<'a> SymbolBoxes<'a> {
     /// instance of a symbol in the document, 1 when the symbols its instances show hold none, and
     /// so on. Returns `None` when the document has no such symbol, when the symbol or a symbol
     /// nested in its art holds an instance of itself at any depth, and when symbols nest
-    /// [`MAX_DEPTH`] deep: instances of the symbol are then measured by [`SYMBOL_SQUARE`]. The
+    /// 32 (`MAX_DEPTH`) deep: instances of the symbol are then measured by [`SYMBOL_SQUARE`]. The
     /// answer depends only on the document's symbols.
-    fn depth(&self, name: &str) -> Option<usize> {
+    pub fn depth(&self, name: &str) -> Option<usize> {
         self.note(Reads::Symbols);
         if let Some(d) = self.depths.borrow().get(name) {
             return *d;

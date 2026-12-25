@@ -2221,8 +2221,10 @@ mod expansion_tests {
         let reply = s.execute(command, &params).unwrap();
         let group = s.doc().unwrap().doc.node(root).unwrap();
         if transform_copies {
-            // The 10 pt square of each of the three sampled copies, offset to 14 pt in the first, and the
-            // Transform copy 150 pt to the right of each.
+            // The Repeater measures each instance by the 20 pt square that stands for a symbol, so its
+            // source is 60 pt wide and its copy fills the 120 pt cell at twice the size. The 10 pt squares,
+            // 20 pt apart, are 20 pt wide and 40 pt apart there. The first is offset by 2 pt to 24 pt, and
+            // the Transform copy of each is 150 pt to its right.
             // The Drop Shadow of the first expands too.
             let mut squares = vec![];
             group.walk(&mut |node| {
@@ -2238,7 +2240,7 @@ mod expansion_tests {
             let first = squares.iter().map(|(x, _)| *x).min().expect("the sampled squares");
             let mut squares: Vec<_> = squares.into_iter().map(|(x, width)| (x - first, width)).collect();
             squares.sort_unstable();
-            assert_eq!(squares, [(0, 14), (22, 10), (42, 10), (150, 14), (172, 10), (192, 10)]);
+            assert_eq!(squares, [(0, 24), (42, 20), (82, 20), (150, 24), (192, 20), (232, 20)]);
             assert!(reply.get("linkedSampledSymbols").is_none(), "{reply}");
             return;
         }

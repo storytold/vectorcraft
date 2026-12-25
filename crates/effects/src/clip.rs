@@ -842,8 +842,9 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
                     *r = rule;
                 }
                 if crate::has_transform_art(&whole)
-                    && let Some(art) = crate::reshape(None, &whole, None)
+                    && let Some(mut art) = crate::reshape(None, &whole, None)
                 {
+                    crate::reshape::keep_outlined_stroke(&p.appearance, &mut art);
                     return std::sync::Arc::new(art);
                 }
                 let (ig, mut it) = crate::bake::apply_item(item, carried, &g, &ctx);
@@ -852,6 +853,7 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
                 if let NodeKind::Path { rule: r, .. } = &mut piece.kind {
                     *r = rule;
                 }
+                crate::reshape::keep_outlined_stroke(&p.appearance, &mut piece);
                 std::sync::Arc::new(piece)
             })
             .collect();
@@ -949,6 +951,8 @@ fn transform_art_pieces(n: &Node) -> Option<Node> {
         let mut extras = p.extras_mut();
         (extras.attrs, extras.trace, extras.wrap) = (None, None, None);
         drop(extras);
+        // The effects below scale a hidden stroke as they do the path's own.
+        crate::reshape::keep_outlined_stroke(&plain.appearance, &mut p);
         Some(p)
     };
     let mut children = vec![];
@@ -973,7 +977,9 @@ fn transform_art_pieces(n: &Node) -> Option<Node> {
 }
 
 /// Take the strokes out of the paths and compound paths in `n`, and out of its groups the paths left
-/// without a fill. Returns whether `n` holds anything else.
+/// without a fill. The hidden strokes beside a fill stay while an Outline Stroke effect around the
+/// clipping path takes its settings from them ([`crate::reshape::OutlinedMembers`]). Returns whether
+/// `n` holds anything else.
 fn keep_fill_pieces(n: &mut Node) -> bool {
     match &mut n.kind {
         NodeKind::Group { children, clip: false } => {
@@ -981,8 +987,11 @@ fn keep_fill_pieces(n: &mut Node) -> bool {
             !children.is_empty()
         }
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
-            n.appearance.items.retain(vectorcraft_doc::AppearanceItem::is_fill);
-            !n.appearance.items.is_empty()
+            let filled = n.appearance.items.iter().any(vectorcraft_doc::AppearanceItem::is_fill);
+            if !filled || !crate::reshape::OutlinedMembers::on() {
+                n.appearance.items.retain(vectorcraft_doc::AppearanceItem::is_fill);
+            }
+            filled
         }
         _ => true,
     }
