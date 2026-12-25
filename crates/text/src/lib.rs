@@ -42,7 +42,9 @@ pub mod thread;
 
 pub use bitmap::GlyphImage;
 pub use by_run::ByRun;
-pub use context_alternates::{ContextAlternate, ContextAlternates, alternate_changes, alternates_in_context, is_alternate_feature};
+pub use context_alternates::{
+    ContextAlternate, ContextAlternates, FeatureChange, alternate_changes, alternates_in_context, is_alternate_feature, shaped_features,
+};
 pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, INTERFACE_FACES, WEB_FONTS, WebFont};
 #[cfg(target_arch = "wasm32")]
 pub use craft_fonts::{SERVED_FONTS, ServedFace};
@@ -173,7 +175,9 @@ impl Default for LayoutOptions {
 /// One laid-out glyph.
 #[derive(Clone, Debug)]
 pub struct PositionedGlyph {
-    /// Outline in text space.
+    /// Outline in text space. Its contours run the way the font draws them, except in horizontal
+    /// type with an underline or strikethrough whose glyphs run both ways (`glyf` and `CFF` fonts
+    /// together): there the fewer glyphs are turned round to run as the others do.
     pub outline: BezPath,
     /// Index of the run (`TextObject::runs`) the glyph came from.
     pub run: usize,
@@ -364,6 +368,10 @@ impl PositionedGlyph {
 pub struct LineInfo {
     /// Automatically detected paragraph base direction.
     pub rtl: bool,
+    /// Whether the line's paragraph runs right to left, in vertical type too, where `rtl` is
+    /// false: the direction an Auto paragraph of point and area type is aligned by. For type on a
+    /// path it is the first paragraph's, and `rtl` aligns the line.
+    pub para_rtl: bool,
     pub baseline: f64,
     /// Left edge of the line content (after alignment).
     pub x0: f64,
@@ -1259,7 +1267,7 @@ fn caret_horizontal_filtered(layout: &TextLayout, byte: usize, right: bool, vali
 /// Does paragraph `text` run right to left: its `direction`, else (None) from its first strong
 /// character (numbers and punctuation don't count)?
 pub fn paragraph_is_rtl(text: &str, direction: Option<vectorcraft_doc::ParaDirection>) -> bool {
-    layout::is_rtl(layout::para_bidi(text, direction).as_ref())
+    layout::is_rtl(layout::para_bidi(text, direction).as_ref(), direction)
 }
 
 /// Is the character at byte `at` of paragraph `text` set right to left: its bidi level is odd, with

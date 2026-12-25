@@ -1694,6 +1694,25 @@ fn type_is_text_or_outlines() {
     }
 }
 
+/// Type written as outlines has the art of its inline graphics.
+#[test]
+fn outlined_type_has_its_inline_graphics() {
+    let hatches = |graphic: bool| {
+        let mut d = doc_with(|d| {
+            let style = CharStyle { size: 20.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+            let mut t = TextObject::point(Point::new(10.0, 50.0), "Plan", style.clone());
+            if graphic {
+                t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("mark"), style));
+            }
+            vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]
+        });
+        let art = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "mark".into(), art: Arc::new(art) });
+        kinds(&export(&d, &opts(&d)).unwrap()).iter().filter(|k| *k == "HATCH").count()
+    };
+    assert_eq!(hatches(true), hatches(false) + 1);
+}
+
 /// A list paragraph's bullet is a TEXT entity of its own where it is drawn, and the paragraph's
 /// text starts after it, at the left indent.
 #[test]

@@ -6594,20 +6594,173 @@ fn clipped_marquee_culls_paths_before_building_shared_boundaries() {
 
 #[test]
 fn ancestor_clip_lines_keep_only_common_visible_portions() {
-    let line = Line::new((-20.0, 50.0), (120.0, 50.0));
-    assert_eq!(AncestorClips(vec![]).clip_line(line), vec![line]);
+    let line = |a: (f64, f64), b: (f64, f64)| PathSeg::Line(Line::new(a, b));
+    let across = line((-20.0, 50.0), (120.0, 50.0));
+    assert_eq!(AncestorClips::default().clip_segment(across), [across]);
     let triangle = PathData::single(craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(0.0, 100.0)], true));
     let mask = Node::path(NodeId(0), triangle, Default::default());
     let nested = Node::path(NodeId(1), shapes::rectangle(Rect::new(20.0, 0.0, 80.0, 100.0)), Default::default());
     let clips = AncestorClips(vec![PreparedClip::new(&mask, true), PreparedClip::new(&nested, true)]);
-    let visible = clips.clip_line(line);
+    let visible = clips.clip_segment(across);
     assert_eq!(visible.len(), 1);
-    assert!(visible[0].p0.distance(Point::new(20.0, 50.0)) < 1e-6);
-    assert!(visible[0].p1.distance(Point::new(50.0, 50.0)) < 1e-6, "the triangular mask cuts inside its bounds");
-    assert!(clips.clip_line(Line::new((60.0, 60.0), (80.0, 80.0))).is_empty());
+    assert!(visible[0].start().distance(Point::new(20.0, 50.0)) < 1e-6);
+    assert!(visible[0].end().distance(Point::new(50.0, 50.0)) < 1e-6, "the triangular mask cuts inside its bounds");
+    assert!(clips.clip_segment(line((60.0, 60.0), (80.0, 80.0))).is_empty());
+    let inside = line((25.0, 10.0), (40.0, 20.0));
+    assert_eq!(clips.clip_segment(inside), [inside], "a line that shows whole is unchanged");
     let mut empty = Node::group(NodeId(2), vec![]);
     empty.extras_mut().clip_intersect = true;
-    assert!(AncestorClips(vec![PreparedClip::new(&empty, true)]).clip_line(line).is_empty());
+    let hides = AncestorClips(vec![PreparedClip::new(&empty, true)]);
+    assert!(hides.clip_segment(across).is_empty());
+    assert!(!hides.may_show(Rect::new(0.0, 0.0, 100.0, 100.0)));
+}
+
+/// The masks of a clip group whose clipping path is `path`.
+fn masked_by(path: PathData) -> AncestorClips {
+    AncestorClips(vec![PreparedClip::new(&Node::path(NodeId(0), path, Default::default()), true)])
+}
+
+/// A curve is cut where it crosses the mask, a straight or a curved edge of it, and what is left lies
+/// on the curve.
+#[test]
+fn a_curve_is_cut_where_it_leaves_the_mask() {
+    let arch = PathSeg::Cubic(CubicBez::new((-40.0, 60.0), (0.0, -40.0), (100.0, -40.0), (140.0, 60.0)));
+    let on_arch = |p: Point| arch.nearest(p, 1e-9).distance_sq < 1e-8;
+    // Only its two legs lie in the rectangle: the top of the arch is above it.
+    let straight = masked_by(shapes::rectangle(Rect::new(-20.0, 0.0, 120.0, 100.0)));
+    let legs = straight.clip_segment(arch);
+    let [left, right] = &legs[..] else { panic!("{legs:?}") };
+    assert!((left.start().x + 20.0).abs() < 1e-4 && left.end().y.abs() < 1e-4, "{left:?}");
+    assert!(right.start().y.abs() < 1e-4 && (right.end().x - 120.0).abs() < 1e-4, "{right:?}");
+    assert!(left.end().x < right.start().x, "in order along the curve");
+    for p in [left, right].into_iter().flat_map(|leg| [0.0, 0.3, 0.8, 1.0].map(|t| leg.eval(t))) {
+        assert!(on_arch(p), "{p:?}");
+    }
+
+    let (center, radius) = (Point::new(50.0, 0.0), 40.0);
+    let round = masked_by(shapes::ellipse(Rect::from_center_size(center, (2.0 * radius, 2.0 * radius))));
+    let kept = round.clip_segment(arch);
+    let [top] = &kept[..] else { panic!("{kept:?}") };
+    // The four curves of a circle stray from it by less than 0.03% of the radius.
+    assert!([top.start(), top.end()].iter().all(|p| (p.distance(center) - radius).abs() < 0.02), "{top:?}");
+    assert!(on_arch(top.start()) && on_arch(top.end()) && on_arch(top.eval(0.5)));
+    assert!(top.start().x < center.x && center.x < top.end().x);
+}
+
+/// A cubic converted from a quadratic curve, whose cubic term is rounding alone, is cut where it meets
+/// the straight edge of the mask.
+#[test]
+fn a_curve_converted_from_a_quadratic_is_cut_at_a_straight_edge() {
+    let quad = craft_geom::kurbo::QuadBez::new((60.44, 166.35), (360.74, 355.6), (468.22, 211.05));
+    let left = masked_by(shapes::rectangle(Rect::new(0.0, 0.0, 250.0, 500.0)));
+    let pieces = left.clip_segment(PathSeg::Cubic(quad.raise()));
+    let [piece] = &pieces[..] else { panic!("{pieces:?}") };
+    assert!(piece.start().distance(quad.p0) < 1e-9 && (piece.end().x - 250.0).abs() < 1e-5, "{piece:?}");
+}
+
+/// A mask of many segments holds the points, and cuts a line where, its outline says.
+#[test]
+fn a_mask_with_many_segments_holds_what_its_outline_does() {
+    let spike = |i: u32| {
+        let radius = if i.is_multiple_of(2) { 100.0 } else { 60.0 };
+        Point::ZERO + craft_geom::Vec2::from_angle(f64::from(i) / 600.0 * std::f64::consts::TAU) * radius
+    };
+    let star = PathData::single(craft_geom::SubPath::polyline(&(0..600).map(spike).collect::<Vec<_>>(), true));
+    let edge = star.to_bezpath();
+    let clips = masked_by(star);
+    let mut held = 0;
+    for (x, y) in (-22..=22).flat_map(|x| (-22..=22).map(move |y| (f64::from(x) * 5.013, f64::from(y) * 5.017))) {
+        let p = Point::new(x, y);
+        if edge.segments().all(|s| s.nearest(p, 1e-6).distance_sq > 1e-4) {
+            assert_eq!(clips.contains_inclusive(p), clips.contains(p), "{p:?}");
+            held += u32::from(clips.contains(p));
+        }
+    }
+    assert!(held > 100, "{held}");
+    // One across the spikes at the sides, one down through those at the top and bottom.
+    for line in [Line::new((-150.0, 20.3), (150.0, 20.3)), Line::new((20.3, -150.0), (20.3, 150.0))] {
+        let pieces = clips.clip_segment(PathSeg::Line(line));
+        assert!(pieces.len() > 1, "the spikes cut {line:?}");
+        for piece in &pieces {
+            assert!(clips.contains(piece.eval(0.5)), "{piece:?}");
+            for p in [piece.start(), piece.end()] {
+                assert!(edge.segments().any(|s| s.nearest(p, 1e-9).distance_sq < 1e-9), "{p:?}");
+            }
+        }
+    }
+}
+
+/// A slanted line across a round mask is cut at the two crossings, and only the pieces of the circle beside
+/// them are halved: the box round the line meets all of them.
+#[test]
+fn a_slanted_line_is_cut_by_a_round_mask_without_halving_all_of_it() {
+    let radius = 200.0;
+    let round = masked_by(shapes::ellipse(Rect::new(-radius, -radius, radius, radius)));
+    let before = CROSSING_WORK.with(|c| c.get());
+    let pieces = round.clip_segment(PathSeg::Line(Line::new((-250.0, -230.0), (250.0, 270.0))));
+    let [piece] = &pieces[..] else { panic!("{pieces:?}") };
+    for p in [piece.start(), piece.end()] {
+        assert!((p.to_vec2().hypot() - radius).abs() < 0.1, "{p:?}");
+    }
+    // Halving everything the box round the line meets takes tens of thousands.
+    let looked = CROSSING_WORK.with(|c| c.get()) - before;
+    assert!((1..1_000).contains(&looked), "{looked}");
+}
+
+/// A piece along the edge of a mask shows, straight or curved, whichever way it runs. A segment that
+/// only touches the mask gives nothing, although its anchor there shows.
+#[test]
+fn a_segment_along_a_masks_edge_shows_and_one_that_touches_does_not() {
+    let frame = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let square = masked_by(shapes::rectangle(frame));
+    let along = square.clip_segment(PathSeg::Line(Line::new((150.0, 100.0), (50.0, 100.0))));
+    let [piece] = &along[..] else { panic!("{along:?}") };
+    assert!(piece.start().distance(Point::new(100.0, 100.0)) < 1e-6 && piece.end() == Point::new(50.0, 100.0), "{piece:?}");
+    let touching = Line::new((100.0, 50.0), (150.0, 50.0));
+    assert!(square.contains_inclusive(touching.p0));
+    assert!(square.clip_segment(PathSeg::Line(touching)).is_empty());
+
+    let circle = shapes::ellipse(frame);
+    let edges: Vec<PathSeg> = circle.to_bezpath().segments().filter(|seg| matches!(seg, PathSeg::Cubic(_))).collect();
+    let round = masked_by(circle);
+    let same = edges[0];
+    assert_eq!(round.clip_segment(same), [same]);
+    assert_eq!(round.clip_segment(same.reverse()), [same.reverse()]);
+}
+
+/// The hole of a clipping path with an inner contour hides what lies in it, but not its edge.
+#[test]
+fn a_hole_in_a_mask_cuts_a_segment_in_two() {
+    let mut ring = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    ring.subpaths.extend(shapes::rectangle(Rect::new(40.0, 40.0, 60.0, 60.0)).subpaths);
+    let mut mask = Node::path(NodeId(0), ring, Default::default());
+    if let NodeKind::Path { rule, .. } = &mut mask.kind {
+        *rule = FillRule::EvenOdd;
+    }
+    let clips = AncestorClips(vec![PreparedClip::new(&mask, true)]);
+    let pieces = clips.clip_segment(PathSeg::Line(Line::new((10.0, 50.0), (90.0, 50.0))));
+    let ends: Vec<_> = pieces.iter().map(|s| (s.start().x.round(), s.end().x.round())).collect();
+    assert_eq!(ends, [(10.0, 40.0), (60.0, 90.0)]);
+    assert!(!clips.contains_inclusive(Point::new(50.0, 50.0)));
+    assert!(clips.contains_inclusive(Point::new(40.0, 50.0)), "the edge of the hole shows");
+}
+
+proptest::proptest! {
+    /// A point of a curve lies in a piece that shows exactly when the mask holds it, away from its edge.
+    #[test]
+    fn the_pieces_of_a_curve_are_what_the_mask_holds(
+        c in proptest::array::uniform8(-150.0..150.0f64),
+        t in 0.0..1.0f64,
+    ) {
+        let circle = shapes::ellipse(Rect::new(-60.0, -40.0, 70.0, 80.0));
+        let edge = circle.to_bezpath();
+        let clips = masked_by(circle);
+        let curve = PathSeg::Cubic(CubicBez::new((c[0], c[1]), (c[2], c[3]), (c[4], c[5]), (c[6], c[7])));
+        let p = curve.eval(t);
+        proptest::prop_assume!(edge.segments().all(|s| s.nearest(p, 1e-6).distance_sq > 0.01));
+        let shown = clips.clip_segment(curve).iter().any(|piece| piece.nearest(p, 1e-9).distance_sq < 1e-6);
+        proptest::prop_assert_eq!(shown, clips.contains(p));
+    }
 }
 
 /// A clipping frame's outer stroke is selectable, but ancestor clips still hide it.
@@ -6684,7 +6837,13 @@ fn inline_at(xf: craft_geom::Affine) -> InlinePlacement {
 #[test]
 fn the_stroke_of_a_small_inline_graphic_takes_clicks_past_its_shape() {
     let mut d = Document::new(300.0, 300.0);
-    let stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0);
+    let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0);
+    // The corners of a mitered stroke may reach several times its width.
+    for i in &mut stroke.items {
+        if let crate::AppearanceItem::Stroke(s) = i {
+            s.join = crate::appearance::LineJoin::Round;
+        }
+    }
     let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)), stroke);
     d.unknown.insert(crate::SYMBOL_SIZES.into(), serde_json::json!({ "Dot": [2.0, 2.0] }));
     let placement = d.inline_placement("Dot", craft_geom::Affine::scale(4.0));
@@ -6988,14 +7147,14 @@ fn outline_remaining_ancestor_clips_follow_the_drawn_path() {
     assert!(preview.contains(inside));
     assert!(preview.contains_inclusive(boundary));
     assert!(!preview.contains_inclusive(past));
-    let line = Line::new(Point::new(150.0, 50.0), past);
-    assert!(preview.clip_line(line).is_empty());
+    let line = PathSeg::Line(Line::new(Point::new(150.0, 50.0), past));
+    assert!(preview.clip_segment(line).is_empty());
     assert_eq!(hit_test(&d, past, outline).map(|h| h.leaf), Some(art));
     let visible = AncestorClips::new(&d, art, outline);
     assert!(visible.contains(inside));
     assert!(visible.contains_inclusive(boundary));
     assert!(visible.contains_inclusive(past), "the ancestor mask does not hide the drawn anchor");
-    assert_eq!(visible.clip_line(line), vec![line], "the visible segment is whole in Outline");
+    assert_eq!(visible.clip_segment(line), [line], "the visible segment is whole in Outline");
 }
 
 #[test]

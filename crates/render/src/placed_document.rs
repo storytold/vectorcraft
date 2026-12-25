@@ -902,6 +902,7 @@ fn shows_placed_document(symbols: &SymbolBoxes, n: &Node) -> bool {
 
 /// Prepare only the appended symbols and patterns, with the mounted document's inks and images.
 /// The layers and preexisting resources already have the paints and blends for this frame.
+#[inline(never)]
 fn proof_mounted_resources(
     mounted: &mut Arc<Document>,
     base: &Document,
@@ -936,10 +937,20 @@ impl Renderer {
     /// ([`shown_resources`]). Those files' images, patterns and symbols have names of their own in
     /// that art, which `f`'s documents do not hold.
     pub(crate) fn with_placed_resources(&mut self, f: &Frame, a: &Node, draw: impl FnOnce(&mut Self, &Frame)) {
+        match shown_resources(f.symbols, a) {
+            Some(doc) => self.with_resources_of(doc, f, draw),
+            None => draw(self, f),
+        }
+    }
+
+    /// [`Self::with_placed_resources`] with `doc`, the resources of the placed files that the object
+    /// shows. Its frame and documents take stack only while such an object is drawn: the functions
+    /// that call it are on the stack once for each file placed in another.
+    #[inline(never)]
+    fn with_resources_of(&mut self, mut doc: Arc<Document>, f: &Frame, draw: impl FnOnce(&mut Self, &Frame)) {
         fn boxes(doc: &Option<Arc<Document>>) -> Option<SymbolBoxes<'_>> {
             doc.as_deref().map(|d| d.symbol_boxes().quick())
         }
-        let Some(mut doc) = shown_resources(f.symbols, a) else { return draw(self, f) };
         let mut sources = [f.unseparated, f.bitmap_source, f.mask_source].map(|s| s.and_then(SymbolBoxes::placed_resources));
         if crate::proof::overprints(f.opts) {
             proof_mounted_resources(&mut doc, f.symbols.document(), f.opts, &mut self.mounted_proof_art, false);
