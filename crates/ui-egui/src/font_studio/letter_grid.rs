@@ -549,7 +549,7 @@ mod tests {
         assert!(panel.shows("Font preview A") && !panel.texts().iter().any(|(text, _)| text.contains("not drawn yet")));
         panel.set_text("Sample", "\u{C9}");
         settle_preview(&mut panel);
-        assert!(!panel.painted("\u{C9} and 61 more letters are not drawn yet").is_empty(), "{:?}", panel.texts());
+        assert_eq!(panel.painted("\u{C9} and 61 more letters are not drawn yet").len(), 1, "{:?}", panel.texts());
     }
 
     /// A letter typed as a base and an accent is noted as the accented letter that the font has an artboard for.
@@ -558,7 +558,7 @@ mod tests {
         let mut panel = window(&["A", "\u{C9}"]);
         panel.set_text("Sample", "E\u{301}");
         settle_preview(&mut panel);
-        assert!(!panel.painted("\u{C9} and 61 more letters are not drawn yet").is_empty(), "{:?}", panel.texts());
+        assert_eq!(panel.painted("\u{C9} and 61 more letters are not drawn yet").len(), 1, "{:?}", panel.texts());
     }
 
     /// A scroll bar that appears leaves the window and the settings as wide as they were. In the padding beside them, a drag
