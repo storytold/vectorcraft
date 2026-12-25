@@ -1536,6 +1536,23 @@ fn clicking_a_selected_path_adds_or_deletes_an_anchor() {
     assert!(matches!(&a[..], [Action::Begin(_), Action::Preview(c, _)] if c == "path.create"), "{a:?}");
 }
 
+/// The next segment's label stays right of and below the pointer in a view turned with Rotate View,
+/// also where the grid moves the segment's end away from the pointer.
+#[test]
+fn the_measurement_label_stays_beside_the_pointer_in_a_turned_view() {
+    let (d, _, s) = drawing(craft_geom::SubPath::polyline(&[Point::new(10.0, 300.0), Point::new(60.0, 300.0)], false));
+    let p = paint();
+    let to = Point::new(150.0, 340.0);
+    for snap_to_grid in [false, true] {
+        let c = ToolContext { snap_to_grid, ..plain(&d, &s, &p) };
+        check_label_beside_point("pen", &c, |c| {
+            let mut t = PenTool { drawing: true, ..PenTool::default() };
+            t.pointer(c, &PointerEvent::new(PointerKind::Move, to.x, to.y));
+            (Box::new(t), to)
+        });
+    }
+}
+
 /// Each anchor snaps to Smart Guides (#506): hovering shows where it goes (the rubber band ends
 /// there), in line with another object's centre; Shift slides it along its 45° step into line.
 #[test]

@@ -915,10 +915,13 @@ fn text_placement(d: &Data) -> std::result::Result<bool, HostError> {
     }
 }
 
-/// The text `add`'s `relativeObject` names: a text range, or the whole text of a text frame.
+/// The text `add`'s `relativeObject` names: a text range, the whole text of a text frame, or the
+/// empty range at an insertion point.
 fn relative_span(h: &Host, rel: &Data) -> std::result::Result<Span, HostError> {
     if handle_of(rel, "TextFrame").is_some() {
         Ok(whole_span(h, item_of(h, rel)?)?.1)
+    } else if handle_of(rel, "InsertionPoint").is_some() {
+        lists::this_point(h, std::slice::from_ref(rel))
     } else if handle_of(rel, "TextRange").is_some() {
         span_of(h, rel, &["TextRange"])
     } else {
@@ -953,8 +956,8 @@ fn kept_apart(part: Part, text: &str, b: usize, contents: &str) -> (&'static str
 
 /// `add(contents, relativeObject?, insertionLocation?)` and, with `before`, `addBefore(contents)`:
 /// inserts `contents` after the collection's last item (`addBefore`: before its first item), or
-/// before or after `relativeObject`, a text range or text frame of the same frame, as one
-/// `text.editRange`, with the space or break [`kept_apart`] gives. → the range of `contents`.
+/// before or after `relativeObject`, a text range, an insertion point or the text frame of the same
+/// frame, as one `text.editRange`, with the space or break [`kept_apart`] gives. → the range of `contents`.
 fn part_add(h: &Host, a: &[Data], before: bool) -> Answer {
     let (r, part) = this_part(h, a)?;
     let contents = contents_of(arg(a, 1))?;

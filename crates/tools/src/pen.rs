@@ -44,6 +44,7 @@ use crate::direct::{above, hit_handle_over, paint_order};
 use crate::draw2::{AnchorTool, editable_anchor_owners, shown_anchor_owners, shown_paths};
 use crate::drawn::on_canvas;
 use crate::guides::{DrawSnap, Leave};
+use crate::select::past_mark;
 use crate::{Action, Cursor, DrawingSelection, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Default)]
@@ -823,7 +824,7 @@ impl Tool for PenTool {
                 && let Some((end, _)) = segment
                 && last.distance(end) > 1e-9
             {
-                o.push(Overlay::Measure { p: h + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: cx.segment_measure_label(last, end) });
+                o.push(Overlay::Measure { p: past_mark(cx, raw), text: cx.segment_measure_label(last, end) });
             }
         }
         if !self.busy()
