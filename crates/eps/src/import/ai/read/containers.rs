@@ -424,32 +424,47 @@ impl<'a> Reader<'a> {
                 if painted.is_none() && !under.is_empty() {
                     painted = self.fill_apart(&mut n)?;
                 }
+                let own_fill = painted.as_ref().map(|p| p.id);
                 under.extend(painted.take());
                 under.append(&mut over);
-                self.type_paints.insert(n.id, TypePaint { under, before: Some(transparency_of(&n)), ..TypePaint::default() });
+                self.type_paints.insert(n.id, TypePaint { under, before: Some(transparency_of(&n)), own_fill, ..TypePaint::default() });
                 Some(n)
             }
             made if has_type => {
-                let mut members: Vec<Node> = under.into_iter().chain(painted.take()).chain(made).chain(over).collect();
-                let mut group = self.new_node(NodeKind::Group { children: vec![], clip: false }, gs);
-                // Transparency that they all have is the group's: what is written after the compound path replaces it.
-                if members.windows(2).all(|w| transparency_of(&w[0]) == transparency_of(&w[1])) {
-                    for (i, m) in members.iter_mut().enumerate() {
-                        if i == 0 {
-                            take_transparency(&mut group, transparency_of(m));
-                        }
-                        (m.opacity, m.blend, m.isolate, m.knockout_shape) = (1.0, BlendMode::Normal, false, false);
-                    }
-                }
-                if let Some(children) = group.children_mut() {
-                    children.extend(members.into_iter().map(Arc::new));
-                }
+                // What is written after the compound path replaces the transparency of its paths, and is over the type's.
+                let paths: PathStates = painted.iter().chain(&made).enumerate().map(|(i, n)| (under.len() + i, transparency_of(n))).collect();
+                let children = under.into_iter().chain(painted.take()).chain(made).chain(over).map(Arc::new).collect();
+                let group = self.new_node(NodeKind::Group { children, clip: false }, gs);
                 self.compound_groups.insert(group.id);
+                self.paths_beside_type.insert(group.id, paths);
                 Some(group)
             }
             made => made,
         };
         Ok((node, painted))
+    }
+
+    /// Take the transparency of its paths off the last object, `id`, where that is a compound path that is a group with the
+    /// type beside it ([`Reader::paths_beside_type`]): one written after the compound path, which the group has, replaces it.
+    pub(super) fn replace_paths_transparency(&mut self, id: NodeId) {
+        self.paths_undo = None;
+        let Some(paths) = self.paths_beside_type.remove(&id) else { return };
+        if let Some(group) = self.frames.last_mut().and_then(|f| f.children.last_mut()).filter(|n| n.id == id) {
+            for (i, _) in &paths {
+                set_child_transparency(group, *i, (1.0, BlendMode::Normal, false, false));
+            }
+        }
+        self.paths_undo = Some((id, paths));
+    }
+
+    /// Undo [`Self::replace_paths_transparency`] of `id` where the transparency written last did it: it was the layer's.
+    pub(super) fn restore_paths_transparency(&mut self, id: NodeId) {
+        let Some((_, paths)) = self.paths_undo.take().filter(|(of, _)| *of == id) else { return };
+        let Some(group) = self.layers_object(id) else { return };
+        for (i, state) in &paths {
+            set_child_transparency(group, *i, *state);
+        }
+        self.paths_beside_type.insert(id, paths);
     }
 
     /// [`Self::type_compound`] of `kids` where type and paths clip as one in the form `shape`, else [`Self::end_compound`].
@@ -745,6 +760,7 @@ impl<'a> Reader<'a> {
             return None;
         }
         let mut paths = Vec::new();
+        let clips: HashSet<usize> = clips.iter().copied().collect();
         for (i, k) in kids.iter().enumerate() {
             let is_mask = is_type(k) && clips.contains(&i);
             if !is_mask && !member_paths(k, &self.clip_fills, &mut paths) {
@@ -1025,8 +1041,8 @@ impl<'a> Reader<'a> {
         let transparency = (paint.before != Some(transparency_of(shape))).then(|| transparency_of(shape));
         for n in paint.behind.iter_mut().chain(&mut paint.under).chain(&mut paint.over) {
             if let Some(transparency) = transparency {
-                if paint.before == Some(transparency_of(n)) {
-                    // The one the clipping path had too, which the new one replaces there.
+                if paint.own_fill == Some(n.id) {
+                    // The new one replaces the clipping path's own.
                     (n.opacity, n.blend, n.isolate, n.knockout_shape) = transparency;
                 } else {
                     take_transparency(n, transparency);
@@ -1672,6 +1688,7 @@ impl<'a> Reader<'a> {
             && let Some(last) = self.layers_object(id)
         {
             (last.opacity, last.blend, last.isolate, last.knockout, last.knockout_shape) = before;
+            self.restore_paths_transparency(id);
         }
     }
 
@@ -2943,7 +2960,12 @@ pub(super) struct TypePaint {
     /// The transparency the clipping path took from its last path, when it has any of that: not one written after it, which
     /// is also theirs.
     before: Option<PartState>,
+    /// The clipping path's own fill in `under`, where it is with type that doesn't clip: its transparency is the path's.
+    own_fill: Option<NodeId>,
 }
+
+/// The places of a compound path's paths in the group that holds them and type, each with the path's transparency.
+pub(super) type PathStates = Vec<(usize, PartState)>;
 
 impl TypePaint {
     fn is_empty(&self) -> bool {
@@ -2990,7 +3012,7 @@ fn members_drawn(n: &Node) -> (usize, usize) {
 
 /// Move `kids`, the members of a compound path that type doesn't clip with, to `paths`, and the type among them to `under`,
 /// or to `over` from the first path on. A plain group of type alone stays one. In place of one with other objects are its
-/// members, the type with its transparency and state.
+/// members, with its transparency and state.
 fn take_type(kids: Vec<Node>, paths: &mut Vec<Node>, under: &mut Vec<Node>, over: &mut Vec<Node>) {
     for mut k in kids {
         match members_drawn(&k) {
@@ -3013,7 +3035,7 @@ fn take_type(kids: Vec<Node>, paths: &mut Vec<Node>, under: &mut Vec<Node>, over
             _ => {
                 let children = k.children_mut().map(std::mem::take).unwrap_or_default();
                 let mut children: Vec<Node> = children.into_iter().map(Arc::unwrap_or_clone).collect();
-                for c in children.iter_mut().filter(|c| members_drawn(c).0 > 0) {
+                for c in &mut children {
                     take_transparency(c, transparency_of(&k));
                     c.visible &= k.visible;
                     c.locked |= k.locked;
@@ -3065,6 +3087,14 @@ fn transparency_of(n: &Node) -> PartState {
     (n.opacity, n.blend, n.isolate, n.knockout_shape)
 }
 
+/// Give the child of `group` at `i` the transparency `state` in place of its own.
+fn set_child_transparency(group: &mut Node, i: usize, state: PartState) {
+    if let Some(n) = group.children_mut().and_then(|c| c.get_mut(i)) {
+        let n = Arc::make_mut(n);
+        (n.opacity, n.blend, n.isolate, n.knockout_shape) = state;
+    }
+}
+
 /// Give `n`, taken out of an object, that object's transparency over its own: its opacity, blending mode, isolation and
 /// knockout shape.
 fn take_transparency(n: &mut Node, (opacity, blend, isolate, knockout_shape): PartState) {
@@ -3089,7 +3119,8 @@ fn holds_parts(n: &Node) -> bool {
 }
 
 /// `kids`, members of a compound path with type, with the paths of those that only hold paths ([`holds_parts`]) in their
-/// place, also in groups. The fills read apart from a compound path (`clip_fills`) go to `fills`.
+/// place, also in groups. The fills read apart from a compound path (`clip_fills`) go to `fills`. What is in a group or in
+/// such a member has its transparency too.
 fn parted(kids: Vec<Node>, clip_fills: &HashSet<NodeId>, fills: &mut Vec<Node>) -> Vec<Node> {
     let mut out = Vec::with_capacity(kids.len());
     for mut k in kids {
@@ -3103,12 +3134,14 @@ fn parted(kids: Vec<Node>, clip_fills: &HashSet<NodeId>, fills: &mut Vec<Node>) 
             continue;
         }
         let children = k.children_mut().map(std::mem::take).unwrap_or_default();
-        let children = parted(children.into_iter().map(Arc::unwrap_or_clone).collect(), clip_fills, fills);
+        let mut children: Vec<Node> = children.into_iter().map(Arc::unwrap_or_clone).collect();
+        // First, so that a group or a compound path among them passes it on to its paths.
+        for c in &mut children {
+            take_transparency(c, transparency_of(&k));
+        }
+        let children = parted(children, clip_fills, fills);
         if holds_parts {
-            out.extend(children.into_iter().map(|mut c| {
-                take_transparency(&mut c, (k.opacity, k.blend, k.isolate, k.knockout_shape));
-                c
-            }));
+            out.extend(children);
         } else {
             if let Some(to) = k.children_mut() {
                 *to = children.into_iter().map(Arc::new).collect();
@@ -3117,6 +3150,11 @@ fn parted(kids: Vec<Node>, clip_fills: &HashSet<NodeId>, fills: &mut Vec<Node>) 
         }
     }
     out
+}
+
+/// Does `n` or an object in it have a fill or stroke?
+fn paints(n: &Node) -> bool {
+    !n.appearance.items.is_empty() || n.children().into_iter().flatten().any(|c| paints(c))
 }
 
 /// The paths in `n`, a member of a compound path with type, as [`parted`] and [`ungrouped`] take them out. False when it
@@ -3130,7 +3168,8 @@ fn member_paths<'n>(n: &'n Node, clip_fills: &HashSet<NodeId>, out: &mut Vec<&'n
             true
         }
         NodeKind::Group { clip: true, .. } if !holds_parts(n) => false,
-        _ if holds_parts(n) && n.extras().mask.is_some() => false,
+        // Taken apart, `n` would lose its mask, which hides nothing of a group whose paths paint nothing.
+        _ if n.extras().mask.as_ref().is_some_and(|m| !m.disabled) && (holds_parts(n) || paints(n)) => false,
         NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => children.iter().all(|c| member_paths(c, clip_fills, out)),
         _ => false,
     }

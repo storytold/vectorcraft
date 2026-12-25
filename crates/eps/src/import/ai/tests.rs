@@ -9363,6 +9363,20 @@ fn legacy_type_used_as_a_mask_alone_or_grouped_in_a_compound_path_clips() {
     let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n", on_hidden_lines(&square));
     let r = legacy_read(&format!("q\n*u\n*u\n{path}*U\n{mask}{text}*U\n{square}Q\n"));
     assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+    // Nor with a group of painted paths under one. A mask of a group that paints nothing, or a disabled one, hides nothing.
+    let bars = [[5.0, 40.0, 30.0, 44.0], [35.0, 40.0, 60.0, 44.0]].map(|bar| clip_rect(bar, true).replace("W\nn\n", "f\n")).concat();
+    let unpainted = bars.replace("f\n", "n\n");
+    let disabled = mask.replace("%_; (AI9_Mask) ,\n", "%_1 /Bool (Disabled) ,\n%_; (AI9_Mask) ,\n");
+    let masked = [
+        (format!("u\n{bars}U\n{mask}"), false),
+        (format!("u\n{unpainted}U\n{mask}"), true),
+        (format!("u\n{bars}U\n{disabled}"), true),
+        (format!("*u\n{path}*U\n{disabled}"), true),
+    ];
+    for (parts, clips) in masked {
+        let r = legacy_read(&format!("q\n*u\n{parts}{text}*U\n{square}Q\n"));
+        assert_eq!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), clips, "{parts}: {:?}", r.warnings);
+    }
     // Nor with a compound path of parts under one, nor beside art that a compound path doesn't draw: type to be shown.
     let shown = second.replace("7 Tr", "0 Tr");
     for parts in [format!("*u\n{path}{text}*U\n{mask}"), format!("{text}{shown}"), format!("u\n{text}{shown}U\n{path}")] {
@@ -9493,6 +9507,14 @@ fn legacy_type_used_as_a_mask_in_a_compound_path_keeps_its_paint() {
         let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{open}: {:?}", a[0].kind) };
         let (_, under) = clip_and_art(&children[0]);
         assert_eq!((opacities(under), opacities(&children[1..])), (vec![0.5, 0.5, 1.0], vec![0.5, 0.5]), "{open}");
+    }
+    // And after a group of paths alone, in another group or not: the paths' fill has it.
+    let bar = rect.replace("W\nB\n", "f\n");
+    let state = "0 0.5 0 0 0 Xy\n6 () XW\n0 1 0 0 0 Xy\n";
+    for inner in [format!("u\n{bar}U\n{state}"), format!("u\nu\n{bar}U\nU\n{state}")] {
+        let doc = legacy_read(&format!("q\n*u\n{inner}{}*U\n1 0 0 Xa\n{square}Q\n", point_type("7 Tr", "Hi"))).doc;
+        let a = art(&doc);
+        assert_eq!(opacities(clip_and_art(&a[0]).1), [0.5, 1.0], "{inner}");
     }
     // It is over that of the parts: a group's that is the current one, with no `Xy` after the group, and a compound path's
     // around another one of type alone. Set twice for one group, the last one counts. Type alone in a clipping group takes
@@ -9667,6 +9689,43 @@ fn legacy_type_used_as_a_mask_in_a_compound_path_past_the_limits_is_left_unclipp
         let painted = rest.iter().filter(|n| matches!(n.kind, NodeKind::Text(_)) && run_paint(n).0.is_some()).count();
         assert_eq!(painted, 1, "{text}: {rest:?}");
         assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{text}: {:?}", r.warnings);
+    }
+}
+
+/// Type that doesn't clip with the paths of its compound path keeps the transparency of the group it is in, also where the
+/// paths have the same one of their own. The transparency after the compound path is over it, and replaces the paths'.
+#[test]
+fn the_transparency_after_a_compound_path_is_over_that_of_type_beside_its_paths() {
+    let half = "0 0.5 0 0 0 Xy\n";
+    let grouped = format!("u\n{}U\n{half}", point_type("4 Tr", &"a".repeat(20_000)));
+    let rect = clip_rect([5.0, 45.0, 60.0, 55.0], false);
+    // The paths clip: the opacity of the type, the path's fill and the square.
+    let filled = rect.replace("W\nn\n", "W\nf\n");
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let doc = legacy_read(&format!("q\n*u\n{grouped}{filled}*U\n0 0.25 0 0 0 Xy\n6 () XW\n0 1 0 0 0 Xy\n{square}Q\n")).doc;
+    let a = art(&doc);
+    let kinds: Vec<_> = clip_and_art(&a[0]).1.iter().map(|n| (matches!(n.kind, NodeKind::Text(_)), n.opacity)).collect();
+    assert_eq!(kinds, [(true, 0.125), (false, 0.25), (false, 1.0)]);
+    // They don't, and the compound path is a group with the type: the opacity of that group, the type and the path. One
+    // written for the layer is the layer's, also after the compound path's own.
+    let bar = rect.replace("W\nn\n", "f\n");
+    let (quarter, plugin) = ("0 0.25 0 0 0 Xy\n0 0 Xd\n", "(Adobe Planar Group) 1 0 0 XP\n");
+    let cases = [
+        ("0 0 Xd\n6 () XW\n".to_owned(), [1.0, 0.5, 0.5], 1.0),
+        (format!("{quarter}6 () XW\n"), [0.25, 0.5, 1.0], 1.0),
+        (format!("{quarter}7 () XW\n"), [1.0, 0.5, 0.5], 0.25),
+        (format!("{half}0 0 Xd\n6 () XW\n{quarter}7 () XW\n"), [0.5, 0.5, 1.0], 0.25),
+        // It is the drawn art of a plug-in group, which takes the transparency after its end, or the current one.
+        (format!("{plugin}{quarter}6 () XW\n"), [0.25, 0.5, 1.0], 1.0),
+        (format!("{plugin}{quarter}7 () XW\n"), [1.0, 0.5, 0.5], 0.25),
+        (format!("{plugin}0 0 Xd\n6 () XW\n"), [0.5, 0.5, 1.0], 1.0),
+    ];
+    for (state, opacities, layer_opacity) in cases {
+        let doc = legacy_read(&format!("*u\n{grouped}{bar}*U\n{state}")).doc;
+        let group = &art(&doc)[0];
+        let [text, path] = group.children().unwrap().as_slice() else { panic!("{state}: {:?}", group.kind) };
+        assert!(matches!((&text.kind, &path.kind), (NodeKind::Text(_), NodeKind::Compound { .. })), "{state}: {:?}", group.kind);
+        assert_eq!(([group.opacity, text.opacity, path.opacity], doc.layers[0].opacity), (opacities, layer_opacity), "{state}");
     }
 }
 

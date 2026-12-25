@@ -1113,6 +1113,11 @@ struct Reader<'a> {
     /// id of the group that clips ([`Self::type_compound`]). For a compound clipping path with type that
     /// doesn't clip, the type and the path's fill.
     type_paints: HashMap<NodeId, containers::TypePaint>,
+    /// The paths of each compound path that is a group with type that doesn't clip, by the group's id, while no
+    /// transparency was written after it ([`Self::replace_paths_transparency`]).
+    paths_beside_type: HashMap<NodeId, containers::PathStates>,
+    /// The entry of `paths_beside_type` that the transparency written last took out, with its group.
+    paths_undo: Option<(NodeId, containers::PathStates)>,
     /// The last part of each container in a compound path with type whose parts share an opacity mask
     /// ([`Self::takes_mask`]).
     masked_parts: HashSet<NodeId>,
@@ -1458,6 +1463,8 @@ impl<'a> Reader<'a> {
             type_clips: HashMap::new(),
             linked_clips: HashMap::new(),
             type_paints: HashMap::new(),
+            paths_beside_type: HashMap::new(),
+            paths_undo: None,
             masked_parts: HashSet::new(),
             type_groups: HashSet::new(),
             ungrouped: HashMap::new(),

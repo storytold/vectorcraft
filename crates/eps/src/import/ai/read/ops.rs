@@ -748,6 +748,7 @@ impl<'a> Reader<'a> {
         let state = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
         let Some(n) = self.layers_object(id) else { return };
         (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = before;
+        self.restore_paths_transparency(id);
         self.layer_state = Some(state);
     }
 
@@ -763,10 +764,11 @@ impl<'a> Reader<'a> {
         }
         let last = self.frames.last_mut().and_then(|f| f.children.last_mut());
         if let Some(n) = last.filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Envelope { .. } | NodeKind::Blend { .. })) {
-            let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
+            let (id, before) = (n.id, (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape));
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = state;
             // The layer's instead when the layer's `7 () XW` follows (`layer_state_block`).
-            self.container_undo = in_layer.then_some((n.id, before));
+            self.container_undo = in_layer.then_some((id, before));
+            self.replace_paths_transparency(id);
         }
     }
 
@@ -800,18 +802,20 @@ impl<'a> Reader<'a> {
         if let Some(n) = self.last_object().filter(|n| own(n)) {
             // The mesh's, blend's or plug-in group's, or the layer's when it is the layer's last object:
             // kept for either.
-            let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
+            let (id, before) = (n.id, (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape));
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
-            self.mesh_undo = Some((n.id, before));
+            self.mesh_undo = Some((id, before));
+            self.replace_paths_transparency(id);
             self.layer_state = in_layer.then_some((gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape));
         } else if self.after_object && self.parts_transparency() {
             // A container's whose objects are parts of the compound path around it.
             self.layer_state = None;
         } else if let Some(n) = self.last_object().filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Compound { .. })) {
-            let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
+            let (id, before) = (n.id, (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape));
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
             // The layer's instead when the layer's `7 () XW` follows (`layer_state_block`).
-            self.container_undo = in_layer.then_some((n.id, before));
+            self.container_undo = in_layer.then_some((id, before));
+            self.replace_paths_transparency(id);
             self.layer_state = None;
         } else if let Some(n) = self.last_object().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. }) || clip == Some(n.id)) {
             // A symbol instance's or such text's, as a group's.
@@ -1141,7 +1145,9 @@ impl<'a> Reader<'a> {
             if self.style_links.len() < MAX_NODES {
                 self.style_links.push((object.id, style.clone()));
             }
+            let id = object.id;
             f.children.push(object);
+            self.replace_paths_transparency(id);
             return;
         }
         let is_text = slot_of(object.name.as_deref()).is_some();
