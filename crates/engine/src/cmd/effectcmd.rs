@@ -2394,7 +2394,7 @@ fn expanded_art(
         return None;
     };
     if let Some(mut m) = bevel {
-        let mut seen = std::collections::HashSet::from([id]);
+        let mut seen = std::collections::HashSet::from([id, NodeId(0)]);
         for c in m.children_mut().into_iter().flatten() {
             effects::fresh_ids(d, Arc::make_mut(c), &mut seen);
         }

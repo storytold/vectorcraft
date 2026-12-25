@@ -219,14 +219,15 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
         NodeKind::Group { children: kids, clip } | NodeKind::Layer { children: kids, clip, .. } => {
             is_clip = *clip;
             for (idx, kid) in kids.iter().enumerate() {
-                if !kid.visible {
-                    continue;
-                }
                 if is_clip && idx == 0 {
                     children.push(Arc::clone(kid));
                     continue;
                 }
+                if !kid.visible {
+                    continue;
+                }
                 let mut sub = (**kid).clone();
+                sub.appearance.effects.extend(before_geom.iter().cloned());
                 sub.appearance.effects.push(fx.clone());
                 if let Some(art) = vector_bevel_art(d, &sub) {
                     children.push(Arc::new(art));
@@ -912,5 +913,50 @@ mod tests {
         let art = vector_bevel_art(&doc, &group).expect("clip group bevel");
         assert!(matches!(art.kind, NodeKind::Group { clip: true, .. }));
         assert_eq!(art.children().unwrap()[0].id, NodeId(10), "clipping path stays first and un-beveled");
+    }
+
+    #[test]
+    fn hidden_clipping_child_stays_at_index_zero() {
+        let doc = Document::new(200.0, 200.0);
+        let mut clip_node = Node::new(
+            NodeId(20),
+            NodeKind::Path {
+                path: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)),
+                rule: FillRule::NonZero,
+                live: None,
+                clipping: true,
+                guide: false,
+            },
+        );
+        clip_node.visible = false;
+        let rect = Arc::new(Node::path(
+            NodeId(21),
+            shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)),
+            Appearance::basic(Paint::solid(Color::rgb8(200, 100, 50)), Paint::None, 0.0),
+        ));
+        let mut group = Node::new(NodeId(22), NodeKind::Group { children: vec![Arc::new(clip_node), rect], clip: true });
+        group.appearance.effects.push(Effect { id: VECTOR_BEVEL.into(), params: json!({"profile": "flat", "size": 8.0}), visible: true });
+        let art = vector_bevel_art(&doc, &group).expect("hidden clip group bevel");
+        let kids = art.children().unwrap();
+        assert!(matches!(art.kind, NodeKind::Group { clip: true, .. }));
+        assert_eq!(kids.len(), 2);
+        assert_eq!(kids[0].id, NodeId(20), "hidden clipping path stays first and un-beveled");
+        assert!(!kids[0].visible);
+    }
+
+    #[test]
+    fn group_before_geom_applies_to_children_before_bevel() {
+        let doc = Document::new(200.0, 200.0);
+        let rect = Arc::new(Node::path(
+            NodeId(30),
+            shapes::rectangle(Rect::new(40.0, 40.0, 100.0, 100.0)),
+            Appearance::basic(Paint::solid(Color::rgb8(80, 160, 240)), Paint::None, 0.0),
+        ));
+        let mut group = Node::new(NodeId(31), NodeKind::Group { children: vec![rect], clip: false });
+        group.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 12.0}), visible: true });
+        group.appearance.effects.push(Effect { id: VECTOR_BEVEL.into(), params: json!({"profile": "flat", "size": 6.0}), visible: true });
+        let art = vector_bevel_art(&doc, &group).expect("offset+bevel group");
+        let b = art.visual_bounds().expect("bounds");
+        assert!(b.x0 <= 29.0 && b.y0 <= 29.0 && b.x1 >= 111.0 && b.y1 >= 111.0, "expected offset path expansion, got {b:?}");
     }
 }
