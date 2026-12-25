@@ -43,6 +43,8 @@ pub(super) struct GivenSymbols {
     /// Those the document has, each with the id of its own art, which stays the same when the symbol
     /// is renamed (Redefine Symbol gives it another).
     symbols: Vec<(String, NodeId)>,
+    /// The names of all the document's symbols, and the ids of their art.
+    before: (HashSet<String>, HashSet<NodeId>),
 }
 
 /// The name of the one symbol of `doc` whose art is `art`.
@@ -59,13 +61,28 @@ impl GivenSymbols {
         }
         let given = doc.symbols.iter().filter(|s| named.contains(&s.name) && symbol_of(doc, s.art.id).is_some());
         let symbols = given.map(|s| (s.name.clone(), s.art.id)).collect();
-        Self { named, symbols }
+        let before = doc.symbols.iter().map(|s| (s.name.clone(), s.art.id)).unzip();
+        Self { named, symbols, before }
     }
 
-    /// For the filter's output: a symbol that the art it was given names may be named again when the
-    /// document does not have it. One that only a call mapped onto that art may not.
-    pub(super) fn mapped_art(&self) -> MappedArt {
-        MappedArt { kept: self.named.clone(), ..MappedArt::default() }
+    /// For the filter's output, applied to `doc`, where the art it was given is `art` once its calls
+    /// have run: a symbol that the art named before the calls may be named again when the document
+    /// does not have it. One that only a call mapped onto that art may not, nor one that is gone while
+    /// `art` names a symbol the calls made: a call that renames a symbol and one that redefines it
+    /// leave that, and the output has to give the new name.
+    pub(super) fn mapped_art<'a>(&self, doc: &Document, art: impl IntoIterator<Item = &'a Node>) -> MappedArt {
+        let mut kept = self.named.clone();
+        let gone = |(name, art): &&(String, NodeId)| !doc.symbols.iter().any(|s| s.name == *name || s.art.id == *art);
+        let gone: Vec<&String> = self.symbols.iter().filter(gone).map(|(name, _)| name).collect();
+        if !gone.is_empty() {
+            let (names, arts) = &self.before;
+            let named = named_in(art);
+            let made = |s: &vectorcraft_doc::Symbol| !names.contains(&s.name) && !arts.contains(&s.art.id);
+            if doc.symbols.iter().any(|s| named.contains(&s.name) && made(s)) {
+                kept.retain(|name| !gone.contains(&name));
+            }
+        }
+        MappedArt { kept, ..MappedArt::default() }
     }
 
     /// Makes the 3D effects of the output `objects` name each symbol that a command the filter
@@ -208,6 +225,33 @@ mod tests {
         let given = GivenSymbols::of(&d, [&solid]);
         d.symbols.remove(0);
         assert_eq!(named(&given, &d), ["Mark"]);
+    }
+
+    /// A symbol that a call deleted may be named again. One that the calls renamed and redefined may
+    /// not: its art and its name are gone, and the object maps a symbol that was not there before.
+    #[test]
+    fn a_symbol_the_calls_renamed_and_redefined_may_not_be_named_as_before() {
+        let mut d = Document::new(100.0, 100.0);
+        for name in ["Mark", "Star"] {
+            let art = Arc::new(path(&mut d));
+            d.symbols.push(Symbol { name: name.into(), art, dynamic: false });
+        }
+        let mut solid = path(&mut d);
+        let maps = |names: &[&str]| vec![Effect { id: "threeD.extrude".into(), params: mapping(names), visible: true }];
+        solid.appearance.effects = maps(&["Mark"]);
+        let given = GivenSymbols::of(&d, [&solid]);
+        let missing = |d: &Document, solid: &Node| given.mapped_art(d, [solid]).missing(d, &names(&mapping(&["Mark"]))).map(str::to_string);
+        let mut deleted = d.clone();
+        deleted.symbols.remove(0);
+        assert_eq!(missing(&deleted, &solid), None, "deleted");
+        // Another symbol renamed and mapped in its place was there before.
+        deleted.symbols[0].name = "Sun".into();
+        solid.appearance.effects = maps(&["Sun"]);
+        assert_eq!(missing(&deleted, &solid), None, "deleted, with another symbol renamed");
+        let art = Arc::new(path(&mut d));
+        d.symbols[0] = Symbol { name: "Logo".into(), art, dynamic: false };
+        solid.appearance.effects = maps(&["Logo"]);
+        assert_eq!(missing(&d, &solid).as_deref(), Some("Mark"), "renamed and redefined");
     }
 
     #[test]
