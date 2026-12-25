@@ -4760,6 +4760,7 @@ refuse a negative or fractional number with
 `` `at` must be a whole number ``, naming the key, and change nothing. `2.0` is read as `2`, and a null as the key left out.
 `start` and `end` in `type.changeCase` must fall between characters: an offset inside a character is refused with
 `` `start` and `end` must not fall inside a character ``, and the text and the undo history stay as they were.
+Ruby stays over the same characters when the new case takes more or fewer bytes.
 
 Without `ids`, `id`, `start` and `end`, `type.changeCase` changes the characters the Type tool has selected and keeps
 them selected, or every frame of the story after Select All in threaded text. When the changed characters flow into a
@@ -6455,7 +6456,10 @@ through `$`:
   put into. The range that is duplicated keeps its text, and the range that is moved is empty afterward, where its text
   was, unless it is moved to its own start or end; a range that starts or ends at the place, such as the relative object, does not take in the text put there. A
   range the place is inside takes it in, so a range duplicated to a place inside itself then holds the copy too. The
-  paragraph after the place, and the one after the text a move takes away, keep their own attributes. When an edit
+  paragraph after the place, and the one after the text a move takes away, keep their own attributes. Text put into a
+  paragraph takes that paragraph's attributes: a centered word put before a left-aligned paragraph becomes left-aligned
+  text of it. Of text with paragraph breaks, only the first and last paragraphs join the text around the place in this
+  way. When an edit
   makes text flow into or out of a threaded frame, the ranges made of that frame before throw `Stale text range`.
   Moving a range to its own start or end leaves the range and its text as they are, and moving it to a place inside
   itself throws. Such a move, a copy or move of an empty range and a case change that changes no character add no step
@@ -6566,7 +6570,9 @@ through `$`:
   other members are not available yet. `changeCaseTo` and `move` throw
   `Cannot edit` in the same way when a frame that holds some of the range's text is hidden or locked, and `duplicate`
   and `move` when the frame that takes the text is: the one with the character before the place, the next one with text
-  when a paragraph break ends that frame there, or the first frame at the start of the story. `add` and `addBefore` on
+  when a paragraph break ends that frame there, or the first frame at the start of the story. When the break ends the
+  story's text, the text goes past a hidden or locked frame into the empty one after it as text added there does
+  (below). `add` and `addBefore` on
   its `characters`, `words` and `paragraphs` insert text as on a frame's; `relativeObject` is then a text range of the story, or a frame of it or
   text of that frame. Text added where one frame's text ends and the next one's starts goes into the first of the two,
   or into the second after a paragraph break, and takes the character attributes of the character before it. When

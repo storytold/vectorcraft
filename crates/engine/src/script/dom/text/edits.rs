@@ -21,19 +21,23 @@
 //! - Moving a range to its own start or end changes nothing, and a place inside it is refused.
 //! - A call on the text of a text frame is refused when a frame it edits is hidden, locked or on a
 //!   locked artboard, and one on a story's text when such a frame holds some of the text whose case
-//!   changes or that moves, or takes the text put into the story. The story flows through its other
-//!   frames even when they are protected, as after its `contents` is set.
+//!   changes or that moves, or takes the text put into the story. Text put after a paragraph break
+//!   that ends the story goes past such a frame that has no room for it into the empty frame after
+//!   it. The story flows through its other frames even when they are protected, as after its
+//!   `contents` is set.
 
 use std::rc::Rc;
 
 use serde_json::json;
 use vectorcraft_doc::{ParaStyle, TypeFragment};
 use vectorcraft_js::{Data, HostError};
-use vectorcraft_text::edit;
+use vectorcraft_text::thread::distribute_fragment;
+use vectorcraft_text::{FontDb, edit};
 
 use super::super::{
-    Answer, CROSS_DOCUMENT, Described, Host, Item, Link, arg, command, edit_item_with, handle_of, item_of, method, named, returns, with_doc,
+    Answer, CROSS_DOCUMENT, Described, Doc, Host, Item, Link, arg, command, edit_item_with, handle_of, item_of, method, named, returns, with_doc,
 };
+use super::lists::LAYOUT_CHARGE;
 use super::threads::{self, charged_frames, spans_of, story_text};
 use super::{How, Index, STALE_RANGE, range_ref, refuse_protected, text_of, text_placement};
 use crate::NodeId;
@@ -103,19 +107,55 @@ fn units(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-/// Throws `Cannot edit` when a frame that holds some of bytes `a..b` of the story's text, or, when `a`
-/// is `b`, the frame that [`insert`] puts text into there, is hidden, locked or on a locked artboard.
-/// The text of one frame `w` is checked as that frame.
+/// Throws `Cannot edit` when a frame that holds some of bytes `a..b` of the story's text is hidden,
+/// locked or on a locked artboard. The text of one frame `w` is checked as that frame.
 fn check(h: &Host, w: &Whole, a: usize, b: usize) -> std::result::Result<(), HostError> {
     if !w.story {
         return refuse_protected(h, w.item, "TextFrame");
     }
     let spans = with_doc(h, w.item.doc, |_, st| spans_of(st, &w.frames));
-    let target = if a == b { frame_at(&spans, &w.index.text, a).map(|(f, ..)| *f) } else { None };
-    for &(id, _, _) in spans.iter().filter(|&&(f, x, y)| target == Some(f) || (x < y && x < b && a < y && a < b)) {
+    for &(id, _, _) in spans.iter().filter(|(_, x, y)| x < y && *x < b && a < *y) {
         refuse_protected(h, Item { doc: w.item.doc, id }, "TextFrame")?;
     }
     Ok(())
+}
+
+/// The frame that takes `f` put at byte `at` of the story's text, and the byte its text starts at:
+/// the frame `w` is the text of or, for a story, the one [`frame_at`] finds. When a paragraph break
+/// ends the story's text there, that frame is hidden, locked or on a locked artboard, and no part of
+/// `f` would flow back into it ([`flows_back`]), the empty frame after it takes `f` when it can be
+/// edited, as [`threads::replace`] puts text. Throws `Cannot edit` when the frame that takes `f`
+/// cannot be edited.
+fn receiver(h: &Host, w: &Whole, at: usize, f: &TypeFragment) -> std::result::Result<(NodeId, usize), HostError> {
+    let doc = w.item.doc;
+    let editable = |id: NodeId| refuse_protected(h, Item { doc, id }, "TextFrame");
+    let spans = with_doc(h, doc, |_, st| spans_of(st, &w.frames));
+    let found = if w.story { frame_at(&spans, &w.index.text, at) } else { spans.iter().find(|(id, ..)| *id == w.item.id) };
+    let &(id, x, y) = found.ok_or_else(|| HostError::Error(STALE_RANGE.into()))?;
+    let Err(refused) = editable(id) else { return Ok((id, x)) };
+    let ends_at_break = x < at && at == y && w.index.text.as_bytes().get(at - 1) == Some(&b'\n');
+    let next = spans.iter().skip_while(|(f, ..)| *f != id).nth(1).filter(|_| w.story && ends_at_break);
+    let Some(&(next, start, _)) = next.filter(|(next, ..)| editable(*next).is_ok()) else { return Err(refused) };
+    if flows_back(h, doc, [id, next], f)? { Err(refused) } else { Ok((next, start)) }
+}
+
+/// Whether some of `f` flows back into the frame `id`, whose text ends with a paragraph break, when
+/// it is put into the empty frame `next` after it. The run is charged for laying the text out.
+fn flows_back(h: &Host, doc: Doc, [id, next]: [NodeId; 2], f: &TypeFragment) -> std::result::Result<bool, HostError> {
+    with_doc(h, doc, |_, st| {
+        let (t, next) = text_of(st, id).zip(text_of(st, next)).ok_or_else(|| HostError::Error(STALE_RANGE.into()))?;
+        let len = edit::runs_len(&t.runs);
+        h.charge_call(LAYOUT_CHARGE * (len + f.text().len()) as u64)?;
+        // `f` as `next` stores it: the story flows with the sizes its frames store.
+        let mut after = next.clone();
+        let end = edit::paste_range(&mut after, 0, 0, &next.fragment_from_document(f.clone()), false);
+        let mut all = edit::copy_range(t, 0, len);
+        all.append(edit::copy_range(&after, 0, end));
+        let fonts = FontDb::global();
+        let _fonts = fonts.lend_document_composite_fonts(&st.doc.composite_fonts);
+        let parts = distribute_fragment(fonts, &[t, next], &all, t.first_para_continues, t.list_counts());
+        Ok(parts.first().is_some_and(|part| edit::runs_len(&part.runs) > len))
+    })
 }
 
 /// The frame of `spans` that takes text put at byte `at` of the story's `text`: the one that holds
@@ -247,14 +287,11 @@ fn copied(h: &Host, p: &Place) -> TypeFragment {
     })
 }
 
-/// Puts `f` at byte `at` of the story's text, in the frame `w` is the text of or, for a story, in
-/// the frame that takes text there ([`frame_at`]), with `text.editRange`. The attributes of its
-/// paragraphs join the text around it as those of type pasted there do.
-fn insert(h: &Host, w: &Whole, at: usize, f: TypeFragment) -> std::result::Result<(), HostError> {
+/// Puts `f` at byte `at` of the story's text, in the frame `id` that takes text there and whose text
+/// starts at byte `x` ([`receiver`]), with `text.editRange`. The attributes of its paragraphs join
+/// the text around it as those of type pasted there do.
+fn insert(h: &Host, w: &Whole, (id, x): (NodeId, usize), at: usize, f: TypeFragment) -> std::result::Result<(), HostError> {
     let params = with_doc(h, w.item.doc, |_, st| {
-        let spans = spans_of(st, &w.frames);
-        let target = if w.story { frame_at(&spans, &w.index.text, at) } else { spans.iter().find(|(id, ..)| *id == w.item.id) };
-        let &(id, x, _) = target?;
         let (t, at) = (text_of(st, id)?, at.checked_sub(x)?);
         let next = w.frames.iter().skip_while(|f| **f != id).nth(1).and_then(|f| text_of(st, *f));
         let f = t.fragment_from_document_at(f, at.saturating_sub(1));
@@ -333,16 +370,16 @@ fn transfer(h: &Host, a: &[Data], moves: bool) -> Answer {
     if length == 0 {
         return range_at(h, to_text, at, at);
     }
-    check(h, to_text, at, at)?;
     if moves {
         check(h, from_text, from.start, from.end)?;
     }
     h.charge_call((length + to_text.index.text.len()) as u64)?;
     let fragment = copied(h, &from);
     let inserted = fragment.text();
+    let taker = receiver(h, to_text, at, &fragment)?;
     one_step(h, from_text.item, |h| {
         let style = kept_style(h, to_text, at, at, |_, next| next != '\n' || inserted.ends_with('\n'));
-        insert(h, to_text, at, fragment)?;
+        insert(h, to_text, taker, at, fragment)?;
         keep_style(h, to_text, at + inserted.len(), style)?;
         note(h, to_text, at, 0, &inserted, How::Placed)?;
         if moves {
