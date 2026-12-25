@@ -345,6 +345,65 @@ fn groups_around_an_instance_come_back_from_svg_as_they_were() {
     }
 }
 
+/// A half-opaque group around a placed document or a brushed stroke is marked when the art of the file
+/// or of the brush blends with the art below, and comes back drawing as it did.
+#[test]
+fn groups_around_a_file_or_a_brushed_stroke_come_back_from_svg_as_they_were() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument, placed_document};
+
+    let page = Rect::new(0.0, 0.0, 40.0, 40.0);
+    let rect = |d: &mut Document, color: Color| {
+        Node::path(d.alloc_id(), shapes::rectangle(page), Appearance::basic(Paint::solid(color), Paint::None, 0.0))
+    };
+    for what in ["file", "brush"] {
+        for (blend, isolate) in [(BlendMode::Multiply, false), (BlendMode::Multiply, true), (BlendMode::Normal, false)] {
+            let mut d = Document::new(40.0, 40.0);
+            let yellow = rect(&mut d, Color::rgb8(255, 255, 0));
+            let mut art = rect(&mut d, Color::rgb8(0, 255, 255));
+            art.blend = blend;
+            let n = if what == "file" {
+                let key = format!("svg-blending {blend:?}");
+                let p = PlacedDocument {
+                    link: LinkInfo::new("/art/card.vectorcraft"),
+                    key: key.clone(),
+                    bounding: false,
+                    page_box: Default::default(),
+                    width: 40.0,
+                    height: 40.0,
+                    xf: Affine::IDENTITY,
+                    placement: Default::default(),
+                };
+                let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+                let art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+                placed_document::prime(&p, blob.bytes.clone(), (Document::new(40.0, 40.0), art, page));
+                d.images.insert(key, blob);
+                Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)))
+            } else {
+                store(&mut d, &[Brush { name: "Brush".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+                let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+                look.stroke_mut().unwrap().brush = Some("Brush".into());
+                Node::path(d.alloc_id(), shapes::line(Point::new(0.0, 20.0), Point::new(40.0, 20.0)), look)
+            };
+            let mut around = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+            (around.opacity, around.isolate) = (0.5, isolate);
+            let layer = d.layers[0].id;
+            for n in [yellow, around] {
+                d.insert(Some(layer), usize::MAX, n).unwrap();
+            }
+            let what = format!("{what}, {blend:?}, isolate {isolate}");
+            let svg = export(&d, &ExportOptions::default());
+            let blends = blend != BlendMode::Normal && !isolate;
+            assert_eq!(svg.contains("data-vc-blend-through"), blends, "{what}: {svg}");
+            let (canvas, back) = (render_artboard(&d), render_artboard(&import(&svg).unwrap()));
+            // Multiplied with the yellow, the cyan has no blue.
+            let blue = canvas.pixel(20, 20)[2];
+            assert_eq!(blue < 4, blends, "{what}: {blue}");
+            assert_similar(&back, &canvas, 4.0, 0.01);
+        }
+    }
+}
+
 /// A translucent instance in the art of an inline graphic is marked too. The stroke in that art scales
 /// with the type, so SVG export writes the art in place, without object ids.
 #[test]

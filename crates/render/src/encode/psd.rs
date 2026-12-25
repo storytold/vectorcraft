@@ -477,7 +477,8 @@ pub(crate) fn export_within(
         let mut base = doc.clone();
         base.layers.clear();
         let ro = RenderOptions { background: None, ..ro };
-        let symbols = blending_symbols(doc);
+        let boxes = doc.symbol_boxes();
+        let symbols = blending_symbols(doc, &boxes);
         let mut parts = Parts {
             r,
             base,
@@ -494,6 +495,7 @@ pub(crate) fn export_within(
             most_apart: MAX_APART,
             split: false,
             symbols,
+            boxes: &boxes,
             placed: RefCell::default(),
             lost: vec![],
             art: vec![],
@@ -699,6 +701,8 @@ struct Parts<'a> {
     split: bool,
     /// The symbols whose instances blend with the art below ([`blending_symbols`]).
     symbols: HashSet<String>,
+    /// The boxes of the exported document, which keep what they found of its placed files and brushes.
+    boxes: &'a SymbolBoxes<'a>,
     /// The type laid out for its inline graphics.
     placed: RefCell<PlacedInlines>,
     /// Objects written as pixels that no longer blend with the art below.
@@ -885,7 +889,7 @@ impl Parts<'_> {
     }
 
     fn blending(&self) -> Blending<'_> {
-        Blending { doc: &self.base, symbols: &self.symbols, placed: &self.placed, in_symbol: false }
+        Blending { doc: &self.base, symbols: &self.symbols, boxes: self.boxes, placed: &self.placed, in_symbol: false }
     }
 
     /// Does child `c` of a group that is split blend, itself or something inside it, with a layer
@@ -1034,6 +1038,8 @@ struct Blending<'a> {
     doc: &'a Document,
     /// Its [`blending_symbols`].
     symbols: &'a HashSet<String>,
+    /// What tells whether the art of its placed files and brushes blends.
+    boxes: &'a SymbolBoxes<'a>,
     /// The type in it laid out so far.
     placed: &'a RefCell<PlacedInlines>,
     /// The art is a symbol's, which its instances can scale.
@@ -1125,17 +1131,22 @@ fn item_blends(n: &Node, i: &AppearanceItem) -> bool {
 ///
 /// An instance blends when its symbol does or when it gives an object of its art a blend mode. One
 /// that takes its symbol's blend modes away still counts. Type blends when the symbol of an inline
-/// graphic that it draws does ([`inline_blends`]).
+/// graphic that it draws does ([`inline_blends`]). A placed document blends when the art of its file
+/// does, and a painted stroke with a brush when the brush's art does.
 fn blends_through(n: &Node, by: Blending) -> bool {
     let items = || n.appearance.items.iter().filter(|i| item_blends(n, i));
+    let painted_brush = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()) && effects::paints(i);
+    let brushed = |n: &Node| n.appearance.items.iter().any(painted_brush) && by.boxes.brush_art_blends(n);
     let inside = |c: &Node| c.blend != BlendMode::Normal || !c.isolate && blends_through(c, by);
     match &n.kind {
-        NodeKind::Path { .. } | NodeKind::Compound { .. } => items().next().is_some(),
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => items().next().is_some() || brushed(n),
         NodeKind::Text(t) => {
             items().next().is_some()
-                || n.type_path_shape().is_some_and(|path| path.appearance.items.iter().any(|i| item_blends(&path, i)))
+                || brushed(n)
+                || n.type_path_shape().is_some_and(|path| path.appearance.items.iter().any(|i| item_blends(&path, i)) || brushed(&path))
                 || inline_blends(t, by)
         }
+        NodeKind::PlacedDocument(_) => by.boxes.shown_art_blends(n),
         NodeKind::Image(_) => items().any(|i| effects::gives_image_shape(i.effects())),
         NodeKind::SymbolInstance { symbol, .. } => {
             by.symbols.contains(symbol) || n.extras().symbol_overrides.iter().any(|o| o.blend.is_some_and(|b| b != BlendMode::Normal))
@@ -1176,12 +1187,12 @@ fn inline_blends(t: &TextObject, by: Blending) -> bool {
 
 /// The symbols of `doc` whose art blends with what is below an instance of them, directly or
 /// through the symbols in it.
-fn blending_symbols(doc: &Document) -> HashSet<String> {
+fn blending_symbols(doc: &Document, boxes: &SymbolBoxes) -> HashSet<String> {
     let mut found = HashSet::new();
     let placed = RefCell::default();
     // Until a round finds no more: symbols nest, and a damaged file may nest them in a circle.
     loop {
-        let by = Blending { doc, symbols: &found, placed: &placed, in_symbol: true };
+        let by = Blending { doc, symbols: &found, boxes, placed: &placed, in_symbol: true };
         let blends = |art: &Node| art.blend != BlendMode::Normal || !art.isolate && blends_through(art, by);
         let more: Vec<String> = doc.symbols.iter().filter(|s| !found.contains(&s.name) && blends(&s.art)).map(|s| s.name.clone()).collect();
         if more.is_empty() {

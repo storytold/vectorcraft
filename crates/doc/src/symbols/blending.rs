@@ -1,31 +1,190 @@
-//! Blending in symbol art: whether it reaches the art below an instance or an inline graphic that
-//! shows the art ([`Node::blends_through_in`]).
+//! Blending in art that objects show by name: whether it reaches the art below a symbol instance, an
+//! inline graphic, a placed document or a stroke with a brush ([`Node::blends_through_in`]). The tile
+//! of a pattern is drawn as a picture of its own, so blending in it reaches nothing below the paint.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Weak};
 
+use serde::Deserialize;
+use serde_json::Value;
 use vectorcraft_color::BlendMode;
 
 use super::{Reads, SymbolBoxes};
-use crate::{Node, NodeKind};
+use crate::placed_document::{MAX_DEPTH, reads_revision};
+use crate::{AppearanceItem, Document, Node, NodeKind, PlacedDocument, StrokeLayer};
 
 #[cfg(test)]
 thread_local! {
-    /// How many objects of symbol art [`SymbolBoxes::own_art_blends`] has looked at on this thread.
+    /// How many objects of the art shown by name [`SymbolBoxes::own_art_blends`] has looked at on
+    /// this thread.
     static OBJECTS_SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The document's brushes in [`Document::unknown`], and the fields of a brush that hold its art.
+const BRUSHES: &str = "brushes";
+const BRUSH_ART: [&str; 6] = ["art", "side", "outer_corner", "inner_corner", "start", "end"];
+
+/// What an object shows by name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Shown {
+    /// The art of the symbol of this name.
+    Symbol(String),
+    /// The art of the document's brush of this name.
+    Brush(String),
+    /// The art of the brush of this name in the file placed under the key
+    /// ([`StrokeLayer::brush_placement`]).
+    FileBrush(Arc<str>, String),
+}
+
+/// What [`SymbolBoxes::in_file`] found, by the address of the file's document, how many files it is
+/// placed in and the brush asked about (`None`: the file's art). Each answer comes with the document,
+/// held weakly so that no other one takes its address, and with the [`reads_revision`] it holds for
+/// when it depends on the files placed in that one.
+type FileAnswers = HashMap<(usize, usize, Option<String>), (Weak<Document>, Option<u64>, bool)>;
+
+thread_local! {
+    static FILE_ANSWERS: RefCell<FileAnswers> = RefCell::default();
+}
+
+impl Node {
+    /// Whether this object, its members left out, shows art that [`Self::blends_through`] leaves out
+    /// and [`SymbolBoxes::shown_art_blends`] counts: that of a symbol, a placed document or a brush.
+    pub fn shows_named_art(&self) -> bool {
+        let by_kind = match &self.kind {
+            NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) => true,
+            NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
+            _ => false,
+        };
+        by_kind || open_brushed_strokes(self).next().is_some()
+    }
+}
+
+/// The strokes of `n`, those of its type path included, whose brush art is drawn straight onto the
+/// art below. A stroke that is translucent or has a blend mode draws its brush art in an isolated
+/// group, and counts by its own blend mode. The strokes of a group or layer are left out, as in
+/// [`Node::blends_through_with`].
+fn open_brushed_strokes(n: &Node) -> impl Iterator<Item = &StrokeLayer> {
+    let members = n.is_container() && !matches!(n.kind, NodeKind::Compound { .. });
+    let type_path = match &n.kind {
+        NodeKind::Text(t) => t.type_path_paint.as_deref(),
+        _ => None,
+    };
+    let items = n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items));
+    items.filter(move |_| !members).filter_map(|i| match i {
+        AppearanceItem::Stroke(s) if s.visible && s.brush.is_some() && s.opacity >= 1.0 && s.blend == BlendMode::Normal => Some(s),
+        _ => None,
+    })
+}
+
+/// The brushes of [`open_brushed_strokes`].
+fn shown_brushes(n: &Node) -> impl Iterator<Item = Shown> {
+    open_brushed_strokes(n).filter_map(|s| {
+        let name = s.brush.clone()?;
+        Some(match &s.brush_placement {
+            Some(key) => Shown::FileBrush(key.clone(), name),
+            None => Shown::Brush(name),
+        })
+    })
+}
+
+/// The art of the brush of `doc` named `name`: the first stored under that name that has art. The
+/// second and later brushes of one name are drawn as "Name 2", "Name 3"…, so a name that ends in a
+/// number and has no art of its own gives the art of all the later brushes stored under the name
+/// before the number.
+fn brush_art(doc: &Document, name: &str) -> Vec<Node> {
+    let entries = doc.unknown.get(BRUSHES).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let arts = |name: &str| -> Vec<Vec<Node>> {
+        let brushes = entries.iter().filter(|entry| entry.get("name").and_then(Value::as_str) == Some(name));
+        brushes.map(|brush| BRUSH_ART.iter().filter_map(|field| Node::deserialize(brush.get(*field)?).ok()).collect()).collect()
+    };
+    if let Some(art) = arts(name).into_iter().find(|art| !art.is_empty()) {
+        return art;
+    }
+    let repeated = name.rsplit_once(' ').filter(|(_, number)| number.parse::<u64>().is_ok());
+    repeated.map_or_else(Vec::new, |(base, _)| arts(base).into_iter().skip(1).flatten().collect())
 }
 
 impl SymbolBoxes<'_> {
     /// Whether blending in the art that `n` shows by name reaches the art below `n` unless `n`
-    /// isolates it: the art of the symbol of an instance, with the instance's overrides, and that of
-    /// the symbols of type's inline graphics. False for every other object. An instance whose
-    /// overrides take the symbol's blend modes away counts as if they were still there, which draws
-    /// the same picture.
+    /// isolates it: the art of the symbol of an instance, with the instance's overrides, that of the
+    /// symbols of type's inline graphics, that of a placed document, and that of the brushes `n`'s
+    /// strokes draw with. False for every other object. Art counts as blending when whether it is
+    /// drawn that way is not known here, which draws the same picture: that of an instance whose
+    /// overrides take the symbol's blend modes away, of a placed document whose file has not been read
+    /// (drawing it can read it), and of a brush whose stroke has no paint.
     pub fn shown_art_blends(&self, n: &Node) -> bool {
+        let mut shows = HashSet::new();
+        self.named_art_blends(n, &mut shows) || shows.iter().any(|shown| self.art_blends(shown))
+    }
+
+    /// Whether the art that `n` shows by name blends, as far as the instance or the placed document
+    /// tells by itself. When it is false, `shows` gets the symbols and brushes whose art can make it
+    /// true.
+    fn named_art_blends(&self, n: &Node, shows: &mut HashSet<Shown>) -> bool {
         match &n.kind {
-            NodeKind::SymbolInstance { symbol, .. } => self.art_blends(symbol) || self.overrides_blend(n, symbol),
-            NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|g| self.art_blends(&g.symbol)),
-            _ => false,
+            NodeKind::SymbolInstance { symbol, .. } => {
+                if self.overrides_blend(n, symbol) {
+                    return true;
+                }
+                shows.insert(Shown::Symbol(symbol.clone()));
+            }
+            NodeKind::Text(t) => shows.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|g| Shown::Symbol(g.symbol.clone()))),
+            NodeKind::PlacedDocument(p) => return self.placed_art_blends(p),
+            _ => {}
         }
+        shows.extend(shown_brushes(n));
+        false
+    }
+
+    /// Whether blending in the art of the brushes that `n`'s strokes draw with reaches the art below
+    /// `n` unless `n` isolates it, as [`Self::shown_art_blends`] counts it.
+    pub fn brush_art_blends(&self, n: &Node) -> bool {
+        shown_brushes(n).any(|brush| self.art_blends(&brush))
+    }
+
+    /// Whether blending in the art of the file placed as `p` reaches the art below it. The canvas and
+    /// the writers draw that art straight onto the page.
+    fn placed_art_blends(&self, p: &PlacedDocument) -> bool {
+        self.reads_files.set(true);
+        let read = p.art_read(Some(self.doc)).0;
+        let not_read = self.doc.mounted_placement(p).is_none()
+            && read.as_ref().is_none_or(|read| read.preview)
+            && self.doc.images.contains_key(&p.key);
+        not_read
+            || read.is_some_and(|read| {
+                self.in_file(&read.doc, None, |file| {
+                    let mut shows = HashSet::new();
+                    file.root_blends(&read.art, &mut shows) || shows.iter().any(|shown| file.art_blends(shown))
+                })
+            })
+    }
+
+    /// `answer` in the boxes of `doc`, the document of a file placed in this one, or false for a file
+    /// placed too deep to be drawn ([`MAX_DEPTH`]). The answer about `doc`'s art, or about its brush
+    /// `brush`, is kept on this thread for as long as it holds ([`FileAnswers`]).
+    fn in_file(&self, doc: &Arc<Document>, brush: Option<&str>, answer: impl FnOnce(&SymbolBoxes) -> bool) -> bool {
+        self.reads_files.set(true);
+        if self.file_depth >= MAX_DEPTH {
+            return false;
+        }
+        let key = (Arc::as_ptr(doc) as usize, self.file_depth, brush.map(str::to_owned));
+        let revision = reads_revision();
+        let holds = |at: Option<u64>| at.is_none_or(|at| at == revision);
+        let known = FILE_ANSWERS.with_borrow(|kept| kept.get(&key).filter(|(_, at, _)| holds(*at)).map(|(_, _, blends)| *blends));
+        if let Some(blends) = known {
+            return blends;
+        }
+        let _reads = doc.use_prepared_placed_reads();
+        let mut file = doc.symbol_boxes();
+        file.file_depth = self.file_depth + 1;
+        let blends = answer(&file);
+        let at = file.reads_files.get().then_some(revision);
+        FILE_ANSWERS.with_borrow_mut(|kept| {
+            kept.retain(|_, (doc, at, _)| doc.strong_count() > 0 && holds(*at));
+            kept.insert(key, (Arc::downgrade(doc), at, blends));
+        });
+        blends
     }
 
     /// Whether the overrides of instance `inst` of the symbol named `name` add a blend mode to its art.
@@ -34,72 +193,78 @@ impl SymbolBoxes<'_> {
         !overrides.is_empty() && self.symbol_art(name).is_some_and(|art| crate::symbol_overrides::adds_blend(art, overrides))
     }
 
-    /// Whether blending in the art of the symbol named `name`, or in the art of the symbols that art
-    /// shows at any depth, reaches the art below an instance without overrides. The art of each
-    /// symbol is searched once for these boxes, however many symbols show it and also when symbols
-    /// hold each other.
-    fn art_blends(&self, name: &str) -> bool {
+    /// Whether blending in the art of `shown`, or in the art of the symbols and brushes that art shows
+    /// at any depth, reaches the art below an object that shows it, the overrides of an instance left
+    /// out. The art of each symbol and brush is searched once for these boxes, however much art shows
+    /// it and also when symbols hold each other or a brush draws itself.
+    fn art_blends(&self, shown: &Shown) -> bool {
         self.note(Reads::Symbols);
-        if let Some(known) = self.blending.borrow().get(name) {
+        if let Some(known) = self.blending.borrow().get(shown) {
             return *known;
         }
-        // The symbols reached so far, the symbols whose art shows each of them, and those that blend.
-        let mut found: HashMap<String, bool> = HashMap::new();
-        let mut shown_in: HashMap<String, Vec<String>> = HashMap::new();
+        // The symbols and brushes reached so far, those whose art shows each of them, and those that
+        // blend.
+        let mut found: HashMap<Shown, bool> = HashMap::new();
+        let mut shown_in: HashMap<Shown, Vec<Shown>> = HashMap::new();
         let mut blending = Vec::new();
-        let mut to_search = vec![name.to_string()];
-        while let Some(name) = to_search.pop() {
-            if found.contains_key(&name) {
+        let mut to_search = vec![shown.clone()];
+        while let Some(shown) = to_search.pop() {
+            if found.contains_key(&shown) {
                 continue;
             }
-            found.insert(name.clone(), false);
-            let known = self.blending.borrow().get(&name).copied();
+            found.insert(shown.clone(), false);
+            let known = self.blending.borrow().get(&shown).copied();
             let mut shows = HashSet::new();
-            // An instance shows its symbol's art whatever the visibility of the art's root.
-            let blends = known.unwrap_or_else(|| {
-                let art = self.symbol_art(&name);
-                art.is_some_and(|art| art.blend != BlendMode::Normal || (!art.isolate && self.own_art_blends(art, &mut shows)))
-            });
-            if blends {
-                blending.push(name);
+            if known.unwrap_or_else(|| self.search(&shown, &mut shows)) {
+                blending.push(shown);
                 continue;
             }
-            for shown in shows {
-                shown_in.entry(shown.clone()).or_default().push(name.clone());
-                to_search.push(shown);
+            for inner in shows {
+                shown_in.entry(inner.clone()).or_default().push(shown.clone());
+                to_search.push(inner);
             }
         }
-        // A symbol whose art shows one that blends does too.
-        while let Some(name) = blending.pop() {
-            blending.extend(shown_in.remove(&name).unwrap_or_default());
-            found.insert(name, true);
+        // A symbol or brush whose art shows one that blends does too.
+        while let Some(shown) = blending.pop() {
+            blending.extend(shown_in.remove(&shown).unwrap_or_default());
+            found.insert(shown, true);
         }
-        let blends = found.get(name).is_some_and(|blends| *blends);
+        let blends = found.get(shown).is_some_and(|blends| *blends);
         self.blending.borrow_mut().extend(found);
         blends
     }
 
-    /// [`Node::blends_through`] of `n`, an object of symbol art, with the overrides of the instances
-    /// in it. When it is false, `shows` holds the symbols whose art can make it true.
-    fn own_art_blends(&self, n: &Node, shows: &mut HashSet<String>) -> bool {
+    /// Whether the art of `shown` blends by itself. When it is false, `shows` holds the symbols and
+    /// brushes whose art can make it true.
+    fn search(&self, shown: &Shown, shows: &mut HashSet<Shown>) -> bool {
+        match shown {
+            Shown::Symbol(name) => self.symbol_art(name).is_some_and(|art| self.root_blends(art, shows)),
+            Shown::Brush(name) => brush_art(self.doc, name).iter().any(|art| self.root_blends(art, shows)),
+            Shown::FileBrush(key, name) => {
+                let Some(file) = self.doc.placed_brush_owner(key) else { return false };
+                // The document's own brush of that name can take its place.
+                if !self.doc.holds_placed_resources(key) {
+                    shows.insert(Shown::Brush(name.clone()));
+                }
+                let name = self.doc.mounted_brush_art(key, name).map_or(name.as_str(), |(stored, _)| stored);
+                self.in_file(&file, Some(name), |file| file.art_blends(&Shown::Brush(name.to_owned())))
+            }
+        }
+    }
+
+    /// [`Self::own_art_blends`] of `art`, the root of art shown by name, with its own blend mode and
+    /// isolation. It is drawn whatever its visibility.
+    fn root_blends(&self, art: &Node, shows: &mut HashSet<Shown>) -> bool {
+        art.blend != BlendMode::Normal || (!art.isolate && self.own_art_blends(art, shows))
+    }
+
+    /// [`Node::blends_through`] of `n`, an object of art shown by name, with the overrides of the
+    /// instances and the placed documents in it. When it is false, `shows` holds the symbols and
+    /// brushes whose art can make it true.
+    fn own_art_blends(&self, n: &Node, shows: &mut HashSet<Shown>) -> bool {
         #[cfg(test)]
         OBJECTS_SEARCHED.with(|c| c.set(c.get() + 1));
-        if n.blends_through_with(&mut |c| self.own_art_blends(c, shows)) {
-            return true;
-        }
-        match &n.kind {
-            NodeKind::SymbolInstance { symbol, .. } => {
-                if self.overrides_blend(n, symbol) {
-                    return true;
-                }
-                if !shows.contains(symbol) {
-                    shows.insert(symbol.clone());
-                }
-            }
-            NodeKind::Text(t) => shows.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|g| g.symbol.clone())),
-            _ => {}
-        }
-        false
+        n.blends_through_with(&mut |c| self.own_art_blends(c, shows)) || self.named_art_blends(n, shows)
     }
 }
 
@@ -111,6 +276,7 @@ mod tests {
     use vectorcraft_color::{Color, Paint};
 
     use super::*;
+    use crate::placed_document::prime;
     use crate::{Appearance, Document, InlineArt, Symbol, SymbolOverride, TextObject, TextRun};
 
     fn square(d: &mut Document, blend: BlendMode) -> Node {
@@ -295,5 +461,237 @@ mod tests {
         // The group and its members: two objects in the lowest symbol and three in each other one.
         assert_eq!(searched(|| assert!(!top.blends_through_in(&boxes))), 2 + 199 * 3);
         assert_eq!(searched(|| assert!(!top.blends_through_in(&boxes))), 0, "asked again");
+    }
+
+    fn placed(d: &mut Document, key: &str) -> (PlacedDocument, Node) {
+        let p = PlacedDocument {
+            link: crate::LinkInfo::new("/art/card.vectorcraft"),
+            key: key.into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 10.0,
+            height: 10.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        (p.clone(), Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p))))
+    }
+
+    /// The file `p` reads as `file` showing `art`, from here on.
+    fn read_as(p: &PlacedDocument, file: Document, art: Node) {
+        prime(p, Arc::new(vec![]), (file, art, Rect::new(0.0, 0.0, 10.0, 10.0)));
+    }
+
+    /// Adds a brush named `name` with `art` in its field `field`.
+    fn brush(d: &mut Document, name: &str, field: &str, art: &Node) {
+        let mut entry = serde_json::Map::new();
+        entry.insert("name".into(), name.into());
+        entry.insert(field.into(), serde_json::to_value(art).unwrap());
+        let brushes = d.unknown.entry(BRUSHES).or_insert_with(|| Value::Array(vec![]));
+        brushes.as_array_mut().unwrap().push(Value::Object(entry));
+    }
+
+    /// A line with a stroke that draws with the brush named `name`.
+    fn brushed(d: &mut Document, name: &str) -> Node {
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some(name.into());
+        Node::path(d.alloc_id(), shapes::line((0.0, 0.0).into(), (10.0, 0.0).into()), look)
+    }
+
+    /// A placed document blends through as the art of its file does, that of the symbols and files in
+    /// it included, unless it isolates.
+    #[test]
+    fn placed_documents_blend_through_as_the_art_of_their_file_does() {
+        for blend in [BlendMode::Normal, BlendMode::Multiply] {
+            let blends = blend != BlendMode::Normal;
+            let mut d = Document::new(100.0, 100.0);
+            let mut file = Document::new(10.0, 10.0);
+            let art = square(&mut file, blend);
+            symbol(&mut file, "Mark", vec![art]);
+            let mark = instance(&mut file, "Mark");
+            let art = group(&mut file, vec![mark]);
+            let (p, inside) = placed(&mut d, &format!("blending-inner {blend:?}"));
+            read_as(&p, file, art);
+            let mut outer = Document::new(10.0, 10.0);
+            let art = group(&mut outer, vec![inside.clone()]);
+            let (p, around) = placed(&mut d, &format!("blending-outer {blend:?}"));
+            read_as(&p, outer, art);
+            for (what, n) in [("a file", inside), ("a file in a file", around)] {
+                symbol(&mut d, what, vec![n.clone()]);
+                let shown = instance(&mut d, what);
+                let mut isolated = n.clone();
+                isolated.isolate = true;
+                let groups = [group(&mut d, vec![n]), group(&mut d, vec![shown]), group(&mut d, vec![isolated])];
+                let boxes = d.symbol_boxes();
+                assert!(!groups[0].blends_through(), "{what}: the art is left out without the document");
+                assert_eq!(groups.map(|g| g.blends_through_in(&boxes)), [blends, blends, false], "{what}, {blend:?}");
+            }
+        }
+    }
+
+    /// A placed document whose file has not been read counts as blending: its art is not known. One
+    /// without a file or a preview draws nothing.
+    #[test]
+    fn a_file_that_is_not_read_yet_counts_as_blending() {
+        let mut d = Document::new(100.0, 100.0);
+        let (p, n) = placed(&mut d, "blending-not-read");
+        assert!(!n.blends_through_in(&d.symbol_boxes()), "no file");
+        d.images.insert(p.key.clone(), crate::ImageBlob::new("application/json", b"unread".to_vec()));
+        assert!(n.blends_through_in(&d.symbol_boxes()), "not read yet");
+        let mut file = Document::new(10.0, 10.0);
+        let art = square(&mut file, BlendMode::Normal);
+        read_as(&p, file, art);
+        assert!(!n.blends_through_in(&d.symbol_boxes()), "read");
+    }
+
+    /// A brushed stroke blends through as the brush's art does, whichever tile of the brush holds it.
+    #[test]
+    fn brushed_strokes_blend_through_as_the_art_of_their_brush_does() {
+        for blend in [BlendMode::Normal, BlendMode::Multiply] {
+            let blends = blend != BlendMode::Normal;
+            for field in BRUSH_ART {
+                let mut d = Document::new(100.0, 100.0);
+                let art = square(&mut d, blend);
+                let art = group(&mut d, vec![art]);
+                brush(&mut d, "Brush", field, &art);
+                let line = brushed(&mut d, "Brush");
+                let children = vec![Arc::new(line.clone())];
+                let mut compound = Node::new(d.alloc_id(), NodeKind::Compound { children, rule: Default::default() });
+                compound.appearance = line.appearance.clone();
+                symbol(&mut d, "Holder", vec![line.clone()]);
+                let shown = instance(&mut d, "Holder");
+                let around = group(&mut d, vec![line.clone()]);
+                let boxes = d.symbol_boxes();
+                assert!(!line.blends_through(), "{field}: the art is left out without the document");
+                assert_eq!([line, compound, shown, around].map(|n| n.blends_through_in(&boxes)), [blends; 4], "{field}, {blend:?}");
+            }
+        }
+    }
+
+    /// A translucent stroke draws its brush art in an isolated group, and a hidden one draws none.
+    /// The stroke of a group does not count, as its other paints do not.
+    #[test]
+    fn brush_art_that_does_not_reach_the_art_below_does_not_count() {
+        let mut d = Document::new(100.0, 100.0);
+        let art = square(&mut d, BlendMode::Multiply);
+        brush(&mut d, "Brush", "art", &art);
+        let line = brushed(&mut d, "Brush");
+        let (mut translucent, mut hidden) = (line.clone(), line.clone());
+        translucent.appearance.stroke_mut().unwrap().opacity = 0.5;
+        hidden.appearance.stroke_mut().unwrap().visible = false;
+        let plain = square(&mut d, BlendMode::Normal);
+        let mut around = group(&mut d, vec![plain]);
+        around.appearance = line.appearance.clone();
+        let missing = brushed(&mut d, "Missing");
+        let boxes = d.symbol_boxes();
+        for (what, n, blends) in [
+            ("opaque", line, true),
+            ("translucent", translucent, false),
+            ("hidden", hidden, false),
+            ("a group's stroke", around, false),
+            ("no such brush", missing, false),
+        ] {
+            assert_eq!(n.blends_through_in(&boxes), blends, "{what}");
+        }
+    }
+
+    /// The second brush of a name is drawn as "Brush 2", unless a brush of that name is stored.
+    #[test]
+    fn a_repeated_brush_name_finds_the_art_of_the_later_brush() {
+        let mut d = Document::new(100.0, 100.0);
+        for blend in [BlendMode::Normal, BlendMode::Multiply] {
+            let art = square(&mut d, blend);
+            brush(&mut d, "Brush", "art", &art);
+        }
+        let [first, second, other] = ["Brush", "Brush 2", "Other 2"].map(|name| brushed(&mut d, name));
+        let boxes = d.symbol_boxes();
+        assert!(!first.blends_through_in(&boxes));
+        assert!(second.blends_through_in(&boxes));
+        assert!(!other.blends_through_in(&boxes));
+        let art = square(&mut d, BlendMode::Normal);
+        brush(&mut d, "Brush 2", "art", &art);
+        assert!(!second.blends_through_in(&d.symbol_boxes()));
+    }
+
+    /// A stroke of a placed file's art draws with the file's brush, or with the document's own brush
+    /// of that name when the document does not hold what the file's brush needs.
+    #[test]
+    fn strokes_that_name_a_files_brush_blend_through_as_that_brush_does() {
+        for (n, (in_file, own, blends)) in [(false, false, false), (true, false, true), (false, true, true)].into_iter().enumerate() {
+            let art = |d: &mut Document, multiplies| square(d, if multiplies { BlendMode::Multiply } else { BlendMode::Normal });
+            let mut d = Document::new(100.0, 100.0);
+            let mut file = Document::new(10.0, 10.0);
+            let page = art(&mut file, false);
+            let stamp = art(&mut file, in_file);
+            brush(&mut file, "Brush", "art", &stamp);
+            let stamp = art(&mut d, own);
+            brush(&mut d, "Brush", "art", &stamp);
+            let (p, _) = placed(&mut d, &format!("blending-file-brush {n}"));
+            read_as(&p, file, page);
+            let mut line = brushed(&mut d, "Brush");
+            line.appearance.stroke_mut().unwrap().brush_placement = Some(p.key.as_str().into());
+            assert_eq!(line.blends_through_in(&d.symbol_boxes()), blends, "in the file {in_file}, in the document {own}");
+        }
+    }
+
+    /// The tile of a pattern is drawn as a picture of its own.
+    #[test]
+    fn blending_in_a_pattern_tile_does_not_count() {
+        let mut d = Document::new(100.0, 100.0);
+        let art = square(&mut d, BlendMode::Multiply);
+        d.patterns.push(crate::pattern::PatternDef::new("Tile", vec![Arc::new(art)]));
+        let mut n = square(&mut d, BlendMode::Normal);
+        n.appearance.set_fill(crate::pattern::pattern_paint("Tile"));
+        let around = group(&mut d, vec![n]);
+        assert!(!around.blends_through_in(&d.symbol_boxes()));
+    }
+
+    /// A symbol and a brush that hold each other are searched once each, and a file that places
+    /// itself once for each depth it is drawn at.
+    #[test]
+    fn art_that_shows_itself_is_searched_to_the_end() {
+        for blend in [BlendMode::Normal, BlendMode::Multiply] {
+            let blends = blend != BlendMode::Normal;
+            let mut d = Document::new(100.0, 100.0);
+            let (held, last) = (instance(&mut d, "Holder"), square(&mut d, blend));
+            let art = group(&mut d, vec![held, last]);
+            brush(&mut d, "Brush", "art", &art);
+            let line = brushed(&mut d, "Brush");
+            symbol(&mut d, "Holder", vec![line.clone()]);
+            let holder = instance(&mut d, "Holder");
+            for n in [line, holder] {
+                let boxes = d.symbol_boxes();
+                let objects = searched(|| assert_eq!(n.blends_through_in(&boxes), blends, "{:?}, {blend:?}", n.kind));
+                // Two objects in the symbol, and three in the brush or two before the square's own blend mode.
+                assert!((2..=5).contains(&objects), "{objects} objects, {blend:?}");
+            }
+
+            let mut file = Document::new(10.0, 10.0);
+            let (p, inside) = placed(&mut file, &format!("blending-itself {blend:?}"));
+            let last = square(&mut file, blend);
+            let art = group(&mut file, vec![inside.clone(), last]);
+            read_as(&p, file, art);
+            let boxes = d.symbol_boxes();
+            let objects = searched(|| assert_eq!(inside.blends_through_in(&boxes), blends, "a file, {blend:?}"));
+            assert!((MAX_DEPTH..=3 * MAX_DEPTH).contains(&objects), "{objects} objects in a file, {blend:?}");
+        }
+    }
+
+    /// The art of a file or a brush is searched once, however many objects show it.
+    #[test]
+    fn a_file_and_a_brush_are_searched_once_for_all_that_show_them() {
+        let mut d = Document::new(100.0, 100.0);
+        let mut file = Document::new(10.0, 10.0);
+        let page = vec![square(&mut file, BlendMode::Normal), square(&mut file, BlendMode::Normal)];
+        let art = group(&mut file, page);
+        let (p, card) = placed(&mut d, "blending-many");
+        read_as(&p, file, art.clone());
+        brush(&mut d, "Brush", "art", &art);
+        let line = brushed(&mut d, "Brush");
+        for n in [card, line] {
+            let many = group(&mut d, vec![n; 200]);
+            let boxes = d.symbol_boxes();
+            assert_eq!(searched(|| assert!(!many.blends_through_in(&boxes))), 3, "the group and its squares");
+        }
     }
 }

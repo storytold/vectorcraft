@@ -773,7 +773,7 @@ const CACHE_BYTES: usize = 256 << 20;
 pub struct ReadDocument {
     key: String,
     /// Read from the preview, not the file.
-    preview: bool,
+    pub(crate) preview: bool,
     /// The bytes read (what tells a cached read is still the one shown).
     bytes: Arc<Vec<u8>>,
     /// The artboard (or art bounds) shown: what the object's box shows.

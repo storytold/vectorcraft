@@ -1136,6 +1136,75 @@ fn blending_that_cant_be_split_out_is_reported() {
     }
 }
 
+/// A placed document or a brushed stroke whose art blends can't be split into layers that blend as it
+/// does, directly or in a symbol. One whose art does not blend, or that a group isolates, loses nothing.
+#[test]
+fn blending_in_a_placed_file_or_brush_art_is_reported() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, ImageBlob, LinkInfo, NodeKind, PlacedDocument, Symbol, placed_document};
+
+    /// A 100 × 60 file with `art`, placed over the page.
+    fn placed(b: &mut DocBuilder, key: &str, art: Node) -> Node {
+        let p = PlacedDocument {
+            link: LinkInfo::new("/art/card.vectorcraft"),
+            key: key.into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 100.0,
+            height: 60.0,
+            xf: craft_geom::Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+        placed_document::prime(&p, blob.bytes.clone(), (Document::new(100.0, 60.0), art, Rect::new(0.0, 0.0, 100.0, 60.0)));
+        b.doc.images.insert(key.into(), blob);
+        Node::new(b.alloc(), NodeKind::PlacedDocument(Box::new(p)))
+    }
+    fn brushed(b: &mut DocBuilder, art: Node, paint: Paint) -> Node {
+        store(&mut b.doc, &[Brush { name: "Brush".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        let mut look = Appearance::basic(Paint::None, paint, 1.0);
+        look.stroke_mut().unwrap().brush = Some("Brush".into());
+        Node::path(b.alloc(), craft_geom::shapes::line((10.0, 20.0).into(), (90.0, 20.0).into()), look)
+    }
+    let black = Paint::solid(Color::BLACK);
+    for file in [true, false] {
+        let lost = |blend: BlendMode, how: &str| {
+            let doc = shaded(|b| {
+                let art = Node { blend, ..grey(b, "Shade") };
+                let n = if file {
+                    let art = Node::group(b.alloc(), vec![Arc::new(art)]);
+                    placed(b, &format!("psd-blending {blend:?}, {how}"), art)
+                } else {
+                    brushed(b, art, black.clone())
+                };
+                let n = match how {
+                    "symbol" => {
+                        let art = Arc::new(Node::group(b.alloc(), vec![Arc::new(n)]));
+                        b.doc.symbols.push(Symbol { name: "Mark".into(), art, dynamic: false });
+                        Node::new(b.alloc(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY })
+                    }
+                    "isolated" => Node { isolate: true, ..Node::group(b.alloc(), vec![Arc::new(n)]) },
+                    _ => n,
+                };
+                b.add(n);
+            });
+            export_lost(&doc, PsdOptions::default()).1
+        };
+        for how in ["direct", "symbol"] {
+            assert_eq!(lost(BlendMode::Multiply, how), ["Shading"], "{how}, file {file}");
+            assert!(lost(BlendMode::Normal, how).is_empty(), "{how}, file {file}: the art does not blend");
+        }
+        assert!(lost(BlendMode::Multiply, "isolated").is_empty(), "file {file}");
+    }
+    let unpainted = shaded(|b| {
+        let art = multiply(grey(b, "Shade"));
+        let n = brushed(b, art, Paint::None);
+        b.add(n);
+    });
+    assert!(export_lost(&unpainted, PsdOptions::default()).1.is_empty(), "a stroke of None draws no brush art");
+}
+
 /// An object's fill with a blend mode is reported only when the object paints it: a fill of None or
 /// at no opacity paints nothing on any object, and an image's fill needs an effect that gives it a
 /// shape.

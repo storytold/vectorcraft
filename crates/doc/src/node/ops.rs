@@ -1592,15 +1592,16 @@ impl Node {
 
     /// Whether blending inside this object reaches the art below it unless the object isolates
     /// it: a blend mode other than Normal on a child (or, in a leaf, on a fill or stroke that has
-    /// a paint), directly or through children that don't isolate their own blending. The art of the
-    /// symbols that instances and inline graphics show is left out: [`Self::blends_through_in`]
-    /// counts it.
+    /// a paint), directly or through children that don't isolate their own blending. The art that
+    /// symbol instances, inline graphics, placed documents and brushed strokes show is left out
+    /// ([`Self::shows_named_art`]): [`Self::blends_through_in`] counts it.
     pub fn blends_through(&self) -> bool {
         self.blends_through_with(&mut |c| c.blends_through())
     }
 
     /// [`Self::blends_through`] in the document of `symbols`, where an instance and an inline graphic
-    /// blend as their symbols' art does ([`SymbolBoxes::shown_art_blends`]).
+    /// blend as their symbols' art does, a placed document as the art of its file and a brushed
+    /// stroke as its brush's art ([`SymbolBoxes::shown_art_blends`]).
     pub fn blends_through_in(&self, symbols: &SymbolBoxes) -> bool {
         self.blends_through_with(&mut |c| c.blends_through_in(symbols)) || symbols.shown_art_blends(self)
     }

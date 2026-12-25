@@ -727,9 +727,10 @@ impl DocInputs {
         self.patterns == other.patterns
     }
 
-    /// Whether `self` and `other` were made from the same symbols: their names and art.
-    pub(crate) fn same_symbols(&self, other: &DocInputs) -> bool {
-        self.symbols == other.symbols
+    /// Whether `self` and `other` were made from the same symbols and images: their names and art,
+    /// and their keys, pixels and previews.
+    pub(crate) fn same_symbols_and_images(&self, other: &DocInputs) -> bool {
+        (self.symbols, self.images) == (other.symbols, other.images)
     }
 }
 

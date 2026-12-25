@@ -146,6 +146,79 @@ fn a_knockout_group_around_an_instance_is_non_isolated_when_its_art_blends() {
     }
 }
 
+/// `d`, made by [`half_group`], with the Multiply square of its group in the art of a file placed in
+/// its place.
+fn with_a_placed_file(mut d: Document, key: &str) -> Document {
+    use vectorcraft_doc::{ImageBlob, LinkInfo, NodeKind, PlacedDocument, placed_document};
+
+    let g = d.layers[0].children().unwrap()[1].id;
+    let art = d.node(g).unwrap().children().unwrap()[0].clone();
+    let p = PlacedDocument {
+        link: LinkInfo::new("/art/card.vectorcraft"),
+        key: key.into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 100.0,
+        height: 100.0,
+        xf: craft_geom::Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+    let art = Node::group(NodeId(0), vec![art]);
+    placed_document::prime(&p, blob.bytes.clone(), (Document::new(100.0, 100.0), art, Rect::new(0.0, 0.0, 100.0, 100.0)));
+    d.images.insert(key.into(), blob);
+    let placed = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)));
+    d.node_mut(g).unwrap().children_mut().unwrap()[0] = std::sync::Arc::new(placed);
+    d
+}
+
+/// `d`, made by [`half_group`], with the Multiply square of its group as the art of a Scatter brush
+/// that a stroke of `opacity` draws in its place.
+fn with_a_brushed_stroke(mut d: Document, opacity: f32) -> Document {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+
+    let g = d.layers[0].children().unwrap()[1].id;
+    let art = (*d.node(g).unwrap().children().unwrap()[0]).clone();
+    store(&mut d, &[Brush { name: "Brush".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    let stroke = look.stroke_mut().unwrap();
+    (stroke.brush, stroke.opacity) = (Some("Brush".into()), opacity);
+    let line = Node::path(d.alloc_id(), shapes::line((5.0, 50.0).into(), (95.0, 50.0).into()), look);
+    d.node_mut(g).unwrap().children_mut().unwrap()[0] = std::sync::Arc::new(line);
+    d
+}
+
+/// [`half_group`] with a square that does not blend.
+fn plain_half_group() -> Document {
+    let mut d = half_group(false);
+    let g = d.layers[0].children().unwrap()[1].id;
+    std::sync::Arc::make_mut(&mut d.node_mut(g).unwrap().children_mut().unwrap()[0]).blend = BlendMode::Normal;
+    d
+}
+
+/// A half-opaque group around a placed document or a brushed stroke is written non-isolated when the
+/// art of the file or of the brush blends, as the group around that art is.
+#[test]
+fn a_group_around_a_file_or_a_brushed_stroke_is_written_as_around_their_art() {
+    let blending = [with_a_placed_file(half_group(false), "pdf-blending"), with_a_brushed_stroke(half_group(false), 1.0)];
+    for (what, d) in ["placed document", "brushed stroke"].into_iter().zip(blending) {
+        let t = text(&d);
+        assert!(!t.contains("/Itrue"), "{what}: {t}");
+        assert!(t.contains("/SMask") && t.contains("/Alpha") && t.contains("/BM/Multiply"), "{what}: {t}");
+    }
+    for (what, d) in [
+        ("isolated around a placed document", with_a_placed_file(half_group(true), "pdf-isolated")),
+        ("a placed document that does not blend", with_a_placed_file(plain_half_group(), "pdf-plain")),
+        ("isolated around a brushed stroke", with_a_brushed_stroke(half_group(true), 1.0)),
+        ("a brushed stroke that does not blend", with_a_brushed_stroke(plain_half_group(), 1.0)),
+        // The stroke's own group isolates its brush art.
+        ("a half-opaque brushed stroke", with_a_brushed_stroke(half_group(false), 0.5)),
+    ] {
+        let t = text(&d);
+        assert!(t.contains("/Itrue") && !t.contains("/Alpha"), "{what}: {t}");
+    }
+}
+
 #[test]
 fn a_knockout_group_with_blending_elements_is_non_isolated_unless_isolated() {
     for isolate in [false, true] {

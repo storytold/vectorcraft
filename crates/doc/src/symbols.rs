@@ -198,9 +198,14 @@ pub struct SymbolBoxes<'a> {
     /// Whether the art of each symbol checked so far shows a layer whose Preview is off, by symbol
     /// name ([`Self::outlines_a_layer`]).
     outlined_layers: RefCell<HashMap<String, bool>>,
-    /// Whether blending in the art of each symbol checked so far reaches the art below its
-    /// instances, by symbol name ([`Self::art_blends`]).
-    blending: RefCell<HashMap<String, bool>>,
+    /// Whether blending in the art of each symbol and brush checked so far reaches the art below what
+    /// shows it ([`Self::art_blends`]).
+    blending: RefCell<HashMap<blending::Shown, bool>>,
+    /// How many files the document is placed in, for the boxes [`Self::in_file`] makes.
+    file_depth: usize,
+    /// Whether an answer about blending came from a file placed in the document
+    /// ([`Self::in_file`]).
+    reads_files: Cell<bool>,
     /// Whether the art of each symbol checked so far draws a turned or stretched Repeat in an inline
     /// graphic, by how the art is shown and symbol name ([`Self::draws_inline_repeat`]).
     inline_repeats: RefCell<HashMap<InlineUse, HashMap<String, bool>>>,
@@ -472,6 +477,8 @@ impl Document {
             depth_objects: Cell::new(0),
             outlined_layers: RefCell::default(),
             blending: RefCell::default(),
+            file_depth: 0,
+            reads_files: Cell::new(false),
             inline_repeats: RefCell::default(),
             quick: Cell::new(false),
             exact_geometry: false,
