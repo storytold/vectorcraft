@@ -12357,6 +12357,99 @@ fn clipped_envelopes_of_scaled_instances_keep_their_comparisons_with_artboards()
     }
 }
 
+/// A clipping path that cuts only an envelope the reader doesn't open live, as its type has text wrap
+/// options, leaves the envelopes beside it on the artboards they lie on: 64 of them, off all 16
+/// artboards, leave type with a Warp its comparisons.
+#[test]
+fn a_clipped_envelope_written_as_its_art_takes_no_comparisons_from_warped_type() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let points = [(30.0, 0.0), (410.0, 0.0), (30.0, 410.0), (410.0, 410.0)].map(kurbo::Point::from).to_vec();
+    let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+    let mut doc = Document::new(200.0, 100.0);
+    for i in 1..16 {
+        let rect = Rect::new(0.0, 0.0, 200.0, 100.0 + f64::from(i));
+        doc.artboards.push(Artboard { id: doc.next_artboard_id(), rect, ..doc.artboards[0].clone() });
+    }
+    let mut n = label(&mut doc, 60.0, 60.0, "First");
+    n.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+    put(&mut doc, n);
+    let mut wrapped = typed_envelope_node(&mut doc, kind.clone(), false);
+    let NodeKind::Envelope { content, .. } = &mut wrapped.kind else { unreachable_envelope() };
+    Arc::make_mut(content.last_mut().unwrap()).extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 6.0, invert: false });
+    let cut = shapes::rectangle(Rect::new(395.0, 395.0, 405.0, 405.0));
+    let cut = Node::path(doc.alloc_id(), cut, Appearance::default());
+    let clipped = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(cut), Arc::new(wrapped)], clip: true });
+    let live = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(clipped), Arc::new(live)]);
+    doc.symbols.push(Symbol { dynamic: false, name: "Bent".into(), art: Arc::new(art) });
+    for _ in 0..crate::import::ENVELOPE_CHECKS / 4 {
+        let n = instance(&mut doc, "Bent", Affine::translate((10.0, 205.0)) * Affine::scale(0.5));
+        put(&mut doc, n);
+    }
+    let (p, warnings) = private_data(&doc, &opts()).unwrap();
+    assert!(warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
+    let (back, notes) = crate::ai_alone(&p.data).unwrap();
+    let typed = back.layers[0].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).count();
+    assert_eq!(typed, 1, "{notes:?}");
+}
+
+/// The copy without 9-slice guides of a placed document's symbol is defined only where art shows it.
+/// The 52 envelopes of a copy that nothing shows leave type with a Warp its comparisons with ten
+/// artboards; those of a copy an instance shows take them, with the symbol's own.
+#[test]
+fn only_shown_copies_of_placed_symbols_take_comparisons_from_warped_type() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    use vectorcraft_doc::placed_document::{PlacedDocument, prime};
+    let frame = Rect::new(0.0, 0.0, 200.0, 100.0);
+    let points = [(30.0, 10.0), (170.0, 0.0), (30.0, 90.0), (170.0, 90.0)].map(kurbo::Point::from).to_vec();
+    let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+    let mut linked = Document::new(200.0, 100.0);
+    let envelopes = (0..52).map(|_| Arc::new(envelope_node(&mut linked, kind.clone(), 50.0, false, EnvelopeOptions::NEW))).collect();
+    let panel = Node::group(linked.alloc_id(), envelopes);
+    linked.symbols.push(Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(panel) });
+    linked.set_symbol_nine_slice("Panel", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let beside = square(&mut linked, Rect::new(150.0, 80.0, 160.0, 90.0), LEAF);
+    let art = Node::group(linked.alloc_id(), vec![Arc::new(beside)]);
+    let placed = PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("panel.vectorcraft"),
+        key: "warp-comparisons".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 200.0,
+        height: 100.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = vectorcraft_doc::ImageBlob::new("application/json", b"warp-comparisons".to_vec());
+    prime(&placed, blob.bytes.clone(), (linked, art, frame));
+    let mut host = Document::new(200.0, 100.0);
+    for i in 1..10 {
+        let rect = Rect::new(0.0, 0.0, 200.0, 100.0 + f64::from(i));
+        host.artboards.push(Artboard { id: host.next_artboard_id(), rect, ..host.artboards[0].clone() });
+    }
+    host.images.insert(placed.key.clone(), blob);
+    let mut n = label(&mut host, 60.0, 60.0, "First");
+    n.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+    put(&mut host, n);
+    let n = Node::new(host.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
+    put(&mut host, n);
+    let host = host.with_placed_art().into_owned();
+    let copy = host.symbols.iter().find(|s| host.is_unsliced_copy(&s.name)).expect("a copy without guides").name.clone();
+    for shown in [false, true] {
+        let mut doc = host.clone();
+        if shown {
+            let n = instance(&mut doc, &copy, Affine::IDENTITY);
+            put(&mut doc, n);
+        }
+        let (p, warnings) = private_data(&doc, &opts()).unwrap();
+        assert_eq!(warnings.iter().any(|w| w == writer::TYPE), shown, "{warnings:?}");
+        let (back, notes) = crate::ai_alone(&p.data).unwrap();
+        assert_eq!(back.symbols.iter().any(|s| s.name == copy), shown);
+        let typed = back.layers[0].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).count();
+        assert_eq!(typed, usize::from(!shown), "{notes:?}");
+    }
+}
+
 /// A radial gradient of two stops, the outer one see-through.
 fn glow() -> Gradient {
     ramp(GradientKind::Radial, &[(0.0, Color::rgb(1.0, 1.0, 0.0), 1.0, 0.5), (1.0, Color::rgb(0.1, 0.2, 0.8), 0.25, 0.5)])

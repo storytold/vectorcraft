@@ -67,22 +67,28 @@ fn envelopes(n: &Node, f: &mut dyn FnMut(&Node)) {
     }
 }
 
-/// Does a clipping path in `n`, or in the symbols that it shows, cut one of the [`envelopes`] there,
-/// at any depth? With `cut`, one cuts `n` itself. `seen` holds the symbols looked at, by name, each
-/// with whether the art was cut.
-fn cuts_envelope<'a>(n: &'a Node, doc: &'a Document, cut: bool, seen: &mut HashSet<(&'a str, bool)>) -> bool {
-    let mut in_symbol = |name: &'a str| {
-        seen.insert((name, cut)) && doc.symbols.iter().find(|s| s.name == name).is_some_and(|s| cuts_envelope(&s.art, doc, cut, seen))
-    };
-    match &n.kind {
-        NodeKind::Envelope { .. } => cut && super::envelopes::recorded(n),
-        NodeKind::SymbolInstance { symbol, .. } => in_symbol(symbol),
-        NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|i| in_symbol(&i.symbol)),
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-            children.first().is_some_and(|c| super::clip_path(c).is_some()) && children.iter().any(|c| cuts_envelope(c, doc, true, seen))
-        }
-        _ => n.children().into_iter().flatten().any(|c| cuts_envelope(c, doc, cut, seen)),
+/// The copies without 9-slice guides of placed documents' symbols that no art of `doc` shows, by name.
+/// They have no definition ([`Writer::symbols`]), so nothing in them takes a check.
+fn unshown_copies(doc: &Document) -> HashSet<&str> {
+    fn shows<'a>(n: &'a Node, f: &mut dyn FnMut(&'a str)) {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => f(symbol),
+            NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| f(&i.symbol)),
+            _ => {}
+        });
     }
+    let (copies, own): (Vec<_>, Vec<_>) = doc.symbols.iter().partition(|s| doc.is_unsliced_copy(&s.name));
+    if copies.is_empty() {
+        return HashSet::new();
+    }
+    let mut unshown: HashMap<&str, &Node> = copies.iter().map(|s| (s.name.as_str(), &*s.art)).collect();
+    let designs = doc.graph_designs.iter().map(|g| &g.art);
+    let roots = doc.layers.iter().chain(own.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art)).chain(designs);
+    let mut left: Vec<&Node> = roots.map(|n| &**n).collect();
+    while let Some(n) = left.pop() {
+        shows(n, &mut |name| left.extend(unshown.remove(name)));
+    }
+    unshown.into_keys().collect()
 }
 
 /// How many objects of `doc`'s layers, opacity masks, symbols and pattern tiles are linked to a
@@ -1876,7 +1882,8 @@ impl Writer<'_> {
         let mut others: Vec<Option<Rect>> = self.styled.values().filter(|n| warped_image(n)).map(|n| reach(n)).collect();
         // Those of the symbols' art, and of its and the patterns' opacity masks, wherever they show.
         let mut held = HashMap::new();
-        for s in &doc.symbols {
+        let unshown = unshown_copies(doc);
+        for s in doc.symbols.iter().filter(|s| !unshown.contains(s.name.as_str())) {
             let defined = self.symbol_envelopes(&s.name, Place { moved: true, in_symbol: true, nest: 1 }, &mut held);
             others.extend(std::iter::repeat_n(None, defined.min(limit.saturating_sub(others.len()))));
         }
@@ -1887,7 +1894,7 @@ impl Writer<'_> {
                 if count > 0 && room > 0 {
                     // The reader compares an envelope in a symbol's art whole. Where a clipping path in
                     // that art cuts it, the box of what shows can miss pages the envelope is on.
-                    let at = if cuts_envelope(n, doc, false, &mut HashSet::new()) { None } else { reach(n) };
+                    let at = if self.cuts_envelope(n, doc, false, &mut HashSet::new()) { None } else { reach(n) };
                     others.extend(std::iter::repeat_n(at, count.min(room)));
                 }
             });
@@ -1895,7 +1902,8 @@ impl Writer<'_> {
         // The art of a pattern written as its tiles or as one period of its tiling is copied without
         // art styles, its opacity masks' too.
         let kept = self.pattern_styled.iter().filter(|(name, objects)| !objects.is_empty() && self.tile_form(name) == Some(TileForm::Tile));
-        let definitions = self.symbol_styled.values().chain(kept.map(|(_, objects)| objects)).flat_map(HashMap::values);
+        let defined = self.symbol_styled.iter().filter(|(name, _)| !unshown.contains(name.as_str()));
+        let definitions = defined.chain(kept).flat_map(|(_, objects)| objects.values());
         // A path whose gradient an effect moves is written as its drawn look and takes no check.
         let paths = |n: &&Arc<Node>| {
             compared_path(n)
@@ -1922,6 +1930,24 @@ impl Writer<'_> {
         warped.extend(definitions.clone().filter(paths).map(|_| no_page));
         others.extend(definitions.filter(|n| warped_image(n)).map(|_| None));
         crate::import::WarpedTypeSave::new(doc.artboards.iter().map(|a| a.rect).chain(art), &others, &warped)
+    }
+
+    /// Does a clipping path in `n`, or in the symbols that it shows, cut one of the [`envelopes`] there
+    /// that may be written live, at any depth? With `cut`, one cuts `n` itself. `seen` holds the symbols
+    /// looked at, by name, each with whether the art was cut.
+    fn cuts_envelope<'a>(&mut self, n: &'a Node, doc: &'a Document, cut: bool, seen: &mut HashSet<(&'a str, bool)>) -> bool {
+        let mut in_symbol = |name: &'a str| {
+            seen.insert((name, cut)) && doc.symbols.iter().find(|s| s.name == name).is_some_and(|s| self.cuts_envelope(&s.art, doc, cut, seen))
+        };
+        match &n.kind {
+            NodeKind::Envelope { content, .. } => cut && super::envelopes::recorded(n) && self.contents_read_back(content),
+            NodeKind::SymbolInstance { symbol, .. } => in_symbol(symbol),
+            NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|i| in_symbol(&i.symbol)),
+            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
+                children.first().is_some_and(|c| super::clip_path(c).is_some()) && children.iter().any(|c| self.cuts_envelope(c, doc, true, seen))
+            }
+            _ => n.children().into_iter().flatten().any(|c| self.cuts_envelope(c, doc, cut, seen)),
+        }
     }
 
     /// The envelopes that the art of symbol `name` may be written with live at `place`, up to the
