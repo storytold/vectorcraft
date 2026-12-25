@@ -8942,6 +8942,8 @@ fn linked_clip_frames(clip: &Arc<Node>) -> Vec<vectorcraft_doc::NodeId> {
 }
 
 const MASK_NOT_CLIPPED: &str = "some type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
+/// The warning when grouped paths in a compound path with type lose the opacity mask of their group.
+const PATHS_MASK_LEFT_OUT: &str = "some opacity masks of grouped paths in a compound path with type were left out";
 
 /// Area type in linked areas set in rendering mode 7 is one mask (§5.7, §15.5.3): its frames, still threaded, are one
 /// clipping path, a group in the first place of what it clips, directly in the clipping group, in a group of its own
@@ -9375,7 +9377,8 @@ fn legacy_type_used_as_a_mask_alone_or_grouped_in_a_compound_path_clips() {
     ];
     for (parts, clips) in masked {
         let r = legacy_read(&format!("q\n*u\n{parts}{text}*U\n{square}Q\n"));
-        assert_eq!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), clips, "{parts}: {:?}", r.warnings);
+        let warned = [MASK_NOT_CLIPPED, PATHS_MASK_LEFT_OUT].map(|warning| r.warnings.iter().any(|w| w == warning));
+        assert_eq!(warned, [!clips; 2], "{parts}: {:?}", r.warnings);
     }
     // Nor with a compound path of parts under one, nor beside art that a compound path doesn't draw: type to be shown.
     let shown = second.replace("7 Tr", "0 Tr");
@@ -9727,6 +9730,36 @@ fn the_transparency_after_a_compound_path_is_over_that_of_type_beside_its_paths(
         assert!(matches!((&text.kind, &path.kind), (NodeKind::Text(_), NodeKind::Compound { .. })), "{state}: {:?}", group.kind);
         assert_eq!(([group.opacity, text.opacity, path.opacity], doc.layers[0].opacity), (opacities, layer_opacity), "{state}");
     }
+}
+
+/// Type in a group with a path in a compound path keeps the opacity mask of that group, and of each group around it, where
+/// it doesn't clip and goes beside the paths. Type outside the group has none of them.
+#[test]
+fn type_beside_a_compound_paths_paths_keeps_the_opacity_masks_of_its_groups() {
+    let bar = clip_rect([5.0, 45.0, 60.0, 55.0], false).replace("W\nn\n", "f\n");
+    let art_of_mask = on_hidden_lines(&format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0)));
+    let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{art_of_mask}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n");
+    let text = point_type("4 Tr", "Hi");
+    let masked = format!("u\n{text}{bar}U\n{mask}");
+    for (parts, masks) in [(masked.clone(), 1), (format!("u\n{masked}U\n{mask}"), 2)] {
+        let r = legacy_read(&format!("*u\n{text}{parts}*U\n"));
+        for warning in [MASK_NOT_CLIPPED, PATHS_MASK_LEFT_OUT] {
+            assert!(r.warnings.iter().any(|w| w == warning), "{masks}: {:?}", r.warnings);
+        }
+        let a = art(&r.doc);
+        let [outside, inside, _path] = a[0].children().unwrap().as_slice() else { panic!("{masks}: {:?}", a[0].kind) };
+        let found = [outside, inside].map(|n| {
+            let mut found = 0;
+            n.walk(&mut |n| found += usize::from(n.extras().mask.is_some()));
+            (texts_in(n).len(), found)
+        });
+        assert_eq!(found, [(1, 0), (1, masks)]);
+    }
+    // So does type to be shown that a compound path in the group clips.
+    let (shown, clipping) = (text.replace("4 Tr", "0 Tr"), clip_rect([5.0, 45.0, 60.0, 55.0], false));
+    let doc = legacy_read(&format!("*u\nu\n*u\n{shown}{clipping}*U\n{text}U\n{mask}*U\n")).doc;
+    let texts: Vec<bool> = texts_in(&doc.layers[0]).iter().map(|n| n.extras().mask.is_some()).collect();
+    assert_eq!(texts, [true; 2]);
 }
 
 /// The text objects in `nodes` and the groups and compound paths under them, checking that nothing among them clips.

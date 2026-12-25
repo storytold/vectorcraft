@@ -1118,9 +1118,10 @@ struct Reader<'a> {
     paths_beside_type: HashMap<NodeId, containers::PathStates>,
     /// The entry of `paths_beside_type` that the transparency written last took out, with its group.
     paths_undo: Option<(NodeId, containers::PathStates)>,
-    /// The last part of each container in a compound path with type whose parts share an opacity mask
-    /// ([`Self::takes_mask`]).
-    masked_parts: HashSet<NodeId>,
+    /// The opacity masks of the containers in a compound path with type whose parts share one, by the
+    /// container's last part, from the innermost container out, each with the number of its parts
+    /// ([`Self::parts_take_mask`]).
+    masked_parts: HashMap<NodeId, Vec<(usize, vectorcraft_doc::OpacityMask)>>,
     /// The groups (`u` … `U`) whose only object is a text object, or another such group.
     type_groups: HashSet<NodeId>,
     /// The groups whose type took their place, each with that type's slot id
@@ -1465,7 +1466,7 @@ impl<'a> Reader<'a> {
             type_paints: HashMap::new(),
             paths_beside_type: HashMap::new(),
             paths_undo: None,
-            masked_parts: HashSet::new(),
+            masked_parts: HashMap::new(),
             type_groups: HashSet::new(),
             ungrouped: HashMap::new(),
             ungrouped_hidden: HashMap::new(),

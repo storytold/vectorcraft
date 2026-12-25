@@ -1400,8 +1400,8 @@ impl<'a> Reader<'a> {
                 // An image's alpha channel is its opacity mask already: that mask's art takes this one,
                 // so both cover the image.
                 let alpha_masked = self.last_object().map(|n| n.id).is_some_and(|id| self.alpha_masked.contains(&id));
-                let takes_mask = self.takes_mask(on("Disabled"));
-                if let Some(n) = self.last_object().filter(|n| takes_mask && !matches!(n.kind, NodeKind::Layer { .. })) {
+                let parts_take_mask = self.parts_take_mask(&value);
+                if let Some(n) = self.last_object().filter(|n| !parts_take_mask && !matches!(n.kind, NodeKind::Layer { .. })) {
                     {
                         let mut extras = n.extras_mut();
                         match &mut extras.mask {
@@ -1410,7 +1410,7 @@ impl<'a> Reader<'a> {
                         }
                     }
                     self.each_linked_frame(|n| n.extras_mut().mask = Some(Box::new(value.clone())));
-                } else if !on("Disabled") {
+                } else if !on("Disabled") && !parts_take_mask {
                     self.unreadable("opacity masks without an owning object", false);
                 }
                 // What the art doesn't read matters only when the mask shapes what shows.
