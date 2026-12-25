@@ -1623,10 +1623,21 @@ pub(crate) fn para_span(range: Option<TextRange>, t: &TextObject) -> Option<std:
     range.map(|r| r.paras(t))
 }
 
-/// Apply `f` to the character styles of `range` of `t` (None: every run).
+/// Apply `f` to the character styles of `range` of `t` (None: every run). When that changes one, runs
+/// that are then equal are joined.
 pub(crate) fn style_chars(t: &mut TextObject, range: Option<TextRange>, mut f: impl FnMut(&mut vectorcraft_doc::CharStyle)) {
     match range {
-        None => t.runs.iter_mut().for_each(|r| f(&mut r.style)),
+        None => {
+            let mut changed = false;
+            for r in &mut t.runs {
+                let before = r.style.clone();
+                f(&mut r.style);
+                changed |= r.style != before;
+            }
+            if changed {
+                vectorcraft_text::edit::normalize(&mut t.runs);
+            }
+        }
         Some(r) => {
             let (a, b) = r.bytes(t);
             if a < b {

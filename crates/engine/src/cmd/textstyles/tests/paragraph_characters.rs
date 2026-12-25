@@ -475,6 +475,36 @@ fn a_language_and_alignment_set_by_hand_are_overrides() {
     }
 }
 
+/// A language set on a part of the type, then on all of it, leaves one run: nothing keeps the parts
+/// apart anymore. So does a size set on all of the type. Setting on all of it what it has joins
+/// nothing and is no undo step.
+#[test]
+fn setting_all_of_the_type_joins_the_runs_it_makes_equal() {
+    let texts = |s: &Session, id: u64| runs(s, id).into_iter().map(|r| r.text).collect::<Vec<_>>();
+    for (part, command, whole) in
+        [(json!({"language": "de"}), "text.setFormat", json!({"language": "de"})), (json!({"size": 30.0}), "text.setStyle", json!({"size": 20.0}))]
+    {
+        let (mut s, id) = german_japanese_session();
+        let mut set = json!({"id": id, "start": 0, "end": 3});
+        set.as_object_mut().unwrap().extend(part.as_object().unwrap().clone());
+        s.execute("text.setRangeStyle", &set).unwrap();
+        assert_eq!(texts(&s, id), ["One", " two"], "{part}");
+        let mut all = json!({"ids": [id]});
+        all.as_object_mut().unwrap().extend(whole.as_object().unwrap().clone());
+        s.execute(command, &all).unwrap();
+        assert_eq!(texts(&s, id), ["One two"], "{whole}");
+        // Two equal runs, as a file can have them.
+        let first = runs(&s, id)[0].clone();
+        let two = ["One", " two"].map(|text| vectorcraft_doc::TextRun { text: text.into(), ..first.clone() });
+        let t = text_mut(std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc), NodeId(id)).unwrap();
+        t.runs = two.to_vec();
+        refresh_bounds(t);
+        let steps = undo_len(&s);
+        s.execute(command, &all).unwrap();
+        assert_eq!((texts(&s, id), undo_len(&s)), (vec!["One".to_string(), " two".into()], steps), "{whole}");
+    }
+}
+
 /// A saved file keeps which type has values that nobody set. In a file without that record, a
 /// language that is not the document's is an override.
 #[test]
@@ -612,6 +642,28 @@ fn a_roman_baseline_follows_a_style_whoever_set_it() {
         s.execute("paraStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
         assert_eq!(language_and_align(&s, id).1, IcfTop, "{set}");
     }
+}
+
+/// New type gets the Roman baseline it is given, not the alignment of a redefined Normal style. It is
+/// then an override: another paragraph style leaves it, and Clear Overrides gives the style's.
+#[test]
+fn a_given_roman_baseline_wins_over_the_normal_style() {
+    use vectorcraft_doc::CharAlign::{EmBoxTop, IcfTop, RomanBaseline};
+    let (mut s, _) = german_japanese_session();
+    s.execute("paraStyle.edit", &json!({"name": NORMAL_PARA, "to": NORMAL_PARA, "charAttrs": {"charAlign": "emBoxTop"}})).unwrap();
+    let create = |s: &mut Session, set: Value| {
+        let mut p = json!({"x": 10, "y": 90, "text": "Three"});
+        p.as_object_mut().unwrap().extend(set.as_object().unwrap().clone());
+        s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap()
+    };
+    let left_out = create(&mut s, json!({}));
+    assert_eq!(language_and_align(&s, left_out).1, EmBoxTop);
+    let id = create(&mut s, json!({"charAlign": "romanBaseline"}));
+    assert_eq!(language_and_align(&s, id).1, RomanBaseline);
+    s.execute("paraStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+    assert_eq!(language_and_align(&s, id).1, RomanBaseline);
+    s.execute("paraStyle.apply", &json!({"name": "Body", "id": id, "clearOverrides": true})).unwrap();
+    assert_eq!(language_and_align(&s, id).1, IcfTop);
 }
 
 /// Type in a character style that sets a language and a Character Alignment gives a paragraph style
