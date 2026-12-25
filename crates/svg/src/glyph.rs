@@ -48,9 +48,16 @@ fn glyph_art_with(document: &[u8], gid: u32, upem: f64, fill: Color, stroke: Opt
         format!("#{r:02x}{g:02x}{b:02x}")
     };
     let Glyph { svg, whole, frame } = glyph(&text, &id, &hex(fill), reduce)?;
-    let coloured = ["currentColor", "currentcolor", "context-fill", "context-stroke"].iter().any(|k| svg.contains(k));
+    // The importer reads the keyword in any case.
+    let lower = svg.to_ascii_lowercase();
+    // A character reference (`current&#67;olor`) hides it in the text.
+    let hidden = |words: &[&str]| svg.contains("&#") && parse(&svg).is_some_and(|xml| crate::import::has_word(&xml, words));
+    let has = |words: &[&str]| words.iter().any(|k| lower.contains(k)) || hidden(words);
+    let in_context = has(&["context-fill", "context-stroke"]);
+    let coloured = in_context || has(&["currentcolor"]);
     // usvg resolves `context-fill` and `context-stroke` only for markers.
-    let svg = svg.replace("context-fill", &hex(fill)).replace("context-stroke", &stroke.map_or_else(|| "none".into(), hex));
+    let paints = [("context-fill", hex(fill)), ("context-stroke", stroke.map_or_else(|| "none".into(), hex))];
+    let svg = if in_context { with_paints(&svg, &paints)? } else { svg };
     let (doc, _) = crate::import::import(&svg, &ImportOptions::default(), crate::MAX_NODES).ok()?;
     // A layer's art, its ruler guides left out.
     let art_of = |l: &Node| l.children().into_iter().flatten().filter(|c| !c.is_ruler_guide()).cloned().collect::<Vec<_>>();
@@ -82,6 +89,141 @@ fn glyph_art_with(document: &[u8], gid: u32, upem: f64, fill: Color, stroke: Opt
     Some((own_art(&art, &doc)?, coloured))
 }
 
+/// The XML of `svg`. `None` when it doesn't read.
+fn parse(svg: &str) -> Option<roxmltree::Document<'_>> {
+    roxmltree::Document::parse_with_options(svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).ok()
+}
+
+/// Does attribute `name` hold a color or declarations, where [`with_paints`] replaces a keyword?
+fn is_painted(name: &str) -> bool {
+    name == "style" || crate::import::is_color(name)
+}
+
+/// `svg` with what each keyword of `paints` (in lowercase) stands for in its place, where it is a
+/// value ([`replace_keyword`]): in the attributes that hold a color, `style` and the style sheets
+/// ([`painted_sheet`]). `None` when it doesn't read.
+fn with_paints(svg: &str, paints: &[(&str, String)]) -> Option<String> {
+    let xml = parse(svg)?;
+    let painted = |v: &str| paints.iter().fold(v.to_string(), |v, (keyword, new)| replace_keyword(&v, keyword, new));
+    let mut edits: Vec<(Range<usize>, String)> = vec![];
+    for n in xml.descendants().filter(|n| n.is_element()) {
+        let own = |a: &roxmltree::Attribute| a.namespace().is_none_or(|ns| ns == crate::import::SVG_NS);
+        for a in n.attributes().filter(|a| own(a) && is_painted(a.name())) {
+            let new = painted(a.value());
+            if new != a.value() {
+                edits.push((a.range_value(), crate::xml_escape(&new)));
+            }
+        }
+        if n.tag_name().name() != "style" {
+            continue;
+        }
+        let sheet = crate::import::sheet_edits(svg, n, |css| Some(painted_sheet(css, painted)).filter(|new| new != css));
+        edits.extend(sheet.into_iter().map(|(range, css)| (range, crate::xml_escape(&css))));
+    }
+    edits.sort_by_key(|(r, _)| (r.start, r.end));
+    edited(svg, 0..svg.len(), &edits)
+}
+
+/// The characters of `css` outside strings, comments and links without quotes (`url(#it's)`), each with
+/// where it is, save the escaped ones.
+fn plain_chars(css: &str) -> impl Iterator<Item = (usize, char)> {
+    let mut chars = css.char_indices().peekable();
+    let mut quote = None;
+    let is_link = |at: usize| {
+        let name = at.checked_sub(3).and_then(|start| css.get(start..at));
+        let link = css.get(at + 1..).unwrap_or_default().trim_start();
+        name.is_some_and(|name| name.eq_ignore_ascii_case("url")) && !link.starts_with(['"', '\''])
+    };
+    std::iter::from_fn(move || {
+        loop {
+            let (at, c) = chars.next()?;
+            match (quote, c) {
+                (_, '\\') => {
+                    chars.next();
+                }
+                // A string ends with its line.
+                (Some(q), _) if c == q || c == '\n' => quote = None,
+                (Some(_), _) => {}
+                (None, '"' | '\'') => quote = Some(c),
+                (None, '(') if is_link(at) => {
+                    chars.find(|(_, c)| *c == ')');
+                }
+                (None, '/') if chars.next_if(|(_, c)| *c == '*').is_some() => {
+                    let mut star = false;
+                    for (_, c) in chars.by_ref() {
+                        if star && c == '/' {
+                            break;
+                        }
+                        star = c == '*';
+                    }
+                }
+                _ => return Some((at, c)),
+            }
+        }
+    })
+}
+
+/// The text of a style sheet with its values as `painted` gives them. An attribute selector stays as it
+/// is written, save the value of an attribute that is painted too ([`painted_selector`]): it selects
+/// what it did.
+fn painted_sheet(css: &str, painted: impl Fn(&str) -> String) -> String {
+    let mut out = String::with_capacity(css.len());
+    let (mut last, mut open) = (0, None);
+    for (at, c) in plain_chars(css) {
+        match (c, open) {
+            ('[', _) => open = Some(at),
+            (']', Some(start)) => {
+                out.push_str(&painted(css.get(last..start).unwrap_or_default()));
+                out.push_str(&painted_selector(css.get(start..=at).unwrap_or_default(), &painted));
+                (last, open) = (at + 1, None);
+            }
+            ('{' | '}' | ';', _) => open = None,
+            _ => {}
+        }
+    }
+    out.push_str(&painted(css.get(last..).unwrap_or_default()));
+    out
+}
+
+/// The attribute selector `selector` (`[fill="context-fill"]`) with its value as `painted` gives it
+/// where [`with_paints`] writes the attribute that way.
+fn painted_selector(selector: &str, painted: impl Fn(&str) -> String) -> String {
+    let parts = || {
+        let (name, value) = selector.strip_suffix(']')?.split_once('=')?;
+        if !is_painted(name.trim_start_matches('[').trim_end_matches(['~', '|']).trim()) {
+            return None;
+        }
+        let value = value.trim();
+        let quoted = ['"', '\''].into_iter().find_map(|q| value.strip_prefix(q)?.strip_suffix(q));
+        let value = quoted.unwrap_or(value);
+        let new = painted(value);
+        (new != value).then(|| selector.replacen(value, &new, 1))
+    };
+    parts().unwrap_or_else(|| selector.to_string())
+}
+
+/// `text` (a color, or CSS without attribute selectors) with `new` in place of the value `keyword` (in
+/// lowercase), in any case: not in a longer name (`x-context-fill`), a string or a comment, nor as a
+/// class, an id or the name of a property.
+fn replace_keyword(text: &str, keyword: &str, new: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    let in_name = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '#');
+    let lower = text.to_ascii_lowercase();
+    let is_value = |at: usize| {
+        let before = text.get(..at).unwrap_or_default();
+        let Some(after) = lower.get(at..).and_then(|rest| rest.strip_prefix(keyword)) else { return false };
+        !before.ends_with(in_name) && !after.starts_with(in_name) && !after.trim_start().starts_with(':')
+    };
+    for (at, _) in plain_chars(text).filter(|(at, _)| is_value(*at)) {
+        out.push_str(text.get(last..at).unwrap_or_default());
+        out.push_str(new);
+        last = at + keyword.len();
+    }
+    out.push_str(text.get(last..).unwrap_or_default());
+    out
+}
+
 /// A glyph's document made ready for the importer.
 struct Glyph {
     svg: String,
@@ -102,7 +244,7 @@ fn glyph(svg: &str, id: &str, color: &str, reduce: bool) -> Option<Glyph> {
     if crate::import::xml_too_deep(svg) || crate::entities::expansion_too_large(svg) {
         return None;
     }
-    let xml = roxmltree::Document::parse_with_options(svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).ok()?;
+    let xml = parse(svg)?;
     let root = xml.root_element();
     let whole = root.attribute("id") == Some(id);
     let target = if whole { root } else { xml.descendants().find(|n| n.is_element() && n.attribute("id") == Some(id))? };
@@ -496,6 +638,36 @@ mod tests {
         format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000"><defs><linearGradient id="shade"><stop offset="0" stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient></defs>{glyphs}</svg>"##
         )
+    }
+
+    #[test]
+    fn a_style_sheet_takes_the_texts_paint_only_in_its_values() {
+        let painted = |css: &str| painted_sheet(css, |v| replace_keyword(v, "context-fill", "#00f"));
+        assert_eq!(painted("a{fill:Context-Fill}b{fill:url(#x) context-fill}"), "a{fill:#00f}b{fill:url(#x) #00f}");
+        assert_eq!(painted("a{fill:URL( #it's ) context-fill}"), "a{fill:URL( #it's ) #00f}");
+        assert_eq!(painted("a{fill:url('#)/*') context-fill}"), "a{fill:url('#)/*') #00f}");
+        // Selectors of the attributes that change change with them.
+        assert_eq!(painted("[ fill = 'context-fill' ],[style=\"fill:context-fill\"]{}"), "[ fill = '#00f' ],[style=\"fill:#00f\"]{}");
+        assert_eq!(painted("[fill=context-fill][context-fill]{fill:context-fill}"), "[fill=#00f][context-fill]{fill:#00f}");
+        for kept in [
+            "[class=\"x context-fill\"]{}",
+            "[data-k='] fill=context-fill']{}",
+            "[style=\"font-family:'context-fill'\"]{}",
+            ".context-fill,#context-fill,a-context-fill{}",
+            "a{font-family:'x context-fill';context-fill:0}",
+            "/* [ ' context-fill */a{}",
+        ] {
+            assert_eq!(painted(kept), kept);
+        }
+        // An unclosed selector ends with its rule.
+        assert_eq!(painted("[class=x{fill:context-fill}"), "[class=x{fill:#00f}");
+    }
+
+    #[test]
+    fn a_style_sheet_an_entity_supplies_takes_the_texts_paint() {
+        let svg = r#"<!DOCTYPE svg [<!ENTITY sheet "path{fill:context-fill}">]><svg xmlns="http://www.w3.org/2000/svg"><style>&sheet;</style><path d="M0 0h9v9z"/></svg>"#;
+        let text = with_paints(svg, &[("context-fill", "#0000ff".to_string())]).unwrap();
+        assert!(text.contains("<style>path{fill:#0000ff}</style>"), "{text}");
     }
 
     fn rewrite(svg: &str, gid: u32, reduce: bool) -> String {

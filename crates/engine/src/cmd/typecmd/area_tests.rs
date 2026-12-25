@@ -2854,6 +2854,9 @@ fn every_predefined_mojikumi_set_is_set_saved_and_carried_by_styles() {
         ("gyomatsuYakumonoHankaku", Mojikumi::GyomatsuYakumonoHankaku),
         ("gyomatsuYakumonoZenkaku", Mojikumi::GyomatsuYakumonoZenkaku),
         ("yakumonoZenkaku", Mojikumi::YakumonoZenkaku),
+        ("gyomatsuYakumonoZenkakuOrHankaku", Mojikumi::GyomatsuYakumonoZenkakuOrHankaku),
+        ("tsumeGumi", Mojikumi::TsumeGumi),
+        ("betaGumi", Mojikumi::BetaGumi),
         ("none", Mojikumi::None),
         ("lineEndHalf", Mojikumi::LineEndHalf),
     ];

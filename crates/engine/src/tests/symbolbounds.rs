@@ -98,17 +98,17 @@ fn set_bounds_with_use_preview_bounds_keeps_the_strokes_in_the_symbol_at_their_w
             assert!(close(b, want), "strokes {strokes}, reference {reference}: {b:?}");
         }
     }
-    // A width of 2 pt, what the stroke adds, or less, with strokes that scale: the circle gets no
-    // width, and the visual box is the stroke's 2 pt. The instance does not turn over.
+    // A width of 2 pt, what the stroke adds, or less, with strokes that scale: the 8 pt circle gets the
+    // least width, 0.001 pt, and the visual box is the stroke's 2 pt around it. The instance does not turn over.
     for width in [2.0, 1.0, 0.0] {
         let (mut s, dot) = open(DOT);
         run(&mut s, "prefs.set", json!({"key": "usePreviewBounds", "value": true}));
         run(&mut s, "select.set", json!({"ids": [dot.0]}));
         run(&mut s, "object.setBounds", json!({"width": width, "strokes": true}));
         let NodeKind::SymbolInstance { xf, .. } = &s.doc().unwrap().doc.node(dot).unwrap().kind else { panic!("the instance") };
-        assert_eq!(xf.as_coeffs()[0], 0.0, "width {width}: {xf:?}");
+        assert!((xf.as_coeffs()[0] - 0.001 / 8.0).abs() < 1e-9, "width {width}: {xf:?}");
         let b = s.transform_bounds(&[dot]).unwrap();
-        assert!((b.width() - 2.0).abs() < 1e-9, "width {width}: {b:?}");
+        assert!((b.width() - 2.001).abs() < 1e-3, "width {width}: {b:?}");
     }
     // An instance with a 2 pt stroke of its own, which scales, around art with a 2 pt stroke, which
     // keeps its weight: doubled, the visual box is twice as wide and high.

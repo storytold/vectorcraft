@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use craft_geom::Point;
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
 
 use crate::generate::strict;
 use crate::objects::{OutObject, check_point, declined, decode_value, out_err, printable};
@@ -106,9 +106,10 @@ pub const MAX_FAILURES: u32 = 3;
 /// The keys a tool's output may have.
 const OUTPUT_KEYS: &[&str] = &["objects", "guides", "state", "error"];
 
-/// The keys an object of a tool's output may have: the ones an object it is given has, `bounds`
-/// (which changes nothing) included, and the ones only an output has.
-const OBJECT_KEYS: &[&str] = &["id", "type", "name", "path", "fillRule", "fills", "strokes", "effects", "opacity", "guide", "locked", "bounds"];
+/// The keys an object of a tool's output may have: the ones an object it is given has, `bounds`,
+/// `selected` (which change nothing) included, and the ones only an output has.
+const OBJECT_KEYS: &[&str] =
+    &["id", "type", "name", "path", "fillRule", "fills", "strokes", "effects", "opacity", "guide", "locked", "bounds", "selected"];
 
 /// The keys a guide may have.
 const GUIDE_KEYS: &[&str] = &["points", "closed", "dashed"];
@@ -192,6 +193,9 @@ pub struct Given<'a> {
     /// The document as it was at the press and the objects near the pointer in paint order, which
     /// a tool with `doc.read` is given.
     pub objects: Option<(&'a Document, &'a [NodeId])>,
+    /// The document's selection at the press, whose picked anchors and segments the objects come
+    /// with.
+    pub selection: Option<&'a Selection>,
 }
 
 /// One line a tool shows on the canvas while its gesture lasts.
@@ -292,37 +296,64 @@ pub fn run(plugin: &Plugin, given: &Given) -> Result<Answer> {
 /// The input of an event, `{"event", "state"}`, and the ids of the objects in it. With `objects` it
 /// also has `objects`, the topmost of them that fit [`MAX_INPUT_OBJECTS`] and
 /// [`MAX_INPUT_OBJECT_BYTES`] in paint order, and `objectsOmitted`, true when any was left out.
+/// Picked anchors and segments never keep an object out: when they would, no object has any and the
+/// input has `selectedOmitted`.
 fn input(given: &Given, objects: Option<(&Document, &[NodeId])>) -> Result<(Vec<u8>, Vec<NodeId>)> {
     let mut input = json!({"event": given.gesture.to_json(), "state": given.state});
     let mut handed: Vec<NodeId> = Vec::new();
     if let Some((doc, ids)) = objects {
-        let mut list: Vec<Value> = Vec::new();
-        let mut omitted = false;
+        let mut list = InputObjects::within_limits(doc, ids, given.selection);
+        if list.omitted && given.selection.is_some_and(|s| !s.anchors.is_empty() || !s.segments.is_empty()) {
+            let without = InputObjects::within_limits(doc, ids, None);
+            if without.ids != list.ids {
+                list = without;
+                input["selectedOmitted"] = Value::Bool(true);
+            }
+        }
+        input["objects"] = Value::Array(list.objects);
+        input["objectsOmitted"] = Value::Bool(list.omitted);
+        handed = list.ids;
+    }
+    Ok((serde_json::to_vec(&input).map_err(|e| Error::Params(e.to_string()))?, handed))
+}
+
+/// The objects of an event's input.
+struct InputObjects {
+    /// As [`crate::objects::encode_picked`] gives them, in paint order.
+    objects: Vec<Value>,
+    /// Their ids, the topmost first.
+    ids: Vec<NodeId>,
+    /// Was any left out?
+    omitted: bool,
+}
+
+impl InputObjects {
+    /// The topmost of `ids` that fit the limits, with what `selection` has picked on them.
+    fn within_limits(doc: &Document, ids: &[NodeId], selection: Option<&Selection>) -> InputObjects {
+        let mut list = InputObjects { objects: Vec::new(), ids: Vec::new(), omitted: false };
         let mut left = MAX_INPUT_OBJECT_BYTES;
         for n in ids.iter().rev().filter_map(|id| doc.node(*id)) {
-            if list.len() >= MAX_INPUT_OBJECTS {
-                omitted = true;
+            if list.objects.len() >= MAX_INPUT_OBJECTS {
+                list.omitted = true;
                 break;
             }
             let fits = anchors_within(n, left / MIN_ANCHOR_BYTES);
-            let Some(o) = fits.then(|| crate::objects::encode(n)).flatten() else {
-                omitted |= !fits;
+            let Some(o) = fits.then(|| crate::objects::encode_picked(n, selection)).flatten() else {
+                list.omitted |= !fits;
                 continue;
             };
             let size = serde_json::to_vec(&o).map_or(usize::MAX, |b| b.len()).saturating_add(1);
             if size > left {
-                omitted = true;
+                list.omitted = true;
                 continue;
             }
             left -= size;
-            list.push(o);
-            handed.push(n.id);
+            list.objects.push(o);
+            list.ids.push(n.id);
         }
-        list.reverse();
-        input["objects"] = Value::Array(list);
-        input["objectsOmitted"] = Value::Bool(omitted);
+        list.objects.reverse();
+        list
     }
-    Ok((serde_json::to_vec(&input).map_err(|e| Error::Params(e.to_string()))?, handed))
 }
 
 /// Does path or compound path `n` have at most `most` anchor points?
@@ -483,7 +514,7 @@ mod tests {
 
     /// The input with `objects`, whose ids are the ones [`input`] returns.
     fn input_of(objects: Option<(&Document, &[NodeId])>) -> Value {
-        let given = Given { gesture: gesture(EventKind::Drag), state: &json!({"n": 1}), params: &Map::new(), objects: None };
+        let given = Given { gesture: gesture(EventKind::Drag), state: &json!({"n": 1}), params: &Map::new(), objects: None, selection: None };
         let (bytes, handed) = input(&given, objects).unwrap();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         let listed = v["objects"].as_array().into_iter().flatten().rev().map(|o| o["id"].as_u64().unwrap());
@@ -527,6 +558,38 @@ mod tests {
         let v = input_of(Some((&doc, &ids)));
         assert_eq!((&v["objects"], &v["objectsOmitted"]), (&json!([]), &json!(true)), "too large when written");
         assert!(!anchors_within(doc.node(ids[0]).unwrap(), 10), "counted without writing it");
+    }
+
+    /// Objects that fit only without the picks come without them and the input says so, whichever
+    /// object they are on. Picks that keep no object out are given.
+    #[test]
+    fn picks_do_not_keep_an_object_out() {
+        let (mut doc, ids) = squares(2, 3);
+        let read = |doc: &Document, selection: &Selection| {
+            let params = Map::new();
+            let given = Given { gesture: gesture(EventKind::Drag), state: &Value::Null, params: &params, objects: None, selection: Some(selection) };
+            let (bytes, handed) = input(&given, Some((doc, &ids))).unwrap();
+            assert_eq!(handed, [ids[1], ids[0]]);
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        let mut selection = Selection::default();
+        selection.set(ids.iter().copied());
+        selection.anchors.insert(ids[1], [(0, 0), (0, 1), (0, 2)].into());
+        let v = read(&doc, &selection);
+        assert_eq!((&v["objects"][1]["selected"]["anchors"], v.get("selectedOmitted")), (&json!([[0, 0], [0, 1], [0, 2]]), None));
+        // The lower object's name leaves room for the picks' first few bytes.
+        doc.node_mut(ids[0]).unwrap().name = Some("x".into());
+        let size: usize = ids.iter().map(|id| crate::objects::encode(doc.node(*id).unwrap()).unwrap().to_string().len() + 1).sum();
+        doc.node_mut(ids[0]).unwrap().name = Some("x".repeat(MAX_INPUT_OBJECT_BYTES - size - 10));
+        let v = read(&doc, &selection);
+        assert_eq!((v["objects"][1].get("selected"), &v["selectedOmitted"], &v["objectsOmitted"]), (None, &json!(true), &json!(false)));
+    }
+
+    /// An object handed back with its `selected` is one of the tool's answers.
+    #[test]
+    fn an_object_may_be_handed_back_with_its_picks() {
+        let back = decode(br#"{"objects":[{"id":7,"selected":{"anchors":[[0,1]],"segments":[]}}]}"#).unwrap();
+        assert_eq!(back.ids, [NodeId(7)]);
     }
 
     #[test]

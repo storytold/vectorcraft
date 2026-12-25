@@ -136,6 +136,14 @@ pub(crate) struct Exporter<'a> {
     pub out: Arc<ColorOut>,
     /// Colours are converted to the destination (printer's marks aren't).
     convert: bool,
+    /// The file goes to a route that draws it in RGB: spot and Registration colors are written as
+    /// plain colors of the RGB destination, and printer's marks are converted to it too.
+    pub plain_rgb: bool,
+    /// With [`Self::plain_rgb`], pure CMYK black is written as RGB black.
+    pub rich_black: bool,
+    /// Every color is separated into the document's inks before it is converted or tagged, as the
+    /// canvas draws a CMYK document: grays are black ink.
+    pub ink_colors: bool,
     /// RGB colours and images of a CMYK document drawn so far.
     rgb_in_cmyk: RgbInCmyk,
     /// Text as glyph outlines; else the characters' fills are real text in embedded fonts.
@@ -153,6 +161,9 @@ pub(crate) struct Exporter<'a> {
     /// The paper of the page being drawn, in its drawing space: the box of each layer's form
     /// covers it ([`crate::forms::layer_form`]).
     paper: Rect,
+    /// A box around the parts of the document that the copies on the page being drawn show
+    /// ([`writer::Sheet::shown`]). `None`: the page's whole area counts.
+    shown: Option<Rect>,
     /// The size in points of a unit of the page being drawn ([`writer::Sheet::unit`]).
     page_unit: f64,
     /// The height of the page being drawn, in its units.

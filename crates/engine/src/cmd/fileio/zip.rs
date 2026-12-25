@@ -248,6 +248,11 @@ impl<'a> Archive<'a> {
         self.entry(name).is_some()
     }
 
+    /// The size the file `name` (in any ASCII case) unpacks to, as the archive gives it.
+    pub fn size(&self, name: &str) -> Option<usize> {
+        self.entry(name).map(|e| e.size)
+    }
+
     /// The bytes of the file `name` (matched in any ASCII case; None: the archive has no such
     /// file), when it unpacks to at most `max` bytes and passes its CRC.
     pub fn read(&self, name: &str, max: usize) -> Result<Option<Vec<u8>>, ReadError> {

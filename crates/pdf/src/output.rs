@@ -451,6 +451,12 @@ impl ColorOut {
         }
     }
 
+    /// Color `c` in the inks of the document's CMYK space (a gray is black ink).
+    pub(crate) fn in_inks(&self, c: &Color, intent: Intent) -> Color {
+        let [c, m, y, k] = self.source.to_cmyk(c, intent);
+        Color::Cmyk { c, m, y, k }
+    }
+
     /// Color `c`, as [`Self::color`] gives it (with the same `convert`), in the RGB that writes
     /// among the RGB colors beside it: sRGB when those are tagged with it, else the destination's
     /// or the source's own numbers.

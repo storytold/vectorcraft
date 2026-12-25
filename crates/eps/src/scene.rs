@@ -40,7 +40,9 @@ const IMAGE_PARTLY: &str = "partly transparent image pixels are written over whi
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
 const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
 const LARGE_IMAGE: &str = "an image that is too large for EPS was left out";
-const SPOT_GRADIENTS_RGB: &str = "gradients mixing a spot color with RGB or Lab colors are written without the spot ink";
+const SPOT_GRADIENTS_RGB: &str =
+    "gradients mixing a spot color with RGB or Lab colors are written without the spot ink along or across strokes and in composite print jobs";
+const SPOT_GRADIENTS_CMYK: &str = "RGB and Lab colors in gradients with a spot color are written in CMYK, so the spot ink keeps its plate";
 const SPOT_GRADIENTS_L2: &str =
     "gradients mixing a spot color with other inks are written in process colors at PostScript Level 2 (Level 3 keeps the spot inks)";
 const SPOT_GRADIENTS_SHARED: &str = "gradients whose spot inks can't share a DeviceN color space are written without the spot inks";
@@ -54,6 +56,8 @@ const SPREAD_CAPPED: &str =
 const CONIC_WEDGE_COUNT: usize = 360;
 /// The most colorants a DeviceN color space may have (PostScript's limit).
 const MAX_DEVICE_N: usize = 32;
+/// The warning for a missing pattern on a separation's plate, where gray is the plate's own ink.
+pub(crate) const MISSING_PATTERN_OFF_PLATE: &str = "fills and strokes with a missing pattern are left out of plates";
 const MISSING_PATTERN: &str = "missing patterns are written as mid-grey";
 const BRUSH_ART_LEFT_OUT: &str = "some brush stamp artwork was left out because it exceeded the symbol expansion limit";
 const TOO_LARGE: &str = "the artwork is too large for EPS: what follows 256 MB of PostScript was left out";
@@ -105,6 +109,16 @@ impl ImageCode {
         self.prelude == other.prelude && self.dict == other.dict && self.filter == other.filter && self.op == other.op && self.ascii == other.ascii
     }
 
+    /// The image with `Interpolate false` in its dictionary, for one marked pixelated
+    /// ([`vectorcraft_doc::NodeExtras::pixelated`]). PostScript prints an image without the entry
+    /// the same; the PostScript reader takes a file VectorCraft wrote without it as smoothed.
+    fn pixelated(mut self) -> Self {
+        const HARD: &str = " /Interpolate false";
+        self.dict.push_str(HARD);
+        self.inline_len += HARD.len();
+        self
+    }
+
     /// The operators and data that draw the image where it is placed.
     fn push_inline(&self, s: &mut String) {
         ps::push_inline_image(s, "VCsrc", &self.prelude, &self.dict, self.filter, self.op, &self.ascii);
@@ -144,6 +158,15 @@ impl ImageCode {
         }
         s
     }
+}
+
+/// An image the page draws in its own colors, whatever its document calls it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ImageKey {
+    /// A placed image, by its key among the document's images.
+    Placed(String),
+    /// A font's bitmap glyph, by a hash of its image file.
+    Glyph(String),
 }
 
 /// What the walk wrote: definitions for the setup, the page, the spot colours it uses (name and
@@ -296,6 +319,15 @@ fn invertible(a: Affine) -> bool {
     det.is_finite() && det.abs() > 1e-12
 }
 
+/// Is a stroke in `p` painted over its area, as a pattern's tiles or a gradient's image?
+fn paints_area(p: &Paint) -> bool {
+    match p {
+        Paint::Pattern { .. } => true,
+        Paint::Gradient(g) => matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Contour),
+        _ => false,
+    }
+}
+
 fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
@@ -324,13 +356,14 @@ pub(crate) struct Scene<'a> {
     brushes: vectorcraft_brush::BrushLookup,
     /// Objects left to look at for the raster effects warning.
     look_left: usize,
-    /// Image keys → the index in `codes` of what draws them (`None`: left out).
-    images: HashMap<String, Option<usize>>,
+    /// Images, and whether their placements are marked `pixelated` → the index in `codes` of what
+    /// draws them (`None`: left out).
+    images: HashMap<(ImageKey, bool), Option<usize>>,
     /// The source key and solid paint together identify a colorized encoding.
     colorized_images: HashMap<(String, String), Option<usize>>,
-    /// Image keys whose encoding didn't fit under the page limit → how much its first placement
+    /// `images`' keys whose encoding didn't fit under the page limit → how much its first placement
     /// adds to the body. The image is encoded again only once the page has room for that.
-    too_large_images: HashMap<String, usize>,
+    too_large_images: HashMap<(ImageKey, bool), usize>,
     /// The same for colorized encodings, by `colorized_images`' keys.
     too_large_colorized: HashMap<(String, String), usize>,
     /// How many times an image or a colorized image was encoded.
@@ -361,6 +394,10 @@ pub(crate) struct Scene<'a> {
     /// The gradient being painted overprints on a plate: where it is paper white it puts none of
     /// the plate's ink down, and the plate below it is left as it is ([`Self::inked_spans`]).
     keep_below: bool,
+    /// While a gradient along or across a stroke or a composite print job is written: a gradient
+    /// that mixes a spot ink with colors written in RGB is written in process colors, without the
+    /// ink ([`Self::ink_stops`]).
+    process_rgb_mixes: bool,
     /// Overprinting is on in the page's graphics state ([`Self::overprint_on`]).
     overprinting: bool,
     /// The print job's fonts: type in a solid fill is shown through them (`None`: drawn as
@@ -405,6 +442,7 @@ impl<'a> Scene<'a> {
             undistorted_groups: false,
             plate: false,
             keep_below: false,
+            process_rgb_mixes: false,
             overprinting: false,
             fonts: None,
             used: UsedGlyphs::new(),
@@ -423,6 +461,13 @@ impl<'a> Scene<'a> {
     /// none down is drawn as nothing on it.
     pub fn on_plate(mut self, plate: bool) -> Self {
         self.plate = plate;
+        self
+    }
+
+    /// This scene drawing a sheet of a composite print job when `composite` is true: a gradient that
+    /// mixes a spot ink with colors written in RGB is in process colors, as no plate is made of it.
+    pub fn on_composite(mut self, composite: bool) -> Self {
+        self.process_rgb_mixes = composite;
         self
     }
 
@@ -735,10 +780,10 @@ impl<'a> Scene<'a> {
                         let on = self.overprint_on(n.colorize_overprints() && !discarded);
                         // Inside an overprinting pattern fill the image overprints with its tiles.
                         let overprinting = self.overprinting;
-                        self.colorized_image(im, blob, p, overprinting, n.colorize_opaque());
+                        self.colorized_image(im, blob, p, overprinting, n.colorize_opaque(), n.extras().pixelated);
                         self.overprint_off(on);
                     }
-                    _ => self.image(&im.key, blob, im.width, im.height, im.xf),
+                    _ => self.image(ImageKey::Placed(im.key.clone()), blob, (im.width, im.height), im.xf, n.extras().pixelated),
                 }
             }
             NodeKind::SymbolInstance { symbol, xf } => {
@@ -999,6 +1044,7 @@ impl<'a> Scene<'a> {
                         self.node(&inst, true);
                     }
                 }
+                None if self.plate => self.warn(MISSING_PATTERN_OFF_PLATE),
                 None => {
                     self.warn(MISSING_PATTERN);
                     self.set_ink(Ink::Process(Space::Gray, [0.5, 0.0, 0.0, 0.0]));
@@ -1032,12 +1078,7 @@ impl<'a> Scene<'a> {
         self.note_item(st.opacity, st.blend);
         let overprint = self.overprints(st.overprint, &st.paint);
         let paint_bounds = st.paint_bounds(bounds);
-        let area_paint = match &st.paint {
-            Paint::Pattern { .. } => true,
-            Paint::Gradient(g) => matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Contour),
-            _ => false,
-        };
-        if area_paint {
+        if paints_area(&st.paint) {
             // The area the stroke paints, as Outline Stroke makes it, painted with the pattern's
             // tiles or the gradient's image.
             let path = PathData::from_bezpath(bp);
@@ -1103,9 +1144,12 @@ impl<'a> Scene<'a> {
                     self.line("q");
                     push_path(&mut self.body, &ws.clip);
                     self.body.push_str(clip_op(FillRule::NonZero));
+                    // The slices meet at colors that are no ink's.
+                    let outer = std::mem::replace(&mut self.process_rgb_mixes, true);
                     for (shape, paint) in &ws.slices {
                         self.fill(shape, FillRule::NonZero, paint, shape.bounding_box(), overprint);
                     }
+                    self.process_rgb_mixes = outer;
                     self.line("Q");
                 }
             }
@@ -1118,6 +1162,58 @@ impl<'a> Scene<'a> {
         if sided {
             self.line("Q");
         }
+    }
+
+    /// Paint character stroke `st` of the glyphs `bp` in text space, which `xf` places. A stroke
+    /// written as its outline is drawn in a space enlarged to about the size it is shown at
+    /// ([`stroke::enlarged_for_writer`]), whose coordinates keep their precision in the decimals a
+    /// number is written with.
+    fn char_stroke(&mut self, bp: &BezPath, st: &StrokeLayer, bounds: Rect, xf: Affine) {
+        let clear = matches!(&st.paint, Paint::Gradient(g) if g.contour().is_some() && g.has_only_transparent_stops());
+        let enlarged = if clear { None } else { stroke::enlarged_for_writer(bp, FillRule::NonZero, st, xf, paints_area(&st.paint)) };
+        let Some((enlarged, area)) = enlarged else {
+            self.stroke(bp, FillRule::NonZero, st, bounds);
+            return;
+        };
+        let st = &enlarged.stroke;
+        let larger = Affine::scale(enlarged.scale);
+        let bounds = larger.transform_rect_bbox(bounds);
+        self.line("q");
+        let _ = writeln!(self.body, "1 {} div dup scale", ps::num(enlarged.scale));
+        let region = self.region;
+        self.region = larger.transform_rect_bbox(region);
+        match area {
+            Some(area) => {
+                self.note_item(st.opacity, st.blend);
+                let overprint = self.overprints(st.overprint, &st.paint);
+                let area = area.to_bezpath();
+                match &st.paint {
+                    Paint::Pattern { pattern, xf } if invertible(*xf) => self.placed_pattern(&area, pattern, *xf, overprint),
+                    paint => self.fill(&area, FillRule::NonZero, &paint.stroke_as_fill(), st.paint_bounds(bounds), overprint),
+                }
+            }
+            None => enlarged.outlined(|| self.stroke(&enlarged.path, FillRule::NonZero, st, bounds)),
+        }
+        self.region = region;
+        self.line("Q");
+    }
+
+    /// Fill `bp` with pattern `name` as the canvas draws it: the tiles are drawn in pattern space,
+    /// and `xf`, which has an inverse, scales the strokes in them with their art.
+    fn placed_pattern(&mut self, bp: &BezPath, name: &str, xf: Affine, overprint: bool) {
+        let on = self.overprint_on(overprint);
+        self.line("q");
+        push_path(&mut self.body, bp);
+        self.body.push_str(clip_op(FillRule::NonZero));
+        let _ = writeln!(self.body, "{} cm", ps::matrix(xf));
+        let to_pattern = xf.inverse();
+        let area = to_pattern.transform_rect_bbox(bp.bounding_box());
+        let region = self.region;
+        self.region = to_pattern.transform_rect_bbox(region);
+        self.paint_overprinting(overprint, &Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY }, area, area);
+        self.region = region;
+        self.line("Q");
+        self.overprint_off(on);
     }
 
     /// The line width, cap, join, miter limit and dashes of `st` at `width`.
@@ -1222,8 +1318,8 @@ impl<'a> Scene<'a> {
                 }
                 // Colour bitmap glyphs (emoji): their images, which the run's paint doesn't paint.
                 if let Some((image, to_text)) = g.placed_image() {
-                    let key = format!("\u{0}glyph\u{0}{}", image.blob.content_key());
-                    self.image(&key, Some(&image.blob), image.width, image.height, to_text);
+                    let key = ImageKey::Glyph(image.blob.content_key());
+                    self.image(key, Some(&image.blob), (image.width, image.height), to_text, false);
                 }
                 // COLR glyphs: their layers, as art (in text space, as the images).
                 if let Some(art) = g.placed_colour(Affine::IDENTITY) {
@@ -1251,7 +1347,7 @@ impl<'a> Scene<'a> {
             }
             if run.style.has_stroke() {
                 // Character strokes are drawn in text space, with their cap, join and dashes.
-                self.stroke(&bp, FillRule::NonZero, &run.style.stroke_layer(), layout.bounds);
+                self.char_stroke(&bp, &run.style.stroke_layer(), layout.bounds, t.xf);
             }
         }
         self.region = region;
@@ -1365,7 +1461,9 @@ impl<'a> Scene<'a> {
     /// stop is a tint of one spot ink or paper white, else (at Level 3) a DeviceN space of the
     /// process inks the stops use, in CMYK order, and the spot inks, in the order the stops name
     /// them. Paper white adds no ink, a gray stop is black ink, and a spot stop's process plates
-    /// print with its ink. An off-center midpoint is a stop
+    /// print with its ink. A stop whose color is otherwise written in RGB is separated into the
+    /// process inks, with a warning, except where such mixes are written in process colors
+    /// ([`Self::process_rgb_mixes`]). An off-center midpoint is a stop
     /// with the inks halfway between its two stops. Stop opacity is left out, so the stops that
     /// color a stretch ([`vectorcraft_color::Gradient::reached_stops`]) name the inks, a spot ink
     /// only above a tint of 0 or with process plates; the others are written with no ink. `None` for a gradient without a
@@ -1410,6 +1508,7 @@ impl<'a> Scene<'a> {
             Color::Lab { l, a, b } => l >= 100.0 && a == 0.0 && b == 0.0,
         };
         // Each stop's ink coverage: the four process inks, then one tint per spot ink.
+        let mut separated = false;
         let mut inks: Vec<Vec<f32>> = Vec::with_capacity(g.stops.len());
         for (s, &r) in g.stops.iter().zip(&reached) {
             let mut v = vec![0.0; 4 + names.len()];
@@ -1428,9 +1527,13 @@ impl<'a> Scene<'a> {
                 None => match self.process(&s.color) {
                     Ink::Process(Space::Cmyk, c) => v[..4].copy_from_slice(&c),
                     Ink::Process(Space::Gray, [lightness, ..]) => v[3] = unit(1.0 - lightness),
-                    _ => {
+                    _ if self.process_rgb_mixes => {
                         self.warn(SPOT_GRADIENTS_RGB);
                         return None;
+                    }
+                    _ => {
+                        separated = true;
+                        v[..4].copy_from_slice(&self.cms.to_cmyk(&s.color, self.cms.settings().intent).map(unit));
                     }
                 },
             }
@@ -1456,6 +1559,9 @@ impl<'a> Scene<'a> {
             };
             space
         };
+        if separated {
+            self.warn(SPOT_GRADIENTS_CMYK);
+        }
         let pick = |v: &[f32]| -> Vec<f32> { process.iter().map(|&i| v[i]).chain(v[4..].iter().copied()).collect() };
         let mut out = vec![];
         for (i, s) in g.stops.iter().enumerate() {
@@ -2191,38 +2297,40 @@ impl<'a> Scene<'a> {
     }
 
     /// A placed image (`blob`, cached under `key`): its pixel grid of `width` × `height` placed
-    /// by `xf` (each image file encoded once).
-    fn image(&mut self, key: &str, blob: Option<&ImageBlob>, width: u32, height: u32, xf: Affine) {
+    /// by `xf` (each image file encoded once, or once more for its placements marked `pixelated`).
+    fn image(&mut self, key: ImageKey, blob: Option<&ImageBlob>, (width, height): (u32, u32), xf: Affine, pixelated: bool) {
         let place = xf * Affine::scale_non_uniform(f64::from(width.max(1)), f64::from(height.max(1)));
         if !invertible(place) {
             return;
         }
-        let encoded = match self.images.get(key) {
+        let cache = (key, pixelated);
+        let encoded = match self.images.get(&cache) {
             Some(e) => *e,
             None => {
                 // An image turned away at the page limit is encoded again only once it fits.
-                if let Some(&len) = self.too_large_images.get(key) {
+                if let Some(&len) = self.too_large_images.get(&cache) {
                     if self.size().saturating_add(len).saturating_add(64) > self.max_body {
                         self.warn(TOO_LARGE);
                         return;
                     }
-                    self.too_large_images.remove(key);
+                    self.too_large_images.remove(&cache);
                 }
                 #[cfg(test)]
                 {
                     self.encodes += 1;
                 }
                 let code = self.decode_image(blob).and_then(|img| self.encode_image(img.as_raw(), img.width(), img.height()));
+                let code = if pixelated { code.map(ImageCode::pixelated) } else { code };
                 // An image that can't be placed isn't kept.
                 if let Some(c) = &code
                     && self.size().saturating_add(c.inline_len).saturating_add(64) > self.max_body
                 {
-                    self.too_large_images.insert(key.to_string(), c.inline_len);
+                    self.too_large_images.insert(cache, c.inline_len);
                     self.warn(TOO_LARGE);
                     return;
                 }
                 let e = code.map(|c| self.add_code(c));
-                self.images.insert(key.to_string(), e);
+                self.images.insert(cache, e);
                 e
             }
         };
@@ -2248,8 +2356,16 @@ impl<'a> Scene<'a> {
     /// process inks it puts down ([`Self::overprint_passes`]), since a zero sample in an image
     /// replaces the ink below it. With `opaque` ([`vectorcraft_doc::NodeExtras::colorize_opaque`])
     /// its white pixels are written as paper, so the image knocks out where its own alpha does not
-    /// make it clear.
-    fn colorized_image(&mut self, im: &vectorcraft_doc::ImageObject, blob: Option<&ImageBlob>, paint: &Paint, overprint: bool, opaque: bool) {
+    /// make it clear. `pixelated` as for [`Self::image`].
+    fn colorized_image(
+        &mut self,
+        im: &vectorcraft_doc::ImageObject,
+        blob: Option<&ImageBlob>,
+        paint: &Paint,
+        overprint: bool,
+        opaque: bool,
+        pixelated: bool,
+    ) {
         let place = im.xf * Affine::scale_non_uniform(f64::from(im.width.max(1)), f64::from(im.height.max(1)));
         if !invertible(place) {
             return;
@@ -2261,7 +2377,7 @@ impl<'a> Scene<'a> {
                 let (was, placed, codes) = (self.body.len(), self.placements.len(), self.codes.len());
                 for pass in &passes {
                     let before = self.placements.len();
-                    self.colorized_pass(&im.key, blob, place, paint, Some(pass), opaque);
+                    self.colorized_pass(&im.key, blob, place, paint, Some(pass), (opaque, pixelated));
                     if self.placements.len() == before {
                         self.body.truncate(was);
                         self.unplace(placed);
@@ -2270,7 +2386,7 @@ impl<'a> Scene<'a> {
                     }
                 }
             }
-            None => self.colorized_pass(&im.key, blob, place, paint, None, opaque),
+            None => self.colorized_pass(&im.key, blob, place, paint, None, (opaque, pixelated)),
         }
     }
 
@@ -2321,14 +2437,26 @@ impl<'a> Scene<'a> {
     }
 
     /// One drawing of a colorized image on the unit square mapped by `place`: in `paint`, or with
-    /// `pass` in that pass's inks alone ([`Self::overprint_passes`]); opaque with `opaque`.
-    fn colorized_pass(&mut self, key: &str, blob: Option<&ImageBlob>, place: Affine, paint: &Paint, pass: Option<&InkPass>, opaque: bool) {
+    /// `pass` in that pass's inks alone ([`Self::overprint_passes`]); opaque with `opaque`, and
+    /// `pixelated` as for [`Self::image`].
+    fn colorized_pass(
+        &mut self,
+        key: &str,
+        blob: Option<&ImageBlob>,
+        place: Affine,
+        paint: &Paint,
+        pass: Option<&InkPass>,
+        (opaque, pixelated): (bool, bool),
+    ) {
         let mut look = format!("{paint:?}");
         if let Some(pass) = pass {
             let _ = write!(look, "\u{0}{} {:?}", pass.space, pass.values);
         }
         if opaque {
             look.push_str("\u{0}opaque");
+        }
+        if pixelated {
+            look.push_str("\u{0}pixelated");
         }
         let cache = (key.to_string(), look);
         let encoded = match self.colorized_images.get(&cache) {
@@ -2347,6 +2475,7 @@ impl<'a> Scene<'a> {
                     self.encodes += 1;
                 }
                 let code = self.encode_colorized(blob, paint, pass, opaque);
+                let code = if pixelated { code.map(ImageCode::pixelated) } else { code };
                 // An image that can't be placed isn't kept.
                 if let Some(c) = &code
                     && self.size().saturating_add(c.inline_len).saturating_add(64) > self.max_body

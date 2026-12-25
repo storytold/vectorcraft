@@ -4,6 +4,7 @@
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, Rect, Shape, Vec2};
 use vectorcraft_color::gradient::GradientGeom;
@@ -11,6 +12,7 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeKind, PatternDef, StrokeLayer, SymbolBoxes, TileType};
 
+use super::folds::{Fold, TileForm};
 use super::{MAX_NEST, Writer, Xy};
 use crate::ai_ops::{self, average, unit};
 use crate::gradient_key::gradient_key;
@@ -45,12 +47,13 @@ pub(super) struct GradientDef {
 pub(in crate::ai_editing) const MAX_NAME: usize = 31;
 
 /// A pattern definition written: the document's name for it, the name it is written under
-/// ([`written_name`]), its text (`%AI3_BeginPattern` to `%AI3_EndPattern`) and whether the art
-/// uses it.
+/// ([`written_name`]), its text (`%AI3_BeginPattern` to `%AI3_EndPattern`), how high its box is
+/// and whether the art uses it.
 pub(super) struct PatternOut {
     name: String,
     written: String,
     text: String,
+    height: f64,
     used: bool,
 }
 
@@ -220,6 +223,11 @@ impl PatternDefs {
     /// The name pattern `name`'s definition is written under.
     pub(super) fn written_name(&self, name: &str) -> Option<&str> {
         self.find(name).and_then(|i| self.list.get(i)).map(|p| p.written.as_str())
+    }
+
+    /// How high the box of pattern `name`'s definition is.
+    fn height(&self, name: &str) -> Option<f64> {
+        self.find(name).and_then(|i| self.list.get(i)).map(|p| p.height)
     }
 
     /// The place of pattern `name`'s definition.
@@ -677,9 +685,10 @@ impl Writer<'_> {
     // ---------- patterns ----------
 
     /// Can pattern `name` be written as a definition and painted with from here: the document has
-    /// it, its tiles make a grid, its art is within its tile and holds something, and it isn't used
-    /// in another pattern's tile or nested more than [`MAX_NEST`] deep? A large canvas's symbol
-    /// art uses the original document, whose same-name tiles can differ from the reduced page's.
+    /// it, its tile ([`tile_holds_art`]) or one period of its tiling ([`Fold`]) can be the
+    /// definition's, and it isn't used in another pattern's tile or nested more than [`MAX_NEST`]
+    /// deep? A large canvas's symbol art uses the original document, whose same-name tiles can
+    /// differ from the reduced page's.
     pub(super) fn pattern_writable(&self, name: &str) -> bool {
         if !self.defining.is_empty() || self.nest >= MAX_NEST || (self.in_symbol && !self.symbols_live) {
             return false;
@@ -687,20 +696,31 @@ impl Writer<'_> {
         if self.patterns.find(name).is_some() {
             return true;
         }
-        let mut checked = self.pattern_tiles_fit.borrow_mut();
-        let tiles = checked.entry(std::ptr::from_ref(self.doc)).or_default();
-        if let Some(&fits) = tiles.get(name) {
-            return fits;
+        self.tile_form(name).is_some()
+    }
+
+    /// What pattern `name`'s definition holds; `None` when neither its tile nor one period of its
+    /// tiling can be the definition's. Worked out once for each pattern.
+    fn tile_form(&self, name: &str) -> Option<TileForm> {
+        let mut checked = self.pattern_forms.borrow_mut();
+        let forms = checked.entry(std::ptr::from_ref(self.doc)).or_default();
+        if let Some(&form) = forms.get(name) {
+            return form;
         }
-        let fits = self.doc.pattern(name).is_some_and(|def| tile_holds_art(def, self.doc));
-        tiles.insert(name.to_string(), fits);
-        fits
+        let form = self.doc.pattern(name).and_then(|def| {
+            let tile = tile_holds_art(def, self.doc).then_some(TileForm::Tile);
+            tile.or_else(|| Fold::of(def, self.doc).map(|_| TileForm::Period))
+        });
+        forms.insert(name.to_string(), form);
+        form
     }
 
     /// Write pattern `name`'s definition, once, under its written name ([`written_name`]):
     /// `%AI3_BeginPattern: (name)`, `(name) llx lly urx ury` (the tile, y up), the tile's box (an
     /// unpainted path whose dictionary marks it, `AIPattern_Editor_Backing_Tile_Rect`) and the art
-    /// on `%_` lines, `E`, `%AI3_EndPattern`.
+    /// on `%_` lines, `E`, `%AI3_EndPattern`. The definition's tiles make a grid and its box cuts
+    /// off its art, so a pattern of other tiles or of art past its tile is written as one period of
+    /// its tiling ([`Fold`]), with a warning.
     /// False when it can't be ([`Self::pattern_writable`]), or when its box and art don't all fit
     /// within the object limit ([`Self::take_objects`]).
     fn define_pattern(&mut self, name: &str) -> bool {
@@ -716,6 +736,11 @@ impl Writer<'_> {
         // The tile's box is an object of the definition ([`Self::take_objects`]).
         let (before, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
         let Some(def) = doc.pattern(name) else { return false };
+        let fold = if self.tile_form(name) == Some(TileForm::Period) { Fold::of(def, doc) } else { None };
+        let (cell, folded) = match &fold {
+            Some(fold) => (fold.cell, Some(self.folded_art(def, fold))),
+            None => (def.tile, None),
+        };
         // A pattern is a separate global resource, even when first discovered in symbol art.
         // Charge its objects outside the symbol-art budget and isolate parent dictionaries.
         let in_symbol = std::mem::take(&mut self.in_symbol);
@@ -742,18 +767,18 @@ impl Writer<'_> {
         // The tile's box first, unpainted and marked as the box: the tile is that box.
         self.state(false, false);
         self.line("0 XR");
-        if let Some(sp) = craft_geom::shapes::rectangle(def.tile).subpaths.first() {
+        if let Some(sp) = craft_geom::shapes::rectangle(cell).subpaths.first() {
             crate::ai_ops::subpath(&mut self.body, self.to_art, sp);
         }
         self.line("n\n%_/ArtDictionary :\n%_1 /Bool (AIPattern_Editor_Backing_Tile_Rect) ,\n%_;\n%_");
         self.nest += 1;
         self.hidden += 1;
         // The tile's effects are its own, not those of a drawn look that first uses it.
-        let in_look = std::mem::take(&mut self.in_look);
-        for a in &def.art {
+        let (in_look, rebound) = (std::mem::take(&mut self.in_look), self.on_path.rebound);
+        for a in folded.as_ref().unwrap_or(&def.art) {
             self.node(a);
         }
-        self.in_look = in_look;
+        (self.in_look, self.on_path.rebound) = (in_look, rebound);
         self.hidden -= 1;
         self.nest -= 1;
         let art;
@@ -776,7 +801,10 @@ impl Writer<'_> {
             return false;
         }
         self.keep_since(before);
-        let tile = Affine::FLIP_Y.transform_rect_bbox(def.tile);
+        if folded.is_some() {
+            self.warn(super::PATTERN_FOLDED);
+        }
+        let tile = Affine::FLIP_Y.transform_rect_bbox(cell);
         // A long name is cut, and numbered when another pattern, a swatch or a gradient definition
         // has the cut name; a name the document gives another pattern stays that pattern's.
         let (patterns, gradients) = (&self.patterns, &self.gradients);
@@ -788,7 +816,7 @@ impl Writer<'_> {
         text.push('\n');
         super::hide(&art, &mut text);
         text.push_str("E\n%AI3_EndPattern\n");
-        self.patterns.push(PatternOut { name: name.to_string(), written, text, used });
+        self.patterns.push(PatternOut { name: name.to_string(), written, text, height: cell.height(), used });
         true
     }
 
@@ -797,8 +825,8 @@ impl Writer<'_> {
     /// its definition is written under), the matrix taking the pattern's space (y up, the tile's
     /// lower left corner its origin) to the art's. A pattern that can't be defined paints mid gray.
     pub(super) fn pattern_paint(&mut self, name: &str, xf: Affine, stroke: bool) {
-        let height = self.doc.pattern(name).map(|d| d.tile.height());
-        let Some(h) = height.filter(|_| self.define_pattern(name)) else {
+        let defined = self.define_pattern(name);
+        let Some(h) = self.patterns.height(name).filter(|_| defined) else {
             self.warn(super::PATTERNS);
             return self.plain_color(Color::gray(0.5), stroke);
         };
@@ -972,14 +1000,19 @@ fn tile_holds_art(def: &PatternDef, doc: &Document) -> bool {
     if !tile_ok || def.tile_type != TileType::Grid {
         return false;
     }
-    let symbols = doc.symbol_boxes();
-    let symbol_brushes = doc.symbol_boxes().with_brush_art();
-    let check = TileCheck { doc, symbols: &symbols, symbol_brushes: &symbol_brushes, room: t.inflate(1e-6, 1e-6), brushes: OnceCell::new() };
-    let mut left = MAX_TILE_CHECKS;
-    def.art.iter().any(|n| n.visual_bounds_with(&symbols).is_some()) && def.art.iter().all(|n| check.holds(n, &mut left, 0))
+    art_within(&def.art, t, doc)
 }
 
-/// What [`tile_holds_art`] measures a pattern's art with: the document, its symbols' boxes with
+/// Is `art`, a pattern's, something and within `tile`, measured as [`tile_holds_art`] says?
+pub(super) fn art_within(art: &[Arc<Node>], tile: Rect, doc: &Document) -> bool {
+    let symbols = doc.symbol_boxes();
+    let symbol_brushes = doc.symbol_boxes().with_brush_art();
+    let check = TileCheck { doc, symbols: &symbols, symbol_brushes: &symbol_brushes, room: tile.inflate(1e-6, 1e-6), brushes: OnceCell::new() };
+    let mut left = MAX_TILE_CHECKS;
+    art.iter().any(|n| n.visual_bounds_with(&symbols).is_some()) && art.iter().all(|n| check.holds(n, &mut left, 0))
+}
+
+/// What [`art_within`] measures a pattern's art with: the document, its symbols' boxes with
 /// and without brush art, and the tile, with the brush library read on demand.
 struct TileCheck<'a, 'b> {
     doc: &'a Document,
@@ -1170,7 +1203,7 @@ mod tests {
         let mut defs = PatternDefs::default();
         assert_eq!(defs.find("Dots"), None);
         for name in ["Dots", "Checks"] {
-            defs.push(PatternOut { name: name.into(), written: name.into(), text: String::new(), used: false });
+            defs.push(PatternOut { name: name.into(), written: name.into(), text: String::new(), height: 10.0, used: false });
         }
         assert_eq!((defs.find("Dots"), defs.find("Checks"), defs.find("Stripes")), (Some(0), Some(1), None));
     }

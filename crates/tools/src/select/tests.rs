@@ -181,6 +181,32 @@ fn an_anchor_label_follows_the_art_covering_it() {
     assert_eq!(SelectionTool::nearby_guide_anchor(&covered, p), None);
 }
 
+thread_local! {
+    /// How many times this thread has found images that do not decode: with any, no image does.
+    static UNDECODABLE_IMAGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// An anchor under an image is labeled on the next move once the image turns out not to decode, at the
+/// same document revision.
+#[test]
+fn an_anchor_label_shows_once_the_image_over_it_does_not_decode() {
+    vectorcraft_doc::hit::set_image_decodes(|_| UNDECODABLE_IMAGES.get() == 0, || UNDECODABLE_IMAGES.get());
+    let _held = hold_outside_inputs();
+    let (mut d, cover) = doc_with_rect();
+    let anchor = Point::new(120.0, 130.0);
+    add_anchors_below(&mut d, &[anchor]);
+    d.images.insert("k".into(), vectorcraft_doc::ImageBlob::new("image/png", vec![1]));
+    let xf = Affine::IDENTITY;
+    let im = vectorcraft_doc::ImageObject { key: "k".into(), width: 200, height: 200, xf, link: None, placement: Default::default(), pixels: None };
+    d.node_mut(cover).unwrap().kind = NodeKind::Image(Box::new(im));
+    let (selection, paint, memo) = (Selection::default(), paint(), PreviewMemo::default());
+    let c = ToolContext { revision: (1, 1), preview_memo: Some(&memo), anchor_path_labels: true, ..cx(&d, &selection, &paint) };
+    let p = anchor - Vec2::new(3.0, 3.0);
+    assert_eq!(SelectionTool::nearby_guide_anchor(&c, p), None, "the image covers the anchor");
+    UNDECODABLE_IMAGES.set(1);
+    assert_eq!(SelectionTool::nearby_guide_anchor(&c, p), Some((anchor, "anchor")));
+}
+
 /// Two paths with an anchor at the same place, one over some art and one under it, each keep their
 /// own answer.
 #[test]
@@ -1730,19 +1756,81 @@ fn a_guide_locked_during_a_move_from_inside_stops_landing() {
             let previewed = cx(&copied, &copies, &p);
             let (m, _) = dragged_with(&mut t, &previewed, press, by, Mods { alt: true, ..mods });
             assert!(moved_by(m, want), "{m:?}: a copy, {name}");
-            // A command deletes, locks or hides just the guide, which leaves the drag.
-            for change in ["deleted", "locked", "hidden"].into_iter().filter(|_| !grouped) {
-                let mut changed = d.clone();
-                match change {
-                    "deleted" => drop(changed.remove(held).unwrap()),
-                    "locked" => changed.node_mut(held).unwrap().locked = true,
-                    _ => changed.node_mut(held).unwrap().visible = false,
-                }
-                let (m, _) = dragged_with(&mut t, &cx(&changed, &after_lock, &p), press, by, mods);
-                assert!(moved_by(m, by), "{m:?}: the guide {change} during the drag, {name}");
-            }
         }
     }
+}
+
+/// Snap Moved Objects by Nearest Point: an object that a command deletes, hides or locks during the
+/// drag leaves it, and the rest of the selection no longer lands by that object's anchor: a guide object
+/// or a path, selected itself or inside a selected group.
+#[test]
+fn art_changed_during_a_move_from_inside_stops_landing() {
+    let (square, id) = doc_with_rect();
+    let d = with_lines(square, &[((371.0, 259.0), (600.0, 560.0))]);
+    let (press, by, want) = ((130.0, 160.0), (240.0, 128.0), (241.0, 129.0));
+    for (guide, grouped) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut d = d.clone();
+        let (l, n) = (d.layers[0].id, d.alloc_id());
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(130.0, 130.0), Point::new(160.0, 145.0)], false));
+        let mut line = vectorcraft_doc::Node::path(n, path, vectorcraft_doc::Appearance::default_art());
+        if let NodeKind::Path { guide: made, .. } = &mut line.kind {
+            *made = guide;
+        }
+        if grouped {
+            line = vectorcraft_doc::Node::group(d.alloc_id(), vec![std::sync::Arc::new(line)]);
+        }
+        let held = line.id;
+        d.insert(Some(l), 1, line).unwrap();
+        let (mut s, p) = (Selection::default(), paint());
+        s.add(id);
+        let alone = s.clone();
+        s.add(held);
+        let on = cx(&d, &s, &p);
+        for change in ["deleted", "hidden", "locked"] {
+            let name = format!("{change} during the drag, guide {guide}, grouped {grouped}");
+            let mut t = SelectionTool::default();
+            t.pointer(&on, &ev(PointerKind::Down, press.0, press.1));
+            let (m, _) = dragged_with(&mut t, &on, press, by, Mods::default());
+            assert!(moved_by(m, want), "{m:?}: before it was {name}");
+            let mut changed = d.clone();
+            match change {
+                "deleted" => drop(changed.remove(n).unwrap()),
+                "hidden" => changed.node_mut(n).unwrap().visible = false,
+                _ => changed.node_mut(held).unwrap().locked = true,
+            }
+            // The group stays selected without what it held, but not once it is locked.
+            let kept = if grouped && change != "locked" { &s } else { &alone };
+            let after = ToolContext { interaction_doc: Some(&changed), interaction_base: Some((kept, 1)), ..cx(&changed, kept, &p) };
+            let (m, _) = dragged_with(&mut t, &after, press, by, Mods::default());
+            assert!(moved_by(m, by), "{m:?}: {name}");
+        }
+    }
+}
+
+/// Snap Moved Objects by Nearest Point: the path that the art lands on stops pulling once a command
+/// deletes it during the drag. While the previews start from the same document, a preview's own changes
+/// to it gather nothing again.
+#[test]
+fn a_target_deleted_during_a_move_from_inside_stops_pulling() {
+    let (square, id) = doc_with_rect();
+    let d = with_lines(square, &[((304.0, 403.0), (600.0, 560.0))]);
+    let target = d.layers[0].children().unwrap().iter().map(|n| n.id).find(|n| *n != id).unwrap();
+    let (mut s, p) = (Selection::default(), paint());
+    s.add(id);
+    let on = cx(&d, &s, &p);
+    let (press, by, want) = ((130.0, 160.0), (102.0, 202.0), (104.0, 203.0));
+    let mut t = SelectionTool::default();
+    t.pointer(&on, &ev(PointerKind::Down, press.0, press.1));
+    let mut gone = d.clone();
+    gone.remove(target).unwrap();
+    let (m, _) = dragged_with(&mut t, &on, press, by, Mods::default());
+    assert!(moved_by(m, want), "{m:?}: before the command");
+    let preview = ToolContext { revision: (0, 7), interaction_doc: Some(&d), interaction_base: Some((&s, 0)), ..cx(&gone, &s, &p) };
+    let (m, _) = dragged_with(&mut t, &preview, press, by, Mods::default());
+    assert!(moved_by(m, want), "{m:?}: the preview on show does not hold the target");
+    let after = ToolContext { interaction_doc: Some(&gone), interaction_base: Some((&s, 8)), ..preview };
+    let (m, _) = dragged_with(&mut t, &after, press, by, Mods::default());
+    assert!(moved_by(m, by), "{m:?}: after the command");
 }
 
 /// #3716: a press a few pixels from an anchor grabs the object by that anchor, but the drag
@@ -2920,6 +3008,12 @@ fn a_move_shows_the_filled_arrow_hollow_on_a_snap_and_alt_the_copy_cursor() {
     let alt = Mods { alt: true, ..none };
     t.pointer(&c, &ev(PointerKind::Drag, 377.0, 371.0).with_mods(alt));
     assert_eq!(t.cursor(&c, Point::new(377.0, 371.0), alt), Cursor::SelectionCopy);
+    // Let go, Alt leaves the copy's cursor only with the preference that keeps the copy.
+    let keeps = ToolContext { alt_drag_keeps_copy: true, ..cx(&d, &s, &p) };
+    for (c, want) in [(&keeps, Cursor::SelectionCopy), (&c, Cursor::Arrow)] {
+        t.pointer(c, &ev(PointerKind::Drag, 377.0, 371.0));
+        assert_eq!(t.cursor(c, Point::new(377.0, 371.0), none), want);
+    }
 }
 
 /// #740, #1816: with Snap to Grid on, a moved object lands on the grid (every 9 pt by default)
