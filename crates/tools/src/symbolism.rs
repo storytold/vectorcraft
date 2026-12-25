@@ -411,7 +411,7 @@ impl BrushPaintTool {
         if self.inner.busy() || crate::distort::perspective::PerspectiveGrid::current(cx.doc).visible {
             return None;
         }
-        let of_new_art = || cx.paint.appearance.as_ref()?.stroke().filter(|stroke| stroke.brush_placement.is_none())?.brush.clone();
+        let of_new_art = || cx.paint.template(cx.new_art_basic)?.stroke().filter(|stroke| stroke.brush_placement.is_none())?.brush.clone();
         let names: Vec<String> = [self.brush.clone(), vectorcraft_brush::current(cx.doc), of_new_art()].into_iter().flatten().collect();
         // The canvas asks on every frame: a brush of another type is read only when a Bristle brush
         // comes after it, to skip one the library cannot give.
@@ -919,6 +919,13 @@ mod tests {
         assert!(t.key(&cx(&d, &s, &look), ToolKey::Digit(3), plain).is_empty(), "the Art brush is chosen");
         d.unknown.insert(vectorcraft_brush::CURRENT_KEY.into(), json!("Deleted brush"));
         assert_eq!(t.key(&cx(&d, &s, &look), ToolKey::Digit(3), plain), sets("Bristle Round", 30));
+        // With New Art Has Basic Appearance on, strokes take nothing from the last selection's appearance.
+        let inherited = crate::PaintDefaults { inherited: true, ..look };
+        for (new_art_basic, expected) in [(true, vec![]), (false, sets("Bristle Round", 30))] {
+            let cx = ToolContext { new_art_basic, ..cx(&d, &s, &inherited) };
+            assert_eq!(t.claims_key(&cx, ToolKey::Digit(3)), !new_art_basic, "basic {new_art_basic}");
+            assert_eq!(t.key(&cx, ToolKey::Digit(3), plain), expected, "basic {new_art_basic}");
+        }
         // The tool's own brush goes before the current one.
         t.set_option("brush", &json!("Bristle Flat Fan"));
         assert_eq!(t.key(&cx(&d, &s, &p), ToolKey::Digit(3), plain), sets("Bristle Flat Fan", 30));
