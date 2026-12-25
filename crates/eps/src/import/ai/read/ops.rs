@@ -999,9 +999,8 @@ impl<'a> Reader<'a> {
         // A group with drawn looks put back in it is read only where it draws as its own drawn look:
         // the file can draw its effect unlike VectorCraft's on outlines. The check is paid for in
         // [`super::member_looks::MAX_WORK`].
-        let appearance = appearance.filter(|ap| {
-            put_back.as_ref().is_none_or(|p| !unread_around && put_back_alike(p, ap, look, ids, states, hidden, self.doc.alloc_id()))
-        });
+        let appearance = appearance
+            .filter(|ap| put_back.as_ref().is_none_or(|p| !unread_around && put_back_alike(p, ap, look, ids, states, hidden, self.doc.alloc_id())));
         // An image with a Warp is the object only where its live warp draws as its drawn look, and
         // while the import has a check left for it; otherwise its drawn look stays. So is a stroke
         // with dashes aligned to corners and path ends, whose fitting is VectorCraft's own, within
