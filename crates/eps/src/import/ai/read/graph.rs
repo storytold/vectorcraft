@@ -975,7 +975,8 @@ struct Drawn {
 /// and dashes included, or none. The series keeps the overprint its marks share ([`series_overprint`]).
 /// `drawn` tells how each series is drawn. Only one drawn as lines or scattered points (`line`) has
 /// paths without a fill: its lines. With filled lines (`bands`), a filled path outlined as
-/// [`band_outline`] says is a band or a mark drawn like one and gives no stroke; any other filled path but a [`square`] marker or legend swatch is a band outlined otherwise. The other paths give
+/// [`band_outline`] says is a band or a mark drawn like one and gives no stroke; any other filled path but
+/// a [`square`] marker or legend swatch is a band outlined otherwise. The other paths give
 /// the series' stroke, and without them the series has none. A series drawn as lines whose lines, if any,
 /// and marks have the strokes the graph draws by default ([`default_strokes`], [`drawn_line_style`]), and a
 /// series with a band and no stroke on its other paths, keep no stroke at all: the graph draws their lines
