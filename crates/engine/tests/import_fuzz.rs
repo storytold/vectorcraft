@@ -7775,6 +7775,12 @@ fn arb_ai_token() -> impl Strategy<Value = String> {
             "/RTransformMatrix",
             "5 /Int (AI13PatternRegistrationType) ,",
             "; (AI19SymbolAppearanceMap) ,",
+            "; (AI19SymbolOverriddenSymbolMap) ,",
+            "1 /Bool (AI19SymbolAppearanceOverride) ,",
+            "%_/ArtDictionary :",
+            "/Dictionary :",
+            "(P1) /String (AI19SymbolIDKey) ,",
+            "/GObjRef : (Look) /ArtStyle ; (P1) ,",
         ])
         .prop_map(str::to_string),
     ]
