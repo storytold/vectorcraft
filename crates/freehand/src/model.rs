@@ -10,6 +10,10 @@ use crate::Error;
 use crate::container::{self, Limits};
 use crate::records::{ColorRec, FillRec, GradNote, IDENTITY, ImageRec, Matrix, Node3, Prop, RawFile, Rec, ShapeRec, StrokeRec, TextRec};
 
+mod tile;
+
+pub use tile::Tile;
+
 /// Red, green, blue and alpha, each 0…1.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rgba {
@@ -26,7 +30,7 @@ pub struct Stop {
     pub color: Rgba,
 }
 
-/// A fill already resolved to a colour or a gradient.
+/// A fill already resolved to a colour, a gradient or the art of a tile.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Fill {
     None,
@@ -44,6 +48,15 @@ pub enum Fill {
         cx: f64,
         cy: f64,
         stops: Vec<Stop>,
+    },
+    /// Copies of `tile` side by side in both directions. Where the art leaves the tile empty, what is
+    /// behind the shape shows.
+    Tile {
+        /// Every shape filled with the same art shares it.
+        tile: Arc<Tile>,
+        /// From points measured from the tile's top-left corner to page points. x' = `xf[0]` x +
+        /// `xf[2]` y + `xf[4]`, and y' = `xf[1]` x + `xf[3]` y + `xf[5]`.
+        xf: [f64; 6],
     },
 }
 
@@ -157,6 +170,7 @@ pub struct Document {
 
 const KAPPA: f64 = 0.5522847498307936;
 const DEPTH: u8 = 64;
+const CUT_OFF: &str = "cyclic or deeply nested objects were left out";
 
 /// Read a FreeHand drawing. `limits` caps the sizes an untrusted file may ask for.
 pub fn read(bytes: &[u8], limits: Limits) -> Result<Document, Error> {
@@ -170,7 +184,7 @@ fn build(raw: &RawFile, limits: &Limits) -> Result<Document, Error> {
     let mut b = Builder::new(raw, limits);
     let (pages, matrix) = b.pages()?;
     if let Some(page) = pages.first() {
-        b.corner = [page.x, page.y];
+        b.corner = Some([page.x, page.y]);
     }
     let ids = b.list(b.block_layers());
     b.spend_work(ids.len())?;
@@ -219,10 +233,18 @@ struct Builder<'a> {
     images: HashMap<u32, Result<Arc<Vec<u8>>, &'static str>>,
     /// The joined image files, by size.
     files: HashMap<usize, Vec<Arc<Vec<u8>>>>,
+    /// The tiles made so far, by the id of their art.
+    tiles: HashMap<u32, tile::BuiltTile>,
     stack: Vec<u32>,
+    /// The most ids `stack` has held since the tile being made was started.
+    deepest: usize,
+    /// The first place in `stack` whose object was the reason to leave one out since the tile being
+    /// made was started, or `usize::MAX`.
+    cut_at: usize,
     mask_only: bool,
-    /// Top left of the first page, where text that has lost its path is placed.
-    corner: [f64; 2],
+    /// Top left of the first page, where text that has lost its path is placed. `None` in the art of
+    /// a tile.
+    corner: Option<[f64; 2]>,
 }
 
 impl<'a> Builder<'a> {
@@ -259,9 +281,12 @@ impl<'a> Builder<'a> {
             text_styles: HashMap::new(),
             images: HashMap::new(),
             files: HashMap::new(),
+            tiles: HashMap::new(),
             stack: Vec::new(),
+            deepest: 0,
+            cut_at: usize::MAX,
             mask_only: false,
-            corner: [0.0, 0.0],
+            corner: Some([0.0, 0.0]),
         }
     }
 
@@ -272,6 +297,25 @@ impl<'a> Builder<'a> {
     /// Record `msg` a single time. Further hits leave the count at 1.
     fn note_once(&mut self, msg: &str) {
         self.notes.entry(msg.to_string()).or_insert(1);
+    }
+
+    /// Whether object `id` is left out, because it is inside itself or too deep.
+    fn cut_off(&mut self, id: u32) -> bool {
+        if self.stack.len() >= usize::from(self.depth_cap) {
+            self.note_too_deep();
+            return true;
+        }
+        let Some(at) = self.stack.iter().position(|&around| around == id) else { return false };
+        self.cut_at = self.cut_at.min(at);
+        self.note(CUT_OFF);
+        true
+    }
+
+    /// Record an object left out because of its depth. An object on a layer, first in `stack`, has
+    /// the most room, so only a deeper place could be the reason.
+    fn note_too_deep(&mut self) {
+        self.cut_at = self.cut_at.min(1);
+        self.note(CUT_OFF);
     }
 
     /// Charge list entries before traversal and object records before dispatch.
@@ -415,12 +459,12 @@ impl<'a> Builder<'a> {
         if id == 0 {
             return Ok(Vec::new());
         }
-        if self.stack.len() >= usize::from(self.depth_cap) || self.stack.contains(&id) {
-            self.note("cyclic or deeply nested objects were left out");
+        if self.cut_off(id) {
             return Ok(Vec::new());
         }
         self.spend_work(1)?;
         self.stack.push(id);
+        self.deepest = self.deepest.max(self.stack.len());
         let items = self.dispatch(id, matrix);
         self.stack.pop();
         items
@@ -559,11 +603,10 @@ impl<'a> Builder<'a> {
                         direct = *style;
                     }
                 }
-                Some(Rec::Composite { .. }) if self.stack.len() >= usize::from(self.depth_cap) || self.stack.contains(&id) => {
-                    self.note("cyclic or deeply nested objects were left out");
-                }
+                Some(Rec::Composite { .. }) if self.cut_off(id) => {}
                 Some(Rec::Composite { style, elements }) => {
                     self.stack.push(id);
+                    self.deepest = self.deepest.max(self.stack.len());
                     let inner = self.compound_paths(*style, *elements, out);
                     self.stack.pop();
                     let inner = inner?;
@@ -602,7 +645,7 @@ impl<'a> Builder<'a> {
         if subpaths.is_empty() {
             return Ok(None);
         }
-        let (path, contents) = self.paint(paint_style, matrix, subpaths, even)?;
+        let (path, contents) = self.paint(paint_style, matrix, matrix, subpaths, even)?;
         Ok(Some(self.with_content(path, true, contents, matrix)?))
     }
 
@@ -626,7 +669,7 @@ impl<'a> Builder<'a> {
             return Err("the FreeHand file claims more path geometry than can be read".into());
         }
         self.refund_geometry(segs - used);
-        let (path, contents) = self.paint(style, matrix, vec![sub], even_odd)?;
+        let (path, contents) = self.paint(style, matrix, matrix, vec![sub], even_odd)?;
         Ok(Some(self.with_content(path, false, contents, matrix)?))
     }
 
@@ -660,7 +703,7 @@ impl<'a> Builder<'a> {
         if used == 0 {
             return Ok(None);
         }
-        let (path, contents) = self.paint(style, m, vec![sub], even_odd)?;
+        let (path, contents) = self.paint(style, m, matrix, vec![sub], even_odd)?;
         Ok(Some(self.with_content(path, false, contents, matrix)?))
     }
 
@@ -880,9 +923,12 @@ impl<'a> Builder<'a> {
         if runs.iter().all(|r| r.text.is_empty()) {
             return None;
         }
+        let Some([x, y]) = self.corner else {
+            self.note("text whose path could not be read was left out of a tile fill");
+            return None;
+        };
         self.note("text whose path could not be read was placed at the top left of the first page");
         let size = runs.iter().map(|r| r.size).fold(0.0, f64::max);
-        let [x, y] = self.corner;
         Some(Item::Text(Text { x, y: y + size, width: 0.0, height: 0.0, axes: [1.0, 0.0, 0.0, 1.0], runs, path: None }))
     }
 
@@ -1007,7 +1053,9 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn paint(&mut self, style: u32, matrix: Matrix, mut subpaths: Vec<Subpath>, even_odd: bool) -> Result<(Path, u32), Error> {
+    /// `subpaths` placed by `matrix` and painted with `style`, and the id of its content fill.
+    /// `around` is `matrix` without the transform the shape has of its own.
+    fn paint(&mut self, style: u32, matrix: Matrix, around: Matrix, mut subpaths: Vec<Subpath>, even_odd: bool) -> Result<(Path, u32), Error> {
         let (fill_id, stroke_id, contents) = self.styles(style)?;
         if let Some(Rec::Fill(FillRec::Linear { stops, .. } | FillRec::Radial { stops, .. })) = self.raw.get(fill_id) {
             let count = match self.raw.get(*stops) {
@@ -1022,7 +1070,11 @@ impl<'a> Builder<'a> {
             self.charge_attributes(entries.len().saturating_mul(size_of::<f64>()))?;
         }
         // Resolve bounds-relative paint while the local outline is still available.
-        let fill = self.fill_of(fill_id, matrix, &subpaths);
+        let fill = match self.raw.get(fill_id) {
+            Some(Rec::Fill(FillRec::Tile(rec))) => self.tile_fill(*rec, around, around != matrix)?,
+            Some(Rec::Fill(fill)) => self.fill_of(fill, matrix, &subpaths),
+            _ => Fill::None,
+        };
         let stroke = self.stroke_of(stroke_id);
         for sub in &mut subpaths {
             sub.start = apply(matrix, sub.start);
@@ -1071,7 +1123,7 @@ impl<'a> Builder<'a> {
         seen: &mut HashSet<u32>,
     ) -> Result<(), Error> {
         if depth > 32 {
-            self.note("cyclic or deeply nested objects were left out");
+            self.note(CUT_OFF);
             return Ok(());
         }
         if !seen.insert(id) {
@@ -1142,7 +1194,7 @@ impl<'a> Builder<'a> {
         seen: &mut HashSet<u32>,
     ) -> Result<(), Error> {
         if depth > 32 {
-            self.note("cyclic or deeply nested objects were left out");
+            self.note(CUT_OFF);
             return Ok(());
         }
         let ids = self.list(list);
@@ -1161,9 +1213,10 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn fill_of(&mut self, id: u32, matrix: Matrix, subpaths: &[Subpath]) -> Fill {
-        let Some(Rec::Fill(fill)) = self.raw.get(id) else { return Fill::None };
+    /// Any fill but a tile, which [`Self::tile_fill`] makes.
+    fn fill_of(&mut self, fill: &FillRec, matrix: Matrix, subpaths: &[Subpath]) -> Fill {
         match fill {
+            FillRec::Tile(_) => Fill::None,
             FillRec::Solid(c) => self.rgba(*c, 0).map(Fill::Solid).unwrap_or(Fill::None),
             FillRec::PostScript(c) => {
                 self.note("PostScript paints were drawn as a solid colour");
@@ -1172,10 +1225,6 @@ impl<'a> Builder<'a> {
             FillRec::Pattern(c) => {
                 self.note("pattern fills were drawn as their solid colour");
                 self.rgba(*c, 0).map(Fill::Solid).unwrap_or(Fill::None)
-            }
-            FillRec::Tile => {
-                self.note("tile fills were left unfilled");
-                Fill::None
             }
             FillRec::Custom { color, .. } => {
                 self.note("procedure paints were drawn as a solid colour");
@@ -2324,7 +2373,7 @@ mod tests {
         ] {
             let file = path_text_file(line);
             let mut builder = Builder::new(&file, &Limits::default());
-            builder.corner = [300.0, 50.0];
+            builder.corner = Some([300.0, 50.0]);
             let Some(Item::Text(t)) = builder.text_item(5, &on_line(props), [1.0, 0.0, -5000.0, 0.0, -1.0, 5000.0]).unwrap() else {
                 panic!("{what}")
             };
@@ -2341,7 +2390,7 @@ mod tests {
         let top = || Prop { kind: 0, id: 0x13DC, num: 70 << 16 };
         for (props, corner) in [(vec![left(), top()], [30.0, 70.0]), (vec![left()], [30.0, 0.0]), (vec![top()], [0.0, 70.0])] {
             let mut builder = Builder::new(&file, &Limits::default());
-            builder.corner = [300.0, 50.0];
+            builder.corner = Some([300.0, 50.0]);
             let Some(Item::Text(t)) = builder.text_item(5, &on_line(props), IDENTITY).unwrap() else { panic!("text at {corner:?}") };
             assert_eq!([t.x, t.y], corner);
             assert!(builder.notes.contains_key("text whose path could not be read was placed at its stored frame"), "{:?}", builder.notes);

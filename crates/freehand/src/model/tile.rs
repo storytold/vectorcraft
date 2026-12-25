@@ -1,0 +1,430 @@
+//! Tile fills: the art of a group, repeated across a shape.
+
+use std::sync::Arc;
+
+use kurbo::{Affine, Rect};
+
+use super::{Builder, Fill, Image, Item, Matrix, Text, apply, has_drawable, mul, outline_bounds};
+use crate::Error;
+use crate::records::TileRec;
+
+/// The shortest side of a tile, in points, both as it is drawn and as it is placed.
+const MIN_SIDE: f64 = 1e-3;
+
+/// The art a tile fill repeats, in y-down points. Each copy of the box touches the next one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tile {
+    pub items: Vec<Item>,
+    /// Left, top, right and bottom of one tile: the box of the art's outlines, without the width of
+    /// its strokes.
+    pub bounds: [f64; 4],
+}
+
+/// The tile a group makes, kept for every shape filled with it.
+pub(super) struct BuiltTile {
+    tile: Option<Arc<Tile>>,
+    /// How many objects are nested in its art, those of the tiles inside it included.
+    levels: usize,
+}
+
+impl Builder<'_> {
+    /// The fill `rec` gives a shape whose parent `outer` places on the page. `placed` is true for a
+    /// shape with a transform of its own, which the fill's transform does not follow.
+    pub(super) fn tile_fill(&mut self, rec: TileRec, outer: Matrix, placed: bool) -> Result<Fill, Error> {
+        let Some(tile) = self.tile(rec.art)? else {
+            self.note("tile fills were left unfilled");
+            return Ok(Fill::None);
+        };
+        let local = self.xform(rec.xform);
+        let Some(xf) = placement(&rec, &tile, mul(outer, local)) else {
+            self.note("tile fills were left unfilled");
+            return Ok(Fill::None);
+        };
+        if rec.unknown || placed || rec.turn % 360.0 != 0.0 {
+            self.note("tile fills that are turned, or that are on a shape with its own transform, may be placed differently");
+        }
+        Ok(Fill::Tile { tile, xf })
+    }
+
+    /// The tile made of record `art`. `None` when it draws nothing, has no size, or is nested too
+    /// deep. A tile is built once, unless objects were left out of it because of where it is used:
+    /// another place may show them.
+    fn tile(&mut self, art: u32) -> Result<Option<Arc<Tile>>, Error> {
+        if let Some(BuiltTile { tile, levels }) = self.tiles.get(&art) {
+            // A kept tile counts as deep as it would if it were built here.
+            let deepest = self.stack.len() + levels;
+            if deepest > usize::from(self.depth_cap) {
+                self.note_too_deep();
+                return Ok(None);
+            }
+            let tile = tile.clone();
+            self.deepest = self.deepest.max(deepest);
+            return Ok(tile);
+        }
+        let base = self.stack.len();
+        let around = std::mem::replace(&mut self.deepest, base);
+        // The art of a tile is drawn even when the shape it fills is a clipping mask.
+        let mask_only = std::mem::replace(&mut self.mask_only, false);
+        // The page's corner is no place in the art of a tile.
+        let corner = self.corner.take();
+        let cut_around = std::mem::replace(&mut self.cut_at, usize::MAX);
+        let items = self.one(art, [1.0, 0.0, 0.0, 0.0, -1.0, 0.0]);
+        self.mask_only = mask_only;
+        self.corner = corner;
+        let levels = self.deepest - base;
+        self.deepest = self.deepest.max(around);
+        let cut_at = self.cut_at;
+        self.cut_at = cut_at.min(cut_around);
+        let items = items?;
+        let tile = items_box(&items)
+            .filter(|b| b.is_finite() && b.width() >= MIN_SIDE && b.height() >= MIN_SIDE && has_drawable(&items))
+            .map(|b| Arc::new(Tile { items, bounds: [b.x0, b.y0, b.x1, b.y1] }));
+        if tile.as_ref().is_some_and(|tile| has_text(&tile.items)) {
+            self.note("the size of a tile with text in it was taken from the text's frame");
+        }
+        // Art cut off by an object inside the tile is cut off everywhere.
+        if cut_at >= base {
+            self.tiles.insert(art, BuiltTile { tile: tile.clone(), levels });
+        }
+        Ok(tile)
+    }
+}
+
+/// Where the tile's top-left corner and its sides go on the page, for [`Fill::Tile`]. FreeHand puts
+/// the lower left corner of the art at the origin, then scales it, turns it, adds the offset and
+/// applies `matrix`. `None` when the tile placed that way has no size.
+fn placement(rec: &TileRec, tile: &Tile, matrix: Matrix) -> Option<[f64; 6]> {
+    let [sx, sy] = rec.scale;
+    if !(sx > 0.0 && sy > 0.0) {
+        return None;
+    }
+    let [x0, y0, x1, y1] = tile.bounds;
+    let (width, height) = (x1 - x0, y1 - y0);
+    let (sin, cos) = rec.turn.to_radians().sin_cos();
+    let turned = [cos * sx, -sin * sy, rec.offset[0], sin * sx, cos * sy, rec.offset[1]];
+    // From the tile's top-left corner with y down to its lower left corner with y up.
+    let m = mul(mul(matrix, turned), [1.0, 0.0, 0.0, 0.0, -1.0, height]);
+    let (across, down) = ((m[0] * width).hypot(m[3] * width), (m[1] * height).hypot(m[4] * height));
+    let area = ((m[0] * m[4] - m[1] * m[3]) * width * height).abs();
+    let drawn = m.iter().all(|v| v.is_finite()) && across >= MIN_SIDE && down >= MIN_SIDE && area >= MIN_SIDE * MIN_SIDE;
+    drawn.then_some([m[0], m[3], m[1], m[4], m[2], m[5]])
+}
+
+/// The box of the outlines in `items`, painted or not. A clipping path cuts off what is outside it.
+fn items_box(items: &[Item]) -> Option<Rect> {
+    let boxes = items.iter().filter_map(|item| match item {
+        Item::Group(kids) => items_box(kids),
+        Item::Path(path) | Item::Compound(path) | Item::ClipGroup { clip: path, .. } => outline_bounds(&path.subpaths, Affine::IDENTITY),
+        Item::Text(text) => text_box(text),
+        Item::Image(Image { origin, right, down, .. }) => corners([right[0], down[0], origin[0], right[1], down[1], origin[1]], 1.0, 1.0),
+    });
+    boxes.reduce(|a, b| a.union(b))
+}
+
+fn text_box(text: &Text) -> Option<Rect> {
+    let [a, b, c, d] = text.axes;
+    match &text.path {
+        Some(line) => outline_bounds(std::slice::from_ref(line), Affine::new([a, b, c, d, text.x, text.y])),
+        None => corners([a, c, text.x, b, d, text.y], text.width, text.height),
+    }
+}
+
+/// The box around the rectangle from the origin to (`width`, `height`), placed by `m`.
+fn corners(m: Matrix, width: f64, height: f64) -> Option<Rect> {
+    let [first, rest @ ..] = [[0.0, 0.0], [width, 0.0], [0.0, height], [width, height]].map(|p| kurbo::Point::from((apply(m, p)[0], apply(m, p)[1])));
+    let around = rest.iter().fold(Rect::from_points(first, first), |r, p| r.union_pt(*p));
+    around.is_finite().then_some(around)
+}
+
+fn has_text(items: &[Item]) -> bool {
+    items.iter().any(|item| match item {
+        Item::Group(kids) | Item::ClipGroup { children: kids, .. } => has_text(kids),
+        Item::Text(_) => true,
+        Item::Path(_) | Item::Compound(_) | Item::Image(_) => false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{FillRec, IDENTITY, Limits, RawFile, Rec, Rgba, ShapeRec, rect_sub};
+    use super::*;
+    use crate::records::{ColorRec, Node3};
+
+    const FLIP: Matrix = [1.0, 0.0, 0.0, 0.0, -1.0, 100.0];
+
+    fn rec(art: u32) -> TileRec {
+        TileRec { xform: 0, art, unknown: false, scale: [1.0; 2], offset: [0.0; 2], turn: 0.0 }
+    }
+
+    fn rect(style: u32, b: [f64; 4]) -> Rec {
+        Rec::Shape(ShapeRec::Rect { style, xform: 0, b, rx: 0.0, ry: 0.0 })
+    }
+
+    fn group(elements: u32) -> Rec {
+        Rec::Group { style: 0, elements, xform: 0, clip: false }
+    }
+
+    /// Style 3 is black. Group 8 holds a black square from (30, 40) to (34, 44) in the lower left of
+    /// an unpainted frame that ends at (40, 60). Transform 9 doubles, then moves by (5, 6).
+    fn tile_file(more: Vec<Rec>) -> RawFile {
+        let mut names: Vec<std::rc::Rc<str>> = vec!["Color6".into(), "MName".into()];
+        names.extend((2..9 + more.len()).map(|_| "Other".into()));
+        let mut recs = vec![
+            Rec::Color(ColorRec::Rgb(0.0, 0.0, 0.0)),
+            Rec::Str("fill".into()),
+            Rec::Pairs { parent: 0, pairs: vec![(2, 4)] },
+            Rec::Fill(FillRec::Solid(1)),
+            rect(3, [30.0, 40.0, 34.0, 44.0]),
+            rect(0, [30.0, 40.0, 40.0, 60.0]),
+            Rec::List { ids: vec![5, 6] },
+            group(7),
+            Rec::Xform([2.0, 0.0, 5.0, 0.0, 2.0, 6.0]),
+        ];
+        recs.extend(more);
+        RawFile { version: 11, names, block_id: 0, props_id: 0, fallback: None, recs }
+    }
+
+    fn filled(builder: &mut Builder<'_>, rec: TileRec, placed: bool) -> Option<(Arc<Tile>, Affine)> {
+        match builder.tile_fill(rec, FLIP, placed).expect("within the budgets") {
+            Fill::Tile { tile, xf } => Some((tile, Affine::new(xf))),
+            Fill::None => None,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Where the page shows the point `x` across and `y` up from the lower left corner of the tile.
+    fn on_page((tile, xf): &(Arc<Tile>, Affine), x: f64, y: f64) -> [f64; 2] {
+        let p = *xf * kurbo::Point::new(x, tile.bounds[3] - tile.bounds[1] - y);
+        [p.x, p.y].map(|v| (v * 1e6).round() / 1e6)
+    }
+
+    #[test]
+    fn a_tile_is_the_box_of_its_outlines_with_the_lower_left_corner_at_the_origin() {
+        let file = tile_file(vec![]);
+        let mut builder = Builder::new(&file, &Limits::default());
+        let made = filled(&mut builder, rec(8), false).expect("a tile");
+        assert_eq!(made.0.bounds, [30.0, -60.0, 40.0, -40.0], "the unpainted frame gives the size");
+        assert_eq!(on_page(&made, 0.0, 0.0), [0.0, 100.0]);
+        assert_eq!(on_page(&made, 10.0, 20.0), [10.0, 80.0]);
+        assert!(builder.notes.is_empty(), "{:?}", builder.notes);
+        let again = filled(&mut builder, TileRec { offset: [7.0, 0.0], ..rec(8) }, false).expect("a tile");
+        assert!(Arc::ptr_eq(&made.0, &again.0), "one tile for both fills");
+    }
+
+    #[test]
+    fn the_offset_is_added_after_the_scale_and_before_the_transform() {
+        let file = tile_file(vec![]);
+        let mut builder = Builder::new(&file, &Limits::default());
+        let made = filled(&mut builder, TileRec { xform: 9, scale: [0.5, 3.0], offset: [10.0, 20.0], ..rec(8) }, false).expect("a tile");
+        // (0, 0) is offset to (10, 20), and the transform takes that to (25, 46).
+        assert_eq!(on_page(&made, 0.0, 0.0), [25.0, 54.0]);
+        // (10, 20) is scaled to (5, 60), offset to (15, 80), and placed at (35, 166).
+        assert_eq!(on_page(&made, 10.0, 20.0), [35.0, -66.0]);
+    }
+
+    #[test]
+    fn a_turned_tile_turns_counterclockwise_with_a_warning() {
+        let file = tile_file(vec![]);
+        let warned = |rec: TileRec, placed: bool| {
+            let mut builder = Builder::new(&file, &Limits::default());
+            let made = filled(&mut builder, rec, placed).expect("a tile");
+            (made, builder.notes.into_keys().collect::<Vec<_>>())
+        };
+        let (made, notes) = warned(TileRec { turn: 90.0, scale: [2.0, 1.0], offset: [3.0, 0.0], ..rec(8) }, false);
+        // The lower edge, 10 wide and scaled to 20, runs up the page from the offset corner.
+        assert_eq!(on_page(&made, 0.0, 0.0), [3.0, 100.0]);
+        assert_eq!(on_page(&made, 10.0, 0.0), [3.0, 80.0]);
+        assert_eq!(on_page(&made, 0.0, 20.0), [-17.0, 100.0]);
+        let warning = "tile fills that are turned, or that are on a shape with its own transform, may be placed differently";
+        assert_eq!(notes, [warning]);
+        assert_eq!(warned(TileRec { unknown: true, ..rec(8) }, false).1, [warning]);
+        assert_eq!(warned(rec(8), true).1, [warning]);
+        assert!(warned(TileRec { turn: 360.0, ..rec(8) }, false).1.is_empty(), "a full turn is no turn");
+    }
+
+    #[test]
+    fn a_tile_follows_the_groups_around_the_shape_but_not_the_shapes_own_transform() {
+        let mut file = tile_file(vec![
+            Rec::Xform([1.0, 0.0, 100.0, 0.0, 1.0, 0.0]),
+            Rec::Fill(FillRec::Tile(rec(8))),
+            Rec::Pairs { parent: 0, pairs: vec![(2, 11)] },
+            Rec::Shape(ShapeRec::Rect { style: 12, xform: 10, b: [0.0, 0.0, 9.0, 9.0], rx: 0.0, ry: 0.0 }),
+            Rec::List { ids: vec![13] },
+        ]);
+        file.names.push("Group".into());
+        file.recs.push(Rec::Group { style: 0, elements: 14, xform: 9, clip: false });
+        let mut builder = Builder::new(&file, &Limits::default());
+        let group = builder.one(15, FLIP).expect("within the budgets");
+        let [Item::Group(kids)] = group.as_slice() else { panic!("{group:?}") };
+        let [Item::Path(shape)] = kids.as_slice() else { panic!("{kids:?}") };
+        let Fill::Tile { tile, xf } = &shape.fill else { panic!("{:?}", shape.fill) };
+        let made = (Arc::clone(tile), Affine::new(*xf));
+        // Transform 9 of the group doubles, then moves by (5, 6).
+        assert_eq!(on_page(&made, 0.0, 0.0), [5.0, 94.0]);
+        assert_eq!(on_page(&made, 10.0, 20.0), [25.0, 54.0]);
+        let outline = outline_bounds(&shape.subpaths, Affine::IDENTITY).expect("an outline");
+        assert_eq!(outline, Rect::new(205.0, 76.0, 223.0, 94.0), "the shape follows both");
+        assert!(builder.notes.keys().any(|note| note.contains("a shape with its own transform")), "{:?}", builder.notes);
+    }
+
+    #[test]
+    fn a_tile_without_art_or_size_leaves_the_shape_unfilled_with_a_warning() {
+        let line = |to: [f64; 2]| {
+            let node = |a| Node3 { a, cin: a, cout: a };
+            Rec::Path { style: 3, closed: false, even_odd: false, nodes: vec![node([0.0, 0.0]), node(to)] }
+        };
+        // 10 is a group without children, 11 a flat line, 12 an unpainted frame, and 13 a transform
+        // that puts everything on one line.
+        let file = tile_file(vec![group(0), line([9.0, 0.0]), rect(0, [0.0, 0.0, 9.0, 9.0]), Rec::Xform([1.0, 1.0, 0.0, 1.0, 1.0, 0.0])]);
+        for (what, rec) in [
+            ("no group", rec(0)),
+            ("an id past the records", rec(77)),
+            ("an empty group", rec(10)),
+            ("no height", rec(11)),
+            ("no paint", rec(12)),
+            ("no scale across", TileRec { scale: [0.0, 1.0], ..rec(8) }),
+            ("a negative scale", TileRec { scale: [1.0, -1.0], ..rec(8) }),
+            ("a flat transform", TileRec { xform: 13, ..rec(8) }),
+        ] {
+            let mut builder = Builder::new(&file, &Limits::default());
+            assert!(filled(&mut builder, rec, false).is_none(), "{what}");
+            assert_eq!(builder.notes.into_iter().collect::<Vec<_>>(), [("tile fills were left unfilled".to_string(), 1)], "{what}");
+        }
+    }
+
+    /// Square 10 is filled with the art of group 14, which holds the black square and square 15 with
+    /// the same fill.
+    fn tile_in_itself() -> RawFile {
+        tile_file(vec![
+            rect(11, [0.0, 0.0, 9.0, 9.0]),
+            Rec::Pairs { parent: 0, pairs: vec![(2, 12)] },
+            Rec::Fill(FillRec::Tile(rec(14))),
+            Rec::List { ids: vec![5, 15] },
+            group(13),
+            rect(11, [0.0, 0.0, 9.0, 9.0]),
+        ])
+    }
+
+    #[test]
+    fn a_tile_that_contains_itself_stops_with_a_warning() {
+        let file = tile_in_itself();
+        let mut builder = Builder::new(&file, &Limits::default());
+        let shapes = builder.one(10, FLIP).expect("within the budgets");
+        let [Item::Path(shape)] = shapes.as_slice() else { panic!("{shapes:?}") };
+        let Fill::Tile { tile, .. } = &shape.fill else { panic!("{:?}", shape.fill) };
+        let [Item::Group(kids)] = tile.items.as_slice() else { panic!("{:?}", tile.items) };
+        let fills: Vec<_> = kids.iter().map(|k| if let Item::Path(p) = k { &p.fill } else { panic!("{k:?}") }).collect();
+        assert_eq!(fills, [&Fill::Solid(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }), &Fill::None]);
+        assert!(builder.notes.contains_key("cyclic or deeply nested objects were left out"), "{:?}", builder.notes);
+        assert!(builder.notes.contains_key("tile fills were left unfilled"), "{:?}", builder.notes);
+        let (again, _) = filled(&mut builder, rec(14), false).expect("a tile");
+        assert!(Arc::ptr_eq(tile, &again), "it is cut off the same way everywhere, so it is kept");
+    }
+
+    #[test]
+    fn a_tile_that_was_cut_short_in_its_own_art_is_whole_elsewhere() {
+        let file = tile_in_itself();
+        let mut builder = Builder::new(&file, &Limits::default());
+        // Group 14 is drawn first, so its own square cannot use it as a tile.
+        let drawn = builder.one(14, FLIP).expect("within the budgets");
+        assert_eq!(drawn.iter().map(tiles_deep).sum::<usize>(), 0);
+        let (tile, _) = filled(&mut builder, rec(14), false).expect("a tile");
+        assert_eq!(tile.bounds, [0.0, -44.0, 34.0, 0.0], "both squares");
+    }
+
+    #[test]
+    fn text_that_lost_its_path_does_not_stretch_a_tile() {
+        let text = crate::records::TextRec { xform: 0, text: 12, attrs: 0, props: vec![] };
+        let mut file = tile_file(vec![
+            Rec::Str("Ink".into()),
+            Rec::Paragraph(crate::records::ParaRec { block: 10, runs: vec![] }),
+            Rec::Story { paras: vec![11] },
+            Rec::Text(text),
+            Rec::List { ids: vec![5, 13] },
+            group(14),
+        ]);
+        file.names[12] = "TFOnPath".into();
+        let mut builder = Builder::new(&file, &Limits::default());
+        builder.corner = Some([300.0, 50.0]);
+        let (tile, _) = filled(&mut builder, rec(15), false).expect("a tile");
+        assert_eq!(tile.bounds, [30.0, -44.0, 34.0, -40.0], "the square alone");
+        assert!(builder.notes.contains_key("text whose path could not be read was left out of a tile fill"), "{:?}", builder.notes);
+        // The same text on the page still goes to the page's corner.
+        let text = builder.one(13, FLIP).expect("within the budgets");
+        assert!(matches!(text.as_slice(), [Item::Text(t)] if t.x == 300.0), "{text:?}");
+    }
+
+    /// How many tiles are nested in the fill of `item`.
+    fn tiles_deep(item: &Item) -> usize {
+        match item {
+            Item::Path(path) => match &path.fill {
+                Fill::Tile { tile, .. } => 1 + tile.items.iter().map(tiles_deep).max().unwrap_or(0),
+                _ => 0,
+            },
+            Item::Group(kids) => kids.iter().map(tiles_deep).max().unwrap_or(0),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Each square is filled with a tile made of the square before it. The squares are drawn from
+    /// the innermost out, so every tile is already kept when the next one uses it.
+    #[test]
+    fn a_chain_of_kept_tiles_stops_at_the_depth_cap() {
+        let links = 100u32;
+        let mut recs = Vec::new();
+        let mut inner = 5;
+        for _ in 0..links {
+            let first = 10 + u32::try_from(recs.len()).unwrap();
+            recs.extend([
+                Rec::Fill(FillRec::Tile(rec(inner))),
+                Rec::Pairs { parent: 0, pairs: vec![(2, first)] },
+                rect(first + 1, [0.0, 0.0, 9.0, 9.0]),
+            ]);
+            inner = first + 2;
+        }
+        let file = tile_file(recs);
+        let mut builder = Builder::new(&file, &Limits::default());
+        let depths: Vec<usize> =
+            (0..links).map(|i| builder.one(12 + 3 * i, IDENTITY).expect("within the budgets").iter().map(tiles_deep).sum()).collect();
+        assert_eq!(depths[..3], [1, 2, 3]);
+        let cap = usize::from(builder.depth_cap);
+        assert!(depths.iter().all(|&d| d < cap), "{depths:?}");
+        assert!(builder.notes.contains_key("cyclic or deeply nested objects were left out"), "{:?}", builder.notes);
+    }
+
+    #[test]
+    fn a_tile_shared_by_many_shapes_is_built_once() {
+        let file = tile_file(vec![]);
+        let mut builder = Builder::new(&file, &Limits { max_geometry: 8, ..Limits::default() });
+        for _ in 0..50 {
+            assert!(filled(&mut builder, rec(8), false).is_some());
+        }
+        assert_eq!(builder.geometry, 0, "two rectangles of four sides");
+    }
+
+    #[test]
+    fn the_art_of_a_tile_on_a_mask_keeps_its_content_fills() {
+        // Shape 11 is filled with the drawing 5 through the `contents` property 13.
+        let mut file = tile_file(vec![Rec::Pairs { parent: 0, pairs: vec![(12, 5)] }, rect(10, [0.0, 0.0, 9.0, 9.0]), Rec::Str("contents".into())]);
+        file.names[11] = "MName".into();
+        let mut builder = Builder::new(&file, &Limits::default());
+        builder.mask_only = true;
+        let (tile, _) = filled(&mut builder, rec(11), false).expect("a tile");
+        assert!(matches!(tile.items.as_slice(), [Item::ClipGroup { .. }]), "{:?}", tile.items);
+        assert!(builder.mask_only, "the shape is still a mask");
+    }
+
+    #[test]
+    fn the_box_of_clipped_art_text_and_images_is_what_they_cover() {
+        let square = |b| super::super::Path { subpaths: vec![rect_sub(b, 0.0, 0.0).unwrap()], even_odd: false, fill: Fill::None, stroke: None };
+        let clipped = Item::ClipGroup { clip: square([1.0, 1.0, 3.0, 4.0]), children: vec![Item::Path(square([0.0, 0.0, 90.0, 90.0]))] };
+        assert_eq!(items_box(&[clipped]), Some(Rect::new(1.0, 1.0, 3.0, 4.0)));
+        let file = Arc::new(vec![]);
+        let image = Item::Image(Image { origin: [5.0, 5.0], right: [0.0, 4.0], down: [-2.0, 0.0], color: None, file });
+        assert_eq!(items_box(std::slice::from_ref(&image)), Some(Rect::new(3.0, 5.0, 5.0, 9.0)));
+        let text = Text { x: 10.0, y: 0.0, width: 6.0, height: 2.0, axes: [2.0, 0.0, 0.0, 1.0], runs: vec![], path: None };
+        assert_eq!(text_box(&text), Some(Rect::new(10.0, 0.0, 22.0, 2.0)));
+        assert_eq!(items_box(&[image, Item::Text(text)]), Some(Rect::new(3.0, 0.0, 22.0, 9.0)));
+        assert_eq!(items_box(&[Item::Group(vec![])]), None);
+    }
+}

@@ -70,11 +70,27 @@ pub(crate) enum FillRec {
         mode: u8,
     },
     Pattern(u32),
-    Tile,
+    Tile(TileRec),
     Custom {
         color: u32,
         width: Option<f64>,
     },
+}
+
+/// A fill that repeats the art of a group.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TileRec {
+    pub xform: u32,
+    /// The group that holds the art of one tile.
+    pub art: u32,
+    /// Whether one of the two numbers whose meaning is not known differs from 0.
+    pub unknown: bool,
+    /// Across and up.
+    pub scale: [f64; 2],
+    /// Across and up, in points.
+    pub offset: [f64; 2],
+    /// Degrees counterclockwise.
+    pub turn: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -1027,13 +1043,13 @@ fn lens(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
 }
 
 fn tile(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
-    let _ = x.c.id()?;
-    let _ = x.c.id()?;
-    x.c.skip(8)?;
-    for _ in 0..5 {
-        let _ = x.c.fixed()?;
-    }
-    Ok(Rec::Fill(FillRec::Tile))
+    let xform = x.c.id()?;
+    let art = x.c.id()?;
+    let unknown = (x.c.u32()? | x.c.u32()?) != 0;
+    let scale = [x.c.fixed()?, x.c.fixed()?];
+    let offset = [x.c.fixed()?, x.c.fixed()?];
+    let turn = x.c.fixed()?;
+    Ok(Rec::Fill(FillRec::Tile(TileRec { xform, art, unknown, scale, offset, turn })))
 }
 
 fn custom(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {

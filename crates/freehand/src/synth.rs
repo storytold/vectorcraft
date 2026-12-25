@@ -1093,6 +1093,7 @@ pub fn fuzz_seeds() -> Vec<(String, Vec<u8>)> {
         ("far-ids.fh".into(), far_ids(65_300, 9)),
         ("blend-of-groups.fh".into(), blend_of_groups(9)),
         ("cyclic-compound.fh".into(), cyclic_compound()),
+        ("tile-fill.fh".into(), tile_fill(Tiling { scale: [0.5, 0.75], turn: 30.0, ..Tiling::default() }, 10)),
     ]);
     seeds
 }
@@ -1212,6 +1213,82 @@ pub fn content_fill() -> Vec<u8> {
         ("Block", block(14)),                                            // 18
     ];
     pack(&records, 18, 17)
+}
+
+/// The numbers of the tile fill in [`tile_fill`].
+#[derive(Debug, Clone, Copy)]
+pub struct Tiling {
+    /// The transform: scale across and up, then the move across and up.
+    pub matrix: [f64; 4],
+    /// The two numbers whose meaning is not known.
+    pub unknown: [u32; 2],
+    pub scale: [f64; 2],
+    pub offset: [f64; 2],
+    /// Degrees counterclockwise.
+    pub turn: f64,
+}
+
+impl Default for Tiling {
+    fn default() -> Self {
+        Self { matrix: [1.0, 1.0, 0.0, 0.0], unknown: [0; 2], scale: [1.0; 2], offset: [0.0; 2], turn: 0.0 }
+    }
+}
+
+/// A 100 by 80 page covered by a rectangle with a tile fill, and a triangle stored after it. The
+/// tile is 10 wide and 20 high: a red square with sides of 4 in the lower left corner of an
+/// unpainted rectangle.
+pub fn tile_fill(tiling: Tiling, version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let [across, up, x, y] = tiling.matrix;
+    let mut matrix = Buf(Vec::new());
+    if version <= 8 {
+        matrix.zeros(2);
+    } else {
+        matrix.u8(0x03);
+        matrix.u8(0x60);
+    }
+    for v in [across, 0.0, 0.0, up, x, y] {
+        matrix.fixed(v);
+    }
+    if version <= 8 {
+        matrix.zeros(26);
+    } else {
+        matrix.u8(0x04);
+        matrix.u8(0);
+    }
+    let mut fill = Buf(Vec::new());
+    fill.id(10);
+    fill.id(9);
+    for v in tiling.unknown {
+        fill.u32(v);
+    }
+    for v in [tiling.scale[0], tiling.scale[1], tiling.offset[0], tiling.offset[1], tiling.turn] {
+        fill.fixed(v);
+    }
+    let records: Vec<(&str, Vec<u8>)> = vec![
+        ("MName", mname("fill")),                                          // 1
+        ("MName", mname("pages")),                                         // 2
+        ("Color6", color6_at(65535, 0, 0, version)),                       // 3
+        ("BasicFill", basic_fill(3)),                                      // 4
+        ("ElemPropLst", elem_at(&[(1, 4)], version)),                      // 5
+        ("Rectangle", rectangle_at(5, [10.0, 20.0, 14.0, 24.0], version)), // 6
+        ("Rectangle", rectangle_at(0, [10.0, 20.0, 20.0, 40.0], version)), // 7
+        ("MList", list(&[6, 7])),                                          // 8
+        ("Group", group(8, 0)),                                            // 9
+        ("Xform", matrix.0),                                               // 10
+        ("TileFill", fill.0),                                              // 11
+        ("ElemPropLst", elem_at(&[(1, 11)], version)),                     // 12
+        ("Rectangle", rectangle_at(12, [0.0, 0.0, 100.0, 80.0], version)), // 13
+        ("Path", path(0, 1, &[[1.0, 2.0], [9.0, 2.0], [9.0, 8.0]])),       // 14
+        ("MList", list(&[13, 14])),                                        // 15
+        ("Layer", layer(15, 0)),                                           // 16
+        ("MList", list(&[16])),                                            // 17
+        ("VMpObj", page(0.0, 0.0, 100.0, 80.0)),                           // 18
+        ("MList", list(&[18])),                                            // 19
+        ("PropLst", prop_list(2, 19)),                                     // 20
+        ("Block", block_at(17, 0, version)),                               // 21
+    ];
+    pack_at(&records, 21, 20, version)
 }
 
 /// An AGD container around `stream` (raw for version 8, zlib otherwise) followed by `after`.

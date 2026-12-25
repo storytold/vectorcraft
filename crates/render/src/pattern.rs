@@ -656,7 +656,7 @@ pub(crate) fn draw_blank_tile(r: &mut Renderer, doc: &Document) {
 
 /// The most pattern tiles drawn one inside another. A pattern inside that many tiles paints a gray
 /// placeholder.
-pub(crate) const MAX_TILE_DEPTH: u32 = 3;
+pub const MAX_TILE_DEPTH: u32 = 3;
 
 /// How many pattern tiles this thread is drawing, one inside another.
 pub(crate) fn tile_depth() -> u32 {

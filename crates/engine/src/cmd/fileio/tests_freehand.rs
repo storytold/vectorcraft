@@ -203,6 +203,55 @@ fn a_placed_image_that_cannot_be_decoded_leaves_the_rest_of_the_drawing() {
     assert_eq!(paths, 1);
 }
 
+/// The 100 by 80 page of `doc` at four times its size. Returns the color at a page point.
+fn drawn(doc: &vectorcraft_doc::Document) -> impl Fn(f64, f64) -> [u8; 4] {
+    let img = vectorcraft_render::Renderer::new().render_region(doc, doc.artboards[0].rect, 4.0, false);
+    let (rgba, width) = (img.to_straight(), img.width as usize);
+    move |x, y| {
+        let at = ((y * 4.0) as usize * width + (x * 4.0) as usize) * 4;
+        [rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]]
+    }
+}
+
+#[test]
+fn a_tile_fill_opens_as_a_pattern_swatch_that_repeats_from_the_lower_left_corner() {
+    use vectorcraft_color::Paint;
+    use vectorcraft_freehand::synth::{Tiling, tile_fill};
+
+    let (doc, warnings) = freehand::import(&tile_fill(Tiling::default(), 11)).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let [pattern] = doc.patterns.as_slice() else { panic!("{:?}", doc.patterns) };
+    assert_eq!((pattern.tile.width(), pattern.tile.height()), (10.0, 20.0));
+    let swatch = doc.swatches.iter().find(|s| matches!(&s.paint, Paint::Pattern { pattern: name, .. } if *name == pattern.name));
+    assert!(swatch.is_some(), "the pattern is in the Swatches panel");
+
+    // The tile is 10 by 20, with a red square of 4 in its lower left corner.
+    let color = drawn(&doc);
+    for (x, y) in [(2.0, 78.0), (12.0, 78.0), (92.0, 78.0), (2.0, 58.0), (52.0, 18.0)] {
+        assert_eq!(color(x, y), [255, 0, 0, 255], "({x}, {y})");
+    }
+    for (x, y) in [(7.0, 78.0), (2.0, 70.0), (52.0, 10.0)] {
+        assert_eq!(color(x, y)[3], 0, "({x}, {y}) is empty in the tile");
+    }
+}
+
+#[test]
+fn a_turned_tile_fill_repeats_along_its_turned_sides_with_a_warning() {
+    use vectorcraft_freehand::synth::{Tiling, tile_fill};
+
+    let (doc, warnings) = freehand::import(&tile_fill(Tiling { turn: 90.0, ..Tiling::default() }, 9)).unwrap();
+    assert!(matches!(warnings.as_slice(), [w] if w.contains("tile fills that are turned")), "{warnings:?}");
+    // The lower side of the tile runs up the page and its left side runs to the left, so the
+    // square is in the lower right corner of a tile 20 wide and 10 high.
+    let color = drawn(&doc);
+    for (x, y) in [(18.0, 78.0), (18.0, 68.0), (38.0, 78.0)] {
+        assert_eq!(color(x, y), [255, 0, 0, 255], "({x}, {y})");
+    }
+    for (x, y) in [(2.0, 78.0), (12.0, 78.0), (18.0, 73.0)] {
+        assert_eq!(color(x, y)[3], 0, "({x}, {y}) is empty in the tile");
+    }
+}
+
 fn walk(n: &vectorcraft_doc::Node, f: &mut impl FnMut(&vectorcraft_doc::Node)) {
     f(n);
     if let Some(kids) = n.children() {

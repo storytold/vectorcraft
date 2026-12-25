@@ -10,17 +10,21 @@ use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPai
 use vectorcraft_doc::appearance::{Appearance, AppearanceItem, Dash, FillLayer, StrokeLayer};
 use vectorcraft_doc::geom::{FillRule, PathData, shapes};
 use vectorcraft_doc::text::{CharStyle, TextKind, TextObject, TextRun};
-use vectorcraft_doc::{Artboard, Document, ImageObject, LayerColor, Node, NodeKind};
+use vectorcraft_doc::{Artboard, Document, ImageObject, LayerColor, Node, NodeKind, PatternDef};
 use vectorcraft_freehand::{self as fh, Fill, Item, Path as FhPath, Rgba, Stroke};
 
 use super::load::{err, header_layout, is_raster_image, raster_image_shared};
 use super::{psdread, tgaread};
 use crate::Result;
 use crate::cmd::links::{kept_unread, readable_and_kept};
+use crate::cmd::patterncmds::add_pattern;
 
 /// Bytes the images of one drawing may take together, decoded as RGBA. A small file can name
 /// many highly compressed images.
 const IMAGE_BYTES: u64 = 2 * vectorcraft_doc::MAX_RASTER_ALLOC;
+
+/// Patterns the tile fills of one drawing may make. Each painted shape looks its pattern up by name.
+const MAX_PATTERNS: usize = 10_000;
 
 pub(super) fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
     let drawn = fh::read(bytes, fh::Limits::default()).map_err(|e| err(e.to_string()))?;
@@ -43,6 +47,22 @@ struct Builder {
     image_bytes: u64,
     /// Placed images left out so far.
     images_lost: usize,
+    /// The patterns made so far by the address of their tile. Each entry holds its tile, so no other
+    /// tile can take the address.
+    patterns: HashMap<usize, Pattern>,
+    /// The most patterns nested in the art read since the last tile was started.
+    pattern_levels: u32,
+}
+
+/// What a tile became.
+struct Pattern {
+    _tile: Arc<fh::Tile>,
+    /// `None` when the tile was left out.
+    name: Option<String>,
+    /// Whether its art lost a placed image.
+    lost_image: bool,
+    /// How many patterns are nested in it, itself included.
+    levels: u32,
 }
 
 /// A decoded image file, or why it was left out.
@@ -62,7 +82,16 @@ struct Stored {
 
 impl Builder {
     fn new(doc: Document) -> Self {
-        Self { doc, warnings: Vec::new(), layer: 0, images: HashMap::new(), image_bytes: IMAGE_BYTES, images_lost: 0 }
+        Self {
+            doc,
+            warnings: Vec::new(),
+            layer: 0,
+            images: HashMap::new(),
+            image_bytes: IMAGE_BYTES,
+            images_lost: 0,
+            patterns: HashMap::new(),
+            pattern_levels: 0,
+        }
     }
 
     fn warn(&mut self, w: &str) {
@@ -290,7 +319,45 @@ impl Builder {
                 let geom = GradientGeom { start: centre, end: centre + Vec2::new(radius.max(0.0), 0.0), aspect: 1.0, focal: None };
                 Some((gradient(kind, stops, geom, 0.0), 1.0))
             }
+            Fill::Tile { tile, xf } => Some((Paint::Pattern { pattern: self.pattern(tile)?, xf: Affine::new(*xf) }, 1.0)),
         }
+    }
+
+    /// The name of the pattern with the art of `tile`, which every shape filled with it shares, or
+    /// `None` after a warning that says why the shape is left unfilled.
+    fn pattern(&mut self, tile: &Arc<fh::Tile>) -> Option<String> {
+        let key = Arc::as_ptr(tile) as usize;
+        if let Some(made) = self.patterns.get(&key) {
+            // One is enough for a shape around this one to show its own paint again.
+            self.images_lost += usize::from(made.lost_image);
+            self.pattern_levels = self.pattern_levels.max(made.levels);
+            return made.name.clone();
+        }
+        let lost = self.images_lost;
+        let around = std::mem::replace(&mut self.pattern_levels, 0);
+        let art: Vec<_> = tile.items.iter().filter_map(|item| self.item(item)).collect();
+        let levels = self.pattern_levels + 1;
+        self.pattern_levels = around.max(levels);
+        if levels > vectorcraft_render::MAX_TILE_DEPTH {
+            self.warn("tile fills nested more than 3 deep show the innermost ones in gray");
+        }
+        let name = if art.iter().all(|n| draws_nothing(n)) {
+            self.warn("a tile fill whose art could not be read was left unfilled");
+            None
+        } else if self.doc.patterns.len() >= MAX_PATTERNS {
+            self.warn("tile fills past the safety limit were left unfilled");
+            None
+        } else {
+            let name = format!("Pattern {}", self.doc.patterns.len() + 1);
+            let mut def = PatternDef::new(&name, art);
+            let [left, top, right, bottom] = tile.bounds;
+            def.tile = Rect::new(left, top, right, bottom);
+            add_pattern(&mut self.doc, def);
+            Some(name)
+        };
+        let made = Pattern { _tile: Arc::clone(tile), name: name.clone(), lost_image: self.images_lost > lost, levels };
+        self.patterns.insert(key, made);
+        name
     }
 
     fn stroke(&mut self, stroke: &Stroke) -> Option<StrokeLayer> {
@@ -561,6 +628,59 @@ mod tests {
         let [shape, _] = children.as_slice() else { panic!("{children:?}") };
         assert!(shape.appearance.items.is_empty(), "the image takes the place of the fill");
         assert_eq!(builder.warnings.len(), 1);
+    }
+
+    fn tiled(items: Vec<Item>) -> FhPath {
+        let tile = Arc::new(fh::Tile { items, bounds: [0.0, 0.0, 50.0, 50.0] });
+        FhPath { fill: Fill::Tile { tile, xf: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] }, ..square(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }) }
+    }
+
+    /// The pattern `node` is filled with.
+    fn pattern_of(node: &Node) -> Option<&str> {
+        match node.appearance.items.as_slice() {
+            [AppearanceItem::Fill(FillLayer { paint: Paint::Pattern { pattern, .. }, .. })] => Some(pattern),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn shapes_with_one_tile_share_its_pattern() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        let shape = Item::Path(tiled(vec![Item::Path(square(red))]));
+        let other = Item::Path(tiled(vec![Item::Path(square(red))]));
+        let nodes = [&shape, &shape.clone(), &other].map(|item| builder.item(item).unwrap());
+        assert_eq!(nodes.each_ref().map(|n| pattern_of(n)), [Some("Pattern 1"), Some("Pattern 1"), Some("Pattern 2")]);
+        assert_eq!(builder.doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Pattern 1", "Pattern 2"]);
+        assert!(builder.warnings.is_empty(), "{:?}", builder.warnings);
+    }
+
+    #[test]
+    fn a_shape_keeps_its_fill_each_time_a_tile_in_it_loses_its_image() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let inside = Item::Path(tiled(vec![Item::Image(placed(b"not an image file"))]));
+        let filled = Item::ClipGroup { clip: square(red), children: vec![inside] };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        for turn in ["first", "second"] {
+            let node = builder.item(&filled).unwrap();
+            assert!(matches!(node.kind, NodeKind::Path { clipping: false, .. }), "{turn}: {:?}", node.kind);
+            assert_eq!(node.appearance.items.len(), 1, "{turn}: the shape keeps its fill");
+        }
+        assert!(builder.doc.patterns.is_empty(), "{:?}", builder.doc.patterns);
+        assert!(builder.warnings.iter().any(|w| w == "a tile fill whose art could not be read was left unfilled"), "{:?}", builder.warnings);
+    }
+
+    #[test]
+    fn tiles_nested_deeper_than_they_are_drawn_give_a_warning() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let nested = |levels: u32| (0..levels).fold(Item::Path(square(red)), |art, _| Item::Path(tiled(vec![art])));
+        let limit = vectorcraft_render::MAX_TILE_DEPTH;
+        for (levels, warnings) in [(limit, 0), (limit + 1, 1)] {
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            assert!(builder.item(&nested(levels)).is_some());
+            assert_eq!(builder.warnings.len(), warnings, "{levels}: {:?}", builder.warnings);
+            assert_eq!(builder.doc.patterns.len(), levels as usize, "{levels}");
+        }
     }
 
     #[test]

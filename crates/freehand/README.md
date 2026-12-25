@@ -18,6 +18,7 @@ per inch, with every transform composed. It does not write FreeHand files.
 | Rectangles, including a corner radius, ovals (full ellipses; version 11 arcs as polylines), polygons and stars | closed paths |
 | Solid fills and strokes, dash patterns | solid paints and dash arrays. Caps stay butt and joins stay miter: the file stores a miter-like number and a 4-byte tail, and neither is a confirmed cap or join |
 | Linear gradients (`TaperedFillX` with a stop list) and radial gradients (`RadialFillX`) | linear and radial gradients, when a shown object uses them |
+| Tile fills (`TileFill`) | pattern fills, with a pattern swatch for each tile. The tile is the box of the art's outlines without the width of its strokes. Its lower left corner goes to the origin, then the fill's scale, turn, offset and transform apply. Where the art leaves the tile empty, the shape is clear |
 | Text blocks (`TextColumn`, `TextInPath`) | text, best effort: string, font name, size, box, orientation, scale and colour |
 | Text on a path (`TFOnPath`), in versions 9 to 11 | type on a path, from the start of the path its property `0x13D1` names, with the same text attributes. The path is taken through the text's own transform |
 | Symbol instances | the symbol's artwork, with the instance matrix |
@@ -34,7 +35,12 @@ Files with text effects (`TextEffs`), and FreeHand 8 files with text on a path
 So are FreeHand 8 and 9 files with a contour gradient (`ContourFill`, `NewContourFill`).
 Placed images are left out when the drawing only links to them, when they have no size, or when
 they are damaged or in a format VectorCraft does not read. A shape filled with such an image shows
-its own fill. Placed Flash movies (`SwfImport`) are left out. Tile fills are left unfilled. Pattern
+its own fill. Placed Flash movies (`SwfImport`) are left out. A tile fill is left unfilled, with a
+warning, when its art is missing, draws nothing or has no size, when its scale is not above 0, when
+it is inside its own art, or when the drawing already has 10,000 patterns. Tile fills nested more
+than 3 deep show the innermost ones in gray, with a warning. A tile that is turned, or that fills a
+shape with a transform of its own, opens with a warning (see Provenance). So does one with text in
+it, whose size comes from the text's frame. Pattern
 fills and pattern strokes become their solid colour. Procedure (custom) paints and PostScript
 paints become a solid colour. Lens fills become a flat colour (or nothing, for magnify and
 invert). Conic gradients become linear. Contour gradients become radial. Tapered gradients
@@ -151,6 +157,14 @@ checked by inspecting existing files locally. All fixtures checked into this rep
   69 `NewBlend` records of two more FreeHand 9 files and a FreeHand 10 file, the last two lists
   repeat the paths of the first and the last object, with the same boxes and paint. No version 8
   or MX file with a blend was available to check.
+* **Tile fills.** The size of the record, its fields and the place of the tile come from inspecting real
+  drawings of versions 3 to 11 that are not in this repository. The two numbers after the art were 0 in all
+  of them; another value gives a warning. The counterclockwise turn rests on one drawing, whose
+  preview picture supports it but is too coarse to prove it. The offset rests on one other drawing.
+  No drawing had both on a shown object, so applying the turn before the offset is this reader's
+  choice. In the version 8 to 11 drawings no shown object with a tile fill had a transform of its
+  own or was in a transformed group. This reader applies the transforms of the groups to the tile and
+  leaves out the shape's own.
 
 ## Validation
 

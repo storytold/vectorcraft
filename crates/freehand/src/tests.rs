@@ -757,6 +757,29 @@ fn a_placed_image_keeps_its_file_and_its_place_in_every_version() {
     }
 }
 
+/// The triangle is stored after the tile fill, so it only comes back right when the reader took the
+/// whole record.
+#[test]
+fn a_tile_fill_keeps_its_art_and_its_place_in_every_version() {
+    let tiling = synth::Tiling { matrix: [2.0, 2.0, 5.0, 6.0], scale: [0.5, 1.0], offset: [10.0, 0.0], ..Default::default() };
+    for version in 8..=11u8 {
+        for unknown in [[0, 0], [1, 0], [0, 1]] {
+            let what = format!("v{version} {unknown:?}");
+            let bytes = synth::tile_fill(synth::Tiling { unknown, ..tiling }, version);
+            let doc = read(&bytes, Limits::default()).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(doc.warnings.len(), usize::from(unknown != [0, 0]), "{what}: {:?}", doc.warnings);
+            let [Item::Path(filled), Item::Path(triangle)] = doc.layers[0].items.as_slice() else { panic!("{what}: {:?}", doc.layers) };
+            assert_eq!(triangle.subpaths[0].start, [1.0, 78.0], "{what}");
+            let Fill::Tile { tile, xf } = &filled.fill else { panic!("{what}: {:?}", filled.fill) };
+            assert_eq!(tile.bounds, [10.0, -40.0, 20.0, -20.0], "{what}");
+            assert_eq!(count_paths(&tile.items), 2, "{what}");
+            // The upper left corner is 20 up in the tile. It goes to (10, 20), then to (25, 46) on
+            // the page, which is 80 high.
+            assert_eq!(*xf, [1.0, 0.0, 0.0, 2.0, 25.0, 34.0], "{what}");
+        }
+    }
+}
+
 /// A data list counts its pieces in 16 bits, so a file of 65,536 pieces of 32 bytes takes longer ones.
 #[test]
 fn a_synthetic_drawing_keeps_a_placed_file_of_more_pieces_than_a_list_can_count() {
@@ -834,7 +857,7 @@ fn raw_stream_len(bytes: &[u8]) -> usize {
 #[test]
 fn fuzz_seeds_have_complete_drawing_containers() {
     let seeds = synth::fuzz_seeds();
-    assert_eq!(seeds.len(), 17);
+    assert_eq!(seeds.len(), 18);
     for (name, bytes) in seeds {
         assert!(has_drawing_structure(&bytes), "{name}");
     }
