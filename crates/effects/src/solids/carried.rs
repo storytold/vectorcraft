@@ -8,7 +8,7 @@ use vectorcraft_doc::color::{GradientKind, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind};
 
 use super::{Profile, union_bounds};
-use crate::distort::{TransformOptions, transform_affine, transform_map, within_reach};
+use crate::distort::{TransformOptions, drop_empty_subpaths, transform_affine, transform_map, within_reach};
 use crate::geometry::{Budget, apply_one, fixes_fit, offsets_first, optimize_geometry_effects};
 use crate::{Carry, GeomContext, is_geometry};
 
@@ -362,9 +362,10 @@ impl Profile {
 }
 
 /// `shapes` and the copies of them that Transform effect `step` makes as shapes of their own, the
-/// last copy lowest, as flat art draws them. `None` when no paint differs from copy to copy, when a
-/// copy would be too far off to draw ([`within_reach`]), and when the shapes would pass `room` or the
-/// budget of geometry effects together.
+/// last copy lowest and all without empty subpaths ([`drop_empty_subpaths`]), as flat art draws them.
+/// `None` when no paint differs from copy to copy, when a copy would be too far off to draw
+/// ([`within_reach`]), and when the shapes would pass `room` or the budget of geometry effects
+/// together.
 fn copies_apart(shapes: &[Profile], step: Move, room: Room) -> Option<Vec<Profile>> {
     if step.copies == 0 || room.most == 0 || !shapes.iter().any(|s| s.differs_by_copy(step.patterns, room.drawn)) {
         return None;
@@ -381,6 +382,7 @@ fn copies_apart(shapes: &[Profile], step: Move, room: Room) -> Option<Vec<Profil
         let mut layer = Vec::with_capacity(shapes.len());
         for s in shapes {
             let mut copy = if k == 0 { s.settled() } else { s.copied(map, step.patterns) };
+            drop_empty_subpaths(&mut copy.path);
             made = made.plus(Budget::of(&copy.path));
             if !Budget::EFFECTS.fits(made) || k > 0 && copy.path.bounds().is_some_and(|b| !within_reach(b)) {
                 return None;
