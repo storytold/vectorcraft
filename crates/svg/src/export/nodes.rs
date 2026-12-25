@@ -982,7 +982,7 @@ impl Writer<'_> {
     /// `props` and the `side` attribute) of its slices, clipped to its outlines.
     fn sliced(&mut self, ws: &stroke::WrittenSlices, props: &Props, side: &str) {
         self.warn("gradients along or across strokes are written as slices of linear gradients");
-        let cid = self.fresh_id("clip-path");
+        let cid = self.clip_path_id();
         let clip = self.path_d(&PathData::from_bezpath(&ws.clip), self.xf);
         self.def(1, &format!("<clipPath id=\"{cid}\">"));
         self.def(2, &format!("<path d=\"{clip}\"/>"));
@@ -1323,9 +1323,8 @@ impl Writer<'_> {
         };
         let items = n.appearance.items.iter().map(|i| reach(i.effects())).fold(0.0, f64::max);
         let brush = if vectorcraft_brush::has_brush(n) {
-            let w =
-                n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.width) } else { None }).fold(1.0, f64::max);
-            16.0 * w + 8.0
+            let weights = n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.brush_weight()) } else { None });
+            16.0 * weights.fold(1.0, f64::max) + 8.0
         } else {
             0.0
         };
@@ -1892,7 +1891,7 @@ impl Writer<'_> {
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 let Some((clip, rest)) = children.split_first() else { return };
-                let cid = self.fresh_id("clip-path");
+                let cid = self.clip_path_id();
                 self.def(1, &format!("<clipPath id=\"{cid}\">"));
                 // The region every output clips to; with nothing to clip by, an empty clip path
                 // hides the clipped art.

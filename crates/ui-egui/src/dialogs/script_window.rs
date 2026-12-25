@@ -447,7 +447,7 @@ pub(crate) fn controls(ui: &mut Ui, w: &ScriptUiDialog, drafts: &BTreeMap<u64, S
             let drawing = graphics.and_then(|g| g.drawing.as_ref()).filter(|d| d.error.is_none());
             let shapes = drawing.map_or(&[][..], |d| d.shapes.as_slice());
             let (below, above) = shapes.split_at(drawing.and_then(|d| d.control_at).unwrap_or(shapes.len()).min(shapes.len()));
-            let fill = ui.visuals().panel_fill;
+            let fill = theme_fill(ui);
             paint_drawing(ui, area, graphics.and_then(|g| g.background(usable)), below, fill);
             // Each container comes before the controls it holds.
             let mut containers: Vec<Option<egui::Id>> = vec![None; w.nodes.len()];
@@ -547,6 +547,12 @@ fn color_of(paint: &UiPaint, theme: egui::Color32) -> egui::Color32 {
     }
 }
 
+/// What a theme brush paints with: the panel color of the interface theme.
+fn theme_fill(ui: &Ui) -> egui::Color32 {
+    let env = Env::of(ui);
+    StyleCx::of_env(ui.ctx(), &env).color(env.tokens.color.surface.panel).egui()
+}
+
 /// Paints `background` over `rect` and then `shapes`, whose places are from `rect`'s top left
 /// corner. A theme brush paints with `fill` and a theme pen with the text color.
 fn paint_drawing(ui: &mut Ui, rect: egui::Rect, background: Option<&UiPaint>, shapes: &[UiShape], fill: egui::Color32) {
@@ -615,7 +621,7 @@ fn control(ui: &mut Ui, drafts: &BTreeMap<u64, String>, place: &Place, (i, n, pr
     let (below, above) = shapes.split_at(drawing.and_then(|d| d.control_at).unwrap_or(shapes.len()).min(shapes.len()));
     let replaceable = matches!(n.kind, UiKind::Button | UiKind::CheckBox | UiKind::RadioButton | UiKind::StaticText | UiKind::Panel);
     let own_look = graphics.is_none_or(UiGraphics::shows_control) || !replaceable;
-    let fill = ui.visuals().panel_fill;
+    let fill = theme_fill(ui);
     let background = graphics.and_then(|g| g.background(enabled));
     let face = background.filter(|b| own_look && n.kind == UiKind::Button && matches!(b, UiPaint::Solid(_)));
     paint_drawing(ui, rect, background.filter(|_| face.is_none()), below, fill);
@@ -639,7 +645,9 @@ fn control(ui: &mut Ui, drafts: &BTreeMap<u64, String>, place: &Place, (i, n, pr
         UiKind::Panel => shown.container = Some(panel(ui, rect, n, enabled)),
         UiKind::StaticText => {
             if let Some(g) = graphics.filter(|g| g.foreground(enabled).is_some() || g.font != UiFont::default()) {
-                let ink = g.foreground(enabled).map_or_else(|| ui.visuals().text_color(), |p| color_of(p, ui.visuals().text_color()));
+                let env = Env::of(ui);
+                let theme = StyleCx::of_env(ui.ctx(), &env).color(env.tokens.color.text.normal).egui();
+                let ink = g.foreground(enabled).map_or(theme, |p| color_of(p, theme));
                 let mut run = DocRun::new(n.text.as_str(), FontRef::proportional(), g.font.size, DataColor::new(ink));
                 if g.font.bold {
                     run = run.bold();
@@ -757,7 +765,8 @@ fn drawn_control(ui: &mut Ui, rect: egui::Rect, (n, prompt): (&UiNode, &str), sh
         _ => egui::WidgetInfo::labeled(egui::Role::Button, enabled, &name),
     });
     if r.has_focus() {
-        ui.painter().rect_stroke(rect, 2.0, ui.visuals().selection.stroke, egui::StrokeKind::Outside);
+        let ring = StyleCx::of_env(ui.ctx(), &Env::of(ui)).focus_look().stroke;
+        ui.painter().rect_stroke(rect, 2.0, ring, egui::StrokeKind::Outside);
     }
     r
 }
