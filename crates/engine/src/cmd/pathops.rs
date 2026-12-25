@@ -1839,8 +1839,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
             let gid = d.alloc_id();
             Node::group(gid, children)
         };
-        let operands: Vec<&Node> = roots.iter().filter_map(|id| d.node(*id)).collect();
-        new_node.take_shared_text_wrap(&operands);
+        super::textwrap::share_wrap(d, &mut new_node, &roots);
         let nid = d.wrap(&roots, |_| new_node)?;
         sel.set([nid]);
         Ok((vec![nid], no_area))

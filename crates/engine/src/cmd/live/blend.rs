@@ -126,6 +126,8 @@ pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
     let stroke_edges = switch_or(p, "strokeEdges", edges0, C)?;
     let id = s.edit("Make Blend", |d, sel| {
         wrap(d, sel, &roots, C, |id, nodes| {
+            // The blend among `nodes` has the text wrap options it takes along from a live object it left.
+            let base = base.map(|b| nodes.iter().find(|n| n.id == b.id).map_or(b, |n| (**n).clone()));
             let (children, starts, matches) = merge_keys(nodes, &starts, base.as_ref().map(|b| b.id));
             // A blend taking more keys keeps its name, transparency, text wrap and spine; a new one is
             // a knockout group, so translucent steps don't show through each other, with the text wrap

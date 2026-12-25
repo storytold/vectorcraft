@@ -22882,10 +22882,10 @@ objects keeps its own options. Release Compound Shape, and Release All Container
 to the members in the same way.
 
 The result of a Pathfinder command or Expand Compound Shape, and the instance that replaces the art of a new, duplicated
-or redefined symbol, have the options that all the objects they are made of have, or else none. The symbol's art keeps
-its options. Break Link to Symbol gives objects of the art that share options the instance's, and leaves them theirs
-when the instance has none. These commands and Make Compound Path also look in groups that have no text wrap of their
-own.
+or redefined symbol, have the options that all the objects they are made of have, or else none. An object that leaves a
+live object for one of them counts with the options it takes along. The symbol's art keeps its options. Break Link to
+Symbol gives objects of the art that share options the instance's, and leaves them theirs when the instance has none.
+These commands and Make Compound Path also look in groups that have no text wrap of their own.
 
 The limit of 20,000 anchors and subpaths applies here too. When the outline of the new live object or compound path, or
 those of the objects in it together, is over the limit and larger than the other, the options stay on the objects in it.

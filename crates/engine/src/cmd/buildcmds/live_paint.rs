@@ -4,6 +4,7 @@ use super::{
     fit_to_old_edge, ids_json, is_live_paint, json, lp_too_many, number_or, object_param, paint_from, po, point_param, repaint_from, replace_roots,
     root_ids, source_nodes, source_shapes, switch_or,
 };
+use crate::cmd::textwrap::taken_to;
 
 /// `options` as stored on a Live Paint group named `name`: none for the defaults, unless the name
 /// doesn't mark the group as one ([`is_live_paint`]).
@@ -41,10 +42,11 @@ fn make_live(d: &mut Document, sel: &mut Selection, roots: &[NodeId]) -> Result<
     if roots.iter().any(|r| d.node(*r).is_some_and(is_live_paint)) {
         return merge_live(d, sel, roots, false);
     }
+    let to = roots.last().and_then(|r| d.parent_of(*r));
     let mut sources = vec![];
     for r in roots {
-        let n = d.node(*r).ok_or(EngineError::NoNode(*r))?;
-        sources.extend(source_nodes(n));
+        let n = taken_to(d, *r, to).ok_or(EngineError::NoNode(*r))?;
+        sources.extend(source_nodes(&n));
     }
     let (children, nf, ne) = build_children(d, sources, None)?;
     let gid = d.alloc_id();
@@ -236,13 +238,13 @@ fn merge_live(d: &mut Document, sel: &mut Selection, roots: &[NodeId], keep_empt
     let mut others = vec![];
     for r in roots {
         if *r != target {
-            let n = d.node(*r).ok_or(EngineError::NoNode(*r))?;
-            if is_live_paint(n) {
-                let (paths, drawn) = released_parts(n);
+            let n = taken_to(d, *r, Some(target)).ok_or(EngineError::NoNode(*r))?;
+            if is_live_paint(&n) {
+                let (paths, drawn) = released_parts(&n);
                 sources.extend(paths);
                 others.extend(drawn);
             } else {
-                sources.extend(source_nodes(n));
+                sources.extend(source_nodes(&n));
             }
         }
     }

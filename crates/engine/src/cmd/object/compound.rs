@@ -14,13 +14,14 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
         // The compound path is pixel-aligned when any of its paths was, or any compound path whose
         // paths it takes; its paths snap with its stroke, so they do not keep the property themselves.
         let mut aligned = false;
+        let to = ids.last().and_then(|id| d.parent_of(*id));
         for id in &ids {
-            let n = d.node(*id).ok_or(EngineError::NoNode(*id))?;
+            let n = crate::cmd::textwrap::taken_to(d, *id, to).ok_or(EngineError::NoNode(*id))?;
             if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. }) {
                 return Err(EngineError::Other("compound paths can only contain paths".into()));
             }
             n.walk(&mut |c| aligned |= c.extras().pixel_aligned);
-            compound_members(n, None, &mut backmost, &mut units);
+            compound_members(&n, None, &mut backmost, &mut units);
         }
         let cid = d.alloc_id();
         // Under the even-odd rule the paths cut holes where they overlap whichever way they run.

@@ -4,6 +4,7 @@
 //! resolves, for each area text object, the outlines of the wrap objects above it into
 //! `TextObject::wrap` (text space); the layout engine subtracts them from each line's span.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -176,6 +177,26 @@ pub(crate) fn wrap_to_take_along(d: &Document, id: NodeId, from: NodeId, to: Opt
         left = at;
     }
     None
+}
+
+/// Object `id`, before it moves, with the text wrap options it takes along to container `to`
+/// ([`wrap_to_take_along`]).
+pub(crate) fn taken_to(d: &Document, id: NodeId, to: Option<NodeId>) -> Option<Cow<'_, Node>> {
+    let n = d.node(id)?;
+    let Some(wrap) = d.parent_of(id).and_then(|from| wrap_to_take_along(d, id, from, to)) else { return Some(Cow::Borrowed(n)) };
+    let mut n = n.clone();
+    n.extras_mut().wrap = Some(wrap);
+    Some(Cow::Owned(n))
+}
+
+/// Give `made`, the one object that takes the place of objects `ids` where the last of them is, the
+/// text wrap options they share ([`Node::take_shared_text_wrap`]), each with those it takes along
+/// ([`taken_to`]).
+pub(crate) fn share_wrap(d: &Document, made: &mut Node, ids: &[NodeId]) {
+    let to = ids.last().and_then(|id| d.parent_of(*id));
+    let taken: Vec<Cow<'_, Node>> = ids.iter().filter_map(|id| taken_to(d, *id, to)).collect();
+    let sources: Vec<&Node> = taken.iter().map(Cow::as_ref).collect();
+    made.take_shared_text_wrap(&sources);
 }
 
 /// [`Document::wrap`], with the text wrap options that each object of `ids` takes along to the new
@@ -1361,6 +1382,66 @@ mod tests {
         assert_eq!(above_type(&s).1, [(group, WRAP)]);
         run(&mut s, "object.textWrap.release", json!({"ids": [group]}));
         assert_eq!((above_type(&s).1, lines(&s, t)), (vec![], plain));
+    }
+
+    /// A member of an Intertwine group that a command combines with an object outside the group takes the
+    /// group's text wrap options along, so what the command makes has them: on itself, or on the objects
+    /// in the group that Make Opacity Mask makes.
+    #[test]
+    fn a_member_combined_with_an_object_outside_takes_the_text_wrap_of_its_group() {
+        let commands = ["object.compoundPath.make", "livePaint.make", "object.pathfinder.unite", "symbol.new", "transparency.makeOpacityMask"];
+        for command in commands {
+            let (mut s, _, _) = type_page();
+            let sources = [ellipse(&mut s), square(&mut s), ellipse(&mut s)];
+            wrap_each(&mut s, &sources.map(|id| (id, Some(WRAP))));
+            let group = apply(&mut s, &sources, "object.intertwine.make", &json!({})).unwrap();
+            assert_eq!(above_type(&s), (vec![group], vec![(group, WRAP)]), "{command}: before");
+            let outside = ellipse(&mut s);
+            wrap_each(&mut s, &[(outside, Some(WRAP))]);
+            let mut combined = vec![sources[1], outside];
+            if command == "transparency.makeOpacityMask" {
+                combined.push(square(&mut s));
+            }
+
+            apply(&mut s, &combined, command, &json!({}));
+            let (ids, wraps) = above_type(&s);
+            let [_, made] = ids[..] else { panic!("{command}: the group and one object, got {ids:?}") };
+            let on = if command == "transparency.makeOpacityMask" { combined[..2].to_vec() } else { vec![made] };
+            let expected: Vec<_> = std::iter::once(group).chain(on).map(|id| (id, WRAP)).collect();
+            assert_eq!(wraps, expected, "{command}");
+            if command == "symbol.new" {
+                apply(&mut s, &[made], "symbol.breakLink", &json!({}));
+                let released: Vec<_> = above_type(&s).1.into_iter().map(|(_, w)| w).collect();
+                assert_eq!(released, [WRAP; 3], "{command}: the group and both objects of the symbol");
+            }
+        }
+    }
+
+    /// A blend that takes more keys and a path that joins a Live Paint group take the text wrap options
+    /// of the Intertwine group they leave. The members that stay take none.
+    #[test]
+    fn a_blend_or_path_that_joins_others_takes_the_text_wrap_of_the_group_it_leaves() {
+        let page = || {
+            let (mut s, _, _) = type_page();
+            let sources = [ellipse(&mut s), square(&mut s), ellipse(&mut s), square(&mut s)];
+            wrap_each(&mut s, &sources.map(|id| (id, Some(WRAP))));
+            (s, sources)
+        };
+
+        let (mut s, sources) = page();
+        let blend = apply(&mut s, &sources[..2], "object.blend.make", &json!({"steps": 2})).unwrap();
+        let group = apply(&mut s, &[blend, sources[2], sources[3]], "object.intertwine.make", &json!({})).unwrap();
+        assert_eq!(above_type(&s), (vec![group], vec![(group, WRAP)]));
+        let outside = ellipse(&mut s);
+        let made = apply(&mut s, &[blend, outside], "object.blend.make", &json!({})).unwrap();
+        assert_eq!(above_type(&s), (vec![group, made], vec![(group, WRAP), (made, WRAP)]));
+
+        let (mut s, sources) = page();
+        let group = apply(&mut s, &sources, "object.intertwine.make", &json!({})).unwrap();
+        let outside = ellipse(&mut s);
+        let target = apply(&mut s, &[outside], "livePaint.make", &json!({})).unwrap();
+        apply(&mut s, &[sources[1], target], "livePaint.merge", &json!({}));
+        assert_eq!(above_type(&s), (vec![group, target], vec![(group, WRAP), (sources[1], WRAP)]));
     }
 
     /// A path past the outline limit has the text wrap options of the compound path it leaves.
