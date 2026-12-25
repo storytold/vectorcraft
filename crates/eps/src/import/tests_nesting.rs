@@ -88,15 +88,18 @@ fn procedures_nested_through_any_operator_stop_on_the_callers_stack() {
 /// while procedures that run themselves through `if` go on to the limit every one has.
 #[test]
 fn control_operators_nest_deeper_on_the_callers_stack() {
-    let stop = |left: u32, through: &str| {
+    let stop_in = |room: usize, left: u32, through: &str| {
         let file = eps(&format!("/left {left} def /f {{ left 0 gt {{ /left left 1 sub def {through} }} if }} def f 0 0 5 5 rectfill"));
         let page = Rect::new(0.0, 0.0, 100.0, 100.0);
-        run_within(&file, &Dsc::read(&file), Affine::IDENTITY, page, STACK_ROOM).result.err()
+        run_within(&file, &Dsc::read(&file), Affine::IDENTITY, page, room).result.err()
     };
+    let stop = |left, through| stop_in(STACK_ROOM, left, through);
     let outline = "newpath 0 0 moveto { pop pop f } { } { } { } pathforall";
     assert_eq!(stop(MAX_NESTED_OPS, outline), None);
     assert_eq!(stop(MAX_NESTED_OPS + 1, outline).as_deref(), Some("procedures nest too deeply"));
     assert_eq!(stop(100, "f"), None);
+    // The same procedures stop where they have less stack to take.
+    assert_eq!(stop_in(32 << 10, 100, "f").as_deref(), Some("procedures nest too deeply"));
 }
 
 /// A program within the limit reads whole from a thread with a small stack: 70 `kshow`s inside one

@@ -406,7 +406,7 @@ struct Ran {
 /// stack: its procedures can nest [`interp::MAX_DEPTH`] deep. Nothing in it reads another file, so
 /// an EPS file that includes others takes one such thread at a time.
 #[inline(never)]
-fn run_program(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect) -> Box<Ran> {
+fn run_program(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect) -> Ran {
     let caller = std::thread::current().id();
     #[cfg(test)]
     let limits = testing::Limits::here();
@@ -426,7 +426,7 @@ fn run_program(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect) -> Box<Ran> {
 }
 
 /// [`run_program`] on this thread, its procedures taking at most `stack_room` bytes of stack.
-fn run_within(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect, stack_room: usize) -> Box<Ran> {
+fn run_within(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect, stack_room: usize) -> Ran {
     let mut doc = Document::new(frame.width(), frame.height());
     doc.layers.clear();
     let mut it = Interp::new(ps, GState::default(), Out::new(doc, page, frame));
@@ -445,13 +445,13 @@ fn run_within(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect, stack_room: usize
         out.drawn.clear();
     }
     let drew = !out.drawn.is_empty();
-    Box::new(Ran { result, drew, read: Box::new(finish(out)) })
+    Ran { result, drew, read: Box::new(finish(out)) }
 }
 
 /// The file `bytes` whose program `ps` can't be shown whole, `why` saying what stopped it: its
 /// preview, else what the program drew (`ran`).
 #[inline(never)]
-fn preview_or_drawn(bytes: &[u8], ps: &[u8], frame: Rect, mut ran: Box<Ran>, why: &str) -> Result<Box<Imported>, String> {
+fn preview_or_drawn(bytes: &[u8], ps: &[u8], frame: Rect, mut ran: Ran, why: &str) -> Result<Box<Imported>, String> {
     if let Some(p) = preview::preview(bytes, ps, frame) {
         let warnings = vec![format!("this file's PostScript couldn't be read ({why}): {}", p.what)];
         return Ok(Box::new(Imported { document: p.document, warnings, preview: true, line_strokes: HashMap::new() }));
