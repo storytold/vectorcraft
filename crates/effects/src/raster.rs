@@ -1628,8 +1628,12 @@ thread_local! {
 }
 
 /// The Transform effects of a group, layer or live object whose members are being evaluated before
-/// its own effects are applied to them, added to [`LATER_GROUPS`] until it is dropped.
-pub(crate) struct LaterGroups(Affine);
+/// its own effects are applied to them, added to [`LATER_GROUPS`] until it is dropped. An Outline
+/// Stroke effect among those effects counts until then too ([`crate::reshape::OutlinedMembers`]).
+pub(crate) struct LaterGroups {
+    was: Affine,
+    _outlined: crate::reshape::OutlinedMembers,
+}
 
 impl LaterGroups {
     /// Add the Transform effects of `owner`, such an object ([`contents_step`]), to those the
@@ -1644,19 +1648,19 @@ impl LaterGroups {
         if let Some(step) = contents_step(effects, seed) {
             LATER_GROUPS.with(|l| l.set(was * step));
         }
-        LaterGroups(was)
+        LaterGroups { was, _outlined: crate::reshape::OutlinedMembers::enter(effects) }
     }
 
     /// [`Self::enter_effects`] for `fx`, visible effects picked from that object's list, in order.
     pub(crate) fn enter_listed(fx: &[&Effect], seed: u64) -> Self {
-        let transforms: Vec<Effect> = fx.iter().copied().filter(|e| e.id == "distort.transform").cloned().collect();
-        Self::enter_effects(&transforms, seed)
+        let counted: Vec<Effect> = fx.iter().copied().filter(|e| matches!(&*e.id, "distort.transform" | "path.outlineStroke")).cloned().collect();
+        Self::enter_effects(&counted, seed)
     }
 }
 
 impl Drop for LaterGroups {
     fn drop(&mut self) {
-        LATER_GROUPS.with(|l| l.set(self.0));
+        LATER_GROUPS.with(|l| l.set(self.was));
     }
 }
 
