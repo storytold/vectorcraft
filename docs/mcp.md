@@ -17113,7 +17113,9 @@ top, as `leftToRight` and `rightToLeft` do with one column, and `bottomToTop` pu
 artboard's cell is then at the grid's top-left; without `at`, the first artboard stays where it is and the column goes up
 from it. A locked artboard stays where it is and keeps its cell. From one artboard to the next, `topToBottom` goes down by
 `spacing` plus the height of the artboard it leaves, and `bottomToTop` goes up by `spacing` plus the height of the next
-artboard. A negative `spacing` is accepted, and a step whose sum is below zero goes the other way. With `spacing: -200`
+artboard. The command first limits `spacing` to −100000 to 100000 pt, and the step uses the limited value: with
+`spacing: -200000` and artboards 100 pt high, a step is −99900 pt.
+A negative `spacing` is accepted, and a step whose sum is below zero goes the other way. With `spacing: -200`
 and artboards 100 pt high, `topToBottom` goes up from the first artboard and `bottomToTop` goes down from it. With
 `spacing: -200`, a first artboard 100 pt high and a second one 300 pt high, `topToBottom` and `bottomToTop` both put the
 second one 100 pt above the first. `at` is the top-left of the same cell at any `spacing` (the first artboard's with
