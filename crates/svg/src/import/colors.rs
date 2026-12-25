@@ -570,10 +570,11 @@ impl Pass<'_> {
     /// `svg`, the document with the edits made, with `inherit` written in the `style` of each element
     /// that has its parent's color by a declaration left as it is written ([`Pass::kept`]), in place of
     /// those it overrides. The important ones are taken out of the style sheets. `None` when there is
-    /// nothing to write, or it can't be.
-    fn inherit(&self, svg: &str) -> Option<String> {
+    /// nothing to write, or it can't be. With it, the bytes written that it doesn't hold: those for an
+    /// element an entity repeats, past the first time, and all of them when it can't be written.
+    fn inherit(&self, svg: &str) -> (Option<String>, usize) {
         let kept = self.kept.borrow();
-        let xml = super::parse(svg).ok()?;
+        let Ok(xml) = super::parse(svg) else { return (None, 0) };
         let styles = Styles::new(&xml);
         let mut edits = Edits::default();
         let mut changed = false;
@@ -607,8 +608,16 @@ impl Pass<'_> {
                 changed = true;
             }
         }
+        if !changed {
+            return (None, 0);
+        }
         // An element that an entity repeats can't be given a `style`.
-        (changed && !edits.conflict()).then(|| edits.apply(svg).into_owned()).filter(|svg| super::parse(svg).is_ok())
+        let all = edits.bytes();
+        let made = (!edits.conflict()).then(|| edits.apply_counting(svg));
+        match made.filter(|(svg, _)| super::parse(svg).is_ok()) {
+            Some((svg, again)) => (Some(svg.into_owned()), again),
+            None => (None, all),
+        }
     }
 
     /// Edit the `style` attribute `a` of element `n`.
@@ -680,6 +689,13 @@ impl Pass<'_> {
 /// `svg`, whose XML is `xml`, with only colors usvg reads (see the module), `None` when it has
 /// nothing to change; and whether it has a color that can't be read ([`Unread::find`]).
 pub(super) fn readable(svg: &str, xml: &roxmltree::Document) -> (Option<String>, bool) {
+    let (text, unread, _) = readable_counting(svg, xml);
+    (text, unread)
+}
+
+/// [`readable`], with the bytes written that the text doesn't hold: those for an element an entity
+/// repeats, past the first time, and those of a step that is given up.
+pub(super) fn readable_counting(svg: &str, xml: &roxmltree::Document) -> (Option<String>, bool, usize) {
     let selectors = selectors(xml);
     let mut pass = Pass {
         svg,
@@ -705,7 +721,10 @@ pub(super) fn readable(svg: &str, xml: &roxmltree::Document) -> (Option<String>,
         }
     }
     pass.inherits_color |= pass.kept.borrow().contains("color");
-    let text = pass.changed.then(|| std::mem::take(&mut pass.edits).apply(svg).into_owned());
+    let (text, dropped) = match std::mem::take(&mut pass.edits).apply_counting(svg) {
+        (text, again) if pass.changed => (Some(text.into_owned()), again),
+        _ => (None, 0),
+    };
     // usvg passes over `color:inherit` where no element above has a `color`: the root has the
     // initial one when nothing sets it, or a style sheet takes it back.
     let with_initial = |svg: &str| {
@@ -720,8 +739,8 @@ pub(super) fn readable(svg: &str, xml: &roxmltree::Document) -> (Option<String>,
         })
     };
     let text = if pass.inherits_color { with_initial(text.as_deref().unwrap_or(svg)).or(text) } else { text };
-    let inherited = if pass.kept.borrow().is_empty() { None } else { pass.inherit(text.as_deref().unwrap_or(svg)) };
-    (inherited.or(text), pass.unread.get())
+    let (inherited, again) = if pass.kept.borrow().is_empty() { (None, 0) } else { pass.inherit(text.as_deref().unwrap_or(svg)) };
+    (inherited.or(text), pass.unread.get(), dropped + again)
 }
 
 /// Reads the colors `var()`s give, which can't be read before: one that can't be then counts as not
@@ -1001,6 +1020,26 @@ mod tests {
         let many: Vec<String> = (0..=MAX_SELECTORS).map(|i| format!("[fill='{i}']")).collect();
         assert_eq!(read(&many.join(",")), ["NONE", "lab(1 2 3)", "fill:red;fill:lab(1 2 3)"], "too many to tell");
         assert_eq!(read(&many.join(",").replace("fill", "data-k")), all, "other attributes don't count");
+    }
+
+    /// What is written for an element an entity repeats counts each time, and a step that is given up
+    /// counts whole.
+    #[test]
+    fn what_the_text_does_not_hold_is_counted() {
+        let dropped = |repeated: &str, sheet: &str, body: &str| {
+            let svg = format!(
+                r#"<!DOCTYPE svg [<!ENTITY r "<path {repeated}/>">]><svg xmlns="http://www.w3.org/2000/svg"><style>{sheet}</style>{body}</svg>"#
+            );
+            let (text, _, dropped) = readable_counting(&svg, &super::super::parse(&svg).unwrap());
+            (text.is_some(), dropped)
+        };
+        assert_eq!(dropped("style='fill:unset'", "", "&r;"), (true, 0));
+        assert_eq!(dropped("style='fill:unset'", "", "&r;&r;&r;"), (true, 2 * "fill:inherit".len()));
+        assert_eq!(dropped("style='fill:unset!important'", "", "&r;&r;&r;"), (true, 2 * "fill:inherit;".len()));
+        // The second needs another `style` than the first, and both are in one place.
+        let given_up = ["fill:inherit;", "fill:inherit;stroke:inherit;", ".b path{}"].concat();
+        let sheet = ".b path{stroke:unset!important}";
+        assert_eq!(dropped("style='fill:unset!important'", sheet, r#"<g>&r;</g><g class="b">&r;</g>"#), (false, given_up.len()));
     }
 
     #[test]

@@ -1450,11 +1450,17 @@ fn anchors_of(n: &Node) -> usize {
     total
 }
 
-/// Take the objects of piece `n` and their `anchors` off `room`, what the caller still wants made
-/// (`usize::MAX`: all of it).
+/// Take the objects of piece `n`, their `anchors` and the size of their type ([`crate::type_size`])
+/// off `room`, what the caller still wants made (`usize::MAX`: all of it).
 fn charge(room: &mut usize, n: &Node, anchors: impl FnOnce() -> usize) {
     if *room != usize::MAX {
-        *room = room.saturating_sub(n.count_with_masks().saturating_add(anchors()));
+        let mut size = n.count_with_masks().saturating_add(anchors());
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                size = size.saturating_add(crate::type_size(t));
+            }
+        });
+        *room = room.saturating_sub(size);
     }
 }
 

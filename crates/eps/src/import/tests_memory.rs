@@ -155,11 +155,10 @@ fn the_paints_of_the_art_drawn_are_counted() {
         assert!(!nearly_all(&gradient, &far), "{far}");
     }
     assert!(nearly_all(&gradient, "20 { S shfill } repeat"));
-    // An ink with a name of 60,000 characters.
-    let ink = "/I [/Separation 60000 string cvn /DeviceGray { 1 exch sub }] def I setcolorspace 1 setcolor";
+    // An ink with a name of `name` characters, up to the 1,024 that aren't shortened.
+    let ink = |name: usize| format!("/I [/Separation {name} string cvn /DeviceGray {{ 1 exch sub }}] def I setcolorspace 1 setcolor");
     let linear = "<< /ShadingType 2 /ColorSpace I /Coords [0 0 100 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >>";
     let patterns = format!("20 {{ << /PatternType 2 /Shading {linear} >> matrix makepattern setpattern }} repeat");
-    // A gradient of two stops has two copies of the name: 120,000 bytes.
     let shfills = |n: usize| format!("{n} {{ {linear} shfill }} repeat");
     let masks = "40 { 1 1 true [1 0 0 1 0 0] { <80> } imagemask } repeat";
     let far = format!("0 2000000 translate {masks}");
@@ -167,16 +166,28 @@ fn the_paints_of_the_art_drawn_are_counted() {
     let broken = "20 { { << /ShadingType 2 /ColorSpace I /Coords [0 0 100 0] /Function << /FunctionType 3 /Domain [0 1] /Bounds [0.5] \
         /Encode [0 1 0 1] /Functions [<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> 0] >> >> shfill } stopped \
         not { broken } if } repeat";
-    for drawing in ["", &shfills(9), &patterns, &far, broken] {
-        assert!(!nearly_all(ink, drawing), "{drawing}");
-    }
-    for drawing in [masks, &shfills(20)] {
-        assert!(nearly_all(ink, drawing), "{drawing}");
+    // How many copies of the ink's name `drawing` leaves: what it takes more when the name is 1,000
+    // characters longer, besides the ink itself.
+    let named = |drawing: &str| {
+        let used = |name: usize| {
+            let src = format!("{} 0 0 moveto {drawing}", ink(name));
+            let (mut it, end) = ran(&src);
+            assert_eq!(end, Ok(()), "{drawing}");
+            let used = it.used().0;
+            it.release();
+            used
+        };
+        used(1024) - used(24)
+    };
+    let of_ink = named("");
+    // A gradient of two stops has two copies of the name.
+    for (drawing, copies) in [(&*patterns, 0), (&*far, 0), (broken, 0), (masks, 40), (&*shfills(9), 18), (&*shfills(20), 40)] {
+        assert_eq!(named(drawing) - of_ink, copies * 1000, "{drawing}");
     }
     // The gradient painted in counts for its two copies of the name until another paint replaces it.
     let held = |then: &str| {
         let before = live_bytes();
-        let src = format!("{ink} << /PatternType 2 /Shading {linear} >> matrix makepattern setpattern {then}");
+        let src = format!("{} << /PatternType 2 /Shading {linear} >> matrix makepattern setpattern {then}", ink(1024));
         let (mut it, end) = ran(&src);
         assert_eq!(end, Ok(()), "{then}");
         let held = live_bytes() - before;
@@ -184,7 +195,7 @@ fn the_paints_of_the_art_drawn_are_counted() {
         held
     };
     let (gradient, gray) = (held(""), held("0 setgray"));
-    assert!(gradient >= gray + 120_000, "{gradient} and {gray} bytes");
+    assert!(gradient >= gray + 2 * 1024, "{gradient} and {gray} bytes");
 }
 
 /// A dictionary that a tint transform fills for the colors between two stops is as small as before
@@ -300,12 +311,15 @@ fn copying_a_gradient_is_charged() {
         let copying = count(copies) - without;
         assert!(copying > 60_000, "{copies}: {copying} operations");
     }
-    // An ink with a name of 60,000 characters.
-    let ink = "/I [/Separation 60000 string cvn /DeviceGray { 1 exch sub }] def I setcolorspace 1 setcolor";
-    let masks = |n: usize| spent(&format!("{ink} {n} {{ 1 1 true [1 0 0 1 0 0] {{ <80> }} imagemask }} repeat false"), false);
-    // Only the masks differ: 200 of them against 100.
-    let copying = masks(200) - masks(100);
-    assert!(copying > 100 * 60_000 / 256, "{copying} operations");
+    // An ink with a name of `name` characters, up to the 1,024 that aren't shortened.
+    let masks = |name: usize, n: usize| {
+        let ink = format!("/I [/Separation {name} string cvn /DeviceGray {{ 1 exch sub }}] def I setcolorspace 1 setcolor");
+        spent(&format!("{ink} {n} {{ 1 1 true [1 0 0 1 0 0] {{ <80> }} imagemask }} repeat false"), false)
+    };
+    // Only the masks differ, 200 of them against 100, and what they take more with the long name.
+    let hundred = |name: usize| masks(name, 200) - masks(name, 100);
+    let copying = hundred(1024) - hundred(1);
+    assert!(copying >= 100 * 1024 / 256, "{copying} operations");
 }
 
 /// A name a program drops stops counting, so a text of one long name can run any number of times,

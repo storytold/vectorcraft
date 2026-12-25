@@ -27,6 +27,7 @@ use craft_geom::{FillRule, PathData, Rect};
 use craft_pathops::{self as po, PathfinderOp};
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
+use vectorcraft_doc::live::RepeaterCharges;
 use vectorcraft_doc::open_fills;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, ShapeMode, StrokeLayer};
 
@@ -144,10 +145,12 @@ impl PathfinderEffectOptions {
 
 /// Does `n` (a group or layer) carry a visible Pathfinder effect, or is it a compound shape? Those
 /// of a clip group itself do not count: no Pathfinder operation runs over its clipping path and the
-/// art it clips.
+/// art it clips. Nor do those of one object's flat pieces, which wait for the faces its 3D effect
+/// builds ([`Node::awaits_faces`]).
 pub fn has_pathfinder(n: &Node) -> bool {
     n.is_compound_shape()
         || (matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. })
+            && !n.awaits_faces()
             && n.appearance.effects.iter().any(|e| e.visible && is_pathfinder(&e.id)))
 }
 
@@ -438,7 +441,7 @@ fn draw_left_instances(doc: Option<&Document>, n: &mut Node, hook: OutlineHook, 
             let around = c.extras().inside_symbols.clone().unwrap_or_default();
             let art = in_symbols(&around, || instance_as_drawn(doc, c, hook, nodes));
             let mut art = crate::reshape::in_place_of(art.unwrap_or_else(|| Node::group(c.id, vec![])), c);
-            transparency_onto_members(&mut art);
+            transparency_onto_objects(&mut art);
             *c = Arc::new(art);
         } else if is_container(c) {
             draw_left_instances(doc, Arc::make_mut(c), hook, nodes);
@@ -721,6 +724,14 @@ fn transparency_into_members(n: &mut Node) {
     }
 }
 
+/// Move the opacity and blend mode of group or layer `n`, and of the groups and layers inside it, onto
+/// the objects they hold, however many groups deep: a Pathfinder operation around `n` gives its result
+/// the transparency of the objects and not that of the groups between.
+pub(crate) fn transparency_onto_objects(n: &mut Node) {
+    transparency_onto_members(n);
+    transparency_into_members(n);
+}
+
 /// Move the opacity and blend mode of group or layer `n` onto its members ([`drawn_in`]). A compound
 /// shape takes part with its own.
 pub(crate) fn transparency_onto_members(n: &mut Node) {
@@ -858,7 +869,8 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
             without_geometry_effects(&mut art, n.id.0);
             Some(art)
         }
-        NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => None,
+        // An Intertwine group is no operand of its own.
+        NodeKind::Image(_) | NodeKind::SymbolInstance { .. } | NodeKind::Intertwine { .. } => None,
         _ if crate::needs_outline(n) && (vectorcraft_doc::live::is_live(n) || !fx.is_empty()) => {
             crate::reshape::as_art_with(None, doc, n, None, outline, nodes)
         }
@@ -941,6 +953,7 @@ fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<Outline
     if !n.is_compound_shape() {
         return None;
     }
+    let charges = RepeaterCharges::now();
     let mut all: Vec<Node> = vec![];
     // Each member that has a shape: its operation and how many of the leaves are its.
     let mut members: Vec<(po::BoolOp, usize)> = vec![];
@@ -952,6 +965,8 @@ fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<Outline
         }
     }
     if nodes.spent() || !within_budget(&all) {
+        // The caller takes the members as they are, or evaluates them again.
+        charges.take_back();
         return None;
     }
     if all.is_empty() {
@@ -1238,7 +1253,12 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
         out.extend(source.iter().skip(art).cloned());
         return Some(out);
     }
-    Some(pathfinder_pieces(doc, group, hook, None).unwrap_or_else(|_| source.to_vec()))
+    let charges = RepeaterCharges::now();
+    Some(pathfinder_pieces(doc, group, hook, None).unwrap_or_else(|_| {
+        // The live objects among the children stay live.
+        charges.take_back();
+        source.to_vec()
+    }))
 }
 
 /// The shapes the visible Pathfinder effects of `group` leave ([`pathfinder_children`]), or past the
@@ -1292,10 +1312,13 @@ fn pathfinder_pieces(
         if e.id == crate::trap::TRAP {
             let (mut lv, own) = (vec![], SymbolNodes::default());
             let nodes = shared.unwrap_or(&own);
+            // The live objects among the members stay live under the traps.
+            let charges = RepeaterCharges::now();
             for c in &stack {
                 leaves(doc, c, hook, nodes, &mut lv);
             }
             let lv = shaped_leaves(doc, lv, &mut 0);
+            charges.take_back();
             if nodes.spent() || !within_budget(&lv) {
                 return past_budget(lv, members);
             }
@@ -1571,6 +1594,49 @@ pub(crate) fn has_own_paint(n: &Node) -> bool {
 /// paints, or a visible effect other than Pathfinder (evaluated by [`pathfinder_children`])?
 pub fn has_container_appearance(n: &Node) -> bool {
     is_container(n) && (has_own_paint(n) || n.appearance.effects.iter().any(|e| e.visible && !is_pathfinder(&e.id)))
+}
+
+/// Does `n`, a group, have fills or strokes of its own that paint ([`paints`]), and no geometry or
+/// Pathfinder effects, which change the art they paint?
+pub fn has_plain_group_paint(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. }) && has_own_paint(n) && !crate::has_geometry(&n.appearance.effects) && !has_pathfinder(n)
+}
+
+/// `art`, a live object expanded for a writer, with the fills and strokes that the groups in it have
+/// of their own ([`has_plain_group_paint`]) as art among their members ([`evaluate_container`]). A
+/// step of a blend can have such paint when none of the blend's keys does, so baking the document
+/// first ([`crate::bake_document`]) leaves none in the keys and does not reach the steps'.
+///
+/// Before the art is made, each fill and stroke of a group is charged the most objects it can make
+/// ([`vectorcraft_doc::live::charge_generated`]): one for each shape it paints, and their group when
+/// there are several. `false` when that is refused: such a group keeps its paint as it is.
+pub fn paint_groups(doc: Option<&Document>, art: &mut Node) -> bool {
+    fn holds(n: &Node) -> bool {
+        has_plain_group_paint(n) || n.children().is_some_and(|c| c.iter().any(|c| holds(c)))
+    }
+    /// The most shapes of `n` that [`member_shapes`] gives: a clip group is one, its region.
+    fn most_shapes(n: &Node) -> usize {
+        match &n.kind {
+            NodeKind::Group { children, clip: false } => children.iter().map(|c| most_shapes(c)).sum(),
+            _ => 1,
+        }
+    }
+    let mut painted = true;
+    if has_plain_group_paint(art) {
+        let rows = art.appearance.items.iter().filter(|i| paints(i)).count();
+        let shapes = most_shapes(art);
+        if vectorcraft_doc::live::charge_generated(rows.saturating_mul(shapes + usize::from(shapes > 1))) {
+            if let Some(evaluated) = evaluate_container(doc, art) {
+                *art = evaluated;
+            }
+        } else {
+            painted = false;
+        }
+    }
+    for c in art.children_mut().into_iter().flatten().filter(|c| holds(c)) {
+        painted &= paint_groups(doc, Arc::make_mut(c));
+    }
+    painted
 }
 
 /// [`crate::outline_object`] for a member of a compound shape or a Pathfinder operation. `None` for a
@@ -1990,9 +2056,12 @@ fn evaluate_container_carrying(doc: Option<&Document>, n: &Node, keep: fn(&Appea
         // strokes ([`crate::reshape::paint_type_clip`]): its own fills and strokes paint inside
         // that clip group. Such groups among the members are measured as their clip groups.
         let wrapped = n.clips() && crate::reshape::painted_clip_inner(&m).is_some();
+        // Members that are still live here (under traps, or past a Pathfinder's budget) stay live.
+        let charges = RepeaterCharges::now();
         let shapes = member_shapes(doc, &m);
         drop_shaper_sources(&mut m);
         let bounds = crate::reshape::clip_bounds(&m);
+        charges.take_back();
         // The members went through the effects once already, and the budgets were charged for it.
         let closed = before_effects.map(|(m, refusals)| vectorcraft_doc::live::without_second_charge(refusals, || closed_shapes(doc, n, m)));
         let painted = |i: &AppearanceItem| match &closed {
@@ -2342,8 +2411,9 @@ fn drawn_image(doc: Option<&Document>, n: &Node, masks: bool) -> Option<Node> {
 /// [`DrawnPlaced`] before it is made, and what the instance's effects make of it after, with the
 /// instances nested in the symbol counting their own art. `None`, for an instance that stays as it is
 /// with its effects and those in its mask, when `doc` has no such symbol, when the art would pass
-/// that total, which then takes no more art, and when an effect around the art could not reach every
-/// object in it ([`crate::reshape::holds_placed_mask`]). The same goes for an instance inside the art
+/// that total, with what the nested instances past the depth limit place
+/// ([`crate::reshape::nested_art_nodes`]), which then takes no more art, and when an effect around the
+/// art could not reach every object in it ([`crate::reshape::holds_placed_mask`]). The same goes for an instance inside the art
 /// of its own symbol ([`SHOWN`]), and for one inside the art of another symbol whose art would pass the
 /// limit of an export on such art ([`crate::bake::nested_reaches`]). A limit on the work
 /// ([`vectorcraft_doc::live::counts_work`]) stands in for both: it takes the symbol's art before that is
@@ -2377,6 +2447,9 @@ fn drawn_instance(doc: &Document, n: &Node, masks: bool) -> Option<Node> {
     };
     // Counting the symbol's art takes as long as it is large, so an instance past the total does not.
     let nodes = if work || DrawnPlaced::has_room(1) { crate::reshape::instance_art_nodes(doc, n)? } else { u64::MAX };
+    // An instance whose nested instances place more than the total is not made in part: the depth
+    // limit would leave thousands of them in the art, each drawn and measured on its own.
+    let nodes = if work || nodes == u64::MAX || DrawnPlaced::has_room(crate::reshape::nested_art_nodes(doc, n)) { nodes } else { u64::MAX };
     if !fits(nodes, false) {
         return None;
     }
@@ -2691,6 +2764,23 @@ impl PlacedTotal {
 impl Drop for PlacedTotal {
     fn drop(&mut self) {
         PLACED_TOTAL.set(false);
+    }
+}
+
+/// While it lives, the art that effects make of the symbol instances and images nested in what
+/// [`crate::reshape()`] and [`evaluate_container`] are given counts toward one limit of
+/// [`crate::SYMBOL_ART_MAX_NODES`] objects, over all of those calls. An instance whose art does not fit
+/// in what is left stays an instance with its own effects. For a measure that evaluates the art of the
+/// same symbols many times, each time placed in another way.
+#[must_use]
+pub struct SharedSymbolArt {
+    _total: Option<PlacedTotal>,
+}
+
+impl SharedSymbolArt {
+    /// Start the limit, or go on with the one that is counted already.
+    pub fn enter() -> Self {
+        Self { _total: PlacedTotal::enter() }
     }
 }
 

@@ -9,8 +9,9 @@
 //!
 //! VectorCraft's own rules, which the help pages do not state:
 //! - A layer's or group's `textFrames` list the type directly in it, topmost first. Their `add()`,
-//!   `pointText`, `areaText` and `pathText` put the new type on top of its contents, and a hidden
-//!   or locked layer or group throws.
+//!   `pointText`, `areaText` and `pathText` put the new type on top of its contents. A hidden or
+//!   locked layer or group throws, and so does a group that takes no new art
+//!   (`create::check_art_parent`), with nothing made.
 //! - Offsets and lengths count UTF-16 code units, as a JavaScript string does, so
 //!   `frame.contents.length` is `frame.textRange.length`. An offset inside a surrogate pair moves
 //!   out to the whole character. One item of `characters` is one code point.
@@ -1588,8 +1589,8 @@ fn frames_point_text(h: &Host, a: &[Data]) -> Answer {
     point_text(h, scope, Some(anchor), vertical_of(arg(a, 2))?)
 }
 
-/// Turns the path `d` names into area type or type on a path with `text.createInPath`, and moves
-/// it on top of the contents of the collection's layer or group when there is one.
+/// Turns the path argument 1 names into area type or type on a path with `text.createInPath`, on top
+/// of the contents of the collection's layer or group when there is one.
 fn in_path(h: &Host, a: &[Data], on_path: bool, rest: &[usize]) -> Answer {
     let (doc, container) = frames_scope(h, a)?;
     if handle_of(arg(a, 1), "PathItem").is_none() {
@@ -1610,31 +1611,22 @@ fn in_path(h: &Host, a: &[Data], on_path: bool, rest: &[usize]) -> Answer {
         threads::check_base_path(h, path)?;
     }
     let mode = if on_path { "onPath" } else { "area" };
-    let params = json!({"path": path.id.0, "mode": mode, "text": "", "vertical": vertical});
-    // Makes the type, threaded after or before the base frame when there is one.
-    let make = |h: &Host| -> std::result::Result<Option<NodeId>, HostError> {
+    let mut params = json!({"path": path.id.0, "mode": mode, "text": "", "vertical": vertical});
+    if let Some(c) = container {
+        check_open(h, doc, c)?;
+        params["parent"] = json!(c.0);
+    }
+    // The new type is threaded after or before the base frame when there is one, and type that
+    // cannot be threaded is not made.
+    let id = super::atomically(h, |h| {
         let (_, r) = on_doc(h, doc.uid, true, |h| super::command_value(h, "text.createInPath", &params))?;
         let id = result_id(&r);
         if let (Some((base, postfix)), Some(id)) = (base, id) {
             threads::thread_new(h, base, id, postfix)?;
         }
         Ok(id)
-    };
-    let Some(c) = container else {
-        return new_ref(h, doc, make(h)?);
-    };
-    check_open(h, doc, c)?;
-    // The path is moved as well as converted, so it must be one that `move` takes.
-    if !with_doc(h, doc, |_, st| editable(&st.doc, path.id)) {
-        return Err(HostError::Error(format!("Cannot move PathItem {}: it is hidden or locked", path.id.0)));
-    }
-    super::refuse_protected_edit(h, path)?;
-    let id = super::atomically(h, |h| {
-        let id = make(h)?.ok_or_else(|| HostError::Error("the command made no object".into()))?;
-        super::place(h, doc, id, &super::Destination { parent: c, beside: None, how: super::Placement::Top })?;
-        Ok(id)
     })?;
-    new_ref(h, doc, Some(id))
+    new_ref(h, doc, id)
 }
 
 /// Refuses a hidden or locked layer or group as the place for new type.

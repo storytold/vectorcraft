@@ -16,6 +16,7 @@ use std::rc::Rc;
 
 use craft_xml::{Doctype, El, Limits, Names, Node, Options, UnknownEntity};
 
+use super::path::longest_name;
 use super::{
     BINDING_BYTES, Form, Item, MAX_ATTRS, MAX_BYTES, MAX_DEPTH, MAX_NODES, PROP_HAS_LANG, PROP_HAS_QUALIFIERS, PROP_IS_QUALIFIER, PROP_IS_STRUCT,
     PROP_VALUE_IS_URI, PROPERTY_DEPTH, RDF, Registry, Scope, Step, Value, XML, XmpError, attrs, is_named, is_stray_text, push_decls, push_escaped,
@@ -33,6 +34,8 @@ const MAX_TREE_ELEMENTS: usize = 4 * MAX_TREE_NODES;
 thread_local! {
     /// Tests: how many values [`Tree::from_value`] was asked to read.
     pub(crate) static VALUE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Tests: how many array items [`select`] looked at.
+    pub(crate) static ITEMS_SELECTED_FROM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A value and its qualifiers.
@@ -105,7 +108,7 @@ pub(crate) enum Slot {
 pub(crate) struct Cost {
     /// The most bytes the parsed XML, the tree and one more copy of its text hold together.
     pub(crate) room: usize,
-    /// The bytes compared to find the namespaces of the names.
+    /// The bytes compared to find the namespaces of the names, and to follow a path.
     pub(crate) lookups: u64,
 }
 
@@ -184,6 +187,15 @@ pub(crate) fn position(index: i64, len: usize) -> Option<usize> {
     (1..=len).contains(&i).then(|| i - 1)
 }
 
+/// The position of the first of `items` that `is_it` picks. Each item is looked at once.
+fn select(items: &[Tree], is_it: impl Fn(&Tree) -> bool) -> Option<usize> {
+    items.iter().position(|item| {
+        #[cfg(test)]
+        ITEMS_SELECTED_FROM.with(|c| c.set(c.get() + 1));
+        is_it(item)
+    })
+}
+
 impl Field {
     pub(crate) fn is_lang(&self) -> bool {
         &*self.ns == XML
@@ -191,6 +203,11 @@ impl Field {
 
     fn is(&self, ns: &str, name: &str) -> bool {
         &*self.ns == ns && self.name == name
+    }
+
+    /// Has the field or qualifier this name and the text `text`?
+    fn has(&self, ns: &str, name: &str, text: &str) -> bool {
+        self.is(ns, name) && self.tree.text() == Some(text)
     }
 
     /// The name with the prefix `registry` has for its namespace.
@@ -408,10 +425,11 @@ impl Tree {
             }
             Step::Item(index) => position(*index, self.items()?.len()),
             Step::Lang(lang) => self.items()?.iter().position(|i| i.lang().is_some_and(|l| l.eq_ignore_ascii_case(lang))),
-            Step::Where { ns, name, text } => self
-                .items()?
-                .iter()
-                .position(|i| matches!(&i.data, Data::Struct(fields) if fields.iter().any(|f| f.is(ns, name) && f.tree.text() == Some(text)))),
+            Step::Where { ns, name, text } => {
+                let fields = |i: &Tree| matches!(&i.data, Data::Struct(fields) if fields.iter().any(|f| f.has(ns, name, text)));
+                select(self.items()?, fields)
+            }
+            Step::WhereQual { ns, name, text } => select(self.items()?, |i| i.quals.iter().any(|q| q.has(ns, name, text))),
         };
         Ok(found.map(Slot::Child))
     }
@@ -484,7 +502,7 @@ impl Tree {
                 Ok(Slot::Qual(at))
             }
             (Step::Item(index), _) => Err(Fault::Range(*index)),
-            (Step::Lang(_) | Step::Where { .. }, _) => Err(Fault::Missing),
+            (Step::Lang(_) | Step::Where { .. } | Step::WhereQual { .. }, _) => Err(Fault::Missing),
         }
     }
 
@@ -599,8 +617,7 @@ impl Tree {
                 if !fits(items) {
                     return Err(XmpError::TooLarge);
                 }
-                let texts: usize = items.iter().map(|i| i.text.len() + i.lang.as_ref().map_or(0, String::len)).sum();
-                Ok(Cost { room: (2 * items.len() + 1) * 2 * size_of::<Field>() + 2 * texts, lookups: 0 })
+                Ok(Cost { room: items_room(items), lookups: 0 })
             }
             Value::Other { xml, decls, .. } => {
                 let parts = parts(xml);
@@ -614,13 +631,45 @@ impl Tree {
         }
     }
 
+    /// What [`Tree::part`] takes for `value` and `steps`: an item of an array of simple items is read
+    /// without the others, and the steps after it compare the names of that item alone.
+    pub(crate) fn part_cost(value: &Value, steps: &[Step]) -> Result<Cost, XmpError> {
+        match (value, steps.split_first()) {
+            (Value::Array { .. }, Some((step, rest))) => {
+                let Some(item) = Tree::simple_item(value, step) else { return Ok(Cost::default()) };
+                Ok(Cost { room: items_room(std::slice::from_ref(item)), lookups: 4 * longest_name(rest) as u64 })
+            }
+            _ => Tree::cost_to(value, steps),
+        }
+    }
+
+    /// [`Tree::cost`] with the names that following `steps` compares. A field or qualifier is met by at
+    /// most two of the steps, a selector and the one after it, and a change can follow the steps twice.
+    pub(crate) fn cost_to(value: &Value, steps: &[Step]) -> Result<Cost, XmpError> {
+        let mut cost = Tree::cost(value)?;
+        let longest = longest_name(steps);
+        if longest != 0 {
+            let names = match value {
+                Value::Simple { .. } => 0,
+                Value::Array { items, .. } => items.len(),
+                Value::Other { xml, .. } => {
+                    let parts = parts(xml);
+                    parts.elements + parts.attributes
+                }
+            };
+            cost.lookups = cost.lookups.saturating_add((names as u64).saturating_mul(4 * longest as u64));
+        }
+        Ok(cost)
+    }
+
     /// The item `step` names by position or language when `value` is an array of simple items.
     pub(crate) fn simple_item<'v>(value: &'v Value, step: &Step) -> Option<&'v Item> {
         let Value::Array { items, .. } = value else { return None };
         match step {
             Step::Item(index) => position(*index, items.len()).and_then(|at| items.get(at)),
             Step::Lang(lang) => items.iter().find(|i| i.lang.as_ref().is_some_and(|l| l.eq_ignore_ascii_case(lang))),
-            Step::Where { .. } | Step::Field { .. } | Step::Qual { .. } => None,
+            // A simple item has no field, and no qualifier besides its language.
+            Step::Where { .. } | Step::WhereQual { .. } | Step::Field { .. } | Step::Qual { .. } => None,
         }
     }
 
@@ -728,6 +777,12 @@ impl Tree {
             decls: found.list.len(),
         })
     }
+}
+
+/// The most bytes `items` take in a tree, with one more copy of their text.
+fn items_room(items: &[Item]) -> usize {
+    let texts: usize = items.iter().map(|i| i.text.len() + i.lang.as_ref().map_or(0, String::len)).sum();
+    (2 * items.len() + 1) * 2 * size_of::<Field>() + 2 * texts
 }
 
 /// Is an array of `items` a tree of at most [`MAX_TREE_NODES`] nodes?

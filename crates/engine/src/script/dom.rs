@@ -110,6 +110,7 @@ mod colors;
 mod defaults;
 mod gradients;
 mod images;
+mod item_settings;
 pub(super) mod layers;
 mod matrix;
 mod paths;
@@ -2783,11 +2784,23 @@ const BLEND_MODES: [(&str, BlendMode); 16] = [
     ("SOFTLIGHT", BlendMode::SoftLight),
 ];
 
+/// `mode` as the `BlendModes` value a script reads.
+fn blend_mode_value(mode: BlendMode) -> Data {
+    let name = BLEND_MODES.iter().find(|(_, m)| *m == mode).map_or("NORMAL", |(name, _)| name);
+    text(format!("BlendModes.{name}"))
+}
+
+/// The blend mode a `BlendModes` value names, given to a `blendingMode` property.
+fn blend_mode_of(d: &Data) -> std::result::Result<BlendMode, HostError> {
+    let mode = match d {
+        Data::String(s) => s.strip_prefix("BlendModes.").and_then(|m| BLEND_MODES.iter().find(|(name, _)| *name == m)).map(|(_, mode)| *mode),
+        _ => None,
+    };
+    mode.ok_or_else(|| HostError::Type("blendingMode needs a BlendModes value".into()))
+}
+
 fn item_blending_mode(h: &Host, a: &[Data]) -> Answer {
-    read_item(h, a, |_, n| {
-        let name = BLEND_MODES.iter().find(|(_, m)| *m == n.blend).map_or("NORMAL", |(name, _)| name);
-        Ok(text(format!("BlendModes.{name}")))
-    })
+    read_item(h, a, |_, n| Ok(blend_mode_value(n.blend)))
 }
 
 /// `blendingMode = BlendModes.<MODE>`: the object's own blend mode, as `object.setProps` sets it.
@@ -2795,11 +2808,7 @@ fn item_blending_mode(h: &Host, a: &[Data]) -> Answer {
 /// would still replace the blend mode a graph keeps for the item's series or kind.
 fn item_set_blending_mode(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
-    let mode = match arg(a, 1) {
-        Data::String(s) => s.strip_prefix("BlendModes.").and_then(|m| BLEND_MODES.iter().find(|(name, _)| *name == m)).map(|(_, mode)| *mode),
-        _ => None,
-    };
-    let mode = mode.ok_or_else(|| HostError::Type("blendingMode needs a BlendModes value".into()))?;
+    let mode = blend_mode_of(arg(a, 1))?;
     let (same, keeps_other) = with_doc(h, item.doc, |_, st| {
         let d = &st.doc;
         let same = d.node(item.id).is_some_and(|n| n.blend == mode);
@@ -3592,6 +3601,7 @@ fn preset_type(field: &str) -> &'static str {
 const ENUMS: &[(&str, &[&str])] = &[
     ("ElementPlacement", &["INSIDE", "PLACEAFTER", "PLACEATBEGINNING", "PLACEATEND", "PLACEBEFORE"]),
     ("ZOrderMethod", &["BRINGFORWARD", "SENDBACKWARD", "BRINGTOFRONT", "SENDTOBACK"]),
+    ("KnockoutState", &["DISABLED", "ENABLED", "INHERITED", "Unknown"]),
     ("RulerUnits", &["Centimeters", "Qs", "Inches", "Pixels", "Millimeters", "Unknown", "Picas", "Points"]),
     ("DocumentColorSpace", &["CMYK", "RGB"]),
     ("CoordinateSystem", &["ARTBOARDCOORDINATESYSTEM", "DOCUMENTCOORDINATESYSTEM"]),
@@ -3767,6 +3777,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     document.extend(text::styles::doc_members(l));
     document.extend(layers::document_members(l));
     document.extend(perspective::document_members(l));
+    document.extend(item_settings::document_members(l));
     document.extend(variables::document_members(l));
     document.extend(save_open::document_members(l));
     document.extend(print::document_members(l));
@@ -3912,11 +3923,8 @@ fn classes(link: &Link) -> Vec<HostClass> {
         ),
     ]);
     page_item.extend(layers::page_item_members(l));
-    page_item.extend(
-        ["artworkKnockout", "isIsolated", "pixelAligned", "uRL", "uuid", "wrapInside", "wrapOffset", "wrapped", "bringInPerspective"]
-            .into_iter()
-            .map(|m| later(l, "PageItem", m)),
-    );
+    page_item.extend(item_settings::page_item_members(l));
+    page_item.extend(perspective::page_item_members(l));
     page_item.extend(variables::page_item_members(l));
     classes.push(class("PageItem", None, page_item, None));
     let own = |c: &&&str| **c == "TextFrame" || images::CLASSES.contains(c) || tracing::CLASSES.contains(c);

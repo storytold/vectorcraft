@@ -558,7 +558,7 @@ font-technology	Variable	Variables
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	Color CMYK
-	CMYK colours print with their own values; off, they go through the colour settings too.	Los colores CMYK se imprimen con sus propios valores; si se desactiva, también pasan por los ajustes de color.
+	CMYK colors print with their own values; off, they go through the color settings too.	Los colores CMYK se imprimen con sus propios valores; si se desactiva, también pasan por los ajustes de color.
 	Collapse Panels to Icons	Contraer paneles a iconos
 	Collapse to Icons	Contraer a iconos
 	Collate	Intercalar
@@ -646,7 +646,7 @@ font-technology	Variable	Variables
 	Compatible Gradient and Gradient Mesh Printing	Impresión compatible de degradados y mallas de degradado
 	Complement	Complementario
 	Complexity:	Complejidad:
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Los colores compuestos se convierten a este perfil; las separaciones lo usan cuando es un perfil CMYK.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Los colores compuestos se convierten a este perfil; las separaciones lo usan cuando es un perfil CMYK.
 	Compound Path	Trazado compuesto
 	Compound Shape	Forma compuesta
 	Compress (RLE)	Comprimir (RLE)
@@ -1512,6 +1512,176 @@ font-technology	Variable	Variables
 	Variable Font	Fuente variable
 	Font:	Fuente:
 	Fonts	Fuentes
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	Aplicar {style}
+	Available to all apps	Disponible para todas las aplicaciones
+	Cancel the download	Cancelar la descarga
+	Cancel the download of {style}	Cancelar la descarga de {style}
+	Couldn't save where this family should be available: {error}	No se pudo guardar dónde debe estar disponible esta familia: {error}
+	Left in your system's fonts folder because the copies changed: {files}	Se dejaron en la carpeta de fuentes del sistema porque las copias han cambiado: {files}
+	Couldn't copy to your system's fonts folder: {error}	No se pudo copiar a la carpeta de fuentes del sistema: {error}
+	Not copied to your system's fonts folder: {file} is in the way	No se copió a la carpeta de fuentes del sistema: ya hay un archivo {file}
+	Not copied to your system's fonts folder: {file} already has the font name {name}	No se copió a la carpeta de fuentes del sistema: {file} ya tiene el nombre de fuente {name}
+	Couldn't download	No se pudo descargar
+	Couldn't install	No se pudo instalar
+	Couldn't remove	No se pudo quitar
+	Couldn't update system fonts	No se pudieron actualizar las fuentes del sistema
+	Designed by {designer}	Diseño de {designer}
+	Downloading	Descargando
+	Install All	Instalar todo
+	Install for All Apps	Instalar para todas las aplicaciones
+	More Install All options	Más opciones de Instalar todo
+	Install for Craft Apps Only	Instalar solo para las aplicaciones de Craft
+	Install {style}	Instalar {style}
+	Installed on this system	Instalada en este sistema
+	Installing	Instalando
+	Keep in Craft apps only	Mantener solo en las aplicaciones de Craft
+	Kept in Craft apps only	Se mantiene solo en las aplicaciones de Craft
+	Languages · {n}	Idiomas · {n}
+	{list} and {n} more	{list} y {n} más
+	License	Licencia
+	License text	Texto de la licencia
+	Loading…	Cargando…
+	Make available to all apps	Poner a disposición de todas las aplicaciones
+	No styles	Sin estilos
+	Not curated	Sin revisar
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	Esta familia viene de un origen que añadiste ({url}). Craft no revisa sus fuentes ni las licencias de estas.
+	Select a font to see its styles.	Selecciona una fuente para ver sus estilos.
+	Notice	Aviso legal
+	Only in Craft apps: {reason}	Solo en las aplicaciones de Craft: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	La vista previa descarga esta fuente ({size}) para esta sesión sin instalarla.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	Quitar todo
+	Remove {style}	Quitar {style}
+	Removing	Quitando
+	Retry	Reintentar
+	Show License Text	Mostrar el texto de la licencia
+	Show Notice	Mostrar el aviso legal
+@plural	{n} style|{n} styles	{n} estilo|{n} estilos
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	{n} estilo instalado|{n} estilos instalados
+	Some styles haven't been copied to your system's fonts folder yet	Algunos estilos aún no se han copiado a la carpeta de fuentes del sistema
+	System fonts are removed with your system's own font tools.	Las fuentes del sistema se quitan con las herramientas de fuentes del propio sistema.
+	Remove it with your system's font tools	Quítala con las herramientas de fuentes del sistema
+	Updating system fonts	Actualizando las fuentes del sistema
+	Upstream: {url}	Proyecto original: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	No se pudieron quitar las copias de la carpeta de fuentes del sistema: {error}
+	Preview of {family} unavailable	Vista previa de {family} no disponible
+	Unavailable	No disponible
+	Add a source	Añadir un origen
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	Los orígenes que añades no están revisados: añade solo índices en los que confíes. Aun así, cada fuente se comprueba con su índice antes de usarse.
+	Added. It downloads once downloads are allowed.	Origen añadido. Se descargará cuando se permitan las descargas.
+	Allow downloads to update	Permite las descargas para actualizar
+	Changed since added	Ha cambiado desde que se añadió
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	El índice de esta dirección no es el que se descargó de ella la primera vez. Comprueba el origen antes de instalar fuentes de él.
+	The source couldn't be added: {error}	No se pudo añadir el origen: {error}
+	The source couldn't be removed: {error}	No se pudo quitar el origen: {error}
+	Downloading the sources…	Descargando los orígenes…
+@plural	{n} family|{n} families	{n} familia|{n} familias
+	Index address	Dirección del índice
+	Font list from {date}	Lista de fuentes del {date}
+	Remove {source}	Quitar {source}
+	Font sources	Orígenes de fuentes
+	Update sources	Actualizar orígenes
+	All categories	Todas las categorías
+	All sources	Todos los orígenes
+	Allow Downloads	Permitir descargas
+	Allow font downloads	Permitir la descarga de fuentes
+	Alphabet	Alfabeto
+	Answer the question about downloads first.	Responde primero a la pregunta sobre las descargas.
+	Any language	Cualquier idioma
+	Any script	Cualquier escritura
+	Apply {family}	Aplicar {family}
+	Cancel the download of {family}	Cancelar la descarga de {family}
+	Families	Familias
+	Clear Filters	Borrar filtros
+	Clear Search	Borrar búsqueda
+	Keep fonts in Craft apps only	Mantener las fuentes solo en las aplicaciones de Craft
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	Desactivado: Instalar también copia las fuentes a la carpeta de fuentes del sistema, para todas las aplicaciones. Las fuentes ya instaladas conservan su propio ajuste.
+	From each font's source, only when you install or preview a font.	Desde el origen de cada fuente, solo cuando instalas una fuente o ves su vista previa.
+	Downloads are off	Las descargas están desactivadas
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	Las fuentes que no están instaladas aparecen con una muestra una vez que abres su vista previa. No se descarga nada hasta que lo permitas.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	Los filtros están limitando la lista. Bórralos para buscar en todas las fuentes.
+@plural	Filters: {n} on|Filters: {n} on	Filtros: {n} activado|Filtros: {n} activados
+	Hide installed fonts	Ocultar las fuentes instaladas
+	The font indexes can't be read: {error}	No se pueden leer los índices de fuentes: {error}
+	Install {family}	Instalar {family}
+	Fonts you install from Browse go here, for every Craft app.	Las fuentes que instalas desde Examinar aparecen aquí, para todas las aplicaciones de Craft.
+	Installed from {source}	Instalada desde {source}
+	The {source} family of this name is installed. Install offers to replace it.	La familia con este nombre de {source} está instalada. Instalar te ofrece reemplazarla.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	Todas las aplicaciones de Craft usan las fuentes del almacén de fuentes. Las fuentes del sistema se añaden y se quitan con las herramientas de fuentes del propio sistema.
+	Nothing is installed until you allow downloads.	No se instala nada hasta que permitas las descargas.
+	Can't open the font list	No se puede abrir la lista de fuentes
+	The list on this computer is damaged. Your installed fonts still work.	La lista de este equipo está dañada. Tus fuentes instaladas siguen funcionando.
+	A newer font list couldn't be used in full, so the list in use stays.	No se pudo usar completa una lista de fuentes más reciente, así que se mantiene la lista en uso.
+	A newer font list needs an app update.	Hay una lista de fuentes más reciente que requiere actualizar la aplicación.
+	A newer font list failed its check, so it wasn't used.	Una lista de fuentes más reciente no superó la comprobación, así que no se usó.
+	The font list offered is older than the one in use, so it wasn't used.	La lista de fuentes ofrecida es más antigua que la que está en uso, así que no se usó.
+	Couldn't check for a newer font list. Showing the built-in list.	No se pudo comprobar si hay una lista de fuentes más reciente. Se muestra la lista integrada.
+	Couldn't check for a newer font list. Showing the list from {date}.	No se pudo comprobar si hay una lista de fuentes más reciente. Se muestra la lista del {date}.
+	Loading fonts…	Cargando fuentes…
+	Looking for installed fonts…	Buscando fuentes instaladas…
+	More options for {family}	Más opciones de {family}
+	{shown} of {total} families	Familias: {shown} de {total}
+	No installed fonts match	Ninguna fuente instalada coincide
+	No fonts match	Ninguna fuente coincide
+	No fonts match “{text}”	Ninguna fuente coincide con “{text}”
+	This family comes from a source you added. Craft doesn't review it.	Esta familia viene de un origen que añadiste. Craft no la revisa.
+	You're offline	No tienes conexión
+	Samples load when you reconnect.	Las muestras se cargarán cuando vuelvas a conectarte.
+	Font previews are unavailable	Las vistas previas de fuentes no están disponibles
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	No se puede acceder al servidor de vistas previas {server}: {error}. Comprueba la dirección en Ajustes → Avanzado.
+	{what} {percent} %	{what} {percent} %
+	{what}, {percent}% of {size}	{what}, {percent} % de {size}
+	Remove…	Quitar…
+	Try {family} again	Reintentar con {family}
+	Same name installed	Mismo nombre ya instalado
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Una fuente instalada fuera del almacén de fuentes tiene este nombre. Quítala con las herramientas de fuentes del sistema para instalar esta.
+	Sample Text	Texto de muestra
+@id	fontsBrowse.script	Escritura
+	Search fonts	Buscar fuentes
+	Search installed fonts	Buscar fuentes instaladas
+	Selected text	Texto seleccionado
+	Sentence	Frase
+	Show Details	Mostrar detalles
+	Show Installed	Mostrar instaladas
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	No se pudo cargar {n} origen de fuentes|No se pudieron cargar {n} orígenes de fuentes
+	Try Again	Reintentar
+	Try another name.	Prueba con otro nombre.
+	Your text	Tu texto
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	{family} ocupa {size} y se descarga desde {source}. Tu respuesta se aplica a todas las aplicaciones de ArtCraft.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	{family} ocupa {size} y se descarga desde {host}, el servidor de {source}, un origen que añadiste. Tu respuesta se aplica a todas las aplicaciones de ArtCraft.
+	Allow font downloads?	¿Permitir la descarga de fuentes?
+	Downloads stay allowed until you turn them off.	Las descargas seguirán permitidas hasta que las desactives.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager descarga {family} ({size}) desde {source} y comprueba cada archivo antes de usarlo.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager descarga {family} ({size}) desde {host}, el servidor de {source}, un origen que añadiste, y comprueba cada archivo antes de usarlo.
+	Download from {source}?	¿Descargar desde {source}?
+	The Craft apps only setting couldn't be applied: {error}	No se pudo aplicar el ajuste “solo en las aplicaciones de Craft”: {error}
+	Download canceled.	Descarga cancelada.
+	{family} is installed.	La fuente {family} está instalada.
+	Font store	Almacén de fuentes
+	Handwriting	Manuscrita
+	Monospace	Monoespaciada
+	There are no font files to remove.	No hay archivos de fuentes que quitar.
+	Not Now	Ahora no
+	Only you can make this change, with your own click or key press. An automation client can't.	Solo tú puedes hacer este cambio, con tu propio clic o pulsación de tecla. Un cliente de automatización no puede hacerlo.
+	{family} couldn't be removed: {error}	No se pudo quitar la fuente {family}: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Las aplicaciones de Craft dejarán de usar esta fuente. Los documentos que la usan mostrarán otra fuente en su lugar.
+	Remove {family}?	¿Quitar {family}?
+	{family} is already installed from {installed}. Replace it with the {source} version?	La fuente {family} ya está instalada desde {installed}. ¿Quieres reemplazarla por la versión de {source}?
+	Replace {family}?	¿Reemplazar {family}?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	La fuente {family} de {installed} se está instalando. Cuando termine, podrás reemplazarla por la versión de {source}.
+	A font from {installed} is being removed. Try again when that finishes.	Se está quitando una fuente de {installed}. Vuelve a intentarlo cuando termine.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	Una fuente instalada fuera del almacén de fuentes ya tiene el nombre de {family} o de uno de sus estilos, y el almacén de fuentes no puede reemplazarla. Para instalar la versión de {source}, quita primero esa fuente con las herramientas de fuentes del sistema.
+	{family} can't be installed	No se puede instalar {family}
+	Sans serif	Sans serif
+	Serif	Serif
+	The download setting couldn't be saved: {error}	No se pudo guardar el ajuste de descargas: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	No se pudieron actualizar las fuentes de {families} en la carpeta de fuentes del sistema. Abre una familia para ver el motivo.
+	Your system's fonts folder couldn't be updated: {error}	No se pudo actualizar la carpeta de fuentes del sistema: {error}
 	Fonts in Document	Fuentes del documento
 	Fonts in Document: {count}	Fuentes del documento: {count}
 	Fonts whose licence doesn't allow embedding are not copied.	No se copian las fuentes cuya licencia no permite incrustarlas.
@@ -1892,7 +2062,7 @@ font-technology	Variable	Variables
 	Horizontal Plane	Plano horizontal
 	Horizontal Scale %	% de escala horizontal
 	Horizontal:	Horizontal:
-	How colours outside the press's gamut are separated.	Cómo se separan los colores que están fuera de la gama de la prensa.
+	How colors outside the press's gamut are separated.	Cómo se separan los colores que están fuera de la gama de la prensa.
 	Hue	Tono
 	Hue/Saturation…	Tono/saturación…
 	Hyphenate	Separar con guiones
