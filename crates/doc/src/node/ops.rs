@@ -1113,7 +1113,7 @@ impl Node {
     fn transform_scaled(&mut self, a: Affine, sc: &Scaling, placed: &mut PlacedSources) {
         #[cfg(test)]
         super::NODES_TRANSFORMED.with(|c| c.set(c.get() + 1));
-        let whole = Scaling { repeater_extent: super::RepeaterExtent::Whole, ..*sc };
+        let whole = sc.with_repeaters_whole();
         let sc = if self.extras().graph.is_some() { &whole } else { sc };
         self.transform_port_frame(a);
         self.transform_extras(a, sc);

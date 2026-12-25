@@ -692,6 +692,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     let resize = super::object::ExtentUse::of(doc, &doc.index_paths(roots.iter().copied()), super::object::repeater_extent(s, p));
     resize.note(s);
     sc.repeater_extent = resize.extent;
+    sc.repeater_choice = resize.undecided;
     // The objects that can change: with Transform Objects off, those with pattern tiles to move.
     let changing = match (objects, sc.patterns) {
         (true, _) => roots.clone(),
@@ -776,7 +777,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
                 moves.push((*id, m));
             }
             let stretch = super::object::can_resize_repeater_extent(m);
-            let sc = Scaling { repeater_extent: if stretch { sc.repeater_extent } else { RepeaterExtent::Whole }, ..sc };
+            let sc = if stretch { sc } else { sc.with_repeaters_whole() };
             if let Some(n) = d.node_mut(*id) {
                 super::object::transform_node(n, m, sc, objects);
                 if objects && stretch {
@@ -789,10 +790,6 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
             if objects {
                 super::object::keep_compound_aligned(d, *id, sc);
             }
-        }
-        if let Some(choice) = resize.undecided {
-            let paths = d.index_paths(extent_targets.iter().copied());
-            super::object::keep_repeater_choices(d, paths.values(), choice);
         }
         if let Some(before) = before_extent {
             extent_check.record(before, extent_targets, sc.repeater_extent);

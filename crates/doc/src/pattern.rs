@@ -2543,6 +2543,13 @@ pub fn is_stretch(a: Affine) -> bool {
     a.is_finite() && (m1 - m2).abs() <= 1e-9 * (m0 * m3).abs().sqrt() && m0 > 0.0 && m0 * m3 - off * off > 0.0
 }
 
+/// Whether `a` is a stretch ([`is_stretch`]) that does more than move: its linear part differs from the identity's by
+/// 1e-9 or more.
+pub fn is_resizing_stretch(a: Affine) -> bool {
+    let [m0, m1, m2, m3, ..] = a.as_coeffs();
+    is_stretch(a) && [m0 - 1.0, m1, m2, m3 - 1.0].iter().any(|d| d.abs() >= 1e-9)
+}
+
 impl RepeatSpec {
     /// The art each instance copies: the whole source, except a Repeater's boundary.
     pub fn repeated(&self) -> &[Arc<Node>] {
@@ -3923,10 +3930,19 @@ impl RepeatSpec {
     /// with no template resizes only its boundary. The shapes keep their size and move as far as the
     /// center of the boundary's bounds moves. The cells keep their size, spacing and angle, so more or
     /// fewer copies fit. Fixed Tile Count fits the steps to the resized boundary. The source art of a
-    /// Repeat transforms with [`crate::node::RepeaterExtent::Whole`], so a Grid Repeater in it scales whole.
+    /// Repeat transforms with [`crate::node::Scaling::with_repeaters_whole`], so a Grid Repeater in it scales whole.
+    /// A Repeater [`Self::is_extent_grid`] accepts that has no choice of its own takes
+    /// [`crate::node::Scaling::repeater_choice`] from a stretch that resizes it ([`is_resizing_stretch`]).
     pub fn transform(&mut self, a: Affine, scaling: impl Into<crate::node::Scaling>) {
         let scaling = scaling.into();
-        let source_scaling = crate::node::Scaling { repeater_extent: crate::node::RepeaterExtent::Whole, ..scaling };
+        let source_scaling = scaling.with_repeaters_whole();
+        if let Some(choice) = scaling.repeater_choice
+            && self.is_extent_grid()
+            && is_resizing_stretch(a)
+            && let RepeatKind::Repeater(grid) = &mut self.kind
+        {
+            grid.resize_changes_count.get_or_insert(choice);
+        }
         if self.resizes_boundary_alone(a, scaling.repeater_extent) && self.resize_repeater_extent(a, source_scaling) {
             return;
         }
@@ -6962,6 +6978,37 @@ mod tests {
             expected.transform(a, crate::node::Scaling { repeater_extent: expected_extent, ..Default::default() });
             assert_eq!(resized, expected, "{extent:?} {choice:?}");
             assert_eq!(resized.resizes_by_count(extent), by_count, "{extent:?} {choice:?}");
+        }
+    }
+
+    /// A stretch leaves `repeater_choice` with a Repeater that has no choice of its own. A move, a turn, another
+    /// geometry and a Repeater in another Repeat's source leave it without one.
+    #[test]
+    fn a_stretch_leaves_its_choice_only_with_the_repeaters_it_resizes() {
+        let own = |repeat: &RepeatSpec| {
+            let RepeatKind::Repeater(grid) = &repeat.kind else { panic!("a Repeater") };
+            grid.resize_changes_count
+        };
+        let wider = Affine::scale_non_uniform(2.0, 1.0);
+        for choice in [false, true] {
+            let extent = RepeaterExtent::Own(Some(choice));
+            let scaling = crate::node::Scaling { repeater_extent: extent, repeater_choice: Some(choice), ..Default::default() };
+            let after = |mut repeat: RepeatSpec, a| {
+                repeat.transform(a, scaling);
+                repeat
+            };
+            assert_eq!(own(&after(repeater(false), Affine::translate((5.0, 7.0)) * wider)), Some(choice));
+            assert_eq!(own(&after(choosing(repeater(false), Some(!choice)), wider)), Some(!choice));
+            assert_eq!(own(&after(repeater(false), Affine::translate((5.0, 7.0)))), None);
+            assert_eq!(own(&after(repeater(false), Affine::rotate(0.5))), None);
+
+            let mut random = repeater(false);
+            let RepeatKind::Repeater(grid) = &mut random.kind else { panic!("a Repeater") };
+            grid.geometry = RepeaterGeometry::Random;
+            random.source[0] = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(repeater(false))));
+            let random = after(random, wider);
+            let NodeKind::Repeat(nested) = &random.source[0].kind else { panic!("a Repeat") };
+            assert_eq!((own(&random), own(nested)), (None, None));
         }
     }
 

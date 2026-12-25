@@ -93,9 +93,9 @@ pub(crate) fn keep_pixel_aligned_drawn(n: &mut Node, sc: Scaling, frame: Affine)
     let mut snapped = false;
     for at in found {
         // The source art of a Repeat and the art of a graph scale whole, so a snap in them does too.
-        let repeater_extent = if in_art_scaled_whole(n, &at) { RepeaterExtent::Whole } else { sc.repeater_extent };
+        let sc = if in_art_scaled_whole(n, &at) { sc.with_repeaters_whole() } else { sc };
         if let Some(a) = node_at(n, &at) {
-            snapped |= snap_object_in(a, Scaling { repeater_extent, ..sc }, frame);
+            snapped |= snap_object_in(a, sc, frame);
         }
     }
     snapped
@@ -704,7 +704,13 @@ fn snap_path_node(n: &mut Node, half: bool, sc: Scaling, frame: Affine) -> bool 
     if xf == Affine::IDENTITY {
         return false;
     }
-    let snap = Scaling { keep_corners: true, patterns: sc.patterns, repeater_extent: sc.repeater_extent, ..Scaling::default() };
+    let snap = Scaling {
+        keep_corners: true,
+        patterns: sc.patterns,
+        repeater_extent: sc.repeater_extent,
+        repeater_choice: sc.repeater_choice,
+        ..Scaling::default()
+    };
     transform_framed(n, xf, snap, frame);
     true
 }

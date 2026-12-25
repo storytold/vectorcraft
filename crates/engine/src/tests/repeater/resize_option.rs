@@ -129,6 +129,71 @@ fn an_older_repeater_follows_the_preference_until_its_first_stretch_keeps_it() {
     }
 }
 
+/// A pixel-aligned compound path 10 points wide, whose linked opacity mask is a Repeater with no option of its own.
+/// Returns the compound path and its outer path, which is selected.
+fn compound_masked_by_an_older_repeater(s: &mut Session) -> (NodeId, NodeId) {
+    let outer = rect(s, 0.0, 0.0, 10.0, 10.0);
+    let inner = rect(s, 2.0, 2.0, 3.0, 3.0);
+    s.execute("paint.setStroke", &json!({"ids": [outer.0, inner.0], "none": true})).unwrap();
+    select(s, &[outer, inner]);
+    let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    s.execute("object.setPixelAligned", &json!({"ids": [compound.0], "on": true})).unwrap();
+    let repeater = older(s);
+    select(s, &[compound, repeater]);
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    select(s, &[outer]);
+    (compound, outer)
+}
+
+/// The art of the linked opacity mask of `id`, a Repeater, with its own option and the width of its cells.
+fn mask_repeater(s: &Session, id: NodeId) -> (vectorcraft_doc::Node, Option<bool>, f64) {
+    let mask = s.doc().unwrap().doc.node(id).unwrap().extras().mask.as_deref().unwrap();
+    assert!(mask.linked);
+    let NodeKind::Repeat(spec) = &mask.art.kind else { panic!("a Repeat") };
+    let RepeatKind::Repeater(grid) = &spec.kind else { panic!("a Repeater") };
+    (vectorcraft_doc::Node::clone(&mask.art), grid.resize_changes_count, grid.extent_w)
+}
+
+/// A stretch of a path in a pixel-aligned compound path resizes the compound path's mask only when the snap to the
+/// pixel grid resizes the compound path, so only then does a Repeater in the mask keep the preference.
+#[test]
+fn an_older_repeater_in_a_compounds_mask_keeps_the_preference_only_when_the_snap_stretches_it() {
+    for (on, anchor) in [(false, false), (false, true), (true, false), (true, true)] {
+        let run = |matrix: Value| {
+            let mut s = session();
+            let (compound, outer) = compound_masked_by_an_older_repeater(&mut s);
+            if anchor {
+                // An anchor of another path is selected too, so the objects transform together with it.
+                let other = rect(&mut s, 50.0, 50.0, 10.0, 10.0);
+                select(&mut s, &[outer]);
+                s.execute("select.anchors", &json!({"id": other.0, "anchors": [[0, 0]], "mode": "add"})).unwrap();
+            }
+            prefer(&mut s, on);
+            let before = mask_repeater(&s, compound);
+            assert_eq!(before.1, None);
+            let width = |s: &Session| s.doc().unwrap().doc.node(outer).unwrap().geometric_bounds().unwrap().width();
+            let height = |s: &Session| s.doc().unwrap().doc.node(outer).unwrap().geometric_bounds().unwrap().height();
+            s.execute("object.transform", &json!({"matrix": matrix, "anchors": anchor})).unwrap();
+            let after = mask_repeater(&s, compound);
+            (before, after, (width(&s), height(&s)), format!("matrix {matrix}, anchors {anchor}, preference {on}"))
+        };
+
+        let (before, after, size, case) = run(json!([2, 0, 0, 2, 0, 0]));
+        assert!((size.0 - 20.0).abs() < 1e-9, "{case}: {size:?}");
+        assert_eq!(after, before, "{case}: the snap changes nothing");
+
+        let (before, after, size, case) = run(json!([1, 0, 0, 2, 0.3, 0]));
+        assert!((size.0 - 10.0).abs() < 1e-9 && (size.1 - 20.0).abs() < 1e-9, "{case}: {size:?}");
+        assert_ne!(after.0, before.0, "{case}: the mask moves with the snap");
+        assert_eq!(after.1, None, "{case}");
+
+        let (before, after, size, case) = run(json!([1.23, 0, 0, 1.23, 0, 0]));
+        assert!((size.0 - 12.0).abs() < 1e-9, "{case}: {size:?}");
+        assert_eq!(after.1, Some(on), "{case}");
+        assert_eq!(after.2 == before.2, on, "{case}: cells {} to {}", before.2, after.2);
+    }
+}
+
 /// `repeaterExtent` resizes every Repeater one way for one command, so it decides nothing for later ones.
 #[test]
 fn repeater_extent_leaves_an_older_repeater_undecided() {

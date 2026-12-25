@@ -178,8 +178,8 @@ pub(crate) fn repeater_extent_option(p: &Value) -> Option<bool> {
 pub(crate) struct ExtentUse {
     /// `extent`, or [`RepeaterExtent::Whole`] when no Repeater there follows its own choice to change its copy count.
     pub(crate) extent: RepeaterExtent,
-    /// What the Repeaters with no choice of their own follow, when there is one. The stretch leaves it with them as
-    /// their choice ([`keep_repeater_choices`]).
+    /// What the Repeaters with no choice of their own follow, when there is one. Those that the stretch, or a snap
+    /// to the pixel grid after it, resizes keep it as their choice ([`Scaling::repeater_choice`]).
     pub(crate) undecided: Option<bool>,
     /// Whether a Repeater with no choice of its own would change its copy count, also when there is none here.
     counts_by_default: bool,
@@ -232,49 +232,6 @@ fn masked_compounds<'a>(doc: &Document, paths: impl Iterator<Item = &'a Vec<usiz
 /// Whether `spec` is a Repeater that a stretch could resize by its copy count and that has no choice of its own.
 fn undecided_grid(spec: &vectorcraft_doc::RepeatSpec) -> bool {
     spec.is_extent_grid() && matches!(&spec.kind, vectorcraft_doc::RepeatKind::Repeater(grid) if grid.resize_changes_count.is_none())
-}
-
-/// After a stretch of the objects at `paths`, give each Repeater it resized that has no choice of its own `choice`,
-/// the one it was resized by ([`ExtentUse::undecided`]), so that it no longer follows the preference.
-pub(crate) fn keep_repeater_choices<'a>(d: &mut Document, paths: impl Iterator<Item = &'a Vec<usize>> + Clone, choice: bool) {
-    fn holds_undecided(node: &Node) -> bool {
-        extent_repeaters_in(node, RepeaterExtent::All).any(|(_, spec)| undecided_grid(spec))
-    }
-    fn keep(node: &mut Node, choice: bool) {
-        if !holds_undecided(node) {
-            return;
-        }
-        if let Some(mask) = node.extras_if_any().and_then(|extras| extras.mask.as_mut())
-            && mask.linked
-        {
-            keep(Arc::make_mut(&mut mask.art), choice);
-        }
-        if let NodeKind::Repeat(spec) = &mut node.kind {
-            if undecided_grid(spec)
-                && let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind
-            {
-                grid.resize_changes_count = Some(choice);
-            }
-            return;
-        }
-        for child in node.children_mut().into_iter().flatten() {
-            keep(Arc::make_mut(child), choice);
-        }
-    }
-    for path in masked_compounds(d, paths.clone()) {
-        if d.node_at(&path).and_then(linked_mask_art).is_some_and(holds_undecided)
-            && let Some(mask) = d.node_mut_at(&path).and_then(Node::extras_if_any).and_then(|extras| extras.mask.as_mut())
-        {
-            keep(Arc::make_mut(&mut mask.art), choice);
-        }
-    }
-    for path in paths {
-        if d.node_at(path).is_some_and(holds_undecided)
-            && let Some(node) = d.node_mut_at(path)
-        {
-            keep(node, choice);
-        }
-    }
 }
 
 /// Holds the document and targets for checking the transformed layout after refresh.
@@ -430,11 +387,11 @@ pub(super) fn trial_scaling(s: &Session, p: &Value, xf: Affine, doc: &Document, 
 }
 
 /// Can `xf` resize a Grid Repeater's boundary alone: does it do more than move, and is it a stretch
-/// ([`vectorcraft_doc::pattern::is_stretch`])? A turn, a reflection or a shear is not, so
+/// ([`vectorcraft_doc::pattern::is_resizing_stretch`])? A turn, a reflection or a shear is not, so
 /// `object.rotate`, `object.reflect` and `object.shear` never note `repeaterExtent`, and Transform
 /// Each checks the layouts of only the objects whose own matrix is one.
 pub(crate) fn can_resize_repeater_extent(xf: Affine) -> bool {
-    !is_translation(xf) && vectorcraft_doc::pattern::is_stretch(xf)
+    vectorcraft_doc::pattern::is_resizing_stretch(xf)
 }
 
 /// Transform Patterns: do the pattern fills and strokes of `ids` transform with them (`patterns`
@@ -727,13 +684,11 @@ fn apply_transform_moving_guides(
     sc.patterns = transform_patterns_at(s, p, &paths)?;
     let c = xf.as_coeffs();
     let is_translation = is_translation(xf);
-    // The choice that a stretch leaves with the Repeaters that have none of their own.
-    let mut repeater_choice = None;
     if can_resize_repeater_extent(xf) {
         let resize = ExtentUse::of(&s.doc()?.doc, &paths, repeater_extent(s, p));
         resize.note(s);
         sc.repeater_extent = resize.extent;
-        repeater_choice = resize.undecided;
+        sc.repeater_choice = resize.undecided;
     }
     // Shear operations keep the boxes' angles (a shear slants the axes instead of turning them).
     sc.keep_box_angle = keep_box_angle;
@@ -772,12 +727,7 @@ fn apply_transform_moving_guides(
         let mut ids = ids;
         edited = xf != Affine::IDENTITY;
         if edited {
-            let whole = s.doc()?.selection.whole();
             let move_guides = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| {
-                if let Some(choice) = repeater_choice {
-                    let paths = d.index_paths(whole);
-                    keep_repeater_choices(d, paths.values(), choice);
-                }
                 transform_selected_guides(d, sel, xf, angled, is_translation.then_some(delta))
             };
             let (guide_paths, aligned) = crate::cmd::path::transform_anchors(s, label, xf, sc, interpolate.unwrap_or(false), move_guides, drawn)?;
@@ -860,7 +810,7 @@ fn apply_transform_moving_guides(
                 let by = stored_transform_in(frame, xf);
                 if !(objects && areas && resize_type_area(n, by, sc.patterns.then_some(xf))) {
                     snapped |= transform_node_in_frame(n, by, xf, frame, sc, objects);
-                    if before_extent.is_some() || repeater_choice.is_some() {
+                    if before_extent.is_some() {
                         extent_targets.push(*id);
                     }
                 }
@@ -889,9 +839,6 @@ fn apply_transform_moving_guides(
                 // Moving all of the tile art moves the tile as far.
                 if let Some(before) = tile_art {
                     crate::cmd::patterncmds::move_tile_with_art(d, &targets, before);
-                }
-                if let Some(choice) = repeater_choice {
-                    keep_repeater_choices(d, extent_targets.iter().filter_map(|id| paths.get(id)), choice);
                 }
             }
             if with_guides {

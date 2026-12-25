@@ -662,6 +662,10 @@ pub struct Scaling {
     pub keep_fit_when_flat: bool,
     /// The Repeaters a stretch resizes by changing their number of copies.
     pub repeater_extent: RepeaterExtent,
+    /// What a stretch that resizes ([`crate::pattern::is_resizing_stretch`]) leaves with each Repeater it could
+    /// resize by the number of copies that has no choice of its own, as that Repeater's choice
+    /// ([`crate::repeater::RepeaterGrid::resize_changes_count`]). `None` leaves them without one.
+    pub repeater_choice: Option<bool>,
     /// With `strokes`: what strokes, dashes and effects scale by, instead of the transform's mean
     /// scale. An inline graphic's art is sized by the type alone, not by the stretch that takes the
     /// art from symbol space to its natural size ([`crate::InlinePlacement`]).
@@ -673,6 +677,11 @@ pub struct Scaling {
 }
 
 impl Scaling {
+    /// The same, with every Repeater scaled whole and none given a choice.
+    pub fn with_repeaters_whole(self) -> Self {
+        Self { repeater_extent: RepeaterExtent::Whole, repeater_choice: None, ..self }
+    }
+
     /// Map a stored geometry transform to the canvas for its pattern tiles.
     pub(crate) fn pattern_motion(&self, a: Affine) -> Affine {
         self.pattern_frame.map_or(a, |frame| frame * a * frame.inverse())
