@@ -1095,6 +1095,58 @@ fn help_bar_toggle_is_independent_and_saved_in_workspaces() {
     assert!(command_rows(&window).iter().any(|(label, id, _)| (*label, *id) == ("Help Bar", "window.helpBar")));
 }
 
+/// The Document Bar is on in Touch and off elsewhere until its command sets it, and each workspace keeps its setting.
+/// Touch layouts saved without the field show the bar.
+#[test]
+fn the_document_bar_is_on_in_touch_and_kept_with_each_workspace() {
+    use crate::workspaces::{ESSENTIALS, TOUCH, WorkspaceRecord, document_bar_on, reset, save_as, switch};
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let on = |app: &VectorcraftApp| checked(app, "window.documentBar", &Value::Null);
+    assert_eq!(on(&app), Some(false), "off in Essentials");
+    switch(&mut app, TOUCH).unwrap();
+    assert_eq!(on(&app), Some(true), "on in Touch");
+    // A workspace saved from Touch keeps the bar.
+    save_as(&mut app.ui, "Tablet").unwrap();
+    assert_eq!(on(&app), Some(true), "on in the workspace saved from Touch");
+    switch(&mut app, ESSENTIALS).unwrap();
+    assert_eq!(on(&app), Some(false), "Essentials stays without it");
+    // The command sets it for one workspace.
+    switch(&mut app, TOUCH).unwrap();
+    assert_eq!(run_ui_command(&mut app, "window.documentBar", &Value::Null).unwrap().unwrap(), json!(false));
+    switch(&mut app, "Tablet").unwrap();
+    assert_eq!(on(&app), Some(true), "Tablet keeps its own setting");
+    switch(&mut app, TOUCH).unwrap();
+    assert_eq!(on(&app), Some(false), "Touch remembers it was turned off");
+    let restored: crate::state::UiState = serde_json::from_value(serde_json::to_value(&app.ui).unwrap()).unwrap();
+    assert!(!document_bar_on(&restored), "and so do the preferences");
+    reset(&mut app);
+    assert_eq!(on(&app), Some(true), "Reset brings it back");
+    // Saving a new workspace leaves the setting with the one it was saved from.
+    assert_eq!(run_ui_command(&mut app, "window.documentBar", &Value::Null).unwrap().unwrap(), json!(false));
+    save_as(&mut app.ui, "Without").unwrap();
+    assert_eq!(on(&app), Some(false), "the workspace saved starts with the setting");
+    switch(&mut app, TOUCH).unwrap();
+    assert_eq!(on(&app), Some(false), "Touch keeps it off after a workspace was saved from it");
+    reset(&mut app);
+    // The same when Touch already holds changes from an earlier switch.
+    switch(&mut app, ESSENTIALS).unwrap();
+    switch(&mut app, TOUCH).unwrap();
+    assert_eq!(run_ui_command(&mut app, "window.documentBar", &Value::Null).unwrap().unwrap(), json!(false));
+    save_as(&mut app.ui, "Without 2").unwrap();
+    switch(&mut app, TOUCH).unwrap();
+    assert_eq!(on(&app), Some(false), "changes kept earlier take the setting too");
+    reset(&mut app);
+    // Settings from before the field: Touch as it was left, and the state the app was closed in.
+    let mut saved = serde_json::to_value(&app.ui).unwrap();
+    saved.as_object_mut().unwrap().remove("document_bar");
+    let older = serde_json::from_value::<crate::state::UiState>(saved).unwrap().sanitized();
+    assert!(document_bar_on(&older), "Touch from before the field shows it");
+    let older: WorkspaceRecord = serde_json::from_value(json!({"name": "Old workspace"})).unwrap();
+    assert_eq!(older.document_bar, None);
+    let window = menu_nodes("Window");
+    assert!(command_rows(&window).iter().any(|(label, id, _)| (*label, *id) == ("Document Bar", "window.documentBar")));
+}
+
 /// Help starts with Search Commands…, the command search's own command, showing its shortcut,
 /// then a separator; the menus list it once.
 #[test]

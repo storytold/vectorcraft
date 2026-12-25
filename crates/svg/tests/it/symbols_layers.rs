@@ -1672,7 +1672,7 @@ fn a_pattern_used_by_stretched_outlined_type_keeps_text_space_precision() {
     let mut def = PatternDef::new("Checks", vec![Arc::new(art)]);
     def.tile = tile;
     d.patterns.push(def);
-    let paint = Paint::Pattern { pattern: "Checks".into(), xf: Affine::scale_non_uniform(0.0004, 1.0) };
+    let paint = Paint::Pattern { pattern: "Checks".into(), xf: Affine::translate((0.0004, 0.0)) * Affine::scale_non_uniform(0.0004, 1.0) };
     let path = Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::basic(paint.clone(), Paint::None, 0.0));
     let style = CharStyle { size: 0.014, fill: Paint::None, stroke: paint, stroke_width: 0.001, ..Default::default() };
     let mut text = TextObject::point(craft_geom::Point::new(0.06, 0.08), "H", style);
@@ -1684,7 +1684,7 @@ fn a_pattern_used_by_stretched_outlined_type_keeps_text_space_precision() {
 
     let svg = export(&d, &ExportOptions { outline_text: true, ..Default::default() });
     assert_eq!(svg.matches("<pattern ").count(), 2, "{svg}");
-    assert!(svg.contains("patternTransform=\"matrix(0.0004 0 0 1 0 0)\""), "{svg}");
+    assert!(svg.contains("patternTransform=\"matrix(0.0004 0 0 1 0.0004 0)\""), "{svg}");
 }
 
 /// `d` with every top-level instance replaced by its art moved as the instance moves it.

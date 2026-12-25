@@ -3286,8 +3286,8 @@ theme	Appearance	Εμφάνιση
 	Click to edit the mask; Alt-click to view only the mask; Shift-click to disable or enable it	Κλικ για επεξεργασία μάσκας, Alt-κλικ για προβολή μόνο της μάσκας, Shift-κλικ για απενεργοποίηση ή ενεργοποίηση
 	Click to place each file at 100%, or drag to size it; arrow keys switch files, Esc skips one.	Κάντε κλικ για τοποθέτηση κάθε αρχείου στο 100% ή σύρετε για αλλαγή μεγέθους· τα βέλη αλλάζουν αρχείο, το Esc παραλείπει ένα.
 	Click to zoom in, Alt-click to zoom out, drag to pan, double-click to fit	Κλικ για μεγέθυνση, Alt-κλικ για σμίκρυνση, σύρσιμο για μετατόπιση και διπλό κλικ για προσαρμογή
-	CMYK colours print with their own values; off, they go through the colour settings too.	Τα χρώματα CMYK εκτυπώνονται με τις τιμές τους· όταν απενεργοποιηθεί, περνούν και αυτά από τις ρυθμίσεις χρώματος.
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Τα σύνθετα χρώματα μετατρέπονται σε αυτό· οι διαχωρισμοί χρωμάτων το χρησιμοποιούν όταν πρόκειται για προφίλ CMYK.
+	CMYK colors print with their own values; off, they go through the color settings too.	Τα χρώματα CMYK εκτυπώνονται με τις τιμές τους· όταν απενεργοποιηθεί, περνούν και αυτά από τις ρυθμίσεις χρώματος.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Τα σύνθετα χρώματα μετατρέπονται σε αυτό· οι διαχωρισμοί χρωμάτων το χρησιμοποιούν όταν πρόκειται για προφίλ CMYK.
 	Display Bitmaps as Anti-aliased Images in Pixel Preview	Εμφάνιση bitmap με εξομαλυμένες ακμές στην προεπισκόπηση εικονοστοιχείων
 	Drag art here, or select it and click +. Hold Alt for one asset of several objects.	Σύρετε ένα σχέδιο εδώ ή επιλέξτε το και πατήστε +. Κρατήστε το Alt για ένα στοιχείο από πολλά αντικείμενα.
 	Dutch	Ολλανδικά
@@ -3297,7 +3297,7 @@ theme	Appearance	Εμφάνιση
 	French	Γαλλικά
 	Generate CSS: the whole document's CSS while nothing is selected	Δημιουργία CSS: το CSS ολόκληρου του εγγράφου όταν δεν υπάρχει επιλογή
 	German	Γερμανικά
-	How colours outside the press's gamut are separated.	Πώς διαχωρίζονται τα χρώματα εκτός της χρωματικής γκάμας του τυπογραφικού πιεστηρίου.
+	How colors outside the press's gamut are separated.	Πώς διαχωρίζονται τα χρώματα εκτός της χρωματικής γκάμας του τυπογραφικού πιεστηρίου.
 	Italian	Ιταλικά
 	Japanese	Ιαπωνικά
 	Join the ArtCraft community on Discord (discord.gg/artcraft)	Γίνετε μέλος της κοινότητας ArtCraft στο Discord (discord.gg/artcraft)
