@@ -15786,7 +15786,14 @@ fn a_warped_path_in_a_copied_mask_gives_the_warning() {
         let n = instance(doc, "Tiled", Affine::IDENTITY);
         enveloped(doc, n, 50.5);
     };
-    let copied: [Copied; 14] = [
+    let bent_disabled = |doc: &mut Document, art: Node| {
+        masked(doc, art);
+        let inner = instance(doc, "Masked", Affine::IDENTITY);
+        let mut n = square(doc, Rect::new(20.0, 20.0, 60.0, 60.0), LEAF);
+        n.extras_mut().mask = Some(Box::new(OpacityMask { disabled: true, ..OpacityMask::new(inner, true) }));
+        enveloped(doc, n, 50.5);
+    };
+    let copied: [Copied; 15] = [
         ("one repeat", bricks, false, Some(writer::PATTERN_FOLDED)),
         ("tiles", bricks, true, Some(writer::PATTERNS)),
         ("a symbol's art", isolated, false, Some(writer::SYMBOL_ART)),
@@ -15801,6 +15808,7 @@ fn a_warped_path_in_a_copied_mask_gives_the_warning() {
         ("a pattern bent in an envelope written as its art", bent_tiles, false, Some(writer::ENVELOPES)),
         ("a bent instance beside one in a mask that isn't linked", bent_and_kept, false, Some(writer::ENVELOPES)),
         ("a bent instance of a symbol with the pattern", bent_tiled_symbol, false, Some(writer::ENVELOPES)),
+        ("a bent instance in a disabled mask", bent_disabled, false, Some(writer::ENVELOPES)),
     ];
     for (what, make, tiles, other) in copied {
         for (effects, warned) in [(vec![arc()], true), (vec![], false)] {

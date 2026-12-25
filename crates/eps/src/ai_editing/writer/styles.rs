@@ -18,6 +18,8 @@ use serde_json::Value;
 use vectorcraft_brush::{BrushKind, Variation};
 use vectorcraft_color::gradient::GradientGeom;
 use vectorcraft_color::{BlendMode, GradientPaint, Paint};
+use vectorcraft_doc::live::MAX_HOOK_DEPTH;
+use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, Knockout, Node, NodeId, NodeKind, PatternDef, StrokeLayer, TextObject,
 };
@@ -172,9 +174,22 @@ pub(in crate::ai_editing) struct WarpedArt<'a> {
     patterns: HashSet<&'a str>,
 }
 
-/// What [`WarpedArt::bent_in`] has looked in: symbols, each with whether the envelope around it
-/// distorts pattern fills, and patterns.
-type LookedIn<'n> = (HashSet<(&'n str, bool)>, HashSet<&'n str>);
+/// How the envelopes around art bend it.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+struct Bend {
+    /// How many of them distort pattern fills: each bends the tiles that the one inside it leaves.
+    tiles: u32,
+    /// Which opacity masks bend with the art they mask.
+    masks: MaskScope,
+}
+
+/// What [`WarpedArt::bent_in`] has looked in, with how it is bent: symbols, each with the instance's
+/// changes to its paints, and patterns.
+#[derive(Default)]
+struct LookedIn {
+    symbols: HashSet<(String, String, Bend)>,
+    patterns: HashSet<(String, Bend)>,
+}
 
 impl<'a> WarpedArt<'a> {
     /// Those of `doc`: `symbols` and `patterns` are what [`styled_definitions`] finds in them, and
@@ -198,40 +213,55 @@ impl<'a> WarpedArt<'a> {
         !(self.symbols.is_empty() && self.patterns.is_empty()) && self.bent(doc, n, None, &mut LookedIn::default())
     }
 
-    /// [`Self::bent_in`] of `n`, which is in the contents of an envelope when `within` is given: does
-    /// that envelope distort pattern fills?
-    fn bent<'n>(&self, doc: &'n Document, n: &'n Node, within: Option<bool>, looked: &mut LookedIn<'n>) -> bool {
-        if let Some(patterns) = within {
+    /// [`Self::bent_in`] of `n`, bent by the envelopes around it as `within` says when there are any.
+    fn bent(&self, doc: &Document, n: &Node, within: Option<Bend>, looked: &mut LookedIn) -> bool {
+        let within = within.map(|b| Bend { masks: b.masks.at(n), ..b });
+        if let Some(bend) = within {
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-                && (self.symbols.contains(symbol.as_str())
-                    || (looked.0.insert((symbol.as_str(), patterns))
-                        && doc.symbols.iter().find(|s| &s.name == symbol).is_some_and(|s| self.bent(doc, &s.art, within, looked))))
+                && self.symbol_bent(doc, symbol, n, bend, looked)
             {
                 return true;
             }
-            if patterns && shown_patterns(n).into_iter().any(|name| self.tiles_bent(doc, name, looked)) {
+            if bend.tiles > 0 && shown_patterns(n).into_iter().any(|name| self.tiles_bent(doc, name, bend, looked)) {
                 return true;
             }
         }
         // A mask that doesn't move with its object isn't bent with it.
         if let Some(m) = n.extras().mask.as_ref()
-            && self.bent(doc, &m.art, within.filter(|_| m.linked && !m.disabled), looked)
+            && self.bent(doc, &m.art, within.filter(|b| b.masks.moves(m)).map(|b| Bend { masks: b.masks.mask_art(), ..b }), looked)
         {
             return true;
         }
         let inside = match &n.kind {
-            NodeKind::Envelope { options, .. } => Some(within == Some(true) || options.patterns()),
+            // Symbols that place each other in envelopes would count without end.
+            NodeKind::Envelope { options, .. } => {
+                let around = within.unwrap_or_default();
+                Some(Bend { tiles: (around.tiles + u32::from(options.patterns())).min(MAX_HOOK_DEPTH), ..around })
+            }
             _ => within,
         };
         n.children().into_iter().flatten().any(|c| self.bent(doc, c, inside, looked))
     }
 
-    /// Do the tiles of pattern `name`, bent in an envelope, lose a Warp? The patterns in them aren't
-    /// bent.
-    fn tiles_bent<'n>(&self, doc: &'n Document, name: &'n str, looked: &mut LookedIn<'n>) -> bool {
+    /// Does the art of symbol `name`, as instance `n` of it paints it and bent as `bend` says, lose a
+    /// Warp?
+    fn symbol_bent(&self, doc: &Document, name: &str, n: &Node, bend: Bend, looked: &mut LookedIn) -> bool {
+        self.symbols.contains(name)
+            || (looked.symbols.insert((name.to_owned(), format!("{:?}", n.extras().symbol_overrides), bend))
+                && doc
+                    .symbols
+                    .iter()
+                    .find(|s| s.name == name)
+                    .is_some_and(|s| self.bent(doc, &vectorcraft_doc::symbol_overrides::instance_art(&s.art, n), Some(bend), looked)))
+    }
+
+    /// Do the tiles of pattern `name`, bent by one of the envelopes of `bend`, lose a Warp? The
+    /// patterns in them are left to the others.
+    fn tiles_bent(&self, doc: &Document, name: &str, bend: Bend, looked: &mut LookedIn) -> bool {
+        let inner = Bend { tiles: bend.tiles.saturating_sub(1), ..bend };
         self.patterns.contains(name)
-            || (looked.1.insert(name)
-                && doc.patterns.iter().find(|p| p.name == name).is_some_and(|p| p.art.iter().any(|a| self.bent(doc, a, Some(false), looked))))
+            || (looked.patterns.insert((name.to_owned(), bend))
+                && doc.patterns.iter().find(|p| p.name == name).is_some_and(|p| p.art.iter().any(|a| self.bent(doc, a, Some(inner), looked))))
     }
 }
 
