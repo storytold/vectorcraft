@@ -25,8 +25,6 @@ pub fn menu_tree() -> Vec<(&'static str, Vec<Node>)> {
 /// The names the menus list as rows of their own after their fixed rows.
 #[derive(Default, Hash, PartialEq)]
 pub struct Listed {
-    /// Whether Path Precision Tools lists its Centerline command.
-    pub show_centerline_command: bool,
     /// Whether Object › Repeat › Radial, Grid and Mirror open Repeat Options after making the repeat
     /// (Preferences › General › Repeat), so their labels end in "…".
     pub repeat_options_on_make: bool,
@@ -44,7 +42,6 @@ impl Listed {
     /// The names `app` holds now.
     pub fn of(app: &crate::VectorcraftApp) -> Listed {
         Listed {
-            show_centerline_command: app.session.prefs.show_centerline_command,
             repeat_options_on_make: app.session.prefs.repeat_options_on_make,
             workspaces: app.ui.workspaces.set.saved.iter().map(|w| w.name.clone()).collect(),
             toolbars: app.ui.custom_toolbars.iter().map(|b| b.name.clone()).collect(),
@@ -483,12 +480,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 Sep,
                 sub(
                     "Plug-ins",
-                    [
-                        crate::dialogs::plugin::last_filter_menu(),
-                        crate::addons::plugin_menu(listed.show_centerline_command),
-                        crate::dialogs::plugin::object_menu(),
-                    ]
-                    .concat(),
+                    [crate::dialogs::plugin::last_filter_menu(), crate::addons::plugin_menu(), crate::dialogs::plugin::object_menu()].concat(),
                 ),
             ],
         ),

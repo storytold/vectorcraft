@@ -97,9 +97,6 @@ pub struct Prefs {
     /// steps and calls from a running filter plug-in use defaults. Other calls use defaults
     /// with this off. Call options apply over any starting settings.
     pub repeater_last_settings: bool,
-    /// General › Repeat › Preview in Radial and Mirror Repeat Options (off by default).
-    /// Adds the Preview checkbox to Radial and Mirror Repeat Options.
-    pub repeat_preview_radial_mirror: bool,
     /// General › Repeat › Resize Repeater Grids by Changing the Copy Count (off by default). On,
     /// stretching a Repeater with Grid geometry and no template (with its bounding box, turned or
     /// not, the Scale tool or the Transform panel's W and H) resizes only its boundary: the cells
@@ -455,7 +452,6 @@ pub struct Prefs {
     /// Look Inside ZIP Archives: Install Plug-in… also offers `.zip` files, and `plugin.install`
     /// and `plugin.inspect` read the `.wasm` or `.vcplugin` plug-in an archive holds. Off by default.
     pub plugin_zip_archives: bool,
-    pub show_centerline_command: bool,
     /// Plug-in Instruction Budget: the instructions each object filter run gets, from
     /// `plugin.run`, a plug-in command and the app alike. Live effects, exporters and importers
     /// keep their own budgets.
@@ -1019,7 +1015,6 @@ impl Default for Prefs {
             paintbrush_click_draws_dot: false,
             repeat_options_on_make: false,
             repeater_last_settings: false,
-            repeat_preview_radial_mirror: false,
             repeater_resize_changes_count: false,
             use_precise_cursors: false,
             show_tool_tips: true,
@@ -1177,7 +1172,6 @@ impl Default for Prefs {
             plugins_folder: String::new(),
             plugins_folder_confined: None,
             plugin_zip_archives: false,
-            show_centerline_command: false,
             plugin_instruction_budget: PluginBudget::Normal,
             scratch_primary: s("Startup"),
             scratch_secondary: s("None"),

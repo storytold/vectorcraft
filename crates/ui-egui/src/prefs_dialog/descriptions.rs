@@ -122,7 +122,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "repeaterLastSettings",
         "A new Repeater starts with the settings of the Repeater you made, changed or released last. When off, it starts with the default settings.",
     ),
-    ("repeatPreviewRadialMirror", "Repeat Options for a radial or mirror repeat shows a Preview checkbox. When off, their options apply on OK only."),
     (
         "repeaterResizeChangesCount",
         "Resizing a Grid Repeater with its bounding box, the Scale tool or the Transform panel resizes only its boundary, so its copies keep their size and more or fewer of them fit. Fixed Tile Count fits the spacing to the new boundary. Rotating, shearing or reflecting a Repeater, and resizing one with a template, still transform its copies. When off, resizing a Repeater stretches its copies.",
@@ -461,7 +460,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "pluginZipArchives",
         "On the desktop, Install Plug-in… also offers .zip files and installs a .wasm or .vcplugin plug-in from inside one, asking which when it holds several. The plug-in still asks for approval like a plug-in file.",
     ),
-    ("showCenterlineCommand", "Shows Centerline in the Path Precision Tools menu; automation can still use the command while it is hidden."),
     ("scratchPrimary", "The first scratch disk choice: Startup, None or a folder path; VectorCraft stores it but does not use scratch disks yet."),
     ("scratchSecondary", "The second scratch disk choice: Startup, None or a folder path; VectorCraft stores it but does not use scratch disks yet."),
     // User Interface

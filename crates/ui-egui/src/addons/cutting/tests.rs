@@ -93,20 +93,18 @@ fn closed(app: &VectorcraftApp) -> bool {
     app.dialogs().is_some_and(|dialogs| dialogs.with(|host| host.open_dialogs().is_empty()))
 }
 
+/// Path Precision Tools lists Centerline… with the preferences as they start. Its dialog previews, Cancel restores the
+/// artwork and OK is one undo step.
 #[test]
-fn centerline_preference_gates_menu_and_dialog_cancel_restores_artwork() {
+fn centerline_is_in_the_menu_and_its_dialog_cancel_restores_artwork() {
     let mut app = new_app(400, 300);
     let source = rect(&mut app, 40.0, 40.0, 100.0, 30.0);
     app.run("paint.setFill", json!({"color": "#204080"})).unwrap();
     app.run("object.expandShape", json!({})).unwrap();
-    let listed = |app: &VectorcraftApp| menus::menu_entries(app).iter().any(|e| e.command.as_deref() == Some(crate::addons::pathtools::CENTERLINE));
-    assert!(!listed(&app), "Centerline is hidden until enabled in preferences");
     let result = app.run(crate::addons::pathtools::CENTERLINE, json!({})).unwrap();
-    assert!(result["count"].as_u64().is_some_and(|n| n > 0), "automation works while its menu entry is hidden");
+    assert!(result["count"].as_u64().is_some_and(|n| n > 0), "the command works on its own");
     app.run("edit.undo", json!({})).unwrap();
     select(&mut app, &[source]);
-    app.run("prefs.set", json!({"key": "showCenterlineCommand", "value": true})).unwrap();
-    assert!(listed(&app), "changing the preference updates the actual menu entries");
     let before = serde_json::to_value(&app.session.doc().unwrap().doc.layers).unwrap();
     let history = steps(&app);
     open_item(&mut app, "Path Precision Tools", "Centerline…");
@@ -126,8 +124,6 @@ fn centerline_preference_gates_menu_and_dialog_cancel_restores_artwork() {
     assert!(app.session.doc().unwrap().doc.node(NodeId(source)).is_some(), "Keep Original retains the filled source");
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(serde_json::to_value(&app.session.doc().unwrap().doc.layers).unwrap(), before, "Undo restores the source artwork");
-    app.run("prefs.set", json!({"key": "showCenterlineCommand", "value": false})).unwrap();
-    assert!(!listed(&app), "turning the preference off hides the command again");
 }
 
 /// Whether every value `want` names is held by `fields` (numbers compare as numbers).

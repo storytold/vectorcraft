@@ -1491,7 +1491,6 @@ mod tests {
             }),
             ("a recent font", |app| app.ui.recent_fonts.insert(0, "Menutree Sans".into())),
             ("a shortcut", |app| drop(app.run("shortcuts.set", json!({"id": "panel:layers", "shortcut": "Cmd+Alt+Shift+F9"})).unwrap())),
-            ("Show Centerline Command", |app| pref(app, "showCenterlineCommand")),
             ("font previews", |app| pref(app, "fontPreview")),
             ("samples on white", |app| pref(app, "fontSamplesOnWhite")),
             ("English font names", |app| pref(app, "fontNamesInEnglish")),

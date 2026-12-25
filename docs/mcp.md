@@ -16926,6 +16926,22 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   limit's error. The make clears the steps to redo as any edit does, and Cancel does not bring them back. A recording
   started after the make records Cancel's Undo as it records Edit › Undo, and the make
   stays available to redo.
+
+  Repeat Options for a radial, grid or mirror repeat has a Preview checkbox, off when the dialog opens: while it is on
+  the repeat follows the fields, Cancel puts it back without a history step and OK keeps the previewed values as one
+  undo step. A selection change or repeat conversion made outside the dialog takes effect independently of the preview.
+  While it is off, the fields apply on OK only.
+
+  Object › Repeat › Options… for radial, grid and mirror repeats shows the first target's values. Chosen
+  again while its dialog previews, it takes that preview off first and shows the values the repeat had before it, as
+  Type on a Path Options does. Preview and OK use
+  the current selection after checking that the target IDs and kinds still match those at opening. Each selected
+  object contributes its nearest repeat, including itself if it is a repeat. Shared targets are included once.
+
+  Repeat Options opens on the active document, refuses a `__doc` that names another one, and takes no `__params`. With another document active, OK
+  closes the dialog without a change and Cancel keeps a standalone make in the opening document and explains why in
+  the status bar. After Undo or Redo, Preview stops and OK keeps the dialog open and asks to reopen it. Document edits
+  made outside the dialog while Preview is on have their own undo steps and survive Cancel.
 - `repeaterLastSettings` (General › Repeat › Start New Repeaters From the Last Settings, off by default): on,
   `object.repeater.make` without `data` starts from the settings of the Repeater made, changed or released last in the
   session, in any open document. When those settings have the Template geometry and the call gives no `geometry` or
@@ -16948,22 +16964,6 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   from a running filter plug-in use defaults. Other calls use defaults with the preference off. Call options
   apply over any starting settings. A failed `command.batch`, script or plug-in run puts back the Repeater the
   settings come from. The settings are not saved.
-- `repeatPreviewRadialMirror` (General › Repeat › Preview in Radial and Mirror Repeat Options, off by default): on,
-  Repeat Options for a radial or mirror repeat has a Preview checkbox, as Grid Repeat Options does: while it is on the
-  repeat follows the fields, Cancel puts it back without a history step and OK keeps the previewed values as one undo
-  step. A selection change or repeat conversion made outside the dialog takes effect independently of the preview.
-  Off, their fields apply on OK only.
-
-  Object › Repeat › Options… for radial, grid and mirror repeats shows the first target's values. Chosen
-  again while its dialog previews, it takes that preview off first and shows the values the repeat had before it, as
-  Type on a Path Options does. Preview and OK use
-  the current selection after checking that the target IDs and kinds still match those at opening. Each selected
-  object contributes its nearest repeat, including itself if it is a repeat. Shared targets are included once.
-
-  Repeat Options opens on the active document, refuses a `__doc` that names another one, and takes no `__params`. With another document active, OK
-  closes the dialog without a change and Cancel keeps a standalone make in the opening document and explains why in
-  the status bar. After Undo or Redo, Preview stops and OK keeps the dialog open and asks to reopen it. Document edits
-  made outside the dialog while Preview is on have their own undo steps and survive Cancel.
 - `repeaterResizeChangesCount` (General › Repeat › Resize Repeater Grids by Changing the Copy Count, off by default):
   the default of the `repeaterExtent` param of new transforms. On, a stretch of a Repeater with Grid geometry and no
   template, along the page's axes or a turned bounding box's, resizes only its boundary, so its copies and its own
@@ -17983,7 +17983,7 @@ selected text. It checks every value first, as `prefs.set` does: a file over 1 M
 another `format`, a newer `version`, an empty `prefs`, an unknown preference, a value of the wrong type or out of range, or a folder preference
 is an error, and nothing changes. For `scratchPrimary` and `scratchSecondary` only a folder is an error: an empty
 value and the choices `Startup` and `None` are read. A preference an earlier version had
-(`addToolMenuBeside`, `cornerToolUsesLastRadius`) is skipped and not counted; a file that holds nothing else is an error, as an empty one is. Preferences the file leaves out keep their values. An import leaves the open
+(`addToolMenuBeside`, `cornerToolUsesLastRadius`, `repeatPreviewRadialMirror`, `showCenterlineCommand`) is skipped and not counted; a file that holds nothing else is an error, as an empty one is. Preferences the file leaves out keep their values. An import leaves the open
 document's units as they are, records no undo step, and is saved with the other preferences. An open Preferences
 dialog shows the imported values. `prefs.import` is refused as a `command.batch` step and as a dialog's preview. The dialog's Export Preferences… and Import Preferences… buttons run the two
 commands with a save or open dialog; the web build downloads the exported file and has no Import Preferences… button.
@@ -27365,11 +27365,9 @@ narrower than one mask cell (half the tolerance) can pass between the sample poi
 cancellation and budget failures leave the artwork unchanged. Raise tolerance for a coarser approximation when a work
 limit is exceeded. This is an approximation; the stroked paths do not exactly reconstruct arbitrary filled outlines.
 
-The command is always available through automation. Its desktop menu entry, Object › Plug-ins › Path Precision Tools ›
-Centerline…, is hidden by default. Preferences › Plug-ins & Scratch Disks › Plug-ins › Show Centerline Command
-(`prefs.set {key: "showCenterlineCommand", value: true}`) shows it. The dialog offers Preview; Cancel restores the
-opening artwork, and OK commits one undo step. The desktop app traces the preview in the background: the artwork or the
-last preview stays on show until the new one is ready, changing `tolerance`, `minimumBranchLength` or `variableWidth`
+In the desktop app, Object › Plug-ins › Path Precision Tools › Centerline… opens the command's dialog. The dialog
+offers Preview; Cancel restores the opening artwork, and OK commits one undo step. The desktop app traces the preview
+in the background: the artwork or the last preview stays on show until the new one is ready, changing `tolerance`, `minimumBranchLength` or `variableWidth`
 cancels the trace of the old values, and the status bar shows why a preview was refused, again when the refused
 values return while other values are traced. OK waits for the trace of the dialog's values.
 

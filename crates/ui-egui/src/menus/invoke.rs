@@ -746,14 +746,12 @@ mod tests {
         assert_eq!(app.session.active().unwrap().history.undo.len(), steps);
     }
 
-    /// The two Repeat Options preferences leave Options… on a Repeater as it is: Repeater Style opens.
+    /// Open Repeat Options After Making a Repeat leaves Options… on a Repeater as it is: Repeater Style opens.
     #[test]
-    fn repeat_preferences_keep_repeater_style_for_a_repeater() {
+    fn repeat_options_on_make_keeps_repeater_style_for_a_repeater() {
         let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
         app.run("file.new", json!({})).unwrap();
-        for key in ["repeatOptionsOnMake", "repeatPreviewRadialMirror"] {
-            app.run("prefs.set", json!({"key": key, "value": true})).unwrap();
-        }
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
         app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
         app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
         app.run("select.all", json!({})).unwrap();

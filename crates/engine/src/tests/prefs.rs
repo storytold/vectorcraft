@@ -4130,6 +4130,20 @@ fn saved_preferences_with_the_removed_add_tool_menu_setting_load() {
     assert!(s.execute("prefs.set", &json!({"key": "addToolMenuBeside", "value": true})).is_err(), "there is no such setting");
 }
 
+/// Preferences saved with `showCenterlineCommand` and `repeatPreviewRadialMirror`, settings there no longer are, load
+/// with their other settings, and neither key is saved again.
+#[test]
+fn saved_preferences_with_the_removed_centerline_and_repeat_preview_settings_load() {
+    let saved = json!({"showCenterlineCommand": false, "repeatPreviewRadialMirror": true, "repeatOptionsOnMake": true});
+    let read: Prefs = serde_json::from_value(saved).unwrap();
+    assert!(read.repeat_options_on_make, "the other settings are read");
+    let mut s = Session::new();
+    for key in ["showCenterlineCommand", "repeatPreviewRadialMirror"] {
+        assert!(read.to_json().get(key).is_none(), "{key} is not saved again");
+        assert!(s.execute("prefs.set", &json!({"key": key, "value": true})).is_err(), "there is no setting {key}");
+    }
+}
+
 /// User Interface › Direction is Language by default and in preferences saved before it existed. Right to Left, once
 /// set, is saved and read back by a new session; a value that is not one of the three is refused and changes nothing.
 #[test]

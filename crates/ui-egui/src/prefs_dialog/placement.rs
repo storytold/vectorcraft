@@ -82,7 +82,6 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "radialRepeatCenterHandle",
                     "repeatOptionsOnMake",
                     "repeaterLastSettings",
-                    "repeatPreviewRadialMirror",
                     "repeaterReleaseSelectsShapes",
                     "repeaterResizeChangesCount",
                 ],
@@ -279,7 +278,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
     Page {
         id: "Plug-ins & Scratch Disks",
         sections: &[
-            section("Plug-ins", &["pluginsFolder", "pluginInstructionBudget", "pluginZipArchives", "showCenterlineCommand"]),
+            section("Plug-ins", &["pluginsFolder", "pluginInstructionBudget", "pluginZipArchives"]),
             section("Scratch Disks", &["scratchPrimary", "scratchSecondary"]),
         ],
     },
