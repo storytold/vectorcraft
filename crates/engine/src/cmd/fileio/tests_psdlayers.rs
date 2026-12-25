@@ -2123,6 +2123,34 @@ fn a_canceled_layer_import_decodes_nothing() {
     let imported = scope(&token, None, || psdlayers::import(&f, false, 1 << 20, |c| [c[0], c[1], c[2]]));
     assert_eq!(imported.err().as_deref(), Some("cancelled"));
     assert_eq!(psdlayers::LOOK_DECODES.get(), 0);
+
+    // An opaque CMYK layer, which nothing asks about before it is drawn.
+    let opaque = L { inks: Some([191, 127, 63, 223]), ..layer("Opaque", [0, 0, 1, 1], [0, 0, 0, 255]) };
+    let f = cmyk_file(1, 1, &[opaque], 8, &[]);
+    psdlayers::ALPHA_DECODES.set(0);
+    let imported = scope(&token, None, || psdlayers::import(&f, false, 1 << 20, |c| [c[0], c[1], c[2]]));
+    assert_eq!(imported.err().as_deref(), Some("cancelled"));
+    assert_eq!(psdlayers::ALPHA_DECODES.get(), 0);
+}
+
+/// A transparency is read to find what a group mask hides only when it fits the memory allowed
+/// together with the bits made from it.
+#[test]
+fn the_bits_of_the_shown_pixels_count_against_the_memory_allowed() {
+    let mut layers = in_masked_groups(1, [layer("Photo", [0, 0, 1, 100], [100, 100, 100, 255])]);
+    // One pixel each, so that both fit where the wide layer doesn't.
+    for l in layers.iter_mut().filter(|l| ["Under", "Dodge"].contains(&l.name)) {
+        *l = L { blend: l.blend, ..layer(l.name, [0, 0, 1, 1], [10, 20, 30, 255]) };
+    }
+    let f = file(100, 1, &layers, 8, false, false);
+    let reads = |allowed: u64| {
+        psdlayers::LOOK_DECODES.set(0);
+        // The wide layer is too large to draw either way: only the reads matter here.
+        let _ = psdlayers::import(&f, false, allowed, |c| [c[0], c[1], c[2]]);
+        psdlayers::LOOK_DECODES.get()
+    };
+    // The wide layer has 100 bytes of transparency and up to 14 of bits.
+    assert_eq!(reads(114), reads(113) + 1);
 }
 
 /// Two sets of pixels meet where both have one, whichever columns of the canvas they start at and

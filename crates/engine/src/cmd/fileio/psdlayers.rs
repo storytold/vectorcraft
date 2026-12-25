@@ -1754,7 +1754,8 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
     /// is opaque everywhere, at the file's depth, or a solid color fill drawn over the canvas in a
     /// CMYK color, at 8 bits. [`Inks::Rgb`] for any other layer, and for one of more than
     /// [`vectorcraft_doc::cmyk::MAX_CMYK_PIXELS`] pixels or that needs more than the memory allowed:
-    /// [`Self::image_with`] reads those as RGBA.
+    /// [`Self::image_with`] reads those as RGBA. An error once the import is canceled, before
+    /// anything is decoded.
     fn inks(&self, i: usize) -> Result<Inks, String> {
         use craft_image_codecs::{ChannelLayout, Image, SampleType};
         let rec = self.record(i)?;
@@ -1762,6 +1763,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         if h.mode != Mode::Cmyk || !matches!(h.depth, 8 | 16) {
             return Ok(Inks::Rgb(None, false));
         }
+        cancel::check().map_err(|e| e.to_string())?;
         let too_many = |w: usize, rows: usize| w as u64 * rows as u64 > vectorcraft_doc::cmyk::MAX_CMYK_PIXELS;
         // The inks with their copy of the profile, the TIFF made from them with another, and the
         // tag writer's temporary copy, held together.
@@ -2124,7 +2126,9 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                 let bytes = (row as u64).saturating_mul(rows as u64);
                 // Counted by `look` alone: the transparency is read again, and counted against the
                 // import's allowance, where the layer is drawn.
-                if bytes.saturating_add(beside) > self.room() || !self.look(bytes)? {
+                // The bits made from it ([`Shown::columns`]) are held beside it.
+                let bits = (w as u64 / 8 + 2).saturating_mul(rows as u64);
+                if bytes.saturating_add(bits).saturating_add(beside) > self.room() || !self.look(bytes)? {
                     return Ok(None);
                 }
                 #[cfg(test)]
