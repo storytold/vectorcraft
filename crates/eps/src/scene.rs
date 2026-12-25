@@ -56,6 +56,8 @@ const SPREAD_CAPPED: &str =
 const CONIC_WEDGE_COUNT: usize = 360;
 /// The most colorants a DeviceN color space may have (PostScript's limit).
 const MAX_DEVICE_N: usize = 32;
+/// The warning for a missing pattern on a separation's plate, where gray is the plate's own ink.
+pub(crate) const MISSING_PATTERN_OFF_PLATE: &str = "fills and strokes with a missing pattern are left out of plates";
 const MISSING_PATTERN: &str = "missing patterns are written as mid-grey";
 const BRUSH_ART_LEFT_OUT: &str = "some brush stamp artwork was left out because it exceeded the symbol expansion limit";
 const TOO_LARGE: &str = "the artwork is too large for EPS: what follows 256 MB of PostScript was left out";
@@ -1042,6 +1044,7 @@ impl<'a> Scene<'a> {
                         self.node(&inst, true);
                     }
                 }
+                None if self.plate => self.warn(MISSING_PATTERN_OFF_PLATE),
                 None => {
                     self.warn(MISSING_PATTERN);
                     self.set_ink(Ink::Process(Space::Gray, [0.5, 0.0, 0.0, 0.0]));

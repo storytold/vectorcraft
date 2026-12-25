@@ -1463,6 +1463,26 @@ fn a_repeated_least_width_on_the_pixel_grid_changes_nothing() {
     }
 }
 
+/// A page width inside the margins of a stroke that keeps its weight leaves a path 0.001 pt wide, as a width of 0
+/// does, and keeps its height. Repeating the width changes nothing.
+#[test]
+fn a_page_width_inside_a_fixed_stroke_leaves_the_least_width() {
+    for width in [0, 5] {
+        let mut s = session();
+        let id = id_of(&s.execute("path.create", &json!({"d": "M100 100 L120 100 L120 120 L100 120 Z"})).unwrap());
+        sel(&mut s, &[id]);
+        s.execute("stroke.set", &json!({"weight": 10})).unwrap();
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+        let params = json!({"width": width, "strokes": false, "reference": 0, "basis": "page"});
+        s.execute("object.setBounds", &params).unwrap();
+        let (small, depth) = (page_bounds(&s), undo_len(&s));
+        assert!((path_width(&s, id) - 0.001).abs() < 1e-9, "width {width}: {:?}", anchors(&s, id));
+        assert!(near(small.width(), 10.001) && near(small.height(), 30.0), "width {width}: {small:?}");
+        s.execute("object.setBounds", &params).unwrap();
+        assert_eq!((page_bounds(&s), undo_len(&s)), (small, depth), "width {width}");
+    }
+}
+
 /// A width of 0 still sizes pixel-aligned art when a wide fixed stroke next to it keeps the selection as wide as it was.
 #[test]
 fn a_width_of_zero_sizes_pixel_aligned_art_inside_a_wide_stroke() {
@@ -1547,6 +1567,9 @@ fn a_tiny_width_with_a_huge_height_can_be_sized_back_on_turned_art() {
         s.execute("object.rotate", &json!({"angle": turn, "absolute": true})).unwrap();
         s.execute("stroke.set", &json!({"weight": 10})).unwrap();
         s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+        // The turn is stored with the rounding of its sine and cosine.
+        let turned = angle(&s, id);
+        assert!(near(turned, turn), "{turned}");
         let width = |s: &Session| {
             let a = anchors(s, id);
             a[0].distance(a[1]).min(a[1].distance(a[2]))
@@ -1554,7 +1577,7 @@ fn a_tiny_width_with_a_huge_height_can_be_sized_back_on_turned_art() {
         s.execute("object.setBounds", &json!({"width": 0.0001, "height": 1e8, "strokes": true, "basis": "box"})).unwrap();
         // Neighboring coordinates are up to 7.5e-9 pt apart at the ends of the art.
         assert!(width(&s) > 1e-7, "turned {turn}: {:?}", anchors(&s, id));
-        assert_eq!(angle(&s, id), turn);
+        assert_eq!(angle(&s, id), turned);
         s.execute("object.setBounds", &json!({"width": 20, "height": 60, "strokes": true, "basis": "box"})).unwrap();
         // The rounding of the narrow path is scaled up with it.
         assert!((width(&s) - 10.0).abs() < 2.5, "turned {turn}: {:?}", anchors(&s, id));

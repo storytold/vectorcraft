@@ -2894,7 +2894,14 @@ and reflected or repeated gradients (`spreadMethod`) import as gradients that re
 found in the SVG's folder; only files on this computer or the SVG's network share are read, and pasted SVG reads only
 absolute paths) stay linked images (see Linked images); SVG files and `data:` SVGs become art; a file that
 can't be read becomes a placeholder in its box, named in `warnings` and, in `document.open`'s reply, in `missingLinks`.
-CSS custom properties (`--name`) and `var()` are worked out, and `warnings` names those without a usable value. Those set in an at-rule (`@media`) or with a selector import doesn't read aren't seen. What a `<use>` shows doesn't take the ones set on or around the `<use>`; those that would change it
+A color import can't read
+(`color()`, `lab()`, `oklch()`) is passed over, as CSS does: the declaration or attribute before it applies
+(`fill:#f00;fill:color(display-p3 1 0 0)` is red), else the inherited or initial color, and then `warnings` names it.
+An attribute stays as it is written when changing it would change what a style sheet's attribute selector
+(`[fill="currentcolor"]`) matches.
+CSS custom properties (`--name`) and `var()` are worked out, and `warnings` names those without a usable value.
+A `var()` that gives a color import can't read counts as one without a value: the inherited or initial color
+applies, and `warnings` names the color. Variables set in an at-rule (`@media`) or with a selector import doesn't read aren't seen. What a `<use>` shows doesn't take the ones set on or around the `<use>`; those that would change it
 are named too.
 
 Native files: `run_command document.save {compress: true}` writes a gzip-compressed `.vectorcraft` (the
@@ -10562,7 +10569,9 @@ set with `effect.apply` or `effect.setParams` in one undo step. A key left out t
 material draws the surface as it was drawn before materials existed; in shaded rendering (`shade` true, not
 Wireframe) any other material shades it with glTF 2.0's metallic-roughness BRDF and screens the reflected light
 over each face. Export 3D Object writes the two values as glTF's `roughnessFactor` and `metallicFactor` and USD's
-`inputs:roughness`, and writes USD's `inputs:metallic` only when Metallic is not 0 (USD reads a missing value as 0). A `material` that
+`inputs:roughness`, and writes USD's `inputs:metallic` only when Metallic is not 0 (USD reads a missing value as 0). For
+an object with a lit library material it writes `inputs:metallic` at 0 too, and the MTL file of an OBJ has `Pr` and `Pm`.
+For an unlit one, USD has `inputs:metallic` at 1 and no roughness, and the MTL file has neither factor. A `material` that
 is not an object or that contains invalid surface parameters is refused before the document changes. The three
 Classic effects have their own surface settings. See [three-d.md](three-d.md#material-properties).
 
@@ -18381,6 +18390,17 @@ and form a basis with a finite inverse. Keep this key when reapplying parameters
 {"name":"run_command","arguments":{"command":"effect.apply","params":{"effect":"artistic.roughPastels","params":{"relief":12,"textureImage":{"path":"/tmp/texture.png"}}}}}
 ```
 
+A Transform effect (`distort.transform`) scales, rotates and reflects about the `reference` point of a box: the bounds
+of the art, grown by what the visible raster effects listed before it in the same list paint past the art. Rasterize,
+SVG filters and Radial Blur do not grow it, and after a Transform effect that makes copies the earlier effects count at
+their own distances. While the Transform effect stores no `_rasterEffects`, `effect.remove` and hiding a raster effect
+take it out of the box, so the art can move. Where export,
+Object › Expand Appearance or another command keeps what a raster effect paints and takes only the effect out of the list,
+it stores the effect, with the Transform effects between the two, on the Transform effect as
+`_rasterEffects: [{id, params, visible}, …]`, and the art keeps its place. The box then takes in what the stored
+effects paint in place of what the raster effects still listed paint, so removing or hiding a listed one does not change
+the box. Keep this key when reapplying parameters returned by `effect.list`.
+
 ## Linked images
 
 A placed image linked to its file (`file.place {path}`, Link on) records the file's absolute path, its size,
@@ -20417,8 +20437,8 @@ asset's `format3D` (null for a picture asset).
 `assets.export3D {assets?, folder?, zip?, textureSize?}` writes each 3D asset (default: all of them) as a mesh file named after it:
 `.usda`, `.usdz`, `.gltf` (glTF 2.0, its buffer embedded) or `.obj` with its `.mtl` (whitespace and `#` in an OBJ's
 name become `_`). Every solid of the object (the
-fill's, each stroke's, a group's members') is its own mesh, with a two-sided material in the color it is painted
-(a gradient's stops averaged, a pattern gray); a solid with mapped graphics is split into a textured mesh for each face
+fill's, each stroke's, a group's members') is its own mesh, with a two-sided material in the color it is painted,
+or a PNG texture of its gradient or pattern, as described below; a solid with mapped graphics is split into a textured mesh for each face
 that carries them and a plain mesh for the rest, as described below. The mesh holds the solid's faces before they are projected onto the
 page, those turned away from the viewer included, at the object's 3D rotation, y up, about the point the object turns
 about: in points (USD's layer gives `metersPerUnit`), in meters in glTF. Each corner's normal is its face's, except
@@ -20428,8 +20448,19 @@ puff without facets ([three-d.md](three-d.md#3d-meshes)). Every corner also has 
 (`vt`, `TEXCOORD_0`, `primvars:st`), laid out for each kind of face as three-d.md describes. A mesh whose lists do not
 match, or that holds a value that is not a number, stops the export with "The 3D object's mesh is incomplete or holds a
 value that is not a number", and nothing is written. Files that would share a name get `-2`, `-3` and so on.
+A solid painted with a gradient or a pattern gets a PNG texture of that paint as it lies on the art before the 3D
+effect, flat and unlit. Every face shows the point of the art it is made from: a wall or bevel the point in front of it,
+with the twist and taper undone, a Revolve's surface the point of the profile that sweeps through it, and a Revolve's
+end cap the paint of its rim. Transparent stops and a pattern's gaps are clear in the texture. This placement is
+VectorCraft's own rule. A gradient fitted to type fits its layout, and art inside a clipping path keeps the part of the
+gradient that the clipping path shows. A contour gradient, a gradient along or across a stroke, a freeform gradient on
+type or on art inside a clipping path, a gradient on art that a Transform, Free Distort or Warp effect changes before the
+3D effect, a pattern on art that a Transform effect with Transform Patterns changes before it, and the paint of a Revolve's
+side that carries graphics are exported in one color, the average of the gradient's stops, or gray for a pattern. So is
+a pattern that the document does not have. A solid with a library surface has no texture of its gradient or pattern
+either: the surface's own base color replaces the paint, and a surface without one takes the paint's one color.
 Graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (`threeD.mapGraphic`) are exported as a PNG
-texture of that face: the face's color with its graphics drawn over it, flat and unlit, on a mesh of the face's own
+texture of that face: the face's paint with its graphics drawn over it, flat and unlit, on a mesh of the face's own
 triangles with texture coordinates and a material that shows the texture. A face that is not opaque keeps its opacity
 in the texture's alpha: as on the canvas, the graphics take the opacity of the face's fill or stroke, and the object's
 opacity applies to the face and its graphics together. glTF embeds the PNG as a data URI
@@ -20438,19 +20469,38 @@ opacity applies to the face and its graphics together. glTF embeds the PNG as a 
 and an MTL `map_Kd`; OBJ and USDA write the PNG beside them as `<name>-texture-1.png`, `-texture-2.png` and so on
 (whitespace, `#` and `@` become `_`). USD reads a face's opacity from the texture's alpha (`outputs:a`), and an OBJ
 whose face is not opaque also gets `<name>-texture-1-opacity.png`, the alpha as gray levels, for the MTL's `map_d`.
-Faces with the same color, graphics and bounds share one texture. `textureSize` (128 to
-4096, default 1024, VectorCraft's own values) is the number of pixels along the longer side of each texture; one export
-draws at most 67,108,864 texture pixels in all, and past that it is refused. Graphics on Revolve's side are a texture
+Faces of one asset with the same paint, opacity, graphics and bounds share one texture. Different assets share none: each
+asset's textures count toward the limits below. `textureSize` (128 to
+4096, default 1024, VectorCraft's own values) is the number of pixels along the longer side of each texture. The
+textures of one export hold at most 67,108,864 pixels and 128 MiB of encoded PNG files. A texture's opacity picture
+counts toward the bytes but not the pixels. Graphics past either limit are refused. Gradients and patterns without
+graphics take at most half of each limit; past that, or when the graphics or library materials would otherwise be refused, they are exported in one color and `warnings`
+says so. Graphics on Revolve's side are a texture
 of the side unrolled as the canvas lays it out (around the axis, the angle times the distance from the axis; along the
 profile, its length), on a mesh of the side's triangles; its end caps and cut sides stay plain, and a full turn's
 texture is cut at the back, where the canvas cuts the graphics. In a group, the graphics go on the side of the member
 with the longest profile. The layouts follow glTF 2.0, UsdPreviewSurface (<https://openusd.org/release/spec_usdpreviewsurface.html>)
 and OBJ/MTL (<https://www.loc.gov/preservation/digital/formats/fdd/fdd000508.shtml>).
-Library surfaces preserve their supported PBR maps and UV transforms in glTF. If both normal and height maps
-are present, glTF keeps the normal map and omits the height map, with a warning in the export result. Retain
-an original texture package to keep both maps. Exporting an asset with a library surface as USDA, USDZ or OBJ
-reports an error. `material.export` separately exports the current library entry by name. An edited entry
-can differ from an earlier applied copy, and a deleted entry cannot be exported by name.
+Library surfaces keep their supported PBR maps and UV transforms in all four formats, the pictures embedded, stored or
+beside the file as above ([three-d.md](three-d.md#material-library) lists what each format holds). glTF export is refused
+when a surface whose alpha mode is Mask lies on art that is not opaque; OBJ, USDA and USDZ export it. In an OBJ with a
+library surface every picture has a number of its own, `<name>-texture-2.png` and so on, the `map_d` pictures too. If both normal and
+height maps are present, the export keeps the normal map and omits the height map. Retain an original texture package to
+keep both maps. OBJ, USDA and USDZ hold only the base color and opacity maps of an unlit material, and no emissive map
+when the emissive color is black. OBJ has no place for an ambient occlusion map or for the edge pixels a clamped texture extends past its
+picture, and leaves them out. The reply's `warnings` names certain changes and omissions, such as maps scaled down to
+4096 pixels along a side, and is not a full list. No warning is added for maps left out because they have no effect on
+the surface, for a factor drawn into a picture (a color in OBJ, or a normal map's strength in OBJ, USDA and USDZ),
+for a mirror image that OBJ draws beside a picture, or for a gradient or pattern exported in one color because of its
+kind or its place, such as a contour gradient. The pictures of one
+asset with a library surface take at most 128 MiB, and so does a whole `.gltf` file, which holds them as base64. In OBJ,
+USDA and USDZ, where a picture that several materials share counts once, they also hold at most 536,870,912 pixels, the
+PNG maps prepared for them take at most 128 MiB, and drawing them takes at most 2,147,483,648 pixels, equal pictures
+drawn for different colors or factors included. An export past these limits that drew gradients or patterns without
+graphics is made again with them in one color, as above, and is refused when it still passes a limit. Any other export
+past these limits is refused.
+`material.export` separately exports the current library entry by name. An edited entry can differ from an earlier
+applied copy, and a deleted entry cannot be exported by name.
 With `zip`, the files go into one ZIP named after the document with `-3D` added (`Untitled-1-3D.zip`), or
 `3D Assets.zip` when the document's title gives no file name.
 An object whose face has a hole that crosses the face's outline or another hole is refused, by `assets.add3D` and
@@ -25046,6 +25096,11 @@ bounds nearer a gridline lands on it when that edge ends within a quarter cell o
 edge also lands only when it ends within a quarter cell of a gridline: a horizontal or vertical move can land only an
 edge on its own axis, and a 45° move lands the edge on the axis whose nonzero correction is smaller. When no edge on
 those axes is that close, the move does not snap. A perpendicular move does not snap.
+Once a `drag` event has followed the press, a drag with the `perspectiveSelection` or `perspectiveGrid` tool ends with
+the position, Shift and Alt of its `up` event: to copy, or to keep a constraint, give that event `mods` too, or set the
+call's top-level `mods`. An `up` event with the position, Shift and Alt of the last `drag` event keeps the edit on
+show, also when a key pressed since that `drag` (`1` to `5`, with or without Shift) changed it. Without a `drag` event
+the `up` is a click, wherever it is.
 `press_key` Escape during a move, a resize or a plane widget drag cancels it and puts the objects and the
 grid back. The arrow keys nudge a selection in perspective by the keyboard increment (`perspective.nudge`; Shift ×10,
 Ctrl/Cmd ÷10 (`fine`), Shift+Ctrl/Cmd one increment, Alt copies); Snap to Grid doesn't pull a nudge onto the gridlines. Object › Transform › Transform Again repeats the last perspective move or scale in plane space.

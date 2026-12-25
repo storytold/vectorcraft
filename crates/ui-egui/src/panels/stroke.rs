@@ -1989,6 +1989,7 @@ mod tests {
         let endpoints = [(0.0, 100.0, 100.0), (0.0, 1.0, 1.0), (1.0, 1.0, 1.0), (1.0, 100.0, 100.0)];
         let (top, bottom) = profile_outline(r, 1.0, Some(&endpoints));
         assert!(top.iter().all(|p| (p.y - (r.top() + 1.0)).abs() < 1e-3));
+        assert!(!bottom.is_empty());
         assert!(bottom.iter().all(|p| (p.y - (r.bottom() - 1.0)).abs() < 1e-3));
 
         let cluster = [(0.0, 1.0, 1.0), (0.48, 1.0, 1.0), (0.48 + 2e-10, 100.0, 100.0), (0.48 + 5e-10, 1.0, 1.0), (1.0, 1.0, 1.0)];

@@ -79,6 +79,7 @@ pub mod placed_document;
 pub mod plugin_data;
 pub mod ppi;
 pub mod profiles;
+mod pucker_bloat;
 pub mod puppet;
 pub mod range;
 pub mod rastersettings;

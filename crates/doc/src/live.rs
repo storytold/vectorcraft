@@ -421,6 +421,7 @@ mod tests {
         path.close_path();
         let c = Coons::from_top_object(&PathData::from_bezpath(&path), Some([0, 1, 2, 4])).unwrap();
         let [u, v] = c.places();
+        assert!(u.len() > 1 && v.len() > 1, "{u:?} {v:?}");
         assert!(u.first() == Some(&0.0) && u.last() == Some(&1.0) && u.windows(2).all(|w| w[0] < w[1]), "{u:?}");
         assert!(v.first() == Some(&0.0) && v.last() == Some(&1.0) && v.windows(2).all(|w| w[0] < w[1]), "{v:?}");
         for w in u.windows(2) {
@@ -618,6 +619,7 @@ mod tests {
         path.transform(Affine::FLIP_X);
         let c = Coons::from_top_object(&path, Some([1, 2, 3, 4])).unwrap();
         let want = [(-30.0, 0.0), (-100.0, 0.0), (-100.0, 50.0), (0.0, 50.0)].map(Point::from);
+        // test-lint: allow all-unguarded corners gives [Point; 4]
         assert!(c.corners().iter().zip(want).all(|(p, q)| p.distance(q) < 1e-9), "{:?}", c.corners());
         let p = c.eval(0.5, 0.5);
         assert!(p.distance(Point::new(-50.0, 17.5)) < 1e-9, "{p:?}");

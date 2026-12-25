@@ -236,6 +236,10 @@ impl Builder {
         if let Some(c) = &s.fill {
             items.push(AppearanceItem::Fill(FillLayer::new(self.paint(c))));
         }
+        // The reader gives a two-color pattern, a bitmap or a texture as tiles without a warning.
+        if s.tiles.is_some() {
+            self.note(Warning::UnsupportedFills);
+        }
         if let Some(o) = s.outline.as_ref().filter(|o| !o.behind_fill) {
             items.push(AppearanceItem::Stroke(self.stroke(o, &s.matrix)));
         }

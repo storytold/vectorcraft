@@ -629,6 +629,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
                 if carry.moves(&m.appearance) {
                     carry.apply(&mut m.appearance);
                 }
+                carry.hide_skipped(&mut m.appearance.effects);
                 without_geometry_effects(&mut m, n.id.0);
                 Some(m)
             }
@@ -652,7 +653,9 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
                 carry.apply(&mut art.appearance);
             }
             (art.opacity, art.blend, art.isolate) = (n.opacity, n.blend, n.isolate);
-            art.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(n);
+            art.appearance.effects = n.appearance.effects.clone();
+            carry.hide_skipped(&mut art.appearance.effects);
+            vectorcraft_doc::symbol_overrides::drop_instance_pathfinder(n, &mut art.appearance.effects);
             without_geometry_effects(&mut art, n.id.0);
             Some(art)
         }
@@ -1427,10 +1430,15 @@ fn closed_shapes(doc: Option<&Document>, n: &Node, mut m: Node) -> Vec<(PathData
     let fx = crate::reshape::geometry_effects(n);
     let first = fx.iter().position(|e| !open_fills::keeps_ends(&e.id)).unwrap_or(fx.len());
     let (before, from) = fx.split_at(first);
-    crate::reshape::reshape_leaves_carrying(&mut m, before, &n.appearance.effects, doc);
+    // The effects from `first` on measure the raster effects as the Transform effects that ran left
+    // them, as in the pass that draws the members.
+    let mut ran = n.appearance.effects.clone();
+    crate::reshape::reshape_leaves_carrying(&mut m, before, &n.appearance.effects, doc).hide_skipped(&mut ran);
+    let place = |e: &&vectorcraft_doc::Effect| n.appearance.effects.iter().position(|x| std::ptr::eq(x, *e));
+    let from: Vec<_> = from.iter().filter_map(place).filter_map(|i| ran.get(i)).collect();
     clear_open_marks(&mut m);
     mark_open_parts(&mut m);
-    crate::reshape::reshape_leaves_carrying(&mut m, from, &n.appearance.effects, doc);
+    crate::reshape::reshape_leaves_carrying(&mut m, &from, &ran, doc);
     if hide_open_parts(&mut m) { member_shapes(doc, &m) } else { vec![] }
 }
 
@@ -1560,6 +1568,8 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
         if paint && carry.moves(&m.appearance) {
             carry.apply(&mut m.appearance);
         }
+        // Its raster effects follow only the Transform effects that ran.
+        carry.hide_skipped(&mut m.appearance.effects);
     }
     m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
     m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
@@ -1588,13 +1598,19 @@ pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
 /// stroke is hidden: they draw nothing, but count toward the effects budget and the bounds that the
 /// effects measure like the other paths.
 pub fn evaluate_container_rows(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem) -> bool) -> Option<Node> {
+    evaluate_container_carrying(doc, n, keep).map(|(art, _)| art)
+}
+
+/// [`evaluate_container_rows`], and the Transform effects of `n` left out of the art
+/// ([`crate::Carry::hide_skipped`]).
+fn evaluate_container_carrying(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem) -> bool) -> Option<(Node, crate::Carry)> {
     if !is_container(n) {
         return None;
     }
     if let Some(t) = crate::reshape::copied_container_raster_at(n) {
         return Some(copied_container(doc, n, t, keep));
     }
-    let PreparedContainer { mut m, guides, paint, before_effects, .. } = prepare_container(doc, n, keep)?;
+    let PreparedContainer { mut m, guides, paint, carry, before_effects } = prepare_container(doc, n, keep)?;
     if paint {
         // A clip group whose clipping type paints strokes is now a group of a clip group and those
         // strokes ([`crate::reshape::paint_type_clip`]): its own fills and strokes paint inside
@@ -1635,7 +1651,7 @@ pub fn evaluate_container_rows(doc: Option<&Document>, n: &Node, keep: fn(&Appea
     if let Some(ch) = m.children_mut() {
         ch.extend(guides);
     }
-    Some(m)
+    Some((m, carry))
 }
 
 /// Replace the members of `m`, a compound shape or a group or layer with a Pathfinder effect, by
@@ -1708,13 +1724,14 @@ fn faces_bounds(source: &Node, piece: &Node) -> Option<Rect> {
 /// all the copies; a clip group's or clipping layer's copies each clip, and the art itself does not.
 /// Its ruler guides, those in its sublayers and groups included, go once above the copies, hidden
 /// and locked as their containers were. `keep` picks the fills and strokes of `n` that become art
-/// ([`evaluate_container_rows`]).
-fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&AppearanceItem) -> bool) -> Node {
+/// ([`evaluate_container_rows`]). The [`crate::Carry`] with the art lists the Transform effects of
+/// `n` left out of it ([`crate::Carry::hide_skipped`]).
+fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&AppearanceItem) -> bool) -> (Node, crate::Carry) {
     let (mut m, guides, source) = copied_container_source(doc, n, t, keep);
-    let mut piece = evaluate_container_rows(doc, &source, keep).unwrap_or_else(|| {
+    let (mut piece, mut left) = evaluate_container_carrying(doc, &source, keep).unwrap_or_else(|| {
         let mut p = source.clone();
         p.appearance.effects = crate::raster::without_geometry(&p.appearance.effects, n.id.0);
-        p
+        (p, crate::Carry::default())
     });
     piece.appearance.effects.retain(|e| !is_pathfinder(&e.id));
     // The piece is one copy: the transparency, opacity mask and guides stay on the art.
@@ -1727,13 +1744,15 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
     // members out of them, and a group does not. A Shaper group's are those of the shapes it draws,
     // without the art of its own fills and strokes, which paint its original shapes too.
     let measure = |piece: &Node| if source.extras().shaper.is_some() { faces_bounds(&source, piece) } else { piece.geometric_bounds() };
-    let copying = n.appearance.effects.get(t);
-    let about = measure(&piece).zip(copying.map(|e| crate::reshape::params_on(e, &piece, measure)));
+    // Its reference point counts the raster effects before it as the Transform effects that ran left them.
+    let mut ran = n.appearance.effects.clone();
+    left.hide_skipped(&mut ran);
+    let about = measure(&piece).zip(ran.get(t).map(|e| crate::reshape::params_on(&ran, e, &piece, n.id.0, measure)));
     // A layer's copies are groups in it.
     if let NodeKind::Layer { children, clip, .. } = &mut piece.kind {
         piece.kind = NodeKind::Group { children: std::mem::take(children), clip: *clip };
     }
-    let (art, effects) = crate::reshape::copied_container_art(doc, n, t, piece, about);
+    let (art, effects) = crate::reshape::copied_container_art(doc, n, t, piece, about, &mut left);
     let copies = art.children().cloned().unwrap_or_default();
     // The copies take the place of the members and of a Shaper group's original shapes.
     drop_shaper_sources(&mut m);
@@ -1748,7 +1767,7 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
     if let Some(ch) = m.children_mut() {
         ch.extend(guides);
     }
-    m
+    (m, left)
 }
 
 /// Freeze representable fitted own paints to the box the container pass gives them, retaining

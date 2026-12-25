@@ -1083,6 +1083,7 @@ fn a_proportional_resize_keeps_its_proportions_at_the_smallest_size() {
     t.pointer(&c, &ev(PointerKind::Down, 800.0, 10.0));
     let v = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 605.0, 10.0)));
     let got = ["x", "y", "width", "height"].map(|k| v[k].as_f64().unwrap());
+    // test-lint: allow all-unguarded got is [f64; 4]
     assert!(got.iter().zip([600.0, 9.5, 10.0, 1.0]).all(|(a, b)| (a - b).abs() < 1e-9), "{got:?}");
 }
 

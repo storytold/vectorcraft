@@ -1762,7 +1762,8 @@ fn each_print_route_gets_a_cmyk_documents_colors_in_the_form_it_draws() {
         app.run("paint.setFill", json!({"ids": [id], "color": {"c": 29, "m": 100, "y": 98, "k": 40}})).unwrap();
         assert_eq!(crate::print::script_printers(&mut app).unwrap().draws_in_srgb, rgb);
         // The printer's own PDF interpreter gets the ink numbers, and colors that are asked for win.
-        for p in [json!({}), json!({"directPdf": true}), json!({"documentColors": "device"})] {
+        // A request without params opens the dialog, so the first job names the printer.
+        for p in [json!({"printer": "Office"}), json!({"directPdf": true}), json!({"documentColors": "device"})] {
             app.run("file.print", p).unwrap();
             crate::background::wait_all(&mut app);
         }

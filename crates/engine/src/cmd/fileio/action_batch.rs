@@ -5237,6 +5237,7 @@ mod tests {
         );
     }
 
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
     #[cfg(windows)]
     #[test]
     fn a_hard_link_is_one_file_while_another_handle_denies_reading_it() {

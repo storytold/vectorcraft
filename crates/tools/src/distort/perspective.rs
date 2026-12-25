@@ -1230,7 +1230,38 @@ mod tests {
         assert_eq!(cmd, "perspective.grid.set");
         assert_eq!(v["vpLeft"], json!(g.vp_left - 40.0));
         assert_eq!(v["horizon"], json!(g.horizon + 10.0));
+        assert_eq!((&v["visible"], v.get("plane")), (&json!(true), None), "the active plane is not the handle's to set");
         assert!(!grid_overlays(&d, 1.0).is_empty());
+    }
+
+    /// A release where the last move was, with its keys, only commits the drag. One with another
+    /// Alt previews the drag again first, and one after no move at all is a click.
+    #[test]
+    fn a_release_previews_a_plane_drag_again_only_when_it_differs_from_the_last_move() {
+        let mut d = Document::new(800.0, 600.0);
+        grid(2).store(&mut d);
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let (_, w) = PerspectiveGrid::effective(&d).plane_widgets().into_iter().find(|(pl, _)| *pl == Plane::Right).unwrap();
+        let to = w + Vec2::new(-12.0, 0.0);
+        let alt = Mods { alt: true, ..Default::default() };
+        let tools: [Box<dyn Tool>; 2] = [Box::new(PerspectiveGridTool::default()), Box::new(PerspectiveSelectionTool::default())];
+        for mut t in tools {
+            let mut send = |kind, at: Point, mods| t.pointer(&c, &PointerEvent::new(kind, at.x, at.y).with_mods(mods));
+            send(PointerKind::Down, w, Mods::default());
+            send(PointerKind::Drag, to, Mods::default());
+            assert_eq!(send(PointerKind::Up, to, Mods::default()), vec![Action::Commit]);
+
+            send(PointerKind::Down, w, Mods::default());
+            send(PointerKind::Drag, to, Mods::default());
+            let acts = send(PointerKind::Up, to, alt);
+            let [Action::Preview(cmd, v), Action::Commit] = acts.as_slice() else { panic!("{acts:?}") };
+            assert_eq!((cmd.as_str(), &v["objects"]), ("perspective.plane.move", &json!("copy")));
+
+            // The next press starts afresh: its release elsewhere, with no move before it, moves nothing.
+            send(PointerKind::Down, w, Mods::default());
+            assert_eq!(send(PointerKind::Up, to, Mods::default()), vec![Action::Commit]);
+        }
     }
 
     #[test]

@@ -31,7 +31,7 @@ use vectorcraft_doc::links::missing_placeholder;
 use super::circles::{Images, Usage};
 use super::convert::clip_path_ids;
 use super::prepass::mixing_in_image;
-use super::{Edits, budget, circles, depth, href, variables};
+use super::{Edits, budget, circles, colors, depth, href, variables};
 use crate::{ImportOptions, MAX_ELEMENT_DEPTH, MAX_SVGZ, SvgError};
 
 /// Most nested SVG images an imported SVG may decode (#3564).
@@ -115,8 +115,10 @@ pub(in crate::import) struct Files {
     /// What the import has to know of each SVG image shown, by where its tree keeps the root's children:
     /// the tree itself moves, into the tree of the SVG around it.
     groups: Mutex<HashMap<usize, Groups>>,
-    /// The warnings about the custom properties of SVG images ([`variables`]).
-    variables: Mutex<Vec<String>>,
+    /// The colors of SVG images that can't be read, where there is no other.
+    unread_colors: Mutex<colors::Unread>,
+    /// The warnings about the colors ([`colors`]) and custom properties ([`variables`]) of SVG images.
+    changes: Mutex<Vec<String>>,
 }
 
 /// The hrefs changed to keys, by number: an href's key is [`DATA_URL_KEY`] and its number.
@@ -582,6 +584,15 @@ impl Files {
         self.text.load(Ordering::Relaxed)
     }
 
+    /// The warning about the colors that can't be read: `unread`, those of the SVG that holds the
+    /// images, and the images' own.
+    pub(in crate::import) fn unread_colors(&self, mut unread: colors::Unread) -> Option<String> {
+        if let Ok(found) = self.unread_colors.lock() {
+            unread.extend(&found);
+        }
+        unread.warning()
+    }
+
     /// The warnings about the SVG images: those left out, and what others couldn't keep.
     pub(in crate::import) fn left_out(&self) -> Vec<String> {
         let mut notes = vec![];
@@ -612,7 +623,7 @@ impl Files {
         if self.too_much_data.load(Ordering::Relaxed) {
             notes.push(format!("images were left out: together their data URLs decode to more than {} MB", MAX_DATA_URL_BYTES >> 20));
         }
-        if let Ok(warnings) = self.variables.lock() {
+        if let Ok(warnings) = self.changes.lock() {
             notes.extend(warnings.iter().cloned());
         }
         notes
@@ -843,6 +854,26 @@ impl Files {
         self.groups.lock().ok().and_then(|all| all.get(&children_at(tree)).cloned()).unwrap_or_default()
     }
 
+    /// What was spent before SVG image `xml`, nested up to `left` deep, and what usvg would make of
+    /// it ([`budget::check_spending`]). The selector tests made count from here on. `None` when it
+    /// is past a limit: the image is noted as too deep, or the whole SVG as refused.
+    fn measured(&self, xml: &roxmltree::Document, left: usize) -> Option<(budget::Cost, budget::Cost)> {
+        let spent = self.spent();
+        let (result, tests) = budget::check_spending(xml, budget::Cost::limits().less(spent), left);
+        self.set_spent(spent.add(tests));
+        match result {
+            Ok(cost) => Some((spent, cost)),
+            Err(SvgError::TooDeep(_)) => {
+                self.too_deep.store(true, Ordering::Relaxed);
+                None
+            }
+            Err(e) => {
+                self.refuse(e);
+                None
+            }
+        }
+    }
+
     /// [`Files::svg`]'s image once it is counted.
     fn svg_tree(&self, text: &str, file: Option<Arc<SvgFile>>, opts: &usvg::Options) -> Option<ImageKind> {
         // The SVG holding it is refused already: no more images are read.
@@ -861,15 +892,31 @@ impl Files {
         // it and stay counted when it decodes. An image that is too deep is left out. An image
         // past the other limits causes the whole SVG to be refused. Selector tests count whether
         // or not the image is shown.
-        let spent = self.spent();
-        let (result, tests) = budget::check_spending(&xml, budget::Cost::limits().less(spent), left);
-        self.set_spent(spent.add(tests));
-        let cost = match result {
-            Ok(cost) => cost,
-            Err(SvgError::TooDeep(_)) => return leave_out(&self.too_deep, true),
-            Err(e) => {
-                self.refuse(e);
-                return None;
+        let (spent, cost) = self.measured(&xml, left)?;
+        // The colors usvg can't read, as in the SVG holding it (`import`).
+        let (colored, unread) = colors::readable(text, &xml);
+        let note = |after: &roxmltree::Document| {
+            if let Some(mut found) = self.unread_colors.lock().ok().filter(|_| unread) {
+                found.find(&xml, after);
+            }
+        };
+        let read = colored.as_deref().and_then(|text| {
+            let xml = super::parse(text).ok()?;
+            let (result, tests) = budget::check_spending(&xml, budget::Cost::limits().less(spent), left);
+            Some((text, xml, result.ok()?, tests))
+        });
+        note(read.as_ref().map_or(&xml, |(_, xml, ..)| xml));
+        let (text, xml, cost) = match read {
+            Some((text, xml, cost, tests)) => {
+                // The image counts once.
+                self.set_spent(spent.add(tests));
+                (text, xml, cost)
+            }
+            None => {
+                if let Some(mut warnings) = self.changes.lock().ok().filter(|_| colored.is_some()) {
+                    warnings.push(colors::UNCHANGED.into());
+                }
+                (text, xml, cost)
             }
         };
         // Its text with the custom properties worked out, unless that can't be read or is past a limit.
@@ -880,12 +927,17 @@ impl Files {
             Some((r.svg.as_str(), xml, result.ok()?, tests))
         });
         if let Some(resolved) = &resolved
-            && let Ok(mut warnings) = self.variables.lock()
+            && let Ok(mut warnings) = self.changes.lock()
         {
             match read {
                 Some(_) => warnings.extend(resolved.warnings.iter().cloned()),
                 None => warnings.push(variables::UNRESOLVED.into()),
             }
+        }
+        if let Some(resolved) = resolved.as_ref().filter(|_| read.is_some())
+            && let Ok(mut found) = self.unread_colors.lock()
+        {
+            found.extend(&resolved.unread);
         }
         let (text, xml, cost) = match read {
             Some((text, xml, cost, tests)) => {
@@ -1273,6 +1325,24 @@ mod tests {
         let kind = (resolver.resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
         assert!(kind.is_none() && files.left_out().len() == 1, "{:?}", files.left_out());
         assert!(files.spent().rule_tests >= 20, "{:?}", files.spent());
+    }
+
+    /// An SVG image read again without a color that can't be read counts its selector tests once.
+    #[test]
+    fn selector_tests_of_an_image_with_an_unreadable_color_count_once() {
+        let tests = |fill: &str| {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><style>svg > path{{fill:red;fill:{fill}}}</style><path d="M0 0h1v1z"/></svg>"#
+            );
+            let files = Files::default();
+            let resolver = files.resolver(1);
+            let kind = (resolver.resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
+            assert!(matches!(kind, Some(ImageKind::SVG(_))), "{fill}");
+            let spent = files.spent();
+            (spent.tests, spent.rule_tests)
+        };
+        assert!(tests("blue").1 > 0);
+        assert_eq!(tests("lab(1 2 3)"), tests("blue"));
     }
 
     /// An SVG image that usvg rejects still counts its selector tests.

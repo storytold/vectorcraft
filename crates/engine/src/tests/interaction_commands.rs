@@ -3465,7 +3465,8 @@ fn a_move_stops_lining_up_with_art_hidden_during_the_drag() {
         let left = |s: &Session| s.doc().unwrap().doc.node(target).unwrap().geometric_bounds().unwrap().x0;
         let drag = |s: &mut Session| s.pointer(&PointerEvent::new(PointerKind::Drag, 38.5, 238.0), smart()).unwrap();
         s.select_tool("selection", smart()).unwrap();
-        s.pointer(&PointerEvent::new(PointerKind::Down, 110.0, 125.0), smart()).unwrap();
+        // Between the corner widgets, 10 pt in from the square's corners, which a press within 5 pt takes.
+        s.pointer(&PointerEvent::new(PointerKind::Down, 110.0, 120.0), smart()).unwrap();
         drag(&mut s);
         let edge = s.doc().unwrap().doc.node(other).unwrap().geometric_bounds().unwrap().x1;
         assert_eq!(left(&s), edge, "in line with the other square");

@@ -47,7 +47,6 @@ const TOO_MANY_GRADIENT_PIXELS: &str = "gradients past 64,000,000 pixels in all 
 const TEXT_OUTLINES: &str = "type is written as outlines: it can't be searched, selected or read aloud as text";
 const PATTERN_TILES: &str = "pattern fills are written as their tiles, one shape each";
 const PATTERN_SHAPES: &str = "pattern fills are written as their tiles, one shape for each part of the tile";
-const INLINE_GRAPHICS: &str = "inline graphics in type are left out";
 const COLORED_IMAGES: &str = "images colored with a fill are written in their own colors";
 const OVERLAPPING_IMAGES: &str = "the opacity of overlapping images or gradients in one object is applied to each of them";
 const KNOCKOUT: &str = "knockout groups, and distorted images with clear pixels, are written without their knockout";
@@ -362,11 +361,8 @@ impl<'a> Scene<'a> {
                 }
                 self.shape(n, &bp, *rule);
             }
-            NodeKind::Text(t) => {
-                if t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|a| self.symbols.symbol(&a.symbol).is_some()) {
-                    self.warn(INLINE_GRAPHICS);
-                }
-                if let Some(o) = vectorcraft_effects::outline_text(n) {
+            NodeKind::Text(_) => {
+                if let Some(o) = vectorcraft_effects::outline_text_with_graphics(self.doc, n) {
                     self.node(&o, true);
                     if self.painted > painted {
                         self.warn(TEXT_OUTLINES);

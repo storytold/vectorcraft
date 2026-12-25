@@ -92,7 +92,10 @@ mod tests {
 
     #[test]
     fn names_round_trip() {
-        for e in Event::ALL {
+        let names: [&str; Event::ALL.len()] =
+            ["selection.changed", "document.opened", "document.saved", "layer.changed", "document.changed", "document.activated", "document.closed"];
+        for (e, name) in Event::ALL.into_iter().zip(names) {
+            assert_eq!(e.name(), name);
             assert_eq!(Event::parse(e.name()), Some(e));
         }
         assert_eq!(Event::parse("selection.change"), None);

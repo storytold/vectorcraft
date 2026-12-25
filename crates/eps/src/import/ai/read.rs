@@ -901,6 +901,9 @@ struct Reader<'a> {
     /// whose style has a Calligraphic brush that varies with the pen keeps its drawn look (see
     /// [`Self::style_marker`]).
     pen_samples: HashSet<NodeId>,
+    /// The last object whose dictionary says how far it is turned (`BBAccumRotation`: radians,
+    /// counterclockwise in art space), with that angle: not a number for one that isn't read.
+    turned: Option<(NodeId, f64)>,
     /// The gradient mesh being read (`/Mesh X!` … `/End X!`), and whether it started on a `%_` line.
     mesh: Option<(super::mesh::MeshReader, bool)>,
     /// [`Structure::mixed_inks`].
@@ -1250,6 +1253,7 @@ impl<'a> Reader<'a> {
             type_beside: types::MAX_NODES,
             kept_type: HashSet::new(),
             pen_samples: HashSet::new(),
+            turned: None,
             group_ended: false,
             look_ended: None,
             plugin_group: None,

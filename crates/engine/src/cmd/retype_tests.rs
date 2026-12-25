@@ -2480,6 +2480,7 @@ fn overlapping_translucent_glyphs_are_not_tracked_into_one_object() {
     let r = s.execute("type.retype", &json!({})).unwrap();
     // Each glyph composites on its own over the one it overlaps, as the outlines did.
     assert_eq!(r["texts"], json!(["M", "M", "M", "M"]), "{r}");
+    assert_eq!(r["fonts"].as_array().unwrap().len(), 4, "{r}");
     assert!(r["fonts"].as_array().unwrap().iter().all(|f| f["tracking"] == json!(0.0)), "{r}");
 }
 

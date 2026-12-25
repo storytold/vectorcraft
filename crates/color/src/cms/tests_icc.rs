@@ -94,7 +94,7 @@ fn gray_is_srgb_toned() {
     let p = IccProfile::from_bytes(None, &icc_bytes(GRAY).unwrap()).unwrap();
     assert_eq!((p.name.as_str(), p.kind), (GRAY, ProfileKind::Gray));
     for v in [0.0f32, 0.25, 0.5, 1.0] {
-        let got = p.to_srgb(&[v], Intent::RelativeColorimetric).unwrap();
+        let got: [f32; 3] = p.to_srgb(&[v], Intent::RelativeColorimetric).unwrap();
         assert!(got.iter().all(|c| (c - v).abs() < 0.01), "{v} → {got:?}");
     }
 }
@@ -109,6 +109,7 @@ fn many_pixels_convert_as_each_one_does() {
         p.to_srgb_pixels(&v, &mut dst, intent).unwrap();
         for (i, rgb) in px.iter().enumerate() {
             let one = p.to_srgb(rgb, intent).unwrap();
+            // test-lint: allow all-unguarded the slice holds 3 values and one is [f32; 3]
             assert!(dst[i * 3..i * 3 + 3].iter().zip(one).all(|(a, b)| (a - b).abs() < 1e-5), "{intent:?} {rgb:?}: {dst:?} vs {one:?}");
         }
     }
@@ -118,6 +119,7 @@ fn many_pixels_convert_as_each_one_does() {
     let gray = IccProfile::from_bytes(None, &icc_bytes(GRAY).unwrap()).unwrap();
     let mut dst = [0.0; 6];
     gray.to_srgb_pixels(&[0.25, 0.75], &mut dst, Intent::RelativeColorimetric).unwrap();
+    // test-lint: allow all-unguarded both sides are arrays of 6 values
     assert!(dst.iter().zip([0.25, 0.25, 0.25, 0.75, 0.75, 0.75]).all(|(a, b)| (a - b).abs() < 0.01), "{dst:?}");
 }
 
@@ -153,6 +155,7 @@ fn icc_cmyk_converts_into_a_wide_rgb_space_directly_without_clipping_to_srgb() {
     // Same colour either way where sRGB holds it: a mid grey and paper white.
     for inks in [[0.0, 0.0, 0.0, 0.5], [0.0; 4]] {
         let (d, h) = (wide.cmyk_to_rgb(inks, Intent::RelativeColorimetric), wide.srgb_to_rgb(wide.cmyk_to_srgb(inks, false)));
+        // test-lint: allow all-unguarded d and h are [f32; 3]
         assert!(d.iter().zip(h).all(|(a, b)| (a - b).abs() < 0.02), "{inks:?}: direct {d:?}, through sRGB {h:?}");
     }
     // Cms::convert takes the direct route for CMYK.
@@ -169,7 +172,9 @@ fn black_point_compensation_maps_the_darkest_ink_to_rgb_black() {
     // Without compensation the profile's black is a dark grey; with it, rich black goes most of
     // the way to RGB black (not all: it isn't quite the darkest ink the profile prints, and the
     // profile's Lab → CMYK table carries no compensation of its own).
+    // test-lint: allow all-unguarded off is [f32; 3]
     assert!(off.iter().all(|v| *v > 0.1), "without: {off:?}");
+    // test-lint: allow all-unguarded on and off are [f32; 3]
     assert!(on.iter().zip(off).all(|(a, b)| *a < 0.09 && *a < b * 0.55), "with: {on:?}, without: {off:?}");
     // The screen shows what an sRGB conversion writes, compensated alike.
     let srgb = |bpc| {
@@ -181,7 +186,7 @@ fn black_point_compensation_maps_the_darkest_ink_to_rgb_black() {
         assert_eq!(c.cmyk_to_srgb(rich, false), c.cmyk_to_rgb(rich, Intent::RelativeColorimetric), "bpc {bpc}");
     }
     // White is untouched, and absolute colorimetric never compensates.
-    let white = icc_cmyk(true).cmyk_to_rgb([0.0; 4], Intent::RelativeColorimetric);
+    let white: [f32; 3] = icc_cmyk(true).cmyk_to_rgb([0.0; 4], Intent::RelativeColorimetric);
     assert!(white.iter().all(|v| *v > 0.99), "{white:?}");
     let abs = |bpc| icc_cmyk(bpc).cmyk_to_rgb(rich, Intent::AbsoluteColorimetric);
     assert_eq!(abs(true), abs(false));
@@ -197,12 +202,15 @@ fn simulate_black_ink_shows_a_loaded_cmyk_profiles_black_as_gray() {
     let device = ProofSetup { target: ProofTarget::Cmyk(c.settings().cmyk.clone()), ..Default::default() };
     let plain = c.proof_cmyk_to_srgb(k100, &device);
     let working = c.proof_cmyk_to_srgb(k100, &ProofSetup { target: ProofTarget::WorkingCmyk, ..Default::default() });
+    // test-lint: allow all-unguarded plain and working are [f32; 3]
     assert!(plain.iter().zip(working).all(|(a, b)| (a - b).abs() < 0.01), "device {plain:?}, working {working:?}");
     let black = c.proof_cmyk_to_srgb(k100, &ProofSetup { simulate_black: true, ..device.clone() });
+    // test-lint: allow all-unguarded plain and black are [f32; 3]
     assert!(plain.iter().zip(black).all(|(a, b)| b > a + 0.03), "black ink {black:?}, without {plain:?}");
     // Without black-point compensation the device shows the darkest ink as the press prints it.
     let off = icc_cmyk(false);
     let plain_off = off.proof_cmyk_to_srgb(k100, &ProofSetup { target: ProofTarget::Cmyk(off.settings().cmyk.clone()), ..Default::default() });
+    // test-lint: allow all-unguarded plain_off and black are [f32; 3]
     assert!(plain_off.iter().zip(black).all(|(a, b)| (a - b).abs() < 0.02), "without compensation {plain_off:?}, black ink {black:?}");
 }
 

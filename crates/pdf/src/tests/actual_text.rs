@@ -372,6 +372,7 @@ fn actual_text_over_glyphs_that_stand_for_very_long_texts_comes_in_once() {
 fn actual_text_fill_and_stroke_is_not_duplicated() {
     let report = open("2 Tr /Span << /ActualText (AB) >> BDC [(xy) 0 (zw)] TJ EMC (C) Tj");
     assert_eq!(plain(&report), "ABC");
+    // test-lint: allow all-unguarded the characters asserted above, ABC, are in runs
     assert!(texts(&report).iter().flat_map(|t| &t.runs).all(|r| r.style.has_stroke()));
 }
 

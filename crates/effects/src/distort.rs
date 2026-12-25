@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use vectorcraft_doc::{Appearance, Effect};
 
 use crate::util::{
-    catmull_rom, fit_piece, flag, map_handles_within, map_nonlinear_within, mean_size, noise, normal_at, num, pieces, seed, seg_cubic, smooth_points,
+    catmull_rom, fit_piece, flag, map_handles_within, map_nonlinear_within, mean_size, noise, normal_at, num, pieces, seed, smooth_points,
 };
 
 fn diag(b: Rect) -> f64 {
@@ -48,34 +48,20 @@ pub(crate) fn free_distort_corners(b: Rect, p: &Value) -> [Point; 4] {
     c.map(|q| Point::new(b.x0 + q.x * w, b.y0 + q.y * h))
 }
 
-/// Pucker & Bloat: anchors move toward (bloat) or away from (pucker) the centre, handles the
-/// opposite way.
+/// Pucker & Bloat: each anchor moves `amount` percent of its way to the center of `b` (away from it
+/// for a negative amount, Pucker), and each handle as far the other way. A straight segment's
+/// handles lie on its anchors, so it bends too.
 pub fn pucker_bloat(path: &PathData, b: Rect, amount: f64) -> PathData {
     let a = amount.clamp(-200.0, 200.0) / 100.0;
     if a == 0.0 {
         return path.clone();
     }
     let c = b.center();
-    // Lines have retracted handles: give them handles at 1/3 before distorting so they bulge.
-    {
-        let mut res = path.clone();
-        for (si, sp) in res.subpaths.iter_mut().enumerate() {
-            let n = sp.anchors.len();
-            let segs = sp.segment_count();
-            let orig = &path.subpaths[si];
-            for i in 0..segs {
-                let cub = seg_cubic(orig, i);
-                let j = (i + 1) % n;
-                sp.anchors[i].h_out = cub.p1;
-                sp.anchors[j].h_in = cub.p2;
-            }
-            for an in &mut sp.anchors {
-                let p = an.p;
-                *an = Anchor::with_handles(p.lerp(c, a * 0.5), an.h_in.lerp(c, -a * 0.5), an.h_out.lerp(c, -a * 0.5));
-            }
-        }
-        res
+    let mut res = path.clone();
+    for an in res.subpaths.iter_mut().flat_map(|sp| &mut sp.anchors) {
+        *an = Anchor::with_handles(an.p.lerp(c, a), an.h_in.lerp(c, -a), an.h_out.lerp(c, -a));
     }
+    res
 }
 
 /// Most points Roughen resamples one segment into.
@@ -300,7 +286,8 @@ pub(crate) fn transform_map(b: Rect, p: &Value, seed: u64) -> (Affine, usize) {
 }
 
 /// The one transformation of the Transform effect with params `p` on an object of bounds `b`
-/// (the reference point lies on them, unless [`pin_reference`] found it; `seed` for Random),
+/// (the reference point lies on them, with the room of the raster effects before the effect that `p`
+/// holds, [`crate::raster::reference_box`], unless [`pin_reference`] found it; `seed` for Random),
 /// whatever Transform Objects says. Each copy applies it once more to the last.
 pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
     let random = flag(p, "random", false);
@@ -308,7 +295,7 @@ pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
     let share = |k: u64| if random { (noise(seed, k, 0, 0) + 1.0) / 2.0 } else { 1.0 };
     let scale = |key: &str, k: u64| 1.0 + (num(p, key, 100.0).clamp(-MAX_SCALE, MAX_SCALE) / 100.0 - 1.0) * share(k);
     let reflect = |key: &str| if flag(p, key, false) { -1.0 } else { 1.0 };
-    let o = pinned_reference(p).unwrap_or_else(|| craft_geom::reference_point(b, reference(p))).to_vec2();
+    let o = pinned_reference(p).unwrap_or_else(|| craft_geom::reference_point(crate::raster::reference_box(b, p, seed), reference(p))).to_vec2();
     let m = move_values(p);
     let mut moved = Vec2::new(m.x * share(2), m.y * share(3));
     if let Some(map) = move_map(p) {
@@ -384,13 +371,17 @@ pub(crate) fn reference_map(p: &Value) -> Option<Affine> {
 /// Finds the reference point of effect `id` with merged params `p` when it is a Transform effect in
 /// art that a placement turned or skewed ([`REFERENCE_MAP`]). `measure` gives the reference box of
 /// the geometry the effect takes, moved by the map it is given, which turns the geometry back to
-/// how its file has it. The point goes in `p` in place of the map, and [`transform_affine`] uses it.
-pub(crate) fn pin_reference(id: &str, p: &mut Value, measure: impl FnOnce(Affine) -> Option<Rect>) {
+/// how its file has it. The room of the raster effects that `p` holds, on the object `seed` names, is
+/// turned back with it ([`crate::raster::turned_reference_box`]). The point goes in `p` in place of
+/// the map, and [`transform_affine`] uses it.
+pub(crate) fn pin_reference(id: &str, p: &mut Value, seed: u64, measure: impl FnOnce(Affine) -> Option<Rect>) {
     if id != "distort.transform" {
         return;
     }
     let Some(map) = reference_map(p) else { return };
-    let Some(b) = measure(map.inverse()) else { return };
+    let back = map.inverse();
+    let Some(b) = measure(back) else { return };
+    let b = crate::raster::turned_reference_box(b, p, seed, back);
     let at = map * craft_geom::reference_point(b, reference(p));
     if at.is_finite()
         && let Some(p) = p.as_object_mut()
