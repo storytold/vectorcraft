@@ -369,9 +369,9 @@ private editing data. VectorCraft:
   gradient mesh clipped to the shape or stroke outline it paints, at most 16 patches along each side, and a gradient
   along or across a stroke as pieces of the stroke filled with linear gradients and clipped to the stroke's outline,
   each with a warning. They are written as their average color on brushed strokes, on clipping paths with an opacity
-  mask, in pattern tiles, live envelopes and blends, and where the file's 4,000,000 objects leave no room for the whole mesh
-  or all the pieces; a freeform gradient also on a large canvas, in art cut to a clipping object, where it overprints, with a
-  see-through point in version 14 files, and past 262,144 mesh patches in the file; and a gradient along or across a
+  mask, in pattern tiles, live envelopes and blends, and where the file's 4,000,000 objects, or in a copy of art the
+  4,000,000 anchors of copies, leave no room for the whole mesh or all the pieces; a freeform gradient also on a large
+  canvas, in art cut to a clipping object, where it overprints, with a see-through point in version 14 files, and past 262,144 mesh patches in the file; and a gradient along or across a
   stroke of more than 4,096 pieces (256 in art cut to a clipping object) or whose pieces show more than 65,536 stops in all or, beside
   a bend, more than 256 in one piece, and past 1,048,576 such stops in the file. Where a
   stroke with a see-through gradient crosses itself, its pieces are drawn over each other, so the crossing is more opaque

@@ -1690,7 +1690,7 @@ impl<'a> Writer<'a> {
             // Without its style ([`Self::with_applied_style`]) the group may fit as its members,
             // which take one object less than the group.
             if applied && !self.applied_groups.contains(&art.id) {
-                self.left_out = charges.left_out;
+                self.forget_left_out(charges);
                 return self.mask(m);
             }
             return false;

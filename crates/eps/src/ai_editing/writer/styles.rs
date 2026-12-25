@@ -1159,7 +1159,7 @@ impl Writer<'_> {
         }
         let lines = self.body.split_off(body);
         self.give_back(charges, &lines);
-        self.left_out = charges.left_out;
+        self.forget_left_out(charges);
         self.bound.truncate(bound);
         self.assets_back(assets);
         // A definition written since may name some of the stories.
