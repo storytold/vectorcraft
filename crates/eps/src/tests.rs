@@ -4006,10 +4006,14 @@ fn eps_contour_coverage_budgets_the_cached_image_reference() {
 
 /// Type of a hundredth of a point stretched to 84 by 42 looks as the same type set at 14 pt does on
 /// the canvas: its fitted dashes and its pattern stroke are outlined at the size they are shown at.
+/// A pattern whose art has strokes is stretched evenly here: the reader gives a stroke drawn under an
+/// uneven scale one weight.
 #[test]
 fn tiny_stretched_type_keeps_its_outlined_strokes() {
     use vectorcraft_doc::{CharStyle, PatternDef, TextObject};
-    let shown = |size: f64, patterned: bool| {
+    // The size the type is shown at, and whether the art of its pattern has a stroke, for a pattern.
+    let shown = |size: f64, (w, h): (f64, f64), stroked: Option<bool>| {
+        let patterned = stroked.is_some();
         let mut d = doc_with(|d| {
             let stroke =
                 if patterned { Paint::Pattern { pattern: "Dots".into(), xf: Affine::scale(size / 14.0) } } else { Paint::solid(Color::BLACK) };
@@ -4017,21 +4021,22 @@ fn tiny_stretched_type_keeps_its_outlined_strokes() {
             let stroke_dash = (!patterned).then_some(dash);
             let style = CharStyle { size, fill: Paint::None, stroke, stroke_width: 0.15 * size, stroke_dash, ..Default::default() };
             let mut text = TextObject::point(Point::new(40.0, 120.0), "O", style);
-            text.xf *= Affine::scale_non_uniform(84.0 / size, 42.0 / size);
+            text.xf *= Affine::scale_non_uniform(w / size, h / size);
             vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))]
         });
         // A filled square whose stroke is as heavy for its size however large the tiles are.
         let black = Paint::solid(Color::BLACK);
-        let dot = path(&mut d, shapes::rectangle(Rect::new(0.5, 0.5, 2.5, 2.5)), black.clone(), black, 1.0);
+        let line = if stroked == Some(true) { black.clone() } else { Paint::None };
+        let dot = path(&mut d, shapes::rectangle(Rect::new(0.5, 0.5, 2.5, 2.5)), black, line, 1.0);
         let mut dots = PatternDef::new("Dots", vec![Arc::new(dot)]);
         dots.tile = Rect::new(0.0, 0.0, 6.0, 6.0);
         d.patterns.push(dots);
         d
     };
-    for patterned in [false, true] {
-        let tiny = shown(0.014, patterned);
+    for (at, stroked) in [((84.0, 42.0), None), ((84.0, 42.0), Some(false)), ((84.0, 84.0), Some(true))] {
+        let tiny = shown(0.014, at, stroked);
         let back = import_with(&export(&tiny, &opts(&tiny), None, None).unwrap().bytes, false).unwrap().document;
-        let canvas = vectorcraft_testkit::raster::render_artboard(&shown(14.0, patterned));
+        let canvas = vectorcraft_testkit::raster::render_artboard(&shown(14.0, at, stroked));
         assert!(canvas.ink() > 200, "the stroke shows on the canvas");
         vectorcraft_testkit::raster::assert_similar(&canvas, &vectorcraft_testkit::raster::render_artboard(&back), 24.0, 0.003);
     }

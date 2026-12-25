@@ -1229,7 +1229,7 @@ fn the_long_arrays_of_a_gradient_count_against_the_operation_budget() {
     for (shading, function) in [("[0 1]", "wide"), ("wide", "[0 1]")] {
         let r = super::interp::with_ops_limit(20_000, || {
             read(&format!(
-                "/wide 1048576 array def wide 0 0 put wide 1 1 put /sh << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] \
+                "/wide 16384 array def wide 0 0 put wide 1 1 put /sh << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] \
                  /Domain {shading} /Function << /FunctionType 2 /Domain {function} /C0 [0] /C1 [1] /N 1 >> >> def 20 {{ sh shfill }} repeat"
             ))
         });

@@ -152,13 +152,14 @@ mod tests {
     use crate::import::tests_generators::wmf_rectangle_with;
 
     /// A metafile preview's strokes are kept within the range a document takes at the size of the
-    /// page the preview is stretched over: a pen of 3 inches on a picture of 1 inch.
+    /// page the preview is stretched over: a pen of 1 inch on a picture of 1 inch, less than the
+    /// picture's diagonal, the widest a metafile's strokes come in.
     #[test]
     fn a_stretched_metafile_previews_strokes_are_kept_in_range() {
         let max = vectorcraft_doc::MAX_COORD;
-        // CreatePenIndirect: a solid black pen 3,000 units wide, 1,000 to the inch.
-        let wmf = wmf_rectangle_with(1000, vec![0x02FA, 0, 3000, 0, 0, 0]);
-        for (stretch, want) in [(2.0, 432.0), (20_000.0, max)] {
+        // CreatePenIndirect: a solid black pen 1,000 units wide, 1,000 to the inch.
+        let wmf = wmf_rectangle_with(1000, vec![0x02FA, 0, 1000, 0, 0, 0]);
+        for (stretch, want) in [(2.0, 144.0), (20_000.0, max)] {
             let doc = metafile_doc(&wmf, Rect::new(0.0, 0.0, 72.0 * stretch, 72.0 * stretch)).unwrap();
             let mut widths = vec![];
             doc.walk(|n| widths.extend(n.appearance.stroke().map(|st| st.width)));

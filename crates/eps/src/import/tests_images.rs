@@ -1221,13 +1221,16 @@ fn coarse_images_without_interpolate_draw_hard_pixels() {
     assert_eq!(pixelated(&dict("", large)), (true, None));
     assert_eq!(pixelated(&dict("/Interpolate false", large)), (true, None));
     assert_eq!(pixelated(&dict("/Interpolate true", large)), (false, None));
-    // The operand forms, which have no such entry, and an image mask, colorized or in a pattern.
+    // The operand forms, which have no such entry, and an image mask, colorized or the opacity mask
+    // of the area it paints with a pattern.
     assert_eq!(pixelated("100 100 scale 2 2 1 [2 0 0 -2 0 2] {<40c0>} image"), (true, None));
     let stencil = "100 100 scale 2 2 true [2 0 0 -2 0 2] {<40c0>} imagemask";
     assert_eq!(pixelated(stencil), (true, None));
     let pattern = "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 \
                    /PaintProc { pop 1 0 0 setrgbcolor 0 0 2 2 rectfill } >> matrix makepattern setpattern";
-    assert_eq!(pixelated(&format!("{pattern} {stencil}")), (true, None));
+    let r = read(&format!("{pattern} {stencil}"));
+    let marks: Vec<_> = all(&r.document).iter().filter_map(|n| n.extras().mask.as_ref()).map(|m| hard_pixels(&m.art)).collect();
+    assert_eq!(marks, [(true, None)]);
     // At exactly 2 points a pixel it is coarse; just under, or coarse one way only, it isn't.
     assert_eq!(pixelated(&dict("", (4.0, 4.0))), (true, None));
     // 61 samples over 122 points: 2 points each, a hair less once the matrix is inverted.

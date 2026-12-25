@@ -401,9 +401,13 @@ fn memory_left(it: &mut Interp) -> usize {
     let (mut least, mut most) = (0usize, 1usize << 31);
     while least < most {
         let n = least + (most - least).div_ceil(2);
-        let fits = it.alloc(n).is_ok();
-        it.unalloc(n);
-        if fits { least = n } else { most = n - 1 }
+        // Bytes refused aren't counted: only those given are given back.
+        if it.alloc(n).is_ok() {
+            it.unalloc(n);
+            least = n;
+        } else {
+            most = n - 1;
+        }
     }
     least
 }
