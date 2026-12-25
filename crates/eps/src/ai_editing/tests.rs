@@ -26057,7 +26057,7 @@ fn a_replacement_by_a_nine_slice_symbol_survives_a_round_trip() {
     assert_eq!((v.of.as_str(), v.swaps[0].symbol.as_str(), v.swaps[0].scale), ("Card", "Star", [0.25, 0.5]));
     let own = back.symbols.iter().find(|s| s.name == "Card variant").unwrap();
     let NodeKind::SymbolInstance { symbol, xf } = &own.art.children().unwrap()[0].kind else { panic!("an instance") };
-    assert_eq!((symbol.as_str(), xf.as_coeffs().map(r3)), ("Star", [0.25, 0.0, 0.0, 0.5, -20.0, 0.0]));
+    assert_eq!((symbol.as_str(), xf.as_coeffs().map(r3)), ("Star", [0.25, 0.0, 0.0, 0.5, -20.0, 0.0].map(r3)));
 }
 
 /// A record that would place the replacement elsewhere than the variant's art does leaves an
