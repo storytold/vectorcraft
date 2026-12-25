@@ -29,8 +29,7 @@ Y-up page space is flipped so each page's top-left is the artboard's origin.
 
 These are skipped or approximated. Each kind is named once in the warnings, with a count.
 
-Files with text effects (`TextEffs`), and FreeHand 8 files with text on a path
-(`PathTextLineInfo`), are refused, because the size of those records is not confirmed.
+Files with text effects (`TextEffs`) are refused, because the size of that record is not confirmed.
 So are FreeHand 8 and 9 files with a contour gradient (`ContourFill`, `NewContourFill`).
 Placed images are left out when the drawing only links to them, when they have no size, or when
 they are damaged or in a format VectorCraft does not read. A shape filled with such an image shows
@@ -55,8 +54,8 @@ warning. The path itself is not drawn. When the record names no path, names a sh
 plain path, or names a path with no length, the text is placed at the frame the record stores,
 and a missing left or top counts as 0. A record with neither a left nor a top is placed at the
 top left of the first page. Both cases give a warning.
-`PathTextLineInfo`, stored for text on a path, is skipped in versions 9 to 11. The record is 46
-bytes in the FreeHand 9, 10 and MX files that were checked.
+`PathTextLineInfo`, stored for text on a path, is skipped by its row count, 6 bytes and 8 for each
+row, in every version. The files that were checked all store five rows, 46 bytes.
 A file whose layers cannot be found opens with empty pages and a warning.
 Records that no layer reaches (unused swatches, a symbol master that is never instanced) are
 not drawn. Sizes that the description does not fix refuse the file instead of guessing.
@@ -107,7 +106,6 @@ decompressor diagnostic:
 * `the FreeHand file claims more path geometry than can be read`
 * `the FreeHand file claims more entries than can be read`
 * `the FreeHand file has a record whose size is not known`
-* `the FreeHand file has text on a path, which cannot be read from this FreeHand version`
 * `the FreeHand file has text effects, which cannot be read`
 * `the FreeHand file has a contour gradient, which cannot be read from this FreeHand version`
 * `unsupported FreeHand version {n}: VectorCraft opens FreeHand 8 to MX (11); open it in a newer FreeHand and save, or export it as EPS, PDF or AI`
@@ -136,21 +134,30 @@ checked by inspecting existing files locally. All fixtures checked into this rep
   was written. No code was translated or copied.
 * **Checked locally, not committed.** The reader was checked against FreeHand 9 and 10 files and a
   collection of MX files their owners supplied for local testing. The record sizes of version 8 were
-  checked against one drawing copied as clipboard data. Those files are not in this repository.
-* **Attribute lists in version 8.** `ElemPropLst` and `StylePropLst` start with the number of pairs
-  there is room for, then the number of pairs, as in version 9. The reference leaves the first number
-  out of version 8. It comes from a drawing copied as FreeHand 8 clipboard data, whose 79 records line up
-  only with it. All of that drawing's lists are full. The room left in a list that is not full is
-  skipped, as it is in the other version 8 lists, but no such list was available to check.
+  checked against 129 version 8 drawings, one of them copied as clipboard data, and all of them open.
+  Those files are not in this repository.
+* **Record sizes in version 8.** A version 8 file lists the fields of each record type it uses, so the
+  sizes below come from the files. They differ from the reference:
+  * `ElemPropLst` and `StylePropLst` start with the number of pairs there is room for, then the number
+    of pairs, as in version 9.
+  * A `LinePat` with no dashes is 10 bytes.
+  * `Color6` and `TintColor6` have 4 bytes for each ink amount. The base color of `TintColor6` is at
+    byte 14 in versions 8 and 9, and at byte 16 from version 10. The drawings of every version that
+    were checked have 3, 4 or 7 amounts in a `Color6` and 4 in a `TintColor6`.
+  * A row of `PathTextLineInfo` is four 2-byte numbers.
+  * `Block` is 11 ids and 16 bytes.
+  * The rows that `Paragraph`, `MDict`, `LineTable` and the lists have room for and do not use are
+    stored, and are skipped. No `Paragraph` or `MDict` with unused rows was available to check.
 * **Placed images.** The record layout, version 8 included, is in the same reference. It was
-  checked against placed bitmaps in FreeHand 9, 10 and MX files. No version 8 file with a placed
-  image was available to check.
+  checked against placed bitmaps in FreeHand 9, 10 and MX files. Version 8 drawings with placed
+  images open, but the place of the pictures was not checked.
 * **Blends of groups.** The reference gives `MultiBlend` no parent id and does not say what its
   lists hold. Both come from a FreeHand 9 file with two such blends: the parent is the layer they
   are on, and the record after each blend lines up only with that id. In those blends and in the
   69 `NewBlend` records of two more FreeHand 9 files and a FreeHand 10 file, the last two lists
-  repeat the paths of the first and the last object, with the same boxes and paint. No version 8
-  or MX file with a blend was available to check.
+  repeat the paths of the first and the last object, with the same boxes and paint. Version 8 drawings
+  with `NewBlend` records open. No version 8 file with a `MultiBlend` and no MX file with a blend was
+  available to check.
 
 ## Validation
 
