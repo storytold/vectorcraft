@@ -1221,6 +1221,41 @@ fn move_takes_several_effects_that_land_together_in_order() {
     assert_eq!(node(&s, id).appearance, before);
 }
 
+/// A 3D effect's environment is set with `effect.setParams` in one undo step and saved in the native
+/// file; an unknown environment and a value out of range are refused without an undo step.
+#[test]
+fn a_3d_environment_is_one_undo_step_and_saved() {
+    let (mut s, id) = session_with_rect();
+    s.execute("effect.apply", &json!({"effect": effects::EXTRUDE, "ids": [id.0], "item": null})).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    for (params, why) in [
+        (json!({"environment": "beach"}), "environment must be one of studio"),
+        (json!({"environmentRotation": 181}), "environmentRotation must be a number from -180 to 180"),
+        (json!({"environmentIntensity": 201}), "environmentIntensity must be a number from 0 to 200"),
+    ] {
+        let before = s.doc().unwrap().doc.clone();
+        let e = s.execute("effect.setParams", &json!({"ids": [id.0], "index": 0, "item": null, "params": params})).unwrap_err().to_string();
+        assert!(e.contains(why), "{params}: {e}");
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    let plain = effects::solid_art(&node(&s, id)).unwrap();
+    let params = json!({"environment": "warehouse", "environmentRotation": -45, "environmentIntensity": 150});
+    s.execute("effect.setParams", &json!({"ids": [id.0], "index": 0, "item": null, "params": params})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    let art = effects::solid_art(&node(&s, id)).unwrap();
+    assert_ne!(art, plain);
+    // Saved and opened again, the effect keeps its environment and draws the same.
+    let restored = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let fx = &restored.node(id).unwrap().appearance.effects[0];
+    for (key, value) in params.as_object().unwrap() {
+        assert_eq!(fx.params.get(key), Some(value), "{key}");
+    }
+    assert_eq!(effects::solid_art(restored.node(id).unwrap()).unwrap(), art);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(effects::solid_art(&node(&s, id)).unwrap(), plain);
+}
+
 /// A 3D effect's shadow is set with `effect.setParams` in one undo step, saved in the native file,
 /// drawn in exports and kept as a path by Expand Appearance; settings out of range are refused
 /// without an undo step.
