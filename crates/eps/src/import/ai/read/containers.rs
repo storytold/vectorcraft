@@ -1,7 +1,7 @@
 use super::directives::holds_text_slot;
 use super::document::{BindingRef, slot_of};
 use super::legacy_object::{LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
-use super::ops::{paints_apart, path_rule, take_attributes};
+use super::ops::{keep_contents, paints_apart, path_rule, show_look_members, take_attributes};
 use super::types::{Frame, GState, Kind, MAX_DEPTH, MAX_NODES, MAX_TAGS, PendingEnvelope, SetFor};
 use super::{
     AppearanceItem, Arc, BezPath, BlendMode, FillRule, HashMap, HashSet, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl, Rc,
@@ -119,6 +119,15 @@ impl<'a> Reader<'a> {
         n
     }
 
+    /// A shown object the file doesn't have, made of clipping paths and what they clip.
+    pub(super) fn joined(&mut self, kind: NodeKind) -> Node {
+        let n = Node::new(self.doc.alloc_id(), kind);
+        if !n.children().into_iter().flatten().any(|c| c.visible && !self.joined_hidden.contains(&c.id)) {
+            self.joined_hidden.insert(n.id);
+        }
+        n
+    }
+
     pub(super) fn end_container(&mut self, what: &str, hidden: bool) -> Result<(), String> {
         self.multi_mask_container_ends()?;
         let f = match what {
@@ -207,7 +216,9 @@ impl<'a> Reader<'a> {
             // paint for all its paths keeps it one compound path, its holes cut.
             Kind::Compound if kids.iter().any(|k| self.looks.contains(&k.id) && paints_apart(k)) => {
                 let (children, clip) = self.clip_first(kids, &clips, true, self.nesting() + 1)?;
-                self.new_node(NodeKind::Group { children, clip }, &gs)
+                let mut look = self.new_node(NodeKind::Group { children, clip }, &gs);
+                show_look_members(&mut look, &self.own_states, &self.joined_hidden);
+                look
             }
             Kind::Compound => {
                 let made;
@@ -345,6 +356,11 @@ impl<'a> Reader<'a> {
             return None;
         }
         self.ungrouped_hidden.insert(slot.id, groups.iter().copied().chain([slot]).filter(|n| !n.visible).map(|n| n.id).collect());
+        // A state of its own that a group has is the type's, with the states inside that group.
+        let mut inward = groups.iter().copied().chain([slot]);
+        if let Some(own) = inward.find_map(|n| self.own_states.get(&n.id).copied()) {
+            self.own_states.insert(slot.id, own && inward.all(|n| n.visible));
+        }
         let mut slot = slot.clone();
         if self.painted_frames.contains_key(&slot.id) {
             self.ungrouped_looks.insert(slot.id, look_of(&slot));
@@ -572,7 +588,7 @@ impl<'a> Reader<'a> {
             if levels.peek().is_none() {
                 return Ok((inner, true));
             }
-            children = vec![Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Group { children: inner, clip: true }))];
+            children = vec![Arc::new(self.joined(NodeKind::Group { children: inner, clip: true }))];
         }
         Ok((children, false))
     }
@@ -632,8 +648,8 @@ impl<'a> Reader<'a> {
         let mut first = clips.next()?;
         let common = NodeKind::Path { path: area, rule: FillRule::NonZero, live: None, clipping: true, guide: false };
         if painted {
-            let inner = std::iter::once(Node::new(self.doc.alloc_id(), common)).chain(rest.into_iter().map(|(_, n)| n)).map(Arc::new).collect();
-            let group = Node::new(self.doc.alloc_id(), NodeKind::Group { children: inner, clip: true });
+            let inner = std::iter::once(self.joined(common)).chain(rest.into_iter().map(|(_, n)| n)).map(Arc::new).collect();
+            let group = self.joined(NodeKind::Group { children: inner, clip: true });
             if let NodeKind::Path { clipping, .. } = &mut first.kind {
                 *clipping = true;
             }
@@ -667,7 +683,7 @@ impl<'a> Reader<'a> {
                 let shared =
                     clip.split_first().and_then(|((_, first), others)| others.iter().all(|(_, n)| look(n) == look(first)).then(|| look(first)));
                 let children = clip.into_iter().map(|(_, n)| Arc::new(n)).collect();
-                let mut n = Node::new(self.doc.alloc_id(), NodeKind::Compound { children, rule });
+                let mut n = self.joined(NodeKind::Compound { children, rule });
                 if let Some((appearance, opacity, blend)) = shared {
                     n.appearance = appearance;
                     n.opacity = opacity;
@@ -715,6 +731,9 @@ impl<'a> Reader<'a> {
         }
         (fill.opacity, fill.blend, fill.isolate, fill.knockout, fill.knockout_shape, fill.visible, fill.locked) =
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape, n.visible, n.locked);
+        if let Some(own) = self.own_states.get(&n.id).copied() {
+            self.own_states.insert(fill.id, own);
+        }
         // The opacity mask's art is a copy with ids of its own, linked to the same swatches.
         if let Some(mut mask) = n.extras().mask.clone() {
             let mut art = self.doc.reid(&mask.art);
@@ -962,6 +981,7 @@ impl<'a> Reader<'a> {
                         // The editing data keeps the source text inside the envelope's options;
                         // its visible result is the outlined art the PDF page carries.
                         slot.visible = false;
+                        self.own_states.insert(slot.id, false);
                         self.add(slot, false)?;
                     }
                     // An envelope of type keeps its drawn art and its type, hidden, as above, until
@@ -1253,7 +1273,7 @@ impl<'a> Reader<'a> {
     /// contents are being edited, those contents (the mesh then is in the dictionary); either way the
     /// distorted art follows on plain lines. The source text in the contents stays, hidden, as the
     /// dictionary's does. The group is kept in [`Reader::envelope_art`] for the envelope to be made
-    /// of. Whether it was dropped.
+    /// of; a hidden envelope's is hidden, and what it holds isn't. Whether it was dropped.
     pub(super) fn drop_envelope_art(&mut self) -> bool {
         let Some(n) = self.last_object() else { return false };
         let id = n.id;
@@ -1262,11 +1282,13 @@ impl<'a> Reader<'a> {
         }
         let mut slots = vec![];
         if let Some(f) = self.frames.last_mut()
-            && let Some(group) = f.children.pop()
+            && let Some(mut group) = f.children.pop()
         {
+            show_look_members(&mut group, &self.own_states, &self.joined_hidden);
             envelope_text_slots(&group, &mut slots);
             for mut slot in slots {
                 slot.visible = false;
+                self.own_states.insert(slot.id, false);
                 f.children.push(slot);
             }
             self.envelope_art = Some(group);
@@ -1320,6 +1342,8 @@ impl<'a> Reader<'a> {
         self.blend_budget = budget;
         let mut steps = f.children.remove(drawn);
         f.children.remove(at);
+        // A hidden blend's steps are hidden as one, and so is what its keys hold.
+        show_look_members(&mut steps, &self.own_states, &self.joined_hidden);
         match live {
             Some(kind) => {
                 // The steps the blend lays out count as the objects they draw, as its drawn steps
@@ -1330,6 +1354,16 @@ impl<'a> Reader<'a> {
                     (steps.opacity, steps.blend, steps.isolate, steps.knockout, steps.knockout_shape);
                 // Its note, URL and data (object tags) too.
                 blend.extras_mut().attrs = steps.extras_mut().attrs.take();
+                // The keys are the blend's own now, not a copy on `%_` lines, unless the steps are on
+                // them too: the look of an object around the blend keeps them.
+                if !self.hidden_ids.contains(&steps.id) {
+                    keep_contents(&blend, &mut self.hidden_ids, &mut self.kept_type);
+                }
+                show_look_members(&mut blend, &self.own_states, &self.joined_hidden);
+                // Steps with a state of their own give it to the blend.
+                if let Some(own) = self.own_states.get(&steps.id).copied() {
+                    self.own_states.insert(blend.id, own);
+                }
                 f.children.push(blend);
             }
             None => {
@@ -1372,16 +1406,24 @@ impl<'a> Reader<'a> {
             return;
         }
         let Some(p) = self.envelopes.pop() else { return };
+        if p.typed {
+            self.keep_envelope_type(p.siblings);
+        }
         let scale = self.space_scale();
         let pages = self.pages_in_doc();
-        let drawn = self.frames.last().and_then(|f| {
+        let drawn = self.frames.last_mut().and_then(|f| {
             let at = only_kept(&f.children, p.siblings, &self.legacy_left_out)?;
+            // Hidden drawn art is hidden as one: what it holds is compared with the envelope, and
+            // shows with it.
+            show_look_members(f.children.get_mut(at)?, &self.own_states, &self.joined_hidden);
             Some((at, f.children.get(at)?))
         });
         let Some((at, drawn)) = drawn else {
             self.warn(crate::import::ai::envelope::drawn_note(p.typed));
             return;
         };
+        // No page shows a hidden one.
+        let pages: &[super::Rect] = if drawn.visible { &pages } else { &[] };
         if p.typed {
             self.wait_for_type(p, at);
             return;
@@ -1419,7 +1461,7 @@ impl<'a> Reader<'a> {
         (shown.visible, shown.opacity) = (true, 1.0);
         let mut plain = drawn.clone();
         (plain.visible, plain.opacity) = (true, 1.0);
-        let mut alike = crate::import::ai::envelope::drawn_alike(&shown, &plain, layer, &shared, &pages, &mut self.envelope_spent);
+        let mut alike = crate::import::ai::envelope::drawn_alike(&shown, &plain, layer, &shared, pages, &mut self.envelope_spent);
         // In Edit Contents, a grid that draws the contents elsewhere than the drawn art is checked
         // again moved onto that art.
         if !alike
@@ -1428,7 +1470,7 @@ impl<'a> Reader<'a> {
         {
             self.envelope_checks -= 1;
             (envelope.kind, shown.kind) = (kind.clone(), kind);
-            alike = crate::import::ai::envelope::drawn_alike(&shown, &plain, layer, &shared, &pages, &mut self.envelope_spent);
+            alike = crate::import::ai::envelope::drawn_alike(&shown, &plain, layer, &shared, pages, &mut self.envelope_spent);
         }
         if !alike {
             self.warn(crate::import::ai::envelope::DRAWN);
@@ -1447,12 +1489,51 @@ impl<'a> Reader<'a> {
         {
             let id = envelope.id;
             let drawn = std::mem::replace(slot, envelope);
+            // Drawn art with a state of its own gives it to the envelope.
+            if let Some(own) = self.own_states.get(&drawn.id).copied() {
+                self.own_states.insert(id, own);
+            }
             self.envelopes_drawn.push((id, drawn));
         }
     }
 }
 
 impl Reader<'_> {
+    /// The source type of the envelope whose drawn art was just read, the slots before that art
+    /// (at `at` in this container), is the envelope's own and not a copy on `%_` lines, unless the
+    /// art is on them too: the look of an object around the envelope keeps it
+    /// ([`Reader::kept_type`]).
+    fn keep_envelope_type(&mut self, at: usize) {
+        let Some(f) = self.frames.last() else { return };
+        if f.children.get(at).is_some_and(|drawn| self.hidden_ids.contains(&drawn.id)) {
+            return;
+        }
+        let before = f.children.get(..at).unwrap_or_default();
+        for slot in before.iter().rev().take_while(|n| is_type_slot(n) && self.own_states.get(&n.id) == Some(&false)) {
+            // The slots before one kept already are kept too.
+            if !self.kept_type.insert(slot.id) {
+                break;
+            }
+        }
+    }
+
+    /// The drawn art that may take a live envelope's place again ([`super::Structure::envelopes_drawn`])
+    /// shows as the envelope does: one in a hidden object's look shows in the look.
+    pub(super) fn show_drawn_art_as_envelopes(&mut self) {
+        if self.envelopes_drawn.is_empty() {
+            return;
+        }
+        let mut shown = HashMap::new();
+        self.doc.walk(|n| {
+            if matches!(n.kind, NodeKind::Envelope { .. }) {
+                shown.insert(n.id, n.visible);
+            }
+        });
+        for (id, drawn) in &mut self.envelopes_drawn {
+            drawn.visible = shown.get(id).copied().unwrap_or(drawn.visible);
+        }
+    }
+
     /// An envelope of type `p` whose drawn art was just read (the object at `at` in this container):
     /// it waits for its type to be laid out ([`crate::import::ai::envelope::TypedEnvelope`]), unless
     /// objects the reader couldn't read are in it, or too many already wait. Then it keeps its
@@ -1848,6 +1929,24 @@ mod tests {
                 assert_eq!(result.unwrap_err(), "its clipping masks are nested too deeply", "{label}");
             }
             assert_eq!(reader.warnings.iter().any(|w| w.contains("read as one clipping path")), fits, "{label}");
+        }
+    }
+
+    /// A clipping path's fill read apart has the state the path has of its own.
+    #[test]
+    fn a_fill_read_apart_keeps_its_clipping_paths_own_state() {
+        // GUARDS: the fill of a clipping path hidden for itself showed in a hidden object's look.
+        for own in [None, Some(true), Some(false)] {
+            let mut reader = Reader::new(&[]);
+            let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mut path = Node::path(reader.doc.alloc_id(), rect, Default::default());
+            path.appearance.set_fill(Paint::solid(vectorcraft_color::Color::BLACK));
+            if let Some(own) = own {
+                reader.own_states.insert(path.id, own);
+            }
+            let fill = reader.fill_apart(&mut path).unwrap();
+            assert_ne!(fill.id, path.id);
+            assert_eq!(reader.own_states.get(&fill.id).copied(), own);
         }
     }
 

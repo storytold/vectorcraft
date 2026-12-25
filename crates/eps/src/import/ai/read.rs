@@ -71,7 +71,8 @@
 //! - Art with an appearance the format can't write as plain art (several fills or strokes,
 //!   effects, brushes) comes first as that look, drawn (a group, or an image where an effect
 //!   rasterizes it), then the object itself on `%_`
-//!   lines and `1 (style) XW`: the drawn look is kept, named after the object.
+//!   lines and `1 (style) XW`: the drawn look is kept, named after the object. Of a hidden object's
+//!   look, the group is hidden and what it draws isn't.
 //! - Patterns: `%AI3_BeginPattern: (name)`, `(name) llx lly urx ury` (the tile, in the pattern's
 //!   space, y up), the tile's art (on `%_` lines in newer files), `E`, `%AI3_EndPattern`; each is
 //!   read by a reader of its own and becomes a pattern swatch. An unpainted path whose dictionary
@@ -793,6 +794,13 @@ struct Reader<'a> {
     blend_budget: usize,
     /// The group on `%_` lines an envelope's dictionary just took (see [`Reader::drop_envelope_art`]).
     envelope_art: Option<Node>,
+    /// Whether an object shows where the `Xw` state around it doesn't say: an envelope's source type,
+    /// hidden beside the envelope's drawn art, and the art of text that was never updated, which is
+    /// read with a state of its own ([`ops::show_look_members`]).
+    own_states: HashMap<NodeId, bool>,
+    /// The objects the reader makes where the file has none ([`Reader::joined`]) that hold nothing
+    /// shown: that they show says nothing of the `Xw` state around them.
+    joined_hidden: HashSet<NodeId>,
     /// The envelope dictionaries whose `AIDeformArtKey` block (`X=` … `X+`) is being read, as how
     /// many frames were open with each one innermost, innermost last. The block's art is art: a
     /// dictionary in it is read as it is in a container ([`Reader::end_obj`]).
@@ -869,7 +877,8 @@ struct Reader<'a> {
     /// How many more slots the [`TypeLeftPlain::beside`] lists of `type_left_plain` may hold in all.
     type_beside: usize,
     /// The text slots in [`Self::hidden_ids`] that came in with an object that replaced or joined its
-    /// drawn look (see [`Self::style_marker`]): the look of an object around them keeps them. They
+    /// drawn look (see [`Self::style_marker`]), in a live blend's keys, or as the source type of an
+    /// envelope with drawn art: the look of an object around them keeps them. They
     /// stay in `hidden_ids`, by which a story also written plainly loses its copy on `%_` lines.
     kept_type: HashSet<NodeId>,
     /// Objects followed by samples of the pen (`(…) Xt n XD`), which aren't read: such an object
@@ -1194,6 +1203,8 @@ impl<'a> Reader<'a> {
             blend_record: None,
             blend_budget: BLEND_BUDGET,
             envelope_art: None,
+            own_states: HashMap::new(),
+            joined_hidden: HashSet::new(),
             envelope_blocks: Vec::new(),
             envelopes: Vec::new(),
             envelope_checks: super::envelope::MAX_CHECKED,

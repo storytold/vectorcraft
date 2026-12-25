@@ -927,10 +927,16 @@ impl<'a> Reader<'a> {
         {
             return;
         }
-        // A variable-width stroke's look that draws nothing but copies read from `%_` lines: an
-        // empty group, with nothing to check the stroke against.
+        // A stroke whose widths are one centered array, on an object other than type whose look draws
+        // something: the look is checked below. The look stays without a check on anything but a path
+        // or a compound path, in a brush's art, and once no check is left.
+        let varies = self.styles.get(&style).is_some_and(|st| st.centered) && slot_of(object.name.as_deref()).is_none();
+        let (ids, states) = ((&self.hidden_ids, &self.kept_type), (&self.own_states, &self.joined_hidden));
+        let centered = varies && draws_once_shown(look, hidden, ids, states);
+        // Such a stroke's look that draws nothing but copies read from `%_` lines: an empty group,
+        // with nothing to check the stroke against.
         let drawn;
-        let look = if !hidden && self.styles.get(&style).is_some_and(|st| centered_with_only_copies(object, look, st, &self.hidden_ids)) {
+        let look = if varies && !centered && !hidden && matches!(look.kind, NodeKind::Group { .. }) {
             let mut copy = look.clone();
             if let Some(children) = copy.children_mut() {
                 children.clear();
@@ -953,15 +959,11 @@ impl<'a> Reader<'a> {
                 _ => false,
             })
         };
-        // A stroke whose widths are one centered array, on an object other than type whose look draws
-        // something: the look is checked below. The look stays without a check on anything but a path
-        // or a compound path, in a brush's art, and once no check is left.
-        let centered = self.styles.get(&style).is_some_and(|st| centered_with_look(object, look, st));
         let unchecked = centered && !can_check_widths(object, self.in_brush_art, self.dash_checks);
         // A group with drawn looks put back in it is checked against its own look below.
         let put_back = self.styles.get(&style).and_then(|st| with_member_looks(&mut self.member_looks, object, look, st, self.in_brush_art));
         let object = put_back.as_ref().map_or(object, |p| &p.group);
-        let turn =self.turned.filter(|(id, _)| *id == object.id).map_or(0.0, |(_, turn)| turn);
+        let turn = self.turned.filter(|(id, _)| *id == object.id).map_or(0.0, |(_, turn)| turn);
         let paints = StylePaints {
             gradients: &self.gradients,
             patterns: &self.pattern_tiles,
@@ -998,9 +1000,7 @@ impl<'a> Reader<'a> {
         // the file can draw its effect unlike VectorCraft's on outlines. The check is paid for in
         // [`super::member_looks::MAX_WORK`].
         let appearance = appearance.filter(|ap| {
-            put_back
-                .as_ref()
-                .is_none_or(|p| !unread_around && put_back_alike(p, ap, look, (&self.hidden_ids, &self.kept_type), hidden, self.doc.alloc_id()))
+            put_back.as_ref().is_none_or(|p| !unread_around && put_back_alike(p, ap, look, ids, states, hidden, self.doc.alloc_id()))
         });
         // An image with a Warp is the object only where its live warp draws as its drawn look, and
         // while the import has a check left for it; otherwise its drawn look stays. So is a stroke
@@ -1024,7 +1024,7 @@ impl<'a> Reader<'a> {
                     let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
                     let shown = !hidden && object.visible && look.visible;
                     let on: &[Rect] = if shown { &pages } else { &[] };
-                    look_alike(object, &ap, look, None, (&self.hidden_ids, &self.kept_type), hidden, layer, &shared, on, &mut self.envelope_spent)
+                    look_alike(object, &ap, look, None, ids, states, hidden, layer, &shared, on, &mut self.envelope_spent)
                 };
                 alike.then_some(ap)
             }
@@ -1037,7 +1037,7 @@ impl<'a> Reader<'a> {
                     let layer = self.doc.alloc_id();
                     let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
                     let mut spent = crate::import::ai::envelope::Spent::default();
-                    look_alike(object, &ap, look, varied.as_ref(), (&self.hidden_ids, &self.kept_type), hidden, layer, &shared, &[], &mut spent)
+                    look_alike(object, &ap, look, varied.as_ref(), ids, states, hidden, layer, &shared, &[], &mut spent)
                 };
                 alike.then_some(ap)
             }
@@ -1099,15 +1099,11 @@ impl<'a> Reader<'a> {
                 self.kept_type.insert(object.id);
             }
         }
-        // Showing the look of a hidden object shows what it draws.
-        let shows_members = (centered || dashed.is_some()) && !look.visible;
-        if shows_members {
-            show_members(look);
-        }
         if is_text {
             // A text object stays the type it is: over what else its look draws, or in place of a
             // look that was only its type. Its transparency is written on its look.
             let empty = look.children().is_some_and(|c| c.is_empty());
+            show_look_members(look, &self.own_states, &self.joined_hidden);
             // The copies of the type its look drew went. One copy beside other art is the
             // characters themselves, under the style's drawing that stays; more copies, or a look
             // that draws nothing else (the groups the copy was in may stay, empty) and shows no
@@ -1147,10 +1143,10 @@ impl<'a> Reader<'a> {
             (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape) = (1.0, BlendMode::Normal, false, Knockout::Neutral, false);
             let (visible, locked, slot) = (object.visible, object.locked, object.id);
             (object.opacity, object.blend, object.isolate, object.knockout_shape) = (1.0, BlendMode::Normal, false, false);
+            // The group has the hidden state and the lock, not the look or the type in it.
+            (look.visible, look.locked) = (true, false);
             object.visible = true;
             object.locked = false;
-            // A hidden group hides the look, so the look shows with it.
-            look.visible |= shows_members && !visible;
             let mut group = Node::group(self.doc.alloc_id(), vec![Arc::new(look), Arc::new(object)]);
             (group.opacity, group.blend, group.isolate, group.knockout, group.knockout_shape) = state;
             group.visible = visible;
@@ -1161,6 +1157,7 @@ impl<'a> Reader<'a> {
             }
             return;
         }
+        show_look_members(look, &self.own_states, &self.joined_hidden);
         stand_for(look, &object);
         if !hidden {
             self.drawn_looks += 1;
@@ -1703,11 +1700,12 @@ fn image_warps(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
 /// one centered width array, or the effects of a group with drawn looks put back in it) draw as
 /// `look`, its drawn look, compared over all that it draws, effects included
 /// ([`crate::import::ai::envelope::warped_alike`]), on `layer`, a layer id no other node has? Both
-/// are drawn shown, opaque and in the Normal mode; a hidden look is drawn with every object in it
-/// shown, as the hidden object's look holds them. With `varied`, the differences are weighed against
-/// the pixels where it shows: the stroke with a centered width array, or the looks put back in the
-/// group. Unless the look is on `%_` lines itself (`hidden`), the copies in it that are on `%_`
-/// lines (`hidden_ids`) are left out, but not the text slots of `kept_type` ([`strip`]).
+/// are drawn shown, opaque and in the Normal mode; a hidden look is drawn with what it holds shown
+/// as it is once the look is ([`show_look_members`], by `own` and `joined`). With `varied`, the
+/// differences are weighed against the pixels where it shows: the stroke with a centered width
+/// array, or the looks put back in the group. Unless the look is on `%_` lines itself (`hidden`),
+/// the copies in it that are on `%_` lines (`hidden_ids`) are left out, but not the text slots of
+/// `kept_type` ([`strip`]).
 #[allow(clippy::too_many_arguments)]
 fn look_alike(
     object: &Node,
@@ -1715,6 +1713,7 @@ fn look_alike(
     look: &Node,
     varied: Option<&WeighedStroke>,
     (hidden_ids, kept_type): (&HashSet<NodeId>, &HashSet<NodeId>),
+    (own, joined): (&HashMap<NodeId, bool>, &HashSet<NodeId>),
     hidden: bool,
     layer: NodeId,
     shared: &crate::import::ai::envelope::Shared<'_>,
@@ -1727,9 +1726,7 @@ fn look_alike(
     if !hidden {
         strip(&mut plain, hidden_ids, kept_type);
     }
-    if !plain.visible {
-        show_members(&mut plain);
-    }
+    show_look_members(&mut plain, own, joined);
     for n in [&mut live, &mut plain] {
         (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
     }
@@ -1797,17 +1794,18 @@ fn put_back_alike(
     appearance: &Appearance,
     look: &Node,
     copies: (&HashSet<NodeId>, &HashSet<NodeId>),
+    states: (&HashMap<NodeId, bool>, &HashSet<NodeId>),
     hidden: bool,
     layer: NodeId,
 ) -> bool {
-    let shared = crate::import::ai::envelope::Shared { patterns: &[], images: &Default::default() };
+    let shared =crate::import::ai::envelope::Shared { patterns: &[], images: &Default::default() };
     let mut spent = crate::import::ai::envelope::Spent::default();
     let weighed = put_back.weighed(appearance, !look.visible);
     let mut group = put_back.group.clone();
     if !look.visible {
         show_members(&mut group);
     }
-    look_alike(&group, appearance, look, weighed.as_ref(), copies, hidden, layer, &shared, &[], &mut spent)
+    look_alike(&group, appearance, look, weighed.as_ref(), copies, states, hidden, layer, &shared, &[], &mut spent)
 }
 
 /// Does `appearance` stroke with dashes aligned to corners and path ends?
@@ -1815,16 +1813,26 @@ fn aligns_dashes(appearance: &Appearance) -> bool {
     appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed())))
 }
 
-/// Does style `st` on `object`, other than type, have a stroke with one centered width array, and
-/// `look`, its drawn look, draw nothing but copies read from `%_` lines (`hidden_ids`)?
-fn centered_with_only_copies(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, hidden_ids: &HashSet<NodeId>) -> bool {
-    st.centered && slot_of(object.name.as_deref()).is_none() && matches!(look.kind, NodeKind::Group { .. }) && !draws_as_shown(look, hidden_ids)
-}
-
-/// Does style `st` on `object`, other than type, have a stroke with one centered width array to
-/// check against `look`, its drawn look, which draws something?
-fn centered_with_look(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
-    st.centered && slot_of(object.name.as_deref()).is_none() && draws_as_shown(look, &HashSet::new())
+/// Does an object's drawn look `look` draw something, a hidden one once it is shown, as
+/// [`look_alike`] takes it? The copies in it that are on `%_` lines don't count, unless the look is on
+/// them itself (`hidden`).
+fn draws_once_shown(
+    look: &Node,
+    hidden: bool,
+    (hidden_ids, kept_type): (&HashSet<NodeId>, &HashSet<NodeId>),
+    (own, joined): (&HashMap<NodeId, bool>, &HashSet<NodeId>),
+) -> bool {
+    let none = HashSet::new();
+    let copies = if hidden { &none } else { hidden_ids };
+    if look.visible {
+        return draws(look, copies);
+    }
+    let mut shown = look.clone();
+    if !hidden {
+        strip(&mut shown, hidden_ids, kept_type);
+    }
+    show_look_members(&mut shown, own, joined);
+    draws(&shown, copies)
 }
 
 /// Can a stroke with one centered width array on `object` be checked against its drawn look: is it
@@ -1866,6 +1874,37 @@ fn whole_path(object: &Node) -> Option<(PathData, FillRule)> {
             Some((PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect()), *rule))
         }
         _ => None,
+    }
+}
+
+/// Show what `look` (a hidden object's drawn look, or what a hidden envelope or blend is made of)
+/// holds where the state that hides the object hides that too, so that showing the object shows what
+/// it draws. `1 Xw` before a group lasts through the group until another `Xw`: a group whose members
+/// are all hidden has them hidden by it, and in one with a member that shows, the members have states
+/// of their own, which stay. Members in `own` ([`Reader::own_states`]) get the state there, and what
+/// they hold stays as it is; those in `joined` ([`Reader::joined_hidden`]) count as hidden. The
+/// groups and blends in `look` are looked into while all beside them are hidden too, to the depth
+/// the reader nests them; a live envelope's contents show already. A live blend shows its key objects
+/// whether they are hidden or not, so what each key of a hidden blend holds is looked into as if the
+/// key were hidden.
+pub(super) fn show_look_members(look: &mut Node, own: &HashMap<NodeId, bool>, joined: &HashSet<NodeId>) {
+    let hidden = |n: &Node| !n.visible || joined.contains(&n.id);
+    if !hidden(look) || own.contains_key(&look.id) {
+        return;
+    }
+    let keys = matches!(look.kind, NodeKind::Blend { .. });
+    // Clipping paths made one are a compound path; those of the file hold shown subpaths.
+    let (NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } | NodeKind::Blend { children, .. }) = &mut look.kind else {
+        return;
+    };
+    if !keys && !children.iter().all(|c| hidden(c)) {
+        return;
+    }
+    for c in children {
+        let c = Arc::make_mut(c);
+        c.visible &= !keys;
+        show_look_members(c, own, joined);
+        c.visible = keys || own.get(&c.id).copied().unwrap_or(true);
     }
 }
 
@@ -2548,7 +2587,7 @@ fn strip(n: &mut Node, hidden: &HashSet<NodeId>, kept_type: &HashSet<NodeId>) {
 /// `n`, read from `%_` lines, came in in place of its drawn look: what it holds is art of its own
 /// now, so it leaves `hidden`. Its text slots stay there and go into `kept_type`
 /// ([`Reader::kept_type`]).
-fn keep_contents(n: &Node, hidden: &mut HashSet<NodeId>, kept_type: &mut HashSet<NodeId>) {
+pub(super) fn keep_contents(n: &Node, hidden: &mut HashSet<NodeId>, kept_type: &mut HashSet<NodeId>) {
     for c in n.children().into_iter().flatten() {
         if slot_of(c.name.as_deref()).is_none() {
             hidden.remove(&c.id);
@@ -2565,7 +2604,7 @@ pub(super) fn draws(n: &Node, hidden: &HashSet<NodeId>) -> bool {
     draws_with(n, hidden, false)
 }
 
-/// [`draws`] for a drawn look, a hidden one with every object in it shown, as [`look_alike`] draws it.
+/// [`draws`] for a drawn look, a hidden one with every object in it shown.
 pub(super) fn draws_as_shown(look: &Node, hidden: &HashSet<NodeId>) -> bool {
     draws_with(look, hidden, !look.visible)
 }

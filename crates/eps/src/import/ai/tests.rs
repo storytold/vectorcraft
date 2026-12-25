@@ -14247,6 +14247,53 @@ fn a_blends_transparency_follows_its_record() {
     assert_eq!((a[0].opacity, a[0].blend), (1.0, BlendMode::Normal), "the blend's own state");
 }
 
+/// A live blend in the drawn look an object keeps still has its key objects. What a hidden blend's
+/// keys or drawn steps that are groups hold shows with the blend, on its own or in a hidden look.
+#[test]
+fn a_blend_in_a_kept_look_keeps_its_keys() {
+    // GUARDS: the look lost the keys, which are on `%_` lines, and `1 Xw` hid what the keys hold.
+    let (from, to) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let grouped = |x: f64, rgb: [f64; 3]| format!("u\n{}U\n", square(x, 40.0, 20.0, rgb, false));
+    let mut blend = String::from("%_0 Ae\n%_u\n");
+    blend += &format!("{}{}", commented(&grouped(0.0, from)), blend_part("K", Some("A")));
+    blend += &format!("{}{}", commented(&grouped(100.0, to)), blend_part("K", Some("B")));
+    let mut steps = String::new();
+    for i in 0..5 {
+        let t = f64::from(i) / 4.0;
+        steps += &grouped(t * 100.0, [1.0 - t, 0.0, t]);
+    }
+    let steps = format!("u\n{steps}U\n");
+    blend += &format!("%_10 50 m\n%_110 50 L\n%_N\n{}%_U\n%_9 () XW\n{steps}9 () XW\n0 Ae\n", blend_part("S", None));
+    // On its own, a hidden blend shows its keys or, where its record isn't read, its drawn steps.
+    let garbled = "(Adobe Path Blends) 1 0 16 XP\n%00112233445566778899AABBCCDDEEFF\n".to_string();
+    for (record, live, fills) in [(blend_record(&['A', 'B']), true, 2), (garbled, false, 5)] {
+        let r = read_ok(&layer(&format!("1 Xw\n{blend}{record}0 Xw\n")));
+        let b = &art(&r.doc)[0];
+        assert_eq!((matches!(b.kind, NodeKind::Blend { .. }), b.visible), (live, false), "{b:#?}");
+        assert_eq!(fills_when_shown(b).len(), fills, "{b:#?}");
+    }
+    blend += &blend_record(&['A', 'B']);
+    let own = commented(&format!("{}f\n", rect_path(0.0, 40.0, 120.0, 60.0)));
+    let object = format!("0 Ae\nu\n{blend}U\n9 () XW\n{own}1 (Unlisted) XW\n");
+    for (hidden, body) in [(false, object.clone()), (true, format!("1 Xw\n{object}0 Xw\n"))] {
+        let r = read_ok(&layer(&body));
+        let look = &art(&r.doc)[0];
+        assert_eq!(look.visible, !hidden, "{look:#?}");
+        let [b] = look.children().unwrap().as_slice() else { panic!("{hidden}: {look:#?}") };
+        assert!(matches!(b.kind, NodeKind::Blend { .. }), "{hidden}: {b:#?}");
+        assert_eq!(fills_when_shown(look), [Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0)], "{hidden}: {b:#?}");
+    }
+    // Steps with a state of their own, the art of text that was never updated: the blend has it.
+    for (state, shown) in [("", true), ("1 Xw\n", false)] {
+        let own_steps = never_updated(&format!("{state}{}", steps.replacen("u\n", "u\n0 Xw\n", 1)));
+        let r = read_ok(&layer(&format!("1 Xw\n{}0 Xw\n", object.replace(&steps, &own_steps))));
+        let look = &art(&r.doc)[0];
+        let [b] = look.children().unwrap().as_slice() else { panic!("{state:?}: {look:#?}") };
+        assert!(matches!(b.kind, NodeKind::Blend { .. }), "{state:?}: {b:#?}");
+        assert_eq!((look.visible, b.visible, fills_when_shown(b).len()), (false, shown, 2), "{state:?}: {look:#?}");
+    }
+}
+
 /// The blend is live: moving a key moves the steps between it and the other key with it.
 #[test]
 fn moving_a_blends_key_moves_its_steps() {
@@ -16422,27 +16469,254 @@ fn type_with_an_art_brush_keeps_its_drawn_look() {
 #[test]
 fn hidden_styled_text_look_wrapper_group_showing_reveals_inner_text() {
     let own: String = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n7 /StoryIndex ,\n;\n".lines().map(|l| format!("%_{l}\n")).collect();
-    let object = format!(
-        "0 Ae\nu\n/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n{RED}{}f\nU\n0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n1 Xw\n1 A\n{own}1 (Inked) XW\n0 Xw\n0 A\n",
+    let look = format!(
+        "0 Ae\nu\n/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n{RED}{}f\nU\n0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n",
         rect_path(20.0, 18.0, 100.0, 62.0)
     );
     let def = format!("{}{}", lopsided_art("Ribbon art"), plugin_object(ART_BRUSH, "Ribbon", RIBBON));
-    let r = read_ok(&format!("{def}{}{}", art_style("Ribbon", 1.0, &STRETCHED, ""), layer(&object)));
-    let a = art(&r.doc);
-    assert_eq!(a.len(), 1, "wrapper group created: {a:#?}");
-    let group = &a[0];
-    assert!(!group.visible, "wrapper group must inherit hidden state");
-    assert!(group.locked, "wrapper group must inherit locked state");
-    let children = group.children().expect("must be a group of look and text");
-    assert_eq!(children.len(), 2);
-    for child in children {
-        assert!(child.visible, "inner child must retain intrinsic visibility");
-        assert!(!child.locked, "inner child must not be locked");
+    // The state that hides and locks the type is written after its look, or before both.
+    let state = "1 Xw\n1 A\n";
+    for object in [format!("{look}{state}{own}"), format!("{state}{look}{own}")] {
+        let body = layer(&format!("{object}1 (Inked) XW\n0 Xw\n0 A\n"));
+        let r = read_ok(&format!("{def}{}{body}", art_style("Ribbon", 1.0, &STRETCHED, "")));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "wrapper group created: {a:#?}");
+        let group = &a[0];
+        assert!(!group.visible, "wrapper group must inherit hidden state");
+        assert!(group.locked, "wrapper group must inherit locked state");
+        let children = group.children().expect("must be a group of look and text");
+        assert_eq!(children.len(), 2);
+        for child in children {
+            assert!(child.visible, "inner child must retain intrinsic visibility: {object}");
+            assert!(!child.locked, "inner child must not be locked: {object}");
+        }
+        assert_eq!(fills_when_shown(group), [Color::rgb(1.0, 0.0, 0.0)], "{object}");
     }
-    let mut shown = (**group).clone();
-    shown.visible = true;
-    for child in shown.children().unwrap() {
-        assert!(child.visible, "inner child remains visible when parent group is shown");
+}
+
+/// The fill colors that `n` draws once it is shown: those of its shown paths, in shown groups,
+/// envelopes and blends' key objects.
+fn fills_when_shown(n: &Node) -> Vec<Color> {
+    match (&n.kind, n.children()) {
+        (NodeKind::Group { .. } | NodeKind::Envelope { .. } | NodeKind::Blend { .. }, Some(children)) => {
+            children.iter().filter(|c| c.visible).flat_map(|c| fills_when_shown(c)).collect()
+        }
+        _ => fill(n).color().into_iter().collect(),
+    }
+}
+
+/// A hidden object that keeps its drawn look is a hidden group of shown art, so showing the group
+/// shows the object. Art in the look that is hidden for itself stays hidden.
+#[test]
+fn a_hidden_objects_drawn_look_shows_what_it_draws_when_it_is_shown() {
+    // GUARDS: `1 Xw` before the look hid its members with its group, so showing the group showed nothing.
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let (a, b) = (format!("{RED}{square}f\n"), format!("0 0 0 0 0 0 1 Xa\n{}f\n", rect_path(20.0, 0.0, 30.0, 10.0)));
+    let own = commented(&format!("{square}f\n"));
+    let kept = |look: &str, own: &str| format!("0 Ae\nu\n{look}U\n9 () XW\n{own}1 (Unlisted) XW\n");
+    let copy = "/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n";
+    let text = commented("/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n7 /StoryIndex ,\n;\n");
+    for (what, object, expected) in [
+        ("a path", kept(&a, &own), vec![red]),
+        ("a group in the look", kept(&format!("u\n{a}{b}U\n9 () XW\n"), &own), vec![red, blue]),
+        ("a clipping group", kept(&format!("q\n{square}h\nW\nn\n{a}Q\n"), &own), vec![red]),
+        // The second clipping path and the art are in a group that the file doesn't have.
+        ("two clipping paths", kept(&format!("q\n{square}h\nW\nn\n{square}h\nW\nn\n{a}Q\n"), &own), vec![red]),
+        // Art that a brush places has a state of its own, and the state of the object comes back after it.
+        ("brush art", kept(&format!("u\n0 Xw\n{a}1 Xw\nU\n9 () XW\n{b}"), &own), vec![red, blue]),
+        ("a member hidden for itself", kept(&format!("0 Xw\n{a}1 Xw\n{b}"), &own), vec![red]),
+        ("old text's hidden path", kept(&format!("{a}{}", never_updated(&format!("1 Xw\n{b}"))), &own), vec![red]),
+        ("the look beside type", kept(&format!("{copy}{a}"), &text), vec![red]),
+        ("a compound path's look", format!("0 Ae\n*u\n0 Ae\nu\n{a}{b}U\n9 () XW\n*U\n"), vec![red, blue]),
+    ] {
+        let r = read_ok(&layer(&format!("1 Xw\n{object}0 Xw\n")));
+        let look = &art(&r.doc)[0];
+        assert!(matches!(look.kind, NodeKind::Group { .. }) && !look.visible, "{what}: {look:#?}");
+        assert_eq!(fills_when_shown(look), expected, "{what}: {look:#?}");
+    }
+}
+
+/// The look an object keeps, shown or hidden, holds an envelope's source type, hidden beside the
+/// envelope's drawn art. An envelope all on `%_` lines is a copy, and the look holds none of it.
+#[test]
+fn a_kept_look_holds_an_envelopes_source_type() {
+    // GUARDS: the look lost the type, which is on `%_` lines, and the words were gone.
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let mesh = straight_mesh(1, 1, (120.0, 60.0));
+    let own = commented(&format!("{}f\n", rect_path(40.0, 20.0, 160.0, 80.0)));
+    // Type whose style is read replaces its look, and isn't a copy on `%_` lines any more.
+    let styled = format!("0 Ae\nu\n{}U\n9 () XW\n{}1 (Blue) XW\n", envelope_content(), slot_object(4));
+    for editing in [false, true] {
+        let envelope = mesh_envelope(&mesh, editing, &slot_object(3), &envelope_content());
+        let two = mesh_envelope(&mesh, editing, &format!("{}{styled}", slot_object(3)), &envelope_content());
+        let copy = format!("{}{}", envelope_content(), hidden_once(&envelope));
+        for (held, held_type) in [(&envelope, vec![(3, false)]), (&two, vec![(3, false), (4, false)]), (&copy, vec![])] {
+            for hidden in [false, true] {
+                let what = format!("editing {editing}, hidden {hidden}, {held_type:?}");
+                let object = format!("0 Ae\nu\n{held}U\n9 () XW\n{own}1 (Unlisted) XW\n");
+                let object = layer(&if hidden { format!("1 Xw\n{object}0 Xw\n") } else { object });
+                let r = read_ok(&format!("{ART_STYLES}{object}"));
+                let look = &art(&r.doc)[0];
+                assert_eq!(look.visible, !hidden, "{what}: {look:#?}");
+                assert_eq!(fills_when_shown(look), [red], "{what}: {look:#?}");
+                let mut types = vec![];
+                look.walk(&mut |n| {
+                    if let Some(Some(story)) = slot_of(n.name.as_deref()) {
+                        types.push((story, n.visible));
+                    }
+                });
+                assert_eq!(types, held_type, "{what}: {look:#?}");
+            }
+        }
+    }
+}
+
+/// The look kept by a hidden path or group whose style has a stroke with one centered width array
+/// shows what it draws too, and what is hidden for itself in it stays hidden: a member, and an
+/// envelope's source type beside the envelope's drawn art.
+#[test]
+fn a_hidden_look_of_centered_widths_keeps_what_is_hidden_for_itself_hidden() {
+    // GUARDS: every object in such a look was shown, whatever its own state.
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), "0 0 0 0 0 0 1 Xa\n");
+    let own_states = format!("u\n0 Xw\n{}1 Xw\n{blue}{}f\nU\n9 () XW\n", envelope_content(), rect_path(0.0, 0.0, 20.0, 10.0));
+    let group = format!("u\n{}U\n", envelope_content());
+    for (what, own) in [("a path", "0 5 m\n40 5 L\nS\n"), ("a group", group.as_str())] {
+        for editing in [false, true] {
+            let envelope = mesh_envelope(&straight_mesh(1, 1, (120.0, 60.0)), editing, &slot_object(3), &envelope_content());
+            let object = format!("0 Ae\nu\n{own_states}{envelope}U\n9 () XW\n{}1 (Tapered) XW\n", commented(own));
+            let r = read_ok(&format!("{}{}", width_profile_style(&[(0.0, 1.0), (1.0, 0.2)]), layer(&format!("1 Xw\n{object}0 Xw\n"))));
+            let a = art(&r.doc);
+            let [look] = a.as_slice() else { panic!("{what}, editing {editing}: {a:#?}") };
+            assert!(matches!(look.kind, NodeKind::Group { .. }) && !look.visible, "{what}, editing {editing}: {look:#?}");
+            // The shown member of the inner group and the envelope's drawn art.
+            assert_eq!(fills_when_shown(look), [red, red], "{what}, editing {editing}: {look:#?}");
+            let mut types = vec![];
+            look.walk(&mut |n| {
+                if let Some(Some(story)) = slot_of(n.name.as_deref()) {
+                    types.push((story, n.visible));
+                }
+            });
+            assert_eq!(types, [(3, false)], "{what}, editing {editing}: {look:#?}");
+        }
+    }
+}
+
+/// A stroke with one centered width array comes in live over a look whose only art is hidden for
+/// itself, on a hidden path as on a shown one: the look draws nothing to check the stroke against.
+#[test]
+fn centered_widths_over_a_look_whose_art_is_hidden_for_itself_come_in_live() {
+    // GUARDS: a hidden path's stroke was checked against the hidden art, and the look, which draws nothing, stayed.
+    let text = never_updated(&format!("1 Xw\n{RED}{}f\n", rect_path(0.0, 3.0, 40.0, 7.0)));
+    let object = format!("0 Ae\nu\n{text}U\n9 () XW\n{}1 (Tapered) XW\n", commented("0 5 m\n40 5 L\nS\n"));
+    for (hidden, body) in [(false, object.clone()), (true, format!("1 Xw\n{object}0 Xw\n"))] {
+        let r = read_ok(&format!("{}{}", width_profile_style(&[(0.0, 1.0), (1.0, 0.2)]), layer(&body)));
+        let a = art(&r.doc);
+        let [path] = a.as_slice() else { panic!("hidden {hidden}: {a:#?}") };
+        assert!(path.visible != hidden && path.appearance.stroke().is_some_and(|s| s.profile.is_some()), "hidden {hidden}: {path:#?}");
+    }
+}
+
+/// Clipping type of an older format version, in a clipping group of a hidden object's look, shows
+/// with the look unless it is hidden for itself.
+#[test]
+fn clipping_type_that_was_never_updated_keeps_its_own_state_in_a_hidden_look() {
+    // GUARDS: the text object took the place of the group its own state was kept for, and showed.
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    // The type at 50% opacity, and the type in a group, hidden with the group or in it.
+    let (faint, slot) = (format!("0 0.5 0 0 0 Xy\n{}", slot_object(3)), slot_object(3));
+    let grouped = format!("u\n{slot}U\n");
+    for (state, text, shown) in [
+        ("", &faint, true),
+        ("1 Xw\n", &faint, false),
+        ("", &grouped, true),
+        ("1 Xw\n", &grouped, false),
+        ("", &format!("u\n1 Xw\n{slot}U\n"), false),
+    ] {
+        let text = never_updated(&format!("{state}{text}"));
+        let own = commented(&format!("{square}f\n"));
+        let r = read_ok(&layer(&format!("1 Xw\n0 Ae\nu\nq\n{RED}{square}f\n{text}Q\nU\n9 () XW\n{own}1 (Unlisted) XW\n0 Xw\n")));
+        let a = art(&r.doc);
+        let [look] = a.as_slice() else { panic!("{state:?}: {a:#?}") };
+        let [clip] = look.children().unwrap().as_slice() else { panic!("{state:?}: {look:#?}") };
+        let [square, text] = clip.children().unwrap().as_slice() else { panic!("{state:?}: {clip:#?}") };
+        assert_eq!((look.visible, clip.visible, square.visible), (false, true, true), "{state:?}: {look:#?}");
+        assert_eq!((slot_of(text.name.as_deref()), text.visible), (Some(Some(3)), shown), "{state:?}: {text:#?}");
+        assert_eq!(r.type_clips.get(&clip.id), Some(&text.id), "{state:?}");
+    }
+}
+
+/// The copy of a multi-layer mask's clipping path, in a hidden object's look, shows with the look
+/// unless the path is hidden for itself.
+#[test]
+fn a_multi_layer_masks_copy_keeps_its_own_state_in_a_hidden_look() {
+    // GUARDS: the copy has an id of its own, the state kept for the path was lost, and it showed.
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let (clip, own) = (format!("{square}h\nW\nn\n"), commented(&format!("{square}f\n")));
+    for (mask, shown) in [(clip.clone(), true), (never_updated(&clip), true), (never_updated(&format!("1 Xw\n{clip}")), false)] {
+        let r = read_ok(&layer(&format!("1 Xw\n0 Ae\nu\nMb\n{mask}Md\n{RED}{square}f\nMB\nU\n9 () XW\n{own}1 (Unlisted) XW\n0 Xw\n")));
+        let a = art(&r.doc);
+        let [look] = a.as_slice() else { panic!("{mask}: {a:#?}") };
+        let [masked] = look.children().unwrap().as_slice() else { panic!("{mask}: {look:#?}") };
+        let [clip, square] = masked.children().unwrap().as_slice() else { panic!("{mask}: {masked:#?}") };
+        assert!(matches!(clip.kind, NodeKind::Path { clipping: true, .. }), "{mask}: {clip:#?}");
+        assert_eq!((look.visible, masked.visible, clip.visible, square.visible), (false, true, shown, true), "{mask}: {look:#?}");
+    }
+}
+
+/// A hidden envelope, on its own or in the look a hidden object keeps, opens live where it draws as
+/// its drawn art and keeps that art where it doesn't, as a shown one does; either way showing it
+/// shows what it draws.
+#[test]
+fn a_hidden_envelope_is_checked_against_its_drawn_art_and_shows_when_it_is_shown() {
+    // GUARDS: `1 Xw` hid the drawn art and, in Edit Contents, the contents: one side or neither painted.
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let (mesh, _, drawn) = flat_mesh();
+    let apart = format!("0 0 0 0 0 0 1 Xa\n{}f\n", rect_path(40.0, 20.0, 80.0, 40.0));
+    let own = commented(&format!("{}f\n", rect_path(40.0, 20.0, 160.0, 80.0)));
+    for editing in [false, true] {
+        for (drawn, live, expected) in [(&drawn, true, red), (&apart, false, blue)] {
+            let envelope = mesh_envelope(&mesh, editing, &envelope_content(), drawn);
+            let what = format!("editing {editing}, live {live}");
+            let is_live = |n: &Node| matches!(n.kind, NodeKind::Envelope { .. });
+            let r = read_ok(&layer(&format!("1 Xw\n{envelope}0 Xw\n")));
+            let e = &art(&r.doc)[0];
+            assert_eq!((is_live(e), e.visible), (live, false), "{what}: {e:#?}");
+            assert_eq!(fills_when_shown(e), [expected], "{what}: {e:#?}");
+            let r = read_ok(&layer(&format!("1 Xw\n0 Ae\nu\n{envelope}U\n9 () XW\n{own}1 (Unlisted) XW\n0 Xw\n")));
+            let look = &art(&r.doc)[0];
+            assert!(!look.visible, "{what}: {look:#?}");
+            let [e] = look.children().unwrap().as_slice() else { panic!("{what}: {look:#?}") };
+            assert_eq!((is_live(e), e.visible), (live, true), "{what}: {e:#?}");
+            assert_eq!(fills_when_shown(look), [expected], "{what}: {look:#?}");
+            // The drawn art that may take the live envelope's place again shows in the look too.
+            let art: Vec<_> = r.envelopes_drawn.iter().map(|(id, n)| (*id, n.visible, fills_when_shown(n))).collect();
+            assert_eq!(art, if live { vec![(e.id, true, vec![expected])] } else { vec![] }, "{what}");
+        }
+    }
+}
+
+/// An envelope in a hidden object's look whose drawn art has a state of its own, as the art of text
+/// that was never updated has, takes that state: hidden for itself, it stays hidden with the look shown.
+#[test]
+fn an_envelope_takes_the_own_state_of_its_drawn_art_in_a_hidden_look() {
+    // GUARDS: the live envelope has an id of its own, the state kept for the drawn art was lost, and it showed.
+    let (mesh, _, drawn) = flat_mesh();
+    let own = commented(&format!("{}f\n", rect_path(40.0, 20.0, 160.0, 80.0)));
+    for editing in [false, true] {
+        for (state, shown) in [("", true), ("1 Xw\n", false)] {
+            let what = format!("editing {editing}, {state:?}");
+            let never = never_updated(&format!("{state}u\n0 Xw\n{drawn}U\n"));
+            let envelope = mesh_envelope(&mesh, editing, &envelope_content(), &drawn).replace(&format!("u\n{drawn}U\n"), &never);
+            let r = read_ok(&layer(&format!("1 Xw\n0 Ae\nu\n{envelope}U\n9 () XW\n{own}1 (Unlisted) XW\n0 Xw\n")));
+            let look = &art(&r.doc)[0];
+            let [e] = look.children().unwrap().as_slice() else { panic!("{what}: {look:#?}") };
+            assert!(matches!(e.kind, NodeKind::Envelope { .. }), "{what}: {e:#?}");
+            assert_eq!((look.visible, e.visible), (false, shown), "{what}: {look:#?}");
+            // So does the drawn art that may take the envelope's place again.
+            let art: Vec<_> = r.envelopes_drawn.iter().map(|(id, n)| (*id, n.visible)).collect();
+            assert_eq!(art, [(e.id, shown)], "{what}");
+        }
     }
 }
 

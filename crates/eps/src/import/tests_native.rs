@@ -9526,6 +9526,31 @@ fn an_envelope_of_type_that_draws_apart_from_its_drawn_art_keeps_it() {
     assert_eq!(super::tests::program_warnings(&r.warnings), [crate::import::ai::ENVELOPE_TYPE_DRAWN], "{:?}", r.warnings);
 }
 
+/// An envelope of type in the drawn look that an object keeps, shown or hidden, opens live where it
+/// draws as its drawn art, and keeps that art and its type, hidden, where it doesn't.
+#[test]
+fn an_envelope_of_type_in_a_kept_look_opens_live_or_keeps_its_type() {
+    // GUARDS: the look lost the type, which is on `%_` lines, so the envelope never opened live.
+    let family = installed_family();
+    let doc = type_envelope_text(&family, None);
+    let text = made_envelope_type(&doc);
+    let own: String = square(10, 10).lines().map(|l| format!("%_{l}\n")).collect();
+    for (bend, live) in [(30.0, true), (-30.0, false)] {
+        let (drawn, page) = drawn_envelope(&arc_envelope(&text, bend));
+        let look = format!("0 Ae\nu\n{}U\n9 () XW\n{own}1 (Unlisted) XW\n", type_envelope(&arc_keys(0.3), &drawn));
+        for (object, page) in [(look.clone(), page.as_str()), (format!("1 Xw\n{look}0 Xw\n"), "")] {
+            let what = format!("live {live}, page {}", !page.is_empty());
+            let art = native_with_text(&layer("Art", true, &format!("{}\n{object}", square(10, 10))), &doc);
+            let r = import(&eps(&format!("{}\n{page}", page_square(10, 10)), &art)).unwrap();
+            assert_eq!(names(&r.document), ["Art"], "{what}: {:?}", r.warnings);
+            let (envelopes, loose) = envelopes_and_type(&r.document);
+            let (expected, kept) = if live { (vec![vec!["FLUX".to_string()]], vec![]) } else { (vec![], vec![("FLUX".to_string(), false)]) };
+            assert_eq!(envelopes, expected, "{what}: {:?}", r.warnings);
+            assert_eq!(loose, kept, "{what}: {:?}", r.warnings);
+        }
+    }
+}
+
 /// White type in an envelope that draws apart from its drawn art keeps the drawn art too: the
 /// envelope and its drawn art are each drawn on their own, where white shows only on black.
 #[test]
@@ -10734,7 +10759,8 @@ fn type_envelope_editing(keys: &str, shape: &str, drawn: &str) -> String {
 /// While the contents of an envelope of type are edited, its grid is kept in its dictionary, and in
 /// some files it lies away from the drawn art by a move, the type with the drawn art. A warp of type
 /// whose saved grid draws the type as large as its drawn art but elsewhere opens live as a mesh
-/// envelope on that grid moved onto the drawn art (#3179).
+/// envelope on that grid moved onto the drawn art (#3179). So does a hidden one (`1 Xw`), its type
+/// shown in it.
 #[test]
 fn a_warp_of_type_in_edit_contents_whose_grid_stayed_behind_opens_on_its_drawn_art() {
     use vectorcraft_doc::live::EnvelopeKind;
@@ -10760,24 +10786,27 @@ fn a_warp_of_type_in_edit_contents_whose_grid_stayed_behind_opens_on_its_drawn_a
         },
     );
     let (drawn, page) = drawn_envelope(&shaped);
-    let art = native_with_text(
-        &layer("Art", true, &format!("{}\n{}", square(10, 10), type_envelope_editing(&arc_keys(0.3), &rising_grid(), &drawn))),
-        &doc,
-    );
-    let r = import(&eps(&format!("{}\n{page}", page_square(10, 10)), &art)).unwrap();
-    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
-    let (envelopes, loose) = envelopes_and_type(&r.document);
-    assert_eq!(envelopes, [vec!["FLUX".to_string()]], "{:?}", r.warnings);
-    assert!(loose.is_empty(), "{loose:?}");
-    assert!(super::tests::program_warnings(&r.warnings).is_empty(), "{:?}", r.warnings);
-    let mut live = None;
-    r.document.walk(|n| {
-        if let NodeKind::Envelope { kind, editing, .. } = &n.kind {
-            live = Some(((**kind).clone(), *editing));
-        }
-    });
-    let Some((EnvelopeKind::Mesh { points, .. }, true)) = live else { panic!("not a mesh envelope in Edit Contents: {live:?}") };
-    assert!(points.iter().zip(&want).all(|(p, q)| (*p - *q).hypot() < 0.05), "{points:?}");
+    let envelope = type_envelope_editing(&arc_keys(0.3), &rising_grid(), &drawn);
+    // GUARDS: `1 Xw` hid the type and the drawn art alike, which then drew alike wherever they lay.
+    for (envelope, page, shown) in [(envelope.clone(), page.as_str(), true), (format!("1 Xw\n{envelope}0 Xw\n"), "", false)] {
+        let art = native_with_text(&layer("Art", true, &format!("{}\n{envelope}", square(10, 10))), &doc);
+        let r = import(&eps(&format!("{}\n{page}", page_square(10, 10)), &art)).unwrap();
+        assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+        let (envelopes, loose) = envelopes_and_type(&r.document);
+        assert_eq!(envelopes, [vec!["FLUX".to_string()]], "{:?}", r.warnings);
+        assert!(loose.is_empty(), "{loose:?}");
+        assert!(super::tests::program_warnings(&r.warnings).is_empty(), "{:?}", r.warnings);
+        let mut live = None;
+        r.document.walk(|n| {
+            if let NodeKind::Envelope { kind, editing, .. } = &n.kind {
+                live = Some(((**kind).clone(), *editing, n.visible));
+            }
+        });
+        let Some((EnvelopeKind::Mesh { points, .. }, true, visible)) = live else { panic!("not a mesh envelope in Edit Contents: {live:?}") };
+        assert_eq!(visible, shown);
+        assert_eq!(points.len(), want.len());
+        assert!(points.iter().zip(&want).all(|(p, q)| (*p - *q).hypot() < 0.05), "{points:?}");
+    }
 }
 
 /// A warp of type tried again on its saved grid leaves a check for each envelope of type still to
@@ -11972,12 +12001,14 @@ fn centered_widths_too_faint_to_compare_keep_the_look() {
 }
 
 /// A hidden path's look, hidden with it, is compared as a shown one is. A look that stays shows
-/// what it draws once it is shown itself.
+/// what it draws once it is shown itself. What is hidden for itself in the look isn't compared.
 #[test]
 fn centered_widths_of_a_hidden_path_are_checked_against_its_look() {
     // GUARDS: a hidden look counted as empty, so the stroke came in live whatever the look draws.
-    for (look, live) in [(TAPER, 1), ([(0.0, 0.2), (1.0, 1.0)], 0)] {
-        let object = format!("1 Xw\n{}0 Xw\n", tapered_object(&tapered_look(8.0, &look)));
+    let own_states = |look: &str| format!("0 Xw\n{look}\n1 Xw\n0 0 0 1 0 0 0 Xa\n20 20 m\n20 70 L\n70 70 L\n70 20 L\n20 20 L\nf\n");
+    let (alike, apart) = (tapered_look(8.0, &TAPER), tapered_look(8.0, &[(0.0, 0.2), (1.0, 1.0)]));
+    for (look, live) in [(own_states(&alike), 1), (alike, 1), (own_states(&apart), 0), (apart, 0)] {
+        let object = format!("1 Xw\n{}0 Xw\n", tapered_object(&look));
         let file = native(&(tapered_style(8.0, &TAPER, None) + &layer("Art", true, &object)));
         crate::import::ai::DASH_CHECKS_MADE.set(0);
         let (d, notes) = crate::ai_alone(&private(&file)).unwrap();

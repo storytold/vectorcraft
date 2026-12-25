@@ -1626,6 +1626,7 @@ impl<'a> Reader<'a> {
         }
         self.order_symbols();
         drop_commented_copies(&mut self.doc.layers, &self.hidden_ids);
+        self.show_drawn_art_as_envelopes();
         self.paint_slot_frames();
         self.paint_symbol_frames();
         self.name_ungrouped_type();
