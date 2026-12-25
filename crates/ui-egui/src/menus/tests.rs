@@ -2550,6 +2550,30 @@ fn tool_switch_commands_turn_their_preference() {
     assert_eq!((entry.label.as_str(), entry.group.as_str()), ("Scissors Tool: Show Nearest Cut Point", "Window › Control"));
 }
 
+/// The commands that turn a preference the other way ask the host to save it, and an open Preferences window shows it.
+#[test]
+fn preference_commands_update_an_open_preferences_window() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    crate::prefs_dialog::open(&mut app, None);
+    for (id, key) in [
+        ("view.preciseCursors", "usePreciseCursors"),
+        ("file.saveToFileAutomatically", "saveToFileAutomatically"),
+        ("penOptions.rubberBand", "penRubberBand"),
+        ("penOptions.autoAddDelete", "disableAutoAddDelete"),
+        ("curvatureOptions.rubberBand", "curvatureRubberBand"),
+        ("scissorsOptions.nearestCutPoint", "highlightNearestScissorsCut"),
+    ] {
+        let before = app.session.prefs.to_json()[key].clone();
+        app.take_prefs_changed();
+        app.run(id, json!({})).unwrap();
+        let now = app.session.prefs.to_json()[key].clone();
+        assert_ne!(now, before, "{id}");
+        assert_eq!(crate::prefs_dialog::fields(&app).unwrap()[key], now, "{id}: the window shows it");
+        assert!(app.take_prefs_changed(), "{id}: the host is asked to save it");
+    }
+}
+
 /// Selection & Anchor Display › Zoom to Selection (#394): Zoom In and Zoom Out bring the
 /// selection to the middle; off, they keep the view's centre.
 #[test]

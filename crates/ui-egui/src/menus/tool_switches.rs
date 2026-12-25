@@ -90,7 +90,6 @@ pub(super) fn run(app: &mut VectorcraftApp, switch: &ToolSwitch, params: &Value)
         return Err(format!("{} takes no parameters", switch.id));
     }
     let on = !switch.is_on(&app.session.prefs);
-    app.run("prefs.set", json!({ "key": switch.key, "value": on != switch.inverted }))?;
-    crate::prefs_dialog::snapshot(app);
+    crate::prefs_dialog::save_switch(app, switch.key, on != switch.inverted)?;
     Ok(json!(on))
 }
