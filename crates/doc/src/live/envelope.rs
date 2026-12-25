@@ -425,6 +425,10 @@ fn drawn_content_box(n: &Arc<Node>, to: Affine, blank_type_box: bool, symbols: &
 /// [`Node::geometric_bounds_with`], with the envelopes in groups, blends and repeats measured where
 /// they draw the symbol art in them ([`envelope_drawn_bounds`]). Hidden objects count as they do
 /// there. The copies of a clipped Repeater have the box of its boundary.
+///
+/// Limitation: without exact geometry, a copy that turns or flips a Repeat in its source has the
+/// turned box of the source, as in [`crate::pattern::RepeatSpec::copies_bounds`]. The copies which
+/// that Repeat lays out again along the document's axes can lie outside it.
 pub(crate) fn geometric_with_drawn_envelopes(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
     let measure = |c: &Arc<Node>| geometric_with_drawn_envelopes(c, symbols);
     let union = |nodes: &[Arc<Node>]| nodes.iter().fold(None, |acc, c| craft_geom::union_opt(acc, measure(c)));
