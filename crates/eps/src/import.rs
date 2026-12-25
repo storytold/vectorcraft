@@ -96,6 +96,8 @@ use graphics::{GState, Out};
 use interp::{Fault, Interp};
 use obj::PsError;
 
+#[cfg(test)]
+pub(crate) use ai::MAX_OUTLINE_LINES;
 pub(crate) use ai::blend_lays_turned;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::blend_work;
@@ -115,7 +117,7 @@ pub(crate) use ai::{
     turn_brush_art_over, type_as_read, warp_number, wrapped_around,
 };
 pub use ai::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
-pub(crate) use ai::{WarpedTypeSave, WarpedTypeSpent, bends_path, path_row_takes, save_work, warps};
+pub(crate) use ai::{WarpedTypeSave, WarpedTypeSpent, bends_path, outlines_countable, path_row_takes, save_work, warps};
 pub(crate) use ate::{
     MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_SEGMENTS, MAX_SHEETS as MAX_TEXT_SHEETS, MAX_SPACING_NUMBER, MAX_STORY,
     MAX_STYLE_NAME_BYTES, MAX_TAB_POSITION, MAX_TABS, MAX_VALUES as MAX_TEXT_VALUES, NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE, STRAIGHT_TURN,

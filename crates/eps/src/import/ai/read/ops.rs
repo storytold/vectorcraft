@@ -2549,12 +2549,12 @@ const MAX_OUTLINE_PAIRS: usize = 4_000_000;
 
 /// Most flattened segments [`draws_look_outline`] makes for one object, over its own outlines (a
 /// group's members' included) and all its look's.
-const MAX_OUTLINE_LINES: usize = 100_000;
+pub(crate) const MAX_OUTLINE_LINES: usize = 100_000;
 
 /// Can the outlines of `object` keep within [`MAX_OUTLINE_LINES`]? Each path segment flattens to one
 /// line or more, so an object with more of them is given up before its effects run, and so is one with
 /// groups nested too deeply.
-fn outlines_countable(object: &Node) -> bool {
+pub(crate) fn outlines_countable(object: &Node) -> bool {
     /// Take `n`, the objects in it and their paths' segments from `left`: `false` once that runs
     /// out, or for groups nested too deeply.
     fn counted(n: &Node, left: &mut usize, depth: usize) -> bool {
@@ -2863,9 +2863,10 @@ pub(crate) struct ParsedStyle {
 }
 
 /// Art style `name` of `section` (the text between `%AI9_BeginArtStyles` and its end) as the reader
-/// parses it. `None` when the section doesn't define it.
-pub(crate) fn parse_art_style(section: &[u8], name: &str) -> Option<ParsedStyle> {
-    crate::import::ai::style::art_styles(section).remove(name).map(|style| ParsedStyle { style })
+/// parses it in a file whose raster effects resolution is `ppi`. `None` when the section doesn't
+/// define it.
+pub(crate) fn parse_art_style(section: &[u8], name: &str, ppi: f64) -> Option<ParsedStyle> {
+    crate::import::ai::style::art_styles_at(section, ppi).remove(name).map(|style| ParsedStyle { style })
 }
 
 /// The color type takes from art style `parsed` when a character's fill or stroke names it (key 5

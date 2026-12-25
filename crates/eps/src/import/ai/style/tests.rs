@@ -1792,7 +1792,7 @@ fn a_stroke_filter_paints_with_its_gradient() {
 /// and nothing for styles it doesn't read.
 #[test]
 fn a_style_is_read_as_a_writer_checks_it() {
-    let parse = |data: &str, name: &str| crate::import::parse_art_style(data.as_bytes(), name);
+    let parse = |data: &str, name: &str| crate::import::parse_art_style(data.as_bytes(), name, DEFAULT_PPI);
     let read = |data: &str, own: &[&Paint]| parse(data, "Odd").and_then(|st| crate::import::read_parsed_style(&st, own, None));
     let style = |kids: &[String]| format!("/KnownStyle :\n(Odd) /Name ,\n/ActiveStyle :\n{}", compound("Chain Style Filter", kids));
     let gradient = fill("Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB");

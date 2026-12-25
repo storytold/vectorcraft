@@ -3100,13 +3100,8 @@ mod tests {
             doc.insert(Some(layer), 0, art).unwrap();
             let mut slot = Node::group(slot_id, vec![]);
             slot.name = Some("\u{0}text0:0".into());
-            let envelope = TypedEnvelope {
-                obj: obj.clone(),
-                before: Some(Node::group(doc.alloc_id(), vec![])),
-                inner: vec![slot],
-                drawn,
-                scale: 1.0,
-            };
+            let envelope =
+                TypedEnvelope { obj: obj.clone(), before: Some(Node::group(doc.alloc_id(), vec![])), inner: vec![slot], drawn, scale: 1.0 };
             let spent = Spent::with_work(EffectWork::new(anchors, 1_000_000));
             let mut warped = WarpedType { envelopes: vec![envelope], checks: 8, spent, ..Default::default() };
             let settled = warped.settle_envelopes(&mut doc, |_, _| Some((NodeId(900), text.clone())));

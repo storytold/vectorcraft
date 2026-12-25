@@ -172,6 +172,9 @@
 //!   blend filter), when their paint is solid colors and at most one gradient fill, which is shown.
 //!   So is one with a Warp, or with geometry effects on a fill or stroke (in its filter's chain, in
 //!   their order), where it draws as its drawn look, by the comparison the reader makes.
+//!   So is an image whose appearance is one Warp, its bent pieces as the drawn look, or Drop Shadow,
+//!   Inner Glow, Outer Glow, Feather and Gaussian Blur effects alone, the image without them as the
+//!   drawn look; the image itself follows with its pixels, or as a placed file with its link.
 //!   Type on the layers with fills, strokes or live effects of its own, or linked to a graphic
 //!   style, is written the same way: its outlines as the drawn look, then its text object on `%_`
 //!   lines. Type under a Warp, outside threads, is written so where it draws as those outlines, by
@@ -510,7 +513,7 @@ fn export_held(
 ) -> Result<AiEditingOutput, String> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, (keep_wraps, true), eps_page));
+    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, (keep_wraps, true, true), eps_page));
     let mut out = out?;
     if fallback {
         out.warnings.push(STROKE_OUTLINE_LOBES.into());
@@ -519,12 +522,16 @@ fn export_held(
 }
 
 /// Bake and write the editing data, retrying with the graphs that use designs as their art, or with
-/// type outlined, if needed.
+/// type outlined, if needed, and without the shadows, glows, feathers and blurs of images
+/// (`image_effects`) where an image was left out for the limit on image data
+/// ([`Writer::image_effects_cut`]), or other art or a panel's symbol, pattern or brush for the object
+/// limit ([`Writer::image_effects_crowd`], [`Writer::image_effects_crowd_panels`]). At the object limit
+/// the graphs are written as their art first, which looks the same.
 fn export_held_inner(
     source: &Document,
     o: &AiEditingOptions,
     max_objects: usize,
-    (keep_wraps, designs_live): (bool, bool),
+    (keep_wraps, designs_live, image_effects): (bool, bool, bool),
     eps_page: Option<Rect>,
 ) -> Result<AiEditingOutput, String> {
     let drawn = source.with_open_fills_hidden();
@@ -628,6 +635,7 @@ fn export_held_inner(
     }
     w.max_objects = max_objects;
     w.warped_patterns = warped_patterns;
+    w.image_effects = image_effects;
     w.reserve_swatch_gradients();
     if scale == 1.0 {
         w.applied_groups = applied_groups;
@@ -659,11 +667,22 @@ fn export_held_inner(
         w.layer(layer);
     }
     w.mask_canvas_scale = 1.0;
+    // Each retry lets go of this pass's image data before it writes its own.
+    if w.image_effects_cut() {
+        drop(w);
+        return export_held_inner(source, o, max_objects, (keep_wraps, designs_live, false), eps_page);
+    }
     if w.designs_cut_art() {
-        return export_held_inner(source, o, max_objects, (keep_wraps, false), eps_page);
+        drop(w);
+        return export_held_inner(source, o, max_objects, (keep_wraps, false, image_effects), eps_page);
+    }
+    if w.image_effects_crowd() {
+        drop(w);
+        return export_held_inner(source, o, max_objects, (keep_wraps, designs_live, false), eps_page);
     }
     if w.wrapped_type_cut() {
-        return export_held_inner(source, o, max_objects, (false, designs_live), eps_page);
+        drop(w);
+        return export_held_inner(source, o, max_objects, (false, designs_live, image_effects), eps_page);
     }
     // The symbols no instance uses too; their art adds definitions.
     w.symbols();
@@ -672,8 +691,17 @@ fn export_held_inner(
     // The palette first: its gradient and pattern swatches add definitions.
     let mut palette = String::new();
     w.palette(&mut palette);
+    if w.image_effects_cut() {
+        drop(w);
+        return export_held_inner(source, o, max_objects, (keep_wraps, designs_live, false), eps_page);
+    }
     if w.designs_cut_art() {
-        return export_held_inner(source, o, max_objects, (keep_wraps, false), eps_page);
+        drop(w);
+        return export_held_inner(source, o, max_objects, (keep_wraps, false, image_effects), eps_page);
+    }
+    if w.image_effects_crowd() || w.image_effects_crowd_panels() {
+        drop(w);
+        return export_held_inner(source, o, max_objects, (keep_wraps, designs_live, false), eps_page);
     }
     w.warn_warped_patterns();
     // Once every definition is written: their opacity masks' art keeps links too.

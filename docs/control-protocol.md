@@ -859,6 +859,9 @@ panel's checkbox set the same preferences through `prefs.set`. Transform Each op
 confirmed with (scale, Relative or Absolute, the link between the two scales, move, rotate, reflect, random,
 reference, `objects` and `preview`; never `copy`), kept with the UI state (#1732). Its Copy button, left of Cancel,
 sets `copy: true` and confirms; `ui.dialog.set {field: "copy", value: true}` then `ui.dialog.confirm` does the same.
+`ui.dialog.set` refuses a number past its field's limit, on either side of 0: 100,000% for `scaleH` and `scaleV`,
+10,000,000 pt for `absH` and `absV`, and 10,000,000 pt for `moveH` and `moveV` (2,000,000,000 pt on an infinite
+canvas). The Transform effect's dialog has the same limits, with 10,000,000 pt for its moves on every canvas.
 
 Use Preview Bounds: the Align panel flyout's Use Preview Bounds item shows and toggles the `usePreviewBounds`
 preference (`prefs.set`); while it is on, the bounding box and the Transform panel, Properties and Control bar
@@ -914,7 +917,7 @@ opens the `perspectivePlane` dialog (fields `plane`: left, right or ground; `loc
 normal; `objects`: none, move or copy). `ui.dialog.confirm` runs `perspective.plane.move` with them.
 
 Units: dialog distance fields (Move's `dx`/`dy`, shape sizes, Offset Path's `offset`, Split Into Grid's gutters and totals,
-Artboard Options' sizes, effects' distances, `transformEach`'s `moveH`/`moveV` and its Absolute `scaleH`/`scaleV`, New
+Artboard Options' sizes, effects' distances, `transformEach`'s `moveH`/`moveV` and its Absolute `absH`/`absV`, New
 Document's `width`/`height`, the
 length preferences in `preferences`) show in the General unit (the active document's units, or `unitsGeneral` without a
 document). Through `ui.dialog.set` a number is in points and a string may carry its unit (`"10 mm"`; a bare number in a
