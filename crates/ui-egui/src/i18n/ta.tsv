@@ -925,7 +925,7 @@ arrowhead	Feather	இறகு
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	CMYK நிறம்
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK நிறங்கள் அவற்றின் சொந்த மதிப்புகளுடன் அச்சிடப்படும்; முடக்கினால், அவையும் வண்ண அமைப்புகள் வழியாகச் செல்லும்.
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK நிறங்கள் அவற்றின் சொந்த மதிப்புகளுடன் அச்சிடப்படும்; முடக்கினால், அவையும் வண்ண அமைப்புகள் வழியாகச் செல்லும்.
 	CMYK Equivalents	CMYK இணையானவை
 	CMYK Images	CMYK படங்கள்
 	CMYK profile in effect	செயலில் உள்ள CMYK சுயவிவரம்
@@ -1081,7 +1081,7 @@ arrowhead	Feather	இறகு
 	Complete	முழுமை
 	Complexity:	சிக்கலின் அளவு:
 	Composite	கூட்டு
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	கூட்டு நிறங்கள் இதற்கு மாற்றப்படும்; இது ஒரு CMYK சுயவிவரமாக இருக்கும்போது பிரிப்புகள் இதனுடன் பிரியும்.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	கூட்டு நிறங்கள் இதற்கு மாற்றப்படும்; இது ஒரு CMYK சுயவிவரமாக இருக்கும்போது பிரிப்புகள் இதனுடன் பிரியும்.
 	Compound	கூட்டு
 	Compound 2	கூட்டு 2
 	Compound Path	கூட்டுப் பாதை
@@ -2539,7 +2539,7 @@ arrowhead	Feather	இறகு
 	Horizontal Scale	கிடைமட்ட அளவீடு
 	Horizontal Scale %	கிடைமட்ட அளவு %
 	Horizontal:	கிடைமட்டம்:
-	How colours outside the press's gamut are separated.	அச்சகத்தின் வரம்புக்கு வெளியே உள்ள நிறங்கள் எவ்வாறு பிரிக்கப்படுகின்றன.
+	How colors outside the press's gamut are separated.	அச்சகத்தின் வரம்புக்கு வெளியே உள்ள நிறங்கள் எவ்வாறு பிரிக்கப்படுகின்றன.
 	HTML and Images	HTML மற்றும் படங்கள்
 	Hue	சாயல்
 	Hue Shift	சாயல் மாற்றம்
