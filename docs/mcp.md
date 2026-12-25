@@ -22543,13 +22543,15 @@ Kinsoku sets. They come in by the rules of `edit.paste`: one of the same name th
 text is linked to the new name, while a global or spot color whose name the document gives another color takes the
 document's color. Colors from another profile follow the policies in Color Settings. The app does not ask about either.
 The style of a paragraph that joins the paragraph it is pasted into is not used and does not come in. The text and its
-resources are one undo step, which typing does not join. In threaded text, the Type tool goes on after the pasted text
-in the frame that text ends in, and Undo puts it back where the paste was made. Pasted into the document they were
+resources are one undo step, which typing does not join. A paste that leaves the text as it was and brings nothing in
+makes no undo step, so Undo then takes back the edit before it. In threaded text, the Type tool goes on after the
+pasted text in the frame that text ends in, and Undo puts it back where the paste was made. Pasted into the document they were
 copied from, characters bring only what that document has lost since. Paste Without Formatting brings nothing.
 
-The Type tool and a script's `app.paste()` run `text.paste {id, start, end, clear?, swatchConflict?, profileMismatch?}` →
+The Type tool and a script's `app.paste()` run `text.paste {id, start?, end?, clear?, swatchConflict?, profileMismatch?}` →
 `{id, caret, added, merged, renamed, warnings, profileMismatch?}` for this. It puts the characters copied last in place
-of bytes `start` to `end` of the text of `id`, with `clear` as in `text.editRange`, and `swatchConflict` and
+of bytes `start` (default 0) to `end` (default the end of the text) of the text of `id`, so without both it replaces
+the whole text, with `clear` as in `text.editRange`, and `swatchConflict` and
 `profileMismatch` as in `edit.paste`. In threaded text, a pasted paragraph also joins the paragraph's part in the frame
 before or after `id`, unless `clear` takes that text out. A recorded step pastes the characters copied last when it
 plays. It is an error when the clipboard holds no characters copied from type.
