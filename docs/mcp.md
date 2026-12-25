@@ -19168,7 +19168,7 @@ they move the image that Rasterize makes of the art before them. When they make 
 copy carries the image, copies of copies included, for up to 1,001 places in all with the original. Past that, or
 where the object is drawn through other art (for example, with a 3D effect or Vector Halftone), Rasterize makes one
 image of the moved art and all its copies. The same holds for type and images in perspective, and for type whose
-frame has effects, a brush, transparency or more than one fill or stroke.
+frame has effects, a brush, transparency, more than one fill or stroke, or a hidden one.
 Where each copy carries the image, Expand Appearance makes a group with the image in each place if Rasterize is the
 object's only visible raster effect and the image is within the size limits above. The group leaves out a copy that a
 Transform flattens to a line or a point, such as with `scaleH: 0`; when one place is left, the result is that
