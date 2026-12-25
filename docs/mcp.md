@@ -7972,7 +7972,7 @@ the editing layer. With gradient mesh points picked, `opacity` goes to those poi
 `transparency.set` with `target: "contents"` changes the objects inside the given or selected groups, layers and blends,
 `isolate`, `knockout` and `knockoutShape` included, and the groups, layers and blends keep their own values. While a mask
 is edited, a call without `ids` or `id` changes the masked object itself, or the objects inside it with
-`target: "contents"`. The contents of a layer that `layer.target` targets, or whose mask is edited, are its visible,
+`target: "contents"`. An object that holds no others, such as a path, is changed itself either way. The contents of a layer that `layer.target` targets, or whose mask is edited, are its visible,
 unlocked art that is not on a locked artboard: its other objects keep their values. After `layer.target` with
 `preserveSelection: true`, the contents are the objects that stayed selected. With `ids` or `id`, the hidden and locked
 objects inside change too. A member of a compound path or compound shape, given or selected, takes the values itself,
