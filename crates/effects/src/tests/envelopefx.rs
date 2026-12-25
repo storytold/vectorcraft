@@ -383,10 +383,8 @@ fn an_effect_on_a_group_bends_a_symbol_in_a_distorted_repeater_with_an_effect() 
     assert_eq!(instances, 0, "the instance became art that the envelope bends");
 }
 
-/// Flatten Transparency requires complete outlines. A stroke too complex to outline in an envelope
-/// in a group with an effect stops it, and one at 0% opacity, which does not draw, does not.
-#[test]
-fn a_clear_stroke_too_complex_to_outline_does_not_stop_flattening() {
+/// A path whose stroke, at `opacity`, is too complex to outline.
+fn complex(opacity: f32) -> Node {
     let mut path = craft_geom::BezPath::new();
     for _ in 0..2048 {
         path.move_to((0.0, 0.0));
@@ -394,14 +392,47 @@ fn a_clear_stroke_too_complex_to_outline_does_not_stop_flattening() {
         path.line_to((1.0, 1.0));
     }
     let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0);
+    let mut complex = Node::path(NodeId(102), craft_geom::PathData::from_bezpath(&path), look);
+    let stroke = complex.appearance.stroke_mut().unwrap();
+    stroke.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+    stroke.opacity = opacity;
+    complex
+}
+
+/// Flatten Transparency requires complete outlines. A stroke too complex to outline in an envelope
+/// in a group with an effect stops it, and one at 0% opacity, which does not draw, does not.
+#[test]
+fn a_clear_stroke_too_complex_to_outline_does_not_stop_flattening() {
     for (opacity, completes) in [(1.0, false), (0.0, true)] {
-        let mut complex = Node::path(NodeId(102), craft_geom::PathData::from_bezpath(&path), look.clone());
-        let stroke = complex.appearance.stroke_mut().unwrap();
-        stroke.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
-        stroke.opacity = opacity;
-        let group = effected_group(103, vec![squeezed(complex, bending())]);
+        let group = effected_group(103, vec![squeezed(complex(opacity), bending())]);
         let art = crate::try_live_outlines(|| crate::bake_container_appearance(None, &group, true));
         assert_eq!(art.is_ok(), completes, "{opacity}");
+    }
+}
+
+/// The hidden root of an enabled opacity mask draws, and so does the art of that root's own mask. A
+/// stroke too complex to outline in either is reported, but not in a disabled mask or in the mask
+/// of a hidden object.
+#[test]
+fn a_stroke_too_complex_to_outline_is_reported_in_the_masks_of_a_hidden_mask_root() {
+    let masked = |id, visible, disabled, art| {
+        let mask = OpacityMask { disabled, ..OpacityMask::new(art, true) };
+        Node { id: NodeId(id), visible, ..stroked() }.with_mask(Some(Box::new(mask)))
+    };
+    let envelope = |visible| Node { visible, ..squeezed(complex(1.0), bending()) };
+    let root = |disabled| masked(104, false, disabled, envelope(true));
+    for (what, member, completes) in [
+        ("a hidden root", masked(105, true, false, envelope(false)), false),
+        ("the mask of a hidden root", masked(105, true, false, root(false)), false),
+        ("a disabled mask of a hidden root", masked(105, true, false, root(true)), true),
+        ("the mask of a hidden root of a disabled mask", masked(105, true, true, root(false)), true),
+        ("the masks of a hidden object", masked(105, false, false, root(false)), true),
+    ] {
+        let group = effected_group(103, vec![member]);
+        let baked = crate::try_live_outlines(|| crate::bake_container_appearance(None, &group, true));
+        assert_eq!(baked.is_ok(), completes, "{what}, in an envelope");
+        let evaluated = crate::try_live_outlines(|| evaluate_container(None, &group));
+        assert_eq!(evaluated.is_ok(), completes, "{what}, outside one");
     }
 }
 

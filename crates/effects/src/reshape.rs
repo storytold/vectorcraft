@@ -3547,8 +3547,13 @@ fn project_placed_mask(art: &mut Node, h: &craft_geom::Homography, reserve: Opti
 /// ([`outlined_members`]), and as art that keeps its look when it is type ([`as_art`]) or a live
 /// object with effects of its own ([`live_member_art`]) itself.
 /// With `reserve`, live art is charged while it is evaluated, also that of live objects with
-/// effects, and outlined type and what effects add when they are made.
+/// effects, and outlined type and what effects add when they are made. A hidden `art` is evaluated as
+/// art that draws, outside [`crate::HiddenArt`], and stays hidden.
 fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<ReserveArtwork<'_>>) -> Node {
+    if !art.visible && !crate::HiddenArt::on() {
+        let shown = Node { visible: true, ..art.clone() };
+        return Node { visible: false, ..outlined_mask_art(doc, &shown, reserve) };
+    }
     let nodes = SymbolNodes::default();
     let live_member = |m: &Node, reserve| live_member_art(doc, doc, m, &outline_text, &nodes, &[], reserve);
     let whole = |reserve| match art.kind {
@@ -3938,7 +3943,8 @@ pub(crate) fn linking_design_masks<T>(
 /// and with `h` those of images, and of the symbol instances in the art of masks that move through
 /// `h`. A mask in an inline graphic that live evaluation leaves out counts as a dropped graphic
 /// ([`noting_refusals`]). The art of a disabled mask, and of the masks of an object that draws
-/// nothing, does not draw ([`crate::HiddenArt`]).
+/// nothing, does not draw ([`crate::HiddenArt`]). The root of the art of any other mask draws also
+/// when it is hidden, so the art of its own mask draws too.
 fn outline_moving_masks(
     n: &mut Node,
     outer: MaskScope,
@@ -3958,7 +3964,10 @@ fn outline_moving_masks(
         {
             let _hidden = m.disabled.then(crate::HiddenArt::enter);
             let mut art = outlined(&m.art);
+            let visible = art.visible;
+            art.visible |= !crate::HiddenArt::on();
             outline_moving_masks(&mut art, scope.mask_art(), true, depth + 1, h, outlined);
+            art.visible = visible;
             m.art = Arc::new(art);
         }
         if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } = &mut n.kind {
@@ -8174,9 +8183,13 @@ mod row_effect_transfer_tests {
         let mut masked = group(&[]);
         masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(instance("Masked"), true)));
         let mut doc = Document::new(100.0, 100.0);
-        for (name, art) in
-            [("Leaf", group(&[])), ("Twice", group(&["Leaf", "Leaf"])), ("First", group(&["Second"])), ("Second", group(&["First"])), ("Masked", masked)]
-        {
+        for (name, art) in [
+            ("Leaf", group(&[])),
+            ("Twice", group(&["Leaf", "Leaf"])),
+            ("First", group(&["Second"])),
+            ("Second", group(&["First"])),
+            ("Masked", masked),
+        ] {
             doc.symbols.push(vectorcraft_doc::Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
         }
         for (name, itself) in [("Leaf", false), ("Twice", false), ("First", true), ("Second", true), ("Masked", true), ("Missing", false)] {
