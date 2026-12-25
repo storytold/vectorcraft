@@ -2053,11 +2053,9 @@ impl<'a> Reader<'a> {
                 true
             };
             doc.map_solid_paints(&mut follow);
-            for a in brushes.iter_mut().flat_map(|(lib, _)| lib.iter_mut().flat_map(|b| b.art_mut())) {
+            let designs = graph_labels.patterns.iter_mut().flat_map(|(_, p)| p.art.iter_mut()).map(Arc::make_mut);
+            for a in brushes.iter_mut().flat_map(|(lib, _)| lib.iter_mut().flat_map(|b| b.art_mut())).chain(designs) {
                 vectorcraft_doc::swatches::map_node_solid_paints(a, &mut follow);
-            }
-            for a in graph_labels.patterns.iter_mut().flat_map(|(_, p)| p.art.iter_mut()) {
-                vectorcraft_doc::swatches::map_node_solid_paints(Arc::make_mut(a), &mut follow);
             }
             let dashed = self.dashed_type.iter_mut().map(|d| Arc::make_mut(&mut d.styled));
             for look in self.warped_type.iter_mut().map(|w| &mut w.look).chain(dashed) {
