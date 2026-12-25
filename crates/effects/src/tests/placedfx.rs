@@ -234,6 +234,31 @@ fn a_transform_effect_keeps_its_reference_point_on_groups_and_fills() {
     }
 }
 
+/// A raster effect whose distance does not scale adds as much to the box of a Transform effect after
+/// it in turned art as in the file, through a second placement too.
+#[test]
+fn a_reference_point_after_a_distance_without_a_scale_keeps_the_box_of_the_file() {
+    let file = triangle(10.0);
+    let draw = |effects: &[Effect], path: &PathData| crate::apply_geometry(effects, path, path.bounds().unwrap());
+    let outer = Affine::rotate(0.3) * Affine::scale(2.0);
+    for a in turned_placements(false) {
+        for reference in 0..9 {
+            let turn = json!({"rotate": 30, "reference": reference});
+            let effects = [fx("distort.glass", json!({"distortion": 5})), transform(turn.clone())];
+            // The effect has some room in the file.
+            if reference == 0 {
+                assert_ne!(draw(&effects, &file), draw(&[transform(turn)], &file));
+            }
+            let mut placed = effects.clone();
+            for (step, whole) in [(a, a), (outer, outer * a)] {
+                follow(&mut placed, step);
+                let got = draw(&placed, &file.transformed(whole));
+                assert_same_paths(&[got], &[draw(&effects, &file).transformed(whole)], &format!("{whole:?}, reference {reference}"));
+            }
+        }
+    }
+}
+
 /// The members that a 3D effect builds from, and the image of a Rasterize effect, take a Transform
 /// effect before or after it about the same point in turned art.
 #[test]
