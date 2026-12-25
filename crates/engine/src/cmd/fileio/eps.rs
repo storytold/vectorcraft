@@ -14,8 +14,8 @@ use vectorcraft_eps::{EpsOptions, Level, Overprint, Preview, Raster};
 use vectorcraft_render::{RenderOptions, Rendered};
 
 use super::super::flatten::{
-    FlattenOptions, GRADIENTS_RASTERIZED, expand_transparent_tile_images, flatten_expanded_noting_in, placed_art_shows_transparency,
-    symbol_art_shows_transparency,
+    FlattenOptions, GRADIENTS_RASTERIZED, OverWhite, brush_art_shows_transparency, expand_transparent_tile_images, flatten_expanded_noting_in,
+    placed_art_shows_transparency, symbol_art_shows_transparency,
 };
 use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, switch_or};
 use super::{ArtboardPick, Encoded, FormatOption};
@@ -36,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Export EPS",
         [],
         None,
-        "{path?, level?: 2|3 (default; PostScript language level: 3 writes smooth gradients and masks transparent image pixels out, 2 steps gradients and writes those pixels white), previewFormat?: none|tiffBw|tiffColor (default: a TIFF preview other apps show), transparentPreview?: true (else on white), overprints?: preserve (default; paper white fills and strokes knock out with document.setup discardWhiteOverprint; white linked to a spot swatch that has a color, at a tint above 0%, still overprints)|discard, flattenerPreset?: \"medium\" (default; high, low or a saved preset: flattener.presets.list), flattener?: {preset fields of object.flattenTransparency over the preset} (export trimming follows the General preference), editableEps?: false (include an editing copy for other applications; requires the whole document with one artboard), embedFonts?: true (type is always written as outlines, so no fonts are needed), includeLinkedFiles?: false (the embedded document keeps linked images whole, not just their previews), thumbnails?: true (a PNG thumbnail in the file), cmykPostScript?: true (RGB documents written in CMYK), compatibleGradients?: false (stepped gradients at level 3 too), selectedOnly?: false, useArtboards?: true (one file per chosen artboard, artboards?/range?, {stem}_{artboard}.eps, the bounding box the artboard; with two or more, also the central file {stem}.eps first: the whole document, the bounding box the visible art; none when no art shows) | false (one file, the bounding box the visible art, y up from the first artboard's bottom-left corner, even when artboards are named; the default when none are named), format?: \"eps\", artboard?: i | artboards?: [i…] | range?: \"1-3, 5\" (the artboards written; naming them without useArtboards works as useArtboards: true)} → {path, bytes, warnings, files?}; no path → {dataBase64, …}. Transparency is flattened with the preset (EPS has none); the native document rides along in comments, for reopening the file as it was. Same as document.export {format: eps}. A key EPS doesn't take, and an unknown key inside flattener, are refused",
+        "{path?, level?: 2|3 (default; PostScript language level: 3 writes smooth gradients and masks transparent image pixels out, 2 steps gradients and writes those pixels white), previewFormat?: none|tiffBw|tiffColor (default: a TIFF preview other apps show), transparentPreview?: true (else on white), overprints?: preserve (default; paper white fills and strokes knock out with document.setup discardWhiteOverprint; white linked to a spot swatch that has a color, at a tint above 0%, still overprints)|discard, flattenerPreset?: \"medium\" (default; high, low or a saved preset: flattener.presets.list), flattener?: {preset fields of object.flattenTransparency over the preset} (export trimming follows the General preference), editableEps?: false (include an editing copy for other applications; requires the whole document with one artboard), embedFonts?: true (type is always written as outlines, so no fonts are needed), includeLinkedFiles?: false (the embedded document keeps linked images whole, not just their previews), thumbnails?: true (a PNG thumbnail in the file), cmykPostScript?: true (RGB documents written in CMYK), compatibleGradients?: false (stepped gradients at level 3 too), selectedOnly?: false, useArtboards?: true (one file per chosen artboard, artboards?/range?, {stem}_{artboard}.eps, the bounding box the artboard; with two or more, also the central file {stem}.eps first: the whole document, the bounding box the visible art; none when no art shows) | false (one file, the bounding box the visible art, y up from the first artboard's bottom-left corner, even when artboards are named; the default when none are named), format?: \"eps\", artboard?: i | artboards?: [i…] | range?: \"1-3, 5\" (the artboards written; naming them without useArtboards works as useArtboards: true)} → {path, bytes, warnings, files?}; no path → {dataBase64, …}. Transparency is flattened with the preset (EPS has none), and so is an image with partly transparent pixels (at level 2, fully clear ones too) over other art; the native document rides along in comments, for reopening the file as it was. Same as document.export {format: eps}. A key EPS doesn't take, and an unknown key inside flattener, are refused",
         has_doc,
         export_eps
     )]
@@ -410,6 +410,9 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     } else {
         Cow::Borrowed(original)
     };
+    // The pages draw no fill in an open path when Document Setup says so; the editing data keeps it.
+    let hidden = doc.with_open_fills_hidden();
+    let doc = &*hidden;
     let (pages, blank) = pages(doc, &set, saving)?;
     if pages.is_empty() {
         return Err(bad(C, "the document has no artboard"));
@@ -424,11 +427,19 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     let art = filled.without_template_sublayers();
     let doc = &*art;
     let regions: Vec<Rect> = pages.iter().map(|(_, region, _)| *region).collect();
+    // The writer composites see-through pixels over white (Level 3 masks fully clear ones out), so
+    // over other art they are flattened with it.
+    set.flatten.over_white = Some(OverWhite::of(doc, set.eps.level == Level::Three)?);
     let expanded = expand_transparent_tile_images(doc, &set.flatten)?;
     let source = expanded.as_ref().unwrap_or(doc);
-    let transparent = source.layers.iter().any(|l| set.flatten.shows_transparency(source, l))
-        || placed_art_shows_transparency(source, &set.flatten)
-        || symbol_art_shows_transparency(source, &set.flatten);
+    // Template layers are not written, so transparency in them does not count.
+    let written = source.without_template_layers();
+    let shows_transparency = written.layers.iter().any(|l| set.flatten.shows_transparency(&written, l));
+    let transparent = shows_transparency
+        || written.layers.iter().any(|l| set.flatten.draws_see_through_image(l))
+        || placed_art_shows_transparency(&written, &set.flatten)
+        || symbol_art_shows_transparency(&written, &set.flatten)
+        || brush_art_shows_transparency(&written, &set.flatten);
     let trim_regions = if pages.iter().any(|(b, _, _)| b.is_some()) { regions.as_slice() } else { &[] };
     // The EPS pages write the objects within 1 pt of their area when the art is not cropped.
     let shown: Vec<_> = if trim_regions.is_empty() || !vectorcraft_render::effects::stroke::trims_inner_lobes() {
@@ -451,7 +462,8 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     // Raster fringes can reach the page. Level 2 also writes otherwise clear pixels as paper.
     let drawn = super::export::trim_export_source(flat.as_ref().unwrap_or(source), trim_regions);
     let mut enc = Encoded { warnings, joiner: Some("_"), ..Encoded::default() };
-    if transparent && (flat.is_some() || expanded.is_some()) {
+    // See-through images over bare paper are not flattened.
+    if transparent && (flat_notes.flattened || (shows_transparency && (flat.is_some() || expanded.is_some()))) {
         enc.warnings.push("transparency is flattened into opaque art and images (EPS has none): see the flattener preset".into());
     }
     if flat_notes.gradients {
@@ -466,7 +478,11 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     let mut renderer = vectorcraft_render::Renderer::new();
     for (board, region, origin) in pages {
         let editable = if set.editable {
-            let options = vectorcraft_eps::AiEditingOptions { title: doc.info_title().to_owned(), created: doc.metadata.created.or(created) };
+            let options = vectorcraft_eps::AiEditingOptions {
+                title: doc.info_title().to_owned(),
+                created: doc.metadata.created.or(created),
+                ..Default::default()
+            };
             let (editing, warnings) = vectorcraft_eps::eps_editing_data(&filled.without_edit_modes(), &options, region).map_err(|e| bad(C, e))?;
             for w in warnings {
                 if !enc.warnings.contains(&w) {
@@ -517,7 +533,8 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     // The dots are made for the whole document. The editing copy holds all of it; the pages only
     // the art over them.
     if !set.editable {
-        enc.warnings.extend(super::export::uncut_strokes_warning_over(source, &regions, false, uncut_before).map(str::to_owned));
+        let hidden = super::export::HiddenArtwork::Omitted;
+        enc.warnings.extend(super::export::uncut_strokes_warning_over(source, &regions, hidden, uncut_before).map(str::to_owned));
     }
     enc.areas = Some(regions);
     Ok(enc)

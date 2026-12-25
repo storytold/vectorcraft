@@ -21,6 +21,9 @@
 //! absolute `x` that moves down by at least half a line starts a new line (the leading becomes the
 //! line spacing), other vertical moves become baseline shift, horizontal moves become kerning (an
 //! absolute `x` is measured against the laid-out text), and rotations become character rotation.
+//! Type placed by another baseline than the alphabetic one (`dominant-baseline`,
+//! `alignment-baseline`) moves by the distance between them, and characters whose distance differs
+//! from their line's first take the difference as baseline shift.
 //! `<textPath>` becomes type on a path; vertical `writing-mode` becomes type on a vertical path.
 //!
 //! Type takes the size it draws at: the scale of the transforms and `viewBox` above a `<text>`
@@ -40,6 +43,7 @@ use craft_geom::kurbo::ParamCurveArclen;
 use craft_geom::{Affine, BezPath, PathData, Point, Rect};
 use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::setup::LANGUAGES;
 use vectorcraft_doc::{CharStyle, Dash, Justify, LineCap, LineJoin, ParaDirection, ParaStyle, StrokeLayer, TextKind, TextObject, TextRun};
 use vectorcraft_text::{FontDb, PositionedGlyph, TextLayout, css_style_name, spacing_scale};
 
@@ -219,6 +223,24 @@ fn listed_family(v: &str, face: Option<ExportedFace>) -> Option<(String, Option<
     Some((first.to_string(), None))
 }
 
+/// How far the baseline named `keyword` is above the alphabetic one, as shares of the font's ascent,
+/// descent and x-height: where Chromium and Firefox put it (SVG 1.1 §10.9.2,
+/// https://www.w3.org/TR/SVG11/text.html#BaselineAlignmentProperties, and CSS Inline 3 §4.2,
+/// https://www.w3.org/TR/css-inline-3/#dominant-baseline-property). `None` for the values that name
+/// no baseline of their own (`auto`, `baseline`) and those CSS ignores.
+fn baseline_height(keyword: &str) -> Option<[f64; 3]> {
+    Some(match keyword {
+        "alphabetic" => [0.0, 0.0, 0.0],
+        "middle" => [0.0, 0.0, 0.5],
+        "central" => [0.5, -0.5, 0.0],
+        "mathematical" => [0.5, 0.0, 0.0],
+        "hanging" => [0.8, 0.0, 0.0],
+        "text-before-edge" | "text-top" => [1.0, 0.0, 0.0],
+        "text-after-edge" | "text-bottom" | "ideographic" => [0.0, -1.0, 0.0],
+        _ => return None,
+    })
+}
+
 /// The axis settings of a `font-variation-settings` value (`"wght" 650, "wdth" 87.5`), by tag:
 /// none for `normal` and `initial`. `None` when an item isn't a quoted tag of four printable ASCII
 /// characters and a finite number, as CSS then ignores the declaration.
@@ -248,6 +270,98 @@ fn parse_transform(s: Option<&str>) -> Affine {
     s.and_then(|s| svgtypes::Transform::from_str(s).ok()).map(|t| Affine::new([t.a, t.b, t.c, t.d, t.e, t.f])).unwrap_or(Affine::IDENTITY)
 }
 
+/// The longest language tag read from a file, in bytes: what BCP 47 asks readers with a limit to
+/// take at least (RFC 5646 §4.4.1, https://www.rfc-editor.org/rfc/rfc5646#section-4.4.1). Every
+/// character of a text holds its language while the text is read.
+const MAX_LANGUAGE_TAG: usize = 35;
+
+/// The language element `n` sets itself: its `xml:lang`, else its `lang` in no namespace, which an
+/// `xml:lang` on the same element overrides (SVG 2 §5.11.3,
+/// https://www.w3.org/TR/SVG2/struct.html#LangSpaceAttrs).
+fn own_language<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+    // A lookup by local name alone also finds the `lang` of other namespaces.
+    let plain = || n.attributes().find(|a| a.namespace().is_none() && a.name() == "lang").map(|a| a.value());
+    n.attribute((roxmltree::NS_XML_URI, "lang")).or_else(plain)
+}
+
+/// The irregular language tags: old registrations that the grammar lists one by one, as they don't
+/// have the form of the others (RFC 5646 §2.1, https://www.rfc-editor.org/rfc/rfc5646#section-2.1).
+const IRREGULAR_TAGS: [&str; 17] = [
+    "en-GB-oed",
+    "i-ami",
+    "i-bnn",
+    "i-default",
+    "i-enochian",
+    "i-hak",
+    "i-klingon",
+    "i-lux",
+    "i-mingo",
+    "i-navajo",
+    "i-pwn",
+    "i-tao",
+    "i-tay",
+    "i-tsu",
+    "sgn-BE-FR",
+    "sgn-BE-NL",
+    "sgn-CH-DE",
+];
+
+/// Whether `tag` has the form of a language tag (RFC 5646 §2.1,
+/// https://www.rfc-editor.org/rfc/rfc5646#section-2.1): a language, then optional extended
+/// languages, script, region, variants, extensions and private use, or private use alone; or one of
+/// [`IRREGULAR_TAGS`]. A language of four to eight letters is none: the grammar sets them aside and
+/// no language has one (§2.2.1), so a name such as `German` is not taken for a tag.
+fn is_language_tag(tag: &str) -> bool {
+    if IRREGULAR_TAGS.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+        return true;
+    }
+    let alpha = |s: &str| s.bytes().all(|b| b.is_ascii_alphabetic());
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let payload = |s: &str, min: usize| (min..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric());
+    let private = |s: &str| s.eq_ignore_ascii_case("x");
+    let mut subtags = tag.split('-').peekable();
+    let Some(language) = subtags.next() else { return false };
+    if private(language) {
+        return subtags.peek().is_some() && subtags.all(|s| payload(s, 1));
+    }
+    if !(2..=3).contains(&language.len()) || !alpha(language) {
+        return false;
+    }
+    for _ in 0..3 {
+        subtags.next_if(|s| s.len() == 3 && alpha(s));
+    }
+    subtags.next_if(|s| s.len() == 4 && alpha(s));
+    subtags.next_if(|s| (s.len() == 2 && alpha(s)) || (s.len() == 3 && digits(s)));
+    while subtags.next_if(|s| payload(s, 5) || (payload(s, 4) && s.starts_with(|c: char| c.is_ascii_digit()))).is_some() {}
+    // Each extension is one character and its subtags; private use takes the rest.
+    while let Some(singleton) = subtags.next() {
+        if private(singleton) {
+            return subtags.peek().is_some() && subtags.all(|s| payload(s, 1));
+        }
+        if singleton.len() != 1 || !payload(singleton, 1) || subtags.next_if(|s| payload(s, 2)).is_none() {
+            return false;
+        }
+        while subtags.next_if(|s| payload(s, 2)).is_some() {}
+    }
+    true
+}
+
+/// Language tag `tag` of a file as [`CharStyle::language`] holds it: a language of the Character
+/// panel's list by its tag there (`None` for the default one, and for English with no region), and
+/// another tag as the file writes it. `None` for an empty tag, which names no language, for one
+/// that isn't a language tag and for one longer than [`MAX_LANGUAGE_TAG`].
+fn char_language(tag: &str) -> Option<String> {
+    let tag = tag.trim();
+    if tag.len() > MAX_LANGUAGE_TAG || tag.eq_ignore_ascii_case("en") || !is_language_tag(tag) {
+        return None;
+    }
+    match LANGUAGES.iter().position(|(_, t, _)| t.eq_ignore_ascii_case(tag)) {
+        Some(0) => None,
+        Some(i) => LANGUAGES.get(i).map(|(_, t, _)| t.to_string()),
+        None => Some(tag.to_string()),
+    }
+}
+
 /// Character attributes an element gives its text.
 struct ElemStyle {
     style: CharStyle,
@@ -256,6 +370,9 @@ struct ElemStyle {
     stroke: Option<String>,
     /// Extra space after each space character (`word-spacing`).
     word_spacing: f64,
+    /// How far the alphabetic baseline is below the point the characters are placed at
+    /// ([`Ctx::drop`]); `None` where no baseline is asked for.
+    drop: Option<f64>,
     /// `paint-order` paints the stroke before the fill.
     stroke_first: bool,
     /// What its characters' Character Direction ([`Ctx::elem`]) leaves out of the file's
@@ -658,6 +775,7 @@ fn use_slot(
         .map(|a| (a.name().to_string(), a.value().to_string()))
         .collect();
     own.extend(cx.css.declared(style_u).iter().filter(|(k, _)| k.as_str() != "transform").map(|(k, v)| (format!("style {k}"), v.clone())));
+    own.extend(style_u.attribute((roxmltree::NS_XML_URI, "lang")).map(|l| ("xml:lang".to_string(), l.to_string())));
     own.sort();
     let key = (shared, style_u.parent_element().map(|p| p.id()), own);
     if let Some(slot) = inst.memo.get(&key) {
@@ -917,6 +1035,10 @@ struct Ctx {
     /// The first strong characters of each `<text>` read so far, by the `<text>`
     /// ([`Self::first_strong_rtl`]).
     strong: RefCell<HashMap<roxmltree::NodeId, Rc<FirstStrong>>>,
+    /// The language each element read so far sets ([`Self::language`]), by the element that sets
+    /// it. The styles of a `<use>` instance share it, so each value is read once however many
+    /// elements inherit it.
+    languages: Rc<RefCell<HashMap<roxmltree::NodeId, Option<String>>>>,
     /// The path each `<textPath>` read so far follows ([`Self::text_path`]); `None` where it has
     /// no usable one. The styles of a `<use>` instance share it, so each path is found and parsed
     /// once however many `<use>` elements show its text.
@@ -946,6 +1068,8 @@ struct FollowedPath {
 thread_local! {
     /// How many times [`Ctx::read_text_path`] has read a `<textPath>`'s path on this thread.
     static TEXT_PATH_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many times [`Ctx::language`] has read an element's language tag on this thread.
+    static LANGUAGE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How many characters of font names [`letters`] has read on this thread.
     static LETTERS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How many font names [`Ctx::named_face`] has looked up on this thread.
@@ -968,6 +1092,7 @@ impl Ctx {
             weights: RefCell::default(),
             elems: RefCell::default(),
             strong: RefCell::default(),
+            languages: Rc::default(),
             paths: Rc::default(),
             ids: Rc::default(),
             named_faces: Rc::default(),
@@ -992,6 +1117,7 @@ impl Ctx {
             weights: RefCell::default(),
             elems: RefCell::default(),
             strong: RefCell::default(),
+            languages: self.languages.clone(),
             paths: self.paths.clone(),
             ids: self.ids.clone(),
             named_faces: self.named_faces.clone(),
@@ -1198,6 +1324,7 @@ impl Ctx {
         st.baseline_shift = parent + own;
         let (char_direction, bidi_notes) = self.char_direction(n);
         st.char_direction = char_direction;
+        st.language = self.language(n);
         if self.prop(n, "visibility").is_some_and(|v| v == "hidden" || v == "collapse") {
             (st.fill, st.stroke, fill_url, stroke_url) = (Paint::None, Paint::None, None, None);
         }
@@ -1205,9 +1332,70 @@ impl Ctx {
         let order = self.prop(n, "paint-order").and_then(|v| svgtypes::PaintOrder::from_str(&v).ok()).unwrap_or_default().order;
         let at = |k| order.iter().position(|o| *o == k);
         let stroke_first = at(svgtypes::PaintOrderKind::Stroke) < at(svgtypes::PaintOrderKind::Fill);
-        let e = Rc::new(ElemStyle { style: st, fill: fill_url, stroke: stroke_url, word_spacing, stroke_first, bidi_notes });
+        let drop = self.drop(n, &st);
+        let e = Rc::new(ElemStyle { style: st, fill: fill_url, stroke: stroke_url, word_spacing, drop, stroke_first, bidi_notes });
         self.elems.borrow_mut().insert(n.id(), e.clone());
         e
+    }
+
+    /// The language of element `n`'s characters: the nearest element that sets one decides, also
+    /// with a value that names none.
+    fn language(&self, n: XNode) -> Option<String> {
+        let (setter, tag) = self.lineage(n).find_map(|a| Some((a.id(), own_language(a)?)))?;
+        if let Some(known) = self.languages.borrow().get(&setter) {
+            return known.clone();
+        }
+        #[cfg(test)]
+        LANGUAGE_READS.set(LANGUAGE_READS.get() + 1);
+        let language = char_language(tag);
+        self.languages.borrow_mut().insert(setter, language.clone());
+        language
+    }
+
+    /// How far the alphabetic baseline of the characters of element `n`, in style `st`, is below the
+    /// point they are placed at: the height of the baseline its `alignment-baseline` or
+    /// `dominant-baseline` puts there ([`Self::baseline`]). `None` when they name none.
+    fn drop(&self, n: XNode, st: &CharStyle) -> Option<f64> {
+        let [ascent, descent, x_height] = self.baseline(n)?;
+        // Without the font, the proportions the layout gives its box.
+        let (a, d, x) = FontDb::global().style_face(st).map_or((0.8, 0.2, 0.5), |f| {
+            let ((a, d), em) = (f.vertical_metrics(), f.units_per_em());
+            (a / em, d / em, f.x_height() / em)
+        });
+        Some((ascent * a + descent * d + x_height * x) * st.size)
+    }
+
+    /// The baseline ([`baseline_height`]) of element `n` that sits where its characters are placed:
+    /// the one its own `alignment-baseline` names, else that of its `dominant-baseline`, which is
+    /// inherited. Each element's characters are placed by its own values, as Chromium does. `auto` is
+    /// the alphabetic baseline on the `<text>` and around it, and the parent's inside it.
+    fn baseline(&self, n: XNode) -> Option<[f64; 3]> {
+        // An attribute in another application's namespace (`x:dominant-baseline`) is none of these.
+        let attribute = |a: XNode, name: &str| a.attributes().find(|t| t.name() == name && t.namespace().is_none()).map(|t| t.value().to_string());
+        let own = |a: XNode, name: &str| {
+            let value = self.css.declared(a).get(name).cloned().or_else(|| attribute(a, name));
+            value.map(|v| v.trim().to_ascii_lowercase())
+        };
+        let aligned = self.lineage(n).map(|a| own(a, "alignment-baseline")).find(|v| v.as_deref() != Some("inherit")).flatten();
+        let aligned = match aligned.as_deref() {
+            // SVG 1.1's names for the edges of the line box.
+            Some("before-edge") => baseline_height("text-before-edge"),
+            Some("after-edge") => baseline_height("text-after-edge"),
+            v => v.and_then(baseline_height),
+        };
+        if aligned.is_some() {
+            return aligned;
+        }
+        let mut inside = true;
+        for a in self.lineage(n) {
+            inside &= a.tag_name().name() != "text";
+            let Some(v) = own(a, "dominant-baseline") else { continue };
+            let height = baseline_height(&v);
+            if height.is_some() || (!inside && matches!(v.as_str(), "auto" | "initial")) {
+                return height;
+            }
+        }
+        None
     }
 
     /// The computed `unicode-bidi` of element `n`, in lowercase. It is not inherited: `normal`
@@ -1555,15 +1743,46 @@ impl Ctx {
         };
         let origin = Affine::translate((size(r, "x", vw).unwrap_or(0.0), size(r, "y", vh).unwrap_or(0.0)));
         let paras: Vec<XNode> = t.descendants().filter(|n| n.is_element() && n.tag_name().name() == "flowPara").collect();
-        let collapse = |n: XNode| {
-            n.descendants().filter(XNode::is_text).filter_map(|c| c.text()).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
-        };
-        let text = paras.iter().map(|p| collapse(*p)).collect::<Vec<_>>().join("\n");
-        if text.trim().is_empty() {
+        // Every run takes the first paragraph's style, with the language of its own characters.
+        let style = self.elem(paras.first().copied().unwrap_or(t)).style.clone();
+        let mut runs = vec![TextRun::new("", style)];
+        let mut blank = true;
+        for (i, p) in paras.iter().enumerate() {
+            if i > 0
+                && let Some(r) = runs.last_mut()
+            {
+                r.text.push('\n');
+            }
+            // White space collapses to one space between words, across the paragraph's spans. The
+            // space has the language of its first character, as in [`Self::collect`].
+            let mut started = false;
+            let mut space: Option<Option<String>> = None;
+            for c in p.descendants().filter(XNode::is_text) {
+                let language = self.language(c.parent_element().unwrap_or(*p));
+                for ch in c.text().unwrap_or("").chars() {
+                    if ch.is_whitespace() {
+                        if started && space.is_none() {
+                            space = Some(language.clone());
+                        }
+                        continue;
+                    }
+                    if std::mem::take(&mut blank)
+                        && let Some(first) = runs.last_mut()
+                    {
+                        first.style.language.clone_from(&language);
+                    }
+                    if let Some(of_space) = space.take() {
+                        push_in_language(&mut runs, ' ', of_space.as_deref());
+                    }
+                    started = true;
+                    push_in_language(&mut runs, ch, language.as_deref());
+                }
+            }
+        }
+        if blank {
             return None;
         }
-        let style = self.elem(paras.first().copied().unwrap_or(t)).style.clone();
-        let mut obj = TextObject::point(Point::ZERO, &text, style);
+        let mut obj = with_runs(runs);
         obj.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(frame) };
         obj.xf = parse_transform(r.attribute("transform")) * origin;
         let servers = vec![(None, None); obj.runs.len()];
@@ -1660,6 +1879,16 @@ impl Ctx {
         }
         warnings.extend(bidi_notes.into_iter().map(|note| format!("{label}: {note}")));
         let under = stroke_under(&mut cells, label, warnings);
+        // How far each character's alphabetic baseline is below its place.
+        let mut drops: Vec<Option<f64>> = cs.chars.iter().map(|(_, el)| self.elem(*el).drop).collect();
+        // White space that asks for no baseline, as between two `<tspan>`s that do, goes with the
+        // character before it.
+        for i in 1..n {
+            if drops[i].is_none() && cs.chars[i].0.is_whitespace() {
+                drops[i] = drops[i - 1];
+            }
+        }
+        let drop: Vec<f64> = drops.iter().map(|d| d.unwrap_or(0.0)).collect();
 
         let path = cs.path.and_then(|tp| match self.text_path(xml, tp) {
             Some(p) => Some((tp, p)),
@@ -1714,7 +1943,7 @@ impl Ctx {
             let mut off = 0.0;
             for i in 0..n {
                 off -= dy[i];
-                cells[i].style.baseline_shift += off;
+                cells[i].style.baseline_shift += off - drop[i];
                 if i > 0 {
                     cells[i - 1].kern += dx[i];
                 }
@@ -1820,7 +2049,12 @@ impl Ctx {
             let width: f64 = lay.glyphs.iter().map(|g| g.advance).sum();
             // Glyphs turn 90° clockwise; centre the em box on the column (SVG's central baseline).
             let centre = lay.lines.first().map_or(0.0, |l| (l.ascent - l.descent) / 2.0);
-            let (x0, y0) = (finite(x[0].unwrap_or(0.0) - centre), finite(y[0].unwrap_or(0.0) + dy[0] - anchor * width));
+            // Unless another baseline is asked for: its characters then sit across from the first's.
+            let first = drops[0].unwrap_or(centre);
+            for (c, d) in cells.iter_mut().zip(&drops) {
+                c.style.baseline_shift += first - d.unwrap_or(centre);
+            }
+            let (x0, y0) = (finite(x[0].unwrap_or(0.0) - first), finite(y[0].unwrap_or(0.0) + dy[0] - anchor * width));
             let mut bp = BezPath::new();
             bp.move_to((x0, y0));
             bp.line_to((x0, y0 + width + 1.0));
@@ -1829,12 +2063,12 @@ impl Ctx {
         } else {
             let whole = cells.clone();
             let mut ys = vec![];
-            let (b, p, unplaced) = place(&mut cells, &x, &y, &dx, &dy, &anchor_of, &pin, &mut obj, &mut ys);
+            let (b, p, unplaced) = place(&mut cells, &x, &y, &dx, &dy, &drop, &anchor_of, &pin, &mut obj, &mut ys);
             (breaks, para_styles) = (b, p);
             if !unplaced.is_empty() {
                 // One object cannot put every absolutely placed character on its x: the text becomes
                 // several, the first of them `obj`.
-                let mut pieces = split(&whole, &x, &y, &dx, &dy, &ys, &anchor_of, &pin, unplaced).into_iter();
+                let mut pieces = split(&whole, &x, &y, &dx, &dy, &drop, &ys, &anchor_of, &pin, unplaced).into_iter();
                 if let Some(first) = pieces.next() {
                     (obj, cells, breaks, para_styles) = (first.obj, first.cells, first.breaks, first.paras);
                 }
@@ -1914,7 +2148,8 @@ pub(super) fn size_scale(t: &TextObject, xf: Affine) -> f64 {
 
 /// Make text space `k` times larger and the transform `1 / k` times smaller, so the type draws
 /// the same at `k` times its size (and leading, baseline shift, character strokes and path): the
-/// size the Character panel shows is the size it draws at.
+/// size the Character panel shows is the size it draws at. The character strokes' numbers, now at
+/// their last scale, are kept within the ranges a document takes.
 pub(super) fn fold_scale(t: &mut TextObject, k: f64) {
     for r in &mut t.runs {
         let st = &mut r.style;
@@ -1923,6 +2158,7 @@ pub(super) fn fold_scale(t: &mut TextObject, k: f64) {
         st.baseline_shift *= k;
     }
     t.scale_char_strokes(k);
+    t.runs.iter_mut().for_each(|r| r.style.keep_stroke_in_range());
     let up = Affine::scale(k);
     match &mut t.kind {
         TextKind::OnPath { path, .. } | TextKind::Area { frame: path } => path.transform(up),
@@ -1954,7 +2190,8 @@ fn leading_tolerance(spacing: f64) -> f64 {
 
 /// Point type `obj` of `cells` placed by the positioning lists ([`lines`]): sets its justification
 /// and transform, and returns its line breaks, its paragraph styles and the absolutely placed
-/// characters kerning cannot put on their x. `ys` takes each character's line baseline and y.
+/// characters kerning cannot put on their x. `drop` is how far each character's baseline is below its
+/// y ([`Ctx::drop`]). `ys` takes each character's line baseline and y, without it.
 #[allow(clippy::too_many_arguments)]
 fn place(
     cells: &mut [Cell],
@@ -1962,6 +2199,7 @@ fn place(
     y: &[Option<f64>],
     dx: &[f64],
     dy: &[f64],
+    drop: &[f64],
     anchor_of: &dyn Fn(usize) -> f64,
     pin: &dyn Fn(&mut TextObject),
     obj: &mut TextObject,
@@ -1970,9 +2208,9 @@ fn place(
     let mut breaks = vec![];
     let mut para_styles = vec![];
     let origin = Point::new(x[0].unwrap_or(0.0) + dx[0], y[0].unwrap_or(0.0) + dy[0]);
-    let (justify, left, starts, unplaced) = lines(cells, x, y, dx, dy, anchor_of, pin, origin.x, &mut breaks, ys);
+    let (justify, left, starts, unplaced) = lines(cells, x, y, dx, dy, drop, anchor_of, pin, origin.x, &mut breaks, ys);
     obj.para.justify = justify;
-    obj.xf = Affine::translate((finite(left), finite(origin.y)));
+    obj.xf = Affine::translate((finite(left), finite(origin.y + drop[0])));
     // Lines anchored differently or at different x (paragraphs aligned or indented
     // differently): each line's paragraph takes its alignment, and indents that put it
     // where it was.
@@ -2032,6 +2270,7 @@ fn split(
     y: &[Option<f64>],
     dx: &[f64],
     dy: &[f64],
+    drop: &[f64],
     ys: &[(f64, f64)],
     anchor_of: &dyn Fn(usize) -> f64,
     pin: &dyn Fn(&mut TextObject),
@@ -2054,7 +2293,8 @@ fn split(
         let mut pdy = dy[r.clone()].to_vec();
         pdy[0] = 0.0;
         let mut obj = TextObject::point(Point::ZERO, "", CharStyle::default());
-        let (breaks, paras, unplaced) = place(&mut cells, &x[r.clone()], &py, &dx[r], &pdy, &|j| anchor_of(s + j), pin, &mut obj, &mut vec![]);
+        let (breaks, paras, unplaced) =
+            place(&mut cells, &x[r.clone()], &py, &dx[r.clone()], &pdy, &drop[r], &|j| anchor_of(s + j), pin, &mut obj, &mut vec![]);
         (Piece { obj, cells, breaks, paras }, unplaced.into_iter().map(|j| s + j).collect::<Vec<_>>())
     };
     let mut done = vec![];
@@ -2090,7 +2330,8 @@ type LineStart = (usize, f64, f64);
 /// starting at a character sits on its anchor, and `pin` sets the paragraph directions of the
 /// text ([`pin_direction`]). When characters are placed on their own, every line is left-aligned
 /// and its anchor x is its left edge. Also returns the absolutely placed characters kerning cannot
-/// put on their x. `ys` takes each character's line baseline and y.
+/// put on their x. `drop` is how far each character's baseline is below its y ([`Ctx::drop`]). `ys`
+/// takes each character's line baseline and y, without it.
 #[allow(clippy::too_many_arguments)]
 fn lines(
     cells: &mut [Cell],
@@ -2098,6 +2339,7 @@ fn lines(
     y: &[Option<f64>],
     dx: &[f64],
     dy: &[f64],
+    drop: &[f64],
     anchor_of: &dyn Fn(usize) -> f64,
     pin: &dyn Fn(&mut TextObject),
     x0: f64,
@@ -2113,11 +2355,15 @@ fn lines(
     let mut lines = vec![(0, x0)];
     let mut targets: Vec<(usize, f64)> = vec![];
     let mut added = 0usize;
+    // The baseline of the line's first character is the line's.
+    let mut line_drop = drop[0];
     for i in 1..n {
         let ny = y[i].unwrap_or(cur) + dy[i];
         let lead = cells[i].style.effective_leading();
-        let gap = ny - base;
-        if let Some(ax) = x[i].filter(|_| gap.is_finite() && gap > lead * 0.5) {
+        // From baseline to baseline. A character placed far enough below the line starts another,
+        // unless its baseline isn't below the line's, as a line can't have that leading.
+        let gap = ny - base + (drop[i] - line_drop);
+        if let Some(ax) = x[i].filter(|_| gap.is_finite() && gap > 0.0 && ny - base > lead * 0.5) {
             // Whole multiples of the auto leading add blank lines (not without limit: a far-off y
             // mustn't ask for billions); other spacing is one break.
             let count = (gap / lead).round().clamp(1.0, MAX_LINE_GAP);
@@ -2127,6 +2373,7 @@ fn lines(
             breaks.push(Break { at: i, count: count as usize, leading: gap / count });
             lines.push((i, ax + dx[i]));
             (base, cur) = (ny, ny);
+            line_drop = drop[i];
             ys.push((base, cur));
             continue;
         }
@@ -2136,7 +2383,7 @@ fn lines(
             Some(ax) => targets.push((i, ax + dx[i])),
             None => cells[i - 1].kern += dx[i],
         }
-        cells[i].style.baseline_shift += base - cur;
+        cells[i].style.baseline_shift += base - cur - (drop[i] - line_drop);
     }
     // A line's characters take its spacing as leading unless it is their auto leading.
     for (k, b) in breaks.iter().enumerate() {
@@ -2431,6 +2678,17 @@ impl FirstStrong {
     fn of(&self, n: roxmltree::NodeId) -> Option<bool> {
         let span = self.spans.get(&n)?;
         self.next.get(span.start).copied().flatten().filter(|&(at, _)| at < span.end).map(|(_, rtl)| rtl)
+    }
+}
+
+/// Add `ch` to the last of `runs`, or in a new run of the same style where its language differs.
+fn push_in_language(runs: &mut Vec<TextRun>, ch: char, language: Option<&str>) {
+    let Some(last) = runs.last_mut() else { return };
+    if last.style.language.as_deref() == language {
+        last.text.push(ch);
+    } else {
+        let style = CharStyle { language: language.map(str::to_string), ..last.style.clone() };
+        runs.push(TextRun::new(ch.to_string(), style));
     }
 }
 

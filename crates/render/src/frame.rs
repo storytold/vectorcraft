@@ -111,9 +111,12 @@ pub(crate) struct GeomEntry {
     pub(crate) path: Option<Arc<BezPath>>,
     /// The bits of the raster effects resolution ([`Document::raster_ppi`]) `bounds` was measured at.
     pub(crate) raster_ppi: u64,
-    /// The bits of a frame's points per output pixel and how far the strokes drawn wider at that
-    /// zoom can paint past `bounds` (`changed::widened_past_bounds`), once measured.
-    pub(crate) widened: Option<(u64, f64)>,
+    /// The most that strokes drawn wider at any zoom can paint past `bounds`, in output pixels, two
+    /// of them included (`Renderer::hairlines_of`), once measured.
+    pub(crate) hairlines: Option<f64>,
+    /// The bits of a frame's points per output pixel and `bounds` grown by what the strokes drawn
+    /// wider at that zoom paint past them (`Renderer::with_widened_strokes`), once measured.
+    pub(crate) widened: Option<(u64, Rect)>,
     pub(crate) stamp: u64,
 }
 
@@ -137,9 +140,9 @@ pub(crate) struct FxArtWarnings {
 }
 
 /// What symbol art placed by [`Renderer::placed_art`] or [`Renderer::sliced_art`] is kept under:
-/// the art's address, the bits of the transform's coefficients, whether strokes scale with it, and
-/// the stain ([`stain_bits`]).
-pub(crate) type PlacedKey = (usize, [u64; 6], bool, [u32; 6]);
+/// the art's address, the bits of the transform's coefficients, the bits of what its strokes scale
+/// by (`None` when they keep their weights), and the stain ([`stain_bits`]).
+pub(crate) type PlacedKey = (usize, [u64; 6], Option<u64>, [u32; 6]);
 
 /// Symbol art placed by [`Renderer::placed_art`] or [`Renderer::sliced_art`].
 pub(crate) struct PlacedEntry {
@@ -381,8 +384,13 @@ pub(crate) struct Frame<'a> {
     pub(crate) view: Affine,
     /// Visible region in document coordinates (for culling).
     pub(crate) visible: Rect,
-    /// Size of one of this frame's pixels in document units.
+    /// Size of one of this frame's pixels in document units (of the full-size frame's: [`Self::coarser`]).
     pub(crate) px: f64,
+    /// How many times larger than `px` this frame's pixels are: 1, except in the silhouette of a
+    /// shadow or glow made coarser to fit its budget, and in what is drawn for it. Art drawn there
+    /// keeps the least stroke width and the level of detail of the full-size frame (`px`), and the
+    /// effects in it are measured in the silhouette's own pixels ([`Self::own_px`]).
+    pub(crate) coarser: f64,
     pub(crate) opts: &'a RenderOptions,
     /// The order-independent fingerprint of `opts.hidden`, shared by this frame's raster lookups.
     pub(crate) hidden_inputs: u64,
@@ -418,6 +426,11 @@ pub(crate) fn source_symbols_read() -> usize {
 }
 
 impl Frame<'_> {
+    /// The size of this frame's own pixels in document units, which raster effects measure in.
+    pub(crate) fn own_px(&self) -> f64 {
+        self.px * self.coarser
+    }
+
     pub(crate) fn source_symbol(&self, name: &str) -> Option<&vectorcraft_doc::Symbol> {
         let symbols = self.unseparated?;
         #[cfg(test)]
