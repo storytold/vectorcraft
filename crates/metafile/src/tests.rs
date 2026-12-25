@@ -370,6 +370,7 @@ fn a_distorted_image_is_its_mesh_with_clips_and_its_nearest_parallelogram_withou
         crate::scene::Op::Image { xf, .. } => Some(*xf),
         _ => None,
     });
+    // test-lint: allow all-unguarded an affine transform has 6 coefficients
     assert!(placed.unwrap().as_coeffs().iter().zip(near.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-9), "{placed:?} against {near:?}");
 }
 
@@ -416,6 +417,7 @@ fn the_pieces_of_a_distorted_image_store_only_the_pixels_they_show() {
         // The part's first pixel names where it starts in the image.
         let (x0, y0) = (f64::from(part.rgba[0] / 4), f64::from(part.rgba[1] / 4));
         let want = *full * Affine::translate((x0, y0));
+        // test-lint: allow all-unguarded an affine transform has 6 coefficients
         assert!(xf.as_coeffs().iter().zip(want.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6), "{xf:?} against {want:?}");
         // Each row runs on from that pixel.
         let last = (part.width as usize - 1) * 4;
@@ -447,6 +449,22 @@ fn type_is_written_as_outlines() {
     assert!(!k.contains(&84) && !k.contains(&83), "no text records");
     // Said so (#3850).
     assert!(out.warnings.iter().any(|w| w.contains("type is written as outlines")), "{:?}", out.warnings);
+}
+
+/// The inline graphics of type are written with its outlines.
+#[test]
+fn inline_graphics_are_written_with_their_type() {
+    let style = CharStyle { fill: red(), ..CharStyle::default() };
+    let mut t = TextObject::point(Point::new(10.0, 50.0), "Hi", style.clone());
+    let filled = |t: &TextObject| {
+        let mut d = doc_with(100.0, 100.0, vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t.clone())))]);
+        let art = path(shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), blue(), Paint::None, 0.0);
+        d.symbols.push(vectorcraft_doc::Symbol { name: "mark".into(), art: Arc::new(art), dynamic: false });
+        count(&kinds(&emf_records(&emf(&d).bytes)), 62)
+    };
+    let letters = filled(&t);
+    t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("mark"), style));
+    assert_eq!(filled(&t), letters + 1);
 }
 
 /// Type left of the region whose character stroke's miter spike reaches onto it is written, alone
@@ -515,6 +533,7 @@ fn ruby_is_written_with_its_type() {
     assert!(reading >= 3, "the reading has ink: {reading}");
     let doc = |ruby: bool| doc_with(100.0, 100.0, vec![Node::new(NodeId(0), NodeKind::Text(Box::new(typed(ruby))))]);
     let moves = |d: &Document| count(&kinds(&emf_records(&emf(d).bytes)), 27 /* EMR_MOVETOEX */);
+    // test-lint: allow mirror the difference is counted in the type's own layout, not in the file
     assert_eq!(moves(&doc(true)), moves(&doc(false)) + reading, "the reading's contours are written");
     assert!(wmf(&doc(true)).bytes.len() > wmf(&doc(false)).bytes.len(), "WMF writes the reading too");
 }
@@ -899,10 +918,10 @@ fn a_metafile_says_whether_it_changes_the_look_of_the_art() {
     assert!(out.changes_look, "an image left out: {:?}", out.warnings);
 }
 
-/// An inline graphic of a symbol the document has is reported, as a visible difference; one whose
-/// symbol is missing draws nothing anywhere and is not.
+/// Type with an inline graphic keeps its look: the graphic is drawn with the type, and one whose
+/// symbol is missing draws nothing anywhere.
 #[test]
-fn inline_graphics_left_out_of_type_change_its_look() {
+fn inline_graphics_of_type_keep_its_look() {
     for symbol in ["Dot", "Missing"] {
         let style = CharStyle { fill: red(), ..CharStyle::default() };
         let mut t = TextObject::point(Point::new(10.0, 50.0), "Hi", style.clone());
@@ -911,9 +930,8 @@ fn inline_graphics_left_out_of_type_change_its_look() {
         let dot = path(shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), blue(), Paint::None, 0.0);
         d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
         let out = emf(&d);
-        let left_out = symbol == "Dot";
-        assert_eq!(out.warnings.iter().any(|w| w.contains("inline graphics")), left_out, "{symbol}: {:?}", out.warnings);
-        assert_eq!(out.changes_look, left_out, "{symbol}: {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w.contains("inline graphics")), "{symbol}: {:?}", out.warnings);
+        assert!(!out.changes_look, "{symbol}: {:?}", out.warnings);
     }
 }
 

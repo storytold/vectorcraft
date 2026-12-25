@@ -863,6 +863,8 @@ impl Writer<'_> {
     /// like them.
     pub(super) fn filtered(&mut self, n: &Node) {
         let mut inner = n.clone();
+        // The Transform effects left keep the reference points they have with the raster effects.
+        vectorcraft_effects::pin_transforms(&mut inner);
         inner.appearance.effects.retain(|e| !vectorcraft_effects::is_raster(&e.id));
         // An SVG filter's user-space coordinates are the document's from the effect's origin: the
         // object is written in them, in a group that moves it where the rest of the art goes. A

@@ -904,7 +904,8 @@ fn survive(what: &str, import: impl FnOnce() -> Option<Document>) -> Result<(), 
             let _ = vectorcraft_format::save_file(&d);
         }
     });
-    r.map_err(|msg| TestCaseError::fail(format!("{what}: panicked: {msg}")))
+    prop_assert!(r.is_ok(), "{what}: panicked: {}", r.err().unwrap_or_default());
+    Ok(())
 }
 
 fn rich_doc() -> Document {
@@ -1409,6 +1410,7 @@ proptest! {
     /// without a panic from hostile font dictionaries, `ToUnicode` maps of any text, and forms that
     /// draw themselves.
     #[test]
+    // test-lint: allow only-weak fuzz test; is_ok on catch_quiet's result is the check that reading the widths did not panic
     fn pdf_font_widths_never_panic(
         fonts in prop::collection::vec(arb_width_font(), 1..4),
         cmap in prop::collection::vec(prop::sample::select(vec![
@@ -2196,6 +2198,7 @@ proptest! {
     #![proptest_config(config())]
 
     #[test]
+    // test-lint: allow no-assertion fuzz test; variable_library fails the case when loading, selecting, rendering or exporting panics
     fn variable_library_garbage_never_panics(s in ".{0,300}", head in prop::sample::select(vec![
         "",
         "<variableSets>",
@@ -2207,6 +2210,7 @@ proptest! {
     }
 
     #[test]
+    // test-lint: allow no-assertion fuzz test; variable_library fails the case when loading, selecting, rendering or exporting panics
     fn variable_library_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..300)) {
         variable_library("variable library bytes", json!({"dataBase64": vectorcraft_format::base64_encode(&bytes)}))?;
     }
@@ -2214,6 +2218,7 @@ proptest! {
     /// The library cut short and with characters replaced, then with `nest` elements nested in one
     /// another inside its `svg` element.
     #[test]
+    // test-lint: allow no-assertion fuzz test; variable_library fails the case when loading, selecting, rendering or exporting panics
     fn mutated_variable_libraries_never_panic(
         cut in 0usize..1_200,
         edits in prop::collection::vec((0usize..1_200, prop::sample::select(vec!['<', '>', '"', '/', '=', '&', ';', '!', '[', ']', 'p', 'x', ' '])), 0..10),

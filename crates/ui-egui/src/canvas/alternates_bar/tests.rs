@@ -137,6 +137,7 @@ fn a_letter_of_a_joined_word_keeps_the_word_joined() {
     assert_eq!(glyph_ids(&app, &id), [g('B'), g('x'), g('M')], "the neighbors keep their initial and final forms");
     let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else { panic!("text") };
     assert_eq!(text.plain_text(), "\u{628}\u{62A}\u{646}");
+    assert_eq!(text.runs.len(), 3, "the letter with the feature has a run of its own");
     assert!(text.runs.iter().all(|r| r.style.glyph_alternate.is_none()), "a feature draws it, not a glyph choice");
 }
 

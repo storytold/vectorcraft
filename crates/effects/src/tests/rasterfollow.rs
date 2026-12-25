@@ -146,6 +146,13 @@ fn art_draws_when_a_fill_or_stroke_in_it_does() {
             assert!(draws(true), "{what}, opacity {opacity}, in a file that holds it");
         }
     }
+    // Type draws what its inline graphics draw.
+    for (name, draws) in [("shown", true), ("clear", false)] {
+        let mut t = vectorcraft_doc::TextObject::point(Point::new(10.0, 60.0), "", Default::default());
+        t.runs = vec![vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new(name), Default::default())];
+        let n = Node::new(NodeId(14), NodeKind::Text(Box::new(t)));
+        assert_eq!(art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None), draws, "type with the graphic {name}");
+    }
     let draws = |n: &Node, left: &mut usize| art_draws(&d, n, true, left, &mut |_, _, _| None);
     let mut hidden = square(9, vec![]);
     hidden.visible = false;
@@ -475,6 +482,277 @@ fn transforms_after_the_shadow_apply_in_order() {
         })
         .collect();
     assert_eq!(offsets, vec![(20.0, 0.0), (0.0, 10.0)]);
+}
+
+/// The bounds of what `effects` make of a 50 pt square at the origin.
+fn made_of_square(effects: &[Effect]) -> Rect {
+    let b = Rect::new(0.0, 0.0, 50.0, 50.0);
+    crate::apply_geometry(effects, &shapes::rectangle(b), b).bounds().unwrap()
+}
+
+/// A Transform effect scaling 200 % about the center of its bounds.
+fn doubled() -> Effect {
+    transform(json!({"scaleH": 200, "scaleV": 200}))
+}
+
+/// A Transform effect scales about a point of the box that the art and the visible raster effects
+/// listed before it fill: a shadow past the square's right and bottom sides moves the center. One
+/// listed after it, a hidden one, one that paints nothing past the art, Rasterize and Radial Blur
+/// leave the point on the square's own bounds.
+#[test]
+fn a_transforms_reference_point_counts_the_raster_effects_before_it() {
+    let corner = || transform(json!({"scaleH": 200, "scaleV": 200, "reference": 0}));
+    let mut hidden = shadow(10.0, 10.0, 0.0);
+    hidden.visible = false;
+    let clear = fx("stylize.dropShadow", json!({"x": 10, "y": 10, "blur": 0, "opacity": 0}));
+    let own = Rect::new(-25.0, -25.0, 75.0, 75.0);
+    let cases = [
+        // The square and its shadow fill 0..60: about (30, 30).
+        ("a shadow", vec![shadow(10.0, 10.0, 0.0), doubled()], Rect::new(-30.0, -30.0, 70.0, 70.0)),
+        // With its blur the shadow fills 6..64 across and -4..54 down: about (32, 25).
+        ("a blurred shadow", vec![shadow(10.0, 0.0, 4.0), doubled()], Rect::new(-32.0, -25.0, 68.0, 75.0)),
+        // From the top left corner of -5..55.
+        ("a glow", vec![fx("stylize.outerGlow", json!({"blur": 5})), corner()], Rect::new(5.0, 5.0, 105.0, 105.0)),
+        ("a blur", vec![fx("blur.gaussian", json!({"radius": 5})), corner()], Rect::new(5.0, 5.0, 105.0, 105.0)),
+        // The first effect makes -30..70 by -25..75 and a shadow 20 pt to the right: about (30, 25) again.
+        ("two Transform effects", vec![shadow(10.0, 0.0, 0.0), doubled(), doubled()], Rect::new(-90.0, -75.0, 110.0, 125.0)),
+        ("a shadow after it", vec![doubled(), shadow(10.0, 10.0, 0.0)], own),
+        ("a hidden shadow", vec![hidden, doubled()], own),
+        ("a shadow at 0% opacity", vec![clear, doubled()], own),
+        ("a feather", vec![fx("stylize.feather", json!({"radius": 5})), corner()], Rect::new(0.0, 0.0, 100.0, 100.0)),
+        ("a rasterize", vec![fx(crate::RASTERIZE, json!({"addAround": 10})), corner()], Rect::new(0.0, 0.0, 100.0, 100.0)),
+        ("a radial blur", vec![fx("blur.radial", json!({"amount": 50})), corner()], Rect::new(0.0, 0.0, 100.0, 100.0)),
+    ];
+    for (what, effects, want) in cases {
+        let got = made_of_square(&effects);
+        assert!(rects_near(&[got], &[want]), "{what}: {got:?}, not {want:?}");
+    }
+    // Other effects read the bounds of the art alone.
+    for other in [fx("distort.twist", json!({"angle": 40})), fx("warp.arc", json!({"bend": 40}))] {
+        assert_eq!(made_of_square(&[shadow(10.0, 10.0, 0.0), other.clone()]), made_of_square(std::slice::from_ref(&other)), "{}", other.id);
+    }
+    // Baked for export, the square is where the canvas draws it.
+    let b = baked(square(20, vec![shadow(10.0, 10.0, 0.0), doubled()])).geometric_bounds().unwrap();
+    assert!(rects_near(&[b], &[Rect::new(-30.0, -30.0, 70.0, 70.0)]), "{b:?}");
+}
+
+/// The reference point after a Transform effect with Random on counts the shadow before both by the
+/// shares that the object takes, listed or stored.
+#[test]
+fn a_reference_point_after_a_random_transform_counts_the_shadow_by_its_shares() {
+    let params = json!({"scaleH": 300, "random": true});
+    let mut n = square(29, vec![shadow(20.0, 0.0, 0.0), transform(params.clone()), doubled()]);
+    let made = |effects: &[Effect]| {
+        let b = Rect::new(0.0, 0.0, 50.0, 50.0);
+        let ctx = GeomContext { seed: 29, ..GeomContext::default() };
+        crate::apply_geometry_with(effects, &shapes::rectangle(b), b, &ctx).bounds().unwrap()
+    };
+    let first = made(&n.appearance.effects[..2]);
+    let share = (moved_by(&params, 29) * Point::new(20.0, 0.0)).x;
+    assert!(share > 20.1, "the shares scale the shadow's offset: {share}");
+    // Doubled about the center of what the first effect made and its shadow.
+    let (cx, cy) = ((first.x0 + first.x1 + share) / 2.0, first.center().y);
+    let want = Rect::new(2.0 * first.x0 - cx, 2.0 * first.y0 - cy, 2.0 * first.x1 - cx, 2.0 * first.y1 - cy);
+    let live = made(&n.appearance.effects);
+    crate::pin_transforms(&mut n);
+    n.appearance.effects.retain(|e| !crate::is_raster(&e.id));
+    let pinned = made(&n.appearance.effects);
+    assert!(rects_near(&[live, pinned], &[want, want]), "{live:?} {pinned:?}, not {want:?}");
+}
+
+/// The wireframe of a fill's 3D effect measures the fill's shadow as the canvas does: the object's
+/// Transform effect doubles the 10 pt offset, so a reflection after both moves the edges 20 pt.
+#[test]
+fn a_fills_wireframe_measures_its_shadow_as_the_objects_transform_leaves_it() {
+    for three_d in [crate::EXTRUDE, crate::REVOLVE] {
+        let center = |later: Vec<Effect>| {
+            let mut n = fill_square(30, [vec![fx(three_d, json!({}))], later].concat());
+            n.appearance.effects = vec![doubled()];
+            let edges = crate::three_d_wireframe_in(None, &n).unwrap();
+            edges.iter().filter_map(PathData::bounds).reduce(|a, b| a.union(b)).unwrap().center()
+        };
+        let plain = center(vec![]);
+        let reflected = center(vec![shadow(10.0, 0.0, 0.0), transform(json!({"reflectX": true}))]);
+        assert!((reflected.x - plain.x - 20.0).abs() < 0.01, "{three_d}: {plain:?} to {reflected:?}");
+    }
+}
+
+/// A Transform effect that stores a visible Transform effect with Random on depends on the object's
+/// id. The effects it stores keep no loaded texture image.
+#[test]
+fn stored_effects_tell_the_seed_and_keep_no_texture_image() {
+    for random in [true, false] {
+        let mut n = square(31, vec![shadow(10.0, 0.0, 0.0), transform(json!({"scaleH": 150, "random": random})), doubled()]);
+        assert!(!crate::is_id_seeded(&n.appearance.effects[2]));
+        crate::pin_transforms(&mut n);
+        assert_eq!(crate::is_id_seeded(&n.appearance.effects[2]), random);
+    }
+    let pastels = fx("artistic.roughPastels", json!({"texture": "loaded", "textureImage": "AAAA"}));
+    let mut n = square(32, vec![pastels, doubled()]);
+    crate::pin_transforms(&mut n);
+    let stored = &n.appearance.effects[1].params["_rasterEffects"][0];
+    assert_eq!((stored["id"].as_str(), stored["params"].get("textureImage")), (Some("artistic.roughPastels"), None));
+    assert_eq!(n.appearance.effects[0].params["textureImage"], "AAAA");
+}
+
+/// Copies are made about the same point: the first copy of a square with a shadow doubles about the
+/// center of the two, for a path, a fill's own Transform effect and a group.
+#[test]
+fn copies_are_made_about_the_art_with_the_raster_effects_before_them() {
+    let effects = || vec![shadow(10.0, 10.0, 0.0), transform(json!({"scaleH": 200, "scaleV": 200, "copies": 1}))];
+    let arts = [
+        ("a path", crate::reshape(None, &square(21, effects()), None)),
+        ("a fill", crate::reshape(None, &fill_square(21, effects()), None)),
+        ("a group", crate::evaluate_container(None, &group(22, vec![square(21, vec![])], effects()))),
+    ];
+    for (what, art) in arts {
+        let got = painted_bounds(&art.unwrap());
+        // The copy is the lowest.
+        let want = [Rect::new(-30.0, -30.0, 70.0, 70.0), Rect::new(0.0, 0.0, 50.0, 50.0)];
+        assert!(rects_near(&got, &want), "{what}: {got:?}");
+    }
+}
+
+/// The bounds of each path under `art` that paints, in paint order. The empty stroke of an object
+/// whose fill has its own Transform effect stays on a path of its own, which draws nothing.
+fn painted_bounds(art: &Node) -> Vec<Rect> {
+    let mut out = vec![];
+    art.walk(&mut |n| {
+        if matches!(n.kind, NodeKind::Path { .. }) && n.appearance.items.iter().any(crate::paints) {
+            out.extend(n.geometric_bounds());
+        }
+    });
+    out
+}
+
+/// The bounds of what the effects of the first fill of `n` make of `path`.
+fn made_by_fill(n: &Node, path: &PathData) -> Rect {
+    let item = n.appearance.items.first().unwrap();
+    crate::geometry::apply_geometry_with(item.effects(), path, path.bounds().unwrap(), &GeomContext::of(n).item(item)).bounds().unwrap()
+}
+
+/// A Transform effect keeps its reference point once the raster effects before it are taken out of
+/// its list ([`crate::pin_transforms`]), and scales what it stored with the art. The shadow of a
+/// fill counts as the object's own Transform effect leaves it.
+#[test]
+fn a_pinned_transform_keeps_its_reference_point_without_its_raster_effects() {
+    let mut n = square(23, vec![shadow(10.0, 10.0, 0.0), doubled()]);
+    *n.appearance.items[0].effects_mut() = vec![shadow(10.0, 10.0, 0.0), doubled()];
+    // The object's Transform effect makes 100 pt of the square's 50 and 20 pt of the fill's shadow,
+    // so the fill's own doubles the 100 pt about the center of 120 pt.
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let by_fill = Rect::new(-60.0, -60.0, 140.0, 140.0);
+    let live = made_by_fill(&n, &path);
+    assert!(rects_near(&[live], &[by_fill]), "{live:?}");
+    crate::pin_transforms(&mut n);
+    n.appearance.effects.retain(|e| !crate::is_raster(&e.id));
+    n.appearance.items[0].effects_mut().retain(|e| !crate::is_raster(&e.id));
+    assert_eq!((n.appearance.effects.len(), n.appearance.items[0].effects().len()), (1, 1));
+    let (own, fill) = (made_of_square(&n.appearance.effects), made_by_fill(&n, &path));
+    assert!(rects_near(&[own, fill], &[Rect::new(-30.0, -30.0, 70.0, 70.0), by_fill]), "{own:?} {fill:?}");
+    // What is stored stands in for the raster effects listed since.
+    let pinned = n.appearance.effects[0].clone();
+    let again = made_of_square(&[shadow(40.0, 0.0, 0.0), pinned.clone()]);
+    assert!(rects_near(&[again], &[own]), "{again:?}");
+    let mut scaled = pinned;
+    crate::scale_effect(&mut scaled, 3.0);
+    // The stored shadow is now 30 pt away: about (40, 40).
+    let scaled = made_of_square(&[scaled]);
+    assert!(rects_near(&[scaled], &[Rect::new(-40.0, -40.0, 60.0, 60.0)]), "{scaled:?}");
+}
+
+/// The raster effects stored on a fill's Transform effect follow the object's Transform effect as
+/// they do in the list: when an earlier or a later Transform effect of the fill makes copies, which
+/// holds them back, and when the effect has no distance to scale.
+#[test]
+fn stored_raster_effects_follow_the_objects_transform_as_listed_ones_do() {
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0));
+    let turned = || transform(json!({"rotate": 90, "scaleH": 200, "scaleV": 200}));
+    let cases = [
+        ("copies first", json!({"reflectX": true}), vec![shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 60, "copies": 1})), turned()]),
+        (
+            "copies last",
+            json!({"reflectX": true}),
+            vec![shadow(10.0, 0.0, 0.0), transform(json!({"rotate": 90})), transform(json!({"scaleH": 200, "scaleV": 200, "copies": 1}))],
+        ),
+        (
+            "a glass",
+            json!({"scaleH": 300, "scaleV": 300}),
+            vec![fx("distort.glass", json!({"distortion": 20})), transform(json!({"scaleH": 200, "scaleV": 200, "reference": 0}))],
+        ),
+    ];
+    for (what, owner, effects) in cases {
+        let mut n = square(28, vec![transform(owner)]);
+        *n.appearance.items[0].effects_mut() = effects;
+        let without = |mut n: Node| {
+            n.appearance.items[0].effects_mut().retain(|e| !crate::is_raster(&e.id));
+            made_by_fill(&n, &path)
+        };
+        let (live, bare) = (made_by_fill(&n, &path), without(n.clone()));
+        assert!(!rects_near(&[live], &[bare]), "{what}: the raster effect moves the reference point: {live:?}");
+        crate::pin_transforms(&mut n);
+        let pinned = without(n);
+        assert!(rects_near(&[pinned], &[live]), "{what}: {pinned:?}, not {live:?}");
+    }
+}
+
+/// The room of several raster effects is what Use Preview Bounds measures: a shadow or glow paints
+/// around the ones before it, and a blur spreads the art alone.
+#[test]
+fn the_room_of_several_raster_effects_is_their_visual_bounds() {
+    let glow = || fx("stylize.outerGlow", json!({"blur": 5}));
+    let blur = || fx("blur.gaussian", json!({"radius": 12}));
+    for effects in [vec![shadow(10.0, -20.0, 4.0), glow()], vec![glow(), shadow(30.0, 5.0, 0.0), blur()], vec![blur(), shadow(-3.0, 40.0, 1.0)]] {
+        let mut d = Document::new(200.0, 200.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, square(26, effects.clone())).unwrap();
+        let seen = crate::preview::bounds_of(&d, &[NodeId(26)], true).unwrap();
+        // Doubled about the center of the box.
+        let (c, about) = (seen.center(), |v: f64, c: f64| 2.0 * v - c);
+        let want = Rect::new(about(0.0, c.x), about(0.0, c.y), about(50.0, c.x), about(50.0, c.y));
+        let got = made_of_square(&[effects.clone(), vec![doubled()]].concat());
+        assert!(rects_near(&[got], &[want]), "{effects:?}: {got:?}, not {want:?}");
+    }
+}
+
+/// A fill keeps its place when the object's Transform effect is applied before the fill's own, as
+/// Expand Appearance and export do, though the two turn and reflect the shadow in turn.
+#[test]
+fn a_fills_reference_point_stays_when_the_objects_transform_is_applied_first() {
+    let mut n = square(24, vec![transform(json!({"rotate": 90}))]);
+    *n.appearance.items[0].effects_mut() = vec![shadow(10.0, 0.0, 0.0), transform(json!({"scaleH": 200, "scaleV": 200, "reflectX": true}))];
+    // The object turns onto itself, and the shadow's 10 pt are above or below it.
+    let live = made_by_fill(&n, &shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)));
+    assert!((live.x0 + 25.0).abs() < 1e-6 && ((live.y0 + 25.0).abs() - 5.0).abs() < 1e-6, "{live:?}");
+    let applied = baked(n).geometric_bounds().unwrap();
+    assert!(rects_near(&[applied], &[live]), "{applied:?}, not {live:?}");
+}
+
+/// The raster effects stored on a fill's Transform effect follow the object's Transform effect once,
+/// with Scale Strokes & Effects on or off, a glow's distance kept under a turn.
+#[test]
+fn stored_raster_effects_follow_the_objects_transform_once() {
+    let strip = |n: &Node| {
+        let mut n = n.clone();
+        crate::pin_transforms(&mut n);
+        n.appearance.items[0].effects_mut().retain(|e| !crate::is_raster(&e.id));
+        painted_bounds(&baked(n))
+    };
+    let mut turned = square(27, vec![transform(json!({"rotate": 90}))]);
+    let glow = fx("stylize.outerGlow", json!({"blur": 6}));
+    *turned.appearance.items[0].effects_mut() = vec![glow, transform(json!({"scaleH": 300, "reference": 0}))];
+    let (live, pinned) = (painted_bounds(&baked(turned.clone())), strip(&turned));
+    // Three times as wide from 6 pt left of the square.
+    let want = [Rect::new(12.0, 0.0, 162.0, 50.0)];
+    assert!(rects_near(&live, &want) && rects_near(&pinned, &want), "{live:?} {pinned:?}");
+    for strokes in [false, true] {
+        let mut n = square(25, vec![transform(json!({"scaleH": 200, "scaleV": 200, "strokes": strokes}))]);
+        *n.appearance.items[0].effects_mut() = vec![shadow(10.0, 0.0, 0.0), doubled()];
+        // The object fills -25..75 and its shadow 20 pt more on the right: doubled about (35, 25).
+        let want = [Rect::new(-85.0, -75.0, 115.0, 125.0)];
+        let (live, pinned) = (painted_bounds(&baked(n.clone())), strip(&n));
+        assert!(rects_near(&live, &want) && rects_near(&pinned, &want), "strokes {strokes}: {live:?} {pinned:?}");
+    }
 }
 
 #[test]
@@ -1864,8 +2142,9 @@ fn a_painted_groups_copies_take_their_members_own_effects_first() {
     assert!(rects_near(&got, &want), "{got:?} {want:?}");
 }
 
-/// A layer's copies are made about the bounds of its visible members, as the layer measures them:
-/// a hidden member does not move the center that a reflected copy turns about.
+/// A layer's copies are made about the bounds of its visible members and the shadow listed before
+/// the Transform effect, as the layer measures them: a hidden member does not move the center that
+/// a reflected copy turns about.
 #[test]
 fn a_layers_copies_leave_its_hidden_members_out_of_their_reference() {
     let mut hidden = path_node(182, shapes::rectangle(Rect::new(1000.0, 0.0, 1050.0, 50.0)), vec![]);
@@ -1873,7 +2152,8 @@ fn a_layers_copies_leave_its_hidden_members_out_of_their_reference() {
     let l = layer(180, vec![square(181, vec![]), hidden], vec![shadow(10.0, 0.0, 0.0), transform(json!({"reflectX": true, "copies": 1}))]);
     let art = crate::evaluate_container(None, &l).unwrap();
     let got = bounds_of(&art, 181);
-    assert!(rects_near(&got, &[Rect::new(0.0, 0.0, 50.0, 50.0); 2]), "{got:?}");
+    // The square and its shadow fill 0..60, so the copy, the lowest, is reflected about 30.
+    assert!(rects_near(&got, &[Rect::new(10.0, 0.0, 60.0, 50.0), Rect::new(0.0, 0.0, 50.0, 50.0)]), "{got:?}");
 }
 
 /// A shadow carried by the copies of an earlier copying Transform effect of a group turns with each
@@ -2206,6 +2486,117 @@ fn only_transforms_that_ran_move_a_preceding_shadow() {
     hidden[1].visible = false;
     let turned = run(&hidden, doubled);
     assert!(turned.0.abs() < 1e-9 && (turned.1 + 10.0).abs() < 1e-9 && (turned.2 - 4.0).abs() < 1e-9, "{turned:?}");
+}
+
+/// A Transform effect left out past the budget does not move the reference point of the one after
+/// it: the shadow before both counts at its own offset, whether it is listed or stored on the
+/// Transform effects ([`crate::pin_transforms`]).
+#[test]
+fn a_skipped_transform_leaves_the_next_ones_reference_point() {
+    let circle = shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let b = circle.bounds().unwrap();
+    let doubled_lines = Budget::of(&circle.transformed(Affine::scale(2.0))).lines;
+    let run = |effects: &[Effect], lines: usize| {
+        let budget = Budget { anchors: 1000, lines };
+        crate::geometry::apply_geometry_within(effects, &circle, b, &GeomContext::default(), budget).bounds().unwrap()
+    };
+    let mut n = path_node(43, circle.clone(), vec![shadow(10.0, 0.0, 0.0), doubled(), transform(json!({"reflectX": true}))]);
+    let listed = n.appearance.effects.clone();
+    crate::pin_transforms(&mut n);
+    let stored: Vec<Effect> = n.appearance.effects.iter().filter(|e| crate::is_geometry(&e.id)).cloned().collect();
+    assert_eq!((listed.len(), stored.len()), (3, 2));
+    for (what, effects) in [("listed", listed), ("stored", stored)] {
+        // Left out, the first leaves 0..100 and a shadow to 110: reflected about 55.
+        let left = run(&effects, doubled_lines - 1);
+        assert!(rects_near(&[left], &[Rect::new(10.0, 0.0, 110.0, 100.0)]), "{what}: {left:?}");
+        // Doubled about (55, 50), -55..145 and a shadow to 165: reflected about 55 again.
+        let both = run(&effects, doubled_lines);
+        assert!(rects_near(&[both], &[Rect::new(-35.0, -50.0, 165.0, 150.0)]), "{what}: {both:?}");
+    }
+}
+
+/// The same in each pass that applies the effects of an object, a fill, a group or a 3D effect's
+/// art: reflected left to right about the art and its shadow 10 pt to the right, the art moves 10
+/// pt to the right.
+#[test]
+fn a_skipped_transform_leaves_the_next_ones_reference_point_in_every_pass() {
+    let path = wavy(30_000);
+    let b = path.bounds().unwrap();
+    let moved = b + Vec2::new(10.0, 0.0);
+    let after = |t: Effect, last: Value| vec![shadow(10.0, 0.0, 0.0), t, transform(last)];
+    let fill = |effects: Vec<Effect>| {
+        let mut n = path_node(44, path.clone(), vec![]);
+        *n.appearance.items[0].effects_mut() = effects;
+        n
+    };
+    let first_patterns = |t: Effect| [vec![transform(json!({"patterns": true}))], after(t, json!({"reflectX": true}))].concat();
+    let large_patterns = transform(json!({"scaleH": 100000, "scaleV": 100000, "patterns": true}));
+    let member = || path_node(45, path.clone(), vec![]);
+    let reflected = || after(thousandfold(), json!({"reflectX": true}));
+    let copied = || after(thousandfold(), json!({"reflectX": true, "copies": 1}));
+    // The Transform effects store a shadow 10 pt to the right, and the one listed is 20 pt away.
+    let kept = |copies: usize| {
+        let stored = json!([shadow(10.0, 0.0, 0.0), thousandfold()]);
+        let last = transform(json!({"reflectX": true, "copies": copies, "_rasterEffects": stored}));
+        vec![shadow(20.0, 0.0, 0.0), thousandfold(), last]
+    };
+    let reshaped = |n: Node| crate::reshape(None, &n, None).unwrap();
+    let instance_copies = {
+        let mut n = Node::new(NodeId(47), NodeKind::SymbolInstance { symbol: "Wavy".into(), xf: Affine::IDENTITY });
+        n.appearance.effects = kept(1);
+        crate::reshape(None, &n, Some(&member())).unwrap()
+    };
+    let pinned = |mut n: Node| {
+        crate::pin_transforms(&mut n);
+        n
+    };
+    let evaluated = |effects: Vec<Effect>| crate::evaluate_container(None, &group(46, vec![member()], effects)).unwrap();
+    let transforms_last = || vec![transform(json!({"scaleH": 100000, "scaleV": 100000, "patterns": true})), transform(json!({"reflectX": true}))];
+    // Its own Transform effect left out, the fill's measures the fill's shadow at its own distance.
+    let owned = {
+        let mut n = fill(vec![shadow(10.0, 0.0, 0.0), transform(json!({"reflectX": true}))]);
+        n.appearance.effects = vec![thousandfold()];
+        n
+    };
+    let as_drawn = {
+        let (effects, mut art) = (reflected(), group(46, vec![member()], vec![]));
+        let fx: Vec<&Effect> = effects.iter().filter(|e| crate::is_geometry(&e.id)).collect();
+        let drawn = art.clone();
+        crate::reshape::reshape_leaves_as(&mut art, drawn, &fx, &effects, None);
+        art
+    };
+    let cases = [
+        ("a path", baked(path_node(44, path.clone(), reflected())), vec![moved]),
+        ("a fill", baked(fill(reflected())), vec![moved]),
+        (
+            "a fill's last effect with Transform Patterns",
+            reshaped(fill(after(thousandfold(), json!({"reflectX": true, "patterns": true})))),
+            vec![moved],
+        ),
+        ("a fill's first effect with Transform Patterns", reshaped(fill(first_patterns(thousandfold()))), vec![moved]),
+        ("a fill's first two effects with Transform Patterns", reshaped(fill(first_patterns(large_patterns))), vec![moved]),
+        (
+            "a fill's left out effect with Transform Patterns before the last",
+            reshaped(fill([vec![shadow(10.0, 0.0, 0.0)], transforms_last()].concat())),
+            vec![moved],
+        ),
+        ("a fill's stored list", reshaped(pinned(fill([vec![shadow(10.0, 0.0, 0.0)], transforms_last()].concat()))), vec![moved]),
+        ("a fill of an object whose own effect is left out", baked(owned), vec![moved]),
+        ("a group", evaluated(reflected()), vec![moved]),
+        ("a 3D effect's art", as_drawn, vec![moved]),
+        // The copy is the lowest.
+        ("a path's copies", reshaped(path_node(44, path.clone(), copied())), vec![moved, b]),
+        ("a group's copies", evaluated(copied()), vec![moved, b]),
+        ("a path's copies, stored", reshaped(pinned(path_node(44, path.clone(), copied()))), vec![moved, b]),
+        ("a path, another shadow stored", baked(path_node(44, path.clone(), kept(0))), vec![moved]),
+        ("a path's copies, another shadow stored", reshaped(path_node(44, path.clone(), kept(1))), vec![moved, b]),
+        ("a group's copies, another shadow stored", evaluated(kept(1)), vec![moved, b]),
+        ("an instance's copies, another shadow stored", instance_copies, vec![moved, b]),
+    ];
+    for (what, art, want) in cases {
+        let got = painted_bounds(&art);
+        assert!(rects_near(&got, &want), "{what}: {got:?}, not {want:?}");
+    }
 }
 
 /// A fill's own Transform effect left out past the budget, after a Transform effect of that fill
@@ -2620,9 +3011,10 @@ fn in_perspective(mut n: Node) -> Node {
 
 /// Each copy that a Transform effect makes of type or a symbol instance in perspective carries the
 /// shadow listed before that effect at the offset and blur it has on a copy of the flat object, and
-/// the copies are on the plane where they are without the shadow: drawn and expanded. A shadow
-/// listed after the Transform effect paints once around all the copies. Built without fonts, only
-/// the instance is checked.
+/// the copies are on the plane where they are when the Transform effect stores that shadow
+/// ([`crate::pin_transforms`]) and none is drawn: drawn and expanded. A shadow listed after the
+/// Transform effect paints once around all the copies. Built without fonts, only the instance is
+/// checked.
 #[test]
 fn each_copy_of_type_or_a_symbol_instance_in_perspective_carries_the_shadow_listed_before_it() {
     let fonts = fonts();
@@ -2638,10 +3030,12 @@ fn each_copy_of_type_or_a_symbol_instance_in_perspective_carries_the_shadow_list
         out
     };
     for (params, want, blurs) in copying_cases() {
-        let plain = objects(vec![transform(params.clone())]);
-        for ((kind, n, symbol), (_, plain, _)) in objects(vec![shadow(10.0, 0.0, 4.0), transform(params.clone())]).into_iter().zip(plain) {
+        for (kind, n, symbol) in objects(vec![shadow(10.0, 0.0, 4.0), transform(params.clone())]) {
             assert_eq!(crate::outer_effects(&n).len(), 1, "{kind} {params}");
             let symbol = symbol.as_ref();
+            let mut plain = n.clone();
+            crate::pin_transforms(&mut plain);
+            plain.appearance.effects.retain(|e| !crate::is_raster(&e.id));
             let placed = crate::reshape(None, &plain, symbol).unwrap().geometric_bounds().unwrap();
             for (how, drawn) in [("drawn", crate::reshape(None, &n, symbol)), ("expanded", expand_outlined(None, &n, symbol))] {
                 let drawn = drawn.unwrap_or_else(|| panic!("{kind} {params}: {how}"));

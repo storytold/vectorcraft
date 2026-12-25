@@ -1488,7 +1488,7 @@ fn text_is_spaced_by_its_advances() {
         let back = import(&hand_emf(5000, 3000, &records)).unwrap();
         let t = first_text(&back.document);
         assert_eq!(t.plain_text(), "Hi");
-        assert!(t.runs.iter().all(|r| r.style.kerning == Some(0.0)), "{:?}", t.runs);
+        assert!(!t.runs.is_empty() && t.runs.iter().all(|r| r.style.kerning == Some(0.0)), "{:?}", t.runs);
         let (xs, end) = glyph_xs(&t);
         assert_eq!(xs.len(), 2, "{align}");
         assert!((xs[0] - 10.0 * mm).abs() < 0.01 && (xs[1] - 30.0 * mm).abs() < 0.01, "{align}: {xs:?}");

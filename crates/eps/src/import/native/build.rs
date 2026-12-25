@@ -2542,6 +2542,7 @@ fn last_boards(boards: &[vectorcraft_doc::Artboard], pages: &[Rect]) -> Option<V
 /// those of the page's size (`fits`) that leave an artboard for each later page ([`last_boards`]),
 /// the one whose art draws most like the page, the first of them on a tie. Else (and for an EPS,
 /// whose page is its art) the first artboard (0).
+#[inline(never)]
 fn shown_artboard(doc: &Document, visible: &Document, page: Page, page_rect: Rect, fits: impl Fn(&Rect) -> bool) -> usize {
     if page.of_art() || visible.artboards.len() >= doc.artboards.len() {
         return 0;
@@ -2599,6 +2600,7 @@ fn pages_touched(bounds: Rect, pages: &[Rect], margin: f64) -> Vec<usize> {
 /// later pages together, each page's candidates in order: a page takes the best of its candidates
 /// that were weighed, or its first candidate when none of them were. `None` when the pages have no
 /// such artboards.
+#[inline(never)]
 fn page_boards(doc: &Document, visible: &Document, first: usize, pages: &[Rect]) -> Option<Vec<vectorcraft_doc::Artboard>> {
     let boards = &doc.artboards;
     let same = |j: usize, p: &Rect| boards.get(j).is_some_and(|a| board_fits(a, p));
@@ -3819,6 +3821,7 @@ mod candidate_tests {
             assert_eq!(resolve_text_wrap(&mut doc).is_ok(), ok, "{texts} text objects");
             // Nor is anything copied on the way, as the placed files' other placement does.
             relayout_wrapped(&mut doc);
+            // test-lint: allow all-unguarded ids holds one id for each of the 150 or 250 text objects
             assert!(ids.iter().all(|id| wrap_shapes(&doc, *id) == usize::from(ok)), "{texts} text objects");
         }
     }

@@ -919,6 +919,7 @@ mod tests {
     #[test]
     fn every_command_is_reviewed() {
         for list in [reviewed::ALLOWED, reviewed::DENIED] {
+            // test-lint: allow all-unguarded with an empty list, its commands are in neither list and fail the check below
             assert!(list.windows(2).all(|w| w[0] < w[1]), "a reviewed list is out of order or names a command twice");
         }
         let (allowed, refused) = (|id: &str| reviewed::ALLOWED.binary_search(&id).is_ok(), |id: &str| reviewed::DENIED.binary_search(&id).is_ok());
@@ -1217,6 +1218,7 @@ mod tests {
             assert_eq!(denied(spec), None, "{id} is refused to every plug-in");
             assert!(!spec.journal, "{id} is journaled");
         }
+        // test-lint: allow all-unguarded `EVENT_READS` is a constant list of ten commands
         assert!(EVENT_READS.windows(2).all(|w| w[0] < w[1]), "in order, once each");
     }
 

@@ -467,8 +467,9 @@ fn check_member_keys(id: &str, params: &Value) -> Result<()> {
 /// the effect reads ([`check_effect_types`]), a `color` the effect can draw ([`check_effect_color`])
 /// a Levels or Curves `channel` the effect has ([`check_effect_channel`]) and a Drop Shadow's or
 /// glow's `mode` that names a blend mode ([`check_effect_blend`]). A stored `_textureBasis`
-/// for Angled Strokes or Texturizer must have four finite coefficients and a finite inverse, and a
-/// stored `_scaled` for Mosaic Tiles or Patchwork must hold only their sizes, as numbers.
+/// for Angled Strokes or Texturizer must have four finite coefficients and a finite inverse, a
+/// stored `_scaled` for Mosaic Tiles or Patchwork must hold only their sizes, as numbers, and a
+/// stored `_rasterEffects` for Transform must be a list of raster and Transform effects.
 /// Except for Halftone's `minDot`, `spread` and `seed`, numbers out of range pass: the effect clamps
 /// them when it draws. An installed effect plug-in's parameters are checked against its manifest,
 /// and an unknown effect is the command's to report.
@@ -497,6 +498,12 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
     }
     if given.get("_scaled").is_some_and(|v| vectorcraft_render::effects::pixel::valid_scaled(effect, v) == Some(false)) {
         return Err(bad(id, "`_scaled` must be an object of the effect's sizes as numbers"));
+    }
+    if effect == "distort.transform"
+        && let Some(stored) = given.get("_rasterEffects")
+        && !vectorcraft_render::effects::valid_stored_raster_effects(stored)
+    {
+        return Err(bad(id, "`_rasterEffects` must be a list of raster effects and Transform effects {id, params, visible}"));
     }
     check_effect_blend(id, effect, params)?;
     check_effect_types(id, effect, params)?;

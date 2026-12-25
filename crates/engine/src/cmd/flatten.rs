@@ -62,7 +62,7 @@ pub(crate) use analysis::{
     separate_clipping_type,
 };
 #[cfg(feature = "craft-objects")]
-pub(crate) use analysis::{instance_group, outlined_text};
+pub(crate) use analysis::{instance_group, outlined_text, outlined_text_with_graphics};
 pub(crate) use apply::{
     OutputNotes, brush_art_shows_transparency, expand_transparent_tile_images, flatten_document_noting_in, flatten_document_noting_undecoded,
     flatten_expanded_noting_in, has_transparent_tile_images, mask_drops_on, placed_art_shows_transparency, raster_scale,

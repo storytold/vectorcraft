@@ -1635,7 +1635,8 @@ fn joint_exports_check_late_pictures_before_writing_the_mesh() {
         if outcome == "accept" {
             assert!(std::fs::read(&mesh).unwrap().starts_with(b"#usda"));
             let pixels = image::open(&picture).unwrap().to_rgba8();
-            assert!(pixels.pixels().any(|pixel| pixel[0] > 200 && pixel[2] < 50), "the retained picture remains red");
+            let center = pixels.get_pixel(pixels.width() / 2, pixels.height() / 2);
+            assert!(center[0] > 200 && center[2] < 50 && center[3] == 255, "the retained picture remains red: {center:?}");
         } else {
             assert_eq!(std::fs::read(&picture).unwrap(), b"late picture");
             assert!(!mesh.exists());

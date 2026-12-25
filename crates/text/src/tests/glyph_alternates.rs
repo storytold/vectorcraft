@@ -103,6 +103,7 @@ fn a_feature_on_an_end_letter_does_not_break_the_joining() {
     ] {
         let glyphs = joined(&db, &pieces);
         assert_eq!(gids(&glyphs), expected, "{pieces:?}");
+        assert_eq!(gaps(&glyphs).len(), 2, "{pieces:?}");
         assert!(gaps(&glyphs).iter().all(|gap| gap.abs() < 1e-6), "{pieces:?}");
     }
 }
@@ -242,6 +243,7 @@ fn kufi_murabba_stylistic_sets_on_a_middle_letter_keep_the_word_joined() {
         for (n, (a, b)) in glyphs.iter().zip(&plain).enumerate().filter(|(n, _)| *n != KHAH) {
             assert_eq!(a.gid, b.gid, "{tag}: the letter {n} keeps its form: {}", describe(&glyphs));
         }
+        assert_eq!((gaps(&glyphs).len(), ink_gaps(&glyphs).len()), (plain.len() - 1, 2), "{tag}");
         assert!(gaps(&glyphs).iter().all(|gap| gap.abs() < 1e-3), "{tag}: no gap: {:?}", gaps(&glyphs));
         assert!(ink_gaps(&glyphs).iter().all(|gap| gap.abs() < 1e-3), "{tag}: the drawn letters touch: {:?}", ink_gaps(&glyphs));
     }
