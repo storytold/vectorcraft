@@ -459,6 +459,8 @@ pub(crate) fn settle(
     let (inline, snapped) = refresh_after_edit(before, before_sel, doc, selection, inline, placed_backdrops)?;
     // Art made again above can leave a Template Repeater without the source the edit kept.
     doc.recheck_template_sources()?;
+    // A later edit that commits a changed copy of this document is not checked for these Repeaters.
+    Arc::make_mut(doc).clear_checked_templates();
     if doc.too_deep(Some(before)) {
         // Deeper trees overflow the stack of what walks them.
         return Err(EngineError::Other(TOO_DEEP.into()));
@@ -637,6 +639,18 @@ impl Session {
     /// undo step labelled `label`; inside one it just mutates (the interaction commits later).
     pub fn edit<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
         self.edit_validated(label, f, |_| Ok(()))
+    }
+
+    /// Like [`Self::edit`], for an `f` that takes the objects `ids` apart or puts others in their place:
+    /// refused when that takes the last source a Template Repeater around them can place
+    /// ([`Document::keep_template_sources`]).
+    pub(crate) fn edit_keeping_template_sources<T>(
+        &mut self,
+        label: &str,
+        ids: &[NodeId],
+        f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+    ) -> Result<T> {
+        self.edit(label, |d, sel| d.keep_template_sources(ids, |d| f(d, sel)))
     }
 
     /// Like [`Self::edit`], except Global Edit keeps each matching peer's own stroke width profile

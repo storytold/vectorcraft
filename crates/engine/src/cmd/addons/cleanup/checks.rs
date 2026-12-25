@@ -10,7 +10,8 @@ use craft_pathops::addons as po;
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::live::is_live;
-use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeExtras, NodeId, NodeKind, Selection, SymbolBoxes};
+use vectorcraft_doc::repeater_template::template_name;
+use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeExtras, NodeId, NodeKind, RepeatKind, Selection, SymbolBoxes};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::super::super::edit::outermost;
@@ -137,7 +138,20 @@ impl Kind {
             Kind::NeedlessClipGroups if !place.clips => needless_clip_group(cx, n),
             _ => None,
         }
+        .filter(|left| left.is_empty() || !unwrapping_loses_source(cx.d, n, left))
     }
+}
+
+/// Is `n` a shape that the Template Repeater around it places by name, with no sized object of that
+/// name in `left`, what unwrapping it leaves? Such an object is not needless.
+fn unwrapping_loses_source(d: &Document, n: &Node, left: &[Node]) -> bool {
+    let Some(name) = template_name(n) else { return false };
+    let Some(NodeKind::Repeat(spec)) = d.parent_of(n.id).and_then(|p| d.node(p)).map(|p| &p.kind) else { return false };
+    let RepeatKind::Repeater(grid) = &spec.kind else { return false };
+    let sized = |l: &Node| l.geometric_bounds().is_some_and(|b| b.width() > 0.0 && b.height() > 0.0);
+    spec.template_layout()
+        && grid.template.as_deref().is_some_and(|t| t.areas().iter().any(|area| area.name == name))
+        && !left.iter().any(|l| template_name(l) == Some(name) && sized(l))
 }
 
 /// What a fix changed (or a check found): how many issues, the objects they are on and the

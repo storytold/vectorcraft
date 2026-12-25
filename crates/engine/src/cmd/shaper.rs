@@ -907,7 +907,7 @@ fn target(s: &Session, p: &Value, cmd: &str) -> Result<NodeId> {
 }
 fn release(s: &mut Session, p: &Value) -> Result<Value> {
     let id = target(s, p, "shaper.release")?;
-    let ids = s.edit("Release Shaper Group", |d, sel| {
+    let ids = s.edit_keeping_template_sources("Release Shaper Group", &[id], |d, sel| {
         let original = d.node(id).map(sources).ok_or(EngineError::NoNode(id))?;
         let (parent, index, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
         d.remove(id)?;
@@ -923,7 +923,7 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn expand(s: &mut Session, p: &Value) -> Result<Value> {
     let id = target(s, p, "shaper.expand")?;
-    s.edit("Expand Shaper Group", |d, sel| {
+    s.edit_keeping_template_sources("Expand Shaper Group", &[id], |d, sel| {
         let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
         n.extras_mut().shaper = None;
         n.name = None;

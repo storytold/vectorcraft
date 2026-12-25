@@ -328,7 +328,7 @@ fn release_path(s: &mut Session, p: &Value) -> Result<Value> {
     let mut plans: Vec<(NodeId, Option<TextObject>)> = Vec::with_capacity(ids.len());
     {
         let d = &s.doc()?.doc;
-        for id in ids {
+        for &id in &ids {
             let Some(NodeKind::Text(t)) = d.node(id).map(|n| &n.kind) else { continue };
             let text = match mode {
                 "path" => None,
@@ -337,7 +337,7 @@ fn release_path(s: &mut Session, p: &Value) -> Result<Value> {
             plans.push((id, text));
         }
     }
-    let (paths, texts) = s.edit("Release Type on a Path", |d, sel| {
+    let (paths, texts) = s.edit_keeping_template_sources("Release Type on a Path", &ids, |d, sel| {
         let (mut paths, mut texts) = (vec![], vec![]);
         for (id, text) in plans {
             let (path, text) = release_one(d, id, text, want_path, keep)?;

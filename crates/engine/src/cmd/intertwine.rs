@@ -162,7 +162,7 @@ fn edit(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn release(s: &mut Session, _: &Value) -> Result<Value> {
     let groups = selected_groups(s);
-    let ids = s.edit("Release Intertwine", |d, sel| {
+    let ids = s.edit_keeping_template_sources("Release Intertwine", &groups, |d, sel| {
         let mut out = vec![];
         let mut released = Beside::replacing(d, &groups);
         for g in &groups {

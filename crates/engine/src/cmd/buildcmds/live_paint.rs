@@ -546,7 +546,7 @@ fn live_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
 
 pub(super) fn lp_release(s: &mut Session, p: &Value) -> Result<Value> {
     let targets = live_targets(s, p)?;
-    let ids = s.edit("Release Live Paint", |d, sel| {
+    let ids = s.edit_keeping_template_sources("Release Live Paint", &targets, |d, sel| {
         let mut out = vec![];
         let mut released = Beside::replacing(d, &targets);
         for g in &targets {
@@ -572,7 +572,7 @@ fn draws(n: &Node) -> bool {
 
 pub(super) fn lp_expand(s: &mut Session, p: &Value) -> Result<Value> {
     let targets = live_targets(s, p)?;
-    s.edit("Expand Live Paint", |d, sel| {
+    s.edit_keeping_template_sources("Expand Live Paint", &targets, |d, sel| {
         for g in &targets {
             let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
             n.name = None;

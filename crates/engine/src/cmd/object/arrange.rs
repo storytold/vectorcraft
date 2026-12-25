@@ -238,7 +238,7 @@ pub(super) fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
         }
         return ok();
     }
-    s.edit("Ungroup", |d, sel| {
+    s.edit_keeping_template_sources("Ungroup", &ids, |d, sel| {
         let mut new_sel = vec![];
         let mut ungrouped = vec![];
         for id in &ids {
