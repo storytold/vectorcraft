@@ -4043,7 +4043,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   (`useEmbedded` keeps the profile of a CMYK image that is not a TIFF, and a warning says that its inks show through
   the working CMYK profile), and `assignWorking` and `assign` tag the document of an image without a
   usable profile and give an RGB image that profile with its color numbers kept (inks show through the document's
-  CMYK profile). A choice is not used for a gray image, for one that embeds the working space, for one with a
+  CMYK profile). A choice is not used for a gray image (gray samples, or a BMP or PCX palette of only grays; the
+  palette of any other file counts as RGB), for one that embeds the working space, for one with a
   profile when the choice is about a missing one or the reverse, for one read into other colors than its
   file stores (JPEG 2000, HEIC, AVIF and JPEG XL without a stored profile, CMYK with transparency), and for one read
   without the profile its file has (`.pcraft`). `warnings` say whether the image's RGB

@@ -3799,8 +3799,9 @@ fn a_cmyk_image_file_without_a_usable_profile_takes_the_assigned_one() {
 
 /// What File › Open asks about an image file: a mismatch names the profile the image embeds, an
 /// image without a usable profile is missing one, and there is no question for the working space of
-/// the image's model, for gray samples and for inks read into RGB. The prompt starts on what the
-/// policy of that model does. Opening without asking never has a question.
+/// the image's model, for gray samples, for a BMP color table of grays and for inks read into RGB.
+/// The prompt starts on what the policy of that model does. Opening without asking never has a
+/// question.
 #[test]
 fn the_question_about_an_image_file_is_about_its_image() {
     use vectorcraft_doc::ColorMode::{Cmyk, Rgb};
@@ -3824,6 +3825,34 @@ fn the_question_about_an_image_file_is_about_its_image() {
         file.extend_from_slice(pixels);
         file
     };
+    // A 2 × 2 BMP file of 8 bits per pixel with the color table `colors` after a 12-byte core header
+    // (`core`, always 256 colors) or a 40-byte one.
+    let bmp = |core: bool, colors: &[[u8; 3]]| {
+        let start = if core { 26 + colors.len() * 3 } else { 54 + colors.len() * 4 };
+        let mut file = b"BM".to_vec();
+        for field in [start as u32 + 8, 0, start as u32] {
+            file.extend(field.to_le_bytes());
+        }
+        if core {
+            file.extend(12u32.to_le_bytes());
+            file.extend([2, 0, 2, 0, 1, 0, 8, 0]);
+        } else {
+            for field in [40, 2, 2, 0x0008_0001, 0, 0, 0, 0, colors.len() as u32, 0] {
+                file.extend(field.to_le_bytes());
+            }
+        }
+        for [r, g, b] in colors {
+            file.extend([*b, *g, *r]);
+            file.extend((!core).then_some(0));
+        }
+        file.extend([0, 1, 0, 0, 1, 0, 0, 0]);
+        file
+    };
+    let mut table = [[90; 3]; 256];
+    let core_gray = bmp(true, &table);
+    table[255] = [90, 90, 91];
+    let mut rgb_bmp = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(4, 4, image::Rgb([90; 3])).write_to(&mut rgb_bmp, image::ImageFormat::Bmp).unwrap();
     // Inks with an alpha channel are read into RGB.
     let data = [0u8, 255, 0, 0, 128].repeat(16);
     let see_through = Image { width: 4, height: 4, data: &data, photometric: Photometric::Separated, samples: 5, bits: 8, alpha: true };
@@ -3845,6 +3874,11 @@ fn the_question_about_an_image_file_is_about_its_image() {
         ("gray.png", gray, None),
         ("gray.tga", targa(3, &[90; 4]), None),
         ("rgb.tga", targa(2, &[90; 12]), Some((missing, Rgb, None, "assignWorking"))),
+        ("gray.bmp", bmp(false, &[[0; 3], [90; 3]]), None),
+        ("color.bmp", bmp(false, &[[90; 3], [90, 90, 200]]), Some((missing, Rgb, None, "assignWorking"))),
+        ("core-gray.bmp", core_gray, None),
+        ("core-color.bmp", bmp(true, &table), Some((missing, Rgb, None, "assignWorking"))),
+        ("rgb.bmp", rgb_bmp.into_inner(), Some((missing, Rgb, None, "assignWorking"))),
         ("press.tif", magenta_cmyk_tiff(Some(&press)), Some((mismatch, Cmyk, name_of(&press), "discard"))),
         ("own.tif", magenta_cmyk_tiff(Some(&own_press)), None),
         ("plain.tif", magenta_cmyk_tiff(None), Some((missing, Cmyk, None, "leave"))),

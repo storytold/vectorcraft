@@ -29,7 +29,7 @@ use vectorcraft_doc::cmyk::{jpeg_with_icc, jpeg_without_icc, tiff_is_rgb, untagg
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeKind};
 
 use super::load::{CLIP_KEYWORD, MAX_PNG_CLIP, MAX_RASTER_ALLOC, RasterImage, as_png, image_clip, png_with_clip, stored};
-use super::{pcraftread, psdread, pxrread, tgaread};
+use super::{pcraftread, pcxread, psdread, pxrread, tgaread};
 use crate::cancel;
 use crate::cmd::Result;
 use crate::cmd::colormgmt::{CMYK_BPC_WARNING, ProfileChoice, ProfileQuestion};
@@ -58,9 +58,10 @@ type Remade = std::result::Result<RasterImage, &'static str>;
 /// What a raster image file says about the profile of its image's colors, for the question File ›
 /// Open asks ([`ProfileQuestion`]).
 pub(crate) enum ImageProfile {
-    /// There is nothing to ask. These are VectorCraft's own rules: an image of gray samples has no
-    /// gray working space to compare with, and an image that was read into other colors than its
-    /// file stores, or without the profile its file has, says nothing about that file.
+    /// There is nothing to ask. These are VectorCraft's own rules: an image of gray samples, or a
+    /// BMP or PCX one whose palette holds only grays, has no gray working space to compare with, and
+    /// an image that was read into other colors than its file stores, or without the profile its
+    /// file has, says nothing about that file.
     Unasked,
     /// The image has colors of this model and no profile that can be used for them.
     Missing(ColorMode),
@@ -71,7 +72,7 @@ pub(crate) enum ImageProfile {
 impl ImageProfile {
     /// That of the images of `d`, the document that `file`, a raster image file of format `format`,
     /// was read into: those of a layered file share one profile, and any with inks make it a CMYK
-    /// one. `None` for a file without images. Reads only headers and profiles.
+    /// one. `None` for a file without images. Decodes no pixels.
     pub(super) fn of(d: &Document, format: &str, file: &[u8]) -> Option<Self> {
         if d.images.is_empty() {
             return None;
@@ -100,6 +101,8 @@ impl ImageProfile {
             "psd" | "psb" => psdread::untagged_rgb(file),
             "pcraft" => pcraftread::untagged_rgb(file),
             // Grays that are read as RGB.
+            "bmp" => !bmp_is_gray(file).unwrap_or(false),
+            "pcx" => !pcxread::is_gray(file),
             "pxr" => !pxrread::is_gray(file),
             "tga" => !tgaread::is_gray(file),
             "tiff" => tiff_is_rgb(file),
@@ -614,6 +617,30 @@ fn rgb_icc(bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     Some(decoder.icc_profile().ok().flatten().unwrap_or_default())
+}
+
+/// Is every color in the color table of BMP `file` a gray? The format has no gray type, so that is
+/// how it stores a gray image, which is read as RGB. `None` for a file without a color table, or
+/// with one cut short.
+fn bmp_is_gray(file: &[u8]) -> Option<bool> {
+    let short = |at: usize| file.get(at..at + 2)?.try_into().ok().map(u16::from_le_bytes);
+    let long = |at: usize| file.get(at..at + 4)?.try_into().ok().map(u32::from_le_bytes);
+    let header = usize::try_from(long(14)?).ok()?;
+    // A core header (12 bytes) is followed by colors of three bytes, the others by colors of four
+    // and most of them count the colors; a count of 0 means as many as the bits can pick.
+    let (bits, counted, size) = match header {
+        12 => (short(24)?, 0, 3),
+        16..40 => (short(28)?, 0, 4),
+        _ => (short(28)?, usize::try_from(long(46)?).ok()?, 4),
+    };
+    if !(1..=8).contains(&bits) {
+        return None;
+    }
+    let most = 1usize << bits;
+    let colors = if counted == 0 { most } else { counted.min(most) };
+    let start = header.checked_add(14)?;
+    let table = file.get(start..start.checked_add(colors * size)?)?;
+    Some(table.chunks_exact(size).all(|color| color[0] == color[1] && color[1] == color[2]))
 }
 
 /// The RGB pixels of `blob`, as its file stores them.
