@@ -1384,7 +1384,12 @@ mod tests {
     use super::*;
     use craft_geom::shapes;
     use vectorcraft_color::Color;
-    use vectorcraft_doc::{Dash, FILLED_LINE_OUTLINE_WIDTH, LineCap, LineJoin, StrokeLayer, default_series_color};
+    use vectorcraft_doc::{ColorMode, Dash, FILLED_LINE_OUTLINE_WIDTH, LineCap, LineJoin, StrokeLayer};
+
+    /// The default color of series `i` in an RGB document.
+    fn default_series_color(i: usize) -> Color {
+        vectorcraft_doc::default_series_color(i, ColorMode::Rgb)
+    }
 
     /// The paints of the series of a graph without graph designs.
     fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, line: bool, bands: bool) -> Option<Vec<SeriesPaint>> {
@@ -1488,6 +1493,8 @@ mod tests {
         for p in &paints {
             assert_eq!((p.fill.as_ref(), p.stroke.as_ref(), p.stroke_width), (Some(&blue), None, None));
         }
+        let ink = kept(line(vectorcraft_doc::default_series_color(1, ColorMode::Cmyk), 1.0), &marker).expect("the default color in black ink");
+        assert_eq!((ink[1].stroke.as_ref(), ink[1].stroke_width), (None, None));
         assert!(kept(line(default_series_color(0), 1.0), &marker).is_none(), "the first series' color");
         assert!(kept(line(default_series_color(1), 2.0), &marker).is_none(), "2 pt wide");
         let mut dashed = line(default_series_color(1), 1.0);

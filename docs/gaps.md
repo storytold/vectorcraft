@@ -961,7 +961,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   Scripts save, export and open documents with `Document.saveAs`, `Document.exportFile`,
   `Document.exportForScreens` and `app.open`, read a document's `fullName`, `path` and `saved`, and close it with
   `Document.close`.
-  Scripts also have each document's linked and embedded images (`placedItems` and `rasterItems`, with `PlacedItem`
+  Scripts also have each document's, layer's and group's linked and embedded images (`placedItems` and `rasterItems`, with `PlacedItem`
   and `RasterItem`), and trace them with `trace()`, which gives the Image Trace object as a `PluginItem` with its
   `TracingObject` and `TracingOptions`; the tracing options VectorCraft has no setting for are still missing.
   `Document.rasterize` and `Document.imageCapture` are there; `RasterizeOptions.convertSpotColors`,

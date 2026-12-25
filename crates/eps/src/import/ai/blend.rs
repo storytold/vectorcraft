@@ -860,6 +860,14 @@ fn straight_spine(keys: &[Arc<Node>], ids: &[String], roles: &Roles) -> Option<P
     Some(PathData::single(SubPath::polyline(&centres, false)))
 }
 
+/// Does the blend of `keys` that [`blend_reads`] read as `spec` lay its steps out turned as the
+/// drawn steps `drawn`? Where it doesn't, the reader takes the orientation from the steps' centers,
+/// which both orientations share but for rounding. A blend of type is read only where it does.
+pub(crate) fn blend_lays_turned(keys: &[Arc<Node>], spec: &BlendSpec, drawn: &[Node]) -> bool {
+    let Some(drawn) = drawn.iter().map(drawn_as).collect::<Option<Vec<Drawn>>>() else { return false };
+    drawn.iter().any(|d| !d.texts.is_empty()) || how_far(&blend_expand(keys, spec), &drawn, true).is_some()
+}
+
 fn centre(n: &Node) -> Option<Point> {
     n.geometric_bounds().map(|b| b.center()).filter(|p| p.x.is_finite() && p.y.is_finite())
 }
