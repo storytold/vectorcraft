@@ -362,6 +362,27 @@ fn overlapping_copies_past_the_face_limit_stay_one_solid() {
     assert_eq!(made.iter().filter(|m| m.paint.is_some()).count(), 6);
 }
 
+/// The copies of a Transform effect in a group are shapes of their own when they and the other
+/// objects are no more than the most shapes an effect takes, and one outline past it. The other
+/// objects are before or after the copied one, and the Transform is on the object or on its group.
+#[test]
+fn copies_in_a_group_count_with_the_objects_before_and_after_them() {
+    let copied = |n: Node| with(n, "distort.transform", json!({"moveH": 150.0, "copies": 1}));
+    let square = || filled_square(red_to_blue());
+    for (what, art) in [("object", copied(square())), ("group", copied(plain_group(20, vec![square()])))] {
+        for (others, want) in [(MAX_MEMBERS - 2, MAX_MEMBERS), (MAX_MEMBERS - 1, MAX_MEMBERS)] {
+            for first in [true, false] {
+                let mut art_and_others = vec![rect(1, 0.0, 0.0, 10.0, 10.0, 0.0); others];
+                art_and_others.insert(if first { 0 } else { others }, art.clone());
+                let shapes = members(&plain_group(90, art_and_others), "").unwrap();
+                assert_eq!(shapes.len(), want, "{what} with {others} others, first: {first}");
+                let apart = shapes.iter().any(|s| s.is_copy);
+                assert_eq!(apart, others == MAX_MEMBERS - 2, "{what} with {others} others, first: {first}");
+            }
+        }
+    }
+}
+
 /// The copies of a Transform effect inside a clipping path count beside the shape they copy, which
 /// counts once: they are shapes of their own up to the most objects an effect takes, and one outline
 /// past it. The Transform is on the object, on its group and on both.

@@ -21676,8 +21676,9 @@ gradient that the clipping path shows. The effects before the 3D effect, of the 
 stroke, move the paint as they move it on flat art: a gradient follows Transform, Free Distort and the Warp effects, and
 a pattern follows Transform with Transform Patterns on. When that gives a paint that the 3D effect draws a different
 place on each copy of a Transform effect, each copy is a solid of its own; otherwise, as for a pattern with Transform
-Patterns off, the copies are one solid. One Transform makes at most 64 such solids. Past that, when the copies would have more
-faces than one object takes, and before a 3D (Classic) effect, the copies are one solid. They are one solid too, however
+Patterns off, the copies are one solid. One Transform makes at most 64 such solids. Past that, when the copies of an
+Extrude & Bevel or Inflate would have more faces than one object takes, when the group would pass the 4,096 shapes that
+an effect takes, and before a 3D (Classic) effect, the copies are one solid. They are one solid too, however
 many there are, when the 3D effect is on a fill or stroke, with the Transform on the object or on that fill or stroke. A
 paint that would differ between copies that are one solid is one color: a gradient, and a pattern with Transform Patterns on. A contour gradient, a gradient along or across a
 stroke, a freeform gradient on type, on art inside a clipping path or on art that one of these effects moves, and the

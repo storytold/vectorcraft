@@ -863,9 +863,9 @@ fn members_apart(n: &Node, label: &str, room: Room) -> Result<Vec<Profile>, Stri
                 let first = w.out.len();
                 walk(c, opacity, &scopes, w)?;
                 // The group's own geometry effects reshape its members together, as it is drawn.
-                let room = w.room();
+                // The shapes they make take the place of those members.
                 let mut shapes = w.out.split_off(first);
-                carried::reshape(&c.appearance.effects, &mut shapes, &GeomContext::of(c), room);
+                carried::reshape(&c.appearance.effects, &mut shapes, &GeomContext::of(c), w.room());
                 w.out.append(&mut shapes);
                 continue;
             }
@@ -892,9 +892,15 @@ fn members_apart(n: &Node, label: &str, room: Room) -> Result<Vec<Profile>, Stri
         }
         Ok(())
     }
-    let mut w = Walk { label, room, out: vec![], objects: 0, keys: 0 };
-    walk(n, 1.0, &[], &mut w)?;
-    Ok(w.out)
+    let build = |room| -> Result<Vec<Profile>, String> {
+        let mut w = Walk { label, room, out: vec![], objects: 0, keys: 0 };
+        walk(n, 1.0, &[], &mut w)?;
+        Ok(w.out)
+    };
+    let shapes = build(room)?;
+    // The objects after separate copies can take the shapes past the limit: the copies of each are
+    // one outline then.
+    if shapes.len() > MAX_MEMBERS { build(room.none()) } else { Ok(shapes) }
 }
 
 /// Can 3D effect `id` (Revolve included, [`is_three_d`]) with parameters `p` draw `n`? Checked
