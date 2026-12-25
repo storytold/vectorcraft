@@ -107,6 +107,7 @@ pub fn revolve_options(p: &Value) -> Revolve {
         ambient: num(p, "ambient", 25.0) / 100.0,
         shade: flag(p, "shade", true),
         material: crate::solids::material::read(p),
+        environment: crate::solids::environment::read(p),
         smooth_shading: true,
         cap_ends: flag(p, "cap", true),
         fill_rule: FillRule::NonZero,
@@ -136,8 +137,9 @@ pub fn validate_revolve(n: &Node, p: &Value) -> Result<(), String> {
     validate_revolve_in(None, n, p)
 }
 
-/// [`validate_revolve`] with the symbols of `doc`: a symbol instance, a blend and a clipping group
-/// revolve the art they show ([`resolve_for`]), cut for Revolve whatever 3D effect `n` carries now.
+/// [`validate_revolve`] with the symbols of `doc`: a symbol instance, a blend, an envelope, a
+/// repeat and a clipping group revolve the art they show ([`resolve_for`]), cut for Revolve whatever
+/// 3D effect `n` carries now.
 pub fn validate_revolve_in(doc: Option<&Document>, n: &Node, p: &Value) -> Result<(), String> {
     validate_in(doc, n, REVOLVE, p)
 }
@@ -323,10 +325,10 @@ fn paint_copies(faces: usize, paint: &Paint) -> usize {
     faces.saturating_mul(4).saturating_mul(paint_bytes(paint))
 }
 
-/// Do Revolve's `options` light its surface with colored lights, or with a material other than the
-/// default, which also shades in RGB?
+/// Do Revolve's `options` light its surface with colored lights, or with its material and
+/// environment ([`Revolve::shades_material`]), which also shade in RGB?
 fn colored(options: &Revolve) -> bool {
-    options.light_color != [1.0; 3] || options.lights.is_some() || (options.shade && !options.material.is_default())
+    options.light_color != [1.0; 3] || options.lights.is_some() || options.shades_material()
 }
 
 /// Do Revolve's `faces` in `paint` lie over an underlay of themselves ([`sealed_run`])? Under
@@ -371,10 +373,11 @@ pub(crate) fn surface_item(items: &[AppearanceItem]) -> Option<&AppearanceItem> 
     items.iter().rev().find(|i| matches!(i, AppearanceItem::Fill(_))).or_else(|| items.last())
 }
 
-/// Check Revolve's parameter values `p` alone: its lights, shadow, `edge` and `cap`.
+/// Check Revolve's parameter values `p` alone: its lights, shadow, environment, `edge` and `cap`.
 pub(crate) fn validate_revolve_params(p: &Value) -> Result<(), String> {
     crate::lighting::validate(p)?;
     crate::solids::shadow::validate(p)?;
+    crate::solids::environment::validate(p)?;
     if p.get("edge").is_some_and(|v| v.as_str() != Some("left") && v.as_str() != Some("right")) {
         return Err("Revolve edge must be left or right".into());
     }
@@ -565,7 +568,7 @@ fn surface(
     // Under a material's highlight the faces are drawn opaque under one mask of a transparent
     // paint's coverage ([`crate::lighting::opaque_surface_paint`]), so the faces and their
     // highlights take that coverage once.
-    let (paint, mask) = if options.shade && !options.material.is_default() {
+    let (paint, mask) = if options.shades_material() {
         crate::lighting::opaque_surface_paint(&paint, || {
             faces.iter().filter_map(|f| f.path().bounds()).reduce(|a, b| a.union(b)).unwrap_or(Rect::ZERO)
         })
@@ -843,9 +846,9 @@ pub fn revolve_art(n: &Node) -> Option<Node> {
     revolve_art_in(None, n)
 }
 
-/// [`revolve_art`] with the symbols of `doc`: a symbol instance, a blend and a clipping group, alone
-/// or in a group, revolve the art they show ([`resolve_for`]). `None` too when that art can't be
-/// resolved.
+/// [`revolve_art`] with the symbols of `doc`: a symbol instance, a blend, an envelope, a repeat
+/// and a clipping group, alone or in a group, revolve the art they show ([`resolve_for`]). `None`
+/// too when that art can't be resolved.
 pub fn revolve_art_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
     art_reporting(doc, n, false, Build::Vector, &mut None)
 }
@@ -1044,8 +1047,8 @@ fn surface_meshes_of(
     Ok(out)
 }
 
-/// The outline of every face [`revolve_art`] draws for `n`'s Revolve or Revolve (Classic) (its symbol
-/// instances, blends and clipping groups already resolved), in document coordinates: with the
+/// The outline of every face [`revolve_art`] draws for `n`'s Revolve or Revolve (Classic) (`n`
+/// already resolved by [`resolve_for`]), in document coordinates: with the
 /// effect on the object, the surface in its top visible fill (else its stroke); with it on fills and strokes, one surface for each of
 /// them, reshaped by the geometry effects after each one's Revolve; on a group or layer, one for
 /// each member, about one shared axis. With the effect on the object, group or layer, also the

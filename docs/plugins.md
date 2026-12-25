@@ -291,8 +291,8 @@ At `api` 2 a command's `menu` may also list it in the canvas context menu and in
 `"menu": {"context": [{"menu": "canvas", "when": "typeObject"}, {"menu": "layers"}]}`. The command stays where `path`
 puts it (or in its plug-in's submenu) as well.
 
-- The canvas context menu lists the command while objects are selected, after Export Selection…, in a **Plug-ins**
-  submenu that holds a submenu named after each plug-in, in plug-in id order. Its items are the commands in manifest
+- The canvas context menu lists the command while objects are selected, after Export Selection as Multiple Assets…, in a
+  **Plug-ins** submenu that holds a submenu named after each plug-in, in plug-in id order. Its items are the commands in manifest
   order, under their own labels, with an ellipsis for a command with parameters. A row's menu in the Layers panel lists
   the same way after Collect for Export. Guide rows and blend spine rows list no plug-in commands. With no command
   listed there, the menu has no Plug-ins submenu.
@@ -381,8 +381,8 @@ own.
   plug-in may call at all ([command calls](#command-calls)): none that reads or writes a file or folder, changes the
   preferences (such as `object.blend.options` with nothing selected), uses the clipboard, opens or switches documents,
   runs a plug-in, a script or an action, or undoes. A manifest that names one is refused when it is installed. An
-  answer whose commands include one its list doesn't name, or whose arguments name a file, a folder or a plug-in, runs
-  none of them. The commands run as one `command.batch` with `fileAccess: false`: one undo step, and when one fails
+  answer whose commands include one its list doesn't name, or whose arguments name a file, a folder or a plug-in, or add a
+  new swatch to a library, runs none of them. The commands run as one `command.batch` with `fileAccess: false`: one undo step, and when one fails
   all of them are rolled back, with what they changed outside the documents (paint defaults, a command's options for
   its next run), and the panel keeps what it kept. The batch is journaled, not the event, so replaying the
   journal needs no plug-in, and its entry keeps `fileAccess: false`, so the replay reads no file either. The app passes the view's active artboard with each event, so a command that
@@ -659,8 +659,9 @@ how much there is only once the run has ended.
   Cancel (also Esc) and Continue in Background (`plugin.cancelRuns`, `plugin.hideRuns`). When it is done its result is
   applied as `plugin.run` with the same parameters and objects, as one undo step, unless the document, its
   selection (the picked anchors and segments included) or the plug-in changed meanwhile: then nothing changes, and the
-  status bar says to run it again. On the web it runs in a worker of its own, under the same instruction budget and
-  300 s limit ([The web build](#the-web-build)).
+  status bar says to run it again. A result that is ready while a tool press is held on the canvas waits for the
+  release, and is dropped in the same way if the press or drag changed the document or its selection. On the web it
+  runs in a worker of its own, under the same instruction budget and 300 s limit ([The web build](#the-web-build)).
 - `plugin.run` itself runs a heavy filter where it is called, as it runs any filter: an MCP client waits for it, and
   its `notifications/cancelled` stops it. A script waits for it too: the app draws no frame and
   the script can't be stopped in it until the filter ends.
@@ -676,7 +677,8 @@ one worker for each check and each run (`vectorcraft_plugins::worker` describes 
 - **Installing.** Install Plug-in… and File › Open send the module to a worker, which loads it as the desktop app
   does: its start function, `vc_abi_version` and `vc_manifest` run there. The page then makes the checks that run
   none of the module's code and installs it with the manifest the worker read. A module that fails in the worker is
-  not installed, and the status bar says why. `ui.installPlugin` with module bytes that no worker has checked yet
+  not installed, and the status bar says why. While a tool press is held on the canvas, the install, or the report of
+  its failure, waits for the release, since either may open a dialog. `ui.installPlugin` with module bytes that no worker has checked yet
   returns `{"pending": true}` while the worker checks them, before it is known whether the install needs approval.
   The install then goes on in the app: an approval question, if one is needed, shows in its dialog, and the reply
   to that `ui.installPlugin` does not report it.
@@ -1184,7 +1186,8 @@ handler, or after a call in the run failed).
 - A call whose arguments hold a file or folder key (`path`, `paths`, `file`, `files`, `folder`, `folders`, `dir`,
   `directory`, `destinationFolder`, `sourceFolder` or `url`) at any depth, such as an effect's `textureImage.path`,
   returns `-6`; only a key that names part of the document in that command, as its own param, is let through. A
-  command a plug-in calls can't read or write any file or folder.
+  command a plug-in calls can't read or write any file or folder. A `swatch.new` call that asks for a library
+  (`addToLibrary` or `newLibrary`) returns `-6` too.
 - An id in `commandAllowlist` that no command has installs, so a plug-in can list a command a later version adds;
   `plugin.install` and `plugin.inspect` list such ids as `unknownCommands`, and calling one returns `-5` (`-6` without
   `doc.read`).

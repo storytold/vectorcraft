@@ -629,6 +629,31 @@ fn a_file_read_for_a_parent_whose_kept_preview_was_rolled_back_is_not_placed() {
     assert!(snapshot(&s) == before, "nothing placed, selected or journaled");
 }
 
+/// A command from outside a tool's drag that puts the drag's preview back, keeps it and then panics takes
+/// the group the preview made away again: a file read for it goes nowhere, even when a new group has its id.
+#[test]
+fn a_file_read_for_a_parent_whose_set_aside_preview_was_kept_and_rolled_back_is_not_placed() {
+    let mut s = session();
+    s.begin_interaction("Group").unwrap();
+    s.active_mut().unwrap().interaction.as_mut().unwrap().tool = true;
+    let parent = s.preview("object.newGroup", &json!({})).unwrap()["id"].clone();
+    let read = read_for(&mut s, &parent);
+    let r = s.outside_interaction("test.panic", &json!({}), |s| {
+        s.run_guarded("test.panic", |s| {
+            s.put_back_interaction();
+            s.commit_interaction()?;
+            s.run_nested(|_| panic!("boom"))
+        })
+    });
+    assert!(matches!(r, Err(crate::EngineError::Internal { .. })), "the panic is returned as an internal error");
+    assert!(!s.in_interaction(), "the command kept the preview before it panicked");
+    assert_eq!(s.execute("object.newGroup", &json!({})).unwrap()["id"], parent, "the next group takes the id");
+    let before = snapshot(&s);
+    let err = s.place_read(read).unwrap_err();
+    assert!(err.to_string().contains("the id may name another layer or group"), "{err}");
+    assert!(snapshot(&s) == before, "nothing placed, selected or journaled");
+}
+
 /// An undo group's one step can enter symbol editing and make a group outside the symbol's layer.
 /// Leaving symbol editing with no change takes that step back: a file read for the group goes nowhere,
 /// even when a new group has its id.
@@ -681,6 +706,43 @@ fn a_file_read_for_a_parent_goes_into_it_after_a_later_symbol_editing_is_left() 
     assert_eq!(s.doc().unwrap().symbol_entries_taken_back.len(), taken_back + 1, "the second entry is taken back");
     let placed = s.place_read(read).unwrap()["ids"][0].clone();
     assert_eq!(node(&s, &parent).children().unwrap().last().map(|n| json!(n.id.0)), Some(placed));
+}
+
+/// A command from outside a tool's drag that changes nothing sets the drag's preview aside and puts it
+/// back as it was, before and after a file is read for the group the preview made: the file goes into
+/// the group once the preview is kept, and nowhere when another preview replaced it.
+#[test]
+fn a_file_read_for_a_previewed_parent_goes_into_it_after_the_preview_was_set_aside() {
+    for replaced in [false, true] {
+        let mut s = session();
+        s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+        s.begin_interaction("Group").unwrap();
+        s.active_mut().unwrap().interaction.as_mut().unwrap().tool = true;
+        let parent = s.preview("object.newGroup", &json!({})).unwrap()["id"].clone();
+        let set_aside = |s: &mut Session| {
+            let (rollbacks, shown) = (s.doc().unwrap().rollbacks, s.doc().unwrap().doc.clone());
+            s.execute("css.export", &json!({"scope": "all", "unnamed": true})).unwrap();
+            let st = s.doc().unwrap();
+            assert_eq!(st.rollbacks, rollbacks + 1, "the export set the preview aside");
+            assert!(Arc::ptr_eq(&st.doc, &shown), "the same preview is on show again");
+        };
+        set_aside(&mut s);
+        let read = read_for(&mut s, &parent);
+        set_aside(&mut s);
+        if replaced {
+            assert_eq!(s.preview("object.newGroup", &json!({})).unwrap()["id"], parent, "the next preview's group takes the id");
+        }
+        s.commit_interaction().unwrap();
+        if replaced {
+            let before = snapshot(&s);
+            let err = s.place_read(read).unwrap_err();
+            assert!(err.to_string().contains("the id may name another layer or group"), "{err}");
+            assert!(snapshot(&s) == before, "nothing placed, selected or journaled");
+        } else {
+            let placed = s.place_read(read).unwrap()["ids"][0].clone();
+            assert_eq!(node(&s, &parent).children().unwrap().last().map(|n| json!(n.id.0)), Some(placed));
+        }
+    }
 }
 
 /// Every open document with its art, selection and undo steps, and the journal, tool and tool
