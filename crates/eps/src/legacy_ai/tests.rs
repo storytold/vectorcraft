@@ -3928,11 +3928,12 @@ fn an_empty_line_between_marker_designs_is_kept() {
     for series in graph.children_mut().unwrap().iter_mut().filter(|c| c.extras().series_index.is_some()) {
         Arc::make_mut(series).children_mut().unwrap().retain(|c| matches!(c.kind, NodeKind::Group { .. }));
     }
-    let spec = graph.extras_mut().graph.as_mut().unwrap();
-    spec.connect_points = true;
     // East has values next to one another, and West has none.
-    spec.series_paints = vec![vectorcraft_doc::SeriesPaint { stroke: Some(Paint::None), ..Default::default() }, Default::default()];
-    let written = spec.series_paints.clone();
+    let written = vec![vectorcraft_doc::SeriesPaint { stroke: Some(Paint::None), ..Default::default() }, Default::default()];
+    if let Some(spec) = graph.extras_mut().graph.as_mut() {
+        spec.connect_points = true;
+        spec.series_paints = written.clone();
+    }
     let out = write(&doc);
     assert!(!out.warnings.iter().any(|w| w == SERIES_PAINT || w == GRAPHS), "{:?}", out.warnings);
     let read = sample::graphs(&crate::import(&out.bytes).unwrap().document);
