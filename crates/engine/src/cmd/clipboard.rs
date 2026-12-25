@@ -496,7 +496,7 @@ impl Clipboard {
                 .filter(|p| p.appearance.has_unplaced_gradient())
                 .and_then(|p| *compound_bounds.entry(p.id).or_insert_with(|| p.geometric_bounds()));
             // An object copied out of a live object or compound path has its text wrap options.
-            let wrap = d.parent_of(*id).and_then(|p| super::textwrap::wrap_to_take_along(d, *id, p));
+            let wrap = d.parent_of(*id).and_then(|p| super::textwrap::wrap_to_take_along(d, *id, p, None));
             // A compound's member or piece copied on its own takes the compound's look (its paint,
             // transparency, opacity mask, pixel alignment and fill rule), so it pastes as it looked.
             // It is linked to the compound's graphic style while it still has that style's look

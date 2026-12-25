@@ -144,35 +144,75 @@ fn stands_in_for_children(n: &Node) -> bool {
     )
 }
 
-/// The text wrap options that shown object `id`, without any of its own, takes along when it leaves
-/// `from`: those of the live object or compound path that `from` is, or whose Live Paint sources it
-/// holds. The boundary of a Repeater takes none.
-pub(crate) fn wrap_to_take_along(d: &Document, id: NodeId, from: NodeId) -> Option<TextWrap> {
+/// The text wrap options that shown object `id`, without any of its own, takes along when it goes
+/// from container `from` to container `to` (`None`: into no container of the document), before or
+/// after the move: those of the innermost live object or compound path it leaves that has some,
+/// looking out from `from` as far as the first plain group or layer. The boundary of a Repeater takes
+/// none.
+pub(crate) fn wrap_to_take_along(d: &Document, id: NodeId, from: NodeId, to: Option<NodeId>) -> Option<TextWrap> {
     let n = d.node(id).filter(|n| n.visible && n.extras().wrap.is_none())?;
-    let holder = d.node(from)?;
-    let holder = if stands_in_for_children(holder) {
-        holder
-    } else {
-        d.parent_of(from).and_then(|p| d.node(p)).filter(|p| is_live_paint(p) && sources(p).is_some_and(|s| s.id == from))?
-    };
-    if holder.repeater_boundary() == Some(id) { None } else { holder.text_wrap_to_give([n]) }
+    let stays_in = to.and_then(|to| d.ancestry(to)).unwrap_or_default();
+    // The object left last, and whether it is the sources group of the Live Paint group around it.
+    let (mut left, mut is_sources) = (id, false);
+    for at in d.ancestry(from)?.into_iter().rev() {
+        let holder = d.node(at).filter(|_| !stays_in.contains(&at))?;
+        if is_sources || stands_in_for_children(holder) {
+            if holder.repeater_boundary() == Some(left) {
+                return None;
+            }
+            if holder.extras().wrap.is_some() {
+                // An object is no larger than the compound path it was in.
+                let part = matches!(holder.kind, NodeKind::Compound { .. });
+                return if part { holder.extras().wrap } else { holder.text_wrap_to_give([n]) };
+            }
+            is_sources = false;
+        } else {
+            let around = d.parent_of(at).and_then(|p| d.node(p));
+            is_sources = around.is_some_and(|p| is_live_paint(p) && sources(p).is_some_and(|s| s.id == at));
+            if !is_sources {
+                return None;
+            }
+        }
+        left = at;
+    }
+    None
+}
+
+/// [`Document::wrap`], with the text wrap options that each object of `ids` takes along to the new
+/// object from a live object or compound path it leaves ([`wrap_to_take_along`]).
+pub(crate) fn wrap_objects(
+    d: &mut Document,
+    ids: &[NodeId],
+    make: impl FnOnce(Vec<Arc<Node>>) -> Node,
+) -> std::result::Result<NodeId, vectorcraft_doc::DocError> {
+    let to = ids.last().and_then(|id| d.parent_of(*id));
+    let wraps: Vec<Option<TextWrap>> = ids.iter().map(|id| wrap_to_take_along(d, *id, d.parent_of(*id)?, to)).collect();
+    d.wrap(ids, |nodes| {
+        let taken = nodes.into_iter().zip(wraps).map(|(n, wrap)| if wrap.is_some() { Node::with_text_wrap(&n, wrap) } else { n });
+        make(taken.collect())
+    })
 }
 
 /// Take the text wrap options off the shown objects that live object or compound path `n` is made
-/// of, so they do not come back when it is released.
+/// of, and those drawn in a Live Paint group, so they do not come back when it is released.
 fn clear_held_wrap(n: &mut Node) {
-    let boundary = n.repeater_boundary();
-    let held = if is_live_paint(n) {
-        let id = sources(n).map(|s| s.id);
-        n.children_mut().into_iter().flatten().find(|c| Some(c.id) == id).and_then(|c| Arc::make_mut(c).children_mut())
-    } else if stands_in_for_children(n) {
-        n.children_mut()
-    } else {
-        None
-    };
-    for c in held.into_iter().flatten() {
-        if c.visible && c.extras().wrap.is_some() && Some(c.id) != boundary {
+    fn clear(c: &mut Arc<Node>) {
+        if c.visible && c.extras().wrap.is_some() {
             Arc::make_mut(c).extras_mut().wrap = None;
+        }
+    }
+
+    let live_paint = is_live_paint(n);
+    if !live_paint && !stands_in_for_children(n) {
+        return;
+    }
+    let held_in = if live_paint { sources(n).map(|s| s.id) } else { None };
+    let boundary = n.repeater_boundary();
+    for c in n.children_mut().into_iter().flatten() {
+        if Some(c.id) == held_in {
+            Arc::make_mut(c).children_mut().into_iter().flatten().for_each(clear);
+        } else if Some(c.id) != boundary {
+            clear(c);
         }
     }
 }
@@ -1289,6 +1329,62 @@ mod tests {
         let (ids, wraps) = above_type(&s);
         assert_eq!((ids.len(), wraps), (2, ids.iter().map(|id| (*id, WRAP)).collect()));
         assert_eq!(ids[0], made);
+    }
+
+    /// A path of a compound path in an Intertwine group takes the text wrap options that the Intertwine
+    /// group has when it leaves both, in the Layers panel or in a new group. One that stays in the
+    /// Intertwine group takes none, so Release Text Wrap on that group leaves none behind.
+    #[test]
+    fn an_object_that_leaves_nested_live_objects_takes_their_text_wrap() {
+        let nested = || {
+            let (mut s, t, plain) = type_page();
+            let sources = [ellipse(&mut s), square(&mut s), ellipse(&mut s)];
+            wrap_each(&mut s, &sources.map(|id| (id, Some(WRAP))));
+            let compound = apply(&mut s, &sources[..2], "object.compoundPath.make", &json!({})).unwrap();
+            let group = apply(&mut s, &[compound, sources[2]], "object.intertwine.make", &json!({})).unwrap();
+            assert_eq!(above_type(&s), (vec![group], vec![(group, WRAP)]));
+            (s, t, plain, sources, compound, group)
+        };
+
+        let (mut s, t, plain, sources, _, group) = nested();
+        run(&mut s, "layer.move", json!({"ids": [sources[1]], "target": group, "place": "above"}));
+        assert_eq!(above_type(&s), (vec![group, sources[1]], vec![(group, WRAP), (sources[1], WRAP)]));
+        assert_ne!(lines(&s, t), plain);
+
+        let (mut s, _, _, _, compound, group) = nested();
+        let outside = square(&mut s);
+        let made = apply(&mut s, &[compound, outside], "object.group", &json!({})).unwrap();
+        assert_eq!(above_type(&s), (vec![group, made], vec![(group, WRAP), (compound, WRAP)]));
+
+        let (mut s, t, plain, sources, compound, group) = nested();
+        run(&mut s, "layer.move", json!({"ids": [sources[1]], "target": compound, "place": "above"}));
+        assert_eq!(above_type(&s).1, [(group, WRAP)]);
+        run(&mut s, "object.textWrap.release", json!({"ids": [group]}));
+        assert_eq!((above_type(&s).1, lines(&s, t)), (vec![], plain));
+    }
+
+    /// A path past the outline limit has the text wrap options of the compound path it leaves.
+    #[test]
+    fn a_large_path_takes_the_text_wrap_of_the_compound_path_it_leaves() {
+        use vectorcraft_doc::{Appearance, Node, text::MAX_TAKEN_WRAP};
+
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+        ellipse(&mut s);
+        let small = ellipse(&mut s);
+        let large = s
+            .edit("Add", |d, _| {
+                let n = Node::path(d.alloc_id(), zigzag(MAX_TAKEN_WRAP), Appearance::default_art());
+                let layer = d.default_layer();
+                Ok(d.insert(layer, 2, n)?)
+            })
+            .unwrap()
+            .0;
+        wrap_each(&mut s, &[(small, Some(WRAP)), (large, Some(WRAP))]);
+        let compound = apply(&mut s, &[small, large], "object.compoundPath.make", &json!({})).unwrap();
+        assert_eq!(above_type(&s).1, [(compound, WRAP)]);
+        run(&mut s, "layer.move", json!({"ids": [large], "target": compound, "place": "above"}));
+        assert_eq!(above_type(&s).1, [(compound, WRAP), (large, WRAP)]);
     }
 
     /// Release Compound Shape gives the members the options set on the shape, and leaves them theirs

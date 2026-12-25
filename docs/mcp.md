@@ -22553,10 +22553,11 @@ their text wrap options when every shown object it is made of has the same ones,
 of them. When the options differ, or one of the objects has none, the new object has no text wrap and the objects in it
 keep theirs. Release gives the object's options to every shown object it gives back, with any change made to them since;
 when it has none, those objects have the ones they kept. `object.textWrap.release` on an object that has a text wrap
-takes the options off the objects in it too. An object moved out of it in the Layers panel, or copied out of it, has its
-options. The path on top in Make with Top Object, the boundary of a Repeater, the envelope's own shape and a blend's
-spine do not take part. A blend or Live Paint group that takes more objects keeps its own options. Release Compound
-Shape, and Release All Containers on a compound path, give the options to the members in the same way.
+takes the options off the objects in it too. An object moved out of it in the Layers panel, copied out of it, or put in
+a new group or live object outside it, has its options. The path on top in Make with Top Object, the boundary of a
+Repeater, the envelope's own shape and a blend's spine do not take part. A blend or Live Paint group that takes more
+objects keeps its own options. Release Compound Shape, and Release All Containers on a compound path, give the options
+to the members in the same way.
 
 The result of a Pathfinder command or Expand Compound Shape, and the instance that replaces the art of a new, duplicated
 or redefined symbol, have the options that all the objects they are made of have, or else none. The symbol's art keeps

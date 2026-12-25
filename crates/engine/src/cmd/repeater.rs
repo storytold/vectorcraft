@@ -1281,7 +1281,7 @@ fn wrap_repeater(
     boundary: NodeId,
     grid: RepeaterGrid,
 ) -> std::result::Result<NodeId, vectorcraft_doc::DocError> {
-    d.wrap(roots, |nodes| {
+    super::textwrap::wrap_objects(d, roots, |nodes| {
         let (mut source, last): (Vec<Arc<Node>>, Vec<Arc<Node>>) = nodes.into_iter().partition(|n| n.id != boundary);
         source.extend(last);
         let mut repeater = Node::new(id, NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(Box::new(grid)), source }));

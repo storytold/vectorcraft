@@ -170,7 +170,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let id = s.edit("Make Compound Shape", |d, sel| {
         super::intertwine::check_joining(d, &roots, C)?;
         let gid = d.alloc_id();
-        let id = d.wrap(&roots, |children| {
+        let id = super::textwrap::wrap_objects(d, &roots, |children| {
             let children = children
                 .into_iter()
                 .map(|c| {

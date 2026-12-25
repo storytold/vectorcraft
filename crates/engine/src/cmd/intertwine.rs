@@ -136,7 +136,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let id = s.edit("Make Intertwine", |d, sel| {
         let id = d.alloc_id();
-        d.wrap(&roots, |children| {
+        super::textwrap::wrap_objects(d, &roots, |children| {
             let mut group = Node::new(id, NodeKind::Intertwine { children });
             group.gather_text_wrap();
             group
@@ -457,8 +457,7 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>
             without_areas(d.node_mut(*id).ok_or(EngineError::NoNode(*id))?);
         }
         if let Some(from) = *from
-            && d.parent_of(*id) != Some(from)
-            && let Some(wrap) = super::textwrap::wrap_to_take_along(d, *id, from)
+            && let Some(wrap) = super::textwrap::wrap_to_take_along(d, *id, from, d.parent_of(*id))
         {
             d.node_mut(*id).ok_or(EngineError::NoNode(*id))?.extras_mut().wrap = Some(wrap);
         }
