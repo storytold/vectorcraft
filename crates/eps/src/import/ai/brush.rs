@@ -682,11 +682,11 @@ fn opens_live(s: &ArtSettings, length: f64) -> bool {
     s[6] == 0.0 && guides_fit(s, length)
 }
 
-/// For writers: does the reader compare the colors of a path with settings `s` and the art section
-/// `name` with its drawn look, within the work `left`, which this takes the path's off? No for art
-/// with more than [`MAX_LOOK_COLORS`]. The work is worked out from the art, before the look is
-/// written: a copy of the art on each of the path's `parts` subpaths, in the color `stroke`, and its
-/// `fills`. A path with too much for what is left takes nothing off it but the collecting of the
+/// For writers: the work of the reader comparing the colors of a path with settings `s` and the art
+/// section `name` with its drawn look, which is taken off the work `left`; `None` when it doesn't
+/// compare them within `left`, or the art has more than [`MAX_LOOK_COLORS`]. The work is worked out
+/// from the art, before the look is written: a copy of the art on each of the path's `parts`
+/// subpaths, in the color `stroke`, and its `fills`. A path with too much for what is left takes nothing off it but the collecting of the
 /// art's colors, once per section ([`BrushArt::paints`]): it is written without its brush, and the
 /// reader compares nothing for it. The art is looked at once per section, however many paths are
 /// asked about. Settings other than Tints and Shades compare nothing.
@@ -697,22 +697,22 @@ fn shades_compare(
     art: &HashMap<String, BrushArt>,
     (parts, stroke, fills): (usize, &Paint, &[&Paint]),
     left: &mut usize,
-) -> bool {
+) -> Option<usize> {
     if !shades(s) {
-        return true;
+        return Some(0);
     }
-    let Some((section, a)) = sections.get(name).zip(art.get(name)) else { return false };
+    let (section, a) = sections.get(name).zip(art.get(name))?;
     let before = *left;
     let Some(ArtPaints { paints, .. }) = a.paints(section, left) else {
         *left = before;
-        return false;
+        return None;
     };
     let colors = paints.len() + fills.len();
     let drawn = paints.iter().fold(0usize, |sum, p| sum.saturating_add(paint_work(p).max(paint_work(stroke))));
     let copy = a.copy(section).compared(colors, stroke.color().is_some());
     let filled = fills.iter().fold(1usize, |sum, p| sum.saturating_add(1).saturating_add(paint_work(p).saturating_mul(colors)));
     let all = copy.saturating_mul(parts.max(1)).saturating_add(filled).saturating_add(drawn);
-    all <= *left && spend(left, all)
+    (all <= *left && spend(left, all)).then_some(all)
 }
 
 /// The brush named `name` of kind `kind` from its parameters `params`.
@@ -1310,6 +1310,9 @@ pub(crate) struct BrushesRead {
     /// How much more work the reader may do comparing the colors of the paths written after those
     /// checked ([`WRITTEN_LOOK_COMPARISONS`]).
     look_comparisons: usize,
+    /// The work of comparing the colors of the paths checked, without that of collecting their art's
+    /// ([`Self::compare_back`]).
+    compared: usize,
 }
 
 impl BrushesRead {
@@ -1333,7 +1336,19 @@ impl BrushesRead {
                 by_name.entry(d.name.clone()).or_insert(i);
             }
         }
-        Self { drafts, by_name, sections, art, look_comparisons: WRITTEN_LOOK_COMPARISONS }
+        Self { drafts, by_name, sections, art, look_comparisons: WRITTEN_LOOK_COMPARISONS, compared: 0 }
+    }
+
+    /// The work of comparing the colors of the paths checked so far.
+    pub(crate) fn compared(&self) -> usize {
+        self.compared
+    }
+
+    /// Of the paths checked, those written take the work `compared` ([`Self::compared`]): the rest is
+    /// left for others. The colors of a brush's art are collected once, so that work stays taken.
+    pub(crate) fn compare_back(&mut self, compared: usize) {
+        self.look_comparisons += self.compared.saturating_sub(compared);
+        self.compared = self.compared.min(compared);
     }
 
     /// Does the reader read every stroke of art style `parsed` ([`crate::import::parse_art_style`])
@@ -1341,14 +1356,15 @@ impl BrushesRead {
     /// subpaths? A style the reader doesn't read, or that names a brush no object gives, or an Art
     /// brush in a style with effects, isn't read so, nor is one in Tints and Shades once the paths
     /// checked before it have spent the reader's comparisons ([`shades_compare`]). Asked once for each
-    /// path written.
+    /// path written, and again for one taken out and written once more ([`Self::compare_back`]).
     pub(crate) fn style_reads(&mut self, parsed: &crate::import::ParsedStyle, parts: usize) -> bool {
         use super::style::StyleItem;
         let st = &parsed.style;
         if !st.plain {
             return false;
         }
-        st.items.iter().all(|item| match item {
+        let before = self.compared;
+        let reads = st.items.iter().all(|item| match item {
             StyleItem::Stroke { paint, brush: Some((name, settings)), .. } => {
                 let Some(draft) = self.by_name.get(name).and_then(|i| self.drafts.get(*i)) else { return false };
                 draws_as(draft, settings, &self.art)
@@ -1358,11 +1374,18 @@ impl BrushesRead {
                                 st.items.iter().filter_map(|i| if let StyleItem::Fill(p) = i { Some(p) } else { None }).collect();
                             st.effects.is_empty()
                                 && shades_compare(s, art, &self.sections, &self.art, (parts, paint, &fills), &mut self.look_comparisons)
+                                    .inspect(|work| self.compared += work)
+                                    .is_some()
                         }
                         _ => true,
                     }
             }
             _ => true,
-        })
+        });
+        if !reads {
+            // It is written without its brushes, so the reader compares nothing for it.
+            self.compare_back(before);
+        }
+        reads
     }
 }

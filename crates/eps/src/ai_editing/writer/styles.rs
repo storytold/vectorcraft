@@ -1251,9 +1251,15 @@ impl Writer<'_> {
             if self.in_graph && self.hidden == 0 {
                 return false;
             }
+            let charges = self.charges();
             let Some(name) = self.object_style(n, orig) else { return false };
             let look = if vectorcraft_effects::has_pathfinder(orig) { pieces(n) } else { Cow::Borrowed(n) };
-            if self.styled_object(&look, orig, &name, None) == Styling::Cut {
+            let styling = self.styled_object(&look, orig, &name, None);
+            if styling != Styling::Written {
+                // Its style took comparisons for its own brush.
+                self.compare_back(charges);
+            }
+            if styling == Styling::Cut {
                 // Its drawn look, which may hold an object with its id, has no style.
                 let entry = self.styled.remove(&orig.id);
                 self.node(n);

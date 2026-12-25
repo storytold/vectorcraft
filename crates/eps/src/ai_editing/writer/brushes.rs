@@ -65,6 +65,21 @@ pub(super) struct Brushes {
     read: Option<crate::import::BrushesRead>,
 }
 
+impl Brushes {
+    /// The reader's work comparing the colors of the paths checked so far
+    /// ([`crate::import::BrushesRead::compared`]).
+    pub fn compared(&self) -> usize {
+        self.read.as_ref().map_or(0, crate::import::BrushesRead::compared)
+    }
+
+    /// Give back that work past `compared` ([`crate::import::BrushesRead::compare_back`]).
+    pub fn compare_back(&mut self, compared: usize) {
+        if let Some(read) = &mut self.read {
+            read.compare_back(compared);
+        }
+    }
+}
+
 /// A number with at most six decimals, as brush parameters hold factors.
 fn num6(s: &mut String, v: f64) {
     let v = if v.is_finite() { (v * 1e6).round() / 1e6 } else { 0.0 };

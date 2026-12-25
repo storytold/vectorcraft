@@ -449,7 +449,7 @@ impl Writer<'_> {
             }
             // The warnings of art written as its art again are that art's.
             if !self.left_out_since(charges) {
-                self.warnings.truncate(warnings);
+                self.warnings_back(warnings);
             }
             (self.state, self.gs, self.block_end) = (state, gs, usize::MAX);
             return false;

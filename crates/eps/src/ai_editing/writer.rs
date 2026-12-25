@@ -198,6 +198,10 @@ struct Charges {
     /// The same for the objects written with a brush on their stroke.
     brushed: usize,
     kept_brushed: usize,
+    /// The reader's work comparing the colors of brushed paths ([`brushes::Brushes::compared`]), and
+    /// that for the paths in the definitions written.
+    compared: usize,
+    kept_compared: usize,
     /// The reader's checks left ([`Writer::checks_left`]), and those the definitions written took.
     checks_left: usize,
     kept_checks: usize,
@@ -291,6 +295,8 @@ pub(super) struct Writer<'a> {
     definition_links: usize,
     /// The objects in those definitions written with a brush on their stroke.
     definition_brushed: usize,
+    /// The reader's work comparing the colors of the brushed paths in those definitions.
+    definition_compared: usize,
     /// The reader's checks the art in those definitions takes ([`Self::checks_left`]).
     definition_checks: usize,
     /// How many images with a Warp were written as their drawn look with no check left
@@ -673,6 +679,7 @@ impl<'a> Writer<'a> {
             definition_objects: 0,
             definition_links: 0,
             definition_brushed: 0,
+            definition_compared: 0,
             definition_checks: 0,
             drawn_warps: 0,
             definition_drawn_warps: 0,
@@ -769,6 +776,8 @@ impl<'a> Writer<'a> {
             kept_links: self.definition_links,
             brushed: self.brush_set.live_written,
             kept_brushed: self.definition_brushed,
+            compared: self.brush_set.compared(),
+            kept_compared: self.definition_compared,
             checks_left: self.checks_left,
             kept_checks: self.definition_checks,
             drawn_warps: self.drawn_warps,
@@ -807,6 +816,7 @@ impl<'a> Writer<'a> {
         self.definition_symbol_nodes = c.kept_symbol_nodes + (self.symbol_nodes - c.symbol_nodes);
         self.definition_links = c.kept_links + (self.styles.links_written - c.links);
         self.definition_brushed = c.kept_brushed + (self.brush_set.live_written - c.brushed);
+        self.definition_compared = c.kept_compared + (self.brush_set.compared() - c.compared);
         self.definition_checks = c.kept_checks + (c.checks_left - self.checks_left);
         self.definition_drawn_warps = c.kept_drawn_warps + (self.drawn_warps - c.drawn_warps);
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
@@ -818,7 +828,8 @@ impl<'a> Writer<'a> {
 
     /// Art written since `c` as `lines` is not used: the objects and symbol art charged since, the
     /// mesh patches and piece stops its gradients used, the objects counted as written with their
-    /// graphic style or a brush, the reader's checks ([`Self::checks_left`]), and the document's own
+    /// graphic style or a brush, the reader's work comparing the colors of brushed paths
+    /// ([`Self::compare_back`]) and its checks ([`Self::checks_left`]), and the document's own
     /// meshes ([`Self::own_meshes`]) are given back, except those of the definitions written since,
     /// and the images `lines` marks are emptied (the others keep their indices) and no longer count
     /// in [`Self::payload_bytes`]. An image whose whole copies are all among them is no longer
@@ -830,6 +841,7 @@ impl<'a> Writer<'a> {
         self.symbol_nodes = c.symbol_nodes + (self.definition_symbol_nodes - c.kept_symbol_nodes);
         self.styles.links_written = c.links + (self.definition_links - c.kept_links);
         self.brush_set.live_written = c.brushed + (self.definition_brushed - c.kept_brushed);
+        self.compare_back(c);
         self.checks_left = c.checks_left - (self.definition_checks - c.kept_checks);
         self.drawn_warps = c.drawn_warps + (self.definition_drawn_warps - c.kept_drawn_warps);
         if self.drawn_warps == 0 {
@@ -880,6 +892,25 @@ impl<'a> Writer<'a> {
     fn warn(&mut self, w: &str) {
         if !self.warnings.iter().any(|x| x == w) {
             self.warnings.push(w.to_string());
+        }
+    }
+
+    /// Give back the reader's work comparing the colors of the brushed paths checked since `c`, except
+    /// those of the definitions written since.
+    fn compare_back(&mut self, c: Charges) {
+        self.brush_set.compare_back(c.compared + (self.definition_compared - c.kept_compared));
+    }
+
+    /// Take back the warnings after the first `before`, whose art is written again another way. Those
+    /// of [`Self::check_left`] and [`Self::note_undistorted`] stay while an image or a Repeater they
+    /// are about does, as one in a definition written since.
+    fn warnings_back(&mut self, before: usize) {
+        self.warnings.truncate(before);
+        if self.drawn_warps > 0 {
+            self.warn(styles::WARPED_IMAGES);
+        }
+        if self.undistorted > 0 {
+            self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
         }
     }
 

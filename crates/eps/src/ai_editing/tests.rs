@@ -17254,22 +17254,31 @@ fn arched_photo_pattern(doc: &mut Document) -> Paint {
 
 /// An envelope takes its check before a pattern its contents are filled with, whose tile holds a
 /// warped image: with one check left the envelope is written live, and the image as its drawn look.
+/// The warning about the image stays when the envelope is written as its art after all, as one of a
+/// symbol with a freeform gradient is: the pattern stays as it was written.
 #[test]
 fn an_envelope_takes_the_last_check_before_its_contents_do() {
-    let mut doc = document_with_checks_left(1);
-    let fill = arched_photo_pattern(&mut doc);
-    let mut envelope = (**doc.layers[0].children().unwrap().last().unwrap()).clone();
-    envelope.id = doc.alloc_id();
-    let NodeKind::Envelope { content, .. } = &mut envelope.kind else { panic!("{:?}", envelope.kind) };
-    for c in content.iter_mut() {
-        let c = Arc::make_mut(c);
-        c.id = doc.alloc_id();
-        c.appearance = Appearance::basic(fill.clone(), Paint::None, 0.0).into();
+    for live in [true, false] {
+        let mut doc = document_with_checks_left(1);
+        let fill = arched_photo_pattern(&mut doc);
+        let mut envelope = (**doc.layers[0].children().unwrap().last().unwrap()).clone();
+        envelope.id = doc.alloc_id();
+        let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+        for c in content.iter_mut() {
+            let c = Arc::make_mut(c);
+            c.id = doc.alloc_id();
+            c.appearance = Appearance::basic(fill.clone(), Paint::None, 0.0).into();
+        }
+        if !live {
+            let art = freeform_square(&mut doc, Rect::new(0.0, 0.0, 60.0, 60.0));
+            doc.symbols.push(Symbol { dynamic: false, name: "Badge".into(), art: Arc::new(art) });
+            content[0] = Arc::new(instance(&mut doc, "Badge", Affine::translate((40.0, 20.0))));
+        }
+        put(&mut doc, envelope);
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        assert_eq!(!warnings.iter().any(|w| w == writer::ENVELOPES), live, "{warnings:?}");
+        assert!(warnings.iter().any(|w| w == writer::WARPED_IMAGES), "live: {live}, {warnings:?}");
     }
-    put(&mut doc, envelope);
-    let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
-    assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
-    assert!(warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{warnings:?}");
 }
 
 /// Art taken out at the object limit gives the reader's checks its warped images took back: the
@@ -18255,6 +18264,47 @@ fn paths_in_tints_and_shades_past_the_readers_comparisons_are_written_as_art() {
     let (live, warned) = written(&[1; 8]);
     assert!(warned, "some are written as art");
     assert_eq!((live.first(), live.last()), (Some(&true), Some(&false)), "{live:?}");
+}
+
+/// Art taken out at the object limit gives the reader's comparisons its brushed paths took back: as
+/// many paths with a brush in Tints and Shades as one import compares keep it in the mask of a styled
+/// group's member, also when the group is written without its style.
+#[test]
+fn art_the_object_limit_takes_out_gives_its_comparisons_back() {
+    let make = |lines: usize, masked: bool| {
+        let mut doc = one_swatch_document(300.0, 200.0);
+        vectorcraft_brush::store(&mut doc, &[many_shades("Shaded")]);
+        for i in 0..lines {
+            let y = 20.0 + 10.0 * i as f64;
+            brushed(&mut doc, "Shaded", (20.0, y), (280.0, y), 1.0);
+        }
+        if masked {
+            let layer = Arc::make_mut(&mut doc.layers[0]);
+            let mut art: Vec<Node> = layer.children_mut().unwrap().drain(..).map(|n| (*n).clone()).collect();
+            art.push(square(&mut doc, Rect::new(20.0, 180.0, 40.0, 190.0), Color::WHITE));
+            let art = group(&mut doc, art, false);
+            let mut members = vec![masked_square(&mut doc, art)];
+            for x in [100.0, 120.0, 140.0] {
+                members.push(square(&mut doc, Rect::new(x, 180.0, x + 10.0, 190.0), SKY));
+            }
+            let mut g = group(&mut doc, members, false);
+            g.appearance.effects = vec![drop_shadow()];
+            put(&mut doc, g);
+        }
+        doc
+    };
+    let read = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
+    let drawn = |out: &AiEditingOutput| out.warnings.iter().any(|w| w == writer::STROKES);
+    let fit = (1..8).take_while(|&n| !drawn(&export_ai_editing(&make(n, false), &opts()).unwrap())).count();
+    assert!((1..7).contains(&fit), "{fit}");
+    let doc = make(fit, true);
+    assert!(!drawn(&export_ai_editing(&doc, &opts()).unwrap()), "{fit} paths");
+    // The brush's art is written after the layers' objects: without room for one of these, the group
+    // is cut.
+    let out = export_within(&doc, &opts(), read(&doc) - read(&make(0, false)) - 1).unwrap();
+    let marks = with_a_style(&out.program).0.lines().filter(|l| l.trim_start_matches("%_").starts_with("1 (") && l.ends_with(") XW")).count();
+    assert_eq!(marks, fit, "the paths' styles, without the group's");
+    assert!(!drawn(&out), "{:?}", out.warnings);
 }
 
 /// A save looks at the art of a brush in Tints and Shades as often for many paths past the reader's
