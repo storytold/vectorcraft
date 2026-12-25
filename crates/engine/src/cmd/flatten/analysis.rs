@@ -267,9 +267,8 @@ pub(super) struct Scratch {
     /// them: scaling their distances by one factor doesn't draw them as the canvas does.
     pub(super) effects_follow_axes: bool,
     preserve_strokes: bool,
-    /// A group, layer or live object around the art being converted draws 3D effects in Rendered mode
-    /// as shaded faces ([`draws_faces`]).
-    faces: bool,
+    /// What the objects around the art being converted make of 3D effects in Rendered mode.
+    faces: Faces,
     /// Fresh ids of nodes whose appearance could not be baked before bending in the current live object.
     failed_bakes: BTreeSet<NodeId>,
     /// The art being converted is in the clipping path of a clip group or clipping layer.
@@ -384,7 +383,7 @@ impl Scratch {
             inspecting: false,
             effects_follow_axes: false,
             preserve_strokes: false,
-            faces: false,
+            faces: Faces::default(),
             failed_bakes: BTreeSet::new(),
             clipping: false,
             clip_refused: false,
@@ -423,9 +422,8 @@ impl Scratch {
         art
     }
 
-    /// [`Self::prepared_art`] under objects that draw 3D effects as shaded faces with `faces`
-    /// ([`draws_faces`]).
-    pub(super) fn prepared_art_under(&mut self, n: &Node, preserve_strokes: bool, faces: bool) -> Node {
+    /// [`Self::prepared_art`] under objects that make `faces` of 3D effects.
+    pub(super) fn prepared_art_under(&mut self, n: &Node, preserve_strokes: bool, faces: Faces) -> Node {
         let previous = std::mem::replace(&mut self.faces, faces);
         let art = self.prepared_art(n, preserve_strokes);
         self.faces = previous;
@@ -481,11 +479,11 @@ impl Scratch {
 
     /// [`Self::plain_in`] for `root` of `source`, with the opacity, knockout, effects and paint of the
     /// groups and layers around it that isolation leaves out, and with their effects' use of 3D art
-    /// ([`draws_faces`]).
+    /// ([`Faces`]).
     pub(super) fn plain_root(&mut self, n: &Node, source: &Document, root: NodeId, output: Option<OutlineOutput<'_>>) -> Node {
         let previous = (self.ancestor_opacity, self.parent_knockout, self.in_shapes, self.faces);
         (self.ancestor_opacity, self.parent_knockout) = enclosing_transparency(source, root);
-        self.faces = around_draws_faces(source, root);
+        self.faces = Faces::around(source, root);
         let ancestry = source.ancestry(root).unwrap_or_default();
         let mut around = ancestry.iter().filter(|id| **id != root).filter_map(|id| source.node(*id));
         self.in_shapes = around.clone().fold(source.page_knockout, |knockout, a| a.knocks_out(knockout)) || around.any(draws_member_shapes);
@@ -1078,7 +1076,7 @@ impl Scratch {
             }
         }
         let mut failed_bakes = None;
-        let faces = self.faces || draws_faces(n);
+        let faces = self.faces.inside(n).any();
         let made = match &n.kind {
             NodeKind::Text(_) if self.clipping => outlined_clipping_text(&self.doc, n),
             NodeKind::Text(_) => self.outlined_type(n, faces),
@@ -1143,7 +1141,8 @@ impl Scratch {
         };
         let previous = self.preserve_strokes;
         let outer_faces = self.faces;
-        self.faces = outer_faces || draws_faces(&m);
+        // `m` can be art in place of `n`.
+        self.faces = outer_faces.past(n).inside(&m);
         let preserve_strokes = previous || (self.preparing && !self.inspecting && vectorcraft_doc::live::is_drawn_live(&m));
         // A Repeater does not paint its boundary, its last source node.
         let boundary = matches!(&m.kind, NodeKind::Repeat(r) if r.boundary().is_some());
@@ -1571,14 +1570,43 @@ fn with_three_d_art<T>(faces: bool, f: impl FnOnce() -> T) -> T {
     if faces { f() } else { effects::drawing_three_d_members(false, f) }
 }
 
-/// Whether a group, layer or live object around object `id` of `d` is one that [`draws_faces`].
-fn around_draws_faces(d: &Document, id: NodeId) -> bool {
-    d.ancestry(id).into_iter().flatten().any(|a| a != id && d.node(a).is_some_and(draws_faces))
+/// Whether 3D effects in Rendered mode give their shaded faces, for the objects around the art they are
+/// in.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Faces {
+    /// An object around the art takes the paths in it, whatever is between them.
+    taken: bool,
+    /// The effects of a group or layer around the art reshape paths only and reach the 3D effects in it.
+    reached: bool,
 }
 
-/// Whether object `n` of `d`, or one around it, is one that [`draws_faces`].
+impl Faces {
+    /// For art in object `id` of `d`, without that object.
+    fn around(d: &Document, id: NodeId) -> Self {
+        let around = d.ancestry(id).into_iter().flatten().filter(|a| *a != id);
+        around.filter_map(|a| d.node(a)).fold(Self::default(), Self::inside)
+    }
+
+    /// Without the effects of groups and layers that stop at `n` ([`effects::keeps_members_three_d`]).
+    fn past(self, n: &Node) -> Self {
+        Self { reached: self.reached && !effects::keeps_members_three_d(n), ..self }
+    }
+
+    /// For the art in `n`, itself drawn with `self`.
+    pub(super) fn inside(self, n: &Node) -> Self {
+        let (outer, faces, by_effects) = (self.past(n), draws_faces(n), effects::reshapes_three_d_members(n));
+        Self { taken: outer.taken || faces && !by_effects, reached: outer.reached || faces && by_effects }
+    }
+
+    pub(super) fn any(self) -> bool {
+        self.taken || self.reached
+    }
+}
+
+/// Whether the 3D effects in object `n` of `d` that are in Rendered mode give their shaded faces, for
+/// `n` and the objects around it ([`Faces`]).
 pub(crate) fn shows_faces(d: &Document, n: &Node) -> bool {
-    draws_faces(n) || around_draws_faces(d, n.id)
+    Faces::around(d, n.id).inside(n).any()
 }
 
 /// Whether the art in `n` draws 3D effects in Rendered mode as their shaded faces: `n` reshapes,
@@ -4797,17 +4825,31 @@ mod tests {
     }
 
     /// A root converted without its layer gives the image of a rendered member in its symbol's art,
-    /// or its shaded faces when the layer has an effect that reshapes paths only.
+    /// or its shaded faces when the layer has an effect that reshapes paths only. That effect does not
+    /// reach the art of an instance without a geometry effect of its own, nor art in a painted group.
     #[test]
     fn rendered_members_in_a_root_follow_the_effects_of_its_layer() {
         use serde_json::json;
 
-        for (layer_effect, image) in [(None, true), (Some("path.offsetPath"), false)] {
+        for (what, layer_effect, image) in [
+            ("instance", None, true),
+            ("instance", Some("path.offsetPath"), false),
+            ("instance in a plain instance", Some("path.offsetPath"), true),
+            ("instance in a painted group", Some("path.offsetPath"), true),
+        ] {
             let mut d = Document::new(200.0, 200.0);
             let solid = group_with_solid(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0), true);
             d.symbols.push(vectorcraft_doc::Symbol { name: "Solid".into(), art: Arc::new(solid), dynamic: false });
             let mut root = instance(&mut d, "Solid");
             root.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+            if what == "instance in a plain instance" {
+                let outer = Node::group(d.alloc_id(), vec![Arc::new(root)]);
+                d.symbols.push(vectorcraft_doc::Symbol { name: "Outer".into(), art: Arc::new(outer), dynamic: false });
+                root = instance(&mut d, "Outer");
+            } else if what == "instance in a painted group" {
+                root = Node::group(d.alloc_id(), vec![Arc::new(root)]);
+                root.appearance = black_square(&mut d, Rect::ZERO).appearance;
+            }
             let layer = d.layers[0].id;
             let id = root.id;
             d.insert(Some(layer), 0, root.clone()).unwrap();
@@ -4819,7 +4861,8 @@ mod tests {
             let plain = Scratch::new(d.clone(), Default::default()).plain_root(&root, &d, id, None);
 
             let (images, paths) = images_and_paths(&plain);
-            assert_eq!((images, paths > 0), (usize::from(image), !image), "{layer_effect:?}");
+            assert_eq!((images, paths > 0), (usize::from(image), !image), "{what}, {layer_effect:?}");
+            assert_eq!(shows_faces(&d, d.node(id).unwrap()), !image, "{what}, {layer_effect:?}");
         }
     }
 

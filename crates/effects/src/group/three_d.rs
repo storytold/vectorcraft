@@ -193,13 +193,18 @@ pub(crate) fn taken_from_around<T>(faces: bool, f: impl FnOnce() -> T) -> T {
     with_state(|s| s.paths_only = faces, f)
 }
 
-/// Do the objects in `n`, drawn under effects that reshape paths and leave images unchanged, keep their 3D
-/// effects past those? They do in a group or layer whose members' 3D art does not follow
-/// ([`reshapes_three_d_members`]) and in a symbol instance that those effects leave live
-/// ([`crate::reshape::has_own_effects_art`]).
+/// Is `n` drawn under effects that reshape paths and leave images unchanged, and do the objects in it
+/// keep their 3D effects past those ([`keeps_members_three_d`])?
 pub(crate) fn ends_paths_only(n: &Node) -> bool {
+    STATE.get().paths_only && keeps_members_three_d(n)
+}
+
+/// Do the objects in `n` keep their 3D effects past the geometry effects of the groups and layers around
+/// `n`? They do in a group or layer whose members' 3D art does not follow ([`reshapes_three_d_members`])
+/// and in a symbol instance that those effects leave live ([`crate::reshape::has_own_effects_art`]).
+pub fn keeps_members_three_d(n: &Node) -> bool {
     let live = matches!(n.kind, NodeKind::SymbolInstance { .. }) && !crate::reshape::has_own_effects_art(n);
-    STATE.get().paths_only && (live || is_container(n) && !reshapes_three_d_members(n))
+    live || is_container(n) && !reshapes_three_d_members(n)
 }
 
 /// Start the count of the objects in 3D art again, unless a group or layer around is being evaluated.
@@ -222,7 +227,7 @@ pub(super) fn note_members_left() {
 /// `n`? Not for an object other than a group or layer, a compound shape, a group or layer with a
 /// Pathfinder effect or a fill or stroke of its own that paints (they take the geometry of the
 /// members, not their faces), and one with crop marks, a Vector Halftone or a 3D effect of its own.
-pub(crate) fn reshapes_three_d_members(n: &Node) -> bool {
+pub fn reshapes_three_d_members(n: &Node) -> bool {
     is_container(n) && !n.is_compound_shape() && !has_pathfinder(n) && !has_own_paint(n) && !is_marked(n) && !has_three_d(n)
 }
 
