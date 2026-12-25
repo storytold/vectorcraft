@@ -59,8 +59,10 @@ pub enum BrushKind {
 }
 
 impl BrushKind {
+    /// Can a stroke with this brush take its size from its width points
+    /// (`StrokeLayer::brush_uses_width_profile`)?
     pub fn takes_width_profile(&self) -> bool {
-        matches!(self, Self::Art(_) | Self::Pattern(_))
+        matches!(self, Self::Art(_) | Self::Pattern(_) | Self::Calligraphic(_))
     }
 
     pub fn label(&self) -> &'static str {
@@ -1119,7 +1121,7 @@ pub fn mounted_libraries(doc: &Document) -> impl Iterator<Item = (&str, std::col
     doc.placed_resource_documents().map(|(key, source)| {
         let mut brushes = std::collections::BTreeMap::new();
         for mut brush in stored_library(source) {
-            scope_brush(&mut brush, key);
+            scope_brush(doc, &mut brush, key);
             brushes.entry(brush.name.clone()).or_insert(brush);
         }
         for (name, original, art) in doc.mounted_brush_art_entries(key) {
@@ -1138,9 +1140,12 @@ fn replace_brush_art(brush: &mut Brush, art: &[Node]) {
     }
 }
 
-fn scope_brush(brush: &mut Brush, key: &str) {
+/// Name the resources and swatches of `brush`, a brush of the file mounted in `doc` under `key`, as
+/// `doc` holds them.
+fn scope_brush(doc: &Document, brush: &mut Brush, key: &str) {
     for art in brush.art_mut() {
         vectorcraft_doc::placed_document::rename_with_brushes(art, key);
+        doc.relink_mounted_brush_art(key, art);
     }
 }
 
@@ -1164,22 +1169,13 @@ impl BrushLookup {
     pub fn stroke(&self, doc: &Document, stroke: &StrokeLayer) -> Option<Arc<Brush>> {
         let name = stroke.brush.as_deref()?;
         let Some(key) = &stroke.brush_placement else { return self.get(doc, name) };
-        let source = doc.placed_brush_owner(key)?;
+        doc.placed_brush_owner(key)?;
         self.mounted
             .borrow_mut()
             .entry(key.clone())
             .or_default()
             .entry(name.to_owned())
-            .or_insert_with(|| {
-                let prepared = doc.mounted_brush_art(key, name);
-                let mut brush = stored_brush(source, prepared.map_or(name, |(original, _)| original))?;
-                if let Some((_, art)) = prepared {
-                    replace_brush_art(&mut brush, art);
-                } else {
-                    scope_brush(&mut brush, key);
-                }
-                Some(Arc::new(brush))
-            })
+            .or_insert_with(|| mounted_brush(doc, key, name).map(Arc::new))
             .clone()
     }
 
@@ -1187,6 +1183,20 @@ impl BrushLookup {
     pub fn art_along(&self, doc: &Document, path: Option<&BezPath>, stroke: &StrokeLayer, left: &mut usize) -> Option<Vec<Node>> {
         self.stroke(doc, stroke)?.art_along(doc, path, stroke, left)
     }
+}
+
+/// The brush `name` of the file mounted in `doc` under `key`, its resources and swatches named as
+/// `doc` holds them.
+pub fn mounted_brush(doc: &Document, key: &str, name: &str) -> Option<Brush> {
+    let source = doc.placed_brush_owner(key)?;
+    let prepared = doc.mounted_brush_art(key, name);
+    let mut brush = as_drawn(source, stored_brush(source, prepared.map_or(name, |(original, _)| original))?);
+    if let Some((_, art)) = prepared {
+        replace_brush_art(&mut brush, art);
+    } else {
+        scope_brush(doc, &mut brush, key);
+    }
+    Some(brush)
 }
 
 /// Give placed brushes the file's resource namespace and mount the links used by those brushes.
@@ -1275,10 +1285,24 @@ fn stored_brush(doc: &Document, name: &str) -> Option<Brush> {
 }
 
 fn stored_library(doc: &Document) -> Vec<Brush> {
-    match doc.unknown.get(DOC_KEY) {
+    let library = match doc.unknown.get(DOC_KEY) {
         Some(v) => parse_library(v),
         None => defaults().to_vec(),
+    };
+    library.into_iter().map(|brush| as_drawn(doc, brush)).collect()
+}
+
+/// `brush` of `doc`'s library as it is drawn: in a document that draws its open paths without their
+/// fills ([`Document::hides_open_fills`]), so does the brush's art.
+fn as_drawn(doc: &Document, mut brush: Brush) -> Brush {
+    if doc.hides_open_fills() {
+        for art in brush.art_mut() {
+            if let std::borrow::Cow::Owned(drawn) = doc.piece_with_open_fills_hidden(art) {
+                *art = drawn;
+            }
+        }
     }
+    brush
 }
 
 /// Parse a stored library value (malformed entries are skipped, values kept within their
@@ -1683,6 +1707,7 @@ fn materialize_brush_symbols(n: &mut Node, doc: &Document, plate: &vectorcraft_d
             // must draw that root as a child while respecting its descendants' visibility.
             art.visible = true;
             materialize_brush_symbols(&mut art, doc, plate, budget, depth + 1);
+            n.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(n);
             n.kind = NodeKind::Group { children: vec![Arc::new(art)], clip: false };
         } else {
             n.visible = false;
@@ -1977,15 +2002,7 @@ pub fn reach(n: &Node) -> f64 {
     if !items().any(paints) {
         return 0.0;
     }
-    let w = items()
-        .filter_map(|i| {
-            if let AppearanceItem::Stroke(s) = i {
-                Some(s.width * if s.brush_uses_width_profile { s.profile_max().max(1.0) } else { 1.0 })
-            } else {
-                None
-            }
-        })
-        .fold(1.0, f64::max);
+    let w = items().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.brush_weight()) } else { None }).fold(1.0, f64::max);
     16.0 * w + 8.0
 }
 

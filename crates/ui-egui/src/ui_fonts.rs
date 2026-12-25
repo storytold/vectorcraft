@@ -5,27 +5,39 @@
 
 use std::sync::Arc;
 
-use craft::ui::fonts::{Family, FontFetcher, I18nScripts, SEMIBOLD, UiFonts};
+use craft::ui::fonts::{EmbeddedFace, Family, FontFetcher, I18nScripts, SEMIBOLD, ServedFace, UiFonts};
 
 use crate::i18n::{Lang, LangExt};
 
 /// The interface fonts configuration. Characters no face covers are looked up in the installed
 /// system fonts on native; the web build has the faces its server offers instead.
 pub fn ui_fonts() -> UiFonts<'static> {
-    let fonts = UiFonts::new(&I18nScripts)
-        .craft_faces(&vectorcraft_text::INTERFACE_FACES)
-        .craft_faces(&vectorcraft_text::CRAFT_FONTS)
-        .family(Family::monospace())
-        .family(Family::named(SEMIBOLD).weight(600));
     #[cfg(not(target_arch = "wasm32"))]
     {
-        fonts.on_demand(Arc::new(craft::ui::fonts::SystemCandidates))
+        embedded_fonts(&vectorcraft_text::CRAFT_FONTS).on_demand(Arc::new(craft::ui::fonts::SystemCandidates))
     }
     #[cfg(target_arch = "wasm32")]
     {
-        // The fetcher (`BrowserFetcher`) lives in the web app and is added by the web shell's install.
-        fonts.on_demand(Arc::new(craft::ui::fonts::NoCandidates)).served_faces(vectorcraft_text::SERVED_FONTS)
+        web_fonts(&vectorcraft_text::CRAFT_FONTS, vectorcraft_text::SERVED_FONTS)
     }
+}
+
+/// The families the interface draws in, with the faces of the build: the bundled Inter and `craft`.
+fn embedded_fonts(craft: &[EmbeddedFace]) -> UiFonts<'static> {
+    UiFonts::new(&I18nScripts)
+        .craft_faces(&vectorcraft_text::INTERFACE_FACES)
+        .craft_faces(craft)
+        .family(Family::monospace())
+        .family(Family::named(SEMIBOLD).weight(600))
+}
+
+/// The web build's stack: the compiled-in `craft` faces and the `served` ones its server offers.
+/// The small face for the language names comes last, so that it never takes the place of a served
+/// face: it only keeps the language names from asking for one. The fetcher (`BrowserFetcher`) lives
+/// in the web app and is added by the web shell's install.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn web_fonts(craft: &[EmbeddedFace], served: &[ServedFace]) -> UiFonts<'static> {
+    embedded_fonts(craft).on_demand(Arc::new(craft::ui::fonts::NoCandidates)).served_faces(served).craft_faces(vectorcraft_text::LANGUAGE_NAME_FACES)
 }
 
 #[derive(Clone)]
@@ -51,6 +63,9 @@ fn font_selection_id() -> egui::Id {
 /// Builds the shell's initial font configuration and keeps its language and font fetcher with
 /// this context so they can be reused when the interface language changes.
 pub fn configure_ui_fonts(ctx: &egui::Context, language: Lang, fetcher: Option<Arc<dyn FontFetcher>>) -> UiFonts<'static> {
+    if fetcher.is_some() {
+        crate::i18n::new_face_context();
+    }
     let selection = FontSelection { language, fetcher };
     let fonts = selection.fonts();
     ctx.data_mut(|data| data.insert_temp(font_selection_id(), Some(selection)));
@@ -74,14 +89,14 @@ pub(crate) fn follow_language(ctx: &egui::Context, language: Lang) {
 /// Request failed languages' glyphs without drawing them. When the loader's retry timer forgets
 /// missing glyphs and requests a frame, these glyph requests start the next fetch independently of
 /// the displayed language, document contents and picker options.
-pub(crate) fn retry_failed_languages(ctx: &egui::Context, served: &[craft::ui::fonts::ServedFace]) {
-    let names = crate::i18n::retry_language_names(served);
-    if names.is_empty() {
+pub(crate) fn retry_failed_languages(ctx: &egui::Context, served: &[ServedFace]) {
+    let texts = crate::i18n::retry_language_texts(served);
+    if texts.is_empty() {
         return;
     }
     ctx.fonts_mut(|fonts| {
         let font = egui::FontId::default();
-        for c in names.iter().flat_map(|name| name.chars()) {
+        for c in texts.iter().flat_map(|text| text.chars()) {
             let _ = fonts.has_glyph(&font, c);
         }
     });
@@ -107,7 +122,6 @@ mod tests {
     /// retry wake, and stops asking once the face has loaded.
     #[test]
     fn failed_language_retries_without_visible_text() {
-        use craft::ui::fonts::ServedFace;
         use std::sync::Mutex;
         const URL: &str = "test://retry-hidden-gujarati";
         const ARABIC: &str = "test://retry-hidden-arabic";
@@ -279,6 +293,146 @@ mod tests {
             .collect();
         assert!(!served.is_empty(), "the web serves a Hebrew face (a `demand` line of web-fonts.txt)");
         assert_covers(&UiFonts::new(&I18nScripts).craft_faces(&served).stack(), [Sample::new("he", "Hebrew", HEBREW)]);
+    }
+
+    /// The web's faces, BIZ UDPGothic Regular (compiled in) and the faces that
+    /// `crates/text/web-fonts.txt` serves to the interface, draw every Chinese character and
+    /// full-width mark of the two Chinese catalogs.
+    #[test]
+    fn web_faces_cover_the_chinese_catalogs() {
+        if !embeds("Hans") || !embeds("Jpan") {
+            eprintln!("skipped: built without craft-fonts, or one without a Simplified Chinese face");
+            return;
+        }
+        let web: Vec<_> = vectorcraft_text::CRAFT_FONTS
+            .iter()
+            .filter(|f| {
+                (f.family == "BIZ UDPGothic" && f.style == "Regular")
+                    || vectorcraft_text::WEB_FONTS.iter().any(|w| (w.startup || w.demand) && w.family == f.family && w.style == f.style)
+            })
+            .copied()
+            .collect();
+        for (code, catalog) in [("zh-hans", include_str!("i18n/zh-hans.tsv")), ("zh-hant", include_str!("i18n/zh-hant.tsv"))] {
+            let used: std::collections::BTreeSet<char> = catalog
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .filter_map(|line| line.rsplit('\t').next())
+                .flat_map(str::chars)
+                .filter(|c| *c >= '\u{2E80}')
+                .collect();
+            let used: String = used.into_iter().collect();
+            assert!(used.contains('文'), "{code}: {used}");
+            assert_covers(&UiFonts::new(&I18nScripts).ui_language(code).craft_faces(&web).stack(), [Sample::new(code, "catalog", &used)]);
+        }
+    }
+
+    /// Beside the compiled-in Japanese face, a Chinese interface fetches the served Chinese face at
+    /// once. A Japanese or an English one does not, and asks for it only when its text has a
+    /// character that the Japanese face lacks.
+    #[test]
+    fn the_served_chinese_face_is_fetched_for_a_chinese_interface_only() {
+        // U+4E00 to U+9FFF: the start, then the length less one, each as unsigned LEB128.
+        const CJK_IDEOGRAPHS: &[u8] = &[0x80, 0x9C, 0x01, 0xFF, 0xA3, 0x01];
+        let japanese = EmbeddedFace::new("Test Gothic", "Regular", &["Jpan", "Latn"], &[]);
+        let served = [ServedFace {
+            family: "Test CJK SC",
+            style: "Regular",
+            scripts: &["Hans", "Latn"],
+            index: 0,
+            url: "test://chinese",
+            size: 0,
+            integrity: "",
+            coverage: CJK_IDEOGRAPHS,
+        }];
+        let at_once = |code: &str| {
+            let stack = UiFonts::new(&I18nScripts).ui_language(code).craft_faces(&[japanese]).served_faces(&served).stack();
+            stack.ui_downloads().iter().map(|f| f.url).collect::<Vec<_>>()
+        };
+        for code in ["zh-hans", "zh-hant"] {
+            assert_eq!(at_once(code), ["test://chinese"], "{code}");
+        }
+        for code in ["ja", "en"] {
+            assert!(at_once(code).is_empty(), "{code}");
+        }
+        let english = UiFonts::new(&I18nScripts).ui_language("en").craft_faces(&[japanese]).served_faces(&served).stack();
+        let for_char = |c| english.downloads_for(&FontRef::proportional(), c).len();
+        assert_eq!((for_char('简'), for_char('A')), (1, 0));
+    }
+
+    /// The faces the web compiles in, and those it serves to the interface as its build lists them.
+    fn web_build_faces() -> (Vec<EmbeddedFace>, Vec<ServedFace>) {
+        let faces = &*vectorcraft_text::CRAFT_FONTS;
+        let compiled_in = faces.iter().filter(|f| f.family == "BIZ UDPGothic" && f.style == "Regular").copied().collect();
+        let served = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).filter_map(|w| {
+            let face = faces.iter().find(|f| f.family == w.family && f.style == w.style)?;
+            Some(ServedFace {
+                family: face.family,
+                style: face.style,
+                scripts: face.scripts,
+                index: face.index,
+                url: w.url,
+                size: face.bytes.len() as u64,
+                integrity: w.integrity,
+                coverage: craft_fonts_build::coverage::of_face(face.bytes, face.index)?.leak(),
+            })
+        });
+        (compiled_in, served.collect())
+    }
+
+    /// The first served face that each character of `text` without an installed glyph asks for, with
+    /// `None` for one that no served face has.
+    fn asked_for<'s>(stack: &'s craft::ui::fonts::Stack, family: &FontRef, text: &str) -> Vec<(char, Option<&'s ServedFace>)> {
+        let missing = missing_glyphs(stack, family, [Sample::new("en", "text", text)], false);
+        missing.into_iter().map(|m| (m.character, stack.downloads_for(family, m.character).first().copied())).collect()
+    }
+
+    /// Preferences › User Interface and the Language menu list every language by its own name. In an
+    /// English interface on the web that asks for no face of a megabyte or more, and every name is
+    /// drawn once the small faces it does ask for have arrived.
+    #[test]
+    fn listing_the_languages_on_the_web_asks_for_no_large_face() {
+        if !embeds("Hans") || !embeds("Hang") || !embeds("Jpan") {
+            eprintln!("skipped: built without craft-fonts, or one without a Chinese or Korean face");
+            return;
+        }
+        let (compiled_in, served) = web_build_faces();
+        let stack = web_fonts(&compiled_in, &served).ui_language("en").stack();
+        assert!(stack.ui_downloads().is_empty(), "an English interface fetches nothing at once");
+        let names: String = Lang::for_picker().into_iter().map(LangExt::name).collect();
+        assert!(names.contains("简体中文") && names.contains("한국어"), "{names}");
+        for family in [FontRef::proportional(), FontRef::named(SEMIBOLD)] {
+            for (c, face) in asked_for(&stack, &family, &names) {
+                let face = face.unwrap_or_else(|| panic!("{family:?}: no face draws {c}"));
+                assert!(face.size < 1 << 20, "{family:?}: {c} fetches {}, {} bytes", face.name(), face.size);
+            }
+        }
+    }
+
+    /// The small face for the language names stands in for no other text: a Chinese or Korean
+    /// interface still fetches its own face at once and draws with it first, and in an English
+    /// interface any other Chinese or Korean text asks for that face, as retrying a failed one does.
+    #[test]
+    fn the_language_name_face_replaces_no_served_face() {
+        if !embeds("Hans") || !embeds("Hang") || !embeds("Jpan") {
+            eprintln!("skipped: built without craft-fonts, or one without a Chinese or Korean face");
+            return;
+        }
+        let (compiled_in, served) = web_build_faces();
+        let [names_face] = vectorcraft_text::LANGUAGE_NAME_FACES else { panic!("the build cuts one face for the language names") };
+        let english = web_fonts(&compiled_in, &served).ui_language("en").stack();
+        for (code, face) in [("zh-hans", "Noto Sans CJK SC"), ("zh-hant", "Noto Sans CJK SC"), ("ko", "NanumGothic")] {
+            let stack = web_fonts(&compiled_in, &served).ui_language(code).stack();
+            assert!(stack.ui_downloads().iter().any(|f| f.family == face), "{code}: {:?}", stack.ui_downloads());
+            for stack in [&stack, &english] {
+                let chain = stack.chain(&FontRef::proportional());
+                let place = |name: &str| chain.iter().position(|f| f.starts_with(name)).unwrap_or_else(|| panic!("{code}: no {name} in {chain:?}"));
+                assert!(place(&format!("{face} Regular")) < place(names_face.family), "{code}: {chain:?}");
+            }
+            let lang = Lang::for_picker().into_iter().find(|l| LangExt::code(*l) == code).unwrap();
+            let probe = crate::i18n::retry_text(lang);
+            let asked: Vec<_> = asked_for(&english, &FontRef::proportional(), probe).into_iter().map(|(_, f)| f.map(|f| f.family)).collect();
+            assert_eq!(asked, [Some(face)], "{code}: {probe}");
+        }
     }
 
     #[test]

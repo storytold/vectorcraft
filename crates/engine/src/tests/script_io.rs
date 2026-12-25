@@ -634,6 +634,7 @@ fn a_grants_change_does_not_use_another_writers_temporary_file() {
     assert_eq!(crate::script::files::revoke_grants(&data, None, None).unwrap(), 1);
     let left: Value = serde_json::from_slice(&std::fs::read(base.join("settings/Script Grants.json")).unwrap()).unwrap();
     assert_eq!(left["grants"], json!([]));
+    assert_eq!(left_behind.len(), 8);
     assert!(left_behind.iter().all(|p| std::fs::read(p).is_ok_and(|b| b == b"earlier")), "files this write did not make stay");
     let _ = std::fs::remove_dir_all(base);
 }
@@ -1251,6 +1252,105 @@ fn script_file_copy_of_an_open_file_has_its_changes() {
          t.open('r'); out.push(t.read()); t.close(); vc.log(out);",
     );
     assert_eq!(r["log"], json!([[true, true, "copied"]]), "an open target holds the copy");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A script's change to a file makes a batch forget the contents it noted for that file, also when
+/// the file keeps its length, a renamed folder brings it, the file or its folder is renamed and given
+/// its name back, or the script writes it by another name (hard link) or removes it. The notes of
+/// other files stay.
+#[test]
+fn script_file_changes_forget_the_noted_contents() {
+    use crate::file_access::{note_contents, with_written_contents, wrote_contents};
+
+    let base = folder("noted");
+    let mut s = with_data(&base);
+    let r = run_in(&mut s, &base, "vc.log(Folder.userData.fsName);").unwrap();
+    let d = PathBuf::from(r["log"][0].as_str().unwrap());
+    for (what, script) in [
+        ("copy", "vc.log(new File(d + '/other/image').copy(d + '/set/image'));"),
+        ("write", "var f = new File(d + '/set/image'); vc.log(f.open('w') && f.write('two') && f.close());"),
+        ("rename", "vc.log(new File(d + '/set/image').remove() && new File(d + '/set/second').rename('image'));"),
+        ("length", "var f = new File(d + '/set/image'); f.length = 1; f.length = 3; vc.log(f.length === 3);"),
+        ("folder rename", "vc.log(new Folder(d + '/set').rename('old') && new Folder(d + '/other').rename('set'));"),
+        ("rename and back", "var f = new File(d + '/set/image'); vc.log(f.rename('away') && f.rename('image'));"),
+        ("folder rename and back", "var f = new Folder(d + '/set'); vc.log(f.rename('old') && f.rename('set'));"),
+        ("hard link", "var f = new File(d + '/linked/alias'); vc.log(f.open('w') && f.write('two') && f.close());"),
+    ] {
+        for name in ["set", "other", "old", "linked"] {
+            let _ = std::fs::remove_dir_all(d.join(name));
+        }
+        write(&d.join("set/image"), b"one");
+        std::fs::create_dir(d.join("linked")).unwrap();
+        std::fs::hard_link(d.join("set/image"), d.join("linked/alias")).unwrap();
+        write(&d.join("set/second"), b"two");
+        write(&d.join("other/image"), b"two");
+        write(&d.join("kept"), b"one");
+        let (image, kept) = (d.join("set/image"), d.join("kept"));
+        let (image_path, kept_path) = (image.to_str().unwrap(), kept.to_str().unwrap());
+        with_written_contents(|| {
+            note_contents(image_path, b"one");
+            note_contents(kept_path, b"one");
+            let r = run_in(&mut s, &base, &format!("var d = Folder.userData.fsName; {script}")).unwrap();
+            assert_eq!(r["log"], json!([true]), "{what}: {r}");
+            assert_eq!(std::fs::metadata(&image).unwrap().len(), 3, "{what}");
+            assert!(!wrote_contents(image_path, b"one"), "{what}");
+            assert!(wrote_contents(kept_path, b"one"), "{what}");
+        });
+    }
+    // A file or folder that the script removes or renames is gone when its notes are dropped.
+    for (what, script) in [
+        ("remove", "vc.log(new File(d + '/set/image').remove());"),
+        ("rename away", "vc.log(new File(d + '/set/image').rename('gone'));"),
+        ("folder rename away", "vc.log(new Folder(d + '/set').rename('gone'));"),
+    ] {
+        for name in ["set", "gone"] {
+            let _ = std::fs::remove_dir_all(d.join(name));
+        }
+        let image = d.join("set/image");
+        write(&image, b"one");
+        with_written_contents(|| {
+            note_contents(image.to_str().unwrap(), b"one");
+            let r = run_in(&mut s, &base, &format!("var d = Folder.userData.fsName; {script}")).unwrap();
+            assert_eq!(r["log"], json!([true]), "{what}: {r}");
+            assert!(!image.exists(), "{what}");
+            assert!(!wrote_contents(image.to_str().unwrap(), b"one"), "{what}");
+        });
+    }
+    // Renaming and removing another name (hard link) of a noted file leaves its contents as they were.
+    let _ = std::fs::remove_file(d.join("alias"));
+    std::fs::hard_link(d.join("kept"), d.join("alias")).unwrap();
+    with_written_contents(|| {
+        note_contents(d.join("kept").to_str().unwrap(), b"one");
+        let script = "var f = new File(Folder.userData.fsName + '/alias'); vc.log(f.rename('alias2') && f.remove());";
+        let r = run_in(&mut s, &base, script).unwrap();
+        assert_eq!(r["log"], json!([true]), "{r}");
+        assert!(!d.join("alias").exists() && !d.join("alias2").exists(), "{r}");
+        assert!(wrote_contents(d.join("kept").to_str().unwrap(), b"one"), "another name renamed and removed");
+    });
+    // Setting `readonly` leaves the file's contents as they were.
+    let image = d.join("kept");
+    with_written_contents(|| {
+        note_contents(image.to_str().unwrap(), b"one");
+        let script = "var f = new File(Folder.userData.fsName + '/kept'); f.readonly = true; f.readonly = false; vc.log(f.readonly);";
+        let r = run_in(&mut s, &base, script).unwrap();
+        assert_eq!(r["log"], json!([false]), "{r}");
+        assert!(wrote_contents(image.to_str().unwrap(), b"one"), "readonly");
+    });
+    // A link to a noted file that a script makes or renames leaves that file as it was.
+    #[cfg(unix)]
+    {
+        let kept = d.join("kept");
+        let path = kept.to_str().unwrap();
+        let script = "var d = Folder.userData.fsName, l = new File(d + '/link');\n\
+                      vc.log(l.createAlias(d + '/kept') && l.rename('moved'));";
+        with_written_contents(|| {
+            note_contents(path, b"one");
+            let r = run_in(&mut s, &base, script).unwrap();
+            assert_eq!(r["log"], json!([true]), "{r}");
+            assert!(wrote_contents(path, b"one"), "the note of the file the link leads to");
+        });
+    }
     let _ = std::fs::remove_dir_all(base);
 }
 

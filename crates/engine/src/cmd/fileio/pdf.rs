@@ -353,7 +353,8 @@ pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value) -> Result<Option<(D
     let keeps = set.include_non_printing || set.create_layers;
     // The bounds leave template sublayers out of a layer's own fills, strokes and effects, so the
     // page, which carries no editing data, does too.
-    super::encode::art_page(cmd, &doc.without_template_sublayers(), p, |l| !keeps && matches!(l.kind, NodeKind::Layer { printable: false, .. }))
+    let left_out = |l: &Node| !keeps && matches!(l.kind, NodeKind::Layer { printable: false, .. });
+    super::encode::art_page(cmd, &doc.without_template_sublayers(), p, false, left_out)
 }
 
 /// The warning for a PDF/X file that leaves out the document's bleed
@@ -607,7 +608,8 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, modified: Option<i
         if !has_pasteboard_art(&art) {
             return Ok(None);
         }
-        let (mut data, lost) = editor_data(cmd, &art, vectorcraft_eps::AiVersion::Current)?;
+        // A PDF's profiles are its `output.profiles`, on the pages.
+        let (mut data, lost) = editor_data(cmd, &art, vectorcraft_eps::AiVersion::Current, false)?;
         data.editable_pdf = true;
         Ok(Some((data, lost)))
     };
@@ -626,11 +628,17 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, modified: Option<i
     Ok((bytes, notes))
 }
 
+/// How far (points) art may reach past every artboard before it counts as outside them: as far as
+/// PDF import leaves art unclipped past its page ([`vectorcraft_pdf::PAGE_EDGE_TOLERANCE`]), and a
+/// thousandth of a point for rounding.
+const PASTEBOARD_TOLERANCE: f64 = vectorcraft_pdf::PAGE_EDGE_TOLERANCE + 0.001;
+
+/// Does art of `doc` reach past every artboard by more than [`PASTEBOARD_TOLERANCE`]?
+///
 /// Measure a layer's own appearance when it paints or transforms its children. Check the
 /// children of plain layers individually so artwork on separate artboards counts separately.
-/// Tolerate rounding at the page edge, as in `Document::art_on_artboard`.
 fn has_pasteboard_art(doc: &Document) -> bool {
-    let artboards: Vec<_> = doc.artboards.iter().map(|a| a.rect.inflate(1e-6, 1e-6)).collect();
+    let artboards: Vec<_> = doc.artboards.iter().map(|a| a.rect.inflate(PASTEBOARD_TOLERANCE, PASTEBOARD_TOLERANCE)).collect();
     let symbols = doc.symbol_boxes();
     let mut objects: Vec<(&Node, bool, bool)> = doc.layers.iter().map(|layer| (layer.as_ref(), true, false)).collect();
     while let Some((node, measure_drawn, ancestor_hidden)) = objects.pop() {
@@ -683,14 +691,22 @@ pub(super) fn encode_carrying(
 }
 
 /// The editing copy for compatible editors in the form of `version`, with any losses reported by
-/// its writer.
-pub(super) fn editor_data(cmd: &str, doc: &Document, version: vectorcraft_eps::AiVersion) -> Result<(vectorcraft_pdf::PrivateData, Vec<String>)> {
+/// its writer. `embed_profiles`: whether it carries the document's assigned profile. Colors are
+/// worked out in the document's own spaces, whichever document is in front.
+pub(super) fn editor_data(
+    cmd: &str,
+    doc: &Document,
+    version: vectorcraft_eps::AiVersion,
+    embed_profiles: bool,
+) -> Result<(vectorcraft_pdf::PrivateData, Vec<String>)> {
     let options = vectorcraft_eps::AiEditingOptions {
         title: doc.info_title().to_owned(),
         created: doc.metadata.created.or_else(vectorcraft_doc::metadata::output_time),
         version,
+        embed_profiles,
     };
-    vectorcraft_eps::ai_private_data(doc, &options).map_err(|e| bad(cmd, e))
+    let spaces = crate::cmd::colormgmt::doc_cms(doc);
+    cms::with_active(spaces, || vectorcraft_eps::ai_private_data(doc, &options)).map_err(|e| bad(cmd, e))
 }
 
 /// [`encode_carrying`] modified at `modified` (Unix seconds) when given, instead of the time of
@@ -704,6 +720,10 @@ fn encode_carrying_at(
     native: impl FnOnce() -> Result<Vec<u8>>,
     private: impl FnOnce(&Document) -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>>,
 ) -> Result<(Vec<u8>, Vec<Note>)> {
+    // The pages and the editing copy draw no fill in an open path when Document Setup says so; the
+    // native document keeps it.
+    let hidden = doc.with_open_fills_hidden();
+    let doc = &*hidden;
     let mut opts = options_at(cmd, doc, p, modified.or_else(vectorcraft_doc::metadata::output_time))?;
     // Measured before the pages' background colors join the art. Only art that prints counts:
     // createLayers writes non-printing layers with /PrintState /OFF, so they count only with
@@ -836,7 +856,7 @@ fn encode_carrying_at(
     let uncut = if uncut_in_copy {
         super::super::rasterfx::uncut_strokes_warning(uncut_before)
     } else {
-        super::export::uncut_strokes_warning_over(&art, &regions, hidden == super::export::HiddenArtwork::PdfLayers, uncut_before)
+        super::export::uncut_strokes_warning_over(&art, &regions, hidden, uncut_before)
     };
     if let Some(w) = uncut {
         super::encode::add_note(&mut notes, Note::loss(w));

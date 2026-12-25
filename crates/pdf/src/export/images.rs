@@ -1,4 +1,4 @@
-use super::exporter::{UNCONVERTED, UNDECODED, UNWRITABLE_IMAGE, over_budget, q, scaled_down, too_large, writable, xf};
+use super::exporter::{OWN_COLORS, UNCONVERTED, UNDECODED, UNWRITABLE_IMAGE, over_budget, q, scaled_down, too_large, writable, xf};
 use super::{Arc, BlendMode, Color, Exporter, Image, Node, NodeKind, Paint, Rect, Size, Surface, cmyk, krilla};
 use krilla::color::device_n::{Colorant, DeviceNSpace, Process};
 use krilla::image::{BitsPerComponent, CustomImage, ImageColorspace};
@@ -97,6 +97,10 @@ impl Exporter<'_> {
         if preserved_stencil {
             cache.push_str("\u{0}preserved-stencil");
         }
+        // Opacity mask art keeps its own colors, so it doesn't share the image of the page's art.
+        if self.ink_colors {
+            cache.push_str("\u{0}inks");
+        }
         if self.downsampled() {
             cache.push_str(&format!("\u{0}{:.3}x{:.3}", size.0, size.1));
         }
@@ -132,7 +136,7 @@ impl Exporter<'_> {
         let binary_stencil = !opaque || preserved_stencil && own_alpha.is_none();
         let interpolate = interpolate && (!binary_stencil || !vectorcraft_doc::bilevel_coverage(cover.iter().copied()));
         let n = cover.len();
-        let registration = swatch.as_deref() == Some(vectorcraft_color::swatch::REGISTRATION);
+        let registration = !self.plain_rgb && swatch.as_deref() == Some(vectorcraft_color::swatch::REGISTRATION);
         let inks: Vec<(String, [f32; 4])> = if registration {
             let spots: Vec<String> = doc.swatches_iter().filter(|w| w.spot).map(|w| w.name.clone()).collect();
             spots.iter().filter_map(|name| self.spot_ink(name)).collect()
@@ -151,7 +155,7 @@ impl Exporter<'_> {
             Some(d) if registration => (vec![q(*tint); d.colorants().len()], ImageColorspace::DeviceN, Some(d.clone())),
             Some(d) => (vec![q(*tint)], ImageColorspace::DeviceN, Some(d.clone())),
             None if registration => (vec![q(*tint); 4], ImageColorspace::Cmyk, None),
-            None => match self.page_color(color) {
+            None => match self.pixel_color(color) {
                 // An overprinting gray: black ink only.
                 Color::Gray { k } if overprint && k > 0.0 => {
                     (vec![q(k)], ImageColorspace::DeviceN, DeviceNSpace::new([Colorant::Process(Process::Black)]))
@@ -164,7 +168,9 @@ impl Exporter<'_> {
                     (inks.iter().map(|(_, v)| q(*v)).collect(), ImageColorspace::DeviceN, space)
                 }
                 Color::Cmyk { c, m, y, k } => ([c, m, y, k].map(q).to_vec(), ImageColorspace::Cmyk, None),
-                other => (other.to_rgb().map(q).to_vec(), ImageColorspace::Rgb, None),
+                // Already in the file's RGB, as a solid fill is written.
+                Color::Rgb { r, g, b } => ([r, g, b].map(q).to_vec(), ImageColorspace::Rgb, None),
+                lab @ Color::Lab { .. } => (lab.to_rgb().map(q).to_vec(), ImageColorspace::Rgb, None),
             },
         };
         if tinted_color_len(samples.len(), n).is_none() {
@@ -183,7 +189,7 @@ impl Exporter<'_> {
                     if direct_tints {
                         samples.iter().map(|&s| (paper + (f32::from(s) - paper) * d).round() as u8).collect()
                     } else {
-                        match self.page_color(&color.tinted(d)) {
+                        match self.pixel_color(&color.tinted(d)) {
                             Color::Gray { k } if matches!(space, ImageColorspace::DeviceN) => vec![q(k)],
                             Color::Gray { k } => vec![q(1.0 - k)],
                             Color::Cmyk { c, m, y, k } if matches!(space, ImageColorspace::DeviceN) => device_n
@@ -199,7 +205,8 @@ impl Exporter<'_> {
                                 })
                                 .collect(),
                             Color::Cmyk { c, m, y, k } => [c, m, y, k].map(q).to_vec(),
-                            other => other.to_rgb().map(q).to_vec(),
+                            Color::Rgb { r, g, b } => [r, g, b].map(q).to_vec(),
+                            lab @ Color::Lab { .. } => lab.to_rgb().map(q).to_vec(),
                         }
                     }
                 });
@@ -219,7 +226,8 @@ impl Exporter<'_> {
     /// own setting), viewers may smooth it. `None`, with [`UNDECODED`] among the warnings, for an
     /// image that is missing, can't be decoded or is in [`Self::left_out`]; `None`, with
     /// [`UNCONVERTED`], for one whose colors the Output settings convert but that can only be
-    /// written in its own ([`crate::images::Recoded::unconverted`]). An image of more pixels than
+    /// written in its own ([`crate::images::Recoded::unconverted`]); a print job in sRGB
+    /// ([`Self::plain_rgb`]) writes that one as it is, with [`OWN_COLORS`]. An image of more pixels than
     /// are written ([`crate::images::MAX_EMBED_PIXELS`]) is written scaled down, with
     /// [`scaled_down`] among the warnings, and is `None`, with [`too_large`], when it can't be. An
     /// image the memory budget refuses is `None`, with [`over_budget`], whether it was being
@@ -279,9 +287,17 @@ impl Exporter<'_> {
                 }
             };
             if left_unconverted {
+                let own = keep_original.then(|| original(profiles)).flatten();
+                // A print job in sRGB draws the image in its own colors.
+                if self.plain_rgb {
+                    for w in [Some(OWN_COLORS), embed_warning].into_iter().flatten().filter(|_| own.is_some()) {
+                        self.warn(w);
+                    }
+                    return own;
+                }
                 // The source image would be written in its own colors: it is left out, with a
                 // warning that names the conversion when it could have been written.
-                unconverted = keep_original && original(profiles).is_some();
+                unconverted = own.is_some();
                 return None;
             }
             // An RGB image of a CMYK document is counted once it is written: converted when the
