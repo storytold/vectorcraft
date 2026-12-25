@@ -990,7 +990,7 @@ impl DocState {
     }
     /// Keep what interaction `it` (taken from this document) changed, as one undo step.
     pub(crate) fn keep_interaction(&mut self, it: Interaction) {
-        it.kept_rollbacks.store(self.rollbacks, std::sync::atomic::Ordering::Relaxed);
+        it.kept_rollbacks.store(it.taken_back(self.rollbacks), std::sync::atomic::Ordering::Relaxed);
         if !Arc::ptr_eq(&it.doc, &self.doc) {
             let rows = |d: &Document, id| d.node_uncached(id).map(|n| n.appearance.items.len());
             let changed = it.appearance_rows_changed || it.selection.subjects().first().is_some_and(|id| rows(&it.doc, *id) != rows(&self.doc, *id));
