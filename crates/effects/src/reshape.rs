@@ -2183,6 +2183,21 @@ thread_local! {
     static INSTANCES_PAST_DEPTH: Cell<u64> = const { Cell::new(0) };
 }
 
+/// What [`INLINES`], [`INLINES_DROPPED`] and [`INSTANCES_PAST_DEPTH`] hold, for [`set_inline_counts`].
+#[derive(Clone, Copy)]
+pub(crate) struct InlineCounts((u32, u64), bool, u64);
+
+pub(crate) fn inline_counts() -> InlineCounts {
+    InlineCounts(INLINES.get(), INLINES_DROPPED.get(), INSTANCES_PAST_DEPTH.get())
+}
+
+/// Put back `counts` ([`inline_counts`]) from before an evaluation that was dropped.
+pub(crate) fn set_inline_counts(counts: InlineCounts) {
+    INLINES.set(counts.0);
+    INLINES_DROPPED.set(counts.1);
+    INSTANCES_PAST_DEPTH.set(counts.2);
+}
+
 /// At the depth limit, only graphics that would have been placed count as dropped.
 fn note_inlines_past_depth(doc: &Document, t: &TextObject) {
     let t = doc.inline_resolved(t);
@@ -3506,12 +3521,21 @@ pub(crate) fn painted_clip_inner(n: &Node) -> Option<&Node> {
 /// The geometric bounds of `n`, its symbol instances measured by their art in `doc`
 /// ([`Node::geometric_bounds_in`]), with each group or layer in it that [`painted_clip_inner`]
 /// finds measured as its clip group, so the strokes of a clipping type outside the clip do not
-/// widen them.
+/// widen them, and each group that its last member measures
+/// ([`vectorcraft_doc::NodeExtras::measured_by_last`]) measured by that member.
 pub(crate) fn clip_bounds(doc: Option<&Document>, n: &Node) -> Option<Rect> {
     fn holds(n: &Node) -> bool {
-        n.clip_paint_bounds().is_some() || painted_clip_inner(n).is_some() || n.children().into_iter().flatten().any(|c| holds(c))
+        n.extras().measured_by_last
+            || n.clip_paint_bounds().is_some()
+            || painted_clip_inner(n).is_some()
+            || n.children().into_iter().flatten().any(|c| holds(c))
     }
     fn unwrap(n: &mut Node) {
+        if n.extras().measured_by_last
+            && let Some(children) = n.children_mut()
+        {
+            children.drain(..children.len().saturating_sub(1));
+        }
         if let Some(inner) = painted_clip_inner(n) {
             let mut inner = inner.clone();
             inner.visible = n.visible;
@@ -4162,7 +4186,7 @@ fn copied_raster_art(
     let is_type = matches!(n.kind, NodeKind::Text(_));
     let measure = |art: &Node| {
         let letters = if is_type { letter_bounds(art, |letters| letters.geometric_bounds_in(doc)) } else { None };
-        letters.or_else(|| art.geometric_bounds_in(doc))
+        letters.or_else(|| crate::group::measured_bounds(doc, art))
     };
     let later: Vec<&Effect> = ran.iter().skip(t + 1).filter(|e| e.visible && is_geometry(&e.id)).collect();
     if let (Some(e), Some(bounds)) = (ran.get(t), measure(&art)) {

@@ -355,16 +355,19 @@ pub fn bounds_in(symbols: &SymbolBoxes, n: &Node, a: Affine) -> Option<Rect> {
 /// intertwine without a clip is rebuilt with the drawn art of each member that has one. A clip group
 /// or layer becomes a group of its clipping path without strokes and the drawn art of the path's
 /// strokes, when they have one. 3D effects stay on the art unprojected, so each object in it keeps
-/// its own id. Strokes stay as strokes for hit testing. `None` when no geometry effect in `n`
+/// its own id, and the effects of the groups around it reshape it in the reference box of its 3D art,
+/// as on the canvas. Strokes stay as strokes for hit testing. `None` when no geometry effect in `n`
 /// changes what it draws.
 pub fn drawn_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
-    Drawn::without_3d(symbols).drawn_art(n)
+    crate::group::measuring_beside_members(|| Drawn::without_3d(symbols).drawn_art(n))
 }
 
 /// Like [`drawn_art`], evaluating members when needed for a container's own effects, live objects
 /// or symbols. Other member evaluation and clipping regions are left to the caller.
 pub fn drawn_own_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
-    Drawn::without_3d(symbols).own_art(n).map(|(art, _)| art)
+    let (mut art, _) = crate::group::measuring_beside_members(|| Drawn::without_3d(symbols).own_art(n))?;
+    crate::group::take_measured_art(&mut art);
+    Some(art)
 }
 
 /// Whether `n` is measured by art of its own with Use Preview Bounds, or an object in it is: a
@@ -2590,6 +2593,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// Evaluates the object's art and its members, with a flag when only trimming needed the evaluation.
     fn drawn_own_art(&self, n: &Node) -> Option<(Node, bool)> {
         let (mut art, trim_only) = self.own_art(n)?;
+        if !self.three_d {
+            crate::group::take_measured_art(&mut art);
+        }
         // The art's members can still need evaluation: type's fills and strokes, the members of
         // an evaluated group, and the objects in a symbol's art, including their trimmed strokes.
         if let Some(m) = self.clip_art(&art).or_else(|| self.with_drawn_members(&art)) {
@@ -2861,7 +2867,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 Some((placed, true))
             }
             // A click finds the member it hits by the id of the art, so the raised parts keep theirs.
-            NodeKind::Intertwine { children } if !self.three_d && reshapes(n) => required(evaluate_container(doc, &intertwine_group(n, children))),
+            NodeKind::Intertwine { children } if !self.three_d && reshapes(n) => {
+                required(crate::group::evaluate_live_container(doc, &intertwine_group(n, children)))
+            }
             _ if reshapes(n) => required(reshape(doc, n, None)),
             NodeKind::Text(_) if self.trim => self.trimmed_type_path_art(n).map(|art| (art, true)),
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
