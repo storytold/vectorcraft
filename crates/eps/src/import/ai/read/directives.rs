@@ -1706,6 +1706,23 @@ mod tests {
         }
     }
 
+    /// The spot ink of a placed PDF past the objects limit isn't kept, so it takes no place from the
+    /// inks of the PDFs after it.
+    #[test]
+    fn a_placed_pdf_past_the_objects_limit_keeps_no_ink() {
+        use crate::import::ai::tests::{harbor, patterned_pdf, placed_pdf};
+        let pdf = patterned_pdf(&[], &harbor("0 1 0 0"), &"/CS0 cs 1 scn 1 2 4 6 re f ".repeat(5));
+        let section = symbol_section("Large", &placed_pdf(&pdf, -8104.0, 8257.0));
+        for (nodes, kept) in [(0, true), (MAX_NODES - 5, false)] {
+            let mut reader = Reader::new(b"");
+            reader.template = Some([100.5, 50.5, 100.5, 50.5]);
+            reader.nodes = nodes;
+            reader.define_symbol(section.as_bytes());
+            assert_eq!(reader.doc.symbols.len(), usize::from(kept), "{nodes}");
+            assert_eq!(reader.placed_parts.as_ref().map(PlacedParts::is_empty), Some(!kept), "{nodes}");
+        }
+    }
+
     /// A pattern whose placed PDF is left out isn't kept in a file with page art, as its tile would
     /// draw without it: a PDF there is no room for, one that needs a password, and one that draws
     /// only a level line or a dot (a line of no length with round caps), which have no box to fit.

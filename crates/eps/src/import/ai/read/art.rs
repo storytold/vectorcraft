@@ -406,7 +406,8 @@ impl<'a> Reader<'a> {
             self.left_out_of_symbol();
             return Ok(());
         }
-        let brought = match self.placed_parts.as_mut() {
+        // Kept below, once the art is.
+        let brought = match self.placed_parts.as_ref() {
             Some(parts) => parts.read(&read.document, &mut self.global_names),
             None => Brought::default(),
         };
@@ -441,10 +442,13 @@ impl<'a> Reader<'a> {
             brought.rename(n);
             n.transform(fit, Scaling { strokes: true, patterns: true, ..Scaling::default() });
             n.keep_strokes_in_range();
-            self.reid(n);
         }
+        // Before the new ids: an object keeps its links to the inks kept.
         if let Some(parts) = self.placed_parts.as_mut() {
             parts.keep(brought);
+        }
+        for n in &mut art {
+            self.reid(n);
         }
         for (key, blob) in read.document.images {
             self.doc.images.entry(key).or_insert(blob);

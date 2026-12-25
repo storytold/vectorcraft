@@ -65,12 +65,14 @@ pub(super) struct PlacedParts {
 }
 
 /// How one placed PDF's art takes the patterns and inks kept: the names they have here by those in
-/// the PDF, and the patterns it adds ([`PlacedParts::keep`]).
+/// the PDF, and the patterns, inks and image plates it adds ([`PlacedParts::keep`]).
 #[derive(Debug, Default)]
 pub(super) struct Brought {
     patterns: HashMap<String, String>,
     links: HashMap<String, String>,
     added: Vec<(u64, PatternDef)>,
+    inks: Vec<PlacedInk>,
+    image_links: HashMap<String, Vec<(String, String)>>,
     /// Every spot ink of the PDF is kept.
     pub(super) all_inks: bool,
     /// A pattern of the PDF isn't kept: the import has [`MAX_PATTERNS`].
@@ -124,21 +126,21 @@ impl PlacedParts {
 
     /// The patterns and spot inks of `pdf`, the document a placed PDF was read as. A pattern with the
     /// tile and art of one kept takes its name, and the others get names of `names`, up to
-    /// [`MAX_PATTERNS`] in one import.
-    pub(super) fn read(&mut self, pdf: &Document, names: &mut ShownNames) -> Brought {
+    /// [`MAX_PATTERNS`] in one import. Nothing is kept until [`Self::keep`], so a PDF that is left out
+    /// takes none of the room for the patterns and inks of the others.
+    pub(super) fn read(&self, pdf: &Document, names: &mut ShownNames) -> Brought {
         let mut brought = Brought { all_inks: true, ..Brought::default() };
         for swatch in pdf.swatches.iter().filter(|s| s.spot) {
             let Paint::Solid { color, .. } = &swatch.paint else { continue };
             let link = format!("{}\n{}", swatch.name, ColorKey::of(color));
-            if !self.links.contains(&link) {
-                if self.inks.len() >= MAX_INKS {
+            if !self.links.contains(&link) && brought.links.get(&swatch.name) != Some(&link) {
+                if self.inks.len() + brought.inks.len() >= MAX_INKS {
                     brought.all_inks = false;
                     continue;
                 }
-                self.links.insert(link.clone());
                 // Shortened as the names of the file's own colors are.
                 let name = obj::short_swatch_name(&swatch.name).unwrap_or_else(|| swatch.name.clone());
-                self.inks.push(PlacedInk { link: link.clone(), name, color: *color });
+                brought.inks.push(PlacedInk { link: link.clone(), name, color: *color });
             }
             brought.links.insert(swatch.name.clone(), link);
         }
@@ -147,7 +149,7 @@ impl PlacedParts {
                 let plates = image.spot_plates().into_iter();
                 let links: Vec<_> = plates.filter_map(|(name, _)| brought.links.get(&name).cloned().map(|link| (name, link))).collect();
                 if !links.is_empty() {
-                    self.image_links.insert(key.clone(), links);
+                    brought.image_links.insert(key.clone(), links);
                 }
             }
         }
@@ -184,8 +186,11 @@ impl PlacedParts {
         brought
     }
 
-    /// Keep the patterns that `brought` adds.
+    /// Keep the patterns, inks and image plates that `brought` adds.
     pub(super) fn keep(&mut self, brought: Brought) {
+        self.links.extend(brought.inks.iter().map(|ink| ink.link.clone()));
+        self.inks.extend(brought.inks);
+        self.image_links.extend(brought.image_links);
         for (hash, def) in brought.added {
             self.by_hash.entry(hash).or_default().push(self.patterns.len());
             self.names.insert(def.name.clone());
@@ -394,13 +399,15 @@ mod tests {
         let mut doc = Document::new(10.0, 10.0);
         doc.swatches = vec![Swatch { name: long.clone(), paint: Paint::solid(Color::BLACK), global: true, spot: true }].into();
         let mut parts = PlacedParts::default();
-        parts.read(&doc, &mut ShownNames::default());
+        let brought = parts.read(&doc, &mut ShownNames::default());
+        parts.keep(brought);
         let names: Vec<Option<String>> = parts.inks.iter().map(|ink| Some(ink.name.clone())).collect();
         assert_eq!(names, [obj::short_swatch_name(&long)]);
     }
 
     /// Spot inks past the most are read unlinked, those of the same name and color as one kept stay
-    /// linked, and an ink of that name in another color is another ink.
+    /// linked, and an ink of that name in another color is another ink. A PDF that isn't kept leaves
+    /// the last place to the next one.
     #[test]
     fn spot_inks_past_the_most_are_unlinked() {
         let inks = |inks: &[(String, Color)]| {
@@ -425,15 +432,23 @@ mod tests {
         assert!(brought.all_inks);
         let own = link(&brought, "Ink 0");
         assert!(own.is_some());
+        parts.keep(brought);
+
+        let left_out = parts.read(&inks(&[("Left out".into(), cyan)]), &mut names);
+        assert!(left_out.all_inks && link(&left_out, "Left out").is_some());
+        drop(left_out);
+        assert_eq!(parts.inks.len(), MAX_INKS - 1, "the ink of a PDF that isn't kept");
 
         let other = parts.read(&inks(&[("Ink 0".into(), magenta)]), &mut names);
         let another = link(&other, "Ink 0");
         assert!(another.is_some() && another != own, "{another:?} is not {own:?}");
+        parts.keep(other);
         assert_eq!(parts.inks.len(), MAX_INKS);
 
         let past = parts.read(&inks(&[("Ink 0".into(), cyan), ("Late".into(), cyan)]), &mut names);
         assert!(!past.all_inks);
         assert_eq!((link(&past, "Ink 0"), link(&past, "Late")), (own, None));
+        parts.keep(past);
         assert_eq!(parts.inks.len(), MAX_INKS);
     }
 }

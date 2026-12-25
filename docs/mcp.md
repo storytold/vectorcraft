@@ -3557,9 +3557,9 @@ others paint is not drawn, with a warning, and a symbol with one of them isn't k
 also isn't kept when the PDF can't be read whole or placed, has more than one page, draws nothing or past its page (its
 strokes included), holds type, or takes more than the limit for symbols, the tiles of its patterns included. What the
 PDF of a symbol that isn't kept adds to the 1,024 inks and the 4,096 patterns depends on where the symbol is left out.
-It adds nothing when the symbol was left out before the PDF is read, or when the PDF fails one of these checks. It adds
-its inks but no patterns when one of its patterns is past the limit, or when its objects take the file past the
-4,000,000. It adds both when the symbol is left out after the PDF came in. The symbol's instances
+It adds nothing when the symbol was left out before the PDF is read, when the PDF fails one of these checks, when one of
+its patterns is past the limit, or when its objects take the file past the 4,000,000. It adds both when the symbol is
+left out after the PDF came in. The symbol's instances
 then come in as the page draws them; a file saved without PDF compatibility has no page art to take their place, and
 one with such an instance doesn't open. A PDF that passes these checks doesn't keep every instance live: one with
 appearance changes of its own, for example, still comes in as the page draws it, as for any other symbol. The limit is
