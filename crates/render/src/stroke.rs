@@ -261,7 +261,7 @@ const CHORD: f64 = 0.8;
 const MAX_LINES: usize = 1 << 20;
 /// Two curves meet smoothly when the sine of the angle between their tangents where they meet is
 /// at most this.
-const SMOOTH: f64 = 0.01;
+pub(crate) const SMOOTH: f64 = 0.01;
 
 /// Whether an outline made in the space `m` maps to device pixels, with a tolerance of at most a
 /// quarter of `px` (the size of a device pixel in that space, [`crate::frame::Frame::px`]), stays
