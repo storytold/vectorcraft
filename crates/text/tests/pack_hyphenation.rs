@@ -131,6 +131,14 @@ fn a_tag_with_a_region_or_a_script_finds_its_pack() {
     assert!(points("beograd", "sr-Latn").is_empty(), "the pack for sr is for Cyrillic");
     packs.install("sr-latn", Some("be1o1grad"));
     assert_eq!(points("beograd", "sr-Latn-RS"), [2, 3]);
+    // craft-proof breaks Kashmiri and Sanskrit between aksharas in Devanagari only. In Arabic
+    // letters, which `ks` stands for, and in Latin ones they break at a pack's points.
+    let kashmiri = "\u{0628}\u{0627}\u{0632}\u{0627}\u{0631}";
+    for (language, word, patterns) in [("ks", kashmiri, "\u{0628}\u{0627}1\u{0632}\u{0627}\u{0631}"), ("sa-Latn", "dharma", "dh1arma")] {
+        assert!(points(word, language).is_empty(), "{language}: no pack");
+        packs.install(&language.to_ascii_lowercase(), Some(patterns));
+        assert_eq!(points(word, language), [2], "{language}: with a pack");
+    }
 }
 
 /// Languages with break points bundled in VectorCraft keep them with a pack installed, and a pack's
@@ -144,6 +152,7 @@ fn bundled_and_akshara_languages_do_not_read_a_packs_patterns() {
         ("hi", aksharas, vec![2, 4, 6], one_break),
         ("kok", aksharas, vec![], one_break),
         ("sa", aksharas, vec![], one_break),
+        ("ks-deva", aksharas, vec![], one_break),
         ("nl", "boekhandel", vec![4, 7], "boekha1ndel"),
         ("fr", "typographie", vec![2, 4, 7], "typogr1aphie"),
     ] {

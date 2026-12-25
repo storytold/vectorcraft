@@ -70,6 +70,32 @@ fn hidden_characters_lay_out_only_type_that_changed() {
     assert!(kept_hidden(&app, &ids).iter().zip(&after).all(|(a, b)| !Arc::ptr_eq(a, b)), "other fonts lay all type out again");
 }
 
+/// A change of the Language packs lays the hidden characters of every type object out again. Other
+/// tests change the fonts and the hyphenation exceptions, which do the same, so the change is tried
+/// again until both stay the same around it.
+#[test]
+fn hidden_characters_are_laid_out_again_when_the_language_packs_change() {
+    use vectorcraft_text::{FontDb, hyphen::change_language_packs, hyphenation_exceptions, layout_inputs};
+    let others = || (FontDb::global().generation(), hyphenation_exceptions());
+    let mut app = app();
+    let ids = [text(&mut app, 20, 40, "a b"), text(&mut app, 20, 160, "e f")];
+    app.ui.view.hidden_chars = true;
+    let (before, after) = (0..100)
+        .find_map(|_| {
+            let was = others();
+            let before = settled(&mut app, &view(), &ids);
+            let settled_now = app.canvas.hidden_chars.inputs == layout_inputs();
+            change_language_packs(|| ());
+            marks_of(&mut app, &view());
+            let after = kept_hidden(&app, &ids);
+            (settled_now && others() == was).then_some((before, after))
+        })
+        .expect("the fonts settle");
+    for (i, (before, after)) in before.iter().zip(&after).enumerate() {
+        assert!(!Arc::ptr_eq(before, after), "object {i} is laid out again");
+    }
+}
+
 /// Type partly or wholly in a turned view is placed; type wholly outside it is neither placed nor kept.
 #[test]
 fn hidden_characters_skip_type_outside_a_rotated_view() {

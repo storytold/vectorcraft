@@ -773,13 +773,18 @@ mod tests {
             assert!(language_reads_pack_patterns(Some(tag)), "{tag}");
             assert!(language_pack_has_patterns(Some(tag)), "{tag}");
         }
-        for tag in ["bg", "tr-TR", "ru", "sv", "ca-ES", "sr-Latn", "uk", "ar"] {
+        for tag in ["bg", "tr-TR", "ru", "sv", "ca-ES", "sr-Latn", "uk", "ar", "ks", "sa-Latn"] {
             assert!(language_reads_pack_patterns(Some(tag)), "{tag}");
             assert!(!language_pack_has_patterns(Some(tag)), "{tag}");
         }
-        for tag in [None, Some("en-US"), Some("en_GB"), Some("hi"), Some("bn-IN"), Some("kok"), Some("sa"), Some("ne"), Some("x-none"), Some("")] {
+        for tag in [None, Some("en-US"), Some("en_GB"), Some("hi"), Some("bn-IN"), Some("x-none"), Some("")] {
             assert!(!language_reads_pack_patterns(tag), "{tag:?}");
             assert!(!language_pack_has_patterns(tag), "{tag:?}");
+        }
+        // The languages broken between aksharas when written in Devanagari.
+        for tag in ["sa", "ne", "kok", "mai", "bho", "ks-Deva"] {
+            assert!(!language_reads_pack_patterns(Some(tag)), "{tag}");
+            assert!(!language_pack_has_patterns(Some(tag)), "{tag}");
         }
         for tag in bundled::TAGS {
             assert!(!language_reads_pack_patterns(Some(tag)), "{tag}");
