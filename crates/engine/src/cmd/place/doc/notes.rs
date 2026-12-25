@@ -38,6 +38,8 @@ pub(super) struct Note {
     automatic: bool,
     /// Its reference has been read, in text that is placed.
     pub(super) shown: bool,
+    /// Its reference is in a cell that a merged cell covers.
+    pub(super) covered: bool,
     /// The automatic number its reference was given.
     number: Option<String>,
 }
@@ -73,15 +75,26 @@ impl Notes {
 }
 
 /// Marks the footnote and the endnote of `notes` whose reference is the character at `at` of the
-/// main text as shown; the automatic number the reference is written as. The characters are asked
-/// about in their order.
+/// main text as in a covered cell.
+pub(super) fn cover(notes: &mut [Notes; 2], at: usize) {
+    for kind in notes {
+        let i = kind.list.partition_point(|n| n.reference < at);
+        if let Some(note) = kind.list.get_mut(i).filter(|n| n.reference == at) {
+            note.covered = true;
+        }
+    }
+}
+
+/// Marks the footnote and the endnote of `notes` whose reference is the character at `at` of the
+/// main text as shown, unless a covered cell has it; the automatic number the reference is written
+/// as. The characters are asked about in their order.
 pub(super) fn refer(notes: &mut [Notes; 2], at: usize) -> Option<String> {
     let mut mark = None;
     for (index, kind) in notes.iter_mut().enumerate() {
         while kind.list.get(kind.next).is_some_and(|n| n.reference < at) {
             kind.next += 1;
         }
-        let Some(note) = kind.list.get_mut(kind.next).filter(|n| n.reference == at) else { continue };
+        let Some(note) = kind.list.get_mut(kind.next).filter(|n| n.reference == at && !n.covered) else { continue };
         note.shown = true;
         if note.automatic {
             kind.count += 1;
@@ -132,7 +145,7 @@ pub(super) fn append(
         let list = notes
             .into_iter()
             .zip(places)
-            .map(|((reference, automatic), at)| Note { at: from + at, reference, automatic, shown: false, number: None })
+            .map(|((reference, automatic), at)| Note { at: from + at, reference, automatic, shown: false, covered: false, number: None })
             .collect();
         *slot = Some(Notes { list, next: 0, count: 0 });
         text.extend(chars);
@@ -205,7 +218,7 @@ mod tests {
 
     #[test]
     fn endnotes_past_3999_are_numbered_in_digits_at_the_reference_and_in_the_note() {
-        let note = |reference| Note { at: 0, reference, automatic: true, shown: false, number: None };
+        let note = |reference| Note { at: 0, reference, automatic: true, shown: false, covered: false, number: None };
         let endnotes = Notes { list: vec![note(4), note(9)], next: 0, count: 3998 };
         let mut notes = [Notes::default(), endnotes];
         let marks = [refer(&mut notes, 4), refer(&mut notes, 9)];

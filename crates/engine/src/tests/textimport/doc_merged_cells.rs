@@ -1,0 +1,457 @@
+//! The merged cells of the tables in a placed Word 97-2003 document: the text of the first one, and the
+//! tabs of the table's columns, as in a `.docx` document (`tests/docx_merged_cells.rs`).
+
+use vectorcraft_doc::Justify;
+
+use super::super::docx_pictures;
+use super::doc_pictures::place;
+use super::{HEADERS_PLACED, Word97, prls, prm0, session, with_headers};
+
+const TABLES: &str = "the Word document's tables were placed as paragraphs with their cells separated by tabs";
+const FIELDS: &str = "the Word document's fields were placed as the text of their results";
+const BOXES: &str = "the Word document's text boxes were placed after its text";
+const PICTURE: &str = "1 picture in the Word document was left out: missing from the document or damaged";
+
+/// The TCGRF of the first cell of a set merged across, and of the cells after it.
+const ACROSS: u16 = 2;
+const AFTER: u16 = 1;
+/// The TCGRF of the first cell of a set merged down, and of the cells below it.
+const DOWN: u16 = 3 << 5;
+const BELOW: u16 = 1 << 5;
+
+/// A row: the text of its cells, and the properties of its mark that define them.
+#[derive(Clone)]
+struct Row {
+    cells: Vec<String>,
+    properties: Vec<u8>,
+}
+
+/// A TDefTableOperand of cells with the edges `edges` and the TCGRFs `merges`. The cells after the last
+/// merged one have no TC80.
+fn definitions(edges: &[i16], merges: &[u16]) -> Vec<u8> {
+    let tcs = merges.iter().rposition(|tcgrf| *tcgrf != 0).map_or(0, |last| last + 1);
+    let mut rest = vec![merges.len() as u8];
+    rest.extend(edges.iter().flat_map(|edge| edge.to_le_bytes()));
+    for tcgrf in &merges[..tcs] {
+        rest.extend(tcgrf.to_le_bytes());
+        rest.extend([0; 18]);
+    }
+    [&(rest.len() as u16 + 1).to_le_bytes()[..], &rest].concat()
+}
+
+/// A row of `cells`, each its TCGRF and its text, with the edges `edges`.
+fn row_at(edges: &[i16], cells: &[(u16, &str)]) -> Row {
+    let merges: Vec<u16> = cells.iter().map(|cell| cell.0).collect();
+    Row { cells: cells.iter().map(|cell| cell.1.to_string()).collect(), properties: prls(&[(0xD608, &definitions(edges, &merges))]) }
+}
+
+/// A row of `cells`, each 1000 twips wide.
+fn row(cells: &[(u16, &str)]) -> Row {
+    let edges: Vec<i16> = (0..=cells.len() as i16).map(|i| i * 1000).collect();
+    row_at(&edges, cells)
+}
+
+/// A row of plain cells `cells`, whose mark has the properties `more` after the cells' definitions.
+fn row_with(cells: &[&str], more: &[(u16, &[u8])]) -> Row {
+    let cells: Vec<(u16, &str)> = cells.iter().map(|text| (0, *text)).collect();
+    let mut row = row(&cells);
+    row.properties.extend(prls(more));
+    row
+}
+
+/// The text of a document and the properties of its paragraphs.
+#[derive(Default)]
+struct Story {
+    text: String,
+    papx: Vec<(u32, u16, Vec<u8>)>,
+}
+
+impl Story {
+    /// Adds a paragraph: its text, its mark and its properties.
+    fn paragraph(&mut self, text: &str, mark: char, properties: Vec<u8>) {
+        self.text.push_str(text);
+        self.papx.push((self.text.chars().count() as u32, 0, properties));
+        self.text.push(mark);
+    }
+
+    fn rows(&mut self, rows: &[Row]) {
+        for row in rows {
+            for cell in &row.cells {
+                self.paragraph(cell, '\u{7}', prls(&[(0x2416, &[1])]));
+            }
+            self.paragraph("", '\u{7}', [prls(&[(0x2416, &[1]), (0x2417, &[1])]), row.properties.clone()].concat());
+        }
+    }
+
+    /// Adds the rows of a table in a cell.
+    fn nested(&mut self, rows: &[Row]) {
+        let depth: (u16, &[u8]) = (0x6649, &[2, 0, 0, 0]);
+        for row in rows {
+            for cell in &row.cells {
+                self.paragraph(cell, '\r', prls(&[(0x2416, &[1]), depth, (0x244B, &[1])]));
+            }
+            self.paragraph("", '\r', [prls(&[(0x2416, &[1]), depth, (0x244C, &[1])]), row.properties.clone()].concat());
+        }
+    }
+
+    /// The document of this text and a paragraph "After".
+    fn document(self) -> Word97 {
+        Word97 { pieces: vec![((self.text + "After\r").leak(), true)], papx: self.papx, ..Word97::default() }
+    }
+}
+
+/// The document of the table of `rows` and a paragraph "After".
+fn document(rows: &[Row]) -> Word97 {
+    let mut story = Story::default();
+    story.rows(rows);
+    story.document()
+}
+
+/// `document` places the text `text`, then "After", with no warning but the one about tables.
+#[track_caller]
+fn assert_document(document: &Word97, text: &str) {
+    let (t, warnings) = place(&mut session(), document);
+    assert_eq!(t.plain_text(), format!("{text}\nAfter"));
+    assert_eq!(warnings, [TABLES]);
+}
+
+/// The table of `rows` places the text `text`.
+#[track_caller]
+fn assert_places(rows: &[Row], text: &str) {
+    assert_document(&document(rows), text);
+}
+
+/// A cell below the first of a merged set is blank, and one after it is no cell. The same cells without
+/// the merge give their text and their tabs.
+#[test]
+fn covered_cells_place_no_text() {
+    let down = |first, next, last| [row(&[(first, "tall"), (0, "a")]), row(&[(next, "x"), (0, "b")]), row(&[(last, "y"), (0, "c")])];
+    assert_places(&down(0, 0, 0), "tall\ta\nx\tb\ny\tc");
+    assert_places(&down(DOWN, BELOW, BELOW), "tall\ta\n\tb\n\tc");
+    // Another set starts below the first.
+    assert_places(&down(DOWN, DOWN, BELOW), "tall\ta\nx\tb\n\tc");
+
+    let across = |first, next| [row(&[(first, "wide"), (next, "x"), (next, "y"), (0, "c")])];
+    assert_places(&across(0, 0), "wide\tx\ty\tc");
+    assert_places(&across(ACROSS, AFTER), "wide\tc");
+    assert_places(&across(3, AFTER), "wide\tc");
+    assert_places(&across(ACROSS, ACROSS), "wide\tx\ty\tc");
+
+    // The last cell of its row, and text of more than one paragraph.
+    let mut story = Story::default();
+    story.rows(&[row(&[(0, "a"), (DOWN, "b")])]);
+    story.paragraph("c", '\u{7}', prls(&[(0x2416, &[1])]));
+    story.paragraph("x", '\r', prls(&[(0x2416, &[1])]));
+    story.rows(&[Row { cells: vec!["y".into()], ..row(&[(0, ""), (BELOW, "")]) }]);
+    assert_document(&story.document(), "a\tb\nc\t");
+}
+
+/// A cell that continues no merged cell keeps its text, and the cells after it can continue it.
+#[test]
+fn a_cell_that_continues_no_set_keeps_its_text() {
+    assert_places(&[row(&[(BELOW, "a"), (0, "b")]), row(&[(BELOW, "x"), (0, "c")])], "a\tb\n\tc");
+    // Below a row without a set there.
+    assert_places(&[row(&[(DOWN, "a"), (0, "b")]), row(&[(0, "c"), (0, "d")]), row(&[(BELOW, "e"), (0, "f")])], "a\tb\nc\td\ne\tf");
+    // After a cell that isn't merged, and as the first of its row.
+    assert_places(&[row(&[(0, "a"), (AFTER, "b"), (AFTER, "x"), (0, "c")])], "a\tb\tc");
+    assert_places(&[row(&[(AFTER, "a"), (AFTER, "x"), (0, "b")])], "a\tb");
+    // In the first row of a table after another one.
+    let mut story = Story::default();
+    story.rows(&[row(&[(DOWN, "a"), (0, "b")])]);
+    story.paragraph("between", '\r', vec![]);
+    story.rows(&[row(&[(BELOW, "c"), (0, "d")])]);
+    assert_document(&story.document(), "a\tb\nbetween\nc\td");
+}
+
+/// The cell above is the one with the same edges, however many cells are before each.
+#[test]
+fn cells_are_merged_down_by_their_edges() {
+    let first = row_at(&[0, 1000, 3000], &[(0, "a"), (DOWN, "b")]);
+    assert_places(&[first.clone(), row_at(&[0, 500, 1000, 3000], &[(0, "c"), (0, "d"), (BELOW, "x")])], "a\tb\nc\td\t");
+    assert_places(&[first, row_at(&[0, 1500, 3000], &[(0, "c"), (BELOW, "x")])], "a\tb\nc\tx");
+    // Merged both ways: as two cells, and as one with the edges of both.
+    let pair = row(&[(ACROSS | DOWN, "a"), (AFTER | DOWN, "y"), (0, "b")]);
+    assert_places(&[pair.clone(), row_at(&[0, 2000, 3000], &[(BELOW, "x"), (0, "c")])], "a\tb\n\tc");
+    assert_places(&[pair, row_at(&[0, 1000, 3000], &[(BELOW, "x"), (0, "c")])], "a\tb\nx\tc");
+    // A cell without a width, before and after one that has it.
+    let edges = [0, 0, 1000, 1000];
+    let rows = [row_at(&edges, &[(DOWN, "a"), (0, "b"), (DOWN, "c")]), row_at(&edges, &[(BELOW, "x"), (0, "d"), (BELOW, "y")])];
+    assert_places(&rows, "a\tb\tc\n\td\t");
+}
+
+/// The table properties after a row's definitions change them.
+#[test]
+fn the_properties_of_a_row_change_its_cells() {
+    // sprmTMerge and sprmTSplit.
+    assert_places(&[row_with(&["wide", "x", "c"], &[(0x5624, &[0, 2])])], "wide\tc");
+    assert_places(&[row_with(&["wide", "x", "c"], &[(0x5624, &[0, 2]), (0x5625, &[0, 2])])], "wide\tx\tc");
+    // sprmTVertMerge.
+    let below = row(&[(BELOW, "x"), (0, "c")]);
+    assert_places(&[row_with(&["a", "b"], &[(0xD62B, &[2, 0, 3])]), row_with(&["x", "c"], &[(0xD62B, &[2, 0, 1])])], "a\tb\n\tc");
+    // sprmTInsert defines the cells of a row without sprmTDefTable.
+    let inserted = prls(&[(0x7621, &[0, 2, 0xE8, 0x03]), (0xD62B, &[2, 0, 3])]);
+    assert_places(&[Row { cells: vec!["a".into(), "b".into()], properties: inserted }, below.clone()], "a\tb\n\tc");
+    // sprmTDelete removes the first of three definitions.
+    let mut deleted = row(&[(0, ""), (ACROSS, ""), (AFTER, "")]);
+    deleted.properties.extend(prls(&[(0x5622, &[0, 1])]));
+    assert_places(&[Row { cells: vec!["a".into(), "x".into()], ..deleted }], "a");
+    // sprmTDxaCol makes a cell as wide as the one below it.
+    let narrow = row_at(&[0, 500, 1500], &[(DOWN, "a"), (0, "b")]);
+    assert_places(&[narrow.clone(), below.clone()], "a\tb\nx\tc");
+    let mut widened = narrow;
+    widened.properties.extend(prls(&[(0x7623, &[0, 1, 0xE8, 0x03])]));
+    assert_places(&[widened, below], "a\tb\n\tc");
+}
+
+/// Definitions that are damaged, or that a row's cells don't match, merge none of its cells.
+#[test]
+fn damaged_definitions_merge_no_cells() {
+    let merged = row(&[(ACROSS, "a"), (AFTER, "x")]);
+    assert_places(std::slice::from_ref(&merged), "a");
+    // The operand ends early.
+    let mut short = merged.clone();
+    short.properties.pop();
+    assert_places(&[short], "a\tx");
+    // It has the edges of fewer cells than it says.
+    let few = Row { properties: prls(&[(0xD608, &[4, 0, 2, 0, 0])]), ..merged.clone() };
+    assert_places(&[few], "a\tx");
+    // The row has a cell more than definitions.
+    assert_places(&[Row { cells: vec!["a".into(), "x".into(), "y".into()], ..merged }], "a\tx\ty");
+    // A range of cells past the last one, and one that ends before it starts.
+    for range in [[1, 3], [2, 0]] {
+        assert_places(&[row_with(&["a", "x"], &[(0x5624, &range)])], "a\tx");
+    }
+}
+
+/// A row can have 63 cells.
+#[test]
+fn a_row_of_more_cells_than_a_table_can_have_merges_none() {
+    let inserted =
+        |cells: u8| Row { cells: vec!["a".into(); usize::from(cells)], properties: prls(&[(0x7621, &[0, cells, 10, 0]), (0x5624, &[0, cells])]) };
+    assert_places(&[inserted(63)], "a");
+    assert_places(&[inserted(64)], &["a"; 64].join("\t"));
+}
+
+/// The merged cells of a table in a cell are its own, and a covered cell's table is left out with it.
+#[test]
+fn a_table_in_a_cell_has_merged_cells_of_its_own() {
+    let story = |inner: u16, outer: u16| {
+        let mut story = Story::default();
+        story.nested(&[row(&[(DOWN, "a"), (0, "b")]), row(&[(inner, "x"), (0, "c")])]);
+        story.rows(&[row(&[(DOWN, "d")]), row(&[(outer, "y")])]);
+        story.document()
+    };
+    assert_document(&story(BELOW, BELOW), "a\tb\n\tc\nd\n");
+    assert_document(&story(0, BELOW), "a\tb\nx\tc\nd\n");
+    assert_document(&story(BELOW, 0), "a\tb\n\tc\nd\ny");
+
+    let covered = |outer: u16| {
+        let mut story = Story::default();
+        story.rows(&[row(&[(DOWN, "a"), (0, "b")])]);
+        story.nested(&[row(&[(0, "x"), (0, "y")])]);
+        story.rows(&[row(&[(outer, "z"), (0, "c")])]);
+        story.document()
+    };
+    assert_document(&covered(BELOW), "a\tb\n\tc");
+    assert_document(&covered(0), "a\tb\nx\ty\nz\tc");
+}
+
+/// A field that ends in a covered cell ends there: the text after it is placed. The mark of the set's
+/// first cell is in the field's instructions, and the set is still one cell of its row.
+#[test]
+fn a_field_can_end_in_a_covered_cell() {
+    for (begun, text) in [("a\u{13}X", "a"), ("\u{13}X", "")] {
+        let (plain, set) = ((0, "p"), [(ACROSS, begun), (AFTER, "\u{14}x\u{15}")]);
+        let rows = [row(&[plain, (0, "q"), (0, "r")]), row(&[set[0], set[1], (0, "c")]), row(&[(0, "d"), set[0], set[1]])];
+        let (t, warnings) = place(&mut session(), &document(&rows));
+        assert_eq!(t.plain_text(), format!("p\tq\tr\n{text}\tc\nd\t{text}\nAfter"));
+        assert_eq!(warnings, [FIELDS, TABLES]);
+    }
+    // The mark of the set's second cell is in the instructions.
+    let set = [(ACROSS, "wide"), (AFTER, "\u{13}X"), (AFTER, "\u{14}x\u{15}"), (0, "c")];
+    let (t, warnings) = place(&mut session(), &document(&[row(&set)]));
+    assert_eq!(t.plain_text(), "wide\tc\nAfter");
+    assert_eq!(warnings, [FIELDS, TABLES]);
+}
+
+/// A row that is deleted starts no set of merged cells, and ends none.
+#[test]
+fn a_deleted_row_is_no_row_of_its_table() {
+    let placed = |rows: [Row; 3], deleted: usize| {
+        let mut doc = document(&rows);
+        // Each row has two cells and its mark.
+        let start = if deleted == 0 { 0 } else { doc.papx[3 * deleted - 1].0 + 1 };
+        doc.chpx = vec![(start, doc.papx[3 * deleted + 2].0 + 1, prls(&[(0x0800, &[1])]))];
+        place(&mut session(), &doc).0.plain_text()
+    };
+    let rows = |first: u16, middle: u16| [row(&[(first, "a"), (0, "b")]), row(&[(middle, "x"), (0, "c")]), row(&[(BELOW, "y"), (0, "d")])];
+    assert_eq!(placed(rows(DOWN, BELOW), 0), "x\tc\n\td\nAfter");
+    assert_eq!(placed(rows(DOWN, 0), 1), "a\tb\n\td\nAfter");
+}
+
+/// A cell that is deleted starts no set of merged cells, and one of a set doesn't end it.
+#[test]
+fn a_deleted_cell_starts_no_set() {
+    let placed = |rows: &[Row], first: u32| {
+        let mut doc = document(rows);
+        // A character and the mark of its cell.
+        doc.chpx = vec![(first, first + 2, prls(&[(0x0800, &[1])]))];
+        place(&mut session(), &doc).0.plain_text()
+    };
+    let down = [row(&[(DOWN, "a"), (0, "b")]), row(&[(BELOW, "x"), (0, "c")]), row(&[(BELOW, "y"), (0, "d")])];
+    assert_eq!(placed(&down, 0), "b\nx\tc\n\td\nAfter");
+    // The second row starts after the four characters of the first one's cells and its mark.
+    assert_eq!(placed(&down, 5), "a\tb\nc\n\td\nAfter");
+    assert_eq!(placed(&[row(&[(ACROSS, "a"), (AFTER, "x"), (0, "c")])], 0), "x\tc\nAfter");
+}
+
+/// The only property that puts a cell's first paragraph in the table can be its piece's, as in a document
+/// last saved with fast save.
+#[test]
+fn a_paragraph_is_in_a_table_by_its_pieces_property() {
+    let mut story = Story::default();
+    story.rows(&[row(&[(DOWN, "a"), (0, "b")])]);
+    story.paragraph("x", '\r', vec![]);
+    story.rows(&[row(&[(BELOW, "y"), (0, "c")])]);
+    let mut doc = story.document();
+    let text = doc.pieces[0].0;
+    // The second piece is the paragraph "x".
+    doc.pieces = vec![(&text[..5], true), (&text[5..7], true), (&text[7..], true)];
+    doc.prms = vec![0, prm0(0x18, 1)];
+    assert_document(&doc, "a\tb\n\tc");
+}
+
+/// A covered cell's picture and its text box are left out with its text, and no warning names them.
+#[test]
+fn the_contents_of_a_covered_cell_are_left_out() {
+    let document = |below: u16| {
+        let mut doc = document(&[row(&[(DOWN, "a"), (0, "b")]), row(&[(below, "x\u{1}\u{8}"), (0, "c")])]);
+        let main = doc.pieces[0].0;
+        let anchor = main.find('\u{8}').unwrap() as u32;
+        doc.pieces.push(("Box\r\r\r", true));
+        doc.ccp_text = Some(main.len() as u32);
+        doc.stories = [0, 0, 0, 0, 6, 0];
+        doc.box_cps = vec![0, 5, 6];
+        doc.boxes = vec![(0, 9), (1, 0)];
+        doc.anchors = vec![(anchor, 9)];
+        doc
+    };
+    let (t, warnings) = place(&mut session(), &document(BELOW));
+    assert_eq!(t.plain_text(), "a\tb\n\tc\nAfter");
+    assert_eq!(warnings, [TABLES]);
+    let (t, warnings) = place(&mut session(), &document(0));
+    assert_eq!(t.plain_text(), "a\tb\nx\tc\nAfter\nBox");
+    assert_eq!(warnings, [TABLES, BOXES, PICTURE]);
+}
+
+/// A note referred to in a covered cell is left out and not counted, also one whose reference is the
+/// start of a field there, and no warning says that its reference was hidden.
+#[test]
+fn a_note_referred_to_in_a_covered_cell_is_left_out() {
+    let document = |below: u16| {
+        let mut doc = document(&[row(&[(DOWN, "a"), (0, "b")]), row(&[(below, "x\u{2}\u{13}X\u{14}*\u{15}"), (0, "c\u{2}")])]);
+        let main = doc.pieces[0].0;
+        let references = main.char_indices().filter(|&(_, c)| matches!(c, '\u{2}' | '\u{13}'));
+        doc.note_refs[0] = references.map(|(at, c)| (at as u32, u16::from(c == '\u{2}'))).collect();
+        doc.note_cps[0] = vec![0, 3, 6, 9, 10];
+        doc.ccp_text = Some(main.len() as u32);
+        doc.stories = [10, 0, 0, 0, 0, 0];
+        doc.pieces.push(("\u{2}p\r*q\r\u{2}r\r\r", true));
+        doc
+    };
+    let notes = "the Word document's footnotes were placed after its text, numbered from 1";
+    for (below, text) in [(BELOW, "a\tb\n\tc1\nAfter\n1r"), (0, "a\tb\nx1*\tc2\nAfter\n1p\n*q\n2r")] {
+        let (t, warnings) = place(&mut session(), &document(below));
+        assert_eq!(t.plain_text(), text);
+        assert_eq!(warnings, [FIELDS, TABLES, notes]);
+    }
+}
+
+/// The table of a header has merged cells as one of the main text does.
+#[test]
+fn a_header_table_has_merged_cells() {
+    let mut story = Story::default();
+    story.rows(&[row(&[(DOWN, "a"), (0, "b")]), row(&[(BELOW, "x"), (0, "c")])]);
+    // The main text is 5 characters long, and the header starts after 5 of the header document.
+    let papx = [(9, 0, vec![])].into_iter().chain(story.papx.into_iter().map(|(mark, style, properties)| (mark + 10, style, properties)));
+    let header = story.text + "\r";
+    let doc = Word97 { papx: papx.collect(), ..with_headers("Main\r", &[["", &header, "", "", "", ""]]) };
+    let (t, warnings) = place(&mut session(), &doc);
+    assert_eq!(t.plain_text(), "Main\na\tb\n\tc");
+    assert_eq!(warnings, [TABLES, HEADERS_PLACED]);
+}
+
+/// A table in a text box doesn't continue the one that the main text ends with.
+#[test]
+fn a_set_of_merged_cells_ends_with_its_story() {
+    let mut story = Story::default();
+    story.rows(&[row(&[(DOWN, "a"), (0, "b")])]);
+    let main = story.text.len() as u32;
+    story.rows(&[row(&[(BELOW, "x"), (0, "c")]), row(&[(BELOW, "y"), (0, "d")])]);
+    let len = story.text.len() as u32 - main + 1;
+    let doc = Word97 {
+        pieces: vec![((story.text + "\r\r").leak(), true)],
+        papx: story.papx,
+        ccp_text: Some(main),
+        stories: [0, 0, 0, 0, len + 1, 0],
+        box_cps: vec![0, len, len + 1],
+        boxes: vec![(0, 9), (1, 0)],
+        ..Word97::default()
+    };
+    let (t, warnings) = place(&mut session(), &doc);
+    assert_eq!(t.plain_text(), "a\tb\nx\tc\n\td");
+    assert_eq!(warnings, [TABLES, BOXES]);
+}
+
+/// The tab to a covered cell isn't underlined like the mark of the cell before it, and the row has the
+/// paragraph formatting of its last cell that isn't covered.
+#[test]
+fn a_covered_cell_does_not_format_its_row() {
+    let placed = |below: u16| {
+        let mut doc = document(&[row(&[(0, "a"), (DOWN, "b")]), row(&[(0, "c"), (below, "")])]);
+        // The marks of the last row's cells are underlined, and the first one's paragraph is centered.
+        let c = doc.papx[3].0;
+        doc.chpx = vec![(c, c + 2, prls(&[(0x2A3E, &[1])]))];
+        doc.papx[3].2.extend(prls(&[(0x2403, &[1])]));
+        let (t, _) = place(&mut session(), &doc);
+        let lined: String = t.runs.iter().filter(|run| run.style.underline).map(|run| run.text.replace('\n', "")).collect();
+        (t.plain_text(), lined, t.paragraph_styles().iter().map(|p| p.justify).collect::<Vec<_>>())
+    };
+    let (left, center) = (Justify::Left, Justify::Center);
+    assert_eq!(placed(BELOW), ("a\tb\nc\t\nAfter".into(), String::new(), vec![left, center, left]));
+    assert_eq!(placed(0), ("a\tb\nc\t\nAfter".into(), "\t".into(), vec![left, left, left]));
+}
+
+/// The same table places the same text from a `.docx` document.
+#[test]
+fn a_table_places_the_same_text_as_in_a_docx_document() {
+    let tables: [[[u16; 3]; 2]; 7] = [
+        [[ACROSS | DOWN, AFTER | DOWN, 0], [ACROSS | BELOW, AFTER | BELOW, 0]],
+        [[ACROSS | DOWN, AFTER | DOWN, 0], [BELOW, 0, 0]],
+        [[0, DOWN, DOWN], [BELOW, BELOW, BELOW]],
+        [[AFTER, AFTER, ACROSS], [AFTER, ACROSS, AFTER]],
+        [[DOWN, ACROSS, AFTER], [ACROSS | BELOW, AFTER, AFTER]],
+        [[ACROSS | DOWN, AFTER, AFTER], [ACROSS | BELOW, AFTER, AFTER]],
+        [[BELOW, ACROSS | BELOW, AFTER], [BELOW, ACROSS | BELOW, AFTER]],
+    ];
+    let word = |r: usize, c: usize| format!("r{r}c{c}");
+    for merges in tables {
+        let rows: Vec<Row> =
+            (0..2).map(|r| Row { cells: (0..3).map(|c| word(r, c)).collect(), ..row(&merges[r].map(|tcgrf| (tcgrf, ""))) }).collect();
+        let (doc, warnings) = place(&mut session(), &document(&rows));
+        assert_eq!(warnings, [TABLES]);
+
+        let cell = |r: usize, c: usize| {
+            let across = ["", "<w:hMerge/>", r#"<w:hMerge w:val="restart"/>"#][usize::from(merges[r][c] & 3)];
+            let down = ["", "<w:vMerge/>", "", r#"<w:vMerge w:val="restart"/>"#][usize::from(merges[r][c] >> 5)];
+            let text = docx_pictures::paragraph(&docx_pictures::words(&word(r, c)));
+            format!("<w:tc><w:tcPr>{across}{down}</w:tcPr>{text}</w:tc>")
+        };
+        let rows: String = (0..2).map(|r| format!("<w:tr>{}</w:tr>", (0..3).map(|c| cell(r, c)).collect::<String>())).collect();
+        let after = docx_pictures::paragraph(&docx_pictures::words("After"));
+        let body = format!("<w:tbl><w:tblGrid>{}</w:tblGrid>{rows}</w:tbl>{after}", "<w:gridCol/>".repeat(3));
+        let docx = docx_pictures::package(&docx_pictures::main_part(&body), &[], &[]);
+        let (docx, _) = docx_pictures::place(&mut docx_pictures::session(), &docx);
+        assert_eq!(doc.plain_text(), docx.plain_text(), "{merges:?}");
+    }
+}

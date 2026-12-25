@@ -15,7 +15,8 @@
 //!   (U+000D) ends a paragraph, and so does a page or section break (U+000C) at the end of a
 //!   paragraph's properties (PapxFkp); a line break
 //!   (U+000B) starts a new paragraph in the same formatting. A table's cells (cell marks, U+0007)
-//!   are separated by tabs and each row (a table terminating mark) is a paragraph. Tabs are tabs,
+//!   are separated by tabs and each row (a table terminating mark) is a paragraph; of merged cells,
+//!   only the first gives its text ([`merged`]). Tabs are tabs,
 //!   and U+001E and U+001F are the nonbreaking and optional hyphens. Of a field (U+0013, U+0014 and
 //!   U+0015), its result is read.
 //! - Text boxes: the text of the main text's text boxes is placed after the main text, box after
@@ -101,6 +102,7 @@ use super::{EngineError, Paint, Result, bad, fileio};
 
 mod boxes;
 mod headers;
+mod merged;
 mod notes;
 mod pictures;
 
@@ -385,9 +387,10 @@ fn pieces(clx: &[u8], prl_left: &mut usize, cmd: &str) -> Result<(Vec<Piece>, Ve
 
 /// The sprms the reader knows that a Prm0 can name, by their `isprm` (§2.9.215); each has a
 /// one-byte operand.
-const PRM0: [(u16, u16); 18] = [
+const PRM0: [(u16, u16); 19] = [
     (0x04, 0x2602),
     (0x05, 0x2461),
+    (0x18, 0x2416),
     (0x19, 0x2417),
     (0x41, 0x0800),
     (0x42, 0x0801),
@@ -1399,6 +1402,8 @@ struct Reader<'a> {
     cell_end: Option<(Para, Chars)>,
     /// A cell just ended: a tab goes before the next character of its row.
     cell_tab: bool,
+    /// The cells of the story being read that merged cells cover.
+    cells: merged::Cells,
     /// The fields open: true while their instructions are being read.
     fields: Vec<bool>,
     /// The fields of `fields` whose instructions are being read.
@@ -1444,6 +1449,7 @@ impl<'a> Reader<'a> {
             pending: None,
             cell_end: None,
             cell_tab: false,
+            cells: merged::Cells::default(),
             fields: vec![],
             in_instructions: 0,
             field_start: None,
@@ -1485,7 +1491,7 @@ impl<'a> Reader<'a> {
                 // text, is left out with it.
                 left_out = !shown;
                 match part {
-                    _ if shown => {}
+                    _ if shown || self.in_covered_cell(part) => {}
                     Part::Note { kind, .. } => set(&mut self.seen.hidden_notes, kind),
                     _ => self.seen.hidden_boxes = true,
                 }
@@ -1497,6 +1503,9 @@ impl<'a> Reader<'a> {
                 matches!(c, '\r' | '\u{7}')
                     || (c == '\u{C}' && run_at(papx, fc).and_then(|i| papx.get(i)).is_some_and(|r| r.end == fc + u32::from(width)))
             };
+            if !left_out {
+                self.find_covered_cells(text, start..story_end, chpx, papx, ends);
+            }
             let end = text.get(start..story_end).and_then(|rest| rest.iter().position(ends)).map_or(story_end, |at| start + at + 1);
             let segment = text.get(start..end).unwrap_or_default();
             // The mark that guards a header or footer, after the mark of its last paragraph.
@@ -1549,7 +1558,9 @@ impl<'a> Reader<'a> {
                     }
                 };
                 cached = Some((key, chars));
-                self.character(ch.0, chars, k + 1 == segment.len() && ends(ch));
+                if !self.covered(ch.0, &chars) {
+                    self.character(ch.0, chars, k + 1 == segment.len() && ends(ch));
+                }
                 self.at += 1;
             }
             start = end;
