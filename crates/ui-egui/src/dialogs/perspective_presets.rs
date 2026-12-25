@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
 use vectorcraft_engine::cmd::perspgrid::{PRESET_EXTS, PRESET_FORMAT};
 use vectorcraft_tools::distort::perspective::GridDefinition;
-use vectorcraft_tools::distort::perspective::define::{BUILTINS, first_artboard, is_builtin};
+use vectorcraft_tools::distort::perspective::define::{BUILTINS, first_artboard, is_builtin, place_of_name};
 
 use super::perspective_grid::word;
 use crate::VectorcraftApp;
@@ -155,9 +155,9 @@ impl PresetsDialog {
         self.inputs = Some((artboard, language, saved.clone()));
     }
 
-    /// The place of the preset named `name`, trimmed and in any case.
+    /// The place of the preset named `name`, trimmed: an exact match first, then one in any case.
     fn index_of(&self, name: &str) -> Option<usize> {
-        self.presets.iter().position(|p| p.name.eq_ignore_ascii_case(name.trim()))
+        place_of_name(self.presets.iter().map(|p| p.name.as_str()), name.trim())
     }
 
     /// The place of the selected preset: the first one when `selected` names none.
