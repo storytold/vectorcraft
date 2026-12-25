@@ -1238,8 +1238,10 @@ impl<'a> Reader<'a> {
             head.graphic = true;
         }
         if boolean(o, crate::symbol_guides::ENABLED_KEY) == Some(true) {
-            head.guides = Some(match o.nums(crate::symbol_guides::GRID_KEY)[..] {
-                [left, right, top, bottom, ..] => Some([left, right, top, bottom]),
+            // Another value among the first four leaves no usable grid: the numbers after it would
+            // take the places of other guides.
+            head.guides = Some(match o.get(crate::symbol_guides::GRID_KEY) {
+                Some([V::Num(left), V::Num(right), V::Num(top), V::Num(bottom), ..]) => Some([*left, *right, *top, *bottom]),
                 _ => None,
             });
         }

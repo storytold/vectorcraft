@@ -2172,8 +2172,9 @@ fn an_ai_symbol_library_without_layers_keeps_its_symbols() {
 
 /// The export type (1 Graphic, any other number Movie Clip) and 9-slice guides of each symbol, in
 /// a file with layers and in a library: guides that are off are left out even with a grid, and
-/// guides that are on without a usable grid are left out with a warning. A 4 pt wide symbol's
-/// guides 1 pt in from its edges are a quarter in.
+/// guides that are on without a usable grid are left out with a warning, a grid with text in place
+/// of a guide included, whose other numbers make usable guides. A 4 pt wide symbol's guides 1 pt in
+/// from its edges are a quarter in.
 #[test]
 fn the_export_type_and_nine_slice_guides_of_symbols_are_read() {
     use vectorcraft_doc::{SymbolExportType, SymbolNineSlice};
@@ -2187,7 +2188,12 @@ fn the_export_type_and_nine_slice_guides_of_symbols_are_read() {
         ("Unknown", kind(3), SymbolExportType::MovieClip, None),
         ("Bare", String::new(), SymbolExportType::MovieClip, None),
     ];
-    let bad = [("Missing", on.to_string()), ("Short", format!("{on}{}", grid("1 3 3"))), ("Crossed", format!("{on}{}", grid("3 1 1 3 0 0")))];
+    let bad = [
+        ("Missing", on.to_string()),
+        ("Short", format!("{on}{}", grid("1 3 3"))),
+        ("Crossed", format!("{on}{}", grid("3 1 1 3 0 0"))),
+        ("Worded", format!("{on}{}", grid("1 (x) 3 3 1 0"))),
+    ];
     let define =
         |name: &str, options: &str| symbol_def(name, &symbol_square(-2.0, -2.0, 2.0, 2.0), 5).replacen("%_;\n", &format!("{options}%_;\n"), 1);
     let good: String = cases.iter().map(|(name, options, ..)| define(name, options)).collect();
