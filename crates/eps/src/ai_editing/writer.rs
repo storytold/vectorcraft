@@ -222,6 +222,9 @@ struct Charges {
     /// The images written without their Warp for lack of a check, and those in the definitions written.
     drawn_warps: usize,
     kept_drawn_warps: usize,
+    /// [`Writer::image_shape_bytes`], and those in the definitions written.
+    image_shape_bytes: usize,
+    kept_image_shape_bytes: usize,
     /// [`Writer::painted`], and the Repeaters written without their distortion with those of them in
     /// the definitions written.
     painted: usize,
@@ -362,6 +365,8 @@ pub(super) struct Writer<'a> {
     image_shapes_written: bool,
     /// The image data of those images themselves, beside the data of their drawn looks.
     image_shape_bytes: usize,
+    /// Those bytes in the pattern and symbol definitions written.
+    definition_image_shape_bytes: usize,
     /// An image with shadows, glows, feathers and blurs alone was written without them for the limit
     /// on image data, which has room for them without [`Self::image_shape_bytes`].
     image_effects_short: bool,
@@ -795,6 +800,7 @@ impl<'a> Writer<'a> {
             image_effects_written: false,
             image_shapes_written: false,
             image_shape_bytes: 0,
+            definition_image_shape_bytes: 0,
             image_effects_short: false,
             image_left_out: false,
             definition_objects: 0,
@@ -928,6 +934,8 @@ impl<'a> Writer<'a> {
             kept_checks: self.definition_checks,
             drawn_warps: self.drawn_warps,
             kept_drawn_warps: self.definition_drawn_warps,
+            image_shape_bytes: self.image_shape_bytes,
+            kept_image_shape_bytes: self.definition_image_shape_bytes,
             painted: self.painted,
             undistorted: self.undistorted,
             kept_undistorted: self.definition_undistorted,
@@ -974,6 +982,7 @@ impl<'a> Writer<'a> {
         self.definition_compared = c.kept_compared + (self.brush_set.compared() - c.compared);
         self.definition_checks = c.kept_checks + (c.checks_left - self.checks_left);
         self.definition_drawn_warps = c.kept_drawn_warps + (self.drawn_warps - c.drawn_warps);
+        self.definition_image_shape_bytes = c.kept_image_shape_bytes + (self.image_shape_bytes - c.image_shape_bytes);
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
         self.definition_freeform_patches = c.kept_freeform_patches + (c.freeform_patches - self.freeform_patches);
         self.definition_piece_stops = c.kept_piece_stops + (c.piece_stops - self.piece_stops);
@@ -1000,6 +1009,7 @@ impl<'a> Writer<'a> {
         self.compare_back(c);
         self.checks_left = c.checks_left - (self.definition_checks - c.kept_checks);
         self.drawn_warps = c.drawn_warps + (self.definition_drawn_warps - c.kept_drawn_warps);
+        self.image_shape_bytes = c.image_shape_bytes + (self.definition_image_shape_bytes - c.kept_image_shape_bytes);
         if self.drawn_warps == 0 {
             self.warnings.retain(|w| w != styles::WARPED_IMAGES);
         }

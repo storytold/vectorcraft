@@ -70,16 +70,17 @@ fn images_in(n: &Node) -> u64 {
 /// Does `object`, an image, with the effects of `appearance`, as the reader reads them, draw as `look`,
 /// its art as baking left it? `look` is taken as a file's drawn look holds it: without its opacity
 /// mask and its shadows, glows, feathers and blurs, shown, opaque and in the Normal mode. The
-/// comparison is the reader's, apart from the pages the reader weighs it on.
+/// comparison is the reader's, apart from the pages the reader weighs it on. `None` when they can't be
+/// compared ([`can_compare`]), for which the reader keeps the look without taking a check.
 pub(crate) fn image_draws_as(
     object: &Node,
     appearance: &Appearance,
     look: &Node,
     patterns: &[PatternDef],
     images: &BTreeMap<String, ImageBlob>,
-) -> bool {
+) -> Option<bool> {
     if !can_compare(appearance, look) {
-        return false;
+        return None;
     }
     let mut live = without_raster_effects(object, appearance);
     let mut drawn = look.clone();
@@ -90,7 +91,7 @@ pub(crate) fn image_draws_as(
     for n in [&mut live, &mut drawn] {
         (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
     }
-    warped_alike(&live, &drawn, None, NodeId(0), &Shared { patterns, images }, &[], &mut Spent::default())
+    Some(warped_alike(&live, &drawn, None, NodeId(0), &Shared { patterns, images }, &[], &mut Spent::default()))
 }
 
 /// Take the effects off `n` and everything in it.
