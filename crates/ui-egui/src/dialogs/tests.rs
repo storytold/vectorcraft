@@ -538,6 +538,37 @@ fn the_transform_effect_dialog_has_its_controls_previews_them_and_shows_them_aga
     assert_eq!((flag(&app, "objects"), flag(&app, "strokes")), (true, true));
 }
 
+/// The Transform effect's dialog refuses a value its rows cannot hold, and takes a length as text for a distance.
+#[test]
+fn the_transform_effect_dialog_refuses_values_its_rows_cannot_hold() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.run("effect.dialog", json!({"effect": "distort.transform"})).unwrap();
+    settle(&mut app);
+    // Text may have white space around it.
+    set_all(&mut app, [("reference", json!(8)), ("moveH", json!("1 in")), ("scaleH", json!("50\n")), ("rotate", json!("\t30"))]);
+    for (field, value) in [
+        ("reference", json!("bottomRight")),
+        ("reference", json!(9)),
+        ("reference", json!(4.5)),
+        ("moveH", json!("far")),
+        ("moveH", json!(2.0e7)),
+        ("scaleV", json!(true)),
+        ("scaleV", json!("2 in")),
+        ("scaleV", json!(100_001)),
+        ("rotate", json!("1 in")),
+    ] {
+        let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": value}));
+        assert_eq!(r["error"], format!("`{field}` can't take {value}"), "{r}");
+    }
+    // The Scale, Move and Rotate row holds no value of its own.
+    let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "transform", "value": 1}));
+    assert_eq!(r["error"], "unknown field `transform`", "{r}");
+    let kept = ["reference", "moveH", "scaleH", "scaleV", "rotate"].map(|key| num(&app, key));
+    assert_eq!(kept, [8.0, 72.0, 50.0, 100.0, 30.0]);
+}
+
 /// The names of the sliders and number fields in the window's access tree.
 fn slider_and_field_names(app: &mut VectorcraftApp) -> Vec<String> {
     let out = frame(app, vec![]);

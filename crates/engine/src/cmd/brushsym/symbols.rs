@@ -811,7 +811,8 @@ pub(crate) fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64
     if !expands_as_drawn(&inst) {
         return expand_in_place(d, id).map(Some);
     }
-    let Some(art) = crate::cmd::flatten::instance_group_as_drawn(d, &inst) else { return Ok(Some(false)) };
+    let faces = crate::cmd::flatten::shows_faces(d, &inst);
+    let Some(art) = crate::cmd::flatten::instance_group_as_drawn(d, &inst, faces) else { return Ok(Some(false)) };
     let Some(rest) = left.checked_sub((art.count_with_masks() as u64).saturating_sub(bound)) else { return Ok(None) };
     *left = rest;
     let art = Node { id, visible: inst.visible, locked: inst.locked, ..d.reid(&art) };

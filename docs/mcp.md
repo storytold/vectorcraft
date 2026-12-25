@@ -216,7 +216,18 @@ filled area after rounding to font units.
    visible outlines** is enabled.
    TrueType metrics include curve control points, so the reported side
    bearings can differ from the visible margins in TTF, WOFF and WOFF2.
-4. Enter optional kerning pairs such as `AV -60, To -30` on the **Kerning** tab.
+4. Choose **Auto Space and Kern** on the **Kerning** tab to space and kern the
+   whole font in one step. **Margin on each side** sets the space around each
+   glyph. A glyph with custom metrics keeps them. Combining marks, right-to-left
+   characters, Han, kana, Hangul, private-use characters and the underscore get no
+   automatic pairs; enter the pairs that they need yourself. Glyphs on `glyph:`
+   artboards take the margin and get no pairs. The run shows its
+   progress and has a **Cancel** button. Pairs that you added, changed or deleted
+   stay that way in the next run unless you turn off **Keep pairs set by hand**.
+   If a run left pairs, its own or those set by hand, and you then clear the
+   whole list, the next run starts over and can make the deleted pairs again.
+   One undo step takes the result back.
+   You can also enter kerning pairs such as `AV -60, To -30`.
    Enter sample text to see the compiled outlines and pair adjustments. The
    preview follows each change of the settings and the drawing after a short
    wait when jobs run on worker threads. A drag in progress is drawn when it ends.
@@ -21947,18 +21958,20 @@ effect, flat and unlit. Every face shows the point of the art it is made from: a
 with the twist and taper undone, a Revolve's surface the point of the profile that sweeps through it, and a Revolve's
 end cap the paint of its rim. Transparent stops and a pattern's gaps are clear in the texture. This placement is
 VectorCraft's own rule. A gradient fitted to type fits its layout, and art inside a clipping path keeps the part of the
-gradient that the clipping path shows. The effects before the 3D effect, of the object, its groups, and its fill or
-stroke, move the paint as they move it on flat art: a gradient follows Transform, Free Distort and the Warp effects, and
-a pattern follows Transform with Transform Patterns on. When that gives a paint that the 3D effect draws a different
+gradient that the clipping path shows. The points of a freeform gradient spread by the size of that layout, or of the
+whole art; on a type path with a fill or stroke of its own, they spread by the size of the path.
+The effects before the 3D effect, of the object, its groups, and its fill or stroke, move the paint as they
+move it on flat art: a gradient follows Transform, Free Distort and the Warp effects, and a pattern follows Transform with Transform Patterns on. When that gives a paint that the 3D effect draws a different
 place on each copy of a Transform effect, each copy is a solid of its own; otherwise, as for a pattern with Transform
 Patterns off, the copies are one solid. One Transform makes at most 64 such solids. Past that, when the copies of an
 Extrude & Bevel or Inflate would have more faces than one object takes, when the group would pass the 4,096 shapes that
 an effect takes, and before a 3D (Classic) effect, the copies are one solid. They are one solid too, however
 many there are, when the 3D effect is on a fill or stroke, with the Transform on the object or on that fill or stroke. A
 paint that would differ between copies that are one solid is one color: a gradient, and a pattern with Transform Patterns on. A contour gradient, a gradient along or across a
-stroke, a freeform gradient on type, on art inside a clipping path or on art that one of these effects moves, and the
-paint of a Revolve's or an Extrude & Bevel's side that shows graphics are exported in one color, the average of the
-gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
+stroke, a freeform gradient on art that one of these effects moves, on type that any effect reshapes before the 3D
+effect, on art that any effect reshapes after a clipping path cuts it, on type in perspective or on the characters of
+stretched or sheared type, and the paint of a Revolve's or an Extrude & Bevel's side that shows graphics are
+exported in one color, the average of the gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
 without a warning, except where copies that are one solid would each have it in a different place: `warnings` then
 reports it as a paint in one color. A solid with a library surface has no texture of its
 gradient or pattern either: the surface's own base color replaces the paint, and a surface without one takes the paint's
