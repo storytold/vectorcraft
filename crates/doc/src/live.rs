@@ -67,11 +67,13 @@ pub use expand::{
     DepthOutliner, Hooks, MAX_GENERATED, MAX_HOOK_DEPTH, Outliner, PatternTiles, affine_near, charge_generated, charging_unreserved, counts_work,
     expand_deep, expand_deep_hooks, expand_deep_mounted_hooks, expand_live, expand_live_hooks, expand_live_with, expanded_group,
     expanded_group_bounded, expanded_group_charged, expanded_group_hooks, expanded_group_with_children, expanded_repeat_group_charged,
-    expanded_repeat_group_drawing, generation_refusals, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image,
-    move_warp_piece, reserve_copy_work, reserve_placement_work, subtree_has_live, warp_piece_corners, with_generation_budget,
+    expanded_repeat_group_drawing, generation_refusals, has_work_room, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost,
+    mesh_warp_image, move_warp_piece, reserve_copy_work, reserve_placement_work, subtree_has_live, warp_piece_corners, with_generation_budget,
     with_inner_placement_work, with_placement_work, without_second_charge,
 };
-pub(crate) use expand::{expanded_clip_group, max_char_reach, max_outset, max_outset_enveloped, max_outset_turned, warp_image_pieces};
+pub(crate) use expand::{
+    expanded_clip_group, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped, max_outset_turned, warp_image_pieces,
+};
 #[cfg(test)]
 use mesh::grid_eval;
 pub use mesh::{
@@ -1682,6 +1684,38 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// The pieces of a distorted image reach past their triangles by a distance of their own. A bending
+    /// map takes the corners they are clipped by, so that they keep it.
+    #[test]
+    fn moved_pieces_of_a_distorted_image_keep_their_overlap() {
+        let next = |p: Point| Point::new(p.x + p.x * p.x / 900.0, p.y + p.x * p.x / 300.0);
+        let im = crate::ImageObject {
+            key: "pic".into(),
+            width: 100,
+            height: 100,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
+        n.set_image_corners([(0.0, 0.0), (400.0, 30.0), (380.0, 300.0), (20.0, 200.0)].map(Point::from)).unwrap();
+        // With 4 cells the overlap is less than 2% of a side.
+        for cells in [4_usize, 8, 32] {
+            let g = warp_image_pieces(&n, &im, &|p| p, cells, (false, false), Some(0.5), None);
+            let pieces = g.children().unwrap();
+            assert_eq!(pieces.len(), 2 * cells * cells);
+            for (at, piece) in pieces.iter().enumerate() {
+                let want = warp_piece_corners(piece).unwrap().map(next);
+                let mut piece = (**piece).clone();
+                move_warp_piece(&mut piece, &next);
+                let got = warp_piece_corners(&piece).unwrap();
+                let off = [0, 1, 2].map(|i| got[i].distance(want[i])).into_iter().fold(0.0, f64::max);
+                assert!(off < 1e-6, "{cells} cells, piece {at}: {got:?} {want:?}");
             }
         }
     }

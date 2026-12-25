@@ -5,10 +5,17 @@
 //! - Text: `\par`, `\line` and `\sect` start a new paragraph, and so does `\row` (the end of a
 //!   table row, whose cells, ended by `\cell` or `\nestcell`, are separated by tabs). `\tab` is a
 //!   tab, `\uN` a Unicode character (the `\ucN` fallback characters after it are skipped), and
-//!   `\'hh` a byte in Windows-1252, or in Mac Roman after `\mac` or `\ansicpg10000`. Of a `\upr`
-//!   group's ANSI and Unicode (`\*\ud`) groups, the Unicode one is read. The control
-//!   symbols `\~`, `\-` and `\_` and the control words for quotes, dashes, bullets and special
-//!   spaces are their characters.
+//!   `\'hh` a byte in the code page of the font it is set in. Of a `\upr` group's ANSI and
+//!   Unicode (`\*\ud`) groups, the Unicode one is read. The control symbols `\~`, `\-` and `\_`
+//!   and the control words for quotes, dashes, bullets and special spaces are their characters.
+//! - Code pages: a font's is the one its font table entry names with `\cpg`, else the one its
+//!   `\fcharset` stands for. A font that names none uses the document's: `\ansicpg`, else the
+//!   page of `\ansi`, `\mac`, `\pc` or `\pca`, else Windows-1252. `\fcharset0` is Windows-1252,
+//!   except in a Mac Roman document, where it is Mac Roman, and `\fcharset2` (a symbol font) is
+//!   Windows-1252 for the text set in it. A code page VectorCraft has no table for counts as not
+//!   named. In the East Asian code pages (932, 936, 949, 950) a lead byte and its trail byte are
+//!   one character, across two `\'hh` too; a lead byte without its trail byte is U+FFFD in the
+//!   formatting the lead byte has.
 //! - Character formatting, reset by `\plain`: the font table's font (`\f`, else `\deff`), the size
 //!   (`\fs`), bold, italic, underline (every underline style), strikethrough, all caps, small caps,
 //!   superscript and subscript, baseline shift (`\up`, `\dn`) and the color table's color (`\cf`).
@@ -28,6 +35,8 @@
 
 use std::collections::HashMap;
 
+use craft_codepage::{MAC_ROMAN_CODE_PAGE, SYMBOL_CODE_PAGE, charset_code_page, is_text_code_page};
+use craft_rtf::TextDecoder;
 use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
 
 use super::text::{self, Story};
@@ -158,7 +167,8 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<Story> {
                     b'~' => r.put('\u{A0}'),
                     b'-' => r.put('\u{AD}'),
                     b'_' => r.put('\u{2011}'),
-                    b'\\' | b'{' | b'}' => r.put(char::from(next)),
+                    // These bytes can be the trail byte of a double-byte character.
+                    b'\\' | b'{' | b'}' => r.byte(next),
                     // Other control symbols (index entries, formula characters) count as one
                     // character of a `\uN` fallback.
                     _ => r.skip = r.skip.saturating_sub(1),
@@ -197,6 +207,11 @@ fn control_word(bytes: &[u8], at: usize) -> (&str, Option<i32>, usize) {
         end += 1;
     }
     (word, n, end)
+}
+
+/// The code page a control word names with parameter `n`, when VectorCraft reads it.
+fn readable_page(n: i32) -> Option<u16> {
+    u16::try_from(n).ok().filter(|&page| is_text_code_page(page))
 }
 
 /// What the characters of the current group are part of.
@@ -291,16 +306,35 @@ impl Default for Group {
     }
 }
 
+/// The character set a font table entry names for the 8-bit text set in its font.
+#[derive(Clone, Copy, Debug, Default)]
+struct FontSet {
+    /// `\cpg`, when it is a code page VectorCraft reads.
+    cpg: Option<u16>,
+    /// `\fcharset`.
+    charset: Option<i32>,
+}
+
 #[derive(Default)]
 struct Reader {
     group: Group,
     stack: Vec<Group>,
     /// Groups opened past [`MAX_GROUPS`] and not yet closed.
     overflow: usize,
-    /// `\'hh` bytes are Mac Roman (else Windows-1252).
-    mac: bool,
+    /// The code page of the document's character set (`\ansi`, `\mac`, `\pc`, `\pca`).
+    charset: Option<u16>,
+    /// The document's code page (`\ansicpg`), when it is one VectorCraft reads.
+    ansicpg: Option<u16>,
+    /// Decodes the text's bytes; it holds a lead byte until its trail byte.
+    decoder: TextDecoder,
+    /// The characters `decoder` gives for a byte (empty between bytes).
+    decoded: String,
+    /// The code page and the character formatting of the last byte read.
+    byte_page: u16,
+    byte_chars: Chars,
     default_font: i32,
     fonts: HashMap<i32, String>,
+    font_sets: HashMap<i32, FontSet>,
     /// The font the font table is naming.
     font: i32,
     font_name: String,
@@ -325,6 +359,7 @@ struct Reader {
 
 impl Reader {
     fn open(&mut self) {
+        self.finish_bytes();
         self.skip = 0;
         if self.stack.len() >= MAX_GROUPS {
             self.overflow += 1;
@@ -338,6 +373,7 @@ impl Reader {
 
     /// Ends a group; false when it was the outermost one.
     fn close(&mut self) -> bool {
+        self.finish_bytes();
         self.skip = 0;
         if self.overflow > 0 {
             self.overflow -= 1;
@@ -370,9 +406,79 @@ impl Reader {
         }
     }
 
-    /// Byte `b` of the file's character set.
+    /// The character set of the font the font table is naming; None once the table is full.
+    fn font_set(&mut self) -> Option<&mut FontSet> {
+        if self.font_sets.len() >= MAX_TABLE && !self.font_sets.contains_key(&self.font) {
+            return None;
+        }
+        Some(self.font_sets.entry(self.font).or_default())
+    }
+
+    /// The code page of bytes read now: that of the current font (in the font table, the font being
+    /// named), else the document's.
+    fn code_page(&self) -> u16 {
+        let document = self.ansicpg.or(self.charset).unwrap_or(1252);
+        let font = match self.group.dest {
+            Dest::Fonts => self.font,
+            _ => self.group.chars.font.unwrap_or(self.default_font),
+        };
+        let set = self.font_sets.get(&font).copied().unwrap_or_default();
+        let named = set.cpg.or_else(|| match set.charset? {
+            0 => (document != MAC_ROMAN_CODE_PAGE).then_some(1252),
+            n => match charset_code_page(n) {
+                // A symbol font's bytes number its glyphs; its name is the document's text.
+                Some(SYMBOL_CODE_PAGE) => (self.group.dest != Dest::Fonts).then_some(1252),
+                page => page,
+            },
+        });
+        named.unwrap_or(document)
+    }
+
+    /// Byte `b` of the file's text: skipped when it is a `\uN` fallback character.
     fn byte(&mut self, b: u8) {
-        self.put(if self.mac { text::mac_roman(b) } else { text::windows_1252(b) });
+        if self.skip > 0 {
+            self.skip -= 1;
+            return;
+        }
+        self.high = None;
+        if self.group.dest == Dest::Skip {
+            return;
+        }
+        let page = self.code_page();
+        if page != self.byte_page {
+            self.finish_bytes();
+        }
+        self.byte_page = page;
+        let lead = std::mem::replace(&mut self.byte_chars, self.group.chars);
+        self.decode(lead, |decoder, out| decoder.byte(b, page, out));
+    }
+
+    /// Ends the bytes read so far: a lead byte still waiting for its trail byte is U+FFFD, in the
+    /// character formatting the lead byte was read in.
+    fn finish_bytes(&mut self) {
+        let chars = std::mem::replace(&mut self.group.chars, self.byte_chars);
+        self.decode(self.byte_chars, TextDecoder::finish);
+        self.group.chars = chars;
+    }
+
+    /// Adds the characters `read` takes from the decoder to the current destination. When a byte
+    /// is not the trail byte of the lead byte before it, U+FFFD comes before the byte's own
+    /// character, in the lead byte's formatting `lead`.
+    fn decode(&mut self, lead: Chars, read: impl FnOnce(&mut TextDecoder, &mut String)) {
+        let mut decoded = std::mem::take(&mut self.decoded);
+        read(&mut self.decoder, &mut decoded);
+        let mut own = decoded.as_str();
+        if let Some(rest) = own.strip_prefix(char::REPLACEMENT_CHARACTER).filter(|rest| !rest.is_empty()) {
+            let chars = std::mem::replace(&mut self.group.chars, lead);
+            self.character(char::REPLACEMENT_CHARACTER);
+            self.group.chars = chars;
+            own = rest;
+        }
+        for c in own.chars() {
+            self.character(c);
+        }
+        decoded.clear();
+        self.decoded = decoded;
     }
 
     /// Character `c` read from the file: skipped when it is a `\uN` fallback character.
@@ -385,8 +491,14 @@ impl Reader {
         self.text(c);
     }
 
-    /// Character `c` in the current destination.
+    /// Character `c`, which a control word or symbol stands for, after the bytes before it.
     fn text(&mut self, c: char) {
+        self.finish_bytes();
+        self.character(c);
+    }
+
+    /// Character `c` in the current destination.
+    fn character(&mut self, c: char) {
         match self.group.dest {
             Dest::Body if self.group.chars.hidden => {}
             Dest::Body => {
@@ -419,6 +531,7 @@ impl Reader {
 
     /// Ends the paragraph being read (unless its mark is hidden text).
     fn end_paragraph(&mut self) {
+        self.finish_bytes();
         if self.group.dest != Dest::Body || self.group.chars.hidden {
             return;
         }
@@ -433,6 +546,7 @@ impl Reader {
 
     /// Unicode character (or UTF-16 code unit) `n`, a negative `n` standing for `n + 65536`.
     fn unicode(&mut self, n: i32) {
+        self.finish_bytes();
         let unit = n.rem_euclid(0x10000) as u16;
         match (self.high.take(), unit) {
             (Some(high), 0xDC00..=0xDFFF) => {
@@ -449,6 +563,21 @@ impl Reader {
             }
         }
         self.skip = self.group.uc;
+    }
+
+    /// The rest of the current group is part of `dest`; the bytes before it are not.
+    fn begin(&mut self, dest: Dest) {
+        self.finish_bytes();
+        self.group.dest = dest;
+    }
+
+    /// The text after this point is hidden (`\v`) or not. A lead byte waiting for its trail byte
+    /// ends with the text before a change, so no character is part hidden and part visible.
+    fn set_hidden(&mut self, hidden: bool) {
+        if self.group.chars.hidden != hidden {
+            self.finish_bytes();
+            self.group.chars.hidden = hidden;
+        }
     }
 
     /// Control word `w` with parameter `n`; `starred` when `\*` came before it.
@@ -470,7 +599,7 @@ impl Reader {
         }
         // An ignorable destination (`\*`): VectorCraft reads none of them.
         if starred {
-            self.group.dest = Dest::Skip;
+            self.begin(Dest::Skip);
             return;
         }
         if self.group.dest == Dest::Skip {
@@ -483,20 +612,34 @@ impl Reader {
         let c = &mut self.group.chars;
         let p = &mut self.group.para;
         match w {
-            "fonttbl" => self.group.dest = Dest::Fonts,
-            "colortbl" => self.group.dest = Dest::Colors,
+            "fonttbl" => self.begin(Dest::Fonts),
+            "colortbl" => self.begin(Dest::Colors),
             "upr" => self.group.upr = true,
             "stylesheet" | "info" | "pict" | "object" | "shp" | "nonshppict" | "header" | "headerl" | "headerr" | "headerf" | "footer"
             | "footerl" | "footerr" | "footerf" | "footnote" | "annotation" | "fldinst" | "pn" | "listtable" | "listoverridetable" | "revtbl"
             | "rsidtbl" | "filetbl" | "bkmkstart" | "bkmkend" | "xe" | "tc" | "txe" | "template" | "ftnsep" | "ftnsepc" | "ftncn" | "aftnsep"
-            | "aftnsepc" | "aftncn" | "nonesttables" => self.group.dest = Dest::Skip,
-            "ansi" | "pc" | "pca" => self.mac = false,
-            "mac" => self.mac = true,
-            "ansicpg" => self.mac = v == 10000,
+            | "aftnsepc" | "aftncn" | "nonesttables" => self.begin(Dest::Skip),
+            "ansi" => self.charset = Some(1252),
+            "mac" => self.charset = Some(MAC_ROMAN_CODE_PAGE),
+            "pc" => self.charset = Some(437),
+            "pca" => self.charset = Some(850),
+            "ansicpg" => self.ansicpg = readable_page(v).or(self.ansicpg),
             "deff" => self.default_font = v,
             "f" if self.group.dest == Dest::Fonts => {
+                self.finish_bytes();
                 self.commit_font();
                 self.font = v;
+                self.font_sets.remove(&v);
+            }
+            "fcharset" if self.group.dest == Dest::Fonts => {
+                if let Some(set) = self.font_set() {
+                    set.charset = Some(v);
+                }
+            }
+            "cpg" if self.group.dest == Dest::Fonts => {
+                if let Some(set) = self.font_set() {
+                    set.cpg = readable_page(v);
+                }
             }
             "f" => c.font = Some(v),
             "red" | "green" | "blue" if self.group.dest == Dest::Colors => {
@@ -513,10 +656,12 @@ impl Reader {
             "u" => self.unicode(v),
             "par" | "line" | "sect" => self.end_paragraph(),
             "row" | "nestrow" => {
+                self.finish_bytes();
                 self.cell_tab = false;
                 self.end_paragraph();
             }
             "cell" | "nestcell" if self.group.dest == Dest::Body && !c.hidden => {
+                self.finish_bytes();
                 if self.cell_tab {
                     self.push('\t');
                 }
@@ -537,7 +682,10 @@ impl Reader {
             "zwnj" => self.text('\u{200C}'),
             "ltrmark" => self.text('\u{200E}'),
             "rtlmark" => self.text('\u{200F}'),
-            "plain" => *c = Chars::default(),
+            "plain" => {
+                self.set_hidden(false);
+                self.group.chars = Chars::default();
+            }
             "fs" => c.half_points = n.unwrap_or(24),
             "b" => c.bold = on,
             "i" => c.italic = on,
@@ -553,7 +701,7 @@ impl Reader {
             "up" => c.shift = n.unwrap_or(6),
             "dn" => c.shift = n.unwrap_or(6).saturating_neg(),
             "cf" => c.color = v,
-            "v" => c.hidden = on,
+            "v" => self.set_hidden(on),
             "pard" => *p = Para::default(),
             "ql" => p.justify = Justify::Left,
             "qc" => p.justify = Justify::Center,
@@ -616,6 +764,7 @@ impl Reader {
                 ),
             )
         };
+        self.finish_bytes();
         if self.full {
             return Err(too_many());
         }
@@ -664,7 +813,7 @@ impl Reader {
                 ..ParaStyle::default()
             })
             .collect();
-        Ok(Story { runs, paras, right_markers: vec![] })
+        Ok(Story { runs, paras, right_markers: vec![], pictures: Default::default() })
     }
 }
 
@@ -688,6 +837,120 @@ mod tests {
         assert_eq!(text_of(&read(r"{\rtf1\uc1\u233\bin1 ?X}")), "éX", "binary data is one fallback character");
         let mac = read(r"{\rtf1\mac \'8e\'ca\'a5\'db\'de}");
         assert_eq!(text_of(&mac), "é\u{a0}•€ﬁ", "Mac Roman");
+    }
+
+    #[test]
+    fn escaped_bytes_read_in_the_documents_code_page() {
+        for (rtf, text) in [
+            (r"{\rtf1\ansi\ansicpg1251 \'c8\'ec\'ff}", "Имя"),
+            (r"{\rtf1\ansi\ansicpg1250 \'a3\'f3\'9f}", "Łóź"),
+            (r"{\rtf1\ansi\ansicpg932 \'93\'fa\'96\'7b A}", "日本 A"),
+            (r"{\rtf1\ansi\ansicpg936 \'d6\'d0\'ce\'c4}", "中文"),
+            (r"{\rtf1\ansi\ansicpg949 \'c7\'d1\'b1\'db}", "한글"),
+            (r"{\rtf1\ansi\ansicpg950 \'a4\'a4\'a4\'e5}", "中文"),
+            (r"{\rtf1\pc \'82}", "é"),
+            (r"{\rtf1\pca \'9b}", "ø"),
+            (r"{\rtf1\mac\ansicpg1252 \'e9}", "é"),
+        ] {
+            assert_eq!(text_of(&read(rtf)), text, "{rtf}");
+        }
+    }
+
+    #[test]
+    fn escaped_bytes_read_in_their_fonts_code_page() {
+        let s = read(concat!(
+            r"{\rtf1\ansi\ansicpg1251\deff0{\fonttbl{\f0\fcharset204 Arial;}{\f1\fcharset0 Times;}{\f2\fcharset238 Pragmatica;}",
+            r"{\f3\fcharset128 \'82\'6c\'82\'72;}{\f4\cpg1253\fcharset204 Greek;}{\f5 Plain;}{\f6\fcharset2 Symbol;}{\f7\fcharset1 Any;}}",
+            r"\'c8{\f1\'e9}{\f2\'a3}{\f3\'93\'fa}{\f4\'c1}{\f5\'c8}{\f6\'b7}{\f7\'c8}\f1\'e9\plain\'c8}"
+        ));
+        assert_eq!(text_of(&s), "ИéŁ日\u{391}И·ИéИ");
+        let name = s.runs.iter().find(|r| r.text == "日").map(|r| r.style.font_family.as_str());
+        assert_eq!(name, Some("ＭＳ"), "a font's name reads in its own code page");
+        // The default font's code page applies without a `\f`, over the document's.
+        assert_eq!(text_of(&read(r"{\rtf1\ansi\ansicpg1252\deff3{\fonttbl{\f3\fcharset161 G;}}\'c1}")), "\u{391}");
+        // Vietnamese (code page 1258) and PC (437) fonts.
+        let s = read(r"{\rtf1\ansi{\fonttbl{\f0\fcharset163 V;}{\f1\fcharset254 P;}}\'d0{\f1\'9b}}");
+        assert_eq!(text_of(&s), "\u{110}\u{A2}");
+        let mac = read(r"{\rtf1\mac{\fonttbl{\f0\fcharset0 Geneva;}{\f1\fcharset77 Monaco;}{\f2\fcharset204 C;}}\'8e{\f1\'8e}{\f2\'c8}}");
+        assert_eq!(text_of(&mac), "ééИ", "a Mac Roman document's western fonts");
+    }
+
+    #[test]
+    fn a_double_byte_character_spans_two_escapes() {
+        for (body, text) in [
+            (r"\'93\'fa", "日"),
+            ("\\'93\r\n\\'fa", "日"),
+            (r"\'93\b\'fa", "日"),
+            // Trail bytes 5C and 7B, as an escape and as an escaped backslash or brace.
+            (r"\'95\'5c\'95\\\'96\{", "表表本"),
+            // A character's two fallback bytes.
+            (r"\uc2\u26085\'93\'fa!", "日!"),
+            // A lead byte that its group, a skipped destination, a paragraph, a cell or another character cuts off.
+            (r"{\'93}A", "\u{FFFD}A"),
+            (r"{\'93\pict 00}A", "\u{FFFD}A"),
+            (r"{\'93\*\zz x}A", "\u{FFFD}A"),
+            (r"\'93\par A", "\u{FFFD}\nA"),
+            (r"\'93\cell A", "\u{FFFD}\tA"),
+            (r"a\cell\'93\row b", "a\t\u{FFFD}\nb"),
+            (r"\'93\tab A", "\u{FFFD}\tA"),
+            (r"\'93\~A", "\u{FFFD}\u{A0}A"),
+            (r"\uc0\'93\u233 A", "\u{FFFD}éA"),
+            // Text that becomes hidden or visible cuts a lead byte off too, and a hidden one is not text.
+            (r"\v\'93\v0 ABC", "ABC"),
+            (r"\v\'93\plain ABC", "ABC"),
+            (r"\'93\v\'fa\v0 A", "\u{FFFD}A"),
+            // `\v0` and `\plain` in visible text do not.
+            (r"\'93\v0\'fa\'93\plain\'fa", "日日"),
+        ] {
+            assert_eq!(text_of(&read(&format!(r"{{\rtf1\ansi\ansicpg932 {body}}}"))), text, "{body}");
+        }
+        assert_eq!(text_of(&read(r"{\rtf1\ansicpg932 A\'93")), "A\u{FFFD}", "the end of the file");
+        // Bytes written as they are, without escapes.
+        let raw = import(b"{\\rtf1\\ansicpg932 \x93\xFA\x96\\'7b}", "file.place").unwrap();
+        assert_eq!(text_of(&raw), "日本");
+    }
+
+    #[test]
+    fn a_cut_off_lead_byte_keeps_its_formatting() {
+        // Fonts J and K are Japanese, W is Western.
+        for (body, runs) in [
+            (r"\'93\f1 A", &[("\u{FFFD}", "J"), ("A", "W")][..]),
+            (r"\'93\f1\'e9", &[("\u{FFFD}", "J"), ("é", "W")]),
+            (r"\'93\f1\par A", &[("\u{FFFD}", "J"), ("\nA", "W")]),
+            (r"{\'93\f1}\f1 A", &[("\u{FFFD}", "J"), ("A", "W")]),
+            (r"\'93\f1", &[("\u{FFFD}", "J")]),
+            // A byte of the same code page that is not a trail byte.
+            (r"\'93\f2 !", &[("\u{FFFD}", "J"), ("!", "K")]),
+            (r"\deff1\f0\'93\plain A", &[("\u{FFFD}", "J"), ("A", "W")]),
+            // The default font is the whole document's.
+            (r"\'93\deff1 A", &[("\u{FFFD}A", "W")]),
+            // A font in the same code page, or none of its bytes, does not cut a lead byte off.
+            (r"\'93\f2\'fa", &[("日", "K")]),
+            (r"\'93\f1\f0\'fa", &[("日", "J")]),
+        ] {
+            let s = read(&format!(r"{{\rtf1\ansi\deff0{{\fonttbl{{\f0\cpg932 J;}}{{\f1\cpg1252 W;}}{{\f2\cpg932 K;}}}}{body}}}"));
+            let read: Vec<_> = s.runs.iter().map(|r| (r.text.as_str(), r.style.font_family.as_str())).collect();
+            assert_eq!(read, runs, "{body}");
+        }
+        let s = read(r"{\rtf1\ansi\ansicpg932 \'93\b\par A}");
+        let read: Vec<_> = s.runs.iter().map(|r| (r.text.as_str(), r.style.font_style.as_str())).collect();
+        assert_eq!(read, [("\u{FFFD}", "Regular"), ("\nA", "Bold")]);
+    }
+
+    #[test]
+    fn an_unknown_code_page_counts_as_not_named() {
+        for (rtf, text) in [
+            (r"{\rtf1\ansi\ansicpg9999 \'e9}", "é"),
+            (r"{\rtf1\ansi\ansicpg-1252 \'e9}", "é"),
+            (r"{\rtf1\mac\ansicpg9999 \'8e}", "é"),
+            (r"{\rtf1\ansi\ansicpg65001 \'e9}", "é"),
+            (r"{\rtf1\ansi\ansicpg1251{\fonttbl{\f0\fcharset99 A;}}\'c8}", "И"),
+            // Johab, code page 1361.
+            (r"{\rtf1\ansi\ansicpg1251{\fonttbl{\f0\fcharset130 A;}}\'c8}", "И"),
+            (r"{\rtf1\ansi{\fonttbl{\f0\cpg9999\fcharset204 A;}}\'c8}", "И"),
+        ] {
+            assert_eq!(text_of(&read(rtf)), text, "{rtf}");
+        }
     }
 
     #[test]

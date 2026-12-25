@@ -63,7 +63,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Document, ExportAsset};
 use vectorcraft_engine::cmd::FlattenerPreset;
 use vectorcraft_engine::cmd::fileio::{self, ArtboardPick, pdf};
-use vectorcraft_engine::cmd::params::drop_unread_row_options;
+use vectorcraft_engine::cmd::params::{drop_unread_format_settings, drop_unread_row_options};
 use vectorcraft_pdf::PdfPreset;
 
 use super::screen_extended;
@@ -161,6 +161,18 @@ pub(crate) fn open_assets(app: &mut VectorcraftApp, checked: Option<&[u64]>) {
             if let Some(first) = c.iter().find(|id| shown.contains(id)) {
                 d.fields.insert("__scrollTo".into(), json!(first));
             }
+        }
+    });
+}
+
+/// Turns off the preset applied in the open dialog when it is `gone`, and keeps the dialog's settings.
+pub(crate) fn drop_preset(app: &VectorcraftApp, gone: impl Fn(&str) -> bool) {
+    let Some(dialogs) = app.dialogs() else { return };
+    dialogs.with(|host| {
+        let Some(d) = host.get_mut_by_id::<ExportForScreensDialog>(dialog_id(KIND)) else { return };
+        let applied = text(&d.fields, "exportPreset");
+        if !applied.is_empty() && gone(applied) {
+            d.fields.insert("exportPreset".into(), json!(""));
         }
     });
 }
@@ -310,15 +322,15 @@ pub(crate) fn saved_options(app: &VectorcraftApp, saved: &Map<String, Value>, id
     }
     if let Some(o) = saved.get("settings").and_then(|v| v.get(id)).and_then(Value::as_object) {
         let mut o = o.clone();
-        drop_unread_row_options(&mut o);
+        drop_unread_format_settings(&mut o);
         options.extend(o);
     }
     options
 }
 
 /// Export settings `settings` (as `document.exportSettings` or a preset holds them) without the
-/// keys the export no longer reads in its rows and per-format settings, and without settings for a
-/// format it doesn't write.
+/// keys the export no longer reads in its rows, those it doesn't use in its per-format settings (a
+/// resolution or size, which the rows set), and settings for a format it doesn't write.
 pub(crate) fn drop_unread_screen_settings(settings: &mut Map<String, Value>) {
     if let Some(rows) = settings.get_mut("formats").and_then(Value::as_array_mut) {
         rows.iter_mut().filter_map(Value::as_object_mut).for_each(drop_unread_row_options);
@@ -326,7 +338,7 @@ pub(crate) fn drop_unread_screen_settings(settings: &mut Map<String, Value>) {
     if let Some(all) = settings.get_mut("settings").and_then(Value::as_object_mut) {
         let formats = vectorcraft_engine::cmd::params::screen_formats();
         all.retain(|id, _| formats.contains(&id.as_str()));
-        all.values_mut().filter_map(Value::as_object_mut).for_each(drop_unread_row_options);
+        all.values_mut().filter_map(Value::as_object_mut).for_each(drop_unread_format_settings);
     }
 }
 

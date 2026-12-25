@@ -12,7 +12,7 @@ use crate::reshape::{DRESSED, HELD_PEAK, PLUGIN_RUNS};
 
 /// Installs live-effect plug-in `id`, which paints what it returns, replacing one with the same id:
 /// its effect returns `output` whatever it is given.
-fn install_painting(id: &str, output: &serde_json::Value) {
+pub(super) fn install_painting(id: &str, output: &serde_json::Value) {
     let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"effect","api":2,"paintOutput":true,"params":{{}}}}"#);
     let module = wat::parse_str(tpl::returning(&manifest, &output.to_string())).unwrap();
     vectorcraft_plugins::registry::install_bytes(&module).unwrap();
@@ -162,19 +162,46 @@ fn a_groups_painted_effect_leaves_a_masked_symbol_instance_with_its_own_effect()
     let mut masked = instance.clone();
     masked.extras_mut().mask =
         Some(Box::new(vectorcraft_doc::OpacityMask { art: path.clone().into(), clip: true, invert: false, linked: true, disabled: false }));
-    for (member, width) in [(instance, 20.0), (masked, 25.0)] {
+    // The path of the symbol has no paint of its own.
+    for (member, own) in [(instance, (20.0, true)), (masked, (25.0, false))] {
         let mut g = Node::group(NodeId(10), vec![member.into(), path.clone().into()]);
         g.appearance.effects.push(Effect { id: format!("plugin.{id}"), params: json!({}), visible: true });
         let art = crate::group::evaluate_container(Some(&doc), &g).unwrap();
-        let mut widths = vec![];
+        // The width of every path, with whether it is painted.
+        let mut paths = vec![];
         art.walk(&mut |c| {
             if let NodeKind::Path { path, .. } = &c.kind {
-                widths.push(path.bounds().unwrap().width().round());
+                paths.push((path.bounds().unwrap().width().round(), c.appearance.has_drawn_fill()));
             }
         });
-        assert_eq!(widths, [width, 20.0]);
+        assert_eq!(paths, [own, (20.0, true)]);
     }
     vectorcraft_plugins::registry::remove(id);
+}
+
+/// The shape of a piece that a plug-in on a group's own fill returns is given at the piece's opacity
+/// times the fill's and in the piece's blending mode, as it is drawn.
+#[test]
+fn a_piece_of_a_groups_own_fill_is_given_with_its_own_look() {
+    let id = "test.effects.look.groupfill";
+    let piece = json!({"path": shapes::rectangle(Rect::new(120.0, 40.0, 140.0, 60.0)), "opacity": 0.5, "blend": "Multiply"});
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"effect","api":3,"paintOutput":true,"appearanceOutput":true,"params":{{}}}}"#
+    );
+    let module = wat::parse_str(tpl::returning(&manifest, &json!({ "objects": [piece] }).to_string())).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+    let member = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+    let mut group = Node::group(NodeId(9), vec![std::sync::Arc::new(member)]);
+    let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+    fill.opacity = 0.8;
+    fill.effects.push(Effect { id: format!("plugin.{id}"), params: json!({}), visible: true });
+    group.appearance.items = vec![vectorcraft_doc::AppearanceItem::Fill(fill)];
+    let painted = crate::image_paint(None, &group);
+    vectorcraft_plugins::registry::remove(id);
+    let [(path, _, item)] = painted.as_slice() else { panic!("one piece: {painted:?}") };
+    assert_eq!(craft_geom::Shape::bounding_box(path), Rect::new(120.0, 40.0, 140.0, 60.0));
+    assert!((item.opacity() - 0.4).abs() < 1e-6, "{}", item.opacity());
+    assert_eq!(item.blend(), vectorcraft_color::BlendMode::Multiply);
 }
 
 /// An open path of `curves` tall curves, each drawn with about 5,200 lines.
@@ -471,6 +498,13 @@ fn returned_effects_are_built_in_effects_with_their_own_parameters() {
         ("texture.mosaicTiles", json!({"_scaled": {"tileSize": 120, "groutWidth": 0.5}})),
     ] {
         assert_eq!(check(&e(id, params.clone()), false), Ok(()), "{id} {params}");
+    }
+    // A stored texture frame has an inverse.
+    for id in crate::pixel::TEXTURE_BASIS_EFFECTS {
+        assert_eq!(check(&e(id, json!({"_textureBasis": [0, 1, -1, 0]})), false), Ok(()), "{id}");
+        for basis in [json!([1, 2, 2, 4]), json!([1, 0, 1]), json!(null)] {
+            assert!(check(&e(id, json!({ "_textureBasis": basis })), false).is_err(), "{id} {basis}");
+        }
     }
     // Every effect's own defaults pass the check, so each documented range holds its default.
     for info in crate::effect_catalog().into_iter().filter(|i| !crate::is_three_d(i.id) && !crate::is_pathfinder(i.id)) {

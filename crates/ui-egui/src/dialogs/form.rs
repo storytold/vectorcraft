@@ -167,6 +167,8 @@ fn field_value(row: Option<&Param>, value: &Value) -> Option<FieldValue> {
         Some(ParamKind::Range { .. } | ParamKind::Number { .. } | ParamKind::Angle { .. } | ParamKind::OptionalNumber { .. }) => {
             value.as_f64().map(FieldValue::Number)
         }
+        // A recorded count can be 3.0.
+        Some(ParamKind::Int { .. }) if whole_number(value).is_some() => whole_number(value).map(FieldValue::Int),
         Some(ParamKind::Color { .. }) => color_in(value).map(FieldValue::Color),
         Some(ParamKind::Point { .. }) => match value.as_array()?.as_slice() {
             [x, y] => Some(FieldValue::Point([x.as_f64()?, y.as_f64()?])),
@@ -254,6 +256,11 @@ pub(super) fn choice_label(label: &'static str) -> &'static str {
 /// Commands that take any number read either.
 pub(crate) fn typed_number(x: f64) -> Value {
     if x.fract() == 0.0 && x.abs() < 1e15 { json!(x as i64) } else { json!(x) }
+}
+
+/// The whole number `value` holds, written as `3` or `3.0`.
+pub(super) fn whole_number(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| typed_number(value.as_f64()?).as_i64())
 }
 
 /// The unit a plug-in names, as the framework spells it; `None` for a unit it has no kind for.

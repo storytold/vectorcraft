@@ -16,6 +16,8 @@ pub(super) struct Spec {
     pub(super) mask_color: Option<Vec<u32>>,
     /// An image mask: whether its 1 bits paint.
     pub(super) stencil: Option<bool>,
+    /// `Interpolate`, when the image has it: whether it is smoothed where it is enlarged.
+    pub(super) interpolate: Option<bool>,
 }
 
 impl Spec {
@@ -88,9 +90,22 @@ pub(super) struct Pixels {
     /// An image mask's paint: a solid one colorizes its gray pixels, a gradient or a pattern shows
     /// through them.
     pub(super) paint: Option<vectorcraft_color::Paint>,
+    /// User space → these pixels.
     pub(super) matrix: Affine,
+    /// The image's own samples → these pixels: a reduction when it was read at a lower resolution.
+    pub(super) reduced: Affine,
+    /// The same for the samples of what makes pixels transparent: an ImageType 3 mask has its own.
+    pub(super) mask_reduced: Affine,
+    /// The mask of an ImageType 3 that is finer than its image, over the same area: an alpha byte a
+    /// pixel, and its width and height. The image's pixels are all opaque then.
+    pub(super) fine_mask: Option<(Vec<u8>, u32, u32)>,
+    /// `Interpolate` of the image ([`Spec::interpolate`]).
+    pub(super) interpolate: Option<bool>,
+    /// `Interpolate` of what makes pixels transparent: the mask of an ImageType 3, else the image.
+    pub(super) mask_interpolate: Option<bool>,
 }
 
+/// The data source `o` is. A string is copied: the caller counts its bytes first.
 pub(super) fn source(o: &Obj) -> Res<Source> {
     Ok(match o {
         Obj::File { stream: f, .. } => Source::File(f.clone()),

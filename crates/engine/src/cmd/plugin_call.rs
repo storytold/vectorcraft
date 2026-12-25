@@ -741,6 +741,7 @@ pub(crate) struct Saved {
     untitled_counter: u32,
     explicit_undo_group: Option<Option<String>>,
     prefs: crate::Prefs,
+    deleted_export_presets: std::collections::BTreeSet<String>,
     menu: super::menucmds::MenuState,
     gradient_stop: Option<(usize, super::gradient::StopOwner)>,
     gradient_mid: Option<(usize, super::gradient::StopOwner)>,
@@ -772,6 +773,7 @@ impl Saved {
             untitled_counter: s.untitled_counter,
             explicit_undo_group: s.explicit_undo_group.clone(),
             prefs: s.prefs.clone(),
+            deleted_export_presets: s.deleted_export_presets.clone(),
             menu: s.menu.clone(),
             gradient_stop: s.gradient_stop,
             gradient_mid: s.gradient_mid,
@@ -805,6 +807,7 @@ impl Saved {
             vectorcraft_render::effects::stroke::set_trim_inner_lobes(self.prefs.trim_inner_stroke_lobes);
         }
         s.prefs = self.prefs;
+        s.deleted_export_presets = self.deleted_export_presets;
         s.menu = self.menu;
         s.gradient_stop = self.gradient_stop;
         s.gradient_mid = self.gradient_mid;
@@ -853,6 +856,8 @@ mod tests {
             "edit.paste",
             "object.repeater.tool",
             "prefs.set",
+            "select.clearSizeReference",
+            "select.markSizeReference",
             "stroke.arrowheads.list",
         ] {
             let Some(spec) = crate::cmd::find_command(id) else { panic!("no command {id}") };

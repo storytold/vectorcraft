@@ -337,10 +337,8 @@ fn conceal(text: &str, mut paths: Vec<ConcealedPath>) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 fn step_paths(steps: &[Value]) -> Vec<&str> {
     let mut paths = Vec::new();
-    // Each value still to read, with its place in the params and whether a path key holds it. The
-    // members of `xrefPaths` are paths by the names of the external references.
+    // Each value still to read, with its place in the params and whether it names a file or a folder.
     let mut stack: Vec<_> = steps.iter().map(|step| (step, ParamsPlace::top(None), false)).collect();
-    let mut maps = Vec::new();
     while let Some((value, place, named)) = stack.pop() {
         match value {
             Value::String(path) if named => paths.push(path.as_str()),
@@ -350,18 +348,14 @@ fn step_paths(steps: &[Value]) -> Vec<&str> {
             }
             Value::Object(fields) => {
                 let carried = ParamsPlace::carried(fields);
-                for (key, field) in fields {
+                stack.extend(fields.iter().map(|(key, field)| {
                     let (below, location) = place.member(key, carried);
-                    match field {
-                        Value::Object(files) if key == "xrefPaths" && location.is_some() => maps.push(files),
-                        _ => stack.push((field, below, location.is_some())),
-                    }
-                }
+                    (field, below, location.is_some())
+                }));
             }
             _ => {}
         }
     }
-    paths.extend(maps.into_iter().flat_map(|files| files.values()).filter_map(Value::as_str));
     paths
 }
 
@@ -429,7 +423,7 @@ fn redirects(run: &Run<'_>, c: &Value) -> bool {
     let id = c.get("command").and_then(Value::as_str).unwrap_or("");
     run.dest_folder.is_some()
         && ((run.override_save && matches!(id, "document.save" | "file.saveAs"))
-            || (run.override_export && (redirects_export_file(id) || matches!(id, "document.exportForScreens" | "assets.export"))))
+            || (run.override_export && (redirects_export_file(id) || exports_folder(id))))
 }
 
 /// Play `commands` on each source file or data set.
@@ -558,7 +552,8 @@ const ONE_FILE_WARNING: &str = "each data set saves over the same file, which ke
 /// document has a file of its own (saved, and not converted from an older version or restored by
 /// Data Recovery) and the step gives no `format` or
 /// the document's own; an Export for Screens step whose `folder`, given or from its
-/// `exportPreset`, names a folder, when Override Export does not give each data set its own folder.
+/// `exportPreset`, names a folder, or an Export Assets or Export 3D Assets step that gives a
+/// `folder`, when Override Export does not give each data set its own folder.
 /// Other save steps fail without writing a file, and other export steps return their data.
 pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
     if p.get("source").and_then(Value::as_str) != Some("datasets") {
@@ -593,8 +588,10 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
             | "document.exportForWeb"
             | "document.exportForOffice"
             | "cut.export" => path,
-            // Override Export gives Export for Screens a folder for each data set; otherwise its `folder` stays.
+            // Override Export gives a folder export a folder for each data set; otherwise its `folder` stays.
             "document.exportForScreens" => !export && super::screens::with_preset(s, &params).is_ok_and(|p| names(p.get("folder"))),
+            // The asset exports take no preset and write only into a `folder` the step gives.
+            "assets.export" | "assets.export3D" => !export && names(params.get("folder")),
             _ => false,
         }
     })
@@ -1517,7 +1514,7 @@ fn is_save(step: &Value) -> bool {
 /// Whether `id` is an export that writes its files into a folder.
 #[cfg(not(target_arch = "wasm32"))]
 fn exports_folder(id: &str) -> bool {
-    matches!(id, "document.exportForScreens" | "assets.export")
+    matches!(id, "document.exportForScreens" | "assets.export" | "assets.export3D")
 }
 
 /// The Folder destination's final output in extension `ext`.
@@ -2338,13 +2335,15 @@ mod tests {
         let script = json!({"command": "script.run", "params": {"actions": [{"steps": [place]}]}});
         let art = json!({"command": "text.createInPath", "params": {"path": "M0 0"}});
         assert_eq!(step_paths(&[script, art]), [notes.to_string_lossy()]);
-        let drawing = json!({"command": "document.open", "params": {"path": "/x/a.dxf", "dxf": {"xrefPaths": {"Plan": "/x/plan.dxf"}}}});
+        // Each external reference names a file, also one called as a key of a step.
+        let xrefs = json!({"Plan": "/x/plan.dxf", "params": "/x/doors.dxf"});
+        let drawing = json!({"command": "document.open", "params": {"path": "/x/a.dxf", "dxf": {"xrefPaths": xrefs}}});
         // A file given by its bytes is named, not read.
         let placed = json!({"command": "file.place", "params": {"files": [{"name": "notes.txt", "dataBase64": "AAAA"}]}});
         let steps = [drawing, placed];
         let mut paths = step_paths(&steps);
         paths.sort_unstable();
-        assert_eq!(paths, ["/x/a.dxf", "/x/plan.dxf"]);
+        assert_eq!(paths, ["/x/a.dxf", "/x/doors.dxf", "/x/plan.dxf"]);
     }
 
     /// Canceling the batch keeps the failures before it: the log is written to its end.
@@ -3669,6 +3668,32 @@ mod tests {
         }
     }
 
+    /// A symbol instance with a URL and an Image Map shape counts where its symbol's art shows: a
+    /// `rect` that shows only the stroke in the art numbers the name, and one past the stroke does not.
+    #[test]
+    fn batch_reserves_an_image_map_where_the_export_shows_the_art_of_a_mapped_symbol_instance() {
+        let src = tmp("keep-map-symbol-src");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
+        // The path ends at 8 pt and its 4 pt stroke at 10 pt.
+        s.execute("shape.rectangle", &json!({"x": 2, "y": 2, "width": 6, "height": 6})).unwrap();
+        s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+        s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+        s.execute("attributes.set", &json!({"url": "https://example.com/a", "imageMap": "rectangle"})).unwrap();
+        s.execute("document.save", &json!({"path": src.join("a.vectorcraft").to_string_lossy()})).unwrap();
+        let plain: &[&str] = &["a.html", "a.jpg"];
+        let numbered: &[&str] = &["a-2.html", "a-2.jpg", "a.html"];
+        for (tag, rect, expected) in [("stroke", [9, 2, 10, 10], numbered), ("past", [11, 2, 9, 10], plain)] {
+            let dest = tmp(&format!("keep-map-symbol-{tag}"));
+            std::fs::write(dest.join("a.html"), b"keep").unwrap();
+            let export = json!({"command": "document.export", "params": {"format": "jpg", "imageMap": "client", "rect": rect}});
+            let r = batch_into(&src, &dest, json!({}), json!([export]));
+            assert_eq!(r["failed"], 0, "{tag}: {r}");
+            assert_eq!(std::fs::read(dest.join("a.html")).unwrap(), b"keep", "{tag}: {r}");
+            assert_eq!(file_names(&dest), expected, "{tag}: {r}");
+        }
+    }
+
     /// A later number of an export counts what is already in the destination folder as the first one
     /// does: a file with the name of its image map and a link that leads nowhere.
     #[test]
@@ -4100,6 +4125,106 @@ mod tests {
             assert_eq!(file_names(&dest.join(stem)), ["Logo.svg"], "{r}");
         }
         assert!(file_names(&own).is_empty(), "{r}");
+    }
+
+    /// A new document with an empty data set for each of `names` and an extruded rectangle collected
+    /// as the 3D asset `Box` and as the picture asset `Logo`.
+    fn with_3d_asset(names: &[&str]) -> Session {
+        let mut s = with_data_sets(names);
+        let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "threeD.extrude", "params": {"depth": 20.0}})).unwrap();
+        s.execute("assets.add", &json!({"ids": [id], "name": "Logo"})).unwrap();
+        s.execute("layer.setProps", &json!({"id": id, "name": "Box"})).unwrap();
+        s.execute("assets.add3D", &json!({"ids": [id], "format": "obj"})).unwrap();
+        s
+    }
+
+    /// Override Export writes an Export 3D Assets step's mesh files into a folder for each data set
+    /// inside the destination folder, the one the pass's Export Assets step writes its pictures
+    /// into. With Override Export off, the files go to the step's folder and the batch warns that
+    /// every data set writes them there.
+    #[test]
+    fn batch_override_export_sends_3d_asset_files_to_the_destination_folder() {
+        for redirected in [true, false] {
+            let own = vectorcraft_testkit::TempDir::new("batch-assets-3d-own");
+            let dest = vectorcraft_testkit::TempDir::new("batch-assets-3d-out");
+            let mut s = with_3d_asset(&["a", "b"]);
+            let r = s
+                .execute(
+                    "action.batch",
+                    &json!({
+                        "source": "datasets",
+                        "destinationFolder": dest.to_string_lossy(),
+                        "overrideExport": redirected,
+                        "commands": [
+                            {"command": "assets.export3D", "params": {"folder": own.to_string_lossy()}},
+                            {"command": "assets.export", "params": {"folder": own.to_string_lossy(), "formats": [{"format": "svg"}]}}
+                        ]
+                    }),
+                )
+                .unwrap();
+            assert_eq!(r["failed"], 0, "{r}");
+            let files = ["Box.mtl", "Box.obj", "Logo.svg"];
+            if redirected {
+                assert_eq!(file_names(&dest), ["Untitled_a", "Untitled_b"], "{r}");
+                for stem in ["Untitled_a", "Untitled_b"] {
+                    assert_eq!(file_names(&dest.join(stem)), files, "{r}");
+                }
+                assert!(file_names(&own).is_empty(), "{r}");
+                assert!(r.get("warning").is_none(), "{r}");
+            } else {
+                assert_eq!(file_names(&own), files, "{r}");
+                assert!(file_names(&dest).is_empty(), "{r}");
+                assert_eq!(r["warning"], ONE_FILE_WARNING, "{r}");
+            }
+        }
+    }
+
+    /// Over a folder of files, an Export 3D Assets step without a `folder` of its own writes into a
+    /// folder for each source file, and one that is already in the destination folder keeps its
+    /// contents: the source file's folder is numbered.
+    #[test]
+    fn batch_override_export_gives_each_source_file_a_folder_of_3d_assets() {
+        let src = vectorcraft_testkit::TempDir::new("batch-assets-3d-src");
+        for name in ["a.vectorcraft", "b.vectorcraft"] {
+            with_3d_asset(&[]).execute("document.save", &json!({"path": src.join(name).to_string_lossy()})).unwrap();
+        }
+        let dest = vectorcraft_testkit::TempDir::new("batch-assets-3d-src-out");
+        std::fs::create_dir(dest.join("a")).unwrap();
+        std::fs::write(dest.join("a").join("Box.obj"), b"keep").unwrap();
+        let r = batch_into(&src, &dest, json!({}), json!([{"command": "assets.export3D", "params": {}}]));
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(file_names(&dest), ["a", "a-2", "b"], "{r}");
+        assert_eq!(std::fs::read(dest.join("a").join("Box.obj")).unwrap(), b"keep", "{r}");
+        for folder in ["a-2", "b"] {
+            assert_eq!(file_names(&dest.join(folder)), ["Box.mtl", "Box.obj"], "{r}");
+        }
+    }
+
+    /// Two Export 3D Assets steps with folders of their own share the data set's folder, and the
+    /// later one writes over the files of the earlier one instead of numbering its own.
+    #[test]
+    fn batch_override_export_gives_two_3d_asset_steps_one_folder() {
+        let first = vectorcraft_testkit::TempDir::new("batch-assets-3d-first");
+        let second = vectorcraft_testkit::TempDir::new("batch-assets-3d-second");
+        let dest = vectorcraft_testkit::TempDir::new("batch-assets-3d-shared");
+        let r = with_3d_asset(&["a"])
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "destinationFolder": dest.to_string_lossy(),
+                    "commands": [
+                        {"command": "assets.export3D", "params": {"folder": first.to_string_lossy()}},
+                        {"command": "assets.export3D", "params": {"folder": second.to_string_lossy()}}
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(file_names(&dest), ["Untitled_a"], "{r}");
+        assert_eq!(file_names(&dest.join("Untitled_a")), ["Box.mtl", "Box.obj"], "{r}");
     }
 
     /// Override Save names each file with the extension of the format the step names, also over
@@ -6501,6 +6626,27 @@ mod tests {
             let step = json!([{"command": id, "params": {"path": "/x/a.out"}}]);
             assert!(with(json!({"destination": "folder", "destinationFolder": "/out", "commands": step})), "{id} keeps its path");
             assert!(!with(json!({"commands": [{"command": id, "params": {}}]})), "{id} without a path: the data comes back");
+        }
+    }
+
+    /// An asset export that names a folder writes every data set there unless Override Export gives
+    /// each its own; one that names none returns its files.
+    #[test]
+    fn batch_warns_for_a_fixed_folder_in_recorded_asset_exports() {
+        let session = with_data_sets(&["A", "B"]);
+        for id in ["assets.export", "assets.export3D"] {
+            let warns = |batch: Value, params: Value| {
+                let mut p = json!({"source": "datasets", "commands": [{"command": id, "params": params}]});
+                p.as_object_mut().unwrap().extend(batch.as_object().unwrap().clone());
+                batch_overwrites_one_file(&session, &p)
+            };
+            let kept = json!({"folder": "/x"});
+            assert!(warns(json!({}), kept.clone()), "{id} keeps its folder without a destination folder");
+            assert!(warns(json!({"destinationFolder": "/out", "overrideExport": false}), kept.clone()), "{id} keeps its folder");
+            assert!(!warns(json!({"destinationFolder": "/out"}), kept), "{id} gets a folder for each data set");
+            for none in [json!({}), json!({"folder": ""}), json!({"folder": null})] {
+                assert!(!warns(json!({}), none.clone()), "{id} {none}: the data comes back");
+            }
         }
     }
 
