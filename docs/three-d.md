@@ -222,7 +222,8 @@ The exported files write the normals and the texture coordinates of every corner
 glTF's `TEXCOORD_0` and USD's `primvars:st` (up from the bottom). A face with mapped graphics writes the coordinates
 of its texture instead, laid out as the graphics are ([Graphics](#graphics)). So does a solid painted with a gradient or
 a pattern: its texture is that paint as it lies on the art before the 3D effect, and each corner's coordinates are the
-point of the art it is made from ([3D assets in mcp.md](mcp.md#3d-assets)). On the canvas, a gradient that was not placed
+point of the art it is made from ([3D assets in mcp.md](mcp.md#3d-assets)). The side of an Extrude & Bevel or a Revolve
+that shows graphics has one color under them instead of the gradient or pattern. On the canvas, a gradient that was not placed
 by hand is fitted to each face instead. The files do not write the parts. A
 mesh whose lists do not match, or that holds a value that is not a number, stops the export with an error before any
 file is written.
@@ -719,7 +720,8 @@ The renderer's existing rendered-mode restrictions on mapped graphics, masks and
 also apply. Export 3D Object defaults to glTF for a newly collected object using a library surface. In every format
 the textures and the solid's UV coordinates preserve the applied material, including its repeat, rotation and offset:
 glTF embeds the textures, USDZ stores them after the layer, and USDA and OBJ write them beside the file as
-`<name>-texture-1.png`, `-texture-2.png` and so on.
+`<name>-texture-1.png`, `-texture-2.png` and so on. Graphics mapped onto such an object are left out of the file, with a
+warning: its surfaces show the material's own maps.
 
 - USDA and USDZ write each material as a `UsdPreviewSurface` with a `UsdUVTexture` for each picture
   (<https://openusd.org/release/spec_usdpreviewsurface.html>). The normal map's strength is drawn into its picture, and
@@ -844,13 +846,14 @@ These rules are VectorCraft's own:
   reads the right way round from outside. Y runs from the front cap's edge toward the back cap's, measured from the
   middle: across each bevel step along its slant, and across the walls along the depth. Both are lengths before
   the twist and the taper, which carry the graphic with the side. The side is cut at the anchor of the outline
-  nearest half way around from X = 0. On a compound shape the graphics go on its longest contour, and on an object
+  nearest half way around from X = 0. On a compound shape the graphics go on its longest contour that is not a hole, and on an object
   with several solids (a fill and its stroke's outline, or the members of a group or layer) they go once, on the
   side of the solid with the longest outline. Each piece of the side that shows its outside to the viewer draws the
   part of the graphic that falls on it, shaded as the piece is, with the same cutting and seams as on Revolve; a
   piece of a stroke's face cut where it passes through a wall draws the part within its own outline. A graphic larger than the
   part of the side unrolled about X = 0 that does not reach its cut starts scaled to fit it. The blue handle sits on the graphic's center while that point is on a
-  piece the viewer sees, and dragging it moves the graphic over the visible part of the side.
+  piece the viewer sees, and dragging it moves the graphic over the visible part of the side. Export 3D Object writes
+  the side as a texture laid out the same way ([3D assets in mcp.md](mcp.md#3d-assets)).
 - The symbol's fills and strokes are drawn as filled areas, a stroke as its outline, and their gradients and
   patterns are placed with the graphic. Images, hidden objects,
   guides and clipping paths in the symbol are left out, and clipping groups draw their art unclipped. Instances
@@ -916,6 +919,10 @@ is VectorCraft's own.
   center when the surface changes size. A map past the object's surface count draws nothing and stays in the effect.
 - Mapped art is drawn on the parts of its surface that face the viewer, clipped to the surface, and over a wall, a
   bevel or Revolve's side it bends with the facets. The Wireframe surface draws no mapped art.
+- Export 3D Object writes each mapped surface as a mesh (in glTF, a primitive of the object's one mesh) with a texture of
+  the surface laid out flat, without lighting, so Shade Artwork does not change the file.
+  With Invisible Geometry it writes the mapped surfaces alone, clear around the
+  art ([3D assets in mcp.md](mcp.md#3d-assets)).
 - The canvas, exports, printing and **Object › Expand Appearance** draw the mapped art the same way. Renaming a symbol
   renames it in the maps, copying the object to another document brings the symbols its maps use, and Select All
   Unused counts a symbol a map uses as used.

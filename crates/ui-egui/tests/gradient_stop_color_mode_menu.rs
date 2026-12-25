@@ -255,11 +255,6 @@ impl Scene {
             "step": state.history.step(), "stop": self.app.session.selected_stop(), "point": self.app.session.selected_freeform_point()})
     }
 
-    fn geometry(&self) -> Value {
-        let state = self.app.session.active().unwrap();
-        json!(state.selection.objects.iter().map(|id| &state.doc.node(*id).unwrap().kind).collect::<Vec<_>>())
-    }
-
     fn spectrum(&self) -> Rect {
         let popover = self.popover();
         let found: Vec<_> = self
@@ -345,8 +340,10 @@ fn gradient_stop_mode_baseline_shift_and_menu_are_display_only() {
     assert_eq!(scene.snapshot(), before);
 }
 
+/// The menu shows the stop in the picked mode and edits nothing: the color, a tint's swatch link and the undo history
+/// stay, and the menu marks the mode picked last.
 #[test]
-fn gradient_stop_mode_converts_only_selected_stop_and_unlinks_tint_with_one_undo() {
+fn gradient_stop_mode_shows_the_stop_and_keeps_its_color_and_tint() {
     let _globals = GlobalState::new();
     for tint in [false, true] {
         let mut scene = Scene::new(vec2(960.0, 720.0), false);
@@ -365,29 +362,16 @@ fn gradient_stop_mode_converts_only_selected_stop_and_unlinks_tint_with_one_undo
         scene.open_stop();
         let before = scene.snapshot();
         let original = scene.gradient();
-        let geometry = scene.geometry();
-        let undo = scene.app.session.active().unwrap().history.undo.len();
         if tint {
             assert_eq!(original.gradient.stops[0].swatch.as_deref(), Some("Ink"));
             assert!((original.gradient.stops[0].tint - 0.5).abs() < 1e-6);
         }
+        // A tint shows no mode until one is picked.
         scene.open_mode(if tint { "Tint" } else { "RGB Sliders" });
         scene.assert_modes(if tint { None } else { Some("RGB Sliders") });
         scene.choose_mode("CMYK Sliders");
-        let converted = scene.gradient();
-        assert_eq!(converted.gradient.stops[0].color.model(), cms::Model::Cmyk);
-        assert!(converted.gradient.stops[0].swatch.is_none(), "process mode unlinks a tint");
-        let mut expected = original.clone();
-        expected.gradient.stops[0].color = converted.gradient.stops[0].color;
-        expected.gradient.stops[0].swatch = None;
-        expected.gradient.stops[0].tint = 1.0;
-        expected.gradient.stops[0].plates = None;
-        assert_eq!(converted, expected, "other stops, placement and gradient settings are untouched");
-        assert_eq!(scene.geometry(), geometry);
-        assert_eq!(scene.app.session.active().unwrap().history.undo.len(), undo + 1);
-        scene.app.run("edit.undo", json!({})).unwrap();
-        assert_eq!(serde_json::to_value(scene.app.session.active().unwrap().doc.as_ref()).unwrap(), before["doc"]);
-        assert_eq!(scene.gradient(), original);
+        assert_eq!(scene.gradient(), original, "the stop keeps its color and its swatch link");
+        assert_eq!(scene.snapshot(), before);
         if !tint {
             // Hide Options is the existing compact mixer; its child menu can outgrow the editor.
             // The editor is a pop-up, so the Color panel's own Hide Options leaves its size alone.
@@ -406,8 +390,8 @@ fn gradient_stop_mode_converts_only_selected_stop_and_unlinks_tint_with_one_undo
             sizes.comfortable.insert("size.row.menu".into(), SizeValue::Number(44.0));
             scene.sizes = Some(Arc::new(sizes));
             scene.idle(3);
-            scene.open_mode("RGB Sliders");
-            scene.assert_modes(Some("RGB Sliders"));
+            scene.open_mode("CMYK Sliders");
+            scene.assert_modes(Some("CMYK Sliders"));
             let row = scene.mode_rows().into_iter().find(|(label, _, _)| label == "Web Color Sliders").unwrap().2;
             let parent = scene.popover();
             // Click the exposed part of the real child, outside its editor.
@@ -427,20 +411,12 @@ fn gradient_stop_mode_converts_only_selected_stop_and_unlinks_tint_with_one_undo
             assert!(!scene.child_open(), "picking a mode closes only its dropdown");
             scene.assert_editor();
             assert_eq!(scene.app.ui.color_panel.mode, Mode::WebColorSliders);
-            assert_ne!(
-                scene.gradient().gradient.stops[0].color,
-                original.gradient.stops[0].color,
-                "the original non-web-safe RGB stop is actually converted"
-            );
-            assert_eq!(scene.geometry(), geometry);
-            scene.app.run("edit.undo", json!({})).unwrap();
-            assert_eq!(serde_json::to_value(scene.app.session.active().unwrap().doc.as_ref()).unwrap(), before["doc"]);
-            assert_eq!(scene.gradient(), original, "one Undo restores the pre-conversion paint");
+            assert_eq!(scene.gradient(), original, "the web colors mode does not snap the stop");
+            assert_eq!(scene.snapshot(), before);
         }
         // A real outside click closes both editor and child, without another edit.
         scene.idle(3);
-        // Undo restores art, while the chosen display mode remains a UI preference.
-        scene.open_mode(if tint { "Tint" } else { "Web Color Sliders" });
+        scene.open_mode(if tint { "CMYK Sliders" } else { "Web Color Sliders" });
         let closed_boundary = scene.snapshot();
         let outside = pos2(2.0, scene.size.y - 2.0);
         assert!(!scene.popover().contains(outside));
@@ -466,27 +442,15 @@ fn gradient_stop_mode_freeform_point_uses_the_same_real_menu() {
     assert_eq!(scene.app.ui.color_panel.mode, Mode::HsbSliders);
     assert_eq!(scene.gradient(), original, "display-only point editing keeps every freeform point");
     assert_eq!(scene.snapshot(), before);
-    let (points, _) = scene.app.session.proxy_freeform(false).unwrap();
-    let undo = scene.app.session.active().unwrap().history.undo.len();
-    let geometry = scene.geometry();
     scene.open_mode("HSB Sliders");
     scene.choose_mode("CMYK Sliders");
-    let (converted, _) = scene.app.session.proxy_freeform(false).unwrap();
-    assert_eq!(converted.points[0].color.model(), cms::Model::Cmyk);
-    let mut expected = points;
-    expected.points[0].color = converted.points[0].color;
-    assert_eq!(converted, expected, "conversion changes only the selected freeform point's color");
-    assert_eq!(scene.geometry(), geometry);
-    assert_eq!(scene.app.session.active().unwrap().history.undo.len(), undo + 1);
-    scene.app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(serde_json::to_value(scene.app.session.active().unwrap().doc.as_ref()).unwrap(), before["doc"]);
-    assert_eq!(scene.gradient(), original, "one Undo restores the complete point paint");
-    scene.idle(3);
-    let boundary = scene.snapshot();
-    scene.open_mode("RGB Sliders");
+    assert_eq!(scene.gradient(), original, "the point keeps its color in the CMYK sliders");
+    assert_eq!(scene.snapshot(), before);
+    scene.open_mode("CMYK Sliders");
+    scene.assert_modes(Some("CMYK Sliders"));
     scene.escape();
     scene.assert_editor();
     scene.escape();
     assert!(!scene.editor_open());
-    assert_eq!(scene.snapshot(), boundary, "both Escape stages preserve artwork and history");
+    assert_eq!(scene.snapshot(), before, "both Escape stages preserve artwork and history");
 }
