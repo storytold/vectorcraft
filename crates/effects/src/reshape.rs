@@ -224,6 +224,7 @@ pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
         || crate::has_solid(n)
         || crate::has_revolve(n)
         || crate::has_crop_marks(n)
+        || crate::has_vector_bevel(n)
         || crate::addons::halftone::has_halftone(n)
         || has_painted_effects(n)
         || n.appearance.items.iter().any(|i| crate::paints(i) && crate::has_geometry(i.effects()));
@@ -303,6 +304,7 @@ pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
         || crate::has_solid(n)
         || crate::has_revolve(n)
         || crate::has_crop_marks(n)
+        || crate::has_vector_bevel(n)
         || crate::addons::halftone::has_halftone(n)
         || effects.iter().any(|e| painted_plugin(e).is_some())
         || n.appearance.items.iter().any(|i| crate::paints(i) && crate::has_geometry(i.effects()))
@@ -4246,6 +4248,7 @@ fn places_no_image(n: &Node) -> bool {
         || crate::has_solid(n)
         || crate::has_revolve(n)
         || crate::has_crop_marks(n)
+        || crate::has_vector_bevel(n)
         || crate::addons::halftone::has_halftone(n)
         || crate::has_adjustment(n)
         || has_painted_effects(n)

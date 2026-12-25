@@ -1072,6 +1072,7 @@ impl Renderer {
             && !effects::has_solid(a)
             && !effects::has_pathfinder(a)
             && !effects::has_crop_marks(a)
+            && !effects::has_vector_bevel(a)
             && !effects::addons::halftone::has_halftone(a)
         {
             return self.draw_crossed_placed(ctx, f, p);
@@ -1574,6 +1575,7 @@ impl Renderer {
         // Whether the art is the steps of a blend object that knocks out.
         let mut steps = false;
         let art = match effects::crop_marks_art(a)
+            .or_else(|| effects::vector_bevel_art(doc, a))
             .or_else(|| crate::addons::halftone::drafted_art(doc, a, self.three_d_draft))
             .or_else(|| {
                 let art = if self.three_d_draft {

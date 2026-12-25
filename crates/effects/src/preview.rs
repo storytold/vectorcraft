@@ -2417,7 +2417,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         STAGES_MADE.set(STAGES_MADE.get() + 1);
         let mut stage = n.clone();
         stage.appearance.effects = staged_effects(&n.appearance.effects, &at, n.id.0);
-        if self.projects(&stage) || has_crop_marks(&stage) || has_halftone(&stage) || has_adjustment(&stage) {
+        if self.projects(&stage) || has_crop_marks(&stage) || crate::has_vector_bevel(&stage) || has_halftone(&stage) || has_adjustment(&stage) {
             return None;
         }
         let stage = Arc::new(stage);

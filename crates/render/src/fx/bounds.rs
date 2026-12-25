@@ -453,6 +453,7 @@ fn each_brushed_piece(art: &Node, f: &mut impl FnMut(&Node)) {
 pub(crate) fn painted_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Option<Rect>> {
     if !effects::has_painted_effects(n)
         || effects::has_crop_marks(n)
+        || effects::has_vector_bevel(n)
         || effects::addons::halftone::has_halftone(n)
         || effects::has_revolve(n)
         || effects::has_solid(n)
@@ -1277,7 +1278,8 @@ pub(crate) fn drawn_outlines(doc: &Document, symbols: &SymbolBoxes, n: &Node, le
         return push_outline(outline.map(|(path, _)| effects::outline_in_places(&path, &maps)), left, out);
     }
     if has_object_fx(n) {
-        let makes_art = effects::has_revolve(n) || effects::has_solid(n) || effects::addons::halftone::has_halftone(n);
+        let makes_art =
+            effects::has_revolve(n) || effects::has_solid(n) || effects::has_vector_bevel(n) || effects::addons::halftone::has_halftone(n);
         // Effects that leave a mesh's shape alone evaluate it to its many colored pieces.
         if let NodeKind::Mesh(m) = &n.kind
             && !makes_art
@@ -1509,6 +1511,7 @@ fn measured_member_cull_bounds(
 pub(crate) fn path_cull_bounds(symbols: &SymbolBoxes, n: &Node, visual: impl FnOnce() -> Option<Rect>) -> Option<Option<Rect>> {
     let plain = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
         && !effects::has_crop_marks(n)
+        && !effects::has_vector_bevel(n)
         && !effects::addons::halftone::has_halftone(n)
         && !effects::has_container_appearance(n)
         && !has_fx(n)
@@ -1581,7 +1584,13 @@ fn measured_cull_bounds_in(
     // caller leaves the room for an object's own brushed strokes.
     let held = |art: &Node| cull_bounds_in(symbols, art, after_reshape, brush && is_container(n), painted_results, work);
     // Crop marks, a halftone and 3D art are made around or from the object, not from its pieces.
-    let framed = || effects::has_crop_marks(n) || effects::addons::halftone::has_halftone(n) || effects::has_revolve(n) || effects::has_solid(n);
+    let framed = || {
+        effects::has_crop_marks(n)
+            || effects::has_vector_bevel(n)
+            || effects::addons::halftone::has_halftone(n)
+            || effects::has_revolve(n)
+            || effects::has_solid(n)
+    };
     if work.drawn
         && ViewItems::now().is_some()
         && !framed()
@@ -1592,6 +1601,12 @@ fn measured_cull_bounds_in(
     match &n.kind {
         // The object and its crop marks.
         _ if effects::has_crop_marks(n) => effects::crop_marks_art(n).and_then(|art| held(&art)),
+        // Vector Bevel: the object itself plus its outward reach when `direction == "outside"`.
+        _ if effects::has_vector_bevel(n) => {
+            let reach = effects::vector_bevel::reach(n);
+            let art = effects::vector_bevel::split(n).0;
+            held(&art).map(|b| b.inflate(reach, reach))
+        }
         // The object Vector Halftone samples, and as far as its dots reach past it.
         _ if effects::addons::halftone::has_halftone(n) => {
             let reach = effects::addons::halftone::reach(n);

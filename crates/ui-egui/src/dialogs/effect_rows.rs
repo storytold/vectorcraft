@@ -377,6 +377,28 @@ pub(super) fn radial_blur(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
     rows.chain([center]).collect()
 }
 
+/// Vector Bevel (Effect › Stylize › Vector Bevel…).
+pub(super) fn vector_bevel(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
+    let profiles: Vec<(String, Label)> =
+        vectorcraft_effects::vector_bevel::PROFILES.iter().map(|(id, label)| ((*id).to_owned(), data_label(label))).collect();
+    let directions = vec![("inside".to_owned(), lbl!("To Inside")), ("outside".to_owned(), lbl!("To Outside"))];
+    let joins = vec![("miter".to_owned(), lbl!("Miter")), ("round".to_owned(), lbl!("Round")), ("bevel".to_owned(), lbl!("Bevel"))];
+    vec![
+        Param::section(lbl!("Bevel")),
+        Param::new("profile", lbl!("Profile:"), ParamKind::choice(profiles, Some("flat".into()))),
+        Param::new("direction", lbl!("Direction:"), ParamKind::radio(directions, Some("inside".into()))).options_in_row(),
+        Param::new("join", lbl!("Corner Join:"), ParamKind::radio(joins, Some("miter".into()))).options_in_row(),
+        Param::number("size", lbl!("Size:"), 12.0, 1.0, 1).bounds(Some(0.1), Some(500.0)).length(cx.lengths),
+        Param::new("depth", lbl!("Depth:"), ParamKind::range(1.0, 100.0, 100.0, SliderScale::Linear)).unit(UnitKind::Percent).decimals(0),
+        Param::section(lbl!("Lighting")),
+        Param::new("lightAngle", lbl!("Angle:"), ParamKind::range(-180.0, 180.0, 135.0, SliderScale::Linear)).unit(UnitKind::Degrees).decimals(0),
+        Param::new("lightElevation", lbl!("Elevation:"), ParamKind::range(0.0, 90.0, 35.0, SliderScale::Linear)).unit(UnitKind::Degrees).decimals(0),
+        percent_range("contrast", lbl!("Contrast:"), 70.0),
+        percent_range("highlight", lbl!("Highlight:"), 55.0),
+        Param::new("steps", lbl!("Smoothness Steps:"), ParamKind::int(Some(1), Some(32), 8)),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::effect_params::{GAUSSIAN_BLUR, GLASS, RADIAL_BLUR, ROUGH_PASTELS, SCRIBBLE, SMART_BLUR, TEXTURIZER};

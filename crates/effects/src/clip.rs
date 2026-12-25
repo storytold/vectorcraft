@@ -263,6 +263,7 @@ fn strip_clip_effects(n: &mut Node) {
 pub(crate) fn clip_draws_art(n: &Node) -> bool {
     let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
     if crate::has_crop_marks(n)
+        || crate::has_vector_bevel(n)
         || crate::addons::halftone::has_halftone(n)
         || crate::has_revolve(n)
         || crate::has_solid(n)

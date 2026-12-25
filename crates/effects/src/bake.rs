@@ -81,6 +81,7 @@ fn needs_own_reshaping(n: &Node) -> bool {
     crate::has_revolve(n)
         || crate::has_solid(n)
         || has_crop_marks(n)
+        || crate::has_vector_bevel(n)
         || crate::addons::halftone::has_halftone(n)
         || has_pathfinder(n)
         || has_own_paint(n)
@@ -1347,8 +1348,8 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         let _members = AtPlace::enter(&m);
         return Some(bake_pieces(d, m));
     }
-    // Vector Halftone: the object as its dots.
-    if let Some(m) = crate::addons::halftone::halftone_art(d, n) {
+    // Vector Bevel or Vector Halftone: the object as generated vector art.
+    if let Some(m) = crate::vector_bevel_art(d, n).or_else(|| crate::addons::halftone::halftone_art(d, n)) {
         return Some(bake_pieces(d, m));
     }
     if let Some(m) = crate::revolve_art_drawn_in(Some(d), n).or_else(|| crate::solid_art_drawn_in(Some(d), n)) {

@@ -62,6 +62,7 @@ pub mod trap;
 mod type_overlap;
 mod type_reach;
 mod util;
+pub mod vector_bevel;
 mod warp;
 
 #[cfg(test)]
@@ -160,6 +161,7 @@ pub use type_reach::{
     ProjectedBounds, clipping_type, glyphs_box, has_bars, past_box, placed_type_reach, type_reach_past, type_reach_within, without_bars,
 };
 pub use util::flag;
+pub use vector_bevel::{VECTOR_BEVEL, has_vector_bevel, vector_bevel_art};
 pub use vectorcraft_three_d::PlanarFace;
 pub use vectorcraft_three_d::{BevelProfile, Mesh, MeshPart};
 pub use warp::{WARP_NET, WarpNet, WarpStyle, bends as warp_bends, map_version, warp_point, warp_version};

@@ -1,0 +1,739 @@
+//! Live, non-destructive 2D **Vector Bevel** effect (`stylize.vectorBevel`).
+//!
+//! Generates crisp, top-down shaded vector bevel facets from paths, compound paths, and groups of
+//! paths using 15 built-in bevel cross-section profiles, `inside`/`outside` direction, and
+//! `miter`/`round`/`bevel` corner joins. Expands cleanly to editable vector paths via **Expand
+//! Appearance**.
+
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::sync::Arc;
+
+use craft_geom::{BezPath, FillRule, PathData, Point, Vec2};
+use craft_pathops::{BoolOp, Join};
+use serde_json::{Value, json};
+use vectorcraft_doc::color::{Color, Paint};
+use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind};
+
+use crate::util::{num, text};
+
+/// Stable catalog id for the live Vector Bevel effect.
+pub const VECTOR_BEVEL: &str = "stylize.vectorBevel";
+
+/// Maximum flattened segments processed per contour so pathologically dense artwork stays fast.
+const MAX_SEGMENTS: usize = 512;
+
+/// Built-in bevel profiles: `(id, label)`.
+pub const PROFILES: &[(&str, &str)] = &[
+    ("flat", "Flat"),
+    ("rounded", "Rounded"),
+    ("rounded2", "Rounded 2"),
+    ("chiselled", "Chiselled"),
+    ("chiselled2", "Chiselled 2"),
+    ("roundFrame", "Round Frame"),
+    ("roundFrame2", "Round Frame 2"),
+    ("flatTopFrame", "Flat Top Frame"),
+    ("pointFrame1", "Point Frame 1"),
+    ("pointFrame2", "Point Frame 2"),
+    ("pointFrame3", "Point Frame 3"),
+    ("ruffleFrame1", "Ruffle Frame 1"),
+    ("ruffleFrame2", "Ruffle Frame 2"),
+    ("ruffleFrame3", "Ruffle Frame 3"),
+    ("ruffleFrame4", "Ruffle Frame 4"),
+];
+
+/// Parameter documentation for `stylize.vectorBevel`.
+pub fn params_doc() -> &'static str {
+    "{profile: \"flat\"|\"rounded\"|\"rounded2\"|\"chiselled\"|\"chiselled2\"|\"roundFrame\"|\"roundFrame2\"|\"flatTopFrame\"|\"pointFrame1\"|\"pointFrame2\"|\"pointFrame3\"|\"ruffleFrame1\"|\"ruffleFrame2\"|\"ruffleFrame3\"|\"ruffleFrame4\" (\"flat\"), direction: \"inside\"|\"outside\" (\"inside\"), join: \"miter\"|\"round\"|\"bevel\" (\"miter\"), size: pt 0.1..500 (12), depth: % 1..100 (100), lightAngle: deg -180..180 (135; 0 right, counter-clockwise), lightElevation: deg 0..90 (35), contrast: % 0..100 (70), highlight: % 0..100 (55), steps: 1..32 (8)} generates top-down 2D shaded vector bevel facets that expand to editable vector paths"
+}
+
+/// Default parameters for `stylize.vectorBevel`.
+pub fn defaults() -> Value {
+    json!({
+        "profile": "flat",
+        "direction": "inside",
+        "join": "miter",
+        "size": 12.0,
+        "depth": 100.0,
+        "lightAngle": 135.0,
+        "lightElevation": 35.0,
+        "contrast": 70.0,
+        "highlight": 55.0,
+        "steps": 8,
+    })
+}
+
+/// Parsed Vector Bevel settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VectorBevel {
+    pub profile: &'static str,
+    pub outside: bool,
+    pub join: Join,
+    pub size: f64,
+    pub depth: f64,
+    pub light_angle_deg: f64,
+    pub light_elevation_deg: f64,
+    pub contrast: f64,
+    pub highlight: f64,
+    pub steps: usize,
+}
+
+impl VectorBevel {
+    pub fn from_params(p: &Value) -> Self {
+        let profile_id = text(p, "profile", "flat");
+        let profile = PROFILES.iter().find(|(id, _)| *id == profile_id).map_or("flat", |(id, _)| *id);
+        let outside = text(p, "direction", "inside").eq_ignore_ascii_case("outside");
+        let join = match text(p, "join", "miter").to_ascii_lowercase().as_str() {
+            "round" => Join::Round,
+            "bevel" => Join::Bevel,
+            _ => Join::Miter,
+        };
+        Self {
+            profile,
+            outside,
+            join,
+            size: num(p, "size", 12.0).clamp(0.1, 500.0),
+            depth: num(p, "depth", 100.0).clamp(1.0, 100.0),
+            light_angle_deg: num(p, "lightAngle", 135.0).clamp(-180.0, 180.0),
+            light_elevation_deg: num(p, "lightElevation", 35.0).clamp(0.0, 90.0),
+            contrast: num(p, "contrast", 70.0).clamp(0.0, 100.0),
+            highlight: num(p, "highlight", 55.0).clamp(0.0, 100.0),
+            steps: (num(p, "steps", 8.0).round() as isize).clamp(1, 32) as usize,
+        }
+    }
+
+    pub fn of(n: &Node) -> Option<Self> {
+        let fx = n.appearance.effects.iter().rev().find(|e| e.visible && e.id == VECTOR_BEVEL)?;
+        Some(Self::from_params(&fx.params))
+    }
+}
+
+/// Does `n` have a visible `stylize.vectorBevel` effect?
+pub fn has_vector_bevel(n: &Node) -> bool {
+    n.appearance.effects.iter().any(|e| e.visible && e.id == VECTOR_BEVEL)
+}
+
+/// Extra reach past `n`'s bounds required by `stylize.vectorBevel` (`size` when `outside`, else `0`).
+pub fn reach(n: &Node) -> f64 {
+    VectorBevel::of(n).map_or(0.0, |b| if b.outside { b.size } else { 0.0 })
+}
+
+/// Return `n` without its `stylize.vectorBevel` effect(s), and the last visible one if any.
+pub fn split(n: &Node) -> (Node, Option<Effect>) {
+    let mut out = n.clone();
+    let fx = out.appearance.effects.iter().rev().find(|e| e.visible && e.id == VECTOR_BEVEL).cloned();
+    out.appearance.effects.retain(|e| e.id != VECTOR_BEVEL);
+    (out, fx)
+}
+
+/// Sampled `(t, height)` cross-section curve for `profile` with `t ∈ [0.0, 1.0]` running from
+/// the outer boundary (`0.0`) inward toward the flat interior (`1.0`).
+pub fn profile_points(profile: &str, steps: usize) -> Vec<(f64, f64)> {
+    let n = steps.clamp(1, 32);
+    let sample = |count: usize, f: &dyn Fn(f64) -> f64| -> Vec<(f64, f64)> {
+        (0..=count)
+            .map(|i| {
+                let t = i as f64 / count as f64;
+                (t, f(t))
+            })
+            .collect()
+    };
+    match profile {
+        "rounded" => sample(n.max(2), &|t| (t * FRAC_PI_2).sin()),
+        "rounded2" => sample(n.max(2), &|t| 1.0 - (1.0 - t).powf(2.4)),
+        "chiselled" => vec![(0.0, 0.0), (0.18, 0.08), (0.36, 0.65), (0.56, 0.86), (1.0, 1.0)],
+        "chiselled2" => vec![(0.0, 0.0), (0.45, 0.32), (0.58, 0.50), (1.0, 1.0)],
+        "roundFrame" => sample((n * 2).max(4), &|t| (t * PI).sin()),
+        "roundFrame2" => sample((n * 2).max(4), &|t| 0.15 * t + 0.85 * (t * PI).sin().powf(0.7)),
+        "flatTopFrame" => vec![(0.0, 0.0), (0.28, 1.0), (0.70, 1.0), (1.0, 0.15)],
+        "pointFrame1" => vec![(0.0, 0.0), (0.50, 1.0), (1.0, 0.0)],
+        "pointFrame2" => vec![(0.0, 0.0), (0.32, 1.0), (1.0, 0.0)],
+        "pointFrame3" => vec![(0.0, 0.0), (0.68, 1.0), (1.0, 0.0)],
+        "ruffleFrame1" => vec![(0.0, 0.0), (0.25, 1.0), (0.50, 0.22), (0.75, 1.0), (1.0, 0.0)],
+        "ruffleFrame2" => sample((n * 3).max(8), &|t| 0.5 - 0.5 * (t * 2.0 * TAU).cos()),
+        "ruffleFrame3" => vec![(0.0, 0.0), (0.17, 1.0), (0.33, 0.18), (0.50, 1.0), (0.67, 0.18), (0.83, 1.0), (1.0, 0.0)],
+        "ruffleFrame4" => sample((n * 4).max(12), &|t| 0.25 + 0.35 * (1.0 - (t * 3.0 * TAU).cos())),
+        _ => vec![(0.0, 0.0), (1.0, 1.0)],
+    }
+}
+
+/// Evaluate the live Vector Bevel effect on `n`, returning a `Group` of pure-vector shaded facet
+/// paths (or `None` when `n` has no visible `stylize.vectorBevel` effect).
+pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
+    let opts = VectorBevel::of(n)?;
+    let (base_node, _) = split(n);
+    let mut children = Vec::new();
+    match &base_node.kind {
+        NodeKind::Path { path, rule, .. } => {
+            let color = base_fill_color(d, &base_node);
+            children = build_bevel_nodes(&base_node, path, *rule, color, &opts);
+        }
+        NodeKind::Compound { children: kids, rule, .. } => {
+            let mut merged = PathData::new(vec![]);
+            for kid in kids {
+                if let NodeKind::Path { path, .. } = &kid.kind {
+                    merged.subpaths.extend(path.subpaths.clone());
+                }
+            }
+            let color = base_fill_color(d, &base_node);
+            children = build_bevel_nodes(&base_node, &merged, *rule, color, &opts);
+        }
+        NodeKind::Group { children: kids, .. } | NodeKind::Layer { children: kids, .. } => {
+            for kid in kids {
+                if !kid.visible {
+                    continue;
+                }
+                let mut sub = (**kid).clone();
+                sub.appearance.effects.push(Effect {
+                    id: VECTOR_BEVEL.into(),
+                    params: n.appearance.effects.iter().rev().find(|e| e.visible && e.id == VECTOR_BEVEL)?.params.clone(),
+                    visible: true,
+                });
+                if let Some(art) = vector_bevel_art(d, &sub) {
+                    children.push(Arc::new(art));
+                }
+            }
+        }
+        _ => {
+            if let Some(outlined) = crate::outline_art(Some(d), &base_node, None) {
+                let mut sub = outlined;
+                sub.appearance.effects.push(Effect {
+                    id: VECTOR_BEVEL.into(),
+                    params: n.appearance.effects.iter().rev().find(|e| e.visible && e.id == VECTOR_BEVEL)?.params.clone(),
+                    visible: true,
+                });
+                if let Some(art) = vector_bevel_art(d, &sub) {
+                    return Some(art);
+                }
+            }
+            return None;
+        }
+    }
+    if children.is_empty() {
+        return None;
+    }
+    let mut g = Node::group(n.id, children);
+    g.opacity = n.opacity;
+    g.blend = n.blend;
+    g.visible = n.visible;
+    g.locked = n.locked;
+    g.isolate = n.isolate;
+    g.knockout = n.knockout;
+    g.knockout_shape = n.knockout_shape;
+    g.name = n.name.clone();
+    Some(g)
+}
+
+/// Extract the solid RGB-convertible base color from `n`'s topmost visible fill (resolving linked
+/// swatches via `d`). Falls back to a neutral mid-gray when no solid fill is present.
+fn base_fill_color(d: &Document, n: &Node) -> Color {
+    let paint = n.appearance.fill_paint();
+    match paint {
+        Paint::Solid { color, swatch, tint, .. } => {
+            if let Some(name) = swatch.as_deref()
+                && let Some(w) = d.swatch(name)
+                && let Paint::Solid { color: sc, .. } = w.paint
+            {
+                let c = d.linked_color(sc, w.spot);
+                let [r, g, b] = c.to_rgb();
+                let t = tint.clamp(0.0, 1.0);
+                Color::rgb(1.0 - (1.0 - r) * t, 1.0 - (1.0 - g) * t, 1.0 - (1.0 - b) * t)
+            } else {
+                color
+            }
+        }
+        Paint::Gradient(g) => {
+            if let Some(s) = g.gradient.stops.first() {
+                s.color
+            } else {
+                Color::rgb8(160, 160, 160)
+            }
+        }
+        _ => Color::rgb8(160, 160, 160),
+    }
+}
+
+/// Build the shaded bevel nodes (base cap + clipped facet rings) for `path`.
+fn build_bevel_nodes(source: &Node, path: &PathData, rule: FillRule, base_color: Color, opts: &VectorBevel) -> Vec<Arc<Node>> {
+    let profile = profile_points(opts.profile, opts.steps);
+    if profile.len() < 2 {
+        return vec![];
+    }
+    let normalized = craft_pathops::offset_path(path, 0.0, Join::Miter, 4.0);
+    let outline = if normalized.subpaths.is_empty() { path } else { &normalized };
+    let tol = (opts.size / 24.0).clamp(0.35, 1.5);
+    let polys = flatten_closed_subpaths(outline, rule, tol);
+    if polys.is_empty() {
+        return vec![];
+    }
+
+    let az = opts.light_angle_deg.to_radians();
+    let el = opts.light_elevation_deg.to_radians();
+    // Screen Y points downward, so positive azimuth (e.g. 135° top-left) has negative Y.
+    let light = Vec3::new(el.cos() * az.cos(), -el.cos() * az.sin(), el.sin()).normalized();
+    let view = Vec3::new(0.0, 0.0, 1.0);
+    let half = (light + view).normalized();
+
+    let mut out: Vec<Arc<Node>> = Vec::new();
+    let flat_color = shade_color(base_color, Vec3::new(0.0, 0.0, 1.0), light, half, opts);
+
+    // Build profile band rings from outer to inner (or inner to outer for `outside`).
+    for seg in profile.windows(2) {
+        let (t0, h0) = seg[0];
+        let (t1, h1) = seg[1];
+        let dt = t1 - t0;
+        if dt <= 1e-6 {
+            continue;
+        }
+        let (d0, d1) = if opts.outside { (t0 * opts.size, t1 * opts.size) } else { (-t0 * opts.size, -t1 * opts.size) };
+        let r0 = craft_pathops::offset_path(outline, d0, opts.join, 4.0);
+        let r1 = craft_pathops::offset_path(outline, d1, opts.join, 4.0);
+        let band = if opts.outside {
+            craft_pathops::boolean(&r1, FillRule::NonZero, &r0, FillRule::NonZero, BoolOp::Difference)
+        } else {
+            craft_pathops::boolean(&r0, FillRule::NonZero, &r1, FillRule::NonZero, BoolOp::Difference)
+        };
+        if band.subpaths.is_empty() {
+            continue;
+        }
+
+        // Height slope relative to horizontal distance: positive slope tilts normal outward.
+        let slope = ((h1 - h0) / dt) * (opts.depth / 100.0) * if opts.outside { -1.0 } else { 1.0 };
+        let band_lo = t0 * opts.size;
+        let band_hi = t1 * opts.size;
+        let mut facets = Vec::new();
+
+        // Fill the band with base color as a safety backdrop against hairline anti-aliasing gaps.
+        facets.push(Arc::new(solid_node(NodeId(0), band.clone(), FillRule::NonZero, flat_color)));
+
+        for poly in &polys {
+            let m = poly.verts.len();
+            if m < 3 {
+                continue;
+            }
+            for i in 0..m {
+                let next = (i + 1) % m;
+                let n_xy = poly.normals[i];
+                let normal = Vec3::new(n_xy.x * slope, n_xy.y * slope, 1.0).normalized();
+                let color = shade_color(base_color, normal, light, half, opts);
+
+                let (lo_i, hi_i, lo_n, hi_n) = if opts.outside {
+                    (band_lo, band_hi, band_lo, band_hi)
+                } else {
+                    (band_lo.min(poly.max_in[i]), band_hi.min(poly.max_in[i]), band_lo.min(poly.max_in[next]), band_hi.min(poly.max_in[next]))
+                };
+                if hi_i <= lo_i + 1e-6 && hi_n <= lo_n + 1e-6 {
+                    continue;
+                }
+                let sign = if opts.outside { 1.0 } else { -1.0 };
+                let p0 = poly.verts[i] + poly.bisectors[i] * (sign * lo_i);
+                let p1 = poly.verts[next] + poly.bisectors[next] * (sign * lo_n);
+                let p2 = poly.verts[next] + poly.bisectors[next] * (sign * hi_n);
+                let p3 = poly.verts[i] + poly.bisectors[i] * (sign * hi_i);
+                let quad = quad_path(p0, p1, p2, p3);
+                facets.push(Arc::new(solid_node(NodeId(0), quad, FillRule::NonZero, color)));
+                // Fill convex outer corners on `outside` bevels with smooth/bevelled corner wedges.
+                if opts.outside {
+                    push_corner_wedge(poly, next, band_lo, band_hi, slope, opts, base_color, light, half, &mut facets);
+                }
+            }
+        }
+
+        let mut clip_node = Node::new(NodeId(0), NodeKind::Path { path: band, rule: FillRule::NonZero, live: None, clipping: true, guide: false });
+        clip_node.appearance = Appearance::default().into();
+        let mut group_children = Vec::with_capacity(facets.len() + 1);
+        group_children.push(Arc::new(clip_node));
+        group_children.extend(facets);
+        out.push(Arc::new(Node::new(NodeId(0), NodeKind::Group { children: group_children, clip: true })));
+    }
+
+    // Flat top cap (inside: innermost offset ring; outside: original shape on top).
+    let cap_path = if opts.outside { outline.clone() } else { craft_pathops::offset_path(outline, -opts.size, opts.join, 4.0) };
+    if !cap_path.subpaths.is_empty() {
+        let cap_node = if opts.outside {
+            let mut c = source.clone();
+            c.id = NodeId(0);
+            c.appearance.effects.clear();
+            c
+        } else {
+            solid_node(NodeId(0), cap_path, FillRule::NonZero, flat_color)
+        };
+        out.push(Arc::new(cap_node));
+    }
+    out
+}
+
+/// Add a shaded wedge bridging the gap between two consecutive normals at a convex outside corner.
+#[allow(clippy::too_many_arguments)]
+fn push_corner_wedge(
+    poly: &Poly,
+    idx: usize,
+    band_lo: f64,
+    band_hi: f64,
+    slope: f64,
+    opts: &VectorBevel,
+    base_color: Color,
+    light: Vec3,
+    half: Vec3,
+    out: &mut Vec<Arc<Node>>,
+) {
+    let prev = (idx + poly.verts.len() - 1) % poly.verts.len();
+    let n0 = poly.normals[prev];
+    let n1 = poly.normals[idx];
+    let cross = n0.x * n1.y - n0.y * n1.x;
+    let dot = n0.dot(n1).clamp(-1.0, 1.0);
+    // Only fill where the two outward normals fan apart noticeably.
+    if dot > 0.999 || cross.abs() < 1e-4 {
+        return;
+    }
+    let a0 = n0.y.atan2(n0.x);
+    let mut da = n1.y.atan2(n1.x) - a0;
+    while da > PI {
+        da -= TAU;
+    }
+    while da < -PI {
+        da += TAU;
+    }
+    let v = poly.verts[idx];
+    let segs = match opts.join {
+        Join::Round => ((da.abs() / (PI / 12.0)).ceil() as usize).clamp(2, 12),
+        Join::Bevel => 1,
+        Join::Miter => return,
+    };
+    for s in 0..segs {
+        let ang0 = a0 + da * (s as f64 / segs as f64);
+        let ang1 = a0 + da * ((s + 1) as f64 / segs as f64);
+        let mid_ang = 0.5 * (ang0 + ang1);
+        let d0 = Vec2::new(ang0.cos(), ang0.sin());
+        let d1 = Vec2::new(ang1.cos(), ang1.sin());
+        let nm = Vec2::new(mid_ang.cos(), mid_ang.sin());
+        let normal = Vec3::new(nm.x * slope, nm.y * slope, 1.0).normalized();
+        let color = shade_color(base_color, normal, light, half, opts);
+        let quad = quad_path(v + d0 * band_lo, v + d1 * band_lo, v + d1 * band_hi, v + d0 * band_hi);
+        out.push(Arc::new(solid_node(NodeId(0), quad, FillRule::NonZero, color)));
+    }
+}
+
+fn solid_node(id: NodeId, path: PathData, rule: FillRule, color: Color) -> Node {
+    let mut n = Node::path(id, path, Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+    if let NodeKind::Path { rule: r, .. } = &mut n.kind {
+        *r = rule;
+    }
+    n
+}
+
+fn quad_path(p0: Point, p1: Point, p2: Point, p3: Point) -> PathData {
+    let mut bp = BezPath::new();
+    bp.move_to(p0);
+    bp.line_to(p1);
+    bp.line_to(p2);
+    bp.line_to(p3);
+    bp.close_path();
+    PathData::from_bezpath(&bp)
+}
+
+struct Poly {
+    verts: Vec<Point>,
+    normals: Vec<Vec2>,
+    bisectors: Vec<Vec2>,
+    max_in: Vec<f64>,
+}
+
+fn flatten_closed_subpaths(path: &PathData, rule: FillRule, tol: f64) -> Vec<Poly> {
+    let mut raw_polys: Vec<Vec<Point>> = Vec::new();
+    for sp in &path.subpaths {
+        if !sp.closed || sp.anchors.len() < 2 {
+            continue;
+        }
+        let mut pts = Vec::new();
+        let mut bp = BezPath::new();
+        sp.to_bezpath_into(&mut bp);
+        craft_geom::kurbo::flatten(bp.iter(), tol, |el| match el {
+            craft_geom::kurbo::PathEl::MoveTo(p) | craft_geom::kurbo::PathEl::LineTo(p)
+                if pts.last().is_none_or(|prev: &Point| prev.distance(p) > 1e-4) =>
+            {
+                pts.push(p);
+            }
+            _ => {}
+        });
+        if pts.len() >= 3 && pts.first().is_some_and(|f| pts.last().is_some_and(|l| f.distance(*l) < 1e-4)) {
+            pts.pop();
+        }
+        if pts.len() > MAX_SEGMENTS {
+            let step = pts.len() as f64 / MAX_SEGMENTS as f64;
+            pts = (0..MAX_SEGMENTS).map(|i| pts[(i as f64 * step) as usize]).collect();
+        }
+        if pts.len() >= 3 {
+            raw_polys.push(pts);
+        }
+    }
+
+    let mut out = Vec::with_capacity(raw_polys.len());
+    for (pi, verts) in raw_polys.iter().enumerate() {
+        let m = verts.len();
+        // Determine outward orientation by probing the longest edge's midpoint.
+        let mut best_i = 0;
+        let mut best_len = 0.0;
+        for i in 0..m {
+            let len = verts[i].distance(verts[(i + 1) % m]);
+            if len > best_len {
+                best_len = len;
+                best_i = i;
+            }
+        }
+        let a = verts[best_i];
+        let b = verts[(best_i + 1) % m];
+        let edge = b - a;
+        let left_n = Vec2::new(-edge.y, edge.x).normalize();
+        let mid = Point::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+        let probe = mid + left_n * 1e-2;
+        let sign = if point_inside(&raw_polys, probe, rule) { -1.0 } else { 1.0 };
+
+        let normals: Vec<Vec2> = (0..m)
+            .map(|i| {
+                let e = verts[(i + 1) % m] - verts[i];
+                let len = e.hypot();
+                if len < 1e-9 { Vec2::new(0.0, -1.0) } else { Vec2::new(-e.y / len, e.x / len) * sign }
+            })
+            .collect();
+
+        let bisectors: Vec<Vec2> = (0..m)
+            .map(|i| {
+                let n0 = normals[(i + m - 1) % m];
+                let n1 = normals[i];
+                let sum = n0 + n1;
+                let sl = sum.hypot();
+                if sl < 1e-6 {
+                    n1
+                } else {
+                    let u = sum / sl;
+                    let denom = u.dot(n1);
+                    let scale = if denom.abs() > 0.2 { (1.0 / denom).clamp(1.0, 4.0) } else { 4.0 };
+                    u * scale
+                }
+            })
+            .collect();
+
+        // Approximate ridge collision distance for each vertex moving inward along `-bisector`.
+        let max_in: Vec<f64> = (0..m)
+            .map(|i| {
+                let origin = verts[i];
+                let dir_in = -bisectors[i];
+                let dir_len = dir_in.hypot();
+                if dir_len < 1e-9 {
+                    return 0.0;
+                }
+                let unit_in = dir_in / dir_len;
+                let mut best = f64::MAX;
+                for (pj, other) in raw_polys.iter().enumerate() {
+                    let om = other.len();
+                    for j in 0..om {
+                        if pi == pj && (j == i || (j + 1) % om == i || j == (i + 1) % om) {
+                            continue;
+                        }
+                        let c = other[j];
+                        let d = other[(j + 1) % om];
+                        if let Some(hit_t) = ray_segment_dist(origin, unit_in, c, d) {
+                            // Two advancing fronts meet halfway to the opposite edge.
+                            let half_t = (hit_t * 0.5) / dir_len;
+                            if half_t > 1e-4 && half_t < best {
+                                best = half_t;
+                            }
+                        }
+                    }
+                }
+                if best.is_finite() { best } else { f64::MAX }
+            })
+            .collect();
+
+        out.push(Poly { verts: verts.clone(), normals, bisectors, max_in });
+    }
+    out
+}
+
+fn ray_segment_dist(origin: Point, dir: Vec2, a: Point, b: Point) -> Option<f64> {
+    let seg = b - a;
+    let denom = dir.x * seg.y - dir.y * seg.x;
+    if denom.abs() < 1e-9 {
+        return None;
+    }
+    let ao = a - origin;
+    let t = (ao.x * seg.y - ao.y * seg.x) / denom;
+    let u = (ao.x * dir.y - ao.y * dir.x) / denom;
+    (t > 1e-4 && (0.0..=1.0).contains(&u)).then_some(t)
+}
+
+fn point_inside(polys: &[Vec<Point>], p: Point, rule: FillRule) -> bool {
+    match rule {
+        FillRule::EvenOdd => {
+            let mut inside = false;
+            for verts in polys {
+                let m = verts.len();
+                for i in 0..m {
+                    let a = verts[i];
+                    let b = verts[(i + 1) % m];
+                    if (a.y > p.y) != (b.y > p.y) {
+                        let x_int = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y);
+                        if p.x < x_int {
+                            inside = !inside;
+                        }
+                    }
+                }
+            }
+            inside
+        }
+        FillRule::NonZero => {
+            let mut winding = 0i32;
+            for verts in polys {
+                let m = verts.len();
+                for i in 0..m {
+                    let a = verts[i];
+                    let b = verts[(i + 1) % m];
+                    let cross = (b.x - a.x) * (p.y - a.y) - (p.x - a.x) * (b.y - a.y);
+                    if a.y <= p.y {
+                        if b.y > p.y && cross > 0.0 {
+                            winding += 1;
+                        }
+                    } else if b.y <= p.y && cross < 0.0 {
+                        winding -= 1;
+                    }
+                }
+            }
+            winding != 0
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Vec3 {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+impl Vec3 {
+    fn new(x: f64, y: f64, z: f64) -> Self {
+        Self { x, y, z }
+    }
+    fn dot(self, o: Self) -> f64 {
+        self.x * o.x + self.y * o.y + self.z * o.z
+    }
+    fn normalized(self) -> Self {
+        let l = (self.x * self.x + self.y * self.y + self.z * self.z).sqrt();
+        if l < 1e-12 { Self::new(0.0, 0.0, 1.0) } else { Self::new(self.x / l, self.y / l, self.z / l) }
+    }
+}
+
+impl std::ops::Add for Vec3 {
+    type Output = Self;
+    fn add(self, o: Self) -> Self {
+        Self::new(self.x + o.x, self.y + o.y, self.z + o.z)
+    }
+}
+
+fn shade_color(base: Color, normal: Vec3, light: Vec3, half: Vec3, opts: &VectorBevel) -> Color {
+    let [r, g, b] = base.to_rgb();
+    let ndotl = normal.dot(light).clamp(0.0, 1.0);
+    let contrast = (opts.contrast / 100.0).clamp(0.0, 1.0);
+    let flat_ndotl = light.z.clamp(0.0, 1.0);
+    // Relative diffuse delta so the flat top face keeps the base color exactly.
+    let diff = (ndotl - flat_ndotl) * contrast;
+    let spec = normal.dot(half).clamp(0.0, 1.0).powf(24.0) * (opts.highlight / 100.0);
+    let flat_spec = half.z.clamp(0.0, 1.0).powf(24.0) * (opts.highlight / 100.0);
+    let hl = (spec - flat_spec).max(0.0);
+
+    let apply = |c: f32| -> f32 {
+        let shaded = if diff < 0.0 { c * (1.0 + diff as f32).clamp(0.0, 1.0) } else { c + (1.0 - c) * (diff as f32 * 0.65).clamp(0.0, 1.0) };
+        (shaded + (1.0 - shaded) * (hl as f32).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+    };
+    Color::rgb(apply(r), apply(g), apply(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_geom::{Rect, shapes};
+
+    fn rect_node(color: Color, params: Value) -> Node {
+        let mut n =
+            Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+        n.appearance.effects.push(Effect { id: VECTOR_BEVEL.into(), params, visible: true });
+        n
+    }
+
+    #[test]
+    fn all_15_profiles_sample_in_unit_range() {
+        assert_eq!(PROFILES.len(), 15);
+        for (id, _) in PROFILES {
+            let pts = profile_points(id, 8);
+            assert!(pts.len() >= 2, "{id}");
+            assert!((pts.first().unwrap().0 - 0.0).abs() < 1e-9, "{id} starts at 0");
+            assert!((pts.last().unwrap().0 - 1.0).abs() < 1e-9, "{id} ends at 1");
+            for w in pts.windows(2) {
+                assert!(w[1].0 > w[0].0, "{id} strictly increasing t: {pts:?}");
+            }
+            for &(_, h) in &pts {
+                assert!((-0.01..=1.01).contains(&h), "{id} height out of range: {h}");
+            }
+        }
+    }
+
+    #[test]
+    fn flat_inside_bevel_builds_lit_facets_and_cap() {
+        let doc = Document::new(200.0, 200.0);
+        let base = Color::rgb8(110, 120, 230);
+        let n = rect_node(base, json!({"profile": "flat", "direction": "inside", "size": 16.0}));
+        let art = vector_bevel_art(&doc, &n).expect("vector bevel art");
+        let children = art.children().expect("group children");
+        assert_eq!(children.len(), 2, "one bevel band clip group plus flat top cap");
+        // The top-left lit facet must differ from the bottom-right shadowed facet.
+        let band = children[0].children().expect("band children");
+        let colors: Vec<[f32; 3]> = band
+            .iter()
+            .skip(2)
+            .filter_map(|c| match c.appearance.fill_paint() {
+                Paint::Solid { color, .. } => Some(color.to_rgb()),
+                _ => None,
+            })
+            .collect();
+        assert!(colors.len() >= 4, "four facets for a rectangle: {colors:?}");
+        let max_r = colors.iter().map(|c| c[0]).fold(0.0f32, f32::max);
+        let min_r = colors.iter().map(|c| c[0]).fold(1.0f32, f32::min);
+        assert!(max_r - min_r > 0.15, "lit and shadowed facets should contrast clearly: {colors:?}");
+    }
+
+    #[test]
+    fn outside_bevel_expands_bounds_and_sets_reach() {
+        let doc = Document::new(200.0, 200.0);
+        let n = rect_node(Color::rgb8(240, 140, 40), json!({"profile": "rounded", "direction": "outside", "join": "round", "size": 10.0}));
+        assert!((reach(&n) - 10.0).abs() < 1e-9);
+        let art = vector_bevel_art(&doc, &n).expect("outside bevel art");
+        let b = art.visual_bounds().expect("bounds");
+        assert!(b.x0 <= -9.5 && b.y0 <= -9.5 && b.x1 >= 109.5 && b.y1 >= 109.5, "outside bevel expands bounds: {b:?}");
+    }
+
+    #[test]
+    fn full_size_bevel_on_circle_builds_without_error() {
+        let doc = Document::new(200.0, 200.0);
+        let circle = shapes::ellipse(Rect::new(0.0, 0.0, 80.0, 80.0));
+        let mut n = Node::path(NodeId(2), circle, Appearance::basic(Paint::solid(Color::rgb8(200, 110, 170)), Paint::None, 0.0));
+        n.appearance.effects.push(Effect {
+            id: VECTOR_BEVEL.into(),
+            params: json!({"profile": "rounded", "direction": "inside", "size": 50.0, "steps": 6}),
+            visible: true,
+        });
+        let art = vector_bevel_art(&doc, &n).expect("sphere-like bevel");
+        assert!(!art.children().unwrap().is_empty());
+    }
+
+    #[test]
+    fn every_profile_and_join_produces_vector_art() {
+        let doc = Document::new(200.0, 200.0);
+        for (id, _) in PROFILES {
+            for join in ["miter", "round", "bevel"] {
+                let n = rect_node(Color::rgb8(90, 200, 160), json!({"profile": id, "join": join, "size": 14.0, "steps": 4}));
+                let art = vector_bevel_art(&doc, &n).unwrap_or_else(|| panic!("{id}/{join} produced no art"));
+                assert!(!art.children().unwrap().is_empty(), "{id}/{join} empty");
+            }
+        }
+    }
+}
