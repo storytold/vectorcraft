@@ -737,6 +737,25 @@ fn an_edited_text_item_names_the_perspective_and_attributes_it_does_not_keep() {
     assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], warning, "a perspective plane");
 }
 
+/// Save names the page transparency and the raster effects settings of the document, which the item
+/// does not keep, each on its own.
+#[test]
+fn an_edited_text_item_names_the_document_settings_it_does_not_keep() {
+    for (command, p, setting) in [
+        ("transparency.togglePageIsolatedBlending", json!({"value": true}), "Page Isolated Blending and Page Knockout Group"),
+        ("transparency.togglePageKnockoutGroup", json!({"value": true}), "Page Isolated Blending and Page Knockout Group"),
+        ("document.rasterEffectsSettings", json!({"resolution": "high"}), "the Document Raster Effects Settings"),
+    ] {
+        let (mut s, _) = sale();
+        let id = opened(&mut s, "Sale now");
+        retype(&mut s, id, 0, 4, "Deal");
+        assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!([]), "{command}: not changed yet");
+        run(&mut s, command, p);
+        let warnings = run(&mut s, "document.save", json!({}))["warnings"].clone();
+        assert_eq!(warnings, json!([format!("the text item does not keep {setting}")]), "{command}");
+    }
+}
+
 /// Text threaded through several frames while it is edited is saved whole, in the first frame's shape.
 #[test]
 fn an_edited_text_item_saves_all_its_frames() {
@@ -975,28 +994,72 @@ fn a_save_names_other_changed_items_only_while_they_are_open() {
     }
 }
 
-/// A graphic that another program changed in the library's file is not overwritten either.
+/// A graphic that another program changed or renamed in the library's file is not overwritten either.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_graphic_changed_in_the_librarys_file_is_not_overwritten() {
-    let dir = vectorcraft_testkit::TempDir::new("library-edit-graphic-elsewhere");
+    for how in ["edited", "renamed"] {
+        let dir = vectorcraft_testkit::TempDir::new("library-edit-graphic-elsewhere");
+        let folder = dir.to_string_lossy().to_string();
+        let mut s = session();
+        s.libraries.set_dir(Some(folder.clone()));
+        run(&mut s, "library.create", json!({"name": "Brand"}));
+        let id = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}))["id"].clone();
+        run(&mut s, "library.add", json!({"kind": "graphic", "ids": [id], "name": "Logo"}));
+        let before = s.libraries.all()[0].1.graphics[0].clone();
+        let mut other = session();
+        other.libraries.set_dir(Some(folder));
+        run(&mut s, "library.editGraphic", json!({"library": "Brand", "item": "Logo"}));
+        run(&mut s, "shape.rectangle", json!({"x": 80, "y": 0, "width": 20, "height": 20}));
+        if how == "edited" {
+            run(&mut other, "library.editGraphic", json!({"library": "Brand", "item": "Logo"}));
+            run(&mut other, "shape.rectangle", json!({"x": 180, "y": 0, "width": 20, "height": 20}));
+            run(&mut other, "document.save", json!({}));
+        } else {
+            run(&mut other, "library.renameItem", json!({"library": "Brand", "kind": "graphic", "item": "Logo", "name": "Mark"}));
+        }
+        let theirs = other.libraries.all()[0].1.graphics[0].clone();
+        assert_ne!(theirs, before, "{how}");
+
+        let e = refused(&mut s);
+        assert!(e.contains("changed or deleted in the library's file"), "{how}: {e}");
+        assert!(s.doc().unwrap().is_dirty(), "{how}");
+        assert_eq!(s.libraries.all()[0].1.graphics[0], theirs, "{how}: the library has what its file has");
+        // Another session reads the other program's graphic from the file.
+        let mut third = session();
+        third.libraries.set_dir(other.libraries.dir().map(str::to_string));
+        assert_eq!(third.libraries.all()[0].1.graphics[0], theirs, "{how}: the file is not written");
+    }
+}
+
+/// When a save is refused, another open graphic that the other program only renamed keeps its
+/// document, which saves to it under its new name.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_refused_save_keeps_the_document_of_a_graphic_that_was_only_renamed() {
+    let dir = vectorcraft_testkit::TempDir::new("library-edit-graphic-renamed");
     let folder = dir.to_string_lossy().to_string();
     let mut s = session();
     s.libraries.set_dir(Some(folder.clone()));
     run(&mut s, "library.create", json!({"name": "Brand"}));
-    let id = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}))["id"].clone();
-    run(&mut s, "library.add", json!({"kind": "graphic", "ids": [id], "name": "Logo"}));
+    for (name, x) in [("Logo", 0), ("Badge", 50)] {
+        let id = run(&mut s, "shape.rectangle", json!({"x": x, "y": 0, "width": 20 + x, "height": 20}))["id"].clone();
+        run(&mut s, "library.add", json!({"kind": "graphic", "ids": [id], "name": name}));
+    }
     let mut other = session();
     other.libraries.set_dir(Some(folder));
-    for (session, x) in [(&mut s, 80), (&mut other, 180)] {
-        run(session, "library.editGraphic", json!({"library": "Brand", "item": "Logo"}));
-        run(session, "shape.rectangle", json!({"x": x, "y": 0, "width": 20, "height": 20}));
+    for item in ["Badge", "Logo"] {
+        run(&mut s, "library.editGraphic", json!({"library": "Brand", "item": item}));
+        run(&mut s, "shape.rectangle", json!({"x": 180, "y": 0, "width": 20, "height": 20}));
     }
-    run(&mut other, "document.save", json!({}));
+    run(&mut other, "library.removeItem", json!({"library": "Brand", "kind": "graphic", "item": "Logo"}));
+    run(&mut other, "library.renameItem", json!({"library": "Brand", "kind": "graphic", "item": "Badge", "name": "Mark"}));
+
     let e = refused(&mut s);
-    assert!(e.contains("changed or deleted in the library's file"), "{e}");
-    assert!(s.doc().unwrap().is_dirty());
-    let width = |s: &Session| s.libraries.all()[0].1.graphics[0].width;
-    assert!(width(&other) > 180.0);
-    assert_eq!(width(&s), width(&other), "the library has what its file has");
+    assert!(!e.contains("Other items open for editing"), "{e}");
+    s.set_active(1);
+    assert_eq!(s.doc().unwrap().title(), "Badge");
+    let saved = run(&mut s, "document.save", json!({}));
+    assert_eq!((&saved["kind"], &saved["name"]), (&json!("graphic"), &json!("Mark")));
+    assert_eq!(s.libraries.all()[0].1.graphics.len(), 1, "the deleted graphic does not come back");
 }

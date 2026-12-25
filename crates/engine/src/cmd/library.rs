@@ -315,17 +315,19 @@ impl Libraries {
         self.get(&at.library)?.stored(&at.item)
     }
 
-    /// Reads the library again when its file, changed by another program, holds item `at` with other
-    /// contents than here or no longer has it: a save would write over that change → the items opened
-    /// for editing that differ in the file, `at` among them, once for each document opened for them,
-    /// closed ones included; none when `at` is the same there. A file that is missing or can't be
-    /// read is left to the write.
+    /// Reads the library again when its file, changed by another program, holds item `at` with
+    /// another name or other contents than here or no longer has it: a save would write over that
+    /// change → `at` and the other items opened for editing with other contents in the file or gone from
+    /// it, once for each document opened for them, closed ones included; none when `at` is the same
+    /// there. Its group and its place among the items are not compared. A file that is missing or can't
+    /// be read is left to the write.
     fn changed_in_file(&mut self, at: &EditedItem) -> Vec<EditedItem> {
         let Some(file) = self.path(&at.library).and_then(|path| read_library(&path)) else { return vec![] };
-        let differs = |at: &EditedItem| file.stored(&at.item).map(|(_, data)| data) != self.stored(at).map(|(_, data)| data);
-        if !differs(at) {
+        if file.stored(&at.item) == self.stored(at) {
             return vec![];
         }
+        // Another graphic with a new name only keeps its document: read again here, it has that name.
+        let differs = |e: &EditedItem| e == at || file.stored(&e.item).map(|(_, data)| data) != self.stored(e).map(|(_, data)| data);
         let changed = self.edits.values().flatten().filter(|e| e.library == at.library && differs(e)).cloned().collect();
         if let Some((_, lib)) = self.libs.iter_mut().find(|(id, _)| *id == at.library) {
             *lib = file;
@@ -1027,7 +1029,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Library Graphic",
             [],
             None,
-            "{library?: id or name (default: the current library), item: the graphic's id or name} open the graphic's art as a document named after it, without a file, or bring the document it is open in already to the front. document.save without a path, format or options puts the document's art back into the library, in place of the graphic's art, size and thumbnail, with warnings for what the graphic does not keep (template layers, layers that do not print, Page Isolated Blending and Page Knockout Group); hidden art, guides made from paths, template layers in a symbol's art and instances of symbols that draw nothing are kept without adding to the size (a blend, envelope or repeat counts its symbols whole); copies placed before stay as they are. A library file in which another program changed or deleted the graphic is an error: the library then has what its file has, and the document stays open as one that was never saved. The document stops saving to the library once it is saved to a file of its own (file.saveAs, document.save with a path) or the graphic or its library is deleted, which leaves the document not saved; a copy Data Recovery brings back is an ordinary document → {library, item: the graphic's id, index, title, warnings, missingLinks?, modifiedLinks?: as document.open gives them, unless the document was open already}",
+            "{library?: id or name (default: the current library), item: the graphic's id or name} open the graphic's art as a document named after it, without a file, or bring the document it is open in already to the front. document.save without a path, format or options puts the document's art back into the library, in place of the graphic's art, size and thumbnail, with warnings for what the graphic does not keep (template layers, layers that do not print, Page Isolated Blending and Page Knockout Group); hidden art, guides made from paths, template layers in a symbol's art and instances of symbols that draw nothing are kept without adding to the size (a blend, envelope or repeat counts its symbols whole); copies placed before stay as they are. A library file in which another program changed, renamed or deleted the graphic is an error: the library then has what its file has, and the document stays open as one that was never saved. A change there to the graphic's group or place, or to another item, is not an error, and the save writes over it. The document stops saving to the library once it is saved to a file of its own (file.saveAs, document.save with a path) or the graphic or its library is deleted, which leaves the document not saved; a copy Data Recovery brings back is an ordinary document → {library, item: the graphic's id, index, title, warnings, missingLinks?, modifiedLinks?: as document.open gives them, unless the document was open already}",
             always,
             edit_graphic
         ),
@@ -1036,7 +1038,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Library Text",
             [],
             None,
-            "{library?: id or name (default: the current library), item: the text item's name} open the text item as a document named after it, without a file, or bring the document it is open in already to the front. document.save without a path, format or options puts the document's text back into the library with its character and paragraph attributes and styles, in place of the item's text and thumbnail; the item keeps its name, group and place, and copies placed before stay as they are. The document must hold one text then: one type object, or the frames of one threaded text, whose whole text is saved in its first frame's shape (guides, empty type objects and groups around the text do not count); other art, a second text or no characters is an error that leaves the item as it was. `warnings` say what the item does not keep: effects, transparency, fills, strokes, perspective and attributes (URL, note, image map, SVG events) of the type object or of its groups and layers, that the text is hidden or does not print, variables and data sets. A library file in which another program changed or deleted the item is an error too: the library then has what its file has, and the document stays open as one that was never saved. The document follows the item when it is renamed. It stops saving to the library once it is saved to a file of its own (file.saveAs, document.save with a path) or the item or its library is deleted, which leaves the document not saved; a copy Data Recovery brings back is an ordinary document → {library, item: the text item's name, index, title, warnings, missingLinks?, modifiedLinks?: as document.open gives them, unless the document was open already}",
+            "{library?: id or name (default: the current library), item: the text item's name} open the text item as a document named after it, without a file, or bring the document it is open in already to the front. document.save without a path, format or options puts the document's text back into the library with its character and paragraph attributes and styles, in place of the item's text and thumbnail; the item keeps its name, group and place, and copies placed before stay as they are. The document must hold one text then: one type object, or the frames of one threaded text, whose whole text is saved in its first frame's shape (guides, empty type objects and groups around the text do not count); other art, a second text or no characters is an error that leaves the item as it was. `warnings` say what the item does not keep: effects, transparency, fills, strokes, perspective and attributes (URL, note, image map, SVG events) of the type object or of its groups and layers, that the text is hidden or does not print, Page Isolated Blending and Page Knockout Group, changed Document Raster Effects Settings, variables and data sets. A library file in which another program changed, renamed or deleted the item is an error too: the library then has what its file has, and the document stays open as one that was never saved. A change there to the item's group or place, or to another item, is not an error, and the save writes over it. The document follows the item when it is renamed. It stops saving to the library once it is saved to a file of its own (file.saveAs, document.save with a path) or the item or its library is deleted, which leaves the document not saved; a copy Data Recovery brings back is an ordinary document → {library, item: the text item's name, index, title, warnings, missingLinks?, modifiedLinks?: as document.open gives them, unless the document was open already}",
             always,
             edit_text
         ),
@@ -1653,18 +1655,24 @@ fn edited_graphic(doc: &Document, name: String, warnings: &mut Vec<String>, cmd:
     for layer in &doc.layers {
         layer_notes(layer, warnings);
     }
+    document_notes(doc, "graphic", warnings);
+    let nothing = "the graphic has no art: draw or show something before saving it";
+    stored_graphic(&Clipboard::from_layers(doc), doc.color_mode, name, nothing, cmd)
+}
+
+/// What an `item` (graphic, text item) does not keep of the settings and data of the document `doc`
+/// it was edited in.
+fn document_notes(doc: &Document, item: &str, notes: &mut Vec<String>) {
     if doc.page_isolate || doc.page_knockout {
-        warnings.push("the graphic does not keep Page Isolated Blending and Page Knockout Group".into());
+        notes.push(format!("the {item} does not keep Page Isolated Blending and Page Knockout Group"));
     }
     let new = Document::new_with_mode(1.0, 1.0, doc.color_mode);
     if doc.raster_effects_ppi != new.raster_effects_ppi || doc.raster_effects != new.raster_effects {
-        warnings.push("the graphic does not keep the Document Raster Effects Settings".into());
+        notes.push(format!("the {item} does not keep the Document Raster Effects Settings"));
     }
     if !doc.variables.variables.is_empty() || !doc.variables.datasets.is_empty() {
-        warnings.push("the graphic does not keep the variables and data sets".into());
+        notes.push(format!("the {item} does not keep the variables and data sets"));
     }
-    let nothing = "the graphic has no art: draw or show something before saving it";
-    stored_graphic(&Clipboard::from_layers(doc), doc.color_mode, name, nothing, cmd)
 }
 
 /// What the graphic of a document does not keep of `layer` and its sublayers: a template layer's

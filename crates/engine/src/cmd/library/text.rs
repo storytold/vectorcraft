@@ -12,7 +12,7 @@ use super::super::clipboard::SwatchChoices;
 use super::super::textedit::{clear_param, editing_range, editing_story, offset_given, selection_scope, text_mut, text_ref};
 use super::super::typecmd::refresh_bounds;
 use super::super::{EngineError, Result, Session, bad, ids_param, object_param, text_param};
-use super::{DEFAULT_TEXT, LibraryText, clip, place_center, stored_art};
+use super::{DEFAULT_TEXT, LibraryText, clip, document_notes, place_center, stored_art};
 use crate::Clipboard;
 
 /// Characters of the type an item is named after.
@@ -179,9 +179,7 @@ pub(super) fn edited_text(doc: &Document, name: String, warnings: &mut Vec<Strin
     if hidden {
         warnings.push("the text, which is hidden or does not print in the document, shows and prints as a text item".into());
     }
-    if !doc.variables.variables.is_empty() || !doc.variables.datasets.is_empty() {
-        warnings.push("the text item does not keep the variables and data sets".into());
-    }
+    document_notes(doc, "text item", warnings);
     stored_text(doc, t, name, cmd)
 }
 
