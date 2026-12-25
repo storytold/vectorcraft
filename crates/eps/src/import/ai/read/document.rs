@@ -40,11 +40,19 @@ fn take_envelope_properties(drawn: &mut [(NodeId, Node)], doc: &Document) {
 }
 
 /// `base`, or the first of "base 2", "base 3"… not in `taken`, as [`Document::free_swatch_name`]
-/// gives it when `taken` holds the document's swatch and colour group names; `taken` takes the
-/// name returned.
-fn free_swatch_name(taken: &mut std::collections::HashSet<String>, base: &str) -> String {
+/// gives it when `taken` holds the document's swatch and colour group names, a long `base` cut to
+/// make room for the number ([`obj::numbered_name`]); `taken` takes the name returned. `next` has the
+/// number to try first for each [`obj::numbered_stem`] numbered before.
+fn free_swatch_name(taken: &mut std::collections::HashSet<String>, next: &mut HashMap<String, usize>, base: &str) -> String {
     let name = if taken.contains(base) {
-        (2..).map(|i| format!("{base} {i}")).find(|n| !taken.contains(n)).unwrap_or_else(|| base.to_string())
+        let next = next.entry(obj::numbered_stem(base).to_string()).or_insert(2);
+        loop {
+            let name = obj::numbered_name(base, *next);
+            *next += 1;
+            if !taken.contains(&name) {
+                break name;
+            }
+        }
     } else {
         base.to_string()
     };
@@ -571,7 +579,7 @@ fn beside(mut defined: Vec<PatternDef>, have: &[PatternDef]) -> (Vec<PatternDef>
         if !have.iter().any(|p| p.name == d.name) {
             continue;
         }
-        let Some(name) = (2..=tries).map(|i| format!("{} {i}", d.name)).find(|n| !taken.contains(n)) else { continue };
+        let Some(name) = (2..=tries).map(|i| obj::numbered_name(&d.name, i)).find(|n| !taken.contains(n)) else { continue };
         taken.insert(name.clone());
         renamed.insert(std::mem::replace(&mut d.name, name.clone()), name);
     }
@@ -1698,9 +1706,9 @@ impl<'a> Reader<'a> {
                 _ => None,
             })
             .collect();
-        let mut renamed = HashMap::new();
+        let (mut renamed, mut next) = (HashMap::new(), HashMap::new());
         for swatch in clashes {
-            let name = free_swatch_name(&mut taken, &swatch.name);
+            let name = free_swatch_name(&mut taken, &mut next, &swatch.name);
             renamed.insert(swatch.name.clone(), name.clone());
             doc.swatches.push(Swatch { name, ..swatch });
         }
@@ -1708,7 +1716,7 @@ impl<'a> Reader<'a> {
             if !painted.insert(pattern.clone()) {
                 continue;
             }
-            let name = free_swatch_name(&mut taken, &pattern);
+            let name = free_swatch_name(&mut taken, &mut next, &pattern);
             doc.swatches.push(Swatch { paint: Paint::Pattern { pattern, xf: Affine::IDENTITY }, name, global: false, spot: false });
         }
         renamed

@@ -466,7 +466,7 @@ impl<'a> Reader<'a> {
         let mut sub = Reader::new(b"");
         sub.names = self.names.part();
         sub.subreader_depth = self.subreader_depth + 1;
-        sub.pattern = Some(PatternHead { taken: true, name: self.names.bytes(&def.name), tile: Some(def.tile) });
+        sub.pattern = Some(PatternHead { taken: true, name: self.names.paint_bytes(&def.name), tile: Some(def.tile) });
         sub.gradients = std::mem::take(&mut self.gradients);
         sub.global_names = std::mem::take(&mut self.global_names);
         sub.styles = std::mem::take(&mut self.styles);
@@ -1080,7 +1080,7 @@ impl<'a> Reader<'a> {
         let Some(head) = self.pattern.as_mut().filter(|h| !h.taken) else { return vals };
         head.taken = true;
         let Some((at, [x0, y0, x1, y1])) = paint::pattern_head(&vals) else { return vals };
-        let Some(name) = vals.get(at).and_then(|v| self.names.text(v)) else { return vals };
+        let Some(name) = vals.get(at).and_then(|v| self.names.paint(v)) else { return vals };
         head.name = name;
         head.tile = Some(Rect::new(x0, y0, x1, y1));
         vals.split_off(at + 5)

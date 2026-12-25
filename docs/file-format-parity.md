@@ -521,7 +521,7 @@ private editing data. VectorCraft:
   warning. A tab in a Kumi block that a horizontal block touches opens without the Tate-chu-yoko setting, so it ends that block too, and it counts toward the 65,536.
   A character with no width, such as a soft hyphen or a variation selector, sets no direction and, away from Kumi
   blocks, ends no horizontal block. Font names are read up to 256 bytes, a composite font's without its CMap, and the
-  names of color swatches up to 1,024, the end of a longer swatch name replaced by a code of its own, with a warning. The font names, language, paints and dashes
+  names of swatches, gradients and patterns up to 1,024, the end of a longer swatch name replaced by a code of its own, with a warning. The font names, language, paints and dashes
   in the styles of a file's runs of type share a total of 256 MiB, symbols and patterns included, also those left out. Past it a run keeps
   its characters and size, and its paints become plain colors with no swatch link or dashes: a gradient becomes its
   first color and a pattern black. Where that is still too much, the run also takes the default font and language,

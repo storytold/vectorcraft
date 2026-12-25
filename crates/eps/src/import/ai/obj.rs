@@ -150,8 +150,8 @@ struct Decoded {
 const MAX_NAME_NOTES: usize = 3;
 /// Most other names counted (the count stops there).
 const MAX_NAMES_COUNTED: usize = 10_000;
-/// Most bytes read of the name of a color swatch, since each paint and gradient stop in the color
-/// holds a copy of it. VectorCraft's own limit.
+/// Most bytes read of the name of a swatch, gradient or pattern, since each paint and gradient stop
+/// that uses it holds a copy of it. VectorCraft's own limit.
 pub(crate) const MAX_SWATCH_NAME: usize = 1024;
 /// The note when [`MAX_SWATCH_NAME`] shortened a name.
 pub(crate) const SWATCH_NAMES_SHORTENED: &str = "swatch names past VectorCraft's length limit were shortened";
@@ -169,6 +169,19 @@ pub(crate) fn short_swatch_name(name: &str) -> Option<String> {
     Some(format!("{}{end}", &name[..start]))
 }
 
+/// The part of `base` that goes before a number ([`numbered_name`]): all of it, or as much as leaves
+/// room for any number within [`MAX_SWATCH_NAME`].
+pub(super) fn numbered_stem(base: &str) -> &str {
+    // A space and the 20 digits of the largest number.
+    &base[..base.floor_char_boundary(MAX_SWATCH_NAME - 21)]
+}
+
+/// "`base` `number`", a long `base` cut as [`numbered_stem`] does, so the name stays the same when a
+/// file saved with it is opened again. Long names that start alike share their numbers.
+pub(super) fn numbered_name(base: &str, number: usize) -> String {
+    format!("{} {number}", numbered_stem(base))
+}
+
 /// The names read in a [`NameEncoding`], and the notes on those that weren't UTF-8: one for each
 /// name (the first [`MAX_NAME_NOTES`]), then one counting the others (up to
 /// [`MAX_NAMES_COUNTED`]). With them, what a named color needs beside its own operands: the
@@ -179,8 +192,8 @@ pub struct Names {
     noted: Vec<(String, bool)>,
     /// Hashes of the other names.
     more: HashSet<u64>,
-    /// Hashes of the names that [`Self::swatch`] shortened, as they are after it: 8 bytes for each
-    /// name of more than [`MAX_SWATCH_NAME`] in the data.
+    /// Hashes of the names that [`Self::swatch`] and [`Self::paint`] shortened, as they are after it:
+    /// at most 16 bytes for each name of more than [`MAX_SWATCH_NAME`] in the data.
     shortened: HashSet<u64>,
     /// The document is CMYK (`%AI9_ColorModel: 2`): a named color defined in RGB takes the CMYK
     /// values the file gives beside its RGB ones.
@@ -274,6 +287,41 @@ impl Names {
         let Some(short) = short_swatch_name(&name) else { return name };
         self.shortened.insert(hash(&short));
         short
+    }
+
+    /// [`Names::text`] for the name of a gradient or pattern: the part before its first newline, which
+    /// is the name shown, shortened as [`Names::swatch`] does, and what follows it, which tells
+    /// objects of the same shown name apart, shortened the same way without a note.
+    pub(super) fn paint(&mut self, v: &V) -> Option<String> {
+        match v {
+            V::Str(s) => Some(self.paint_bytes(s)),
+            V::Name(n) => Some(self.short_paint(n.clone())),
+            _ => None,
+        }
+    }
+
+    /// `bytes` read as the name of a gradient or pattern (see [`Names::paint`]).
+    pub(super) fn paint_bytes(&mut self, bytes: &[u8]) -> String {
+        let d = self.encoding.decode(bytes);
+        let name = self.short_paint(d.text);
+        if d.fallback {
+            self.note(&name, d.replaced);
+        }
+        name
+    }
+
+    fn short_paint(&mut self, name: String) -> String {
+        let Some((shown, apart)) = name.split_once('\n') else { return self.short(name) };
+        let (short, short_apart) = (short_swatch_name(shown), short_swatch_name(apart));
+        if short.is_none() && short_apart.is_none() {
+            return name;
+        }
+        let whole = format!("{}\n{}", short.as_deref().unwrap_or(shown), short_apart.as_deref().unwrap_or(apart));
+        if let Some(short) = short {
+            // The name in use is the shown one, or the whole for a palette swatch's own name.
+            self.shortened.extend([hash(&short), hash(&whole)]);
+        }
+        whole
     }
 
     /// The names shortened so far, taken out until [`Self::keep_shortened`] puts them back.
@@ -623,6 +671,52 @@ mod tests {
             }
             kept.absorb_among(apart, &[used]);
             assert_eq!(kept.notes(), notes, "{}", used.len());
+        }
+    }
+
+    /// A gradient's or pattern's name is shortened as a swatch name, the part before its newline and
+    /// what follows it each by itself. Only a shortened shown name leaves a note, also when just the
+    /// names in use keep theirs.
+    #[test]
+    fn long_gradient_and_pattern_names_are_shortened_around_their_newline() {
+        let (longest, long) = ("x".repeat(MAX_SWATCH_NAME), "x".repeat(MAX_SWATCH_NAME + 1));
+        let short = short_swatch_name(&long).unwrap();
+        for (name, want, noted) in [
+            ("Sky\n1".to_string(), "Sky\n1".to_string(), false),
+            (longest.clone(), longest.clone(), false),
+            (format!("{longest}\n1"), format!("{longest}\n1"), false),
+            (long.clone(), short.clone(), true),
+            (format!("{long}\n1"), format!("{short}\n1"), true),
+            (format!("Sky\n{long}"), format!("Sky\n{short}"), false),
+            (format!("{long}\n{long}"), format!("{short}\n{short}"), true),
+        ] {
+            let mut names = Names::default();
+            assert_eq!(names.paint_bytes(name.as_bytes()), want);
+            assert_eq!(names.paint(&V::Name(name.clone())).as_deref(), Some(want.as_str()));
+            // Read again, from a file saved with it, it stays as it is, without a note.
+            let mut again = Names::default();
+            assert_eq!(again.paint_bytes(want.as_bytes()), want);
+            assert!(again.notes().is_empty());
+            let notes: Vec<&str> = noted.then_some(SWATCH_NAMES_SHORTENED).into_iter().collect();
+            assert_eq!(names.notes(), notes);
+            let mut kept = Names::default();
+            kept.absorb_among(names, &[want.split('\n').next().unwrap()]);
+            assert_eq!(kept.notes(), notes);
+        }
+    }
+
+    /// A number after a long name takes the place of the name's end, cut between characters.
+    #[test]
+    fn a_numbered_name_stays_within_the_limit() {
+        assert_eq!(numbered_name("Sky", 2), "Sky 2");
+        for (base, kept) in
+            [("x".repeat(1003), 1003), ("x".repeat(1004), 1003), ("x".repeat(MAX_SWATCH_NAME), 1003), ("é".repeat(MAX_SWATCH_NAME / 2), 1002)]
+        {
+            for number in [2, 10, usize::MAX] {
+                let name = numbered_name(&base, number);
+                assert_eq!(name, format!("{} {number}", &base[..kept]));
+                assert_eq!(short_swatch_name(&name), None);
+            }
         }
     }
 
