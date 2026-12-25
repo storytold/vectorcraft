@@ -72,7 +72,7 @@ pub use expand::{
     restore_generation, subtree_has_live, warp_piece_corners, with_generation_budget, with_inner_placement_work, with_placement_work,
     without_second_charge,
 };
-pub use expand::{RepeaterCharges, RepeatersInMask, shows_hidden_members, with_distorted_repeater_work};
+pub use expand::{PlacementCharges, RepeaterCharges, RepeatersInMask, shows_hidden_members, with_distorted_repeater_work};
 pub(crate) use expand::{
     expanded_clip_group, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped, max_outset_turned,
     placement_counts_anchors, placement_size, warp_image_pieces,

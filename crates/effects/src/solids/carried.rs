@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect};
 use vectorcraft_doc::color::{GradientKind, Paint};
+use vectorcraft_doc::live::PlacementCharges;
 use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind};
 
 use super::{Profile, union_bounds};
@@ -182,9 +183,20 @@ pub(crate) fn solid_shapes(
         reshape(before, &mut shapes, &GeomContext::of(n), room);
         shapes
     };
-    let room = Room::of(n, fx.0);
-    let shapes = build(room);
-    if shapes.len() > 1 && past_limits(fx, &shapes) { build(room.none()) } else { shapes }
+    apart_or_whole(Room::of(n, fx.0), build, |shapes| shapes.len() > 1 && past_limits(fx, shapes))
+}
+
+/// What `build` makes with `room` for copies as shapes of their own or, when that is `past` a limit,
+/// with the copies as one outline. The shapes that are not kept take nothing from a limit on the
+/// objects of the result ([`PlacementCharges`]).
+pub(super) fn apart_or_whole<T>(room: Room, build: impl Fn(Room) -> T, past: impl FnOnce(&T) -> bool) -> T {
+    let charges = PlacementCharges::now();
+    let apart = build(room);
+    if !past(&apart) {
+        return apart;
+    }
+    charges.take_back();
+    build(room.none())
 }
 
 /// The shapes 3D effect `fx`, its id and parameters, builds from the members of group or layer `n`,
@@ -196,9 +208,7 @@ pub(crate) fn solid_members(n: &Node, label: &str, before: &[Effect], fx: (&str,
         reshape(before, &mut shapes, &GeomContext::of(n), room);
         Ok(shapes)
     };
-    let room = Room::of(n, fx.0);
-    let shapes = build(room)?;
-    if shapes.iter().any(|s| s.share > 1) && past_limits(fx, &shapes) { build(room.none()) } else { Ok(shapes) }
+    apart_or_whole(Room::of(n, fx.0), build, |made| made.as_ref().is_ok_and(|shapes| shapes.iter().any(|s| s.share > 1) && past_limits(fx, shapes)))
 }
 
 /// Do the solids that Extrude & Bevel or Inflate `fx`, its id and parameters, builds from `shapes`

@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect, SubPath};
 use craft_pathops as po;
+use vectorcraft_doc::live::PlacementCharges;
 use vectorcraft_doc::{Appearance, AppearanceItem, BlendSpacing, Document, FillLayer, Node, NodeKind, RepeatKind};
 
 use super::{Adrift, MAX_MEMBERS, Room, Scope, bent_type, carried, is_container, members_apart, mesh_paint, profile, region, solid_paints};
@@ -175,16 +176,23 @@ fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Optio
     let every_fill = fx.is_some_and(|(id, _)| super::is_plane(id));
     let resolver = |room| Resolver { doc, label, every_fill, place, room, leaves: 0, work: 0, cuts: 0, apart: false, shown: None };
     let room = Room::of(n, fx.map_or(crate::REVOLVE, |(id, _)| id));
+    let charges = PlacementCharges::now();
     let mut r = resolver(room);
     let mut children = r.content(n, 0);
     // Are the solids of the pieces, after the geometry effects before the 3D effect, past the limits
-    // of one object?
+    // of one object? The shapes are only measured here, so they take nothing from a limit on the
+    // objects of the result: those the solids are built from do.
     let past = |kids: &[Arc<Node>]| {
-        let (Some(fx), Ok(mut shapes)) = (fx, members_apart(&Node::group(n.id, kids.to_vec()), label, room)) else { return false };
-        let effects = &n.appearance.effects;
-        let before = super::solid(effects).and_then(|(index, _)| effects.get(..index)).unwrap_or(effects);
-        carried::reshape(before, &mut shapes, &GeomContext::of(n), room);
-        carried::past_limits(fx, &shapes)
+        let Some(fx) = fx else { return false };
+        let measured = PlacementCharges::now();
+        let shapes = members_apart(&Node::group(n.id, kids.to_vec()), label, room).map(|mut shapes| {
+            let effects = &n.appearance.effects;
+            let before = super::solid(effects).and_then(|(index, _)| effects.get(..index)).unwrap_or(effects);
+            carried::reshape(before, &mut shapes, &GeomContext::of(n), room);
+            shapes
+        });
+        measured.take_back();
+        shapes.is_ok_and(|shapes| carried::past_limits(fx, &shapes))
     };
     let refused = match &children {
         Ok(kids) => r.apart && past(kids),
@@ -192,6 +200,7 @@ fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Optio
     };
     if refused {
         // Art past the limits with its copies apart may fit them with the copies as one outline.
+        charges.take_back();
         r = resolver(room.none());
         children = r.content(n, 0);
     }
