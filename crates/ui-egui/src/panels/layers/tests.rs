@@ -1656,7 +1656,8 @@ fn collect_in_new_layer_is_off_when_the_new_layer_is_not_listed() {
     app.run("guide.add", json!({"vertical": true, "pos": 40})).unwrap();
     assert_eq!(row_menu_collect(&app, RowId::Guide(0)), None);
     let guide = app.session.active().unwrap().doc.ruler_guides()[0].id.unwrap();
-    app.run("layer.highlight", json!({"ids": [guide.0, a.0]})).unwrap();
+    // `layer.highlight` refuses the id of a ruler guide, so the test sets the highlighted rows itself.
+    app.session.active_mut().unwrap().layer_rows = vec![guide, a];
     assert_eq!(row_menu_collect(&app, RowId::Node(a)), Some((json!({"ids": [a.0]}), true)));
 }
 

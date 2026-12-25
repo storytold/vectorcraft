@@ -775,8 +775,21 @@ impl Renderer {
         }
         let Some((r, sub)) = group::area(ctx, f, bounds) else { return true };
         let Some(mask) = self.object_mask_values(&sub, m, r.w, r.h) else { return true };
-        let blends = self.object_composite(f, a).1 != vectorcraft_color::BlendMode::Normal || (!a.isolate && self.blends_through(a));
-        self.group(ctx, f, Composite { mask: Some(group::Mask::Scale(mask)), blends, bounds, ..Default::default() }, &mut |r, c, fr| {
+        let normal = vectorcraft_color::BlendMode::Normal;
+        let own = self.object_composite(f, a).1;
+        let inside = !a.isolate && self.blends_through(a);
+        // With its backdrop out of reach the group is isolated ([`Self::group`]): the object's blend
+        // mode then applies to the group, scaled by the mask. In an element of a knockout group, so
+        // is an object that only blends as a whole, which saves the copy of its backdrop. An editor
+        // visibility probe follows the marks the object holds through a group in Normal mode, so it
+        // copies the backdrop where it can.
+        let apart = self.nested > 0 || self.knockout_passes > 0 && !inside && f.editor_probe.is_none();
+        let blends = inside || own != normal && !apart;
+        let lifted = if !apart || self.outline_for(f, a) { normal } else { own };
+        let marks = lifted != normal && f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, a);
+        let frame = f.blended(lifted);
+        let blend = if marks { normal } else { lifted };
+        self.group(ctx, &frame, Composite { mask: Some(group::Mask::Scale(mask)), blend, blends, bounds, ..Default::default() }, &mut |r, c, fr| {
             if force {
                 r.draw_node(c, fr, a, true);
             } else {
@@ -1821,10 +1834,7 @@ impl Renderer {
             }
             self.knockout_passes += u32::from(nests);
             self.knockout_pass(ctx, f, c, Compose::DestOut);
-            match &backdrop {
-                Some(b) => self.knockout_over(ctx, f, c, b),
-                None => self.knockout_pass(ctx, f, c, Compose::Plus),
-            }
+            self.knockout_add(ctx, f, c, backdrop.as_ref());
             self.knockout_passes -= u32::from(nests);
         });
         self.backdrop = backdrop;

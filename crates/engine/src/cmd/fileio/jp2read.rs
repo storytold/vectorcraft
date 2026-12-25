@@ -31,15 +31,17 @@ pub(super) fn boxes(b: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     })
 }
 
-/// Decode `bytes` to RGBA, checking memory limits and converting embedded ICC/CMYK color spaces
-/// to sRGB via `vectorcraft_color`.
-pub(super) fn decode(bytes: &[u8], max_alloc: u64) -> Result<image::RgbaImage, String> {
+/// Decode `bytes` to RGBA, checking memory limits. RGB samples keep their own numbers, with the
+/// ICC profile the file embeds beside them ([`vectorcraft_doc::source_icc::carries_rgb`]). Gray and
+/// CMYK samples, and RGB ones whose profile can't be stored with them, are converted to sRGB via
+/// `vectorcraft_color`, and come without a profile.
+pub(super) fn decode(bytes: &[u8], max_alloc: u64) -> Result<(image::RgbaImage, Option<Vec<u8>>), String> {
     if !is_jpeg2000(bytes) {
         return Err("the JPEG 2000 file can't be read".into());
     }
     let limits = Limits { max_alloc, max_pixels: max_alloc / 4, ..Limits::default() };
     let opts = craft_image_codecs::DecodeOptions { limits, ..craft_image_codecs::DecodeOptions::default() };
-    let image = craft_image_codecs::decode_as_with(Format::Jp2, bytes, &opts).map_err(|e| match e {
+    let mut image = craft_image_codecs::decode_as_with(Format::Jp2, bytes, &opts).map_err(|e| match e {
         CodecError::LimitExceeded(_) => "an image is too large to draw".to_string(),
         CodecError::Unsupported { .. } => "the JPEG 2000 file has an unsupported color space or JPX content".to_string(),
         _ => "the JPEG 2000 file can't be read".to_string(),
@@ -66,9 +68,11 @@ pub(super) fn decode(bytes: &[u8], max_alloc: u64) -> Result<image::RgbaImage, S
         Some(icc) => Some(IccProfile::from_bytes(None, icc).map_err(|_| "the JPEG 2000 file has an unsupported color space or JPX content")?),
         None => None,
     };
+    let carried = matches!(layout, ChannelLayout::Rgb | ChannelLayout::Rgba)
+        && image.icc.as_deref().zip(profile.as_ref()).is_some_and(|(icc, profile)| vectorcraft_doc::source_icc::carries_rgb(icc, profile));
     let cms = vectorcraft_color::cms::active();
     let mut rgba = Vec::with_capacity(usize::try_from(rgba_size).map_err(|_| too_large())?);
-    if let Some(profile) = profile.as_ref() {
+    if let Some(profile) = profile.as_ref().filter(|_| !carried) {
         // Many pixels at a time, which is faster, in buffers that don't grow with the image.
         const RUN: usize = 1 << 14;
         let (mut device, mut srgb) = (Vec::with_capacity(RUN * channels), vec![0.0f32; RUN * 3]);
@@ -98,5 +102,6 @@ pub(super) fn decode(bytes: &[u8], max_alloc: u64) -> Result<image::RgbaImage, S
             rgba.extend_from_slice(&[r, g, b, if has_alpha { at(channels) } else { 255 }]);
         }
     }
-    image::RgbaImage::from_raw(w, h, rgba).ok_or_else(|| "the JPEG 2000 file can't be read".into())
+    let img = image::RgbaImage::from_raw(w, h, rgba).ok_or("the JPEG 2000 file can't be read")?;
+    Ok((img, image.icc.take().filter(|_| carried)))
 }

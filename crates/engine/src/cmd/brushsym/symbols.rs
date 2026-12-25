@@ -622,7 +622,10 @@ pub(super) fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
     let at = Point::new(number_or(p, "x", centre.x, "symbol.place")?, number_or(p, "y", centre.y, "symbol.place")?);
     let size = natural_size(d, &name);
     let reg = d.symbol_registration(&name);
-    let spot = Placement::of(s)?;
+    let spot = match crate::cmd::create::art_parent(s, p, "symbol.place")? {
+        Some(parent) => Placement { parent: Some(parent), behind: false, anchor: None },
+        None => Placement::of(s)?,
+    };
     let id = s.edit("Place Symbol Instance", |d, sel| {
         let id = d.alloc_id();
         spot.insert(d, Node::new(id, NodeKind::SymbolInstance { symbol: name.clone(), xf: place_xf(at, size, reg) }))?;

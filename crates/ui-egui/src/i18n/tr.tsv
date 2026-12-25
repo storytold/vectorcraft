@@ -166,7 +166,7 @@
 	All on Active Artboard	Hepsi Aktif Çalışma Yüzeyinde
 	All on Same Layers	Hepsi Aynı Katmanlarda
 	All printer's marks	Tüm yazıcı işaretleri
-	All Scripts	Tüm Komut Dosyaları
+	All Scripts	Tüm yazı sistemleri
 	All Text Objects	Tüm Metin Nesneleri
 	All the art	Tüm sanat
 	All Tools	Tüm Araçlar
@@ -1589,6 +1589,15 @@ font-technology	Variable	Değişken
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Yazı tipi deposunun dışında yüklenmiş bir yazı tipi bu adı taşıyor. Bunu yüklemek için onu sisteminizin yazı tipi araçlarıyla kaldırın.
 	Sample Text	Örnek Metin
 @id	fontsBrowse.script	Yazı sistemi
+	Browse	Göz at
+	Category	Kategori
+	Install	Yükle
+	Installed	Yüklü
+	Source	Kaynak
+	Sample	Örnek
+@id	fontsPanel.display	Başlık yazısı
+@id	fontPicker.scriptFilter	Yazı sistemi
+@id	fontPicker.classScript	Kaligrafik
 	Search fonts	Yazı tipi ara
 	Search installed fonts	Yüklü yazı tiplerinde ara
 	Selected text	Seçili metin
