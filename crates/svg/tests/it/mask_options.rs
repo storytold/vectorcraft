@@ -957,9 +957,9 @@ fn bands(d: &mut Document, blend: BlendMode) -> Node {
 }
 
 /// What `n` is made of: blend modes, isolation, boxes and fills.
-fn art_outline(n: &Node) -> String {
+fn blend_outline(n: &Node) -> String {
     let inside = match n.children() {
-        Some(ch) => format!("[{}]", ch.iter().map(|c| art_outline(c)).collect::<Vec<_>>().join(", ")),
+        Some(ch) => format!("[{}]", ch.iter().map(|c| blend_outline(c)).collect::<Vec<_>>().join(", ")),
         None => {
             let sides = n.geometric_bounds().map(|b| [b.x0, b.y0, b.x1, b.y1].map(|v| v.round() as i64));
             format!("{sides:?} {:?}", n.appearance.fill_paint())
@@ -1000,7 +1000,7 @@ fn blended_mask_art_does_not_blend_with_the_backdrop_of_its_options() {
                     let page = |blend: BlendMode| red_page(clip, invert, |d| if group { bands(d, blend) } else { band(d, [10.0, 30.0], 128, blend) });
                     let what = format!("{styling:?}, clip {clip}, invert {invert}, {blend:?}, group {group}");
                     let mut d = page(blend);
-                    let art = art_outline(&masks(&d)[0].art);
+                    let art = blend_outline(&masks(&d)[0].art);
                     assert_eq!(isolated_groups(&export(&page(BlendMode::Normal), &options)), 0, "{what}");
                     for round in 1..=2 {
                         let svg = export(&d, &options);
@@ -1010,7 +1010,7 @@ fn blended_mask_art_does_not_blend_with_the_backdrop_of_its_options() {
                         let (back, warnings) = import_with_report(&svg).unwrap();
                         assert!(warnings.is_empty(), "{what}: {warnings:?}");
                         let [m] = &masks(&back)[..] else { panic!("one mask, {what}: {svg}") };
-                        assert_eq!((m.clip, m.invert, art_outline(&m.art)), (clip, invert, art.clone()), "{what}: {svg}");
+                        assert_eq!((m.clip, m.invert, blend_outline(&m.art)), (clip, invert, art.clone()), "{what}: {svg}");
                         assert_drawn_alike(&back, &svg, &what);
                         d = back;
                     }
@@ -1109,13 +1109,13 @@ fn an_isolated_group_in_mask_art_comes_back() {
             (n.isolate, n.blend) = (true, blend);
             n
         });
-        let art = art_outline(&masks(&d)[0].art);
+        let art = blend_outline(&masks(&d)[0].art);
         for round in 1..=2 {
             let svg = export(&d, &ExportOptions::default());
             assert_eq!(isolated_groups(&svg), isolated, "{blend:?}, round {round}: {svg}");
             d = import_with_report(&svg).unwrap().0;
             let [m] = &masks(&d)[..] else { panic!("one mask: {svg}") };
-            assert_eq!((m.clip, art_outline(&m.art)), (false, art.clone()), "{blend:?}, round {round}: {svg}");
+            assert_eq!((m.clip, blend_outline(&m.art)), (false, art.clone()), "{blend:?}, round {round}: {svg}");
         }
     }
 }

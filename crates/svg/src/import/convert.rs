@@ -92,8 +92,8 @@ pub(super) fn mask_flags(xml: &roxmltree::Document, intact: bool) -> HashMap<Str
     }
     let flags = |n: roxmltree::Node| {
         let has = |f: &str| n.attribute(attr).is_some_and(|v| v.split_whitespace().any(|x| x == f));
-        let id = n.attribute("id")?.to_string();
-        Some((id, MaskFlags { clip: !has("noclip"), invert: has("invert"), isolated: has("isolated"), knockout: intact && has("knockout") }))
+        let (clip, invert) = (!has("noclip"), has("invert"));
+        Some((n.attribute("id")?.to_string(), MaskFlags { clip, invert, isolated: has("isolated"), knockout: intact && has("knockout") }))
     };
     xml.descendants().filter(|n| n.tag_name().name() == "mask" && n.has_attribute(attr)).filter_map(flags).collect()
 }
