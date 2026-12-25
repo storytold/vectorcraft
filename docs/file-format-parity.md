@@ -574,8 +574,10 @@ private editing data. VectorCraft:
   the classic Mac OS form (`Disk:Folder:file.tif`, with a colon and no `/` or `\`) is named by its last part, and
   relinking looks for that name.
   A 1-bit gray image whose `XI` or `XF` has ImageMask 1 comes in colorized by the fill color set before it,
-  or by black when that fill is not a solid color. VectorCraft's own rule is that the pixels that open black
-  with ImageMask 0 take the color and the others are transparent.
+  or by black when that fill is not a solid color, none was set, or the image ends with `N`. That black, and the
+  black of paths painted before any color is set, is 100% K in a CMYK document and RGB black in an RGB one.
+  VectorCraft's own rule is that the pixels that open black with ImageMask 0 take the color and the others are
+  transparent.
   An image whose color space `XC` sets to one ink (`n [… (name) /Separation] XC`) comes in as a grayscale image of
   the ink (black at 100 %) colorized by the ink (its spot swatch, or a process plate's CMYK color), its alpha channel
   as its opacity mask (#6350). Its samples are read as the ink's tints (255 at 100 %), or as gray levels (0 at 100 %)

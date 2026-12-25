@@ -3,11 +3,12 @@ use super::document::slot_of;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, last_kept, legacy_data_end};
 use super::member_looks::{MemberLooks, Moves, PutBack};
 use super::types::{
-    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, ObjectState, Place, SetFor, URL_TAG, line_width,
+    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, ObjectState, Place, SetFor, URL_TAG,
+    default_black, line_width,
 };
 use super::{
-    Affine, Appearance, AppearanceItem, Arc, BlendMode, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef, HashMap, HashSet,
-    Instance, Knockout, LayerColor, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, Reader, Rect, ShownNames, StrokeLayer, V, obj, paint,
+    Affine, Appearance, AppearanceItem, Arc, BlendMode, ColorMode, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef, HashMap,
+    HashSet, Instance, Knockout, LayerColor, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, Reader, Rect, ShownNames, StrokeLayer, V, obj, paint,
 };
 use crate::import::ai::envelope::WeighedStroke;
 use craft_geom::PathData;
@@ -644,6 +645,8 @@ impl<'a> Reader<'a> {
             Some(vectorcraft_color::Color::Cmyk { .. }) => self.cmyk_colors += 1,
             _ => {}
         }
+        self.cmyk_black_set |= p == Paint::solid(default_black(ColorMode::Cmyk));
+        self.rgb_black_set |= p == Paint::solid(default_black(ColorMode::Rgb));
         if let Some(n) = named {
             self.spots.push(n);
         }

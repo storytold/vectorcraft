@@ -5063,6 +5063,23 @@ fn type_from_the_text_document_takes_its_character_styles_attributes() {
     assert_eq!(style(2), (solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), Some(18.0)), "the run's own colour");
 }
 
+/// Type the text document gives no colour, in its run, its styles or its base attributes, is black
+/// in the document's colour mode: black ink alone in CMYK, RGB black in RGB.
+#[test]
+fn type_from_the_text_document_without_a_colour_takes_the_black_of_the_colour_mode() {
+    use vectorcraft_color::Color;
+    let own_fill = "/53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >> ";
+    let doc = text_document(&[("Plain\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]).replacen(own_fill, "", 1);
+    let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &text_object(0))), &doc);
+    for (model, black) in [(2, Color::cmyk(0.0, 0.0, 0.0, 1.0)), (1, Color::BLACK)] {
+        let art = art.replacen("%AI5_NumLayers: 2\n", &format!("%AI5_NumLayers: 2\n%AI9_ColorModel: {model}\n"), 1);
+        let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+        let texts = text_of(&r.document.layers[1]);
+        assert_eq!(texts.len(), 1, "color model {model}: {:?}", r.warnings);
+        assert_eq!(texts[0].runs[0].style.fill, vectorcraft_color::Paint::solid(black), "color model {model}");
+    }
+}
+
 /// The PostScript name and version of the face that type from a text document whose font record is
 /// `record` (in place of `/0 (Helvetica)`) is set in.
 fn face_set_from(record: &str) -> (String, String) {
@@ -12239,7 +12256,7 @@ fn the_reads_apart_from_the_layers_check_no_aligned_dashes() {
     assert_eq!(checks(&|| drop(crate::ai_alone(&private(&data)))), 1);
     assert_eq!(checks(&|| drop(crate::import::ai::artboards(data.as_bytes(), &mut names()))), 0);
     assert_eq!(checks(&|| assert!(crate::import::ai::variables(data.as_bytes(), &mut names()).present)), 0);
-    assert_eq!(checks(&|| drop(crate::import::ai::palette(data.as_bytes(), &[], &mut names()))), 0);
+    assert_eq!(checks(&|| drop(crate::import::ai::palette(data.as_bytes(), &[], Default::default(), &mut names()))), 0);
 }
 
 /// A black stroke `width` units wide with butt caps, miter joins and width points `points` (their

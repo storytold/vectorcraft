@@ -201,6 +201,7 @@ pub(crate) use perspective::{scale_perspective, take_plane};
 pub(crate) use raster::with_image_limits;
 pub(crate) use types::BLEND_BUDGET;
 pub(crate) use types::MAX_NODES;
+pub(crate) use types::default_black;
 use types::{
     BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope, Place, PlacedTail, Raster,
     SymbolHead, UnreadMarks,
@@ -322,6 +323,9 @@ pub struct Structure {
     /// The strokes of the outlines of lines on the file's page (`graphics::Out::line_strokes`): none
     /// until the importer sets them.
     pub line_strokes: HashMap<NodeId, Arc<Node>>,
+    /// The data compares otherwise once its color mode is known: the header gives none, and some paint
+    /// waited for its black until everything was read ([`with_known_black`]).
+    pub unset_black: bool,
     pub warnings: Vec<String>,
 }
 
@@ -371,26 +375,72 @@ pub(crate) fn read_over_page(data: &[u8], large_canvas: bool, names: NameEncodin
 /// format: one of versions 3 and 4 that has a template box but no art size has a US Letter
 /// artboard ([`Reader::sized_board`]).
 pub(crate) fn read_program(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
-    let mut r = Reader::boxed(data, names, &[]);
-    r.legacy_ai = true;
-    r.read_as(large_canvas, page_art)
+    with_known_black(|mode| {
+        let mut r = Reader::boxed(data, names, &[], mode);
+        r.legacy_ai = true;
+        r.read_as(large_canvas, page_art)
+    })
 }
 
 fn read_with(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
-    Reader::boxed(data, names, &[]).read_as(large_canvas, page_art)
+    with_known_black(|mode| Reader::boxed(data, names, &[], mode).read_as(large_canvas, page_art))
+}
+
+/// What `read` reads, given the color mode to take for a header that doesn't give one. Without
+/// either, the mode is known only once all the colors are read, and the reader has by then compared
+/// paints that wait for its black with those the data sets (the marks of a graph's series, the
+/// strokes of clipping paths, runs of legacy type). Data with such paints that also sets that black
+/// is read again in the mode found, so that they compare as they end up.
+///
+/// Clipping paths too many to nest that share a fill in one mode only are read as one on the layers,
+/// and the data is refused at the end of the reading when it is in the other mode: an error at the
+/// paths would come before the mode is known. A definition with such paths is left out of the first
+/// reading, so that its colors don't count toward a mode in which it can't be read, and the data is
+/// read again when it is in the mode the definition needs, also when the first reading failed at its
+/// end, as it does for art that uses that definition.
+///
+/// An EPS file included in another included one is read once, so that files inside one another don't
+/// double the readings at each level.
+fn with_known_black(read: impl Fn(Option<ColorMode>) -> Result<Box<Structure>, Unread>) -> Result<Box<Structure>, String> {
+    let once = art::included_depth() > 1;
+    let mode = match read(None) {
+        Ok(structure) if once || !structure.unset_black => return Ok(structure),
+        Ok(structure) => structure.doc.color_mode,
+        Err(Unread { again: Some(mode), .. }) if !once => mode,
+        Err(unread) => return Err(unread.error),
+    };
+    // A definition that only the second reading keeps can make it fail: the first one's result then
+    // stands. It isn't held meanwhile, so that two aren't in memory at once.
+    read(Some(mode)).or_else(|_| read(None)).map_err(|unread| unread.error)
+}
+
+/// Why data wasn't read.
+struct Unread {
+    error: String,
+    /// The color mode to read it again in ([`with_known_black`]).
+    again: Option<ColorMode>,
+}
+
+impl From<String> for Unread {
+    fn from(error: String) -> Self {
+        Self { error, again: None }
+    }
 }
 
 impl<'a> Reader<'a> {
-    /// [`Self::with_program_header`] on the heap. An included EPS file is read while the reader of the file
-    /// around it waits, one inside another, so a reader isn't kept on the stack.
+    /// [`Self::with_program_header`] on the heap, taking `mode` as the color mode when it is given
+    /// ([`with_known_black`]). An included EPS file is read while the reader of the file around it
+    /// waits, one inside another, so a reader isn't kept on the stack.
     #[inline(never)]
-    fn boxed(data: &'a [u8], encoding: NameEncoding, program_colors: &[Named]) -> Box<Self> {
-        Box::new(Self::with_program_header(data, encoding, program_colors))
+    fn boxed(data: &'a [u8], encoding: NameEncoding, program_colors: &[Named], mode: Option<ColorMode>) -> Box<Self> {
+        let mut r = Box::new(Self::with_program_header(data, encoding, program_colors));
+        r.set_color_model(mode.map(|m| m == ColorMode::Cmyk));
+        r
     }
 
     /// The structure read, the declared large canvas scale applied when `large_canvas`, the page's
     /// art replacing the objects not read when `page_art` ([`read_over_page`]).
-    fn read_as(mut self: Box<Self>, large_canvas: bool, page_art: bool) -> Result<Box<Structure>, String> {
+    fn read_as(mut self: Box<Self>, large_canvas: bool, page_art: bool) -> Result<Box<Structure>, Unread> {
         self.large_canvas = large_canvas.then_some(1.0);
         self.page_art = page_art;
         self.run()?;
@@ -399,7 +449,7 @@ impl<'a> Reader<'a> {
 
     /// [`Self::finish`], apart so that its stack isn't taken while [`Self::run`] reads.
     #[inline(never)]
-    fn finish_boxed(self: Box<Self>) -> Result<Box<Structure>, String> {
+    fn finish_boxed(self: Box<Self>) -> Result<Box<Structure>, Unread> {
         (*self).finish().map(Box::new)
     }
 }
@@ -415,9 +465,9 @@ pub(crate) fn objects_read(data: &[u8]) -> Result<usize, String> {
 /// [`read`] with room for `left` bytes of the styles of legacy type.
 #[cfg(test)]
 pub(super) fn read_with_styles_left(data: &[u8], left: usize) -> Result<Box<Structure>, String> {
-    let mut r = Reader::boxed(data, NameEncoding::default(), &[]);
+    let mut r = Reader::boxed(data, NameEncoding::default(), &[], None);
     r.type_state.totals = legacy_text::TypeTotals::with_styles_left(left);
-    r.read_as(true, false)
+    r.read_as(true, false).map_err(|unread| unread.error)
 }
 
 /// [`read`] for editing data kept apart from the program `ps` it came with (an EPS's private
@@ -426,19 +476,21 @@ pub(super) fn read_with_styles_left(data: &[u8], left: usize) -> Result<Box<Stru
 /// no creator line. `page_art`: as [`read_over_page`] reads a file. `names`: the encoding of names
 /// that aren't UTF-8.
 pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
-    let header = Reader::header_of(ps, names);
-    let mut r = Reader::boxed(data, names, &header.custom_colors);
-    r.large_canvas = large_canvas.then_some(1.0);
-    r.page_art = page_art;
-    // A creator line of the editing data's own replaces this as it is read.
-    r.crops_are_artboards = header.crops_are_artboards;
-    // The program's custom colors have swatches of their names, which no gradient or pattern takes.
-    for n in &header.custom_colors {
-        r.global_names.reserve(&n.name);
-    }
-    r.run()?;
-    r.program_header(header);
-    r.finish_boxed()
+    with_known_black(|mode| {
+        let header = Reader::header_of(ps, names);
+        let mut r = Reader::boxed(data, names, &header.custom_colors, mode);
+        r.large_canvas = large_canvas.then_some(1.0);
+        r.page_art = page_art;
+        // A creator line of the editing data's own replaces this as it is read.
+        r.crops_are_artboards = header.crops_are_artboards;
+        // The program's custom colors have swatches of their names, which no gradient or pattern takes.
+        for n in &header.custom_colors {
+            r.global_names.reserve(&n.name);
+        }
+        r.run()?;
+        r.program_header(header);
+        r.finish_boxed()
+    })
 }
 
 /// Whether the marker `m` ends what began with `begin` and ends with `end`, `depth` of its kind open
@@ -892,6 +944,9 @@ struct Reader<'a> {
     /// symbols) for a file whose layers another reader reads: it makes no more checks once it
     /// reaches the layers, so it spends none of theirs.
     defs_only: bool,
+    /// The color mode is that of another document, until the header gives one: reading stops at a
+    /// header that gives the other mode ([`document::read_definitions`]).
+    mode_assumed: bool,
     /// The text objects read with a Warp ([`super::envelope::WarpedType`]).
     warped_type: Vec<super::envelope::WarpedLook>,
     /// The text objects whose style has dashes aligned to corners, no more than there were checks
@@ -957,6 +1012,18 @@ struct Reader<'a> {
     mesh: Option<(super::mesh::MeshReader, bool)>,
     /// [`Structure::mixed_inks`].
     mixed_inks: bool,
+    /// A paint that waited for the black of the color mode ([`types::UNSET_BLACK`]) was left out of
+    /// the art read because it differed from another ([`Self::clip_union`]).
+    unset_black_dropped: bool,
+    /// The modes of the layers' clipping paths read as one ([`Self::clip_intersection`]) before the
+    /// color mode was known.
+    clips_shared: types::SharedIn,
+    /// The modes in which definitions left out for such clipping paths can be read.
+    left_out_shared: types::SharedIn,
+    /// The data sets a fill or stroke to the black of a CMYK document ([`types::default_black`]).
+    cmyk_black_set: bool,
+    /// The data sets a fill or stroke to the black of an RGB document.
+    rgb_black_set: bool,
     /// The art styles (`%AI9_BeginArtStyles`), by name.
     styles: HashMap<String, super::style::ArtStyle>,
     /// The raster effects resolution the art styles' blurs are read at, found before the
@@ -1297,6 +1364,7 @@ impl<'a> Reader<'a> {
             member_looks: member_looks::MemberLooks::new(member_looks::MAX_WORK),
             symbol_pdfs: art::SymbolPdfs::default(),
             defs_only: false,
+            mode_assumed: false,
             warped_type: Vec::new(),
             dashed_type: Vec::new(),
             typed_envelopes: Vec::new(),
@@ -1333,6 +1401,11 @@ impl<'a> Reader<'a> {
             unread_elsewhere: vec![],
             mesh: None,
             mixed_inks: false,
+            unset_black_dropped: false,
+            clips_shared: types::SharedIn::default(),
+            left_out_shared: types::SharedIn::default(),
+            cmyk_black_set: false,
+            rgb_black_set: false,
             cmyk_cache: HashMap::new(),
             done: false,
             obj_hidden: false,

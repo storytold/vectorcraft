@@ -6,8 +6,8 @@ use super::containers::{depth, drop_commented_copies};
 use super::ops::{Dictionaries, show_members};
 use super::raster::{end_hex, push_hex};
 use super::types::{
-    FLIP, GState, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS,
-    PatternHead, Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
+    FLIP, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS, PatternHead,
+    Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
 };
 use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj, paint};
 use vectorcraft_doc::{NodeId, Symbol, SymbolRegistration, cancel};
@@ -284,8 +284,10 @@ impl<'a> Reader<'a> {
             self.template = four(v).or(self.template);
         } else if let Some(v) = line.strip_prefix("AI24_LargeCanvasScale:") {
             self.large_canvas_scale(v);
-        } else if let Some(cmyk) = super::cmyk_model(line) {
-            self.color_model = Some(cmyk);
+        } else if let model @ Some(_) = super::cmyk_model(line) {
+            // The data is read again in the mode given.
+            self.done |= self.mode_assumed && self.color_model != model;
+            self.set_color_model(model);
         }
         Ok(())
     }
@@ -429,6 +431,7 @@ impl<'a> Reader<'a> {
         }
         let mut sub = Reader::new(section);
         sub.names = self.names.part();
+        sub.set_color_model(self.color_model);
         sub.subreader_depth = self.subreader_depth + 1;
         sub.pattern = Some(PatternHead::default());
         sub.tile_images_about_canvas = self.illustrator_creator || (self.symbols_own_size && self.pattern_raster_canvas);
@@ -465,6 +468,7 @@ impl<'a> Reader<'a> {
     fn define_legacy_pattern(&mut self, def: &LegacyPattern) {
         let mut sub = Reader::new(b"");
         sub.names = self.names.part();
+        sub.set_color_model(self.color_model);
         sub.subreader_depth = self.subreader_depth + 1;
         sub.pattern = Some(PatternHead { taken: true, name: self.names.bytes(&def.name), tile: Some(def.tile) });
         sub.gradients = std::mem::take(&mut self.gradients);
@@ -499,7 +503,7 @@ impl<'a> Reader<'a> {
 
     /// One layer of a definition in the version 7 form, read into the definition's group.
     fn pattern_layer(&mut self, layer: &'a LegacyLayer, tile: Rect) -> Result<(), String> {
-        self.gs = GState::default();
+        self.gs = self.fresh_state();
         self.pending_fill = None;
         self.pending_stroke = None;
         self.pending_unread_fill = false;
@@ -699,6 +703,7 @@ impl<'a> Reader<'a> {
         };
         let mut sub = Reader::new(section);
         sub.names = self.names.part();
+        sub.set_color_model(self.color_model);
         sub.subreader_depth = self.subreader_depth + 1;
         sub.symbol = Some(SymbolHead::default());
         sub.template = self.template;
@@ -961,6 +966,7 @@ impl<'a> Reader<'a> {
         let name = self.names.bytes(&name);
         let mut sub = Reader::new(lex.slice(lex.offset(), section.len()));
         sub.names = self.names.part();
+        sub.set_color_model(self.color_model);
         // In a space of its own (y down), with no head to take.
         sub.pattern = Some(PatternHead { taken: true, ..PatternHead::default() });
         sub.in_brush_art = true;
@@ -1063,8 +1069,14 @@ impl<'a> Reader<'a> {
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
     }
 
-    /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent.
+    /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent, with whether it
+    /// left out a paint that waited for the color mode, which blacks it set and in which modes the
+    /// definitions left out for their clipping paths can be read.
     fn take_back_budgets(&mut self, sub: &mut Reader<'_>) {
+        self.unset_black_dropped |= sub.unset_black_dropped;
+        self.left_out_shared.merge(sub.left_out_shared);
+        self.cmyk_black_set |= sub.cmyk_black_set;
+        self.rgb_black_set |= sub.rgb_black_set;
         self.type_state.totals = sub.type_state.totals;
         self.type_beside = sub.type_beside;
         self.blend_budget = sub.blend_budget;
