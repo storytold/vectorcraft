@@ -323,15 +323,16 @@ impl Node {
     /// What this object paints as the clipping path of a clip group, shared by the renderer and
     /// the SVG and PDF writers: its fills, painted behind the clipped art, and its strokes, painted
     /// over it (unclipped). Each part is this object keeping only those appearance items (type:
-    /// also only its characters' fills or strokes). A type path is returned separately as background
-    /// artwork, outside the glyph clip. `None` where it paints nothing, as right after
-    /// Make Clipping Mask. When a Transform effect of the object, or of a fill or stroke that
-    /// paints, scales strokes or moves patterns, the parts are ordinary art, without the mark of a
-    /// clipping path, so the effect draws them as it draws any path. Only paths,
-    /// compound paths and type paint as clipping paths, and so does a group of the pieces a
-    /// clipping path's fills and strokes draw ([`crate::NodeExtras::clip_pieces`]), even after
-    /// effects around it split or copy those pieces into groups: each part is then that group
-    /// keeping only the pieces of those fills or strokes.
+    /// also only its characters' fills or strokes). The fills keep the strokes as hidden strokes
+    /// when an Outline Stroke effect takes its settings from them. A type path is returned
+    /// separately as background artwork, outside the glyph clip. `None` where it paints nothing, as
+    /// right after Make Clipping Mask. When a Transform effect of the object, or of a fill or stroke
+    /// that paints, scales strokes or moves patterns, the parts are ordinary art, without the mark of
+    /// a clipping path, so the effect draws them as it draws any path. Only paths, compound paths and
+    /// type paint as clipping paths, and so does a group of the pieces a clipping path's fills and
+    /// strokes draw ([`crate::NodeExtras::clip_pieces`]), even after effects around it split or copy
+    /// those pieces into groups: each part is then that group keeping only the pieces of those fills
+    /// or strokes.
     pub fn clip_paint(&self) -> ClipPaint {
         use crate::appearance::AppearanceItem;
         let item = |fill: bool, i: &AppearanceItem| match i {
@@ -361,20 +362,9 @@ impl Node {
             transforms_paint(&self.appearance.effects) || self.appearance.items.iter().any(|i| item(i.is_fill(), i) && transforms_paint(i.effects()));
         let part = |fill: bool| {
             paints(fill).then(|| {
-                let mut n = self.clone();
-                for i in (0..n.appearance.items.len()).rev() {
-                    if matches!(n.appearance.items[i], AppearanceItem::Fill(_)) != fill {
-                        n.appearance.remove_item(i);
-                    }
-                }
+                let mut n = if fill { self.only_fills() } else { self.only_strokes() };
                 if as_art {
                     n.set_clipping_path(false);
-                }
-                if let NodeKind::Text(t) = &mut n.kind {
-                    t.type_path_paint = None;
-                    for r in &mut t.runs {
-                        *(if fill { &mut r.style.stroke } else { &mut r.style.fill }) = vectorcraft_color::Paint::None;
-                    }
                 }
                 n
             })
@@ -402,6 +392,65 @@ impl Node {
                 frame
             });
         ClipPaint { background, fill, stroke }
+    }
+
+    /// This path, compound path or type with only its fills: without its strokes, its characters'
+    /// strokes and its type path. When a visible Outline Stroke effect of the object or of a fill
+    /// takes its settings from the strokes, they stay as hidden strokes without effects, and the
+    /// characters keep the weight of their strokes for it
+    /// ([`crate::NodeExtras::hidden_text_strokes`]). Type placed unevenly keeps neither: the
+    /// effect outlines a 1 pt stroke there, as it does for the region the type clips to.
+    pub fn only_fills(&self) -> Node {
+        use crate::appearance::AppearanceItem;
+        let outlines = |effects: &[crate::Effect]| effects.iter().any(|e| e.visible && e.id == "path.outlineStroke");
+        let even = !matches!(&self.kind, NodeKind::Text(t) if !crate::text::is_similarity(t.xf));
+        let of_object = even && outlines(&self.appearance.effects);
+        let keep = of_object || even && self.appearance.items.iter().any(|i| i.is_fill() && outlines(i.effects()));
+        let mut n = self.clone();
+        for i in (0..n.appearance.items.len()).rev() {
+            let AppearanceItem::Stroke(s) = &mut n.appearance.items[i] else { continue };
+            if keep {
+                s.visible = false;
+                s.effects.clear();
+            } else {
+                n.appearance.remove_item(i);
+            }
+        }
+        // The fills of type that has them already keep the weights they have.
+        let kept = self.extras().hidden_text_strokes;
+        let mut weights = false;
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.type_path_paint = None;
+            weights = of_object && !kept && t.runs.iter().any(|r| r.style.has_stroke());
+            for r in &mut t.runs {
+                if weights && !r.style.has_stroke() {
+                    r.style.stroke_width = 0.0;
+                }
+                r.style.stroke = vectorcraft_color::Paint::None;
+            }
+        }
+        if weights {
+            n.extras_mut().hidden_text_strokes = true;
+        }
+        n
+    }
+
+    /// This path, compound path or type with only its strokes: without its fills, its characters'
+    /// fills and its type path.
+    pub fn only_strokes(&self) -> Node {
+        let mut n = self.clone();
+        for i in (0..n.appearance.items.len()).rev() {
+            if n.appearance.items[i].is_fill() {
+                n.appearance.remove_item(i);
+            }
+        }
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.type_path_paint = None;
+            for r in &mut t.runs {
+                r.style.fill = vectorcraft_color::Paint::None;
+            }
+        }
+        n
     }
 }
 
@@ -440,7 +489,8 @@ fn pieces_of(n: &Node, fill: bool, paints_item: &dyn Fn(&crate::appearance::Appe
 pub struct ClipPaint {
     /// A text frame or type path, painted once behind the glyph clip without clipping to it.
     pub background: Option<Node>,
-    /// The clipping path with only its fills: painted behind the clipped art (inside the clip).
+    /// The clipping path with only its fills, and hidden strokes where an Outline Stroke effect
+    /// takes its settings from them: painted behind the clipped art (inside the clip).
     pub fill: Option<Node>,
     /// The clipping path with only its strokes: painted over the clipped art, not clipped.
     pub stroke: Option<Node>,

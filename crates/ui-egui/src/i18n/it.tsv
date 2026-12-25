@@ -1669,6 +1669,16 @@ file-filter	Templates	Modelli
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Un font installato fuori dall’archivio dei font ha questo nome. Rimuovilo con gli strumenti per i font del sistema per installare questo.
 	Sample Text	Testo di esempio
 @id	fontsBrowse.script	Scrittura
+	Browse	Sfoglia
+	Category	Categoria
+	Install	Installa
+	Installed	Installato
+@id	fontsBrowse.tabInstalled	Installati
+	Source	Sorgente
+	Sample	Campione
+@id	fontsPanel.display	Per titoli
+@id	fontPicker.scriptFilter	Scrittura
+@id	fontPicker.classScript	Corsivo calligrafico
 	Search fonts	Cerca font
 	Search installed fonts	Cerca tra i font installati
 	Selected text	Testo selezionato

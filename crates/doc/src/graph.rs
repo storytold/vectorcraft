@@ -220,10 +220,13 @@ impl LabelStyles {
         *self == Self::default()
     }
 
-    /// Is the kept legend fill the legend labels' own: set on them ([`Self::legend_fill_set`]), or not black (a file
-    /// saved without the mark)? Otherwise it is the default black, which edits that map the kept paints leave as it is.
+    /// Is the kept legend fill the legend labels' own: set on them ([`Self::legend_fill_set`]), or not the default black
+    /// of either color mode (a file saved without the mark)? Otherwise it is the default black, which edits that map the
+    /// kept paints leave as it is and which the graph draws in the document's color mode.
     pub fn legend_fill_is_own(&self) -> bool {
-        self.legend.as_ref().is_some_and(|st| self.legend_fill_set || st.fill != vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK))
+        use vectorcraft_color::{Color, Paint};
+        let default = |fill: &Paint| [Color::BLACK, Color::cmyk(0.0, 0.0, 0.0, 1.0)].into_iter().any(|black| *fill == Paint::solid(black));
+        self.legend.as_ref().is_some_and(|st| self.legend_fill_set || !default(&st.fill))
     }
 
     /// Mark a kept legend fill that is the labels' own ([`Self::legend_fill_is_own`]) as set on them, before an edit
