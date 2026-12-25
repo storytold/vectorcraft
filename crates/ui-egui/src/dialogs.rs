@@ -13,6 +13,7 @@ pub(crate) mod actions;
 pub(crate) mod artboard_guide_label;
 pub mod artboard_options;
 pub mod attributes_panel_options;
+pub(crate) mod batch;
 pub mod blend_options;
 pub(crate) mod brush_art_options;
 pub mod brush_delete;

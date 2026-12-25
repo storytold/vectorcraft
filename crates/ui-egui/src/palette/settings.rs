@@ -1043,6 +1043,7 @@ const DIALOGS: &[Dialog] = &[
         &[
             "Preset:",
             "Version:",
+            "Binary DXF",
             "Scale:",
             "Scale Lineweights",
             "Number of Colors:",
