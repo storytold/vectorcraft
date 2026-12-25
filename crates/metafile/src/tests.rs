@@ -451,6 +451,22 @@ fn type_is_written_as_outlines() {
     assert!(out.warnings.iter().any(|w| w.contains("type is written as outlines")), "{:?}", out.warnings);
 }
 
+/// The inline graphics of type are written with its outlines.
+#[test]
+fn inline_graphics_are_written_with_their_type() {
+    let style = CharStyle { fill: red(), ..CharStyle::default() };
+    let mut t = TextObject::point(Point::new(10.0, 50.0), "Hi", style.clone());
+    let filled = |t: &TextObject| {
+        let mut d = doc_with(100.0, 100.0, vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t.clone())))]);
+        let art = path(shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), blue(), Paint::None, 0.0);
+        d.symbols.push(vectorcraft_doc::Symbol { name: "mark".into(), art: Arc::new(art), dynamic: false });
+        count(&kinds(&emf_records(&emf(&d).bytes)), 62)
+    };
+    let letters = filled(&t);
+    t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("mark"), style));
+    assert_eq!(filled(&t), letters + 1);
+}
+
 /// Type left of the region whose character stroke's miter spike reaches onto it is written, alone
 /// and in a group and a symbol. Without the stroke, the type is left out.
 #[test]
