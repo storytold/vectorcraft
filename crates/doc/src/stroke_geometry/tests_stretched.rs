@@ -3,7 +3,7 @@
 use kurbo::{Affine, BezPath, Rect, Shape};
 use vectorcraft_color::Paint;
 
-use super::stretched::{FileLine, HAIRLINE, shown_scale, stretch};
+use super::stretched::{FileLine, HAIRLINE, dashed_lines_measured, shown_scale, stretch};
 use crate::{Dash, LineCap, StrokeLayer};
 
 /// A 2 pt line with butt caps under `xf`.
@@ -91,6 +91,31 @@ fn a_line_is_not_outlined_undashed_within_limits() {
     let down = path("M0 0V15000");
     assert!(wide.outline(&down, st.clone(), true).is_none(), "150,000 periods");
     assert!(wide.outline(&path("M0 0V1500"), st, true).is_some(), "15,000 periods");
+}
+
+/// The length of a line, which counts its dashes, is measured only when its curves are near enough
+/// and, within limits, few enough to outline: the work of measuring a curve grows with its size.
+#[test]
+fn curves_out_of_the_limits_are_not_measured_for_their_dashes() {
+    let wide = FileLine { dashed: true, ..line(Affine::scale_non_uniform(4.0, 1.0)) };
+    let mut st = StrokeLayer::new(Paint::None, wide.width * wide.outline_scale());
+    let dash = 5.0 * wide.outline_scale();
+    st.dash = Some(Dash { pattern: vec![dash, dash], ..Default::default() });
+    // How many lines were measured, and whether there is an outline.
+    let measured = |svg: &str, within_limits: bool| {
+        let before = dashed_lines_measured();
+        let outline = wide.outline(&path(svg), st.clone(), within_limits);
+        (dashed_lines_measured() - before, outline.is_some())
+    };
+    let near = "M20 50C20 80 80 80 80 50";
+    assert_eq!(measured(near, true), (1, true));
+    assert_eq!(measured("M0 0C4e6 0 4e6 3e6 0 2e6", true), (0, false));
+    assert_eq!(measured(&format!("M20 50{}", "C20 80 80 80 80 50C80 20 20 20 20 50".repeat(10_000)), true), (0, false));
+    assert_eq!(measured(near, false), (1, true));
+    assert_eq!(measured("M0 0C4e6 0 4e6 3e6 0 2e6", false), (1, true));
+    assert_eq!(measured("M0 0C4e15 0 4e15 3e15 0 2e15", false), (0, true));
+    // A straight line is measured at once however long it is, beside a near curve too.
+    assert_eq!(measured(&format!("{near}L8e6 50"), false), (1, true));
 }
 
 #[test]

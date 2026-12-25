@@ -4,15 +4,15 @@ use super::compare::{
 };
 use super::plan::{FlowedPathMatches, StoryReads, made_only, made_or_blank, make_slots, plan, readable_all, shows_made_words, spelling};
 use super::slots::{
-    ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo, TEXT_LEFT_OUT,
-    TYPE_LEFT_OUT, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
+    ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, LineStrokes, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo,
+    TEXT_LEFT_OUT, TYPE_LEFT_OUT, box_with_line, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
 };
 use super::symbol_type::{
     InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolType, shows_instance_type, symbol_text_objects, symbol_type_made, symbols_hold_type,
     take_symbol_type, without_instance_type,
 };
 use super::{
-    Affine, Arc, BTreeSet, Document, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
+    Affine, Arc, BTreeSet, Document, Imported, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
 };
 use crate::import::file_fonts::{PageFontBindings, PageFonts, keep_copied_page_fonts};
 use vectorcraft_doc::{ImageBlob, PlacedDocument, Symbol};
@@ -79,13 +79,16 @@ pub(super) struct Frame<'a> {
     pub(super) more: Vec<(Rect, Rect)>,
     /// The page draws the layers that show and don't print ([`Page::ExportedArt`]).
     pub(super) non_printing: bool,
+    /// The strokes of the outlines of lines on the page.
+    pub(super) lines: LineStrokes,
 }
 
 #[cfg(test)]
 impl<'a> Frame<'a> {
     /// The one page of `page` on `rect`, in the same place in the layers' document.
     pub(super) fn alone(page: &'a Document, rect: Rect) -> Self {
-        Self { page, page_rect: rect, rect, whole: false, pages: vec![(rect, Affine::IDENTITY)], more: vec![], non_printing: false }
+        let pages = vec![(rect, Affine::IDENTITY)];
+        Self { page, page_rect: rect, rect, whole: false, pages, more: vec![], non_printing: false, lines: LineStrokes::new() }
     }
 }
 
@@ -97,7 +100,7 @@ impl<'a> Frame<'a> {
 /// [`layered_ai`]). `names`: the encoding of names that aren't UTF-8.
 pub(super) fn build(
     data: &[u8],
-    visible: Option<&Document>,
+    visible: Option<&Imported>,
     page: Page,
     outlined: bool,
     trust: bool,
@@ -107,12 +110,13 @@ pub(super) fn build(
     // An EPS (its page is its art) draws a Large Canvas page at full size; a `.ai` keeps its art
     // space, as its PDF part may (#2031).
     let large_canvas = page.of_art();
-    let structure = match page {
+    let mut structure = match page {
         Page::Program => ai::read_program(data, large_canvas, visible.is_some(), names)?,
         _ if visible.is_some() => ai::read_over_page(data, large_canvas, names)?,
         _ => ai::read_in(data, large_canvas, names)?,
     };
-    build_from(structure, data, visible, page, outlined, trust, unit)
+    structure.line_strokes = visible.map(|v| v.line_strokes.clone()).unwrap_or_default();
+    build_from(structure, data, visible.map(|v| &v.document), page, outlined, trust, unit)
 }
 
 /// [`build`] without a page, for a `.ai` whose PDF part can't be read, its first page `page`
@@ -499,6 +503,7 @@ pub(super) fn build_weighing(
         bindings_skipped,
         warped_type,
         mixed_inks,
+        line_strokes,
         mut warnings,
     } = *structure;
     *page_inks |= mixed_inks;
@@ -519,6 +524,9 @@ pub(super) fn build_weighing(
     });
     let visible = small.as_deref().or(visible);
     let (mut shown, mut hidden) = (vec![], vec![]);
+    // The outlines of lines in the page's text objects, which hold their strokes until the objects
+    // are matched with the slots.
+    let mut line_outlines = LineStrokes::new();
     // The glyphs the page kept as outlines that no text object of it takes in, one by one.
     let mut lone: Vec<Vec<Arc<Node>>> = vec![];
     let mut frame = None;
@@ -558,10 +566,11 @@ pub(super) fn build_weighing(
         let shift = Affine::translate(Vec2::new(rect.x0 - page_rect.x0, rect.y0 - page_rect.y0));
         for l in &visible.layers {
             if let Some(c) = l.children() {
-                text_objects(c, l.visible, &mut shown, &mut hidden);
+                text_objects(c, l.visible, &line_strokes, &mut shown, &mut hidden);
             }
         }
         let taken: BTreeSet<NodeId> = shown.iter().chain(&hidden).flatten().map(|n| n.id).collect();
+        line_outlines = taken_outlines(visible, &line_strokes, &taken);
         visible.walk(|n| {
             if vectorcraft_pdf::is_glyph_outlines(n) && !taken.contains(&n.id) {
                 lone.push(vec![Arc::new(n.clone())]);
@@ -606,9 +615,7 @@ pub(super) fn build_weighing(
                 Some((board, page)) => Affine::translate(board.rect.origin() - page.origin()),
                 None => shift,
             };
-            for n in object.iter_mut() {
-                Arc::make_mut(n).transform(shift, PAGE_MOVE);
-            }
+            move_object(object, &mut line_outlines, shift);
         }
         // Pages cropped to the art are copies of the first, and a PDF saved with some of the
         // artboards can hold any of them.
@@ -628,7 +635,8 @@ pub(super) fn build_weighing(
             }
             drop_guides_off_boards(&mut doc);
         }
-        frame = Some(Frame { page: visible, page_rect, rect, whole, pages: page_moves, more, non_printing: page.includes_non_printing() });
+        let non_printing = page.includes_non_printing();
+        frame = Some(Frame { page: visible, page_rect, rect, whole, pages: page_moves, more, non_printing, lines: line_strokes });
     }
     let mut infos = vec![];
     collect_slots(&doc.layers, true, &mut infos);
@@ -691,6 +699,7 @@ pub(super) fn build_weighing(
     };
     let short = content.iter().filter(|c| matches!(c, Content::Page(p) if p.iter().any(next_to_missing))).count();
     let framed = place_frame_paint(&mut doc, &infos, &mut content, &type_clips, &mut notes);
+    outlines_for_strokes(&mut content, &line_outlines);
     let mut empty = 0;
     let mut layers = std::mem::take(&mut doc.layers);
     let mut made = vec![];
@@ -1421,27 +1430,27 @@ fn page_node_has_drawing_state(node: &Node) -> bool {
         || !node.appearance.effects.is_empty()
 }
 
-fn index_page(node: &Arc<Node>, pages: &[Rect], moves: &[Affine], art: &mut Vec<PageArt>, stateful_ancestor: bool) {
-    if !node.visible {
-        return;
-    }
-    let start = art.len();
-    let mut indexed = false;
-    if let Some(bounds) = node.visual_bounds() {
-        let page = page_for(bounds, pages);
-        if let Some(shift) = moves.get(page) {
-            art.push(PageArt { node: Arc::clone(node), bounds: shift.transform_rect_bbox(bounds), page, end: start + 1, stateful_ancestor });
-            indexed = true;
+/// The visible art of `nodes` with its bounds, those of an outline in `lines` its stroke's: the art
+/// of an object that a stretched line reaches out of has the line too. A fill and its outlined line
+/// have the same bounds ([`box_with_line`]), so an object has both or neither.
+fn index_page(nodes: &[Arc<Node>], pages: &[Rect], moves: &[Affine], lines: &LineStrokes, art: &mut Vec<PageArt>, stateful_ancestor: bool) {
+    for (at, node) in nodes.iter().enumerate().filter(|(_, n)| n.visible) {
+        let start = art.len();
+        let mut indexed = false;
+        if let Some(bounds) = box_with_line(nodes, at, |n| lines.get(&n.id).unwrap_or(n).visual_bounds()) {
+            let page = page_for(bounds, pages);
+            if let Some(shift) = moves.get(page) {
+                art.push(PageArt { node: Arc::clone(node), bounds: shift.transform_rect_bbox(bounds), page, end: start + 1, stateful_ancestor });
+                indexed = true;
+            }
         }
-    }
-    if let Some(children) = node.children() {
-        for child in children {
-            index_page(child, pages, moves, art, stateful_ancestor || page_node_has_drawing_state(node));
+        if let Some(children) = node.children() {
+            index_page(children, pages, moves, lines, art, stateful_ancestor || page_node_has_drawing_state(node));
         }
-    }
-    let end = art.len();
-    if indexed && let Some(entry) = art.get_mut(start) {
-        entry.end = end;
+        let end = art.len();
+        if indexed && let Some(entry) = art.get_mut(start) {
+            entry.end = end;
+        }
     }
 }
 
@@ -1582,6 +1591,41 @@ fn unread_error(unread: &[(NodeId, Vec<String>)]) -> String {
     format!("it has {}, which VectorCraft doesn't read from it yet", ai::join_and(&list))
 }
 
+/// The outlines of the lines in `lines` that `page` draws in the text objects with the nodes `taken`.
+fn taken_outlines(page: &Document, lines: &LineStrokes, taken: &BTreeSet<NodeId>) -> LineStrokes {
+    let mut outlines = LineStrokes::new();
+    if !lines.is_empty() {
+        page.walk(|n| {
+            if lines.contains_key(&n.id) && taken.contains(&n.id) {
+                outlines.insert(n.id, Arc::new(n.clone()));
+            }
+        });
+    }
+    outlines
+}
+
+/// Move the page's text object `object` by `shift`, and those of `outlines` whose strokes it has.
+fn move_object(object: &mut [Arc<Node>], outlines: &mut LineStrokes, shift: Affine) {
+    for n in object {
+        Arc::make_mut(n).transform(shift, PAGE_MOVE);
+        if let Some(outline) = outlines.get_mut(&n.id) {
+            Arc::make_mut(outline).transform(shift, PAGE_MOVE);
+        }
+    }
+}
+
+/// Put the lines as the page draws them, `outlines`, in `content` in place of their strokes.
+fn outlines_for_strokes(content: &mut [Content], outlines: &LineStrokes) {
+    for c in content {
+        let Content::Page(parts) = c else { continue };
+        for part in parts {
+            if let Some(outline) = outlines.get(&part.id) {
+                *part = outline.clone();
+            }
+        }
+    }
+}
+
 /// The page's text objects in `shown` that the page objects replacing `doc`'s unread objects hold
 /// (see [`replace_unread`], tried on a copy of `doc` before its text objects are filled), taken out
 /// of `shown`.
@@ -1638,9 +1682,7 @@ fn replace_unread(
         if layer.visible
             && let Some(children) = layer.children()
         {
-            for child in children {
-                index_page(child, &source_pages, &moves, &mut art, false);
-            }
+            index_page(children, &source_pages, &moves, &frame.lines, &mut art, false);
         }
     }
     let mut by_x: Vec<usize> = (0..art.len()).collect();
@@ -4031,6 +4073,7 @@ mod candidate_tests {
             pages: vec![(first, Affine::IDENTITY), (second, Affine::IDENTITY)],
             more: vec![],
             non_printing: false,
+            lines: LineStrokes::new(),
         };
         let result = replace_unread(&mut doc, &frame, &[(id, vec!["placed files".into()])], &[], &BTreeSet::new(), &mut BTreeSet::new());
         assert_eq!(result.unwrap_err(), "an unread object lies on more than one artboard");
@@ -4061,6 +4104,40 @@ mod candidate_tests {
         *doc.node_mut(id).unwrap() = narrow;
         let result = replace_unread(&mut doc, &frame, &[(id, vec!["placed files".into()])], &[], &BTreeSet::new(), &mut BTreeSet::new());
         assert_eq!(result.unwrap_err(), "an unread object lies on an artboard that has no page");
+    }
+
+    /// An unread object is replaced by a filled shape of the page and its outlined line together: by
+    /// neither when the line's stroke reaches out of the object, though the fill doesn't.
+    #[test]
+    fn a_fill_and_its_outlined_line_replace_an_unread_object_together() {
+        use crate::import::graphics::{LINE_OUTLINE, STROKED_FILL};
+        let shape = Rect::new(20.0, 20.0, 60.0, 60.0);
+        let replaced = |weight: f64| {
+            let mut doc = Document::new(100.0, 100.0);
+            let id = doc.alloc_id();
+            doc.insert(Some(doc.layers[0].id), 0, Node::path(id, craft_geom::shapes::rectangle(shape), Default::default())).unwrap();
+            let mut page = Document::new(100.0, 100.0);
+            let layer = page.layers[0].id;
+            let black = || vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+            let art = |id: NodeId, name: &str, (fill, stroke, weight)| {
+                let look = vectorcraft_doc::Appearance::basic(fill, stroke, weight);
+                let mut n = Node::path(id, craft_geom::shapes::rectangle(shape), look);
+                n.name = Some(name.into());
+                n
+            };
+            let filled = || (black(), vectorcraft_color::Paint::None, 0.0);
+            let (fill, line) = (page.alloc_id(), page.alloc_id());
+            page.insert(Some(layer), 0, art(fill, STROKED_FILL, filled())).unwrap();
+            page.insert(Some(layer), 1, art(line, LINE_OUTLINE, filled())).unwrap();
+            let mut frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+            let stroke = art(line, LINE_OUTLINE, (vectorcraft_color::Paint::None, black(), weight));
+            frame.lines.insert(line, Arc::new(stroke));
+            replace_unread(&mut doc, &frame, &[(id, vec!["placed files".into()])], &[], &BTreeSet::new(), &mut BTreeSet::new())
+                .map(|_| doc.node(id).and_then(Node::children).map_or(0, Vec::len))
+        };
+        // The stroke reaches half its weight out of the shape, whose bounds allow for 1 pt.
+        assert_eq!(replaced(1.0), Ok(2));
+        assert_eq!(replaced(10.0), Err("an unread object's page art wasn't found in its bounds".into()));
     }
 
     /// A nested placeholder's corner cannot replace its readable sibling.

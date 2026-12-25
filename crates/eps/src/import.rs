@@ -80,13 +80,13 @@ mod tests_type1;
 #[cfg(test)]
 mod tests_type42;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
 use vectorcraft_color::Paint;
 use vectorcraft_color::swatch::{REGISTRATION, Swatch};
-use vectorcraft_doc::{ColorMode, Document, LayerColor, Node};
+use vectorcraft_doc::{ColorMode, Document, LayerColor, Node, NodeId};
 
 use graphics::{GState, Out};
 use interp::{Fault, Interp};
@@ -133,6 +133,8 @@ pub struct Imported {
     pub warnings: Vec<String>,
     /// The document shows the file's preview: its PostScript couldn't be read.
     pub preview: bool,
+    /// The strokes of the outlines of lines on the file's page ([`Out::line_strokes`]).
+    pub(crate) line_strokes: HashMap<NodeId, Arc<Node>>,
 }
 
 /// `img` as a PNG with fast compression, which keeps opening a file with large images quick.
@@ -418,7 +420,7 @@ fn run_program(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect) -> Box<Ran> {
 fn preview_or_drawn(bytes: &[u8], ps: &[u8], frame: Rect, mut ran: Box<Ran>, why: &str) -> Result<Box<Imported>, String> {
     if let Some(p) = preview::preview(bytes, ps, frame) {
         let warnings = vec![format!("this file's PostScript couldn't be read ({why}): {}", p.what)];
-        return Ok(Box::new(Imported { document: p.document, warnings, preview: true }));
+        return Ok(Box::new(Imported { document: p.document, warnings, preview: true, line_strokes: HashMap::new() }));
     }
     if !ran.out.drawn.is_empty() {
         ran.out.warnings.insert(0, format!("the file was read up to an error ({why}): what follows it was left out"));
@@ -486,5 +488,5 @@ fn finish_with(out: Out, layers: Vec<Arc<Node>>) -> Imported {
     doc.layers = layers;
     let mut warnings = out.warnings;
     doc.limit_depth_noting(&mut warnings);
-    Imported { document: doc, warnings, preview: false }
+    Imported { document: doc, warnings, preview: false, line_strokes: out.line_strokes }
 }

@@ -650,7 +650,7 @@ mod tests {
         assert_eq!(of(&[&stroke, &one, &line]), [false, true, false]);
         assert_eq!(of(&[&stroke, &one, &stroke, &one]), [false, true, false, true]);
         // A fill whose stroke is the outline after it is not a second stroke.
-        let mut fill = Arc::unwrap_or_clone(over(10, &one));
+        let mut fill = over(10, &one).as_ref().clone();
         fill.name = Some(crate::import::graphics::STROKED_FILL.into());
         assert_eq!(of(&[&one, &one, &Arc::new(fill), &stroke]), [false, true, false, false]);
         // One outline of two pieces side by side is the stroke of both; that of a letter, of one piece.

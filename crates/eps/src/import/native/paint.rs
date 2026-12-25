@@ -228,8 +228,8 @@ fn outline_letters(o: &[Arc<Node>], letters: &mut [Letter], spans: &[Range<usize
         }
     }
     // The fill of outlines whose stroke is the node after it is no stroke of its own.
-    let is_stroke = |i: usize| !matches!(o[i].kind, NodeKind::Text(_)) && o[i].name.as_deref() != Some(STROKED_FILL);
-    for art in (0..o.len()).filter(|&i| is_stroke(i)) {
+    let is_stroke = |n: &Node| !matches!(n.kind, NodeKind::Text(_)) && n.name.as_deref() != Some(STROKED_FILL);
+    for art in (0..o.len()).filter(|&i| is_stroke(&o[i])) {
         // The pieces before the art, the last first, and those after it.
         let before = spreads.partition_point(|s| s.piece < art);
         let mut taken: BTreeSet<Taken> = BTreeSet::new();

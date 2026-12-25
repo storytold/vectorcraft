@@ -1833,6 +1833,7 @@ impl<'a> Reader<'a> {
             bindings,
             bindings_skipped,
             mixed_inks: self.mixed_inks,
+            line_strokes: HashMap::new(),
             warnings,
         })
     }

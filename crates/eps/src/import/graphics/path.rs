@@ -268,8 +268,8 @@ impl Interp<'_> {
                         return Ok(());
                     }
                     if points < MAX_PATH {
-                        let (paint, overprint) = (self.g.paint.stroke_as_fill(), self.g.overprint);
-                        self.out.line_outline(&bp, outline, paint, overprint, &self.g.clips);
+                        let mean = self.stroke_layer(self.scale(), self.scale())?;
+                        self.out.line_outline(bp, mean, outline, &self.g.clips);
                         return Ok(());
                     }
                 }
@@ -289,7 +289,8 @@ impl Interp<'_> {
 
     /// The outline of the graphics state's line along `bp` (document space), to be filled by the
     /// non-zero rule. The path, the dashes and the outline count against the operation budget. A
-    /// line with too many dashes to cut is outlined without them.
+    /// line with too many dashes to cut, or with curves too far away to measure, is outlined
+    /// without them.
     pub(super) fn stroke_outline(&mut self, bp: &BezPath) -> Res<BezPath> {
         Ok(self.outline_of_line(bp, false)?.unwrap_or_default())
     }
@@ -305,12 +306,11 @@ impl Interp<'_> {
         let line = self.line();
         let k = line.outline_scale();
         let st = self.stroke_layer(k, k)?;
-        let Some((outline, elements)) = line.outline(bp, st, within_limits) else {
-            // The path was copied and measured to tell, and a program can stroke it again and again.
-            self.spend_elements(bp.elements().len())?;
-            return Ok(None);
-        };
-        self.spend_elements(elements)?;
+        // The path, the dashes and the outline count as elements, the path before it is measured.
+        let points = bp.elements().len();
+        self.spend_elements(points)?;
+        let Some((outline, elements)) = line.outline(bp, st, within_limits) else { return Ok(None) };
+        self.spend_elements(elements.saturating_sub(points))?;
         Ok(Some(outline))
     }
 

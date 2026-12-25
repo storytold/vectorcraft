@@ -292,6 +292,9 @@ pub struct Structure {
     /// ink (their stops are unlinked), or a placed file that shows only its preview, which may lack
     /// mixed inks. Only the notes of the file's own page report them.
     pub mixed_inks: bool,
+    /// The strokes of the outlines of lines on the file's page (`graphics::Out::line_strokes`): none
+    /// until the importer sets them.
+    pub line_strokes: HashMap<NodeId, Arc<Node>>,
     pub warnings: Vec<String>,
 }
 

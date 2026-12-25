@@ -3,7 +3,7 @@
 //! [`FileLine::one_weight`] gives the stroke that draws the same, and [`FileLine::outline`] the
 //! filled outline of a line that no stroke of one weight draws.
 
-use kurbo::{Affine, BezPath, PathEl, Point, Shape, Vec2};
+use kurbo::{Affine, BezPath, PathEl, PathSeg, Point, Shape, Vec2};
 
 use super::{OUTLINE_TOL, dash, line_outline_untrimmed};
 use crate::image_quad::max_stretch;
@@ -34,6 +34,18 @@ const MAX_OUTLINED_ELEMENTS: usize = 1 << 17;
 const MAX_DASHES: f64 = 1e5;
 /// How far away (points) a curve is outlined within limits.
 const FAR: f64 = 1e6;
+
+#[cfg(test)]
+thread_local! {
+    /// How many lines the outlines made on this thread measured to count their dashes.
+    static DASHED_LINES_MEASURED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// [`DASHED_LINES_MEASURED`] of this thread.
+#[cfg(test)]
+pub(super) fn dashed_lines_measured() -> u64 {
+    DASHED_LINES_MEASURED.get()
+}
 
 /// The most `xf` stretches, when it stretches more in one direction than in another. `None` when it
 /// stretches alike in every direction, flattens what it draws or isn't finite.
@@ -172,27 +184,48 @@ impl FileLine {
 
     /// The outline of the line along `bp` (document space), to be filled by the non-zero rule, and
     /// how many path elements and dashes it took to make. `st` is the line as a stroke, its weight
-    /// and dashes [`Self::outline_scale`] times as large. A line with too many dashes to cut is
-    /// outlined without them. `within_limits`: `None` for such a line, for one with too many path
-    /// elements, and for one whose curves are too many or too far away for an outline of bounded
-    /// size.
+    /// and dashes [`Self::outline_scale`] times as large. A line with too many dashes to cut, or with
+    /// curves too far away to measure, is outlined without them. `within_limits`: `None` for such a
+    /// line, for one with too many path elements, and for one whose curves are too many or too far
+    /// away for an outline of bounded size.
     pub fn outline(&self, bp: &BezPath, mut st: StrokeLayer, within_limits: bool) -> Option<(BezPath, usize)> {
+        // The work of measuring a curve grows with its size: one too far away, or with a point that
+        // is no number, is not measured. A line that is no object of its own (a clip, or a path to
+        // paint) keeps its dashes further out.
+        let far = if within_limits { FAR } else { FAR * FAR };
+        let (mut curves, mut measurable) = (0usize, true);
+        for seg in bp.segments().filter(|seg| !matches!(seg, PathSeg::Line(_))) {
+            let c = seg.to_cubic();
+            curves += 1;
+            measurable &= [c.p0, c.p1, c.p2, c.p3].iter().all(|p| p.x.abs() <= far && p.y.abs() <= far);
+        }
+        if within_limits {
+            let near = |p: Point| p.x.abs() <= FAR && p.y.abs() <= FAR;
+            let b = bp.control_box();
+            let curves_fit = curves == 0 || (measurable && curves <= MAX_OUTLINED_CURVES && near(b.origin()) && near(Point::new(b.x1, b.y1)));
+            if !curves_fit || bp.elements().len() > MAX_OUTLINED_ELEMENTS {
+                return None;
+            }
+        }
         let (_, placed) = self.outline_space();
         let line = reopened(if placed == Affine::IDENTITY { bp.clone() } else { placed.inverse() * bp });
         // A dash pattern far finer than the path would make countless pieces.
         let period: f64 = st.dash.as_ref().map_or(0.0, |d| d.pattern.iter().sum());
-        let periods = if st.dash.is_some() && period > 0.0 { line.perimeter(1e-3) / period } else { 0.0 };
+        let periods = if st.dash.is_none() || period <= 0.0 {
+            0.0
+        } else if measurable {
+            #[cfg(test)]
+            DASHED_LINES_MEASURED.set(DASHED_LINES_MEASURED.get().saturating_add(1));
+            line.perimeter(1e-3) / period
+        } else {
+            f64::INFINITY
+        };
         let too_fine = st.dash.is_some() && !(period > 0.0 && periods < MAX_DASHES);
         // Each entry of the dash pattern in each period.
         let dashes = st.dash.as_ref().map_or(0.0, |d| periods * d.pattern.len() as f64) as usize;
         if within_limits {
-            let curves = bp.elements().iter().filter(|el| matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..))).count();
-            let near = |p: Point| p.x.abs() <= FAR && p.y.abs() <= FAR;
-            let b = bp.control_box();
-            let curves_fit =
-                curves == 0 || (curves.saturating_add(dashes) <= MAX_OUTLINED_CURVES && near(b.origin()) && near(Point::new(b.x1, b.y1)));
-            let fits = curves_fit && bp.elements().len() <= MAX_OUTLINED_ELEMENTS && !too_fine;
-            if !fits || st.dash.as_ref().is_some_and(|d| dash(&line, d).is_none()) {
+            let too_many = curves > 0 && curves.saturating_add(dashes) > MAX_OUTLINED_CURVES;
+            if too_many || too_fine || st.dash.as_ref().is_some_and(|d| dash(&line, d).is_none()) {
                 return None;
             }
         }
