@@ -471,7 +471,7 @@ Performance changes count as improvements to existing workflows.
 | Print and color management | Solo separation ink uses its ink color ([#11711](https://github.com/storytold/vectorcraft/pull/11711)); Smooth Color plate alignment ([#13497](https://github.com/storytold/vectorcraft/pull/13497)) | In-RIP Separations |
 | Automation | Actions, Variables and scripting workflows; type-path paint targets replay ([#13126](https://github.com/storytold/vectorcraft/pull/13126)) | More script members, AppleScript and VBScript, `.aia` steps with values, two Batch options |
 | UI chrome | Dockable Quick Actions and Attributes flyout correction ([#13351](https://github.com/storytold/vectorcraft/pull/13351), [#13423](https://github.com/storytold/vectorcraft/pull/13423)); Preferences size and profile default colors ([#13495](https://github.com/storytold/vectorcraft/pull/13495), [#13498](https://github.com/storytold/vectorcraft/pull/13498)) | More Properties controls per selection, context menus in the remaining panels, macOS Application Frame and Application Bar, Discover articles |
-| Libraries, Links and Package | Library selection avoids idle name copies ([#13382](https://github.com/storytold/vectorcraft/pull/13382)) | Place Linked, text assets, Copy To and Move To, editing and renaming graphics, Add To My Library |
+| Libraries, Links and Package | Library selection avoids idle name copies ([#13382](https://github.com/storytold/vectorcraft/pull/13382)) | Place Linked, editing text items and dropping them into type, Copy To and Move To, editing and renaming graphics, Add To My Library |
 | Generative AI | Shared provider contracts provide groundwork | Provider availability and Turntable scope ([#4596](https://github.com/storytold/vectorcraft/issues/4596), [#6319](https://github.com/storytold/vectorcraft/issues/6319)) |
 
 The application still builds its local `vectorcraft-trace` crate. Adoption of
@@ -1415,7 +1415,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - Place Linked: a library graphic placed as a linked item that updates when the library changes;
 
-- text assets, with Place Without Styles and Place Inline;
+- editing a text item, and dropping one into a type object;
 
 - Copy To and Move To another library;
 
@@ -1429,7 +1429,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Assessment basis**
 
-- library items are colors, gradients, patterns, character styles, paragraph styles and graphics; Edit… and Rename… for stored colors in the panel are written in the open pull request [#12625](https://github.com/storytold/vectorcraft/pull/12625), not in `main` yet;
+- library items are colors, color themes, gradients, patterns, character styles, paragraph styles, text items and graphics; Edit… and Rename… for stored colors in the panel are written in the open pull request [#12625](https://github.com/storytold/vectorcraft/pull/12625), not in `main` yet;
 
 - shared cloud libraries are left out by design and are not counted as a gap;
 

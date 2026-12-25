@@ -11481,8 +11481,8 @@ they answer its file's name without the extension and `count: 0`.
 
 ## Libraries
 
-The Libraries panel's libraries hold graphics, colours, color themes, gradients, patterns and character and paragraph styles that any
-document can use.
+The Libraries panel's libraries hold graphics, text, colors, color themes, gradients, patterns and character and
+paragraph styles that any document can use.
 They are kept on this machine: each is a `.vclibrary` file (JSON) named after the library (`CON-.vclibrary` for a
 library named after a Windows device such as `CON`) in the `Libraries` folder next to the preferences
 (none in the web app and headless sessions, where they last for the session). `library.list` lists them (`id`, `name`,
@@ -11496,7 +11496,9 @@ the panel shows) is meant.
 `graphic` (a copy of the objects with the images, symbols, patterns, swatches, styles and brushes they use, as Copy
 takes them), `fillColor` / `strokeColor` (the first selected object's solid color, else the default one, or `color`;
 named after its swatch, else by its values: hex for RGB, `C=10 M=20 Y=30 K=0` for CMYK, `Gray K=40`, `L=52 a=70 b=-30`),
-`charStyle` / `paraStyle` (the selected text's attributes). The new item goes into `group` (by default into none) and,
+`charStyle` / `paraStyle` (the selected text's attributes). For every kind, `name` is trimmed, an item's name is cut to
+256 characters, and a name another item of its kind has gets a number (`Label 2`): refer to the item by the `name` in
+the reply. The new item goes into `group` (by default into none) and,
 with `before` or `after` (another item of its kind), just before or after that item, as `library.moveItem` places one;
 art and swatches dropped among the panel's items are added this way (a swatch dragged before File › Revert of its
 drawing is not added). An item the library already has is reported as
@@ -11554,6 +11556,34 @@ nor the theme has it. `library.use` refuses a color theme. Except for the one to
 commands, these are VectorCraft's own rules. A version of VectorCraft without color themes opens a
 library that holds some and shows its other items; when it changes and saves that library, the file loses the themes.
 
+A text item keeps the characters of one type object with their formatting, their character and paragraph styles and the
+resources they use ([help page](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/add-and-use-text-and-character-styles-in-libraries.html)).
+`library.add {kind: "text", ids?, name?}` adds the type object that `ids` or the selection names, or, while the Type tool
+edits type and `ids` is left out, its selected characters as point type (at a caret, or with
+all its characters selected: the whole object, in its own shape). Text in the
+panel's + menu runs it, and so does dropping one type object on the panel's items; with Ctrl (Command on a Mac) held at
+the drop, the object is added as a graphic. Several frames of one threaded text add all of its text in the shape of its
+first frame. Anything else, and type without characters, is an error. The object's effects and its own appearance
+(opacity, blend mode, added fills and strokes, the paint of a type path) are not kept, and the reply's `warning` says
+when it had any: add it as a graphic to keep them.
+The item is named `name`; without it, after the object, else after the first line that shows something, up to 32 characters, else `Text`. A part of the object's characters is named after its own first line, also when the object has a name.
+A taken name gets a number, so give `library.use` the `name` in the reply.
+`library.get` lists them as `texts: [{name, thumbnail}]`.
+`library.use {kind: "text", item, place?, center?}` places one. `place: "copy"` (the default) places it on `center` with
+its formatting and styles, as a graphic is placed. `"withoutStyles"` places its text with the default character and
+paragraph attributes, no styles and Dynamic Text off; line breaks, inline symbols, ruby and the shape of the type stay. `"inline"` puts its
+text with its formatting into the type the Type tool edits, over the selected characters or at the caret, or into type
+object `id` over the bytes `start`..`end` (one of them alone is a caret; without them, the end of its text). When `id` is the
+type the Type tool edits and both are left out, the text replaces the selected characters or goes in at the caret: give the
+length of its text in bytes as `start` to append. It returns `{id, caret}`, the type object and the byte in it where the
+caret goes, after the text put in. In threaded text that can be another frame than the one the text was put into; at the
+boundary of two frames it is the one the text was put into. `clear` names other frames whose text goes, as in `text.editRange`. The journal records the
+Type tool's place as `selectedText` (`{id, start, end, clear?}`), which a replay reads and a recorded action leaves out.
+Each is one undo step. Any other `place` is an error. In the panel these are Place Copy, Place Without Styles and Place Inline (enabled while the Type tool
+edits type) in the item's context menu; a double click, or a drop on the canvas, places a copy. The name, the point type
+made of selected characters, the threaded text and the default attributes are VectorCraft's own rules. A version of
+VectorCraft without text items shows a library's other items, and the file loses the text items when that version saves it.
+
 Items can be put in user-named groups, which the panel shows as collapsible sections after the ungrouped items (its
 search field filters every item by name; `library.get` lists them all to filter). `library.createGroup {library?,
 name?, items?: [{kind, item}]}` makes one (a name another group has, ignoring case, gets a number) with those items
@@ -11563,17 +11593,18 @@ deletes one, its items staying in the library ungrouped; and `library.moveItem {
 of its kind), just before or after that item in the order its kind is listed and shown in. `library.moveGroup
 {library?, group, to}` moves a group to place `to` of the list (0: first; past the end: last). Dragging items and
 group headers in the panel runs these. An item is in one group at most; `library.get` lists the groups as `groups:
-[{name, items: [{kind: "color"|"colorTheme"|"gradient"|"pattern"|"charStyle"|"paraStyle"|"graphic", item}]}]` (a graphic by its id), and each kind's
+[{name, items: [{kind: "color"|"colorTheme"|"gradient"|"pattern"|"charStyle"|"paraStyle"|"text"|"graphic", item}]}]` (a graphic by its id), and each kind's
 items in the order the panel shows them.
 
-`library.export {library?, path?}` writes a library (its colours, color themes, gradients, patterns, styles, graphics with their art
+`library.export {library?, path?}` writes a library (its colours, color themes, gradients, patterns, styles, text items, graphics with their art
 and thumbnails, and its groups) as a `.vclibrary` file, the JSON the library folder keeps (without `path`: `{data}`, the file's text).
+A library file has at most 512 MB: a change after which the library's file would be larger is an error and is undone, and so is a new or imported library of that size.
 `library.import {path? | data? | dataBase64?, name?}` adds the library of such a file as a new library and makes it
 the current one; a name another library has gets a number (`Brand (2)`). Imported files are checked: at most 10,000
-items of each kind and 1,000 groups, names clipped and made unique, thumbnails kept only when they are small PNGs,
+items of each kind and 1,000 groups, names cut to 256 characters and made unique (the number a repeated one gets fits within the 256 characters, except for patterns and styles: it follows their whole name, which can then be longer), thumbnails kept only when they are small PNGs,
 gradients with fewer than 2 or more than 1,024 stops dropped and the others' offsets, opacities and midpoints put in
 range, color themes with no color or more than five dropped, and groups naming items that aren't there dropped. Files
-written before groups or color themes load as they are. Using a
+written before groups, color themes or text items load as they are. Using a
 pattern whose data is damaged fails with an error and leaves the document as it was.
 
 ```json

@@ -1871,6 +1871,7 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
             ("patterns", "fillPattern", "name"),
             ("charStyles", "charStyle", "name"),
             ("paraStyles", "paraStyle", "name"),
+            ("texts", "text", "name"),
         ] {
             if let Some(item) = got[list].get(0) {
                 let _ = no_panic(s.execute("library.use", &json!({"library": lib, "kind": kind, "item": item[key]})));
@@ -1903,7 +1904,7 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
 
 /// A Libraries panel library of the rich document's first object (a graphic) and its gradient, a
 /// colour, a color theme with a tint of a spot ink, a pattern, its type's character and paragraph
-/// styles and a group, exported, made once.
+/// styles, a text item and a group, exported, made once.
 fn saved_library() -> String {
     static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TEXT.get_or_init(|| {
@@ -1924,6 +1925,8 @@ fn saved_library() -> String {
         for kind in ["charStyle", "paraStyle"] {
             s.execute("library.add", &json!({"kind": kind})).unwrap();
         }
+        let type_object = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Fuzz\ntext"})).unwrap()["id"].clone();
+        s.execute("library.add", &json!({"kind": "text", "ids": [type_object]})).unwrap();
         s.execute(
             "library.createGroup",
             &json!({"name": "Logos", "items": [{"kind": "graphic", "item": g}, {"kind": "fillColor", "item": "#336699"}]}),

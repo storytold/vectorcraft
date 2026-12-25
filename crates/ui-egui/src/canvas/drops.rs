@@ -15,6 +15,7 @@ use craft_geom::Point;
 use egui::{Pos2, Rect, Response, Ui, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
+use vectorcraft_engine::cmd::library::ItemKind;
 use vectorcraft_tools::drawn::objects_on_canvas;
 
 use super::BodyKind;
@@ -373,6 +374,9 @@ pub(crate) fn apply_drop(app: &mut VectorcraftApp, drop: &Dropped) -> Result<(),
         },
         Payload::Panel(PanelDrag::LibraryGraphic { library, item }) => {
             run(app, "library.use", json!({"library": library, "kind": "graphic", "item": item, "center": [at.x, at.y]}))
+        }
+        Payload::Panel(PanelDrag::LibraryItem { library, kind: ItemKind::Text, item }) => {
+            run(app, "library.use", json!({"library": library, "kind": "text", "item": item, "center": [at.x, at.y]}))
         }
         Payload::Brush(key) if app.session.active().is_some_and(|st| (st.uid, st.reverts) == (key.doc, key.reverts)) => match hit() {
             None if brush_has_art(app, key) && no_art_at(app, at, zoom) => {
