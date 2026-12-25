@@ -852,6 +852,7 @@ fn shrink_text_x_paragraph_attrs() {
     let split = COPY.len() + 1;
     let first_of_second = l.lines.iter().find(|li| li.start == split).unwrap();
     assert!((first_of_second.x0 - 42.0).abs() < 1e-6, "{}", first_of_second.x0);
+    assert!(l.lines.iter().any(|li| li.start > split), "the second paragraph wraps");
     assert!(l.lines.iter().filter(|li| li.start > split).all(|li| (li.x0 - 30.0).abs() < 1e-6));
     // A paragraph's space before alone can make the text overflow; shrinking still finds a fit.
     let mut tall = t.clone();

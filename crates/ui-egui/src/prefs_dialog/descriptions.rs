@@ -115,6 +115,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Clicking with the Paintbrush tool without dragging draws a dot with the current stroke, when no named brush is applied. When off, a click draws nothing.",
     ),
     (
+        "cornerToolUsesLastRadius",
+        "While the Corner Tool is active, its next click cuts with the corner radius or kind you last set in a panel, the Control bar, the Contextual Task Bar or the Corners pop-up, or with the radius you last dragged. When off, the tool keeps the radius and kind set in the Anchor Inspector panel or loaded from a cut corner you press.",
+    ),
+    (
         "repeatOptionsOnMake",
         "Making a repeat other than a Repeater from Object › Repeat opens Repeat Options on the new repeat. Cancel in that dialog undoes the make while it is still the last edit. When off, the repeat is made with its default options.",
     ),
@@ -139,10 +143,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "selectNewlyDrawnObjects",
         "Select what the drawing and type tools make: shapes, arcs, spirals, flares, Pencil, Paintbrush and Blob Brush strokes, Smart Connector lines, Pen and Curvature paths once you finish them, and type once you stop typing, including from a size dialog. Turn this off to keep the previous selection instead.",
-    ),
-    (
-        "scissorsCutWidthProfile",
-        "With the Scissors tool, holding Shift+Alt splits an open path's variable-width profile between the two pieces or rotates a closed path's profile so widths stay in place. Turn this off to keep Shift+Alt adding an anchor point like Alt.",
     ),
     (
         "selectWidthEditedPaths",
@@ -174,6 +174,14 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "artboardUpdateWhileDragging",
         "With Fade Region Outside Artboard on, the area outside the artboards stays dark while you drag with the Artboard tool.",
+    ),
+    (
+        "convertToArtboardsOffset",
+        "How far Convert to Artboards moves each edge of a new artboard out from the object's bounds; a negative value moves it in.",
+    ),
+    (
+        "artboardsPanelSelectsTool",
+        "Clicking an unlocked artboard's row in the Artboards panel also chooses the Artboard tool; off, the click only makes the artboard active.",
     ),
     // Type
     (
@@ -238,6 +246,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("typedLists", "Typing a list marker such as 1. or * and then a space at the start of a paragraph makes the paragraph a list."),
     ("fontsFolder", "Fonts in this folder show in the font menus and can be used without being installed."),
     (
+        "loadDocumentFonts",
+        "A document that opens without some of its fonts uses the matching ones in the Fonts folder next to it while it is open; nothing is copied or installed.",
+    ),
+    (
         "overrideCharColor",
         "Applying a graphic style to type removes the characters' own fill or stroke where the style has one, so the style's paint shows.",
     ),
@@ -280,6 +292,14 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "reshapeKeepsHandleAngles",
         "When you drag a curved segment, both of its handles keep their directions and only change length; a handle pushed through its anchor makes that anchor a corner. Shift-drag overrides this and bends perpendicular to the chord, which can change both handle directions.",
+    ),
+    (
+        "cmdDragScalesHandles",
+        "With the Direct Selection tool, a Cmd/Ctrl-drag of a direction handle lengthens or shortens both handles of its anchor by the same percentage and keeps their directions. When off, it mirrors the opposite handle at the same length.",
+    ),
+    (
+        "altDragKeepsCopy",
+        "Once an Alt/Option-drag on the canvas shows a copy, letting go of Alt/Option before the mouse button keeps the copy; Escape still cancels the drag. When off, the drag copies only if Alt/Option is down when you release the mouse button. On or off, an Alt/Option-drag that starts on one of several selected width points stays a copy.",
     ),
     ("anchorSize", "The size of anchor points and direction handle ends on the canvas; larger anchors can also be picked from farther away."),
     ("handleStyle", "Draws the ends of direction handles as solid dots, hollow dots or larger solid dots."),
@@ -376,14 +396,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("anchorPathLabels", "Names what a point snaps to, such as an anchor, a path or an alignment; off, points snap the same way without the names."),
     ("measurementLabels", "Shows distances, angles and how far art has moved next to the pointer while you draw or move it."),
-    (
-        "measureCurveNormals",
-        "While hovering over a curve with Measure & Inspect, hold Shift to see its sampled normals or Alt (Option) for the normal at the pointer.",
-    ),
-    (
-        "measureCurveNormalDivisions",
-        "Sets how many equal divisions of the Bézier parameter Measure & Inspect uses for curve normals while you hold Shift.",
-    ),
     ("spacingGuides", "Snaps moved or resized art to the same gap as between nearby objects, and marks the equal gaps."),
     (
         "drawingSpacingGuides",
@@ -404,7 +416,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("preferSnapTargetsOverGrid", "Prefer nearby Snap to Point and Smart Guide targets. Use the grid when no target is within reach."),
     ("allowSnapping", "Enables the snapping modes selected in the View and Snapping menus."),
-    ("snapToSizeReference", "Snaps a selection resize to the width or height marked in the Snapping menu."),
     ("snapToSlices", "With Smart Guides on, snaps to the edges and centers of the slices drawn with the Slice tool while they are shown."),
     ("forceSnapToGrid", "When Snap to Grid is on, always use the nearest grid line. Turn this off to snap only within two pixels on screen."),
     (
@@ -412,6 +423,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "How near on screen the pointer or a dragged point must come to art for Smart Guides to snap to it; the distance is the same at every zoom.",
     ),
     ("snapTangent", "Snaps the end of a line segment, or a circle drawn from its center, so that it touches a nearby curve."),
+    (
+        "snapMovedTangent",
+        "With Smart Guides and Snap to Tangent on, dragged art lands where its outline is tangent to a nearby path, or to two paths at once, unless its bounds line up sooner.",
+    ),
     ("snapPerpendicular", "Snaps the end of a line segment so that it meets a nearby straight segment at a right angle."),
     (
         "snapActiveArtboardOnly",
@@ -564,10 +579,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Export for Screens also shows Export Preset with Save and Delete buttons, Folders in place of Create Sub-folders, Insert for filename tokens, Start at, an example file name and a Preset list for the format rows; off, it shows the standard controls only.",
     ),
     (
-        "exportSelectionPerObject",
-        "File › Export Selection collects one asset per selected object; an object inside another selected object is part of that object's asset. When off, it collects the selection as one asset.",
-    ),
-    (
         "autosaveRecovery",
         "Every few minutes, keeps a recovery copy of each document with unsaved changes made since its last copy; off, no timed copies are made.",
     ),
@@ -660,7 +671,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "blackOutput",
-        "Output All Blacks as Rich Black draws pure CMYK black as RGB black in RGB and grayscale raster exports and Print as Bitmap; it does not change vector exports, CMYK JPEG, TIFF and PSD, or other printing.",
+        "Output All Blacks as Rich Black draws pure CMYK black as RGB black in RGB and grayscale raster exports, Print as Bitmap, and the art (not images or art printed as pixels) of CMYK documents that a Windows printer driver prints in sRGB without a printer profile; it does not change vector exports, CMYK JPEG, TIFF and PSD, or other printing.",
     ),
     // Devices
     (

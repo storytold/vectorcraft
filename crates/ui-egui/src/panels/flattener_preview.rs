@@ -558,23 +558,27 @@ mod tests {
         assert!(picture(false).iter().any(|p| *p != egui::Color32::WHITE), "an ordinary sublayer is drawn");
     }
 
-    /// The preview fits the art it draws, not the template layers it leaves out.
+    /// The preview fits the art it draws, not the template layers it leaves out, also in a layer with a
+    /// fill.
     #[test]
     fn the_preview_is_fitted_without_template_layers() {
-        let fitted = |template| {
+        let fitted = |doc: vectorcraft_doc::Document| {
             let mut app = VectorcraftApp::new(Session::new(), Default::default());
             app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
             app.session
                 .edit("Art", |d, _| {
-                    *d = crate::testing::art_with_far_layers(template);
+                    *d = doc;
                     Ok(())
                 })
                 .unwrap();
             refresh(&mut app).unwrap();
             app.flattener_preview.shot.as_ref().unwrap().fit
         };
-        assert!(fitted(true).x1 < 110.0, "the art drawn is on the artboard");
-        assert!(fitted(false).x1 > 900.0, "ordinary layers are measured");
+        assert!(fitted(crate::testing::art_with_far_layers(true)).x1 < 110.0, "the art drawn is on the artboard");
+        assert!(fitted(crate::testing::art_with_far_layers(false)).x1 > 900.0, "ordinary layers are measured");
+        let filled = |template| fitted(crate::testing::filled_layer_past_the_artboard(template)).x1;
+        assert!(filled(true) < 20.0, "the template square is not measured: {}", filled(true));
+        assert!(filled(false) > 80.0, "an ordinary sublayer's square is: {}", filled(false));
     }
 
     #[test]
@@ -599,7 +603,9 @@ mod tests {
         assert!(apart.r() == apart.g() && apart.g() == apart.b(), "the lone square is grey: {apart:?}");
         // Without a highlight it is in colour.
         let plain = render(r, shot, fit, [300, 200], Highlight::None, Overprints::Preserve, egui::Color32::RED);
-        assert!(plain.pixels.iter().any(|p| i32::from(p.b()) > i32::from(p.r()) + 40), "the blue shows");
+        // Inside the rectangle, right of the type under it.
+        let blue = plain.pixels[100 * plain.width() + 180];
+        assert!(i32::from(blue.b()) > i32::from(blue.r()) + 40, "the blue shows: {blue:?}");
     }
 
     #[test]

@@ -152,8 +152,9 @@ fn write(app: &mut VectorcraftApp, store: &Arc<dyn RecoveryStore>, pick: impl Fn
     // The folder `store` writes to, named in a failure even when the preference changes meanwhile.
     let place = recovery::folder(&app.session);
     let jobs = match recovery::jobs(&mut app.session, store) {
-        // A document whose save or last copy is still being written waits for the next round.
-        Ok((jobs, _)) => jobs.into_iter().filter(|j| pick(j.uid) && !app.background.busy_with(j.uid)).collect::<Vec<_>>(),
+        // A document whose save or last copy is still being written waits for the next round. One whose save
+        // is only queued does not: a dialog or a drag can hold that save back.
+        Ok((jobs, _)) => jobs.into_iter().filter(|j| pick(j.uid) && !app.background.running_for(j.uid)).collect::<Vec<_>>(),
         Err(e) => {
             failed(app, place.as_ref(), &e.to_string());
             return 0;

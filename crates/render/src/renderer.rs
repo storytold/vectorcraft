@@ -11,7 +11,10 @@ use super::geometry::{MAX_GUIDE_DASHES, polygon_length, rects_overlap, region_pi
 use super::node_checks::{
     depends_on_document, drawable, holds_instance, holds_plugin_effect, holds_type, owns_stroke, painted_items, place, single_plain_fill, stain_bits,
 };
-use super::options::{AntiAlias, ISOLATION_DIM, MAX_CONTEXT_SIDE, RenderOptions, Rendered, downsample, supersample_factor};
+use super::options::{
+    AntiAlias, ISOLATION_DIM, MAX_CONTEXT_SIDE, MAX_INK_SUPERSAMPLE, RenderOptions, Rendered, downsample, ink_supersample_factor, supersample_factor,
+    supersample_fits,
+};
 use super::paint::{SUBSTITUTED, blend_mode, fill_rule};
 use super::text_geom::{TextGeom, text_geom, text_geom_snapped};
 use super::threads::{default_threads, single_threaded_context};
@@ -57,6 +60,16 @@ pub(crate) fn ink_retries() -> u64 {
 #[cfg(test)]
 pub(crate) fn frame_draws() -> u64 {
     FRAME_DRAWS.get()
+}
+
+/// [`Document::with_open_fills_hidden`], or `None` when that is `doc` itself. On the heap: drawing a
+/// document can read the files placed in it, which are drawn in turn.
+#[inline(never)]
+fn open_fills_hidden(doc: &Document) -> Option<Box<Document>> {
+    match doc.with_open_fills_hidden() {
+        std::borrow::Cow::Borrowed(_) => None,
+        std::borrow::Cow::Owned(drawn) => Some(Box::new(drawn)),
+    }
 }
 
 /// What [`Renderer::render_as`] returns: screen colors, ink amounts in the working CMYK space
@@ -163,6 +176,7 @@ impl Renderer {
             pass_pieces: PtrMap::default(),
             pass_result_art: PtrMap::default(),
             three_d_bounds: PtrMap::default(),
+            drawn_effects: PtrMap::default(),
             three_d_kept: 0,
             #[cfg(test)]
             three_d_sweeps: 0,
@@ -209,6 +223,8 @@ impl Renderer {
             proof_source_art: None,
             proof_plates: None,
             placed_proof_art: HashMap::new(),
+            mounted_proof_art: None,
+            mounted_proof_source_art: None,
             hairline: 1.0,
             stacks: None,
             stacked: None,
@@ -301,12 +317,16 @@ impl Renderer {
         patch: Option<&std::cell::Cell<bool>>,
     ) -> Rendered<P> {
         let start = now();
+        let drawn = open_fills_hidden(doc);
+        let doc = drawn.as_deref().unwrap_or(doc);
         let adjusted = proof::document_separations(doc, opts);
         let opts = adjusted.as_ref().unwrap_or(opts);
         let exact_pans = exact_pans || opts.supersample;
         if opts.supersample && opts.anti_alias == AntiAlias::Art && opts.mask_view.is_none() {
             let (w, h) = (width.clamp(1, MAX_CONTEXT_SIDE), height.clamp(1, MAX_CONTEXT_SIDE));
-            if let Some(k) = supersample_factor(w, h) {
+            if let Some(k) = Self::supersample_for(doc, view, w, h, opts) {
+                #[cfg(test)]
+                SUPERSAMPLED_BY.with(|v| v.borrow_mut().push(k));
                 let hard = RenderOptions { anti_alias: AntiAlias::None, supersample: false, ..opts.clone() };
                 let hairline = std::mem::replace(&mut self.hairline, f64::from(k));
                 let big: Rendered = self.render_as(doc, w * k, h * k, Affine::scale(f64::from(k)) * view, &hard, output, true, k, patch);
@@ -336,6 +356,10 @@ impl Renderer {
         self.check_plugins(doc);
         // The document's own symbols: proofing rewrites the colors and blend modes of their art.
         self.check_symbols(doc);
+        if !proof::overprints(opts) {
+            self.mounted_proof_art = None;
+            self.mounted_proof_source_art = None;
+        }
         let source = proof::source_colors(doc, opts, &mut self.proof_source_art);
         let unseparated = source.as_ref().map(|_| doc.symbol_boxes().quick());
         let bitmap_source = source.as_deref().map(|doc| doc.symbol_boxes().quick());
@@ -387,6 +411,7 @@ impl Renderer {
             view,
             visible,
             px,
+            coarser: 1.0,
             opts,
             hidden_inputs,
             ink: screen,
@@ -637,33 +662,34 @@ impl Renderer {
         self.masks_retried = 0;
         self.placed_frame = None;
         self.stack_work = self.stack_spent;
-        // Swept here because the renderer of pattern tiles starts frames that `end_frame` never ends.
+        // Swept here because a frame can be started and never ended.
         self.sweep_blends();
     }
 
-    /// Drop stale bounds and paths, including old versions of edited nodes.
-    fn sweep_node_geometry(&mut self) {
-        let g = self.stamp;
+    /// Drop stale bounds and paths, including old versions of edited nodes: those last used more
+    /// than three frames before frame `g`.
+    fn sweep_node_geometry(&mut self, g: u64) {
+        let recent = |stamp: u64| g.saturating_sub(stamp) <= 3;
         // Swept however few the entries: each keeps its node alive, and an object dragged or
         // edited makes a new node (with its layer) in every frame. Kept until there were 1,024 of
         // them, a drag left up to that many old copies of the object alive, each with all its
         // members (and, for a compound path, its assembled path).
-        self.geom.retain(|_, e| g - e.stamp <= 3);
+        self.geom.retain(|_, e| recent(e.stamp));
         // A wide layer's member boxes stay while its own bounds stay in `geom`: a frame that culls
         // the whole layer does not look at them.
         let geom = &self.geom;
         self.wide_layers.retain(|&(_, mode), versions| {
             versions.retain(|e| {
                 let bounds = geom.get(&(Arc::as_ptr(&e.layer) as usize | mode));
-                g - e.stamp <= 3 || bounds.is_some_and(|k| Arc::ptr_eq(&k.node, &e.layer) && k.raster_ppi == e.raster_ppi)
+                recent(e.stamp) || bounds.is_some_and(|k| Arc::ptr_eq(&k.node, &e.layer) && k.raster_ppi == e.raster_ppi)
             });
             !versions.is_empty()
         });
-        self.outline_plain.retain(|_, e| g - e.2 <= 3);
-        self.outline_sources.retain(|_, e| g - e.2 <= 3);
+        self.outline_plain.retain(|_, e| recent(e.2));
+        self.outline_sources.retain(|_, e| recent(e.2));
         // A kept path stays while its object is in `geom`, which keeps the objects still drawn.
         let geom = &self.geom;
-        self.kept.retain(|_, e| g - e.stamp <= 3 || geom.get(&(Arc::as_ptr(&e.node) as usize)).is_some_and(|k| Arc::ptr_eq(&k.node, &e.node)));
+        self.kept.retain(|_, e| recent(e.stamp) || geom.get(&(Arc::as_ptr(&e.node) as usize)).is_some_and(|k| Arc::ptr_eq(&k.node, &e.node)));
     }
 
     /// Finish measuring an edit whose frame is drawn elsewhere or needs no pixel update.
@@ -675,7 +701,7 @@ impl Renderer {
             return;
         }
         self.stamp += 1;
-        self.sweep_node_geometry();
+        self.sweep_node_geometry(self.stamp);
         self.sweep_blends();
         self.let_go_of_measured();
     }
@@ -683,33 +709,45 @@ impl Renderer {
     /// End a frame: drop cache entries not used for a few frames (every render, thumbnails too,
     /// so the nodes they hold go with them).
     fn end_frame(&mut self) {
-        self.placed_proof_art.retain(|_, entry| entry.stamp == self.stamp);
-        let g = self.stamp;
-        self.sweep_node_geometry();
+        self.sweep_frames(self.stamp, self.stamp);
+    }
+
+    /// End frames that were drawn as parts of whole renders, such as the tiles of a page, which each
+    /// start one: drop the cache entries last used before stamp `oldest`.
+    pub(crate) fn end_frames_since(&mut self, oldest: u64) {
+        self.sweep_frames(oldest + 3, oldest);
+    }
+
+    /// Drop cache entries last used more than three frames before frame `g`, and filtered rasters and
+    /// proofed placed art last used before frame `first`.
+    fn sweep_frames(&mut self, g: u64, first: u64) {
+        let recent = |stamp: u64| g.saturating_sub(stamp) <= 3;
+        self.placed_proof_art.retain(|_, entry| entry.stamp >= first);
+        self.sweep_node_geometry(g);
         if self.strokes.len() > 1024 {
-            self.strokes.retain(|_, e| g - e.stamp <= 3);
+            self.strokes.retain(|_, e| recent(e.stamp));
             let strokes = &self.strokes;
             self.moved_strokes.retain(|_, k| strokes.contains_key(k));
         }
         if self.stroke_slices.len() > 256 {
-            self.stroke_slices.retain(|_, e| g - e.stamp <= 3);
+            self.stroke_slices.retain(|_, e| recent(e.stamp));
             let slices = &self.stroke_slices;
             self.moved_slices.retain(|_, k| slices.contains_key(k));
         }
         if self.shadows.len() > 256 {
-            self.shadows.retain(|_, e| g - e.stamp <= 3);
+            self.shadows.retain(|_, e| recent(e.stamp));
         }
         if self.fx_geom.len() > 256 {
-            self.fx_geom.retain(|_, e| g - e.stamp <= 3);
+            self.fx_geom.retain(|_, e| recent(e.stamp));
         }
         if self.fx_stages.len() > 256 {
-            self.fx_stages.retain(|_, e| g - e.3 <= 3);
+            self.fx_stages.retain(|_, e| recent(e.3));
         }
         if self.bilevel.len() > 1024 {
-            self.bilevel.retain(|_, e| g - e.1 <= 3);
+            self.bilevel.retain(|_, e| recent(e.1));
         }
-        // Filtered rasters are large: only those of the last frame stay.
-        self.pixel_fx.retain(|_, e| e.stamp == g);
+        // Filtered rasters are large: after a frame, only those of that frame stay.
+        self.pixel_fx.retain(|_, e| e.stamp >= first);
         self.type_edges.sweep(g);
         self.texts.sweep(g);
         self.text_ids.retain(|_, key| self.texts.contains_key(key));
@@ -721,7 +759,7 @@ impl Renderer {
         // Only the 3D art still kept (in `fx_arts`) keeps its bounds.
         self.let_go_of_measured();
         self.placed_arts.sweep(g);
-        self.brushes.entries.sweep(g);
+        self.brushes.sweep(g);
         self.live.sweep(g);
     }
 
@@ -820,6 +858,32 @@ impl Renderer {
         } else {
             draw(self, ctx, f);
         }
+    }
+
+    /// How many times wider and taller a supersampled `w`×`h` frame of `doc` through `view` is
+    /// drawn; `None` when not even twice fits. Shown inks come from one mix per pixel: a frame drawn
+    /// by ink planes is drawn fine enough to resolve its images first (#10546). Every output of such
+    /// a frame uses the same factor, so a layer's colors, alpha and inks drawn separately (a CMYK
+    /// PSD layer) sample the same art; so does a frame that asks for it (`fine_images`). The images
+    /// are looked at only when the factor can rise past the usual one.
+    pub(crate) fn supersample_for(doc: &Document, view: Affine, w: u32, h: u32, opts: &RenderOptions) -> Option<u32> {
+        if let Some(k) = opts.supersample_by.filter(|k| *k >= 2 && supersample_fits(w, h, *k)) {
+            return Some(k);
+        }
+        let base = supersample_factor(w, h)?;
+        if !(Self::blends_in_cmyk(doc, opts) || opts.fine_images) || base >= MAX_INK_SUPERSAMPLE || !supersample_fits(w, h, base + 1) {
+            return Some(base);
+        }
+        ink_supersample_factor(w, h, FineImages::finest(doc, view, w, h, !opts.skip_templates))
+    }
+
+    /// [`Self::supersample_for`] for `region` of `doc` drawn at `scale` pixels per point.
+    pub(crate) fn region_supersample(doc: &Document, region: Rect, scale: f64, opts: &RenderOptions) -> Option<u32> {
+        let (w, h) = region_pixels(region, scale);
+        let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
+        let adjusted = proof::document_separations(doc, opts);
+        let opts = adjusted.as_ref().unwrap_or(opts);
+        Self::supersample_for(doc, view, w.clamp(1, MAX_CONTEXT_SIDE), h.clamp(1, MAX_CONTEXT_SIDE), opts)
     }
 
     /// Render one artboard (or any document rect) at `scale` pixels per point, transparent or on white,
@@ -943,6 +1007,9 @@ impl Renderer {
         opts: &RenderOptions,
         display: bool,
     ) -> Option<Rendered<P>> {
+        let drawn = open_fills_hidden(doc);
+        let doc = drawn.as_deref().unwrap_or(doc);
+        let n = &doc.held_with_open_fills_hidden(n);
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         self.check_plugins(doc);
         self.check_symbols(doc);
@@ -1054,6 +1121,7 @@ impl Renderer {
             view,
             visible,
             px,
+            coarser: 1.0,
             opts,
             hidden_inputs,
             ink: Ink::Display,
@@ -1166,6 +1234,9 @@ impl Renderer {
         background: Option<[u8; 4]>,
         opts: &RenderOptions,
     ) -> Option<Rendered<P>> {
+        let drawn = open_fills_hidden(doc);
+        let doc = drawn.as_deref().unwrap_or(doc);
+        let n: &Node = &doc.with_open_fills_hidden_in(n);
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         self.check_plugins(doc);
         self.check_symbols(doc);
@@ -1186,6 +1257,314 @@ impl Renderer {
         let pixels: P = self.node_pixels(doc, &Arc::new(n.clone()), (w, w), view, b.inflate(1.0, 1.0), opts, true, 1, background, false);
         Some(Rendered { width: w as u32, height: w as u32, pixels })
     }
+}
+
+/// The finest image art in a space: the width of its narrowest image pixel, and the box its
+/// images reach (within the clipping paths around them).
+#[derive(Clone, Copy, Debug)]
+struct Fine {
+    px: f64,
+    reach: Rect,
+}
+
+impl Fine {
+    fn add(found: &mut Option<Fine>, more: Fine) {
+        *found = Some(match *found {
+            Some(f) => Fine { px: f.px.min(more.px), reach: f.reach.union(more.reach) },
+            None => more,
+        });
+    }
+}
+
+/// The most objects [`FineImages::finest`] looks at before it gives up and leaves the frame at
+/// the usual supersampling.
+const FINE_IMAGE_VISITS: u64 = 1 << 22;
+
+#[cfg(test)]
+thread_local! {
+    /// How many objects [`FineImages`] looked at on this thread.
+    pub(crate) static FINE_IMAGE_VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The factors supersampled frames were drawn at on this thread, in order.
+    pub(crate) static SUPERSAMPLED_BY: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Finds the narrowest image pixel a frame draws ([`ink_supersample_factor`]). A symbol is
+/// measured once in its own space and placed by each instance, unless its art shows a symbol with
+/// 9-slice guides: those are cut by the transform they end up placed with, so their art is
+/// measured through the cells of each instance, as drawing places it.
+pub(crate) struct FineImages<'a> {
+    boxes: SymbolBoxes<'a>,
+    templates: bool,
+    /// Document Raster Effects Settings › Resolution, in ppi.
+    raster_ppi: f64,
+    /// How many symbol instances the walk is inside.
+    in_symbols: u32,
+    /// Each symbol's images in symbol space, by name. `None` while it's measured (a symbol inside
+    /// itself, which drawing leaves out) or when it shows no image.
+    symbols: HashMap<&'a str, Option<Fine>>,
+    /// Whether each symbol's art shows a symbol with 9-slice guides, by name.
+    sliced: HashMap<&'a str, bool>,
+    visits: u64,
+    stopped: bool,
+}
+
+impl<'a> FineImages<'a> {
+    /// The width, in pixels of a `w`×`h` render through `view`, of the narrowest image pixel of a
+    /// visible image that draws into it; `None` when none does, or when looking took too long or
+    /// was cancelled. Template layers count only when `templates` draws them.
+    pub(crate) fn finest(doc: &'a Document, view: Affine, w: u32, h: u32, templates: bool) -> Option<f64> {
+        let mut walk = FineImages {
+            boxes: doc.symbol_boxes().quick(),
+            templates,
+            raster_ppi: doc.raster_ppi(),
+            in_symbols: 0,
+            symbols: HashMap::default(),
+            sliced: HashMap::default(),
+            visits: 0,
+            stopped: false,
+        };
+        let output = Rect::new(0.0, 0.0, f64::from(w), f64::from(h));
+        let mut found = None;
+        for layer in &doc.layers {
+            walk.visit(layer, view, Affine::IDENTITY, output, 0, &mut found);
+        }
+        if walk.stopped {
+            return None;
+        }
+        found.map(|f| f.px).filter(|px| px.is_finite() && *px > 0.0)
+    }
+
+    /// Charges one object; false once the walk is past its budget or cancelled.
+    fn charge(&mut self) -> bool {
+        #[cfg(test)]
+        FINE_IMAGE_VISITED.with(|v| v.set(v.get() + 1));
+        self.visits += 1;
+        if self.visits > FINE_IMAGE_VISITS || (self.visits.is_multiple_of(1024) && vectorcraft_doc::cancel::is_cancelled()) {
+            self.stopped = true;
+        }
+        !self.stopped
+    }
+
+    /// Adds the images of `n` to `found`. `place` takes `n`'s art to the document, as instances
+    /// around it place it, and `view` takes the document to the space of `found`, where `clip`
+    /// bounds what shows. `depth` counts the objects and symbols around `n`, as drawing does.
+    fn visit(&mut self, n: &'a Node, view: Affine, place: Affine, clip: Rect, depth: usize, found: &mut Option<Fine>) {
+        if !self.charge() || depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH || !n.visible || (!self.templates && n.is_template()) {
+            return;
+        }
+        let to = view * place;
+        // A live Rasterize draws the art on its own grid, in document units: that image is what
+        // shows, whatever images the art holds, as when the effect is expanded. Only outside
+        // symbols (their instances would scale the art but not the grid), and only where it is the
+        // object's only effect and its image fits the effect's limits ([`Self::rasterized`]; past
+        // them the art may be drawn at the frame's resolution); elsewhere the art's images count,
+        // which can only make the frame finer than needed.
+        if self.in_symbols == 0
+            && let Some((cell, b)) = self.rasterized(n)
+        {
+            Self::add(to, b, cell, clip, found);
+            return;
+        }
+        match &n.kind {
+            NodeKind::Image(im) => Self::add(to * im.xf, Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height)), 1.0, clip, found),
+            NodeKind::SymbolInstance { symbol, xf } => {
+                self.in_symbols += 1;
+                self.instance(symbol, view, place * *xf, clip, depth + 1, found);
+                self.in_symbols -= 1;
+            }
+            _ => {}
+        }
+        let Some(children) = n.children() else { return };
+        let (clip, children) = match children.split_first() {
+            // Only what lies inside the clipping path shows. Effects can move or grow the region
+            // it clips to: then everything inside counts.
+            Some((path, rest)) if n.clips() => match path.geometric_bounds_with(&self.boxes).filter(|_| !reshapes(path)) {
+                Some(b) if !rects_overlap(to.transform_rect_bbox(b), clip) => return,
+                Some(b) => (to.transform_rect_bbox(b).intersect(clip), rest),
+                None => (clip, rest),
+            },
+            _ => (clip, &children[..]),
+        };
+        for c in children {
+            self.visit(c, view, place, clip, depth + 1, found);
+        }
+    }
+
+    /// Adds the images of an instance of symbol `name` that `xf` places in the document.
+    fn instance(&mut self, name: &'a str, view: Affine, xf: Affine, clip: Rect, depth: usize, found: &mut Option<Fine>) {
+        let Some(sym) = self.boxes.symbol(name) else { return };
+        // The boxes keep the art's box, so an instance measures nothing again.
+        if let Some(map) = self.boxes.slice_map(name, xf) {
+            // Each cell places its part of the art at its own scale.
+            if let Some(b) = self.boxes.art_bounds(name)
+                && !rects_overlap(view.transform_rect_bbox(map.placement_bounds(b)), clip)
+            {
+                return;
+            }
+            self.visit_sliced(&sym.art, &map, view, clip, None, depth, found);
+        } else if self.shows_sliced(name, &sym.art) {
+            // The 9-slice symbols in the art are cut by where this instance places them.
+            self.visit(&sym.art, view, xf, clip, depth, found);
+        } else if let Some(art) = self.symbol(name, &sym.art, depth) {
+            Self::add(view * xf, art.reach, art.px, clip, found);
+        }
+    }
+
+    /// [`Self::visit`] for the art of a symbol with 9-slice guides placed by `map`, as
+    /// `NineSliceMap::place` places it: an object whose box lies in one cell moves whole with that
+    /// cell, a group or layer across the guides places each member the same way, a symbol instance
+    /// across them moves whole with the cell its center is in, and anything else across them (an
+    /// image, a live object) is cut into a copy per cell it reaches. `art_clip` bounds, in
+    /// symbol space, what the clipping paths around `n` in the art let show (`None`: no clipping
+    /// path).
+    #[allow(clippy::too_many_arguments)]
+    fn visit_sliced(
+        &mut self,
+        n: &'a Node,
+        map: &vectorcraft_doc::NineSliceMap,
+        view: Affine,
+        clip: Rect,
+        art_clip: Option<Rect>,
+        depth: usize,
+        found: &mut Option<Fine>,
+    ) {
+        if !self.charge() || depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH || !n.visible {
+            return;
+        }
+        // The clipping paths around `n` are placed piece by piece, so what they let show in the
+        // output is bounded by their box's corners through the map (it keeps each axis in order).
+        let shown = match art_clip {
+            Some(c) => {
+                let corners = [(c.x0, c.y0), (c.x1, c.y0), (c.x0, c.y1), (c.x1, c.y1)].map(|p| view * map.map_point(p.into()));
+                let b = corners.iter().fold(Rect::from_points(corners[0], corners[0]), |b, p| b.union_pt(*p));
+                if !rects_overlap(b, clip) {
+                    return;
+                }
+                b.intersect(clip)
+            }
+            None => clip,
+        };
+        let Some(b) = n.geometric_bounds_with(&self.boxes) else {
+            return self.visit(n, view, map.cell_at(craft_geom::Point::ZERO), shown, depth, found);
+        };
+        let cells = map.cells_reached(b);
+        if let [one] = cells[..] {
+            return self.visit(n, view, one, shown, depth, found);
+        }
+        match &n.kind {
+            NodeKind::Image(im) => {
+                let pixels = Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height));
+                let reach = im.xf.transform_rect_bbox(pixels);
+                let reach = match art_clip {
+                    Some(c) if !rects_overlap(reach, c) => return,
+                    Some(c) => reach.intersect(c),
+                    None => reach,
+                };
+                for cell in cells {
+                    Self::add_width(width(view * cell * im.xf), (view * cell).transform_rect_bbox(reach), clip, found);
+                }
+            }
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+                let (art_clip, children) = match children.split_first() {
+                    // As in `visit`: only what lies inside the clipping path shows.
+                    Some((path, rest)) if n.clips() => match path.geometric_bounds_with(&self.boxes).filter(|_| !reshapes(path)) {
+                        Some(p) => match art_clip {
+                            Some(c) if !rects_overlap(p, c) => return,
+                            Some(c) => (Some(p.intersect(c)), rest),
+                            None => (Some(p), rest),
+                        },
+                        None => (art_clip, rest),
+                    },
+                    _ => (art_clip, &children[..]),
+                };
+                for c in children {
+                    self.visit_sliced(c, map, view, clip, art_clip, depth + 1, found);
+                }
+            }
+            // An instance across the guides moves whole with the cell its center is in.
+            NodeKind::SymbolInstance { .. } => self.visit(n, view, map.cell_at(b.center()), shown, depth, found),
+            // Anything else across them draws a copy in each cell it reaches, at that cell's
+            // scale. A live object that draws symbol art moves whole with its center cell instead;
+            // measuring it in every cell can only make the frame finer than it needs.
+            _ => {
+                for cell in cells {
+                    self.visit(n, view, cell, shown, depth, found);
+                }
+            }
+        }
+    }
+
+    /// Whether the art of symbol `name` shows a symbol with 9-slice guides, found once a symbol.
+    fn shows_sliced(&mut self, name: &'a str, art: &Node) -> bool {
+        let boxes = &self.boxes;
+        *self.sliced.entry(name).or_insert_with(|| boxes.draws_sliced_symbols(art))
+    }
+
+    /// The images of symbol `name` (whose art shows no 9-slice symbol) in symbol space, measured
+    /// the first time it is asked for.
+    fn symbol(&mut self, name: &'a str, art: &'a Node, depth: usize) -> Option<Fine> {
+        if let Some(kept) = self.symbols.get(name) {
+            return *kept;
+        }
+        self.symbols.insert(name, None);
+        let mut found = None;
+        let everywhere = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
+        self.visit(art, Affine::IDENTITY, Affine::IDENTITY, everywhere, depth, &mut found);
+        self.symbols.insert(name, found);
+        found
+    }
+
+    /// The pixel width, in document units, and the bounds of the image a live Rasterize effect on
+    /// `n` draws, when it is `n`'s only effect (so nothing spreads, moves or copies the art around
+    /// it) and its image, over the art's visual bounds and the room around them, fits well within
+    /// the effect's limits.
+    fn rasterized(&self, n: &Node) -> Option<(f64, Rect)> {
+        let [effect] = n.appearance.effects.iter().filter(|e| e.visible).collect::<Vec<_>>()[..] else { return None };
+        if effect.id != crate::effects::RASTERIZE {
+            return None;
+        }
+        let [crate::effects::RasterFx::Rasterize(r)] = crate::effects::raster_effects(&n.appearance.effects)[..] else { return None };
+        let line = 72.0 / self.raster_ppi;
+        let cell = r.cell(line);
+        let image = r.image(n.visual_bounds_with(&self.boxes)?, line);
+        let (cols, rows) = (image.width() / cell, image.height() / cell);
+        // Some slack: the renderer measures the art as drawn.
+        let side = f64::from(crate::MAX_RASTER_SIDE) * 0.9;
+        (cols <= side && rows <= side && cols * rows <= crate::fx::PIXEL_BUDGET * 0.8).then_some((cell, image))
+    }
+
+    /// Adds art whose narrowest pixel is `px` wide and whose images reach `reach`, both before
+    /// `to`, to `found` where it shows within `clip`. Through `to` the pixel is at least `px` times
+    /// `to`'s smaller singular value wide: the narrowest it can come out.
+    fn add(to: Affine, reach: Rect, px: f64, clip: Rect, found: &mut Option<Fine>) {
+        Self::add_width(width(to) * px, to.transform_rect_bbox(reach), clip, found);
+    }
+
+    /// Adds art whose narrowest pixel is `px` wide and that reaches `bounds` to `found` where it
+    /// shows within `clip`.
+    fn add_width(px: f64, bounds: Rect, clip: Rect, found: &mut Option<Fine>) {
+        // Flat art (no area) draws no pixels and says nothing of their size.
+        if rects_overlap(bounds, clip) && px.is_finite() && px > 0.0 {
+            Fine::add(found, Fine { px, reach: bounds.intersect(clip) });
+        }
+    }
+}
+
+/// The smaller singular value of `to`'s linear part: how wide `to` makes a unit across its
+/// narrowest direction.
+fn width(to: Affine) -> f64 {
+    let [a, b, c, d, _, _] = to.as_coeffs();
+    let sum = a * a + b * b + c * c + d * d;
+    let det = a * d - b * c;
+    let widest = ((sum + (sum * sum - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt();
+    det.abs() / widest
+}
+
+/// Whether live effects on clipping path `path`, or on what it clips by, may reshape the region it
+/// clips to ([`effects::clip_outline`]).
+fn reshapes(path: &Node) -> bool {
+    use std::ops::ControlFlow::{Break, Continue};
+    path.try_walk(&mut |n| if n.appearance.effects.is_empty() && !effects::has_item_geometry(n) { Continue(()) } else { Break(()) }).is_break()
 }
 
 /// The options of [`Renderer::render_region`]: as exported, transparent or on white.

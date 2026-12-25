@@ -22,8 +22,10 @@ mod alternates;
 mod build;
 mod cache;
 mod composite;
+mod css_face;
 mod db;
 mod dirs;
+mod document;
 mod face;
 mod glyph_pen;
 mod gsub;
@@ -36,6 +38,8 @@ mod opened;
 mod scan;
 mod stylistic_sets;
 mod traits;
+#[cfg(not(target_arch = "wasm32"))]
+mod type1;
 mod unavailable;
 mod wanted;
 
@@ -44,18 +48,20 @@ pub(crate) use added::recently_added_of;
 pub use added::{RECENTLY_ADDED_WITHIN, RecentlyAdded};
 pub use alternates::GlyphAlternate;
 pub(crate) use alternates::listed;
-pub use build::style_weight;
+pub use build::{css_style_name, style_weight};
 #[cfg(test)]
 use cache::GlyphCache;
 use cache::{CanonicalNames, GlyphColours, GlyphImages};
 pub use composite::{CompositeCoverage, LentCompositeFonts, with_deep_stack};
 use craft::font_catalog::Catalog;
+pub use css_face::{CssFace, CssFaceGap};
 pub use dirs::{
     PlatformFontFiles, app_font_dir, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs,
     set_user_font_dirs_confined, system_font_dirs, user_font_dirs,
 };
 #[cfg(test)]
 pub(crate) use dirs::{sfnt_of, uses_font_service};
+pub use document::{DocumentFont, DocumentFontFile};
 use face::Instances;
 pub(crate) use face::PathAlignHeights;
 pub(crate) use face::inter_regular;
@@ -85,9 +91,10 @@ pub use traits::{FontClass, FontLikeness, FontMatch, FontTraits, GENERIC_FAMILIE
 #[cfg(test)]
 pub(crate) use traits::{alias_lists, face_styles, on_faces_published};
 pub use unavailable::{
-    CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, UnavailableFonts, for_each_text,
+    CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, LACKING_GLYPHS_NOTE, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, TYPE1_FONTS_NOTE,
+    UnavailableFonts, for_each_text,
 };
-pub use wanted::{WantedFont, WantedFonts};
+pub use wanted::{LookedAt, WantedFont, WantedFonts};
 
 /// Weak indexes of live file-font resources, by content hash (collisions checked by bytes) and id.
 #[derive(Default)]
@@ -114,12 +121,16 @@ pub struct FontDb {
     /// never depends on what ran before them. The first lookup registers the bundled faces,
     /// read from the binary in place.
     catalog: Arc<Catalog>,
+    /// The faces open documents use from font files where they are ([`FontDb::use_document_fonts`]).
+    documents: RwLock<Vec<document::DocumentFace>>,
     /// Fonts files carried for their type ([`vectorcraft_doc::FileFonts`]): apart from the faces,
     /// so no family name, font menu, fallback or PostScript name lookup finds them.
     pub(super) file_faces: RwLock<FileFaces>,
     /// Keeps [`FontDb::canonical`]'s answers for names other than the loaded and installed
     /// families until fonts are added or rescanned.
     canonical_cache: Mutex<CanonicalNames>,
+    /// Non-empty axis ranges of cataloged font faces.
+    file_axes: Mutex<css_face::FileAxes>,
     /// Families (lowercased) whose installed files were all loaded to find other versions of their
     /// faces (see [`FontDb::versions`]), or a face nearer a style than a loaded one standing in for
     /// it; a rescan forgets them.
@@ -149,7 +160,20 @@ pub struct FontDb {
     /// Whether a host's indexes list any family: layout asks nothing of the host, and takes no
     /// lock for it, until one does.
     host_families_given: std::sync::atomic::AtomicBool,
+    /// The folders and files whose Type 1 fonts [`FontDb::unavailable_fonts`] names
+    /// ([`type1`]): those its scan reads when it was made for tests or with
+    /// [`FontDb::with_font_dirs`], else [`system_font_dirs`].
+    #[cfg(not(target_arch = "wasm32"))]
+    type1_dirs: Option<Vec<PathBuf>>,
+    /// The last Type 1 search ([`FontDb::unavailable_fonts`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    type1_cache: Mutex<Option<Type1Search>>,
 }
+
+/// A Type 1 search kept: the catalog's completed scans and the changes of VectorCraft's own font
+/// folders then, and the fonts found.
+#[cfg(not(target_arch = "wasm32"))]
+type Type1Search = ((u64, u64), Arc<Vec<type1::Type1Names>>);
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 const OUTLINE_CACHE_MAX: usize = 50_000;
