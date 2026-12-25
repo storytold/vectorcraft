@@ -2374,8 +2374,7 @@ fn edit_selection_opens_its_dialog_on_the_saved_selections() {
 fn recent_fonts_and_corner_widget_toggle() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
     app.run("file.new", json!({})).unwrap();
-    let fams = vectorcraft_text::FontDb::global().families();
-    let (a, b) = (fams[0].clone(), fams[fams.len() - 1].clone());
+    let (a, b) = ("Inter".to_string(), "JetBrains Mono".to_string());
     app.run("text.create", json!({"x": 10, "y": 10, "text": "Hi"})).unwrap();
     app.run("text.setStyle", json!({"font": a})).unwrap();
     app.run("text.setStyle", json!({"font": b})).unwrap();

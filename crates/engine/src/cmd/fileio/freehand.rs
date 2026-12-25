@@ -187,7 +187,10 @@ impl Builder {
         let [a, b, c, d] = text.axes;
         obj.xf = kurbo::Affine::new([a, b, c, d, text.x, text.y]);
         obj.runs = text.runs.iter().map(|r| TextRun::new(r.text.clone(), style_of(r))).collect();
-        if text.width > 0.5 && text.height > 0.5 && text.width.is_finite() && text.height.is_finite() {
+        if let Some(line) = &text.path {
+            let line = FhPath { subpaths: vec![line.clone()], even_odd: false, fill: Fill::None, stroke: None };
+            obj.kind = TextKind::OnPath { path: path_data(&line), start: 0.0, end: None };
+        } else if text.width > 0.5 && text.height > 0.5 && text.width.is_finite() && text.height.is_finite() {
             obj.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, text.width, text.height)) };
         }
         Some(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Text(Box::new(obj)))))

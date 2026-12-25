@@ -103,6 +103,23 @@ fn caret_and_selection_turn_with_the_columns() {
     assert_eq!(hit_byte(&l, c - Vec2::new(0.0, 6.0)), "§§".len());
 }
 
+/// Columns set tight enough to overlap: past the end of a short column, a click on a mark of the next
+/// column goes to that column, and one on the blank canvas beside the mark to the short column's end.
+#[test]
+fn a_click_where_columns_overlap_goes_to_the_mark_under_it() {
+    let mut t = vertical_styled("§\n§§§", CharStyle { size: 20.0, leading: Some(10.0), ..CharStyle::default() });
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 100.0, 105.0).to_path(0.1)) };
+    let l = layout(FontDb::global(), &t);
+    let mark = l.line_xf.inverse().transform_rect_bbox(ink(&l, l.glyphs.len() - 1));
+    let (short, next) = (&l.lines[0], &l.lines[1]);
+    let (on, beside) = (Point::new(mark.center().x, mark.y0 + 0.5), Point::new(mark.center().x, mark.y0 - 0.5));
+    assert!(mark.x0 > short.x1 && on.y < short.baseline + short.descent, "setup: past the short column's end, in its band");
+    assert!(beside.y > next.baseline - next.ascent, "setup: in the next column's band too");
+    let (last, byte) = (l.glyphs.last().unwrap(), hit_byte(&l, l.physical_point(on)));
+    assert!([last.byte, last.byte + last.len].contains(&byte), "on the mark: {byte}");
+    assert_eq!(hit_byte(&l, l.physical_point(beside)), "§".len(), "beside the mark");
+}
+
 #[test]
 fn area_type_starts_at_the_right_edge_and_wraps_to_the_left() {
     let mut t = vertical(&"§".repeat(12));

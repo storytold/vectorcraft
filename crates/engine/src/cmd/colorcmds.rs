@@ -13,17 +13,18 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_color::blend::{cmyk_planes, planes_cmyk};
-use vectorcraft_color::cms::{self, Model};
+use vectorcraft_color::cms::{self, Model, ProfileKind};
 use vectorcraft_color::css;
 use vectorcraft_color::harmony::{self, Guide, GuideOptions, Harmony};
 use vectorcraft_color::wcag::{self, Category};
 use vectorcraft_color::{BlendMode, Color, Paint, hsb_to_rgb, keep_model, swatch};
 use vectorcraft_doc::cmyk::{extra_samples_tiff_inks, tiff_icc_profile};
+use vectorcraft_doc::color_mask::ColorMask;
 use vectorcraft_doc::live::lerp_color;
 use vectorcraft_doc::pattern::PatternDef;
 pub(crate) use vectorcraft_doc::recolor::map_paint;
 use vectorcraft_doc::recolor::{ColorVisitor, Reach, map_links, recolor_node};
-use vectorcraft_doc::{Appearance, Document, ImageBlob, MAX_RASTER_ALLOC, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, Document, ImageBlob, MAX_RASTER_ALLOC, Node, NodeId, NodeKind, source_icc};
 use vectorcraft_render::effects;
 use vectorcraft_render::encode::png::{PngOptions, encode_indexed};
 use vectorcraft_render::encode::quantize::{Dither, Indexed, PaletteOptions, Reduction, quantize, quantize_to};
@@ -387,6 +388,10 @@ pub(crate) struct Recolor<'a> {
     /// Image key, embedded-profile policy and whether a color mask hides pixels → the key of its
     /// recolored copy (`None`: unchanged), and whether `ink_images` counts it as kept.
     images: HashMap<(String, bool, bool), (Option<String>, bool)>,
+    /// Key of a recolored image and the color mask its original had (as text) → its new color mask.
+    masks: HashMap<(String, String), ColorMask>,
+    /// The pass only finds out what it would change ([`Self::would_change`]): color masks stay.
+    trial: bool,
     /// Pattern name → the name of its recoloured copy (`None`: unchanged, or being recoloured).
     patterns: HashMap<String, Option<String>>,
     new_images: Vec<(String, ImageBlob)>,
@@ -406,6 +411,8 @@ impl<'a> Recolor<'a> {
             remake: None,
             ink_images: None,
             images: HashMap::new(),
+            masks: HashMap::new(),
+            trial: false,
             patterns: HashMap::new(),
             new_images: vec![],
             new_patterns: vec![],
@@ -441,6 +448,7 @@ impl<'a> Recolor<'a> {
     /// The entries of `objects` (ids, each with a flag) whose object this pass would change, other
     /// than by swatch links alone, its patterns' tiles included. The document stays as it is.
     pub(crate) fn would_change<T: Copy>(mut self, d: &Document, objects: &[(NodeId, T)]) -> Vec<(NodeId, T)> {
+        self.trial = true;
         let tried: Vec<(&Node, Node, T)> =
             objects.iter().filter_map(|&(id, flag)| d.node(id).and_then(|n| Some((n, self.subtree(d, n)?, flag)))).collect();
         let same = self.link_only_copies(d);
@@ -539,7 +547,7 @@ impl<'a> Recolor<'a> {
     }
 
     /// The key of image `key` recoloured (one copy per pass), `None` when no pixel changes. An image
-    /// with pixels a color mask hides (`masked`) isn't stored as CMYK, which would show them again.
+    /// with pixels a color mask hides (`masked`) isn't stored as CMYK, which can't be masked.
     fn image(&mut self, d: &Document, key: &str, embedded_profile: bool, masked: bool) -> Option<String> {
         let use_embedded_profile = embedded_profile && self.remake.is_none() && !self.gray_images;
         let cache_key = (key.to_owned(), use_embedded_profile, masked);
@@ -549,26 +557,17 @@ impl<'a> Recolor<'a> {
             }
             return done.clone();
         }
-        let f = self.f;
         let blob = d.images.get(key)?;
         let mut stays = false;
-        let new = if let Some(remake) = self.remake {
-            remake(blob)
-        } else if let Some(images) = self.ink_images {
+        let new = if let Some(images) = self.ink_images {
             let new = if masked { Err(()) } else { images.convert(blob, use_embedded_profile) };
             stays = new.is_err();
             if stays {
                 images.keep();
             }
             new.unwrap_or_default()
-        } else if self.gray_images {
-            // The pass makes grays, so it takes each pixel as the gray of the display color it is.
-            blob.map_gray(|rgb| f(Color::from_display_rgb_in(rgb.map(|v| f32::from(v) / 255.0), Model::Gray)).to_rgba8(1.0)[0])
         } else {
-            blob.map_colors(use_embedded_profile, |c| match f(c) {
-                ink @ Color::Cmyk { .. } if masked => ink.in_model(Model::Rgb),
-                new => new,
-            })
+            self.recoloured(blob, use_embedded_profile, masked)
         };
         let new = new.map(|blob| {
             let k = blob.content_key();
@@ -577,6 +576,91 @@ impl<'a> Recolor<'a> {
         });
         self.images.insert(cache_key, (new.clone(), stays));
         new
+    }
+
+    /// Image `blob` recoloured, `None` when no pixel changes (`masked`: see [`Self::image`]). A
+    /// pass with `ink_images` converts whole images there ([`InkImages::convert`]), and only the
+    /// key colors of color masks here.
+    fn recoloured(&self, blob: &ImageBlob, use_embedded_profile: bool, masked: bool) -> Option<ImageBlob> {
+        let f = self.ink_images.map_or(self.f, |images| images.pixel);
+        if let Some(remake) = self.remake {
+            remake(blob)
+        } else if self.gray_images {
+            // The pass makes grays, so it takes each pixel as the gray of the display color it is.
+            blob.map_gray(|rgb| f(Color::from_display_rgb_in(rgb.map(|v| f32::from(v) / 255.0), Model::Gray)).to_rgba8(1.0)[0])
+        } else {
+            blob.map_colors(use_embedded_profile, |c| match f(c) {
+                ink @ Color::Cmyk { .. } if masked => ink.in_model(Model::Rgb),
+                new => new,
+            })
+        }
+    }
+
+    /// Bring color mask `mask` along when its image's pixels were recoloured from image `own` into
+    /// image `new` (each mask once per pass): it hides the same pixels of the new image
+    /// ([`super::recolored_color_mask`]), and its key colors are recoloured, for the next time it is
+    /// made. A mask whose masked pixels are missing or can't be made, and one that hides nothing
+    /// because the image was CMYK, is left for [`super::refresh_color_masks`] to make from the new
+    /// pixels.
+    fn color_mask(&mut self, d: &Document, mask: &mut ColorMask, own: &str, new: &str) {
+        // The image's new key already tells a trial pass that the object changes.
+        if self.trial {
+            return;
+        }
+        let at = (new.to_owned(), format!("{mask:?}"));
+        if let Some(done) = self.masks.get(&at) {
+            *mask = done.clone();
+            return;
+        }
+        let Some(source) = d.images.get(own) else { return };
+        let recolor = |colors: &[[u8; 3]], icc: Option<&[u8]>, gray: bool| self.mask_colors(colors, icc, gray);
+        let made = if mask.key == own {
+            None
+        } else {
+            let copy = self.new_images.iter().find(|(k, _)| k == new).map(|(_, copy)| copy);
+            d.images.get(&mask.key).zip(copy).and_then(|(shown, copy)| super::recolored_color_mask(mask, &recolor, [source, shown, copy]))
+        };
+        if let Some((colors, shown)) = made {
+            mask.colors = colors;
+            mask.from = new.to_owned();
+            mask.key = shown.content_key();
+            self.new_images.push((mask.key.clone(), shown));
+        } else {
+            if super::hides_its_colors(mask) {
+                let (icc, gray) = source.sample_pixels_with_profile(&[]).map_or((None, false), |(_, icc, kind)| (icc, kind == ProfileKind::Gray));
+                mask.colors = self.mask_colors(&mask.colors, icc.as_deref(), gray);
+            }
+            if mask.key == own && !source.is_cmyk() {
+                (mask.key, mask.from) = (new.to_owned(), new.to_owned());
+            }
+        }
+        self.masks.insert(at, mask.clone());
+    }
+
+    /// Key colors `colors` of a color mask, recoloured as pixels in those colors are of an image
+    /// with ICC profile `icc`, `gray` or not.
+    fn mask_colors(&self, colors: &[[u8; 3]], icc: Option<&[u8]>, gray: bool) -> Vec<[u8; 3]> {
+        // Only the color map reads the image's pixels through its profile ([`ImageBlob::map_colors`]).
+        let profile = if self.remake.is_some() || self.gray_images { None } else { source_icc::source_profile(icc, !gray) };
+        let mut colors = colors.to_vec();
+        for c in &mut colors {
+            if let Some(p) = &profile {
+                let gray = p.kind == ProfileKind::Gray;
+                let mut px = [[c[0], c[1], c[2], 255]];
+                // A gray profile converts only grays.
+                if (!gray || (c[0] == c[1] && c[1] == c[2]))
+                    && source_icc::rgba_in_srgb(&mut px, p, gray, &mut source_icc::Scratch::default()).is_some()
+                {
+                    let [[r, g, b, _]] = px;
+                    *c = [r, g, b];
+                }
+            }
+            let new = one_pixel(*c).and_then(|px| self.recoloured(&px, false, true)).and_then(|new| new.rgba());
+            if let Some([r, g, b, ..]) = new.as_ref().map(|(_, _, px)| px.as_slice()) {
+                *c = [*r, *g, *b];
+            }
+        }
+        colors
     }
 
     /// The name of pattern `name` recoloured (one copy per pass), `None` when its colours stay.
@@ -606,6 +690,13 @@ impl<'a> Recolor<'a> {
         self.patterns.insert(name.to_string(), Some(new.clone()));
         Some(new)
     }
+}
+
+/// A PNG of one opaque pixel of color `c`.
+fn one_pixel(c: [u8; 3]) -> Option<ImageBlob> {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+    let image = Image::from_raw(1, 1, ChannelLayout::Rgb, SampleType::U8, c.to_vec()).ok()?;
+    Some(ImageBlob::png(encode(&image, Format::Png, &EncodeOptions::default()).ok()?))
 }
 
 /// `n` with the swatch links of its paints and its children's removed, each color kept as it
@@ -649,6 +740,9 @@ impl ColorVisitor for Visit<'_, '_> {
     }
     fn image(&mut self, key: &str, embedded_profile: bool, masked: bool) -> Option<String> {
         self.pass.image(self.d, key, embedded_profile, masked)
+    }
+    fn color_mask(&mut self, mask: &mut ColorMask, own: &str, new: &str) {
+        self.pass.color_mask(self.d, mask, own, new);
     }
     /// Only the pass that takes out the black reaches them.
     fn type_paths(&self) -> bool {

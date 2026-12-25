@@ -400,6 +400,21 @@ fn an_svg_file_too_deep_in_one_place_shows_its_links_in_another() {
     assert_eq!(Path::new(&im.link.as_ref().unwrap().path), dir.join("img").join("photo.png"));
 }
 
+/// The import replaces each text before usvg reads the file, so an id the spans of a text repeat
+/// goes back to the element before it: masks chained past the depth cap are found there too.
+#[test]
+fn ids_repeated_in_a_text_hide_no_deep_masks() {
+    let most = vectorcraft_svg::MAX_ELEMENT_DEPTH;
+    let file = |n: usize| {
+        let masks: String = (0..n).map(|i| format!("<mask id='m{i}' mask='url(#m{})'/>", i + 1)).collect();
+        let spans: String = (0..n).map(|i| format!("<tspan id='m{i}'>a</tspan>")).collect();
+        svg(&format!("{masks}<rect width='9' height='9' mask='url(#m0)'/><text>{spans}</text>"))
+    };
+    assert!(import_with_report(&file(3)).is_ok());
+    let result = import_with_report(&file(most));
+    assert!(matches!(result, Err(SvgError::TooDeep(cap)) if cap == most), "{:?}", result.err());
+}
+
 const SVG_NS: &str = r#"xmlns="http://www.w3.org/2000/svg""#;
 
 /// An image showing `svg`, from a base64 data URL of type `mime` (none when empty).
