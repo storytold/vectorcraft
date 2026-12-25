@@ -3411,6 +3411,11 @@ fn copies_of_an_object_named_trim_marks_are_not_crop_marks() {
     };
     assert!(!crate::is_marked_copy(&copies(line(7))), "a path");
     assert!(!crate::is_marked_copy(&copies(Node::group(NodeId(7), vec![Arc::new(line(8))]))), "a group");
+    // The lines of the marks on a copy share its id, and so do the faces of an object's 3D art.
+    let mut art = copies(Node::group(NodeId(7), vec![Arc::new(line(7))]));
+    assert!(crate::is_marked_copy(&art), "a copy and its marks");
+    art.extras_mut().measured_by_last = true;
+    assert!(!crate::is_marked_copy(&art), "an object and its 3D art");
 }
 
 /// Copies that stop at the effect budget each keep their crop marks and their shadow.

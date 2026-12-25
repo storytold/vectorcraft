@@ -206,7 +206,8 @@ pub(super) fn note_members_left() {
 /// Do the geometry effects of `n`, or of a group or layer around it, reshape the 3D art of the members of
 /// `n`? Not for an object other than a group or layer, a compound shape, a group or layer with a
 /// Pathfinder effect or a fill or stroke of its own that paints (they take the geometry of the
-/// members, not their faces), and one with crop marks, a Vector Halftone or a 3D effect of its own.
+/// members, not their faces), and one with crop marks around its whole art, a Vector Halftone or a 3D
+/// effect of its own.
 pub(crate) fn reshapes_three_d_members(n: &Node) -> bool {
     is_container(n) && !n.is_compound_shape() && !has_pathfinder(n) && !has_own_paint(n) && !is_marked(n) && !has_three_d(n)
 }
@@ -215,9 +216,10 @@ fn has_three_d(n: &Node) -> bool {
     crate::has_solid(n) || crate::has_revolve(n)
 }
 
-/// Does `n` have crop marks or a Vector Halftone, which take its 3D art as their object?
+/// Does `n` have crop marks around its whole art ([`crate::has_outer_crop_marks`]) or a Vector Halftone,
+/// which take its 3D art as their object? Marks that its copies carry are made with the copies.
 fn is_marked(n: &Node) -> bool {
-    crate::has_crop_marks(n) || crate::addons::halftone::has_halftone(n)
+    crate::has_outer_crop_marks(n) || crate::addons::halftone::has_halftone(n)
 }
 
 /// The members of `n` that its effects reshape: without its clipping path, and without the source art of

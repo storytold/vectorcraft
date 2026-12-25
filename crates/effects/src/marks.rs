@@ -164,8 +164,12 @@ pub(crate) fn with_marks(piece: Node, marks: Option<Node>) -> Node {
 /// The copy and its marks when `n` is a group that [`with_marks`] made. The three and the lines of the
 /// marks share an id, which objects of a document never do. The two copies of a path that an effect
 /// makes share one too, so the marks have to be a group. Copies that live objects make have the id 0
-/// and are not told apart.
+/// and are not told apart. An object and its 3D art in a group that the art measures
+/// ([`vectorcraft_doc::NodeExtras::measured_by_last`]) share one as well, and are no copy.
 fn marked_copy(n: &Node) -> Option<(&Arc<Node>, &Arc<Node>)> {
+    if n.extras().measured_by_last {
+        return None;
+    }
     let NodeKind::Group { children, clip: false } = &n.kind else { return None };
     let [piece, marks] = children.as_slice() else { return None };
     let shared = n.id != NodeId(0) && piece.id == n.id && marks.id == n.id;
