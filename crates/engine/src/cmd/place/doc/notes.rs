@@ -13,9 +13,10 @@
 //!   mark of any other note is part of the text in both places; a mark that is a symbol
 //!   (`sprmCSymbol`) is left out, as symbols are anywhere.
 //! - Footnotes are numbered 1, 2, 3 and endnotes i, ii, iii through the whole document, counting
-//!   the ones that are placed. An endnote past 3,999 has its number in digits, as numbered lists
-//!   have ([`NumberStyle::format`]). Starting numbers, restarts at pages or sections and other
-//!   number formats (section properties) are not read. This numbering is VectorCraft's own.
+//!   the ones whose references are placed, also a note whose own text is blank or hidden. An endnote
+//!   past 3,999 has its number in digits, as numbered lists have ([`NumberStyle::format`]). Starting
+//!   numbers, restarts at pages or sections and other number formats (section properties) are not
+//!   read. This numbering is VectorCraft's own.
 
 use vectorcraft_doc::text::NumberStyle;
 
@@ -169,6 +170,11 @@ fn listed(main: &[Char], refs: &[u8], txt: &[u8], len: u32) -> Option<Listed> {
     let end = u32_at(txt, CP * n)?;
     // The notes cover the story's text, from its first character to its last or the one before.
     if starts.first() != Some(&0) || starts.last().is_none_or(|s| *s >= end) || end > len || end.saturating_add(1) < len {
+        return None;
+    }
+    // Each note has text of its own. This is checked here because the notes of damaged lists are not
+    // counted.
+    if !starts.is_sorted_by(|a, b| a < b) {
         return None;
     }
     let mut notes = vec![];

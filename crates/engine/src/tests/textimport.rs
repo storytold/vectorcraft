@@ -2120,6 +2120,22 @@ fn a_doc_note_referred_to_in_text_that_is_left_out_is_left_out_and_not_counted()
 }
 
 #[test]
+fn a_doc_note_whose_own_text_is_hidden_keeps_the_number_of_its_reference() {
+    // Two footnotes; the text of the first one, its number included, is hidden at 5 to 7.
+    let doc = Word97 {
+        pieces: vec![("a\u{2}b\u{2}\r\u{2}x\r\u{2}y\r\r", true)],
+        ccp_text: Some(5),
+        stories: [7, 0, 0, 0, 0, 0],
+        note_refs: [vec![(1, 1), (3, 1)], vec![]],
+        note_cps: [vec![0, 3, 6, 7], vec![]],
+        chpx: vec![(5, 8, prls(&[(0x083C, &[1])]))],
+        ..Word97::default()
+    };
+    let warnings = json!(["the Word document's footnotes were placed after its text, numbered from 1"]);
+    assert_eq!(place_doc(&mut session(), &doc), Ok(("a1b2\n2y".into(), warnings)));
+}
+
+#[test]
 fn a_doc_note_ends_its_own_fields_and_table_cells_and_a_blank_one_places_nothing() {
     // Three footnotes marked "*": a blank one, one with a field that never ends, and one with a
     // table cell whose row never ends and a number's place, which a note marked with text has no
@@ -2242,7 +2258,11 @@ fn doc_notes_count_toward_the_limits_of_the_main_text() {
     assert!(e.contains("too much text to place as type (at most 4 MB)"), "{e}");
     let left_out = json!(["the Word document's footnotes were left out"]);
     let within = place_doc(&mut s, &long(most - 6));
-    assert_eq!(within, Ok(("Main".into(), left_out)), "one character less is within the limit, and this footnote can't be read");
+    assert_eq!(within, Ok(("Main".into(), left_out.clone())), "one character less is within the limit, and this footnote can't be read");
+    // Two footnotes that start at the same character are damaged, so they are not counted.
+    let len = most - 5;
+    let damaged = Word97 { note_refs: [vec![(0, 0), (4, 1)], vec![]], note_cps: [vec![0, 0, len, len + 1], vec![]], ..long(len) };
+    assert_eq!(place_doc(&mut s, &damaged), Ok(("Main".into(), left_out)), "footnotes whose starts don't rise");
     // 60,000 paragraphs in the main text and 40,000 or 40,001 in a footnote, all but the last of
     // each hidden.
     let hidden = prls(&[(0x083C, &[1])]);
