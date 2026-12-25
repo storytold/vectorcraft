@@ -335,13 +335,20 @@ impl Resolver<'_> {
                 if self.work.saturating_add(sym.art.count_with_masks()) > MAX_WORK {
                     return Err(self.too_much_work());
                 }
-                self.spend_anchors(anchors_to_place(&sym.art))?;
+                let anchors = anchors_to_place(&sym.art);
+                self.spend_anchors(anchors)?;
                 let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
-                let most = doc.symbol_slice_map(symbol, *xf).map_or(art.count_with_masks() as u64, |m| m.most_placed(&art, doc));
+                let slices = doc.symbol_slice_map(symbol, *xf);
+                let most = slices.as_ref().map_or(art.count_with_masks() as u64, |m| m.most_placed(&art, doc));
                 if (self.work as u64).saturating_add(most) > MAX_WORK as u64 {
                     return Err(self.too_much_work());
                 }
                 let placed = doc.place_symbol_art(symbol, &art, *xf).ok_or_else(missing)?;
+                // The guides place a copy of an object that crosses them in each cell it reaches,
+                // with the masks that move with it. The copies past the first count once they are made.
+                if slices.is_some() {
+                    self.spend_anchors(anchors_to_place(&placed).saturating_sub(anchors))?;
+                }
                 Ok(self.list(&[Arc::new(placed)], depth + 1)?.0)
             }
             NodeKind::Blend { children, spec } => {

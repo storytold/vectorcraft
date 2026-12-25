@@ -367,6 +367,28 @@ fn copies_of_art_count_their_anchors() {
     assert!(resolved && masked >= 2 * copies * 80 * 16, "{masked} for {copies} masked copies, {steps} without masks");
 }
 
+/// A gradient path that crosses a symbol's 9-slice guides is placed once in each cell, and the art of
+/// a linked opacity mask is placed with each copy: every copy counts its anchors. The copies share an
+/// unlinked mask's art, which counts nothing.
+#[test]
+fn the_copies_in_9_slice_cells_count_the_anchors_of_their_masks() {
+    let mut d = document();
+    let mut sliced = |name: &str, linked: bool| {
+        let mut art = bars(0, true);
+        art.appearance = Appearance::basic(gradient(), Paint::None, 0.0).into();
+        let mut mask = vectorcraft_doc::OpacityMask::new(bars(0, false), true);
+        mask.linked = linked;
+        art.extras_mut().mask = Some(Box::new(mask));
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        d.set_symbol_nine_slice(name, Some(vectorcraft_doc::SymbolNineSlice::default()));
+        counted(|| resolve(Some(&d), &instance(31, name, Affine::scale(2.0)), "Extrude").is_ok())
+    };
+    let ((placed, linked), (shared, unlinked)) = (sliced("Linked", true), sliced("Unlinked", false));
+    assert!(placed && shared);
+    // Nine cells, with the 80 anchors of the mask in each, of 16 steps.
+    assert_eq!(linked - unlinked, 9 * 80 * 16, "{linked} {unlinked}");
+}
+
 /// A gradient mesh counts the quads its patches are cut into before they are cut, however few pieces
 /// they make, and is refused when they are more than are left.
 #[test]
