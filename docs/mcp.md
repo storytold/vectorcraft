@@ -26285,11 +26285,12 @@ and its strokes paint over it. With Distort Appearance, Expand gives a stroked c
 group and the outlined strokes. A clipping path whose only stroke has a brush stays one path with that stroke, unless
 Distort Pattern Fills bends a pattern fill of the path: Expand then gives the brushed stroke, still a stroke with its
 brush, as a path of its own over the clip group. An Outline Stroke effect on a clipping path or on its fill outlines
-the path's own stroke, here and in Expand Appearance, unless the effect has a `width` of its own. On clipping type,
-such an effect makes the type clip to the outline of its strokes (those of its characters and those added to the type
-object), or of a 1 pt stroke when it has no stroke or is scaled unevenly. In the envelope the
-effect outlines each character's fill by that character's own stroke, or a 1 pt stroke when the character has none, so
-the fill does not reach the edge of an area that a wider stroke of the type object gives.
+the path's own stroke, on the canvas, in exports and in Expand Appearance, with an envelope or without one, unless the
+effect has a `width` of its own. On clipping type, such an effect makes the type clip to the outline of its strokes
+(those of its characters and those added to the type object), or of a 1 pt stroke when it has no stroke or is scaled
+unevenly. With an envelope or without one, the effect outlines each character's fill by that character's own stroke, or
+a 1 pt stroke when the character has none or the type is scaled unevenly, so the fill does not reach the edge of an area
+that a wider stroke of the type object gives. Create Outlines keeps those stroke weights for the area and the fill.
 When a clip group is itself inside a clipping path, its own clipping path gives only a region: the fill and strokes of
 that path do not paint, and Expand does not separate them.
 There is one exception to Distort Pattern Fills, in clipping paths and in other art: the envelopes inside a symbol's
