@@ -1360,6 +1360,30 @@ fn hidden_art_reports_no_lost_blend_modes() {
     }
 }
 
+/// SVG isolates a masked group around an instance, so the blend mode of the symbol's art is lost
+/// there, which is reported. That of art that doesn't blend, or that the instance isolates, isn't.
+#[test]
+fn a_masked_group_around_an_instance_reports_the_lost_blend_mode_of_its_art() {
+    let warning = "blend modes inside some objects with an opacity mask do not blend with the art below the object";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    for (blend, isolate) in [(BlendMode::Multiply, false), (BlendMode::Multiply, true), (BlendMode::Normal, false)] {
+        let mut d = Document::new(20.0, 20.0);
+        let (yellow, mut top, white) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [0, 255, 255]), rect(&mut d, r, [255; 3]));
+        top.blend = blend;
+        let art = Node::group(d.alloc_id(), vec![top.into()]);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: art.into() });
+        let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY });
+        instance.isolate = isolate;
+        let mut group = Node::group(d.alloc_id(), vec![instance.into()]);
+        group.extras_mut().mask = Some(Box::new(OpacityMask::new(white, true)));
+        add(&mut d, yellow);
+        add(&mut d, group);
+        let (warnings, svg) = lost_blends(&d);
+        let want: &[&str] = if blend == BlendMode::Multiply && !isolate { &[warning] } else { &[] };
+        assert_eq!(warnings, want, "{blend:?}, isolate {isolate}: {svg}");
+    }
+}
+
 /// The art of a symbol instance that is isolated or translucent has nothing below it, as the only art
 /// of a pattern has, so their blend modes aren't lost. They are where another instance shows the
 /// symbol over other art, in either order, and where they reach art in the symbol or the pattern
