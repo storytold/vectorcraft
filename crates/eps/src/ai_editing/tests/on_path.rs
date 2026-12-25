@@ -178,6 +178,34 @@ fn a_clipped_objects_on_path_group_starting_at_the_first_anchor_is_read_back_liv
     }
 }
 
+/// The record of a group names only ids its members have: an object whose Pathfinder effect is applied
+/// is written as its pieces alone when it has no room for its shadow and its opacity mask together,
+/// and the group then has no record.
+#[test]
+fn a_record_names_no_id_of_a_member_taken_out_at_the_object_limit() {
+    let mut doc = Document::new(200.0, 200.0);
+    let path = spine(&mut doc, bend());
+    let label = ann(&mut doc);
+    let member = with_member(&mut doc, label, vec![fx("pathfinder.trim", serde_json::json!({})), drop_shadow()]);
+    let row = tags(&mut doc);
+    let art = group(&mut doc, row, false);
+    let g = attached(&mut doc, path, vec![with_mask(member, art)], CENTER, 0.0);
+    let doc = holding(doc, g);
+    let written = |max: usize| {
+        let text = String::from_utf8_lossy(&export_within(&doc, &opts(), max).unwrap().program).into_owned();
+        (text.contains("(Constraint Data)"), text.matches("/String (Persistent ID)").count(), text.contains("(AI9_Mask)"))
+    };
+    let all = crate::import::objects_read(program(&doc).as_bytes()).unwrap();
+    assert_eq!(written(all), (true, 2, true));
+    let mut masks = 0;
+    for max in 1..all {
+        let (record, ids, mask) = written(max);
+        assert!(!record || ids == 2, "room for {max} of {all}: {ids} ids");
+        masks += usize::from(mask);
+    }
+    assert!(masks > 0, "the pieces leave room for the mask");
+}
+
 /// The records written stay within the most the reader reads, a group's own coming after those of the
 /// groups in it.
 #[test]

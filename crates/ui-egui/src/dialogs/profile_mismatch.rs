@@ -105,13 +105,13 @@ pub(crate) fn open_or_ask_then(
     read: OpenRead,
     then: Option<crate::opening::Then>,
 ) -> Result<Value, String> {
-    ask_or_open(app, PendingOpen { file, path, scope: ScopeHandle::capture(), read, asked: Value::Null, then })
+    ask_or_open(app, Box::new(PendingOpen { file, path, scope: ScopeHandle::capture(), read, asked: Value::Null, then }))
 }
 
 /// [`open_or_ask_then`] for a file that has its scope already. While another dialog is open (a paste
 /// waiting for its Swatch Conflict answer, say), the question waits for it to close too. A panel in
 /// an icon column's flyout does not count ([`VectorcraftApp::dialog_has_keys`]).
-fn ask_or_open(app: &mut VectorcraftApp, mut pending: PendingOpen) -> Result<Value, String> {
+fn ask_or_open(app: &mut VectorcraftApp, mut pending: Box<PendingOpen>) -> Result<Value, String> {
     if pending.file.has_editable_alternative() {
         if app.pending_profile_open.is_some() || app.dialog_has_keys() {
             app.queued_profile_opens.push_back(pending);
@@ -152,7 +152,7 @@ fn ask_or_open(app: &mut VectorcraftApp, mut pending: PendingOpen) -> Result<Val
 }
 
 /// Ask question `q` about `pending` on the host, and keep the file waiting for the answer.
-fn ask(app: &mut VectorcraftApp, mut pending: PendingOpen, q: &ProfileQuestion) -> Result<Value, String> {
+fn ask(app: &mut VectorcraftApp, mut pending: Box<PendingOpen>, q: &ProfileQuestion) -> Result<Value, String> {
     pending.asked = question_key(q);
     let Some(dialogs) = app.dialogs() else {
         // No window to ask in: the policy decides, as when the Ask box is off.
@@ -254,7 +254,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _: &egui::Context) {
 }
 
 /// Continue after the user picks the source, under both the original and answering scopes.
-fn finish_source_choice(app: &mut VectorcraftApp, mut pending: PendingOpen, editable: bool) -> Result<Value, String> {
+fn finish_source_choice(app: &mut VectorcraftApp, mut pending: Box<PendingOpen>, editable: bool) -> Result<Value, String> {
     pending.scope = pending.scope.clone().within_current();
     let scope = pending.scope.clone();
     if editable
@@ -283,7 +283,7 @@ fn answer_open(app: &mut VectorcraftApp, answer: ProfileAnswer) {
 /// caller that answers both. When Color Settings changed the question since it was asked, the
 /// dialog asks the question as it stands now instead, or the file opens as its policy says when
 /// there is no question any more.
-fn finish_open(app: &mut VectorcraftApp, mut pending: PendingOpen, choice: ProfileChoice) -> Result<Value, String> {
+fn finish_open(app: &mut VectorcraftApp, mut pending: Box<PendingOpen>, choice: ProfileChoice) -> Result<Value, String> {
     let scope = pending.scope.clone().within_current();
     if let Err(e) = scope.clone().run(|| pending.file.answer(choice)) {
         let e = e.to_string();
@@ -302,7 +302,7 @@ fn finish_open(app: &mut VectorcraftApp, mut pending: PendingOpen, choice: Profi
 /// Open `pending`, answered or without a question, under `scope`; a failure is reported. A file read
 /// off the UI thread does the rest of its read (its linked files and type) there too
 /// ([`crate::opening::continue_read`]).
-fn open_pending(app: &mut VectorcraftApp, pending: PendingOpen, scope: ScopeHandle) -> Result<Value, String> {
+fn open_pending(app: &mut VectorcraftApp, pending: Box<PendingOpen>, scope: ScopeHandle) -> Result<Value, String> {
     let name = pending.file.name();
     let r = open_now(app, pending, scope);
     if let Err(e) = &r {
@@ -312,19 +312,21 @@ fn open_pending(app: &mut VectorcraftApp, pending: PendingOpen, scope: ScopeHand
 }
 
 /// Open `pending` under `scope` without reporting a failure. A file read off the UI thread with part
-/// of its read left ([`ReadFile::read_left`]) does that part on a job of its own
-/// ([`crate::opening::continue_read`]) → `{background: true, status}`.
-fn open_now(app: &mut VectorcraftApp, pending: PendingOpen, scope: ScopeHandle) -> Result<Value, String> {
-    let PendingOpen { file, path, read, then, .. } = pending;
+/// of its read left ([`ReadFile::read_left`]), such as color policies that changed since they were
+/// applied, does that part on a job of its own ([`crate::opening::continue_read`]) → `{background:
+/// true, status}`. A template opens untitled and stays off the recent files.
+fn open_now(app: &mut VectorcraftApp, pending: Box<PendingOpen>, scope: ScopeHandle) -> Result<Value, String> {
+    let PendingOpen { file, path, read, then, .. } = *pending;
     if let OpenRead::Background { hidden } = read
         && let Some(p) = path.as_deref().filter(|_| file.read_left() && crate::opening::available())
     {
         return Ok(crate::opening::continue_read(app, p, file, scope, hidden, then, ReadFile::finish_read));
     }
     scope.run(|| {
+        let template = file.is_template();
         let r = fileio::open_read(&mut app.session, file).map_err(|e| e.to_string())?;
         crate::io::opened(app, &r);
-        if let Some(p) = &path {
+        if let Some(p) = path.as_deref().filter(|_| !template) {
             crate::io::note_recent(app, p);
         }
         if let Some(then) = then {
