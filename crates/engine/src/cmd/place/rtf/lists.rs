@@ -430,6 +430,9 @@ pub(super) struct Line {
     /// The line starts with a paragraph without a marker, which a hidden paragraph mark joins to
     /// the paragraph being read.
     unmarked: bool,
+    /// The kind of its marker's level and what the marker's text changed, for a marker that is shown
+    /// only if the line has text when it ends.
+    untold: Option<(Kind, docx::Changed)>,
 }
 
 impl Line {
@@ -997,10 +1000,21 @@ impl Reader {
         Some(marker)
     }
 
-    /// Marker `m` of a level of kind `kind` is shown, with what its text changed.
-    fn tell(&mut self, kind: Kind, m: &docx::Marker) {
-        self.lists.lists.tell(m.changed);
+    /// A marker of a level of kind `kind` is shown, whose text `changed` something.
+    fn tell(&mut self, kind: Kind, changed: docx::Changed) {
+        self.lists.lists.tell(changed);
         self.lists.picture_bullets |= kind == Kind::Picture;
+    }
+
+    /// Drops the line being read, which has ended, and tells what its marker changed if it has text.
+    /// The number of a note can come after the hidden paragraph mark that follows its place.
+    fn finish_line(&mut self) {
+        if let Some((kind, changed)) = self.flow.line.untold
+            && self.first_char().is_some_and(|(c, _)| c != '\n')
+        {
+            self.tell(kind, changed);
+        }
+        self.flow.line = Line::default();
     }
 
     /// Makes `pn` its level of list instance `num`, which starts again when the level was another.
@@ -1079,12 +1093,12 @@ impl Reader {
                     self.end_marked(para, mark, true);
                 }
                 self.flow.drawn.clear();
-                self.flow.line = Line::default();
+                self.finish_line();
                 para
             }
             _ => {
                 let (para, _) = self.end_marked(para, mark, para.table);
-                self.flow.line = Line::default();
+                self.finish_line();
                 para
             }
         }
@@ -1103,7 +1117,7 @@ impl Reader {
         // A line of a note alone has no text, but the next paragraph goes on in it.
         let after_break = self.flow.spans.last().is_some_and(|(s, _)| s.ends_with('\n')) && !self.flow.line.is_at(self.end());
         if after_break {
-            self.flow.line = Line::default();
+            self.finish_line();
             return;
         }
         (self.flow.line.first, self.flow.line.added) = (None, false);
@@ -1114,7 +1128,7 @@ impl Reader {
     /// Places the marker of the cell that ends, and ends its line.
     pub(super) fn end_cell_line(&mut self) {
         self.end_marked(self.group.para, self.group.chars, true);
-        self.flow.line = Line::default();
+        self.finish_line();
     }
 
     /// The formatting of the last paragraph of the document's text, a note, a header or a footer,
@@ -1125,7 +1139,9 @@ impl Reader {
             return last;
         }
         let mark = self.flow.spans.last().map(|(_, chars)| *chars).unwrap_or_default();
-        self.end_marked(last, mark, last.table).0
+        let (para, _) = self.end_marked(last, mark, last.table);
+        self.finish_line();
+        para
     }
 
     /// Places the marker of the paragraph being read on its first line with text, as
@@ -1219,8 +1235,8 @@ impl Reader {
         };
         if m.text.is_empty() {
             // The characters of a picture bullet can be blank, and the picture is missing.
-            if m.run.hidden != Some(true) && !self.flow.line.unmarked && self.first_chars().is_some() {
-                self.lists.picture_bullets |= kind == Kind::Picture;
+            if m.run.hidden != Some(true) && !self.flow.line.unmarked {
+                self.flow.line.untold = Some((kind, m.changed));
             }
             // The tab after a blank marker takes the first line's text to the start indent.
             if !table && m.suffix == "\t" {
@@ -1229,16 +1245,14 @@ impl Reader {
             return (para, true);
         }
         // The list draws its marker in the font of the paragraph's first character.
-        let text_font = self.first_chars().map(|c| c.font);
+        let text_font = self.first_char().map(|(_, c)| c.font);
         let in_symbols = begun && text_font.is_some_and(|f| self.draws_symbols(f));
         // A paragraph with a marker is left to right unless it says otherwise, whatever script its
         // text starts in, so that its marker is on that side.
         let direction = para.rtl.or(Some(false));
         if !table && m.list.is_some() && !in_symbols {
             // A list draws no marker in a line without text.
-            if text_font.is_some() {
-                self.tell(kind, &m);
-            }
+            self.flow.line.untold = Some((kind, m.changed));
             (para.rtl, para.list, para.right_marker) = (direction, m.list, m.right);
             return (para, true);
         }
@@ -1261,7 +1275,7 @@ impl Reader {
                 para.first = indented;
             }
         }
-        self.tell(kind, &m);
+        self.tell(kind, m.changed);
         let mut chars = mark;
         if m.not_in_mark_font {
             chars.font = text_font.flatten().filter(|&f| !self.draws_symbols(Some(f)));
@@ -1280,13 +1294,14 @@ impl Reader {
         (para, true)
     }
 
-    /// The formatting of the first character of the line being read.
-    fn first_chars(&self) -> Option<Chars> {
+    /// The first character of the line being read and its formatting: the line break at its end when a
+    /// line that a note began has no text.
+    fn first_char(&self) -> Option<(char, Chars)> {
         let (span, at) = self.flow.line.at;
-        let spans = &self.flow.spans;
-        let own = spans.get(span).filter(|(s, _)| at < s.len());
+        let first = |s: &str, chars: &Chars| s.chars().next().map(|c| (c, *chars));
+        let own = self.flow.spans.get(span).and_then(|(s, chars)| first(s.get(at..)?, chars));
         // A note's place can be in an empty run.
-        own.or_else(|| spans.iter().skip(span + 1).find(|(s, _)| !s.is_empty())).map(|(_, chars)| *chars)
+        own.or_else(|| self.flow.spans.iter().skip(span + 1).find_map(|(s, chars)| first(s, chars)))
     }
 
     /// Applies a marker's own formatting `run` over that of its paragraph's mark. The marker isn't
@@ -1774,6 +1789,37 @@ mod tests {
         let (story, warnings) = read(&joined(2));
         assert_eq!(shown(&story), ["1. plain joined"]);
         assert_eq!(warnings, [changed]);
+    }
+
+    /// The number of a note whose place is before a hidden paragraph mark comes after the mark.
+    #[test]
+    fn a_marker_whose_line_gets_its_text_after_a_hidden_paragraph_mark_gives_its_warning() {
+        let changed = "the RTF file's list numbers in a format VectorCraft doesn't have were written in Arabic digits";
+        let picture = "the RTF file's picture bullets were left out, and the characters it has for them were placed";
+        let lists = [level(r"\levelnfcn5", "", r"\'02\'00."), level(r"\levelnfcn23\levelpicture0", "", r"\'01 ")];
+        let read = |body: &str| read(&file(&lists, "", body));
+        for (ls, item, next, warning) in [(1, "1. 1body", "2. x", changed), (2, "- 1body", "- x", picture)] {
+            let place = format!(r"\pard\plain\ls{ls}\chftn");
+            for hidden in [r"{\v\par}", r"{\v\par}\chftn{\v\par}"] {
+                let (story, warnings) = read(&format!(r"{place}{hidden}{{\footnote n}}body\par "));
+                assert_eq!(shown(&story), [item, "- n"], "list {ls}: {hidden}");
+                assert_eq!(warnings, [warning], "list {ls}: {hidden}");
+            }
+            // The line ends at the text's end, or at a line break before a hidden paragraph mark.
+            for end in ["", r"\line{\v\par}\pard after\par"] {
+                let (_, warnings) = read(&format!(r"{place}{{\v\par}}{{\footnote n}}body{end}"));
+                assert_eq!(warnings, [warning], "list {ls}: {end:?}");
+            }
+            // The item is counted once.
+            let (story, _) = read(&(format!(r"{place}{{\v\par}}{{\footnote n}}body\par ") + &para(ls, 0, "x")));
+            assert_eq!(shown(&story), [item, next, "- n"], "list {ls}");
+            // A line that stays empty shows no marker, also before a line break.
+            for (rest, text) in [(r"{\v\par}\par\pard text\par", "- text"), (r"{\v\par}\line body\par", "- body"), (r"\line body\par", "- body")] {
+                let (story, warnings) = read(&format!("{place}{rest}"));
+                assert_eq!(shown(&story), ["- ", text], "list {ls}: {rest}");
+                assert_eq!(warnings, Vec::<String>::new(), "list {ls}: {rest}");
+            }
+        }
     }
 
     #[test]

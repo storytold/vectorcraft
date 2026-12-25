@@ -127,7 +127,7 @@ pub(in crate::cmd::place) struct Lists {
 }
 
 /// What the text of a marker changed.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(in crate::cmd::place) struct Changed {
     /// A number is in Arabic digits instead of its own format ([`Format::Other`]).
     number: bool,
