@@ -42,7 +42,7 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::clipnest::{Clip, Drawn, MAX_NEST, deep_clips, nest};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Dash, Document, FillLayer, ImageBlob, ImageObject, Justify, LayerColor, LineCap, LineJoin, Node, NodeId,
-    NodeKind, StrokeLayer, TextObject, TextRun,
+    NodeKind, StrokeLayer, TextObject, TextRun, miter_limit_in_range,
 };
 
 use super::cut::{cut_to, wide};
@@ -296,6 +296,9 @@ impl Mapper {
         }
     }
 
+    /// The stroke of a pen `width` wide in color `c` with `line`'s style. Its weight and dashes are
+    /// the picture's, also past the ranges a document takes: the crate's import functions keep them
+    /// in range, or the caller that scales the art does ([`crate::import_to_scale`]).
     fn stroke_layer(&self, c: [u8; 4], width: f32, line: &LineStyle) -> StrokeLayer {
         let w = f64::from(width) * self.k;
         let mut st = StrokeLayer::new(color(c), if w > 0.0 && w.is_finite() { w } else { HAIRLINE });
@@ -312,7 +315,7 @@ impl Mapper {
         };
         let miter = f64::from(line.miter_limit);
         if miter.is_finite() && miter >= 1.0 {
-            st.miter_limit = miter;
+            st.miter_limit = miter_limit_in_range(miter);
         }
         let dash = Dash { pattern: line.dash.iter().map(|d| f64::from(*d) * self.k).collect(), offset: 0.0, align_corners: false };
         st.dash = dash.is_dashed().then_some(dash);
@@ -592,9 +595,10 @@ impl Mapper {
         let mut out = TextOut::default();
         if dx.is_empty() {
             let mut text = whole;
-            let laid = vectorcraft_text::layout(db, &text);
+            let (laid, ink) = vectorcraft_text::layout_and_ink(db, &text);
             text.xf = base * Affine::translate((0.0, drop));
             text.cached_bounds = Some(laid.bounds);
+            text.cached_ink = Some((laid.bounds, ink));
             if background.is_some() {
                 // How far one line's glyphs reach each way, and the sum of their advances, its
                 // trailing blanks included.
@@ -740,6 +744,7 @@ impl Mapper {
             at += span;
             text.xf = line.base * Affine::translate((start, line.drop + down));
             text.cached_bounds = Some(laid.bounds);
+            text.cached_ink = Some((laid.bounds, vectorcraft_effects::preview::laid_out_ink(&laid, &text)));
             // An underline or strikethrough runs on across the space an advance leaves before
             // the next piece, or after the line's last character, as one bar per piece from where
             // its own bars end.

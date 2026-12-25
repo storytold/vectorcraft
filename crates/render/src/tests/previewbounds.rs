@@ -603,8 +603,15 @@ fn an_image_has_the_room_of_a_clipping_path_in_symbol_art() {
     n.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { stroke: Some(Paint::None), ..Default::default() }];
     n.scale_art_strokes(2.0);
     let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
-    let measured = assert_measured_as_painted(d, outer, 1e-6, "a shadow inside a stroke taken away");
-    assert!(near(measured, Rect::new(130.0, 130.0, 190.0, 190.0), 1e-6), "{measured:?}");
+    // The renderer only estimates the box of an instance that scales its strokes
+    // ([`vectorcraft_doc::SymbolBoxes::quick`]), so the image it paints has at least this room.
+    let expected = Rect::new(130.0, 130.0, 190.0, 190.0);
+    let drawn = crate::drawn_bounds(&d, &outer).unwrap();
+    let id = insert(&mut d, outer);
+    let measured = effects::preview::bounds_of(&d, &[id], true).unwrap();
+    assert!(near(measured, expected, 1e-6) && near(drawn, expected, 1e-6), "measured {measured:?}, drawn {drawn:?}");
+    let image = painted(&d).unwrap();
+    assert_eq!(image.union(measured), image, "the image holds the room measured for it");
     // Instances 13 deep, each symbol's art with a hidden member and each instance with an override,
     // count once each, so there are instances left for the last one, whose shadow reaches farthest.
     let mut d = doc();
@@ -665,6 +672,33 @@ fn an_instances_fill_effects_spread_from_the_shapes_they_are_on() {
     let n = instance(&mut d, inner, Affine::translate((100.0, 100.0)));
     let measured = assert_measured_as_painted(d, n, 1e-6, "a fill without paint");
     assert!(near(measured, Rect::new(100.0, 100.0, 120.0, 170.0), 1e-6), "{measured:?}");
+}
+
+/// A fill's Convert to Shape makes a 20 pt square 60 pt wide on each copy, so the shadow 40 pt to
+/// the right of each shape ends 60 pt past the square.
+#[test]
+fn a_copys_fill_shadow_spreads_from_the_shape_its_fill_takes() {
+    let shape = || effect("convertToShape.rectangle", json!({"relative": true, "extraW": 40, "extraH": 0}));
+    let copies = || effect("distort.transform", json!({"moveV": 100, "copies": 1}));
+    let expected = Rect::new(80.0, 100.0, 180.0, 220.0);
+    // An image.
+    let mut d = doc();
+    let (layout, sample) = (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8);
+    let pixel = craft_image_codecs::Image::from_raw(1, 1, layout, sample, vec![255, 0, 0, 255]).unwrap();
+    let png = craft_image_codecs::encode(&pixel, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    d.images.insert("red".into(), vectorcraft_doc::ImageBlob::new("image/png", png));
+    let xf = Affine::translate((100.0, 100.0)) * Affine::scale(20.0);
+    let im = vectorcraft_doc::ImageObject { key: "red".into(), width: 1, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+    let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    n.appearance = Appearance::basic(black(), Paint::None, 0.0).into();
+    let n = with(with_fill(n, &[shape(), shadow(40.0, 0.0)]), &[copies()]);
+    let measured = assert_measured_as_painted(d, n, 1e-6, "an image");
+    assert!(near(measured, expected, 1e-6), "an image: {measured:?}");
+    // A path.
+    let mut d = doc();
+    let n = with(with_fill(square(&mut d, 100.0, 100.0, 20.0), &[shape(), shadow(40.0, 0.0)]), &[copies()]);
+    let measured = assert_measured_as_painted(d, n, 1e-6, "a path");
+    assert!(near(measured, expected, 1e-6), "a path: {measured:?}");
 }
 
 #[test]

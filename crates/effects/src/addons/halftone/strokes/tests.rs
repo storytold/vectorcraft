@@ -641,6 +641,25 @@ fn strokes_in_type_and_symbols_are_kept() {
     assert!(shows(&out.above[0], (25.0, 0.5)) && !shows(&out.above[0], (35.0, 0.5)));
 }
 
+/// A Pathfinder effect on a symbol instance does nothing: the white strokes of its art are kept,
+/// and its opaque art still hides the strokes under it.
+#[test]
+fn a_pathfinder_effect_on_an_instance_changes_no_white_stroke() {
+    let mut d = Document::new(100.0, 100.0);
+    d.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE)])), dynamic: false });
+    d.symbols.push(Symbol { name: "Solid".into(), art: Arc::new(leaf(6, 0.0, vec![fill(BLACK)])), dynamic: false });
+    let placed = |symbol: &str| {
+        let mut n = Node::new(NodeId(8), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::translate((30.0, 0.0)) });
+        n.appearance.effects.push(crate::new_effect("pathfinder.add", &json!({})).unwrap());
+        n
+    };
+    let out = without_white_strokes(&d, vec![placed("Mark")], &RULES);
+    assert_eq!((out.below.len(), out.above.len()), (0, 1), "the stroke of the instance's art");
+    let out = without_white_strokes(&d, vec![leaf(7, 20.0, vec![fill(BLACK), stroke(WHITE)]), placed("Solid")], &RULES);
+    assert_eq!((out.below.len(), out.above.len()), (0, 1), "no part of the stroke shows through the instance");
+    assert!(shows(&out.above[0], (25.0, 0.5)) && !shows(&out.above[0], (35.0, 0.5)));
+}
+
 #[test]
 fn branching_symbols_share_the_evaluation_budget() {
     let mut doc = Document::new(300.0, 100.0);

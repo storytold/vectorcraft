@@ -104,10 +104,7 @@ fn refresh(app: &mut VectorcraftApp) {
                 hit.english_path = entry.path.clone();
                 hit.label = menus::shown_label(app, &hit.id, &hit.params, &hit.english_label);
                 hit.path = entry.shown_path.clone();
-                hit.shortcut = menus::item_shortcut_in(&chord, &hit.id, &hit.params)
-                    .or_else(|| chord(&crate::keymap::command_of(&hit.id)))
-                    .map(|c| c.to_string())
-                    .unwrap_or_default();
+                hit.shortcut = menus::listed_shortcut_in(&chord, &hit.id, &hit.params).map(|c| c.to_string()).unwrap_or_default();
             }
             "tutorial" => {
                 hit.label = crate::i18n::tr(lang, &hit.english_label).into();
