@@ -1194,7 +1194,8 @@ fn any_object_takes_the_distort_effects_that_draw_as_its_drawn_look() {
     // Pucker & Bloat and Zig Zag: objects other than type check them against their drawn look (`read::ops`).
     assert!(simple("Adobe Punk and Bloat", "-35 /Real (d_factor) ,\n"));
     assert!(simple("Adobe Zigzag", ""));
-    assert!(!simple("Adobe Transform", &format!("1 /Int (numCopies) ,\n{SWITCHES}")));
+    // Copies: the same check (`read::ops`).
+    assert!(simple("Adobe Transform", &format!("1 /Int (numCopies) ,\n{SWITCHES}")));
     // With another effect, only type takes it.
     let chain = [basic("Adobe Twirl", "45 /Real (angle) ,\n"), basic("Adobe Offset Path", "4 /Real (ofst) ,\n0 /Int (jntp) ,\n4 /Real (mlim) ,\n")];
     let data = format!("/KnownStyle :\n(Fx) /Name ,\n/ActiveStyle :\n{}", compound("Chain Style Filter", &chain));
@@ -1615,7 +1616,7 @@ fn warp_numbers_are_the_dialogs_order() {
 /// and nothing for styles it doesn't read.
 #[test]
 fn a_style_is_read_as_a_writer_checks_it() {
-    let parse = |data: &str, name: &str| crate::import::parse_art_style(data.as_bytes(), name);
+    let parse = |data: &str, name: &str| crate::import::parse_art_style(data.as_bytes(), name, DEFAULT_PPI);
     let read = |data: &str, own: Option<&Paint>| parse(data, "Odd").and_then(|st| crate::import::read_parsed_style(&st, own));
     let style = |kids: &[String]| format!("/KnownStyle :\n(Odd) /Name ,\n/ActiveStyle :\n{}", compound("Chain Style Filter", kids));
     let gradient = fill("Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB");
