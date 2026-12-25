@@ -839,11 +839,12 @@ fn offsets_of_separated_clipping_paint_keep_the_reference_bounds() {
 }
 
 /// Traps of the separated paint of clipping type go above it, and stay outside the bounds the group's
-/// effect measures as that paint does.
+/// effect measures as that paint does. The strokes of type scaled unevenly are filled shapes, whose
+/// edges meet the clipped art; those of other type make no traps, and the art covers its fill.
 #[test]
 fn traps_of_separated_clipping_paint_keep_the_reference_bounds() {
     let _fonts = adding_fonts();
-    let (mut s, holder) = type_clip(painted, false, None, false);
+    let (mut s, holder) = type_clip(uneven, false, None, false);
     let text = the_type(&s.doc().unwrap().doc);
     let params = json!({"moveV": 15.0, "scaleV": 120.0});
     s.execute("effect.apply", &json!({"ids": [holder.0], "effect": "distort.transform", "params": params, "item": null})).unwrap();

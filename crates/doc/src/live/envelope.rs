@@ -415,12 +415,66 @@ fn drawn_content_box(n: &Arc<Node>, to: Affine, blank_type_box: bool, symbols: &
         NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } | NodeKind::Intertwine { .. } => {
             n.editing_children().iter().fold(None, |acc, c| craft_geom::union_opt(acc, drawn_content_box(c, to, blank_type_box, symbols)))
         }
-        NodeKind::SymbolInstance { .. } | NodeKind::Blend { .. } | NodeKind::Repeat(_) => moved_into(n, to).geometric(Some(symbols)),
-        NodeKind::Envelope { .. } => match &moved_into(n, to).kind {
-            NodeKind::Envelope { content, kind, frame, options, .. } => envelope_drawn_bounds(content, kind, **frame, *options, symbols),
-            _ => None,
-        },
+        NodeKind::SymbolInstance { .. } | NodeKind::Blend { .. } | NodeKind::Repeat(_) | NodeKind::Envelope { .. } => {
+            geometric_with_drawn_envelopes(&moved_into(n, to), symbols)
+        }
         _ => content_box(n, false, to, blank_type_box),
+    }
+}
+
+/// [`Node::geometric_bounds_with`], with the envelopes in groups, blends and repeats measured where
+/// they draw the symbol art in them ([`envelope_drawn_bounds`]). Hidden objects count as they do
+/// there. The copies of a clipped Repeater have the box of its boundary.
+///
+/// Limitation: without exact geometry, a copy that turns or flips a Repeat in its source has the
+/// turned box of the source, as in [`crate::pattern::RepeatSpec::copies_bounds`]. The copies which
+/// that Repeat lays out again along the document's axes can lie outside it.
+pub(crate) fn geometric_with_drawn_envelopes(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+    let measure = |c: &Arc<Node>| geometric_with_drawn_envelopes(c, symbols);
+    let union = |nodes: &[Arc<Node>]| nodes.iter().fold(None, |acc, c| craft_geom::union_opt(acc, measure(c)));
+    match &n.kind {
+        NodeKind::Envelope { content, kind, frame, options, .. } => envelope_drawn_bounds(content, kind, **frame, *options, symbols),
+        NodeKind::Layer { clip: false, .. } => {
+            n.editing_children().iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, measure(c)))
+        }
+        NodeKind::Group { clip: false, .. } => union(n.editing_children()),
+        NodeKind::Intertwine { children } => union(children),
+        NodeKind::Blend { children, spec } => craft_geom::union_opt(union(children), spec.spine.as_ref().and_then(|s| s.bounds())),
+        NodeKind::Repeat(r) if !r.clips_copies() && r.repeated().iter().any(|c| holds_enveloped_instances(c)) => {
+            // As the copies are measured without envelopes: where each one is drawn for exact
+            // geometry and for a Template, and otherwise by the placed boxes of the sources.
+            let exact = symbols.measures_exact_geometry();
+            let placed = |c: &Arc<Node>, m: Affine| {
+                let work = crate::symbols::copy_measurement_cost(c, exact);
+                symbols.charge_repeat_measurement(work)?;
+                let mut copy = (**c).clone();
+                crate::pattern::place_art(&mut copy, m, false);
+                Some(geometric_with_drawn_envelopes(&copy, symbols))
+            };
+            let mut boxes = std::collections::HashMap::new();
+            let copies = r.unclipped_copy_reach(symbols, |sources, m| {
+                sources.iter().fold(None, |acc, c| {
+                    let drawn = if m != Affine::IDENTITY && (exact || r.template_layout()) { placed(c, m) } else { None };
+                    let drawn = drawn.unwrap_or_else(|| boxes.entry(Arc::as_ptr(c)).or_insert_with(|| measure(c)).map(|b| m.transform_rect_bbox(b)));
+                    craft_geom::union_opt(acc, drawn)
+                })
+            });
+            // Without work left, the estimate for the copies takes in how far their nested Grids reach.
+            if copies.is_none() || (exact && symbols.geometric_work_limit_hit()) {
+                craft_geom::union_opt(copies, n.geometric(Some(symbols)))
+            } else {
+                copies
+            }
+        }
+        _ => n.geometric(Some(symbols)),
+    }
+}
+
+/// Whether an envelope in `n`, or `n` itself, holds a symbol instance.
+fn holds_enveloped_instances(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Envelope { content, .. } => content.iter().any(|c| crate::inline::holds_instances(c)),
+        _ => n.children().into_iter().flatten().any(|c| holds_enveloped_instances(c)),
     }
 }
 
@@ -877,31 +931,47 @@ impl<'a> EnvelopeMap<'a> {
     }
 
     /// Where the envelope, of `kind`, puts box `art` of its frame, which can reach past the box the
-    /// envelope maps from. A warp and a mesh are sampled as finely as the surface (up to eight times
-    /// its size), a mesh also at its lines. A top object is sampled at the points of its sides,
-    /// between which it runs straight. When that takes too many samples, only even steps are taken.
-    /// `None` when the bounds are not finite.
+    /// envelope maps from: a box that holds the surface there ([`super::mesh::surface_extent`]), or
+    /// for a warp that is not a Bézier patch the box its samples give ([`Self::peaks`]). `None` when
+    /// the bounds are not finite.
     fn bounds_of(&self, art: Rect, kind: &EnvelopeKind) -> Option<Rect> {
-        const MOST_SAMPLES: usize = 1 << 16;
         let src = self.src;
         let [across, down] = [(art.x0, art.x1, src.x0, src.width()), (art.y0, art.y1, src.y0, src.height())]
             .map(|(a, b, at, side)| [a, b].map(|x| (x - at) / side.max(1e-9)));
-        let even = [across, down].map(|[from, to]| steps(from, to, ((to - from).clamp(1.0, 8.0) * SURFACE_STEPS as f64).ceil() as usize));
-        // The places on the surface itself where its lines or points are.
-        let own = match kind {
-            EnvelopeKind::Warp { .. } => None,
-            EnvelopeKind::Mesh { rows, cols, .. } if (*rows).max(*cols) as usize > MOST_SAMPLES => None,
-            EnvelopeKind::Mesh { rows, cols, .. } => Some([cols, rows].map(|n| steps(0.0, 1.0, (*n).max(1) as usize))),
-            EnvelopeKind::TopObject { path, corners } => super::mesh::Coons::from_top_object(path, *corners).map(|c| c.places()),
+        super::mesh::surface_extent(kind, src, self.frame, across, down).or_else(|| self.peaks(across, down)).filter(|r| r.is_finite())
+    }
+
+    /// The bounds of the surface over `across` and `down`, sampled as finely as the surface itself is
+    /// (up to eight times its size), and then ever more finely round the outermost sample on each
+    /// side.
+    fn peaks(&self, across: [f64; 2], down: [f64; 2]) -> Option<Rect> {
+        /// How many times the samples round an outermost one are taken again, each time over a
+        /// quarter of the length.
+        const ROUNDS: usize = 8;
+        let even = |[from, to]: [f64; 2]| steps(from, to, ((to - from).clamp(1.0, 8.0) * SURFACE_STEPS as f64).ceil() as usize);
+        let (us, vs) = (even(across), even(down));
+        let step = |[from, to]: [f64; 2], places: &[f64]| (to - from) / (places.len() - 1) as f64;
+        let steps_apart = (step(across, &us), step(down, &vs));
+        // The samples as (u, v, point).
+        let samples = |us: &[f64], vs: &[f64]| -> Vec<(f64, f64, Point)> {
+            vs.iter().flat_map(|v| us.iter().map(|u| (*u, *v, self.at(*u, *v)))).filter(|(_, _, p)| p.is_finite()).collect()
         };
-        let own = own.map(|[us, vs]| {
-            let [mut at_u, mut at_v] = if matches!(kind, EnvelopeKind::TopObject { .. }) { [across.to_vec(), down.to_vec()] } else { even.clone() };
-            at_u.extend(us.into_iter().filter(|u| (across[0]..=across[1]).contains(u)));
-            at_v.extend(vs.into_iter().filter(|v| (down[0]..=down[1]).contains(v)));
-            [at_u, at_v]
-        });
-        let [us, vs] = own.filter(|[us, vs]| us.len().saturating_mul(vs.len()) <= MOST_SAMPLES).unwrap_or(even);
-        self.sampled(&us, &vs, Affine::IDENTITY).filter(|r| r.is_finite())
+        let first = samples(&us, &vs);
+        let mut bounds = self.sampled(&us, &vs, Affine::IDENTITY)?;
+        for toward in [Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(0.0, -1.0)] {
+            let farthest = |samples: &[(f64, f64, Point)]| {
+                samples.iter().copied().max_by(|a, b| a.2.to_vec2().dot(toward).total_cmp(&b.2.to_vec2().dot(toward)))
+            };
+            let ((mut u, mut v, _), mut reach) = (farthest(&first)?, steps_apart);
+            for _ in 0..ROUNDS {
+                let round = |at: f64, reach: f64, [from, to]: [f64; 2]| steps((at - reach).max(from), (at + reach).min(to), 8);
+                let (near_u, near_v, p) = farthest(&samples(&round(u, reach.0, across), &round(v, reach.1, down)))?;
+                (u, v) = (near_u, near_v);
+                bounds = bounds.union_pt(p);
+                reach = (reach.0 / 4.0, reach.1 / 4.0);
+            }
+        }
+        Some(bounds)
     }
 }
 
@@ -948,6 +1018,7 @@ pub(super) fn expand_envelope(
         piece: src.width().hypot(src.height()).max(1e-6) / (8.0 + fid * 56.0),
         eps: (src.width().max(src.height()) * 0.05).max(0.5),
         cells: (4.0 + fid * 12.0).round() as usize,
+        shown: None,
         hooks: hooks.child(),
         options,
         depth: 0,
@@ -1279,15 +1350,118 @@ mod tests {
         assert!((got.y1 - 90.0).abs() < 1e-6, "{got:?}");
     }
 
-    /// One line of a mesh of 40 columns is pulled up 100 pt. Art below the square follows the line
-    /// up, which lies between the places that the surface is evenly sampled at.
+    /// One line next to the middle of a mesh is pulled up 100 pt. Art below the square follows the
+    /// line up, however many lines the mesh has.
     #[test]
     fn symbol_art_past_its_square_is_measured_at_the_lines_of_a_mesh() {
-        let points = (0..=1).flat_map(|r| (0..=40).map(move |c| Point::new(f64::from(c), f64::from(r * 20) - if c == 21 { 100.0 } else { 0.0 })));
-        let envelope = mesh_node(40, points.collect(), vec![Arc::new(art_instance())]);
+        for cols in [40, 4000] {
+            let pulled = |c| if c == cols / 2 + 1 { 100.0 } else { 0.0 };
+            let points = (0..=1).flat_map(|r| (0..=cols).map(move |c| Point::new(f64::from(c), f64::from(r * 20) - pulled(c))));
+            let envelope = mesh_node(cols, points.collect(), vec![Arc::new(art_instance())]);
+            let doc = doc_with_symbol(Rect::new(-10.0, 20.0, 10.0, 30.0));
+            let got = envelope.visual_bounds_with(&doc.symbol_boxes()).unwrap();
+            assert!((got.y0 + 70.0).abs() < 1e-6, "{cols} columns: {got:?}");
+        }
+    }
+
+    /// The rows of a mesh rise to a peak a third of the way across. Art below the square is
+    /// measured up to that peak.
+    #[test]
+    fn symbol_art_past_its_square_is_measured_at_the_peak_of_a_curved_mesh() {
+        let points = [(0.0, 0.0), (40.0, 0.0), (0.0, 40.0), (40.0, 40.0)].map(|(x, y)| Point::new(x, y)).to_vec();
+        let third = 40.0 / 3.0;
+        let sides = [Vec2::new(third, -200.0), Vec2::new(-third, 0.0), Vec2::new(0.0, third), Vec2::new(0.0, -third)];
+        let mut envelope = mesh_node(1, points, vec![Arc::new(art_instance())]);
+        let NodeKind::Envelope { kind, .. } = &mut envelope.kind else { panic!("an envelope") };
+        let EnvelopeKind::Mesh { handles, .. } = &mut **kind else { panic!("a mesh") };
+        *handles = vec![sides; 4];
         let doc = doc_with_symbol(Rect::new(-10.0, 20.0, 10.0, 30.0));
         let got = envelope.visual_bounds_with(&doc.symbol_boxes()).unwrap();
-        assert!((got.y0 + 70.0).abs() < 1e-6, "{got:?}");
+        // The mesh puts (u, v) of the square at y = 40 v - 600 u (1 - u)², and the art starts at v = 1.5.
+        let peak = 60.0 - 800.0 / 9.0;
+        assert!((peak - 0.01..=peak + 1e-9).contains(&got.y0), "{got:?}, not {peak}");
+    }
+
+    /// A warp that draws with the point map of files from before the Bézier nets is measured up to
+    /// its peak too.
+    #[test]
+    fn symbol_art_past_its_square_is_measured_at_the_peak_of_an_old_warp() {
+        let mut envelope = mesh_node(1, vec![], vec![Arc::new(art_instance())]);
+        let NodeKind::Envelope { kind, .. } = &mut envelope.kind else { panic!("an envelope") };
+        **kind = EnvelopeKind::Warp { style: "flag".into(), bend: 100.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+        let doc = doc_with_symbol(Rect::new(-10.0, 20.0, 7.0, 30.0));
+        let got = envelope.visual_bounds_with(&doc.symbol_boxes()).unwrap();
+        // The flag moves the art down by half the square's half height at x = 5.
+        assert!((got.y1 - 35.0).abs() < 1e-6, "{got:?}");
+    }
+
+    /// An envelope of symbol art inside a blend, or a Repeat, that an outer envelope holds and bends
+    /// nothing of is measured where it draws the art, as it is without the outer envelope. A clipped
+    /// Repeater keeps the box of its boundary. The geometric bounds are those of the surfaces.
+    #[test]
+    fn symbol_art_past_its_square_is_measured_in_blends_and_repeats() {
+        use crate::pattern::{RepeatKind, RepeatSpec};
+        let corners = |w: f64, h: f64| [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| Point::new(x, y)).to_vec();
+        let doc = doc_with_symbol(Rect::new(20.0, 25.0, 40.0, 45.0));
+        // Its surface is 0..40 each way, and it draws the art at (60, 70) to (100, 110).
+        let inner = Arc::new(mesh_node(1, corners(40.0, 40.0), vec![Arc::new(art_instance())]));
+        let blend = |hidden: bool| {
+            let mut second = (*inner).clone();
+            second.transform(Affine::translate((10.0, 0.0)), true);
+            second.visible = !hidden;
+            NodeKind::Blend { children: vec![inner.clone(), Arc::new(second)], spec: Default::default() }
+        };
+        let grid = |flip: bool| {
+            let mut repeat = RepeatSpec::grid(vec![inner.clone()], 0.0, 0.0);
+            let RepeatKind::Grid { rows, cols, flip_cols, .. } = &mut repeat.kind else { panic!("a grid") };
+            (*rows, *cols, *flip_cols) = (1, 2, flip);
+            NodeKind::Repeat(repeat)
+        };
+        let clipped = || {
+            let boundary = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+            let boundary = Arc::new(Node::path(NodeId(7), boundary, crate::Appearance::default()));
+            let mut repeat = RepeatSpec::repeater(vec![inner.clone()], boundary);
+            let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
+            grid.clipped = true;
+            NodeKind::Repeat(repeat)
+        };
+        for (what, kind, surface, want) in [
+            ("a blend", blend(false), (50.0, 40.0), Rect::new(60.0, 70.0, 110.0, 110.0)),
+            // The steps next to a hidden key are drawn.
+            ("a blend with a hidden key", blend(true), (50.0, 40.0), Rect::new(60.0, 70.0, 110.0, 110.0)),
+            ("a grid", grid(false), (80.0, 40.0), Rect::new(60.0, 70.0, 140.0, 110.0)),
+            // The second copy is flipped about x = 20 and moved 40 pt.
+            ("a grid that flips columns", grid(true), (80.0, 40.0), Rect::new(-20.0, 70.0, 100.0, 110.0)),
+            ("a clipped Repeater", clipped(), (100.0, 100.0), Rect::new(0.0, 0.0, 100.0, 100.0)),
+        ] {
+            let live = Node::new(NodeId(8), kind);
+            let (w, h) = surface;
+            let outer = mesh_node(1, corners(w, h), vec![Arc::new(Node::group(NodeId(9), vec![Arc::new(live.clone())]))]);
+            for (place, n) in [("alone", live), ("in an envelope", outer)] {
+                let got = n.visual_bounds_with(&doc.symbol_boxes()).unwrap();
+                let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+                assert!(off.iter().all(|d| d.abs() < 1e-6), "{what} {place}: {got:?}, not {want:?}");
+                assert_eq!(n.geometric_bounds_with(&doc.symbol_boxes()), Some(Rect::new(0.0, 0.0, w, h)), "{what} {place}");
+            }
+        }
+    }
+
+    /// Exact geometry measures the turned copies of a Repeat where they are drawn, also when one of
+    /// its sources is an envelope of symbol art: a diagonal line keeps its own extent at each angle.
+    #[test]
+    fn turned_copies_next_to_an_envelope_are_measured_exactly() {
+        let doc = doc_with_symbol(Rect::new(-10.0, -10.0, 10.0, 10.0));
+        let line = PathData { subpaths: vec![craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(100.0, 100.0)], false)] };
+        let line = Arc::new(Node::path(NodeId(5), line, crate::Appearance::default()));
+        // The envelope lies round the middle of the line, inside the extent of every copy.
+        let points = [(45.0, 45.0), (55.0, 45.0), (45.0, 55.0), (55.0, 55.0)].map(|(x, y)| Point::new(x, y)).to_vec();
+        let envelope = Arc::new(mesh_node(1, points, vec![Arc::new(art_instance())]));
+        let repeat = |source| Node::new(NodeId(8), NodeKind::Repeat(crate::pattern::RepeatSpec::radial(source, 3, Some(100.0))));
+        let symbols = doc.symbol_boxes().with_exact_geometry();
+        let want = repeat(vec![line.clone()]).geometric_bounds_with(&symbols).unwrap();
+        let got = geometric_with_drawn_envelopes(&repeat(vec![line, envelope]), &symbols).unwrap();
+        let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+        assert!(off.iter().all(|d| d.abs() < 1e-6), "{got:?}, not {want:?}");
     }
 
     /// A warp envelope of `style` at `bend` with map `version` around a 200×100 rectangle at

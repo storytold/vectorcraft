@@ -686,6 +686,113 @@ fn expand_keeps_the_drawing_of_the_groups_own_effect() {
     }
 }
 
+/// Red members whose drawing a random effect decides: Transform effects with Random on of a path, of
+/// its fill, of a path in a group, of a group and of the keys of a blend, and a Roughen effect.
+fn random_members() -> Vec<(&'static str, Node)> {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    let red = || Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let square = |id, r: Rect| Node::path(NodeId(id), shapes::rectangle(r), red());
+    let path = |id| square(id, Rect::new(10.0, 10.0, 30.0, 25.0));
+    let random = || [("distort.transform", json!({"moveH": 40, "moveV": 20, "rotate": 90, "scaleH": 180, "random": true}))];
+    let group = |id, n: Node| Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(n)], clip: false });
+    let mut row = path(101);
+    let [(id, params)] = random();
+    row.appearance.items[0].effects_mut().push(vectorcraft_render::effects::new_effect(id, &params).unwrap());
+    let key = |id, x| with_effects(square(id, Rect::new(x, 10.0, x + 10.0, 20.0)), &[("distort.transform", json!({"moveV": 30, "random": true}))]);
+    let blend = NodeKind::Blend {
+        children: vec![Arc::new(key(105, 10.0)), Arc::new(key(106, 50.0))],
+        spec: Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() }),
+    };
+    vec![
+        ("a path", with_effects(path(101), &random())),
+        ("a fill", row),
+        ("a path in a group", group(103, with_effects(path(101), &random()))),
+        ("a group", with_effects(group(101, path(104)), &random())),
+        ("the keys of a blend", Node::new(NodeId(101), blend)),
+        ("Roughen", with_effects(path(101), &[("distort.roughen", json!({"size": 2, "relative": false}))])),
+    ]
+}
+
+/// A 100 pt document of `member` over a blue rectangle, (0, 0) to (80, 60): in an Intertwine group
+/// that raises it over the whole rectangle in front of it, or in a plain group in front of it.
+fn over_blue(member: &Node, raised: bool) -> Session {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::color::{Color, Paint};
+
+    let whole = shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 60.0));
+    let blue = Node::path(NodeId(102), whole.clone(), Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0));
+    let mut member = member.clone();
+    let kind = if raised {
+        member.extras_mut().intertwine = Some(Box::new(whole));
+        NodeKind::Intertwine { children: vec![Arc::new(member), Arc::new(blue)] }
+    } else {
+        NodeKind::Group { children: vec![Arc::new(blue), Arc::new(member)], clip: false }
+    };
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.raise_next_id(1000);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, Node::new(NodeId(100), kind)).unwrap();
+    s
+}
+
+/// The part of a member that is drawn over another object is drawn as the member is, with the values
+/// that a random effect gives the member, before Object › Expand and after it.
+#[test]
+fn a_raised_part_draws_a_random_effect_as_its_member_does() {
+    for (what, member) in random_members() {
+        let (mut raised, mut plain) = (over_blue(&member, true), over_blue(&member, false));
+        let (woven, on_top) = (render(&raised), render(&plain));
+        let reds = (0..60).flat_map(|y| (0..80).map(move |x| (x, y))).filter(|(x, y)| red(&on_top, *x, *y)).count();
+        assert!(reds > 50, "{what}: {reds} red pixels");
+        assert!(apart(&woven, &on_top) <= 1, "{what}: {} from the member on top", apart(&woven, &on_top));
+        let expanded = |s: &mut Session| {
+            select(s, &[NodeId(100)]);
+            s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();
+            render(s)
+        };
+        let after = expanded(&mut raised);
+        assert!(apart(&woven, &after) <= 1, "{what}: Expand changes the raised part by {}", apart(&woven, &after));
+        // Expand reads the effects of an object, not those of its fills: a plain group whose only
+        // effect is on a fill has nothing to expand.
+        if what != "a fill" {
+            let after = expanded(&mut plain);
+            assert!(apart(&on_top, &after) <= 1, "{what}: Expand changes the member by {}", apart(&on_top, &after));
+        }
+    }
+}
+
+/// A click on the raised part of a member with a random effect takes the member, and a click beside
+/// that part takes the object it is raised over.
+#[test]
+fn a_click_on_a_raised_part_with_a_random_effect_takes_its_member() {
+    for (what, member) in random_members() {
+        let s = over_blue(&member, true);
+        let r = render(&s);
+        // Clicks reach 3 pt, so only places with one color within 4 px count.
+        let around = |x: u32, y: u32, color: fn(&Rendered, u32, u32) -> bool| (y - 4..=y + 4).all(|y| (x - 4..=x + 4).all(|x| color(&r, x, y)));
+        let (mut on_red, mut on_blue) = (0, 0);
+        for (x, y) in (5..75).step_by(2).flat_map(|x| (5..55).step_by(2).map(move |y| (x, y))) {
+            let taken = || hit(&s, f64::from(x) + 0.5, f64::from(y) + 0.5);
+            if around(x, y, red) {
+                assert_ne!(taken(), Some(NodeId(102)), "{what}: red at ({x}, {y})");
+                assert_ne!(taken(), None, "{what}: red at ({x}, {y})");
+                on_red += 1;
+            } else if around(x, y, blue) {
+                // A blend also takes clicks between its keys and steps.
+                if !matches!(member.kind, NodeKind::Blend { .. }) {
+                    assert_eq!(taken(), Some(NodeId(102)), "{what}: blue at ({x}, {y})");
+                }
+                on_blue += 1;
+            }
+        }
+        assert!(on_red > 0 && on_blue > 0, "{what}: {on_red} red and {on_blue} blue places");
+    }
+}
+
 #[test]
 fn the_woven_rings_survive_save_and_export() {
     let mut s = session();
@@ -1344,6 +1451,67 @@ fn layer_move_keeps_a_lone_members_group_with_its_own_opacity() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(matches!(s.doc().unwrap().doc.node(g).unwrap().kind, NodeKind::Intertwine { .. }));
     assert_eq!(kids(&s, g), [a, b]);
+}
+
+/// A member path that `text.createInPath` turns into type in a layer leaves its Intertwine group, and
+/// the group left with one member is taken apart, as when the path is moved out.
+#[test]
+fn type_made_in_a_layer_from_a_member_path_cleans_up_membership() {
+    let mut s = session();
+    let (g, a, b) = intertwined(&mut s);
+    arrange(&mut s, json!({"at": [50, 30]}));
+    let layer = parent(&s, g).unwrap();
+    let params = json!({"path": b.0, "mode": "onPath", "text": "a", "parent": layer.0});
+    let made = id_of(&s.execute("text.createInPath", &params).unwrap());
+    assert!(s.doc().unwrap().doc.node(g).is_none());
+    assert_eq!(kids(&s, layer), [a, made]);
+    assert!(!has_areas(&s, a));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(kids(&s, g), [a, b]);
+}
+
+/// A file's art goes into an Intertwine group only when the group takes what it holds, placed in a
+/// member's group or, with `replace`, in a member's place.
+#[test]
+fn a_placed_file_that_holds_a_repeat_is_refused_in_an_intertwine_group() {
+    let dir = Folder::new("intertwine-repeat");
+    // One file holds a rectangle, the other a Repeat of one.
+    let mut o = session();
+    let tile = id_of(&o.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 5, "height": 5})).unwrap());
+    let (plain, repeat) = (dir.file("plain.vectorcraft"), dir.file("repeat.vectorcraft"));
+    write(&plain, &vectorcraft_format::save_file(&o.doc().unwrap().doc));
+    o.execute("object.repeat.grid", &json!({"ids": [tile.0], "rows": 2, "cols": 2})).unwrap();
+    write(&repeat, &vectorcraft_format::save_file(&o.doc().unwrap().doc));
+
+    let mut s = session();
+    let (a, b) = rings(&mut s);
+    let p = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap());
+    select(&mut s, &[p]);
+    let pg = id_of(&s.execute("object.group", &json!({})).unwrap());
+    select(&mut s, &[a, b, pg]);
+    let g = id_of(&s.execute("object.intertwine.make", &json!({})).unwrap());
+    let refused = |s: &mut Session, command: &str, params: Value| {
+        let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(s));
+        let err = s.execute(command, &params).unwrap_err();
+        assert!(err.to_string().contains("a Repeat can't be intertwined"), "{command} {params}: {err}");
+        assert!(s.doc().unwrap().doc == before, "{command} {params}: the document is as it was");
+        assert_eq!(undo_len(s), undo, "{command} {params}: no undo step");
+    };
+    refused(&mut s, "file.place", json!({"path": repeat, "link": false, "parent": pg.0}));
+    select(&mut s, &[b]);
+    refused(&mut s, "file.place", json!({"path": repeat, "link": false, "replace": true}));
+
+    // A linked document is one object, and the group takes it. It takes a copy of the plain file too.
+    let place = |s: &mut Session, params: Value| NodeId(s.execute("file.place", &params).unwrap()["ids"][0].as_u64().unwrap());
+    let linked = place(&mut s, json!({"path": repeat, "parent": pg.0}));
+    let copy = place(&mut s, json!({"path": plain, "link": false, "parent": pg.0}));
+    assert_eq!(kids(&s, pg), [p, linked, copy]);
+    select(&mut s, &[b]);
+    let new = place(&mut s, json!({"path": plain, "link": false, "replace": true}));
+    assert_eq!(kids(&s, g), [a, new, pg]);
+    // Outside the group, the Repeat goes in too.
+    let layer = parent(&s, g).unwrap();
+    place(&mut s, json!({"path": repeat, "link": false, "parent": layer.0}));
 }
 
 #[test]

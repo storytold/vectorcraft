@@ -1626,7 +1626,7 @@ fn a_shape_tool_drags_the_selected_shapes_widgets() {
     }
     // Line Segment draws from a widget, as it always did.
     let mut t = ShapeTool::new("lineSegment");
-    assert_eq!(t.cursor(&c, at, Mods::default()), Cursor::Crosshair);
+    assert_eq!(t.cursor(&c, at, Mods::default()), Cursor::LineSegment);
     t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
     let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 130.0, 130.0));
     assert!(matches!(a.last(), Some(Action::Preview(cmd, _)) if cmd == "shape.line"), "{a:?}");
@@ -1681,7 +1681,7 @@ fn a_shape_tool_drags_a_polygons_side_widget() {
         assert!(!t.busy(), "{tool}");
     }
     let mut t = ShapeTool::new("lineSegment");
-    assert_eq!(t.cursor(&c, w.at, Mods::default()), Cursor::Crosshair);
+    assert_eq!(t.cursor(&c, w.at, Mods::default()), Cursor::LineSegment);
     t.pointer(&c, &PointerEvent::new(PointerKind::Down, w.at.x, w.at.y));
     let a = t.pointer(&c, &down(25.0));
     assert!(matches!(a.last(), Some(Action::Preview(cmd, _)) if cmd == "shape.line"), "{a:?}");

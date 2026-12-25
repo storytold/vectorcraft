@@ -529,6 +529,23 @@ fn cancelling_a_sweep_restores_mixed_flags_and_the_next_click_only_edits_its_row
     assert_eq!(undo_len(&app), before + 1);
 }
 
+/// The lock key pressed while a drag down the eye column runs changes no lock and leaves the drag's rows to its release.
+#[test]
+fn a_key_toggle_during_a_sweep_leaves_the_sweep_its_rows() {
+    let (mut app, layer, [a, b]) = two_rects();
+    let rows = [layer, a, b, a];
+    let before = undo_len(&app);
+    let id = GestureId::new(1);
+    toggle_rows(&mut app, LayerColumn::Visibility, &[a], EditEvent::begin(id, Mixed::Same(true), "Sweep".into(), None));
+    toggle_rows(&mut app, LayerColumn::Visibility, &[a, b], EditEvent::update(id, false));
+    toggle_rows(&mut app, LayerColumn::Lock, &[layer], EditEvent::set(Mixed::Same(false), true, "Lock".into(), None));
+    assert_eq!(own_toggle_state(&app, rows, LayerColumn::Lock), [false; 4]);
+    assert_eq!(undo_len(&app), before, "the drag is still on");
+    toggle_rows(&mut app, LayerColumn::Visibility, &[a], EditEvent::commit(id, Mixed::Same(true), false));
+    assert_eq!(own_toggle_state(&app, rows, LayerColumn::Visibility), [true, false, false, false]);
+    assert_eq!(undo_len(&app), before + 1);
+}
+
 #[test]
 fn a_sweep_release_does_not_apply_to_the_next_document() {
     let (mut app, layer, [a, _]) = two_rects();
@@ -895,7 +912,7 @@ fn footer_disables_unavailable_actions_and_enables_valid_targets() {
 }
 
 /// Names object `id` `name`, so its target circle is "Target {name}".
-fn name_row(app: &mut VectorcraftApp, id: NodeId, name: &str) {
+pub(super) fn name_row(app: &mut VectorcraftApp, id: NodeId, name: &str) {
     app.session.execute("layer.setProps", &json!({"ids": [id.0], "name": name})).unwrap();
 }
 
@@ -1656,7 +1673,8 @@ fn collect_in_new_layer_is_off_when_the_new_layer_is_not_listed() {
     app.run("guide.add", json!({"vertical": true, "pos": 40})).unwrap();
     assert_eq!(row_menu_collect(&app, RowId::Guide(0)), None);
     let guide = app.session.active().unwrap().doc.ruler_guides()[0].id.unwrap();
-    app.run("layer.highlight", json!({"ids": [guide.0, a.0]})).unwrap();
+    // `layer.highlight` refuses the id of a ruler guide, so the test sets the highlighted rows itself.
+    app.session.active_mut().unwrap().layer_rows = vec![guide, a];
     assert_eq!(row_menu_collect(&app, RowId::Node(a)), Some((json!({"ids": [a.0]}), true)));
 }
 
